@@ -158,6 +158,10 @@ printf 'outside\n' >"$T/outside/target.sql.gz"; chmod 644 "$T/outside/target.sql
 ln -s "$T/outside/target.sql.gz" "$INSTALL/before-link.sql.gz"
 printf 'nested\n' >"$INSTALL/sub/before-nested.sql.gz"; chmod 644 "$INSTALL/sub/before-nested.sql.gz"
 if ((EUID == 0)); then
+  # This checkout is root-owned, so the deployer runs its reporter as "nobody". Like a real install's
+  # layout, the temporary parent, deployer folder and reporter path must be traversable/readable by
+  # that account (mktemp defaults to 700).
+  chmod 755 "$T" "$D" "$D/outbox" "$INSTALL/src" "$INSTALL/src/scripts" "$INSTALL/src/scripts/host-report.sh"
   printf 'foreign\n' >"$INSTALL/before-other-owner.sql.gz"
   chown "${BOSSMAN_TEST_OWNER:-nobody}" "$INSTALL/before-other-owner.sql.gz"
   chmod 644 "$INSTALL/before-other-owner.sql.gz"
