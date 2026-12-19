@@ -1159,19 +1159,22 @@ describe("queue-growing: up on 3 passes in a row and the oldest check waited ove
     expect((await ctx.faultCards("queue-growing")).filter((c) => c.status === "open")).toHaveLength(0);
   });
 
-  it("while an update hold is the stated cause it folds into that update wait's fault: one card, never the owner", async () => {
+  it("BOS-3992: while an update hold stops new checks, no card opens (not the update-wait key early); after it lifts, held time is not counted", async () => {
+    // The queue grows the same way, but the hold is on, so no queue-growing card (and no update-wait card from it) is opened.
     await ctx.db.insert(settings).values({ key: DEPLOY_WAIT_KEY, value: { phase: "waiting", approvedAt: clock.toISOString() } });
     await run([1, 0, 0, 1, 1, 1], 70);
-    const cards = await ctx.faultCards();
-    const mine = cards.filter((c) => (c.context as { fault: { kind: string } }).fault.kind === "queue-growing");
-    expect(mine).toHaveLength(1);
-    expect((mine[0]!.context as { fault: { key: string } }).fault.key).toMatch(/^update-wait:server-quiet:/);
-    expect(mine[0]!.question).toContain("an update is holding new checks");
-    expect(mine[0]!.context).toMatchObject({ decisionsKind: "alert:fault" });
-    // The update wait's own overdue fault later finds its key already raised and adds no second card.
-    ctx.advance(60);
+    expect(await ctx.faultCards("queue-growing")).toHaveLength(0);
+    expect((await ctx.faultCards()).filter((c) => (c.context as { fault: { key: string } }).fault.key.startsWith("update-wait:"))).toHaveLength(0);
+    // The hold lifts. The oldest check (queued ~76 minutes ago) is measured from the hold's end, so it is not over 60 minutes.
+    ctx.advance(1);
+    await ctx.db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
     await ctx.built.ledger.pass();
-    expect((await ctx.faultCards()).filter((c) => (c.context as { fault: { key: string } }).fault.key.startsWith("update-wait:"))).toHaveLength(1);
+    // The first pass after the hold records the floor; the next readings keep the length history, and the oldest is only 2 minutes on.
+    for (let i = 0; i < 6; i++) {
+      ctx.advance(1);
+      await ctx.built.ledger.pass();
+    }
+    expect(await ctx.faultCards("queue-growing")).toHaveLength(0);
   });
 });
 
