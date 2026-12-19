@@ -558,10 +558,93 @@ const CODE_DELETES = /\b(rm|rm_r|rm_rf|rm_f|rmdir\w*|rmtree|rmSync|remove\w*|unl
 const CODE_HIDDEN = /\b(?!(?<=["'])exec:(?:[\s"'\\]|$))(exec(?!utablePath\(\))\w*|spawn\w*|eval|system|popen\w*|subprocess|child_process|qx|__import__|importlib|getattr|globals|compile|Function|b64decode|atob|fromCharCode|chr|unhexlify|fromhex)\b|`/;
 
 // BOS-4329: inline pushes, branch deletes and secret/env reads stay owner-only even when no other CODE_DELETES/CODE_HIDDEN word appears.
-const CODE_PUSHES = /\bgit(?:\s+(?:-[Cc]\s+\S+\s+|--git-dir(?:=|\s+)\S+\s+|--work-tree(?:=|\s+)\S+\s+)*|\s*["']\s*,\s*["'])push\b|\b(?:npm|pnpm|yarn|yarnpkg)(?:\s+|\s*["']\s*,\s*["'])publish\b|\bdocker(?:\s+(?:image\s+)?|\s*["']\s*,\s*["'](?:image["']\s*,\s*["'])?)push\b|\bgh(?:\s+|\s*["']\s*,\s*["'])pr(?:\s+|\s*["']\s*,\s*["'])merge\b/i;
-const CODE_BRANCH_DELETE = /\bgit(?:\s+(?:-[Cc]\s+\S+\s+|--git-dir(?:=|\s+)\S+\s+|--work-tree(?:=|\s+)\S+\s+)*|\s*["']\s*,\s*["'])branch(?:\s+(?:[^'"\n;&|]*\s+)?|\s*["']\s*,\s*["'])(?:-[dD]|--delete)\b/;
-const CODE_SECRETS_ENV = /\bprocess\s*(?:\.\s*env\b|\[\s*["']env["']\s*\])|\bos\s*\.\s*(?:environ\w*|getenv\w*)\b|\b(?:Deno|Bun)\s*\.\s*env\b|\bimport\.meta\.env\b|\bENV\s*\[|\$(?:_ENV\b|ENV\s*\{)|\b(?:[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIAL|PRIVATE_KEY)[A-Z0-9_]*|DATABASE_URL)\b/;
+// Non-git pushes/merges and argv-array forms; command-string `git [opts] push` and `git [opts] branch ... (-d|-D|--delete)` use the
+// linear scanners below so repeated whitespace or repeated `git` tokens cannot trigger regex backtracking.
+const CODE_PUSHES = /\bgit\s*["']\s*,\s*["']push\b|\b(?:npm|pnpm|yarn|yarnpkg)(?:\s+|\s*["']\s*,\s*["'])publish\b|\bdocker(?:\s+(?:image\s+)?|\s*["']\s*,\s*["'](?:image["']\s*,\s*["'])?)push\b|\bgh(?:\s+|\s*["']\s*,\s*["'])pr(?:\s+|\s*["']\s*,\s*["'])merge\b/i;
+const CODE_BRANCH_DELETE_ARGV = /\bgit\s*["']\s*,\s*["']branch\s*["']\s*,\s*["'](?:-[dD]|--delete)\b/;
+const GIT_WORD_RE = /\bgit\b/gi;
+const BRANCH_DELETE_FLAG = /(?:^|\s)(?:-[dD]|--delete)\b/;
+const CODE_SECRETS_ENV = /\bprocess\s*(?:\.\s*env\b|\[\s*["']env["']\s*\])|\bos\s*\.\s*(?:environ\w*|getenv\w*)\b|\b(?:Deno|Bun)\s*\.\s*env\b|\bimport\.meta\.env\b|\bENV\s*\[|\$(?:_ENV\b|ENV\s*\{)|\b(?:(?=[A-Z0-9_]+\b)[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIAL|PRIVATE_KEY)|DATABASE_URL\b)/;
 const CODE_SECRETS_PATH = /\/run\/secrets\b|\.git-credentials\b|\.netrc\b|(?:^|[\s"'`(\[/])\.(?:ssh|aws)(?:\/|$|["'])|(?<![\w.])\.env(?:\.[A-Za-z0-9._-]+)?(?=$|[\s"'`),;:\]}])|\/environ\b|\/api\/secrets\b|\.config\/(?:gh|gcloud|hub)\b|\.docker\/config\.json\b|(?<![\w.])\.(?:npmrc|pgpass)\b|\.kube\/config\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b/i;
+
+/**
+ * Advances past git global options (`-C dir`, `-c k=v`, `--git-dir[= ]x`, `--work-tree[= ]x`)
+ * within one string/command span (never crossing quotes, newlines or shell separators), returning
+ * the next token and its bounds. Strictly linear in the characters consumed.
+ */
+function readGitSubcommand(text: string, start: number): { token: string; tokenStart: number; tokenEnd: number } | null {
+  const isDelim = (ch: string): boolean => ch === "'" || ch === '"' || ch === "\n" || ch === "\r" || ch === ";" || ch === "&" || ch === "|";
+  const skipWs = (i: number): number => {
+    while (i < text.length && /\s/.test(text[i]!) && text[i] !== "\n" && text[i] !== "\r") i++;
+    return i;
+  };
+  const readWord = (i: number): [string, number] => {
+    const from = i;
+    while (i < text.length && !/\s/.test(text[i]!) && !isDelim(text[i]!)) i++;
+    return [text.slice(from, i), i];
+  };
+  let i = skipWs(start);
+  if (i === start) return null;
+  while (i < text.length) {
+    const [tok, next] = readWord(i);
+    if (!tok) return { token: "", tokenStart: i, tokenEnd: i };
+    const lower = tok.toLowerCase();
+    if (lower === "-c" || lower === "--git-dir" || lower === "--work-tree") {
+      const vStart = skipWs(next);
+      if (vStart === next) return { token: "", tokenStart: next, tokenEnd: next };
+      const [val, vEnd] = readWord(vStart);
+      if (!val) return { token: "", tokenStart: vStart, tokenEnd: vStart };
+      const afterVal = skipWs(vEnd);
+      if (afterVal === vEnd) return { token: "", tokenStart: vEnd, tokenEnd: vEnd };
+      i = afterVal;
+      continue;
+    }
+    if ((lower.startsWith("--git-dir=") && tok.length > 10) || (lower.startsWith("--work-tree=") && tok.length > 12)) {
+      const afterVal = skipWs(next);
+      if (afterVal === next) return { token: "", tokenStart: next, tokenEnd: next };
+      i = afterVal;
+      continue;
+    }
+    return { token: tok, tokenStart: i, tokenEnd: next };
+  }
+  return { token: "", tokenStart: i, tokenEnd: i };
+}
+
+/** Linear-time check for `git [global-opts] push` inside inline interpreter code (BOS-4329). */
+function hasInlineGitPush(text: string): boolean {
+  GIT_WORD_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = GIT_WORD_RE.exec(text)) !== null) {
+    const sub = readGitSubcommand(text, m.index + m[0].length);
+    if (!sub) continue;
+    if (/^push\b/i.test(sub.token)) return true;
+    if (sub.tokenStart > GIT_WORD_RE.lastIndex) GIT_WORD_RE.lastIndex = sub.tokenStart;
+  }
+  return false;
+}
+
+/** Linear-time check for `git [global-opts] branch [args] (-d|-D|--delete)` inside inline interpreter code (BOS-4329). */
+function hasInlineBranchDelete(text: string): boolean {
+  const isDelim = (ch: string): boolean => ch === "'" || ch === '"' || ch === "\n" || ch === "\r" || ch === ";" || ch === "&" || ch === "|";
+  GIT_WORD_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = GIT_WORD_RE.exec(text)) !== null) {
+    if (m[0] !== "git") continue;
+    const sub = readGitSubcommand(text, m.index + m[0].length);
+    if (!sub) continue;
+    if (sub.token === "branch") {
+      let end = sub.tokenEnd;
+      while (end < text.length && !isDelim(text[end]!)) end++;
+      const rest = text.slice(sub.tokenEnd, end);
+      if (rest.length > 0 && /^\s/.test(rest) && BRANCH_DELETE_FLAG.test(rest)) return true;
+      // No delete flag anywhere before the delimiter, so no inner `git branch` in this span can match either.
+      if (end > GIT_WORD_RE.lastIndex) GIT_WORD_RE.lastIndex = end;
+    } else if (sub.tokenStart > GIT_WORD_RE.lastIndex) {
+      GIT_WORD_RE.lastIndex = sub.tokenStart;
+    }
+  }
+  return false;
+}
 
 // Non-inline preload/loader flags: code they pull in stays owner-only (BOS-4329).
 const NON_INLINE_LOADER: Array<[RegExp, RegExp]> = [
@@ -668,10 +751,11 @@ function hasDynamicInlineCode(prog: string, args: Word[]): boolean {
 /** True when JS/TS inline code calls require(...) or import(...) with anything other than a plain quoted string literal. */
 function hasDynamicJsImport(src: string): boolean {
   const re = /\b(?:require|import)\s*\(/g;
+  const lit = /\s*(?:'[^'\\\r\n]*'|"[^"\\\r\n]*")\s*\)/y;
   let m: RegExpExecArray | null;
   while ((m = re.exec(src)) !== null) {
-    const rest = src.slice(m.index + m[0].length);
-    if (!/^\s*(?:'[^'\\\r\n]*'|"[^"\\\r\n]*")\s*\)/.test(rest)) return true;
+    lit.lastIndex = m.index + m[0].length;
+    if (!lit.test(src)) return true;
   }
   return false;
 }
@@ -681,9 +765,12 @@ function hasDynamicJsImport(src: string): boolean {
  * `tag/* *\/\`…\``, `fn()\`…\``) or an unclosed backtick, string, comment or regex literal.
  */
 function hasTaggedOrUnclosedJsBacktick(src: string): boolean {
+  const MAX_TEMPLATE_DEPTH = 64;
   const isIdentChar = (ch: string): boolean => /[\w$]/.test(ch) || ch.charCodeAt(0) > 0x7f;
+  const isLineTerm = (ch: string): boolean => ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
   type Prev = "op" | "dot" | "kw" | "regex_kw" | "stmt_kw" | "stmt_close" | "brace" | "expr";
-  const scan = (from: number, stopAtBrace: boolean): number => {
+  const scan = (from: number, stopAtBrace: boolean, depth: number): number => {
+    if (depth > MAX_TEMPLATE_DEPTH) return -1;
     let i = from;
     let braceDepth = 0;
     let prev: Prev = "op";
@@ -700,22 +787,25 @@ function hasTaggedOrUnclosedJsBacktick(src: string): boolean {
         i++;
         prev = "expr";
       } else if (c === "/" && src[i + 1] === "/") {
-        const nl = src.indexOf("\n", i + 2);
-        i = nl < 0 ? src.length : nl + 1;
+        i += 2;
+        while (i < src.length && !isLineTerm(src[i]!)) i++;
+        if (i < src.length) i++;
       } else if (c === "/" && src[i + 1] === "*") {
         const end = src.indexOf("*/", i + 2);
         if (end < 0) return -1;
         i = end + 2;
       } else if (c === "/" && prev !== "expr") {
-        // Regex literal: scan until unescaped `/` outside `[...]`, failing closed on newline or EOF.
+        // After `}`, `/` is ambiguous between division (`{} / 1 + tag`id` / 2`) and a regex literal: fail closed.
+        if (prev === "brace") return -1;
+        // Regex literal: scan until unescaped `/` outside `[...]`, failing closed on line terminator or EOF.
         i++;
         let inClass = false;
         let closed = false;
         while (i < src.length) {
           const rc = src[i]!;
-          if (rc === "\n" || rc === "\r") return -1;
+          if (isLineTerm(rc)) return -1;
           if (rc === "\\") {
-            if (i + 1 >= src.length || src[i + 1] === "\n" || src[i + 1] === "\r") return -1;
+            if (i + 1 >= src.length || isLineTerm(src[i + 1]!)) return -1;
             i += 2;
             continue;
           }
@@ -737,7 +827,7 @@ function hasTaggedOrUnclosedJsBacktick(src: string): boolean {
         while (i < src.length && src[i] !== "`") {
           if (src[i] === "\\") i += 2;
           else if (src[i] === "$" && src[i + 1] === "{") {
-            const next = scan(i + 2, true);
+            const next = scan(i + 2, true, depth + 1);
             if (next < 0) return -1;
             i = next;
           } else i++;
@@ -792,7 +882,7 @@ function hasTaggedOrUnclosedJsBacktick(src: string): boolean {
     }
     return stopAtBrace ? -1 : i;
   };
-  return scan(0, false) < 0;
+  return scan(0, false, 0) < 0;
 }
 
 /** True when a Python inline snippet has a backtick outside string literals/comments (or an unclosed string). */
@@ -1922,8 +2012,8 @@ export function commandRisks(command: string | string[]): Risk[] {
           if (!isInline && !cmd.stdin.length && !cmd.piped) return;
           // BOS-4329: inline pushes, branch deletes, secret/env reads, dynamic code operands and dynamic JS require/import
           // stay owner-only even when no other CODE_DELETES/CODE_HIDDEN word appears.
-          if (CODE_PUSHES.test(text)) return add("pushes", `runs ${prog} code that pushes or publishes`, all, plain);
-          if (CODE_BRANCH_DELETE.test(text)) return destroys(`runs ${prog} code that deletes a git branch`);
+          if (CODE_PUSHES.test(text) || hasInlineGitPush(text)) return add("pushes", `runs ${prog} code that pushes or publishes`, all, plain);
+          if (CODE_BRANCH_DELETE_ARGV.test(text) || hasInlineBranchDelete(text)) return destroys(`runs ${prog} code that deletes a git branch`);
           if (CODE_SECRETS_ENV.test(text) || CODE_SECRETS_PATH.test(text)) return destroys(`runs ${prog} code that reads secrets or environment values`);
           if (isInline && hasDynamicInlineCode(prog, args)) return destroys(`runs ${prog} code only known when it runs`);
           if (/^(node|nodejs|bun|deno)$/.test(prog) && hasDynamicJsImport(text)) return destroys(`runs ${prog} code that loads a dynamic module`);

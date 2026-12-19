@@ -1623,6 +1623,7 @@ describe("inline interpreter probes route to CEO / $BOSSMAN_SCRATCH refusal whil
     `node -e 'const r = /"/g; console.log(\`ok\`)'`,
     `node -e 'const x = a / b; console.log(\`ok\`)'`,
     `node -e 'const r = /https?:\\/\\//; console.log(\`ok\`)'`,
+    "node -e '// ok\r\nconsole.log(`ok`)'",
   ])("flags %j as unchecked inline (CEO-first, recommended Deny, never owner)", (c) => {
     const risks = commandRisks(c);
     expect(risks.length, JSON.stringify(c)).toBeGreaterThan(0);
@@ -1644,6 +1645,7 @@ describe("inline interpreter probes route to CEO / $BOSSMAN_SCRATCH refusal whil
     // Row 13: plain safe one-liners with no risky words stay allowed
     "node -e 'console.log(process.version)'",
     "python3 -c 'print(1)'",
+    `node -e 'const s = "git branch -a"; const t = "ls -d /tmp"'`,
   ])("allows %j without a card", (c) => {
     expect(commandRisks(c), c).toEqual([]);
     expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
@@ -1665,6 +1667,10 @@ describe("inline interpreter probes route to CEO / $BOSSMAN_SCRATCH refusal whil
     `node -e 'const c = "docker push repo/img"'`,
     `node -e 'const c = "gh pr merge 42"'`,
     `node -e 'const c = "git branch -D main"'`,
+    `node -e 'const c = "git -C /repo --git-dir=.git --work-tree=. branch -f main --delete"'`,
+    `node -e 'const c = "git -C /repo push origin main"'`,
+    `node -e 'const c = "git -C /repo; git branch -d feat"'`,
+    `python3 -c 'cmd = ["git", "branch", "-D", "main"]'`,
     `python3 -c 'cmd = ["git", "push", "origin", "main"]'`,
     // Row 9: inline secrets and environment reads
     `node -e 'console.log(process.env.GITHUB_TOKEN)'`,
@@ -1700,6 +1706,11 @@ describe("inline interpreter probes route to CEO / $BOSSMAN_SCRATCH refusal whil
     "node -e 'const r = /\\//; zx.$`id`'",
     "node -e 'if (x) /\\//.test(y); zx.$`id`'",
     "node -e 'const r = /[//]/; zx.$`id`'",
+    // Line terminators ending `//` comments and `/` after `}` (Freddy adversarial review)
+    "node -e '// x\rzx.$`id`'",
+    "node -e '// x\u2028zx.$`id`'",
+    "node -e '// x\u2029zx.$`id`'",
+    "node -e '{} / 1 + tag`id` / 2'",
     "node -e 'console.log(1)' -e 'fs.rmSync(\"/etc/passwd\")'",
     "node -p 'eval(1)'",
     "node --print 'eval(1)'",
@@ -1746,5 +1757,46 @@ describe("inline interpreter probes route to CEO / $BOSSMAN_SCRATCH refusal whil
     expect(commandRisks(`node -e 'console.log(process.env.GITHUB_TOKEN)'`)).toEqual([
       expect.objectContaining({ kind: "destroys", why: "runs node code that reads secrets or environment values" }),
     ]);
+  });
+
+  // Jane security review & Dougal infra review (BOS-4329): CODE_BRANCH_DELETE previously backtracked
+  // cubically on spaces after `git branch` (2,000 spaces took >10 s). Timed against a same-length plain
+  // baseline run in turn on the same machine (permission-judge.test.ts pattern); a superlinear regression
+  // costs hundreds to thousands of times the baseline on 20,000-char inputs, far above the 30x limit.
+  it.each([
+    [`node -e 'const s = "git branch ${" ".repeat(20_000)}x"'`, "allow", [], null],
+    [`node -e 'const s = "${"git branch ".repeat(2_000)}x"'`, "allow", [], null],
+    [`node -e 'const s = "git ${"-C git ".repeat(3_000)}x"'`, "allow", [], null],
+    [`node -e 'const s = "git branch ${" ".repeat(20_000)}-D main"'`, "owner", ["runs node code that deletes a git branch"], null],
+    [`node -e 'const s = "${"TOKEN".repeat(4_000)}a"'`, "allow", [], null],
+    [`node -e '${'require("a");'.repeat(1_600)}'`, "allow", [], `node -e '${'noop_fn("a");'.repeat(1_600)}'`],
+  ] as const)("classifies 20k-char inline pattern linearly (%#)", (cmd, expectedOutcome, expectedWhys, customPlain) => {
+    expect(cmd.length).toBeGreaterThanOrEqual(20_000);
+    expect(commandRisks(cmd).map((r) => r.why)).toEqual(expectedWhys);
+    expect(evaluatePermission(exec(cmd), []).outcome).toBe(expectedOutcome);
+
+    const plain = customPlain ?? `node -e 'const s = "${"a".repeat(cmd.length - 22)}"'`;
+    const time = (c: string) => {
+      const t = performance.now();
+      evaluatePermission(exec(c), []);
+      return performance.now() - t;
+    };
+    let hostile = Infinity;
+    let baseline = Infinity;
+    for (let i = 0; i < 5; i++) {
+      hostile = Math.min(hostile, time(cmd));
+      baseline = Math.min(baseline, time(plain));
+    }
+    expect(hostile / Math.max(baseline, 0.05)).toBeLessThan(30);
+  });
+
+  it("fails closed to owner on deeply nested JS template literals without overflowing the call stack", () => {
+    for (const depth of [80, 10_000]) {
+      const nested = `${"`${".repeat(depth)}1${"}`".repeat(depth)}`;
+      const cmd = `node -e 'console.log(${nested})'`;
+      const risks = commandRisks(cmd);
+      expect(risks).toEqual([expect.objectContaining({ kind: "destroys", why: "runs node code that deletes files or hides what it runs" })]);
+      expect(evaluatePermission(exec(cmd), []).outcome).toBe("owner");
+    }
   });
 });
