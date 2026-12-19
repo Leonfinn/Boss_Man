@@ -207,6 +207,7 @@ export async function readGithubWriteHealth(
     )
     .groupBy(githubCallCounts.tokenName, githubCallCounts.kind);
 
+  // not state: local per-call aggregation of `github_call_counts` rows.
   const dbByToken = new Map<GithubTokenName, { counts: Record<GithubWriteKind, number>; currentHour: number }>();
   for (const r of rows) {
     if (!isGithubTokenName(r.tokenName) || !isGithubWriteKind(r.kind)) continue;
@@ -280,8 +281,8 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
     });
   const clearTimer = opts.clearTimer ?? ((h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>));
 
-  // Rolling 1-hour usage is seeded at boot from `github_call_counts` via `seedFromDb(db)` and the Health card reads
-  // 24-hour counts from `github_call_counts`; only the in-flight wait queue is in memory (callers re-enqueue on restart).
+  // shortcut: single-process wait queue (upgrade to a shared DB queue for active-active servers); lost on restart,
+  // harmless because rolling 1-hour usage is seeded at boot from `github_call_counts` (and 24-hour Health reads DB) and callers re-enqueue on restart.
   const buckets = new Map<string, Bucket>();
   const history: HistoryRow[] = [];
 
