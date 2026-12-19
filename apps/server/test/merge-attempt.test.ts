@@ -8,7 +8,7 @@ import { desc, eq } from "drizzle-orm";
 import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, projects, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { activity, checkJobs, projects, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { mergePullRequest } from "../src/services/merge-attempt.js";
 import { OVERLAP_HOLD_KIND } from "../src/services/overlap-hold.js";
 import type { ReviewCtx } from "../src/services/review-ctx.js";
@@ -237,6 +237,105 @@ describe("landOnce: the merge answer", () => {
     const r = await ctx.review.landOnce(t.id, "Reviewer");
     expect(r).toMatchObject({ outcome: "carried" });
     expect(await ctx.rowOf(t.id)).toMatchObject({ systemState: "review", mergeCommit: null });
+  });
+});
+
+// BOS-4086: a check failure on an approved ticket sends it back; In progress means work being done now, so when its assignee
+// already holds the In progress limit (2 by default) it waits in Ready, held, with the failing step in its note, and nobody is
+// woken then (the idle-slot sweep wakes the agent when a slot frees, BOS-4062). With room it goes to In progress as before.
+describe("landOnce: a check failure when the assignee is at the In progress limit (BOS-4086)", () => {
+  const gateFails = () => {
+    ctx.state.merge = { status: "check_failed", command: "scripts/check-all.sh", result: { ok: false, exitCode: 1, timedOut: false, output: "src/limit.ts: boom", ms: 10 } };
+  };
+  const atLimit = async () => {
+    await ctx.ticket({ title: "Doing one", branch: "bossman/one", systemState: "in_progress" });
+    await ctx.ticket({ title: "Doing two", branch: "bossman/two", systemState: "in_progress" });
+  };
+  const failedQuickCheck = async (ticketId: string) =>
+    ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId, kind: "pre_review", scope: "quick", commit: HEAD, tree: "tree-1", state: "failed", reason: "vitest: 3 tests failed in apps/server" });
+  const wakesOf = async (id: string) => (await ctx.db.select().from(wakes).where(eq(wakes.ticketId, id))).length;
+
+  it("the gate's own check failing goes to Ready, held, with the failing step in the note, and wakes nobody", async () => {
+    await atLimit();
+    gateFails();
+    const t = await ctx.ticket();
+    const r = await ctx.review.landOnce(t.id, "Reviewer");
+    expect(r).toMatchObject({ outcome: "verify_failed" });
+    expect(r.delivered).toContain("not woken now");
+    const after = await ctx.rowOf(t.id);
+    expect(after).toMatchObject({ systemState: "ready" });
+    expect(after.wipHeldAt).not.toBeNull();
+    expect(after.stateNote).toContain("scripts/check-all.sh");
+    expect(after.stateNote).toContain("at the limit");
+    expect(await wakesOf(t.id)).toBe(0);
+    // The full failure still reaches the ticket's conversation for the agent to read.
+    const said = (await ctx.db.select({ text: ticketMessages.text }).from(ticketMessages).where(eq(ticketMessages.ticketId, t.id))).map((m) => m.text).join("\n");
+    expect(said).toContain("boom");
+  });
+
+  it("the quick check of the approved head failing goes to Ready, held, with the reason in the note, and wakes nobody", async () => {
+    await atLimit();
+    const t = await ctx.ticket();
+    await failedQuickCheck(t.id);
+    const r = await ctx.review.landOnce(t.id, "Reviewer");
+    expect(r).toMatchObject({ outcome: "verify_failed" });
+    const after = await ctx.rowOf(t.id);
+    expect(after).toMatchObject({ systemState: "ready" });
+    expect(after.wipHeldAt).not.toBeNull();
+    expect(after.stateNote).toContain("3 tests failed in apps/server");
+    expect(await wakesOf(t.id)).toBe(0);
+  });
+
+  it("with room (one in progress) the gate's check failing goes to In progress and wakes the agent: today's behaviour", async () => {
+    await ctx.ticket({ title: "Doing one", branch: "bossman/one", systemState: "in_progress" });
+    gateFails();
+    const t = await ctx.ticket();
+    await ctx.review.landOnce(t.id, "Reviewer");
+    expect(await ctx.rowOf(t.id)).toMatchObject({ systemState: "in_progress", wipHeldAt: null });
+    expect(await ctx.wakeNote(t.id)).toContain("boom");
+  });
+
+  it("with room the failed quick check goes to In progress and wakes the agent", async () => {
+    const t = await ctx.ticket();
+    await failedQuickCheck(t.id);
+    await ctx.review.landOnce(t.id, "Reviewer");
+    expect(await ctx.rowOf(t.id)).toMatchObject({ systemState: "in_progress", wipHeldAt: null });
+    expect(await wakesOf(t.id)).toBe(1);
+  });
+
+  it("an urgent ticket goes to In progress even at the limit, as an urgent start may", async () => {
+    await atLimit();
+    gateFails();
+    const t = await ctx.ticket({ urgent: true });
+    await ctx.review.landOnce(t.id, "Reviewer");
+    expect(await ctx.rowOf(t.id)).toMatchObject({ systemState: "in_progress", wipHeldAt: null });
+    expect(await ctx.wakeNote(t.id)).toContain("boom");
+  });
+
+  it("a send-back for any other reason (a clash with main) still goes to In progress at the limit", async () => {
+    await atLimit();
+    ctx.state.merge = { status: "conflicts", files: ["src/limit.ts"] };
+    const t = await ctx.ticket();
+    await ctx.review.landOnce(t.id, "Reviewer");
+    expect(await ctx.rowOf(t.id)).toMatchObject({ systemState: "in_progress", wipHeldAt: null });
+    expect(await ctx.wakeNote(t.id)).toContain("src/limit.ts");
+  });
+
+  it("the held ticket is woken by the idle-slot sweep, with the failing step, once the agent has room", async () => {
+    await atLimit();
+    gateFails();
+    const t = await ctx.ticket();
+    await ctx.review.landOnce(t.id, "Reviewer");
+    // The sweep reads "started before" from the ticket's history (BOS-4062); the ticket was in progress before its review.
+    await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: t.id, kind: "state", summary: "ready -> in_progress" } as never);
+    await ctx.sweeps.run();
+    expect(await wakesOf(t.id)).toBe(0);
+    const [one] = await ctx.db.select().from(tickets).where(eq(tickets.title, "Doing one"));
+    await ctx.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, one!.id));
+    await ctx.sweeps.run();
+    const [woke] = await ctx.db.select().from(wakes).where(eq(wakes.ticketId, t.id));
+    expect(woke?.note).toContain("Your WIP limit has room again");
+    expect(woke?.note).toContain("scripts/check-all.sh");
   });
 });
 

@@ -69,6 +69,13 @@ echo "publish-site: building $site_url from $commit"
 SITE_URL="$site_url" SITE_OUT="$dist" node apps/site/scripts/build.mjs
 [ -f "$dist/sitemap.xml" ] || die "the build wrote no sitemap.xml"
 
+# 1b. Refuse to publish a page whose copyable command or download link does not work as pasted (BOS-4138). The build above
+# already refused a placeholder the reader must fill in (offline); this checks the live side: every address a command or
+# download link names answers 200 right now, and every release file the install command picks exists on the release it
+# picks. It needs the network, so it lives here, not in the build. The message names each failing page, command and URL.
+echo "publish-site: checking every copyable command and download link works as pasted"
+node apps/site/scripts/commands.mjs "$dist" || die "a copyable command or download link on the site does not work as pasted (above); refusing to publish"
+
 # 2. Save the live sitemap first, so the notice can tell which pages changed (not sent if nothing is live yet).
 node apps/site/scripts/indexnow.mjs --fetch-previous "$previous" || true
 

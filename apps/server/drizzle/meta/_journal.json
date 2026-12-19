@@ -1594,8 +1594,36 @@
     {
       "idx": 246,
       "version": "7",
-      "when": 1797001134803,
-      "tag": "0246_cost_events_keep_deleted_company",
+      "when": 1797105299850,
+      "tag": "0246_minor_night_thrasher",
+      "breakpoints": true
+    },
+    {
+      "idx": 247,
+      "version": "7",
+      "when": 1797462938593,
+      "tag": "0247_github_call_counts",
+      "breakpoints": true
+    },
+    {
+      "idx": 248,
+      "version": "7",
+      "when": 1797488620031,
+      "tag": "0248_github_ci_setting",
+      "breakpoints": true
+    },
+    {
+      "idx": 249,
+      "version": "7",
+      "when": 1797621188226,
+      "tag": "0249_run_setup_step",
+      "breakpoints": true
+    },
+    {
+      "idx": 250,
+      "version": "7",
+      "when": 1797700043415,
+      "tag": "0250_cost_events_keep_deleted_company",
       "breakpoints": true
     }
   ]

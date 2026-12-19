@@ -21,8 +21,9 @@ import type { ExpectRow, ExpectRule } from "./stuck-ledger.js";
 import { infraEngineer } from "./stuck-fixers.js";
 import { QUICK_CEILING_MIN } from "./check-queue.js";
 import { softHold } from "./deploy-wait-hold.js";
-import { MERGE_LINE_KIND, lastLandingAt, openCiWaits, openCiWaitSince, passedCheckWaitingToLand } from "./merge-line.js";
+import { MERGE_LINE_KIND, lastLandingAt, openCiWaits, openCiWaitSince, passedCheckWaitingToLand, seatAheadStillWorking } from "./merge-line.js";
 import { queueGrowthOverReason } from "./queue-growth.js";
+import { CHECK_CAP_FACTOR } from "@boss-man/shared";
 import { activeWaits, blocksClass, readUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
 
 export const LINE_KINDS = [
@@ -238,6 +239,12 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       if (await openCiWaitSince(db, t.id, now)) return "waiting for GitHub CI";
       // BOS-3674: its own check passed and a merge check ahead of it is still working: it waits its turn to land.
       if (await passedCheckWaitingToLand(db, t.id, t.projectId)) return "its check passed and it waits to land behind a running check";
+      // BOS-3990: a seat ahead still waiting on GitHub CI or still running/queued its check is why this seat's own check or
+      // GitHub CI ended with no new one: it waits for attribution or its turn. The seats ahead were stored on this row when its
+      // clock started, so a restart keeps them. A row written before BOS-3990 carries no `ahead` list; it falls through to the
+      // fault exactly as it did before this change, so an in-flight row from the old code is never quietly excused.
+      const ahead = (row.subjectRef as { ahead?: unknown } | undefined)?.ahead;
+      if (Array.isArray(ahead) && ahead.length && (await seatAheadStillWorking(db, ahead as string[], now))) return "it waits for a seat ahead that still runs its check or waits on GitHub CI";
       // Between checks (prepare, a restack) the merge line writes its own rows: a seated member that moved since the seat was
       // seen is not stuck.
       const [moved] = await db
@@ -284,6 +291,12 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       // BOS-3674: a check ahead started after this row and is still working: the seat waits its turn. The reconcile starts a new
       // row clocked from that check's end.
       if (await passedCheckWaitingToLand(db, t.id, t.projectId)) return "it waits to land behind a running check";
+      // BOS-3990 / BOS-4202: a seat ahead still waiting on GitHub CI or still running/queued its check is why this seat's own
+      // check and GitHub CI ended with no new one: it waits for attribution or its turn. The seats ahead were stored on this row
+      // when its clock started, so a restart keeps them. A row written before BOS-3990 carries no `ahead` list; it falls through
+      // to the fault exactly as it did before this change.
+      const ahead = (row.subjectRef as { ahead?: unknown } | undefined)?.ahead;
+      if (Array.isArray(ahead) && ahead.length && (await seatAheadStillWorking(db, ahead as string[], now))) return "it waits for a seat ahead that still runs its check or waits on GitHub CI";
       // A row the line writes after the pass (a restack, an attempt) means the seat moved on; the pass's own rows do not.
       const [moved] = await db
         .select({ id: activity.id })
@@ -307,8 +320,9 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     ticketOf: async (_db, row) => row.subject,
   },
 
-  // Design A: a running check past its scope's limit plus 10 minutes. The runner stops a check at its limit, restarting the clock
-  // at each PASS/FAIL/SKIP step line and giving up at twice the limit (BOS-2877), so this fires on a runner that did not stop it.
+  // Design A: a running check past twice its scope's limit (the runner's hard cap) plus 10 minutes. The runner stops a check at
+  // its limit, restarting the clock at each PASS/FAIL/SKIP step line and giving up at twice the limit (BOS-2877), so this fires
+  // only on a runner that did not stop it. Its clock is shared with the runner through CHECK_CAP_FACTOR (BOS-4115).
   "check-over-limit": {
     dueAfterMin: 0,
     actByMin: 30,
@@ -329,7 +343,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       const ref = refOf(row);
       const limit = typeof ref.limitMin === "number" ? ref.limitMin : null;
       const who = typeof ref.ticketId === "string" ? await ticketTitle(db, ref.ticketId) : "a ticket";
-      return `The ${str(ref.scope) ?? "full"} ${str(ref.kind) === "merge" ? "merge " : ""}check for ${who} has been running since ${hhmm(row.startedAt)}${limit ? `, past its ${limit}-minute limit by more than ${OVER_LIMIT_GRACE_MIN} minutes (the runner stops a check at twice the limit at most)` : ""}.`;
+      return `The ${str(ref.scope) ?? "full"} ${str(ref.kind) === "merge" ? "merge " : ""}check for ${who} has been running since ${hhmm(row.startedAt)}${limit ? `, still going more than ${OVER_LIMIT_GRACE_MIN} minutes after the ${limit * CHECK_CAP_FACTOR}-minute hard cap at which the runner should have stopped it (twice its ${limit}-minute limit)` : ""}.`;
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
     ticketOf: async (_db, row) => str(refOf(row).ticketId) ?? null,

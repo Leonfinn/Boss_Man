@@ -203,17 +203,33 @@ for wf in publish.yml release.yml; do
   grep -q '^ *- name: Pull BuildKit' ".github/workflows/$wf" || continue
   awk '
     /- name: Pull BuildKit/ { pre = NR }
-    /uses: docker\/setup-buildx-action@v3/ { b = NR; d = 0 }
+    /uses: docker\/setup-buildx-action@v[0-9]+/ { b = NR; d = 0 }
     /driver-opts: image=moby\/buildkit:buildx-stable-1/ { d = NR; if (pre && b && pre < b && b < d) { pre = b = d = 0; ok++ } else bad = 1 }
     END { exit !(ok && !bad && !pre && !b && !d) }
   ' ".github/workflows/$wf" || fail "$wf must pre-pull BuildKit before each setup-buildx and boot from the same tag"
   # The pairing is one-for-one: as many pulls, setup-buildx boots and pinned tags, so a job that missed its pull or tag is caught.
   pulls=$(grep -c '^ *- name: Pull BuildKit' ".github/workflows/$wf")
-  buildx=$(grep -c 'uses: docker/setup-buildx-action@v3' ".github/workflows/$wf")
+  buildx=$(grep -c 'uses: docker/setup-buildx-action@v[0-9]' ".github/workflows/$wf")
   opted=$(grep -c 'driver-opts: image=moby/buildkit:buildx-stable-1' ".github/workflows/$wf")
   if [ "$pulls" != "$buildx" ] || [ "$buildx" != "$opted" ]; then
     fail "$wf must pull BuildKit and pin setup-buildx once per setup-buildx ($pulls pulls, $buildx boots, $opted pinned)"
   fi
+done
+# BOS-4344: on 16 Dec 2026 every Docker Hub pull on GitHub's runners failed for over an hour, so each job that boots
+# setup-buildx sends Docker Hub pulls through mirror.gcr.io: the daemon (use-docker-mirror.sh, before the BuildKit pull) and the
+# builder container's own BuildKit (buildkitd-config-inline, which does not read the daemon's mirrors). Same rule as above: checked
+# once the file carries the step, so main's older workflow files do not fail the before-review run; once present, one of each
+# per setup-buildx.
+for wf in publish.yml release.yml; do
+  grep -q 'use-docker-mirror.sh' ".github/workflows/$wf" || continue
+  buildx=$(grep -c 'uses: docker/setup-buildx-action@v[0-9]' ".github/workflows/$wf")
+  daemon=$(grep -c 'use-docker-mirror.sh' ".github/workflows/$wf")
+  inline=$(grep -c 'mirrors = \["mirror.gcr.io"\]' ".github/workflows/$wf")
+  if [ "$buildx" != "$daemon" ] || [ "$buildx" != "$inline" ]; then
+    fail "$wf must use the Docker Hub mirror for the daemon and the builder once per setup-buildx ($buildx boots, $daemon daemon steps, $inline builder configs)"
+  fi
+  # The daemon step comes before the BuildKit pull in each job.
+  awk '/use-docker-mirror.sh/ { m = NR } /- name: Pull BuildKit/ { if (!(m && m < NR)) bad = 1; m = 0 } END { exit bad }' ".github/workflows/$wf" || fail "$wf must set up the mirror before it pulls BuildKit"
 done
 # Every refusal before tagging is an annotation (the job log is not readable by agents).
 if grep -nE 'echo "[^"]*Pick a new version[^"]*"; exit 1' .github/workflows/release.yml >/dev/null; then fail "a release.yml refusal is printed to the log only"; fi
