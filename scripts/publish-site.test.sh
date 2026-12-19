@@ -38,6 +38,8 @@ echo "node $*" >>"$FAKE_LOG"
 script="${1:-}"; shift || true
 case "$script" in
   *build.mjs) echo "install_result=${INSTALL_RESULT_FILE:-}" >>"$FAKE_LOG"; mkdir -p "${SITE_OUT:?}"; printf '<urlset><url><loc>%s/a</loc></url></urlset>\n' "${SITE_URL}" >"$SITE_OUT/sitemap.xml" ;;
+  # The command check (BOS-4138): it must run before the deploy; COMMANDS_FAIL makes it refuse (a broken command or link).
+  *commands.mjs) echo "commands_check=$1" >>"$FAKE_LOG"; [ -z "${COMMANDS_FAIL:-}" ] || { echo "Command check failed: 1 problem(s)." >&2; exit 1; } ;;
   *indexnow.mjs)
     case "${1:-}" in
       --fetch-previous) echo '<urlset><url><loc>x/old</loc></url></urlset>' >"$2" ;;
@@ -96,14 +98,26 @@ default_hook="sh $repo/scripts/request-ceo-ticket.sh"
 # 1. The happy path: build, fetch previous, deploy, notice — in that order, with the right values.
 CF_PAGES_PROJECT=site INDEXNOW_KEY=k12345678 WRANGLER=wrangler DIST_TMP="$t/run1" SITE_URL="https://example.test/" \
   run || fail "publish should succeed"
-order="$(sed -e 's/ .*//' "$FAKE_LOG" | grep -v '^on_failure=\|^install_result=' | tr '\n' ' ')"
-[[ "$order" == "node node wrangler node " ]] || fail "wrong call order: $order"
+order="$(sed -e 's/ .*//' "$FAKE_LOG" | grep -v '^on_failure=\|^install_result=\|^commands_check=' | tr '\n' ' ')"
+# build, command check, fetch previous, deploy, notice — the command check (BOS-4138) comes after the build and before any deploy.
+[[ "$order" == "node node node wrangler node " ]] || fail "wrong call order: $order"
+grep -q "^commands_check=.\+dist" "$FAKE_LOG" || fail "the command check did not run on the built dist: $(grep commands_check "$FAKE_LOG")"
 grep -qxF "on_failure=$default_hook" "$FAKE_LOG" || fail "the notice should run the CEO-ticket hook by default: $(grep on_failure "$FAKE_LOG")"
 grep -q "build.mjs" "$FAKE_LOG" || fail "no build step"
 grep -q "wrangler pages deploy .* --project-name site --branch main" "$FAKE_LOG" || fail "wrangler args wrong: $(grep wrangler "$FAKE_LOG")"
 grep -q -- "--fetch-previous .*previous-sitemap.xml" "$FAKE_LOG" || fail "previous sitemap not saved"
 grep -q -- "--previous .*previous-sitemap.xml" "$FAKE_LOG" || fail "notice did not use the previous sitemap"
 grep -q "SITE_URL=https://example.test$\|publish-site: building https://example.test " "$t/out" || fail "trailing slash not trimmed"
+
+# 1b. A copyable command or download link that does not work as pasted refuses the publish (BOS-4138): the check runs
+# after the build and stops before any deploy or notice. No silent override.
+: >"$FAKE_LOG"
+if COMMANDS_FAIL=1 CF_PAGES_PROJECT=site WRANGLER=wrangler DIST_TMP="$t/run1b" SITE_URL="https://example.test" "$s" >"$t/out" 2>&1; then
+  fail "a broken command must refuse the publish"
+fi
+grep -q "refusing to publish" "$t/out" || fail "the refusal should say why: $(cat "$t/out")"
+grep -q "^commands_check=" "$FAKE_LOG" || fail "the command check did not run"
+grep -q wrangler "$FAKE_LOG" && fail "must not deploy when the command check fails: $(grep wrangler "$FAKE_LOG")"
 
 # 2. A failed notice does not fail the publish: same as case 1, with the notice failing, still exits 0. The token and
 # address are blanked so the hook only proves it ran: with a real run token it would open a ticket on the live server.
