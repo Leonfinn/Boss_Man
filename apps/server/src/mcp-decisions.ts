@@ -14,6 +14,7 @@ import { type CardLint, lintLines } from "./services/steps.js";
 import { cardIdInput, resolveCardId, resolveReplacedBy } from "./services/card-id.js";
 import { ReviewError, type HoldInput } from "./services/review.js";
 import { checkQueue } from "./services/check-queue.js";
+import { otherMergeControls } from "./services/merge-control-log.js";
 import { diffFilesHeading, pageDiff, staleBaseWarning } from "./services/review-diff-page.js";
 import { producedBlock, ticketHasRepo } from "./services/no-repo-wording.js";
 import { resolveReviewer } from "./services/review-policy.js";
@@ -416,13 +417,18 @@ export function registerDecisionTools(
           const r = await review.releaseHold(input.ticketId, by, { companyId: scope.companyId, background: true, causedByRunId: scope.runId });
           return text(`Hold released: ${r.delivered ?? "the merge goes on"}.`);
         }
+        // BOS-4336: the CEO may have more than one run going, each with these controls: every answer lists what the others did lately.
+        const othersSaid = async (said: string) => {
+          const others = await otherMergeControls(db, scope.companyId, scope.runId).catch(() => "");
+          return text(others ? `${said}\n\n${others}` : said);
+        };
         if (input.action === "retry_merge") {
           await review.retryMerge(input.ticketId, { byAgentId: scope.agentId!, companyId: scope.companyId, causedByRunId: scope.runId });
-          return text("The merge is being tried again in the background: the whole check runs again on the runner. If it is refused or fails, the ticket says why or raises a card.");
+          return othersSaid("The merge is being tried again in the background: the whole check runs again on the runner. If it is refused or fails, the ticket says why or raises a card.");
         }
         if (input.action === "cancel_merge") {
-          await review.cancelMerge(input.ticketId, { by: `the CEO (${me.name})`, byAgentId: scope.agentId!, companyId: scope.companyId });
-          return text("The merge attempt is being stopped: it gives up its place in line within about 30 seconds. The ticket stays approved and in review; use retry_merge to start a fresh attempt.");
+          await review.cancelMerge(input.ticketId, { by: `the CEO (${me.name})`, byAgentId: scope.agentId!, companyId: scope.companyId, runId: scope.runId });
+          return othersSaid("The merge attempt is being stopped: it gives up its place in line within about 30 seconds. The ticket stays approved and in review; use retry_merge to start a fresh attempt.");
         }
         if (input.action === "sequence") {
           const woken = await review.sequence(input.ticketId, input.order ?? [], scope.agentId!, scope.companyId);
