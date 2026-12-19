@@ -10,7 +10,9 @@
  * costs a round of checks, never a wrong push. That is why the train is rebuilt after a restart rather than stored (no migration).
  *
  * Words used here:
- * - seat: a place in the train. Up to `seats()` members (the check_slots setting, read at each landing): one check slot each.
+ * - seat: a place in the train. Up to `seats()` members that still need a check slot (the check capacity, read at each landing),
+ *   and up to TRAIN_SEAT_CEILING times that in all: a member whose own check has passed (BOS-4015) waits on GitHub or the member
+ *   ahead and needs no slot.
  * - base: the commit a member was prepared on: main's tip for the head, the member ahead's prepared commit for the others.
  * - stale: a member whose base is no longer right: the member ahead re-prepared or left, or (the head) its base was a member's
  *   commit that never landed. A stale member prepares again on its new base (a same tree reuses its passed check for free).
@@ -104,6 +106,14 @@ export const TRAIN_SEED_WAIT_MS = 3 * 60_000;
  * count, so the line keeps moving. Raise it to the check slot count to get the old behaviour back.
  */
 export const TRAIN_UNPROVEN_CAP = 2;
+/**
+ * BOS-4015: a seat counts against the check slots only while its member needs one (preparing, checking, or a failed check not
+ * yet decided). A member whose own check passed waits only on GitHub CI or on the member ahead to land: it uses no slot, so it
+ * no longer fills the train. On 7-8 Dec such seats filled the train for 125 min while approved merges waited (BOS-3951).
+ * The train still holds at most this many times the slot count in all, so the stack behind a slow GitHub run stays bounded;
+ * the unproven cap (BOS-3859) still counts a member whose GitHub run is pending, as a failed run there restacks everyone behind.
+ */
+export const TRAIN_SEAT_CEILING = 2;
 
 /** BOS-1515: why a head-only ticket waits to land alone: the members it clashed with (ticket ids) and the files, and when. */
 export type TrainClash = { with: string[]; files: string[]; at: number };
@@ -336,10 +346,9 @@ export class MergeTrain {
    */
   private track() {
     const t = this.now();
-    const seats = Math.max(1, this.opts.seats());
     const blocked = [...this.waiting.values()].some((w) => !w.headOnly);
     // BOS-3983: seats left empty while the fix for a red main holds the train alone are the design, not a stall.
-    const empty = this.members.length < seats && blocked && !this.seeding() && !this.capHolds() && this.fix === null;
+    const empty = this.seatFree() && blocked && !this.seeding() && !this.capHolds() && this.fix === null;
     if (!empty) this.emptySince = null;
     else this.emptySince ??= t;
     if (!this.size) this.busySince = this.thrashSince = null;
@@ -384,6 +393,16 @@ export class MergeTrain {
     };
   }
 
+  /**
+   * BOS-4015: a seat is free while fewer than `seats` members need a check slot and the train is under its ceiling. A member
+   * whose own check passed (status "passed": waiting on GitHub CI, or on the member ahead to land) needs no slot.
+   */
+  private seatFree(): boolean {
+    const seats = Math.max(1, this.opts.seats());
+    const needSlot = this.members.filter((m) => m.status !== "passed").length;
+    return needSlot < seats && this.members.length < seats * TRAIN_SEAT_CEILING;
+  }
+
   /** BOS-4239: a member that rides on the run of a member behind it and isn't covered by a pass yet. */
   private deferredOpen(m: TrainMember): boolean {
     return m.ci === "deferred" && !this.ciCleared(m.ticketId);
@@ -418,7 +437,7 @@ export class MergeTrain {
 
   private admit() {
     const seats = Math.max(1, this.opts.seats());
-    while (this.members.length < seats && this.waiting.size) {
+    while (this.seatFree() && this.waiting.size) {
       // BOS-3983: the fix for a red main lands alone first.
       if (this.fix !== null) return;
       if (this.capHolds()) return;
