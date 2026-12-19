@@ -24,7 +24,7 @@ After a successful deploy, the publish step runs `node apps/site/scripts/indexno
 
 ## Known issues page
 
-`src/guides/known-issues.md` builds the public `/known-issues` page, linked from the footer on every page and from the install guide. Its first paragraph says when the list was last checked against the code, and its front matter carries the same day as `checked: YYYY-MM-DD` (the build refuses a missing or invalid date). Re-check the list on every Monday docs-vs-code check and before any release: the release docs gate (`scripts/release-docs-gate.sh`, rule 4) refuses a release whose checked date is older than the previous release's commit date. The step is in the release steps comment at the top of `CHANGELOG.md`.
+`src/guides/known-issues.md` builds the public `/known-issues` page, linked from the footer on every page and from the install guide. Its first paragraph says when the list was last checked against the code, and its front matter carries the same day as `checked: YYYY-MM-DD` (the build refuses an invalid date). Re-check the list on every Monday docs-vs-code check and before any release: the release docs gate (`scripts/release-docs-gate.sh`, rule 4) refuses a release whose checked date is older than the previous release's commit date. The step is in the release steps comment at the top of `CHANGELOG.md`.
 
 ## Publishing
 
