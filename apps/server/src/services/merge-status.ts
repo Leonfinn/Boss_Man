@@ -694,10 +694,15 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
           continue;
         }
         out.failed++;
+        const refusal = res.refusal;
+        const kind = refusal ? actionsRefusalKind(refusal.status, refusal.said, { rateLimited: refusal.rateLimited }) : "other";
+        // BOS-4242: a rate-limited refusal stops this pass so it stops asking GitHub for every remaining branch; the rest
+        // wait for the next pass (at least ten minutes on).
+        if (kind === "rate_limited") break;
         // BOS-4238: a refused second account (suspended, blocked or revoked) pauses it and stops further deletes for this
         // company; GIT_TOKEN is never used in its place.
-        if (ciDelete && res.refusal && actionsRefusalKind(res.refusal.status, res.refusal.said, { rateLimited: res.refusal.rateLimited }) === "stopped") {
-          await pauseCiToken(db, p.companyId, res.refusal).catch(() => undefined);
+        if (ciDelete && refusal && kind === "stopped") {
+          await pauseCiToken(db, p.companyId, refusal).catch(() => undefined);
           break;
         }
       }

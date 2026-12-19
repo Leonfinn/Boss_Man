@@ -188,13 +188,13 @@ function fakeGitHub() {
  * own check result (verifyRed; holdVerify keeps it running until release). Since BOS-1503 every merge with checks is a
  * queued job. The tests in "with the server check queue" end their jobs by hand (finishJob) and leave it off.
  */
-async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRed?: boolean; workflows?: boolean; switchOn?: boolean; finishes?: unknown[]; prepares?: unknown[]; prepare?: (c: Extract<RunnerCommand, { type: "workspace.merge" }>) => unknown; changed?: string[]; noCiToken?: boolean; queue?: boolean; takes?: boolean; afterGatePassMs?: number; publishBranch?: boolean } = {}) {
+async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRed?: boolean; workflows?: boolean; switchOn?: boolean; finishes?: unknown[]; prepares?: unknown[]; prepare?: (c: Extract<RunnerCommand, { type: "workspace.merge" }>) => unknown; changed?: string[]; noCiToken?: boolean; queue?: boolean; takes?: boolean; afterGatePassMs?: number; publishBranch?: boolean; now?: () => Date } = {}) {
   const gh = fakeGitHub();
   const { db, close } = await openPglite();
   // In charge until a test hands over (BOS-1752): `lead.on = false` plays the blue/green switch on this copy.
   const lead = { on: true };
   const leader = { ...createLeader(), isLeader: () => lead.on };
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: gh.fetch, leader, ciTiming: { pollMs: 10, graceMs: 60, ceilingMs: 3_000, retryMs: 5, ...(opts.afterGatePassMs ? { afterGatePassMs: opts.afterGatePassMs } : {}) } });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: gh.fetch, leader, ...(opts.now ? { now: opts.now } : {}), ciTiming: { pollMs: 10, graceMs: 60, ceilingMs: 3_000, retryMs: 5, ...(opts.afterGatePassMs ? { afterGatePassMs: opts.afterGatePassMs } : {}) } });
   // BOS-3762: the owner rows without POST /api/setup's password hash (about 80 ms of CPU a test); no test here signs in.
   const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
@@ -398,6 +398,33 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
     expect(c.gh.state.deleteAuth).toEqual([]);
     expect(c.gh.state.ciBranches.size).toBe(2);
     expect(ids.every((id) => c.gh.state.ciBranches.has(`bossman-ci/${id}`))).toBe(true);
+  });
+
+  it("BOS-4242: a rate-limited delete stops the pass and leaves the remaining branches for the next pass", async () => {
+    let ms = Date.parse("2026-12-19T10:00:00.000Z");
+    const c = (ctx = await setup({ now: () => new Date(ms) }));
+    const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+    const branches: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: `Merged ${i}`, number: 320 + i, systemState: "done" } as never).returning();
+      branches.push(`bossman-ci/${t!.id}`);
+      c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, Date.now() - 60_000);
+    }
+    c.gh.state.deleteRefusal = { status: 429, message: "Too Many Requests (made-up)" };
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 1 });
+    // Only the first delete was tried; the other two were left for the next pass, and only the second account's token was used.
+    expect(c.gh.state.deleteAuth).toEqual(["Bearer made-up-ci-token-value"]);
+    expect(c.gh.state.ciBranches.size).toBe(3);
+    // Rate limiting is not a stopped token: no pause and no owner card.
+    expect(await c.db.select().from(settings).where(sql`${settings.key} like 'ci_token_pause:%'`)).toHaveLength(0);
+    expect(await c.db.select().from(decisions).where(sql`${decisions.question} like 'GitHub refused the second account''s token for Boss Man%'`)).toHaveLength(0);
+    // Once the rate-limit wait passes (BOS-4319 holds calls for a minute) and GitHub stops refusing, the next pass clears the rest.
+    ms += 61_000;
+    c.gh.state.deleteRefusal = null;
+    const next = await c.review.sweepCiBranches();
+    expect(next.failed).toBe(0);
+    expect(next.deleted.sort()).toEqual(branches.sort());
+    expect(c.gh.state.ciBranches.size).toBe(0);
   });
 
   it("BOS-4242: a real approveAndWait merge deletes its own bossman-ci branch in the delete pass that follows, once the landing is no longer running", async () => {
