@@ -11,6 +11,12 @@ mkdir -p "$S/bin" "$S/fake"
 
 cat >"$S/bin/gh" <<'EOF'
 #!/usr/bin/env bash
+if [ -n "${FAKE_GH_COUNT:-}" ]; then
+  n=0; [ -f "$FAKE_GH_COUNT" ] && n="$(cat "$FAKE_GH_COUNT")"
+  n=$((n + 1)); printf '%s\n' "$n" >"$FAKE_GH_COUNT"
+  if [ -n "${FAKE_GH_403:-}" ]; then echo "gh: HTTP 403: Resource not accessible by integration" >&2; exit 1; fi
+  if [ -n "${FAKE_GH_503:-}" ] && (( n <= FAKE_GH_503 )); then echo "gh: HTTP 503: Service Unavailable" >&2; exit 1; fi
+fi
 case "$1 $2" in
   "release list") cat "$FAKE/releases.json" | jq -r 'if length > 0 then .[0].tagName else "" end' ;;
   "api repos/acme/boss-man")
@@ -100,8 +106,8 @@ out="$(run 0.1.0-beta.3 "$BAD1B" "$PREV")" && fail "a package.json description w
 echo "$out" | grep -q "^package.json:1:" || fail "package.json should be named: $out"
 # The allow list excuses a named line, with a reason.
 printf 'package.json | An alpha tool | the product is described in historical terms (test)\n' >"$S/allow.txt"
-(cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man RELEASE_DOCS_ALLOW="$S/allow.txt" "$GATE" check 0.1.0-beta.3 "$BAD1B" "$PREV") >/dev/null 2>&1 \
-  || fail "an allow-listed mention should pass"
+(cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man RELEASE_DOCS_ALLOW="$S/allow.txt" "$GATE" check 0.1.0-beta.3 "$BAD1B" "$PREV") >"$S/allow.out" 2>&1 \
+  || fail "an allow-listed mention should pass: $(cat "$S/allow.out")"
 echo '{"name":"x","description":"A tool","version":"1.0.0-alpha.1"}' >"$G/package.json"
 CODE="$(commit "wording fixed")"
 changelog "$CODE" "- A new thing you will notice."
@@ -163,10 +169,21 @@ done
 [ "$(echo "$last" | wc -l)" = 1 ] || fail "the reason is one line"
 
 # --- 7. the previous release's commit -------------------------------------------------------------------------------
-[ "$(cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man "$GATE" prev)" = "$PREV" ] \
+[ "$(cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man "$GATE" prev)" = "$PREV" ] \
   || fail "prev should print the newest release's commit"
+# BOS-4141: a GitHub 503 on `prev` is retried and succeeds; a 403 refusal fails on the first try.
+rm -f "$S/gh.count"
+got="$(cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" FAKE_GH_COUNT="$S/gh.count" FAKE_GH_503=1 RETRY_PAUSE=0 GITHUB_REPOSITORY=acme/boss-man "$GATE" prev 2>"$S/prev.err")" \
+  || fail "prev should retry a 503: $(cat "$S/prev.err")"
+[ "$got" = "$PREV" ] || fail "prev after 503 retry should print $PREV, got: $got"
+[ "$(cat "$S/gh.count")" = 3 ] || fail "prev after one 503 on release list should make 3 gh calls (list, list, api), got $(cat "$S/gh.count")"
+rm -f "$S/gh.count"
+if (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" FAKE_GH_COUNT="$S/gh.count" FAKE_GH_403=1 RETRY_PAUSE=0 GITHUB_REPOSITORY=acme/boss-man "$GATE" prev) >"$S/prev.out" 2>"$S/prev.err"; then
+  fail "prev must fail on a 403 refusal"
+fi
+[ "$(cat "$S/gh.count")" = 1 ] || fail "prev must not retry a 403 refusal, got $(cat "$S/gh.count") calls"
 echo '[]' >"$S/fake/releases.json"
-[ -z "$(cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man "$GATE" prev)" ] || fail "no release gives an empty prev"
+[ -z "$(cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man "$GATE" prev)" ] || fail "no release gives an empty prev"
 
 # --- 8. release-notes uses the stage word ---------------------------------------------------------------------------
 notes="$(cd "$G" && RELEASE_VERSION=0.2.0-rc.1 "$REPO_ROOT/scripts/release-notes.sh" "$PREV" "$DOCSONLY")"

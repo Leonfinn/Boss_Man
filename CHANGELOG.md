@@ -120,10 +120,31 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 3cff2aa76d31a124fc43a0f6b9e93f3bcc2bdf35 -->
 
+## 19 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Chat: a reply to your chat message no longer gets lost when the agent's run is slow to start. Boss Man now waits for a slow start instead of giving up. If the run still cannot start, one line in the chat says which step it stopped at and that your message is kept, and Boss Man tries again by itself: at once, then after 5 and 15 minutes, then every 30 minutes, for up to 6 hours. If it fails twice in a row, you get one card about it. This takes full effect after you update the runners.
+- Merge queue: when a merge's GitHub CI run had to start again, its row now says so, for example "Attempt 4 (3 restarts)", with the time and reason of the latest restart. Earlier restarts are folded under "+2 earlier restarts", which you can open. The wait line also gives the total time since the merge took its place in the merge queue, beside the minutes of the current GitHub CI run. A merge whose run never restarted looks as before.
+- Merge queue: a merge that has passed Boss Man's own check and only waits for GitHub CI no longer takes a merge slot, so other approved merges can be checked meanwhile.
+- Runner memory: the card about the runners' memory now says whether `BOSSMAN_RUNNER_MEMORY` is set in your server's `.env`, and gives the step to remove it only when it is. If your launcher is too old to report it, the card says Boss Man cannot tell and why.
+
+## 18 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Settings: pages that hold part of the same subject now link to each other in a "See also" line near the top. The subjects are reviews, stalled runs and alerts, money, capacity, and updates. For example, **Reviews** links to the CEO's approvals on **Team and CEO**, the toggles on **Company** and the **Projects** page.
+
 ## 17 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).
 
+- GitHub CI: each GitHub project now has its own **GitHub CI** choice (**Projects** → **Edit settings**): **Every merge** (the default), **Before a release only** or **Off**. With the last two, merges and reviews never wait on GitHub, so a locked, suspended or rate-limited GitHub account no longer holds up your work. The ticket page says "GitHub CI was not used for this merge" and why. With **Before a release only**, every merge runs the project's full check instead, so it needs the full check command filled in. A release still needs a passing GitHub CI run on its commit.
+- GitHub: when GitHub refuses a call because Boss Man went over its rate limit, Boss Man now waits until the time GitHub names before it calls that repository again, with either token. It never re-sends a refused call with the other account's token. The CEO is told at the first refusal, and Settings → Server and runner → **Updates** → **Server health** shows "Waiting on GitHub" and until when. Calls that waited are sent once the time has passed.
+- Models: DeepSeek-V4.1-Flash-1214 is now in the model list for OpenCode on Synthetic, and new Synthetic models now reach the list without waiting for a Boss Man update. This takes effect after you update the runners and press **Agents → Refresh models**.
+- Claude subscriptions: an agent paid from a second Claude subscription now goes back to it once that subscription's weekly limit has reset, even if no new usage report has arrived. Before, it could stay on the other account.
+- Wiki: the page list widens while you search, so the best match's title shows whole on one line.
+- Ready-made images install: the one-command install no longer prints a stray "Permission denied" line about `/proc/1/environ` when you run it as a normal user. The install itself works as before.
 - Runner memory: if a check worker is set up to take your checks, your runner is now still given memory for checks. Before, Boss Man left that memory out, but the runner still takes checks beside the worker, so it could be sized too small and agent runs were stopped when it ran out of memory. This takes effect after you update the runners.
 - Merge queue: when several approved tickets wait for GitHub CI together, Boss Man now sends one copy to GitHub for the whole batch instead of one for each ticket, and none for a copy it is about to replace, so GitHub runs fewer checks. On the **Merges** tab, a ticket in the batch says it is waiting for GitHub CI on another ticket's run, "which includes this change".
 - Merge queue: unticking **Wait for GitHub CI before merging** (Settings → Server and runner → Limits and checks) now takes effect straight away, with no restart. Merges already in the merge queue stop sending copies to GitHub and stop waiting for GitHub CI, and land on Boss Man's own check. Before, merges that had already started kept waiting for GitHub.

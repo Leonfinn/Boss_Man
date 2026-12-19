@@ -365,8 +365,19 @@ ${lists}
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
 /** The two shapes of the image label line that must sit directly under each What's new date (design note 3.1). */
-const LABEL_IN = /^\*\*In image (\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?)\*\*$/;
+const VERSION_PATTERN = "\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?";
+const LABEL_IN = new RegExp(`^\\*\\*In image (${VERSION_PATTERN})\\*\\*$`);
 const LABEL_NOT = /^\*\*Not in an image yet:\*\* (\S.*)$/;
+const LABEL_IN_LINES = new RegExp(`^\\*\\*In image (${VERSION_PATTERN})\\*\\*$`, "gm");
+
+/**
+ * The versions of the releases that exist, from a comma- or space-separated list (a leading "v" is dropped) or a Set,
+ * so a badge may name only a release that really exists. Empty (or absent) means none are known: no release is linked.
+ */
+export function parseReleasedVersions(raw) {
+  const text = raw instanceof Set ? [...raw].join(",") : Array.isArray(raw) ? raw.join(",") : String(raw ?? "");
+  return new Set(text.split(/[\s,]+/).map((v) => v.trim().replace(/^v/, "")).filter(Boolean));
+}
 
 /**
  * Reads the repo's CHANGELOG.md for the "What's new" page. Everything above the first `## ` heading (the file's title, its
@@ -447,9 +458,11 @@ const FEED_LIMIT = 20;
  * The Atom feed of the "What's new" page: one entry per `## <date>` section, newest first, at most FEED_LIMIT. Entry ids
  * and links are the page's own anchors; the content is the section's rendered HTML (relative links resolve against xml:base).
  */
-export function whatsNewFeedXml(changelog, siteUrl, repo) {
-  const { headings } = renderMarkdown(changelog.source, { name: "CHANGELOG.md", repo });
-  const sections = changelog.source.split(/^(?=## )/m);
+export function whatsNewFeedXml(changelog, siteUrl, repo, releasedVersions) {
+  const released = parseReleasedVersions(releasedVersions);
+  const source = changelog.source.replace(LABEL_IN_LINES, (line, version) => (released.has(version) ? line : "**Not in a release yet**"));
+  const { headings } = renderMarkdown(source, { name: "CHANGELOG.md", repo });
+  const sections = source.split(/^(?=## )/m);
   const entries = sections.slice(0, FEED_LIMIT).map((section, i) => {
     const heading = changelog.dates[i];
     const [, d, month, y] = /^(\d{1,2}) ([A-Z][a-z]+) (\d{4})$/.exec(heading);
@@ -465,10 +478,14 @@ export function whatsNewFeedXml(changelog, siteUrl, repo) {
 const BOX_ICON = `<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2 4.7 8 2l6 2.7v6.6L8 14l-6-2.7z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m2.4 4.8 5.6 2.4 5.6-2.4M8 7.2v6.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>`;
 const CLOCK_ICON = `<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8.5" r="5.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 5.5v3.5l2.2 1.3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`;
 
-/** The website badge for one label line (design note 3.2). An "In image" badge links to that GitHub release. */
-function labelBadge(label, repo, split) {
+/**
+ * The website badge for one label line (design note 3.2). An "In image" badge links to that GitHub release only when the
+ * release exists; until it does, the badge says "Not in a release yet" with no link.
+ */
+function labelBadge(label, repo, split, released) {
   const row = `wn-badge-row${split ? " split" : ""}`;
   if (label.kind === "in") {
+    if (!released.has(label.version)) return `<p class="${row}"><span class="wn-badge not">${CLOCK_ICON}Not in a release yet</span></p>`;
     const version = escapeHtml(label.version);
     return `<p class="${row}"><a class="wn-badge in" href="${escapeHtml(repo)}/releases/tag/v${version}">${BOX_ICON}In image ${version}</a></p>`;
   }
@@ -479,7 +496,7 @@ function labelBadge(label, repo, split) {
  * Turns each validated label line into a build token, so Markdown leaves it alone; the rendered paragraph is then
  * replaced by the badge markup. The feed keeps the raw source, where the line stays plain bold text (as on GitHub).
  */
-function labeledSource(changelog, repo) {
+function labeledSource(changelog, repo, released) {
   const badges = [];
   const source = changelog.sections
     .map((section, si) => {
@@ -488,7 +505,7 @@ function labeledSource(changelog, repo) {
         const label = section.labels[next];
         if (label && line.trim() === label.line) {
           const token = `WNLABEL${si}X${next}`;
-          badges.push({ token, html: labelBadge(label, repo, next > 0) });
+          badges.push({ token, html: labelBadge(label, repo, next > 0, released) });
           next++;
           return token;
         }
@@ -501,7 +518,8 @@ function labeledSource(changelog, repo) {
 }
 
 export function whatsNewPage(changelog, ctx) {
-  const labeled = labeledSource(changelog, ctx.vars.repo);
+  const released = parseReleasedVersions(ctx.releasedVersions);
+  const labeled = labeledSource(changelog, ctx.vars.repo, released);
   let { html, headings } = renderMarkdown(labeled.source, { name: "CHANGELOG.md", repo: ctx.vars.repo });
   for (const badge of labeled.badges) html = html.replace(`<p>${badge.token}</p>`, badge.html);
   const toc = headings.map((h) => `<li><a href="#${h.id}">${escapeHtml(h.text)}</a></li>`).join("");
@@ -557,7 +575,7 @@ export function installTestText(file) {
   };
 }
 
-export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, srcDir = path.join(root, "src"), publicDir = path.join(root, "public"), outDir = path.join(root, "dist"), siteUrl = process.env.SITE_URL ?? "", portalUrl, changelogFile = path.join(root, "..", "..", "CHANGELOG.md"), factsFile = path.join(root, "..", "..", "docs", "promo", "facts.json"), lastModified = gitLastModified, indexNowKey = process.env.INDEXNOW_KEY, umamiScriptUrl = process.env.UMAMI_SCRIPT_URL, umamiWebsiteId = process.env.UMAMI_WEBSITE_ID } = {}) {
+export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, srcDir = path.join(root, "src"), publicDir = path.join(root, "public"), outDir = path.join(root, "dist"), siteUrl = process.env.SITE_URL ?? "", portalUrl, changelogFile = path.join(root, "..", "..", "CHANGELOG.md"), factsFile = path.join(root, "..", "..", "docs", "promo", "facts.json"), lastModified = gitLastModified, indexNowKey = process.env.INDEXNOW_KEY, umamiScriptUrl = process.env.UMAMI_SCRIPT_URL, umamiWebsiteId = process.env.UMAMI_WEBSITE_ID, releasedVersions = process.env.RELEASED_VERSIONS ?? "" } = {}) {
   const umami = checkUmami(umamiScriptUrl, umamiWebsiteId);
   siteUrl = siteUrl.replace(/\/+$/, "");
   if (siteUrl && !/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(siteUrl)) {
@@ -621,8 +639,8 @@ export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, src
 
   const changelog = readChangelog(changelogFile);
   const newsMeta = { title: "What's new in Boss Man: release notes", description: "Release notes for Boss Man, newest first: new features, fixes and changes to how it installs and updates.", path: "/whats-new", nav: "whats-new", body: "guide-page" };
-  write(newsMeta, whatsNewPage(changelog, { vars, feed: Boolean(siteUrl) }), "whats-new.html", [changelogFile]);
-  if (siteUrl) writeFileSync(path.join(outDir, "whats-new.xml"), whatsNewFeedXml(changelog, siteUrl, config.repo));
+  write(newsMeta, whatsNewPage(changelog, { vars, feed: Boolean(siteUrl), releasedVersions }), "whats-new.html", [changelogFile]);
+  if (siteUrl) writeFileSync(path.join(outDir, "whats-new.xml"), whatsNewFeedXml(changelog, siteUrl, config.repo, releasedVersions));
 
   writeFileSync(path.join(outDir, "robots.txt"), `User-agent: *\nAllow: /\n${siteUrl ? `\nSitemap: ${siteUrl}/sitemap.xml\n` : ""}`);
   if (siteUrl) {

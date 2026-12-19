@@ -141,6 +141,8 @@ export function rerunRefusal(status: number, message: string, rateLimited = fals
     return `the git token can't re-run GitHub jobs (it needs Actions: Read and write); GitHub answered ${status}: ${said}`;
   return `GitHub refused to re-run the failed jobs (${status ? `HTTP ${status}` : "no answer"}: ${said})`;
 }
+/** BOS-4242: what deleting one CI branch did; a refusal keeps GitHub's status and own words (redacted) so BOS-4238 can pause a suspended token. */
+export type DeleteCiBranchResult = { ok: true } | { ok: false; refusal?: { status?: number; said: string; rateLimited?: boolean } };
 /** BOS-2301: what cancelling a commit's unfinished runs did. `still` null: the runs couldn't be read, so it isn't known. */
 export type CancelAnswer = { cancelled: number; still: number | null; refused?: string; /** BOS-4238: GitHub's status and own words for the refusal, so a refused account can be told from a missing permission. */ status?: number; said?: string; /** BOS-4319: GitHub answered with a rate-limit refusal; never fall back to the other token. */ rateLimited?: true; retryAt?: Date };
 /** BOS-2301: a refused cancel in plain words, with GitHub's own status and message (redacted, cut). */
@@ -278,9 +280,16 @@ const toWorkflowRun = (r: Record<string, unknown>): WorkflowRun => {
   };
 };
 
+/** BOS-4372: how long a display poll keeps the host's "no such branch" before asking again. A merge copy (bossman-ci/) is pushed by Boss Man itself, so its answer is kept for less. */
+export const MISSING_BRANCH_MS = 30 * 60_000;
+export const MISSING_CI_BRANCH_MS = 2 * 60_000;
+const MISSING_BRANCHES_MAX = 500;
+
 export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: GithubCallEvent) => Promise<void> | void; rateLimit?: GithubRateLimitGate; now?: () => Date } = {}) {
   const http = opts.fetch ?? fetch;
   const now = opts.now ?? (() => new Date());
+  // shortcut: branches the host answered "not found" for, with when to ask again; safe to lose on restart (the next poll asks once more), at most MISSING_BRANCHES_MAX entries.
+  const missingBranches = new Map<string, number>();
 
   const repoOf = (cfg: GitHostConfig) => `${cfg.owner}/${cfg.repo}`;
 
@@ -598,10 +607,11 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
     },
 
     /**
-     * BOS-1749: the merge gate's CI branches (bossman-ci/*) on the host with the time of the commit each points at, newest
-     * first. GitHub only: other hosts get an empty list. Reads at most 5 pages of 100 refs.
+     * BOS-1749: the merge gate's CI branches (bossman-ci/*) on the host: names and commit shas only. GitHub only: other hosts
+     * get an empty list. Reads at most 5 pages of 100 refs. BOS-4242: commit dates are a separate read, asked only for
+     * branches that need the 6-hour age rule, so open tickets' branches cost no extra GitHub call.
      */
-    async ciBranches(cfg: GitHostConfig, token: string): Promise<Array<{ branch: string; sha: string; committedAt: number }>> {
+    async ciBranchRefs(cfg: GitHostConfig, token: string): Promise<Array<{ branch: string; sha: string }>> {
       if (cfg.kind !== "github") return [];
       const refs: Array<{ branch: string; sha: string }> = [];
       for (let page = 1; page <= 5; page++) {
@@ -614,21 +624,24 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
         }
         if (res.json.length < 100) break;
       }
-      const out: Array<{ branch: string; sha: string; committedAt: number }> = [];
-      for (const r of refs) {
-        const c = await call(cfg, token, "GET", `/git/commits/${encodeURIComponent(r.sha)}`, undefined, { okStatuses: [404] });
-        const when = c.ok && c.json && !Array.isArray(c.json) ? Date.parse(String((c.json.committer as { date?: unknown } | undefined)?.date ?? "")) : NaN;
-        // Unreadable commit: treated as old (0), so a branch whose commit can't be read is still cleared.
-        out.push({ ...r, committedAt: Number.isFinite(when) ? when : 0 });
-      }
-      return out.sort((a, b) => b.committedAt - a.committedAt);
+      return refs;
     },
 
-    /** BOS-1749: deletes one CI branch. Refuses any name outside bossman-ci/ so no other branch can ever be touched. Already gone counts as deleted. */
-    async deleteCiBranch(cfg: GitHostConfig, token: string, branch: string): Promise<boolean> {
-      if (cfg.kind !== "github" || !branch.startsWith(CI_BRANCH_PREFIX) || branch.includes("..") || branch.length <= CI_BRANCH_PREFIX.length) return false;
+    /** BOS-1749/BOS-4242: the commit time of one CI branch's commit; unreadable counts as old (0), so it is still cleared. A rate-limit refusal throws so a sweep doesn't treat the branch as old and go on to delete it. */
+    async ciBranchCommittedAt(cfg: GitHostConfig, token: string, sha: string): Promise<number> {
+      if (cfg.kind !== "github") return 0;
+      const c = await call(cfg, token, "GET", `/git/commits/${encodeURIComponent(sha)}`, undefined, { okStatuses: [404] });
+      if (c.rateLimited) throw new GitHostError(c.status, `Couldn't read the commit time of a ${CI_BRANCH_PREFIX} branch: ${messageOf(c.json, c.status)}`, rlErr(c));
+      const when = c.ok && c.json && !Array.isArray(c.json) ? Date.parse(String((c.json.committer as { date?: unknown } | undefined)?.date ?? "")) : NaN;
+      return Number.isFinite(when) ? when : 0;
+    },
+
+    /** BOS-1749/BOS-4242: deletes one CI branch. Refuses any name outside bossman-ci/ so no other branch can ever be touched. Already gone counts as deleted. A refusal carries its status and own words so a suspended token can pause (BOS-4238). */
+    async deleteCiBranch(cfg: GitHostConfig, token: string, branch: string): Promise<DeleteCiBranchResult> {
+      if (cfg.kind !== "github" || !branch.startsWith(CI_BRANCH_PREFIX) || branch.includes("..") || branch.length <= CI_BRANCH_PREFIX.length) return { ok: false };
       const res = await call(cfg, token, "DELETE", `/git/refs/heads/${branch.split("/").map(encodeURIComponent).join("/")}`, undefined, { kind: "branch_delete", okStatuses: [404, 422] });
-      return res.ok || res.status === 404 || res.status === 422;
+      if (res.ok || res.status === 404 || res.status === 422) return { ok: true };
+      return { ok: false, refusal: { status: res.status, said: saidOf(messageOf(res.json, res.status)), ...(res.rateLimited ? { rateLimited: true } : {}) } };
     },
 
     /**
@@ -703,7 +716,7 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
       const gh = cfg.kind === "github";
       const res = await call(cfg, token, "GET", gh ? `/commits/${encodeURIComponent(sha)}/check-runs?per_page=100` : `/commits/${encodeURIComponent(sha)}/status`, undefined, gh ? { optionalProbe: true } : undefined);
       if (gh && !res.rateLimited && (res.status === 401 || res.status === 403)) {
-        const a = await call(cfg, token, "GET", `/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=100`);
+        const a = await call(cfg, token, "GET", `/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=100`, undefined, { okStatuses: [404] });
         const runs = (a.json && !Array.isArray(a.json) ? a.json.workflow_runs : null) as Array<Record<string, unknown>> | null;
         if (!a.ok || !Array.isArray(runs)) throw new GitHostError(a.status, `Couldn't read the Actions runs on ${sha.slice(0, 8)}: ${messageOf(a.json, a.status)}`, rlErr(a));
         const bad = runs.filter((r) => r.status === "completed" && FAILED_CONCLUSIONS.includes(String(r.conclusion)));
@@ -883,11 +896,31 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
     },
 
     /** The commit a branch points at: GitHub calls it commit.sha, Gitea commit.id. */
-    async branchHead(cfg: GitHostConfig, token: string, branch: string): Promise<string> {
-      const res = await call(cfg, token, "GET", `/branches/${branch.split("/").map(encodeURIComponent).join("/")}`);
+    async branchHead(cfg: GitHostConfig, token: string, branch: string, opts: { rememberMissing?: boolean } = {}): Promise<string> {
+      // BOS-4372: a poll for display (the board, a ticket page, `tickets read`) asks about a branch Boss Man never pushed on
+      // every pass. GitHub's answer ("no such branch", 404) is the same each time until someone pushes, so it is asked once
+      // and the answer kept for MISSING_BRANCH_MS. Only a display poll passes rememberMissing: a merge decision always asks.
+      // The company is in the key: a private repo answers 404 to a token without access, and one company's token must not speak for another's.
+      const key = `${cfg.companyId ?? ""}|${cfg.apiBase}|${cfg.owner}/${cfg.repo}|${branch}`;
+      if (opts.rememberMissing) {
+        const until = missingBranches.get(key);
+        if (until !== undefined && until > now().getTime()) throw new GitHostError(404, `Couldn't read branch ${branch}: Not Found (the host said so a moment ago, so it was not asked again yet)`);
+        missingBranches.delete(key);
+      }
+      // A 404 is the host's answer to "is there such a branch", not a refusal of the token: it is not counted as refused.
+      const res = await call(cfg, token, "GET", `/branches/${branch.split("/").map(encodeURIComponent).join("/")}`, undefined, { okStatuses: [404] });
       const c = res.json && !Array.isArray(res.json) ? (res.json.commit as Record<string, unknown> | undefined) : undefined;
       const sha = c?.sha ?? c?.id;
-      if (!res.ok || typeof sha !== "string" || !sha) throw new GitHostError(res.status, `Couldn't read branch ${branch}: ${messageOf(res.json, res.status)}`, rlErr(res));
+      if (!res.ok || typeof sha !== "string" || !sha) {
+        if (opts.rememberMissing && res.status === 404) {
+          missingBranches.set(key, now().getTime() + (branch.startsWith(CI_BRANCH_PREFIX) ? MISSING_CI_BRANCH_MS : MISSING_BRANCH_MS));
+          // Bounded: past MISSING_BRANCHES_MAX the oldest answer goes (a Map keeps insertion order).
+          if (missingBranches.size > MISSING_BRANCHES_MAX) missingBranches.delete(missingBranches.keys().next().value as string);
+        }
+        throw new GitHostError(res.status, `Couldn't read branch ${branch}: ${messageOf(res.json, res.status)}`, rlErr(res));
+      }
+      // The branch exists now (it was pushed since a 404 was kept): any call, display or merge, clears the kept answer.
+      missingBranches.delete(key);
       return sha;
     },
 
