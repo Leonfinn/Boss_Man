@@ -450,6 +450,7 @@ describe("mid-run runtime overrides and managed policy locks (BOS-4417)", () => 
     manager.handle({ type: "run.start", runId: randomUUID(), agentId: randomUUID(), agentKind: "claude", model: null, fundingSourceId: randomUUID(), cwd, prompt: "Run check.", mcpToken: "bm_canary" });
     await ended;
     manager.shutdown();
+    for (let i = 0; i < 50 && manager.processGroups().length; i++) await new Promise((r) => setTimeout(r, 100));
     await model.close();
 
     // Tracked .claude/settings.json stayed in the repo, AND Claude Code STILL asked Boss Man for permission!
