@@ -10,6 +10,8 @@ time: {{install-time}}About 5 minutes of your own time once Docker is installed.
 
 {{install-test}}
 
+Known problems in the beta, and what to do about them, are listed on [Known issues](/known-issues).
+
 Still deciding? [What can go wrong with AI agent teams](/what-can-go-wrong) matches published failure stories, such as runaway bills and deleted databases, to what Boss Man does about each, and says where it does nothing yet.
 
 Coming from Paperclip? Install Boss Man first, then follow [Moving a company from Paperclip](/guides/move-from-paperclip) to bring your company, its tickets and its wiki pages across.

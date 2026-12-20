@@ -2174,6 +2174,10 @@ export class Workspaces {
       }
       const r = await this.gitCode(["push", "--quiet", "--force", url, `${commit}:refs/heads/${branch}`], { cwd: repo, env: auth });
       if (r.code !== 0) throw new Error(`Couldn't push the merge commit to ${branch} for the git host's CI: ${r.stderr.slice(0, 500)}`);
+      // BOS-4242: a fetch since the last push copied a tracking ref of a branch that may since have been deleted (the
+      // throttled sweep) or moved; it is dropped so a clone made from this repo (initClone copies every refs/remotes/origin)
+      // shows the branch at the commit just pushed, or not at all, rather than a stale commit that would read as missing.
+      await this.git(["update-ref", "-d", `refs/remotes/origin/${branch}`], { cwd: repo }).catch(() => undefined);
       return { status: "published", branch, commit, hasWorkflows: true };
     });
   }

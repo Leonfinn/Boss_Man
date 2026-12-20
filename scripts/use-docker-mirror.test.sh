@@ -64,4 +64,21 @@ rm -f "$STUB_CONF" "$STUB_RESTARTED"
 if STUB_NEVER_MIRROR=1 run; then fail "a daemon without the mirror passed"; fi
 grep -q "does not list https://mirror.gcr.io" "$t/out" || fail "no failure message: $(cat "$t/out")"
 
+# The config is read with the same privilege it is written with (BOS-4350): a stand-in for sudo records what it was asked
+# to run, and `cat` of the config must be among those commands (a root-only file is otherwise read as empty and rewritten).
+cat >"$t/bin/fake-sudo" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_SUDO_LOG"
+exec "$@"
+SH
+chmod +x "$t/bin/fake-sudo"
+export STUB_SUDO_LOG="$t/sudo.log"
+printf '%s\n' '{"log-driver":"local"}' >"$STUB_CONF"
+rm -f "$STUB_RESTARTED" "$STUB_SUDO_LOG"
+( PATH="$t/bin:$PATH" DOCKER_DAEMON_JSON="$STUB_CONF" DOCKER_MIRROR_SUDO="$t/bin/fake-sudo" DOCKER_MIRROR_RESTART="$t/bin/fake-restart" \
+    DOCKER_MIRROR_WAIT=3 bash "$script" ) >"$t/out" 2>&1 || fail "privileged run failed: $(cat "$t/out")"
+grep -qxF "cat $STUB_CONF" "$STUB_SUDO_LOG" || fail "the config was not read through the privilege command: $(cat "$STUB_SUDO_LOG")"
+grep -qxF "tee $STUB_CONF" "$STUB_SUDO_LOG" || fail "the config was not written through the privilege command: $(cat "$STUB_SUDO_LOG")"
+[[ "$(jq -r '."log-driver"' "$STUB_CONF")" == local ]] || fail "lost the log-driver setting on a privileged run: $(cat "$STUB_CONF")"
+
 echo "use-docker-mirror.test.sh: ok"

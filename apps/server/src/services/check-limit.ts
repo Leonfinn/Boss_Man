@@ -220,6 +220,16 @@ export const RUNNER_MEMORY_ALERT_KEY = "alert:runner-memory-over";
 /** BOS-4106: `peerIdleBytes` and `fixedBytes` (other containers that aren't runners) are kept from a launcher whose limits are ceilings. */
 type SavedBudget = { over: boolean; runnersBytes: number; otherLimitedBytes: number; hostBytes: number; reserveBytes: number; at: string; peerIdleBytes?: number; fixedBytes?: number };
 
+/**
+ * BOS-4429: what the card says about BOSSMAN_RUNNER_MEMORY from what the launcher reported: the size when it is set, nothing
+ * when it is not, and that Boss Man can't tell (and why) from a launcher too old to report it. Never "if it is set".
+ */
+function envMemoryAction(b: LauncherBudget, then: string): string {
+  if (typeof b.envMemoryCap === "number") return `BOSSMAN_RUNNER_MEMORY is set to ${gb(b.envMemoryCap)} in the host's .env: remove it (Boss Man then ${then}), `;
+  if (b.envMemoryCap === null) return "";
+  return `Boss Man can't tell whether BOSSMAN_RUNNER_MEMORY is set in the host's .env: the launcher on this host is older than this version and doesn't report it. Check the host's .env for a BOSSMAN_RUNNER_MEMORY line and remove it if there is one (Boss Man then ${then}), `;
+}
+
 /** The card's text: what is promised, to whom, and what to do. Names every container with no limit, which only the reserve covers. */
 export function runnerMemoryOverText(b: LauncherBudget): string {
   if (b.peerIdleBytes !== undefined) {
@@ -232,7 +242,7 @@ export function runnerMemoryOverText(b: LauncherBudget): string {
     return (
       `A Boss Man runner on this ${gb(b.hostBytes)} machine has a memory limit that doesn't fit beside everything else: ${gb(b.reserveBytes)} is kept for the server, database and Docker` +
       `${bytes ? `, other containers are allowed ${gb(bytes)} (${names})` : ""}, and each other runner is counted at ${gb(b.peerIdleBytes)} while idle.${short}${stale}${unlimited}\n\n` +
-      `What to do: remove BOSSMAN_RUNNER_MEMORY from the host's .env if it is set (Boss Man then sizes the runners itself), lower Settings → Server and runner → Limits and checks → Agents at once` +
+      `What to do: ${envMemoryAction(b, "sizes the runners itself")}lower Settings → Server and runner → Limits and checks → Agents at once` +
       `${biggest ? `, give ${biggest} a smaller memory limit` : ""}, or add memory. This card closes itself once the limits fit.`
     );
   }
@@ -244,7 +254,7 @@ export function runnerMemoryOverText(b: LauncherBudget): string {
     `The memory limits on this ${gb(b.hostBytes)} machine add up to more than it has: Boss Man's runners ${gb(runners)}${stale} plus other containers ${gb(b.otherLimitedBytes + (b.guardBytes ?? 0))}, ` +
     `against ${gb(b.hostBytes - b.reserveBytes)} once ${gb(b.reserveBytes)} is kept for the server, database and Docker.${others}${unlimited} ` +
     `If they all fill up at once the machine runs out of memory and the server and database stall.\n\n` +
-    `What to do: remove BOSSMAN_RUNNER_MEMORY from the host's .env if it is set (Boss Man then shares the memory out itself), lower Settings → Server and runner → Limits and checks → Agents at once, give the other containers smaller limits, or add memory. ` +
+    `What to do: ${envMemoryAction(b, "shares the memory out itself")}lower Settings → Server and runner → Limits and checks → Agents at once, give the other containers smaller limits, or add memory. ` +
     `This card closes itself once the limits fit.`
   );
 }

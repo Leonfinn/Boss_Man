@@ -15,9 +15,10 @@ import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
-import { activity, checkJobs, settings, tickets } from "../src/db/schema.js";
+import { activity, checkJobs, reviewRequests, settings, tickets } from "../src/db/schema.js";
 import { checkQueue } from "../src/services/check-queue.js";
-import { resetTrains } from "../src/services/merge-train.js";
+import { resetTrains, trainFor } from "../src/services/merge-train.js";
+import { DEC16_LINE } from "./fixtures/merge-line-15-16-dec.js";
 import { justPassedMergeIds } from "../src/services/merge-status.js";
 import { PASS_TO_PUSH_MS } from "../src/services/update-waits.js";
 import type { LandingStatus } from "../src/services/review-common.js";
@@ -208,7 +209,7 @@ async function setup(opts: { train?: boolean; features?: string[]; slots?: numbe
   const eventAt = async (id: string, event: string) => (await db.select({ at: activity.at, detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, id), eq(activity.kind, "merge_line"))).orderBy(asc(activity.at))).find((r) => (r.detail as { event: string }).event === event)?.at;
   /** The real server_status service (the wiring in app.ts). */
   const status = async () => (await built.serverStatus.status(company.id)) as { mergeTrain: Array<Record<string, unknown>> | null };
-  return { db, git, ticket, approve, outcome, waitFor, runJobs, runs, names, events, eventAt, status, dropOnFinish, built };
+  return { db, git, ticket, approve, outcome, waitFor, runJobs, runs, names, events, eventAt, status, dropOnFinish, built, review: built.review, companyId: company.id, workerId: worker.id };
 }
 
 /** Approve in this order, each one once the one before has prepared, so the train's order is the approval order. */
@@ -311,6 +312,68 @@ describe("merge train landings (BOS-1366)", () => {
     // The flaky pass is visible on the ticket, not just in the numbers.
     const lines = (await c.db.select({ summary: activity.summary }).from(activity).where(eq(activity.ticketId, a))).map((r) => r.summary);
     expect(lines.some((s) => /flaky failure/.test(s ?? ""))).toBe(true);
+  });
+
+  it("BOS-4356: a tree that already failed a merge check before a server restart gets no second automatic re-run after restart", async () => {
+    const c = await setup();
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 1)).toBe(true);
+    const [job] = await c.db.select().from(checkJobs);
+    // The first failure on this tree and command, from before the restart: the new server process has no train.rerun flag.
+    await c.db.insert(checkJobs).values({
+      companyId: job!.companyId,
+      projectId: job!.projectId,
+      ticketId: a,
+      kind: "merge",
+      scope: "full",
+      commit: job!.commit,
+      tree: job!.tree,
+      command: job!.command,
+      state: "failed",
+      exitCode: 1,
+      reason: "The check failed with exit code 1.",
+      logTail: "1 test failed",
+      queuedAt: new Date(Date.now() - 60_000),
+      startedAt: new Date(Date.now() - 50_000),
+      endedAt: new Date(Date.now() - 10_000),
+    });
+    const stop = c.runJobs(() => true);
+    expect(await c.outcome(a)).toBe("verify_failed");
+    stop();
+    expect(c.runs.get("A")).toBe(1);
+    expect(await c.events(a, "rerun")).toEqual([]);
+    expect((await c.db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, a), eq(checkJobs.tree, job!.tree)))).length).toBe(2);
+  });
+
+  it("BOS-4356: a prior timed-out merge job does not count as a failed attempt, so a real first failure still gets its one re-run", async () => {
+    const c = await setup();
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 1)).toBe(true);
+    const [job] = await c.db.select().from(checkJobs);
+    await c.db.insert(checkJobs).values({
+      companyId: job!.companyId,
+      projectId: job!.projectId,
+      ticketId: a,
+      kind: "merge",
+      scope: "full",
+      commit: job!.commit,
+      tree: job!.tree,
+      command: job!.command,
+      state: "failed",
+      exitCode: null,
+      reason: "The check ran past its time limit and was stopped.",
+      logTail: "",
+      queuedAt: new Date(Date.now() - 60_000),
+      startedAt: new Date(Date.now() - 50_000),
+      endedAt: new Date(Date.now() - 10_000),
+    });
+    const stop = c.runJobs((_has, _who, run) => run === 1);
+    expect(await c.outcome(a)).toBe("merged");
+    stop();
+    expect(c.runs.get("A")).toBe(2);
+    expect(await c.events(a, "rerun")).toEqual([expect.objectContaining({ passed: true })]);
   });
 
   it("a clash with a ticket ahead doesn't send the one behind back: it waits to land on main alone, which is the real answer", async () => {
@@ -586,4 +649,123 @@ describe("merge train landings (BOS-1366)", () => {
       expect(await c.events(a, "restacked")).toEqual([]);
     }
   });
+});
+
+// BOS-4336 (16 Dec 17:31 to 18:08): a retry_merge 11 to 16 s after a cancel_merge joined while the stopped landing still ran;
+// the stopped one's exit then removed the new landing's place. BOS-4303's landing passed its check and then waited for a head
+// turn it could never get, for 34 minutes, while retry_merge answered "already being checked and merged".
+describe("merge train landings: a landing that no longer holds its place (BOS-4336)", () => {
+  const trainOf = async (c: Awaited<ReturnType<typeof setup>>, id: string, seats = 3) => {
+    const [row] = await c.db.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, id));
+    return trainFor(row!.projectId, seats).train;
+  };
+  const jobsOf = async (c: Awaited<ReturnType<typeof setup>>, id: string) => c.db.select({ state: checkJobs.state }).from(checkJobs).where(eq(checkJobs.ticketId, id));
+
+  // Rex's replay point: the live rows of BOS-4303 ("M" in the anonymised 15-16 Dec fixture). Its CEO stop at 17:30:44, the
+  // retry's attempt 16 s later, and the stopped attempt's own exit (its GitHub wait ending) 15 s after that, while the retry's
+  // check was queued: that exit removed the retry's place. The retry's check passed at 17:34:40 and nothing followed for 34
+  // minutes, until the next stop at 18:08. The tests below drive that order through the real landing code.
+  it("the fixture holds BOS-4303's stranded sequence: stop, retry, old exit, a pass, then 34 minutes of nothing", () => {
+    // test-clock-ok: these times only pick rows out of the recorded 16 Dec fixture; they are never compared with the clock.
+    const m = DEC16_LINE.filter((r) => r.who === "M" && r.at >= "2026-12-16T17:30:40Z" && r.at < "2026-12-16T18:10:00Z");
+    expect(m.map((r) => r.event)).toEqual(["left", "check_ended", "attempt", "ci_wait_ended", "check_queued", "check_ended", "left", "attempt", "check_queued"]);
+    const at = (i: number) => Date.parse(m[i]!.at);
+    expect(at(2) - at(0)).toBeLessThan(20_000); // the retry, 16 s after the stop
+    expect(at(3)).toBeGreaterThan(at(2)); // the stopped attempt's exit came after the retry had joined
+    expect(m[5]!.passed).toBe(true);
+    expect(at(6) - at(5)).toBeGreaterThan(30 * 60_000); // nothing between the pass and the next stop
+  });
+
+  // Dougal's point 2 and Rex's slot counts: the older landing ends while its check is still queued (no job is run here), not
+  // when the job ends 30-50 min later, at 1, 3 and 5 merge slots, and the members behind still land.
+  for (const slots of [1, 3, 5]) {
+    it(`a newer attempt takes the place while the check is queued: the older landing ends at once, leaving the job and that place (${slots} slot${slots > 1 ? "s" : ""})`, async () => {
+      const c = await setup({ slots });
+      const [a, b, d] = [await c.ticket("A"), await c.ticket("B"), await c.ticket("C")];
+      // A first; B and C join behind it (at 1 slot they wait for a seat rather than prepare).
+      await approveInOrder(c, [a]);
+      await c.approve(b);
+      await c.approve(d);
+      expect(await c.waitFor(async () => (await jobsOf(c, a)).length === 1)).toBe(true);
+      expect(await c.waitFor(async () => (await c.events(b, "attempt")).length === 1 && (await c.events(d, "attempt")).length === 1)).toBe(true);
+      const tr = await trainOf(c, a, slots);
+      // The retry's join, as at 17:31:00: a newer attempt of A now holds A's place.
+      tr.join(a, { priority: 1, place: 1, attempt: "retry-17-31" });
+      const out = await c.outcome(a);
+      expect(out, "ended while its check was still queued").toBeDefined();
+      expect(out).not.toBe("merged");
+      expect((await c.events(a, "check_ended")).some((e) => e.why === "the merge attempt no longer holds its place in the merge queue")).toBe(true);
+      // The job is left for the newer attempt to reuse on the same tree, and the place is still the newer attempt's.
+      expect((await jobsOf(c, a)).map((j) => j.state)).toEqual(["queued"]);
+      expect(tr.attemptOf(a)).toBe("retry-17-31");
+      expect(c.git.pushes).toEqual([]);
+      // The newer attempt goes (as the real one would end); B and C restack without A and land.
+      tr.leave(a, "retry-17-31");
+      const stop = c.runJobs(() => false);
+      expect([await c.outcome(b), await c.outcome(d)]).toEqual(["merged", "merged"]);
+      stop();
+      expect(c.git.pushes.map((p) => p.ticket).sort()).toEqual(["B", "C"]);
+    }, 60_000);
+  }
+
+  // Criterion 2 and Dougal's point 4: once a landing whose place is gone has ended with its reason, retry_merge is not
+  // refused with "already being checked and merged": it starts a fresh attempt, which lands.
+  it("its place gone while the check is queued: it ends at once with the reason, and retry_merge then starts a fresh attempt that lands", async () => {
+    const c = await setup();
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await jobsOf(c, a)).length === 1)).toBe(true);
+    const tr = await trainOf(c, a);
+    // What the stopped attempt's exit did at 17:31:15: removed the place, naming no attempt (the old code's leave).
+    tr.leave(a);
+    expect(await c.outcome(a), "ended without any job running").toBeDefined();
+    const said = await c.db.select({ kind: activity.kind, summary: activity.summary }).from(activity).where(eq(activity.ticketId, a));
+    expect(said.some((r) => r.kind === "merge_failed" && r.summary.includes("lost its place in the merge queue"))).toBe(true);
+    // The owner's approval above records no review row; the CEO's retry_merge asks for passed reviews, as on a real ticket.
+    await c.db.insert(reviewRequests).values({ ticketId: a, kind: "code", round: 1, seq: 0, status: "approved", decidedAt: new Date() });
+    const r = await c.review.retryMerge(a, { byAgentId: c.workerId, companyId: c.companyId });
+    expect(r).toMatchObject({ state: "running" });
+    const stop = c.runJobs(() => false);
+    expect(await c.waitFor(async () => c.git.pushes.length === 1, 15_000)).toBe(true);
+    stop();
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A"]);
+  }, 60_000);
+
+  it("its place gone with no newer attempt holding it: it ends with the reason once its check is back, not waiting for ever", async () => {
+    const c = await setup();
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 1)).toBe(true);
+    const tr = await trainOf(c, a);
+    // What the stopped landing's exit did to BOS-4303's place: removed it, naming no attempt (the old code's leave).
+    tr.leave(a);
+    const stop = c.runJobs(() => false);
+    const out = await c.outcome(a);
+    stop();
+    expect(out, "ended, not left running").toBeDefined();
+    expect(out).not.toBe("merged");
+    expect(c.git.pushes).toEqual([]);
+    const said = await c.db.select({ kind: activity.kind, summary: activity.summary }).from(activity).where(eq(activity.ticketId, a));
+    expect(said.some((r) => r.kind === "merge_failed" && r.summary.includes("lost its place in the merge queue"))).toBe(true);
+  }, 30_000);
+
+  it("a newer attempt of the same ticket holds the place: the older landing stops quietly and leaves that place alone", async () => {
+    const c = await setup();
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 1)).toBe(true);
+    const tr = await trainOf(c, a);
+    tr.join(a, { priority: 1, place: 1, attempt: "newer" });
+    const stop = c.runJobs(() => false);
+    const out = await c.outcome(a);
+    stop();
+    expect(out).toBeDefined();
+    expect(out).not.toBe("merged");
+    expect(c.git.pushes).toEqual([]);
+    // The older landing's exit kept the newer attempt's place: it is still in the train under that attempt.
+    expect(tr.attemptOf(a)).toBe("newer");
+    const said = await c.db.select({ kind: activity.kind, summary: activity.summary }).from(activity).where(eq(activity.ticketId, a));
+    expect(said.some((r) => r.summary.includes("lost its place"))).toBe(false);
+    tr.leave(a, "newer");
+  }, 30_000);
 });

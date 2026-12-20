@@ -16,8 +16,10 @@ import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE } from "./git-transport-fault.js";
 import type { workService } from "./work.js";
 import type { loopGuards } from "./loop-guards.js";
 import { CI_TIMING, type CiTiming } from "./ci-publish.js";
+import type { GithubWriteLimiter } from "./github-write-limiter.js";
 import { GitHostError, type GitHostConfig, type gitHostService } from "./git-hosts.js";
 import type { GithubCallEvent } from "./github-calls.js";
+import type { GithubRateLimitGate } from "./github-rate-limit.js";
 import { effectivePolicy } from "./review-policy.js";
 import { evaluate, latestRows, type ReviewRow } from "./review-kinds.js";
 import { ceoFirstMergeNote, fixesLiveHeading, raiseMergeStuck } from "./decisions.js";
@@ -74,8 +76,14 @@ export type ReviewDeps = {
     ownerHeld?: (companyId: string, projectId: string | null) => Promise<boolean>;
     /** BOS-2686: a ticket went live (the CEO marked its merge live), so the features it delivers are worked out again. */
     onLive?: (ticketId: string) => Promise<unknown>;
+    /** BOS-4241: one hourly write limiter shared with gitHosts and ciPreflight for every GitHub write. */
+    githubWrites?: GithubWriteLimiter;
     /** BOS-4245: records hourly GitHub call counts for runner-executed pushes and branch deletes. */
     recordGithubCall?: (event: GithubCallEvent) => Promise<void> | void;
+    /** BOS-4319: per-repository rate-limit wait gate for GitHub pushes and branch deletes. */
+    githubRateLimit?: GithubRateLimitGate;
+    /** Where background review work logs a failure that would otherwise be silent (BOS-4242: a CI branch delete pass that could not delete). */
+    log?: (message: string) => void;
 };
 
 /**
@@ -111,6 +119,9 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   // shortcut: in memory like `landings`, lost on restart, harmless because a restart ends the wait it describes.
   // BOS-4239: `rides` names (BOS-n) the merge-train member behind whose GitHub run this merge rides on; it pushed nothing itself.
   const ciWaits = new Map<string, { since: number; waiting: string[]; rides?: string }>();
+  // BOS-4241: a merge whose GitHub push waits in the hourly write-budget queue: since when, and when its next slot opens.
+  // shortcut: in memory like `landings`, lost on restart, harmless because a restart ends the wait it describes.
+  const ciBudgetWaits = new Map<string, { since: number; nextSlotAt: number }>();
   // BOS-2119 (R43): a merge waiting for another ticket's landing turn, before it re-prepares ("rebuild") or before it pushes
   // a passed check ("push"). It holds no check slot then, so the Merges tab, mergeState and server_status read this one
   // marker for their words. shortcut: in memory like `landings`; the turns it describes are in memory too (DR-026).
@@ -159,6 +170,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
         landing: projects.landing,
         gitHost: projects.gitHost,
         gitApiBase: projects.gitApiBase,
+        githubCi: projects.githubCi,
       })
       .from(tickets)
       .innerJoin(projects, eq(projects.id, tickets.projectId))
@@ -857,6 +869,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     landingBeat,
     phases,
     ciWaits,
+    ciBudgetWaits,
     turnWaits,
     pushing,
     gitRetried,
