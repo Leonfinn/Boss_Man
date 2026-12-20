@@ -59,13 +59,24 @@ describe("CI wait decisions (BOS-2137)", () => {
       expect(needsEarlyGithubRun(["skills/thing/SKILL.md"])).toBe(true);
       expect(needsEarlyGithubRun(["pnpm-lock.yaml"])).toBe(true);
       expect(needsEarlyGithubRun(["apps/runner/src/index.ts"])).toBe(true);
-      expect(needsEarlyGithubRun(["apps/web/check-worker.ts"])).toBe(true);
+      expect(needsEarlyGithubRun(["apps/runner/src/check-worker.ts"])).toBe(true);
+      expect(needsEarlyGithubRun(["apps/server/src/services/check-workers.ts"])).toBe(true);
+      expect(needsEarlyGithubRun(["apps/server/src/routes/check-worker-socket.ts"])).toBe(true);
+      expect(needsEarlyGithubRun(["apps/web/src/pages/settings/CheckWorkers.tsx"])).toBe(true);
+      expect(needsEarlyGithubRun(["apps/web/src/pages/settings/check-worker-compose.yaml"])).toBe(true);
+      expect(needsEarlyGithubRun(["deploy/check-worker/compose.yaml"])).toBe(true);
       expect(needsEarlyGithubRun(["packages/shared/src/protocol.ts"])).toBe(true);
+    });
+
+    it("is false for docs and site guides whose names contain check-worker (BOS-4270)", () => {
+      expect(needsEarlyGithubRun(["docs/34-check-workers.md"])).toBe(false);
+      expect(needsEarlyGithubRun(["apps/site/src/guides/checks-and-check-workers.md"])).toBe(false);
     });
 
     it("is false for ordinary source files and for a workflow edit", () => {
       expect(needsEarlyGithubRun([])).toBe(false);
       expect(needsEarlyGithubRun(["apps/web/src/App.tsx"])).toBe(false);
+      expect(needsEarlyGithubRun(["apps/web/check-worker.ts"])).toBe(false);
       expect(needsEarlyGithubRun([".github/workflows/ci.yml"])).toBe(false);
       // A workflow edit is never pushed before review, even beside an image file (BOS-1664, security F1).
       expect(needsEarlyGithubRun(["Dockerfile", ".github/workflows/ci.yml"])).toBe(false);

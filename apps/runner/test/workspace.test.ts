@@ -410,6 +410,46 @@ describe("git workspaces (R38)", () => {
     expect(merged.staleBase).toBeUndefined();
   });
 
+  it("excludes main's CLAUDE.md and check-script changes after main is merged into a server-only branch, and flags staleBase when origin cannot be fetched (BOS-4229)", async () => {
+    const r = remote();
+    mkdirSync(path.join(r.dir, "scripts"), { recursive: true });
+    mkdirSync(path.join(r.dir, "apps", "server", "src"), { recursive: true });
+    writeFileSync(path.join(r.dir, "CLAUDE.md"), "# rules v1\n");
+    writeFileSync(path.join(r.dir, "scripts", "check-all.sh"), "#!/bin/sh\necho v1\n");
+    writeFileSync(path.join(r.dir, "scripts", "check-threads.mjs"), "export const v = 1;\n");
+    writeFileSync(path.join(r.dir, "apps", "server", "src", "funding.ts"), "export const f = 1;\n");
+    git(r.dir, "add", ".");
+    git(r.dir, "commit", "-qm", "Seed protected and server files");
+
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    await ws.ensure(spec);
+
+    // Main changes CLAUDE.md, scripts/check-all.sh and scripts/check-threads.mjs.
+    writeFileSync(path.join(r.dir, "CLAUDE.md"), "# rules v2\n");
+    writeFileSync(path.join(r.dir, "scripts", "check-all.sh"), "#!/bin/sh\necho v2\n");
+    writeFileSync(path.join(r.dir, "scripts", "check-threads.mjs"), "export const v = 2;\n");
+    git(r.dir, "commit", "-qam", "Main updates protected files");
+
+    // Ticket branch merges main and changes only a server file.
+    git(ws.ticketDir(ids.a), "fetch", "-q", "origin");
+    git(ws.ticketDir(ids.a), "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", "--no-edit", "origin/main");
+    writeFileSync(path.join(ws.ticketDir(ids.a), "apps", "server", "src", "funding.ts"), "export const f = 2;\n");
+    git(ws.ticketDir(ids.a), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "Server-only change");
+
+    // Against current main's merge-base: only the server file, zero owner-approved files, no staleBase.
+    const fresh = await ws.diff(spec, undefined, "main");
+    expect(fresh.staleBase).toBeUndefined();
+    expect(fresh.files.map((f) => f.path)).toEqual(["apps/server/src/funding.ts"]);
+    expect(ownerApprovedFiles(fresh.files.map((f) => f.path))).toEqual([]);
+
+    // When origin/<baseRef> cannot be fetched, the fallback to recorded start includes main's protected files
+    // and carries staleBase so merge-attempt.ts refuses to act on it.
+    const stale = await ws.diff(spec, undefined, "no-such-branch");
+    expect(stale.staleBase).toMatch(/^reading origin\/no-such-branch failed/);
+    expect(ownerApprovedFiles(stale.files.map((f) => f.path))).toEqual(["CLAUDE.md", "scripts/check-all.sh", "scripts/check-threads.mjs"]);
+  });
+
   it("reports the tree of the head it read, even when a commit lands mid-diff", async () => {
     const r = remote();
     const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
