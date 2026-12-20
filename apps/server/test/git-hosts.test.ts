@@ -1,6 +1,6 @@
 import { strToU8, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
-import { allTimeouts, GitHostError, gitHostService, jobTimeLimit, logExcerpt, MAX_LINE, MAX_LOG_CHARS, MAX_LINES, rerunRefusal, summaryCovered } from "../src/services/git-hosts.js";
+import { allTimeouts, GitHostError, gitHostService, jobTimeLimit, logExcerpt, MAX_LINE, MAX_LOG_CHARS, MAX_LINES, MISSING_BRANCH_MS, MISSING_CI_BRANCH_MS, rerunRefusal, summaryCovered } from "../src/services/git-hosts.js";
 import { namedTestFiles } from "../src/services/ci-flake.js";
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
@@ -443,10 +443,10 @@ describe("CI on a commit for the merge gate (BOS-1070, read through Actions sinc
     const host = (status: number, body: unknown) => gitHostService({ fetch: (async () => json(status, body)) as unknown as typeof fetch });
     // GitHub's answer to a fine-grained token with Actions: Read-only.
     const perm = await host(403, { message: "Resource not accessible by personal access token" }).rerunFailedJobs(cfg("github"), "t", 9);
-    expect(perm).toEqual({ ok: false, status: 403, why: "the git token can't re-run GitHub jobs (it needs Actions: Read and write); GitHub answered 403: Resource not accessible by personal access token" });
+    expect(perm).toEqual({ ok: false, status: 403, said: "Resource not accessible by personal access token", why: "the git token can't re-run GitHub jobs (it needs Actions: Read and write); GitHub answered 403: Resource not accessible by personal access token" });
     // Anything else is not blamed on the token.
     const other = await host(409, { message: "This workflow is already running" }).rerunFailedJobs(cfg("github"), "t", 9);
-    expect(other).toEqual({ ok: false, status: 409, why: "GitHub refused to re-run the failed jobs (HTTP 409: This workflow is already running)" });
+    expect(other).toEqual({ ok: false, status: 409, said: "This workflow is already running", why: "GitHub refused to re-run the failed jobs (HTTP 409: This workflow is already running)" });
     expect(rerunRefusal(0, "fetch failed")).toBe("GitHub refused to re-run the failed jobs (no answer: fetch failed)");
   });
 
@@ -478,7 +478,7 @@ describe("CI on a commit for the merge gate (BOS-1070, read through Actions sinc
     // A run that finished between the read and the cancel (409) is not left going.
     expect(await host((id) => (id === 1 ? 409 : 202), runs).cancelRuns(cfg("github"), "t", SHA)).toEqual({ cancelled: 1, still: 0 });
     // Actions: Read-only: refused, and the refusal names the permission and GitHub's own words.
-    expect(await host(() => 403, runs).cancelRuns(cfg("github"), "t", SHA)).toEqual({ cancelled: 0, still: 2, refused: "the git token can't cancel GitHub runs (it needs Actions: Read and write); GitHub answered 403: Resource not accessible by personal access token" });
+    expect(await host(() => 403, runs).cancelRuns(cfg("github"), "t", SHA)).toEqual({ cancelled: 0, still: 2, refused: "the git token can't cancel GitHub runs (it needs Actions: Read and write); GitHub answered 403: Resource not accessible by personal access token", status: 403, said: "Resource not accessible by personal access token" });
     // The runs can't be read: unknown, not "nothing to cancel".
     expect(await host(() => 202, 401).cancelRuns(cfg("github"), "t", SHA)).toMatchObject({ cancelled: 0, still: null });
     // Nothing still going: nothing to do.
@@ -521,6 +521,81 @@ describe("branchHead", () => {
     const host = (status: number, body: unknown) => gitHostService({ fetch: (async () => json(status, body)) as unknown as typeof fetch });
     await expect(host(404, { message: "Branch not found" }).branchHead(cfg("github"), "t", "main")).rejects.toMatchObject({ status: 404, message: expect.stringContaining("Branch not found") });
     await expect(host(200, {}).branchHead(cfg("gitea"), "t", "main")).rejects.toBeInstanceOf(GitHostError);
+  });
+
+  // BOS-4372: the board, the ticket page and `tickets read` ask for the head of a ticket branch Boss Man never pushed, on every pass.
+  // GitHub answers 404 each time, and each one was counted as a refused read on GIT_TOKEN (73 to 113 an hour on 17 Dec).
+  describe("a display poll for a branch GitHub does not have (BOS-4372)", () => {
+    const gh = { ...cfg("github"), companyId: "c1", projectId: "p1", tokenName: "GIT_TOKEN" };
+    const setup = () => {
+      const urls: string[] = [];
+      const counted: Array<{ kind: string; result: string }> = [];
+      let at = 1_000_000;
+      const host = gitHostService({
+        fetch: (async (u: string) => (urls.push(u), json(404, { message: "Branch not found" }))) as unknown as typeof fetch,
+        onCall: (e) => void counted.push({ kind: e.kind, result: e.result }),
+        now: () => new Date(at),
+      });
+      return { host, urls, counted, later: (ms: number) => void (at += ms) };
+    };
+
+    it("asks GitHub once, then answers not found itself, and counts the one question as an answer, not a refusal", async () => {
+      const { host, urls, counted } = setup();
+      for (let i = 0; i < 20; i++) {
+        await expect(host.branchHead(gh, "t", "bossman/old-ticket", { rememberMissing: true })).rejects.toMatchObject({ status: 404 });
+      }
+      expect(urls).toHaveLength(1);
+      expect(counted).toEqual([{ kind: "read", result: "ok" }]);
+    });
+
+    it("asks again once the kept answer has expired, and a merge-copy answer expires sooner than a ticket branch's", async () => {
+      const { host, urls, later } = setup();
+      await expect(host.branchHead(gh, "t", "bossman-ci/t1", { rememberMissing: true })).rejects.toMatchObject({ status: 404 });
+      await expect(host.branchHead(gh, "t", "bossman/t1", { rememberMissing: true })).rejects.toMatchObject({ status: 404 });
+      expect(urls).toHaveLength(2);
+      later(MISSING_CI_BRANCH_MS + 1);
+      await expect(host.branchHead(gh, "t", "bossman-ci/t1", { rememberMissing: true })).rejects.toMatchObject({ status: 404 });
+      await expect(host.branchHead(gh, "t", "bossman/t1", { rememberMissing: true })).rejects.toMatchObject({ status: 404 });
+      expect(urls).toHaveLength(3);
+      later(MISSING_BRANCH_MS);
+      await expect(host.branchHead(gh, "t", "bossman/t1", { rememberMissing: true })).rejects.toMatchObject({ status: 404 });
+      expect(urls).toHaveLength(4);
+    });
+
+    it("never keeps the answer for a call that does not ask for it (a merge decision always asks)", async () => {
+      const { host, urls } = setup();
+      for (let i = 0; i < 3; i++) await expect(host.branchHead(gh, "t", "bossman/t1")).rejects.toMatchObject({ status: 404 });
+      expect(urls).toHaveLength(3);
+    });
+
+    it("does not keep anything but a 404: a refused token is asked again, and a branch that now exists is read", async () => {
+      const urls: string[] = [];
+      const answers = [json(403, { message: "Bad credentials" }), json(404, { message: "Not Found" }), json(200, { commit: { sha: "c".repeat(40) } })];
+      const host = gitHostService({ fetch: (async (u: string) => (urls.push(u), answers.shift()!)) as unknown as typeof fetch, now: () => new Date(5) });
+      await expect(host.branchHead(gh, "t", "bossman/t1", { rememberMissing: true })).rejects.toMatchObject({ status: 403 });
+      await expect(host.branchHead(gh, "t", "bossman/t1", { rememberMissing: true })).rejects.toMatchObject({ status: 404 });
+      await expect(host.branchHead(gh, "t", "bossman/t1")).resolves.toBe("c".repeat(40));
+      expect(urls).toHaveLength(3);
+    });
+
+    it("keeps a company's answer to itself: another company's token asks for the same repo and branch", async () => {
+      const { host, urls } = setup();
+      await expect(host.branchHead(gh, "t", "bossman/t1", { rememberMissing: true })).rejects.toMatchObject({ status: 404 });
+      await expect(host.branchHead({ ...gh, companyId: "c2" }, "t", "bossman/t1", { rememberMissing: true })).rejects.toMatchObject({ status: 404 });
+      expect(urls).toHaveLength(2);
+    });
+
+    it("forgets a kept answer as soon as any call reads the branch (a merge copy pushed since the display poll)", async () => {
+      const urls: string[] = [];
+      const answers = [json(404, { message: "Not Found" }), json(200, { commit: { sha: "d".repeat(40) } })];
+      const host = gitHostService({ fetch: (async (u: string) => (urls.push(u), answers.shift() ?? json(404, { message: "Not Found" }))) as unknown as typeof fetch, now: () => new Date(5) });
+      await expect(host.branchHead(gh, "t", "bossman-ci/t1", { rememberMissing: true })).rejects.toMatchObject({ status: 404 });
+      // A merge decision asks without the shortcut, finds the copy, and the display poll must see it at once.
+      await expect(host.branchHead(gh, "t", "bossman-ci/t1")).resolves.toBe("d".repeat(40));
+      answers.push(json(200, { commit: { sha: "d".repeat(40) } }));
+      await expect(host.branchHead(gh, "t", "bossman-ci/t1", { rememberMissing: true })).resolves.toBe("d".repeat(40));
+      expect(urls).toHaveLength(3);
+    });
   });
 });
 
@@ -693,20 +768,32 @@ describe("the gate's CI branches (BOS-1749): list and delete only bossman-ci/", 
       if (u.includes("/git/commits/")) return json(404, {});
       return new Response(null, { status: 204 });
     }) as unknown as typeof fetch;
-  it("lists them with the commit time, an unreadable commit counting as old", async () => {
+  it("lists their refs, and reads a commit date only when asked, an unreadable commit counting as old", async () => {
     calls.length = 0;
-    const list = await gitHostService({ fetch: fake() }).ciBranches(cfg("github"), "t");
+    const h = gitHostService({ fetch: fake() });
+    const list = await h.ciBranchRefs(cfg("github"), "t");
     expect(list).toEqual([
-      { branch: "bossman-ci/t1", sha: "a".repeat(40), committedAt: Date.parse("2026-11-17T01:00:00Z") },
-      { branch: "bossman-ci/t2", sha: "b".repeat(40), committedAt: 0 },
+      { branch: "bossman-ci/t1", sha: "a".repeat(40) },
+      { branch: "bossman-ci/t2", sha: "b".repeat(40) },
     ]);
     expect(calls[0]!.url).toContain("/git/matching-refs/heads/bossman-ci/");
+    expect(calls.filter((c) => c.url.includes("/git/commits/"))).toEqual([]);
+    expect(await h.ciBranchCommittedAt(cfg("github"), "t", "a".repeat(40))).toBe(Date.parse("2026-11-17T01:00:00Z"));
+    expect(await h.ciBranchCommittedAt(cfg("github"), "t", "b".repeat(40))).toBe(0);
+  });
+  it("throws on a rate-limited commit-date read instead of counting the branch as old (BOS-4242)", async () => {
+    const h = gitHostService({ fetch: (async () => json(429, { message: "Too Many Requests (made-up)" })) as unknown as typeof fetch });
+    await expect(h.ciBranchCommittedAt(cfg("github"), "t", "a".repeat(40))).rejects.toMatchObject({ status: 429, rateLimited: true });
   });
   it("deletes a bossman-ci branch and refuses every other name", async () => {
     calls.length = 0;
     const h = gitHostService({ fetch: fake() });
-    expect(await h.deleteCiBranch(cfg("github"), "t", "bossman-ci/t1")).toBe(true);
-    for (const bad of ["main", "bossman/t1", "bossman-ci/", "bossman-ci/../main", "x/bossman-ci/t1"]) expect(await h.deleteCiBranch(cfg("github"), "t", bad)).toBe(false);
+    expect(await h.deleteCiBranch(cfg("github"), "t", "bossman-ci/t1")).toEqual({ ok: true });
+    for (const bad of ["main", "bossman/t1", "bossman-ci/", "bossman-ci/../main", "x/bossman-ci/t1"]) expect(await h.deleteCiBranch(cfg("github"), "t", bad)).toEqual({ ok: false });
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual(["DELETE https://host/api/repos/leon/site/git/refs/heads/bossman-ci/t1"]);
+  });
+  it("returns a refused delete's status and own words, so a suspended token can pause (BOS-4238/4242)", async () => {
+    const h = gitHostService({ fetch: (async () => json(401, { message: "Bad credentials (made-up)" })) as unknown as typeof fetch });
+    expect(await h.deleteCiBranch(cfg("github"), "t", "bossman-ci/t1")).toEqual({ ok: false, refusal: { status: 401, said: "Bad credentials (made-up)" } });
   });
 });

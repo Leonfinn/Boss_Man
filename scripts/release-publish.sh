@@ -35,8 +35,13 @@ cmd_prepare() {
   [ -s "$NOTES" ] || fail "Release notes are empty" "scripts/release-notes.sh wrote no notes for $VERSION."
   local assets=(release.json release.json.sigstore.json) f
   if [ -f images.env ]; then assets+=(images.env images.env.sigstore.json docker-compose.images.yml docker-compose.images.yml.sigstore.json docker-compose.ntfy.images.yml docker-compose.ntfy.images.yml.sigstore.json docker-compose.cloudflared.images.yml docker-compose.cloudflared.images.yml.sigstore.json penpot.yml penpot.yml.sigstore.json); fi
-  # BOS-3669: only a release whose commit has the script carries it (the install-files step makes install-images.sh then).
-  if [ -f install-images.sh ]; then assets+=(install-images.sh install-images.sh.sigstore.json); fi
+  # BOS-4145: from 0.1.0-beta.5 on (and any non-manual run), an installable release must attach install-images.sh and its
+  # signature; manual runs for 0.1.0-beta.4 and older keep the old path (attach only when present).
+  if [ -f images.env ] && ! "$HERE/release-install-script.sh" is-legacy-manual "${GITHUB_EVENT_NAME:-unknown}" "$VERSION"; then
+    assets+=(install-images.sh install-images.sh.sigstore.json)
+  elif [ -f install-images.sh ]; then
+    assets+=(install-images.sh install-images.sh.sigstore.json)
+  fi
   # BOS-2601: this step failed in 1 s on release #3 and the job log is not readable by agents. Name any missing file.
   for f in "${assets[@]}"; do
     [ -s "$f" ] || fail "Release file missing" "$f is missing or empty, nothing was published. Files here: $(printf '%s ' *)"
@@ -45,15 +50,19 @@ cmd_prepare() {
   echo "Release files (${#assets[@]}): ${assets[*]}"
 }
 
-# create <tag> <extra gh flags...>: one gh release create with the prepared notes and files. Prints GitHub's answer.
+# create <tag> [--draft]: one scripts/release-create.sh run with the prepared notes and files. Prints GitHub's answer.
 create() {
-  local tag="$1" out flags=(--prerelease) assets
+  local tag="$1" out pre=yes assets
   shift
   { [ -s "$LIST" ] && [ -s "$NOTES" ]; } || die "run 'prepare' first ($LIST and $NOTES are missing)"
-  [ "$("$HERE/release-docs-gate.sh" stage-of "$VERSION")" != stable ] || flags=()
+  [ "$("$HERE/release-docs-gate.sh" stage-of "$VERSION")" != stable ] || pre=no
   mapfile -t assets < "$LIST"
-  if ! out="$(gh release create "$tag" "${assets[@]}" "${flags[@]}" "$@" --target "$RELEASE_SHA" \
-    --title "Boss Man $VERSION" --notes-file "$NOTES" 2>&1)"; then
+  # BOS-4141: scripts/release-create.sh retries a GitHub 429/5xx or timeout without leaving a half-made release; a refusal
+  # (401/403, 422) fails at once. The rehearsal goes through it too (RELEASE_CREATE_DRAFT=1 makes a draft), so a fault in
+  # that path shows in the rehearsal first.
+  local draft=0
+  [ "${1:-}" != --draft ] || draft=1
+  if ! out="$(RELEASE_CREATE_DRAFT="$draft" "$HERE/release-create.sh" "$tag" "$RELEASE_SHA" "Boss Man $VERSION" "$NOTES" "$pre" "${assets[@]}" 2>&1)"; then
     echo "$out"
     echo "::error title=gh release create failed::$(echo "$out" | tr '\n' ' ' | cut -c1-400)"
     return 1

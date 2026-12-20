@@ -126,9 +126,19 @@ jobs:
       - if: ${{ env.INSTALLABLE == 'yes' }}
         uses: actions/checkout@v7
       - if: ${{ env.INSTALLABLE == 'yes' }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - if: ${{ env.INSTALLABLE == 'yes' }}
         uses: sigstore/cosign-installer@v3
         with:
           cosign-release: v2.4.1
+      # BOS-4350: the install pulls pgvector and caddy from Docker Hub, which refused GitHub's runners for over an hour on
+      # 16 Dec 2026 (BOS-4344). Pull them through mirror.gcr.io, as ci.yml and release.yml do; the daemon falls back to Docker Hub.
+      # Before anything is started: the script restarts the daemon.
+      - name: Pull Docker Hub images through mirror.gcr.io (BOS-4350)
+        if: ${{ env.INSTALLABLE == 'yes' }}
+        run: scripts/use-docker-mirror.sh
       # Through the shared retry script, as in publish.yml: one EOF from the registry's token service fails a bare login (BOS-3366, BOS-3412).
       - name: Log in to ghcr.io
         if: ${{ env.INSTALLABLE == 'yes' }}
@@ -145,27 +155,57 @@ jobs:
           mkdir -p "$RUNNER_TEMP/release"
           gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/release" \
             --pattern 'release.json*' --pattern 'images.env*' --pattern 'docker-compose.images.yml*' --pattern 'install-images.sh*'
+          # BOS-4145: from 0.1.0-beta.5 on (and every automatic workflow_run), the release MUST carry install-images.sh
+          # and its signature. Manual runs (workflow_dispatch) for 0.1.0-beta.4 and older keep the old path without it.
+          script_status="$(scripts/release-install-script.sh check-release-assets "$GITHUB_EVENT_NAME" "$VERSION" "$RUNNER_TEMP/release")"
           cd "$RUNNER_TEMP/release"
-          # BOS-3669: the one-command install script is a release file from the release that added it; an older release has none.
           files=(release.json images.env docker-compose.images.yml)
-          [ ! -e install-images.sh ] || files+=(install-images.sh)
+          if [ "$script_status" = has-script ]; then
+            files+=(install-images.sh)
+            echo "LEGACY_PRE_SCRIPT=no" >> "$GITHUB_ENV"
+          else
+            echo "LEGACY_PRE_SCRIPT=yes" >> "$GITHUB_ENV"
+          fi
           for f in "${files[@]}"; do
             cosign verify-blob --bundle "$f.sigstore.json" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
               --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main" \
               "$f"
           done
+      # BOS-4145: build the website from this checkout, extract the exact one-command install text from the built Linux
+      # guide page (the same text BOS-4138 checks), and run that exact command instead of calling scripts/install-images.sh
+      # directly. Manual runs (workflow_dispatch) for 0.1.0-beta.4 and older keep the old path and skip this step.
+      - name: Install with the guide's pasted command (built guide page, ${{ matrix.arch }})
+        if: ${{ env.INSTALLABLE == 'yes' && env.LEGACY_PRE_SCRIPT != 'yes' }}
+        run: |
+          set -euo pipefail
+          SITE_OUT="$RUNNER_TEMP/site" node apps/site/scripts/build.mjs
+          expect_version=""
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ]; then expect_version="$VERSION"; fi
+          EXPECT_VERSION="$expect_version" \
+            INSTALL_SECONDS_FILE="$RUNNER_TEMP/install-seconds" \
+            scripts/release-install-script.sh run-guide-command "$RUNNER_TEMP/site/guides/install-on-linux.html"
       - name: Install from the images (real Docker, ${{ matrix.arch }})
         if: ${{ env.INSTALLABLE == 'yes' }}
         run: |
           set -euo pipefail
           # The test reads the signed compose file from the release, not the one in this checkout, so it tests what people download.
           cp "$RUNNER_TEMP/release/docker-compose.images.yml" docker-compose.images.yml
-          # BOS-3669: the install itself is the release's own signed install-images.sh, the one the guide's pasted command runs (a
-          # release made before it existed has none, and the test then uses the checkout's copy of the script).
-          if [ -e "$RUNNER_TEMP/release/install-images.sh" ]; then cp "$RUNNER_TEMP/release/install-images.sh" scripts/install-images.sh; fi
-          # The script writes the seconds from its first command to /api/health answering into this file (BOS-1488).
-          INSTALL_SECONDS_FILE="$RUNNER_TEMP/install-seconds" INSTALL_RELEASE_JSON="$RUNNER_TEMP/release/release.json" scripts/install-images.test.sh
+          # BOS-4145: use the release's own verified install-images.sh. Only manual runs (workflow_dispatch) for 0.1.0-beta.4
+          # and older (LEGACY_PRE_SCRIPT=yes) keep the old path of falling back to the checkout's copy when the release has none.
+          if [ "${LEGACY_PRE_SCRIPT:-no}" = yes ]; then
+            if [ -e "$RUNNER_TEMP/release/install-images.sh" ]; then cp "$RUNNER_TEMP/release/install-images.sh" scripts/install-images.sh; fi
+          else
+            [ -s "$RUNNER_TEMP/release/install-images.sh" ] || { echo "::error::Missing verified install-images.sh from release v$VERSION."; exit 1; }
+            cp "$RUNNER_TEMP/release/install-images.sh" scripts/install-images.sh
+          fi
+          # Keep the cold-start seconds measured by the built guide command above; on the legacy path (beta.4 and older)
+          # install-images.test.sh writes INSTALL_SECONDS_FILE itself (BOS-1488).
+          if [ -s "$RUNNER_TEMP/install-seconds" ]; then
+            INSTALL_RELEASE_JSON="$RUNNER_TEMP/release/release.json" scripts/install-images.test.sh
+          else
+            INSTALL_SECONDS_FILE="$RUNNER_TEMP/install-seconds" INSTALL_RELEASE_JSON="$RUNNER_TEMP/release/release.json" scripts/install-images.test.sh
+          fi
       - name: Write this machine's result (runs even when the install failed, and a failure never reads as a pass)
         if: ${{ always() }}
         env:
@@ -187,7 +227,7 @@ jobs:
           cat "$RUNNER_TEMP/out/result-$ARCH.json"
       - name: Keep the result for the record job
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: install-result-${{ matrix.arch }}
           path: ${{ runner.temp }}/out/result-${{ matrix.arch }}.json
@@ -210,7 +250,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: install-result-*
           path: results
@@ -265,7 +305,7 @@ jobs:
           gh release edit "v$version" --repo "$GITHUB_REPOSITORY" --notes "$body"$'\n\n'"Website: publishes from this release's commit once its install test finishes (Boss Man), not from GitHub."
       - name: Keep the joined result for the site job
         if: ${{ always() && steps.join.outputs.result != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: install-result-joined
           path: install-result.json
@@ -348,7 +388,7 @@ jobs:
           # and a tag moved since the check would be taken (BOS-2801 security review).
           ref: ${{ steps.source.outputs.commit }}
           fetch-depth: 0 # the sitemap dates need the history
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: install-result-joined
           path: ${{ runner.temp }}/joined

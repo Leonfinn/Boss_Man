@@ -192,6 +192,31 @@ describe("held before review behind approved work (BOS-2968)", () => {
     expect((await notes(b.id)).filter((n) => n.includes("No longer held"))).toHaveLength(1);
   });
 
+  it("B already waits on A through its author's own link: no hold, its reviews open, and A leaving the line strands nothing (BOS-4384)", async () => {
+    // BOS-3671 added a waits-on link to BOS-3246 by hand (its plan ordered the two), then moved to review while BOS-3246 was
+    // approved. The hold found the link already there, wrote no overlap_hold row, and still moved it to Blocked with a
+    // "same files" note; BOS-3246 left the line the next day and the sweep, which only reads overlap_hold rows, never let
+    // BOS-3671 go: 12 days Blocked with no review.
+    const a = await mk("Stuck-work ledger", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Known-failures record", { diffFiles: DEPLOYER });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b.id, blockerTicketId: a.id, until: "merged" });
+
+    await ctx.scheduler.onTicketReview(b.id, null);
+
+    expect((await row(b.id)).systemState).toBe("review");
+    expect((await reviews(b.id)).length).toBeGreaterThan(0);
+    expect((await row(b.id)).stateNote ?? "").not.toContain("Held before review");
+    expect((await notes(b.id)).filter((n) => n.startsWith("Held before review"))).toEqual([]);
+
+    // A leaves the line: the author's link stays (it was theirs to keep) and B is still in review, never stranded in Blocked.
+    await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "left", to: "in_progress" });
+    expect(await releaseLeftOverlapHolds(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id))).toBe(0);
+    expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
+    expect((await row(b.id)).systemState).toBe("review");
+  });
+
   it("one hold lifts while others stand: the note names what still holds it and never says 'no longer held' (BOS-3663)", async () => {
     const a = await mk("Host reporting", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
     const c = await mk("Deployer log line", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
