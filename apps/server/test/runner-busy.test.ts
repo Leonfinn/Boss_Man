@@ -8,6 +8,8 @@ import type { Db } from "../src/db/client.js";
 import { checkJobs, checkWorkers, companies, projects, runs, tickets } from "../src/db/schema.js";
 import { checkJobsByCompany, runnerBusy, runnerChecks, runsByCompany, serverWaitChecks } from "../src/services/runner-busy.js";
 import { holdWaitChecks, type Hold } from "../src/services/maintenance.js";
+import { tieView } from "../src/services/update-chain.js";
+import { wrapUpWords } from "@boss-man/shared";
 
 let db: Db;
 let close: () => Promise<void>;
@@ -27,11 +29,11 @@ async function seedCompany(name: string, prefix: string | null = null) {
 type Seed = Awaited<ReturnType<typeof seedCompany>>;
 
 const run = (s: Seed, purpose: string | null, ended = false) => db.insert(runs).values({ companyId: s.companyId, purpose, ...(ended ? { endedAt: new Date() } : {}) });
-const job = (s: Seed, state: string, opts: { workerId?: string; kind?: string; scope?: string; startedAt?: Date; endedAt?: Date } = {}) =>
+const job = (s: Seed, state: string, opts: { workerId?: string; kind?: string; scope?: string; startedAt?: Date; endedAt?: Date; ticketId?: string } = {}) =>
   db.insert(checkJobs).values({
     companyId: s.companyId,
     projectId: s.projectId,
-    ticketId: s.ticketId,
+    ticketId: opts.ticketId ?? s.ticketId,
     kind: opts.kind ?? "merge",
     scope: opts.scope ?? "full",
     commit: "abc",
@@ -253,6 +255,24 @@ describe("holdWaitChecks: the checks a hold's banner names are the ones its next
     expect(got.list.length + got.extra).toBe(await serverWaitChecks(db));
     expect(got.list.map((c) => c.runningForMinutes)).toEqual([44, 29, 14]);
     expect(got.list.every((c) => c.kind === "merge")).toBe(true);
+  });
+
+  it("the banner says 3 and names all three checks, two started before the wrap-up and one after, as the update wait counts", async () => {
+    const a = await seedCompany("Alpha", "ALP");
+    const w = await worker();
+    const ticket = async (title: string) => (await db.insert(tickets).values({ companyId: a.companyId, projectId: a.projectId, title }).returning())[0]!;
+    const [t1, t2, t3] = [await ticket("first"), await ticket("second"), await ticket("third")];
+    const wrapSince = minutesBefore(20); // the wrap-up starts between the second and the third check
+    await job(a, "running", { workerId: w, kind: "merge", scope: "full", startedAt: minutesBefore(44), ticketId: t1.id });
+    await job(a, "running", { workerId: w, kind: "merge", scope: "full", startedAt: minutesBefore(29), ticketId: t2.id });
+    await job(a, "running", { kind: "merge", scope: "full", startedAt: minutesBefore(14), ticketId: t3.id });
+    const h = hold({ since: wrapSince.toISOString(), wrapSince: wrapSince.toISOString(), tie: { server } });
+    const got = await holdWaitChecks(db, h, at);
+    const waitingOn = await serverWaitChecks(db); // the update wait's own count (its waitingOn and card)
+    expect(waitingOn).toBe(3);
+    // The same call noteWrapBanner makes, so this is the banner text the record keeps and the owner reads.
+    const words = wrapUpWords(tieView(h.tie, wrapSince.toISOString()), 0, (iso) => iso.slice(11, 16), got.list.length + got.extra, at.getTime(), got.list.map((c) => c.ticket));
+    expect(words.banner).toContain(`Waiting for 3 checks (ALP-${t1.number}, ALP-${t2.number}, ALP-${t3.number}) to finish.`);
   });
 
   it("adds the in-process gate's checks as unnamed, the same sum as the deploy wait's checksRunning", async () => {
