@@ -58,6 +58,10 @@ EOF
 cat >"$S/bin/cosign" <<'EOF'
 #!/usr/bin/env bash
 last="${*: -1}"
+if [ -e "$FAKE/sigstore_outage" ]; then
+  echo 'Error: signing digest: Post "https://rekor.sigstore.dev/api/v1/log/entries": POST https://rekor.sigstore.dev/api/v1/log/entries giving up after 4 attempt(s)' >&2
+  exit 1
+fi
 [ ! -e "$FAKE/unsigned/${last##*@}" ]
 EOF
 chmod +x "$S/bin/gh" "$S/bin/docker" "$S/bin/cosign"
@@ -89,7 +93,7 @@ git -C "$G" update-ref refs/remotes/origin/main "$C4"
 tagof() { echo "sha-${1:0:12}"; }
 dig() { echo "sha256:$(printf '%s' "$1" | sha256sum | cut -c1-64)"; }
 reset() {
-  rm -f "$S/fake/uncovered/"* "$S/fake/ci/"* "$S/fake/img/"* "$S/fake/noarm/"* "$S/fake/unsigned/"*
+  rm -f "$S/fake/uncovered/"* "$S/fake/ci/"* "$S/fake/img/"* "$S/fake/noarm/"* "$S/fake/unsigned/"* "$S/fake/sigstore_outage"
   echo '[{"tagName":"v0.1.0-beta.1"},{"tagName":"v0.1.0-beta.3"},{"tagName":"v0.1.0-beta.10"},{"tagName":"v0.1.0-rc"}]' >"$S/fake/releases.json"
   echo "$C1" >"$S/fake/target"
 }
@@ -128,6 +132,16 @@ out="$(pick)"
 reset; good "$C3"; good "$C4"; touch "$S/fake/unsigned/$(dig "boss-man-launcher:$(tagof "$C4")")"
 out="$(pick)"
 [ "$(field "$out" sha)" = "$C3" ] || fail "an unsigned image must be skipped, got: $out"
+
+# 3d. BOS-4448: a Sigstore outage that outlasts verify's retries stops the pick as an outage, never an older commit.
+reset; good "$C3"; good "$C4"; touch "$S/fake/sigstore_outage"
+rc=0
+out="$( (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" RETRY_TRIES=1 RETRY_PAUSE=0 \
+  RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )" || rc=$?
+[ "$rc" != 0 ] || fail "a verify outage must stop the pick, got: $out"
+grep -q "kept failing" "$S/err" || fail "a verify outage must be explained: $(cat "$S/err")"
+[ -z "$(field "$out" sha)" ] || fail "a verify outage must not choose an older commit, got: $out"
 
 # 4. No commit qualifies: one skip line, no sha, so no release.
 reset; touch "$S/fake/ci/$C4"
