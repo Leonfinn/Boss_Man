@@ -485,6 +485,25 @@ export function mainCiService(
     return openTickets.map((t) => ({ ...t, version: ticketVersion.get(t.id) ?? null }));
   }
 
+  /**
+   * BOS-4159 and BOS-4154: a failed Release run is posted (the run link, the failing step, its error lines) on each open ticket
+   * blocked on an owner card for a Release press, and that ticket's assignee is woken, once per run and ticket. Used by the
+   * pass that reads the run and by the pass that reads the failure report of a run that was deleted before it could be read.
+   */
+  async function tellPressWaiters(companyId: string, runId: number, message: string, wakeNote: string, exceptTicketIds: ReadonlySet<string>) {
+    for (const wt of await releasePressWaiters(companyId)) {
+      if (exceptTicketIds.has(wt.id)) continue;
+      await say(wt.companyId, wt.id, message);
+      if (wt.assigneeAgentId && deps.notify) {
+        const [assignee] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, wt.assigneeAgentId), isNull(agents.retiredAt)));
+        if (assignee) {
+          const notify = deps.notify;
+          await tellOnce(`release press failed ${runId} ${wt.id}`, () => notify(assignee.id, { ticketId: wt.id, reason: "main CI failed", note: wakeNote, priority: 2 }), deps.log);
+        }
+      }
+    }
+  }
+
   /** Record one line for a cancelled Release run on the waiting press ticket or the release owner's queue (BOS-4159). */
   async function recordCancelledRelease(
     p: { id: string; companyId: string; name: string; defaultBranch: string },
@@ -694,13 +713,13 @@ export function mainCiService(
     cfg: GitHostConfig,
     token: string,
     state: ProjectState,
-    fetched: WorkflowRun[],
+    runs: WorkflowRun[],
   ) {
     if (typeof deps.gitHosts.recentCommitComments !== "function") return;
     const comments = await deps.gitHosts.recentCommitComments(cfg, token, state.commentMark ?? 0);
     if (!comments.length) return;
-    // not state: per-pass locals.
-    const byId = new Map(fetched.map((r) => [r.id, r]));
+    // not state: per-pass locals. `runs` holds the manual Release run read through quietWorkflowRuns too (BOS-2664).
+    const byId = new Map(runs.map((r) => [r.id, r]));
     let hold: number | null = null;
     for (const c of comments) {
       const report = parseFailureReport(c);
@@ -712,9 +731,22 @@ export function mainCiService(
         continue;
       }
       // The watcher's own path judged this run (and opened or joined its ticket): nothing more to add.
-      if (run && (state.judged?.[run.id] ?? 0) >= report.attempt) continue;
+      if ((state.judged?.[report.runId] ?? 0) >= report.attempt) continue;
       const runUrl = `${(p.repoUrl ?? "").replace(/\.git$/, "").replace(/\/+$/, "")}/actions/runs/${report.runId}`;
       const key = keyOf(report.workflow, report.job, report.step);
+      // BOS-4159: a failed Release run is also told to the tickets waiting on a Release press (the ones the run's own pass would tell).
+      const releaseRun = isReleaseWorkflow(report.workflow);
+      const runLabel = run?.runNumber ? `Release run #${run.runNumber}` : `Release run ${report.runId}`;
+      const tellPress = (mainCiTicketId: string) =>
+        releaseRun
+          ? tellPressWaiters(
+              p.companyId,
+              report.runId,
+              [`${runLabel} failed on ${p.defaultBranch}: ${runUrl}`, "", `- Failing step: ${report.job} → ${report.step}`, "```", ...report.lines, "```", "", `The run is gone or too old to list; this is its failure report: ${c.url}`].join("\n"),
+              `${runLabel} failed at ${report.job} → ${report.step} (${runUrl}). Error lines are posted on this ticket.`,
+              new Set([mainCiTicketId]),
+            )
+          : Promise.resolve();
       if (deps.joinFault) await deps.joinFault({ companyId: p.companyId, mainKey: key, url: runUrl, line: `Main's CI failed at ${report.job} → ${report.step}.` }).catch((err: Error) => deps.log?.(`main CI: joining a check fault failed: ${err.message}`));
       const known = state.open[key];
       if (known && (await ticketOpen(known.ticketId))) {
@@ -723,6 +755,7 @@ export function mainCiService(
           const [t] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, known.ticketId));
           if (t) await say(t.companyId, known.ticketId, `Failed again on main: ${runUrl} (${report.job} → ${report.step}). That run is gone, but its failure report on the commit is kept: ${c.url}`);
           await writeState(p.id, state);
+          await tellPress(known.ticketId);
         }
         continue;
       }
@@ -734,7 +767,13 @@ export function mainCiService(
         await writeState(p.id, state);
         continue;
       }
-      const who = await breaker(p.id, p.companyId, c.sha);
+      // BOS-4159: Release and Publish images failures go to the Release Manager (else CEO), never main's newest merger.
+      const who = isReleaseOrPublishWorkflow(report.workflow)
+        ? await (async () => {
+            const ro = await releaseOwner(p.companyId);
+            return { agentId: ro.agentId, ticketTitle: await ticketOfCommit(p.id, c.sha), byCeo: !ro.isReleaseManager, lead: null };
+          })()
+        : await breaker(p.id, p.companyId, c.sha);
       const body = [
         `A GitHub workflow failed on ${p.defaultBranch} in ${p.name}, and left its failure report on the commit (the run itself ${run ? "is still there" : "is gone or too old to list"}).`,
         "",
@@ -766,6 +805,7 @@ export function mainCiService(
       const agentId = who.agentId;
       if (agentId && notify) await tellOnce(`main CI ticket ${t.id}`, () => notify(agentId, { ticketId: t.id, reason: "main CI failed", note: `Main's CI failed at ${report.job} → ${report.step}. ${NEVER_WEAKEN}`, priority: 2 }), deps.log);
       await wakeWatchers(db, deps.notify, "github_main_failed", `${report.job} → ${report.step} on ${p.defaultBranch}, ticket ${t.id}`, { exceptTicketId: t.id }).catch(() => undefined);
+      await tellPress(t.id);
     }
     const newest = comments[comments.length - 1]!.id;
     state.commentMark = hold !== null ? Math.max(hold - 1, state.commentMark ?? 0) : newest;
@@ -1078,7 +1118,6 @@ export function mainCiService(
       // BOS-4159: when a Release run fails and an open ticket is blocked on an owner card for that Release press,
       // post the failing step, its error lines and the run link on that ticket and wake its assignee.
       if (isFailure && isReleaseWorkflow(workflow, run.path) && found.length) {
-        const waiters = await releasePressWaiters(p.companyId);
         const mainCiTicketIds = new Set(found.map((f) => state.open[f.key]?.ticketId).filter((id): id is string => !!id));
         const runLabel = run.runNumber ? `Release run #${run.runNumber}` : `Release run ${run.id}`;
         const stepBlocks = found.map((f) => [
@@ -1087,17 +1126,7 @@ export function mainCiService(
         ].join("\n"));
         const msg = [`${runLabel} failed on ${p.defaultBranch}: ${run.url}`, "", ...stepBlocks].join("\n");
         const stepSummary = found.map((f) => `${f.job} → ${f.step}`).join("; ");
-        for (const wt of waiters) {
-          if (mainCiTicketIds.has(wt.id)) continue;
-          await say(wt.companyId, wt.id, msg);
-          if (wt.assigneeAgentId && deps.notify) {
-            const [assignee] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, wt.assigneeAgentId), isNull(agents.retiredAt)));
-            if (assignee) {
-              const notify = deps.notify;
-              await tellOnce(`release press failed ${run.id} ${wt.id}`, () => notify(assignee.id, { ticketId: wt.id, reason: "main CI failed", note: `${runLabel} failed at ${stepSummary} (${run.url}). Error lines are posted on this ticket.`, priority: 2 }), deps.log);
-            }
-          }
-        }
+        await tellPressWaiters(p.companyId, run.id, msg, `${runLabel} failed at ${stepSummary} (${run.url}). Error lines are posted on this ticket.`, mainCiTicketIds);
       }
       // BOS-2795: the website republish is the "site" job of the Install test workflow (BOS-2787). A workflow can't
       // message Boss Man, so a failed run of that job tells the Release Manager here, once per run attempt (the run is
@@ -1151,7 +1180,7 @@ export function mainCiService(
     // BOS-4154: failures the workflows reported on the commit, for runs the pass above couldn't read (deleted before it ran).
     // Not fatal: the runs read above still count, and the mark stays, so the next pass reads the comments again.
     try {
-      await readFailureReports(p, cfg, token, state, fetched);
+      await readFailureReports(p, cfg, token, state, runs);
     } catch (err) {
       deps.log?.(`main CI: couldn't read the failure reports on ${p.defaultBranch}: ${(err as Error).message}`);
     }

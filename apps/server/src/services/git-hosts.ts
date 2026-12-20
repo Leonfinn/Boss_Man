@@ -942,6 +942,7 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
       if (cfg.kind !== "github") return [];
       const base = `${cfg.apiBase}/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/comments?per_page=100`;
       const get = async (page: number) => {
+        await waitRateLimit(cfg);
         const res = await http(`${base}&page=${page}`, { headers: authHeaders(cfg, token), signal: AbortSignal.timeout(TIMEOUT_MS) });
         const text = await res.text();
         let json: unknown = null;
@@ -950,7 +951,9 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
         } catch {
           json = null;
         }
-        if (!res.ok || !Array.isArray(json)) throw new GitHostError(res.status, `Couldn't read the commit comments: ${messageOf(json, res.status)}`);
+        // optionalProbe: a token without "Contents: Read-only" is refused here every poll; that is not a refused-read alert (BOS-4372).
+        const rl = await recordCall(cfg, token, "read", res, { message: messageOf(json, res.status), optionalProbe: true });
+        if (!res.ok || !Array.isArray(json)) throw new GitHostError(res.status, `Couldn't read the commit comments: ${messageOf(json, res.status)}`, rlErr(rl));
         const last = /<[^>]*[?&]page=(\d+)[^>]*>;\s*rel="last"/.exec(res.headers.get("link") ?? "");
         return { rows: json as Array<Record<string, unknown>>, last: last ? Number(last[1]) : 1 };
       };

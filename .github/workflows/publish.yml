@@ -370,8 +370,11 @@ jobs:
         with:
           ref: ${{ github.sha }}
           sparse-checkout: scripts/ci-failure-report.mjs
+          sparse-checkout-cone-mode: false # a file path, not a folder
           persist-credentials: false
       - name: Post the failing step and its last log lines on the commit (secrets redacted; BOS-4154)
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          # A run started by CI's workflow_run has GITHUB_SHA = main's tip, not the commit whose build failed.
+          REPORT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: node scripts/ci-failure-report.mjs

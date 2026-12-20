@@ -111,6 +111,21 @@ test("a forced failure posts one comment per failed step on the commit, with the
   for (const s of [...SECRETS, env.GITHUB_TOKEN]) assert.ok(!gh.posted[0].includes(s));
 });
 
+test("REPORT_SHA, when set, is the commit commented on, not GITHUB_SHA (a workflow_run run has main's tip there)", async () => {
+  const gh = fakeGithub([{ id: 7, name: "build", conclusion: "failure", steps: [{ name: "Build", conclusion: "failure" }] }], { 7: "##[error]x" });
+  const urls = [];
+  const spy = async (url, init) => {
+    if (init?.method === "POST") urls.push(new URL(url).pathname);
+    return gh.http(url, init);
+  };
+  // The fake only answers a POST to abc123, so a post to def456 is a 404 and the report rejects; what matters is the path.
+  await assert.rejects(report({ ...env, REPORT_SHA: "def456" }, spy), /answered 404/);
+  assert.deepEqual(urls, ["/repos/o/r/commits/def456/comments"]);
+  urls.length = 0;
+  await report(env, spy);
+  assert.deepEqual(urls, ["/repos/o/r/commits/abc123/comments"]);
+});
+
 test("dry run posts nothing", async () => {
   const gh = fakeGithub([{ id: 7, name: "release", conclusion: "failure", steps: [{ name: "Sign", conclusion: "failure" }] }], { 7: "boom\n##[error]bad" });
   const out = [];

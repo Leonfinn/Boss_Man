@@ -1356,6 +1356,87 @@ describe("failure reports left on the commit (BOS-4154)", () => {
     expect(await c.failingTickets()).toHaveLength(1);
   });
 
+  // BOS-4159 routing, for a run deleted before it was read (Release #12): the Release Manager, never main's newest merger.
+  const merger = async (c: Awaited<ReturnType<typeof setup>>) => {
+    await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, title: "Unrelated merge", systemState: "done", assigneeAgentId: c.dev.id, mergeCommit: sha("c") });
+    const [rm] = await c.db.insert(agents).values({ companyId: c.company.id, name: "Brian - Release Manager", role: "worker", agentKind: "claude", template: "release-manager" }).returning();
+    return rm!;
+  };
+
+  it("a deleted Release run's report goes to the Release Manager, not to whoever merged the commit", async () => {
+    ctx = await setup();
+    const c = ctx;
+    const rm = await merger(c);
+    c.gh.runs = green();
+    c.gh.comments = [comment(7)];
+    await c.service.run();
+    const made = await c.failingTickets();
+    expect(made).toHaveLength(1);
+    expect(made[0]!.assigneeAgentId).toBe(rm.id);
+    expect(made[0]!.assigneeAgentId).not.toBe(c.dev.id);
+    expect(made[0]!.body).toContain("Unrelated merge");
+  });
+
+  it("a deleted Publish images run's report goes to the Release Manager too; a deleted CI report still goes to the merger", async () => {
+    ctx = await setup();
+    const c = ctx;
+    const rm = await merger(c);
+    c.gh.runs = green();
+    c.gh.comments = [
+      comment(7, { body: body({ workflow: "Publish images", job: "build", step: "Build and push", runId: 21, attempt: 1 }, ["denied: requested access to the resource is denied"]) }),
+      comment(8, { body: body({ workflow: "CI", job: "test", step: "Run tests", runId: 22, attempt: 1 }, ["FAIL a.test.ts"]) }),
+    ];
+    await c.service.run();
+    const made = await c.failingTickets();
+    expect(made).toHaveLength(2);
+    expect(made.find((t) => t.title.includes("Publish images"))!.assigneeAgentId).toBe(rm.id);
+    expect(made.find((t) => t.title.includes("Run tests"))!.assigneeAgentId).toBe(c.dev.id);
+  });
+
+  it("a deleted Release run's failing step and lines are posted on the ticket waiting on the Release press card, and its assignee is woken", async () => {
+    ctx = await setup();
+    const c = ctx;
+    await merger(c);
+    const [waiter] = await c.db.insert(agents).values({ companyId: c.company.id, name: "Zebedee - Infrastructure Engineer", role: "worker", agentKind: "claude" }).returning();
+    const [pressTicket] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, title: "Urgent: website install fails", systemState: "in_progress", assigneeAgentId: waiter!.id }).returning();
+    await c.decisions.raise({
+      companyId: c.company.id,
+      agentId: waiter!.id,
+      question: "Start Release for 0.1.0-beta.5 on GitHub so install-images.sh is published?",
+      options: ["Done, Release started", "Not now"],
+      recommended: "Done, Release started",
+      blocksTicketId: pressTicket!.id,
+      steps: ["Open https://github.com/leon/site/actions/workflows/release.yml → Run workflow, branch main, version 0.1.0-beta.5"],
+      ownerMustDo: true,
+    });
+    c.gh.runs = green();
+    c.gh.comments = [comment(7)];
+    await c.service.run();
+    const notes = await c.notesOn(pressTicket!.id);
+    expect(notes.some((n) => n.includes("Sign release.json") && n.includes("cosign: error during command execution") && n.includes("actions/runs/12"))).toBe(true);
+    expect(c.woken.some((w) => w.agentId === waiter!.id && w.ticketId === pressTicket!.id)).toBe(true);
+    // The main-CI ticket it opened is not also told.
+    const made = await c.failingTickets();
+    expect(await c.notesOn(made[0]!.id)).not.toContainEqual(expect.stringContaining("failed on main"));
+  });
+
+  it("a manual Release run read through the quiet-workflow path and already judged is not opened a second time from its comment", async () => {
+    ctx = await setup();
+    const c = ctx;
+    c.gh.runs = green();
+    const quiet = run(12, "failure", sha("c"), { event: "workflow_dispatch", name: "Release", path: ".github/workflows/release.yml" });
+    c.gh.quiet = [quiet];
+    c.gh.jobs[12] = [job("release", [["Set up", "success"], ["Sign release.json", "failure"]])];
+    c.gh.log = "cosign: error during command execution";
+    c.gh.comments = [comment(7)];
+    await c.service.run();
+    const made = await c.failingTickets();
+    expect(made).toHaveLength(1);
+    expect(made[0]!.body).toContain("Main was at");
+    // No "failed again" note and no second run link: the watcher judged this run itself.
+    expect((await c.notesOn(made[0]!.id)).filter((n) => n.includes("Failed again on main"))).toEqual([]);
+  });
+
   it("a comment that can't be read doesn't stop the runs being read", async () => {
     ctx = await setup();
     const c = ctx;

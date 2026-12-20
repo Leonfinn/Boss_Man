@@ -125,7 +125,10 @@ const headers = (token) => ({ authorization: `Bearer ${token}`, accept: "applica
 export async function report(env = process.env, http = fetch) {
   const token = env.GITHUB_TOKEN;
   if (!token) throw new Error("GITHUB_TOKEN is not set");
-  const { GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: runId, GITHUB_SHA: sha } = env;
+  const { GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: runId } = env;
+  // REPORT_SHA: a workflow started by workflow_run has GITHUB_SHA = main's tip, not the commit that failed (BOS-4154); GitHub
+  // does not let a step override GITHUB_*, so the workflow passes the failed commit under this name.
+  const sha = env.REPORT_SHA || env.GITHUB_SHA;
   if (!repo || !runId || !sha) throw new Error("GITHUB_REPOSITORY, GITHUB_RUN_ID and GITHUB_SHA must be set");
   const attempt = env.GITHUB_RUN_ATTEMPT ?? "1";
   const dry = env.CI_REPORT_DRY_RUN === "1";
