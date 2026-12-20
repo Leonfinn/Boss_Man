@@ -14,6 +14,8 @@ export const batchSizeOfRun = () => sql<number | null>`(select jsonb_array_lengt
 export const CHECK_MIN_RUNS = 10;
 export const CHECK_SHARE = 0.9;
 
+export type WakeWaitKind = "time-only" | "event";
+
 export type WakeLine = {
   id: string;
   reason: string;
@@ -25,16 +27,46 @@ export type WakeLine = {
   runId: string | null;
   /** BOS-3703: the notes a "ceo batch" wake holds; null for any other wake. */
   batchSize: number | null;
+  /** BOS-4173: for a schedule_check / monitor wake, "time-only" ("check due") or "event" ("event arrived"); null for other wakes and rows before this. */
+  waitKind: WakeWaitKind | null;
+  /** BOS-4173: for a time-only wake, the one-line `outside` reason given when booked; null when none was given or on any other wake. */
+  waitOutside: string | null;
+};
+
+export type WakeLineFilter = {
+  waitKind?: WakeWaitKind;
+  /** BOS-4173: when true, return only time-only wakes that have no outside reason. */
+  missingOutside?: boolean;
 };
 
 /** Wake rows created in [from, to), newest first. */
-export async function wakeLines(db: Db, companyId: string, from: Date, to: Date, limit: number, offset: number): Promise<WakeLine[]> {
+export async function wakeLines(db: Db, companyId: string, from: Date, to: Date, limit: number, offset: number, filter: WakeLineFilter = {}): Promise<WakeLine[]> {
   return db
-    .select({ id: wakes.id, reason: wakes.reason, status: wakes.status, statusReason: wakes.statusReason, agent: agents.name, ticketNumber: tickets.number, createdAt: wakes.createdAt, runId: wakes.runId, batchSize: sql<number | null>`jsonb_array_length(${wakes.batchItems})` })
+    .select({
+      id: wakes.id,
+      reason: wakes.reason,
+      status: wakes.status,
+      statusReason: wakes.statusReason,
+      agent: agents.name,
+      ticketNumber: tickets.number,
+      createdAt: wakes.createdAt,
+      runId: wakes.runId,
+      batchSize: sql<number | null>`jsonb_array_length(${wakes.batchItems})`,
+      waitKind: wakes.waitKind,
+      waitOutside: wakes.waitOutside,
+    })
     .from(wakes)
     .leftJoin(agents, eq(agents.id, wakes.agentId))
     .leftJoin(tickets, eq(tickets.id, wakes.ticketId))
-    .where(and(eq(wakes.companyId, companyId), sql`${wakes.createdAt} >= ${from}`, sql`${wakes.createdAt} < ${to}`))
+    .where(
+      and(
+        eq(wakes.companyId, companyId),
+        sql`${wakes.createdAt} >= ${from}`,
+        sql`${wakes.createdAt} < ${to}`,
+        filter.waitKind ? eq(wakes.waitKind, filter.waitKind) : undefined,
+        filter.missingOutside ? and(eq(wakes.waitKind, "time-only"), sql`nullif(btrim(${wakes.waitOutside}), '') is null`) : undefined,
+      ),
+    )
     .orderBy(desc(wakes.createdAt), desc(wakes.id))
     .limit(limit)
     .offset(offset);

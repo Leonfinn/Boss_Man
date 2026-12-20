@@ -2267,7 +2267,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       // Waiting on a queued or running check: its result wakes the agent (BOS-1479), so a resume now only finds a check still in line.
       const [liveCheck] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, ticket.id), eq(checkJobs.kind, "pre_review"), inArray(checkJobs.state, ["queued", "running"]))).limit(1);
       if (liveCheck) continue;
-      if (ticket.monitorAt) await db.update(tickets).set({ monitorAt: null, monitorNote: null }).where(and(eq(tickets.id, ticket.id), eq(tickets.monitorNote, CARRY_ON_NOTE)));
+      if (ticket.monitorAt) await db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorOutside: null }).where(and(eq(tickets.id, ticket.id), eq(tickets.monitorNote, CARRY_ON_NOTE)));
       await opts.wake({
         agentId: run.agentId!,
         ticketId: ticket.id,
