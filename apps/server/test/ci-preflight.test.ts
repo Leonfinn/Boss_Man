@@ -4,7 +4,8 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import type { MergeResult, WorkspaceDiff } from "@boss-man/shared";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkJobs, checkResults, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
+import { formatBudgetClock, githubWriteLimiter, publishCiBranch } from "../src/services/github-write-limiter.js";
+import { activity, agents, checkJobs, checkResults, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
 import { CHECK_QUEUE_MODE_KEY } from "../src/services/check-queue.js";
 import { checkRequestService } from "../src/services/check-request.js";
 import { SUPERSEDED_DETAIL, ciPreflightService, readsWorkflows } from "../src/services/ci-preflight.js";
@@ -13,6 +14,8 @@ import { CI_IMAGES_PATHS, touchesGithubOnlyJobs } from "../src/services/ci-publi
 const shared = openPglite();
 afterAll(async () => (await shared).close());
 
+// BOS-4423: every pre-flight push is handed a cancel signal and a budget-wait callback.
+const PUSH = expect.objectContaining({ signal: expect.any(AbortSignal), onWait: expect.any(Function) });
 const FAST = { pollMs: 5, graceMs: 50, ceilingMs: 2000, retryMs: 1 };
 const cfg = { kind: "github" as const, apiBase: "https://api.example.com", owner: "example-org", repo: "example-repo" };
 // `wf` is an image-path change (runs early). A workflow edit is never pushed before review (security review F1): see below.
@@ -71,7 +74,7 @@ describe("GitHub CI before review (BOS-1664)", () => {
     const msg = await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
     expect(msg).toMatch(/GitHub's own CI jobs run on it/);
     await settled(s);
-    expect(s.publish).toHaveBeenCalledWith("mergecommit1");
+    expect(s.publish).toHaveBeenCalledWith("mergecommit1", undefined, PUSH);
     expect(s.wakes[0]).toMatchObject({ reason: "check_result" });
     expect(s.wakes[0]!.note).toMatch(/passed/);
     const rows = await s.db.select().from(checkResults).where(eq(checkResults.ticketId, s.ticket));
@@ -90,7 +93,7 @@ describe("GitHub CI before review (BOS-1664)", () => {
     const svc2 = ciPreflightService(s.db, { hosts: { ciStatus: async () => ({ state: "passed", waiting: [], failed: [] }), failures: async () => [] } as never, timing: FAST, wake: (_a, w) => void s.wakes.push(w), context: async () => ({ target: { cfg, token: "x" }, prepare: async () => ({ status: "prepared", commit: "mergecommit1", tree: "t", targetSha: "mainhead1" }), publish: s.publish, unpublish: s.unpublish }) });
     await svc2.onQuickEnded(job!);
     await settled(s);
-    expect(s.publish).toHaveBeenCalledWith("mergecommit1");
+    expect(s.publish).toHaveBeenCalledWith("mergecommit1", undefined, PUSH);
     expect(s.wakes[0]!.note).toMatch(/passed/);
   });
 
@@ -102,7 +105,7 @@ describe("GitHub CI before review (BOS-1664)", () => {
     const msg = await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
     expect(msg).not.toMatch(/only after your quick check passes/);
     await settled(s);
-    expect(s.publish).toHaveBeenCalledWith("mergecommit1");
+    expect(s.publish).toHaveBeenCalledWith("mergecommit1", undefined, PUSH);
   });
 
   it("BOS-2284: a run that waits is released by a reused pass on its tree (the sweep finds it, no job of its own)", async () => {
@@ -115,7 +118,7 @@ describe("GitHub CI before review (BOS-1664)", () => {
     const svc2 = ciPreflightService(s.db, { hosts: { ciStatus: async () => ({ state: "passed", waiting: [], failed: [] }), failures: async () => [] } as never, timing: FAST, wake: (_a, w) => void s.wakes.push(w), context: async () => ({ target: { cfg, token: "x" }, prepare: async () => ({ status: "prepared", commit: "mergecommit1", tree: "t", targetSha: "mainhead1" }), publish: s.publish, unpublish: s.unpublish }) });
     await svc2.recover();
     await settled(s);
-    expect(s.publish).toHaveBeenCalledWith("mergecommit1");
+    expect(s.publish).toHaveBeenCalledWith("mergecommit1", undefined, PUSH);
   });
 
   it("BOS-2284: a failed quick check means GitHub's run is never started, and the ticket says why (once)", async () => {
@@ -150,7 +153,7 @@ describe("GitHub CI before review (BOS-1664)", () => {
       const [full] = await s.db.insert(checkJobs).values({ companyId: s.co, projectId: t!.projectId, ticketId: s.ticket, kind: "pre_review", scope: "full", commit: timedOut.commit, tree: timedOut.tree, state: "passed" }).returning();
       await fresh(s).onQuickEnded(full!);
       await settled(s);
-      expect(s.publish).toHaveBeenCalledWith("mergecommit1");
+      expect(s.publish).toHaveBeenCalledWith("mergecommit1", undefined, PUSH);
       expect(s.wakes[0]!.note).toMatch(/passed/);
     });
 
@@ -160,7 +163,7 @@ describe("GitHub CI before review (BOS-1664)", () => {
       await s.db.update(checkJobs).set({ state: "passed" }).where(eq(checkJobs.id, timedOut.id));
       await fresh(s).recover();
       await settled(s);
-      expect(s.publish).toHaveBeenCalledWith("mergecommit1");
+      expect(s.publish).toHaveBeenCalledWith("mergecommit1", undefined, PUSH);
     });
 
     it("asking again on the skipped commit waits afresh (hold and move to review read waiting), then a quick pass starts the run", async () => {
@@ -174,7 +177,7 @@ describe("GitHub CI before review (BOS-1664)", () => {
       expect(again).toBeDefined();
       await svc.onQuickEnded(again!);
       await settled(s);
-      expect(s.publish).toHaveBeenCalledWith("mergecommit1");
+      expect(s.publish).toHaveBeenCalledWith("mergecommit1", undefined, PUSH);
     });
 
     it("with no pass yet, a second check ending badly records no second skip", async () => {
@@ -233,7 +236,7 @@ describe("GitHub CI before review (BOS-1664)", () => {
     const msg = await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
     expect(msg).toMatch(/main's workflow files, not yours/);
     await settled(s);
-    expect(s.publish).toHaveBeenCalledWith("mergecommit1", true);
+    expect(s.publish).toHaveBeenCalledWith("mergecommit1", true, PUSH);
     expect(s.wakes[0]!.note).toMatch(/passed/);
     expect(await s.svc.reviewRefusal(s.co, s.ticket)).toBeNull();
     // Before the run ends on a new head the move to review is held.
@@ -299,7 +302,7 @@ describe("GitHub CI before review (BOS-1664)", () => {
     feature = true;
     await svc2.recover();
     await settled(s);
-    expect(s.publish).toHaveBeenCalledWith("mergecommit1", true);
+    expect(s.publish).toHaveBeenCalledWith("mergecommit1", true, PUSH);
     // The database is shared by every test here: a closed ticket is no longer swept by the other tests' recover().
     await s.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, s.ticket));
   });
@@ -580,6 +583,77 @@ describe("BOS-3873: a run replaced by a newer push on the same branch never move
     await settled(s);
     expect(s.wakes[0]!.note).toMatch(/passed/);
     expect(await neu.svc.holdState(s.ticket, "headcommit1")).toEqual({ state: "passed" });
+  });
+});
+
+// BOS-4423: the pre-flight push goes through the hourly GitHub write limiter (BOS-4241). Over the cap it waits: the ticket says so,
+// and a run that is replaced (or released) while it waits is dropped from the queue without pushing or spending a slot.
+describe("BOS-4423: a pre-flight push waiting for GitHub write budget", () => {
+  const rig = async () => {
+    const s = await setup({ files: [wf] });
+    const [t] = await s.db.select().from(tickets).where(eq(tickets.id, s.ticket));
+    // A pinned clock, so "the next slot" is exactly one hour after the one write that already used the cap.
+    const t0 = Date.now();
+    const limiter = githubWriteLimiter({ defaultCap: 1, now: () => t0, setTimer: () => 0, clearTimer: () => undefined });
+    await limiter.run({ kind: "push", token: "GIT_CI_TOKEN", companyId: s.co }, async () => "used");
+    const sent: string[] = [];
+    const send = async (build: (id: string) => { commit?: string }): Promise<MergeResult> => {
+      const req = build("req-1");
+      sent.push(req.commit ?? "");
+      return { status: "published", branch: `bossman-ci/${s.ticket}`, commit: req.commit ?? "", hasWorkflows: true };
+    };
+    const hosts = { ciStatus: async () => ({ state: "none" as const, waiting: [], failed: [] }), failures: async () => [] };
+    const preflight = ciPreflightService(s.db, {
+      hosts: hosts as never,
+      timing: FAST,
+      wake: (_a, w) => void s.wakes.push(w),
+      context: async () => ({
+        target: { cfg, token: "x" },
+        prepare: async (): Promise<MergeResult> => ({ status: "prepared", commit: "mergecommit1", tree: "mergetree1", targetSha: "mainhead1" }),
+        publish: (commit, _needsMain, push) => publishCiBranch(limiter, { token: "GIT_CI_TOKEN", companyId: s.co, projectId: t!.projectId, ...(push?.signal ? { signal: push.signal } : {}), ...(push?.onWait ? { onWait: push.onWait } : {}) }, send as never, { projectId: t!.projectId, ticketId: s.ticket, target: "main", commit }),
+        unpublish: async () => ({ status: "unpublished" }),
+      }),
+    });
+    const activityLines = async () => (await s.db.select().from(activity).where(eq(activity.ticketId, s.ticket))).map((r) => r.summary);
+    const results = async () => s.db.select().from(checkResults).where(and(eq(checkResults.ticketId, s.ticket), eq(checkResults.kind, "ci_preflight")));
+    return { s, t: t!, t0, limiter, sent, preflight, activityLines, results };
+  };
+
+  it("says on the ticket that it is waiting for GitHub budget, with the next slot; releasing the ticket drops it without pushing", async () => {
+    const r = await rig();
+    await r.preflight.start(r.t, r.s.agent, r.s.d);
+    const words = `waiting for GitHub budget, next slot at ${formatBudgetClock(r.t0 + 3_600_000)} UTC`;
+    await vi.waitFor(async () => expect((await r.activityLines()).some((l) => l.includes(words))).toBe(true), { timeout: 5000 });
+    expect(r.limiter.stats24h().queued).toBe(1);
+    expect(r.sent).toEqual([]);
+    // Released (the project's GitHub CI setting moved away): the queued push is cancelled at once.
+    expect(await r.preflight.releaseProject(r.t.projectId, "GitHub CI turned off for the project")).toEqual([r.s.ticket]);
+    await vi.waitFor(async () => expect((await r.activityLines()).some((l) => /cancelled while it waited for GitHub budget/.test(l))).toBe(true), { timeout: 5000 });
+    expect(r.limiter.stats24h().queued).toBe(0);
+    expect(r.limiter.stats24h().total).toBe(1);
+    expect(r.sent).toEqual([]);
+    expect(await r.results()).toEqual([]);
+    expect(r.s.wakes).toEqual([]);
+  });
+
+  it("a newer run for the same ticket aborts the older push still waiting: it never pushes, spends no slot, and keeps no result", async () => {
+    const r = await rig();
+    await r.preflight.start(r.t, r.s.agent, r.s.d);
+    await vi.waitFor(() => expect(r.limiter.stats24h().queued).toBe(1), { timeout: 5000 });
+    // A new commit: its quick check passed, so its GitHub run starts and replaces the older one.
+    await r.s.db.insert(checkJobs).values({ companyId: r.s.co, projectId: r.t.projectId, ticketId: r.s.ticket, kind: "pre_review", scope: "quick", commit: "headcommit2", tree: "tree-headcommit2", state: "passed" });
+    const newer = diff([wf], "headcommit2");
+    await r.preflight.start(r.t, r.s.agent, newer);
+    await vi.waitFor(async () => expect((await r.activityLines()).some((l) => /push for commit headcom\w* was cancelled while it waited for GitHub budget \(a newer run for commit headcomm\w* replaced it\)/.test(l))).toBe(true), { timeout: 5000 });
+    // Only the newer run's push is left in the queue (the older one left it when it was aborted), and nothing was sent.
+    await vi.waitFor(() => expect(r.limiter.stats24h().queued).toBe(1), { timeout: 5000 });
+    expect(r.limiter.stats24h().total).toBe(1);
+    expect(r.sent).toEqual([]);
+    expect(await r.results()).toEqual([]);
+    expect(r.s.wakes).toEqual([]);
+    // Clean up: release the newer run's wait too.
+    await r.preflight.releaseProject(r.t.projectId, "test over");
+    await vi.waitFor(() => expect(r.limiter.stats24h().queued).toBe(0), { timeout: 5000 });
   });
 });
 

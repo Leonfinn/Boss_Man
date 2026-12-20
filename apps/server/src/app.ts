@@ -125,7 +125,7 @@ import { setStartHoldCounts } from "./services/agent-wip.js";
 import { mergeJamService } from "./services/merge-jam.js";
 import { checkHoldService } from "./services/check-hold.js";
 import { mainCiService } from "./services/main-ci.js";
-import { githubWriteLimiter, projectCapReader } from "./services/github-write-limiter.js";
+import { companyCapReader, githubWriteLimiter, projectCapReader } from "./services/github-write-limiter.js";
 import { CHANGELOG_PATH, releaseWindowService } from "./services/release-window.js";
 import { secretScanService } from "./services/secret-scan.js";
 import { CEO_EVERY_MS, PRIORITY_WATCH_REASON, priorityWatchService } from "./services/priority-watch.js";
@@ -1441,7 +1441,7 @@ export async function buildApp(opts: AppOptions) {
   });
   // BOS-4241: one hourly write limiter shared by gitHosts (re-runs, cancels, API deletes), the merge gate and pre-flight CI pushes/deletes.
   // Seeded at boot from `github_call_counts` so a deploy or crash does not reset the rolling hourly budget to 0.
-  const githubWrites = githubWriteLimiter({ capForProject: projectCapReader(db), now: opts.now ? () => opts.now!().getTime() : undefined });
+  const githubWrites = githubWriteLimiter({ capForProject: projectCapReader(db), capForCompany: companyCapReader(db), now: opts.now ? () => opts.now!().getTime() : undefined });
   await githubWrites.seedFromDb(db).catch((err) => app.log.warn(`github write limiter boot seed failed: ${String(err)}`));
   app.addHook("onClose", async () => githubWrites.close());
   const gitHosts = gitHostService({ fetch: opts.fetch, onCall: (event) => githubCalls.record(event), rateLimit: githubRateLimit, writeLimiter: githubWrites, now: opts.now });

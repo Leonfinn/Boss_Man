@@ -68,7 +68,7 @@ export function preflightContext(deps: PreflightContextDeps): (t: Ticket) => Pro
     return {
       target: { cfg: { kind: "github" as const, apiBase: p.gitApiBase, owner: repo.owner, repo: repo.repo, companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN" }, token },
       prepare: () => send((requestId) => ({ type: "workspace.merge", requestId, ...where, message: "GitHub CI before review", phase: "prepare" })),
-      publish: async (commit, needsMainWorkflows) => {
+      publish: async (commit, needsMainWorkflows, push) => {
         // Read again at send time: the runner may have reconnected without the feature since the context was built.
         const canSwap = runners.can(runner.id, "ci-publish-main-workflows");
         if (needsMainWorkflows && !canSwap) throw new Error("Not pushed to GitHub: this branch edits workflow files and the runner can't push main's workflow files instead.");
@@ -77,9 +77,10 @@ export function preflightContext(deps: PreflightContextDeps): (t: Ticket) => Pro
         if (!scanList && (await deps.scanListIsSet().catch(() => true))) throw new Error("Not pushed to GitHub: the owner's private-details list couldn't be read, so the scan before the push couldn't run in full. Saving the list again in Settings fixes it.");
         // BOS-2300: the early run always pushes main's workflow files (the branch's are the same unless it edits them), so an
         // edit to a workflow never reaches GitHub before review. Only a runner that says so honours the field.
-        await deps.githubRateLimit?.wait(repoName);
+        // BOS-4423: both waits (GitHub's own rate-limit refusal, then the hourly write budget) end at once when the run's push is cancelled.
+        await deps.githubRateLimit?.wait(repoName, push?.signal ? { signal: push.signal } : undefined);
         try {
-          const res = await publishCiBranch(deps.githubWrites, writeMeta, send, { ...where, commit, ...(scanList ? { scanList: scanList as string } : {}), ...(canSwap ? { mainWorkflows: true } : {}) });
+          const res = await publishCiBranch(deps.githubWrites, { ...writeMeta, ...(push?.signal ? { signal: push.signal } : {}), ...(push?.onWait ? { onWait: push.onWait } : {}) }, send, { ...where, commit, ...(scanList ? { scanList: scanList as string } : {}), ...(canSwap ? { mainWorkflows: true } : {}) });
           if (res.status === "published" && res.hasWorkflows) await count("push", "ok");
           return res;
         } catch (err) {

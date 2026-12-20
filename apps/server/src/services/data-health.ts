@@ -90,7 +90,7 @@ export function dataHealthService(
     /** BOS-3455: what the daily database backups take together, from the backup service's status row (null when it has none). Default: the settings table. */
     backupsBytes?: () => Promise<number | null>;
     /** BOS-4241: the server's GitHub write limiter, for the last 24 hours' write counts per kind and token. */
-    githubWrites?: Pick<GithubWriteLimiter, "stats24h">;
+    githubWrites?: Pick<GithubWriteLimiter, "stats24h"> & Partial<Pick<GithubWriteLimiter, "refreshCaps">>;
     /** BOS-4319: active GitHub rate-limit waits (repositories Boss Man is waiting on until GitHub's named reset time). Default: the settings table. */
     githubRateLimits?: () => Promise<Pick<GithubRateLimitEntry, "repo" | "until" | "tokenName" | "status">[]>;
   } = {},

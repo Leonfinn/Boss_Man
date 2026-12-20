@@ -4,7 +4,7 @@
 // from `github_call_counts` (BOS-4245) so restarts do not reset the hourly budget, and the Server health
 // panel reads the last 24 hours per kind and token from `github_call_counts`.
 import type { MergeResult, RunnerCommand } from "@boss-man/shared";
-import { and, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { githubCallCounts, projects } from "../db/schema.js";
 import { hourBucket } from "./github-calls.js";
@@ -104,6 +104,7 @@ type Bucket = {
   draining: boolean;
   timer: unknown | null;
   lastCap: number;
+  companyId?: string;
 };
 
 type HistoryRow = {
@@ -119,6 +120,11 @@ export type GithubWriteLimiterOptions = {
   defaultCap?: number;
   /** Reads the project's configured hourly cap; null/undefined falls back to defaultCap. */
   capForProject?: (projectId: string) => Promise<number | null | undefined>;
+  /**
+   * BOS-4424: the strictest (lowest) hourly cap any of the company's projects sets; null/undefined when none sets one.
+   * A company's projects share its GitHub token, so its queue is held to this cap whichever project's write is first.
+   */
+  capForCompany?: (companyId: string) => Promise<number | null | undefined>;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -132,6 +138,20 @@ function emptyCounts(): Record<GithubWriteKind, number> {
 export function projectCapReader(db: Db): (projectId: string) => Promise<number | null> {
   return async (projectId: string) => {
     const [row] = await db.select({ cap: projects.githubWritesPerHour }).from(projects).where(eq(projects.id, projectId));
+    return typeof row?.cap === "number" && row.cap > 0 ? row.cap : null;
+  };
+}
+
+/**
+ * BOS-4424: the lowest `projects.github_writes_per_hour` set on any live (not archived) project of the company; null when
+ * no project sets one. A project that leaves it unset has no say, so it does not pull another project's higher cap down.
+ */
+export function companyCapReader(db: Db): (companyId: string) => Promise<number | null> {
+  return async (companyId: string) => {
+    const [row] = await db
+      .select({ cap: sql<number | null>`min(${projects.githubWritesPerHour})::int` })
+      .from(projects)
+      .where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt), gte(projects.githubWritesPerHour, 1)));
     return typeof row?.cap === "number" && row.cap > 0 ? row.cap : null;
   };
 }
@@ -184,9 +204,10 @@ export async function readRecentGithubWriteCounts(db: Db, atMs = Date.now(), win
  */
 export async function readGithubWriteHealth(
   db: Db,
-  opts: { limiter?: Pick<GithubWriteLimiter, "stats24h">; atMs?: number; defaultCap?: number } = {},
+  opts: { limiter?: Pick<GithubWriteLimiter, "stats24h"> & Partial<Pick<GithubWriteLimiter, "refreshCaps">>; atMs?: number; defaultCap?: number } = {},
 ): Promise<GithubWriteHealth> {
   const atMs = opts.atMs ?? Date.now();
+  await opts.limiter?.refreshCaps?.().catch(() => undefined);
   const toHour = hourBucket(new Date(atMs));
   const fromHour = new Date(toHour.getTime() - 23 * HOUR_MS);
   const rows = await db
@@ -292,7 +313,7 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
     const key = bucketKey(token, companyId);
     let b = buckets.get(key);
     if (!b) {
-      b = { token, used: [], queue: [], draining: false, timer: null, lastCap: defaultCap };
+      b = { token, used: [], queue: [], draining: false, timer: null, lastCap: defaultCap, ...(companyId ? { companyId } : {}) };
       buckets.set(key, b);
     }
     return b;
@@ -308,17 +329,26 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
     while (b.used.length && b.used[0]! <= cutoff) b.used.shift();
   };
 
+  const validCap = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 1 ? Math.floor(v) : null);
+
+  /** BOS-4424: the strictest configured cap of the company's projects, else the project's own, else the default. */
+  const resolveBucketCap = async (companyId?: string, projectId?: string): Promise<number> => {
+    const caps: number[] = [];
+    if (companyId && opts.capForCompany) {
+      const c = validCap(await opts.capForCompany(companyId).catch(() => null));
+      if (c !== null) caps.push(c);
+    }
+    if (projectId && opts.capForProject) {
+      const p = validCap(await opts.capForProject(projectId).catch(() => null));
+      if (p !== null) caps.push(p);
+    }
+    return caps.length ? Math.min(...caps) : defaultCap;
+  };
+
   const resolveCap = async (item: QueueItem): Promise<number> => {
-    if (typeof item.cap === "number" && Number.isFinite(item.cap) && item.cap >= 1) {
-      return Math.floor(item.cap);
-    }
-    if (item.projectId && opts.capForProject) {
-      const configured = await opts.capForProject(item.projectId).catch(() => null);
-      if (typeof configured === "number" && Number.isFinite(configured) && configured >= 1) {
-        return Math.floor(configured);
-      }
-    }
-    return defaultCap;
+    const explicit = validCap(item.cap);
+    if (explicit !== null) return explicit;
+    return resolveBucketCap(item.companyId, item.projectId);
   };
 
   const computeSlotTimes = (used: number[], cap: number, count: number): number[] => {
@@ -501,10 +531,24 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
       });
     },
 
+    /**
+     * BOS-4424: re-reads every bucket's cap from the projects' current settings (the strictest one for its company), so the
+     * Health card shows a cap changed in Settings at once instead of the one the last write was held to.
+     */
+    async refreshCaps(): Promise<void> {
+      if (!opts.capForCompany) return;
+      await Promise.all(
+        [...buckets.values()].map(async (b) => {
+          if (!b.companyId) return;
+          b.lastCap = await resolveBucketCap(b.companyId);
+        }),
+      );
+    },
+
     /** Last 24 hours' write counts per kind and token, plus any writes waiting for budget right now. */
     stats24h(at = now()): GithubWriteHealth {
       pruneHistory(at);
-      const tokenMap = new Map<GithubTokenName, { counts: Record<GithubWriteKind, number>; total: number; lastHour: number; cap: number; queued: number; nextSlotAt: number | null }>();
+      const tokenMap = new Map<GithubTokenName, { counts: Record<GithubWriteKind, number>; total: number; lastHour: number; cap: number; capSet?: boolean; queued: number; nextSlotAt: number | null }>();
       const ensure = (token: GithubTokenName) => {
         let entry = tokenMap.get(token);
         if (!entry) {
@@ -523,7 +567,9 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
         if (b.used.length > 0 || b.queue.length > 0 || tokenMap.has(b.token)) {
           const entry = ensure(b.token);
           entry.lastHour += b.used.length;
-          entry.cap = b.lastCap;
+          // BOS-4424: companies share a token name here; the card shows the strictest cap any of them is held to.
+          entry.cap = entry.capSet ? Math.min(entry.cap, b.lastCap) : b.lastCap;
+          entry.capSet = true;
           entry.queued += b.queue.length;
           const headSlot = b.queue[0]?.nextSlotAt ?? null;
           if (headSlot !== null && (entry.nextSlotAt === null || headSlot < entry.nextSlotAt)) {
