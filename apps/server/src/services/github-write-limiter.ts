@@ -139,6 +139,8 @@ type PushBucket = {
   key: string;
   repo: string;
   used: number[];
+  /** BOS-4469: pushes released by the limiter whose `fn()` has not yet settled; counted toward pushCap until completion stamps `used`. */
+  inFlight: number;
   queue: PushQueueItem[];
   timer: unknown | null;
 };
@@ -342,6 +344,7 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
   // shortcut: single-process per-repository 60-second git push window (BOS-4318); lost on restart, harmless because a restart takes longer than a burst and callers re-enqueue on restart.
   const pushBuckets = new Map<string, PushBucket>();
   const history: HistoryRow[] = [];
+  let closed = false;
 
   const bucketKey = (token: GithubTokenName, companyId?: string) => (companyId ? `${companyId}:${token}` : token);
 
@@ -358,7 +361,7 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
   const getPushBucket = (key: string, repo: string): PushBucket => {
     let pb = pushBuckets.get(key);
     if (!pb) {
-      pb = { key, repo, used: [], queue: [], timer: null };
+      pb = { key, repo, used: [], inFlight: 0, queue: [], timer: null };
       pushBuckets.set(key, pb);
     }
     return pb;
@@ -397,15 +400,17 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
     const virtual = [...used];
     for (let r = 0; r < reserved; r++) virtual.push(t);
     const times: number[] = [];
+    let cursor = t;
     for (let i = 0; i < count; i++) {
       let slotAt: number;
       if (virtual.length >= cap) {
         const expireIdx = virtual.length - cap;
-        slotAt = virtual[expireIdx]! + winMs;
+        slotAt = Math.max(cursor, virtual[expireIdx]! + winMs);
         while (virtual.length && virtual[0]! <= slotAt - winMs) virtual.shift();
       } else {
-        slotAt = t;
+        slotAt = cursor;
       }
+      cursor = slotAt;
       virtual.push(slotAt);
       times.push(slotAt);
     }
@@ -452,14 +457,22 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
     scheduleWake(b, times[0]!);
   };
 
+  function finishPush(pb: PushBucket): void {
+    pb.inFlight = Math.max(0, pb.inFlight - 1);
+    const doneAt = now();
+    pb.used.push(doneAt);
+    prunePushUsed(pb, doneAt);
+    if (!closed && pb.queue.length > 0) drainPush(pb);
+  }
+
   function drainPush(pb: PushBucket): void {
     while (pb.queue.length > 0) {
       const t = now();
       prunePushUsed(pb, t);
-      if (pb.used.length < pushCap) {
+      if (pb.used.length + pb.inFlight < pushCap) {
         const head = pb.queue.shift()!;
         if (head.signal && head.onAbort) head.signal.removeEventListener("abort", head.onAbort);
-        pb.used.push(t);
+        pb.inFlight++;
         if (head.waited) {
           const waitedMs = Math.max(0, t - head.queuedAt);
           log(
@@ -469,10 +482,19 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
         head.onRelease?.("run", t);
         Promise.resolve()
           .then(() => head.fn())
-          .then(head.resolve, head.reject);
+          .then(
+            (val) => {
+              finishPush(pb);
+              head.resolve(val);
+            },
+            (err) => {
+              finishPush(pb);
+              head.reject(err);
+            },
+          );
         continue;
       }
-      const times = computeWindowSlotTimes(pb.used, pushCap, pushWindowMs, pb.queue.length);
+      const times = computeWindowSlotTimes(pb.used, pushCap, pushWindowMs, pb.queue.length, pb.inFlight);
       for (let i = 0; i < pb.queue.length; i++) {
         const item = pb.queue[i]!;
         if (!item.waited) {
@@ -790,6 +812,7 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
 
     /** Clears all pending timers (on server shutdown or test teardown). */
     close() {
+      closed = true;
       for (const b of buckets.values()) {
         if (b.timer !== null) {
           clearTimer(b.timer);
