@@ -1,5 +1,5 @@
 {
-  "id": "b06dd272-424a-4a44-92f3-66a3053c51e7",
+  "id": "3b0ee580-a318-48bc-886b-bf150f1ad379",
   "prevId": "4e3c1027-9d27-4cd0-a56f-635fc61d587d",
   "version": "7",
   "dialect": "postgresql",
@@ -165,28 +165,6 @@
           ],
           "isUnique": false,
           "where": "\"activity\".\"kind\" = 'overlap_hold' and \"activity\".\"detail\"->>'remerge' = 'true'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "activity_overlap_hold": {
-          "name": "activity_overlap_hold",
-          "columns": [
-            {
-              "expression": "ticket_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"activity\".\"kind\" = 'overlap_hold'",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -10128,6 +10106,27 @@
             },
             {
               "expression": "seq",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "runner_events_type_time": {
+          "name": "runner_events_type_time",
+          "columns": [
+            {
+              "expression": "type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "occurred_at",
               "isExpression": false,
               "asc": true,
               "nulls": "last"

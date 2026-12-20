@@ -132,25 +132,44 @@ export async function queueNow(db: Db, companyId: string, at?: Date): Promise<{ 
   return { len: servable.length, oldestQueuedAt };
 }
 
+/**
+ * BOS-3992: the oldest queued check's wait in minutes, measured from `floor` (an update hold's end) when that is later than
+ * the check queued, so held time never counts.
+ */
+export function oldestMinFrom(oldestQueuedAt: Date | null, at: Date, floor: Date | null = null): number {
+  if (!oldestQueuedAt) return 0;
+  const start = floor && floor.getTime() > oldestQueuedAt.getTime() ? floor : oldestQueuedAt;
+  return Math.floor((at.getTime() - start.getTime()) / 60_000);
+}
+
 /** One ledger pass's reading: appended and kept (last 6). Returns the readings now stored and the live facts. */
-export async function recordQueueReading(db: Db, companyId: string, at: Date): Promise<{ readings: QueueReading[]; len: number; oldestMin: number }> {
+export async function recordQueueReading(db: Db, companyId: string, at: Date, floor: Date | null = null): Promise<{ readings: QueueReading[]; len: number; oldestMin: number }> {
   const now = await queueNow(db, companyId, at);
   const next = [...(await readings(db, companyId)), { at: at.toISOString(), len: now.len }].slice(-QUEUE_READINGS_KEPT);
   await db.insert(settings).values({ key: QUEUE_READINGS_KEY(companyId), value: next }).onConflictDoUpdate({ target: settings.key, set: { value: next } });
-  return { readings: next, len: now.len, oldestMin: now.oldestQueuedAt ? Math.max(0, Math.floor((at.getTime() - now.oldestQueuedAt.getTime()) / 60_000)) : 0 };
+  return { readings: next, len: now.len, oldestMin: oldestMinFrom(now.oldestQueuedAt, at, floor) };
 }
 
 /** The condition the kind fires on, from the stored readings and the live queue. */
-export async function queueGrowing(db: Db, companyId: string, at: Date): Promise<{ growing: boolean; len: number; oldestMin: number; before: number | null }> {
+export async function queueGrowing(db: Db, companyId: string, at: Date, floor: Date | null = null): Promise<{ growing: boolean; len: number; oldestMin: number; before: number | null }> {
   const stored = await readings(db, companyId);
   const now = await queueNow(db, companyId, at);
-  const oldestMin = now.oldestQueuedAt ? Math.max(0, Math.floor((at.getTime() - now.oldestQueuedAt.getTime()) / 60_000)) : 0;
+  const oldestMin = oldestMinFrom(now.oldestQueuedAt, at, floor);
   return { growing: lengthGrowing(stored) && oldestMin > OLDEST_WAIT_MIN, len: now.len, oldestMin, before: stored.length >= QUEUE_READINGS_KEPT ? stored[stored.length - 1 - QUEUE_PASSES]!.len : null };
 }
 
-/** The closer and the rule's `met`: why the queue is no longer growing, or null while it still is. */
-export async function queueGrowthOverReason(db: Db, companyId: string, at: Date): Promise<string | null> {
-  const g = await queueGrowing(db, companyId, at);
-  if (g.growing) return null;
-  return g.oldestMin <= OLDEST_WAIT_MIN ? `the oldest waiting check has waited ${g.oldestMin} minutes, not over ${OLDEST_WAIT_MIN}` : "the queue is no longer longer than 3 passes ago";
+/**
+ * The closer and the rule's `met`: why an open `queue-growing` fault is over, or null while the overdue backlog stands (BOS-4122).
+ * Keeps `queueGrowing` as the opening trigger while refusing to close on a 3-pass plateau while servable checks still wait over
+ * `OLDEST_WAIT_MIN`; closes only once the servable queue empties or its oldest wait drops to `OLDEST_WAIT_MIN` or below.
+ * BOS-3992: `floor` (an update hold's end) keeps held time from counting, so the deadline re-anchors after a hold.
+ */
+export async function queueGrowthOverReason(db: Db, companyId: string, at: Date, floor: Date | null = null): Promise<string | null> {
+  const g = await queueGrowing(db, companyId, at, floor);
+  if (g.len === 0) return "no servable checks wait in the queue";
+  const oldestMin = Math.max(0, g.oldestMin);
+  if (oldestMin <= OLDEST_WAIT_MIN) {
+    return `the oldest waiting check has waited ${oldestMin} minutes, not over ${OLDEST_WAIT_MIN}`;
+  }
+  return null;
 }
