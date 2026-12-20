@@ -8,7 +8,7 @@ import { closeHold, ensureSystemHold, openHold } from "../src/services/review-ho
 import { HELD_AGENT } from "../src/services/fair-share.js";
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "../src/services/ci-preflight.js";
 import { MERGE_LINE_KIND } from "../src/services/merge-line.js";
-import { CI_RUN_SLOW_MS, judge, OWNER_AFTER_MS, priorityWatchService, QUIET_AFTER_MS, stopped, type Facts } from "../src/services/priority-watch.js";
+import { CEO_EVERY_MS, CI_RUN_SLOW_MS, judge, OWNER_AFTER_MS, priorityWatchService, QUIET_AFTER_MS, stopped, type Facts } from "../src/services/priority-watch.js";
 import { WAKE_CLASS } from "../src/services/wake-classes.js";
 
 const NOW = new Date("2026-11-14T12:00:00Z");
@@ -28,6 +28,8 @@ const facts = (over: Partial<Facts> = {}): Facts => ({
   bookedUntil: null,
   line: null,
   seatsFree: false,
+  taken: null,
+  capacity: null,
   lastRun: null,
   movedBack: null,
   left: null,
@@ -65,11 +67,18 @@ describe("priority watch: what counts as a next step", () => {
   });
 
   it("a cut-off run alarms, quoting the run's outcome", () => {
-    const v = judge(facts({ queuedWakes: 1, lastRun: { id: "r1", outcome: "lost: runner went away", endedAt: ago(2 * MIN) } }), NOW);
+    const check = [{ kind: "pre_review", state: "running", reason: null }];
+    const v = judge(facts({ checkJobs: check, lastRun: { id: "r1", outcome: "lost: runner went away", endedAt: ago(2 * MIN) } }), NOW);
     expect(v.alarms.map((a) => a.cause)).toEqual(["cut_off"]);
     expect(v.alarms[0]!.text).toContain("lost: runner went away");
     // A normal end is not a cut-off.
-    expect(causes(facts({ queuedWakes: 1, lastRun: { id: "r2", outcome: "end_turn", endedAt: ago(2 * MIN) } }))).toEqual([]);
+    expect(causes(facts({ checkJobs: check, lastRun: { id: "r2", outcome: "end_turn", endedAt: ago(2 * MIN) } }))).toEqual([]);
+  });
+
+  it("BOS-4404: a cut-off run whose retry wake is already queued or held is not news (17 Dec: 64 look-only CEO runs)", () => {
+    const lastRun = { id: "r1", outcome: "lost: never started", endedAt: ago(2 * MIN) };
+    expect(causes(facts({ queuedWakes: 1, lastRun }))).toEqual([]);
+    expect(causes(facts({ deferredWakes: ["company at its run limit"], lastRun, lastActiveAt: ago(MIN) }))).toEqual([]);
   });
 
   it("a move backwards and a 'left' event alarm even while something is under way", () => {
@@ -77,10 +86,31 @@ describe("priority watch: what counts as a next step", () => {
     expect(causes(facts({ state: "in_progress", queuedWakes: 1, left: { id: "a2", to: "in_progress" } }))).toEqual(["left_line"]);
   });
 
-  it("waiting for a train seat while a seat is free alarms; with the seats full it does not", () => {
+  it("with no train facts, a place free while the ticket waits falls back to the older words", () => {
+    // BOS-3879: this server has no train for the project (taken/capacity null), so the check-slot reading and older words stand.
     const line = { event: "hold_started", hold: "train", at: ago(8 * MIN) };
     expect(causes(facts({ state: "review", line, seatsFree: true }))).toEqual(["seat_free"]);
+    // BOS-3642: the alarm's own words say "a place in the merge line", never "merge-train seat".
+    const [alarm] = judge(facts({ state: "review", line, seatsFree: true }), NOW).alarms;
+    expect(alarm!.text).toMatch(/for a place in the merge line while a check slot is free$/);
     expect(causes(facts({ state: "review", line, seatsFree: false }))).toEqual([]);
+  });
+
+  // BOS-3879 (Rex's review): the seat alert reads the train's real seated count against its capacity, so a full line alarms
+  // and says how many places it has, a partly full one still alarms and says how many are taken, and neither says "check slot".
+  it("a full line alarms and says every place is taken, from the train's seated count and capacity", () => {
+    const line = { event: "hold_started", hold: "train", at: ago(8 * MIN) };
+    const [alarm] = judge(facts({ state: "review", line, seatsFree: false, taken: 4, capacity: 4 }), NOW).alarms;
+    expect(alarm!.cause).toBe("seat_free");
+    expect(alarm!.text).toMatch(/for a place in the merge line \(all 4 places taken\)/);
+    expect(alarm!.text).not.toMatch(/check slot/);
+  });
+
+  it("a partly full line still alarms and says how many places are taken", () => {
+    const line = { event: "hold_started", hold: "train", at: ago(8 * MIN) };
+    const [alarm] = judge(facts({ state: "review", line, seatsFree: true, taken: 2, capacity: 4 }), NOW).alarms;
+    expect(alarm!.cause).toBe("seat_free");
+    expect(alarm!.text).toMatch(/\(2 of 4 places taken\)/);
   });
 
   it("registers its wake as one that is never dropped", () => {
@@ -207,7 +237,7 @@ afterEach(async () => {
   ctx = undefined;
 });
 
-async function setup() {
+async function setup(opts: { batched?: boolean } = {}) {
   const { db, close } = await openPglite();
   let offset = 0;
   const clock = () => new Date(NOW.getTime() + offset);
@@ -224,12 +254,15 @@ async function setup() {
   // BOS-2632: how many of the next CEO wakes / owner notifications fail (a throw, then a null), and what was logged.
   const fail = { ceo: 0, owner: 0 };
   const logs: string[] = [];
+  const assigneeWoken: Array<{ agentId: string; ticketId: string; note: string }> = [];
   const watch = priorityWatchService(db, {
     tellCeo: async ({ ticketId, note }) => {
       if (fail.ceo > 0 && fail.ceo--) throw new Error("wake insert failed");
       return { id: String(told.push({ ticketId, note })) };
     },
     log: (m) => logs.push(m),
+    // BOS-4404: the app's wiring, assignee first and one CEO wake per CEO_EVERY_MS.
+    ...(opts.batched ? { ceoEveryMs: CEO_EVERY_MS, wakeAssignee: async ({ agentId, ticketId, note }: { agentId: string; ticketId: string; note: string }) => ({ id: String(assigneeWoken.push({ agentId, ticketId, note })) }) } : {}),
     notify: async (input) => {
       if (fail.owner > 0 && fail.owner--) return null;
       const row = await built.notes.notify(input);
@@ -238,8 +271,80 @@ async function setup() {
     },
     now: clock,
   });
-  return { ...built, db, close, company, ticket, watch, told, sent, fail, logs, advance: (ms: number) => (offset += ms), clock };
+  return { ...built, db, close, company, ticket, watch, told, sent, fail, logs, assigneeWoken, advance: (ms: number) => (offset += ms), clock };
 }
+
+describe("priority watch: assignee first, one CEO wake per 30 minutes (BOS-4404)", () => {
+  const urgentQuiet = async (c: NonNullable<typeof ctx>, title: string, assigneeAgentId: string | null = null) => {
+    const t = await c.ticket(title);
+    await c.db.update(tickets).set({ urgent: true, systemState: "in_progress", assigneeAgentId, lastActivityAt: ago(10 * MIN) }).where(eq(tickets.id, t.id));
+    return t;
+  };
+
+  it("'nothing under way' wakes the assignee in code; the CEO hears only if that leads nowhere 15 minutes on", async () => {
+    ctx = await setup({ batched: true });
+    const c = ctx;
+    const [zippy] = await c.db.insert(agents).values({ companyId: c.company.id, name: "Zippy", role: "worker", agentKind: "claude" } as never).returning();
+    const t = await urgentQuiet(c, "Docker check worker", zippy!.id);
+    expect(await c.watch.run(true)).toMatchObject({ told: 0 });
+    expect(c.assigneeWoken).toHaveLength(1);
+    expect(c.assigneeWoken[0]).toMatchObject({ agentId: zippy!.id, ticketId: t.id });
+    // Inside the 15 minutes: no CEO wake and no second assignee wake.
+    c.advance(10 * MIN);
+    expect(await c.watch.run(true)).toMatchObject({ told: 0 });
+    expect(c.assigneeWoken).toHaveLength(1);
+    // Past them, still nothing under way: the CEO is told once.
+    c.advance(6 * MIN);
+    expect(await c.watch.run(true)).toMatchObject({ told: 1 });
+    expect(c.told[0]!.note).toContain("nothing is under way");
+    expect(c.assigneeWoken).toHaveLength(1);
+  });
+
+  it("a ticket with no assignee tells the CEO at once", async () => {
+    ctx = await setup({ batched: true });
+    await urgentQuiet(ctx, "Unassigned");
+    expect(await ctx.watch.run(true)).toMatchObject({ told: 1 });
+    expect(ctx.assigneeWoken).toHaveLength(0);
+  });
+
+  it("alarms on several tickets in one pass go in one CEO wake, and a new alarm within 30 minutes waits for the next window", async () => {
+    ctx = await setup({ batched: true });
+    const c = ctx;
+    const a = await urgentQuiet(c, "First");
+    const b = await urgentQuiet(c, "Second");
+    expect(await c.watch.run(true)).toMatchObject({ told: 2 });
+    expect(c.told).toHaveLength(1);
+    expect(c.told[0]!.note).toContain("2 urgent tickets");
+    expect(c.told[0]!.note).toContain('"First"');
+    expect(c.told[0]!.note).toContain('"Second"');
+    // A third ticket stops 10 minutes later: held back, not a new CEO wake.
+    c.advance(10 * MIN);
+    await urgentQuiet(c, "Third");
+    await c.db.update(tickets).set({ lastActivityAt: new Date(c.clock().getTime() - 10 * MIN) }).where(eq(tickets.id, a.id));
+    expect(await c.watch.run(true)).toMatchObject({ told: 0 });
+    expect(c.told).toHaveLength(1);
+    // Once the 30 minutes are up it goes, alone (the first two were already told).
+    c.advance(21 * MIN);
+    expect(await c.watch.run(true)).toMatchObject({ told: 1 });
+    expect(c.told).toHaveLength(2);
+    expect(c.told[1]!.note).toContain('"Third"');
+    expect(c.told[1]!.note).not.toContain('"Second"');
+    void b;
+  });
+
+  it("the CEO's 64 look-only wakes of 17 Dec: a cut-off run whose retry is queued wakes nobody", async () => {
+    ctx = await setup({ batched: true });
+    const c = ctx;
+    const t = await c.ticket("Owner chat retry");
+    await c.db.update(tickets).set({ urgent: true, systemState: "in_progress", lastActivityAt: ago(MIN) }).where(eq(tickets.id, t.id));
+    const [ceo] = await c.db.select({ id: agents.id }).from(agents).where(eq(agents.role, "ceo"));
+    await c.db.insert(runs).values({ companyId: c.company.id, agentId: ceo!.id, ticketId: t.id, startedAt: ago(5 * MIN), endedAt: ago(MIN), outcome: "lost: never started" } as never);
+    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: ceo!.id, ticketId: t.id, reason: "retry", status: "queued" } as never);
+    expect(await c.watch.run(true)).toMatchObject({ told: 0 });
+    expect(c.told).toHaveLength(0);
+    expect(c.assigneeWoken).toHaveLength(0);
+  });
+});
 
 describe("priority watch: the sweep", () => {
   it("BOS-2632: a CEO wake or owner notification that fails is logged and sent on the next pass, then never again", async () => {

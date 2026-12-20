@@ -1,0 +1,173 @@
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterAll, describe, expect, it } from "vitest";
+import { SourceCard } from "../src/pages/Funding";
+import type { FundingStatus } from "../src/api";
+
+// BOS-3540: a rendering check of the small print the funding card adds when OpenCode runs read low. OpenCode 1.x records
+// only the last model call's tokens, so those runs (tokens and, for a tokens-priced source, cost) were counted from part of
+// what they used. The card says so, once, from the first such run, and that those runs can't be corrected; when the runner
+// moves to OpenCode 2.x the readings stop and the line goes. This renders the real SourceCard with the real styles.css in a
+// headless browser at the owner's two devices (Safari 1550 wide, the Brave foldable 1667x724) and a 390 px phone, and
+// checks geometry, not class names: the line sits inside the card, wraps rather than running off it, and the card never
+// scrolls sideways. With no low run the line is absent.
+//
+// Skipped, not failed, where no browser is installed (CI's web-browser job fails on a skip).
+
+const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+
+type Page = {
+  setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;
+  evaluate: <T, A>(fn: (arg: A) => T, arg?: A) => Promise<T>;
+  screenshot: (opts: { path: string; fullPage?: boolean }) => Promise<unknown>;
+  close: () => Promise<void>;
+};
+type Browser = {
+  newPage: (opts?: { viewport?: { width: number; height: number }; deviceScaleFactor?: number; hasTouch?: boolean; isMobile?: boolean }) => Promise<Page>;
+  close: () => Promise<void>;
+};
+
+/**
+ * A Chromium browser, or a WebKit one for `engine: "webkit"`. WebKit is the engine Safari runs the page in (the website
+ * rules ask for both at laptop and phone size). Both are skipped, not failed, where the engine isn't installed.
+ */
+async function launch(engine: "chromium" | "webkit" = "chromium"): Promise<Browser | null> {
+  let pw: { chromium: { launch: (opts?: { executablePath?: string }) => Promise<Browser> }; webkit: { launch: () => Promise<Browser> } };
+  try {
+    pw = createRequire(import.meta.url)("playwright");
+  } catch {
+    return null;
+  }
+  if (engine === "webkit") {
+    try {
+      return await pw.webkit.launch();
+    } catch {
+      return null;
+    }
+  }
+  for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
+    try {
+      return await pw.chromium.launch(executablePath ? { executablePath } : {});
+    } catch {
+      // try the next one
+    }
+  }
+  return null;
+}
+
+const browser = await launch("chromium");
+const webkit = await launch("webkit");
+afterAll(async () => {
+  await browser?.close();
+  await webkit?.close();
+});
+
+const scratch = process.env.BOSSMAN_SCRATCH;
+const shotPath = async (name: string) => (scratch ? (await import("node:path")).join(scratch, `funding-incomplete-${name}.png`) : null);
+
+const day = (d: string, runs: number) => ({
+  day: d,
+  runs,
+  tokens: { total: 1_500_000, input: 1_300_000, output: 200_000, cacheRead: 0, cacheWrite: 0 },
+  inputTokens: 1_300_000,
+  outputTokens: 200_000,
+  costMicros: 500_000,
+});
+
+const base = {
+  credit: null,
+  quota: [],
+  windowsSeen: [],
+  forecasts: {},
+  providerQuota: null,
+  totalSpentMicros: 8_900_000,
+  coverage: "boss_man_runs_only",
+  timeZone: "UTC",
+  unpricedRuns: { runs: 0, models: [], tokens: 0 },
+  daily: ["2026-11-28", "2026-11-29", "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"].map((d, i) => day(d, i + 1)),
+  byCompany: [],
+} as const;
+
+// The live shape: a 7-day Ollama card whose OpenCode runs on this 1.x runner started reading low on 1 Dec.
+const incomplete: FundingStatus = {
+  ...base,
+  source: { id: "s1", name: "Ollama", kind: "subscription", provider: "ollama" },
+  incompleteSince: "2026-12-01T08:00:00.000Z",
+} as unknown as FundingStatus;
+
+// A 2.x runner counts every call: no line at all.
+const complete: FundingStatus = {
+  ...base,
+  source: { id: "s1", name: "Ollama", kind: "subscription", provider: "ollama" },
+  incompleteSince: null,
+} as unknown as FundingStatus;
+
+const page = (s: FundingStatus) =>
+  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main style="max-width:1160px;margin:0 auto;padding:16px"><div data-card>${renderToStaticMarkup(<SourceCard s={s} />)}</div></main></body></html>`;
+
+// Reads: the low-run line's text and where it sits, and any sideways scroll of the card.
+const read = () => {
+  const card = document.querySelector("[data-card] section.source-card") as HTMLElement;
+  const cardBox = card.getBoundingClientRect();
+  const line = [...card.querySelectorAll("span")].find((s) => (s.textContent ?? "").includes("read low")) as HTMLElement | null;
+  const r = line?.getBoundingClientRect();
+  return {
+    text: card.innerText,
+    lineText: line?.textContent ?? null,
+    lineVisible: !!line && !!r && r.width > 0 && r.height > 0,
+    inside: !!r && r.left >= cardBox.left - 0.5 && r.right <= cardBox.right + 0.5,
+    height: r?.height ?? 0,
+    overflow: card.scrollWidth - card.clientWidth,
+  };
+};
+
+const devices = [
+  { name: "safari-1550", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 },
+  { name: "brave-foldable-1667x724", viewport: { width: 1667, height: 724 }, deviceScaleFactor: 3, hasTouch: true },
+  { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
+];
+
+// Chrome and Safari's engine (WebKit), each at the owner's laptop widths and a 390 px phone. Screenshots are named by
+// engine, so the before/after shots attached to the ticket are told apart.
+const engines: Array<{ name: "chrome" | "webkit"; browser: Browser | null }> = [
+  { name: "chrome", browser },
+  { name: "webkit", browser: webkit },
+];
+
+for (const { name: engine, browser: b } of engines) {
+  describe.skipIf(!b)(`funding card's low-run small print in ${engine} (BOS-3540)`, () => {
+    for (const d of devices) {
+      it(`${d.name}: OpenCode runs on a 1.x runner say they read low, inside the card, never off its edge`, async () => {
+        const p = await b!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+        try {
+          await p.setContent(page(incomplete), { waitUntil: "load" });
+          const got = await p.evaluate(read);
+          expect(got.lineText).toContain("read low");
+          expect(got.lineText).toMatch(/can't be corrected/);
+          expect(got.lineVisible).toBe(true);
+          expect(got.inside).toBe(true);
+          expect(got.height).toBeGreaterThan(0);
+          expect(got.overflow).toBeLessThanOrEqual(1);
+          const path = await shotPath(`${engine}-${d.name}`);
+          if (path) await p.screenshot({ path, fullPage: true });
+        } finally {
+          await p.close();
+        }
+      });
+
+      it(`${d.name}: on a 2.x runner the card says nothing about reading low`, async () => {
+        const p = await b!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+        try {
+          await p.setContent(page(complete), { waitUntil: "load" });
+          const got = await p.evaluate(read);
+          expect(got.lineText).toBeNull();
+          expect(got.text).not.toContain("read low");
+          expect(got.overflow).toBeLessThanOrEqual(1);
+        } finally {
+          await p.close();
+        }
+      });
+    }
+  });
+}

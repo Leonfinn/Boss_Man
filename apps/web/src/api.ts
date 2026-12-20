@@ -11,6 +11,10 @@ export class ApiError extends Error {
     message: string,
     /** Which field a save conflict is about (BOS-905): title, body or acceptanceCriteria. */
     readonly field?: string,
+    /** True when the server sent its own sentence (a `message`), not only a code. */
+    readonly sentByServer = false,
+    /** The server's short code, when it sent one. */
+    readonly code?: string,
   ) {
     super(message);
   }
@@ -23,6 +27,7 @@ const PLAIN_ERROR_CODES: Record<string, string> = {
   unknown_reference: "Something this refers to has been removed. Reload and try again.",
   constraint_violated: "That change clashes with existing data, so it wasn't saved.",
   internal_error: "Something went wrong on the server. Try again; if it keeps happening, tell the CEO.",
+  already_set_up: "This Boss Man already has an owner account. Sign in instead.",
 };
 
 /** What a failed request means in plain words, for when the server sent no message of its own. */
@@ -32,6 +37,10 @@ export function plainStatus(status: number, error?: unknown): string {
   if (status === 401) return "You have been signed out. Sign in again, then repeat that.";
   const plain = typeof error === "string" && Object.hasOwn(PLAIN_ERROR_CODES, error) ? PLAIN_ERROR_CODES[error] : undefined;
   if (plain) return plain;
+  // A code we have no words for: say so in a sentence and keep the code only as a reference at the end.
+  if (typeof error === "string" && /^[a-z][a-z0-9_]*$/.test(error)) {
+    return `Something went wrong (code ${status}). Nothing needs doing from you; try again, and tell the CEO if it keeps happening. Reference: ${error}.`;
+  }
   return typeof error === "string" && error ? error : `Something went wrong (code ${status}). Nothing needs doing from you; try again, and tell the CEO if it keeps happening.`;
 }
 
@@ -107,7 +116,7 @@ async function sendOnce<T>(path: string, init: { method?: string; body?: unknown
   if (!res.ok) {
     // A rejected secret lists what's wrong with it; other errors carry a message.
     const problems = Array.isArray(data.problems) ? (data.problems as string[]).join(" ") : null;
-    const failed = new ApiError(res.status, problems ?? String(data.message ?? plainStatus(res.status, data.error)), typeof data.field === "string" ? data.field : undefined);
+    const failed = new ApiError(res.status, problems ?? String(data.message ?? plainStatus(res.status, data.error)), typeof data.field === "string" ? data.field : undefined, problems !== null || typeof data.message === "string", typeof data.error === "string" ? data.error : undefined);
     reportFailure(failed);
     throw failed;
   }
@@ -117,7 +126,7 @@ async function sendOnce<T>(path: string, init: { method?: string; body?: unknown
 // ---------- Shapes the screens use ----------
 
 export type Agent = { id: string; companyId: string; name: string; role: "ceo" | "manager" | "worker"; agentKind: string; model: string | null; fundingSourceId: string | null; paused: boolean; starred: boolean; duty: string | null; title?: string | null; template?: string | null; avatarAt?: string | null };
-export type Company = { id: string; name: string; mission: string | null; paused: boolean; purpose?: "code" | "documents" | "homelab" | "media" | null; purposeToggles?: Record<string, boolean | string[]> | null; goalCheckDays?: number; nudgesPerHour?: number; adviceTimeoutMinutes?: number; maxRunMinutes?: number | null; standingRules?: string | null; standingRulesBy?: string | null; standingRulesAt?: string | null; permissionJudge?: "off" | "watch" | "advise" | "act"; autoTempCleanup?: boolean; fenceMode?: "off" | "watch" | "enforce"; fenceModeChosenAt?: string | null; diskCapBytes?: number | null; holdStartsMergesWaiting?: number | null; holdStartsQuickChecksQueued?: number | null; holdStartsOwnerWaiting?: number | null; ticketPrefix?: string | null; nextTicketNumber?: number; agents: Agent[]; projects?: { id: string; name: string; starred: boolean }[] };
+export type Company = { id: string; name: string; mission: string | null; paused: boolean; purpose?: "code" | "documents" | "homelab" | "media" | null; purposeToggles?: Record<string, boolean | string[]> | null; mergeTrainOn?: boolean | null; goalCheckDays?: number; nudgesPerHour?: number; adviceTimeoutMinutes?: number; maxRunMinutes?: number | null; standingRules?: string | null; standingRulesBy?: string | null; standingRulesAt?: string | null; permissionJudge?: "off" | "watch" | "advise" | "act"; autoTempCleanup?: boolean; fenceMode?: "off" | "watch" | "enforce"; fenceModeChosenAt?: string | null; diskCapBytes?: number | null; holdStartsMergesWaiting?: number | null; holdStartsQuickChecksQueued?: number | null; holdStartsOwnerWaiting?: number | null; ticketPrefix?: string | null; nextTicketNumber?: number; agents: Agent[]; projects?: { id: string; name: string; starred: boolean }[] };
 export type Project = {
   id: string;
   companyId: string;
@@ -131,9 +140,13 @@ export type Project = {
   landing: "merge" | "pull_request";
   gitHost: "github" | "gitea" | null;
   gitApiBase: string | null;
+  /** BOS-4243: whether Boss Man sends this project's work to GitHub for CI: "every_merge", "before_release" or "off". */
+  githubCi?: "every_merge" | "before_release" | "off";
   starred: boolean;
   ticketCostCapMicros: number | null;
   monthlyCapMicros: number | null;
+  /** BOS-4241: hourly cap on GitHub writes per token (null = default 40). */
+  githubWritesPerHour?: number | null;
 };
 
 /** Review routing per risk tier (step 1): "ceo", "senior-dev" or an agent id; the plan column also takes "owner" and "none". */
@@ -289,6 +302,8 @@ export type Ticket = {
   wipExempt?: "waits" | "plan" | "live" | "busy" | null;
   /** BOS-2879: this In progress ticket's own quick check is queued or running; it counts as "being checked", not "in progress". */
   ownCheck?: boolean;
+  /** BOS-3531: on an In progress ticket with no run going, the server's own reason: held by a server/runner update, or waiting after a failed check. Null otherwise (the card's own fields, or "no reason recorded"). */
+  idleReason?: "update_hold" | "failed_check" | null;
   /** BOS-1908: the ticket this In progress ticket's agent is running instead ("Agent busy on BOS-N"). */
   busyOnTicketId?: string | null;
   busyOnNumber?: number | null;
@@ -298,7 +313,7 @@ export type Ticket = {
   nextUp?: boolean;
   /** BOS-2911: in Ready, the tickets that fill the assignee's in-progress limit ("BOS-4"); null when it is not queued behind any. */
   queuedBehind?: string[] | null;
-  blockedBy: Array<{ ticketId: string | null; until?: "merged" | "done" | null;ticketTitle?: string | null; ticketNumber?: number | null; /** BOS-3106: the blocker's state, for the Blocked lane's "wait on BOS-N (in review)". */ ticketState?: string | null; engagementId: string | null; decisionId: string | null }>;
+  blockedBy: Array<{ ticketId: string | null; until?: "merged" | "done" | null;ticketTitle?: string | null; ticketNumber?: number | null; /** BOS-3106: the blocker's state, for the Blocked lane's "wait on BOS-N (in review)". */ ticketState?: string | null; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the label names the lane ("approved, waiting to merge"), not its stored state. */ ticketReviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null; ticketWaitingOnOwner?: boolean | null; engagementId: string | null; decisionId: string | null }>;
   /** BOS-3106: when a blocked ticket may start again (ISO); sent only when set. */
   blockedUntil?: string | null;
   /** BOS-3106: the event a blocked ticket waits for (a WATCH_TRIGGERS name); sent only when set. */
@@ -390,7 +405,22 @@ export type OtherProjectRun = { id: string; agent: string | null; purpose: strin
 export type BoardTicket = Omit<Ticket, "plan"> & { hasPlan: boolean };
 export type Board = { project: Project; workingAgents: number; withoutTicket: UnticketedRun[]; otherProjects?: OtherProjectRun[]; /** All done tickets in the project; the board sends only the newest unless asked for all. */ doneTotal?: number; columns: Array<{ id: string; name: string; systemState: string; wipLimit: number | null; tickets: BoardTicket[] }> };
 
-export type FundingSource = { id: string; name: string; kind: string; provider: string; monthlyGrantMicros: number | null; cycleAnchor?: string | null; quotaHoldAt?: number; quotaOverage?: "pause" | "urgent" | "all"; quotaDisabledWindows?: string[]; secretId?: string | null; fallbackRank?: number | null };
+export type FundingSource = {
+  id: string;
+  name: string;
+  kind: string;
+  provider: string;
+  monthlyGrantMicros: number | null;
+  cycleAnchor?: string | null;
+  quotaHoldAt?: number;
+  quotaOverage?: "pause" | "urgent" | "all";
+  quotaDisabledWindows?: string[];
+  secretId?: string | null;
+  fallbackRank?: number | null;
+  /** A Google subscription only (BOS-3379): what Google's agy on the runner last said, and when. */
+  signinState?: "signed_in" | "signed_out" | "unknown" | null;
+  signinCheckedAt?: string | null;
+};
 /**
  * A run's tokens, all four kinds (BOS-3425). `total` is the sum of the four; a card's token figure is this total,
  * with the breakdown shown under it, so the figure checks out against the plan's usage % and list price.
@@ -405,7 +435,7 @@ export type FundingStatus = {
   /** Whether new runs are going to this account right now (the owner's ranked Claude accounts, BOS-383). */
   claudeActive?: boolean;
   /** Per window: when it runs out at its pace so far (R78, BOS-1012); null with no readings. */
-  forecasts: Record<string, { utilization: number; resetsAt: string | null; perHour: number | null; runsOutPerHour: number | null; runsOutAt: string | null; beforeReset: boolean } | null>;
+  forecasts: Record<string, { utilization: number; resetsAt: string | null; perHour: number | null; runsOutPerHour: number | null; runsOutAt: string | null; beforeReset: boolean; usedUpUntil?: string | null; weekRunsOutAt?: string | null } | null>;
   /** Synthetic's own used/limit reading, cached on the server; null for other providers, null counts mean unknown. */
   providerQuota?: {
     used: number | null;
@@ -431,6 +461,8 @@ export type FundingStatus = {
   } | null;
   /** The last 7 days, oldest first, cut in `timeZone`; counts the runs this account served (BOS-3385). `tokens` is all four kinds (BOS-3425). */
   daily: Array<{ day: string; runs: number; tokens: TokenBreakdown; inputTokens: number; outputTokens: number; costMicros: number }>;
+  /** BOS-3540: when this source's OpenCode runs started reading low (the earliest OpenCode run in the window) that were served by an OpenCode major below 2 (1.x counts only the last model call; a run whose version is not known reads low too); null when every OpenCode run in the window was served by 2.x (every call counted) or no run is OpenCode. Each run is judged by the version in force when it started, not the runner's current version. The card says those runs read low and can't be corrected. */
+  incompleteSince?: string | null;
   /** The zone the days are cut in: the server's own. */
   timeZone?: string;
   /** Runs of the last 7 days with no record of the account that served them, whose agents are set to this source; kept out of the bars and totals. */
@@ -514,11 +546,23 @@ export type RunRow = {
   cachedWriteTokens?: number | null;
   /** "subscription" or "api_credit": subscriptions show tokens, API credit shows money. */
   fundingKind?: string | null;
+  /** The cost check's result (BOS-1866/3381): "skipped:no_list_price" means this run's money is not counted. */
+  costCheck?: string | null;
   /** The funding account the run was paid from, by name (BOS-1943). */
   account?: string | null;
 };
+/**
+ * How much of a run-derived money total has a price (BOS-3381, the same shape the server's `pricedCoverage` returns).
+ * A run on a model Boss Man has no price for is stored at $0 (BOS-3208), so a screen shows this beside the total and
+ * never a bare figure when `unpricedRuns > 0`. When it is absent (an endpoint that predates it), the total is treated
+ * as fully priced: that keeps every older read working, while every money screen this ticket touches sends it.
+ */
+export type PricedCoverage = { runs: number; pricedRuns: number; unpricedRuns: number; unpricedModels: string[]; unpricedTokens: number };
+/** The cost check's stored value for a run whose model has no price (BOS-1866/3208). One constant on the web, as
+ * `NO_LIST_PRICE_CHECK` is on the server (BOS-3381): a display path compares against this, never a raw string. */
+export const NO_LIST_PRICE_CHECK = "skipped:no_list_price";
 export type TranscriptItem = { seq: number; type: string; at: string; event: Record<string, unknown> & { update?: Record<string, unknown> } };
-export type Transcript = { run: RunRow & { endedAt: string | null; outcome: string | null; costMicros: number }; items: TranscriptItem[]; next: number; more: boolean };
+export type Transcript = { run: RunRow & { endedAt: string | null; outcome: string | null; costMicros: number; pricedCoverage?: PricedCoverage }; items: TranscriptItem[]; next: number; more: boolean };
 
 export type EngagementSummary = {
   openByState: Record<string, number>;
@@ -640,7 +684,7 @@ export type PlanNode = {
 };
 export type Plan = { nodes: PlanNode[]; edges: Array<{ id: string; from: string; to: string }>; columns: string[][]; startHold?: { reason: string; tickets: Array<{ id: string; title: string; link: string }> } | null };
 export type TicketLinks = {
-  waitsOn: Array<{ dependencyId: string; kind: "ticket" | "engagement" | "decision"; id: string; /** A blocking ticket's number (BOS-3163); absent for cards and engagements and from an older server. */ number?: number | null; title: string; state: string; open: boolean; until?: "merged" | "done"; link: string }>;
+  waitsOn: Array<{ dependencyId: string; kind: "ticket" | "engagement" | "decision"; id: string; /** A blocking ticket's number (BOS-3163); absent for cards and engagements and from an older server. */ number?: number | null; title: string; state: string; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the line names its lane ("approved, waiting to merge"), not its stored state. Absent from an older server. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null; waitingOnOwner?: boolean; open: boolean; until?: "merged" | "done"; link: string }>;
   blocks: Array<{ dependencyId: string; id: string; title: string; state: string; link: string }>;
 };
 

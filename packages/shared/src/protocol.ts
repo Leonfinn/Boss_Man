@@ -4,6 +4,7 @@
 // reconnect. The server stores events idempotently by (runner, seq).
 import { z } from "zod";
 import { RUN_MESSAGE_MAX } from "./owner-message.js";
+import { FOLDER_KEYS } from "./folder-ceilings.js";
 
 export const PROTOCOL_VERSION = 1;
 
@@ -11,6 +12,16 @@ export const PROTOCOL_VERSION = 1;
 export const HEARTBEAT_MS = 15_000;
 
 const Uuid = z.string().uuid();
+
+/** One window of Google's Antigravity allowance on the wire (BOS-3379); `resetsAt` is ISO or null. */
+const AgyWindowWire = z.object({
+  group: z.enum(["gemini", "partner"]),
+  window: z.enum(["five_hour", "weekly"]),
+  remainingFraction: z.number().min(0).max(1),
+  resetsAt: z.string().max(40).nullable(),
+});
+/** The one-time code the owner pastes from Google's sign-in page (BOS-3379). Relayed to agy's prompt; never stored. */
+export const AGY_CODE_MAX = 2000;
 
 export const GuardReport = z.object({
   /** on: a connect to the runner's own default gateway was refused at once with EHOSTUNREACH (the guard). absent: it connected, timed out, was refused or there was no gateway. */
@@ -59,8 +70,10 @@ export const RunnerEvent = z.discriminatedUnion("type", [
   /**
    * resumed: the run reopened the session it was asked to (resumeSessionId), rather than starting fresh.
    * fenced: the agent runs inside the fence (run.start's fence, on a runner that can fence).
+   * steering (BOS-3731): the agent advertises ACP steering (`_meta.steering.supported`), so a message can go into its running turn.
+   * False for OpenCode: its messages wait for the turn to end unless the server sends them with atNextStep.
    */
-  z.object({ type: z.literal("run.started"), runId: Uuid, agentId: Uuid.nullable(), acpSessionId: z.string(), model: z.string().nullable(), resumed: z.boolean().optional(), fenced: z.boolean().optional() }),
+  z.object({ type: z.literal("run.started"), runId: Uuid, agentId: Uuid.nullable(), acpSessionId: z.string(), model: z.string().nullable(), resumed: z.boolean().optional(), fenced: z.boolean().optional(), steering: z.boolean().optional() }),
   /** How full the session's context is, in tokens (from ACP usage_update). */
   z.object({ type: z.literal("run.context"), runId: Uuid, used: z.number().int().nonnegative(), size: z.number().int().positive() }),
   z.object({ type: z.literal("run.update"), runId: Uuid, update: z.unknown() }),
@@ -101,6 +114,21 @@ export const RunnerEvent = z.discriminatedUnion("type", [
       .optional(),
   }),
   z.object({ type: z.literal("runner.log"), level: z.enum(["info", "warn", "error"]), message: z.string() }),
+  /**
+   * BOS-3379: the runner's reading of Google's agy tool, every 10 minutes once agy is installed and after a sign-in or a
+   * failed Google run. `signedIn` is agy's own answer ("unknown" when it couldn't be read); `windows` is what
+   * `agy usage` says is LEFT per model group. Never carries the sign-in itself, a link or a code.
+   */
+  z.object({
+    type: z.literal("runner.antigravity"),
+    version: z.string().max(60).nullable(),
+    signedIn: z.union([z.boolean(), z.literal("unknown")]),
+    windows: z.array(AgyWindowWire).max(8),
+    readAt: z.string().max(40),
+    error: z.string().max(300).optional(),
+    /** The owner pressed Sign out on this runner and hasn't signed in since: not signed in is expected, not a lapse. */
+    ownerSignedOut: z.boolean().optional(),
+  }),
   // The models an agent kind offers, from its ACP session's model option (R60).
   z.object({
     type: z.literal("runner.models"),
@@ -121,7 +149,10 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     /** BOS-3455: the size of each folder the runner keeps on the host's disk, whole (not only ticket workspaces), and whether the
      * folder is a Docker volume (then `docker system df` already counts it) or a plain host folder (then nothing else does).
      * Measured every few hours, not every pass; absent from an older runner. */
-    folders: z.array(z.object({ key: z.enum(["workspaces", "runnerData", "claude", "opencode"]), bytes: z.number().nonnegative(), inDockerVolume: z.boolean() })).max(8).optional(),
+    /** BOS-3603: `insideKey` names the folder in this list that holds this one on the runner's disk (OpenCode's history under the runner's
+     * working data, when the agents' home is set there), so its bytes are already in that folder's figure. Absent: not inside another one,
+     * or an older runner that does not say. */
+    folders: z.array(z.object({ key: z.enum(FOLDER_KEYS), bytes: z.number().nonnegative(), inDockerVolume: z.boolean(), insideKey: z.enum(FOLDER_KEYS).optional() })).max(8).optional(),
     /** True when the runner is holding new runs and checks for lack of space. */
     holding: z.boolean().optional(),
     /** Releases that failed since this runner started and haven't worked since, so a failing release can't hide in a log line (BOS-3062). */
@@ -188,7 +219,7 @@ export const CheckAckCommand = z.object({ type: z.literal("check.ack"), jobId: U
 /** A running check job printed something: the log tail so far (BOS-316). */
 export const CheckProgressMessage = z.object({ type: z.literal("check.progress"), jobId: Uuid, tail: z.string().max(20_000) });
 /** A check job ended (BOS-316). commit is the commit that was checked; the server ignores an answer for any other. */
-export const CheckDoneMessage = z.object({ type: z.literal("check.done"), jobId: Uuid, commit: z.string().max(64), exitCode: z.number().int().nullable(), timedOut: z.boolean(), tail: z.string().max(20_000), fullLog: z.string().max(2_000_000).optional(), /** BOS-1923: each step's seconds and whether the full check ran, read from the output on the machine (a passing check sends no log). */ stages: z.array(z.object({ name: z.string().max(60), seconds: z.number().int().min(0) })).max(60).optional(), ranFull: z.boolean().optional() });
+export const CheckDoneMessage = z.object({ type: z.literal("check.done"), jobId: Uuid, commit: z.string().max(64), exitCode: z.number().int().nullable(), timedOut: z.boolean(), tail: z.string().max(20_000), fullLog: z.string().max(2_000_000).optional(), /** BOS-1923: each step's seconds and whether the full check ran, read from the output on the machine (a passing check sends no log). */ stages: z.array(z.object({ name: z.string().max(60), seconds: z.number().int().min(0), /** BOS-4296: the test files a test step ran, and true for a related-test step that was skipped as too broad. */ files: z.number().int().min(0).max(100_000).optional(), skipped: z.boolean().optional() })).max(60).optional(), ranFull: z.boolean().optional() });
 
 export const RunnerCommand = z.discriminatedUnion("type", [
   z.object({
@@ -343,7 +374,17 @@ export const RunnerCommand = z.discriminatedUnion("type", [
   /** Prove the company's Claude setup-token works with one tiny prompt (R58). The runner fetches the token itself. */
   z.object({ type: z.literal("credential.check"), requestId: z.string() }),
   /** Ask an agent kind for its model list without sending a prompt: a throwaway ACP session, closed at once. */
-  z.object({ type: z.literal("models.probe"), requestId: z.string(), agentKind: z.enum(["claude", "codex", "opencode"]) }),
+  z.object({ type: z.literal("models.probe"), requestId: z.string(), agentKind: z.enum(["claude", "codex", "opencode", "antigravity"]) }),
+  /**
+   * BOS-3379, Google's agy tool. `signin.start` installs the pinned agy if it isn't there, starts agy's own
+   * `agy acp --login` and replies with Google's sign-in link; `signin.code` writes the owner's one-time code to that
+   * waiting process and replies when agy exits (signed in or not). The runner never logs the code; the server never
+   * stores it. `signout` uses agy's own sign-out; `usage` takes a reading now and replies with it.
+   */
+  z.object({ type: z.literal("antigravity.signin.start"), requestId: z.string() }),
+  z.object({ type: z.literal("antigravity.signin.code"), requestId: z.string(), code: z.string().min(1).max(AGY_CODE_MAX) }),
+  z.object({ type: z.literal("antigravity.signout"), requestId: z.string() }),
+  z.object({ type: z.literal("antigravity.usage"), requestId: z.string() }),
   /** Check the runner's add-ons (docs/12); answered with AddonReport[]. Sent only to runners with the "addons" feature. */
   z.object({ type: z.literal("addons.check"), requestId: z.string() }),
   /**
@@ -365,8 +406,11 @@ export const RunnerCommand = z.discriminatedUnion("type", [
    * turn is stopped first. The max leaves room for the prefix the server adds to a longest-allowed owner message (BOS-502).
    * With steer, an agent that supports ACP steering gets it inside the running turn instead, without a cancel (BOS-1016);
    * others queue it as usual. Optional, so either side can be older.
+   * With atNextStep (BOS-3731), an agent that can NOT be steered gets the message at its next step instead of when its
+   * whole job ends: the runner waits until no tool call is open (at most 2 minutes), sends session/cancel once, and the
+   * queued text runs as the next turn of the same session. An agent that can be steered ignores it.
    */
-  z.object({ type: z.literal("run.message"), runId: Uuid, text: z.string().min(1).max(RUN_MESSAGE_MAX), interrupt: z.boolean(), steer: z.boolean().optional() }),
+  z.object({ type: z.literal("run.message"), runId: Uuid, text: z.string().min(1).max(RUN_MESSAGE_MAX), interrupt: z.boolean(), steer: z.boolean().optional(), atNextStep: z.boolean().optional() }),
   z.object({ type: z.literal("permission.decide"), runId: Uuid, requestId: z.string(), verdict: z.enum(["allow", "deny"]) }),
 ]);
 export type RunnerCommand = z.infer<typeof RunnerCommand>;
@@ -396,18 +440,36 @@ export const TOOLCHAIN_NOT_COMPARED = ["chromium"] as const;
  */
 export const TOOLCHAIN_ONE_WAY = ["playwright"] as const;
 
+/**
+ * BOS-4073: tools compared by major version only. `FROM node:22-bookworm-slim` floats across Node 22 minor/patch releases
+ * (and GitHub CI uses `node-version: 22`), so a routine `docker build --pull` during "Build and update runners" can bump
+ * the runner from e.g. 22.23.x to 22.24.0 while existing check workers stay on 22.23.x. Comparing only the major number
+ * keeps workers working across compatible minor/patch updates while still flagging a major upgrade (e.g. 20 vs 22).
+ */
+export const TOOLCHAIN_MAJOR_ONLY = ["node"] as const;
+
+/** The version value compared and hashed for one tool: major number for TOOLCHAIN_MAJOR_ONLY, full version otherwise. */
+export function toolCompareVersion(name: string, version: string): string {
+  if ((TOOLCHAIN_MAJOR_ONLY as readonly string[]).includes(name)) return version.split(".")[0] ?? version;
+  return version;
+}
+
 /** One-way tools the runner has and the worker lacks, in the owner's words. Empty when the worker has all it needs. */
 export function toolchainMissing(worker: Record<string, string>, runner: Record<string, string>): string[] {
   return TOOLCHAIN_ONE_WAY.filter((n) => runner[n] && !worker[n]).map((n) => `${n} missing here, ${runner[n]} on your runner`);
 }
 
-/** In the owner's words, which compared tools differ between a worker and the runner ("Node 22.11 here, 22.12 on your runner"). Empty when none. */
+/** In the owner's words, which compared tools differ between a worker and the runner ("node 20.19.0 here, 22.24.0 on your runner"). Empty when none. */
 export function toolchainDifferences(worker: Record<string, string>, runner: Record<string, string>): string[] {
   const out: string[] = [];
   for (const name of [...new Set([...Object.keys(worker), ...Object.keys(runner)])].sort()) {
     if ((TOOLCHAIN_NOT_COMPARED as readonly string[]).includes(name)) continue;
     if ((TOOLCHAIN_ONE_WAY as readonly string[]).includes(name)) continue;
-    if (worker[name] !== runner[name]) out.push(`${name} ${worker[name] ?? "missing"} here, ${runner[name] ?? "missing"} on your runner`);
+    const wv = worker[name];
+    const rv = runner[name];
+    if (wv === rv) continue;
+    if (wv !== undefined && rv !== undefined && toolCompareVersion(name, wv) === toolCompareVersion(name, rv)) continue;
+    out.push(`${name} ${wv ?? "missing"} here, ${rv ?? "missing"} on your runner`);
   }
   return out;
 }
@@ -447,17 +509,34 @@ export const RunnerMessage = z.discriminatedUnion("type", [
   }),
 
   z.object({ type: z.literal("event"), entry: JournalEntry }),
+  /**
+   * BOS-3995: a harness installed after hello (Google's agy, at the first sign-in). The whole tool-version list is
+   * sent again so the server's label is current without waiting for a runner restart. Not journalled: the next hello
+   * carries it anyway, and a reconnect replaces it.
+   */
+  z.object({ type: z.literal("harness.versions"), harnessVersions: HarnessVersions }),
   z.object({ type: z.literal("ping") }),
   z.object({ type: z.literal("pong") }),
   CheckProgressMessage,
   CheckDoneMessage,
   /** An answer to a request command. Not journalled: it can always be asked for again. */
   z.object({ type: z.literal("reply"), requestId: z.string(), ok: z.boolean(), data: z.unknown().optional(), error: z.string().optional() }),
+  /**
+   * BOS-4404: a run still setting up says which step it is on, at each step and every RUN_SETUP_REPEAT_MS while one lasts, so
+   * the server can tell a slow start from a runner that has gone quiet. Not journalled and not behind the event queue: it is a
+   * sign of life, and a lost one is replaced 30 s later. An older server answers "Malformed message" and nothing else.
+   */
+  z.object({ type: z.literal("run.setup"), runId: Uuid, step: z.enum(["secrets", "workspace", "agent start", "tools check", "session open", "options"]) }),
 ]);
 export type RunnerMessage = z.infer<typeof RunnerMessage>;
+export type RunSetupStep = Extract<RunnerMessage, { type: "run.setup" }>["step"];
+/** BOS-4404: how often a run still setting up repeats its step. */
+export const RUN_SETUP_REPEAT_MS = 30_000;
 
 /** Runner features (hello.features). "review-copy": run.start's workspace.review gives a reviewer its own copy. "addons": answers addons.check (docs/12). "carried-check": answers workspace.carried (BOS-130). "fence": honours run.start's fence and sends runner.sandbox (BOS-321). "check-jobs": runs server-queued checks (DR-003). "clash-check": answers workspace.clash (BOS-426). "signoff-covers": answers the sign-off covers check. "deploy-tag": answers workspace.resolve and workspace.tag (DR-033). "ci-publish": workspace.merge's "publish" and "unpublish" phases and its expectTree (BOS-1070); an older runner would read an unknown phase as a plain merge, so the server only sends them to a runner that says this. "merge-base": honours workspace.merge's base and expectBase (BOS-1366; an older runner's zod would silently drop them). "merge-conflicts": answers workspace.mergeLine (BOS-1411). "merge-pin": honours workspace.merge's and workspace.push's pin and names the branch commit (branchSha) in its prepared answer (BOS-1413); the server sends no pin to a runner without it. A check worker (BOS-1435) announces WORKER_FEATURES instead. "check-bundle" (BOS-1436): on a runner, answers check.bundle (packs a job's code for a worker); on a worker, fetches it. A worker gets jobs only when both have it. "ci-publish-scan" (BOS-1664): runs the secrets scan, with the owner's private-details list from workspace.merge's scanList, before a "publish" push; the early GitHub run (pre-flight) is offered only to a runner that says this. "main-log": answers workspace.mainLog (BOS-1645). "merge-carry" (BOS-1762): honours workspace.merge's carry on finish; the server sends it only to a runner that says this. "merge-refresh" (BOS-1820): honours prepare's carryFrom and answers prepared.carry; without it the gate never refreshes a queued merge while GitHub CI gates. "secret-scan" (BOS-1932): answers workspace.secretScan. "branch-head" (BOS-3150): answers workspace.head; without it the server reads a head from the full workspace.diff. "migration-adopt" (BOS-3327): answers workspace.adoptMerge, renumbering a held branch's clashing update before review; without it the release leaves the branch for the author to fix, as before. */
-export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "migration-adopt"] as const;
+export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "migration-adopt", "antigravity"] as const;
+/** BOS-3379: the server sends Google sign-ins, readings and Google runs only to a runner whose hello lists this. */
+export const ANTIGRAVITY_FEATURE = "antigravity";
 
 /** Server → runner. */
 export const ServerMessage = z.discriminatedUnion("type", [
@@ -549,7 +628,7 @@ export type WorkspaceDiff = {
 
 /** The outcome of a ticket's check (R47). */
 /** fenced: set only when the check was asked to run fenced, saying whether it was. */
-export type VerifyResult = { ok: boolean; exitCode: number | null; timedOut: boolean; output: string; ms: number; fenced?: boolean; /** BOS-1228: the whole log of a server-queued job, cut and redacted by the runner (see prepareFullLog). */ fullLog?: string; /** BOS-1923: per-step seconds and whether the full check ran, for a queued job. */ stages?: Array<{ name: string; seconds: number }>; ranFull?: boolean; /** BOS-1228: set by the server when the failed job's whole log is kept (read with the check_log tool). */ keptLog?: { jobId: string; chars: number; ticketId: string } };
+export type VerifyResult = { ok: boolean; exitCode: number | null; timedOut: boolean; output: string; ms: number; fenced?: boolean; /** BOS-1228: the whole log of a server-queued job, cut and redacted by the runner (see prepareFullLog). */ fullLog?: string; /** BOS-1923: per-step seconds and whether the full check ran, for a queued job. */ stages?: Array<{ name: string; seconds: number; files?: number; skipped?: boolean }>; ranFull?: boolean; /** BOS-1228: set by the server when the failed job's whole log is kept (read with the check_log tool). */ keptLog?: { jobId: string; chars: number; ticketId: string } };
 /**
  * A ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592): one folder per ticket on the workspaces disk, so a proof
  * or a check log outlives the runner and the temp sweep. Kept a week, or a few hours once the ticket's work is gone.
@@ -739,6 +818,17 @@ export const FENCE_OFF_CONSEQUENCE = "With the fence Off, agents can read the ru
  */
 export const FENCE_UNAVAILABLE_ERROR =
   "This run was asked to run inside the agent fence, but this runner can't fence agents, so it didn't start: unfenced, an agent could read the runner's key and this company's git login. It runs again once the host can fence, or after the owner chooses Off (Settings → Permissions → Agent fence).";
+/**
+ * How the runner's run-end error starts when the agent process died (BOS-3741): `The agent process exited (code N). <stderr tail>`.
+ * Everything after it is the process's stderr, text the agent's own session may be able to write, so the server never takes
+ * a reset time or a funding-account hold length from it. The server tells this form by this prefix, so the runner and the
+ * server share one text (and runners already deployed keep working: the words are the same).
+ */
+export const AGENT_PROCESS_EXITED_PREFIX = "The agent process exited (code ";
+/** The error a runner reports for a dead agent process: the prefix, the exit code, then the stderr tail. */
+export const agentProcessExitedError = (code: number | null, stderrTail: string) => `${AGENT_PROCESS_EXITED_PREFIX}${code}). ${stderrTail}`.trim();
+/** True for a run-end error (with or without the server's leading "error: ") that is the dead-process form, whose tail is stderr. */
+export const isAgentProcessExitedError = (text: string | null | undefined) => !!text && text.replace(/^error:\s*/i, "").startsWith(AGENT_PROCESS_EXITED_PREFIX);
 /** Flip once BOS-323 is merged and its test shows the git gap closed. */
 export const FENCE_ENFORCE_AVAILABLE = false;
 /** Tool output a fenced agent gets when the kernel refuses it (Landlock gives EACCES or EPERM, nothing else). */

@@ -95,7 +95,7 @@ export function FenceSetting({ company, onChanged }: { company: Company; onChang
             {sb?.level === "unavailable" ? "Watch: not available, this host can't fence agents" : "Watch: agents run inside the fence and every refusal is logged"}
           </option>
           <option value="enforce" disabled>
-            Enforce: not available yet (waiting for a security fix, BOS-323)
+            Enforce: not available yet (waiting for a security fix)
           </option>
         </select>
         {/* An unchosen Off already shows Off in the list, so picking it there changes nothing: this records the choice (BOS-373). */}

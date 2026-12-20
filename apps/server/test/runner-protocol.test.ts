@@ -74,6 +74,42 @@ describe("runner protocol (R31)", () => {
     conn.stop();
   });
 
+  it("updates the harness versions when a later message re-sends them, without a restart (BOS-3995)", async () => {
+    const { conn } = runner();
+    conn.start();
+    await waitFor(async () => conn.isLive, Boolean);
+    // agy is installed by the first sign-in, after hello, so the runner sends the whole list again.
+    conn.sendDirect({ type: "harness.versions", harnessVersions: { "claude-code": "2.1.316", agy: "1.5.23" } });
+    const status = await waitFor(() => ctx.built.serverStatus.status(ctx.companyId), (s) => !!s.runner?.harnessVersions?.agy);
+    expect(status.runner?.harnessVersions).toEqual({ "claude-code": "2.1.316", agy: "1.5.23" });
+    conn.stop();
+  });
+
+  it("keeps agy in the harness versions across a reconnect after it was installed (BOS-3995)", async () => {
+    const journal = new Journal(path.join(mkdtempSync(path.join(tmpdir(), "bm-runner-")), "j.jsonl"));
+    let welcomes = 0;
+    const conn = new RunnerConnection({
+      url: ctx.url,
+      token: ctx.reg.token,
+      journal,
+      runnerVersion: "test",
+      heartbeatMs: HEARTBEAT,
+      harnessVersions: { "claude-code": "2.1.316" },
+      onCommand: () => {},
+      onWelcome: () => welcomes++,
+    });
+    conn.start();
+    await waitFor(async () => welcomes >= 1, Boolean);
+    conn.updateHarnessVersions({ "claude-code": "2.1.316", agy: "1.5.23" });
+    await waitFor(() => ctx.built.serverStatus.status(ctx.companyId), (s) => !!s.runner?.harnessVersions?.agy);
+    // A server restart or socket drop re-sends hello: it must carry agy, not the startup snapshot.
+    conn.breakConnection();
+    await waitFor(async () => welcomes >= 2, Boolean);
+    const status = await waitFor(() => ctx.built.serverStatus.status(ctx.companyId), (s) => !!s.runner?.harnessVersions?.agy);
+    expect(status.runner?.harnessVersions).toEqual({ "claude-code": "2.1.316", agy: "1.5.23" });
+    conn.stop();
+  });
+
   it("stores the image commit from hello, and a later hello without one clears it (BOS-764)", async () => {
     const commit = "ABCDEF0123456789abcdef0123456789ABCDEF01";
     const journal = new Journal(path.join(mkdtempSync(path.join(tmpdir(), "bm-runner-")), "j.jsonl"));
@@ -342,6 +378,34 @@ describe("runner protocol (R31)", () => {
     ws.send(JSON.stringify({ type: "event", entry: { seq: 1, at: new Date().toISOString(), event: { type: "run.ended", runId: randomUUID(), stopReason: "end_turn", error: null } } }));
     expect(await closed).toBe(1011);
     await waitFor(async () => runnerIngestWaiting(), (n) => n === before);
+  });
+
+  it("a hello whose database read times out, with nothing queued behind it, closes the link instead of ending the server (BOS-4031)", async () => {
+    // On the old code the hello chain had no .catch: this rejection was unhandled, and Node ends the process on that.
+    const unhandled: unknown[] = [];
+    const onUnhandled = (r: unknown) => void unhandled.push(r);
+    process.on("unhandledRejection", onUnhandled);
+    const touch = ctx.built.runners.touch;
+    try {
+      ctx.built.runners.touch = async () => { throw new Error("Connection terminated due to connection timeout"); };
+      const ws = new WebSocket(ctx.url, { headers: { authorization: `Bearer ${ctx.reg.token}` } });
+      await new Promise((r) => ws.once("open", r));
+      const closed = new Promise<number>((r) => ws.once("close", (code) => r(code)));
+      ws.send(JSON.stringify({ type: "hello", protocol: PROTOCOL_VERSION, runnerVersion: "test", imageVersion: null }));
+      expect(await closed).toBe(1011);
+      await new Promise((r) => setImmediate(r));
+      expect(unhandled).toEqual([]);
+
+      // The database answers again: the runner's reconnect is welcomed as usual.
+      ctx.built.runners.touch = touch;
+      const { conn } = runner();
+      conn.start();
+      await waitFor(async () => conn.isLive, Boolean);
+      conn.stop();
+    } finally {
+      ctx.built.runners.touch = touch;
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });
 

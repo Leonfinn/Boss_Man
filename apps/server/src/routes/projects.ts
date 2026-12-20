@@ -5,17 +5,20 @@
 import type { FastifyInstance } from "fastify";
 import { and, count, desc, eq, gte, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
-import { NO_CHECK, STANDARD_CHECKS, SYSTEM_STATES, findCredential, parseRepoUrl, repoUrlAllowed, usdToMicros, type DetectResult } from "@boss-man/shared";
+import { GITHUB_CI_LABELS, GITHUB_CI_MODES, NO_CHECK, fullCheckAtGate, githubCiMode, STANDARD_CHECKS, SYSTEM_STATES, findCredential, parseRepoUrl, repoUrlAllowed, usdToMicros, type DetectResult } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, costEvents, fundingSources, projects, runners as runnersTable, runs as runsTable, secretGrants, settings, tickets } from "../db/schema.js";
 import type { gitHostService } from "../services/git-hosts.js";
+import { MAX_GITHUB_WRITES_PER_HOUR } from "../services/github-write-limiter.js";
 import { DEFAULT_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES, WATCH_TOKEN_ENV, type githubWatchService } from "../services/github-watch.js";
 import type { launcherService } from "../services/launcher.js";
 import { record } from "../services/activity.js";
+import { githubCiChanged, type GithubCiChangeDeps } from "../services/github-ci-setting.js";
 import { parkedByDateSql } from "../services/go-live-note.js";
-import { BRIEF_TITLES, briefSlug, briefTicketBody, findBrief, openBriefTicket } from "../services/project-brief.js";
-import { summarizeCostChecks, listFlaggedRuns } from "../services/cost-check.js";
-import { approveHeldCostRepair, costRowAudit, COST_REPAIR_HELD, refundQuotaHolds, REPAIR_MONTHS, repairReadout, runCostRepairOnce } from "../services/cost-repair.js";
+import { BRIEF_TITLES, autoBriefNote, briefSlug, briefTicketBody, findBrief, openBriefTicket } from "../services/project-brief.js";
+import { summarizeCostChecks, listFlaggedRuns, pricedCoverage } from "../services/cost-check.js";
+import { servedByKind } from "../services/served-account.js";
+import { approveHeldCostRepair, COST_REPAIR_HELD, REPAIR_MONTHS, repairReadout, repairReadoutExtras, runCostRepairOnce } from "../services/cost-repair.js";
 import { monthStartUtc, projectMonthlyTrend, projectPlanUse, projectSpendMicros } from "../services/project-spend.js";
 import { validZone } from "../services/spend-report.js";
 import type { checkPolicy as checkPolicyIn } from "../services/review-policy.js";
@@ -48,6 +51,8 @@ export function projectRoutes(
     /** Notes new scope for the CEO's next run; app.ts uses it for objectives and milestones too. */
     teamCheck: (companyId: string, what: string) => Promise<void>;
     githubWatch: ReturnType<typeof githubWatchService>;
+    /** BOS-4243: what a change of a project's GitHub CI setting does besides saving it. */
+    githubCi: GithubCiChangeDeps;
     now?: () => Date;
   },
 ) {
@@ -172,6 +177,10 @@ export function projectRoutes(
         unsized: Number(r.unsized),
         finishedLast30Days: Number(r.finished),
         monthMicros: await projectSpendMicros(db, r.projectId, monthStart),
+        // BOS-3381: how much of this month's run money has a price, so a project row in the Projects list never shows a
+        // bare total that leaves out runs with no price. Subscription use isn't money (as projectSpendMicros), so it is
+        // left out here too, or a plan run on an unpriced model would raise a false note beside a correct total.
+        monthPricedCoverage: await pricedCoverage(db, and(sql`${runsTable.ticketId} in (select ${tickets.id} from ${tickets} where ${tickets.projectId} = ${r.projectId})`, gte(runsTable.startedAt, monthStart), sql`not ${servedByKind("subscription", monthStart)}`)),
         monthlyCapMicros: r.monthlyCap,
         lastMergeAt: r.lastMergeAt ? new Date(r.lastMergeAt).toISOString() : null,
       });
@@ -207,6 +216,7 @@ export function projectRoutes(
         monthlyCapUsd: z.number().positive().nullable(),
         archived: z.boolean(),
         landing: z.enum(["merge", "pull_request"]),
+        githubCi: z.enum(GITHUB_CI_MODES),
         gitHost: z.enum(["github", "gitea"]).nullable(),
         gitApiBase: z
           .string()
@@ -214,6 +224,7 @@ export function projectRoutes(
           .max(500)
           .refine((u) => /^https:\/\//.test(u) || (u.startsWith("http://") && repoUrlAllowed(u)), "Give the API's https:// address, or http:// on a LAN address.")
           .nullable(),
+        githubWritesPerHour: z.number().int().min(1, "Give at least 1 write an hour.").max(MAX_GITHUB_WRITES_PER_HOUR, `Give at most ${MAX_GITHUB_WRITES_PER_HOUR} writes an hour (GitHub's secondary limit).`).nullable(),
       })
       .partial()
       .parse(req.body);
@@ -231,6 +242,15 @@ export function projectRoutes(
     }
     // The owner set this git address themselves, so its private address is meant (a LAN git server); the guard keeps it (BOS-708).
     if (fields.repoUrl !== undefined) Object.assign(fields, { allowPrivate: !!fields.repoUrl });
+    const [before] = fields.githubCi !== undefined || fields.deepVerifyCommand !== undefined ? await db.select({ githubCi: projects.githubCi, deepVerifyCommand: projects.deepVerifyCommand }).from(projects).where(eq(projects.id, id)) : [];
+    // BOS-4243: "before a release only" is "the full check runs at the merge gate instead of GitHub". With no full check command
+    // there is nothing to run, so the project would merge on its quick check alone with GitHub gone: refused, in plain words, in
+    // both directions (choosing it with no command, and clearing the command while it is chosen).
+    if (before) {
+      const nextMode = githubCiMode(fields.githubCi ?? before.githubCi);
+      const nextDeep = fields.deepVerifyCommand !== undefined ? fields.deepVerifyCommand : before.deepVerifyCommand;
+      if (fullCheckAtGate(nextMode) && !nextDeep) return reply.code(409).send({ error: "no_full_check", message: `"${GITHUB_CI_LABELS.before_release.label}" runs the project's full check at every merge, and this project has none. Fill in "For high-risk work, also" (the full check command) first, or choose "${GITHUB_CI_LABELS.off.label}" or "${GITHUB_CI_LABELS.every_merge.label}".` });
+    }
     const [p] = await db
       .update(projects)
       .set({ ...fields, ...(ticketCostCapUsd !== undefined ? { ticketCostCapMicros: ticketCostCapUsd === null ? null : usdToMicros(ticketCostCapUsd) } : {}), ...(monthlyCapUsd !== undefined ? { monthlyCapMicros: monthlyCapUsd === null ? null : usdToMicros(monthlyCapUsd) } : {}) })
@@ -242,6 +262,8 @@ export function projectRoutes(
     // Names the fields only, never their values: a repo address or command could carry something private (BOS-1987).
     const changed = Object.keys(b);
     if (changed.length) await record(db, { companyId: p.companyId, kind: "settings", summary: `Owner changed project ${p.name}: ${changed.join(", ")}` });
+    // BOS-4243: leaving "every merge" releases what waited on GitHub and tells the owner what no longer happens.
+    if (fields.githubCi !== undefined && before && p.gitHost === "github") await githubCiChanged(db, deps.githubCi, p, before.githubCi, fields.githubCi);
     return p;
   });
 
@@ -286,7 +308,13 @@ export function projectRoutes(
     // Month by month for the last 6 months, in the owner's time zone (the browser sends ?tz=, as the Spend page does; BOS-2369).
     const tz = (req.query as { tz?: string }).tz;
     const months = await projectMonthlyTrend(db, id, { timeZone: validZone(typeof tz === "string" ? tz : undefined), now: t });
-    return { months, costCheck, flaggedRuns, tokens, monthMicros: month, totalMicros: all, ticketCostCapMicros: p.cap, monthlyCapMicros: p.monthlyCap, monthStart: monthStart.toISOString(), plan, topTickets: top.map((r) => ({ id: r.id, title: r.title, micros: Number(r.micros), planMicros: Number(r.planMicros) })) };
+    // BOS-3381: how much of this project's run money has a price, for the whole project and for this month, so neither
+    // "This month" nor "All time" reads as a complete total when some runs on it have no price. Subscription use isn't
+    // money (as projectSpendMicros), so it is left out, or a plan run on an unpriced model would raise a false note.
+    const projectRuns = sql`${runsTable.ticketId} in (select ${tickets.id} from ${tickets} where ${tickets.projectId} = ${id}) and not ${servedByKind("subscription", monthStart)}`;
+    const coverage = await pricedCoverage(db, projectRuns);
+    const monthCoverage = await pricedCoverage(db, and(projectRuns, gte(runsTable.startedAt, monthStart)));
+    return { months, costCheck, flaggedRuns, tokens, monthMicros: month, totalMicros: all, pricedCoverage: coverage, monthPricedCoverage: monthCoverage, ticketCostCapMicros: p.cap, monthlyCapMicros: p.monthlyCap, monthStart: monthStart.toISOString(), plan, topTickets: top.map((r) => ({ id: r.id, title: r.title, micros: Number(r.micros), planMicros: Number(r.planMicros) })) };
   });
 
   // The cost-data repair (BOS-3206), read-only: the dry run's figures and the step-0 checks, so the owner or the CEO can
@@ -308,8 +336,8 @@ export function projectRoutes(
     // BOS-3415: this page hung for minutes on the live database because it re-ran the full dry run on every request. The
     // correction has already run, and its dry-run figures never change again, so they are read from the settings row it
     // wrote (cost_repair_3206_figures) instead; a database that has no stored figures yet still does one dry run here.
-    const [quotasHeld, figures] = await Promise.all([refundQuotaHolds(db, { dryRun: true }), repairReadout(db, months)]);
-    return { report: figures.report, audit: await costRowAudit(db), quota: quotasHeld, figuresAt: figures.figuresAt, held: heldOut ? { at: heldOut.at ?? null, novMicros: heldOut.novMicros ?? null } : null };
+    const [figures, extras] = await Promise.all([repairReadout(db, months), repairReadoutExtras(db)]);
+    return { report: figures.report, audit: extras.audit, quota: extras.quota, figuresAt: figures.figuresAt, held: heldOut ? { at: heldOut.at ?? null, novMicros: heldOut.novMicros ?? null } : null };
   });
 
   // The owner-only apply route for a held correction (BOS-3206 review, round 5): a held correction cannot be released
@@ -399,7 +427,7 @@ export function projectRoutes(
     const token = (await secretsSvc.resolveCompanyEnv(p.companyId, "check")).GIT_TOKEN;
     if (!token) return { ok: false, canPush: false, message: "The company has no GIT_TOKEN yet." };
     try {
-      return await gitHosts.checkAccess({ kind: p.gitHost, apiBase: p.gitApiBase, owner: a.owner, repo: a.repo }, token);
+      return await gitHosts.checkAccess({ kind: p.gitHost, apiBase: p.gitApiBase, owner: a.owner, repo: a.repo, companyId: p.companyId, projectId: p.id, tokenName: "GIT_TOKEN" }, token);
     } catch (err) {
       return { ok: false, canPush: false, message: `Couldn't reach the host: ${(err as Error).message}` };
     }
@@ -449,7 +477,7 @@ export function projectRoutes(
     const [p] = await db.select().from(projects).where(eq(projects.id, projectId));
     if (!p) return null;
     const b = await findBrief(db, p.companyId, p.id);
-    return { p, exists: !!b, status: { slug: briefSlug(p.id), exists: !!b, commit: b?.commit ?? null, branch: b?.branch ?? null, updatedAt: b?.updatedAt ?? null, ticketId: (await openBriefTicket(db, p.id))?.id ?? null } };
+    return { p, exists: !!b, status: { slug: briefSlug(p.id), exists: !!b, commit: b?.commit ?? null, branch: b?.branch ?? null, updatedAt: b?.updatedAt ?? null, ticketId: (await openBriefTicket(db, p.id))?.id ?? null, autoNote: b ? null : await autoBriefNote(db, p.id) } };
   };
   owner.get("/api/projects/:id/brief", async (req, reply) => (await briefStatus(IdParam.parse(req.params).id))?.status ?? reply.code(404).send({ error: "not_found" }));
   owner.post("/api/projects/:id/brief", async (req, reply) => {

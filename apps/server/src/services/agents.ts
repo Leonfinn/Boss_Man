@@ -1,7 +1,7 @@
 // The Agents tab (R62): who works for each company, what they cost this month, and every change
 // to them, with what it was before so it can be undone.
-import { and, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, modelFitProblem, modelProvider, providerLabel, speakerNameProblem, templateInstructions, fitsFundingSources, type FundingFit } from "@boss-man/shared";
+import { and, desc, eq, gte, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
+import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, harnessProviderProblem, harnessProviders, modelFitProblem, modelProvider, providerLabel, speakerNameProblem, templateInstructions, fitsFundingSources, formatDate, type FundingFit } from "@boss-man/shared";
 import { builtinSkillsForTemplate } from "./builtin-skills.js";
 import { readPurpose, togglesOf } from "./purpose.js";
 import { SCRUM_MASTER } from "./run-capabilities.js";
@@ -9,12 +9,15 @@ import { giveBuiltinsToAgent } from "./skills.js";
 import type { Db } from "../db/client.js";
 import { agentAvatars, agentChanges, agents, ceoChapters, companies, costEvents, decisions, fundingSources, paAnswers, projects, runs, settings, skills, ticketImages, tickets, wakes } from "../db/schema.js";
 import { record as logActivity } from "./activity.js";
+import { closeCardBySystem } from "./card-validity.js";
 import { cantMoveSql, isWorkingRun, readWipLimits } from "./agent-wip.js";
 import { pictureType } from "./company-import.js";
 import { shrinkPicture } from "./picture-shrink.js";
 import { MODEL_APPROVE, MODEL_EDIT, MODEL_REJECT, TEAM_HIRE, TEAM_NOT_NOW, type AgentModelConfig, type HireProposal, type TeamHire } from "./decisions.js";
 import type { ModelChoice } from "./models.js";
 import { getStandingRules, normalizeStandingRules, setStandingRules, standingRulesError, StandingRulesError } from "./standing-rules.js";
+import { coverageFromRows, type PricedCoverage } from "./cost-check.js";
+import { servedByKind } from "./served-account.js";
 
 export class AgentError extends Error {
   constructor(
@@ -24,6 +27,21 @@ export class AgentError extends Error {
     super(message);
   }
 }
+
+/** BOS-3824: a model-change card raised against a setup the agent no longer has. The message is the plain reason; the answer path closes the card on it. */
+export class StaleModelCardError extends AgentError {
+  readonly staleCard = true;
+  constructor(message: string) {
+    super(409, message);
+  }
+}
+
+/**
+ * The one rule for "an agent who still counts as current": not retired (R62). Retiring an agent sets
+ * `retiredAt` and `paused`, so a list filtering on `paused` alone leaks the retired ones (BOS-4055).
+ * Use this predicate in every list that should leave retired agents out, so no list can forget it.
+ */
+export const currentAgents = (): SQL => isNull(agents.retiredAt);
 
 type AgentRow = typeof agents.$inferSelect;
 export type AgentPatch = Partial<Pick<AgentRow, "name" | "title" | "instructions" | "model" | "thinking" | "fundingSourceId" | "agentKind" | "paused" | "starred" | "workingHours">>;
@@ -61,12 +79,6 @@ type ModelCatalog = { runner: Record<string, { models: ModelChoice[]; observedAt
 type FundingRow = typeof fundingSources.$inferSelect;
 type Catalog = (companyId: string) => Promise<ModelCatalog>;
 
-/** Which funding providers can run on each harness; a mismatch would launch an agent that can't work. */
-const HARNESS_PROVIDERS: Record<string, readonly string[]> = {
-  claude: ["anthropic", "bedrock", "foundry", "gateway", "openrouter"],
-  codex: ["openai", "bedrock", "foundry", "gateway"],
-  opencode: FUNDING_PROVIDERS,
-};
 const labelConfig = (c: AgentModelConfig) => `Harness: ${harnessLabel(c.harness)} · Provider: ${c.provider ? providerLabel(c.provider) : "not set"} · Model: ${c.model || "default"} · Paid from: ${c.fundingSourceName || (c.fundingSourceId ? c.fundingSourceId : "not set")}`;
 
 /**
@@ -98,6 +110,48 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
 
   async function record(a: AgentRow, field: string, before: unknown, after: unknown, byAgentId: string | null) {
     await db.insert(agentChanges).values({ companyId: a.companyId, agentId: a.id, byAgentId, field, before: before ?? null, after: after ?? null });
+  }
+
+  /**
+   * BOS-3824: why a model-change card no longer applies, in plain words, or null while the agent still runs on the
+   * setup the card was raised against. The provider follows the paid-from source, so harness, model and source are the
+   * whole comparison. `changedAt` is when the setup last changed (the history says; else now).
+   */
+  async function staleModelCardReason(a: AgentRow, before: AgentModelConfig | undefined, changedAt?: Date): Promise<string | null> {
+    if (!before || (before.harness === a.agentKind && (before.model ?? "") === (a.model ?? "") && (before.fundingSourceId ?? "") === (a.fundingSourceId ?? ""))) return null;
+    const [source] = a.fundingSourceId ? await db.select().from(fundingSources).where(eq(fundingSources.id, a.fundingSourceId)) : [];
+    const live: AgentModelConfig = { harness: a.agentKind, provider: source?.provider ?? "", model: a.model ?? "", fundingSourceId: a.fundingSourceId ?? "", fundingSourceName: source?.name };
+    let at = changedAt;
+    if (!at) {
+      const [last] = await db.select({ at: agentChanges.createdAt }).from(agentChanges).where(and(eq(agentChanges.agentId, a.id), inArray(agentChanges.field, ["model", "funding", "kind"]))).orderBy(desc(agentChanges.createdAt)).limit(1);
+      at = last?.at ?? now();
+    }
+    return `${a.name}'s setup was changed to ${labelConfig(live)} on ${formatDate("en-GB", at, { day: "numeric", month: "short" })}; this proposal no longer applies.`;
+  }
+
+  /**
+   * BOS-3824: closes, by system, every open model-change card for this agent whose "Current" is no longer the agent's
+   * live setup (the owner changed it by hand, or another card was applied). The card leaves the owner's list with the
+   * reason and the BOS-1691 closed notice, and the CEO may propose afresh. A failure here never fails the save that
+   * triggered it: the Approve check in applyModelChange still refuses to write over the owner's change.
+   */
+  async function closeStaleModelCards(a: AgentRow, changedAt: Date): Promise<void> {
+    try {
+      const open = await db
+        .select({ id: decisions.id, companyId: decisions.companyId, question: decisions.question, context: decisions.context })
+        .from(decisions)
+        .where(and(eq(decisions.companyId, a.companyId), eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'model_change'`, sql`${decisions.context}->>'agentId' = ${a.id}`));
+      for (const d of open) {
+        const reason = await staleModelCardReason(a, (d.context as { before?: AgentModelConfig }).before, changedAt);
+        if (!reason) continue;
+        await closeCardBySystem(db, d, reason, {
+          now,
+          notify: (n) => notify({ companyId: n.companyId ?? a.companyId, agentId: null, level: n.level === "note" ? "note" : "flag", title: n.title, body: n.body ?? null, link: n.link }),
+        });
+      }
+    } catch {
+      // The save went through; the Approve-time check is the backstop.
+    }
   }
 
   /** Refuses a skill or pack the library doesn't have, so a hire never names one that can't be given. A template's own default skills are allowed even before the library has them (they are seeded on give, BOS-2631). */
@@ -199,7 +253,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
   async function validateModelConfig(companyId: string, input: { harness?: string; provider?: string; model?: string | null; fundingSourceId?: string | null }): Promise<AgentModelConfig> {
     const harness = input.harness?.trim() ?? "";
     const provider = input.provider?.trim() ?? "";
-    const model = input.model?.trim() ?? "";
+    let model = input.model?.trim() ?? "";
     const fundingSourceId = input.fundingSourceId?.trim() ?? "";
     if (!harness) throw new AgentError(422, `Choose a harness: ${HARNESSES.map((h) => `${h.label} (${h.value})`).join(", ")}. Call model_options to see the choices.`);
     if (!HARNESSES.some((h) => h.value === harness)) throw new AgentError(422, `There's no harness called ${harness}. Choose one of: ${HARNESSES.map((h) => `${h.label} (${h.value})`).join(", ")}.`);
@@ -209,8 +263,12 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, fundingSourceId));
     if (!source) throw new AgentError(422, "No funding source with that ID. Call model_options to see them.");
     if (source.provider !== provider) throw new AgentError(422, `${source.name} pays with ${providerLabel(source.provider)}, not ${providerLabel(provider)}. Pick a funding source whose provider matches.`);
-    const allowed = HARNESS_PROVIDERS[harness] ?? [];
-    if (!allowed.includes(provider)) throw new AgentError(422, `${harnessLabel(harness)} can't run on ${providerLabel(provider)}. Use ${allowed.map(providerLabel).join(", ")}, or choose OpenCode for this provider.`);
+    // The pairs are shared (BOS-3379): a Google subscription runs only on Antigravity, and Antigravity only on it.
+    const allowed = harnessProviders(harness);
+    if (harness === "antigravity" || provider === "google") {
+      const problem = harnessProviderProblem(harness, provider);
+      if (problem) throw new AgentError(422, problem);
+    } else if (!allowed.includes(provider)) throw new AgentError(422, `${harnessLabel(harness)} can't run on ${providerLabel(provider)}. Use ${allowed.map(providerLabel).join(", ")}, or choose OpenCode for this provider.`);
     if (!model) throw new AgentError(422, "Choose a model. Call model_options to see the models the harness and funding source offer.");
     // A model the account doesn't serve can't run, whatever lists are (or aren't) reported (BOS-477):
     // a DeepSeek model on a Claude account was the card that reached the owner before this check.
@@ -225,7 +283,15 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       const offered = [...(catalog.runner[harness]?.models ?? []), ...(catalog.api.find((a) => a.fundingSourceId === fundingSourceId)?.models ?? [])].filter((m) => m.value !== "default");
       // Infinite mode is always a valid choice for OpenCode on a Synthetic plan (BOS-279), list or no list.
       const infiniteOk = harness === "opencode" && provider === "synthetic" && isInfiniteModel(model);
-      const known = infiniteOk || offered.some((m) => m.value === model) || (harness === "claude" && isClaudeModel(model));
+      const listed = (value: string) => offered.some((m) => m.value === value);
+      // An Ollama account is not judged by the runner's list (BOS-3716): that list names only the Ollama Cloud models
+      // (`ollama-cloud/…`); a model the account pulled itself (`qwen3:8b`, `ollama/…`) is never in it, and a source with
+      // no model list of its own must take a typed ID, as model_options says. Only an `ollama-cloud/…` name is checked.
+      // A bare name the list holds as an Ollama Cloud model ("mistral-large-4") is stored under that full name, the one
+      // OpenCode runs, so the owner can type what Ollama's own page calls it.
+      if (provider === "ollama" && harness === "opencode" && !model.includes("/") && !listed(model) && listed(`ollama-cloud/${model}`)) model = `ollama-cloud/${model}`;
+      const ollamaOwn = provider === "ollama" && !model.toLowerCase().startsWith("ollama-cloud/");
+      const known = infiniteOk || ollamaOwn || listed(model) || (harness === "claude" && isClaudeModel(model));
       if (offered.length && !known) throw new AgentError(422, `That model (${model}) isn't in the list for ${harnessLabel(harness)} on ${source.name}. Call model_options to see the valid models.`);
     }
     return { harness, provider, model, fundingSourceId, fundingSourceName: source.name };
@@ -237,6 +303,12 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
    */
   function offerInfinite(agentKind: string, models: ModelChoice[]) {
     return agentKind === "opencode" && !models.some((m) => isInfiniteModel(m.value)) ? [...models, INFINITE_MODEL_CHOICE] : models;
+  }
+
+  /** Said where a source has no model list (BOS-3716): the reason, and the one way forward, a typed model ID. */
+  function noListNote(provider: string, why: string) {
+    const typed = provider === "ollama" ? `Type the model ID: an Ollama Cloud model as ollama-cloud/<name>, or a model your own Ollama has pulled by its name.` : `Type the full model ID, starting with "synthetic/".`;
+    return `No model list for this ${providerLabel(provider)} source: the runner has sent ${why}. Use Refresh models on the Agents page to ask the runner again. ${typed}`;
   }
 
   /** Valid choices for the CEO, with the same names the Agents page shows, and what each agent runs on now. */
@@ -257,9 +329,9 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       .filter((s) => !apiIds.has(s.id) && (s.provider === "ollama" || s.provider === "synthetic"))
       .map((s) => {
         const models = (catalog.runner.opencode?.models ?? []).filter((m) => m.value !== "default" && !modelFitProblem("opencode", s.provider, m.value));
-        return { fundingSourceId: s.id, name: s.name, provider: s.provider, providerLabel: providerLabel(s.provider), models, error: null };
-      })
-      .filter((s) => s.models.length > 0);
+        // An empty list is said plainly, never an empty answer (BOS-3716): why, and that a typed ID still works.
+        return { fundingSourceId: s.id, name: s.name, provider: s.provider, providerLabel: providerLabel(s.provider), models, error: models.length ? null : noListNote(s.provider, catalog.runner.opencode ? "an empty OpenCode list" : "no OpenCode list yet") };
+      });
     return {
       current,
       harnesses: HARNESSES.map((h) => ({ value: h.value, label: h.label })),
@@ -394,10 +466,13 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     },
 
     /** Applies an approved (or owner-edited) model change, checked again just before it is saved. */
-    async applyModelChange(ctx: { agentId: string; byAgentId: string }, companyId: string, config: AgentModelConfig): Promise<{ afterRunId: string | null }> {
+    async applyModelChange(ctx: { agentId: string; byAgentId: string; before?: AgentModelConfig }, companyId: string, config: AgentModelConfig): Promise<{ afterRunId: string | null }> {
       const a = await agent(ctx.agentId);
       if (a.companyId !== companyId) throw new AgentError(404, "No such agent.");
       if (a.retiredAt) throw new AgentError(409, `${a.name} is retired, so their model setup can't change.`);
+      // BOS-3824: never write over a change made since the card was raised (a lost update): refuse, before anything is saved.
+      const stale = await staleModelCardReason(a, ctx.before);
+      if (stale) throw new StaleModelCardError(stale);
       const checked = await validateModelConfig(companyId, config);
       const [running] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.agentId, a.id), isNull(runs.endedAt))).limit(1);
       // The row is updated at once, but "after the run" still holds: scheduler.launch reads the agent's
@@ -762,6 +837,16 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
         .select({ total: sql<number>`count(*)::int`, posted: sql<number>`(count(*) filter (where ${paAnswers.outcome} = 'posted'))::int`, wrong: sql<number>`(count(*) filter (where ${paAnswers.verdict} = 'wrong'))::int` })
         .from(paAnswers)
         .where(eq(paAnswers.companyId, companyId));
+      // BOS-3381: how much of each agent's month money has a price, so the "this month" figure names unpriced runs
+      // instead of counting them as $0. One query for every agent's month window, split in code by the one rule.
+      // Subscription use isn't money (as the `money` total), so it is left out, or a plan run on an unpriced model
+      // would raise a false note beside a correct API figure.
+      const perAgentCostCheck = await db
+        .select({ agentId: runs.agentId, check: runs.costCheck, model: runs.model, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
+        .from(runs)
+        .where(and(eq(runs.companyId, companyId), gte(runs.startedAt, monthStart), sql`not ${servedByKind("subscription", monthStart)}`))
+        .groupBy(runs.agentId, runs.costCheck, runs.model);
+      const coverageOf = (agentId: string | null): PricedCoverage => coverageFromRows(perAgentCostCheck.filter((r) => r.agentId === agentId));
       return rows
         .map(({ a, funding, fundingKind }) => {
           const working = live.find((r) => r.agentId === a.id && isWorkingRun(r));
@@ -786,6 +871,8 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
               costMicros: Number(money.find((m) => m.agentId === a.id)?.micros ?? 0),
               runs: used.find((u) => u.agentId === a.id)?.runs ?? 0,
               tokens: Number(used.find((u) => u.agentId === a.id)?.tokens ?? 0),
+              // BOS-3381: how much of this agent's month money has a price, so the figure never shows an incomplete total.
+              costCoverage: coverageOf(a.id),
             },
           };
         })
@@ -901,6 +988,8 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       // A Claude Code session must never be reopened on OpenCode, or under another provider.
       if (harnessOrProvider) await clearResumeSessions(agentId);
       for (const [col, field] of changed) await record(before, field, before[col], after![col], byAgentId);
+      // BOS-3824: a setup change makes any open model-change card for this agent that was raised against the old one out of date.
+      if (changed.some(([col]) => col === "model" || col === "agentKind" || col === "fundingSourceId")) await closeStaleModelCards(after!, now());
       if (changed.some(([col]) => col === "workingHours")) {
         const wh = after!.workingHours;
         const summary = wh

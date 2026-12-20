@@ -1,13 +1,14 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { BUILT_IN_RULES, type RunnerCommand } from "@boss-man/shared";
+import { BUILT_IN_RULES, HOW_TO_WAIT, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { appCache, sharedDatabase } from "./helpers/shared-server.js";
 import { activity, agents, decisions, fundingQuotaHolds, fundingSources, notifications, nudges, quotaSamples, runners, runTokens, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { hashToken } from "../src/auth.js";
-import { isReplyLane, noCheckoutNote, type Limits } from "../src/services/scheduler.js";
+import { CHECK_RESULT_REASON, isReplyLane, noCheckoutNote, type Limits } from "../src/services/scheduler.js";
+import { WATCHDOG_REWAKE_REASON } from "../src/services/watchdog.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -70,7 +71,7 @@ describe("scheduler", () => {
     expect(cmd).toMatchObject({ agentId: ctx.ceo.id, agentKind: "claude", cwd: `/ws/${t1.id}` });
     expect(cmd.prompt).toContain("Checkout error states");
     expect(cmd.prompt).toContain("set_ticket_state");
-    expect(cmd.prompt).toContain("call schedule_check rather than ending without a plan");
+    expect(cmd.prompt).toContain(HOW_TO_WAIT); // BOS-3713: how to wait is said once, in the starter rules every prompt carries
     expect(cmd.prompt).toMatch(/version 2\)[^\n]*Checkout error states/); // started by the launch, so the version it quotes is current (R81)
     expect(cmd.prompt).toContain("expected_version");
     expect(cmd.prompt).toContain("Every ticket_reply starts with 1 to 3 plain sentences");
@@ -527,6 +528,130 @@ describe("scheduler", () => {
     expect(w!.statusReason).toContain("another agent");
     expect((await ctx.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.systemState).toBe("backlog");
     expect(ctx.commands).toHaveLength(0);
+  });
+
+  it("drops a queued watchdog re-wake once the ticket is in review, watching, done, backlog, unassigned or reassigned (BOS-4201)", async () => {
+    ctx = await setup({ agent: 10 });
+    const a = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer A" })).json();
+    const b = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer B" })).json();
+    const mk = async (title: string, state: typeof tickets.$inferInsert.systemState, assigneeAgentId: string | null, stateChangedAt?: Date) => {
+      const t = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title, assigneeAgentId: a.id })).json();
+      await ctx.db.update(tickets).set({ systemState: state, assigneeAgentId, ...(stateChangedAt ? { stateChangedAt } : {}) }).where(eq(tickets.id, t.id));
+      return t.id as string;
+    };
+    const closedAt = new Date(Date.now() - 60_000);
+    const tReview = await mk("Already in review", "review", a.id);
+    const tWatching = await mk("Already watching", "watching", a.id);
+    const tDoneBefore = await mk("Done after wake", "done", a.id, closedAt);
+    const tDoneRace = await mk("Done just before wake", "done", a.id, closedAt);
+    const tBacklog = await mk("Parked in backlog", "backlog", a.id);
+    const tUnassigned = await mk("Unassigned ready", "ready", null);
+    const tReassigned = await mk("Reassigned blocked", "blocked", b.id);
+    await ctx.db.delete(wakes);
+    const queue = (ticketId: string, createdAt?: Date) =>
+      ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: a.id, ticketId, reason: WATCHDOG_REWAKE_REASON, priority: 2, note: "This ticket is ready, no run started.", ...(createdAt ? { createdAt } : {}) });
+    await queue(tReview);
+    await queue(tWatching);
+    await queue(tDoneBefore, new Date(closedAt.getTime() - 60_000));
+    await queue(tDoneRace, new Date(closedAt.getTime() + 10_000));
+    await queue(tBacklog);
+    await queue(tUnassigned);
+    await queue(tReassigned);
+
+    expect(await ctx.tick()).toMatchObject({ launched: 0, dropped: 7 });
+    expect(ctx.commands).toHaveLength(0);
+    const byTicket = new Map((await ctx.db.select().from(wakes)).map((w) => [w.ticketId, w]));
+    expect(byTicket.get(tReview)).toMatchObject({ status: "dropped", statusReason: expect.stringContaining("already in review") });
+    expect(byTicket.get(tWatching)).toMatchObject({ status: "dropped", statusReason: expect.stringContaining("already in watching") });
+    expect(byTicket.get(tDoneBefore)).toMatchObject({ status: "dropped", statusReason: expect.stringContaining("already finished") });
+    expect(byTicket.get(tDoneRace)).toMatchObject({ status: "dropped", statusReason: expect.stringContaining("already finished") });
+    expect(byTicket.get(tBacklog)).toMatchObject({ status: "dropped", statusReason: expect.stringContaining("parked or unassigned") });
+    expect(byTicket.get(tUnassigned)).toMatchObject({ status: "dropped", statusReason: expect.stringContaining("parked or unassigned") });
+    expect(byTicket.get(tReassigned)).toMatchObject({ status: "dropped", statusReason: expect.stringContaining("another agent") });
+    const droppedActivity = await ctx.db.select().from(activity).where(eq(activity.kind, "wake_dropped"));
+    expect(droppedActivity.map((row) => row.ticketId).sort()).toEqual([tReview, tWatching, tDoneBefore, tDoneRace, tBacklog, tUnassigned, tReassigned].sort());
+  });
+
+  it("still launches a queued watchdog re-wake while the ticket is ready, in_progress or blocked for its assignee (BOS-4201)", async () => {
+    ctx = await setup({ agent: 5, company: 5, instance: 10 });
+    const a = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer A" })).json();
+    const b = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer B" })).json();
+    const c = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer C" })).json();
+    const mk = async (title: string, state: typeof tickets.$inferInsert.systemState, agentId: string) => {
+      const t = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title, assigneeAgentId: agentId })).json();
+      await ctx.db.update(tickets).set({ systemState: state }).where(eq(tickets.id, t.id));
+      return t.id as string;
+    };
+    const tReady = await mk("Still ready", "ready", a.id);
+    const tInProgress = await mk("Still in progress", "in_progress", b.id);
+    const tBlocked = await mk("Still blocked", "blocked", c.id);
+    await ctx.db.delete(wakes);
+    await ctx.db.insert(wakes).values([
+      { companyId: ctx.company.id, agentId: a.id, ticketId: tReady, reason: WATCHDOG_REWAKE_REASON, priority: 2, note: "Watchdog waking you to start it." },
+      { companyId: ctx.company.id, agentId: b.id, ticketId: tInProgress, reason: WATCHDOG_REWAKE_REASON, priority: 2, note: "Watchdog waking you to carry on." },
+      { companyId: ctx.company.id, agentId: c.id, ticketId: tBlocked, reason: WATCHDOG_REWAKE_REASON, priority: 2, note: "Watchdog nudging stale blocked." },
+    ]);
+
+    expect(await ctx.tick()).toMatchObject({ launched: 3, dropped: 0 });
+    expect(ctx.commands.map((cmd) => cmd.agentId).sort()).toEqual([a.id, b.id, c.id].sort());
+    const launched = await ctx.db.select().from(wakes);
+    expect(launched.filter((w) => w.status === "launched").map((w) => w.ticketId).sort()).toEqual([tReady, tInProgress, tBlocked].sort());
+  });
+
+  it("drops a stale check_result wake queued at or before moving to review or watching, and logs it (BOS-4204)", async () => {
+    ctx = await setup({ agent: 10 });
+    const a = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer A" })).json();
+    const mk = async (title: string, state: typeof tickets.$inferInsert.systemState, stateChangedAt: Date) => {
+      const t = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title, assigneeAgentId: a.id })).json();
+      await ctx.db.update(tickets).set({ systemState: state, stateChangedAt }).where(eq(tickets.id, t.id));
+      return t.id as string;
+    };
+    const movedAt = new Date(Date.now() - 60_000);
+    const tReviewBefore = await mk("Back in review after old CI bounce", "review", movedAt);
+    const tReviewExact = await mk("Moved to review at same timestamp", "review", movedAt);
+    const tWatchingBefore = await mk("Already watching after old check", "watching", movedAt);
+    await ctx.db.delete(wakes);
+    await ctx.db.insert(wakes).values([
+      { companyId: ctx.company.id, agentId: a.id, ticketId: tReviewBefore, reason: CHECK_RESULT_REASON, priority: 2, note: "GitHub CI failed. It is back in In progress.", createdAt: new Date(movedAt.getTime() - 120_000) },
+      { companyId: ctx.company.id, agentId: a.id, ticketId: tReviewExact, reason: CHECK_RESULT_REASON, priority: 2, note: "Quick check failed.", createdAt: movedAt },
+      { companyId: ctx.company.id, agentId: a.id, ticketId: tWatchingBefore, reason: CHECK_RESULT_REASON, priority: 2, note: "Old check result.", createdAt: new Date(movedAt.getTime() - 30_000) },
+    ]);
+
+    expect(await ctx.tick()).toMatchObject({ launched: 0, dropped: 3 });
+    expect(ctx.commands).toHaveLength(0);
+    const byTicket = new Map((await ctx.db.select().from(wakes)).map((w) => [w.ticketId, w]));
+    expect(byTicket.get(tReviewBefore)).toMatchObject({ status: "dropped", statusReason: expect.stringContaining("already in review") });
+    expect(byTicket.get(tReviewExact)).toMatchObject({ status: "dropped", statusReason: expect.stringContaining("already in review") });
+    expect(byTicket.get(tWatchingBefore)).toMatchObject({ status: "dropped", statusReason: expect.stringContaining("already in watching") });
+    const droppedActivity = await ctx.db.select().from(activity).where(eq(activity.kind, "wake_dropped"));
+    expect(droppedActivity.map((row) => row.ticketId).sort()).toEqual([tReviewBefore, tReviewExact, tWatchingBefore].sort());
+  });
+
+  it("still launches a fresh check_result wake created after moving to review, and check_result wakes on working states (BOS-4204)", async () => {
+    ctx = await setup({ agent: 5, company: 5, instance: 10 });
+    const a = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer A" })).json();
+    const b = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer B" })).json();
+    const c = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Reviewer C" })).json();
+    const movedAt = new Date(Date.now() - 60_000);
+    const mk = async (title: string, state: typeof tickets.$inferInsert.systemState, assigneeAgentId: string) => {
+      const t = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title, assigneeAgentId })).json();
+      await ctx.db.update(tickets).set({ systemState: state, stateChangedAt: movedAt }).where(eq(tickets.id, t.id));
+      return t.id as string;
+    };
+    const tInProgress = await mk("Still in progress", "in_progress", a.id);
+    const tBlocked = await mk("Still blocked", "blocked", b.id);
+    const tReviewFresh = await mk("Check requested in review", "review", a.id);
+    await ctx.db.delete(wakes);
+    await ctx.db.insert(wakes).values([
+      { companyId: ctx.company.id, agentId: a.id, ticketId: tInProgress, reason: CHECK_RESULT_REASON, priority: 2, note: "CI failed.", createdAt: new Date(movedAt.getTime() - 10_000) },
+      { companyId: ctx.company.id, agentId: b.id, ticketId: tBlocked, reason: CHECK_RESULT_REASON, priority: 2, note: "Check passed.", createdAt: new Date(movedAt.getTime() - 10_000) },
+      { companyId: ctx.company.id, agentId: c.id, ticketId: tReviewFresh, reason: CHECK_RESULT_REASON, priority: 2, note: "Reviewer check passed.", createdAt: new Date(movedAt.getTime() + 10_000) },
+    ]);
+
+    expect(await ctx.tick()).toMatchObject({ launched: 3, dropped: 0 });
+    expect(ctx.commands.map((cmd) => cmd.agentId).sort()).toEqual([a.id, b.id, c.id].sort());
+    const launched = await ctx.db.select().from(wakes);
+    expect(launched.filter((w) => w.status === "launched").map((w) => w.ticketId).sort()).toEqual([tInProgress, tBlocked, tReviewFresh].sort());
   });
 
   it("a nudge about a reassigned ticket never wakes the old assignee: refused when sent, dropped when queued, and the booked check is cleared (BOS-2309)", async () => {
@@ -1560,11 +1685,75 @@ describe("scheduler", () => {
       expect(b.id).toBeTruthy();
     });
 
+    it("returns to the first account once its stored 0.99 reset time passes without a fresh quota report (BOS-4283)", async () => {
+      ctx = await setup({ agent: 5 });
+      const alpha = (await ctx.req("POST", "/api/funding-sources", { name: "Plan Alpha", kind: "subscription", provider: "anthropic", fallbackRank: 1 })).json();
+      const sec = (await ctx.req("POST", "/api/secrets", { name: "Plan Beta login", kind: "claude_oauth_token", value: "sk-ant-oat01-abcdefghijklmnop" })).json().secret.id as string;
+      const beta = (await ctx.req("POST", "/api/funding-sources", { name: "Plan Beta", kind: "subscription", provider: "anthropic", fallbackRank: 2, secretId: sec })).json();
+      await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { fundingSourceId: alpha.id });
+      await ctx.req("POST", "/api/quota-samples", { fundingSourceId: alpha.id, claudeMeta: meta(0.99) });
+      await ctx.req("POST", "/api/quota-samples", { fundingSourceId: beta.id, claudeMeta: meta(0.13) });
+      await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { priority: 2 });
+      expect(await ctx.tick()).toMatchObject({ launched: 1 });
+      const firstRun = await lastRun();
+      expect(firstRun.fundingSourceId).toBe(beta.id);
+
+      // The stored reset time passes with no new quota report on Plan Alpha: the next run returns to Plan Alpha.
+      await ctx.db.update(quotaSamples).set({ resetsAt: new Date(Date.now() - 60_000) }).where(eq(quotaSamples.fundingSourceId, alpha.id));
+      await ctx.db.update(runs).set({ endedAt: new Date() }).where(eq(runs.id, firstRun.id));
+      await ctx.db.delete(wakes);
+      await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { priority: 2 });
+      expect(await ctx.tick()).toMatchObject({ launched: 1 });
+      const secondRun = (await ctx.db.select().from(runs)).find((r) => r.id !== firstRun.id)!;
+      expect(secondRun.fundingSourceId).toBe(alpha.id);
+    });
+
     it("refuses a ranked account that is not a Claude subscription", async () => {
       ctx = await setup({ agent: 5 });
       const res = await ctx.req("POST", "/api/funding-sources", { name: "Plain", kind: "api_credit", provider: "anthropic", fallbackRank: 1 });
       expect(res.statusCode).toBe(400);
     });
+  });
+});
+
+// BOS-3609: a non-Claude model is never booked to, or switched onto, a Claude subscription. An agent stored
+// with a model its own source can't serve (kimi on Claude Max, from before the save path refused it) pays from
+// the source that actually serves it, so the run leaves the Claude card and counts on the right one.
+describe("a non-Claude model is never booked to a Claude subscription (BOS-3609)", () => {
+  it("books a kimi run to the Ollama account, not the agent's Claude Max or another Claude account", async () => {
+    ctx = await setup();
+    // Two ordered Claude Max accounts (so the account switch would otherwise move the run between them) and Ollama.
+    const max1 = (await ctx.req("POST", "/api/funding-sources", { name: "Claude Max 1", kind: "subscription", provider: "anthropic", fallbackRank: 1 })).json() as { id: string };
+    const max2 = (await ctx.req("POST", "/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic", fallbackRank: 2 })).json() as { id: string };
+    const ollama = (await ctx.req("POST", "/api/funding-sources", { name: "Ollama Cloud", kind: "subscription", provider: "ollama" })).json() as { id: string };
+    // Stored directly (bypassing the save path), as the rows from before the fix could be: kimi paid from Claude Max 1.
+    await ctx.db.update(agents).set({ model: "ollama-cloud/kimi-k3.1-pro", agentKind: "opencode", fundingSourceId: max1.id }).where(eq(agents.id, ctx.ceo.id));
+    await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Kimi work", assigneeAgentId: ctx.ceo.id });
+    await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { priority: 2 });
+
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    expect(ctx.commands[0]).toMatchObject({ model: "ollama-cloud/kimi-k3.1-pro", fundingSourceId: ollama.id });
+    const [run] = await ctx.db.select().from(runs).where(eq(runs.agentId, ctx.ceo.id));
+    expect(run!.fundingSourceId).toBe(ollama.id);
+    expect(run!.fundingSourceId).not.toBe(max1.id);
+    expect(run!.fundingSourceId).not.toBe(max2.id);
+  });
+
+  it("still switches an agent on a Claude model between the ordered Claude accounts", async () => {
+    ctx = await setup();
+    const max1 = (await ctx.req("POST", "/api/funding-sources", { name: "Claude Max 1", kind: "subscription", provider: "anthropic", fallbackRank: 1 })).json() as { id: string };
+    const max2 = (await ctx.req("POST", "/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic", fallbackRank: 2 })).json() as { id: string };
+    await ctx.req("POST", "/api/funding-sources", { name: "Ollama Cloud", kind: "subscription", provider: "ollama" });
+    await ctx.db.update(agents).set({ model: "claude-sonnet-4-5", agentKind: "claude", fundingSourceId: max1.id }).where(eq(agents.id, ctx.ceo.id));
+    await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Claude work", assigneeAgentId: ctx.ceo.id });
+    await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { priority: 2 });
+
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    const [run] = await ctx.db.select().from(runs).where(eq(runs.agentId, ctx.ceo.id));
+    expect([max1.id, max2.id]).toContain(run!.fundingSourceId);
+    expect(run!.fundingSourceId).not.toBe(
+      (await ctx.db.select().from(fundingSources).where(eq(fundingSources.provider, "ollama")))[0]!.id,
+    );
   });
 });
 

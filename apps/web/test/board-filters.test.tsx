@@ -41,6 +41,7 @@ function stub(extra: Record<string, unknown> = {}) {
                 card({ id: "t4", title: "Delta task" }),
               ],
             },
+            ...((extra.extraColumns as unknown[] | undefined) ?? []),
           ],
         });
       if (url.endsWith("/features")) return json({ settings: { demandWeight: 1, ceoTriage: false }, drivers: [], maxDemand: 0, features: [feat("f1", "Dark mode"), feat("f2", "Export")] });
@@ -254,7 +255,7 @@ describe("board filters", () => {
     expect(shown()).toEqual(["Alpha", "Beta", "Gamma", "Delta"]);
   });
 
-  it("opens as a non-modal dialog, closes on Escape and returns focus to the Filter button", async () => {
+  it("opens as a modal dialog, closes on Escape and returns focus to the Filter button", async () => {
     stub();
     open();
     await screen.findByText("Alpha task", { selector: "h3 a" });
@@ -264,7 +265,7 @@ describe("board filters", () => {
     fireEvent.click(button);
     const dialog = screen.getByRole("dialog", { name: "Filter tasks" });
     expect(button.getAttribute("aria-expanded")).toBe("true");
-    expect(dialog.getAttribute("aria-modal")).toBeNull();
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
     expect(dialog.contains(document.activeElement)).toBe(true);
     expect(screen.getByText("Changes apply at once. Esc closes.")).toBeTruthy();
     fireEvent.keyDown(dialog, { key: "Escape" });
@@ -276,20 +277,28 @@ describe("board filters", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("closes when Tab leaves the panel without pulling focus back to Filter", async () => {
+  it("keeps Tab and Shift+Tab inside the panel on a wide screen, and Escape then returns focus to Filter (BOS-3626)", async () => {
     stub();
     open();
     await screen.findByText("Alpha task", { selector: "h3 a" });
     const button = screen.getByRole("button", { name: "Filter" });
     fireEvent.click(button);
     const dialog = screen.getByRole("dialog", { name: "Filter tasks" });
-    // The next focus target outside the panel, as a Tab would land on it.
-    const outside = document.createElement("button");
-    document.body.appendChild(outside);
-    fireEvent.blur(dialog, { relatedTarget: outside });
+    const items = [...dialog.querySelectorAll<HTMLElement>('button:not([disabled]), select:not([disabled]), input:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')];
+    expect(items.length).toBeGreaterThan(2);
+    const first = items[0]!;
+    const last = items[items.length - 1]!;
+    // Tab from the last control wraps to the first (the browser's own move would leave the panel).
+    last.focus();
+    expect(fireEvent.keyDown(last, { key: "Tab" }), "the wrap takes over the Tab").toBe(false);
+    expect(document.activeElement).toBe(first);
+    // Shift+Tab from the first control wraps to the last.
+    expect(fireEvent.keyDown(first, { key: "Tab", shiftKey: true })).toBe(false);
+    expect(document.activeElement).toBe(last);
+    // Escape from there closes the panel and focus lands on the Filter button, not on a card.
+    fireEvent.keyDown(last, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(document.activeElement, "focus is not pulled back to Filter").not.toBe(button);
-    outside.remove();
+    expect(document.activeElement).toBe(button);
   });
 
   it("is a modal bottom sheet on a phone, with Clear all and a live Show N tasks", async () => {
@@ -310,6 +319,21 @@ describe("board filters", () => {
     expect(shown()).toEqual(["Alpha", "Beta", "Gamma", "Delta"]);
     fireEvent.click(screen.getByRole("button", { name: "Show 4 tasks" }));
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("BOS-3472: Show N tasks agrees with the lane headings, counting done tasks the Done heading counts but the board did not load", async () => {
+    // The live "Show N tasks" button is the phone sheet's.
+    vi.stubGlobal("matchMedia", (q: string) => ({ matches: q.includes("max-width: 640px"), media: q, addEventListener: () => {}, removeEventListener: () => {} }));
+    const doneCol = { id: "col9", name: "Done", systemState: "done", wipLimit: null, tickets: [card({ id: "d1", title: "Old task", systemState: "done" })] };
+    stub({ doneTotal: 30, extraColumns: [doneCol] });
+    open();
+    await screen.findByText("Alpha task", { selector: "h3 a" });
+    openPanel();
+    // 4 in Ready + the Done heading's 30 (1 loaded, 29 not loaded); main said "Show 5 tasks" under headings adding up to 34.
+    expect(screen.getByRole("button", { name: "Show 34 tasks" })).toBeTruthy();
+    // With a filter on, the Done heading counts only the loaded cards that pass, and so does Show N.
+    fireEvent.click(screen.getByRole("switch", { name: /^Working now/ }));
+    expect(screen.getByRole("button", { name: "Show 2 tasks" })).toBeTruthy();
   });
 
   it("puts the company's own prefix in the search hint", async () => {

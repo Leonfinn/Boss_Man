@@ -8,8 +8,9 @@ import { setHold, useHold } from "../../hold";
 import { MoreAbout } from "../../components/MoreAbout";
 import { Loader } from "../../components/Loader";
 import { Breakdown } from "../../components/Breakdown";
-import type { Breakdown as BreakdownData } from "@boss-man/shared";
+import { CHECK_PEAK_GB, type Breakdown as BreakdownData } from "@boss-man/shared";
 import { LoadError } from "../../components/LoadError";
+import { NumberField } from "../../components/NumberField";
 import { when } from "../Runs";
 import { DraftTextarea } from "../../components/DraftTextarea";
 import { SaveButton } from "../../components/SaveButton";
@@ -87,15 +88,57 @@ type ServerHealthView = {
   /** BOS-3455: the used space as parts that add up to it, with "Not itemised" as the rest. Absent from an older server. */
   breakdown?: DiskBreakdownView | null;
   /** BOS-3455: the database's biggest tables today. */
-  biggestTables?: { name: string; bytes: number }[];
+  biggestTables?: { name: string; bytes: number; weekAgoBytes?: number | null }[];
   limits: { statementTimeouts: number; poolFull: number };
+  /** BOS-4241: last 24 hours' GitHub writes per kind and token from the hourly write limiter. */
+  githubWrites?: GithubWriteHealthView;
   slowQueries: { seconds: number; query: string }[];
+  /** BOS-4319: active GitHub rate-limit waits (repositories Boss Man is waiting on and until when). Absent from an older server. */
+  githubRateLimits?: { repo: string; until: string; tokenName?: string; status?: number }[];
   warnings: string[];
+};
+export type GithubWriteHealthView = {
+  windowHours: 24;
+  defaultCap: number;
+  total: number;
+  queued: number;
+  nextSlotAt: string | null;
+  byToken: Array<{
+    token: "GIT_CI_TOKEN" | "GIT_TOKEN";
+    total: number;
+    lastHour: number;
+    cap: number;
+    queued: number;
+    nextSlotAt: string | null;
+    counts: { push: number; branch_delete: number; rerun: number; cancel: number };
+  }>;
 };
 type DiskBreakdownView = BreakdownData;
 const healthGb = (b: number | null) => (b === null ? "not available" : b < 1024 ** 3 ? `${(b / 1024 ** 2).toFixed(0)} MB` : `${(b / 1024 ** 3).toFixed(1)} GB`);
 const healthChange = (diff: number) => `${diff < 0 ? "−" : "+"}${healthGb(Math.abs(diff))}`;
+const formatUtcUntil = (iso: string) => {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC` : iso;
+};
 const DAY_MS = 86_400_000;
+
+/** BOS-4319: shows when Boss Man is waiting on a GitHub rate-limit refusal, naming each repository and until when. */
+export function GithubRateLimitLine({ limits }: { limits: ServerHealthView["githubRateLimits"] }) {
+  const rows = limits ?? [];
+  if (!rows.length) return null;
+  return (
+    <li data-testid="health-github-rate-limit" style={{ overflowWrap: "anywhere" }}>
+      <strong>Waiting on GitHub:</strong>{" "}
+      {rows.map((r, i) => (
+        <span key={`${r.repo}:${r.until}`}>
+          {i > 0 ? "; " : ""}
+          rate-limited on {r.repo}, waiting until {formatUtcUntil(r.until)}
+        </span>
+      ))}
+      . Calls to {rows.length === 1 ? "that repository" : "those repositories"} with either token wait until then.
+    </li>
+  );
+}
 
 /** BOS-2487: one row per recorded day with the change from the day before; a day that grew over 10% is marked. */
 export function DbHistory({ history }: { history: { day: string; bytes: number }[] | undefined }) {
@@ -213,6 +256,7 @@ export function DiskBreakdown({ breakdown }: { breakdown: DiskBreakdownView | nu
         breakdown={breakdown}
         format={healthGb}
         change={(value, weekAgo) => `${healthChange(value - weekAgo)} in 7 days`}
+        ceilingText={(value, ceiling) => (ceiling === null ? "No size limit set yet" : value > ceiling ? `Should stay under ${healthGb(ceiling)}: over it by ${healthGb(value - ceiling)}` : `Should stay under ${healthGb(ceiling)}`)}
         totalLabel="Used on the disk"
         remainderNote="Not broken down above: the host's own files, other apps on this disk, Boss Man's update backups and any Boss Man folder Boss Man does not measure yet."
       />
@@ -220,13 +264,95 @@ export function DiskBreakdown({ breakdown }: { breakdown: DiskBreakdownView | nu
   );
 }
 
-/** BOS-3455: the database's biggest tables, so a growing database says what grew. */
-export function BiggestTables({ tables }: { tables: { name: string; bytes: number }[] | undefined }) {
+/** BOS-3981: what a database table holds, in the owner's words. Anything else falls to "other records". */
+const TABLE_WORDS: Record<string, string> = {
+  decisions: "decision cards",
+  runs: "runs",
+  check_jobs: "check records",
+  runner_events: "runner messages",
+  notifications: "notifications",
+  tickets: "tickets",
+  companies: "companies",
+  agents: "agents",
+  settings: "settings",
+  skills: "skills",
+  feedback: "feedback",
+  features: "features",
+  wiki_pages: "wiki pages",
+  engagement_messages: "engagement messages",
+  ticket_replies: "ticket replies",
+  ticket_images: "attachments on tickets",
+};
+export function tableWords(name: string): string {
+  return TABLE_WORDS[name] ?? "other records";
+}
+
+/** BOS-3455: the database's biggest tables, so a growing database says what grew. BOS-3981: in the owner's words, not the table names. */
+export function BiggestTables({ tables }: { tables: { name: string; bytes: number; weekAgoBytes?: number | null }[] | undefined }) {
   if (!tables?.length) return null;
+  // BOS-3476: each part shows its change in 7 days when a week-old reading names it; no reading, no change shown (never a guessed zero).
+  const change = (t: { bytes: number; weekAgoBytes?: number | null }) => (typeof t.weekAgoBytes === "number" ? ` (${healthChange(t.bytes - t.weekAgoBytes)} in 7 days)` : "");
   return (
     <p className="muted" style={{ margin: "4px 0", fontSize: 13 }} data-testid="health-tables">
-      Biggest tables now: {tables.map((t) => `${t.name} ${healthGb(t.bytes)}`).join(", ")}.
+      Biggest parts of the database now: {tables.map((t) => `${tableWords(t.name)} ${healthGb(t.bytes)}${change(t)}`).join(", ")}.
     </p>
+  );
+}
+
+/** BOS-4241: last 24 hours' GitHub writes per kind and token, plus any writes waiting for the hourly budget. */
+export function GithubWritesLine({ writes }: { writes: GithubWriteHealthView | undefined }) {
+  if (!writes) return null;
+  const KINDS: Array<{ key: "push" | "branch_delete" | "rerun" | "cancel"; label: string }> = [
+    { key: "push", label: "Pushes" },
+    { key: "branch_delete", label: "Deletes" },
+    { key: "rerun", label: "Re-runs" },
+    { key: "cancel", label: "Cancels" },
+  ];
+  const hhmm = (iso: string) => new Date(iso).toISOString().slice(11, 16);
+  return (
+    <li data-testid="health-github-writes" style={{ minWidth: 0 }}>
+      GitHub writes (last 24 hours):{" "}
+      {writes.total === 0 && writes.queued === 0 ? (
+        <span className="muted">none yet (default cap {writes.defaultCap}/hour per token).</span>
+      ) : (
+        <>
+          <strong>{writes.total}</strong> in all
+          {writes.queued > 0 && writes.nextSlotAt ? (
+            <span className="muted" data-testid="health-github-writes-queued">
+              {" "}· {writes.queued} waiting for GitHub budget, next slot at {hhmm(writes.nextSlotAt)} UTC
+            </span>
+          ) : null}
+          <div style={{ display: "grid", gap: 6, marginTop: 6 }}>
+            {writes.byToken.map((row) => (
+              <div
+                key={row.token}
+                data-testid={`health-github-writes-${row.token}`}
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: "4px 12px",
+                  alignItems: "baseline",
+                  padding: "6px 10px",
+                  border: "1px solid var(--line)",
+                  borderRadius: 6,
+                  fontSize: 13,
+                  minWidth: 0,
+                }}
+              >
+                <span className="mono" style={{ fontWeight: 600 }}>{row.token}</span>
+                <span>{row.total} in 24 h ({row.lastHour}/{row.cap} this hour)</span>
+                <span className="muted">{KINDS.map((k) => `${k.label}: ${row.counts[k.key]}`).join(" · ")}</span>
+                {row.queued > 0 && row.nextSlotAt ? (
+                  <span className="muted">
+                    {row.queued} queued, next slot at {hhmm(row.nextSlotAt)} UTC
+                  </span>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+    </li>
   );
 }
 
@@ -238,7 +364,7 @@ export function ServerHealth() {
   return (
     <Section id="server-health-h" title="Server health">
       <p className="muted" style={{ fontSize: 14 }}>
-        Free space on the disk holding the server's data, where the used space goes (the lines add up to it, and "Not itemised" is what is not broken down), how much of it Docker's images, rebuild leftovers, volumes and containers use, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days); that warning names the Docker part (images, rebuild leftovers, volumes or containers) or the ticket workspaces that grew most, and how much of that Docker part in all can be freed, so you know what to clean up. Nothing is stopped by it.
+        Free space on the disk holding the server's data, where the used space goes (the lines add up to it, and "Not itemised" is what is not broken down), how much of it Docker's images, rebuild leftovers, volumes and containers use, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days); that warning names the Docker part (images, rebuild leftovers, volumes or containers) or the ticket workspaces that grew most, and how much of that Docker part in all can be freed, so you know what to clean up. Nothing is stopped by it. Each Boss Man folder in the list shows the ceiling its clean-up is set to keep it under; the CEO is told, not you, when a folder stays over its ceiling for 24 hours or, with no ceiling, grows 7 days in a row.
       </p>
       {view.error && !v ? <LoadError what="server health" message={view.error.message} onRetry={view.reload} /> : !v ? <Loader /> : (
         <>
@@ -246,6 +372,7 @@ export function ServerHealth() {
             <p key={w} className="error" role="alert">{w}</p>
           ))}
           <ul style={{ fontSize: 14, margin: 0, paddingLeft: 18, minWidth: 0 }}>
+            <GithubRateLimitLine limits={v.githubRateLimits} />
             <li data-testid="health-disk">Data disk: {v.disk ? `${healthGb(v.disk.freeBytes)} free of ${healthGb(v.disk.totalBytes)} (${v.disk.freePercent.toFixed(0)}% free)` : "not available"}<DiskHistory history={v.diskHistory} trend={v.diskTrend} /></li>
             <DiskBreakdown breakdown={v.breakdown} />
             <DockerLine docker={v.docker} />
@@ -256,6 +383,7 @@ export function ServerHealth() {
               <DbHistory history={v.history} />
             </li>
             <li data-testid="health-limits">Last 24 hours (since the server started, if less): {v.limits.statementTimeouts} queries cut off for running too long, {v.limits.poolFull} times the connection pool was full.</li>
+            <GithubWritesLine writes={v.githubWrites} />
             <li data-testid="health-slow">
               {v.slowQueries?.length ? "Running over 60 seconds now:" : "No query is running over 60 seconds."}
               {(v.slowQueries ?? []).map((q, i) => (
@@ -618,7 +746,7 @@ export function SelfDeploy({ go }: { go: (to: string) => void }) {
               type="button"
               className="btn"
               disabled={act.busy || !idle || !v.available?.deployed}
-              title="Starts the server again at the version it runs now (BOS-647). Use it when a server-health card says memory is high or freezes are piling up and no update is waiting."
+              title="Starts the server again at the version it runs now. Use it when a server-health card says memory is high or freezes are piling up and no update is waiting."
               onClick={() => {
                 const bg = v.available?.bluegreen === true;
                 const ask = bg
@@ -673,15 +801,15 @@ export function SelfDeploy({ go }: { go: (to: string) => void }) {
             <strong>Staging</strong>
             {v.staging.last
               ? v.staging.last.result === "deployed"
-                ? `: runs ${v.staging.last.commit.slice(0, 8)}${v.staging.last.runnerImage ? ` (runner image ${v.staging.last.runnerImage})` : ""}. Smoke checks: ${v.staging.last.smoke ?? "not run"}.`
-                : `: the last staging request ${v.staging.last.result === "running" || v.staging.last.result === "held" ? "is" : "was"} ${v.staging.last.result}. ${v.staging.last.message}`
+                ? `: runs ${v.staging.last.commit.slice(0, 8)}${v.staging.last.runnerImage ? ` (runner image ${v.staging.last.runnerImage})` : ""}. Smoke checks: ${stagingSmokeWords(v.staging.last.smoke)}.`
+                : `: ${stagingResultLine(v.staging.last.result, v.staging.last.message)}`
               : ": no staging deploy yet."}
           </p>
           {v.staging.last && v.staging.last.checks.length > 0 && (
             <ul className="muted" style={{ margin: "0 0 4px", paddingLeft: 18, fontSize: 14 }}>
               {v.staging.last.checks.map((c) => (
                 <li key={c.name}>
-                  {c.name}: {c.result}
+                  {c.name}: {stagingCheckWords(c.result)}
                   {c.result !== "pass" && c.why ? ` (${c.why})` : ""}
                 </li>
               ))}
@@ -730,7 +858,7 @@ export function WrapUpRuns({ s, busy, onStop }: { s: WrapUpStatus; busy: boolean
             <li key={run.runId} style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "baseline" }}>
               <strong title={run.agent ?? undefined}>{run.agent ? run.agent.split(/\s+[-–]\s+/)[0] : "An agent"}</strong>
               <span className="muted">
-                {run.ticket ? `${run.ticket}${run.ticketTitle ? `: ${run.ticketTitle}` : ""}` : "no ticket"} · {run.askAt ? `Boss Man asks it to finish at ${atTime(run.askAt)}` : `asked to wrap up ${run.sinceWrapUpMinutes} min ago`}
+                {run.ticket ? `${run.ticket}${run.ticketTitle ? `: ${run.ticketTitle}` : ""}` : "no ticket"} · {run.askAt ? `Boss Man asks it to finish at ${atTime(run.askAt)}` : `asked to wrap up ${run.sinceWrapUpMinutes} min ago${run.gotMessage === false ? ", hasn't received the message yet" : ""}`}
                 {step ? ` · running ${step.title} for ${step.sinceMinutes} min` : ""}
               </span>
               {onCard ? (
@@ -740,7 +868,7 @@ export function WrapUpRuns({ s, busy, onStop }: { s: WrapUpStatus; busy: boolean
               ) : run.gotMessage ? (
                 <span className="tag grey" title="It has the message and is saving its work.">Finishing up</span>
               ) : step ? (
-                <span className="tag grey" title={`It is running ${step.title}. Some agents can only read the wrap-up message when this step ends, so if you want it to stop now use Stop this run.`}>In a long step: it will stop when this step ends</span>
+                <span className="tag grey" title={`It is running ${step.title}. Some agents can only read the wrap-up message when this step ends; Boss Man ends the step within 2 minutes of the ask so they can. If you want it to stop right now, use Stop this run.`}>In a long step: it will stop when this step ends</span>
               ) : (
                 <span className="tag grey">Working</span>
               )}
@@ -837,8 +965,39 @@ export function pastWaitLine(w: PastWait): string {
 }
 /** One attempt to switch a company's runner to the new image, in words (BOS-3437). */
 export function swapTryLine(t: { slug: string; n: number; outcome: string; error?: string }): string {
-  const result = t.outcome === "recreated" ? "worked" : t.outcome === "failed" ? "failed" : t.outcome;
+  const result = t.outcome === "recreated" ? "worked" : t.outcome === "failed" ? "failed" : `ended in a way this page has no words for (reference: ${t.outcome})`;
   return `Switching ${t.slug}'s runner, attempt ${t.n}: ${result}${t.error ? ` (${t.error})` : ""}`;
+}
+/** BOS-3647: a stored staging result in words, never as the kept value or with an underscore. */
+export function stagingResultLine(result: string, message: string): string {
+  const said =
+    result === "running"
+      ? "The last staging request is running"
+      : result === "held"
+        ? "The last staging request is waiting for memory to free up"
+        : result === "deployed"
+          ? "The last staging request went live"
+          : result === "failed"
+            ? "The last staging request failed"
+            : result === "rejected"
+              ? "The last staging request was turned down"
+              : `The last staging request ended in a way this page has no words for (reference: ${result.replace(/_/g, " ")})`;
+  return `${said}. ${message}`;
+}
+/** BOS-3647: the smoke check summary in words ("not run" or the stored smoke result). */
+export function stagingSmokeWords(smoke: string | null | undefined): string {
+  if (!smoke) return "not run";
+  if (smoke === "passed") return "all passed";
+  if (smoke === "failed") return "some failed";
+  if (smoke === "skipped") return "not run";
+  return `ended in a way this page has no words for (reference: ${smoke.replace(/_/g, " ")})`;
+}
+/** BOS-3647: one smoke check's stored result in words (pass, fail or skipped). */
+export function stagingCheckWords(result: string): string {
+  if (result === "pass") return "passed";
+  if (result === "fail") return "failed";
+  if (result === "skipped") return "skipped";
+  return `ended in a way this page has no words for (reference: ${result.replace(/_/g, " ")})`;
 }
 /** What the page says after "Cancel wrap-up": who was told what, and what happens to the update next (BOS-3437). */
 export function cancelWrapLine(updateWaiting: boolean): string {
@@ -854,7 +1013,7 @@ function PastWaits() {
     <details data-testid="past-waits" style={{ fontSize: 13, margin: "6px 0" }}>
       <summary>Earlier waits for work to finish before an update ({holds.length})</summary>
       <p className="muted" style={{ margin: "6px 0 0" }}>
-        Before Boss Man switches a company's runner to a new version, it holds back new runs and waits for the work already going to finish. Each line is one of those waits, with what happened during it.
+        Before Boss Man updates a company's runner, it holds back new runs and waits for the work already going to finish. Each line is one of those waits, with what happened during it.
       </p>
       <ul style={{ margin: 0, padding: 0 }}>
         {holds.map((w) => (
@@ -897,18 +1056,22 @@ export function RunLimits({ updatesHref }: { updatesHref?: string } = {}) {
         defaults: { instance: number; company: number; background: number };
         // BOS-1634: absent from an older server.
         inForce?: { allCompanies: LimitInForce; background: LimitInForce; mergeChecks: { paused: boolean; because: string | null; since: string | null; until: string | null } };
+        // BOS-3703: absent from an older server.
+        ceoBatch?: { minutes: number; default: number; max: number };
       }>("/api/run-limits", { signal }),
     30_000,
     "run-limits",
   );
   const act = useAction();
-  const [edit, setEdit] = useState<{ instance: string; company: string; background: string } | null>(null);
+  const [edit, setEdit] = useState<{ instance: string; company: string; background: string; batch: string } | null>(null);
   const [saved, setSaved] = useState(false);
   const d = view.data;
   if (!d) return null;
-  const v = edit ?? { instance: String(d.instance), company: String(d.company), background: String(d.background) };
-  const [i, c, g] = [Number(v.instance), Number(v.company), Number(v.background)];
-  const valid = Number.isInteger(i) && i >= 1 && i <= 32 && Number.isInteger(c) && c >= 1 && c <= 16 && c <= i && Number.isInteger(g) && g >= 0 && g <= 16;
+  const v = edit ?? { instance: String(d.instance), company: String(d.company), background: String(d.background), batch: String(d.ceoBatch?.minutes ?? 5) };
+  const [i, c, g, b] = [Number(v.instance), Number(v.company), Number(v.background), Number(v.batch)];
+  const batchMax = d.ceoBatch?.max ?? 30;
+  const valid = Number.isInteger(i) && i >= 1 && i <= 32 && Number.isInteger(c) && c >= 1 && c <= 16 && c <= i && Number.isInteger(g) && g >= 0 && g <= 16 && v.batch.trim() !== "" && Number.isInteger(b) && b >= 0 && b <= batchMax;
+  const batchChanged = !!d.ceoBatch && v.batch !== String(d.ceoBatch.minutes);
   return (
     <Section id="run-limits-h" title="Agents at once">
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -917,14 +1080,14 @@ export function RunLimits({ updatesHref }: { updatesHref?: string } = {}) {
         {/* BOS-1634: never a silent difference between the saved number and the one in force. */}
         <InForceLine limit={d.inForce?.allCompanies} testId="run-limits-in-force" updatesHref={updatesHref} />
         <p className="muted" style={{ fontSize: 14 }}>
-          Agents running at once, across all companies (default {d.defaults.instance}). Each running agent uses memory and CPU on this machine and spends from its funding source. Higher: more work happens in parallel, but more spend at once and more load on the server. Lower: work queues for longer (you'll see "at a concurrency limit: all companies"). When a slot frees, a company with nothing running gets it first, so one busy company can't keep the others waiting.
+          Agents running at once, across all companies (default {d.defaults.instance}). Each running agent uses memory and CPU on this machine and spends from its funding source. Higher: more work happens in parallel, but more spend at once and more load on the server. Lower: work queues for longer (a waiting run says "the limit on agents running at once, across all companies, is reached"). When a slot frees, a company with nothing running gets it first, so one busy company can't keep the others waiting.
         </p>
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         <label htmlFor="limit-company">In one company (1 to 16, no more than the number above)</label>
         <input id="limit-company" type="number" min={1} max={16} value={v.company} onChange={(e) => setEdit({ ...v, company: e.target.value })} style={{ width: 80 }} />
         <p className="muted" style={{ fontSize: 14 }}>
-          Agents running at once in one company (default {d.defaults.company}). Stops one busy company from using every slot. Higher: that company's tickets and reviews start sooner; spend can rise faster. Lower: tickets wait in the queue (you'll see "at a concurrency limit: this company").
+          Agents running at once in one company (default {d.defaults.company}). Stops one busy company from using every slot. Higher: that company's tickets and reviews start sooner; spend can rise faster. Lower: tickets wait in the queue (a waiting run says "this company's limit on agents running at once is reached").
         </p>
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -937,23 +1100,33 @@ export function RunLimits({ updatesHref }: { updatesHref?: string } = {}) {
           Agents on Synthetic's Infinite mode ("free, slow" models) get their own slots (default {d.defaults.background}), separate from the two numbers above. They don't spend your Synthetic plan's credits, so they never wait for the quota; keeping them on their own small number means a slow free run can't take a normal slot or hold up paid work. 0 stops background runs starting.
         </p>
       </div>
+      {d.ceoBatch ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <label htmlFor="limit-ceo-batch">Gather colleagues' notes for the CEO for (0 to 30 minutes)</label>
+          <input id="limit-ceo-batch" type="number" min={0} max={batchMax} value={v.batch} onChange={(e) => setEdit({ ...v, batch: e.target.value })} style={{ width: 80 }} />
+          <p className="muted" data-testid="ceo-batch-help" style={{ fontSize: 14 }}>
+            Colleagues' notes to the CEO (nudges, check results, state changes) wait this many minutes (default {d.ceoBatch.default}) and the CEO reads them together in one run, grouped by ticket, instead of starting a run for each. Your messages, urgent tickets, permission requests, plans and alerts still reach the CEO at once. Higher: fewer CEO runs and less spend, but a colleague may wait that long longer for the CEO. 0 starts a run for every note, as before. A run that is already going finishes first; the gathered notes start when it ends.
+          </p>
+        </div>
+      ) : null}
       {d.inForce?.mergeChecks.paused && d.inForce.mergeChecks.because ? (
         <p role="status" data-testid="run-limits-merge-checks" style={{ fontSize: 14 }}>
           New merge checks wait too, because {d.inForce.mergeChecks.because}; they start by themselves once it is done. Quick checks on a separate check worker keep going; on the company's own runner they wait too.
         </p>
       ) : null}
       <p className="muted" style={{ fontSize: 14 }}>
-        Each agent always does one piece of work at a time (it has one working folder), plus one chat with you. Your chats are never held by these limits. A company's runner is given memory to match: 2 GB, plus 1 GB for each agent it can run at once (one company's number plus the background number), plus 3 GB for each check; a change reaches each runner the next time it restarts.
+        Each agent always does one piece of work at a time (it has one working folder), plus one chat with you. Your chats are never held by these limits. A company's runner is given memory to match: 2 GB, plus 1 GB for each agent it can run at once (one company's number plus the background number), plus {CHECK_PEAK_GB} GB for each check; a change reaches each runner the next time it restarts.
       </p>
       <div>
         <SaveButton
-          dirty={!!edit && (v.instance !== String(d.instance) || v.company !== String(d.company) || v.background !== String(d.background))}
+          dirty={!!edit && (v.instance !== String(d.instance) || v.company !== String(d.company) || v.background !== String(d.background) || batchChanged)}
           saved={saved}
           busy={act.busy}
           disabled={!valid}
           onClick={() =>
             void act.run(async () => {
               await api("/api/run-limits", { method: "PUT", body: { instance: i, company: c, background: g } });
+              if (batchChanged) await api("/api/ceo-batch", { method: "PUT", body: { minutes: b } });
               setEdit(null);
               setSaved(true);
               view.reload();
@@ -1062,7 +1235,7 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
   );
 }
 
-type CheckQueueView = { slots: number; effectiveSlots?: number; runnerSlotsReported?: number | null; maxSlots: number; defaultSlots: number; runnersTooOld: string[]; train?: boolean; runnersTooOldForTrain?: string[]; applying?: boolean; runner?: { slots: number; memoryBytes: number; perCheckBytes?: number; reason: string | null; pending: number; applying: boolean; runnerCount?: number; memoryLine?: string | null } | null; workers?: CheckWorkerView[]; runnerPolicy?: SlotPolicy; laneAgeMinutes?: number; defaultLaneAgeMinutes?: number };
+type CheckQueueView = { slots: number; effectiveSlots?: number; runnerSlotsReported?: number | null; maxSlots: number; defaultSlots: number; runnersTooOld: string[]; train?: boolean; runnersTooOldForTrain?: string[]; applying?: boolean; runner?: { slots: number; memoryBytes: number; perCheckBytes?: number; reason: string | null; pending: number; applying: boolean; runnerCount?: number; shared?: boolean; memoryLine?: string | null } | null; workers?: CheckWorkerView[]; runnerPolicy?: SlotPolicy; laneAgeMinutes?: number; defaultLaneAgeMinutes?: number };
 /** BOS-1803: the server's MAX_BACKGROUND_LANE_AGE_MINUTES (a day); the server refuses anything above it. */
 const MAX_LANE_AGE_MINUTES = 1440;
 
@@ -1183,7 +1356,7 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
         {d.runnerPolicy && (
           <>
             <p style={{ fontSize: 14, margin: 0 }} data-testid="check-runner-split">
-              Company runner: <strong>{policyLine(d.runnerPolicy, d.slots)}</strong>.
+              Runner: <strong>{policyLine(d.runnerPolicy, d.slots)}</strong>.
             </p>
             <SlotSplitFields value={v.policy} onChange={(policy) => setEdit({ ...v, policy })} slots={Number.isInteger(n) && n >= 1 ? n : 1} idPrefix="check-runner" />
           </>
@@ -1196,15 +1369,17 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
         )}
         {d.runner && (
           <p style={{ fontSize: 14 }} data-testid="check-runner-limit">
-            Limit in force on the runners: <strong>{d.runner.slots} at once</strong> ({Math.round((d.runner.memoryBytes / 1024 ** 3) * 10) / 10} GB memory limit for the whole runner, shared by its agents and every check).
+            Limit in force on the runners: <strong>{d.runner.slots} at once</strong>
+            {/* BOS-4032: a launcher that shares the machine gives each company its own size, listed in the memory line below. */}
+            {d.runner.shared ? <> (each company's runner has its own memory limit, shared by its agents and every check).</> : <> ({Math.round((d.runner.memoryBytes / 1024 ** 3) * 10) / 10} GB memory limit for the whole runner, shared by its agents and every check).</>}
             {/* BOS-1498: what the runner is given and why, from Agents at once and Checks at once. */}
             {d.runner.memoryLine ? <> Runner memory: <span data-testid="runner-memory-line">{d.runner.memoryLine}</span></> : null} That runner limit is a cap, not memory set aside: a runner only uses what its agents and checks need, and the machine's own free memory is never reserved.
-            {d.runner.perCheckBytes ? <> Separately, each single check is stopped with a clear message if it uses more than {Math.round((d.runner.perCheckBytes / 1024 ** 3) * 10) / 10} GB, so one runaway check cannot starve the others.</> : null}
+            {d.runner.perCheckBytes ? <> Separately, Boss Man's own check script stops a single check with a clear message if it uses more than {Math.round((d.runner.perCheckBytes / 1024 ** 3) * 10) / 10} GB, so one runaway check cannot starve the others. A check command you choose for your own project is not stopped at that figure: it can use memory until the runner's whole limit is reached. Keep <strong>Checks at once</strong> low enough for the checks your project runs; on a check worker, <strong>Memory limit per check</strong> sets the most memory one check may use on that machine.</> : null}
             {d.runner.reason && <> <span className="tag red">Lower than the setting</span> {d.runner.reason}</>}
             {d.runner.applying || d.runner.pending > 0 ? <> <span className="tag">Applying</span> {d.runner.pending} runner{d.runner.pending === 1 ? "" : "s"} still on the old limit. Each is restarted when its company has no run going, and agents are woken afterwards.</> : null}
           </p>
         )}
-        {d.runner && (d.runner.runnerCount ?? 0) > 1 && (
+        {d.runner && !d.runner.shared && (d.runner.runnerCount ?? 0) > 1 && (
           <p className="muted" style={{ fontSize: 14 }} data-testid="check-runner-shared-host">
             This machine runs {d.runner.runnerCount} runners (one per company). Each is sized from the machine's whole memory, not a share of it, so together they can be promised more than the machine has. If several companies run checks at once, keep the number low.
           </p>
@@ -1224,16 +1399,16 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
       </label>
       {v.train && (d.runnersTooOldForTrain ?? []).length > 0 && (
         <p style={{ fontSize: 14 }} data-testid="merge-train-old-runner">
-          <span className="tag red">Update needed</span> The runner for {d.runnersTooOldForTrain!.join(", ")} is too old for the merge train; its merges land one at a time as before until you update the runners (Updates → Build and update runners).
+          <span className="tag red">Update needed</span> The runner for {d.runnersTooOldForTrain!.join(", ")} is too old to merge approved work in order; its merges go one at a time, as before, until you update the runners (Updates → Build and update runners).
         </p>
       )}
       {/* BOS-1803: how long a background-lane merge lets newer ordinary work go first, then it waits by when it joined. */}
       {hasLaneAge && (
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          <label htmlFor="check-lane-age">Background lane gives way for (minutes, 0 to {MAX_LANE_AGE_MINUTES})</label>
+          <label htmlFor="check-lane-age">Background checks give way for (minutes, 0 to {MAX_LANE_AGE_MINUTES})</label>
           <input id="check-lane-age" type="number" min={0} max={MAX_LANE_AGE_MINUTES} value={v.laneAge} onChange={(e) => setEdit({ ...v, laneAge: e.target.value })} style={{ width: 80 }} />
           <p className="muted" style={{ fontSize: 14 }}>
-            Approved work from background-lane agents lets newer ordinary work merge first for this long; after that it takes its place by when it joined the line (default {d.defaultLaneAgeMinutes ?? 120}). 0 means it always goes after ordinary work.
+            Approved work from agents that do background work lets newer ordinary work merge first for this long; after that it takes its place by when it joined the line (default {d.defaultLaneAgeMinutes ?? 120}). 0 means it always goes after ordinary work.
           </p>
         </div>
       )}
@@ -1287,7 +1462,7 @@ export function WaitForCiSetting() {
         <span>
           <strong>Wait for GitHub CI before merging</strong> <span className="tag">GitHub only</span>{" "}
           <span className="muted">
-            Before each merge Boss Man pushes the exact merged result to a bossman-ci/ branch on GitHub and merges only once GitHub CI passes on it, while its own check runs at the same time. A CI failure goes back to the agent with the failing jobs and tests. Each merge uses GitHub Actions minutes, which a private repo pays for. Projects on other git hosts, or whose CI doesn't run on bossman-ci/ branches, merge on Boss Man's own check as before.
+            Before each merge Boss Man pushes the exact merged result to a bossman-ci/ branch on GitHub and merges only once GitHub CI passes on it, while its own check runs at the same time. A CI failure goes back to the agent with the failing jobs and tests. Each merge uses GitHub Actions minutes, which a private repo pays for. Projects on other git hosts, or whose CI doesn't run on bossman-ci/ branches, merge on Boss Man's own check as before. This applies to projects whose "GitHub CI" setting (on the Projects page) is "Every merge"; a project set to "Before a release only" or "Off" never sends anything to GitHub.
           </span>
         </span>
       </label>
@@ -1356,7 +1531,7 @@ export function MergeCarrySetting() {
           <strong>Landing turn</strong>{" "}
           <span className="muted">A change rebuilt twice because main moved gets a turn: other changes wait to land for up to this many minutes. 0 turns it off.</span>
         </span>
-        <input type="number" min={0} max={240} step={5} value={shown} style={{ width: 80 }} disabled={act.busy} onChange={(e) => setMinutes(e.target.value)} aria-label="Landing turn in minutes" />
+        <NumberField aria-label="Landing turn in minutes" value={shown} style={{ width: 80 }} disabled={act.busy} onChange={setMinutes} />
         <SaveButton
           dirty={shown !== String(d.turnMinutes)}
           ariaLabel="Save landing turn"

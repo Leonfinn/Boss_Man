@@ -1,7 +1,7 @@
 // Ticket dependencies (BOS-86 round 12): one guarded writer for every row in `ticket_dependencies`
 // and every move it makes. Rounds 8-12 closed one route at a time; this is the data layer, so a new
 // tool or service can't reopen the hole by forgetting its own check.
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { SYSTEM_STATES, criterionText, longWatchIndexes, readCriteria, readVerdicts, unreportedAfterMerge, watchPhrase } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { decisions, engagements, tickets, ticketDependencies } from "../db/schema.js";
@@ -28,7 +28,61 @@ export function ticketBlockerFinished(d: { ticketState: string | null; mergeComm
   return d.ticketState === "done" || (d.until === "merged" && !!d.mergeCommit);
 }
 
+/**
+ * BOS-3568: of these blocker tickets, the ones a link "until merged" still waits for although they have a merge commit:
+ * merged once, approved again and not landed again (remergePending, BOS-3414). For the screens that judge many links
+ * from loaded rows (the Board, the ticket page) so they agree with openBlockers. Only merged, not-done rows are read.
+ */
+export async function remergingBlockers(db: Db, blockers: Array<{ id: string; systemState: string | null; mergeCommit: string | null; mergedAt: Date | null }>): Promise<Set<string>> {
+  // not state: a local built and returned per call.
+  const out = new Set<string>();
+  for (const b of blockers) if (b.mergeCommit && b.systemState !== "done" && (await remergePending(db, b.id, b.mergedAt))) out.add(b.id);
+  return out;
+}
+
+/** BOS-3568: ticketBlockerFinished, with a blocker in `remerging` (remergingBlockers) still open on a link "until merged". */
+export function linkFinished(d: { blockerId: string | null; ticketState: string | null; mergeCommit: string | null; until: string }, remerging: Set<string>): boolean {
+  if (!ticketBlockerFinished(d)) return false;
+  return !(d.ticketState !== "done" && d.until === "merged" && !!d.blockerId && remerging.has(d.blockerId));
+}
+
 export { ticketBlockerOpenSql } from "./blocker-sql.js";
+
+/**
+ * BOS-3999: for each ticket in `ticketIds`, when its latest finished ticket blocker stopped holding it (absent if it
+ * has no finished ticket blockers). `until = 'merged'` with `mergedAt` uses `mergedAt`; `until = 'merged'` with
+ * `mergeCommit` set and `mergedAt` still null on a non-done blocker is in the mid-merge window (merge-attempt.ts writes
+ * `mergeCommit` before `closeAfterMerge` sets `mergedAt` and releases dependents), so `now`; otherwise `stateChangedAt`.
+ */
+export async function lastBlockerFinishedAt(db: Db, ticketIds: string[], now: Date): Promise<Map<string, Date>> {
+  // not state: a local built and returned per call.
+  const out = new Map<string, Date>();
+  if (!ticketIds.length) return out;
+  const rows = await db
+    .select({
+      blockedId: ticketDependencies.blockedTicketId,
+      until: ticketDependencies.until,
+      state: tickets.systemState,
+      mergeCommit: tickets.mergeCommit,
+      mergedAt: tickets.mergedAt,
+      stateChangedAt: tickets.stateChangedAt,
+    })
+    .from(ticketDependencies)
+    .innerJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
+    .where(inArray(ticketDependencies.blockedTicketId, ticketIds));
+  for (const r of rows) {
+    if (!ticketBlockerFinished({ ticketState: r.state, mergeCommit: r.mergeCommit, until: r.until })) continue;
+    const at =
+      r.until === "merged" && r.mergeCommit && r.mergedAt
+        ? r.mergedAt
+        : r.until === "merged" && r.mergeCommit && r.state !== "done"
+          ? now
+          : r.stateChangedAt;
+    const prev = out.get(r.blockedId);
+    if (!prev || at.getTime() > prev.getTime()) out.set(r.blockedId, at);
+  }
+  return out;
+}
 
 /** BOS-3480: the longest an "until done" reason may be, and the one place the refusal reads. */
 export const UNTIL_REASON_MAX = 240;
@@ -57,7 +111,8 @@ export async function afterMergeWatchOn(db: Db, ticketId: string): Promise<strin
   return hits.length ? (watchPhrase(criterionText(criteria[hits[0]!]!)) ?? "a watch") : null;
 }
 
-export type OpenBlocker = { kind: "ticket" | "engagement" | "decision"; title: string | null };
+/** `number` is the blocker ticket's number (tickets only), so a note can name it by reference (BOS-3663). */
+export type OpenBlocker = { kind: "ticket" | "engagement" | "decision"; title: string | null; number?: number | null };
 
 /**
  * What still holds a ticket (BOS-1458): the one answer for starting it, blocking it, waking an urgent one
@@ -66,7 +121,7 @@ export type OpenBlocker = { kind: "ticket" | "engagement" | "decision"; title: s
  */
 export async function openBlockers(db: Db, ticketId: string): Promise<OpenBlocker[]> {
   const deps = await db
-    .select({ blockerId: ticketDependencies.blockerTicketId, mergedAt: tickets.mergedAt, ticketState: tickets.systemState, ticketTitle: tickets.title, mergeCommit: tickets.mergeCommit, until: ticketDependencies.until, engagementStatus: engagements.status, decisionStatus: decisions.status })
+    .select({ blockerId: ticketDependencies.blockerTicketId, mergedAt: tickets.mergedAt, ticketState: tickets.systemState, ticketTitle: tickets.title, ticketNumber: tickets.number, mergeCommit: tickets.mergeCommit, until: ticketDependencies.until, engagementStatus: engagements.status, decisionStatus: decisions.status })
     .from(ticketDependencies)
     .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
     .leftJoin(engagements, eq(engagements.id, ticketDependencies.blockerEngagementId))
@@ -74,11 +129,11 @@ export async function openBlockers(db: Db, ticketId: string): Promise<OpenBlocke
     .where(eq(ticketDependencies.blockedTicketId, ticketId));
   const open: OpenBlocker[] = [];
   for (const d of deps) {
-    if (d.ticketState && !ticketBlockerFinished(d)) open.push({ kind: "ticket", title: d.ticketTitle });
+    if (d.ticketState && !ticketBlockerFinished(d)) open.push({ kind: "ticket", title: d.ticketTitle, number: d.ticketNumber });
     // BOS-3414: a blocker that merged once, was reopened and approved again has not made the merge a same-file hold waits
     // for: its stored merge commit is the old one. The hold (overlap-hold.ts) and this lift read the same line, so a held
     // ticket is not released, re-opened for review and held again every minute while the blocker sits in the train.
-    else if (d.ticketState && d.ticketState !== "done" && d.until === "merged" && d.blockerId && (await remergePending(db, d.blockerId, d.mergedAt))) open.push({ kind: "ticket", title: d.ticketTitle });
+    else if (d.ticketState && d.ticketState !== "done" && d.until === "merged" && d.blockerId && (await remergePending(db, d.blockerId, d.mergedAt))) open.push({ kind: "ticket", title: d.ticketTitle, number: d.ticketNumber });
     else if (d.engagementStatus && d.engagementStatus !== "signed_off") open.push({ kind: "engagement", title: null });
     else if (d.decisionStatus === "open") open.push({ kind: "decision", title: null });
   }

@@ -6,11 +6,18 @@ import { and, desc, eq, gt, gte, inArray, isNotNull, sql } from "drizzle-orm";
 import { checkRunCost, COST_SKIP_TEXT, DOLLAR_KINDS, hasListPrice, isOllamaPriced, standardCostMicros } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, costEvents, fundingSources, runs, settings, tickets } from "../db/schema.js";
+import { bookedAccounts, servedAccount } from "./served-account.js";
 
 /** How many of a company's latest checked runs must all be in band for its alert to close. */
 export const BACK_IN_BAND_RUNS = 5;
 
 export const costCheckKey = (companyId: string) => `cost-out-of-band:${companyId}`;
+
+/** The one string the cost check stores for "this run's model has no list price", so its cost is not counted (BOS-3208). */
+export const NO_LIST_PRICE_CHECK = "skipped:no_list_price";
+
+/** Whether a run's stored check says its model has no price, so its cost is not counted. One rule, used by every reader. */
+export const isUnpricedCheck = (check: string | null | undefined): boolean => check === NO_LIST_PRICE_CHECK;
 
 type Handle = Pick<Db, "select" | "update">;
 
@@ -133,7 +140,7 @@ export async function repriceUnpricedRuns(db: Db, opts: { dryRun?: boolean; sinc
       })
       .from(runs)
       .leftJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
-      .where(and(eq(runs.costCheck, "skipped:no_list_price"), isNotNull(runs.fundingSourceId), gte(runs.startedAt, since)));
+      .where(and(eq(runs.costCheck, NO_LIST_PRICE_CHECK), isNotNull(runs.fundingSourceId), gte(runs.startedAt, since)));
     for (const r of rows) {
       const tokens = { input: r.input ?? 0, output: r.output ?? 0, cacheRead: r.cacheRead ?? 0, cacheWrite: r.cacheWrite ?? 0 };
       if (tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite <= 0) {
@@ -173,6 +180,129 @@ export async function repriceUnpricedRuns(db: Db, opts: { dryRun?: boolean; sinc
     }
   } catch (err) {
     console.warn(`unpriced reprice failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return { runs: out, skipped };
+}
+
+/**
+ * BOS-3970: cost every run whose booked funding source changed to one that can price its model, so a run moved off an
+ * account that couldn't serve (and so couldn't price) its model - OpenRouter, a Claude plan - from `skipped:no_list_price`
+ * is priced at the new account's list price instead of reading as free for good.
+ *
+ * BOS-3609/BOS-3920 move those runs at run start and once at server start, but BOS-3377's reprice has already run (its
+ * once-guard is set) so `repriceUnpricedRuns` alone never catches them. This is the generic rule: any run still
+ * `skipped:no_list_price` that has tokens and whose current source now prices its model is costed from those tokens at
+ * that source's list price. Unlike `repriceUnpricedRuns` it does not refuse a run that already holds a cost row once the
+ * row sits on the wrong account: a run now on a source that prices its model is repaid there and its old (wrong-account)
+ * row is deleted, so the figure lands on the account that served it, with one row, never two (BOS-3208: never guessed,
+ * and a model with no price is left as the card shows it).
+ *
+ * It runs on every server start (no once-guard, so moved rows keep being priced) and after a run-start rebooking; it is
+ * cheap because it only reads runs still marked unpriced. `dryRun` counts what it would do without writing. Never throws.
+ *
+ * It chooses its rows by the same reader the Funding card counts by (BOS-3970, review rule): the account that served the
+ * run is `servedAccount` - the run's own account, else the account its cost rows were booked to - not just
+ * `runs.fundingSourceId`. So an older run with no account of its own but a cost row on the Ollama account is priced too,
+ * exactly as the card counts it on that account. A run with no account by either record is truly unattributed: pricing it
+ * would mean guessing a provider, so it is left as the card shows it (BOS-3208). A run with no tokens costs nothing, so
+ * it is re-marked `skipped:no_tokens` (never "unpriced") instead of staying on the card as "no price".
+ */
+export async function repriceRunsOnSourceChange(db: Db, opts: { dryRun?: boolean; since?: Date } = {}): Promise<{ runs: RepricedRun[]; skipped: number }> {
+  const out: RepricedRun[] = [];
+  let skipped = 0;
+  try {
+    const since = opts.since ?? new Date(Date.now() - 90 * 86_400_000);
+    const rows = await db
+      .select({
+        id: runs.id,
+        model: runs.model,
+        fundingSourceId: runs.fundingSourceId,
+        companyId: runs.companyId,
+        agentId: runs.agentId,
+        ticketId: runs.ticketId,
+        engagementId: runs.engagementId,
+        input: runs.inputTokens,
+        output: runs.outputTokens,
+        cacheRead: runs.cachedReadTokens,
+        cacheWrite: runs.cachedWriteTokens,
+        startedAt: runs.startedAt,
+      })
+      .from(runs)
+      .where(and(eq(runs.costCheck, NO_LIST_PRICE_CHECK), gte(runs.startedAt, since)));
+    // The account each run was served by, by the card's own rule: its own account, else its cost rows' account.
+    const booked = await bookedAccounts(db, rows.filter((r) => !r.fundingSourceId).map((r) => r.id));
+    // A provider per account, so a run served through its cost rows is priced by that account's table too.
+    const accountIds = new Set<string>();
+    for (const r of rows) {
+      const s = servedAccount(r, booked.get(r.id));
+      if (s.id) accountIds.add(s.id);
+    }
+    const accountProvider = new Map<string, string | null>();
+    if (accountIds.size) {
+      const srcs = await db.select({ id: fundingSources.id, provider: fundingSources.provider }).from(fundingSources).where(inArray(fundingSources.id, [...accountIds]));
+      for (const s of srcs) accountProvider.set(s.id, s.provider);
+    }
+    for (const r of rows) {
+      const tokens = { input: r.input ?? 0, output: r.output ?? 0, cacheRead: r.cacheRead ?? 0, cacheWrite: r.cacheWrite ?? 0 };
+      const served = servedAccount(r, booked.get(r.id));
+      // No account by either record: unattributed, so there is no price table to look up (never guessed).
+      if (!served.id) {
+        skipped++;
+        continue;
+      }
+      const provider = accountProvider.get(served.id) ?? null;
+      // No tokens costs nothing, so it is never "unpriced": re-mark it `no_tokens` with no cost row, so the card stops
+      // counting it as "no price" (BOS-3970).
+      if (tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite <= 0) {
+        if (!opts.dryRun) await db.update(runs).set({ costCheck: "skipped:no_tokens" }).where(eq(runs.id, r.id));
+        skipped++;
+        continue;
+      }
+      // Freshly read: the serving account now prices its model (the whole point of the move), so its tokens at that
+      // account's list price replace any $0/no-price reading.
+      const costMicros = standardCostMicros(r.model, tokens, provider);
+      if (costMicros === null || costMicros <= 0) {
+        skipped++;
+        continue;
+      }
+      // Never two rows for one run: a row left by the move on a different account is removed so the run holds exactly
+      // one row, on the serving account. A row already on this account is the truth and is left alone; the run is only
+      // re-marked ok.
+      const existing = await db.select({ id: costEvents.id, fundingSourceId: costEvents.fundingSourceId, costMicros: costEvents.costMicros }).from(costEvents).where(eq(costEvents.runId, r.id));
+      const onSource = existing.filter((e) => e.fundingSourceId === served.id);
+      const stray = existing.filter((e) => e.fundingSourceId !== served.id);
+      // A row already on the serving account that is already priced: nothing to add, just mark the run ok.
+      const priced = onSource.some((e) => Number(e.costMicros) > 0);
+      if (priced) {
+        out.push({ runId: r.id, model: r.model ?? "unknown", fundingSourceId: served.id, costMicros: Number(onSource[0]!.costMicros) });
+        if (!opts.dryRun) await db.update(runs).set({ costCheck: "ok" }).where(eq(runs.id, r.id));
+        continue;
+      }
+      out.push({ runId: r.id, model: r.model ?? "unknown", fundingSourceId: served.id, costMicros });
+      if (opts.dryRun) continue;
+      await db.transaction(async (tx) => {
+        for (const row of [...onSource, ...stray]) await tx.delete(costEvents).where(eq(costEvents.id, row.id));
+        await tx.insert(costEvents).values({
+          runId: r.id,
+          fundingSourceId: served.id,
+          companyId: r.companyId,
+          agentId: r.agentId ?? null,
+          projectId: r.ticketId ? (await tx.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, r.ticketId)))[0]?.projectId ?? null : null,
+          engagementId: r.engagementId ?? null,
+          model: r.model,
+          inputTokens: tokens.input,
+          outputTokens: tokens.output,
+          cacheReadTokens: tokens.cacheRead,
+          cacheWriteTokens: tokens.cacheWrite,
+          costMicros,
+          basis: "list_estimate",
+          occurredAt: r.startedAt,
+        });
+        await tx.update(runs).set({ costCheck: "ok" }).where(eq(runs.id, r.id));
+      });
+    }
+  } catch (err) {
+    console.warn(`source-change reprice failed: ${err instanceof Error ? err.message : String(err)}`);
   }
   return { runs: out, skipped };
 }
@@ -220,7 +350,7 @@ export async function checkUnpricedRun(tx: Handle, runId: string): Promise<Unpri
       .leftJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
       .leftJoin(agents, eq(agents.id, runs.agentId))
       .where(eq(runs.id, runId));
-    if (!run || run.check !== "skipped:no_list_price" || !run.model || !run.sourceId || !run.sourceName || !run.sourceKind) return null;
+    if (!run || !isUnpricedCheck(run.check) || !run.model || !run.sourceId || !run.sourceName || !run.sourceKind) return null;
     // A subscription is tracked by its own allowance (weekly credits), never by dollars: a $0 run there is expected (BOS-3424).
     if (!DOLLAR_KINDS.includes(run.sourceKind)) return null;
     if (Number(run.tokens) <= 0) return null;
@@ -303,6 +433,62 @@ export async function summarizeCostChecks(db: Db, where: ReturnType<typeof and>)
     if (r.check === "ok" || r.check === "out_of_band") out.checked += n;
     else if (r.check?.startsWith("skipped:")) out.skipped.push({ model: r.model ?? "unknown model", reason: COST_SKIP_TEXT[r.check.slice(8)] ?? r.check.slice(8), runs: n });
   }
+  return out;
+}
+
+/**
+ * How much of a run-derived money total has a price (BOS-3381, class fix item 1). A run on a model Boss Man has no
+ * price for is stored at $0 (BOS-3208, rightly), so a plain total over runs counts it as free and reads as complete.
+ * Every endpoint that returns such a total returns this beside it, and every money figure is written with it. One
+ * function for the fact (the 30 Nov "one function per fact" rule), so a screen can't hold a fourth copy of the rule.
+ */
+export type PricedCoverage = {
+  /** Runs in the window. */
+  runs: number;
+  /** Runs the cost check could price (`ok` or `out_of_band`): their cost is counted. */
+  pricedRuns: number;
+  /** Runs whose model has no price (`skipped:no_list_price`): their cost is not counted. */
+  unpricedRuns: number;
+  /** The distinct models of the unpriced runs, sorted, so the page can name them. */
+  unpricedModels: string[];
+  /** The unpriced runs' tokens, so a subscription card can still say how much work they were. */
+  unpricedTokens: number;
+};
+
+/**
+ * The coverage of a run-derived money total (BOS-3381): runs, the priced/unpriced split, the unpriced models and their
+ * tokens, read from `runs.costCheck` (BOS-1866/3208 write it when a run ends). `where` narrows the window (company,
+ * project, agent, period) exactly as the caller's money query does, so the two count the same runs. A run with no check
+ * yet (`null`, still running or ended before the check) counts in `runs` but in neither split: it cannot be vouched for
+ * as priced or named as unpriced.
+ */
+export async function pricedCoverage(db: Db, where: ReturnType<typeof and>): Promise<PricedCoverage> {
+  const rows = await db
+    .select({ model: runs.model, check: runs.costCheck, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
+    .from(runs)
+    .where(where)
+    .groupBy(runs.model, runs.costCheck);
+  return coverageFromRows(rows);
+}
+
+/**
+ * The same coverage from rows already grouped by `(model, costCheck)` with a count and token sum, so a caller that reads
+ * many groups in one query (the Agents page, one row per agent and check) can still use the one rule instead of a copy.
+ */
+export function coverageFromRows(rows: ReadonlyArray<{ model: string | null; check: string | null; n: number | string; tokens: number | string }>): PricedCoverage {
+  const out: PricedCoverage = { runs: 0, pricedRuns: 0, unpricedRuns: 0, unpricedModels: [], unpricedTokens: 0 };
+  for (const r of rows) {
+    const n = Number(r.n);
+    out.runs += n;
+    if (r.check === "ok" || r.check === "out_of_band") out.pricedRuns += n;
+    else if (isUnpricedCheck(r.check)) {
+      out.unpricedRuns += n;
+      out.unpricedTokens += Number(r.tokens ?? 0);
+      const model = r.model ?? "unknown model";
+      if (!out.unpricedModels.includes(model)) out.unpricedModels.push(model);
+    }
+  }
+  out.unpricedModels.sort();
   return out;
 }
 

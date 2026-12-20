@@ -8,7 +8,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, companies, decisions, projects, runs, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { alertClearing, clearWhenOf } from "../src/services/alert-clearing.js";
-import { busyAgentIds } from "../src/services/agent-wip.js";
+import { busyAgentIds, setStartHoldCounts } from "../src/services/agent-wip.js";
 import { idleSlotsGoneReason, idleSlotsSweep } from "../src/services/idle-slots-alert.js";
 import { faultFoldKey, idleSlotsStretchKey, idleSlotsStretchOwnerKey, type DetectedFault } from "../src/services/stuck-ledger-detectors.js";
 
@@ -32,6 +32,7 @@ beforeEach(async () => {
   ivyId = ivy!.id;
 });
 afterEach(async () => {
+  setStartHoldCounts(null);
   await close();
 });
 
@@ -50,12 +51,11 @@ describe("nothing is running alert", () => {
     const raised: Array<Record<string, unknown>> = [];
     expect((await sweep(at(0), raised).run()).raised).toBe(0); // clock starts
     expect((await sweep(at(14), raised).run()).raised).toBe(0);
-    expect((await sweep(at(15), raised, async () => "an update hold since 11:00 UTC").run()).raised).toBe(1);
+    expect((await sweep(at(15), raised).run()).raised).toBe(1);
     // BOS-3345: the card is raised through the ledger, keyed by the stretch (its clock's start), to the CEO (no toOwner).
     expect(raised[0]).toMatchObject({ kind: "idle-slots", key: idleSlotsStretchKey(companyId, at(0).toISOString()), why: "nothing running while work waits is the CEO's to settle first", clearWhen: { kind: "idleSlotsGone", companyId } });
     expect(raised[0]!.toOwner).toBeUndefined();
     const q = String(raised[0]!.evidence);
-    expect(q).toContain("update hold");
     expect(q).toContain("Plan me");
     expect(q).toContain("its plan is not approved");
     expect(q).toContain("Parked");
@@ -101,6 +101,48 @@ describe("nothing is running alert", () => {
     const q = String(raised[0]!.evidence);
     for (const title of ["Ready one", "Ready two", "Crashed"]) expect(q).toContain(title);
     expect(q.match(/deferred until 17:00 UTC/g)).toHaveLength(3);
+  });
+
+  // BOS-3714 (criterion 3): 83 cards out of 83 on 2-5 Dec came from known causes, nearly every update's drain among them.
+  it("raises nothing while an update hold stops runs, and starts the quarter hour afresh when the hold lifts", async () => {
+    await addTicket("Next");
+    const raised: Array<Record<string, unknown>> = [];
+    const held = async () => "an update hold since 11:00 UTC";
+    for (const m of [0, 15, 45, 90]) expect((await sweep(at(m), raised, held).run()).raised).toBe(0);
+    expect(await db.select().from(settings)).toHaveLength(0);
+    await sweep(at(91), raised).run(); // hold lifted: clock starts
+    expect((await sweep(at(105), raised).run()).raised).toBe(0);
+    expect((await sweep(at(106), raised).run()).raised).toBe(1);
+  });
+
+  // BOS-4284 (seen 13 Dec, BOS-4283): Boss Man's own new-starts hold (BOS-1489) keeps a Ready ticket in Ready on purpose while the
+  // merge queue is over its limit, so it is not waiting for work: the "no work run" finding must not raise a card the CEO can't fix.
+  it("raises nothing while the only Ready ticket is held by the new-starts hold, and raises again once the line is shorter", async () => {
+    await db.update(companies).set({ holdStartsMergesWaiting: 27 }).where(eq(companies.id, companyId));
+    let merges = 29;
+    setStartHoldCounts(async () => ({ merges, quickChecks: 0 }));
+    await addTicket("Held by the line");
+    const raised: Array<Record<string, unknown>> = [];
+    for (const m of [0, 15, 45, 90]) expect((await sweep(at(m), raised).run()).raised).toBe(0);
+    expect(raised).toHaveLength(0);
+    expect(await db.select().from(settings)).toHaveLength(0);
+    // The line is shorter: the ticket is no longer held, so a genuinely idle company still gets its card (control).
+    merges = 20;
+    await sweep(at(91), raised).run(); // clock starts
+    expect((await sweep(at(106), raised).run()).raised).toBe(1);
+    expect(String(raised[0]!.evidence)).toContain("Held by the line");
+  });
+
+  it("raises nothing when every waiting ticket's agent waits for a used-up account; another agent's ticket still counts", async () => {
+    await addTicket("Ivy's");
+    await db.insert(wakes).values({ companyId, agentId: ivyId, reason: "refresh", status: "deferred", statusReason: "subscription used up: waiting for Claude Max to reset at Sat 6 Dec 14:00 UTC", notBefore: at(300) });
+    const raised: Array<Record<string, unknown>> = [];
+    for (const m of [0, 15, 60]) expect((await sweep(at(m), raised).run()).raised).toBe(0);
+    const [jo] = await db.insert(agents).values({ companyId, name: "Jo", role: "worker", agentKind: "claude" }).returning();
+    await addTicket("Jo's", { assigneeAgentId: jo!.id });
+    await sweep(at(61), raised).run();
+    expect((await sweep(at(76), raised).run()).raised).toBe(1);
+    expect(String(raised[0]!.evidence)).toContain("Jo's");
   });
 
   it("does not count an owner chat run as work", async () => {

@@ -3,8 +3,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkJobs, checkResults, companies, decisions, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets } from "../src/db/schema.js";
+import { activity, agents, checkJobs, checkResults, companies, decisions, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets } from "../src/db/schema.js";
 import { failingLine, failingStep, mergeQueueService } from "../src/services/merge-queue.js";
+import { MERGE_LINE_KIND } from "../src/services/merge-line.js";
 import { CHECK_QUEUE_MODE_KEY, CHECK_SLOTS_KEY } from "../src/services/check-queue.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -482,15 +483,16 @@ describe("merge queue screen in server mode (BOS-597)", () => {
     });
 
     // BOS-1517: a merge waiting for a train seat is not waiting for a check slot, and every row carries one status line.
-    it("says waiting for a train seat (no queue count) for a merge the train holds back, with its status line", async () => {
+    it("says waiting for a place in the merge line (no queue count) for a merge the train holds back, with its status line", async () => {
       const c = (ctx = await setup());
       const id = await waitingMerge(c);
       const seat = async () => ({ slots: 2, busy: [{ ref: "APP-1", title: "A", kind: "merge check" }, { ref: "APP-2", title: "B", kind: "merge check" }], mainRed: false, fixRef: null, seatWait: [id] });
       const row = await labelOf(c, id, { queueStatus: async () => ({ mode: "server", slots: 2, running: 2, waiting: 21 }), queueDetail: seat });
-      expect(row).toMatchObject({ state: "waiting_for_seat", label: "waiting for a train seat" });
+      expect(row).toMatchObject({ state: "waiting_for_seat", label: "waiting for a place in the merge line" });
       expect(row.label).not.toMatch(/check slot|ahead/);
-      expect(row.statusLine).toMatchObject({ step: "waiting for a train seat", blocker: "Every merge-train seat is taken." });
-      expect(row.statusLine!.next).toMatch(/check then starts by itself/);
+      // BOS-3642: with every place taken, the why line and the next line say "place in the merge line", never "seat" or "train".
+      expect(row.statusLine).toMatchObject({ step: "waiting for a place in the merge line", blocker: "Every place in the merge line is taken." });
+      expect(row.statusLine!.next).toBe("It gets a place as soon as one frees; its check then starts by itself.");
       // A merge not named in seatWait still waits for a slot, and its line names what holds the slots.
       const other = await labelOf(c, id, { queueStatus: async () => ({ mode: "server", slots: 2, running: 2, waiting: 3 }), queueDetail: async () => ({ ...(await seat()), seatWait: [] }) });
       // BOS-2508: with no place of its own, the company-wide count is worded as what it counts, never as "ahead".
@@ -503,13 +505,13 @@ describe("merge queue screen in server mode (BOS-597)", () => {
       const c = (ctx = await setup());
       const id = await waitingMerge(c);
       const seat = async () => ({ slots: 2, busy: [], mainRed: false, fixRef: null, seatWait: [id] });
-      const lane = "background lane: newer ordinary work goes first for up to 40 min more";
+      const lane = "background work: newer ordinary work goes first for up to 40 min more";
       const row = await labelOf(c, id, { queueDetail: seat, places: async () => new Map([[id, { place: null, why: null, seatPlace: 3, lane }]]) });
-      expect(row).toMatchObject({ state: "waiting_for_seat", label: `waiting for a train seat (2 ahead); ${lane}` });
+      expect(row).toMatchObject({ state: "waiting_for_seat", label: `waiting for a place in the merge line (2 ahead); ${lane}` });
       expect(row.place ?? null).toBeNull(); // a seat waiter has no check-queue place yet
-      expect(row.statusLine!.step).toBe(`waiting for a train seat (2 ahead); ${lane}`);
+      expect(row.statusLine!.step).toBe(`waiting for a place in the merge line (2 ahead); ${lane}`);
       const next = await labelOf(c, id, { queueDetail: seat, places: async () => new Map([[id, { place: null, why: null, seatPlace: 1, lane: null }]]) });
-      expect(next.label).toBe("waiting for a train seat (next up)");
+      expect(next.label).toBe("waiting for a place in the merge line (next up)");
       // Waiting for a check slot: its place counts as before and the lane is added after it.
       const busy = await labelOf(c, id, { queueStatus: async () => ({ mode: "server", slots: 2, running: 2, waiting: 5 }), queueDetail: detail(2), places: async () => new Map([[id, { place: 4, why: null, lane }]]) });
       expect(busy.statusLine!.step).toBe(`waiting for a check slot (3 ahead); ${lane}`);
@@ -537,8 +539,8 @@ describe("merge queue screen in server mode (BOS-597)", () => {
         seatPlaces: async () => new Map([[seat1, 1], [seat2, 2]]),
         places: async () => new Map([[queued, { place: 3, why: null }]]),
       });
-      expect(labels[seat1]).toBe("waiting for a train seat (next up)");
-      expect(labels[seat2]).toBe("waiting for a train seat (1 ahead)");
+      expect(labels[seat1]).toBe("waiting for a place in the merge line (next up)");
+      expect(labels[seat2]).toBe("waiting for a place in the merge line (1 ahead)");
       expect(labels[queued]).toBe("waiting for a check slot (2 ahead)");
       for (const l of Object.values(labels)) expect(l).not.toMatch(/10 ahead/);
       // A merge with no place at all says what the number counts.
@@ -554,7 +556,7 @@ describe("merge queue screen in server mode (BOS-597)", () => {
       const row = await labelOf(c, id, { queueStatus: async () => ({ mode: "server", slots: 2, running: 1, waiting: 3 }), queueDetail: detail });
       expect(row).toMatchObject({ state: "waiting_for_seat", label: "waiting to land on main alone: it clashed with APP-1471 in 4 files (a.ts, b.ts, c.ts, …)" });
       expect(row.heldAlone).toEqual({ clashWith: ["APP-1471"], files: ["a.ts", "b.ts", "c.ts", "d.ts"], since: "2026-11-14T20:14:35.000Z", holdsLine: true });
-      expect(row.statusLine).toMatchObject({ step: row.label, blocker: "The tickets ahead in the merge train haven't landed yet." });
+      expect(row.statusLine).toMatchObject({ step: row.label, blocker: "The tickets ahead of it in the merge line haven't merged yet." });
       expect(row.statusLine!.next).toMatch(/others wait behind it until then\. It is sent back at once if the clash reaches main\./);
     });
 
@@ -617,6 +619,31 @@ describe("merge queue screen in server mode (BOS-597)", () => {
       // A landing with no CI wait and no slot is still left out of Running now (BOS-1287), so it reads as before.
       const none = await labelOf(c, id, { runningMerges: () => [{ ticketId: id, startedAt: landing.toISOString(), startedBy: "the merge gate", phase: "checking" as const }], runningChecks: async () => [], queueDetail: detail(1) });
       expect(none.state).toBe("waiting_for_check_capacity");
+    });
+
+    // BOS-4023: BOS-4010's failed check (8 Dec 21:42) was shown as "its check passed at 21:42" while the seat waited on the seat ahead.
+    it("never says its check passed for a merge check that failed or was cancelled", async () => {
+      const c = (ctx = await setup());
+      const id = await waitingMerge(c);
+      const landing = new Date(Date.now() - 40 * 60_000);
+      const ciSince = new Date(Date.now() - 12 * 60_000);
+      const job = { companyId: c.company.id, projectId: c.project.id, ticketId: id, kind: "merge", scope: "full", commit: "a".repeat(40), tree: "a".repeat(40), startedAt: new Date("2026-12-08T21:30:00Z") };
+      const labelNow = async () => {
+        const service = svc(c, {
+          runningMerges: () => [{ ticketId: id, startedAt: landing.toISOString(), startedBy: "the merge gate", phase: "checking" as const, ci: { since: ciSince.toISOString(), waiting: ["check"] } }],
+          runningChecks: async () => [],
+          queueStatus: async () => ({ mode: "server", slots: 2, running: 0, waiting: 0 }),
+          queueDetail: detail(0),
+        });
+        return (await service.get(c.company.id)).waiting.find((w) => w.ticketId === id)!.label;
+      };
+      await c.db.insert(checkJobs).values({ ...job, state: "failed", endedAt: new Date("2026-12-08T21:42:27Z") } as never);
+      const failed = await labelNow();
+      expect(failed).toContain("its check failed at 21:42; waiting on the merge ahead of it before it is retried or restacked");
+      expect(failed).not.toMatch(/passed/);
+      // A later cancelled check (superseded) is neither: the clause is left out rather than naming a pass.
+      await c.db.insert(checkJobs).values({ ...job, state: "cancelled", endedAt: new Date("2026-12-08T21:50:00Z") } as never);
+      expect(await labelNow()).not.toMatch(/its check (passed|failed)/);
     });
 
     // BOS-1871: the held-fix stall alarm read the CI wait only on running rows, so a fix waiting on GitHub CI was timed as
@@ -771,5 +798,52 @@ describe("merge queue screen in server mode (BOS-597)", () => {
     // R43: the badge and Merges tab figure is everything on the tab, waiting and running; the start hold's stays waiting only.
     expect(data.lineCount).toBe(data.waiting.length + data.running.length);
     expect(data.waitingCount).toBe(data.waiting.length);
+  });
+
+  // BOS-3945: the whole path from the stored merge records to the owner's screen. The unit test covers the restart
+  // reader alone; this seeds real merge_line rows and checks the database read and the merge queue wiring carry them
+  // into both a running seat's card and a seat waiting only for GitHub CI (its row and status line).
+  it("reads a seat's GitHub CI restarts from the stored merge records into the queue view (BOS-3945)", async () => {
+    const c = (ctx = await setup());
+    const mk = async (title: string) => {
+      const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title })).json() as { id: string };
+      await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, t.id));
+      await approve(c, t.id);
+      return t.id;
+    };
+    const runningId = await mk("Running seat");
+    const waitingId = await mk("Waiting seat");
+    // A fixed clock: the seat took its place at 12:00, run 2 began at 12:20, now is 12:35.
+    const T = (min: number) => new Date(Date.UTC(2026, 11, 8, 12, 0) + min * 60_000);
+    const mergeRow = (ticketId: string, min: number, detail: Record<string, unknown>) =>
+      c.db.insert(activity).values({ companyId: c.company.id, ticketId, kind: MERGE_LINE_KIND, summary: String(detail.event), detail, at: T(min) });
+    // Each seat: approved, a first GitHub CI run, the ticket ahead changed (restack), then the current run.
+    for (const id of [runningId, waitingId]) {
+      await mergeRow(id, 0, { event: "approved", by: "Kit" });
+      await mergeRow(id, 5, { event: "ci_wait_started", commit: "a".repeat(40) });
+      await mergeRow(id, 15, { event: "restacked", why: "ahead_changed", restacks: 1 });
+      await mergeRow(id, 20, { event: "ci_wait_started", commit: "b".repeat(40) });
+    }
+    const ci = { since: T(20).toISOString(), waiting: ["check"] };
+    const service = mergeQueueService(c.db, {
+      now: () => T(35),
+      runningMerges: () => [
+        { ticketId: runningId, startedAt: T(20).toISOString(), startedBy: "the merge gate", phase: "checking" as const, ci },
+        { ticketId: waitingId, startedAt: T(20).toISOString(), startedBy: "the merge gate", ci },
+      ],
+      // The running seat holds its merge check slot; the waiting seat's check is over, so it only waits for GitHub CI.
+      runningChecks: async () => [{ ticketId: runningId, kind: "merge", startedAt: T(20) }],
+      queueStatus: async () => ({ mode: "server", slots: 2, running: 1, waiting: 0 }),
+      limit: async () => 2,
+    });
+    const view = await service.get(c.company.id);
+    const expected = { minutes: 15, seatMinutes: 35, restarts: [{ at: T(20).toISOString(), reason: "the ticket ahead changed" }] };
+    // The running card carries the same figures.
+    expect(view.running.find((r) => r.ticketId === runningId)!.ci).toMatchObject(expected);
+    // A seat waiting only for GitHub CI carries them on its row and on the ticket page's status line.
+    const waiting = view.waiting.find((w) => w.ticketId === waitingId)!;
+    expect(waiting.ci).toMatchObject(expected);
+    expect(waiting.statusLine?.ci).toMatchObject(expected);
+    expect(waiting.label).toContain("35 min since it took its place in the merge line");
   });
 });

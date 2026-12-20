@@ -129,13 +129,13 @@ describe("approve and merge", () => {
     );
     render(<Ticket id="t1" companies={[company]} />);
     fireEvent.click(await screen.findByRole("button", { name: "Approve and merge" }));
-    expect(await screen.findByText(/Approved\. Running the pre-merge check \(pnpm test\); this can take several minutes\. Elapsed: 0:0\d/)).toBeTruthy();
+    expect(await screen.findByText(/Approved\. Running the merge check \(pnpm test\); this can take several minutes\. Elapsed: 0:0\d/)).toBeTruthy();
     // While the merge runs the card says so, and no button invites a second approval.
     expect(await screen.findByText(/Checking and merging\./)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Approve and merge" })).toBeNull();
     landing = { state: "finished", outcome: "verify_failed", text: "Approved, but not merged: the check failed (exit code 1). It's gone back to Engineer to fix; the check's output is in the conversation below.", url: null, finishedAt: "x" };
     expect(await screen.findByText(/the check failed \(exit code 1\)\. It's gone back to Engineer/, undefined, { timeout: waitMs() })).toBeTruthy();
-    await waitFor(() => expect(screen.queryByText(/Running the pre-merge check/)).toBeNull());
+    await waitFor(() => expect(screen.queryByText(/Running the merge check/)).toBeNull());
   });
 
   it("asks for comments only when sending the work back, and sends them", async () => {
@@ -179,6 +179,8 @@ describe("unrated task", () => {
       }),
     );
     vi.stubGlobal("innerWidth", 1440);
+    // A tall screen: at 724px tall or less the Work panel (holding Risk) starts folded (BOS-3845).
+    vi.stubGlobal("innerHeight", 1200);
     render(<Ticket id="t1" companies={[{ id: "c1", name: "App Co", mission: null, paused: false, agents: [] }]} />);
     expect(await screen.findByText("Not rated yet (counts as medium).")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "About Risk" }));

@@ -11,6 +11,7 @@ import type { Db } from "../db/client.js";
 import { activity, agents, companies, features, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { foldFollowUpIntoCheck, openLongWatchChecks } from "./after-merge-check-tickets.js";
+import { similarTickets } from "./duplicate-titles.js";
 import type { workService } from "./work.js";
 
 type Work = ReturnType<typeof workService>;
@@ -60,7 +61,7 @@ export function followUpJoinsFeature(feature: { status: string } | null | undefi
 }
 
 export const followUpInheritsLine = (feature: { title: string; status: string }): string =>
-  `**Why it is in the feature "${feature.title}":** it carries work the feature (not released yet) still promises, so it belongs to it (BOS-2682).`;
+  `**Why it is in the feature "${feature.title}":** it carries work the feature (not released yet) still promises, so it belongs to it.`;
 
 /**
 /**
@@ -94,9 +95,15 @@ export function edgeCasePhrase(...texts: (string | null | undefined)[]): { label
 /** The line in the reviewer's brief (BOS-2679). */
 export const EDGE_CASE_REVIEW_LINE = "Known edge cases (BOS-2679): if the summary or the author's replies name an edge case, limitation, caveat or \"not handled\" case and no ticket id, followUps entry or noFollowUpReason covers it, request changes: it must be ticketed, not just mentioned.";
 
-export const FOLLOW_UP_HELP = "followUps: work you are handing on, one entry each {title, assignee (an agent's name, or \"CEO\"), why, criterion?}. Boss Man opens each as a ticket in the same project, linked to this one, and wakes the assignee. It is NOT put under this ticket's feature: a delivered feature is baselined, and an enhancement to it is a new feature (create_feature), unless the follow-up is carrying a criterion this ticket's feature still promises and the feature is not released yet (then it joins the feature, and the ticket says why). When this ticket's criteria leave one failed or not reported, the follow-up gets that criterion's text, unchanged, as its own acceptance criterion (all of them when the entry names no criterion): the new ticket then has to show the outcome, not just do the task. criterion names one, by its number, to carry exactly that one. A carried after-merge criterion that needs a watch of a day or more (\"over 3 days live\", \"a week on\", \"for 48 hours\") or waits on a future event (\"after the next beta release\", \"one real install\") is opened as its own check ticket, waiting on the follow-up's merge, so the follow-up can close once it is live. BOS-2927: with more than one follow-up (or any entry that names a criterion), every criterion this ticket left failed (on done, also not reported) must be carried by exactly one follow-up, named by its number; an entry that names none carries none. When one criterion spans several follow-ups, each of them names it and gives its own share as criteria: [\"its own text\"] (different for each); the original text is then not carried. Your own criteria take the same shapes as create_ticket: a string (before merge) or {text, after: \"merge\"} (once live); one written before-merge that says it needs the live host or live data (\"on the live\", \"live data\", \"after deploy\") is refused once, naming it, and the same call again goes through (BOS-3244). A carried criterion that is after merge, or needs a real host, a watch or a future event, is never a before-merge criterion of the follow-up: it is opened as a check ticket that waits on the follow-up's merge. Give each follow-up its own criteria (the carried ones, or criteria: [text, ...]) and a size (1, 2, 3, 5 or 8): one with no criteria besides the usability gate, or no size, is opened in backlog with no assignee and a \"needs criteria and size\" line, and assign_ticket refuses it until it has both (update_ticket sets them). Boss Man never writes criteria for you. Only the CEO or a manager can assign a follow-up to a colleague; from anyone else a named colleague is kept as a suggested assignee and the ticket goes to the CEO. Opened only on a real change of state. Use it whenever the summary or a reply says someone else will do something next. noFollowUpReason: when nothing is handed on although the wording sounds like it (up to 240 characters).";
+/**
+ * BOS-3954, from the escapes of 30 Nov to 7 Dec: BOS-3863 and BOS-3882 (animated read), BOS-3563, BOS-3287 and BOS-3942
+ * (clock date), BOS-3396 (count-all). The numbers stay out of the line: on anyone else's Boss Man they point at nothing.
+ */
+export const TEST_SHAPES_REVIEW_LINE =
+  'Tests that pass at the gate and fail on GitHub or later: for every test the branch adds or changes, request changes on three shapes. (1) Animated read: a read of the page taken straight after a browser action that animates (scroll, focus, a transition) instead of waiting on the state with a deadline. (2) Clock date: a fixed calendar date or time, or a ratio of two wall-clock timings, instead of a date worked out from the clock or a count of what happened. (3) Count-all: an assertion that counts every row or card of the page instead of only its own kind, so the next ticket\'s new card breaks it.';
+export const FOLLOW_UP_HELP = "followUps: work you are handing on, one entry each {title, assignee (an agent's name, or \"CEO\"), why, criterion?}. Boss Man opens each as a ticket in the same project, linked to this one, and wakes the assignee. It is NOT put under this ticket's feature: a delivered feature is baselined, and an enhancement to it is a new feature (create_feature), unless the follow-up is carrying a criterion this ticket's feature still promises and the feature is not released yet (then it joins the feature, and the ticket says why). When this ticket's criteria leave one failed or not reported, the follow-up gets that criterion's text, unchanged, as its own acceptance criterion (all of them when the entry names no criterion): the new ticket then has to show the outcome, not just do the task. criterion names one, by its number, to carry exactly that one. A carried after-merge criterion that needs a watch of a day or more (\"over 3 days live\", \"a week on\", \"for 48 hours\") or waits on a future event (\"after the next beta release\", \"one real install\") is opened as its own check ticket, waiting on the follow-up's merge, so the follow-up can close once it is live. BOS-2927: with more than one follow-up (or any entry that names a criterion), every criterion this ticket left failed (on done, also not reported) must be carried by exactly one follow-up, named by its number; an entry that names none carries none. When one criterion spans several follow-ups, each of them names it and gives its own share as criteria: [\"its own text\"] (different for each); the original text is then not carried. Your own criteria take the same shapes as create_ticket: a string (before merge) or {text, after: \"merge\"} (once live); one written before-merge that says it needs the live host or live data (\"on the live\", \"live data\", \"after deploy\") is refused once, naming it, and the same call again goes through (BOS-3244). A carried criterion that is after merge, or needs a real host, a watch or a future event, is never a before-merge criterion of the follow-up: it is opened as a check ticket that waits on the follow-up's merge. Give each follow-up its own criteria (the carried ones, or criteria: [text, ...]) and a size (1, 2, 3, 5 or 8): one with no criteria besides the usability gate, or no size, is opened in backlog with no assignee and a \"needs criteria and size\" line, and assign_ticket refuses it until it has both (update_ticket sets them). Boss Man never writes criteria for you. Only the CEO or a manager can assign a follow-up to a colleague; from anyone else a named colleague is kept as a suggested assignee and the ticket goes to the CEO. An entry whose title is similar to an open ticket in the same project is not opened; the move's result names that open ticket, and the entry's notDuplicateReason opens it anyway (the same check create_ticket makes). Opened only on a real change of state. Use it whenever the summary or a reply says someone else will do something next. noFollowUpReason: when nothing is handed on although the wording sounds like it (up to 240 characters).";
 
-export const followUpsSchema = z.array(z.object({ title: z.string().trim().min(1).max(200), assignee: z.string().trim().min(1).max(100), why: z.string().trim().min(1).max(1500), criterion: z.number().int().min(1).max(10).optional().describe("The number (1-based) of this ticket's criterion to carry into the follow-up, when only one applies. Left out, every failed or not-yet-reported criterion is carried when this is the only follow-up; with several follow-ups an entry that names none carries none."), criteria: acceptanceCriteriaSchema.max(5).optional().describe("The follow-up's own acceptance criteria (up to 5), written by you: added to any it carries. Each is a string (checked before merge) or {text, after: \"merge\"} (checked once the work is live), the same shapes as create_ticket. When one criterion spans several follow-ups, each gives its own share here."), size: z.number().int().refine(isTaskSize, "size is 1, 2, 3, 5 or 8").optional().describe("The follow-up's size (1, 2, 3, 5 or 8). Without it, the follow-up stays in backlog until someone sets it.") })).max(20);
+export const followUpsSchema = z.array(z.object({ title: z.string().trim().min(1).max(200), assignee: z.string().trim().min(1).max(100), why: z.string().trim().min(1).max(1500), criterion: z.number().int().min(1).max(10).optional().describe("The number (1-based) of this ticket's criterion to carry into the follow-up, when only one applies. Left out, every failed or not-yet-reported criterion is carried when this is the only follow-up; with several follow-ups an entry that names none carries none."), criteria: acceptanceCriteriaSchema.max(5).optional().describe("The follow-up's own acceptance criteria (up to 5), written by you: added to any it carries. Each is a string (checked before merge) or {text, after: \"merge\"} (checked once the work is live), the same shapes as create_ticket. When one criterion spans several follow-ups, each gives its own share here."), size: z.number().int().refine(isTaskSize, "size is 1, 2, 3, 5 or 8").optional().describe("The follow-up's size (1, 2, 3, 5 or 8). Without it, the follow-up stays in backlog until someone sets it."), notDuplicateReason: z.string().trim().max(240).optional().describe("One line: why this follow-up is different from an open ticket in the project with a similar title. Boss Man does not open a follow-up whose title is similar to an open ticket in the same project (as create_ticket refuses one); the move's result names that open ticket. Give this to open it anyway; the reason is kept on the new ticket.") })).max(20);
 export type FollowUpInput = z.infer<typeof followUpsSchema>[number];
 
 /** BOS-2927: the 1-based numbers of the criteria a hand-on carries: reported fail, and on a move to done also not reported. */
@@ -174,11 +181,18 @@ export async function followUpLiveRefusal(db: Db, ctx: { companyId: string; tick
 /** BOS-2927 (item 3): a follow-up is ready to build with a criterion besides the usability gate and a size. */
 export const followUpReady = (criteria: readonly Criterion[], size: number | null | undefined): boolean => criteria.some((c) => !isUsabilityCriterion(c)) && isTaskSize(size);
 
+/** The footer line of a follow-up ticket's body, as Boss Man writes it now (BOS-3646: it had an internal ticket number before). */
+export const FOLLOW_UP_FOOTER = "Opened by Boss Man as a follow-up when the ticket above closed.";
+/** The start of the line follow-ups opened until BOS-3646 carry in their body (it went on with a ticket number, left out here). */
+const FOLLOW_UP_FOOTER_BEFORE = "Opened by Boss Man from the closing ticket's followUps";
+/** True when a ticket body was written by openFollowUps: with today's footer, or the earlier one (tickets opened before the wording changed). */
+export const isFollowUpBody = (body: string | null | undefined): boolean => !!body && (body.includes(FOLLOW_UP_FOOTER) || body.includes(FOLLOW_UP_FOOTER_BEFORE));
+
 /** BOS-2927 (item 3): assign_ticket's refusal for a ticket Boss Man opened from followUps that still lacks criteria or a size; null when fine. */
 export async function followUpNotReadyRefusal(db: Db, ticketId: string): Promise<string | null> {
   const [t] = await db.select({ criteria: tickets.acceptanceCriteria, size: tickets.size, body: tickets.body }).from(tickets).where(eq(tickets.id, ticketId));
   // A primary-key read first: every follow-up Boss Man opens carries this footer line, so an ordinary ticket never reaches the activity scan.
-  if (!t || !t.body?.includes("Opened by Boss Man from the closing ticket's followUps")) return null;
+  if (!t || !isFollowUpBody(t.body)) return null;
   const [opened] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.kind, "follow_up"), sql`${activity.detail}->>'followUpTicketId' = ${ticketId}`)).limit(1);
   if (!opened) return null;
   const hasCriteria = readCriteria(t.criteria).some((c) => !isUsabilityCriterion(c));
@@ -251,11 +265,12 @@ export async function openFollowUps(db: Db, work: Work, ticketId: string, follow
   // BOS-2599 (cock-ups G1): the criterion the hand-on came from goes with it, so the follow-up has to show the outcome
   // and not just do the task. Read here, after the move, so the note is the one this close stored.
   const [fresh] = await db.select({ criteria: tickets.acceptanceCriteria, note: tickets.stateNote }).from(tickets).where(eq(tickets.id, ticketId));
-  const opened: { id: string; ref: string; title: string; assignee: string; carried: string[]; checks: string[]; feature: string | null; joined?: boolean }[] = [];
+  const opened: { id: string; ref: string; title: string; assignee: string; carried: string[]; checks: string[]; feature: string | null; joined?: boolean; similar?: { ref: string; id: string } }[] = [];
   for (const [i, f] of followUps.entries()) {
     const suggestion = opts.suggested[i] ? [`**Suggested assignee:** ${opts.suggested[i]} (named by the closing agent; the CEO decides).`, ""] : [];
     const carry = fresh ? followUpCriteria(fresh.criteria, fresh.note, followUps, i) : (f.criteria ?? []);
     // BOS-2855: an open check ticket already carrying every criterion this follow-up would carry takes it instead.
+    // This runs before the similar-title check (BOS-4172) so a same-event check ticket wins, not a "similar title" refusal.
     const joined = fresh ? await foldFollowUpIntoCheck(db, { id: t.id, projectId: t.projectId, criteria: readCriteria(fresh.criteria) }, carry, byAgentId) : null;
     if (joined) {
       const line = `Follow-up "${f.title}" not opened: open check ticket ${joined.ref} (#/tickets/${joined.id}) already carries its criteria and reports them here.`;
@@ -264,6 +279,17 @@ export async function openFollowUps(db: Db, work: Work, ticketId: string, follow
       opened.push({ id: joined.id, ref: joined.ref, title: f.title, assignee: "", carried: criteriaText(carry), checks: [], feature: null, joined: true });
       continue;
     }
+    // BOS-4172: a follow-up goes through the same similar-title check create_ticket makes. When an open ticket in the
+    // project has a similar title, the follow-up is not opened and the result names that ticket; notDuplicateReason
+    // on the entry overrides it (kept on the new ticket, as create_ticket does).
+    if (!f.notDuplicateReason?.trim()) {
+      const similar = await similarTickets(db, t.companyId, t.projectId, f.title).catch(() => []);
+      const open = similar.find((s) => s.state !== "done" && s.id !== t.id);
+      if (open) {
+        opened.push({ id: open.id, ref: open.ref ?? open.id, title: f.title, assignee: "", carried: criteriaText(carry), checks: [], feature: null, similar: { ref: open.ref ?? open.id, id: open.id } });
+        continue;
+      }
+    }
     const ownN = f.criteria?.length ?? 0;
     const carriedN = carry.length - ownN;
     const carried = carry.length
@@ -271,14 +297,21 @@ export async function openFollowUps(db: Db, work: Work, ticketId: string, follow
       : [];
     // BOS-2927: a follow-up with no criterion of its own (the usability gate does not count) or no size is not ready to build.
     const ready = followUpReady(carry, f.size);
-    const needs = ready ? [] : [`**Needs criteria and size (BOS-2927):** this ticket has ${carry.some((c) => !isUsabilityCriterion(c)) ? "" : "no acceptance criteria of its own, "}${isTaskSize(f.size) ? "" : "no size, "}so it stays in backlog with no assignee and assign_ticket refuses it. Set both with update_ticket (the closing agent or the CEO writes the criteria), then assign it.`, ""];
+    const needs = ready ? [] : [`**Needs criteria and size:** this ticket has ${carry.some((c) => !isUsabilityCriterion(c)) ? "" : "no acceptance criteria of its own, "}${isTaskSize(f.size) ? "" : "no size, "}so it stays in backlog with no assignee until both are set. The agent that closed the ticket above, or the CEO, adds them.`, ""];
     const joins = followUpJoinsFeature(feature, carry) ? feature : null;
+    // The owner reads this body on the ticket page: the plain words come first, and the tool names an agent needs are in the last line.
+    const forAgent = [
+      ...(ready ? [] : ["set both with update_ticket (criteria and size), then assign it with assign_ticket, which refuses it until both are set"]),
+      ...(joins ? [] : ["to put this ticket under a feature, use update_ticket featureId, or create one with create_feature"]),
+    ];
     const footer = [
       "",
-      "Opened by Boss Man from the closing ticket's followUps (BOS-1361).",
-      joins ? followUpInheritsLine(joins) : `Not put under a feature (BOS-2682): a delivered feature is baselined, so an enhancement belongs in a new feature. Attach this ticket to one with update_ticket featureId, or create one with create_feature, when someone decides it is wanted.`,
+      FOLLOW_UP_FOOTER,
+      joins ? followUpInheritsLine(joins) : "Not under a feature: the feature it came from is already delivered. The CEO puts it under a new one if it is wanted.",
+      ...(forAgent.length ? ["", `For the agent: ${forAgent.join("; ")}.`] : []),
     ];
-    const body = [`**Why:** ${f.why}`, "", ...suggestion, ...needs, ...carried, `Handed on by ${ref} ("${t.title}") when it closed: [${ref}](#/tickets/${t.id}).`, ...footer].join("\n");
+    const notDup = f.notDuplicateReason?.trim() ? [`**Not a duplicate (said when created):** ${f.notDuplicateReason.trim()}`, ""] : [];
+    const body = [`**Why:** ${f.why}`, "", ...notDup, ...suggestion, ...needs, ...carried, `Handed on by ${ref} ("${t.title}") when it closed: [${ref}](#/tickets/${t.id}).`, ...footer].join("\n");
     const made = await work.createTicket(t.projectId, { title: f.title, body, risk: t.risk ?? "medium", state: ready ? "ready" : "backlog", overLimit: opts.isManager, ...(ready ? { assigneeAgentId: assigneeIds[i]! } : {}), ...(isTaskSize(f.size) ? { size: f.size } : {}), featureId: joins?.id ?? null, createdByAgentId: byAgentId, ...(carry.length ? { acceptanceCriteria: carry } : {}) });
     const [numbered] = await db.select({ number: tickets.number }).from(tickets).where(eq(tickets.id, made.id));
     const newRef = ticketRef(prefix, numbered?.number) ?? `"${made.title}"`;

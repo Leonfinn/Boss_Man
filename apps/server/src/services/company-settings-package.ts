@@ -25,6 +25,10 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "watchdog-trip": "an alert marker",
   account: "an alert marker per funding source",
   "quota-held": "an alert marker per funding source",
+  "google-signin": "an alert marker per funding source (BOS-3379: the Google sign-in card); the sign-in itself stays in agy on the runner",
+  "used-up": "an alert card's group key per funding source, not a setting (BOS-3701)",
+  "used-up-owner": "an alert card's group key per funding source, not a setting (BOS-3701)",
+  "no-serving-source-repair": "an alert card's group key per funding source, not a setting (BOS-3609)",
   "spare-capacity": "an alert marker",
   "fence-default": "a once-only card marker",
   "fence-unavailable": "an alert marker",
@@ -34,6 +38,8 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "runner-hand": "how this server's runner is started",
   merge_brake_off: "an alert marker",
   merge_jam: "an alert marker",
+  priority_watch_ceo_told: "when the priority watch last woke this server's CEO, a throttle marker (BOS-4404)",
+  ci_token_pause: "a pause marker for this server's second GitHub account after GitHub refused it (BOS-4238); the new server asks GitHub itself",
   merge_slow_note: "an alert marker",
   live_unplaced: "a marker about this server's merges",
   "no-progress": "an alert marker",
@@ -57,6 +63,9 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "cost-out-of-band": "a card dedupe key, not a setting",
   fault: "a stuck-work fault card's group key, not a setting",
   "fault-cap": "a card dedupe key, not a setting",
+  "queue-growing": "a stuck-work ledger expectation key, not a setting",
+  "quick-check-overdue": "a stuck-work ledger expectation key, not a setting",
+  "github-rate-limited": "a card dedupe key for a GitHub rate-limit refusal alert, not a setting (BOS-4319)",
 };
 
 /**

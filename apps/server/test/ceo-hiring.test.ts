@@ -102,7 +102,7 @@ describe("the CEO builds the team (R62)", () => {
     const c = (ctx = await setup());
     const client = await c.mcp(c.ceo.id);
     const options = JSON.parse(textOf(await client.callTool({ name: "model_options", arguments: {} })));
-    expect(options.harnesses).toEqual([{ value: "claude", label: "Claude Code" }, { value: "codex", label: "Codex" }, { value: "opencode", label: "OpenCode" }]);
+    expect(options.harnesses).toEqual([{ value: "claude", label: "Claude Code" }, { value: "codex", label: "Codex" }, { value: "opencode", label: "OpenCode" }, { value: "antigravity", label: "Antigravity (Google)" }]);
     expect(options.providers).toEqual(expect.arrayContaining([{ value: "anthropic", label: "Anthropic" }, { value: "ollama", label: "Ollama" }, { value: "synthetic", label: "Synthetic" }]));
     expect(options.fundingSources).toEqual([expect.objectContaining({ id: c.funding.id, name: "Claude Max", provider: "anthropic" })]);
 
@@ -114,7 +114,7 @@ describe("the CEO builds the team (R62)", () => {
 
     // A model list the runner reported is enforced for a real model ID.
     await c.db.insert(settings).values({ key: `models:${c.company.id}:opencode`, value: { models: [{ value: "ollama/qwen3:8b", name: "Qwen3" }, { value: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", name: "DeepSeek V4.1 Flash" }], observedAt: new Date().toISOString() } });
-    expect(textOf(await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "D", harness: "opencode", provider: "ollama", fundingSourceId: ollama.id, model: "ollama/unknown" }) }))).toContain("isn't in the list");
+    expect(textOf(await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "D", harness: "opencode", provider: "ollama", fundingSourceId: ollama.id, model: "ollama-cloud/unknown" }) }))).toContain("isn't in the list");
     expect(textOf(await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "D", harness: "opencode", provider: "ollama", fundingSourceId: ollama.id, model: "ollama/qwen3:8b" }) }))).toMatch(/waiting for the owner's approval/);
 
     // A Synthetic plan pays for an OpenCode agent on a Synthetic model.
@@ -161,6 +161,44 @@ describe("the CEO builds the team (R62)", () => {
     // OpenRouter, whose list isn't read, is not given the Ollama Cloud model by name.
     const orOpts = (opts.models.byFundingSource as Array<{ fundingSourceId: string; models: Array<{ value: string }> }>).find((m) => m.fundingSourceId === openrouter.id);
     expect(orOpts?.models.map((m) => m.value) ?? []).not.toContain(model);
+    await client.close();
+  });
+
+  it("takes a typed Ollama model the runner's list can't name, and says plainly when there is no list (BOS-3716)", async () => {
+    // The owner's 5 Dec card: "the model list doesn't populate", and "mistral-large-4" was refused as not in the list
+    // although the runner lists ollama-cloud/mistral-large-4 and the tool's own note says a valid ID can be typed.
+    const c = (ctx = await setup());
+    const client = await c.mcp(c.ceo.id);
+    const ollama = (await c.req("POST", "/api/funding-sources", { name: "Ollama Cloud", kind: "subscription", provider: "ollama" })).json() as { id: string };
+    const byFunding = async () => (JSON.parse(textOf(await client.callTool({ name: "model_options", arguments: { paidFrom: ollama.id } }))).models.byFundingSource as Array<{ fundingSourceId: string; models: unknown[]; error: string | null }>).find((m) => m.fundingSourceId === ollama.id);
+
+    // No runner list at all: the entry is there, empty, with the reason and the typed-ID way forward (never a bare []).
+    const none = await byFunding();
+    expect(none?.models).toEqual([]);
+    expect(none?.error).toContain("Type the model ID");
+    expect(none?.error).toContain("ollama-cloud/<name>");
+    // With no list to judge by, a typed ID is accepted.
+    const change = (model: string) => ({ agent: "Engineer", harness: "opencode", provider: "ollama", model, fundingSourceId: ollama.id, reason: "Owner asked for this model." });
+    // One open card per agent: each proposal below starts from a clean board and reads the card it made.
+    const propose = async (model: string) => {
+      await c.db.delete(decisions);
+      const said = textOf(await client.callTool({ name: "propose_model_change", arguments: change(model) }));
+      return { said, question: (await c.db.select().from(decisions)).map((x) => x.question)[0] ?? "" };
+    };
+    expect((await propose("mistral-large-4")).said).toMatch(/waiting for the owner/);
+
+    // A list that holds only the Ollama Cloud names.
+    await c.db.insert(settings).values({ key: `models:${c.company.id}:opencode`, value: { models: [{ value: "ollama-cloud/mistral-large-4", name: "Mistral Large 4" }, { value: "openrouter/some/model", name: "Other" }], observedAt: new Date().toISOString() } });
+    expect((await byFunding())?.error).toBeNull();
+    // A bare cloud name is stored under the full one OpenCode runs.
+    const bare = await propose("mistral-large-4");
+    expect(bare.said).toMatch(/waiting for the owner/);
+    expect(bare.question).toContain("Model: ollama-cloud/mistral-large-4 · Paid from: Ollama Cloud");
+    // A model the account pulled itself is not in a cloud list, and is taken as typed.
+    expect((await propose("qwen3:8b")).question).toContain("Model: qwen3:8b");
+    expect((await propose("ollama/qwen3:8b")).question).toContain("Model: ollama/qwen3:8b");
+    // An Ollama Cloud name the list doesn't hold is still refused, as a typo.
+    expect((await propose("ollama-cloud/mistral-large-44")).said).toContain("isn't in the list");
     await client.close();
   });
 
@@ -309,6 +347,84 @@ describe("the CEO builds the team (R62)", () => {
     expect(edited.statusCode).toBeLessThan(300);
     expect((await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]).toMatchObject({ fundingSourceId: api.id });
     await client.close();
+  });
+
+  describe("a model-change card follows the agent's live setup (BOS-3824)", () => {
+    // The Freddy case: the CEO asks to move an agent to one setup; before the owner answers, the owner moves it to another by hand.
+    async function raised(c: Awaited<ReturnType<typeof setup>>) {
+      const client = await c.mcp(c.ceo.id);
+      const claude2 = (await c.req("POST", "/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+      await c.db.update(agents).set({ agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: c.funding.id }).where(eq(agents.id, c.worker.id));
+      expect(textOf(await client.callTool({ name: "propose_model_change", arguments: { agent: "Engineer", fundingSourceId: claude2.id, reason: "Move to the second account." } }))).toMatch(/waiting for the owner/);
+      const [card] = (await c.db.select().from(decisions)).filter((x) => (x.context as { type?: string }).type === "model_change" && x.status === "open");
+      await client.close();
+      return { card: card!, claude2 };
+    }
+    const cardRow = async (c: Awaited<ReturnType<typeof setup>>, id: string) => (await c.db.select().from(decisions).where(eq(decisions.id, id)))[0]!;
+    const workerRow = async (c: Awaited<ReturnType<typeof setup>>) => (await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]!;
+
+    it("closes the open card by system, with the reason and the closed notice, when the owner changes the agent's model", async () => {
+      const c = (ctx = await setup());
+      const { card } = await raised(c);
+      const saved = await c.req("PATCH", `/api/agents/${c.worker.id}`, { model: "claude-sonnet-4-5" });
+      expect(saved.statusCode).toBe(200);
+      const after = await cardRow(c, card.id);
+      expect(after.status).toBe("withdrawn");
+      expect(after.answer).toBeNull();
+      const ctxAfter = after.context as { withdrawn: { by: string; note: string }; closedNotice: { why: string; text: string } };
+      expect(ctxAfter.withdrawn.by).toBe("system");
+      expect(ctxAfter.withdrawn.note).toMatch(/^Engineer's setup was changed to Harness: Claude Code · Provider: .* · Model: claude-sonnet-4-5 · Paid from: .* on \d{1,2} \w{3}; this proposal no longer applies\.$/);
+      expect(ctxAfter.closedNotice).toMatchObject({ why: "closed" });
+      expect(ctxAfter.closedNotice.text).toContain("this proposal no longer applies");
+      // The CEO is no longer blocked from proposing afresh.
+      const client = await c.mcp(c.ceo.id);
+      expect(textOf(await client.callTool({ name: "propose_model_change", arguments: { agent: "Engineer", model: "claude-opus-4-5", reason: "Back up to Opus." } }))).toMatch(/waiting for the owner/);
+      await client.close();
+    });
+
+    it("closes it too when only paid-from changes, and leaves a card alone while the agent is still on its \"Current\"", async () => {
+      const c = (ctx = await setup());
+      const { card, claude2 } = await raised(c);
+      // A change that doesn't touch the setup (starring) leaves the card open.
+      expect((await c.req("PATCH", `/api/agents/${c.worker.id}`, { starred: true })).statusCode).toBe(200);
+      expect((await cardRow(c, card.id)).status).toBe("open");
+      // Moving to the proposed source by hand also makes the card moot: it is closed, not left to be approved.
+      expect((await c.req("PATCH", `/api/agents/${c.worker.id}`, { fundingSourceId: claude2.id })).statusCode).toBe(200);
+      expect((await cardRow(c, card.id)).status).toBe("withdrawn");
+    });
+
+    it("refuses Approve after the owner changed the setup: the agent keeps the owner's change and the card closes", async () => {
+      const c = (ctx = await setup());
+      const { card } = await raised(c);
+      // The owner's change lands without the card being closed (a direct row write, the state before this fix), so only the Approve check stands.
+      await c.db.update(agents).set({ model: "claude-sonnet-4-5" }).where(eq(agents.id, c.worker.id));
+      const approved = await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Approve" });
+      expect(approved.statusCode).toBe(422);
+      expect(approved.json().message).toMatch(/Engineer's setup was changed to .*claude-sonnet-4-5.*this proposal no longer applies/);
+      expect(await workerRow(c)).toMatchObject({ model: "claude-sonnet-4-5", fundingSourceId: c.funding.id });
+      const after = await cardRow(c, card.id);
+      expect(after.status).toBe("withdrawn");
+      expect((after.context as { withdrawn: { by: string } }).withdrawn.by).toBe("system");
+    });
+
+    it("refuses Edit the same way", async () => {
+      const c = (ctx = await setup());
+      const { card, claude2 } = await raised(c);
+      await c.db.update(agents).set({ model: "claude-sonnet-4-5" }).where(eq(agents.id, c.worker.id));
+      const edited = await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Edit", modelConfig: { harness: "claude", provider: "anthropic", model: "claude-opus-4-5", fundingSourceId: claude2.id } });
+      expect(edited.statusCode).toBe(422);
+      expect(edited.json().message).toContain("this proposal no longer applies");
+      expect(await workerRow(c)).toMatchObject({ model: "claude-sonnet-4-5", fundingSourceId: c.funding.id });
+      expect((await cardRow(c, card.id)).status).toBe("withdrawn");
+    });
+
+    it("still applies Approve when the agent is on the setup the card shows", async () => {
+      const c = (ctx = await setup());
+      const { card, claude2 } = await raised(c);
+      expect((await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Approve" })).statusCode).toBeLessThan(300);
+      expect(await workerRow(c)).toMatchObject({ fundingSourceId: claude2.id });
+      expect((await cardRow(c, card.id)).status).toBe("answered");
+    });
   });
 
   it("lists every live agent's current setup so a change across the team can be checked (BOS-477)", async () => {
@@ -659,7 +775,7 @@ describe("the CEO assigns tickets, including to a planned hire", () => {
     // A plain save that moves to the pay-as-you-go source is refused until the owner confirms.
     const asked = await c.req("PATCH", `/api/agents/${c.worker.id}`, { fundingSourceId: payg.id });
     expect(asked.statusCode).toBe(409);
-    expect(asked.json()).toMatchObject({ error: "confirm_payg", from: "Claude Max", to: "Anthropic API" });
+    expect(asked.json()).toEqual({ error: "confirm_payg", from: "Claude Max", to: "Anthropic API", message: "This moves the agent from the plan Claude Max to Anthropic API, which is paid for per use. Save again to confirm." });
     expect((await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]!.fundingSourceId).toBe(c.funding.id);
     // The second press with the confirmation moves it.
     expect((await c.req("PATCH", `/api/agents/${c.worker.id}`, { fundingSourceId: payg.id, confirmFunding: true })).statusCode).toBe(200);

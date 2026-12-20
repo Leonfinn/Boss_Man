@@ -55,7 +55,7 @@ jobs:
           WEEKLY: "47 4 * * 0"
         run: |
           # images_paths: Docker builds and container tests, which the runner can't do (it has no Docker socket).
-          images_paths='(^|/)Dockerfile|^docker-compose|^deploy/|^scripts/|^skills/|^pnpm-lock\.yaml|^\.github/workflows/|^apps/runner/|^apps/updater/|check-worker|^packages/shared/src/protocol'
+          images_paths='(^|/)Dockerfile|^docker-compose|^deploy/|^scripts/|^skills/|^pnpm-lock\.yaml|^\.github/workflows/|^apps/runner/|^apps/updater/|^apps/server/src/(services/check-workers|routes/check-worker-socket)\.|^apps/web/src/pages/settings/[Cc]heck[Ww]orkers|^apps/web/src/pages/settings/check-worker-compose|^deploy/check-worker/|^packages/shared/src/protocol'
           # The nightly run builds no images; the weekly run and a run by hand build everything.
           if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$SCHEDULE" != "$WEEKLY" ]; then
             printf 'check=true\nimages=false\nhoststeps=true\nweb=true\n' >>"$GITHUB_OUTPUT"; exit 0
@@ -96,7 +96,13 @@ jobs:
     needs: changes
     if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # BOS-3755: 5 and 6 Dec 2026, 14 recent runs read through the public Actions API: of 13 that ran, 7 finished, in 10.8 to
+    # 14.5 min (the test step is 10.3 to 14.1 of that; everything before it takes about 0.7 min), and 6 were cut off at
+    # 15.1 to 15.3 min by the old 15, so the real longest run is not known (at least 15.3). GitHub reports a timed-out job
+    # as "cancelled" with no failing test, which sent BOS-3713 back three times. 25 is 1.5x the longest green run (14.5),
+    # rounded up to 5; with changes (10) ahead of it the chain is 35, far under the gate's 90 minutes (CI_TIMING.ceilingMs).
+    # If runs again end at the cap, read the "Slowest web test files" step before raising it. Was 15.
+    timeout-minutes: 25
     env:
       # Same pin as the runner image's webkit add-on (apps/runner/Dockerfile); the tests resolve the
       # global install through NODE_PATH, as on the runner.
@@ -109,13 +115,25 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile --filter @boss-man/web...
-      - name: Playwright and a Chromium
+      - name: Playwright, a Chromium and WebKit
         run: |
           npm install -g --no-audit --no-fund "playwright@${PLAYWRIGHT_VERSION}"
           echo "NODE_PATH=$(npm root -g)" >>"$GITHUB_ENV"
+          # BOS-3843: pin where the browsers land and hand that exact folder to the test step. Without an explicit
+          # PLAYWRIGHT_BROWSERS_PATH the install and the launch can disagree: the runner image sets it in ENV, this
+          # job does not, and a WebKit installed into one default while the test launched from another is what made
+          # a WebKit that was installed still read "no WebKit could be launched". This mirrors the worker image's
+          # add-on (apps/runner/Dockerfile), which sets PLAYWRIGHT_BROWSERS_PATH=/ms-playwright at install time.
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/ms-playwright"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >>"$GITHUB_ENV"
           # The tests try /usr/bin/chromium, chromium-browser and google-chrome first (ubuntu-latest
           # ships Chrome); Playwright's own Chromium is the fallback when none is there.
           if [ -x /usr/bin/google-chrome ]; then /usr/bin/google-chrome --version; else playwright install --with-deps chromium; fi
+          playwright install --with-deps webkit
+          # Fail here, naming the browser, if either will not launch at all — so a broken install does not look
+          # like a failing test file three steps later.
+          NODE_PATH="$(npm root -g)" node -e 'require("playwright").webkit.launch().then((b) => b.close()).then(() => console.log("WebKit launches:", require("playwright/package.json").version)).catch((e) => { console.error(e); process.exit(1); });' \
+            || { echo "::error title=WebKit did not launch::playwright install --with-deps webkit did not leave a launchable WebKit"; exit 1; }
       # Tests that load the built page (e.g. wrap-up-layout.test.ts, BOS-988) skip without apps/web/dist.
       - run: pnpm --filter @boss-man/web build
       - name: Web tests in a real browser, none skipped
@@ -154,6 +172,19 @@ jobs:
             console.log(`web tests: ${r.numPassedTests} passed, ${skipped.length} skipped`);
             if (skipped.length || r.numPassedTests === 0) { console.error(skipped.join("\n")); process.exit(1); }
           ' "$RUNNER_TEMP/web-tests.json"
+      # BOS-3755: the 15 slowest test files of this run, as one notice annotation (readable through the public check-runs
+      # API; the raw log needs a login), so a creeping suite is named instead of guessed at. Report only: it never fails the job.
+      - name: Slowest web test files
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          node -e '
+            let r; try { r = require(process.argv[1]); } catch { process.exit(0); }
+            const rows = r.testResults.map((f) => `${(((f.endTime || 0) - (f.startTime || 0)) / 1000).toFixed(1)}s ${f.name.split("/apps/web/").pop()}`);
+            rows.sort((a, b) => parseFloat(b) - parseFloat(a));
+            const total = r.testResults.reduce((s, f) => s + ((f.endTime || 0) - (f.startTime || 0)), 0) / 1000;
+            console.log(`::notice title=slowest web test files (${r.testResults.length} files, ${total.toFixed(0)}s of file time)::${rows.slice(0, 15).join(" | ").replace(/[\r\n%]/g, " ").slice(0, 1500)}`);
+          ' "$RUNNER_TEMP/web-tests.json"
 
   check:
     needs: changes
@@ -170,9 +201,11 @@ jobs:
     timeout-minutes: 70
     # A real Postgres for the leader-lock, migrate-lock and db-restart tests (PGlite cannot share locks across connections).
     # Same image as docker-compose.yml: the migrations need pgvector (0036_semantic_wiki.sql).
+    # BOS-4344: pulled through mirror.gcr.io, not Docker Hub: on 16 Dec 2026 every Docker Hub pull on GitHub's runners failed
+    # for over an hour and a service container is started before any step can set up a mirror. Same image and tag as above.
     services:
       postgres:
-        image: pgvector/pgvector:0.8.7-pg17-bookworm
+        image: mirror.gcr.io/pgvector/pgvector:0.8.7-pg17-bookworm
         env:
           POSTGRES_PASSWORD: ci
         ports: ["5432:5432"]
@@ -199,6 +232,31 @@ jobs:
           node scripts/check-in-memory-state.mjs
           node scripts/check-test-lines.mjs
       - run: pnpm -r --no-bail typecheck
+      # BOS-4146: the site browser tests (apps/site) run every case in Chromium and WebKit, and site-browser.ts fails
+      # when a browser is missing once this job opts them in (BOSSMAN_REQUIRE_SITE_BROWSER below). This job runs all
+      # workspace tests, so it must supply both engines, as web-browser does. Same Playwright pin as the runner image's
+      # webkit add-on; the tests resolve the global install through NODE_PATH. Browsers land under the pin, so the
+      # install and the launch never disagree (BOS-3843).
+      # CI is NOT the flag itself: site-browser.ts ignores CI alone (its pre-review job on main installs no WebKit, and
+      # has not yet run this step). BOSSMAN_REQUIRE_SITE_BROWSER is site-specific: apps/web's tests also read
+      # BOSSMAN_REQUIRE_BROWSER, before its build, and would fail on a missing apps/web/dist in the same unit-tests step.
+      - name: Playwright, a Chromium and WebKit (site browser tests, BOS-4146)
+        env:
+          PLAYWRIGHT_VERSION: 1.64.1
+        run: |
+          npm install -g --no-audit --no-fund "playwright@${PLAYWRIGHT_VERSION}"
+          echo "NODE_PATH=$(npm root -g)" >>"$GITHUB_ENV"
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/ms-playwright"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >>"$GITHUB_ENV"
+          echo "BOSSMAN_REQUIRE_SITE_BROWSER=1" >>"$GITHUB_ENV"
+          if [ -x /usr/bin/google-chrome ]; then /usr/bin/google-chrome --version; else playwright install --with-deps chromium; fi
+          playwright install --with-deps webkit
+          # Probe each engine exactly as site-browser.ts launches it. On ubuntu-latest /usr/bin/google-chrome exists,
+          # so Chromium is NOT installed under $RUNNER_TEMP/ms-playwright, and Playwright's chromium.launch() does not
+          # find the system build on its own; pass its path, as the harness does. WebKit has no system build, so probe
+          # Playwright's own.
+          CHROME="$( [ -x /usr/bin/google-chrome ] && echo /usr/bin/google-chrome )" NODE_PATH="$(npm root -g)" node -e 'const p = require("playwright"); const chromium = process.env.CHROME ? p.chromium.launch({ executablePath: process.env.CHROME }) : p.chromium.launch(); Promise.all([chromium, p.webkit.launch()]).then((bs) => Promise.all(bs.map((b) => b.close()))).then(() => console.log("Chromium and WebKit launch:", require("playwright/package.json").version)).catch((e) => { console.error(e); process.exit(1); });' \
+            || { echo "::error title=WebKit or Chromium did not launch::the installs did not leave a launchable browser for the site browser tests"; exit 1; }
       # Runs even when typecheck failed, so one run reports every fault (BOS-1661).
       # --reporter-hide-prefix: vitest prints "::error file=…,title=<test>" for each failure, but GitHub only turns a
       # line into an annotation when it starts with "::", and pnpm -r puts "apps/<pkg> test: " in front. Without the
@@ -228,6 +286,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      - name: Pull Docker Hub images through mirror.gcr.io (BOS-4344)
+        run: scripts/use-docker-mirror.sh
       - name: Tailscale sidecar starts, stays up and keeps its state (docs/20-https-tailscale.md)
         run: scripts/rehearse/tailscale.sh
 
@@ -247,9 +307,17 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20 # longest green run 10.1 min (amd64; arm64 2.8 min), no build cache
+    # BOS-4011: the amd64 job's "Shell script tests" step alone takes 13 to 15 min on a slow runner, so the whole job took
+    # 19.4 min on a green run (BOS-3670, run 48104306544, 8 Dec 2026) and another attempt was cut off at the old 20 (20.15 min)
+    # with every test passing. 30 is 1.5x the longest green run (19.4), rounded up to 5 minutes; arm64 takes 2.8 min.
+    # With `changes` (10) and `images-join` (10) the chain is 50 min, under the gate's 90.
+    timeout-minutes: 30 # longest green run 19.4 min (amd64; arm64 2.8 min), no build cache
     steps:
       - uses: actions/checkout@v7
+      # BOS-4344: the base images (node, debian), the throwaway registry, Caddy and the database come from Google's mirror
+      # of Docker Hub, with the same tags and digests; the daemon falls back to Docker Hub for anything the mirror lacks.
+      - name: Pull Docker Hub images through mirror.gcr.io (BOS-4344)
+        run: scripts/use-docker-mirror.sh
       - name: Build the server image
         run: docker build -f apps/server/Dockerfile --build-arg BOSSMAN_COMMIT=${{ github.sha }} -t boss-man-server:ci .
       - name: Build the runner image
@@ -405,6 +473,8 @@ jobs:
         run: |
           set -euo pipefail
           # The registry lives only on this runner for this step. Nothing leaves the machine (the runner image holds Claude Code, DR-050).
+          # Pulled first through the shared retry script (BOS-4213): one Docker Hub 500 on the manifest failed a bare docker run.
+          PULL_BUILDKIT_IMAGE=registry:2.8.3 scripts/pull-buildkit.sh
           docker run -d --name bm-local-registry -p 127.0.0.1:5000:5000 registry:2.8.3
           for i in $(seq 1 30); do curl -fsS http://127.0.0.1:5000/v2/ >/dev/null 2>&1 && break; sleep 1; done
           reg=localhost:5000/ci
@@ -427,7 +497,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/img"
           docker save boss-man-server:ci boss-man-launcher:current boss-man-netguard:current | gzip -1 > "$RUNNER_TEMP/img/images-${{ matrix.arch }}.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: images-${{ matrix.arch }}
           path: ${{ runner.temp }}/img/images-${{ matrix.arch }}.tar.gz
@@ -450,6 +520,8 @@ jobs:
     timeout-minutes: 70 # longest green run 45.0 min (3 Dec 2026); was 45 (cut off 2 of 7 slow runs), 90 before that
     steps:
       - uses: actions/checkout@v7
+      - name: Pull Docker Hub images through mirror.gcr.io (BOS-4344)
+        run: scripts/use-docker-mirror.sh
       - name: Build the check worker image (no Claude Code, no OpenCode)
         run: docker build -f apps/runner/Dockerfile --build-arg WITH_HARNESS=0 --build-arg RUNNER_ADDONS=agent-browser --build-arg BOSSMAN_IMAGE_VERSION=ci --build-arg BOSSMAN_IMAGE_COMMIT=${{ github.sha }} -t boss-man-check-worker:ci .
       - name: The image has git, pnpm and no agent binaries, and runs as the non-root user
@@ -496,6 +568,12 @@ jobs:
             # test that failed by chance. The job still fails on its exit code; these stay readable on the run's page.
             echo "::warning title=check worker image: first errors::$(grep -E -m4 -A6 'FAIL|Error|error TS' "$clean" | tr '\n' '|' | cut -c1-3000 | sed -e 's/%/%25/g' -e 's/\r/%0D/g')"
             echo "::warning title=check worker image: failed tests::$(grep -E '✗|×' "$clean" | head -40 | tr '\n' '|' | cut -c1-3000 | sed -e 's/%/%25/g' -e 's/\r/%0D/g')"
+            # BOS-4358: vitest fails a package with every test passing when it caught an unhandled error, and prints that error
+            # at the very end of a long log, after the first-errors note above has used its 4 matches on passing test names. Runs
+            # 49880245781 and 49959318822 both failed that way and the error's text was lost. This note keeps the block: the
+            # header, the error's name and message, its stack, and the line that names the test file and the latest test.
+            unhandled="$(grep -m1 -A40 'Unhandled Errors' "$clean" | grep -v 'node_modules' | tr '\n' '|' | cut -c1-3000 | sed -e 's/%/%25/g' -e 's/\r/%0D/g')"
+            if [ -n "$unhandled" ]; then echo "::warning title=check worker image: unhandled errors::$unhandled"; fi
           fi
           exit "$rc"
 
@@ -508,11 +586,11 @@ jobs:
     timeout-minutes: 10 # longest green run 1.1 min
     services:
       registry:
-        image: registry:2
+        image: mirror.gcr.io/library/registry:2 # through the mirror, not Docker Hub (BOS-4344); a service starts before any step
         ports:
           - 5000:5000
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/in
       - name: Join each image's two architectures and check both are in it

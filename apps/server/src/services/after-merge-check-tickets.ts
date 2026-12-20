@@ -10,7 +10,7 @@ import { EVENT_WATCH_DAYS, EVENT_WATCH_NOT_OBSERVED, eventWatchPhrase, checkTick
 import type { Db } from "../db/client.js";
 import { activity, agents, checkTicketLinks, companies, ticketDependencies, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { openCardIds, WorkError } from "./ticket-links.js";
+import { blockedHolds, openBlockers, openCardIds, WorkError } from "./ticket-links.js";
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import type { workService } from "./work.js";
@@ -95,7 +95,7 @@ export async function retieChecks(db: Db, buildId: string, oldRaw: unknown, opts
       out.push({ checkId: o.id, ref, from, to: null, folded: false, kept: true });
       continue;
     }
-    const why = `Cancelled by Boss Man (BOS-3036). ${gone} when its criteria were replaced, so there is nothing left for this check to report.`;
+    const why = `Cancelled by Boss Man. ${gone} when its criteria were replaced, so there is nothing left for this check to report.`;
     // A check closed between the read above and here (409) is simply not reported as cancelled by this edit.
     const closed = await moveTicket(db, o.id, "done", { from: ["backlog", "ready", "blocked", "in_progress", "review"], outcome: "cancelled", note: why, overLimit: true, internal: true, now, fields: { checksCriterion: null, stateNote: why, stateNoteAt: now } }).then(
       () => true,
@@ -122,6 +122,89 @@ export async function retieChecks(db: Db, buildId: string, oldRaw: unknown, opts
   }
   return out;
 }
+
+/** BOS-4278: what retieCheckLinks did to one link on a check ticket whose own criteria were replaced. */
+export type RetiedCheckLink = { sourceId: string; sourceRef: string; criterion: number; from: number; to: number | null };
+
+/**
+ * BOS-4278: update_ticket replaced the criteria of a ticket that is itself a check (it carries check_ticket_links rows
+ * as checkTicketId). Each link's ownCriterion is a position in this check's criteria, so it is matched to the new list
+ * by its old criterion's text and moved to the new position; a link whose text is gone is dropped and its source ticket
+ * is told on its state note and history that this check no longer reports that criterion. Before this the links stayed
+ * on their old numbers, so closing the check with "1 pass; 2 pass" wrote a false pass on whichever source now sat at
+ * position 2 (BOS-2886, 13 Dec). Matching is case- and spacing-blind, and an unchanged list is a no-op.
+ */
+export async function retieCheckLinks(db: Db, checkId: string, oldRaw: unknown, opts: { byAgentId: string | null; now?: Date }): Promise<RetiedCheckLink[]> {
+  const [row] = await db.select({ t: tickets, prefix: companies.ticketPrefix }).from(tickets).innerJoin(companies, eq(companies.id, tickets.companyId)).where(eq(tickets.id, checkId));
+  if (!row) return [];
+  const { t, prefix } = row;
+  const before = readCriteria(oldRaw);
+  const after = readCriteria(t.acceptanceCriteria);
+  const links = await db
+    .select({ id: checkTicketLinks.id, own: checkTicketLinks.ownCriterion, sourceId: checkTicketLinks.ticketId, criterion: checkTicketLinks.criterion, number: tickets.number, title: tickets.title, note: tickets.stateNote })
+    .from(checkTicketLinks)
+    .innerJoin(tickets, eq(tickets.id, checkTicketLinks.ticketId))
+    .where(eq(checkTicketLinks.checkTicketId, checkId));
+  if (!links.length) return [];
+  // Old position -> new position, worked out once per old position: an unmoved criterion keeps its place first, then
+  // each moved one takes the first unclaimed criterion with the same text (so two equal texts stay two).
+  const olds = [...new Set(links.map((l) => l.own))].sort((a, b) => a - b);
+  const keyOf = (n: number) => (before[n - 1] ? normText(criterionText(before[n - 1]!)) : null);
+  const fits = (i: number, key: string) => normText(criterionText(after[i]!)) === key;
+  // not state: locals of one retieCheckLinks call.
+  const map = new Map<number, number | null>();
+  const claimed = new Set<number>();
+  for (const n of olds) {
+    const key = keyOf(n);
+    if (key && after[n - 1] && fits(n - 1, key)) {
+      map.set(n, n);
+      claimed.add(n - 1);
+    }
+  }
+  for (const n of olds) {
+    if (map.has(n)) continue;
+    const key = keyOf(n);
+    const i = key ? after.findIndex((_, j) => !claimed.has(j) && fits(j, key)) : -1;
+    if (i >= 0) claimed.add(i);
+    map.set(n, key === null ? n : i >= 0 ? i + 1 : null);
+  }
+  const checkRef = ticketRef(prefix, t.number) ?? `"${t.title}"`;
+  const refOf = (c: { number: number | null; title: string }) => ticketRef(prefix, c.number) ?? `"${c.title}"`;
+  const now = opts.now ?? new Date();
+  const out: RetiedCheckLink[] = [];
+  for (const l of links) {
+    const from = l.own;
+    const to = map.get(from)!;
+    if (to === from) continue;
+    const ref = refOf(l);
+    if (to !== null) {
+      await db.update(checkTicketLinks).set({ ownCriterion: to }).where(eq(checkTicketLinks.id, l.id));
+      await record(db, { companyId: t.companyId, ticketId: checkId, agentId: opts.byAgentId, kind: "after_merge_check", summary: `This check's criteria were replaced: criterion ${from} (criterion ${l.criterion} of ${ref}) has the same words at criterion ${to}, so its result is still written on ${ref}'s criterion ${l.criterion}.`, detail: { checkTicketId: checkId, ticketId: l.sourceId, criterion: l.criterion, from, to } });
+      out.push({ sourceId: l.sourceId, sourceRef: ref, criterion: l.criterion, from, to });
+      continue;
+    }
+    await db.delete(checkTicketLinks).where(eq(checkTicketLinks.id, l.id));
+    const line = `${checkRef} no longer reports criterion ${l.criterion} of this ticket: that criterion was removed when ${checkRef}'s acceptance criteria were replaced. Boss Man recorded no result for it.`;
+    const [fresh] = await db.select({ note: tickets.stateNote }).from(tickets).where(eq(tickets.id, l.sourceId));
+    await db.update(tickets).set({ stateNote: appendLine(fresh?.note ?? l.note ?? null, line), stateNoteAt: now }).where(eq(tickets.id, l.sourceId));
+    await record(db, { companyId: t.companyId, ticketId: l.sourceId, agentId: opts.byAgentId, kind: "after_merge_check", summary: line, detail: { checkTicketId: checkId, criterion: l.criterion, from, to: null } });
+    await record(db, { companyId: t.companyId, ticketId: checkId, agentId: opts.byAgentId, kind: "after_merge_check", summary: `Criterion ${from} of this check was removed when its criteria were replaced, so its link to criterion ${l.criterion} of ${ref} was dropped.`, detail: { checkTicketId: checkId, ticketId: l.sourceId, criterion: l.criterion, from, to: null } });
+    out.push({ sourceId: l.sourceId, sourceRef: ref, criterion: l.criterion, from, to: null });
+  }
+  return out;
+}
+
+/** BOS-4278: the update_ticket reply's line for retieCheckLinks; empty when nothing moved or dropped. */
+export const retiedCheckNote = (r: readonly RetiedCheckLink[]): string =>
+  r.length
+    ? ` ${r
+        .map((x) =>
+          x.to !== null
+            ? `Criterion ${x.criterion} of ${x.sourceRef} has the same words at criterion ${x.to} of this check, so its link moved there (was ${x.from}).`
+            : `Criterion ${x.from} of this check is gone, so its link to criterion ${x.criterion} of ${x.sourceRef} was dropped and ${x.sourceRef} was told that this check no longer reports it.`,
+        )
+        .join(" ")}`
+    : "";
 
 /** BOS-3036: the update_ticket reply's line for retieChecks; empty when nothing moved. */
 export const retiedNote = (r: readonly Retied[]): string =>
@@ -171,8 +254,9 @@ const fitTitle = (s: string) => (s.length > TITLE_MAX ? `${s.slice(0, TITLE_MAX 
  * holds its merge ("Passed, held"). Nothing needs that link: the report-back reads checksTicketId, the done gate reads
  * closableChecks, and reportCheckTicket wakes the build's assignee.
  *
- * The check is created unassigned and the assignee is written after it is Blocked, so the assignee isn't woken for a
- * ticket that can't start; the waits-on release wakes them when the build merges.
+ * The check is created unassigned and the assignee is written after the waits-on link, so the assignee isn't woken for a
+ * ticket that can't start; the waits-on release wakes them when the build merges. BOS-3886: an unmerged build's check
+ * waits in Backlog, not Blocked.
  */
 export async function openLongWatchChecks(db: Db, work: Work, buildId: string, opts: { byAgentId: string | null; assigneeAgentId?: string | null; suggested?: string | null; allAfterMerge?: boolean }): Promise<LongWatchCheck[]> {
   const [row] = await db.select({ t: tickets, prefix: companies.ticketPrefix }).from(tickets).innerJoin(companies, eq(companies.id, tickets.companyId)).where(eq(tickets.id, buildId));
@@ -210,19 +294,20 @@ export async function openLongWatchChecks(db: Db, work: Work, buildId: string, o
     }
     const why = longWatchPhrase(text) ? "needs a watch of a day or more" : eventWatchPhrase(text) ? "waits on a future event" : "can only be checked on live work";
     const body = [
-      `**Why:** criterion ${n} of ${ref} ("${t.title}") ${why} ("${phrase}"), so Boss Man opened it as this check ticket when ${merged ? `the criterion was set on ${ref} after its merge (BOS-3016)` : `${ref} was opened (BOS-2643, BOS-2797)`}. ${ref} can then close once it is live, and this ticket keeps the watch.`,
+      `**Why:** criterion ${n} of ${ref} ("${t.title}") ${why} ("${phrase}"), so Boss Man opened it as this check ticket when ${merged ? `the criterion was set on ${ref} after its merge` : `${ref} was opened`}. ${ref} can then close once it is live, and this ticket keeps the watch.`,
       "",
       ...(opts.suggested ? [`**Suggested assignee:** ${opts.suggested} (named by the closing agent; the CEO decides).`, ""] : []),
       `**Done when:** ${text}`,
       "",
-      `${merged ? `${ref} has merged, so Boss Man keeps this ticket in Watching` : `This ticket waits on ${ref}'s merge; Boss Man then moves it to Watching by itself`} (DR-080). The watch starts once ${ref} is live. When the watch is over or the event has happened, close it with a numbered result ("1 pass: <what you saw>" or "1 fail: <why>"): Boss Man writes it on criterion ${n} of ${ref} ([${ref}](#/tickets/${t.id})). With nothing reported, Boss Man closes it at the watch end as not observed, which is not a fail.`,
+      `${merged ? `${ref} has merged, so Boss Man keeps this ticket in Watching` : `This ticket waits on ${ref}'s merge; Boss Man then moves it to Watching by itself`}. The watch starts once ${ref} is live. When the watch is over or the event has happened, close it with a numbered result ("1 pass: <what you saw>" or "1 fail: <why>"): Boss Man writes it on criterion ${n} of ${ref} ([${ref}](#/tickets/${t.id})). With nothing reported, Boss Man closes it at the watch end as not observed, which is not a fail.`,
     ].join("\n");
     const c = await work.createTicket(t.projectId, { title: fitTitle(`Watch for ${ref} criterion ${n}: ${text}`), body, risk: t.risk ?? "medium", size: 1, state: "backlog", featureId: null, createdByAgentId: opts.byAgentId, noCode: true, acceptanceCriteria: [text] });
     await db.update(tickets).set({ checksTicketId: t.id, checksCriterion: n }).where(eq(tickets.id, c.id));
     // BOS-3016: on a merged build "until merged" is already over, so the check would start before go-live; wait for its close.
-    await work.addDependency(c.id, { ticketId: t.id, until: merged ? "done" : "merged", untilReason: merged ? "A merged build's check starts only when the build closes (BOS-3016)." : undefined }, opts.byAgentId);
-    // DR-080: a build not merged yet is a real blocker (Blocked, with the waits-on link); a merged one makes this a watch.
-    await systemMoveTicket(db, { ticketId: c.id, from: ["backlog"], to: merged ? "watching" : "blocked", reason: merged ? `Boss Man: ${ref} has merged, so this check is watching (BOS-3016, DR-080)` : `Boss Man: waits on ${ref}'s merge (BOS-2643)`, now: new Date() });
+    await work.addDependency(c.id, { ticketId: t.id, until: merged ? "done" : "merged", untilReason: merged ? "A merged build's check starts only when the build closes." : undefined }, opts.byAgentId);
+    // DR-080: a merged build makes this a watch. BOS-3886: a build not merged yet leaves it in Backlog with its waits-on link
+    // (waiting work belongs in Backlog, not Blocked); the release sweep moves it on when the build merges.
+    if (merged) await systemMoveTicket(db, { ticketId: c.id, from: ["backlog"], to: "watching", reason: `Boss Man: ${ref} has merged, so this check is watching`, now: new Date() });
     // BOS-2934: never opened with no assignee: the one named, else the build's own (BOS-2886 and BOS-2888 had nobody).
     const assignee = opts.assigneeAgentId ?? t.assigneeAgentId;
     if (assignee) await db.update(tickets).set({ assigneeAgentId: assignee }).where(eq(tickets.id, c.id));
@@ -301,11 +386,44 @@ export async function splitStuckWatches(db: Db, work: Work, opts: { log?: (line:
     if (!made.length) continue;
     const ref = ticketRef(prefix, t.number) ?? t.id.slice(0, 8);
     const checks = made.map((m) => m.ref);
-    await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `This build sat Blocked on ${made.map((m) => `criterion ${m.criterion}'s watch ("${m.phrase}")`).join(" and ")} with no check ticket, so Boss Man opened ${checks.join(", ")} for it (BOS-3016). It closes by itself once it is live, and the check reports here.`, detail: { key, checks: made.map((m) => m.id) } });
-    opts.log?.(`BOS-3016 one-time split: ${ref} (${t.id}) criteria ${made.map((m) => m.criterion).join(", ")} -> check ${checks.join(", ")}`);
+    await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `This build sat Blocked on ${made.map((m) => `criterion ${m.criterion}'s watch ("${m.phrase}")`).join(" and ")} with no check ticket, so Boss Man opened ${checks.join(", ")} for it. It closes by itself once it is live, and the check reports here.`, detail: { key, checks: made.map((m) => m.id) } });
+    opts.log?.(`one-time split:${ref} (${t.id}) criteria ${made.map((m) => m.criterion).join(", ")} -> check ${checks.join(", ")}`);
     touched.push({ ticketId: t.id, ref, checks });
   }
   return touched;
+}
+
+/**
+ * BOS-3886, the one-time pass: check tickets (a check's own checksTicketId and checksCriterion) that earlier code left in
+ * Blocked while they only wait on another ticket (the build's merge or close) go to Backlog, where waiting work belongs
+ * (24 of them on 6 Dec 2026). Left alone: one with any other hold (a "blocked until" date, an open card, an engagement),
+ * and one whose build has merged (it is a watch, DR-080). Once per ticket, keyed on an activity row, so a check someone
+ * puts back in Blocked by hand is not moved again. The waits-on link stays; the release sweep moves it on as before.
+ * Returns the tickets moved.
+ */
+export async function parkWaitingChecks(db: Db, opts: { log?: (line: string) => void } = {}): Promise<string[]> {
+  const rows = await db
+    .select({ id: tickets.id, companyId: tickets.companyId, number: tickets.number, prefix: companies.ticketPrefix, parentId: tickets.checksTicketId })
+    .from(tickets)
+    .innerJoin(companies, eq(companies.id, tickets.companyId))
+    .where(and(eq(tickets.systemState, "blocked"), isNotNull(tickets.checksTicketId), isNotNull(tickets.checksCriterion), isNull(tickets.mergeCommit), isNull(tickets.blockedUntil), isNull(tickets.goLiveWait)));
+  const moved: string[] = [];
+  for (const r of rows) {
+    const key = `check-waits-in-backlog:${r.id}`;
+    const [done] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.ticketId, r.id), sql`${activity.detail}->>'key' = ${key}`)).limit(1);
+    if (done) continue;
+    const holds = await blockedHolds(db, r.id);
+    if (!holds.length || holds.some((h) => h.kind !== "blocker")) continue;
+    if ((await openBlockers(db, r.id)).some((b) => b.kind !== "ticket")) continue;
+    const [parent] = r.parentId ? await db.select({ mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, r.parentId)) : [];
+    if (parent?.mergeCommit) continue;
+    const t = await systemMoveTicket(db, { ticketId: r.id, from: ["blocked"], to: "backlog", reason: "Boss Man: a check that only waits on another ticket waits in Backlog", now: new Date() });
+    if (!t) continue;
+    await record(db, { companyId: r.companyId, ticketId: r.id, kind: "watchdog", summary: "Moved from Blocked to Backlog: it only waits on another ticket, and its waits-on link is kept.", detail: { key } });
+    opts.log?.(`one-time check move to backlog:${ticketRef(r.prefix, r.number) ?? r.id} (${r.id})`);
+    moved.push(r.id);
+  }
+  return moved;
 }
 
 /** BOS-2863: true when a watch phrase names a future event and no duration (those keep the assignee's own report). */
@@ -318,7 +436,7 @@ export const longWatchNote = (checks: readonly LongWatchCheck[]): string =>
         .map(
           (c) =>
             (c.joined
-              ? `Criterion ${c.criterion} needs a watch ("${c.phrase}"), and open check ticket ${c.ref} (${c.id}) already waits on that event, so Boss Man added it there as one more criterion instead of opening another check (BOS-2855); it waits on this ticket's merge too, this ticket can close once it is live, and the check reports criterion ${c.criterion}'s own result here.`
+              ? `Criterion ${c.criterion} needs a watch ("${c.phrase}"), and open check ticket ${c.ref} (${c.id}) already waits on that event, so Boss Man added it there as one more criterion instead of opening another check; it waits on this ticket's merge too, this ticket can close once it is live, and the check reports criterion ${c.criterion}'s own result here.`
               : `Criterion ${c.criterion} needs a watch ("${c.phrase}"), so Boss Man opened it as check ticket ${c.ref} (${c.id}), which waits on this ticket's ${c.afterMerge ? "close (Boss Man closes this ticket once it is live and only its check tickets are left)" : "merge; this ticket can close once it is live"}, and the check reports its result here.`) +
             (isEventPhrase(c.phrase) ? ` It ends ${EVENT_WATCH_DAYS} days after go-live${c.joined ? " (of the last build it holds)" : ""}: if the event hasn't happened by then, Boss Man closes it as "${EVENT_WATCH_NOT_OBSERVED}" (a pass, not a fail).` : ""),
         )

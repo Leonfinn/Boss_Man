@@ -4,7 +4,7 @@
 import { settledFactRefusal, splitOwnerSteps, type StepSource } from "@boss-man/shared";
 import { type LintOverrideInput, cleanOverride, overrideTooShort, resolveOverride } from "./lint-override.js";
 import { composeFactsFrom } from "./compose-steps.js";
-import { type CardLint, type HostFacts, type SelfDeployFacts, NOT_OVERRIDABLE, fillHostTokens, fillHostTokensIn, fillServerHost, lintLines, placeFindings, placeMissingText, unfilledTokens, lintOwnerSteps, parseProof } from "./steps.js";
+import { type CardLint, type HostFacts, type SelfDeployFacts, NOT_OVERRIDABLE, fillHostTokens, fillHostTokensIn, fillServerHost, lintLines, placeFindings, unfilledTokens, lintOwnerSteps, parseProof } from "./steps.js";
 import { type CompanyFacts, fillCompanyFacts } from "./company-facts.js";
 import { type OwnerRecordFacts, fillOwnerSetupTokens, usesOwnerSetupToken } from "./owner-record.js";
 import type { Addon, AddonFacts } from "./addons.js";
@@ -133,23 +133,24 @@ export function checkAsk(a: { ownerSetup?: OwnerRecordFacts; triedFirst: string;
   steps = fillServerHost(steps, a.serverHost);
   const compose = composeFactsFrom(a.hostValues);
   const lint0 = lintOwnerSteps(steps, { ...(compose ? { compose } : {}), ...(a.options ? { options: a.options } : {}), ...(a.hosts ? { hosts: a.hosts } : {}), ...(a.serverHost ? { serverHost: a.serverHost } : {}), ...(newHost ? { newHost } : {}), ...(a.addons ? { addons: a.addons, setsUp: a.setsUp } : {}), ...(a.selfDeploy ? { selfDeploy: a.selfDeploy } : {}), ...(a.images ? { images: a.images } : {}), ...(a.mismatchedSites ? { mismatchedSites: a.mismatchedSites } : {}), ...(a.products?.length ? { products: a.products } : {}) }, proof);
-  const refuse = [...company.findings, ...lint0.refuse];
+  // BOS-4093: run the step-location check (R21) inside the same refuse/soft pipeline as the other rules, so a refusal
+  // is recorded against those steps and a CEO lintOverride matches it instead of reporting "nothing was refused".
+  const place = placeFindings(steps, a.serverHost);
+  const refuse = [...company.findings, ...lint0.refuse, ...place.findings];
   const warn = lint0.warn;
   const hard = refuse.filter((f) => NOT_OVERRIDABLE.has(f.rule));
   const soft = refuse.filter((f) => !NOT_OVERRIDABLE.has(f.rule));
   const tail = "Fix the steps and raise it again. The owner pastes each command exactly as written and has no other document open.";
   if (hard.length) return { error: `These steps can't go to the owner as written:\n${lintLines(refuse)}\n${tail}${override ? " lintOverride can't let through a command that isn't copy-safe, a value Boss Man doesn't have, or a command that waits for typed input, opens a pager or never returns." : ""}` };
-  if (soft.length && !override) return { error: `These steps can't go to the owner as written:\n${lintLines(soft)}\n${tail}${a.byCeo ? " If a finding is wrong, pass lintOverride naming the step and the reason; the owner sees it on the card." : ""}` };
+  if (soft.length && !override) return { error: `These steps can't go to the owner as written:\n${lintLines(soft)}\n${tail}${a.byCeo ? ` If a finding is wrong, pass lintOverride naming the step (and optionally the rule: ${[...new Set(soft.map((f) => f.rule))].join(", ")}) and the reason; the owner sees it on the card.` : ""}` };
   // R35: the override must name each refused step; one it doesn't name stays refused.
   const resolved = resolveOverride(soft, override, { strict: true });
   if (resolved.error !== null) return { error: `These steps can't go to the owner as written:\n${resolved.uncovered?.length ? lintLines(resolved.uncovered) : resolved.error}\n${resolved.uncovered?.length ? `${resolved.error}\n` : ""}${tail}` };
   const covered = resolved.covered;
   // BOS-1660: after the lint, so a step that can't work as written is told so first. "Where" is worked out from the steps,
-  // never typed; a step that names no place is refused, and the card opens with why and minutes.
+  // never typed, and the card opens with why and minutes.
   const openingProblem = cardOpeningProblem(a.why, a.minutes);
   if (openingProblem) return { error: openingProblem };
-  const place = placeFindings(steps, a.serverHost);
-  if (place.findings.length) return { error: placeMissingText(place.findings.map((f) => f.step)) };
   const lint: CardLint = { warn, ...(covered.length ? { override: { reason: covered.map((c) => c.reason).join(" "), findings: covered.flatMap((c) => c.findings), entries: covered } } : {}), ...(proof ? { proof } : {}) };
   // BOS-1665: the checker read the tags above; the owner's steps leave here without them, and the source of each step
   // is kept beside them for the muted "Written from…" line. No screen or push has to remember to strip a tag.
@@ -166,8 +167,10 @@ export type OwnerOnlyKind = (typeof OWNER_ONLY_KINDS)[number];
 
 /**
  * Where an agent's raise_decision card goes (BOS-1318), by structure only. "owner" unless nothing about the
- * card needs the owner: no ownerOnly kind, no steps, not ownerMustDo, not an add-on setup, not an after-merge
- * check, raised by an agent that is not the CEO, and a CEO that can take it.
+ * card needs the owner: no ownerOnly kind, no steps, not ownerMustDo, not an add-on setup, raised by an agent that
+ * is not the CEO, and a CEO that can take it. A card naming an after-merge criterion (BOS-3922) is no exception:
+ * with none of those it goes to the CEO first, who answers with the reading or passes it on; only the owner's own
+ * answer records a verdict on the criterion.
  */
 export function routeAgentCard(c: { ownerOnly?: OwnerOnlyKind; ownerMustDo?: boolean; steps?: string[]; setsUp?: unknown; criterionIndexes?: number[]; raiserRole: string | null; ceoAvailable: boolean; recordSays?: boolean }): { tier: "owner" | "ceo"; why: string } {
   if (c.ownerOnly) return { tier: "owner", why: `owner-only: ${c.ownerOnly}` };
@@ -177,7 +180,9 @@ export function routeAgentCard(c: { ownerOnly?: OwnerOnlyKind; ownerMustDo?: boo
   if (c.recordSays && !c.criterionIndexes?.length && c.raiserRole !== null && c.raiserRole !== "ceo" && c.ceoAvailable) return { tier: "ceo", why: "Boss Man's record already has a value for what it asks" };
   if (c.ownerMustDo || c.steps?.length) return { tier: "owner", why: "the owner has steps to do" };
   if (c.setsUp) return { tier: "owner", why: "an add-on setup card" };
-  if (c.criterionIndexes?.length) return { tier: "owner", why: "the owner's after-merge check" };
+  // BOS-3922: a criterion card with no steps and no ownerOnly kind asks for a reading, not for the owner's hands, so it
+  // takes the last rule like any team question (the CEO first, the owner after the handover). Nothing here records a
+  // verdict: only the owner's own answer does (answer() skips recordOwnerHostChecks for a settledBy answer).
   if (c.raiserRole === null || c.raiserRole === "ceo") return { tier: "owner", why: "the CEO can't answer its own card, or no agent raised it" };
   if (!c.ceoAvailable) return { tier: "owner", why: "the CEO can't take it now" };
   return { tier: "ceo", why: "a team question goes to the CEO first" };
@@ -272,6 +277,8 @@ export const OWNER_ONLY_ANSWER_TYPES = new Set([
   "rule_proposal",
   "goal_check",
   "feature_portal_hold",
+  // BOS-3690: a report the owner asked for is done; only they read it, and the CEO must not clear it from their queue.
+  "report_ready",
 ]);
 
 /** Files for a card, cut at whole names with a count of the rest, so a long list never looks complete. */

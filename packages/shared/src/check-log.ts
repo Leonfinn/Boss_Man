@@ -60,6 +60,20 @@ export function checkFailureFacts(output: string): string {
 const ERROR_LINE = /(?:error\b|\bERR_[A-Z_]+|\bfatal\b|\bfailed\b|\bexception\b|\btimed out\b|\bTraceback\b)/i;
 
 /**
+ * BOS-3954: the test files a quick check's squeeze step reported as `SQUEEZE  FAILED ... : <file>`, in order, once
+ * each. Read from a PASSED check's log (the squeeze never changes the exit code): each is a must-fix before the ticket is
+ * approved. "no answer" and "could not run" lines are not findings.
+ */
+export function squeezeFailures(output: string): string[] {
+  const out: string[] = [];
+  for (const raw of output.replace(ANSI, "").split("\n")) {
+    const m = /^SQUEEZE {2}FAILED [^\n]*?: (\S+)$/.exec(raw.replace(/\r$/, ""));
+    if (m && !out.includes(m[1]!)) out.push(m[1]!);
+  }
+  return out;
+}
+
+/**
  * BOS-1723: one line that says what went wrong, for a list of failed checks: the first failing test, else the first
  * failed step, else the first error-looking line, else null. Cut to 300 characters.
  */
@@ -136,13 +150,21 @@ export function checkFailureSentence(v: { exitCode?: number | null; timedOut?: b
 }
 
 /** BOS-1923: one finished step of a check (its name and seconds), read from the check's output as it streams. */
-export type CheckStage = { name: string; seconds: number };
+export type CheckStage = {
+  name: string;
+  seconds: number;
+  /** BOS-4296: the test files a vitest step ran (its "Test Files" total), so a slower check shows more files or slower ones. */
+  files?: number;
+  /** BOS-4296: true for the stage that stands for a related-test step skipped as too broad (files 0). */
+  skipped?: true;
+};
 export const MAX_CHECK_STAGES = 60;
 
 /**
  * Reads a check's per-step times from its output, for a record kept even when the check passes. A full check prints
  * "check-all: step NAME took Ns" (exact). check-quick prints "PASS  label" / "FAIL  label" per step with no time, so its
- * seconds are the gap since the previous step line (or since the slot was taken). `full` is true once any check-all step
+ * seconds are the gap since the previous step line (or since the slot was taken). The runner slot wait and the squeeze
+ * are stages too ("runner slot wait", "squeeze report"; BOS-3814). `full` is true once any check-all step
  * line was seen, i.e. the full check ran after the quick one. Feed it chunks with a clock reading; it keeps no log text.
  */
 export function createStageTracker(startMs: number) {
@@ -150,10 +172,25 @@ export function createStageTracker(startMs: number) {
   let full = false;
   let mark = startMs;
   let partial = "";
-  const add = (name: string, seconds: number) => {
-    if (stages.length < MAX_CHECK_STAGES) stages.push({ name: name.slice(0, 60), seconds });
+  let slotSeen = false;
+  // BOS-4296: check-quick prints "check-quick: test files N" just before the PASS/FAIL line of a vitest step; it belongs to that stage.
+  let pendingFiles: number | null = null;
+  const add = (name: string, seconds: number, extra: { files?: number; skipped?: true } = {}) => {
+    if (stages.length < MAX_CHECK_STAGES) stages.push({ name: name.slice(0, 60), seconds, ...extra });
   };
   const line = (l: string, nowMs: number) => {
+    const filesLine = /^check-quick: test files (\d+)\s*$/.exec(l);
+    if (filesLine) {
+      pendingFiles = Number(filesLine[1]);
+      return;
+    }
+    // BOS-4296: a broad related-test list is skipped ("SKIP related tests: too broad ... (apps/server; ...)"); that is its own
+    // zero-second stage, so a check that ran fewer tests shows why. It does not move the clock.
+    const skip = /^SKIP related tests: too broad .*\(((?:apps|packages)\/[A-Za-z0-9_-]+)[;)]/.exec(l);
+    if (skip) {
+      add(`related tests (${skip[1]})`, 0, { files: 0, skipped: true });
+      return;
+    }
     const full1 = /^check-all: step ([A-Za-z0-9:._-]+) took (\d+)s/.exec(l);
     if (full1) {
       full = true;
@@ -162,12 +199,25 @@ export function createStageTracker(startMs: number) {
       return;
     }
     if (l.includes("check-all: slot taken, running the checks")) {
-      mark = nowMs; // time spent waiting for the runner's own check slot is not a step
+      // BOS-3814: the wait in the runner's own check line (check-slot.sh, BOS-805) is its own stage, so a job's time that no
+      // step showed (10 to 21 min in BOS-3813) can be read from the record. Only the first: a nested check-all goes straight
+      // through. A 0 s wait is kept too, to tell "no wait" from a runner too old to report it. The no-lock line
+      // ("the server holds the slots") follows check-all's own setup, not a wait, so it only restarts the clock as before.
+      if (!slotSeen && !l.includes("the server holds the slots")) add("runner slot wait", Math.max(0, Math.round((nowMs - mark) / 1000)));
+      slotSeen = true;
+      mark = nowMs;
+      return;
+    }
+    if (l.startsWith("check-quick: squeeze (report only)")) {
+      // BOS-3814: the report-only squeeze (BOS-2484) prints no PASS line, only this closing one after its runs.
+      add("squeeze report", Math.max(0, Math.round((nowMs - mark) / 1000)));
+      mark = nowMs;
       return;
     }
     const quick = /^(PASS|FAIL)  (.{1,80}?)(?: \(exit \d+\))?\s*$/.exec(l);
     if (quick) {
-      add(quick[2]!, Math.max(0, Math.round((nowMs - mark) / 1000)));
+      add(quick[2]!, Math.max(0, Math.round((nowMs - mark) / 1000)), pendingFiles === null ? {} : { files: pendingFiles });
+      pendingFiles = null;
       mark = nowMs;
     }
   };

@@ -16,7 +16,10 @@ import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE } from "./git-transport-fault.js";
 import type { workService } from "./work.js";
 import type { loopGuards } from "./loop-guards.js";
 import { CI_TIMING, type CiTiming } from "./ci-publish.js";
+import type { GithubWriteLimiter } from "./github-write-limiter.js";
 import { GitHostError, type GitHostConfig, type gitHostService } from "./git-hosts.js";
+import type { GithubCallEvent } from "./github-calls.js";
+import type { GithubRateLimitGate } from "./github-rate-limit.js";
 import { effectivePolicy } from "./review-policy.js";
 import { evaluate, latestRows, type ReviewRow } from "./review-kinds.js";
 import { ceoFirstMergeNote, fixesLiveHeading, raiseMergeStuck } from "./decisions.js";
@@ -30,6 +33,7 @@ import { leftLineSince, lineEvent, type HoldReason } from "./merge-line.js";
 import { priorityGroup } from "./priority-group.js";
 import { CHECK_WAIT_LABEL, GITHUB_WAIT_LABEL, createHold, ensureFaultHold, ensureSystemHold, mergeHolds, mergeWaits, openHold } from "./review-holds.js";
 import { releaseWindowHold } from "./release-window.js";
+import { overlapLinkBlockers } from "./overlap-hold.js";
 import { CARRIED_NOTE_PREFIX, type TurnWait } from "./merge-queue.js";
 import type { notificationsService } from "./notifications.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
@@ -72,6 +76,14 @@ export type ReviewDeps = {
     ownerHeld?: (companyId: string, projectId: string | null) => Promise<boolean>;
     /** BOS-2686: a ticket went live (the CEO marked its merge live), so the features it delivers are worked out again. */
     onLive?: (ticketId: string) => Promise<unknown>;
+    /** BOS-4241: one hourly write limiter shared with gitHosts and ciPreflight for every GitHub write. */
+    githubWrites?: GithubWriteLimiter;
+    /** BOS-4245: records hourly GitHub call counts for runner-executed pushes and branch deletes. */
+    recordGithubCall?: (event: GithubCallEvent) => Promise<void> | void;
+    /** BOS-4319: per-repository rate-limit wait gate for GitHub pushes and branch deletes. */
+    githubRateLimit?: GithubRateLimitGate;
+    /** Where background review work logs a failure that would otherwise be silent (BOS-4242: a CI branch delete pass that could not delete). */
+    log?: (message: string) => void;
 };
 
 /**
@@ -92,7 +104,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   };
   // shortcut: in memory, so a server restart mid-landing forgets the status (the ticket itself is unaffected); upgrade to a column if owners need it to survive restarts.
   const landings = new Map<string, LandingStatus>();
-  // At most N merge checks at once, quick or full (BOS-446); the rest wait in order, urgent and arch fixes first.
+  // At most N merge checks at once, quick or full (BOS-446); the rest wait in order, urgent tickets first.
   const gate = checkGate(db);
   const queue = checkQueue(db);
   // A set list that can't be read says so; an unset one reads as null, silently.
@@ -105,7 +117,11 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   const phases = new Map<string, "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git">();
   // BOS-1070: a merge waiting for the git host's CI, beside its own check (so not a phase): since when, and the jobs still running.
   // shortcut: in memory like `landings`, lost on restart, harmless because a restart ends the wait it describes.
-  const ciWaits = new Map<string, { since: number; waiting: string[] }>();
+  // BOS-4239: `rides` names (BOS-n) the merge-train member behind whose GitHub run this merge rides on; it pushed nothing itself.
+  const ciWaits = new Map<string, { since: number; waiting: string[]; rides?: string }>();
+  // BOS-4241: a merge whose GitHub push waits in the hourly write-budget queue: since when, and when its next slot opens.
+  // shortcut: in memory like `landings`, lost on restart, harmless because a restart ends the wait it describes.
+  const ciBudgetWaits = new Map<string, { since: number; nextSlotAt: number }>();
   // BOS-2119 (R43): a merge waiting for another ticket's landing turn, before it re-prepares ("rebuild") or before it pushes
   // a passed check ("push"). It holds no check slot then, so the Merges tab, mergeState and server_status read this one
   // marker for their words. shortcut: in memory like `landings`; the turns it describes are in memory too (DR-026).
@@ -154,6 +170,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
         landing: projects.landing,
         gitHost: projects.gitHost,
         gitApiBase: projects.gitApiBase,
+        githubCi: projects.githubCi,
       })
       .from(tickets)
       .innerJoin(projects, eq(projects.id, tickets.projectId))
@@ -206,13 +223,13 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   }
 
   /** The host and token for a pull request; without either, approval stops with what to set (R59). */
-  async function prTarget(companyId: string, repoUrl: string | null, gitHost: string | null, gitApiBase: string | null): Promise<{ cfg: GitHostConfig; token: string }> {
+  async function prTarget(companyId: string, repoUrl: string | null, gitHost: string | null, gitApiBase: string | null, projectId?: string | null): Promise<{ cfg: GitHostConfig; token: string }> {
     const a = repoUrl ? parseRepoUrl(repoUrl) : null;
     if (!deps.gitHosts || !a || (gitHost !== "gitea" && gitHost !== "github") || !gitApiBase)
       throw new ReviewError(409, "Boss Man doesn't know this project's git host, so it can't open a pull request. Set the host in the project's settings, or land work by merging.");
     const token = await deps.gitToken?.(companyId);
     if (!token) throw new ReviewError(409, "Grant the company a GIT_TOKEN secret that can push and open pull requests, then approve again.");
-    return { cfg: { kind: gitHost as GitHostKind, apiBase: gitApiBase, owner: a.owner, repo: a.repo }, token };
+    return { cfg: { kind: gitHost as GitHostKind, apiBase: gitApiBase, owner: a.owner, repo: a.repo, companyId, projectId: projectId ?? null, tokenName: "GIT_TOKEN" }, token };
   }
 
   /** The project's open tickets that have a branch of their own, other than this one: candidates to be carried (BOS-130). */
@@ -288,7 +305,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     if (!deps.gitHosts || !deps.gitToken || (gitHost !== "github" && gitHost !== "gitea") || !gitApiBase)
       throw new ReviewError(409, "Couldn't check whether this branch carries other tickets' unmerged work: Boss Man doesn't know this project's git host or has no git token. Nothing was merged.");
     const { t: fresh, defaultBranch, repoUrl } = await ticketWithRepo(t.id);
-    const { cfg, token } = await prTarget(fresh.companyId, repoUrl, gitHost, gitApiBase);
+    const { cfg, token } = await prTarget(fresh.companyId, repoUrl, gitHost, gitApiBase, fresh.projectId);
     const viaHost = deps.gitHosts;
     // The commit the host reviewed each other open ticket's pull request at.
     const theirs: Array<{ ticketId: string; head: string }> = [];
@@ -364,7 +381,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
         .returning({ id: decisions.id });
       if (d) await addTicketDependency(db, { companyId: t.companyId, blockedTicketId: t.id, blockerDecisionId: d.id, actor: { type: "system" } });
     }
-    const text = `The review of "${t.title}" was approved, but its branch also carries unmerged work from ${names}. Nothing was merged: ${names} must merge first. Once ${carried.length > 1 ? "those tickets have" : "it has"}, Boss Man starts this merge again by itself (BOS-733); the ticket stays in review, so don't move it.`;
+    const text = `The review of "${t.title}" was approved, but its branch also carries unmerged work from ${names}. Nothing was merged: ${names} must merge first. Once ${carried.length > 1 ? "those tickets have" : "it has"}, Boss Man starts this merge again by itself; the ticket stays in review, so don't move it.`;
     const delivered = await tellAgent(t, text, "carried work").catch(() => null);
     return { outcome: "carried" as const, delivered, detail };
   }
@@ -663,19 +680,37 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
    * own waits-on link, or an open ticket marked as fixing the merge check) goes into "Passed, held" on it. Nothing
    * is checked, nothing goes back to the author, no loop failure is counted and no card is raised; the hold is
    * released by itself once that ticket is merged and live. Null when nothing holds it.
+   *
+   * BOS-3747: `afterFailure` is the call made once the ticket's own check or GitHub CI has failed and the failure stands. It
+   * still holds on a merge-check fix and on a link a person added (BOS-1173, BOS-1643: they say the failure is main's), but
+   * not on a same-file link the overlap hold made: that only orders two merges, so the failure is this branch's. On 5 Dec
+   * BOS-3678 failed GitHub CI twice in its own tests, was held on urgent tickets' yield links instead of going back, and
+   * would have rejoined the line to fail a third time.
    */
-  async function holdForWaits(ticketId: string): Promise<ReviewHeldError | null> {
+  async function holdForWaits(ticketId: string, o: { afterFailure?: boolean; beforePush?: boolean } = {}): Promise<ReviewHeldError | null> {
     const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
     if (!t) return null;
-    const waits = await mergeWaits(db, t);
+    let waits = await mergeWaits(db, t);
+    if (o.afterFailure && waits.length) {
+      const ordering = await overlapLinkBlockers(db, ticketId);
+      if (ordering.size) {
+        const fixes = new Set((await db.select({ id: tickets.id }).from(tickets).where(and(inArray(tickets.id, waits), eq(tickets.fixesMergeCheck, true)))).map((r) => r.id));
+        waits = waits.filter((id) => fixes.has(id) || !ordering.has(id));
+      }
+    }
     if (!waits.length) return null;
     const refs = await refsOf(waits);
     const { added } = await ensureSystemHold(db, t.id, waits, `Waits on ${refs}: it merges by itself once ${waits.length > 1 ? "they are" : "that is"} merged and live.`);
     if (added) {
       await lineEvent(db, t, { event: "hold_started", hold: "waits_on", note: `waits on ${refs}`.slice(0, 200) });
-      await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_hold_started", summary: `Approved and held: the merge waits on ${refs}, so the check didn't run and nothing was sent back. It merges by itself once ${refs} is merged and live; the reviews and any sign-off stand. Nothing to do.` });
+      const why = o.beforePush ? `added while the merge check ran, so nothing was pushed` : `so the check didn't run and nothing was sent back`;
+      await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_hold_started", summary: `Approved and held: the merge waits on ${refs}, ${why}. It merges by itself once ${refs} is merged and live; the reviews and any sign-off stand. Nothing to do.` });
     }
-    return new ReviewHeldError(`This ticket's merge waits on ${refs}, so nothing was checked or merged. It stays approved in "Passed, held" and merges by itself once ${refs} is merged and live; leave it in review.`);
+    return new ReviewHeldError(
+      o.beforePush
+        ? `This ticket's merge waits on ${refs}, so nothing was pushed. It stays approved in "Passed, held" and merges by itself once ${refs} is merged and live; leave it in review.`
+        : `This ticket's merge waits on ${refs}, so nothing was checked or merged. It stays approved in "Passed, held" and merges by itself once ${refs} is merged and live; leave it in review.`,
+    );
   }
 
   /** BOS-3247: puts a ticket that an earlier shared failure sent back into "Passed, held" on the fault, when its author has not started on it. Never throws. */
@@ -780,30 +815,44 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   /**
    * Throws the refusal for whatever holds this ticket's merge (DR-061 Q2b, mergeHolds): the owner's sign-off card,
    * then a hold, then a holding card, then a wait on another ticket (which also puts it in "Passed, held").
+   * With `beforePush` (BOS-3925), also records a `hold_started` row for hold kinds that do not create a new system hold
+   * (sign-off card, reviewer hold, holding card) and uses mid-check wording for waits-on links.
    */
-  async function refuseIfHeld(ticketId: string): Promise<void> {
+  async function refuseIfHeld(ticketId: string, o: { beforePush?: boolean } = {}): Promise<void> {
     const holds = await mergeHolds(db, ticketId);
     const [first] = holds;
     if (!first) return;
-    if (first.kind === "signoff") throw new SignoffPendingError();
-    // BOS-2303: Boss Man's own hold placed for the quick check says so, not the reviewer's wording.
+    if (first.kind === "signoff") throw new SignoffPendingError(first.id);
+    // BOS-2303 / BOS-3211 / BOS-3925: Boss Man's own system hold delegates to the specific hold helper so it keeps the right
+    // wording and never writes a duplicate hold_started row; only a reviewer's hold logs `review_hold`.
     const check = holds.find((h): h is Extract<typeof h, { kind: "check" }> => h.kind === "check");
-    if (first.kind === "hold" && check) {
+    if (first.kind === "hold") {
       const h = await openHold(db, ticketId);
-      if (h && !h.reviewerAgentId && !h.reviewRequestId) throw await holdForCheck(ticketId, check.commit, !!check.github);
-    }
-    // BOS-3211: Boss Man's own hold placed for the release window says so too.
-    if (first.kind === "hold" && holds.some((h) => h.kind === "release_window")) {
-      const h = await openHold(db, ticketId);
-      if (h && !h.reviewerAgentId && !h.reviewRequestId && !holds.some((x) => x.kind === "waits")) {
+      const isSystem = !!h && !h.reviewerAgentId && !h.reviewRequestId;
+      if (isSystem && check) throw await holdForCheck(ticketId, check.commit, !!check.github);
+      if (isSystem && holds.some((x) => x.kind === "waits")) {
+        const waiting = await holdForWaits(ticketId, o.beforePush ? { beforePush: true } : {});
+        if (waiting) throw waiting;
+      }
+      if (isSystem && holds.some((x) => x.kind === "release_window")) {
         const w = await holdForWindow(ticketId);
         if (w) throw w;
       }
+      if (o.beforePush && !isSystem) {
+        const [t] = await db.select({ id: tickets.id, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));
+        if (t) await lineEvent(db, t, { event: "hold_started", hold: "review_hold", ...(h?.reason ? { note: h.reason.slice(0, 200) } : {}) });
+      }
+      throw new ReviewHeldError();
     }
-    if (first.kind === "hold") throw new ReviewHeldError();
-    if (first.kind === "card") throw cardHeld(first.id);
+    if (first.kind === "card") {
+      if (o.beforePush) {
+        const [t] = await db.select({ id: tickets.id, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));
+        if (t) await lineEvent(db, t, { event: "hold_started", hold: "card", decisionId: first.id, note: "an open card holds this merge" });
+      }
+      throw cardHeld(first.id);
+    }
     if (first.kind === "check") throw await holdForCheck(ticketId, first.commit, !!first.github);
-    const waiting = await holdForWaits(ticketId);
+    const waiting = await holdForWaits(ticketId, o.beforePush ? { beforePush: true } : {});
     if (waiting) throw waiting;
     const window = await holdForWindow(ticketId);
     if (window) throw window;
@@ -820,6 +869,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     landingBeat,
     phases,
     ciWaits,
+    ciBudgetWaits,
     turnWaits,
     pushing,
     gitRetried,

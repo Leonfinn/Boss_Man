@@ -27,9 +27,22 @@ run() { : >"$FAKE_LOG"; rm -f "$T/deployer/inbox/drain.json" "$T/deployer/inbox/
 # The reason in a request file the script wrote ("none" when it carries no reason).
 reason_of() { node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(j.reason ?? "none")' "$1"; }
 logged() { grep -qF -- "$1" "$FAKE_LOG"; }
+# BOS-3774: what the owner reads in the terminal has no decision number, no "canary", no "colour", "standby" or "leader",
+# and writes button paths with an arrow, never ">". Run after each run whose output is checked.
+plain_out() {
+  local bad
+  bad="$(grep -nE 'DR-[0-9]|[Cc]anary|[Cc]olour|[Ss]tandby|[Ll]eader|Settings >|Updates >' "$T/out" || true)"
+  [[ -z $bad ]] || fail "$1: the output has words the owner shouldn't read: $bad"
+}
 
 # Default: image promoted, drain requested, no runner touched, and the launcher rebuilt (BOS-335).
 run
+plain_out "default update"
+grep -qF "Boss Man is now waiting for running agents to finish. Nothing new starts meanwhile." "$T/out" || fail "the drain request says nothing in plain words"
+grep -qF "Settings → Server and runner → Updates → Cancel the runner update." "$T/out" || fail "the cancel path has no arrows"
+grep -qF "Asked Boss Man to drain" "$T/out" && fail "the old drain sentence is back"
+grep -qF "Running the safety check on the new image" "$T/out" || fail "the safety check step is not named plainly"
+grep -qF "the swap itself happens later" "$T/out" || fail "the switch timing line is not in plain words"
 logged "docker tag boss-man-runner:candidate boss-man-runner:current" || fail "image not promoted"
 logged "docker tag sha256:oldguard boss-man-netguard:pending-previous" || fail "the old network guard was not held before the build (BOS-1417)"
 logged "docker tag boss-man-netguard:pending-previous boss-man-netguard:previous" || fail "the previous network guard image was not kept"
@@ -83,7 +96,8 @@ logged "exec launcher-1 node dist/main.js recreate-all" || fail "--now did not r
 # No deployer folder (manual run): tells the owner where to start the drain, recreates nothing.
 saved="$BOSSMAN_DEPLOYER"; unset BOSSMAN_DEPLOYER
 run
-grep -qF "Settings > Server and runner > Updates > Update runners (finish runs first)" "$T/out" || fail "no manual instructions"
+plain_out "manual run"
+grep -qF "Settings → Server and runner → Updates → Update runners (running agents finish first)" "$T/out" || fail "no manual instructions"
 logged "recreate-all" && fail "manual run recreated the runners"
 # ...unless .env names the deployer folder, which is how a hand run finds it.
 echo "BOSSMAN_DEPLOYER=$saved" >.env
@@ -218,18 +232,27 @@ logged "docker tag boss-man-runner:candidate" && fail "a failed canary was promo
 logged "boss-man-netguard:previous" && fail "a failed canary moved the network guard's :previous tag"
 [[ $(reason_of "$T/deployer/inbox/drain.json") == building ]] || fail "a failed canary asked for a real drain"
 [[ -s $T/deployer/inbox/drain-cancel.json ]] || fail "a failed canary did not cancel the building hold"
-grep -q "runners keep running it" "$T/out" || fail "an update's failed canary lost its message"
+plain_out "failed safety check on an update"
+grep -qF "The safety check failed, so nothing changed: the runners keep running the image they have now." "$T/out" || fail "an update's failed safety check lost its message"
 logged "compose up" && fail "a failed canary on an existing install started services"
 # BOS-1893: on a first install (no :current image) a failed canary still starts db, server and launcher, says so, and exits non-zero.
 if HAVE_CURRENT=0 CANARY_RC=1 run; then fail "a failed first-install canary succeeded"; fi
 logged "docker compose up -d --no-build db server launcher" || fail "a failed first-install canary did not start db, server, launcher"
+plain_out "failed safety check on a first install"
 grep -q "first install" "$T/out" || fail "no first-install message"
-grep -q "runners keep running it" "$T/out" && fail "first install got the existing-install message"
+grep -qF "Boss Man's web page is starting. Agents can't run until the runner image is built." "$T/out" || fail "first install doesn't say agents can't run yet"
+grep -qF "the safety check failed" "$T/out" || fail "first install doesn't name the safety check in its next step"
+grep -q "keep running the image they have now" "$T/out" && fail "first install got the existing-install message"
 logged "recreate-all" && fail "a failed first-install canary recreated runners"
 if ./update-runner.sh --bogus >/dev/null 2>&1; then fail "unknown flag accepted"; fi
+# A pinned Claude Code version is refused in plain words: no decision number.
+if ./update-runner.sh 2.1.50 >"$T/out" 2>&1; then fail "a pinned version was accepted"; fi
+plain_out "pinned version"
+grep -qF "it is pinned in the repository (apps/runner/claude-pack/package.json)." "$T/out" || fail "the pinned-version refusal lost its message"
 # BOS-1913: each step prints its own Timing line, including the switch, and a total.
 run
-for step in "network guard build" "runner image build" "canary" "launcher rebuild" "runner switch" "total"; do
+plain_out "timing lines"
+for step in "network guard build" "runner image build" "safety check" "launcher rebuild" "runner switch" "total"; do
   grep -q "^Timing: $step" "$T/out" || fail "no Timing line for $step: $(cat "$T/out")"
 done
 echo "update-runner.test.sh: ok"

@@ -12,11 +12,12 @@ import { agents, companies, runners as runnersTable, settings } from "../db/sche
 import { DEFAULT_AGENT_WIP_LIMIT, readWipLimits } from "../services/agent-wip.js";
 import { checkQueue, DEFAULT_CHECK_SLOTS, MACHINE_TAKES, MAX_CHECK_SLOTS } from "../services/check-queue.js";
 import { DEFAULT_BACKGROUND_LANE_AGE_MINUTES, MAX_BACKGROUND_LANE_AGE_MINUTES } from "../services/check-gate.js";
-import { agentsAtOnce, CHECK_MEMORY_CEILING_BYTES, checksRunHere, limitReason, memoryLine, readRunnerAgents } from "../services/check-limit.js";
+import { agentsAtOnce, CHECK_MEMORY_CEILING_BYTES, checksRunHere, limitReason, memoryLine, readCompanyNeeds, readRunnerAgents, runnerOff } from "../services/check-limit.js";
 import type { checkDispatcher } from "../services/check-dispatcher.js";
 import type { mainCiService } from "../services/main-ci.js";
 import { MEMORY_MB_MAX, MEMORY_MB_MIN, THREADS_MAX, type CheckWorkersService } from "../services/check-workers.js";
 import { dataHealthService, type DockerDf } from "../services/data-health.js";
+import type { GithubWriteLimiter } from "../services/github-write-limiter.js";
 import { checkMachineStats } from "../services/check-machine-stats.js";
 import { checkLineStats } from "../services/check-line-stats.js";
 import { runnerImageCommit } from "../services/runner-image.js";
@@ -26,6 +27,7 @@ import { getHold, type maintenanceService } from "../services/maintenance.js";
 import { MERGE_TURN_MAX_MIN, type reviewService } from "../services/review.js";
 import type { runnersService } from "../services/runners.js";
 import { DEFAULT_LIMITS, type schedulerService } from "../services/scheduler.js";
+import { CEO_BATCH_SETTING, ceoBatchMinutes, DEFAULT_CEO_BATCH_MINUTES, MAX_CEO_BATCH_MINUTES } from "../services/ceo-batch.js";
 import { serverCompanyView, setServerCompany } from "../services/server-company.js";
 import { record } from "../services/activity.js";
 
@@ -49,9 +51,13 @@ export function settingsLimitsRoutes(
     checkWorkers?: CheckWorkersService;
     /** BOS-2919: Docker's disk use as the host last reported it, for the server health box's Docker line. */
     dockerDf?: () => Promise<DockerDf | null>;
+    /** BOS-4241: the server's hourly GitHub write limiter, for the Health panel's 24-hour counts. */
+    githubWrites?: GithubWriteLimiter;
+    /** Clock override for tests (used by data-health, e.g. active GitHub rate-limit waits). */
+    now?: () => Date;
   },
 ) {
-  const { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers, dockerDf } = deps;
+  const { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers, dockerDf, githubWrites, now } = deps;
 
   /** What each risk tier means, in the server's own words, for the help next to every risk picker (R61). */
   // With ?companyId the reviewer and sign-off come from that company's review policy.
@@ -80,6 +86,8 @@ export function settingsLimitsRoutes(
       // BOS-1634: the numbers the scheduler really uses (all companies, background) and whether new merge checks are paused,
       // each differing from the saved one only with a reason (a server update's hold).
       inForce: await scheduler.limitsInForce(),
+      // BOS-3703: the CEO's batch window, shown beside the run limits.
+      ceoBatch: await ceoBatch(),
     };
   };
   owner.get("/api/run-limits", async () => runLimits());
@@ -98,12 +106,24 @@ export function settingsLimitsRoutes(
     if (launch.enabled && agentsAtOnce(merged) !== agentsAtOnce({ instance: before?.instance ?? scheduler.limits.instance, company: before?.company ?? scheduler.limits.company, background: before?.background ?? scheduler.limits.background })) await pushToRunners();
     return runLimits();
   });
+  // BOS-3703: how long a colleague's note for the CEO may wait to be read with the others in one CEO run; 0 = a run per note, as before.
+  const ceoBatch = async () => ({ minutes: await ceoBatchMinutes(db), default: DEFAULT_CEO_BATCH_MINUTES, max: MAX_CEO_BATCH_MINUTES });
+  owner.get("/api/ceo-batch", async () => ceoBatch());
+  owner.put("/api/ceo-batch", async (req) => {
+    const value = z.object({ minutes: z.number().int().min(0).max(MAX_CEO_BATCH_MINUTES) }).parse(req.body);
+    await db.insert(settings).values({ key: CEO_BATCH_SETTING, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+    return ceoBatch();
+  });
   /** Tells the launcher both settings and starts the settings drain when a runner would change. Never fails the save. */
   const pushToRunners = async (): Promise<boolean> => {
     try {
-      await launch.setChecks(await checkQueueSvc.slots(), await readRunnerAgents(db, scheduler.limits));
+      // BOS-4032 (infra review): the same per-company list the reconciler sends, to a launcher that shares the host (it reports a
+      // budget); an older launcher gets the two numbers only. Runners are compared with their own share, by the reconciler's rule.
+      const before = await launch.checks();
+      const companyNeeds = before && before.budget !== undefined ? await readCompanyNeeds(db, scheduler.limits) : undefined;
+      await launch.setChecks(await checkQueueSvc.slots(), await readRunnerAgents(db, scheduler.limits), companyNeeds);
       const lc = await launch.checks();
-      if (lc?.runners.some((r) => r.slots !== lc.slots || r.memoryBytes !== lc.memoryBytes)) {
+      if (lc?.runners.some((r) => runnerOff(r, lc))) {
         await maintenance.start({ kind: "settings" }); // leader-only
         return true;
       }
@@ -136,10 +156,13 @@ export function settingsLimitsRoutes(
           // A lower limit always carries a reason (BOS-1152), also while the launcher has not yet been sent the setting.
           reason: limitReason(slots, lc),
           // BOS-1498: what a runner is given and why, in one line.
-          memoryLine: memoryLine(lc, undefined, await checksRunHere(db, (await checkWorkers?.list()) ?? [])),
-          // Every runner is sized on its own from the whole host's memory, so with more than one the panel warns (BOS-993).
+          memoryLine: memoryLine(lc, undefined, await checksRunHere(db)),
           runnerCount: lc.runners.length,
-          pending: lc.runners.filter((r) => r.slots !== lc.slots || r.memoryBytes !== lc.memoryBytes).length,
+          // BOS-4032: true when the launcher sizes all runners together against the machine (it reports a budget); the panel then
+          // shows each company's size, not one runner's limit, and drops the old "not a share of it" warning.
+          shared: !!lc.budget,
+          // Each runner against its own share, by the reconciler's rule (runnerOff), so this clears once they are recreated.
+          pending: lc.runners.filter((r) => runnerOff(r, lc)).length,
           applying: hold?.kind === "settings",
         }
       : null;
@@ -173,9 +196,13 @@ export function settingsLimitsRoutes(
     // `train` is optional, so an older page that doesn't send it leaves the switch as it was.
     // BOS-1602: `runnerPolicy` is optional too (an older page leaves it as it was); kept for merges can't exceed the slots.
     // BOS-1503: the server queue is the only mode. A page from before still sends `mode: "server"`, which is accepted and
-    // ignored; "legacy" is refused with the reason rather than quietly not applied.
+    // ignored; any other mode is refused in the owner's words rather than quietly not applied (BOS-3648).
+    const sentMode = (req.body as { mode?: unknown } | null)?.mode;
+    if (sentMode !== undefined && sentMode !== "server") {
+      throw Object.assign(new Error("That setting no longer exists: checks always go through the server's queue. Reload the page."), { statusCode: 400 });
+    }
     const b = z
-      .object({ mode: z.literal("server", { error: "The legacy check mode was removed (BOS-1503): checks always go through the server queue." }).optional(), slots: z.number().int().min(1).max(MAX_CHECK_SLOTS), train: z.boolean().optional(), runnerPolicy: Policy.optional(), laneAgeMinutes: z.number().int().min(0).max(MAX_BACKGROUND_LANE_AGE_MINUTES).optional() })
+      .object({ mode: z.literal("server").optional(), slots: z.number().int().min(1).max(MAX_CHECK_SLOTS), train: z.boolean().optional(), runnerPolicy: Policy.optional(), laneAgeMinutes: z.number().int().min(0).max(MAX_BACKGROUND_LANE_AGE_MINUTES).optional() })
       .refine((v) => !v.runnerPolicy || v.runnerPolicy.mergeKept <= v.slots, { message: "Kept for merges can't be more than the runner's check slots." })
       .parse(req.body);
     const slotsWere = await checkQueueSvc.slots();
@@ -269,8 +296,8 @@ export function settingsLimitsRoutes(
     w.disconnect(id, WORKER_OFF_CLOSE, "worker removed");
     return { ok: true };
   });
-  // BOS-2380: server health for the server health box, read on demand. BOS-2919: with Docker's disk use.
-  const dataHealth = dataHealthService(db, { dockerDf });
+  // BOS-2380: server health for the server health box, read on demand. BOS-2919: with Docker's disk use. BOS-4241: with GitHub write counts.
+  const dataHealth = dataHealthService(db, { dockerDf, githubWrites, now });
   owner.get("/api/data-health", async () => dataHealth.read());
   // BOS-2373: each machine's last 7 days of checks (read-only; its own block).
   owner.get("/api/settings/check-workers/stats", async (req) => checkMachineStats(db, new Date(), z.object({ companyId: Uuid.optional() }).parse(req.query).companyId));

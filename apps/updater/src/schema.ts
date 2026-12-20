@@ -70,7 +70,8 @@ export type Release = {
 };
 
 const bad = (msg: string): never => {
-  throw new UpdaterError("bad_release", `release.json is not usable: ${msg}`);
+  console.error(`[updater] release.json is not usable: ${msg}`);
+  throw new UpdaterError("bad_release", "The release's information file is damaged, so nothing was changed.");
 };
 
 /**
