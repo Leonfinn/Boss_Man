@@ -2189,6 +2189,11 @@ export function schedulerService(
         const refusal = await reviewTicketWriteRefusal(db, tk.companyId, ticketId, from.id);
         if (refusal) return { ok: false, error: `${refusal} Don't nudge the reviewer about the verdict.` };
       }
+      // Check the 10-minute per-pair cooldown before the company hourly cap so a sender who already
+      // hit the pair limit gets the pair-limit error directly and never writes cap-refused records.
+      const since = new Date(now().getTime() - 10 * 60_000);
+      const [sent] = await db.select({ n: sql<number>`count(*)::int` }).from(nudges).where(and(eq(nudges.fromAgentId, from.id), eq(nudges.toAgentId, to.id), eq(nudges.dropped, false), gt(nudges.createdAt, since)));
+      if ((sent?.n ?? 0) >= limits.nudgesPerPairPer10Min) return { ok: false, error: `You've nudged ${to.name} ${limits.nudgesPerPairPer10Min} times in 10 minutes. Wait for them, or put it on the ticket.` };
       // A company-wide hourly cap (BOS-73), counted from the table so it holds across restarts. The Scrum
       // Master's nudges come only from the watchdog, which has its own hourly cap, so they neither count nor are refused:
       // a chatty team can't silence the watchdog.
@@ -2201,7 +2206,8 @@ export function schedulerService(
           .from(nudges)
           .where(and(eq(nudges.companyId, from.companyId), eq(nudges.dropped, false), gt(nudges.createdAt, sinceHours(now())), sm.length ? notInArray(nudges.fromAgentId, sm) : undefined));
         if ((hour?.n ?? 0) >= cap) {
-          // BOS-4289: leave the nudge text for the recipient's next run and brief; no wake is queued so nothing can loop.
+          // BOS-4289: leave the nudge text for the recipient's next run and brief (coalesced per sender/recipient/ticket);
+          // no wake is queued so nothing can loop.
           await recordUndeliveredMessage(db, {
             companyId: from.companyId,
             toAgentId: to.id,
@@ -2218,9 +2224,6 @@ export function schedulerService(
           return { ok: false, error: `Your company has sent its limit of ${cap} nudges in the last hour, so ${to.name} was not woken now. Your message was still left for ${to.name} to read on their next run. ${ticketId ? "You can also write it on the ticket with ticket_reply." : "You can also write it on a ticket with ticket_reply (create one if needed)."}` };
         }
       }
-      const since = new Date(now().getTime() - 10 * 60_000);
-      const [sent] = await db.select({ n: sql<number>`count(*)::int` }).from(nudges).where(and(eq(nudges.fromAgentId, from.id), eq(nudges.toAgentId, to.id), eq(nudges.dropped, false), gt(nudges.createdAt, since)));
-      if ((sent?.n ?? 0) >= limits.nudgesPerPairPer10Min) return { ok: false, error: `You've nudged ${to.name} ${limits.nudgesPerPairPer10Min} times in 10 minutes. Wait for them, or put it on the ticket.` };
       const about = ticketId ? eq(nudges.ticketId, ticketId) : isNull(nudges.ticketId);
       const [back] = await db
         .select({ id: nudges.id, why: nudges.why })

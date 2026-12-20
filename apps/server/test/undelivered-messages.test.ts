@@ -278,4 +278,116 @@ describe("BOS-4289: blocked ticket waiting on an undelivered question shows as s
     const acts = await ctx.db.select().from(activity).where(eq(activity.kind, "undelivered_message"));
     expect(acts.length).toBeGreaterThanOrEqual(3);
   });
+
+  it("coalesces 25 refused nudges on one blocked ticket into one activity row, one fault card, and no wake storm or prompt crowding", async () => {
+    expect((await ctx.req("PATCH", `/api/companies/${ctx.companyId}`, { nudgesPerHour: 1 })).statusCode).toBe(200);
+    const blockedTicket = await mkTicket("Blocked on repeated question", { number: 108, assigneeAgentId: ctx.hatch.id, systemState: "blocked" });
+    const otherTicket = await mkTicket("Second ticket not crowded out", { number: 109, assigneeAgentId: ctx.hatch.id, systemState: "in_progress" });
+    const hatchRun = await mkRun(ctx.hatch.id, 0);
+    const rackRun = await mkRun(ctx.rack.id, 0);
+
+    // Exhaust the hourly cap with one nudge.
+    expect((await ctx.scheduler.nudge({ runId: hatchRun, fromAgentId: ctx.hatch.id, to: ctx.ceo.name, ticketId: otherTicket.id, why: "Use cap" })).ok).toBe(true);
+
+    // Fire 25 refused nudges from Hatch to CEO on the same blocked ticket.
+    for (let i = 1; i <= 25; i++) {
+      const res = await ctx.scheduler.nudge({
+        runId: hatchRun,
+        fromAgentId: ctx.hatch.id,
+        to: ctx.ceo.name,
+        ticketId: blockedTicket.id,
+        why: `Retry attempt ${i}: please confirm firewall rule`,
+      });
+      expect(res.ok).toBe(false);
+    }
+    // Also a refused nudge from Rack on the same blocked ticket, and one from Hatch on another ticket.
+    expect((await ctx.scheduler.nudge({ runId: rackRun, fromAgentId: ctx.rack.id, to: ctx.ceo.name, ticketId: blockedTicket.id, why: "Rack also waiting on firewall rule" })).ok).toBe(false);
+    expect((await ctx.scheduler.nudge({ runId: hatchRun, fromAgentId: ctx.hatch.id, to: ctx.ceo.name, ticketId: otherTicket.id, why: "Separate question must not be crowded out" })).ok).toBe(false);
+
+    // Hatch's 25 refused nudges on blockedTicket coalesced into a single activity row with repeatCount 25.
+    const hatchBlockedRows = await ctx.db
+      .select()
+      .from(activity)
+      .where(and(eq(activity.kind, "undelivered_message"), eq(activity.agentId, ctx.hatch.id), eq(activity.ticketId, blockedTicket.id)));
+    expect(hatchBlockedRows).toHaveLength(1);
+    expect((hatchBlockedRows[0]!.detail as { repeatCount?: number; text?: string }).repeatCount).toBe(25);
+    expect((hatchBlockedRows[0]!.detail as { text?: string }).text).toContain("Retry attempt 25");
+
+    // Prompt window is not crowded out by the 25 repeats: CEO still sees both tickets.
+    const promptLines = (
+      await undeliveredPromptLines(ctx.db, { companyId: ctx.companyId, agentId: ctx.ceo.id, since: null, now: new Date(Date.now() + 1000) })
+    ).join("\n");
+    expect(promptLines).toContain("25 attempts");
+    expect(promptLines).toContain("Separate question must not be crowded out");
+
+    // One sweep raises exactly one stuck-work card for the blocked ticket (combining Hatch's 25 + Rack's 1).
+    const wakesBeforeSweep = (await ctx.db.select().from(wakes).where(eq(wakes.agentId, ctx.ceo.id))).length;
+    await ctx.sweeps.run();
+    const faults = await ctx.db
+      .select()
+      .from(decisions)
+      .where(sql`${decisions.context}->'fault'->>'kind' = 'blocked-undelivered-question'`);
+    expect(faults).toHaveLength(1);
+    expect(faults[0]!.question).toContain("26 messages");
+    const wakesAfterFirstSweep = (await ctx.db.select().from(wakes).where(eq(wakes.agentId, ctx.ceo.id))).length;
+    expect(wakesAfterFirstSweep - wakesBeforeSweep).toBeLessThanOrEqual(1);
+
+    // More refused nudges + another sweep still produce zero extra cards and zero extra wakes.
+    for (let i = 26; i <= 30; i++) {
+      await ctx.scheduler.nudge({ runId: hatchRun, fromAgentId: ctx.hatch.id, to: ctx.ceo.name, ticketId: blockedTicket.id, why: `Retry ${i}` });
+    }
+    await ctx.sweeps.run();
+    const faultsAfterSecond = await ctx.db
+      .select()
+      .from(decisions)
+      .where(sql`${decisions.context}->'fault'->>'kind' = 'blocked-undelivered-question'`);
+    expect(faultsAfterSecond).toHaveLength(1);
+    expect((await ctx.db.select().from(wakes).where(eq(wakes.agentId, ctx.ceo.id))).length).toBe(wakesAfterFirstSweep);
+  });
+
+  it("coalesces repeated chain-cut wakes on one blocked ticket into one activity row and one fault card", async () => {
+    const blockedTicket = await mkTicket("Blocked on chain-cut wake", { number: 110, assigneeAgentId: ctx.hatch.id, systemState: "blocked" });
+    const deepRun = await mkRun(ctx.hatch.id, 2);
+
+    for (let i = 1; i <= 10; i++) {
+      const w = await ctx.scheduler.wake({
+        agentId: ctx.ceo.id,
+        ticketId: blockedTicket.id,
+        reason: "chased",
+        causedByRunId: deepRun,
+        note: `Chain-cut question ${i}`,
+      });
+      expect(w.status).toBe("dropped");
+    }
+
+    const acts = await ctx.db
+      .select()
+      .from(activity)
+      .where(and(eq(activity.kind, "undelivered_message"), eq(activity.ticketId, blockedTicket.id)));
+    expect(acts).toHaveLength(1);
+    expect((acts[0]!.detail as { repeatCount?: number }).repeatCount).toBe(10);
+
+    await ctx.sweeps.run();
+    const faults = await ctx.db
+      .select()
+      .from(decisions)
+      .where(sql`${decisions.context}->'fault'->>'kind' = 'blocked-undelivered-question'`);
+    expect(faults).toHaveLength(1);
+  });
+
+  it("enforces the 10-minute per-pair cooldown before the hourly cap so pair spam writes no undelivered row", async () => {
+    expect((await ctx.req("PATCH", `/api/companies/${ctx.companyId}`, { nudgesPerHour: 3 })).statusCode).toBe(200);
+    const t = await mkTicket("Pair cooldown first", { number: 111, assigneeAgentId: ctx.hatch.id });
+    const hatchRun = await mkRun(ctx.hatch.id, 0);
+
+    for (let i = 1; i <= 3; i++) {
+      expect((await ctx.scheduler.nudge({ runId: hatchRun, fromAgentId: ctx.hatch.id, to: ctx.ceo.name, ticketId: t.id, why: `Ping ${i}` })).ok).toBe(true);
+    }
+    const fourth = await ctx.scheduler.nudge({ runId: hatchRun, fromAgentId: ctx.hatch.id, to: ctx.ceo.name, ticketId: t.id, why: "Ping 4" });
+    expect(fourth.ok).toBe(false);
+    if (!fourth.ok) expect(fourth.error).toContain("3 times in 10 minutes");
+
+    const acts = await ctx.db.select().from(activity).where(eq(activity.kind, "undelivered_message"));
+    expect(acts).toHaveLength(0);
+  });
 });
