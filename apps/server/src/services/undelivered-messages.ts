@@ -222,6 +222,7 @@ export async function alertUndeliveredQuestions(
     .innerJoin(companies, eq(companies.id, tickets.companyId))
     .where(
       and(
+        eq(activity.companyId, companies.id),
         eq(activity.kind, UNDELIVERED_MESSAGE_KIND),
         eq(tickets.systemState, "blocked"),
         eq(companies.paused, false),
