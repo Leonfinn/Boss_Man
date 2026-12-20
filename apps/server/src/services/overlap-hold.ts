@@ -11,6 +11,8 @@
 //  - A only in progress, or in review and not approved: nothing held, the BOS-2179 note stays advisory.
 //  - B urgent (urgent flag or fixesLive) and A not: B is never held. A waits on B instead (it waits in review as
 //    "Passed, held" with its approvals kept, BOS-1509).
+//  - B already waits on A through a link the hold didn't make (the author's or the CEO's): nothing held; that link orders
+//    the merges and B waits in review as "Passed, held" (BOS-4384).
 //  - A leaves the line without merging (sent back): the sweep removes the link and releases B (releaseLeftOverlapHolds).
 //    BOS-3889: except a priority A (urgent, fixesLive or owner-signed-off) sent back only for a clash with main: it keeps
 //    its place for up to 4 hours (remerge-pending.ts), holding B tickets that move to review and keeping these links.
@@ -116,6 +118,8 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
     const at = now();
     const out: OverlapHoldResult = { held: false, behind: [], yielded: [] };
     const hold: typeof ahead = [];
+    // BOS-4384: links this hold made earlier (a second move to review while A is still ahead) keep holding as before.
+    const made = await overlapHoldBlockers(db, t.id);
     for (const a of ahead) {
       if (isUrgent(t) && !urgentA.has(a.ticketId)) {
         // BOS-3889: A is out fixing a clash, not approved: nothing to yield, and an urgent B is never held behind it.
@@ -131,6 +135,11 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
       }
       // Already waiting the other way (an urgent yield, or the CEO's own link): holding this one too would deadlock.
       if (await linked(db, a.ticketId, t.id)) continue;
+      // BOS-4384: the ticket already waits on A through a link someone chose (the author, the CEO), not one this hold made.
+      // That link already orders the merges: the ticket's reviews open and it waits in review as "Passed, held" until A
+      // merges. Holding it here wrote no overlap_hold row, so when A left the merge line releaseLeftOverlapHolds never saw
+      // the link and the ticket sat Blocked, unreviewed, under a "same files" note (BOS-3671 behind BOS-3246, 12 days).
+      if (!made.has(a.ticketId) && (await linked(db, t.id, a.ticketId))) continue;
       hold.push(a);
     }
     if (!hold.length) return out;

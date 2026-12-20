@@ -23,11 +23,12 @@ function fakeHost(kind: Kind) {
   // `actions`: GitHub's Actions runs on the commit, read when the Checks API refuses the token (BOS-1630); the same as
   // `checks` unless a test sets it.
   // `copy`: the merge's bossman-ci/<ticket> branch (BOS-3549); absent (404, as the host answers "Branch not found") unless a test gives it a head.
-  const state = { checks: { status: 200, body: {} as unknown }, actions: null as { status: number; body: unknown } | null, branch: { status: 200 }, copy: null as { sha: string; checks: unknown } | null, calls: 0 };
+  const state = { checks: { status: 200, body: {} as unknown }, actions: null as { status: number; body: unknown } | null, branch: { status: 200 }, copy: null as { sha: string; checks: unknown } | null, calls: 0, branchReads: [] as string[] };
   const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   const fetch = (async (input: string | URL | Request) => {
     const url = String(input);
     const repo = `${BASE[kind]}/repos/leon/site`;
+    if (url.startsWith(`${repo}/branches/`)) state.branchReads.push(url.slice(repo.length));
     if (url === `${repo}/branches/feature-x`) return state.branch.status === 200 ? json(200, { commit: kind === "github" ? { sha: SHA } : { id: SHA } }) : json(state.branch.status, { message: "Branch not found" });
     if (url.startsWith(`${repo}/branches/bossman-ci/`)) return state.copy ? json(200, { commit: kind === "github" ? { sha: state.copy.sha } : { id: state.copy.sha } }) : json(404, { message: "Branch not found" });
     if (state.copy && url.startsWith(`${repo}/commits/${state.copy.sha}/`)) return json(200, state.copy.checks);
@@ -174,6 +175,17 @@ describe.each(["github", "gitea"] as const)("build result on %s", (kind) => {
       const line = (await x.review.branchChecksLine(x.ticketId, x.companyId))!;
       expect(line).toContain(`CI on the merge copy bossman-ci/${x.ticketId}: no CI copy yet`);
       expect(line).not.toMatch(/Branch not found|Couldn't read branch|not available/i);
+    });
+    // BOS-4372: the board, the ticket page and `tickets read` poll this. GitHub answers 404 for the branch each time, and each
+    // answer was a read counted as refused on GIT_TOKEN (73 to 113 an hour on 17 Dec). Asked once, then not again for a while.
+    it("polled again and again with no ticket branch and no copy, asks GitHub for each branch once", async () => {
+      const x = (ctx = await setup(kind));
+      x.host.state.branch = { status: 404 };
+      for (let i = 0; i < 10; i++) {
+        expect(await x.review.branchChecksLine(x.ticketId, x.companyId)).toContain("no CI copy yet");
+        expect((await x.req("GET", `/api/tickets/${x.ticketId}/ci`)).json()).toEqual({ ci: null });
+      }
+      expect(x.host.state.branchReads).toEqual(["/branches/feature-x", `/branches/bossman-ci/${x.ticketId}`]);
     });
     it("with a merge running that hasn't pushed its copy yet, says the copy isn't pushed yet", async () => {
       const x = (ctx = await setup(kind));

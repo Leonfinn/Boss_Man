@@ -1,6 +1,11 @@
 // Merge check presets (R57): what Boss Man runs in a ticket's worktree before merging, as a
 // choice in plain words rather than a command to write. The runner proposes one from the repo.
 
+// BOS-2877/BOS-4115: the hard cap on a whole check, as a multiple of its per-step limit. The runner stops a check at this
+// cap, and the stuck-work ledger schedules its check-over-limit alarm from the same figure, so the two never disagree and a
+// check the runner is still allowed to finish is not reported as stuck.
+export const CHECK_CAP_FACTOR = 2;
+
 export type CheckPreset = {
   id: string;
   label: string;

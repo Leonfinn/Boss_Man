@@ -9,6 +9,10 @@ describe("ciWaitLabel (BOS-2137)", () => {
     expect(ciWaitLabel({ minutes: 12, waiting: [] })).toBe("waiting for GitHub CI on its merge copy, 12 min so far");
   });
 
+  it("a ticket stacked ahead that pushed nothing names the run it rides on, not its own merge copy (BOS-4239)", () => {
+    expect(ciWaitLabel({ minutes: 7, waiting: [], rides: "APP-12" })).toBe("waiting for GitHub CI on APP-12's run, which includes this change, 7 min so far");
+  });
+
   it("says failed, never passed, for a failed check (BOS-4023)", () => {
     const at = Date.parse("2026-12-08T21:42:27Z");
     expect(ciWaitLabel({ minutes: 5, waiting: [], checkEnd: { at, passed: true } })).toBe("waiting for GitHub CI on its merge copy, 5 min so far (its check passed at 21:42)");

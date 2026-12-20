@@ -2,7 +2,7 @@
 // database): chainFrom reads the records, stepTie is the one table of joins and ends.
 import { describe, expect, it } from "vitest";
 import type { DeployWait } from "../src/services/deploy-wait.js";
-import { autoWrapDue, autoWrapStuck, chainFrom, EMPTY_CHAIN, forUpdateOf, RUNNER_GONE_GRACE_MS, stepTie, tieView, WAIT_STAGE_TO_WRAP, type ChainInput, type UpdateChain, type WrapTie } from "../src/services/update-chain.js";
+import { autoWrapDue, autoWrapStuck, chainFrom, EMPTY_CHAIN, forUpdateOf, handsOverAtGoLive, RUNNER_GONE_GRACE_MS, stepTie, tieView, WAIT_STAGE_TO_WRAP, type ChainInput, type UpdateChain, type WrapTie } from "../src/services/update-chain.js";
 import { WAIT_RULES } from "../src/services/update-waits.js";
 
 const T = (hhmm: string, s = 0) => new Date(`2026-11-26T${hhmm}:${String(s).padStart(2, "0")}.000Z`);
@@ -296,5 +296,39 @@ describe("autoWrapDue and autoWrapStuck (BOS-2786)", () => {
     const tie: WrapTie = { runner: { queuedAt: null, stage: "queued", startsAt: T("10:14").toISOString(), why: null, joinedAt: T("10:00").toISOString() } };
     expect(tieView(tie, T("10:00").toISOString(), { auto: { tellAt: T("10:04").toISOString() } })).toMatchObject({ by: "boss-man", tellAt: T("10:04").toISOString() });
     expect(tieView(tie, T("10:00").toISOString()).by).toBeUndefined();
+  });
+});
+
+// BOS-3963: the owner's wrap-up pressed while the server update waited is handed to Boss Man's own at go-live.
+describe("handsOverAtGoLive (BOS-3963)", () => {
+  const thenRunners = (phase: DeployWait["phase"]) => chain({ wait: wait(phase, { thenRunners: true, ...(phase === "window" ? { windowUntil: T("11:59").toISOString() } : {}) }) });
+
+  it("pressed while the update waited for a quiet machine, runners queued after it: hands over once it is live, not before", () => {
+    const [pressed, goingIn, live] = passes([
+      [T("11:30"), thenRunners("waiting")],
+      [T("11:40"), thenRunners("sent")],
+      [T("11:44"), thenRunners("window")],
+    ]);
+    expect(handsOverAtGoLive(pressed!.tie, {})).toBe(false);
+    expect(handsOverAtGoLive(goingIn!.tie, {})).toBe(false);
+    expect(live!.end).toBeNull();
+    expect(handsOverAtGoLive(live!.tie, {})).toBe(true);
+    // Once handed over (or the owner pressed during Boss Man's own), it is not handed over again.
+    expect(handsOverAtGoLive(live!.tie, { auto: { queuedAt: null, startsAt: T("11:59").toISOString(), tellAt: T("11:49").toISOString() } })).toBe(false);
+  });
+
+  it("stays the owner's: pressed once already live, no runner queued, or the runner update already building", () => {
+    const [joinedLive] = passes([[T("11:44"), thenRunners("window")]]);
+    expect(handsOverAtGoLive(joinedLive!.tie, {})).toBe(false);
+    const [, serverOnly] = passes([
+      [T("11:30"), chain({ wait: wait("waiting") })],
+      [T("11:44"), chain({ wait: wait("window", { windowUntil: T("11:59").toISOString() }) })],
+    ]);
+    expect(handsOverAtGoLive(serverOnly!.tie, {})).toBe(false);
+    const [, building] = passes([
+      [T("11:30"), thenRunners("waiting")],
+      [T("11:44"), chain({ wait: wait("window", { windowUntil: T("11:59").toISOString() }), runnerUnderWay: true })],
+    ]);
+    expect(handsOverAtGoLive(building!.tie, {})).toBe(false);
   });
 });
