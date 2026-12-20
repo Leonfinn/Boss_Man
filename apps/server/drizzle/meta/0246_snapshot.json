@@ -1,5 +1,5 @@
 {
-  "id": "f2f1bdbf-425a-46b0-a47a-c8b0ad9c594e",
+  "id": "3b0ee580-a318-48bc-886b-bf150f1ad379",
   "prevId": "4e3c1027-9d27-4cd0-a56f-635fc61d587d",
   "version": "7",
   "dialect": "postgresql",
@@ -2548,31 +2548,6 @@
         "import_checklist_dismissed_at": {
           "name": "import_checklist_dismissed_at",
           "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "used_up_until": {
-          "name": "used_up_until",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "used_up_since": {
-          "name": "used_up_since",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "used_up_reset_known": {
-          "name": "used_up_reset_known",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "used_up_window": {
-          "name": "used_up_window",
-          "type": "text",
           "primaryKey": false,
           "notNull": false
         },
@@ -10131,6 +10106,27 @@
             },
             {
               "expression": "seq",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "runner_events_type_time": {
+          "name": "runner_events_type_time",
+          "columns": [
+            {
+              "expression": "type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "occurred_at",
               "isExpression": false,
               "asc": true,
               "nulls": "last"

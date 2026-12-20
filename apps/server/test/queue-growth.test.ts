@@ -3,7 +3,8 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { checkJobs, companies, projects, settings, tickets } from "../src/db/schema.js";
+import { agents, checkJobs, companies, projects, settings, tickets } from "../src/db/schema.js";
+import { BACKGROUND_LANE_AGE_KEY } from "../src/services/check-gate.js";
 import { checkQueue } from "../src/services/check-queue.js";
 import { resetTrains, trainFor } from "../src/services/merge-train.js";
 import {
@@ -31,9 +32,20 @@ async function setup(opts: { train?: boolean } = {}) {
   const q = checkQueue(db);
   await q.setTrain(opts.train ?? true);
   let seq = 0;
-  const addTicket = async (projectId = proj!.id, companyId = co!.id) => {
+  const addAgent = async (title: string, name = `Agent ${++seq}`, companyId = co!.id) => {
+    const [a] = await db.insert(agents).values({ companyId, name, title, role: "worker", agentKind: "claude" }).returning();
+    return a!.id;
+  };
+  const addTicket = async (
+    projectId = proj!.id,
+    companyId = co!.id,
+    over: Partial<typeof tickets.$inferInsert> = {},
+  ) => {
     seq++;
-    const [t] = await db.insert(tickets).values({ companyId, projectId, title: `Ticket ${seq}`, number: seq }).returning();
+    const [t] = await db
+      .insert(tickets)
+      .values({ companyId, projectId, title: `Ticket ${seq}`, number: seq, ...over })
+      .returning();
     return t!.id;
   };
   const addJob = async (
@@ -58,7 +70,7 @@ async function setup(opts: { train?: boolean } = {}) {
       .returning();
     return j!;
   };
-  return { db, q, companyId: co!.id, projectId: proj!.id, addTicket, addJob };
+  return { db, q, companyId: co!.id, projectId: proj!.id, addAgent, addTicket, addJob };
 }
 
 describe("queueNow and queueGrowing: servable queued checks only (BOS-4088)", () => {
@@ -190,7 +202,7 @@ describe("queueNow and queueGrowing: servable queued checks only (BOS-4088)", ()
     expect(await queueGrowthOverReason(s.db, s.companyId, t)).toContain(`not over ${OLDEST_WAIT_MIN}`);
   });
 
-  it("triggers on rising servable pre_review and seated merge jobs over 60 min, and closes once wait drops <= 60 min or growth stops", async () => {
+  it("triggers on rising servable pre_review and seated merge jobs over 60 min, stays open on a plateau while overdue, and closes once wait drops <= 60 min", async () => {
     const s = await setup({ train: true });
     let t = new Date("2026-12-10T09:00:00Z");
 
@@ -228,8 +240,9 @@ describe("queueNow and queueGrowing: servable queued checks only (BOS-4088)", ()
     const closeByAge = await queueGrowthOverReason(s.db, s.companyId, t);
     expect(closeByAge).toMatch(/the oldest waiting check has waited \d+ minutes, not over 60/);
 
-    // Re-queue an old servable pre_review (> 60 min) and stop growth: closes via growth stopping.
-    await s.addJob(await s.addTicket(), new Date(t.getTime() - 80 * MIN), { kind: "pre_review", scope: "quick" });
+    // Re-queue an old servable pre_review (> 60 min) and plateau for 3 passes: opening trigger turns false,
+    // but an open fault must stay open while the overdue backlog still stands (BOS-4122).
+    const overdueJob = await s.addJob(await s.addTicket(), new Date(t.getTime() - 80 * MIN), { kind: "pre_review", scope: "quick" });
     for (let i = 0; i < 3; i++) {
       await recordQueueReading(s.db, s.companyId, t);
       t = new Date(t.getTime() + MIN);
@@ -237,7 +250,11 @@ describe("queueNow and queueGrowing: servable queued checks only (BOS-4088)", ()
     const g2 = await queueGrowing(s.db, s.companyId, t);
     expect(g2.oldestMin).toBeGreaterThan(OLDEST_WAIT_MIN);
     expect(g2.growing).toBe(false);
-    expect(await queueGrowthOverReason(s.db, s.companyId, t)).toBe("the queue is no longer longer than 3 passes ago");
+    expect(await queueGrowthOverReason(s.db, s.companyId, t)).toBeNull();
+
+    // Once the overdue pre_review starts running, only <= 60 min checks remain and the closer clears.
+    await s.db.update(checkJobs).set({ state: "running", startedAt: t }).where(eq(checkJobs.id, overdueJob.id));
+    expect(await queueGrowthOverReason(s.db, s.companyId, t)).toMatch(/the oldest waiting check has waited \d+ minutes, not over 60/);
   });
 
   it("ignores queued jobs belonging to other companies", async () => {
@@ -254,5 +271,248 @@ describe("queueNow and queueGrowing: servable queued checks only (BOS-4088)", ()
     });
 
     expect(await queueNow(s.db, s.companyId)).toEqual({ len: 0, oldestQueuedAt: null });
+  });
+});
+
+describe("queueGrowthOverReason: stays open on overdue plateaus and closes when the backlog clears (BOS-4122)", () => {
+  it("stays open across a 6-pass plateau and partial drain while oldestMin > 60, while keeping queueGrowing false", async () => {
+    const s = await setup({ train: false });
+    let t = new Date("2026-12-10T23:56:00Z");
+
+    // Live BOS-4122 shape: 19 waiting checks with oldest at 84 min, plateauing [19,19,19,19,19,19].
+    const jobs: Array<{ id: string }> = [];
+    jobs.push(await s.addJob(await s.addTicket(), new Date(t.getTime() - 84 * MIN), { kind: "pre_review", scope: "quick" }));
+    for (let i = 1; i < 19; i++) {
+      jobs.push(await s.addJob(await s.addTicket(), new Date(t.getTime() - 10 * MIN), { kind: "pre_review", scope: "quick" }));
+    }
+
+    for (let i = 0; i < 6; i++) {
+      await recordQueueReading(s.db, s.companyId, t);
+      t = new Date(t.getTime() + MIN);
+    }
+
+    // Opening trigger is false on a flat plateau, but the closer keeps the open fault open while oldestMin > 60.
+    const flat = await queueGrowing(s.db, s.companyId, t);
+    expect(flat.len).toBe(19);
+    expect(flat.oldestMin).toBe(90);
+    expect(flat.growing).toBe(false);
+    expect(await queueGrowthOverReason(s.db, s.companyId, t)).toBeNull();
+
+    // Partial drain (19 -> 15) while the 90-min check is still queued: still open.
+    for (let i = 1; i <= 4; i++) {
+      await s.db.update(checkJobs).set({ state: "running", startedAt: t }).where(eq(checkJobs.id, jobs[i]!.id));
+    }
+    await recordQueueReading(s.db, s.companyId, t);
+    expect(await queueGrowthOverReason(s.db, s.companyId, t)).toBeNull();
+
+    // Once the overdue check starts running, remaining checks are 16 min old (<= 60): closes.
+    await s.db.update(checkJobs).set({ state: "running", startedAt: t }).where(eq(checkJobs.id, jobs[0]!.id));
+    expect(await queueGrowthOverReason(s.db, s.companyId, t)).toBe("the oldest waiting check has waited 16 minutes, not over 60");
+  });
+
+  it("closes when the servable queue empties even if unservable merge jobs remain", async () => {
+    const s = await setup({ train: true });
+    const now = new Date("2026-12-11T00:30:00Z");
+
+    const seated = await s.addTicket();
+    const waiter = await s.addTicket();
+    const { train } = trainFor(s.projectId, 1);
+    train.join(seated, { priority: 1, place: 1 });
+    train.join(waiter, { priority: 1, place: 2 });
+
+    // Unservable 300-min trainHeld merge stays queued, plus one overdue servable pre_review.
+    await s.addJob(waiter, new Date(now.getTime() - 300 * MIN), { kind: "merge" });
+    const servable = await s.addJob(await s.addTicket(), new Date(now.getTime() - 80 * MIN), { kind: "pre_review", scope: "quick" });
+
+    expect(await queueGrowthOverReason(s.db, s.companyId, now)).toBeNull();
+
+    // Once the servable check starts, no servable checks remain -> closes.
+    await s.db.update(checkJobs).set({ state: "running", startedAt: now }).where(eq(checkJobs.id, servable.id));
+    expect(await queueGrowthOverReason(s.db, s.companyId, now)).toBe("no servable checks wait in the queue");
+  });
+});
+
+describe("lengthGrowing: genuine sustained growth vs flat +1 blips (BOS-4116)", () => {
+  const mk = (lens: number[]) =>
+    lens.map((len, i) => ({ at: new Date(Date.UTC(2026, 11, 10, 19, 30 + i)).toISOString(), len }));
+
+  it("does not fire on a flat +1 step in a small queue ([1, 1, 1, 2, 2, 2]) or at larger depth", () => {
+    expect(lengthGrowing(mk([1, 1, 1, 2, 2, 2]))).toBe(false);
+    expect(lengthGrowing(mk([0, 0, 0, 1, 1, 1]))).toBe(false);
+    expect(lengthGrowing(mk([2, 2, 2, 3, 3, 3]))).toBe(false);
+    expect(lengthGrowing(mk([19, 19, 19, 20, 20, 20]))).toBe(false);
+  });
+
+  it("does not fire on a tiny 0->1->2 blip, a flat burst, a draining burst, or fewer than 6 readings", () => {
+    expect(lengthGrowing(mk([0, 0, 0, 1, 1, 2]))).toBe(false);
+    expect(lengthGrowing(mk([1, 1, 1, 5, 5, 5]))).toBe(false);
+    expect(lengthGrowing(mk([1, 1, 1, 4, 3, 2]))).toBe(false);
+    expect(lengthGrowing(mk([1, 2, 3, 4, 5]))).toBe(false);
+  });
+
+  it("still fires on genuine sustained growth over 3 passes", () => {
+    expect(lengthGrowing(mk([0, 0, 0, 1, 2, 3]))).toBe(true);
+    expect(lengthGrowing(mk([1, 1, 1, 2, 3, 4]))).toBe(true);
+    expect(lengthGrowing(mk([5, 6, 7, 8, 9, 10]))).toBe(true);
+    expect(lengthGrowing(mk([10, 10, 11, 11, 12, 12]))).toBe(true);
+    expect(lengthGrowing(mk([1, 1, 1, 2, 2, 3]))).toBe(true);
+  });
+});
+
+describe("background-lane deferral in queueNow and queueGrowing (BOS-4116)", () => {
+  it("does not fire on the 10 Dec 1->2 blip with a 65-minute background-lane pre_review check", async () => {
+    const s = await setup({ train: false });
+    const bgDev = await s.addAgent("Background Developer", "Bg Dev");
+    const ordDev = await s.addAgent("Developer", "Ordinary Dev");
+    const bgTicket = await s.addTicket(s.projectId, s.companyId, { assigneeAgentId: bgDev });
+    const ordTicket = await s.addTicket(s.projectId, s.companyId, { assigneeAgentId: ordDev });
+
+    // BOS-3945 queued at 18:33Z; ledger passes run from 19:33Z to 19:38Z (60..65 min wait).
+    const queuedBgAt = new Date("2026-12-10T18:33:00Z");
+    await s.addJob(bgTicket, queuedBgAt, { kind: "pre_review", scope: "quick", priority: 2 });
+
+    let t = new Date("2026-12-10T19:33:00Z");
+    let lastRec: Awaited<ReturnType<typeof recordQueueReading>> | null = null;
+    for (let pass = 0; pass < 6; pass++) {
+      if (pass === 3) {
+        // 2nd waiting check arrives at 19:36Z -> readings are [1, 1, 1, 2, 2, 2].
+        await s.addJob(ordTicket, t, { kind: "pre_review", scope: "quick", priority: 1 });
+      }
+      lastRec = await recordQueueReading(s.db, s.companyId, t);
+      t = new Date(t.getTime() + MIN);
+    }
+
+    const at = new Date("2026-12-10T19:38:00Z");
+    expect(lastRec!.readings.map((r) => r.len)).toEqual([1, 1, 1, 2, 2, 2]);
+    expect(lengthGrowing(lastRec!.readings)).toBe(false);
+    // Background check still counts in len, but its wait starts at 19:33Z (60m QUICK_STARVE_MS), so oldestMin is 5, not 65.
+    expect(lastRec!.len).toBe(2);
+    expect(lastRec!.oldestMin).toBe(5);
+
+    const g = await queueGrowing(s.db, s.companyId, at);
+    expect(g).toEqual({ growing: false, len: 2, oldestMin: 5, before: 1 });
+  });
+
+  it("does not let a still-yielding or recently-starved background-lane pre_review check trigger queueGrowing even during genuine growth", async () => {
+    const s = await setup({ train: false });
+    const bgDev = await s.addAgent("Background Developer");
+    const bgTicket = await s.addTicket(s.projectId, s.companyId, { assigneeAgentId: bgDev });
+
+    let t = new Date("2026-12-10T19:30:00Z");
+    // Background pre_review queued 70 min ago -> 10 min past QUICK_STARVE_MS (60m), not > 60m post-deferral.
+    await s.addJob(bgTicket, new Date(t.getTime() - 70 * MIN), { kind: "pre_review", scope: "quick", priority: 2 });
+
+    // Genuine sustained growth: [1, 1, 1, 2, 3, 4].
+    for (const add of [0, 0, 0, 1, 1, 1]) {
+      for (let i = 0; i < add; i++) {
+        await s.addJob(await s.addTicket(), t, { kind: "pre_review", scope: "quick" });
+      }
+      await recordQueueReading(s.db, s.companyId, t);
+      t = new Date(t.getTime() + MIN);
+    }
+
+    const g = await queueGrowing(s.db, s.companyId, t);
+    expect(g.len).toBe(4);
+    expect(g.oldestMin).toBe(16); // 76 total - 60 deferral
+    expect(g.growing).toBe(false);
+  });
+
+  it("triggers queueGrowing when a background-lane pre_review check waits > 60 min past its deferral window (both default and shorter laneAgeMinutes)", async () => {
+    const s = await setup({ train: false });
+    const bgDev = await s.addAgent("Background Developer");
+    const bgTicket = await s.addTicket(s.projectId, s.companyId, { assigneeAgentId: bgDev });
+
+    let t = new Date("2026-12-10T20:00:00Z");
+    // Default laneAge = 120m -> pre_review deferral = 60m (QUICK_STARVE_MS).
+    // Queued 125 min ago -> 65 min past deferral -> triggers!
+    await s.addJob(bgTicket, new Date(t.getTime() - 125 * MIN), { kind: "pre_review", scope: "quick", priority: 2 });
+
+    for (const add of [0, 0, 0, 1, 1, 1]) {
+      for (let i = 0; i < add; i++) {
+        await s.addJob(await s.addTicket(), t, { kind: "pre_review", scope: "quick" });
+      }
+      await recordQueueReading(s.db, s.companyId, t);
+      t = new Date(t.getTime() + MIN);
+    }
+
+    const gDefault = await queueGrowing(s.db, s.companyId, t);
+    expect(gDefault.len).toBe(4);
+    expect(gDefault.oldestMin).toBe(71); // 131 total - 60 deferral
+    expect(gDefault.growing).toBe(true);
+
+    // Custom shorter laneAge = 30m -> pre_review stops yielding at 30m, so 95m total wait = 65m post-deferral -> triggers.
+    await s.db.delete(checkJobs);
+    await s.db
+      .insert(settings)
+      .values({ key: BACKGROUND_LANE_AGE_KEY, value: 30 })
+      .onConflictDoUpdate({ target: settings.key, set: { value: 30 } });
+    await s.addJob(bgTicket, new Date(t.getTime() - 95 * MIN), { kind: "pre_review", scope: "quick", priority: 2 });
+    const snapShort = await queueNow(s.db, s.companyId, t);
+    expect(snapShort.len).toBe(1);
+    expect(snapShort.oldestQueuedAt?.toISOString()).toBe(new Date(t.getTime() - 65 * MIN).toISOString());
+    expect((await queueGrowing(s.db, s.companyId, t)).oldestMin).toBe(65);
+  });
+
+  it("handles background-lane merge checks across yielding, post-laneAge, and laneAge=0 (no ageing)", async () => {
+    const s = await setup({ train: false });
+    const bgDev = await s.addAgent("Background Developer");
+    const bgTicket = await s.addTicket(s.projectId, s.companyId, { assigneeAgentId: bgDev });
+    const now = new Date("2026-12-10T20:00:00Z");
+
+    // Still inside default 120m laneAge (waited 90m): counted in len, excluded from oldestQueuedAt.
+    const j = await s.addJob(bgTicket, new Date(now.getTime() - 90 * MIN), { kind: "merge", priority: 2 });
+    expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 1, oldestQueuedAt: null });
+
+    // 130m total (10m past 120m laneAge): wait measured from 120m mark (10m <= 60m).
+    await s.db.update(checkJobs).set({ queuedAt: new Date(now.getTime() - 130 * MIN) }).where(eq(checkJobs.id, j.id));
+    expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 1, oldestQueuedAt: new Date(now.getTime() - 10 * MIN) });
+
+    // 185m total (65m past 120m laneAge): oldestMin = 65 > 60 -> triggers once queue grows.
+    await s.db.update(checkJobs).set({ queuedAt: new Date(now.getTime() - 185 * MIN) }).where(eq(checkJobs.id, j.id));
+    expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 1, oldestQueuedAt: new Date(now.getTime() - 65 * MIN) });
+
+    // With laneAge = 0 (ageing turned off): tier-2 merge yields indefinitely (len=1, oldestQueuedAt=null),
+    // whereas tier-2 pre_review still measures from QUICK_STARVE_MS (60m).
+    await s.db
+      .insert(settings)
+      .values({ key: BACKGROUND_LANE_AGE_KEY, value: 0 })
+      .onConflictDoUpdate({ target: settings.key, set: { value: 0 } });
+    expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 1, oldestQueuedAt: null });
+
+    const bgQuick = await s.addTicket(s.projectId, s.companyId, { assigneeAgentId: bgDev });
+    await s.addJob(bgQuick, new Date(now.getTime() - 125 * MIN), { kind: "pre_review", scope: "quick", priority: 2 });
+    expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 2, oldestQueuedAt: new Date(now.getTime() - 65 * MIN) });
+  });
+
+  it("counts ordinary checks and urgent/fixesMain/frontAt background checks immediately from queuedAt", async () => {
+    const s = await setup({ train: false });
+    const bgDev = await s.addAgent("Background Developer");
+    const ordDev = await s.addAgent("Developer");
+    const now = new Date("2026-12-10T21:00:00Z");
+
+    // Background check waited 110m (50m post-deferral) alongside an ordinary check waited 65m -> ordinary check pins oldestMin at 65.
+    const bgTicket = await s.addTicket(s.projectId, s.companyId, { assigneeAgentId: bgDev });
+    const ordTicket = await s.addTicket(s.projectId, s.companyId, { assigneeAgentId: ordDev });
+    const ordAt = new Date(now.getTime() - 65 * MIN);
+    await s.addJob(bgTicket, new Date(now.getTime() - 110 * MIN), { kind: "pre_review", scope: "quick", priority: 2 });
+    await s.addJob(ordTicket, ordAt, { kind: "pre_review", scope: "quick", priority: 1 });
+    expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 2, oldestQueuedAt: ordAt });
+
+    // Marking a background ticket urgent, fixesMain, or moved to front removes deferral immediately.
+    await s.db.delete(checkJobs);
+    const urgentBg = await s.addTicket(s.projectId, s.companyId, { assigneeAgentId: bgDev, urgent: true });
+    const urgentAt = new Date(now.getTime() - 70 * MIN);
+    await s.addJob(urgentBg, urgentAt, { kind: "pre_review", scope: "quick", priority: 2 });
+    expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 1, oldestQueuedAt: urgentAt });
+
+    await s.db.delete(checkJobs);
+    const frontAt = new Date(now.getTime() - 68 * MIN);
+    await s.addJob(bgTicket, frontAt, { kind: "pre_review", scope: "quick", priority: 2, frontAt: now });
+    expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 1, oldestQueuedAt: frontAt });
+
+    await s.db.delete(checkJobs);
+    const fixMainAt = new Date(now.getTime() - 72 * MIN);
+    await s.addJob(bgTicket, fixMainAt, { kind: "merge", priority: 2, fixesMain: true });
+    expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 1, oldestQueuedAt: fixMainAt });
   });
 });
