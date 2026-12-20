@@ -149,6 +149,8 @@ const sessions = new SessionManager({
   mcpPreflightMs: Number(env.BOSSMAN_MCP_PREFLIGHT_MS ?? 20_000),
   oomKills: () => oomKillCount(),
   emit: (event) => connection.emit(event),
+  // BOS-4404: not journalled; a lost report is replaced by the next one 30 s later.
+  setup: (runId, step) => connection.sendDirect({ type: "run.setup", runId, step }),
   resolveEnv: async (runId) => {
     const res = await fetch(`${httpBase}/api/runner/env?runId=${encodeURIComponent(runId)}`, { headers: { authorization: `Bearer ${token}` } });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);

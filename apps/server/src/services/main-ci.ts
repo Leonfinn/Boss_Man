@@ -578,7 +578,7 @@ export function mainCiService(
           } else if (typeof deps.gitHosts.rerunRun === "function") {
             const actionsToken = await deps.gitCiToken?.(p.companyId);
             // BOS-4238: a refusal of the second account's token as suspended, blocked or revoked pauses it and is never answered with GIT_TOKEN.
-            const answer = await rerunRunWith(deps.gitHosts, { cfg, token, ...(actionsToken ? { actionsToken, pause: ciPauseGate(db, p.companyId) } : {}) }, run.id);
+            const answer = await rerunRunWith(deps.gitHosts, { cfg, token, ...(actionsToken ? { actionsToken, pause: ciPauseGate(db, p.companyId) } : {}), companyId: p.companyId, projectId: p.id }, run.id);
             const got = answer.ok;
             if (!answer.ok && answer.paused) {
               const summary = `GitHub hiccup on ${p.defaultBranch} in ${p.name}: "${workflow}" ended as ${run.conclusion} with no failing job (${run.url}); ${CI_PAUSED} (GitHub refused the second account's token: ${answer.said ?? answer.why}), so no re-run was asked for with either token. Re-run it on GitHub by hand if it matters.`;

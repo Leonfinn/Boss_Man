@@ -36,7 +36,7 @@ import { moveTicket } from "./services/ticket-moves.js";
 import { ceoMoveNote, ceoPlanText, IN_PROGRESS_BLOCKED_WARNING, leavesPlan, planHoldsAlerts, planMoveWarning, REVIEW_BLOCKED_REFUSAL, unexpiredPlan, urgentBackwards } from "./services/ceo-plan.js";
 import { conflictNote } from "./services/merge-line-conflicts.js";
 import { subscribeTicket, unsubscribeTicket } from "./services/event-subscriptions.js";
-import { checkTicketDoneRefusal, closableChecks, holdableUnreported, longWatchNote, moveWatchToChecks, noteSkippedFollowUps, openCheckersOf, openLongWatchChecks, retieChecks, retiedNote, tiedCriteria, unreportedUntied } from "./services/after-merge-check-tickets.js";
+import { checkTicketDoneRefusal, closableChecks, holdableUnreported, longWatchNote, moveWatchToChecks, noteSkippedFollowUps, openCheckersOf, openLongWatchChecks, retieCheckLinks, retieChecks, retiedCheckNote, retiedNote, tiedCriteria, unreportedUntied } from "./services/after-merge-check-tickets.js";
 import { CARD_CITE_REFUSAL, asksOutsideServiceResult, hostFactRefusal, noCriteriaOutsideServiceRefusal, outsideServiceEvidenceRefusal, ownerTextReceiptRefusal, ownSiteHosts, pageShotRefusal, submitReply, uncitedCardPasses } from "./services/host-fact-gate.js";
 import { READBACK_MAX_MS, startReadback } from "./services/stuck-ledger.js";
 import { addTicketDependency, blockedHolds, doneLinkRefusal, openBlockers, openCardIds, openOwnerOnlyCard } from "./services/ticket-links.js";
@@ -645,6 +645,8 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         // BOS-3016: after its merge too, then the check waits for the build's close instead of its merge.
         // BOS-3036: first the open checks follow their criterion's words to its new number, so a reorder opens no second check.
         const retied = acceptanceCriteria !== undefined ? await retieChecks(db, ticketId, t.criteria, { byAgentId: scope.agentId }) : [];
+        // BOS-4278: on a check ticket, its own links move by text with the criteria and removed ones let go (with a word to their source).
+        const retiedLinks = acceptanceCriteria !== undefined ? await retieCheckLinks(db, ticketId, t.criteria, { byAgentId: scope.agentId }) : [];
         const [nowAssigned] = acceptanceCriteria !== undefined ? await db.select({ id: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, ticketId)) : [];
         const longWatches = acceptanceCriteria !== undefined ? await openLongWatchChecks(db, work, ticketId, { byAgentId: scope.agentId, assigneeAgentId: nowAssigned?.id ?? null }) : [];
         const [me] = scope.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, scope.agentId)) : [];
@@ -662,7 +664,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         const markNote = fixesMergeCheck === true ? await githubOnlyMarkWarning(db, ticketId).catch(() => "") : "";
         // The new title or body says "after BOS-n" with no link to it (BOS-1375): advice only, read after the links above are written.
         const orderWarn = title !== undefined || body !== undefined ? unlinkedOrderWarning([title, body], new Set((await db.select({ number: tickets.number }).from(ticketDependencies).innerJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId)).where(eq(ticketDependencies.blockedTicketId, ticketId))).flatMap((r) => (r.number === null ? [] : [r.number])))) : "";
-        return text(`Ticket ${ticketId} updated (version ${u.version}).${setupCorrected ? ` The merged ticket's setup steps are corrected; the owner's card will be raised from them at go-live. ${told.length ? `The ${told.length === 1 ? "reviewer" : `${told.length} reviewers`} who approved ${told.length === 1 ? "was" : "were"} told.` : "No approving reviewer to tell."}` : ""}${waitsLines.length ? ` ${waitsLines.join("; ")}.` : waitsOn ? " No waitsOn link changed." : ""}${acceptanceCriteria !== undefined ? ` Its acceptance criteria are replaced and none is reported yet.${t.state === "review" ? " It is in review: reviews were NOT re-requested, so tell the assignee and reviewers the criteria changed." : ""}${criteriaWarning(acceptanceCriteria)}${retiedNote(retied)}${longWatchNote(longWatches)}` : ""}${acceptanceCriteria !== undefined || body !== undefined ? await stagingWarning(db, scope.companyId, stagingTexts(acceptanceCriteria, body)) : ""}${orderWarn}${urgentNote}${markNote}`);
+        return text(`Ticket ${ticketId} updated (version ${u.version}).${setupCorrected ? ` The merged ticket's setup steps are corrected; the owner's card will be raised from them at go-live. ${told.length ? `The ${told.length === 1 ? "reviewer" : `${told.length} reviewers`} who approved ${told.length === 1 ? "was" : "were"} told.` : "No approving reviewer to tell."}` : ""}${waitsLines.length ? ` ${waitsLines.join("; ")}.` : waitsOn ? " No waitsOn link changed." : ""}${acceptanceCriteria !== undefined ? ` Its acceptance criteria are replaced and none is reported yet.${t.state === "review" ? " It is in review: reviews were NOT re-requested, so tell the assignee and reviewers the criteria changed." : ""}${criteriaWarning(acceptanceCriteria)}${retiedNote(retied)}${retiedCheckNote(retiedLinks)}${longWatchNote(longWatches)}` : ""}${acceptanceCriteria !== undefined || body !== undefined ? await stagingWarning(db, scope.companyId, stagingTexts(acceptanceCriteria, body)) : ""}${orderWarn}${urgentNote}${markNote}`);
       } catch (err) {
         if (err instanceof WorkError) return fail(err.message);
         throw err;
@@ -1147,8 +1149,11 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         // BOS-2855: a follow-up an open check ticket already carries is not opened; say which ticket holds it.
         const joined = opened?.filter((o) => o.joined) ?? [];
         if (joined.length) followUp += `\n\n${joined.map((o) => `Follow-up "${o.title}" was not opened: open check ticket ${o.ref} (#/tickets/${o.id}) already carries ${o.carried.length === 1 ? "its criterion" : "its criteria"} (${o.carried.map((c) => `"${c}"`).join(", ")}) and reports the result on this ticket`).join("; ")}. If it was meant as separate work, create it with create_ticket.`;
-        const made = opened?.filter((o) => !o.joined) ?? null;
-        followUp += made && !made.length && joined.length
+        // BOS-4172: a follow-up is not opened when an open ticket in the project has a similar title; name it, as create_ticket does.
+        const similar = opened?.filter((o) => o.similar) ?? [];
+        if (similar.length) followUp += `\n\n${similar.map((o) => `Follow-up "${o.title}" was not opened: open ticket ${o.similar!.ref} (#/tickets/${o.similar!.id}) in this project has a similar title`).join("; ")}. If one of them already covers it, don't file it again; if yours is different, repeat the move with notDuplicateReason on that followUps entry (one line saying why), and the reason is kept on the new ticket.`;
+        const made = opened?.filter((o) => !o.joined && !o.similar) ?? null;
+        followUp += made && !made.length && (joined.length || similar.length)
           ? ""
           : made
           ? `\n\nBoss Man opened ${made.length === 1 ? "the follow-up" : "the follow-ups"}: ${made.map((o) => `${o.ref} (#/tickets/${o.id}) "${o.title}" for ${o.assignee}${o.feature ? `, kept under the unreleased feature "${o.feature}" because it carries its unfinished criterion` : ", filed with no feature (a delivered feature is baselined)"}${o.carried.length ? `, carrying ${o.carried.length === 1 ? "this criterion" : `these ${o.carried.length} criteria`}: ${o.carried.map((c) => `"${c}"`).join(", ")}` : ""}${o.checks.length ? `, with its long watch on check ticket${o.checks.length > 1 ? "s" : ""} ${o.checks.join(", ")}` : ""}`).join("; ")}. Don't create them again.`

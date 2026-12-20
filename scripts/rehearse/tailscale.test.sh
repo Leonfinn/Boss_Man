@@ -13,8 +13,10 @@ repo="$t/repo"
 mkdir -p "$repo/scripts/rehearse" "$repo/deploy"
 cp "$root/scripts/rehearse/tailscale.sh" "$repo/scripts/rehearse/tailscale.sh"
 cp "$root/scripts/pull-buildkit.sh" "$repo/scripts/pull-buildkit.sh"
+# pull-buildkit.sh asks the shared list of transient faults beside it (BOS-4141).
+cp "$root/scripts/retry-external.sh" "$repo/scripts/retry-external.sh"
 cp "$root/deploy/tailscale.yml" "$repo/deploy/tailscale.yml"
-chmod +x "$repo/scripts/rehearse/tailscale.sh" "$repo/scripts/pull-buildkit.sh"
+chmod +x "$repo/scripts/rehearse/tailscale.sh" "$repo/scripts/pull-buildkit.sh" "$repo/scripts/retry-external.sh"
 
 want_image="$(grep -oE 'image:\s*\S*tailscale\S*' "$root/deploy/tailscale.yml" | head -1 | sed -E 's/image:\s*//')"
 [ -n "$want_image" ] || fail "could not read tailscale image from deploy/tailscale.yml"

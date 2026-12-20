@@ -9,6 +9,7 @@ import { GITHUB_CI_LABELS, GITHUB_CI_MODES, NO_CHECK, fullCheckAtGate, githubCiM
 import type { Db } from "../db/client.js";
 import { agents, companies, costEvents, fundingSources, projects, runners as runnersTable, runs as runsTable, secretGrants, settings, tickets } from "../db/schema.js";
 import type { gitHostService } from "../services/git-hosts.js";
+import { MAX_GITHUB_WRITES_PER_HOUR } from "../services/github-write-limiter.js";
 import { DEFAULT_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES, WATCH_TOKEN_ENV, type githubWatchService } from "../services/github-watch.js";
 import type { launcherService } from "../services/launcher.js";
 import { record } from "../services/activity.js";
@@ -223,6 +224,7 @@ export function projectRoutes(
           .max(500)
           .refine((u) => /^https:\/\//.test(u) || (u.startsWith("http://") && repoUrlAllowed(u)), "Give the API's https:// address, or http:// on a LAN address.")
           .nullable(),
+        githubWritesPerHour: z.number().int().min(1, "Give at least 1 write an hour.").max(MAX_GITHUB_WRITES_PER_HOUR, `Give at most ${MAX_GITHUB_WRITES_PER_HOUR} writes an hour (GitHub's secondary limit).`).nullable(),
       })
       .partial()
       .parse(req.body);

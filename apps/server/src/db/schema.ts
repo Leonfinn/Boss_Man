@@ -377,6 +377,8 @@ export const projects = pgTable("projects", {
   briefAuto: boolean("brief_auto").notNull().default(true),
   /** BOS-4243: whether Boss Man sends this project's work to GitHub for CI: "every_merge" (the default, as before), "before_release" (never at a merge or before review; the gate runs the full check instead) or "off". */
   githubCi: text("github_ci").notNull().default("every_merge"),
+  /** BOS-4241: hourly cap on GitHub writes (push, branch delete, re-run, cancel) per token; null uses the default (40). */
+  githubWritesPerHour: integer("github_writes_per_hour"),
   createdAt: createdAt(),
 });
 
@@ -940,6 +942,13 @@ export const runs = pgTable("runs", {
   endedAt: timestamp("ended_at", { withTimezone: true }),
   /** When the runner last reported anything for this run; a long silence is a stall (R32). */
   lastEventAt: timestamp("last_event_at", { withTimezone: true }),
+  /**
+   * BOS-4404: the setup step the runner last said this run was on before it started (run.setup: secrets, workspace, agent
+   * start, tools check, session open, options) and when it said so. The never-started sweep leaves a run alone while these
+   * stay fresh, and names the step when it ends one. Null for a run whose runner sends no setup reports (an older runner).
+   */
+  setupStep: text("setup_step"),
+  setupAt: timestamp("setup_at", { withTimezone: true }),
   outcome: text("outcome"),
   /** When the owner asked to stop the run; the sweep ends it if the runner never confirms. */
   cancelRequestedAt: timestamp("cancel_requested_at", { withTimezone: true }),
@@ -1050,6 +1059,11 @@ export const costEvents = pgTable(
   ],
 );
 
+/**
+ * Subscription quota readings per (funding source, window). Pruned daily after 30 days (BOS-4164),
+ * keeping the newest row per (funding_source_id, window) for quiet accounts; long-term weekly peaks
+ * live in `funding_window_summaries`.
+ */
 export const quotaSamples = pgTable(
   "quota_samples",
   {
