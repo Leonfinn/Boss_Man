@@ -1,5 +1,5 @@
 {
-  "id": "18cb07a8-e448-4e5c-8765-cb7a3c1e96ea",
+  "id": "3b0ee580-a318-48bc-886b-bf150f1ad379",
   "prevId": "4e3c1027-9d27-4cd0-a56f-635fc61d587d",
   "version": "7",
   "dialect": "postgresql",
@@ -10115,6 +10115,27 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "runner_events_type_time": {
+          "name": "runner_events_type_time",
+          "columns": [
+            {
+              "expression": "type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "occurred_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -12083,114 +12104,6 @@
           "value": "num_nonnulls(\"ticket_dependencies\".\"blocker_ticket_id\", \"ticket_dependencies\".\"blocker_engagement_id\", \"ticket_dependencies\".\"blocker_decision_id\") = 1"
         }
       },
-      "isRLSEnabled": false
-    },
-    "public.ticket_image_opens": {
-      "name": "ticket_image_opens",
-      "schema": "",
-      "columns": {
-        "image_id": {
-          "name": "image_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "agent_id": {
-          "name": "agent_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "opened_at": {
-          "name": "opened_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "ticket_image_opens_company_agent": {
-          "name": "ticket_image_opens_company_agent",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "agent_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "ticket_image_opens_image_id_ticket_images_id_fk": {
-          "name": "ticket_image_opens_image_id_ticket_images_id_fk",
-          "tableFrom": "ticket_image_opens",
-          "tableTo": "ticket_images",
-          "columnsFrom": [
-            "image_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "ticket_image_opens_agent_id_agents_id_fk": {
-          "name": "ticket_image_opens_agent_id_agents_id_fk",
-          "tableFrom": "ticket_image_opens",
-          "tableTo": "agents",
-          "columnsFrom": [
-            "agent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "ticket_image_opens_company_id_companies_id_fk": {
-          "name": "ticket_image_opens_company_id_companies_id_fk",
-          "tableFrom": "ticket_image_opens",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "ticket_image_opens_image_id_agent_id_pk": {
-          "name": "ticket_image_opens_image_id_agent_id_pk",
-          "columns": [
-            "image_id",
-            "agent_id"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
       "isRLSEnabled": false
     },
     "public.ticket_images": {

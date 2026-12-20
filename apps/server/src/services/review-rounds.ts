@@ -370,7 +370,7 @@ export async function approve(this: ReviewSelf, ctx: ReviewCtx, t: typeof ticket
   // The owner signs off a commit, not a ticket (DR-013). A runner that can't say the head never reuses a sign-off.
   let files: number | undefined;
   const head = await this.diff(ticketId).then(async (x) => {
-    files = x.files.length;
+    if (!x.staleBase) files = x.files.length;
     // Keep the files where the overlap warnings can read them without a runner call (BOS-1411, BOS-2179). Never fails a review.
     await recordDiffFiles(db, ticketId, x);
     return x.head || null;
