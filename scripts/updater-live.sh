@@ -333,7 +333,7 @@ u2_parity_err="$(jq -rn --argjson spec "$SPEC_JSON" --argjson u "$u2_inspect" '
       ([$u0.Mounts[] | select(.Type == "volume") | {Type, Source: .Name, Target: .Destination, ReadOnly: (.RW | not)}] | sort_by(.Target)) as $hm |
       if $hm == $wm then empty else "updater Mounts differ: have=\($hm) want=\($wm)" end
     ),
-    (if ($u0.NetworkSettings.Networks | keys | sort) == ([$spec.cfg.selfNetwork, $spec.cfg.frontNetwork, $spec.cfg.launcherNetwork] | sort) then empty else "updater networks differ" end)
+    (if ($u0.NetworkSettings.Networks | keys | sort) == ([$spec.cfg.selfNetwork, $spec.cfg.frontNetwork, $spec.cfg.launcherNetwork, $spec.cfg.egressNetwork] | map(select(. != null and . != "")) | sort) then empty else "updater networks differ: have=\($u0.NetworkSettings.Networks | keys | sort) want=\([$spec.cfg.selfNetwork, $spec.cfg.frontNetwork, $spec.cfg.launcherNetwork, $spec.cfg.egressNetwork] | map(select(. != null and . != "")) | sort)" end)
   ] | join("; ")
 ')"
 [ -z "$u2_parity_err" ] && ok "17: self-updated $UNAME matches compose security, binds, mounts and networks" || bad "17: self-updated updater parity mismatch: $u2_parity_err"
