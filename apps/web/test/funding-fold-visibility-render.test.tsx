@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { FundingCards } from "../src/pages/Funding";
 import { ProjectBudgetBlock, type Spend } from "../src/pages/ProjectBudgetBlock";
 import type { FundingStatus, Project } from "../src/api";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -43,11 +44,12 @@ function claudeWithWarnings(): FundingStatus {
   };
 }
 
-function strip(s: unknown) {
-  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-    const body = url.includes("/status") ? s : url.includes("funding-sources") ? [(s as { source: unknown }).source] : [];
-    return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
-  }));
+function strip(s: FundingStatus) {
+  stubFetchByUrl({
+    "/api/funding-sources": [s.source],
+    [`/api/funding-sources/${s.source.id}/status`]: s,
+    "/api/secrets": [],
+  });
 }
 
 /** True when the element is inside a <details> that is not open (hidden behind a fold). */
@@ -98,6 +100,52 @@ describe("every warning stays in view with every fold closed (BOS-4144)", () => 
     render(<FundingCards />);
     expect(await screen.findByText(/^Held since about /)).toBeTruthy();
     expect(insideClosedFold(screen.getByText(/^Held since about /))).toBe(false);
+  });
+
+  it("a window that reset since its last reading still shows its reset line in view with no limit note", async () => {
+    const s = claudeWithWarnings();
+    const past = new Date(Date.now() - 3_600_000).toISOString();
+    s.quota = [{ window: "five_hour", utilization: 0.8, resetsAt: past, status: null, overageInUse: false, observedAt: past }];
+    s.windowsSeen = ["five_hour"];
+    s.forecasts = {};
+    strip(s);
+    render(<FundingCards />);
+    expect(await screen.findByText("Claude Max 1")).toBeTruthy();
+    const line = screen.getByText(/No reading since its reset; updates on the next run/);
+    expect(insideClosedFold(line)).toBe(false);
+  });
+
+  it("Synthetic's weekly credits keep the request-window disclaimer out and draw one counted fold", async () => {
+    const s = claudeWithWarnings();
+    const renewsAt = new Date(Date.now() + 36 * 3_600_000).toISOString();
+    s.source = { id: "src-syn", name: "Synthetic", kind: "subscription", provider: "synthetic", monthlyGrantMicros: null, quotaHoldAt: 0.95, quotaOverage: "pause" };
+    s.quota = [];
+    s.windowsSeen = [];
+    s.forecasts = {};
+    s.daily = [];
+    s.byCompany = [];
+    s.whoUsedIt = undefined;
+    s.notRecorded = undefined;
+    s.unpricedRuns = undefined;
+    s.providerQuota = {
+      used: 3,
+      limit: 10,
+      renewsAt,
+      measure: "weekly",
+      ageSeconds: 30,
+      history: [
+        { used: 3, limit: 10, renewsAt, takenAt: new Date().toISOString() },
+        { used: 2, limit: 10, renewsAt, takenAt: new Date(Date.now() - 3_600_000).toISOString() },
+      ],
+      warned: [80],
+    };
+    strip(s);
+    render(<FundingCards />);
+    expect(await screen.findByText("Synthetic")).toBeTruthy();
+    expect(screen.getByText(/Weekly credits/)).toBeTruthy();
+    expect(screen.queryByText(/This is Synthetic's request window/)).toBeNull();
+    expect(screen.getAllByText("How these figures are counted")).toHaveLength(1);
+    expect(insideClosedFold(screen.getByText(/Credits come back 2%/))).toBe(true);
   });
 
   it("the project block's 'Check these figures' and 'Cap reached' stay in view with every fold closed", async () => {

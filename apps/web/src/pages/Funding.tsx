@@ -11,6 +11,12 @@ import { Fold, fundingFoldKey } from "../components/Fold";
 import { NumberField, NumberFieldProblem, readNumber } from "../components/NumberField";
 
 const pct = (f: number) => `${Math.round(f * 100)}%`;
+/** "1st", "2nd", "3rd": a place in the Claude account switch order (design BOS-4131 4.2). */
+const ordinal = (n: number) => {
+  const tens = n % 100;
+  const suffix = tens >= 11 && tens <= 13 ? "th" : (["th", "st", "nd", "rd"][n % 10] ?? "th");
+  return `${n}${suffix}`;
+};
 /** "Thu 29 Oct at 14:04": day, date and time in the same style as the reset line. */
 const dayAndTime = (iso: string) => {
   const d = new Date(iso);
@@ -443,8 +449,10 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
   // The form's own unsaved state, kept only so the fold stays open while it holds a change or a problem (BOS-4144,
   // design BOS-4131 section 5): a keystroke on any control changes what a Save would write.
   const dirty = !holdAtOk || !rankOk || JSON.stringify([holdAtText, overage, off, rank, secretId]) !== savedValue;
+  const holdAtShown = holdAtOk ? holdAt : Math.round((s.source.quotaHoldAt ?? 0.95) * 100);
+  const rankShown = rankOk ? (rank.trim() === "" ? null : Math.round(rankNum as number)) : (s.source.fallbackRank ?? null);
   return (
-    <Fold stateKey={fundingFoldKey(s.source.id, "hold-settings")} label="Hold settings" meta={holdSummary(s, overage, claude, google)} forceOpen={dirty || !!error}>
+    <Fold stateKey={fundingFoldKey(s.source.id, "hold-settings")} label="Hold settings" meta={holdSummary(s, overage, claude, google, holdAtShown, off, rankShown)} forceOpen={dirty || !!error}>
       <span style={{ fontWeight: 600, fontSize: 13 }}>When the subscription is nearly used up</span>
       {/* Each label sits above its control: side by side they crush the label and push the select out of the card. */}
       <label className="field-stack">
@@ -549,15 +557,23 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
 }
 
 /** Hold settings, in the words the design note sets (BOS-4131 4.2), so the closed line still says what is set. */
-function holdSummary(s: FundingStatus, overage: "pause" | "urgent" | "all", claude: boolean, google: boolean): string {
-  const held = `Held at ${Math.round((s.source.quotaHoldAt ?? 0.95) * 100)}%`;
+function holdSummary(
+  s: FundingStatus,
+  overage: "pause" | "urgent" | "all",
+  claude: boolean,
+  google: boolean,
+  holdAtPct: number,
+  disabledWindows: string[],
+  fallbackRank: number | null,
+): string {
+  const held = `Held at ${holdAtPct}%`;
   // A Google subscription always holds, so it has no extra-usage choice (BOS-3379).
   if (google) return `${held} · everything held at the limit`;
   const extra = overage === "pause" ? "everything held at the limit" : overage === "urgent" ? (s.source.provider === "synthetic" ? "urgent work keeps running on top-up credit" : "urgent work keeps running") : s.source.provider === "synthetic" ? "all work keeps running on top-up credit" : "all work keeps running";
   const windows = s.windowsSeen ?? s.quota.map((q) => q.window);
-  const on = windows.filter((w) => !(s.source.quotaDisabledWindows ?? []).includes(w)).length;
+  const on = windows.filter((w) => !disabledWindows.includes(w)).length;
   const limits = windows.length ? ` · ${on} of ${windows.length} limit${windows.length === 1 ? "" : "s"}` : "";
-  const order = claude ? (s.source.fallbackRank ? ` · ${s.source.fallbackRank} in the switch order` : " · not in the switch order") : "";
+  const order = claude ? (fallbackRank ? ` · ${ordinal(fallbackRank)} in the switch order` : " · not in the switch order") : "";
   return `${held} · ${extra}${limits}${order}`;
 }
 
@@ -565,8 +581,10 @@ function holdSummary(s: FundingStatus, overage: "pause" | "urgent" | "all", clau
  * Synthetic's own reading; an unreadable one is unknown, never an error. The plan spends its weekly
  * credits, so that is what the bar shows when Synthetic reports them (BOS-260); the old request
  * window is shown only when there is nothing weekly, and always labelled as that, never as usage.
+ * BOS-4144 (design BOS-4131 4.3): the figure, bar, renewal and checked warning stay in view; the
+ * explanations, trend and top-up note live in the card's one bottom "How these figures are counted" fold.
  */
-function ProviderQuotaBlock({ q, sourceId }: { q: NonNullable<FundingStatus["providerQuota"]>; sourceId: string }) {
+function ProviderQuotaBlock({ q }: { q: NonNullable<FundingStatus["providerQuota"]> }) {
   if (q.used === null || q.limit === null)
     return <span className="muted">Quota unknown: Synthetic's quota service couldn't be reached and there's no earlier reading yet.</span>;
   const fraction = q.limit > 0 ? q.used / q.limit : 0;
@@ -587,26 +605,33 @@ function ProviderQuotaBlock({ q, sourceId }: { q: NonNullable<FundingStatus["pro
           Renews {when(q.renewsAt)} ({until(q.renewsAt)})
         </span>
       )}
-      {/* BOS-4144: the warning stays; the explanations, trend and top-up note fold under "How these figures are counted". */}
       <span className="muted" style={{ fontSize: 12 }}>
         Checked {ago(q.ageSeconds)}{q.warned.length ? ` · you've been warned at ${q.warned.join("% and ")}%` : ""}
       </span>
-      <Fold stateKey={fundingFoldKey(sourceId, "counted")} label="How these figures are counted">
-        {weekly ? (
-          <span className="muted" style={{ fontSize: 12 }}>
-            Credits come back 2% at a time. Boss Man started reading weekly credits on 31 Oct; earlier readings in this list were the old request count.
-          </span>
-        ) : null}
+    </div>
+  );
+}
+
+/** Synthetic's folded notes (design BOS-4131 4.3): rendered inside the card's single "How these figures are counted" fold. */
+function ProviderQuotaNotes({ q }: { q: NonNullable<FundingStatus["providerQuota"]> }) {
+  const weekly = (q.measure ?? "requests") === "weekly";
+  return (
+    <>
+      {weekly ? (
+        <span className="muted" style={{ fontSize: 12 }}>
+          Credits come back 2% at a time. Boss Man started reading weekly credits on 31 Oct; earlier readings in this list were the old request count.
+        </span>
+      ) : (
         <span className="muted" style={{ fontSize: 12 }}>
           This is Synthetic's request window, which the weekly plan often doesn't use. Synthetic's API doesn't report weekly credits for this account, so this isn't total usage.
         </span>
-        <Trend q={q} />
-        {/* api.synthetic.new has no balance field or route (checked 9 Nov 2026, BOS-934), so this can only say so. */}
-        <span className="muted" style={{ fontSize: 12 }}>
-          Top-up credit: not shown. Synthetic's API doesn't report the balance; see it at synthetic.new. Whether work uses it is your choice under "I have top-up credit" below.
-        </span>
-      </Fold>
-    </div>
+      )}
+      <Trend q={q} />
+      {/* api.synthetic.new has no balance field or route (checked 9 Nov 2026, BOS-934), so this can only say so. */}
+      <span className="muted" style={{ fontSize: 12 }}>
+        Top-up credit: not shown. Synthetic's API doesn't report the balance; see it at synthetic.new. Whether work uses it is your choice under "I have top-up credit" below.
+      </span>
+    </>
   );
 }
 
@@ -716,9 +741,11 @@ export function GoogleAccount({ source, startLink = null }: { source: FundingSou
           warning stays one line with the "!" mark; the rest of it and Google's terms fold under "About this sign-in",
           which opens by itself until Google is signed in (design BOS-4131 section 4.1). */}
       <span className="card-warning">
-        <strong>Agents on Google models can read this sign-in.</strong> Use a Google Account you keep only for this.
+        <span>
+          <strong>Agents on Google models can read this sign-in.</strong> Use a Google Account you keep only for this.
+        </span>
       </span>
-      <Fold stateKey={fundingFoldKey(source.id, "about-signin")} label="About this sign-in" meta="why, and Google's terms" forceOpen={state !== "signed_in"}>
+      <Fold stateKey={fundingFoldKey(source.id, "about-signin")} label="About this sign-in" meta="why, and Google's terms" forceOpen={state !== "signed_in" || !!link}>
         <span style={{ fontSize: 12 }}>
           Google's tool needs it on the runner, so an agent running there can read it, and could use it from elsewhere. It reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects. Sign in with a Google Account you keep only for this, with no Cloud projects or billing on it.
         </span>
@@ -818,7 +845,7 @@ export function SourceCard({ s }: { s: FundingStatus }) {
           </span>
         </>
       ) : s.providerQuota ? (
-        <ProviderQuotaBlock q={s.providerQuota} sourceId={s.source.id} />
+        <ProviderQuotaBlock q={s.providerQuota} />
       ) : s.quota.length ? (
         s.quota.map((q, _i, all) => {
           const asReading = (x: { observedAt: string; resetsAt?: string | null }) => ({ observedAt: new Date(x.observedAt), resetsAt: x.resetsAt ? new Date(x.resetsAt) : null });
@@ -835,6 +862,7 @@ export function SourceCard({ s }: { s: FundingStatus }) {
           // (running out, held, used up, the week first) keeps its own line below.
           const calm = isCalmForecast(f, held);
           const resetJoined = !beforeReset && q.resetsAt;
+          const calmJoined = calm && resetJoined;
           return (
           <div key={q.window} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
@@ -846,15 +874,15 @@ export function SourceCard({ s }: { s: FundingStatus }) {
             <div className={`bar${utilization >= 0.9 ? " warn" : ""}`} aria-hidden="true">
               <span style={{ width: pct(Math.min(1, utilization)) }} />
             </div>
-            {resetJoined || label.note ? (
+            {q.resetsAt || label.note ? (
               <span className="muted" style={{ fontSize: 12 }}>
                 {label.note ? shortLimitNote(label.note) : null}
-                {label.note && resetJoined ? " · " : null}
+                {label.note && q.resetsAt ? " · " : null}
                 {/* BOS-4144: when the limit note leads the line, "resets" is lowercase to read as one sentence (4.2). */}
-                {beforeReset ? "No reading since its reset; updates on the next run" : `${label.note ? "resets" : "Resets"} ${when(q.resetsAt)}`}
+                {beforeReset ? "No reading since its reset; updates on the next run" : q.resetsAt ? `${label.note ? "resets" : "Resets"} ${when(q.resetsAt)}` : null}
                 {q.overageInUse ? " · using usage credits" : ""}
-                {calm && resetJoined ? " · " : null}
-                {calm ? <Forecast window={q.window} f={f} held={held} observedAt={q.observedAt} calm /> : null}
+                {calmJoined ? " · " : null}
+                {calmJoined ? <Forecast window={q.window} f={f} held={held} observedAt={q.observedAt} calm /> : null}
               </span>
             ) : null}
             {q.observedAt < newestReport && !isMadeUpReading(asReading(q)) && (
@@ -862,7 +890,7 @@ export function SourceCard({ s }: { s: FundingStatus }) {
                 Not in the latest report; last reported by {s.source.provider === "anthropic" ? "Claude" : "the account"} {when(q.observedAt)}
               </span>
             )}
-            {!calm && <Forecast window={q.window} f={f} held={held} observedAt={q.observedAt} />}
+            {!calmJoined && <Forecast window={q.window} f={f} held={held} observedAt={q.observedAt} />}
           </div>
           );
         })
@@ -893,8 +921,10 @@ export function SourceCard({ s }: { s: FundingStatus }) {
           footnote or the breakdown to hold (5: an empty fold is not drawn). */}
       {(() => {
         const { b, total } = cardTokenFigure(s);
-        return (s.coverage === "boss_man_runs_only" && s.source.kind !== "subscription") || (s.whoUsedIt?.bossCalls?.length ?? 0) > 0 || s.source.provider === "ollama" || s.providerUsage || b.total > 0 ? (
+        const providerQuota = s.providerQuota && s.providerQuota.used !== null && s.providerQuota.limit !== null ? s.providerQuota : null;
+        return (s.coverage === "boss_man_runs_only" && s.source.kind !== "subscription") || (s.whoUsedIt?.bossCalls?.length ?? 0) > 0 || s.source.provider === "ollama" || s.providerUsage || providerQuota || b.total > 0 ? (
           <Fold stateKey={fundingFoldKey(s.source.id, "counted")} label="How these figures are counted">
+            {providerQuota && <ProviderQuotaNotes q={providerQuota} />}
             {b.total > 0 && (
               <span className="token-breakdown muted" style={{ fontSize: 12 }}>
                 {tokenBreakdown(total)}

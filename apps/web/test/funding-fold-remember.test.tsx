@@ -6,6 +6,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FundingCards } from "../src/pages/Funding";
+import { stubFetchByUrl } from "./stub-fetch";
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -50,11 +51,12 @@ function google(state: "signed_in" | "signed_out") {
   };
 }
 
-function stub(s: unknown) {
-  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-    const body = url.includes("/status") ? s : url.includes("funding-sources") ? [(s as { source: unknown }).source] : [];
-    return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
-  }));
+function stub(s: { source: { id: string } }) {
+  stubFetchByUrl({
+    "/api/funding-sources": [s.source],
+    [`/api/funding-sources/${s.source.id}/status`]: s,
+    "/api/secrets": [],
+  });
 }
 
 /** The <details> whose summary label is exactly `label`. */

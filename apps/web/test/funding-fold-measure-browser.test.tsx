@@ -63,7 +63,7 @@ const gemini: FundingStatus = {
   forecasts: { seven_day: { utilization: 0.4, resetsAt, perHour: 0.1, runsOutPerHour: 0.1, runsOutAt: null, beforeReset: false } },
   daily: [
     { day, runs: 30, tokens: t(120_000), inputTokens: 120_000, outputTokens: 0, costMicros: 0 },
-    { day: "2026-12-10", runs: 12, tokens: t(40_000), inputTokens: 40_000, outputTokens: 0, costMicros: 0 },
+    { day: new Date(Date.now() - 86_400_000).toISOString().slice(0, 10), runs: 12, tokens: t(40_000), inputTokens: 40_000, outputTokens: 0, costMicros: 0 },
   ],
   timeZone: "UTC",
   notRecorded: { runs: 2, tokens: t(2_000) },
