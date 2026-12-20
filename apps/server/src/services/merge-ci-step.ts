@@ -179,6 +179,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
                   token: ciTokenName,
                   companyId: t.companyId,
                   projectId: t.projectId,
+                  repo: repoName ?? undefined,
                   signal: stop.signal,
                   onWait: (w) => {
                     if (w) {

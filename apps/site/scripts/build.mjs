@@ -178,7 +178,7 @@ function footer(vars) {
       <p>Boss Man is in beta. Its own agents build it, and some parts are still rough. Free and open source under the Apache 2.0 licence.</p>
     </div>
     <nav aria-label="Footer">
-      <a href="/guides/">Guides</a><a href="/whats-new">What's new</a>${roadmap}<a href="/about">About</a><a href="/faq">FAQ</a><a href="${vars.repo}">GitHub</a><a href="${vars.issues}">Report a problem</a><a href="${vars.licence}">Licence</a>
+      <a href="/guides/">Guides</a><a href="/whats-new">What's new</a>${roadmap}<a href="/about">About</a><a href="/faq">FAQ</a><a href="/known-issues">Known issues</a><a href="${vars.repo}">GitHub</a><a href="${vars.issues}">Report a problem</a><a href="${vars.licence}">Licence</a>
     </nav>
   </div>
 </footer>`;
@@ -286,6 +286,9 @@ export function readGuides(guidesDir) {
     for (const key of ["group", "order", "lead"]) if (!meta[key]) throw new Error(`${file}: front matter needs "${key}"`);
     if (!GROUPS.includes(meta.group)) throw new Error(`${file}: group "${meta.group}" is not one of ${GROUPS.join(", ")}`);
     if (!/^\d+$/.test(meta.order)) throw new Error(`${file}: order must be a number`);
+    if (meta.checked && (!/^\d{4}-\d{2}-\d{2}$/.test(meta.checked) || Number.isNaN(Date.parse(meta.checked + "T00:00:00Z")) || new Date(meta.checked + "T00:00:00Z").toISOString().slice(0, 10) !== meta.checked)) {
+      throw new Error(`${file}: checked must be a real date in the form YYYY-MM-DD`);
+    }
     guides.push({ file, slug: file.replace(/\.md$/, ""), meta, source: body, order: +meta.order, includes: included.used });
   }
   return guides.sort((a, b) => a.order - b.order);

@@ -126,8 +126,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   const githubRepoName = parsedGithubRepo ? `${parsedGithubRepo.owner}/${parsedGithubRepo.repo}` : null;
   const recordMainPush = async <R extends MergeResult | PushResult>(run: () => Promise<R>): Promise<R> => {
     if (githubRepoName) await deps.githubRateLimit?.wait(githubRepoName);
+    const exec = () => (githubRepoName && deps.githubWrites ? deps.githubWrites.runPush({ repo: githubRepoName, token: "GIT_TOKEN", kind: "push" }, run) : run());
     try {
-      const res = await run();
+      const res = await exec();
       if (gitHost === "github" && (res.status === "merged" || res.status === "pushed")) {
         await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN", kind: "push", result: "ok" })).catch(() => undefined);
       }
@@ -1153,7 +1154,16 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
               const stop = notMine() ? await goneOrCi() : null;
               if (stop) return stop;
             }
-            if (infra || !train.rerun(ticketId)) return settle(r);
+            if (infra) return settle(r);
+            // BOS-4356: the in-memory train.rerun flag is lost on a server restart. Read the failed merge jobs already recorded
+            // for this tree and command (non-infra): this failure makes two, so that tree already had its one automatic re-run
+            // (or was checked twice across a restart) and is never run again automatically.
+            const failedRows = await db
+              .select({ exitCode: checkJobs.exitCode, reason: checkJobs.reason, logTail: checkJobs.logTail })
+              .from(checkJobs)
+              .where(and(eq(checkJobs.projectId, t.projectId), eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), eq(checkJobs.tree, ref.prep.tree), eq(checkJobs.command, r.command), eq(checkJobs.state, "failed")));
+            const alreadyRunTwice = failedRows.filter((j) => !/timed out/i.test(j.reason ?? "") && checkNeverFinished({ timedOut: false, exitCode: j.exitCode, output: j.logTail ?? "" }) === null).length >= 2;
+            if (alreadyRunTwice || !train.rerun(ticketId)) return settle(r);
             const failedCheck = named(r.command);
             const failedJob = r.result.keptLog?.jobId;
             r = await round();

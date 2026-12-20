@@ -58,6 +58,10 @@ esac
 EOF
 cat >"$S/bin/cosign" <<'EOF'
 #!/usr/bin/env bash
+if [ -n "${FAKE_COSIGN_503:-}" ]; then
+  echo 'Error: signing digest: Post "https://rekor.sigstore.dev/api/v1/log/entries": POST https://rekor.sigstore.dev/api/v1/log/entries giving up after 4 attempt(s)' >&2
+  exit 1
+fi
 [ -z "${FAKE_NO_SIG:-}" ]
 EOF
 chmod +x "$S/bin/docker" "$S/bin/cosign"
@@ -118,6 +122,13 @@ run "$V" FAKE_BLOB_FAIL=2 PUBLISH_READ_STEP=0 $P verify boss-man-server "$D1" >/
 rm -f "$S/state/blob_reads"
 if run "$V" FAKE_BLOB_FAIL=99 PUBLISH_READ_TRIES=3 PUBLISH_READ_STEP=0 $P verify boss-man-server "$D1" 2>"$S/err"; then fail "an attestation that never reads must fail"; fi
 grep -q "still cannot be read after 3 tries" "$S/err" || fail "the failure must say it ran out of tries: $(cat "$S/err")"
+rm -f "$S/state/blob_reads"
+# BOS-4448: an outage that outlasts the retries makes verify exit 75, so a caller can tell "unknown" from "not signed".
+rc=0; run "$V" FAKE_COSIGN_503=1 RETRY_TRIES=1 RETRY_PAUSE=0 $P verify boss-man-server "$D1" >/dev/null 2>"$S/err" || rc=$?
+[ "$rc" = 75 ] || fail "verify must exit 75 when Sigstore keeps failing, got $rc: $(cat "$S/err")"
+grep -q "kept failing" "$S/err" || fail "the Sigstore outage must be named: $(cat "$S/err")"
+rc=0; run "$V" FAKE_BLOB_FAIL=99 PUBLISH_READ_TRIES=2 PUBLISH_READ_STEP=0 $P verify boss-man-server "$D1" >/dev/null 2>"$S/err" || rc=$?
+[ "$rc" = 75 ] || fail "verify must exit 75 when the registry keeps failing on attestation reads, got $rc: $(cat "$S/err")"
 rm -f "$S/state/blob_reads"
 # BOS-4141: a refusal (denied) is not read again: it fails at once, naming it.
 if run "$V" FAKE_DENIED=1 PUBLISH_READ_STEP=0 $P digest "$T" 2>"$S/err"; then fail "a denied read must fail"; fi

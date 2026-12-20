@@ -295,7 +295,7 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
 
   const repoOf = (cfg: GitHostConfig) => `${cfg.owner}/${cfg.repo}`;
 
-  /** BOS-4241: every GitHub write call (re-run, cancel, CI branch delete) runs through the one hourly limiter. */
+  /** BOS-4241 / BOS-4318: every GitHub write call (re-run, cancel, CI branch delete) runs through the hourly limiter, and branch deletes also share the per-repository 4/min push cap. */
   function limitedWrite<T>(cfg: GitHostConfig, kind: GithubWriteKind, meta: GithubWriteMeta | undefined, fn: () => Promise<T>): Promise<T> {
     if (cfg.kind !== "github" || !writeLimiter) return fn();
     const cfgToken = cfg.tokenName === "GIT_CI_TOKEN" ? "GIT_CI_TOKEN" : "GIT_TOKEN";
@@ -305,6 +305,7 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
         token: meta?.tokenName ?? cfgToken,
         companyId: meta?.companyId ?? cfg.companyId,
         projectId: meta?.projectId ?? (cfg.projectId ?? undefined),
+        repo: repoOf(cfg),
         cap: meta?.cap,
         onWait: meta?.onWait,
         signal: meta?.signal,
@@ -448,10 +449,14 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
 
     /** Merges it if the host allows; otherwise says why not (approvals, checks, conflicts). */
     async merge(cfg: GitHostConfig, token: string, number: number, m: { headSha: string | null; title: string; message: string }): Promise<MergeAttempt> {
-      const res =
+      const sendMerge = () =>
         cfg.kind === "gitea"
-          ? await call(cfg, token, "POST", `/pulls/${number}/merge`, { do: "merge", merge_title_field: m.title, merge_message_field: m.message, ...(m.headSha ? { head_commit_id: m.headSha } : {}) })
-          : await call(cfg, token, "PUT", `/pulls/${number}/merge`, { merge_method: "merge", commit_title: m.title, commit_message: m.message, ...(m.headSha ? { sha: m.headSha } : {}) });
+          ? call(cfg, token, "POST", `/pulls/${number}/merge`, { do: "merge", merge_title_field: m.title, merge_message_field: m.message, ...(m.headSha ? { head_commit_id: m.headSha } : {}) })
+          : call(cfg, token, "PUT", `/pulls/${number}/merge`, { merge_method: "merge", commit_title: m.title, commit_message: m.message, ...(m.headSha ? { sha: m.headSha } : {}) });
+      const res =
+        cfg.kind === "github" && writeLimiter
+          ? await writeLimiter.runPush({ repo: repoOf(cfg), token: cfg.tokenName === "GIT_CI_TOKEN" ? "GIT_CI_TOKEN" : "GIT_TOKEN", kind: "push" }, sendMerge)
+          : await sendMerge();
       if (res.ok) {
         const sha = res.json && !Array.isArray(res.json) && typeof res.json.sha === "string" ? res.json.sha : null;
         // Gitea answers 200 with no body; the merge commit is on the pull request.
