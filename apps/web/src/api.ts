@@ -140,9 +140,13 @@ export type Project = {
   landing: "merge" | "pull_request";
   gitHost: "github" | "gitea" | null;
   gitApiBase: string | null;
+  /** BOS-4243: whether Boss Man sends this project's work to GitHub for CI: "every_merge", "before_release" or "off". */
+  githubCi?: "every_merge" | "before_release" | "off";
   starred: boolean;
   ticketCostCapMicros: number | null;
   monthlyCapMicros: number | null;
+  /** BOS-4241: hourly cap on GitHub writes per token (null = default 40). */
+  githubWritesPerHour?: number | null;
 };
 
 /** Review routing per risk tier (step 1): "ceo", "senior-dev" or an agent id; the plan column also takes "owner" and "none". */

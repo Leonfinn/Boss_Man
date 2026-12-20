@@ -209,8 +209,9 @@ cmd_check() {
   # The GitHub About text, only when the API gives it (a public repo does). Only the owner can change it.
   repo="${GITHUB_REPOSITORY:-}"
   if [ -n "$repo" ] && [ -n "$words" ] && command -v gh > /dev/null 2>&1; then
-    # stderr is kept (2>&1) so a skip can say why; on success gh prints nothing on stderr.
-    if desc="$(gh api "repos/$repo" --jq '.description // ""' 2>&1)"; then
+    # stderr is kept (2>&1) so a skip can say why; on success gh prints nothing on stderr. BOS-4141: a 429, 5xx or timeout
+    # is retried first (retry-external.sh), so a GitHub blip does not skip the check; a refusal still skips it at once.
+    if desc="$("$HERE/retry-external.sh" --label "gh api repos/$repo" -- gh api "repos/$repo" --jq '.description // ""' 2>&1)"; then
       if [ -n "$desc" ] && echo "$desc" | grep -qiwE "$words"; then
         echo "GitHub repository About: \"$(echo "$desc" | cut -c1-100)\": still says an older stage. Only the owner can change it (repository page, the gear next to About); the CEO raises that card."
         problems+=("the GitHub About description names an older stage (the owner must change it)")
@@ -266,9 +267,10 @@ cmd_check() {
 cmd_prev() {
   local repo tag sha
   repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY}"
-  tag="$(gh release list --limit 1 --json tagName --jq '.[0].tagName // ""')" || die "could not list the releases"
+  # BOS-4141: both reads retry a GitHub 429, 5xx or timeout (retry-external.sh); a refusal fails at once.
+  tag="$("$HERE/retry-external.sh" --label "gh release list" -- gh release list --limit 1 --json tagName --jq '.[0].tagName // ""')" || die "could not list the releases"
   [ -n "$tag" ] || return 0
-  sha="$(gh api "repos/$repo/releases/tags/$tag" --jq .target_commitish)" || die "could not read $tag"
+  sha="$("$HERE/retry-external.sh" --label "gh api release $tag" -- gh api "repos/$repo/releases/tags/$tag" --jq .target_commitish)" || die "could not read $tag"
   if [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then echo "$sha"; fi
 }
 

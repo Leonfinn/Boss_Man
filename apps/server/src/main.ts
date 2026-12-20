@@ -11,7 +11,6 @@ import { failureSignaturesDays, pruneExpiredPolicyRules, pruneFailureSignatures,
 import { providerLiveValidator } from "./services/secrets.js";
 import { checkLimitReconciler, readCompanyNeeds, readRunnerAgents, runnerBudgetWatch } from "./services/check-limit.js";
 import { serverCompany } from "./services/server-company.js";
-import { checkWorkersService } from "./services/check-workers.js";
 import { checkQueue } from "./services/check-queue.js";
 import { getHold } from "./services/maintenance.js";
 import { backfillEventSubscriptions } from "./services/event-subscriptions.js";
@@ -51,7 +50,7 @@ const leader = createLeader({
 
 const trustedProxies = (env.BOSSMAN_TRUSTED_PROXIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
-const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, launcher, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
+const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, launcher, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
   db,
   master,
   liveValidator: providerLiveValidator,
@@ -82,9 +81,9 @@ const checkQueueSvc = checkQueue(db);
 const checkLimit = checkLimitReconciler({
   slots: () => checkQueueSvc.slots(),
   agents: () => readRunnerAgents(db, scheduler.limits),
-  // BOS-4032: each company's own agents and checks, so runners are sized together against the host. Only the saved workers'
-  // settings are read (enabled, takes, companies), so this second handle on the table needs no live sockets.
-  companies: async () => readCompanyNeeds(db, scheduler.limits, await checkWorkersService(db).list()),
+  // BOS-4032: each company's own agents and checks, so runners are sized together against the host. BOS-4348: check workers
+  // don't enter it; the runner takes checks beside them.
+  companies: async () => readCompanyNeeds(db, scheduler.limits),
   // BOS-4032: one card while the runners and other containers are promised more memory than the machine has.
   onBudget: runnerBudgetWatch(db, {
     homeCompany: () => serverCompany(db, { notify: (n) => notes.notify(n) }),
@@ -192,6 +191,8 @@ const bg = createBackground(
     { name: "failure signatures prune", everyMs: Number(env.BOSSMAN_FAILURE_SIGNATURES_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_FIRST_MS ?? 15 * 60_000), run: () => pruneFailureSignatures(db, { days: failureSignaturesDays(env.BOSSMAN_FAILURE_SIGNATURES_DAYS), stop: () => leader.role() !== "leader" }) },
     // Deleted wiki pages are removed for good once they have waited 30 days in the Deleted pages list (BOS-2197). // leader-only
     { name: "deleted wiki pages purge", everyMs: Number(env.BOSSMAN_WIKI_PURGE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_FIRST_MS ?? 15 * 60_000), run: () => wiki.purgeDeleted() },
+    // GitHub call counts older than 90 days are removed daily, and the table's 20 MB ceiling is checked (BOS-4245). // leader-only
+    { name: "github call counts prune", everyMs: Number(env.BOSSMAN_GITHUB_CALLS_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_GITHUB_CALLS_PRUNE_FIRST_MS ?? 35 * 60_000), run: () => githubCalls.prune({ stop: () => leader.role() !== "leader" }) },
   ],
   (err, name) => app.log.error({ err }, `${name} failed`),
 );

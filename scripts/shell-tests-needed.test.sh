@@ -43,8 +43,11 @@ done
 cd "$here/.."
 # Not read from the repo: README.md (squeeze-test.test.sh passes it to prove a file outside apps/ and packages/ is refused) and the
 # app files check-quick.test.sh commits into a temp repo of its own (four expected in hint text; packages/shared/src/index.ts as the
-# barrel of its shared-consumer cases, BOS-2334; apps/server/src/db/schema.ts as a fan-out file, BOS-3145).
-ok_unlisted=$'README.md\napps/server/package.json\napps/server/src/db/schema.ts\napps/server/src/mcp.ts\napps/server/src/services/wake-classes.ts\npackages/shared/src/index.ts\npackages/shared/src/owner-controls.ts\n'
+# barrel of its shared-consumer cases, BOS-2334; apps/server/src/db/schema.ts as a fan-out file, BOS-3145; apps/site/scripts/commands.mjs
+# and apps/site/src/pages/index.html as the changed files of its site-gate cases, BOS-4138; apps/web/src/styles.css and
+# apps/web/vitest.config.ts as the changed style sheet and web config of its browser-pick cases, BOS-4294). A web change must not run
+# the shell tests, so they stay off the list.
+ok_unlisted=$'README.md\napps/server/package.json\napps/server/src/db/schema.ts\napps/server/src/mcp.ts\napps/server/src/services/wake-classes.ts\napps/web/src/styles.css\napps/web/vitest.config.ts\npackages/shared/src/index.ts\npackages/shared/src/owner-controls.ts\napps/site/scripts/commands.mjs\napps/site/src/pages/index.html\n'
 git ls-files | sort -u >"$t/tracked"
 git ls-files '*.test.sh' | while IFS= read -r f; do grep -oE '[A-Za-z0-9_./-]+' "$f"; done | sed 's|^\./||' | sort -u >"$t/tokens"
 missed=""

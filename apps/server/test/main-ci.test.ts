@@ -71,6 +71,7 @@ async function setup(opts: { token?: string | undefined; ciToken?: string | unde
     tree: null as string[] | null,
     reruns: [] as Array<{ id: number; token: string }>,
     rerunOk: true as boolean | ((id: number, token: string) => boolean),
+    answer: null as null | ((id: number, token: string) => { ok: true } | { ok: false; status?: number; said?: string; why: string } | null),
     jobAnnotations: {} as Record<number, unknown[]>,
   };
   const gitHosts = {
@@ -98,6 +99,14 @@ async function setup(opts: { token?: string | undefined; ciToken?: string | unde
     rerunRun: async (_c: unknown, token: string, id: number) => {
       gh.reruns.push({ id, token });
       return typeof gh.rerunOk === "function" ? gh.rerunOk(id, token) : gh.rerunOk;
+    },
+    // BOS-4238: GitHub's status and words kept; a test sets `gh.answer` to give them, else it answers as the boolean does (no status).
+    rerunRunAnswer: async (_c: unknown, token: string, id: number) => {
+      gh.reruns.push({ id, token });
+      const said = gh.answer?.(id, token);
+      if (said) return said;
+      const ok = typeof gh.rerunOk === "function" ? gh.rerunOk(id, token) : gh.rerunOk;
+      return ok ? { ok: true as const } : { ok: false as const, why: "GitHub refused the re-run" };
     },
     // R40: main's file list; null answers like a failed read.
     treePaths: async () => {
@@ -775,6 +784,48 @@ describe("the main-CI watcher", () => {
       expect(made[0]!.assigneeAgentId).toBe(c.ceo.id);
       expect(made[0]!.body).toContain("refused the automatic re-run");
       expect(made[0]!.body).not.toContain(NEVER_WEAKEN);
+    });
+
+    // BOS-4238: GitHub refused the second account's token as suspended (made-up wording): the owner's token (GIT_TOKEN, "tok")
+    // is never asked to re-run, one card goes to the owner, and while the pause is on no re-run is asked of anyone.
+    it("BOS-4238: a re-run refused for a suspended second account is never tried with GIT_TOKEN; one owner card; no hiccup ticket", async () => {
+      ctx = await setup({ ciToken: "ci-tok" });
+      const c = ctx;
+      c.gh.answer = (_id, token) => (token === "ci-tok" ? { ok: false, status: 403, said: "Sorry. Your account was suspended. (made up)", why: "the git token can't re-run GitHub jobs; GitHub answered 403: Sorry. Your account was suspended. (made up)" } : { ok: true });
+      c.gh.runs = [run(730, "startup_failure", sha("c"), { path: ".github/workflows/ci.yml" })];
+      c.gh.jobs[730] = [];
+      await c.service.run();
+      expect(c.gh.reruns).toEqual([{ id: 730, token: "ci-tok" }]);
+      const hiccups = (await c.db.select().from(activity).where(eq(activity.companyId, c.company.id))).filter((a) => a.kind === "main_ci_hiccup");
+      expect(hiccups).toHaveLength(1);
+      expect(hiccups[0]!.summary).toContain("GitHub CI is paused");
+      expect(hiccups[0]!.summary).toContain("Sorry. Your account was suspended. (made up)");
+      expect((hiccups[0]!.detail as { action: string }).action).toBe("rerun_paused");
+      expect((await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).filter((t) => t.title.startsWith("Main's CI couldn't start"))).toHaveLength(0);
+      const cards = () => c.db.select({ q: decisions.question, tier: decisions.tier, status: decisions.status }).from(decisions).where(eq(decisions.companyId, c.company.id));
+      expect(await cards()).toEqual([expect.objectContaining({ tier: "owner", status: "open", q: expect.stringContaining("Sorry. Your account was suspended. (made up)") })]);
+      // Another hiccup while the pause is on: no call with either token, and still one card.
+      c.gh.runs = [run(731, "startup_failure", sha("d"), { path: ".github/workflows/ci.yml" }), ...c.gh.runs];
+      c.gh.jobs[731] = [];
+      await c.service.run();
+      expect(c.gh.reruns).toEqual([{ id: 730, token: "ci-tok" }]);
+      expect(await cards()).toHaveLength(1);
+    });
+
+    it("BOS-4238: a re-run refused for missing permission (403 'not accessible') still falls back to GIT_TOKEN, with no pause and no card", async () => {
+      ctx = await setup({ ciToken: "ci-tok" });
+      const c = ctx;
+      c.gh.answer = (_id, token) => (token === "ci-tok" ? { ok: false, status: 403, said: "Resource not accessible by personal access token", why: "the git token can't re-run GitHub jobs" } : { ok: true });
+      c.gh.runs = [run(735, "startup_failure", sha("c"), { path: ".github/workflows/ci.yml" })];
+      c.gh.jobs[735] = [];
+      await c.service.run();
+      expect(c.gh.reruns).toEqual([
+        { id: 735, token: "ci-tok" },
+        { id: 735, token: "tok" },
+      ]);
+      expect(await c.db.select().from(decisions).where(eq(decisions.companyId, c.company.id))).toEqual([]);
+      const hiccups = (await c.db.select().from(activity).where(eq(activity.companyId, c.company.id))).filter((a) => a.kind === "main_ci_hiccup");
+      expect(hiccups[0]!.summary).toContain("requested a re-run");
     });
 
     it("never auto-re-runs a cancelled workflow_dispatch run", async () => {

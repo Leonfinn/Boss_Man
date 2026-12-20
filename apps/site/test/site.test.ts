@@ -83,7 +83,11 @@ describe("build", () => {
     expect(hero).toContain('<button class="promo-play" type="button" aria-label="Play the silent loop"></button>');
     // "Watch the full video" is a real control on the site, not a link to GitHub, and it does not claim sound: the
     // promo video has no audio track. The length is measured from docs/promo/facts.json (BOS-3694), not typed by hand.
-    expect(hero).toContain('Watch the full video. <button class="promo-watch" type="button" aria-controls="promo">Play the full video (1 minute 4 seconds)</button>');
+    // The line beside it introduces the button without saying "the full video" a second time (BOS-4135).
+    expect(hero).toContain('Prefer the whole thing? <button class="promo-watch" type="button" aria-controls="promo">Play the full video (1 minute 4 seconds)</button>');
+    // The visible caption says "the full video" once (the button); it used to say it twice, as did the intro line.
+    const caption = hero.match(/<figcaption[^>]*promo-caption[^>]*>([\s\S]*?)<\/figcaption>/)?.[1] ?? "";
+    expect(caption.match(/full video/gi)?.length).toBe(1);
     expect(hero).toContain('aria-label="The full Boss Man promo video, 1 minute 4 seconds long."');
     expect(hero).not.toMatch(/with sound/i);
     expect(hero).not.toMatch(/github\.com/);
@@ -445,7 +449,7 @@ describe("What's new page", () => {
   it("shows each label as a badge, links an in-image badge to its GitHub release, and keeps the note beside the not-yet badge", () => {
     // A fixed changelog, so a real release relabelling an entry can never fail this: both badge kinds are always here.
     const fixture = "# What's new\n\n## 16 November 2026\n\n**Not in an image yet:** comes with the next weekly image (Tuesdays).\n\n- A change.\n\n## 2 November 2026\n\n**In image 0.1.0-beta.3**\n\n- An older change.\n";
-    const { content: html } = whatsNewPage(parseChangelog(fixture), { vars: { repo: "https://github.com/Leonfinn/Boss_Man" }, feed: false });
+    const { content: html } = whatsNewPage(parseChangelog(fixture), { vars: { repo: "https://github.com/Leonfinn/Boss_Man" }, feed: false, releasedVersions: ["0.1.0-beta.3"] });
     expect(html).toContain('<a class="wn-badge in" href="https://github.com/Leonfinn/Boss_Man/releases/tag/v0.1.0-beta.3">');
     expect(html).toContain("In image 0.1.0-beta.3");
     expect(html).toContain('<span class="wn-badge not">');
@@ -455,6 +459,46 @@ describe("What's new page", () => {
     const rows = (html.match(/class="wn-badge-row/g) ?? []).length;
     const labels = (html.match(/In image 0\.1\.0-beta/g) ?? []).length + (html.match(/Not in an image yet<\/span>/g) ?? []).length;
     expect(rows).toBe(labels);
+  });
+
+  it("links an In image badge only to a release that exists; until then it says Not in a release yet with no link", () => {
+    const fixture = "# What's new\n\n## 11 December 2026\n\n**In image 0.1.0-beta.6**\n\n- A newer change.\n\n## 8 December 2026\n\n**In image 0.1.0-beta.5**\n\n- An older change.\n";
+    const repo = "https://github.com/Leonfinn/Boss_Man";
+    const published = whatsNewPage(parseChangelog(fixture), { vars: { repo }, feed: false, releasedVersions: ["v0.1.0-beta.5"] }).content;
+    expect(published).toContain('<a class="wn-badge in" href="https://github.com/Leonfinn/Boss_Man/releases/tag/v0.1.0-beta.5">');
+    expect(published).toContain("In image 0.1.0-beta.5</a>");
+    expect(published).toContain("Not in a release yet</span>");
+    expect(published).not.toContain("In image 0.1.0-beta.6");
+    expect(published).not.toContain("releases/tag/v0.1.0-beta.6");
+
+    // Once the release exists, the same label becomes the link.
+    const released = whatsNewPage(parseChangelog(fixture), { vars: { repo }, feed: false, releasedVersions: ["0.1.0-beta.5", "0.1.0-beta.6"] }).content;
+    expect(released).toContain('<a class="wn-badge in" href="https://github.com/Leonfinn/Boss_Man/releases/tag/v0.1.0-beta.6">');
+    expect(released).toContain("In image 0.1.0-beta.6</a>");
+    expect(released).not.toContain("Not in a release yet");
+
+    // With no release list (an offline build), it fails closed: no release link is guessed.
+    const unknown = whatsNewPage(parseChangelog(fixture), { vars: { repo }, feed: false }).content;
+    expect(unknown).not.toContain("releases/tag/");
+    expect(unknown.match(/Not in a release yet<\/span>/g)).toHaveLength(2);
+  });
+
+  it("builds the badge state from the RELEASED_VERSIONS list and never links a release it does not name", () => {
+    const f = path.join(tmp, "CHANGELOG-releases.md");
+    writeFileSync(f, "# What's new\n\n## 11 December 2026\n\n**In image 0.1.0-beta.6**\n\n- A newer change.\n\n## 8 December 2026\n\n**In image 0.1.0-beta.5**\n\n- An older change.\n");
+    const missing = path.join(tmp, "dist-release-missing");
+    build({ srcDir: realSrc, outDir: missing, siteUrl: "https://example.test", portalUrl: "", changelogFile: f, releasedVersions: ["0.1.0-beta.5"] });
+    const missingPage = readFileSync(path.join(missing, "whats-new.html"), "utf8");
+    expect(missingPage).toContain("Not in a release yet</span>");
+    expect(missingPage).not.toContain("releases/tag/v0.1.0-beta.6");
+    expect(readFileSync(path.join(missing, "whats-new.xml"), "utf8")).toContain("Not in a release yet");
+    expect(readFileSync(path.join(missing, "whats-new.xml"), "utf8")).not.toContain("In image 0.1.0-beta.6");
+
+    const present = path.join(tmp, "dist-release-present");
+    build({ srcDir: realSrc, outDir: present, siteUrl: "https://example.test", portalUrl: "", changelogFile: f, releasedVersions: "0.1.0-beta.5,0.1.0-beta.6" });
+    const presentPage = readFileSync(path.join(present, "whats-new.html"), "utf8");
+    expect(presentPage).toContain("releases/tag/v0.1.0-beta.6");
+    expect(presentPage).not.toContain("Not in a release yet");
   });
 
   it("renders the repo's real changelog with exactly one badge per entry, whatever the releases have labelled", () => {

@@ -24,6 +24,8 @@ if (( count <= STUB_FAILS )); then
   case "$STUB_ERROR" in
     authzd) echo "ERROR: failed to build: failed to solve: failed to push ghcr.io/example/boss-man-netguard: denied: permission_denied: unable to connect to authzd server: twirp error internal: failed to do request: Post \"https://authzd.example.com/twirp/authorizer.Authorizer/Authorize\": circuit breaker rejected the call" >&2 ;;
     503) echo "ERROR: failed to push ghcr.io/example/boss-man-server: unexpected status from PUT request to https://ghcr.io/v2/example/boss-man-server/manifests/sha256:0: 503 Service Unavailable" >&2 ;;
+    429) echo "ERROR: failed to push ghcr.io/example/boss-man-server: unexpected status from PUT request to https://ghcr.io/v2/example/boss-man-server/blobs/uploads/: 429 Too Many Requests" >&2 ;;
+    deadline) echo "ERROR: failed to push ghcr.io/example/boss-man-server: failed to do request: Put \"https://ghcr.io/v2/x\": context deadline exceeded" >&2 ;;
     denied) echo "ERROR: failed to push ghcr.io/example/boss-man-server: denied: permission_denied: write_package" >&2 ;;
     build) echo "ERROR: failed to solve: process \"/bin/sh -c pnpm build\" did not complete successfully: exit code: 1" >&2 ;;
   esac
@@ -52,6 +54,13 @@ grep -q "registry failed on its side (try 1/4)" "$t/out" || fail "the retry is n
 mkstub 1
 STUB_ERROR=503 run || fail "a 503 was not retried: $(cat "$t/out")"
 [ "$(wc -l <"$t/args")" -eq 2 ] || fail "expected 2 attempts, got $(wc -l <"$t/args")"
+
+# BOS-4141: a 429 and a timeout, which this script used to miss, are retried (the shared list in retry-external.sh).
+for err in 429 deadline; do
+  mkstub 1
+  STUB_ERROR="$err" run || fail "a $err was not retried: $(cat "$t/out")"
+  [ "$(wc -l <"$t/args")" -eq 2 ] || fail "expected 2 attempts on $err, got $(wc -l <"$t/args")"
+done
 
 # A clean push runs once and its output still reaches the job log.
 mkstub 0
@@ -88,9 +97,33 @@ grep -q '"$RUNNER_TEMP/publish-tools/scripts/push-image.sh" docker buildx build'
 grep -qE '(^|[[:space:]])scripts/push-image\.sh' "$wf" && fail "publish.yml runs the checkout's scripts/push-image.sh, which an older checked-out commit lacks"
 # shellcheck disable=SC2016
 grep -q 'git show "$WORKFLOW_SHA:scripts/$f"' "$wf" || fail "publish.yml does not take its helpers from the workflow's own commit"
-list="$(grep -E '^ *for f in .*; do$' "$wf" | head -n 1)"
-while read -r h; do
-  case " $list " in *" $h"[\ \;]*) ;; *) fail "publish.yml calls publish-tools/scripts/$h but the helper step does not copy it" ;; esac
-done < <(grep -oE 'publish-tools/scripts/[a-z0-9-]+\.sh' "$wf" | sed 's|.*/||' | sort -u)
+awk '
+  /^  [a-zA-Z0-9_-]+:/ { job = $1; sub(/:$/, "", job) }
+  /git show "\$WORKFLOW_SHA:scripts\/\$f"/ { fetched[job] = 1 }
+  /^ *for f in .*; do$/ {
+    line = $0; sub(/^ *for f in /, "", line); sub(/; do$/, "", line)
+    n = split(line, arr, /[[:space:]]+/)
+    for (i = 1; i <= n; i++) copied[job, arr[i]] = 1
+  }
+  /publish-tools\/scripts\/[a-z0-9-]+\.sh/ {
+    rest = $0
+    while (match(rest, /publish-tools\/scripts\/[a-z0-9-]+\.sh/)) {
+      h = substr(rest, RSTART + 22, RLENGTH - 22)
+      called[job SUBSEP h] = 1
+      rest = substr(rest, RSTART + RLENGTH)
+    }
+  }
+  END {
+    for (k in called) {
+      split(k, parts, SUBSEP)
+      j = parts[1]; h = parts[2]
+      if (!fetched[j] || !copied[j, h]) {
+        printf "job %s calls publish-tools/scripts/%s without fetching/copying it\n", j, h > "/dev/stderr"
+        bad = 1
+      }
+    }
+    exit bad
+  }
+' "$wf" || fail "publish.yml calls a publish-tools helper that its job does not copy from WORKFLOW_SHA"
 
 echo "push-image.test.sh: ok"

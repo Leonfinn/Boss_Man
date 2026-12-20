@@ -12,7 +12,7 @@ import { and, asc, eq, gte, lt, sql } from "drizzle-orm";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Db } from "./db/client.js";
-import { activity, checkJobs, checkWorkers, decisions, expectations } from "./db/schema.js";
+import { activity, checkJobs, checkWorkers, decisions, expectations, githubCallCounts } from "./db/schema.js";
 import { MERGE_LINE_KIND } from "./services/merge-line.js";
 import { CHECK_REUSED_KIND } from "./services/check-request.js";
 import { fail, text, type Scope } from "./mcp-common.js";
@@ -52,6 +52,12 @@ export const CARD_COLUMNS = ["card_id", "ticket_id", "card", "raised", "first_ru
  * work was waiting in Review (BOS-3898's two missing figures).
  */
 export const SUPPLY_CARD_COLUMNS = ["card_id", "company_id", "raised", "closed", "card_closed", "outcome", "demand_count", "supply", "in_review", "builders"] as const;
+
+/**
+ * BOS-4245: what "github_calls" exports: one row per UTC hour, project, token secret name (never the value), kind
+ * (push, branch_delete, rerun, cancel, read) and result (ok, refused, rate_limited), kept for 90 days.
+ */
+export const GITHUB_CALL_COLUMNS = ["hour", "project_id", "token_name", "kind", "result", "count"] as const;
 
 type Cell = string | number | boolean | null;
 type Row = Record<(typeof MERGE_LINE_COLUMNS)[number], Cell>;
@@ -103,8 +109,9 @@ export function jobRow(j: { ticketId: string; kind: string; scope: string; tree?
   const ranOn = !j.startedAt ? null : j.workerId ? (j.worker ?? "a check worker") : "company runner";
   let steps: string | null = null;
   try {
-    const list = j.stages ? (JSON.parse(j.stages) as Array<{ name?: unknown; seconds?: unknown }>) : [];
-    steps = list.filter((s) => typeof s.name === "string" && typeof s.seconds === "number").map((s) => `${String(s.name).replace(/\s+/g, "_")}=${s.seconds}`).join(" ") || null;
+    const list = j.stages ? (JSON.parse(j.stages) as Array<{ name?: unknown; seconds?: unknown; files?: unknown; skipped?: unknown }>) : [];
+    // BOS-4296: a test step also says how many test files it ran ("/files=14"), and a skipped related-test step ends "/skipped".
+    steps = list.filter((s) => typeof s.name === "string" && typeof s.seconds === "number").map((s) => `${String(s.name).replace(/\s+/g, "_")}=${s.seconds}${typeof s.files === "number" ? `/files=${s.files}` : ""}${s.skipped === true ? "/skipped" : ""}`).join(" ") || null;
   } catch {
     steps = null;
   }
@@ -161,6 +168,19 @@ export function cardRow(r: { id: string; createdAt: Date; status: string; answer
 }
 
 type SupplyCardRow = Record<(typeof SUPPLY_CARD_COLUMNS)[number], string | number | null>;
+type GithubCallRow = Record<(typeof GITHUB_CALL_COLUMNS)[number], string | number | null>;
+
+/** BOS-4245: one hourly GitHub call count row. Never includes any token value; project_id is null for company-wide calls. */
+export function githubCallRow(r: { hour: Date; projectId: string; tokenName: string; kind: string; result: string; count: number }): GithubCallRow {
+  return {
+    hour: r.hour.toISOString(),
+    project_id: r.projectId || null,
+    token_name: r.tokenName,
+    kind: r.kind,
+    result: r.result,
+    count: r.count,
+  };
+}
 
 /**
  * BOS-3957: one "Ready work running low" card's row. raised = when the gap was first seen; closed = when the gap was over;
@@ -224,15 +244,16 @@ export function registerMergeLineExport(server: Pick<McpServer, "registerTool">,
     {
       description:
         `Read-only export of your company's merge-line timeline (the rows BOS-769 records: approved, check queued/started/ended, hold started/ended, merged, and each server takeover: event "takeover" with the cause in by and the live commit in commit), oldest first. Returns ticket_id, at, event, hold, heldMs, check, passed, by, commit, with, files, note, action, rebuilds and reason for each row, and nothing else (with and files: a train_clash row's clashing ticket ids and files, for a ticket held to land alone or sent back for a clash with main; note: a hold_started row's note, which for hold "turn" names the ticket that HAS the landing turn: the row's own ticket is only waiting behind it; action: a landing_turn row's taken, queued, ended or expired; rebuilds and reason: why a merge was rebuilt after main moved, or why an attempt failed; ci_wait_started and ci_wait_ended: a landing's wait for GitHub CI on its merge copy, with commit, and reason on the end row saying how it ended; ci_covered: a merge-train ticket that landed on the GitHub pass of the ticket in by, behind it, on that ticket's commit). since is an ISO date or time (e.g. 2026-11-08T21:22:00Z); optional until (exclusive), format json (default) or csv, and limit (default ${MERGE_LINE_EXPORT_DEFAULT}, at most ${MERGE_LINE_EXPORT_MAX}). If the answer was cut at the limit it says so; ask again with since set to the last row's at to carry on (rows at that exact moment repeat, so drop them). ` +
-        `what: "check_jobs" exports the whole check line instead, by queue time: every check job (kind pre_review for agents' request_check, merge for the gate) with ticket_id, kind, scope, tree (the git tree hash it checked, BOS-3750), queued, started, finished, outcome, reused and ran_on ("company runner" or a check worker's name). A pass is reused only for the same tree, scope and command, so two jobs on one tree were the same code. Queue wait = started - queued; a job never started has started empty. A request_check answered by an earlier pass or by the ticket's job already in line is its own row with reused "passed" or "live" and no start or finish (its tree is empty). Since BOS-1923 a job that ran also has busy_at_start (slots busy on its machine when it started, itself not counted), ran ("quick" or "quick+full": whether the full check ran after the quick one) and steps ("name=seconds" pairs in order, kept 14 days), for passed and failed jobs alike. Carry on from the last row's queued. ` +
+        `what: "check_jobs" exports the whole check line instead, by queue time: every check job (kind pre_review for agents' request_check, merge for the gate) with ticket_id, kind, scope, tree (the git tree hash it checked, BOS-3750), queued, started, finished, outcome, reused and ran_on ("company runner" or a check worker's name). A pass is reused only for the same tree, scope and command, so two jobs on one tree were the same code. Queue wait = started - queued; a job never started has started empty. A request_check answered by an earlier pass or by the ticket's job already in line is its own row with reused "passed" or "live" and no start or finish (its tree is empty). Since BOS-1923 a job that ran also has busy_at_start (slots busy on its machine when it started, itself not counted), ran ("quick" or "quick+full": whether the full check ran after the quick one) and steps ("name=seconds" pairs in order, kept 14 days; a test step of a check run since BOS-4296 adds "/files=N", the test files it ran, and a related-test step skipped as too broad is "related_tests_(apps/server)=0/files=0/skipped"), for passed and failed jobs alike. Carry on from the last row's queued. ` +
         `what: "cards" exports the merge and check cards instead, by raise time: card_id, ticket_id, card ("merge" or "check"), raised, first_rung and rung (the alert ladder's first and current rung: scrum_master, ceo or owner; a card that went straight to the owner, by design or from before the CEO-first routing, says owner for both), to_owner (when it reached the owner's queue, empty if never), outcome (open, answered, withdrawn), answer, answered_by ("owner", the settling agent's name, or "withdrawn"), closed and minutes (raised to closed). Carry on from the last row's raised. ` +
-        `what: "supply_cards" (BOS-3957) exports the "Ready work running low" cards instead, by when the gap was first seen: card_id, company_id, raised, closed (when the gap was over), card_closed (when the card was answered or withdrawn, if either), outcome, demand_count, supply, in_review (tickets in Review at the time) and builders: each idle builder as "name = idleSince (own N in Review)", idleSince being their real wait start (their last run end), so idle time and own-work-in-Review are readable per builder. Carry on from the last row's raised.`,
+        `what: "supply_cards" (BOS-3957) exports the "Ready work running low" cards instead, by when the gap was first seen: card_id, company_id, raised, closed (when the gap was over), card_closed (when the card was answered or withdrawn, if either), outcome, demand_count, supply, in_review (tickets in Review at the time) and builders: each idle builder as "name = idleSince (own N in Review)", idleSince being their real wait start (their last run end), so idle time and own-work-in-Review are readable per builder. Carry on from the last row's raised. ` +
+        `what: "github_calls" (BOS-4245) exports the server's hourly GitHub call counts (kept 90 days), oldest hour first: hour, project_id, token_name (secret name only, never a value), kind (push, branch_delete, rerun, cancel, read), result (ok, refused, rate_limited) and count. Carry on from the last row's hour.`,
       inputSchema: {
         since: z.string().min(8).max(40),
         until: z.string().min(8).max(40).optional(),
         format: z.enum(["json", "csv"]).optional(),
         limit: z.number().int().min(1).max(MERGE_LINE_EXPORT_MAX).optional(),
-        what: z.enum(["merge_line", "check_jobs", "cards", "supply_cards"]).optional(),
+        what: z.enum(["merge_line", "check_jobs", "cards", "supply_cards", "github_calls"]).optional(),
       },
     },
     async ({ since, until, format, limit, what }) => {
@@ -259,6 +280,26 @@ export function registerMergeLineExport(server: Pick<McpServer, "registerTool">,
         const rows = found.slice(0, max).map(cardRow);
         const note = cut ? `Cut at ${max} rows; carry on with since=${rows[rows.length - 1]?.raised}.` : `${rows.length} rows.`;
         if (format === "csv") return text(csv(CARD_COLUMNS, rows, note));
+        return text(JSON.stringify({ note, rows }));
+      }
+      if (what === "github_calls") {
+        const found = await db
+          .select({
+            hour: githubCallCounts.hour,
+            projectId: githubCallCounts.projectId,
+            tokenName: githubCallCounts.tokenName,
+            kind: githubCallCounts.kind,
+            result: githubCallCounts.result,
+            count: githubCallCounts.count,
+          })
+          .from(githubCallCounts)
+          .where(and(eq(githubCallCounts.companyId, scope.companyId), gte(githubCallCounts.hour, from), to ? lt(githubCallCounts.hour, to) : undefined))
+          .orderBy(asc(githubCallCounts.hour), asc(githubCallCounts.projectId), asc(githubCallCounts.tokenName), asc(githubCallCounts.kind), asc(githubCallCounts.result))
+          .limit(max + 1);
+        const cut = found.length > max;
+        const rows = found.slice(0, max).map(githubCallRow);
+        const note = cut ? `Cut at ${max} rows; carry on with since=${rows[rows.length - 1]?.hour}.` : `${rows.length} rows.`;
+        if (format === "csv") return text(csv(GITHUB_CALL_COLUMNS, rows, note));
         return text(JSON.stringify({ note, rows }));
       }
       if (what === "supply_cards") {
