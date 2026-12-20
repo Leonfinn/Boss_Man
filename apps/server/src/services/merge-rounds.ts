@@ -126,8 +126,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   const githubRepoName = parsedGithubRepo ? `${parsedGithubRepo.owner}/${parsedGithubRepo.repo}` : null;
   const recordMainPush = async <R extends MergeResult | PushResult>(run: () => Promise<R>): Promise<R> => {
     if (githubRepoName) await deps.githubRateLimit?.wait(githubRepoName);
+    const exec = () => (githubRepoName && deps.githubWrites ? deps.githubWrites.runPush({ repo: githubRepoName, token: "GIT_TOKEN", kind: "push" }, run) : run());
     try {
-      const res = await run();
+      const res = await exec();
       if (gitHost === "github" && (res.status === "merged" || res.status === "pushed")) {
         await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN", kind: "push", result: "ok" })).catch(() => undefined);
       }
