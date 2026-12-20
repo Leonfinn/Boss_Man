@@ -122,4 +122,35 @@ describe("usePoll", () => {
     await settle();
     expect(fetchMock.mock.calls.length).toBe(1);
   });
+
+  it("an unchanged poll payload does not re-render the component (BOS-4121)", async () => {
+    let payload = { count: 1 };
+    const fetchMock = vi.fn(async () => json(payload));
+    vi.stubGlobal("fetch", fetchMock);
+    let renders = 0;
+    function Counter() {
+      renders++;
+      const p = usePoll((signal) => api<{ count: number }>("/api/same", { signal }), 1000, "same");
+      return <span>{p.data?.count ?? 0}</span>;
+    }
+
+    render(<Counter />);
+    await settle();
+    const afterFirst = renders;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Next two polls return identical JSON: no extra React re-renders.
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(renders).toBe(afterFirst);
+
+    // Once the payload changes, the component re-renders immediately.
+    payload = { count: 2 };
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+    expect(renders).toBe(afterFirst + 1);
+  });
 });
