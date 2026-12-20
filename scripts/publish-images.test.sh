@@ -255,7 +255,8 @@ done
 for wf in publish.yml release.yml; do
   grep -q 'use-docker-mirror.sh' ".github/workflows/$wf" || continue
   buildx=$(grep -c 'uses: docker/setup-buildx-action@v[0-9]' ".github/workflows/$wf")
-  daemon=$(grep -c 'use-docker-mirror.sh' ".github/workflows/$wf")
+  # A "paths:" list entry naming the script (release.yml starts the rehearsal when it changes) is not a step, so it is not counted.
+  daemon=$(grep -v '^ *- "' ".github/workflows/$wf" | grep -c 'use-docker-mirror.sh')
   inline=$(grep -c 'mirrors = \["mirror.gcr.io"\]' ".github/workflows/$wf")
   if [ "$buildx" != "$daemon" ] || [ "$buildx" != "$inline" ]; then
     fail "$wf must use the Docker Hub mirror for the daemon and the builder once per setup-buildx ($buildx boots, $daemon daemon steps, $inline builder configs)"
