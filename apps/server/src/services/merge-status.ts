@@ -12,6 +12,7 @@ import { ciBranchFor, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, par
 import { agents, checkResults, companies, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
 import { actionsRefusalKind, CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
 import { activeCiPause, pauseCiToken } from "./ci-token-pause.js";
+import { ciBudgetWaitWords } from "./github-write-limiter.js";
 import { clearMergeCards } from "./decisions.js";
 import { record } from "./activity.js";
 import { mergeLineApproved } from "./merge-line-conflicts.js";
@@ -111,6 +112,9 @@ export async function mergeState(this: ReviewSelf, ctx: ReviewCtx, ticketId: str
   // BOS-2119 (R43): waiting for another ticket's landing turn: the Merges tab's words, not a bare "merging".
   // BOS-2605 (F1): holderPhase's order, CI wait first. A landing whose check still holds a slot is "checking": GitHub runs
   // beside it, and the wait only counts once the check is over (the Merges tab's rule).
+  // BOS-4241: waiting for the hourly GitHub write budget before pushing the CI copy.
+  const budget = ctx.ciBudgetWaits?.get(ticketId);
+  if (budget) return `merge ${ciBudgetWaitWords(budget.nextSlotAt)}`;
   const ci = ctx.ciWaits.get(ticketId);
   if (ci && !(await holdsCheckSlot(ctx, ticketId))) return `merge ${ciPhaseWords(ci.since, (await endedMergeAt(ctx.db, [ticketId])).get(ticketId), ci.rides)}`;
   const turn = ctx.turnWaits.get(ticketId);
@@ -259,15 +263,16 @@ export async function ciWaitCount(this: ReviewSelf, ctx: ReviewCtx, refined = fa
 }
 
 /** Every merge this process has running, with its phase, for the merge queue screen (BOS-587). */
-export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketId: string; startedAt: string; startedBy: string; phase?: "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git"; ci?: { since: string; waiting: string[]; rides?: string }; turn?: TurnWait; pushingSince?: string }> {
-  const { landings, phases, ciWaits, turnWaits } = ctx;
+export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketId: string; startedAt: string; startedBy: string; phase?: "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git"; ci?: { since: string; waiting: string[]; rides?: string }; ciBudget?: { since: string; nextSlotAt: string }; turn?: TurnWait; pushingSince?: string }> {
+  const { landings, phases, ciWaits, ciBudgetWaits, turnWaits } = ctx;
   return [...landings.entries()].flatMap(([ticketId, l]) => {
     if (l.state !== "running") return [];
     const ci = ciWaits.get(ticketId);
+    const budget = ciBudgetWaits?.get(ticketId);
     const turn = turnWaits.get(ticketId);
     // BOS-2479: a push to main under way, the one merge state a runner swap waits for; the Merges tab shows it in Running now.
     const push = pushingSince(ctx, ticketId);
-    return [{ ticketId, startedAt: l.startedAt, startedBy: l.startedBy, phase: phases.get(ticketId) ?? ("checking" as const), ...(ci ? { ci: { since: new Date(ci.since).toISOString(), waiting: ci.waiting, ...(ci.rides ? { rides: ci.rides } : {}) } } : {}), ...(turn ? { turn } : {}), ...(push ? { pushingSince: push } : {}) }];
+    return [{ ticketId, startedAt: l.startedAt, startedBy: l.startedBy, phase: phases.get(ticketId) ?? ("checking" as const), ...(ci ? { ci: { since: new Date(ci.since).toISOString(), waiting: ci.waiting, ...(ci.rides ? { rides: ci.rides } : {}) } } : {}), ...(budget ? { ciBudget: { since: new Date(budget.since).toISOString(), nextSlotAt: new Date(budget.nextSlotAt).toISOString() } } : {}), ...(turn ? { turn } : {}), ...(push ? { pushingSince: push } : {}) }];
   });
 }
 
@@ -276,7 +281,9 @@ export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketI
  * building the merge copy or pushing ("merging" covers both: one phase marks the start of a landing and its push), waiting
  * for another ticket's turn, or "no merge running" when it has none on this server (it will start again, DR-026).
  */
-export function holderPhase(ctx: Pick<ReviewCtx, "landings" | "phases" | "ciWaits" | "turnWaits">, ticketId: string, checkEnd?: MergeCheckEnd): string {
+export function holderPhase(ctx: Pick<ReviewCtx, "landings" | "phases" | "ciWaits" | "turnWaits"> & Partial<Pick<ReviewCtx, "ciBudgetWaits">>, ticketId: string, checkEnd?: MergeCheckEnd): string {
+  const budget = ctx.ciBudgetWaits?.get(ticketId);
+  if (budget) return ciBudgetWaitWords(budget.nextSlotAt);
   const ci = ctx.ciWaits.get(ticketId);
   if (ci) return ciPhaseWords(ci.since, checkEnd, ci.rides);
   if (ctx.turnWaits.has(ticketId)) return "waiting for another ticket's landing turn";
@@ -681,6 +688,7 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
       const ciToken = await deps.gitCiToken?.(p.companyId).catch(() => undefined);
       const ciDelete = !!ciToken && ciToken !== target.token;
       if (ciDelete && (await activeCiPause(db, p.companyId).catch(() => null))) continue;
+      const deleteTokenName = ciDelete ? "GIT_CI_TOKEN" : "GIT_TOKEN";
       const deleteCfg = ciDelete ? { ...target.cfg, tokenName: "GIT_CI_TOKEN" } : target.cfg;
       const deleteToken = ciDelete ? ciToken! : target.token;
       for (const b of await deps.gitHosts.ciBranchRefs(target.cfg, target.token)) {
@@ -692,7 +700,7 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
         // whose name is not a ticket id, and only those branches cost the extra commit-date read.
         if (state === "keep") continue;
         if (state === "unknown" && Date.now() - (await deps.gitHosts.ciBranchCommittedAt(target.cfg, target.token, b.sha)) < maxAgeMs) continue;
-        const res = await deps.gitHosts.deleteCiBranch(deleteCfg, deleteToken, b.branch);
+        const res = await deps.gitHosts.deleteCiBranch(deleteCfg, deleteToken, b.branch, { tokenName: deleteTokenName, companyId: p.companyId, projectId: p.id });
         if (res.ok) {
           out.deleted.push(b.branch);
           continue;

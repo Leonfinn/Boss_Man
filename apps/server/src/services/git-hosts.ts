@@ -5,6 +5,7 @@
 // status checks, permissions) and 409 (conflicts, head out of date) with a message.
 import { strFromU8, unzipSync } from "fflate";
 import { apiBaseFor, parseRepoUrl, redactForModel, type GitHostKind } from "@boss-man/shared";
+import type { GithubWriteKind, GithubWriteLimiter, GithubWriteMeta } from "./github-write-limiter.js";
 import { classifyGithubHttpResult, RATE_LIMIT_TEXT, type GithubCallEvent, type GithubCallKind } from "./github-calls.js";
 import { parseGithubRateLimitUntil, type GithubRateLimitGate } from "./github-rate-limit.js";
 
@@ -285,13 +286,32 @@ export const MISSING_BRANCH_MS = 30 * 60_000;
 export const MISSING_CI_BRANCH_MS = 2 * 60_000;
 const MISSING_BRANCHES_MAX = 500;
 
-export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: GithubCallEvent) => Promise<void> | void; rateLimit?: GithubRateLimitGate; now?: () => Date } = {}) {
+export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: GithubCallEvent) => Promise<void> | void; writeLimiter?: GithubWriteLimiter; rateLimit?: GithubRateLimitGate; now?: () => Date } = {}) {
   const http = opts.fetch ?? fetch;
+  const writeLimiter = opts.writeLimiter;
   const now = opts.now ?? (() => new Date());
   // shortcut: branches the host answered "not found" for, with when to ask again; safe to lose on restart (the next poll asks once more), at most MISSING_BRANCHES_MAX entries.
   const missingBranches = new Map<string, number>();
 
   const repoOf = (cfg: GitHostConfig) => `${cfg.owner}/${cfg.repo}`;
+
+  /** BOS-4241: every GitHub write call (re-run, cancel, CI branch delete) runs through the one hourly limiter. */
+  function limitedWrite<T>(cfg: GitHostConfig, kind: GithubWriteKind, meta: GithubWriteMeta | undefined, fn: () => Promise<T>): Promise<T> {
+    if (cfg.kind !== "github" || !writeLimiter) return fn();
+    const cfgToken = cfg.tokenName === "GIT_CI_TOKEN" ? "GIT_CI_TOKEN" : "GIT_TOKEN";
+    return writeLimiter.run(
+      {
+        kind,
+        token: meta?.tokenName ?? cfgToken,
+        companyId: meta?.companyId ?? cfg.companyId,
+        projectId: meta?.projectId ?? (cfg.projectId ?? undefined),
+        cap: meta?.cap,
+        onWait: meta?.onWait,
+        signal: meta?.signal,
+      },
+      fn,
+    );
+  }
 
   const authHeaders = (cfg: GitHostConfig, token: string): Record<string, string> =>
     cfg.kind === "github"
@@ -543,16 +563,16 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
     },
 
     /** Ask GitHub to run a workflow run again (needs Actions: Write). False when it refuses, which the caller reports plainly. */
-    async rerunRun(cfg: GitHostConfig, token: string, runId: number): Promise<boolean> {
+    async rerunRun(cfg: GitHostConfig, token: string, runId: number, meta?: GithubWriteMeta): Promise<boolean> {
       if (cfg.kind !== "github") return false;
-      const res = await call(cfg, token, "POST", `/actions/runs/${runId}/rerun`, undefined, { kind: "rerun" }).catch(() => null);
+      const res = await limitedWrite(cfg, "rerun", meta, () => call(cfg, token, "POST", `/actions/runs/${runId}/rerun`, undefined, { kind: "rerun" })).catch(() => null);
       return !!res?.ok;
     },
 
     /** BOS-4238: the same re-run, with GitHub's status and own words kept (a refused account is not a missing permission). */
-    async rerunRunAnswer(cfg: GitHostConfig, token: string, runId: number): Promise<RerunAnswer> {
+    async rerunRunAnswer(cfg: GitHostConfig, token: string, runId: number, meta?: GithubWriteMeta): Promise<RerunAnswer> {
       if (cfg.kind !== "github") return { ok: false, why: "only GitHub can re-run a run" };
-      const res = await call(cfg, token, "POST", `/actions/runs/${runId}/rerun`, undefined, { kind: "rerun" }).catch((e: unknown) => ({ status: 0, ok: false, json: { message: String((e as Error)?.message ?? e) }, rateLimited: false, retryAt: undefined }));
+      const res = await limitedWrite(cfg, "rerun", meta, () => call(cfg, token, "POST", `/actions/runs/${runId}/rerun`, undefined, { kind: "rerun" })).catch((e: unknown) => ({ status: 0, ok: false, json: { message: String((e as Error)?.message ?? e) }, rateLimited: false, retryAt: undefined }));
       if (res.ok) return { ok: true };
       const said = saidOf(messageOf(res.json, res.status));
       return {
@@ -569,7 +589,7 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
      * (needs Actions: Read and write). `still`: runs left going, with `refused` saying why in GitHub's own words (status and
      * message) when a cancel was refused. A failed read of the runs counts as unknown (`still` null). GitHub only.
      */
-    async cancelRuns(cfg: GitHostConfig, token: string, sha: string): Promise<CancelAnswer> {
+    async cancelRuns(cfg: GitHostConfig, token: string, sha: string, meta?: GithubWriteMeta): Promise<CancelAnswer> {
       if (cfg.kind !== "github") return { cancelled: 0, still: null, refused: "only GitHub's runs can be cancelled" };
       const res = await call(cfg, token, "GET", `/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=100`, undefined, { okStatuses: [404] }).catch(() => null);
       const all = (res?.json && !Array.isArray(res.json) ? res.json.workflow_runs : null) as Array<Record<string, unknown>> | null;
@@ -588,7 +608,7 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
       let refusal: { status: number; said: string; rateLimited?: true; retryAt?: Date } | undefined;
       for (let i = 0; i < open.length; i++) {
         const r = open[i]!;
-        const c = await call(cfg, token, "POST", `/actions/runs/${Number(r.id)}/cancel`, undefined, { kind: "cancel", okStatuses: [409] }).catch((e: unknown) => ({ status: 0, ok: false, json: { message: String((e as Error)?.message ?? e) }, rateLimited: false, retryAt: undefined }));
+        const c = await limitedWrite(cfg, "cancel", meta, () => call(cfg, token, "POST", `/actions/runs/${Number(r.id)}/cancel`, undefined, { kind: "cancel", okStatuses: [409] })).catch((e: unknown) => ({ status: 0, ok: false, json: { message: String((e as Error)?.message ?? e) }, rateLimited: false, retryAt: undefined }));
         if (c.ok) cancelled++;
         // 409: GitHub can't cancel it because it has just finished, so nothing of it is left going.
         else if (c.status !== 409) {
@@ -637,9 +657,9 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
     },
 
     /** BOS-1749/BOS-4242: deletes one CI branch. Refuses any name outside bossman-ci/ so no other branch can ever be touched. Already gone counts as deleted. A refusal carries its status and own words so a suspended token can pause (BOS-4238). */
-    async deleteCiBranch(cfg: GitHostConfig, token: string, branch: string): Promise<DeleteCiBranchResult> {
+    async deleteCiBranch(cfg: GitHostConfig, token: string, branch: string, meta?: GithubWriteMeta): Promise<DeleteCiBranchResult> {
       if (cfg.kind !== "github" || !branch.startsWith(CI_BRANCH_PREFIX) || branch.includes("..") || branch.length <= CI_BRANCH_PREFIX.length) return { ok: false };
-      const res = await call(cfg, token, "DELETE", `/git/refs/heads/${branch.split("/").map(encodeURIComponent).join("/")}`, undefined, { kind: "branch_delete", okStatuses: [404, 422] });
+      const res = await limitedWrite(cfg, "branch_delete", meta, () => call(cfg, token, "DELETE", `/git/refs/heads/${branch.split("/").map(encodeURIComponent).join("/")}`, undefined, { kind: "branch_delete", okStatuses: [404, 422] }));
       if (res.ok || res.status === 404 || res.status === 422) return { ok: true };
       return { ok: false, refusal: { status: res.status, said: saidOf(messageOf(res.json, res.status)), ...(res.rateLimited ? { rateLimited: true } : {}) } };
     },
@@ -694,10 +714,10 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
      * answer (status and message), so a refusal says whether it was the token's permission or something else: on 21 Nov the
      * gate only said "can't", and nobody could tell which.
      */
-    async rerunFailedJobs(cfg: GitHostConfig, token: string, runId: number): Promise<RerunAnswer> {
+    async rerunFailedJobs(cfg: GitHostConfig, token: string, runId: number, meta?: GithubWriteMeta): Promise<RerunAnswer> {
       if (cfg.kind !== "github") return { ok: false, why: "only GitHub can re-run failed jobs" };
       if (!runId) return { ok: false, why: "GitHub named no workflow run to re-run" };
-      const res = await call(cfg, token, "POST", `/actions/runs/${runId}/rerun-failed-jobs`, undefined, { kind: "rerun" }).catch((e: unknown) => ({ status: 0, ok: false, json: { message: String((e as Error)?.message ?? e) }, rateLimited: false, retryAt: undefined }));
+      const res = await limitedWrite(cfg, "rerun", meta, () => call(cfg, token, "POST", `/actions/runs/${runId}/rerun-failed-jobs`, undefined, { kind: "rerun" })).catch((e: unknown) => ({ status: 0, ok: false, json: { message: String((e as Error)?.message ?? e) }, rateLimited: false, retryAt: undefined }));
       if (res.ok) return { ok: true };
       return {
         ok: false,

@@ -377,6 +377,8 @@ export const projects = pgTable("projects", {
   briefAuto: boolean("brief_auto").notNull().default(true),
   /** BOS-4243: whether Boss Man sends this project's work to GitHub for CI: "every_merge" (the default, as before), "before_release" (never at a merge or before review; the gate runs the full check instead) or "off". */
   githubCi: text("github_ci").notNull().default("every_merge"),
+  /** BOS-4241: hourly cap on GitHub writes (push, branch delete, re-run, cancel) per token; null uses the default (40). */
+  githubWritesPerHour: integer("github_writes_per_hour"),
   createdAt: createdAt(),
 });
 

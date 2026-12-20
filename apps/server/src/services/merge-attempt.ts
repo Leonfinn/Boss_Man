@@ -546,9 +546,9 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // merged ticket deleted its own at once, so five merges cost five separate delete requests (and the branch was gone for
   // any rebuild). Asking here would race the landing still marked "running" and the riders not yet closed, so the caller
   // (landVisible / startLanding) asks after the riders are updated and the marker is no longer "running"; the pass then runs
-  // as soon as its window opens (or is queued for the next minute sweep once the window does). Its deletes are recorded by
-  // git-hosts.deleteCiBranch (BOS-4245) from the project's target config. BOS-4325: when "Wait for GitHub CI before merging"
-  // (or the project's GitHub CI setting) is off, no delete pass is asked for.
+  // as soon as its window opens (or is queued for the next minute sweep once the window does). Its deletes go through the
+  // hourly write limiter and are recorded by git-hosts.deleteCiBranch (BOS-4241 & BOS-4245) from the project's target config.
+  // BOS-4325: when "Wait for GitHub CI before merging" (or the project's GitHub CI setting) is off, no delete pass is asked for.
   const askCiBranchPass = m.status === "merged" && ciParts.hasPushedCi() && (await ciParts.ciWantedNow(false));
   // BOS-690 (DR-037): the gate renumbered a clashing migration itself. One line, no wake, no card: nothing for anyone to do.
   if (m.status === "merged" && m.renamed?.length) {

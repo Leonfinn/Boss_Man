@@ -9,6 +9,7 @@ import { projects, runners as runnersTable } from "../db/schema.js";
 import type { PreflightContext } from "./ci-preflight.js";
 import { classifyGitPushError, type GithubCallsService } from "./github-calls.js";
 import { parseGitPushRateLimitUntil, type GithubRateLimitGate } from "./github-rate-limit.js";
+import { publishCiBranch, unpublishCiBranch, type CiMergeRequest, type GithubWriteLimiter } from "./github-write-limiter.js";
 import type { runnersService } from "./runners.js";
 
 export type PreflightContextDeps = {
@@ -25,6 +26,8 @@ export type PreflightContextDeps = {
   mergeWaitMs: number;
   /** BOS-4319: a push or branch delete waits while GitHub's rate-limit refusal for the repository is active, and a new refusal is recorded. */
   githubRateLimit?: Pick<GithubRateLimitGate, "wait" | "record">;
+  /** BOS-4241: every push and branch delete goes through the hourly GitHub write limiter (per token name). */
+  githubWrites?: GithubWriteLimiter;
   now?: () => Date;
 };
 
@@ -58,11 +61,13 @@ export function preflightContext(deps: PreflightContextDeps): (t: Ticket) => Pro
       }
     };
     const mainWorkflows = runners.can(runner.id, "ci-publish-main-workflows");
-    const merge = (phase: "prepare" | "publish" | "unpublish", extra: Record<string, unknown> = {}) =>
-      runners.request<MergeResult>(runner.id, (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId: t.id, target: p.defaultBranch, message: phase === "prepare" ? "GitHub CI before review" : phase === "publish" ? "publish for CI" : "unpublish", phase, ...extra }) as never, deps.mergeWaitMs);
+    const send = (build: (requestId: string) => CiMergeRequest) => runners.request<MergeResult>(runner.id, build as never, deps.mergeWaitMs);
+    // BOS-4241: prepare writes nothing to GitHub; publish and unpublish go through publishCiBranch/unpublishCiBranch (the hourly limiter).
+    const writeMeta = { token: pushTokenName, companyId: t.companyId, projectId: t.projectId } as const;
+    const where = { projectId: t.projectId, ticketId: t.id, target: p.defaultBranch };
     return {
       target: { cfg: { kind: "github" as const, apiBase: p.gitApiBase, owner: repo.owner, repo: repo.repo, companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN" }, token },
-      prepare: () => merge("prepare"),
+      prepare: () => send((requestId) => ({ type: "workspace.merge", requestId, ...where, message: "GitHub CI before review", phase: "prepare" })),
       publish: async (commit, needsMainWorkflows) => {
         // Read again at send time: the runner may have reconnected without the feature since the context was built.
         const canSwap = runners.can(runner.id, "ci-publish-main-workflows");
@@ -74,7 +79,7 @@ export function preflightContext(deps: PreflightContextDeps): (t: Ticket) => Pro
         // edit to a workflow never reaches GitHub before review. Only a runner that says so honours the field.
         await deps.githubRateLimit?.wait(repoName);
         try {
-          const res = await merge("publish", { commit, ...(scanList ? { scanList } : {}), ...(canSwap ? { mainWorkflows: true } : {}) });
+          const res = await publishCiBranch(deps.githubWrites, writeMeta, send, { ...where, commit, ...(scanList ? { scanList: scanList as string } : {}), ...(canSwap ? { mainWorkflows: true } : {}) });
           if (res.status === "published" && res.hasWorkflows) await count("push", "ok");
           return res;
         } catch (err) {
@@ -87,7 +92,7 @@ export function preflightContext(deps: PreflightContextDeps): (t: Ticket) => Pro
       unpublish: async () => {
         await deps.githubRateLimit?.wait(repoName).catch(() => undefined);
         try {
-          const res = await merge("unpublish");
+          const res = await unpublishCiBranch(deps.githubWrites, writeMeta, send, where);
           if (res.status === "unpublished") await count("branch_delete", "ok");
           return res;
         } catch (err) {

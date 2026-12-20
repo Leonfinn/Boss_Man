@@ -7,7 +7,8 @@ import { fullCheckAtGate, githubCiMode, githubCiNotUsedLine, ticketRef, usesGith
 import { agents, checkJobs, checkResults, companies, projects, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
-import { CI_PAUSED, CiPublishError, ciAfterGatePassMs, ciStops, publishAndWait as ciPublishAndWait, RERUN_REFUSED, timedOutJobs, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
+import { CI_PAUSED, CiPublishError, ciAfterGatePassMs, ciStops, createCiStop, publishAndWait as ciPublishAndWait, RERUN_REFUSED, timedOutJobs, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
+import { ciBudgetWaitWords, publishCiBranch } from "./github-write-limiter.js";
 import { describeCiWait, gaveUpReason, readCiWaitBudget, type CiWaitBudget } from "./ci-wait-budget.js";
 import { BASELINE_RUNS, CANT_RERUN_EXIT, describeSlow, FLAKE_RETRY_KIND, flakeDecision, gateRerunCommand, namedTestFiles, RETRIES_PER_WEEK, RETRY_WINDOW_MS, retryCounts, SLOW_RETRIES_PER_WEEK, SLOW_ROW_PREFIX, slowJobs, slowRetryCounts, TOUCHED_EXIT, type SlowEvidence, type SlowJob } from "./ci-flake.js";
 import type { CancelAnswer, CiRun, CiStatus } from "./git-hosts.js";
@@ -42,7 +43,7 @@ export const CI_GAVE_UP_KIND = "ci_gave_up";
 export const CI_GAVE_UP_WINDOW_MS = 3 * 60 * 60_000;
 
 export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) {
-  const { db, deps, gate, queue, scanListWarning, phases, ciWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, waitForCi, holdForWaits, holdForSharedFailure } = ctx;
+  const { db, deps, gate, queue, scanListWarning, phases, ciWaits, ciBudgetWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, waitForCi, holdForWaits, holdForSharedFailure } = ctx;
   const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
   // BOS-1070: with the owner's switch on, a GitHub project's merge also waits for GitHub CI on the exact merge commit.
   // The gate pushes that commit to bossman-ci/<ticket>, reads its Actions runs (BOS-1630), and merges only on green.
@@ -122,7 +123,8 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         await ensureCiIdentityCard(db, t.companyId, ciToken);
         // BOS-2345: with that token granted, the gate's Actions writes (the one flake retry, re-run, cancel) go out with it first.
         // BOS-4238: a refusal of that token as suspended, blocked or revoked is kept as a pause, and GIT_TOKEN never stands in for it.
-        if (ciToken) target = { ...target, actionsToken: ciToken, pause: ciPauseGate(db, t.companyId) };
+        // BOS-4241: carry companyId and projectId so Actions writes go through the per-project hourly write limiter.
+        target = { ...target, companyId: t.companyId, projectId: t.projectId, ...(ciToken ? { actionsToken: ciToken, pause: ciPauseGate(db, t.companyId) } : {}) };
         resolvedCi = target;
       }
     }
@@ -162,28 +164,59 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         timing,
         passedTrees: ciPassedTrees,
         // BOS-1664: the runner scans before this push with the owner's list too (a runner without "ci-publish-scan" drops the field).
+        // BOS-4241: pushes go through the one hourly GitHub write limiter; over the cap they wait and report "waiting for GitHub budget, next slot at HH:MM UTC".
         publish: async (commit) => {
           const scanList = await scanListWarning.forScan();
-          ciPushed = true;
-          const tokenName = target.actionsToken ? "GIT_CI_TOKEN" : "GIT_TOKEN";
+          const ciTokenName = target.actionsToken ? "GIT_CI_TOKEN" : "GIT_TOKEN";
           const repoName = target.cfg.kind === "github" ? `${target.cfg.owner}/${target.cfg.repo}` : null;
-          if (repoName) await deps.githubRateLimit?.wait(repoName);
+          let budgetAnnouncedAt: number | null = null;
+          if (repoName && deps.githubRateLimit) await whileActive(() => deps.githubRateLimit!.wait(repoName, { signal: stop.signal }));
           try {
-            const res = await ask<MergeResult>((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message: "publish for CI", phase: "publish", commit, ...(scanList ? { scanList } : {}) }), MERGE_WAIT_MS);
+            const res = await whileActive(() =>
+              publishCiBranch(
+                deps.githubWrites,
+                {
+                  token: ciTokenName,
+                  companyId: t.companyId,
+                  projectId: t.projectId,
+                  signal: stop.signal,
+                  onWait: (w) => {
+                    if (w) {
+                      const prev = ciBudgetWaits?.get(ticketId);
+                      ciBudgetWaits?.set(ticketId, { since: prev?.since ?? Date.now(), nextSlotAt: w.nextSlotAt });
+                      void touch().catch(() => undefined);
+                      if (budgetAnnouncedAt !== w.nextSlotAt) {
+                        budgetAnnouncedAt = w.nextSlotAt;
+                        void record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Merge gate: ${ciBudgetWaitWords(w.nextSlotAt)}. Nothing to do; Boss Man pushes for GitHub CI automatically when the slot opens.` }).catch(() => undefined);
+                      }
+                    } else {
+                      ciBudgetWaits?.delete(ticketId);
+                    }
+                  },
+                },
+                (build) => {
+                  ciPushed = true;
+                  return ask<MergeResult>(build, MERGE_WAIT_MS);
+                },
+                { projectId: t.projectId, ticketId, target: defaultBranch, commit, ...(scanList ? { scanList } : {}) },
+              ),
+            );
             if (res.status === "published" && res.hasWorkflows) {
-              await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "push", result: "ok" })).catch(() => undefined);
+              await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: ciTokenName, kind: "push", result: "ok" })).catch(() => undefined);
             }
             return res;
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             if (/couldn't push/i.test(msg)) {
               const result = classifyGitPushError(msg);
-              await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "push", result })).catch(() => undefined);
+              await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: ciTokenName, kind: "push", result })).catch(() => undefined);
               if (result === "rate_limited" && repoName) {
-                await deps.githubRateLimit?.record({ repo: repoName, companyId: t.companyId, projectId: t.projectId, tokenName, until: parseGitPushRateLimitUntil(msg), status: /\b429\b/.test(msg) ? 429 : 403, said: msg }).catch(() => undefined);
+                await deps.githubRateLimit?.record({ repo: repoName, companyId: t.companyId, projectId: t.projectId, tokenName: ciTokenName, until: parseGitPushRateLimitUntil(msg), status: /\b429\b/.test(msg) ? 429 : 403, said: msg }).catch(() => undefined);
               }
             }
             throw err;
+          } finally {
+            ciBudgetWaits?.delete(ticketId);
           }
         },
         announce: async (branch) => {
@@ -251,8 +284,8 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     if (deps.isLeader && !deps.isLeader()) return;
     const because = why ? ` (${why})` : "";
     const target = resolvedCi;
-    const cancel = (token: string, tokenName: "GIT_TOKEN" | "GIT_CI_TOKEN"): Promise<CancelAnswer> =>
-      deps.gitHosts!.cancelRuns({ ...target.cfg, tokenName }, token, commit).catch((err: Error) => ({ cancelled: 0, still: null, refused: err.message.slice(0, 200) }));
+    const cancel = (token: string, tokenName: "GIT_CI_TOKEN" | "GIT_TOKEN"): Promise<CancelAnswer> =>
+      deps.gitHosts!.cancelRuns({ ...target.cfg, tokenName }, token, commit, { tokenName, companyId: t.companyId, projectId: t.projectId }).catch((err: Error) => ({ cancelled: 0, still: null, refused: err.message.slice(0, 200) }));
     // BOS-2345: the second account's token first; GIT_TOKEN cancels what it left going. Cancelled counts add up.
     // BOS-4238: not when GitHub refused the second account as suspended, blocked or revoked: then nothing more is asked.
     const asked = await withActionsToken(target, cancel, (r) => r.still === 0, (r) => (r.status !== undefined || r.rateLimited ? { status: r.status, said: r.said ?? r.refused ?? "", ...(r.rateLimited ? { rateLimited: true } : {}) } : null));
@@ -743,7 +776,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   // to cost a push whose run was then thrown away. A stop meanwhile (the refresh, a failure, the ticket leaving) pushes nothing.
   const alongsideCi = async <O extends object>(prep: { commit: string; tree: string; targetSha: string }, own: (stop: CiStop) => Promise<O | null>, started?: { started: boolean }): Promise<O | Early | null> => {
     if (!(await ciNow())) return own({ stopped: false });
-    const ciStop: CiStop = { stopped: false };
+    const ciStop = createCiStop();
     const ownStop: CiStop = {
       stopped: false,
       get undecided() {
