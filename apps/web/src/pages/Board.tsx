@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { blockBucket, blockedHeading, boardLane, boardLaneBreakdown, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, boardLane, boardLaneBreakdown, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, REVIEW_STAGE_WORDS, reviewStageWords, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -744,7 +744,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           </span>
         )}
         {t.looksStuck && <span className="tag amber" title="The watchdog has handed this to the Scrum Master.">Looks stuck</span>}
-        {t.reviewStage === "checking" && <span className="tag">Being checked</span>}
+        {t.reviewStage === "checking" && <span className="tag" title={reviewStageWords("checking")}>Being checked</span>}
         {t.reviewStage === "held_before_review" && t.heldBeforeReview && (
           <span className="tag amber" title="Finished, and held before review: approved work in the merge queue changes the same files. Its reviews open after that merges.">
             Held · {t.heldBeforeReview}
@@ -1659,7 +1659,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
             return (
               <section className={`lane${mine ? " mine" : ""}${parked ? " parked" : ""}`} key={mine ? "your-review" : merging ? "merging" : held ? "held" : liveCheck ? "live-check" : parkedUntil ? "parked-until" : checking ? "being-checked" : col.id} id={mine ? "your-review" : undefined} aria-labelledby={mine ? "lane-your-review" : merging ? "lane-merging" : held ? "lane-held" : liveCheck ? "lane-live-check" : parkedUntil ? "lane-parked-until" : checking ? "lane-being-checked" : `lane-${col.id}`}>
                 {mine ? (
-                  <OwnerAsksLaneHead waiting={shown} decisionsOpen={decisionsOpen} />
+                  <OwnerAsksLaneHead waiting={shown} decisionsOpen={decisionsOpen} hint={REVIEW_STAGE_WORDS.waitingForYou ?? undefined} />
                 ) : merging ? (
                   <header className="lane-head">
                     <div className="lane-title">
@@ -1667,7 +1667,8 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                       <span className="mono">{shown.length}</span>
                     </div>
                     <span className="lane-hint">
-                      {hasCode ? <>Every reviewer approved. Boss Man checks and merges these itself. <a href={`#/merge-queue/${current?.companyId ?? ""}`}>See the merge queue</a></> : "Every reviewer approved."}
+                      {REVIEW_STAGE_WORDS.approvedMerging}{" "}
+                      {hasCode && <><a href={`#/merge-queue/${current?.companyId ?? ""}`}>See the merge queue</a></>}
                     </span>
                   </header>
                 ) : held ? (
@@ -1677,8 +1678,9 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                       <span className="mono">{shown.length}</span>
                     </div>
                     <span className="lane-hint">
+                      {REVIEW_STAGE_WORDS.passedHeld}{" "}
                       {tickets.every((t) => t.hold?.system)
-                        ? "Approved, but the merge waits on another ticket to be merged and live. Nothing is wrong: each one merges by itself afterwards."
+                        ? "Here the merge waits on another ticket to be merged and live. Nothing is wrong: each one merges by itself afterwards."
                         : "A reviewer passed these but is holding the merge on purpose. Nothing is wrong, and nobody is woken until the hold ends."}
                     </span>
                     {heldSummary(mergeLines.data) && <HeldBehindFixLine held={heldSummary(mergeLines.data)!} />}
@@ -1689,7 +1691,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                       <h2 id="lane-being-checked" tabIndex={-1}>Being checked</h2>
                       <span className="mono">{shown.length}</span>
                     </div>
-                    <span className="lane-hint">Handed in. Boss Man is running each quick check, and nobody is asked to review until it passes. If it fails, the task goes back to its agent. Nothing is stuck.</span>
+                    <span className="lane-hint" data-testid="lane-being-checked-words">{REVIEW_STAGE_WORDS.beingChecked} Nobody is asked to review until it passes, and if it fails the task goes back to its agent.</span>
                   </header>
                 ) : liveCheck ? (
                   <WatchLaneHead tickets={shown} />
@@ -1714,6 +1716,10 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                         <svg width="15" height="15" {...iconProps}>{PENCIL}</svg>
                       </button>
                     </div>
+                    {/* BOS-3742: the owner terms list explains the ticket stage word "In review" where the column first shows it. */}
+                    {!done && col.systemState === "review" && label(col) === "In review" && (
+                      <span className="lane-hint" data-testid="lane-review-words">{REVIEW_STAGE_WORDS.inReview}</span>
+                    )}
                     {/* BOS-3971: the plain In review lane names what sits in its sibling lanes, so its header never reads "Nothing to review" while review tickets exist. Left-side lanes point left, right-side lanes point right. */}
                     {isReviewBase && elsewhereParts.length > 0 && (
                       <span className="lane-hint" data-testid="lane-review-elsewhere">
