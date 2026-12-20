@@ -140,6 +140,13 @@ const antigravity = new Antigravity({
   root: path.join(dataDir, "antigravity"),
   emit: (reading) => connection.emit(reading),
   emitModels: (models) => connection.emit({ type: "runner.models", agentKind: "antigravity", models }),
+  // BOS-3995: agy is installed by the first Google sign-in, after hello. Send the tool-version list again so the
+  // server's label shows it without waiting for a runner restart.
+  onInstalled: (version) => {
+    void harnessVersions({ claudeAdapterVersion: claudePackAdapterVersion(), agyVersion: version })
+      .then((v) => connection.updateHarnessVersions(v))
+      .catch((err) => log(`couldn't re-send the tool versions after installing agy: ${String((err as Error)?.message ?? err).slice(0, 200)}`));
+  },
   log,
 });
 antigravity.clearRunDirs();
@@ -183,7 +190,7 @@ connection = new RunnerConnection({
   imageVersion: env.BOSSMAN_IMAGE_VERSION ?? null,
   imageCommit: /^[0-9a-f]{40}$/i.test(env.BOSSMAN_IMAGE_COMMIT ?? "") ? env.BOSSMAN_IMAGE_COMMIT : undefined,
   toolchain: await readToolchain(),
-  harnessVersions: await harnessVersions({ claudeAdapterVersion: claudePackAdapterVersion() }),
+  harnessVersions: await harnessVersions({ claudeAdapterVersion: claudePackAdapterVersion(), agyVersion: antigravity.version() }),
   log,
   onCommand: (command) => sessions.handle(command),
   pendingPermissions: () => sessions.pendingPermissions(),

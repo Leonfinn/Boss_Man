@@ -1,6 +1,6 @@
 {
-  "id": "7785a27a-43d4-4bfb-a97c-820c20c2b9dd",
-  "prevId": "d64537d1-25a7-494d-9b41-bca1f1850b9a",
+  "id": "b3a1c9d2-5e47-4f08-9a61-2c7d8e4f0a15",
+  "prevId": "2dac2bf7-6aa1-4509-848f-022ad40ee522",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -1685,6 +1685,13 @@
         },
         "queued_at": {
           "name": "queued_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "enqueued_at": {
+          "name": "enqueued_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true,
