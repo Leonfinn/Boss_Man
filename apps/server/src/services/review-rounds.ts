@@ -7,12 +7,12 @@ import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import { NEW_WORDS_REFUSAL, newWordsLine, newWordsProblem, touchesOwnerScreen } from "@boss-man/shared";
 import { OWNER_STEPS_MISSING, OWNER_STEPS_OK, OWNER_STEPS_WRONG, realUseWalkthrough, type OwnerStepFlag, REAL_USE_REFUSAL, NO_CODE_REAL_USE_REFUSAL, touchesInstallSurface, usabilityGated } from "@boss-man/shared";
 import { formatReviewComments, REVIEW_KINDS, riskOf, ruleFor, slotRef, type MigrationsResult, type ReviewComment, type ReviewSlot, type WorkspaceDiff } from "@boss-man/shared";
-import { agents, decisions, reviewRequests, runners, tickets } from "../db/schema.js";
+import { agents, decisions, reviewRequests, runners, ticketMessages, tickets } from "../db/schema.js";
 import { openHoldingCard } from "./ticket-links.js";
 import { serverIsGoLive } from "./go-live-wait.js";
 import { RunnerGone } from "./runners.js";
 import { effectivePolicy, otherReviewers } from "./review-policy.js";
-import { activeRows, decide, dropAnsweredReviewWakes, evaluate, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
+import { activeRows, decide, dropAnsweredReviewWakes, evaluate, hasInconsistentApprovedHeads, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
 import { REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, supersedeSignoffs, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
 import { derivedSignoff, openSignoffCard, priorSignoff, raiseSignoffCard, restoreNoReviewerCard, restoreSignoffCard, type SignoffCover } from "./signoff.js";
 import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, lessonsForCeo, normalizeLesson } from "./project-brief.js";
@@ -360,8 +360,6 @@ export async function approve(this: ReviewSelf, ctx: ReviewCtx, t: typeof ticket
   const ticketId = t.id;
   // A reviewer's hold (BOS-808): the pass stands but nothing lands, asks the owner or starts a check until it is released.
   if (await openHold(db, ticketId)) return { verdict: "approved" as const, outcome: "held" as const, delivered: "passed; the merge is held by a reviewer and goes on once the hold is released" };
-  await deps.loops.approved(ticketId, o.reviewer);
-  await lineEvent(db, t, { event: "approved", by: o.reviewer, reviewerAgentId: o.reviewerAgentId ?? null });
   // The head this round passed on (BOS-1173): a return to review on the same code keeps the round (keptRound).
   // The owner signs off a commit, not a ticket (DR-013). A runner that can't say the head never reuses a sign-off.
   let files: number | undefined;
@@ -371,25 +369,59 @@ export async function approve(this: ReviewSelf, ctx: ReviewCtx, t: typeof ticket
     await recordDiffFiles(db, ticketId, x);
     return x.head || null;
   }, () => null);
+  const needsOwnerSignoff = !!o.reviewerAgentId && ruleFor(await effectivePolicy(db, t), t.risk).ownerSignoff;
+  // BOS-4454: never ask the owner to sign off a round that passedHead() will reject as soon as they click "Approve and merge"
+  // (mixed heads, partially unstamped heads, or a branch head that moved with unreviewed changes after the approvals).
+  const keepPreSignoffBounce = async (text: string) => {
+    try {
+      await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId, author: "system", text });
+    } catch (err) {
+      console.warn(`bounce record for ticket ${ticketId} not kept: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  let reviewedHead: string | null = null;
+  if (needsOwnerSignoff) {
+    const rows = await latestRows(db, ticketId);
+    reviewedHead = await this.passedHead(t, rows).catch(() => null);
+    if (!reviewedHead && hasInconsistentApprovedHeads(rows)) {
+      const atHead = head ? ` (the branch is at ${head.slice(0, 8)})` : "";
+      await record(db, { companyId: t.companyId, ticketId, kind: "merge_failed", summary: `Not sent for owner sign-off: the round's approvals were on different commits or one had no commit recorded${atHead}, so no sign-off card was raised and the ticket went back to its assignee.` });
+      await keepPreSignoffBounce(`Boss Man sent this back before asking for owner sign-off: the round's approvals were on different commits (or one had no commit recorded)${atHead}. Check the work, then move the ticket back to review for a fresh round.`);
+      const delivered = await this.sendBack(ticketId, `The reviews were approved, but on different commits (or one has no commit recorded), so no owner sign-off card was raised and nothing was merged${head ? `: the branch is at ${head.slice(0, 8)}` : ""}. Check the work, then move the ticket back to review for a fresh round.`, "Boss Man", o.causedByRunId);
+      return { verdict: "approved" as const, outcome: "branch_changed" as const, delivered };
+    }
+    if (reviewedHead && head && head !== reviewedHead) {
+      const covered = (await this.signoffCovers(ticketId, reviewedHead, head).catch(() => null))?.covers === true;
+      if (!covered) {
+        await record(db, { companyId: t.companyId, ticketId, kind: "merge_failed", summary: `Not sent for owner sign-off: the round was approved on ${reviewedHead.slice(0, 8)}, but the branch is now at ${head.slice(0, 8)} with unreviewed changes. No sign-off card was raised and the ticket went back to its assignee.` });
+        await keepPreSignoffBounce(`Boss Man sent this back before asking for owner sign-off: the round was approved on ${reviewedHead.slice(0, 8)}, but the branch is now at ${head.slice(0, 8)} with unreviewed changes. Make sure the work is committed, then move the ticket back to review for a fresh round.`);
+        const delivered = await this.sendBack(ticketId, `The reviews were approved on ${reviewedHead.slice(0, 8)}, but the branch is now at ${head.slice(0, 8)}: a commit was made after the approval, so no owner sign-off card was raised and nothing was merged. Make sure the work is committed, then move the ticket back to review for a fresh round.`, "Boss Man", o.causedByRunId);
+        return { verdict: "approved" as const, outcome: "branch_changed" as const, delivered };
+      }
+    }
+  }
+  await deps.loops.approved(ticketId, o.reviewer);
+  await lineEvent(db, t, { event: "approved", by: o.reviewer, reviewerAgentId: o.reviewerAgentId ?? null });
   // BOS-1528: approvals are stamped by submit() with the head each reviewer approved; this read is for the sign-off card only.
   // Where the review policy says the owner signs off, an agent's approval asks them (R48).
-  if (o.reviewerAgentId && ruleFor(await effectivePolicy(db, t), t.risk).ownerSignoff) {
+  if (needsOwnerSignoff) {
+    const signoffHead = head ?? reviewedHead;
     // One open sign-off card per ticket: this round replaces any older one (BOS-446).
-    const prior = await priorSignoff(db, t, head);
+    const prior = await priorSignoff(db, t, signoffHead);
     // A standing sign-off on an earlier commit also counts when only clean main merges came in since (BOS-734).
-    if (!prior.reuse && head && prior.current && prior.current.head !== head && (await this.signoffCovers(ticketId, prior.current.head, head))?.covers) {
+    if (!prior.reuse && signoffHead && prior.current && prior.current.head !== signoffHead && (await this.signoffCovers(ticketId, prior.current.head, signoffHead))?.covers) {
       prior.reuse = prior.current;
-      await record(db, { companyId: t.companyId, agentId: o.reviewerAgentId, ticketId, kind: "signoff_carried", summary: `The owner's sign-off on ${prior.current.head.slice(0, 8)} still covers ${head.slice(0, 8)}: since then main was only merged in automatically, with no clashes and no new code from the ticket.` });
+      await record(db, { companyId: t.companyId, agentId: o.reviewerAgentId, ticketId, kind: "signoff_carried", summary: `The owner's sign-off on ${prior.current.head.slice(0, 8)} still covers ${signoffHead.slice(0, 8)}: since then main was only merged in automatically, with no clashes and no new code from the ticket.` });
     }
     if (prior.reuse) {
-      await record(db, { companyId: t.companyId, agentId: o.reviewerAgentId, ticketId, kind: "signoff_reused", summary: `The owner's sign-off from ${when(prior.reuse.at)} was reused: ${o.reviewer} approved the same commit ${head!.slice(0, 8)}, so it merges without asking again.` });
+      await record(db, { companyId: t.companyId, agentId: o.reviewerAgentId, ticketId, kind: "signoff_reused", summary: `The owner's sign-off from ${when(prior.reuse.at)} was reused: ${o.reviewer} approved the same commit ${signoffHead!.slice(0, 8)}, so it merges without asking again.` });
       return this.landApproved(ticketId, o);
     }
     // A real conflict with a branch ahead in the merge line doesn't hold the card (BOS-1411): it adds a line
     // saying a sign-off now will likely need signing again. A read-only probe; nothing is linked.
     const conflicts = await this.mergeLineClashes(ticketId);
     const conflictsBecause = conflicts.length ? conflictNote(conflicts) : undefined;
-    const id = await raiseSignoffCard(db, t, { reviewer: o.reviewer, reviewerAgentId: o.reviewerAgentId, head, earlier: prior.earlier, files, ...(conflictsBecause ? { conflictsBecause } : {}) });
+    const id = await raiseSignoffCard(db, t, { reviewer: o.reviewer, reviewerAgentId: o.reviewerAgentId!, head: signoffHead, earlier: prior.earlier, files, ...(conflictsBecause ? { conflictsBecause } : {}) });
     await lineEvent(db, t, { event: "hold_started", hold: "sign_off", decisionId: id ?? null });
     return { verdict: "approved" as const, outcome: "owner_review" as const, delivered: `the owner reviews ${riskOf(t.risk)}-risk work; decision ${id}` };
   }
@@ -694,8 +726,17 @@ export async function requireSignoff(this: ReviewSelf, ctx: ReviewCtx, t: typeof
     if (was.state === "signed_off" && was.head && was.head !== head) throw new ReviewError(409, `The owner signed off commit ${was.head.slice(0, 8)}, but the branch is now at ${head.slice(0, 8)}, so nothing was merged. Send it back for a new review and sign-off.`);
   }
   if (d.state === "waiting") {
+    // BOS-4454: never raise an owner sign-off card on a round passedHead will reject or for an unreviewed commit.
+    const rows = await latestRows(db, t.id);
+    if (hasInconsistentApprovedHeads(rows)) {
+      throw new ReviewError(409, "The reviews were approved on different commits (or one has no commit recorded), so no sign-off card was raised.");
+    }
+    const reviewed = await this.passedHead(t, rows).catch(() => null);
+    if (reviewed && head && reviewed !== head && !(await this.signoffCovers(t.id, reviewed, head).catch(() => null))?.covers) {
+      throw new ReviewError(409, `The reviews passed commit ${reviewed.slice(0, 8)}, but the branch is now at ${head.slice(0, 8)}, so no sign-off card was raised.`);
+    }
     // Raise its card if it went missing; either way the owner's answer is what starts the merge.
-    await restoreSignoffCard(db, t, "a merge was about to start without it", head || null, because);
+    await restoreSignoffCard(db, t, "a merge was about to start without it", head || reviewed || null, because);
     throw new SignoffPendingError();
   }
   if (d.state === "reviews_pending") {

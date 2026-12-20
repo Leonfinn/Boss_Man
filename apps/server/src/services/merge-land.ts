@@ -281,7 +281,11 @@ export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, r
       }
       if (r.outcome === "verify_failed") await failed("check_failed", r.detail);
       else if (r.outcome === "conflicts") await failed("conflict");
-      else if (r.outcome === "uncommitted" || r.outcome === "migration_journal") await failed("landing_refused", r.detail, r.outcome);
+      else if (r.outcome === "uncommitted" || r.outcome === "migration_journal" || r.outcome === "branch_changed" || r.outcome === "empty") {
+        const d = r.detail as { why?: unknown; pinned?: unknown } | undefined;
+        const note = r.outcome === "branch_changed" && (d?.why === "approved_heads_differ" || d?.pinned === "") ? "approved_heads_differ" : r.outcome;
+        await failed("landing_refused", r.detail, note);
+      }
       // A stuck check is a gate fault; the quiet stops (left review, handed over) carry a `note` and are not failures.
       else if (r.outcome === "check_stuck" && !(r.detail as { note?: unknown } | undefined)?.note) await failed("gate_fault", r.detail);
       // A lock wait is retried by itself and is no failure until it gives up; a main that moved is one each time.
