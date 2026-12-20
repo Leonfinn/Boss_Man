@@ -98,7 +98,9 @@ cmd_rehearse() {
   release_exists "$real" && had_release=1
   tag_exists "$real" && had_tag=1
   # Always clean up, also when the create fails halfway or the run is cancelled (the sweep above is the net for a kill).
-  cleanup() { if release_exists "$tag"; then gh release delete "$tag" --yes --cleanup-tag > /dev/null 2>&1 || true; fi; }
+  # The name is a global: the trap can run after this function has returned (a failed create under errexit), when a local is gone.
+  REHEARSAL_TAG="$tag"
+  cleanup() { if release_exists "$REHEARSAL_TAG"; then gh release delete "$REHEARSAL_TAG" --yes --cleanup-tag > /dev/null 2>&1 || true; fi; }
   trap cleanup EXIT
   # A DRAFT makes no git tag until it is published. It does take the same upload, notes, target commit and token rights as
   # the public release, which is where run #3 failed with a 403 (BOS-2601).

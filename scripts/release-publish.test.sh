@@ -10,6 +10,8 @@ mkdir -p "$S/bin" "$S/scripts" "$S/fake/releases" "$S/fake/tags" "$S/work"
 
 # The script under test, next to fake helpers it calls by its own folder.
 cp "$REPO_ROOT/scripts/release-publish.sh" "$S/scripts/release-publish.sh"
+# The real helpers it calls (BOS-4141 create-and-retry, BOS-4145 install-script rule), so the test covers the same path as the run.
+cp "$REPO_ROOT/scripts/release-create.sh" "$REPO_ROOT/scripts/retry-external.sh" "$REPO_ROOT/scripts/release-install-script.sh" "$S/scripts/"
 cat >"$S/scripts/release-notes.sh" <<'EOF'
 #!/usr/bin/env bash
 echo "notes for $RELEASE_VERSION since ${1:-none} at $2"
@@ -54,7 +56,8 @@ chmod +x "$S/bin/gh"
 export FAKE="$S/fake"
 base_env=(env -i PATH="$S/bin:$PATH" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man RUNNER_TEMP="$S/work" VERSION=0.1.0-beta.5
   RELEASE_SHA=7ca006ec00000000000000000000000000000000 RELEASE_PREV_SHA=1111111111111111111111111111111111111111
-  GITHUB_RUN_ID=555 GITHUB_RUN_ATTEMPT=1)
+  GITHUB_RUN_ID=555 GITHUB_RUN_ATTEMPT=1 GITHUB_EVENT_NAME=schedule RETRY_PAUSE=0
+  TMPDIR="$S/work")
 extra=() # extra fake settings for the next run, as NAME=value (env -i drops anything not passed here)
 run() { local mode="$1"; shift; (cd "$S/work" && "${base_env[@]}" "${extra[@]}" REHEARSAL="$mode" "$S/scripts/release-publish.sh" "$@"); }
 reset() { rm -f "$S/fake/releases/"* "$S/fake/tags/"* "$S/fake/log" "$S/work/"*; : > "$S/fake/log"; }
