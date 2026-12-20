@@ -120,6 +120,17 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 3cff2aa76d31a124fc43a0f6b9e93f3bcc2bdf35 -->
 
+## 20 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Website: a new **Known issues** page lists the known problems in the beta and what to do about each. It is linked from the footer of every page and from the install guide, and it is checked again at each release.
+- Permission cards: you no longer get a card when an agent runs a short script typed straight into a command, such as a reviewer's browser check. Boss Man refuses it at once and tells the agent to save the script in its scratch folder and run it from there, which needs no card. A typed-in script that deletes files, pushes code or reads secrets still comes to you as before. The **Rules** page lists this rule.
+- Settings → Money and access → Funding: the Ollama card now prices cached tokens the way Ollama bills them. When runs in the week shown came through an OpenCode version that counts only the last model call of each run, the card says its tokens and cost for those runs read low.
+- GitHub: Boss Man now limits how many changes it makes on GitHub with the merge gate token each hour (pushes, branch deletes, re-runs and cancels). The limit is 40 an hour per token, and you can change it per project under **Projects** → **Edit settings** → **GitHub writes per hour (CI token)**. A change over the limit waits for the next hour instead of failing, and the **Merges** tab says when a merge is waiting for it. Settings → Server and runner → **Updates** → **Server health** shows the last 24 hours' GitHub writes for each token.
+- Second GitHub account: the install guide, the setup card and the help for **Merge gate token (second account)** on Settings → Secrets now also cover an email address you read, two-factor sign-in, a passkey, saving the recovery codes, and choosing how long the token lasts (90 days, or no expiry). The steps on GitHub's own screens are marked "not yet confirmed".
+- Sign-off cards: a card asking you to approve changes to protected files now lists only files the ticket itself changed. Files that came in from the main branch no longer appear on it or raise the ticket's risk.
+
 ## 19 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).

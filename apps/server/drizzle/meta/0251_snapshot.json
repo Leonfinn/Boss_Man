@@ -1,5 +1,5 @@
 {
-  "id": "93d29903-be21-48a0-b490-98515350228e",
+  "id": "2dac2bf7-6aa1-4509-848f-022ad40ee522",
   "prevId": "d64537d1-25a7-494d-9b41-bca1f1850b9a",
   "version": "7",
   "dialect": "postgresql",
@@ -1685,6 +1685,13 @@
         },
         "queued_at": {
           "name": "queued_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "enqueued_at": {
+          "name": "enqueued_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true,
@@ -13397,12 +13404,6 @@
         },
         "check_hold_at": {
           "name": "check_hold_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "review_held_at": {
-          "name": "review_held_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
