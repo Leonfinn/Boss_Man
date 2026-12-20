@@ -7,7 +7,7 @@
 // the runner's daemon moves that tag on the project's remote to the commit the deploy was asked
 // for, with the merge token. No agent ever names the tag, the refspec or the commit pushed.
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, sql } from "drizzle-orm";
-import { DEPLOY_REF, deployTagNameProblem, findCredential, riskOf, stagingFirst, ticketRef, type ResolveResult, type RUNNER_FEATURES, type RunnerCommand, type TagResult } from "@boss-man/shared";
+import { DEPLOY_REF, deployTagNameProblem, findCredential, parseRepoUrl, riskOf, stagingFirst, ticketRef, type ResolveResult, type RUNNER_FEATURES, type RunnerCommand, type TagResult } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, decisions, deploys, deployTargets, projects, runners as runnersTable, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -126,6 +126,8 @@ export function deploysService(
     log?: (message: string) => void;
     /** The host deployer's staging lane (BOS-1472). Without it a staging target can be listed but not used. */
     staging?: StagingLane;
+    /** BOS-4318: paces GitHub tag pushes through the per-repository 4-pushes-per-minute limiter. */
+    runGithubPush?: <T>(repo: string, fn: () => Promise<T>) => Promise<T>;
     /** Test hooks: how long the tag job waits for an offline runner before the CEO alert, and before giving up. */
     tagRunnerAlertMs?: number;
     tagRunnerGiveUpMs?: number;
@@ -309,7 +311,10 @@ export function deploysService(
       }
       if (!hub.can(runnerId, "deploy-tag")) return finishTag(d, t, { result: "failed", error: UPDATE_RUNNER });
       try {
-        const r = await hub.request<TagResult>(runnerId, (requestId) => ({ type: "workspace.tag", requestId, projectId: p.id, repoUrl: p.repoUrl!, name: d.tagName!, commit: d.commit!, baseRef: p.defaultBranch }), TAG_TIMEOUT_MS);
+        const parsed = p.gitHost === "github" && p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
+        const repoName = parsed ? `${parsed.owner}/${parsed.repo}` : null;
+        const sendTag = () => hub.request<TagResult>(runnerId, (requestId) => ({ type: "workspace.tag", requestId, projectId: p.id, repoUrl: p.repoUrl!, name: d.tagName!, commit: d.commit!, baseRef: p.defaultBranch }), TAG_TIMEOUT_MS);
+        const r = repoName && deps.runGithubPush ? await deps.runGithubPush(repoName, sendTag) : await sendTag();
         return finishTag(d, t, { result: r.result === "refused" ? "failed" : r.result, from: r.from, to: r.to, error: r.error });
       } catch (err) {
         // The runner went away mid-request: wait for it and ask again. Any other error is the answer.

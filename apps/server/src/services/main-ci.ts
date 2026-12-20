@@ -3,11 +3,11 @@
 // that ticket instead of opening another, and says so on it when main is green again. It is generic: it reads
 // whatever workflows the repo has. It is quiet where it cannot work (no GitHub repo, no token that can read runs,
 // no CI): the reason is kept as a status line the Settings page shows, and no ticket or card is sent.
-import { and, eq, isNull, ne } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne } from "drizzle-orm";
 import { redactForModel, type GitHostKind } from "@boss-man/shared";
 import { parseRepoUrl } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, projects, settings, ticketMessages, tickets } from "../db/schema.js";
+import { agents, decisions, projects, settings, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { wakeWatchers } from "./watch-triggers.js";
 import { tellOnce } from "./tell-once.js";
@@ -82,6 +82,58 @@ export type ReadGap = { afterId: number; beforeId: number; at: string };
  * is read when it finishes, whatever finished before it. `seen` is the old single mark per workflow, read once to
  * carry the record over.
  */
+/** The newest finished Publish images run on main, kept so Release cards see a recent Publish failure before raising (BOS-4159). */
+export type LatestPublishRun = {
+  runId: number;
+  runNumber?: number;
+  conclusion: string | null;
+  createdAt: string;
+  headSha: string;
+  url: string;
+  failedSteps: Array<{ job: string; step: string }>;
+};
+
+export type PublishFailureNotice = {
+  projectId: string;
+  project: string;
+  runId: number;
+  runNumber?: number;
+  conclusion: string;
+  createdAt: string;
+  headSha: string;
+  url: string;
+  failedSteps: Array<{ job: string; step: string }>;
+};
+
+/** BOS-4159: Release and Publish images workflows route to the Release Manager (else CEO), never main's newest merger. */
+export function isReleaseWorkflow(name: string, path?: string): boolean {
+  const n = name.trim().toLowerCase();
+  const p = (path ?? "").trim().toLowerCase();
+  return n === "release" || p === "release.yml" || p.endsWith("/release.yml");
+}
+
+export function isPublishWorkflow(name: string, path?: string): boolean {
+  const n = name.trim().toLowerCase();
+  const p = (path ?? "").trim().toLowerCase();
+  return n === "publish images" || p === "publish.yml" || p.endsWith("/publish.yml");
+}
+
+export const isReleaseOrPublishWorkflow = (name: string, path?: string): boolean => isReleaseWorkflow(name, path) || isPublishWorkflow(name, path);
+
+const RELEASE_CARD_RE = /actions\/workflows\/release\.yml|\brelease\.yml\b|\bactions\s*(?:→|->|>)\s*release\b|\b(?:start|run|press|re-run|rerun|re-press|repress)\s+(?:the\s+)?release\b|\brelease\s*(?:→|->|>)\s*run workflow\b/i;
+
+/** Whether an owner decision card asks the owner to start or re-run the Release workflow (BOS-4159). */
+export function isReleasePressCard(question: string, steps?: string[]): boolean {
+  return RELEASE_CARD_RE.test([question, ...(steps ?? [])].join("\n"));
+}
+
+const VERSION_IN_TEXT_RE = /(?:^|[\s(/"'])v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)(?=$|[\s)/"',;:])/;
+
+function versionFromText(text: string): string | null {
+  const m = VERSION_IN_TEXT_RE.exec(text);
+  return m ? m[1]! : null;
+}
+
 type ProjectState = {
   status: MainCiStatus & { at: string };
   seen?: Record<string, string>;
@@ -93,7 +145,63 @@ type ProjectState = {
   /** BOS-3969: open non-code hiccup tickets (refused/capped re-runs, or non-push startup_failure), kept apart from R40's `open`. */
   hiccups?: Record<string, { ticketId: string; workflow: string; runs: string[] }>;
   gaps?: ReadGap[];
+  /** BOS-4159: newest finished Publish images run on main, read before a Release card is raised. */
+  latestPublish?: LatestPublishRun;
+  /** BOS-4159: open ticket on the release owner's queue collecting cancelled Release runs when no press ticket is open. */
+  cancelledReleaseTicketId?: string;
 };
+
+/** The newest failed Publish images run on main for this company (or one project), or null if green/unknown (BOS-4159). */
+export async function latestPublishFailure(db: Db, companyId: string, projectId?: string | null): Promise<PublishFailureNotice | null> {
+  const projRows = projectId
+    ? await db.select({ id: projects.id, name: projects.name }).from(projects).where(and(eq(projects.id, projectId), eq(projects.companyId, companyId)))
+    : await db.select({ id: projects.id, name: projects.name }).from(projects).where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt)));
+  for (const p of projRows) {
+    const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, STATE_KEY(p.id)));
+    const s = row?.value as ProjectState | undefined;
+    if (!s) continue;
+    if (s.latestPublish) {
+      if (BAD.has(String(s.latestPublish.conclusion))) {
+        return {
+          projectId: p.id,
+          project: p.name,
+          runId: s.latestPublish.runId,
+          ...(s.latestPublish.runNumber ? { runNumber: s.latestPublish.runNumber } : {}),
+          conclusion: String(s.latestPublish.conclusion),
+          createdAt: s.latestPublish.createdAt,
+          headSha: s.latestPublish.headSha,
+          url: s.latestPublish.url,
+          failedSteps: s.latestPublish.failedSteps,
+        };
+      }
+      continue;
+    }
+    const openPub = Object.values(s.open ?? {}).filter((o) => isPublishWorkflow(o.workflow));
+    if (openPub.length) {
+      const first = openPub[0]!;
+      return {
+        projectId: p.id,
+        project: p.name,
+        runId: 0,
+        conclusion: "failure",
+        createdAt: s.status.at,
+        headSha: first.mainAt ?? "",
+        url: first.runs[first.runs.length - 1] ?? "",
+        failedSteps: openPub.map((o) => ({ job: o.job ?? "(job)", step: o.step ?? "(step)" })),
+      };
+    }
+  }
+  return null;
+}
+
+/** Plain-English summary of a failed newest Publish images run, shown before a Release card is raised (BOS-4159). */
+export function formatPublishFailureWarning(pub: PublishFailureNotice): string {
+  const steps = pub.failedSteps.length ? pub.failedSteps.map((s) => `${s.job} → ${s.step}`).join("; ") : "an unknown step";
+  const num = pub.runNumber ? ` #${pub.runNumber}` : "";
+  const when = pub.createdAt ? ` at ${pub.createdAt}` : "";
+  const link = pub.url ? ` (${pub.url})` : "";
+  return `The newest Publish images run${num} on main failed${when} at ${steps}${link}.`;
+}
 
 /** The project's open main-CI failures (R40), keyed by failing step. A settings read only. */
 export async function mainCiFailures(db: Db, projectId: string): Promise<OpenFailure[]> {
@@ -252,19 +360,123 @@ export function mainCiService(
         continue;
       }
       const steps = job.steps.filter((s) => BAD.has(String(s.conclusion)));
-      const log = await readFailureLog(cfg, job.id, () => deps.gitHosts.jobLog(cfg, token, job.id));
-      let lines = log.lines;
-      if (!log.readable) {
-        // The shared reader says why the log is out of reach; the check-run annotations may still carry error lines.
-        annotations ??= await deps.gitHosts.commitAnnotations(cfg, token, run.headSha).catch(() => []);
-        const fromAnnotations = (annotations.find((a) => a.name === job.name)?.lines ?? []).slice(0, MAX_LINES).map((l) => redactForModel(l.slice(0, MAX_LINE)));
-        if (fromAnnotations.length) lines = fromAnnotations;
-      }
+      // BOS-4159: read the job log once per failed job, then isolate each failing step's own lines so earlier
+      // passing steps and post-job cleanup lines are not quoted as the error.
+      let rawLog: string | null = null;
+      let rawErr: unknown = null;
+      let logFetched = false;
+      const fetchRaw = async () => {
+        if (!logFetched) {
+          logFetched = true;
+          try {
+            rawLog = await deps.gitHosts.jobLog(cfg, token, job.id);
+          } catch (e) {
+            rawErr = e;
+          }
+        }
+        if (rawErr) throw rawErr;
+        return rawLog ?? "";
+      };
       // A job that failed without a failing step (cancelled setup, runner lost) is one failure of its own.
-      for (const step of steps.length ? steps.map((s) => s.name) : ["(job failed before any step)"])
-        out.push({ key: keyOf(run.name, job.name, step), workflow: run.name, job: job.name, step, jobUrl: job.url || run.url, lines });
+      const failingSteps = steps.length ? steps : [{ number: 0, name: "(job failed before any step)", status: "completed", conclusion: "failure" as string | null }];
+      for (const step of failingSteps) {
+        const log = await readFailureLog(cfg, job.id, fetchRaw, steps.length ? step : undefined);
+        let lines = log.lines;
+        if (!log.readable) {
+          // The shared reader says why the log is out of reach; the check-run annotations may still carry error lines.
+          annotations ??= await deps.gitHosts.commitAnnotations(cfg, token, run.headSha).catch(() => []);
+          const fromAnnotations = (annotations.find((a) => a.name === job.name)?.lines ?? []).slice(0, MAX_LINES).map((l) => redactForModel(l.slice(0, MAX_LINE)));
+          if (fromAnnotations.length) lines = fromAnnotations;
+        }
+        out.push({ key: keyOf(run.name, job.name, step.name), workflow: run.name, job: job.name, step: step.name, jobUrl: job.url || run.url, lines });
+      }
     }
     return out;
+  }
+
+  /** The company's live Release Manager, or the CEO when the company has none (BOS-4159). */
+  async function releaseOwner(companyId: string): Promise<{ agentId: string | null; name: string | null; isReleaseManager: boolean }> {
+    const rm = await findReleaseManager(db, companyId);
+    if (rm) return { agentId: rm.id, name: rm.name, isReleaseManager: true };
+    const [ceo] = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+    return { agentId: ceo?.id ?? null, name: ceo?.name ?? null, isReleaseManager: false };
+  }
+
+  /** Open tickets currently blocked on an open owner card for a Release press (BOS-4159). */
+  async function releasePressWaiters(companyId: string): Promise<Array<{ id: string; companyId: string; assigneeAgentId: string | null; version: string | null }>> {
+    const openCards = await db
+      .select({ id: decisions.id, question: decisions.question, context: decisions.context })
+      .from(decisions)
+      .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open")));
+    const releaseCards = openCards.filter((c) => {
+      const ctx = (c.context ?? {}) as { steps?: string[]; handSteps?: string[] };
+      return isReleasePressCard(c.question, [...(ctx.steps ?? []), ...(ctx.handSteps ?? [])]);
+    });
+    if (!releaseCards.length) return [];
+    const cardIds = releaseCards.map((c) => c.id);
+    const cardById = new Map(releaseCards.map((c) => [c.id, c]));
+    const versionOfCard = (c: { question: string; context: unknown }) => {
+      const ctx = (c.context ?? {}) as { steps?: string[]; handSteps?: string[] };
+      return versionFromText([c.question, ...(ctx.steps ?? []), ...(ctx.handSteps ?? [])].join("\n"));
+    };
+    const depsRows = await db
+      .select({ ticketId: ticketDependencies.blockedTicketId, decisionId: ticketDependencies.blockerDecisionId })
+      .from(ticketDependencies)
+      .where(inArray(ticketDependencies.blockerDecisionId, cardIds));
+    const ticketVersion = new Map<string, string | null>();
+    for (const d of depsRows) {
+      const card = d.decisionId ? cardById.get(d.decisionId) : undefined;
+      if (!ticketVersion.has(d.ticketId)) ticketVersion.set(d.ticketId, card ? versionOfCard(card) : null);
+    }
+    for (const c of releaseCards) {
+      const ctx = (c.context ?? {}) as { ticketId?: string; alsoBlockedTicketIds?: string[] };
+      const v = versionOfCard(c);
+      for (const tid of [ctx.ticketId, ...(ctx.alsoBlockedTicketIds ?? [])]) {
+        if (tid && !ticketVersion.has(tid)) ticketVersion.set(tid, v);
+      }
+    }
+    const ids = [...ticketVersion.keys()];
+    if (!ids.length) return [];
+    const openTickets = await db
+      .select({ id: tickets.id, companyId: tickets.companyId, assigneeAgentId: tickets.assigneeAgentId })
+      .from(tickets)
+      .where(and(eq(tickets.companyId, companyId), inArray(tickets.id, ids), ne(tickets.systemState, "done")));
+    return openTickets.map((t) => ({ ...t, version: ticketVersion.get(t.id) ?? null }));
+  }
+
+  /** Record one line for a cancelled Release run on the waiting press ticket or the release owner's queue (BOS-4159). */
+  async function recordCancelledRelease(
+    p: { id: string; companyId: string; name: string; defaultBranch: string },
+    state: ProjectState,
+    run: WorkflowRun,
+  ) {
+    const waiters = await releasePressWaiters(p.companyId);
+    const version = versionFromText(run.displayTitle ?? "") ?? waiters.find((w) => w.version)?.version ?? null;
+    const runLabel = run.runNumber ? `run #${run.runNumber}` : `run ${run.id}`;
+    const parts = [run.createdAt, ...(version ? [`version ${version}`] : []), ...(run.headSha ? [`commit ${run.headSha.slice(0, 8)}`] : [])];
+    const line = `Cancelled Release ${runLabel} (${parts.join(", ")}): ${run.url}`;
+    if (waiters.length) {
+      for (const wt of waiters) await say(wt.companyId, wt.id, line);
+      return;
+    }
+    const openRelease = Object.values(state.open).find((o) => isReleaseWorkflow(o.workflow));
+    if (openRelease && (await ticketOpen(openRelease.ticketId))) {
+      await say(p.companyId, openRelease.ticketId, line);
+      return;
+    }
+    if (state.cancelledReleaseTicketId && (await ticketOpen(state.cancelledReleaseTicketId))) {
+      await say(p.companyId, state.cancelledReleaseTicketId, line);
+      return;
+    }
+    const ro = await releaseOwner(p.companyId);
+    const t = await deps.createTicket(p.id, {
+      title: `Cancelled Release runs`,
+      body: `${line}\n\nBoss Man records cancelled Release runs here so none are lost.`,
+      assigneeAgentId: ro.agentId,
+      risk: "medium",
+      state: "ready",
+    });
+    state.cancelledReleaseTicketId = t.id;
   }
 
   /** The ticket whose merge produced `sha`: its assignee takes the failure; otherwise the CEO. */
@@ -394,7 +606,13 @@ export function mainCiService(
       }
       return;
     }
-    const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, p.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+    const owner = isReleaseOrPublishWorkflow(workflow, run.path)
+      ? await releaseOwner(p.companyId)
+      : await db
+          .select({ id: agents.id, name: agents.name })
+          .from(agents)
+          .where(and(eq(agents.companyId, p.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)))
+          .then((r) => ({ agentId: r[0]?.id ?? null, name: r[0]?.name ?? null, isReleaseManager: false }));
     const isStartup = run.conclusion === "startup_failure";
     const title = (isStartup
       ? `Main's CI couldn't start: ${workflow} (startup_failure)`
@@ -415,17 +633,17 @@ export function mainCiService(
       "",
       "Boss Man opens one ticket per workflow hiccup and says here when main is green again.",
     ].join("\n");
-    const t = await deps.createTicket(p.id, { title, body, assigneeAgentId: ceo?.id ?? null, urgent: isStartup, risk: "medium", state: "ready" });
+    const t = await deps.createTicket(p.id, { title, body, assigneeAgentId: owner.agentId, urgent: isStartup, risk: "medium", state: "ready" });
     hiccups[hKey] = { ticketId: t.id, workflow, runs: [run.url] };
     await writeState(p.id, state);
-    if (ceo?.id && deps.notify) {
-      await tellOnce(`main CI hiccup ticket ${t.id}`, () => deps.notify!(ceo.id, { ticketId: t.id, reason: "main CI hiccup", note: `${title}: ${reason}`, priority: isStartup ? 2 : 1 }), deps.log);
+    if (owner.agentId && deps.notify) {
+      await tellOnce(`main CI hiccup ticket ${t.id}`, () => deps.notify!(owner.agentId!, { ticketId: t.id, reason: "main CI hiccup", note: `${title}: ${reason}`, priority: isStartup ? 2 : 1 }), deps.log);
     }
   }
 
   async function watchProject(p: { id: string; companyId: string; name: string; repoUrl: string | null; gitHost: string | null; gitApiBase: string | null; defaultBranch: string }) {
     const prev: ProjectState = (await readState(p.id)) ?? { status: { state: "green" as const, detail: "", at: "" }, open: {} };
-    const state: ProjectState = { status: prev.status, open: { ...prev.open }, judged: { ...prev.judged }, reruns: { ...prev.reruns }, hiccups: { ...prev.hiccups }, gaps: [...(prev.gaps ?? [])], ...(prev.low !== undefined ? { low: prev.low } : {}), ...(prev.seen ? { seen: prev.seen } : {}) };
+    const state: ProjectState = { status: prev.status, open: { ...prev.open }, judged: { ...prev.judged }, reruns: { ...prev.reruns }, hiccups: { ...prev.hiccups }, gaps: [...(prev.gaps ?? [])], ...(prev.low !== undefined ? { low: prev.low } : {}), ...(prev.seen ? { seen: prev.seen } : {}), ...(prev.latestPublish ? { latestPublish: prev.latestPublish } : {}), ...(prev.cancelledReleaseTicketId ? { cancelledReleaseTicketId: prev.cancelledReleaseTicketId } : {}) };
     const stamp = now().toISOString();
     const setStatus = (s: MainCiStatus) => (state.status = { ...s, at: stamp });
     const addr = p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
@@ -438,7 +656,7 @@ export function mainCiService(
       setStatus({ state: "no_token", detail: "No git token is set for this company, so main's GitHub CI can't be read." });
       return writeState(p.id, state);
     }
-    const cfg: GitHostConfig = { kind: p.gitHost as GitHostKind, apiBase: p.gitApiBase, owner: addr.owner, repo: addr.repo };
+    const cfg: GitHostConfig = { kind: p.gitHost as GitHostKind, apiBase: p.gitApiBase, owner: addr.owner, repo: addr.repo, companyId: p.companyId, projectId: p.id, tokenName: "GIT_TOKEN" };
     // The old single mark per workflow (before BOS-2468), carried over once: the lowest of them is the new mark.
     const oldSeen = state.low === undefined && state.seen ? Object.entries(state.seen).map(([w, k]) => ({ workflow: w, id: Number(k.split(":")[0]) })).filter((s) => s.id > 0) : [];
     if (oldSeen.length) state.low = Math.min(...oldSeen.map((s) => s.id));
@@ -520,6 +738,7 @@ export function mainCiService(
     for (const [workflow, newest] of latest) {
       let newestFailed = BAD.has(String(newest.conclusion)) || Object.values(state.open).some((o) => o.workflow === workflow && o.runs.includes(newest.url));
       if (newestFailed) failing++;
+      let newestFound: Failure[] | null = null;
       // Every finished run not judged yet, in the order they finished: a newer run that finished first (green,
       // cancelled or skipped) must not hide an older red one (BOS-1703, BOS-2468). A re-run (a new attempt) of a run
       // still on the pages is read again.
@@ -555,7 +774,13 @@ export function mainCiService(
           const canAutoRerun = AUTO_RERUN_EVENTS.has(run.event);
           const count = reruns[run.id] ?? 0;
           const capped = count >= MAX_HICCUP_RERUNS || run.attempt > 1;
-          if (superseded) {
+          if (run.conclusion === "cancelled" && isReleaseWorkflow(workflow, run.path)) {
+            // BOS-4159: a cancelled Release run (even if superseded by a later press) always leaves one line of record.
+            const summary = `GitHub hiccup on ${p.defaultBranch} in ${p.name}: "${workflow}" (${run.event}) was cancelled with no failing job (${run.url}); recorded one line for the release.`;
+            deps.log?.(`main CI: ${summary}`);
+            await record(db, { companyId: p.companyId, kind: "main_ci_hiccup", summary, detail: { runId: run.id, workflow, event: run.event, conclusion: run.conclusion, url: run.url, action: "cancelled_release_recorded" }, at: now() });
+            await recordCancelledRelease(p, state, run);
+          } else if (superseded) {
             deps.log?.(`main CI: ${workflow}: run ${run.id} ended as ${run.conclusion} with no failing job (superseded by a newer run); skipping`);
           } else if (!canAutoRerun) {
             if (run.conclusion === "startup_failure") {
@@ -578,7 +803,7 @@ export function mainCiService(
           } else if (typeof deps.gitHosts.rerunRun === "function") {
             const actionsToken = await deps.gitCiToken?.(p.companyId);
             // BOS-4238: a refusal of the second account's token as suspended, blocked or revoked pauses it and is never answered with GIT_TOKEN.
-            const answer = await rerunRunWith(deps.gitHosts, { cfg, token, ...(actionsToken ? { actionsToken, pause: ciPauseGate(db, p.companyId) } : {}) }, run.id);
+            const answer = await rerunRunWith(deps.gitHosts, { cfg, token, ...(actionsToken ? { actionsToken, pause: ciPauseGate(db, p.companyId) } : {}), companyId: p.companyId, projectId: p.id }, run.id);
             const got = answer.ok;
             if (!answer.ok && answer.paused) {
               const summary = `GitHub hiccup on ${p.defaultBranch} in ${p.name}: "${workflow}" ended as ${run.conclusion} with no failing job (${run.url}); ${CI_PAUSED} (GitHub refused the second account's token: ${answer.said ?? answer.why}), so no re-run was asked for with either token. Re-run it on GitHub by hand if it matters.`;
@@ -610,6 +835,7 @@ export function mainCiService(
           newestFailed = true;
           failing++;
         }
+        if (run.id === newest.id) newestFound = found;
       }
       const isFailure = bad || found.length > 0;
       const current = new Set(found.map((f) => f.key));
@@ -658,7 +884,14 @@ export function mainCiService(
         const { first, green } = streak(runs, run);
         const blame = await suspectsOf(cfg, token, f, first, green);
         const top = blame.suspects[0];
-        const who = await breaker(p.id, p.companyId, top?.sha ?? first.headSha);
+        // BOS-4159: Release and Publish images failures go to the Release Manager (else CEO), never main's newest merger.
+        const who = isReleaseOrPublishWorkflow(workflow, run.path)
+          ? await (async () => {
+              const ro = await releaseOwner(p.companyId);
+              const ticketTitle = await ticketOfCommit(p.id, top?.sha ?? first.headSha);
+              return { agentId: ro.agentId, ticketTitle, byCeo: !ro.isReleaseManager, lead: null };
+            })()
+          : await breaker(p.id, p.companyId, top?.sha ?? first.headSha);
         const suspectLines = await Promise.all(
           blame.suspects.map(async (s, i) => {
             const from = await ticketOfCommit(p.id, s.sha);
@@ -712,6 +945,30 @@ export function mainCiService(
         if (agentId && notify) await tellOnce(`main CI ticket ${t.id}`, () => notify(agentId, { ticketId: t.id, reason: "main CI failed", note: `Main's CI failed at ${f.job} → ${f.step}. ${NEVER_WEAKEN}`, priority: 2 }), deps.log);
         await wakeWatchers(db, deps.notify, "github_main_failed", `${f.job} → ${f.step} on ${p.defaultBranch}, ticket ${t.id}`, { exceptTicketId: t.id }).catch(() => undefined);
       }
+      // BOS-4159: when a Release run fails and an open ticket is blocked on an owner card for that Release press,
+      // post the failing step, its error lines and the run link on that ticket and wake its assignee.
+      if (isFailure && isReleaseWorkflow(workflow, run.path) && found.length) {
+        const waiters = await releasePressWaiters(p.companyId);
+        const mainCiTicketIds = new Set(found.map((f) => state.open[f.key]?.ticketId).filter((id): id is string => !!id));
+        const runLabel = run.runNumber ? `Release run #${run.runNumber}` : `Release run ${run.id}`;
+        const stepBlocks = found.map((f) => [
+          `- Failing step: ${f.job} → ${f.step}${f.jobUrl ? ` (${f.jobUrl})` : ""}`,
+          ...(f.lines.length ? ["```", ...f.lines, "```"] : []),
+        ].join("\n"));
+        const msg = [`${runLabel} failed on ${p.defaultBranch}: ${run.url}`, "", ...stepBlocks].join("\n");
+        const stepSummary = found.map((f) => `${f.job} → ${f.step}`).join("; ");
+        for (const wt of waiters) {
+          if (mainCiTicketIds.has(wt.id)) continue;
+          await say(wt.companyId, wt.id, msg);
+          if (wt.assigneeAgentId && deps.notify) {
+            const [assignee] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, wt.assigneeAgentId), isNull(agents.retiredAt)));
+            if (assignee) {
+              const notify = deps.notify;
+              await tellOnce(`release press failed ${run.id} ${wt.id}`, () => notify(assignee.id, { ticketId: wt.id, reason: "main CI failed", note: `${runLabel} failed at ${stepSummary} (${run.url}). Error lines are posted on this ticket.`, priority: 2 }), deps.log);
+            }
+          }
+        }
+      }
       // BOS-2795: the website republish is the "site" job of the Install test workflow (BOS-2787). A workflow can't
       // message Boss Man, so a failed run of that job tells the Release Manager here, once per run attempt (the run is
       // marked judged below). The main-CI ticket above is still opened; this only adds the wake, on that ticket.
@@ -728,6 +985,38 @@ export function mainCiService(
       judged[run.id] = run.attempt;
       }
       if (!newestFailed && HICCUP.has(String(newest.conclusion)) && !runs.some((r) => r.name === workflow && r.id > newest.id)) hiccupWorkflows.push(workflow);
+      // BOS-4159: record the newest finished Publish images run so Release card raisers see a failure before raising.
+      if (isPublishWorkflow(workflow, newest.path)) {
+        if (newest.conclusion === "success") {
+          state.latestPublish = {
+            runId: newest.id,
+            ...(newest.runNumber ? { runNumber: newest.runNumber } : {}),
+            conclusion: "success",
+            createdAt: newest.createdAt,
+            headSha: newest.headSha,
+            url: newest.url,
+            failedSteps: [],
+          };
+        } else if (newestFailed) {
+          const steps =
+            newestFound?.length
+              ? newestFound.map((f) => ({ job: f.job, step: f.step }))
+              : state.latestPublish?.runId === newest.id && state.latestPublish.failedSteps.length
+                ? state.latestPublish.failedSteps
+                : Object.values(state.open)
+                    .filter((o) => o.workflow === workflow && o.runs.includes(newest.url))
+                    .map((o) => ({ job: o.job ?? "(job)", step: o.step ?? "(step)" }));
+          state.latestPublish = {
+            runId: newest.id,
+            ...(newest.runNumber ? { runNumber: newest.runNumber } : {}),
+            conclusion: String(newest.conclusion ?? "failure"),
+            createdAt: newest.createdAt,
+            headSha: newest.headSha,
+            url: newest.url,
+            failedSteps: steps,
+          };
+        }
+      }
     }
     // Move the mark up to just below the oldest run not judged yet (still going, or its jobs couldn't be read), so
     // the next pass pages back to it however many runs start meanwhile. A run stuck unfinished for a day stops holding it.
