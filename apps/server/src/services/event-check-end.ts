@@ -65,11 +65,11 @@ export const WATCH_NEEDS_READING_REASON = "watch needs a reading";
  * (context.criterionIndexes) count, and only for those criteria, so an unrelated owner message can never stop a plain
  * negative watch from passing.
  */
-async function failedOwnerCardCriteria(db: Db, ticketId: string): Promise<Map<number, string>> {
+async function failedOwnerCardCriteria(db: Db, companyId: string, ticketId: string): Promise<Map<number, string>> {
   const rows = await db
     .select({ answer: decisions.answer, context: decisions.context })
     .from(decisions)
-    .where(and(eq(decisions.status, "answered"), eq(decisions.kind, "question"), sql`${decisions.context}->>'type' = 'question'`, sql`${decisions.context}->>'ticketId' = ${ticketId}`));
+    .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "answered"), eq(decisions.kind, "question"), sql`${decisions.context}->>'type' = 'question'`, sql`${decisions.context}->>'ticketId' = ${ticketId}`));
   const failed = new Map<number, string>(); // not state: a local of this one call
   for (const r of rows) {
     const ctx = r.context as { criterionIndexes?: unknown; answerNote?: unknown };
@@ -221,17 +221,28 @@ export async function eventCheckEndSweep(db: Db, deps: EventCheckDeps): Promise<
       ends = e && ends ? (e > ends ? e : ends) : null;
     }
     if (!ends) continue;
+    // Outside the warning window neither warnOnce nor the end path reads any card, so keep the 60-second sweep off them.
+    if (ends.getTime() - now.getTime() > EVENT_WATCH_WARN_HOURS * HOUR) continue;
     const line = kind.kind === "duration" ? DURATION_WATCH_NOT_OBSERVED : !old ? EVENT_WATCH_NOT_OBSERVED : kind.kind === "blind" ? RUNNER_BLIND_CLOSED : OLD_WATCH_NOT_OBSERVED;
     const ref = ticketRef(prefix, check.number) ?? check.id.slice(0, 8);
     // BOS-4269: a criterion that needs a positive reading (a paste, a screenshot, a figure), or whose owner card said it
     // did not work, is never written as "pass: not observed". It stays not reported and someone is woken for the reading.
-    const failedAnswer = (await failedOwnerCardCriteria(db, check.id)).get(n - 1) ?? (await failedOwnerCardCriteria(db, parent.id)).get(n - 1);
-    const reading = failedAnswer !== undefined || needsOwnerReading(criterionText(criterion));
+    const [checkFailed, parentFailed] = await Promise.all([failedOwnerCardCriteria(db, check.companyId, check.id), failedOwnerCardCriteria(db, check.companyId, parent.id)]);
+    // The check's own criterion 1 (index 0) is criterion n of parent; folded criteria keep their own index in `own`.
+    // Numbers are the check ticket's own criterion numbers, which is what its assignee reports.
+    const failed = new Map<number, string>(); // not state: a local of this one call
+    const parentAnswer = checkFailed.get(0) ?? parentFailed.get(n - 1);
+    if (parentAnswer !== undefined) failed.set(1, parentAnswer);
+    for (let i = 1; i < own.length; i++) {
+      const answer = checkFailed.get(i);
+      if (answer !== undefined) failed.set(i + 1, answer);
+    }
+    const reading = failed.size > 0 || needsOwnerReading(criterionText(criterion));
     const w = await warnOnce(db, deps, check, { ref, ends, now, numbers: [n], legacy: [n], line, reading });
     if (w.warned) warned++;
     if (w.ends.getTime() > now.getTime()) continue;
     if (reading) {
-      await wakeNeedsReading(db, deps, check, ref, [n], failedAnswer !== undefined ? new Map([[n, failedAnswer]]) : new Map(), now);
+      await wakeNeedsReading(db, deps, check, ref, failed.size ? [...failed.keys()] : [1], failed, now);
       continue;
     }
     // Past its end and still unreported: the line is the check's result (criterion 1 of the check ticket is the event's own).
@@ -318,17 +329,6 @@ export async function buildWatchSweep(db: Db, deps: EventCheckDeps): Promise<{ w
       if (factClauses(text).length || pageClauses(text).length) return [];
       return [{ n: i + 1, ...watchKind(text, t.createdAt), text }];
     });
-    // BOS-4269: "not observed" is a pass only for a criterion watching for a fault. One that needs a positive reading
-    // (a paste, a screenshot, a figure), or whose owner card got a fail-shaped answer, stays not reported and wakes someone.
-    const failedCards = await failedOwnerCardCriteria(db, t.id);
-    const needsReading = (x: { n: number; text: string }) => failedCards.has(x.n - 1) || needsOwnerReading(x.text);
-    const readings = targets.filter(needsReading);
-    const passable = targets.filter((x) => !needsReading(x));
-    const failed = new Map<number, string>();
-    for (const x of readings) {
-      const answer = failedCards.get(x.n - 1);
-      if (answer !== undefined) failed.set(x.n, answer);
-    }
     const from = t.liveAt ?? t.mergedAt;
     if (targets.length && from) {
       const old = t.createdAt < EVENT_CHECK_END_FROM;
@@ -339,6 +339,19 @@ export async function buildWatchSweep(db: Db, deps: EventCheckDeps): Promise<{ w
         ...targets.flatMap((x) => (x.kind === "duration" ? [durationWatchEndsAt({ watchUntil: t.watchUntil, liveAt: t.liveAt, mergedAt: t.mergedAt }, x.days)!] : [])),
       ];
       const due = new Date(Math.max(...ends.map((d) => d.getTime())));
+      // Outside the warning window neither warnOnce nor the end block reads any card, so keep the 60-second sweep off them.
+      if (due.getTime() - now.getTime() > EVENT_WATCH_WARN_HOURS * HOUR) continue;
+      // BOS-4269: "not observed" is a pass only for a criterion watching for a fault. One that needs a positive reading
+      // (a paste, a screenshot, a figure), or whose owner card got a fail-shaped answer, stays not reported and wakes someone.
+      const failedCards = await failedOwnerCardCriteria(db, t.companyId, t.id);
+      const needsReading = (x: { n: number; text: string }) => failedCards.has(x.n - 1) || needsOwnerReading(x.text);
+      const readings = targets.filter(needsReading);
+      const passable = targets.filter((x) => !needsReading(x));
+      const failed = new Map<number, string>();
+      for (const x of readings) {
+        const answer = failedCards.get(x.n - 1);
+        if (answer !== undefined) failed.set(x.n, answer);
+      }
       const lineOf = (kind: WatchKind["kind"]) => (kind === "duration" ? DURATION_WATCH_NOT_OBSERVED : kind === "blind" ? RUNNER_BLIND_CLOSED : old ? OLD_WATCH_NOT_OBSERVED : EVENT_WATCH_NOT_OBSERVED.replace(";", " and"));
       const legacy = targets.filter((x) => x.kind !== "duration" && endedBefore2962(x.text, x.kind)).map((x) => x.n);
       const w = await warnOnce(db, deps, t, { ref, ends: due, now, numbers: targets.map((x) => x.n), legacy, line: lineOf(targets[0]!.kind), reading: readings.length > 0 });

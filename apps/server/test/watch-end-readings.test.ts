@@ -8,7 +8,7 @@ import { eq } from "drizzle-orm";
 import { failShapedOwnerAnswer, needsOwnerReading, readVerdicts } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, decisions, ticketMessages, tickets } from "../src/db/schema.js";
+import { activity, checkTicketLinks, decisions, ticketMessages, tickets } from "../src/db/schema.js";
 import { WATCH_NEEDS_READING_REASON, watchEndSweeps } from "../src/services/event-check-end.js";
 
 const DAY = 86_400_000;
@@ -108,6 +108,69 @@ describe("BOS-4269: a watch end never passes a criterion that needs a reading", 
     expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual([null, "pass"]);
     expect(after.systemState).toBe("watching");
     expect(c.woken.map((w) => w.reason)).toEqual([WATCH_NEEDS_READING_REASON]);
+  });
+
+  it("event check sweep: a failed owner card on the check ticket blocks the pass when checksCriterion is above 1", async () => {
+    const c = await setup();
+    const parent = await c.ticket({
+      systemState: "done",
+      outcome: "completed",
+      mergeCommit: "b".repeat(40),
+      mergedAt: new Date(Date.now() - 20 * DAY),
+      liveAt: new Date(Date.now() - 20 * DAY),
+      acceptanceCriteria: ["Health check returns 200", NEGATIVE, NEGATIVE] as never,
+    });
+    const check = await c.ticket({
+      systemState: "watching",
+      createdAt: new Date(),
+      checksTicketId: parent.id,
+      checksCriterion: 3,
+      acceptanceCriteria: [NEGATIVE] as never,
+    });
+    // The check's own criterion 1 (index 0) is criterion 3 of the build; the old lookup asked for index 2 on check.
+    await c.ownerCardFailed(check.id, [0], "Timed out", "same result");
+    await c.runOut();
+    const after = await c.row(check.id);
+    expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual([null]);
+    expect(after.stateNote ?? "").not.toMatch(/\bpass\b/i);
+    expect(after.systemState).toBe("watching");
+    expect((await c.row(parent.id)).stateNote ?? "").not.toMatch(/\bpass\b/i);
+    expect(c.woken).toEqual([{ agentId: c.dev.id, reason: WATCH_NEEDS_READING_REASON, ticketId: check.id }]);
+  });
+
+  it("event check sweep: a failed owner card on a folded criterion of the check also blocks the pass", async () => {
+    const c = await setup();
+    const parent = await c.ticket({
+      systemState: "done",
+      outcome: "completed",
+      mergeCommit: "b".repeat(40),
+      mergedAt: new Date(Date.now() - 20 * DAY),
+      liveAt: new Date(Date.now() - 20 * DAY),
+      acceptanceCriteria: ["Health check returns 200", NEGATIVE, NEGATIVE] as never,
+    });
+    const foldedBuild = await c.ticket({
+      systemState: "done",
+      outcome: "completed",
+      mergeCommit: "c".repeat(40),
+      mergedAt: new Date(Date.now() - 18 * DAY),
+      liveAt: new Date(Date.now() - 18 * DAY),
+      acceptanceCriteria: ["Health check returns 200", NEGATIVE] as never,
+    });
+    const check = await c.ticket({
+      systemState: "watching",
+      createdAt: new Date(),
+      checksTicketId: parent.id,
+      checksCriterion: 3,
+      acceptanceCriteria: [NEGATIVE, NEGATIVE] as never,
+    });
+    await c.db.insert(checkTicketLinks).values({ checkTicketId: check.id, ownCriterion: 2, ticketId: foldedBuild.id, criterion: 2, appended: true });
+    await c.ownerCardFailed(check.id, [1], "still wrong");
+    await c.runOut();
+    const after = await c.row(check.id);
+    expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual([null, null]);
+    expect(after.stateNote ?? "").not.toMatch(/\bpass\b/i);
+    expect(after.systemState).toBe("watching");
+    expect(c.woken).toEqual([{ agentId: c.dev.id, reason: WATCH_NEEDS_READING_REASON, ticketId: check.id }]);
   });
 
   it("still writes \"pass: not observed\" for a \"nothing goes wrong for N days\" criterion", async () => {
