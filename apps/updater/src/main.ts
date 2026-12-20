@@ -4,7 +4,7 @@ import { loadConfig, UpdaterError } from "./config.js";
 import { dockerClient, socketTransport } from "./docker.js";
 import { converge, firstStart, installPinned, reconcile, relinkServer } from "./firststart.js";
 import { recover, runMove, type MoveDeps } from "./move.js";
-import { callHandover, newGate, OLD_SUFFIX } from "./selfupdate.js";
+import { callHandover, ensureSelfNetwork, newGate, OLD_SUFFIX } from "./selfupdate.js";
 import { createServer } from "./server.js";
 import { dropToUnprivileged, readKey } from "./startup.js";
 import { stateStore } from "./state.js";
@@ -44,15 +44,16 @@ async function main() {
   // This updater was started by the previous one (section 8): pass its own checks (the Docker socket answers, the state volume is
   // readable, the key was read above), then ask the old updater to hand over. If the old one never answers, stop.
   const s = state.load();
-  if (sw && cfg.rawEnv["UPDATER_IS_NEXT"] === "1" && s.stage === "updating-updater" && s.nextUpdater) {
+  const takingOver = !!(sw && cfg.rawEnv["UPDATER_IS_NEXT"] === "1" && s.stage === "updating-updater" && s.nextUpdater);
+  if (takingOver) {
     await docker.arch();
-    if (!(await callHandover({ ...cfg, swap: sw }, key, s.nextUpdater, (sw.handoverCallSeconds - 10) * 1000))) throw new UpdaterError("handover_refused", "The old updater did not hand over, so this one stopped.");
+    if (!(await callHandover({ ...cfg, swap: sw! }, key, s.nextUpdater!, (sw!.handoverCallSeconds - 10) * 1000))) throw new UpdaterError("handover_refused", "The old updater did not hand over, so this one stopped.");
     state.load();
     log("took over from the previous updater");
   } else if (sw) {
     await docker.remove(`${sw.selfName}${OLD_SUFFIX}`).catch(() => undefined);
   }
-  const resumed = await recover(deps);
+  const resumed = await recover(deps, { skipSelfNetwork: takingOver });
   const { server, idle } = createServer(deps, key, resumed ?? Promise.resolve());
   server.listen(cfg.port, "0.0.0.0", () => log(`listening on ${cfg.port}, running release ${state.get().currentVersion ?? cfg.currentVersion}`));
   const pending = state.get().pending;
@@ -78,6 +79,8 @@ async function main() {
         if (atStart) {
           for (const n of await firstStart(deps)) log(n);
           firstStartDone = true;
+        } else if ((await ensureSelfNetwork(deps)) === "reattached") {
+          log(`re-attached ${sw.selfName} to ${sw.selfNetwork}`);
         }
         for (const n of await reconcile(deps)) log(n);
         await converge(deps);

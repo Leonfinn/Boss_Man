@@ -9,7 +9,7 @@ import { installPack, type PackOptions } from "./pack.js";
 import { imageRef, pullByDigest, tagCurrentImages, type PullOptions } from "./pull.js";
 import { getVerifiedRelease, type ReleaseDeps } from "./release.js";
 import { ADDONS_IMAGE, compareVersions, REQUIRED_IMAGE_NAMES, type Instruction } from "./schema.js";
-import { NEXT_SUFFIX, selfUpdate, type HandoverGate } from "./selfupdate.js";
+import { ensureSelfNetwork, NEXT_SUFFIX, selfUpdate, type HandoverGate } from "./selfupdate.js";
 import { checkLayout, frontAlias, LAYOUT, otherColour } from "./spec.js";
 import type { StateStore } from "./state.js";
 import { type Colours, colourRef, colourRefOf, digestOf, findColours, flipAlias, isSwap, liveColour, PLAIN_MESSAGES, pruneAfterSwap, releaseOf, removeNewColour, soakAndFinish, switchBack, waitReady, runSwap, type Clock, type Probe, type SwapDeps } from "./swap.js";
@@ -136,8 +136,15 @@ export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
  *  - updating-updater: the half-made `updater-next` is removed and the notice recorded.
  * The live colour is never removed, and the stopped standby is never started.
  */
-export async function recover(deps: MoveDeps): Promise<Promise<void> | null> {
+export async function recover(deps: MoveDeps, opts: { skipSelfNetwork?: boolean } = {}): Promise<Promise<void> | null> {
   const { cfg, docker, state } = deps;
+  if (!opts.skipSelfNetwork) {
+    await ensureSelfNetwork(deps)
+      .then((r) => {
+        if (r === "reattached") console.log(`[updater] re-attached ${cfg.swap!.selfName} to ${cfg.swap!.selfNetwork}`);
+      })
+      .catch((e) => console.error(`[updater] self-network check at startup failed: ${e instanceof Error ? e.message : String(e)}`));
+  }
   const s = state.load();
   const interrupted = () => state.fail(new UpdaterError("interrupted", "The updater was restarted in the middle of the update, so it stopped. The version that was serving keeps serving; the update can be started again."));
   if (s.stage === "verifying" || s.stage === "pulling" || s.stage === "installing-pack") {

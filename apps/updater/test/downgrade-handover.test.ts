@@ -2,8 +2,10 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { runMove } from "../src/move.js";
+import { recover, runMove } from "../src/move.js";
+import { ensureSelfNetwork } from "../src/selfupdate.js";
 import { createServer } from "../src/server.js";
+import { stateStore } from "../src/state.js";
 import { OLD_COMMIT } from "./fake-daemon.js";
 import { closeAll, closers, rel, setup } from "./swap-helpers.js";
 import { sha } from "./helpers.js";
@@ -77,9 +79,11 @@ describe("test 10: the downgrade defence, and the standby exception", () => {
 describe("test 11: the updater hands over to the next updater", () => {
   const UPDATER = "ghcr.io/leonfinn/boss-man-updater@sha256:" + "9".repeat(64);
 
-  async function start(over: { release?: object } = {}) {
+  async function start(over: { release?: object; cfg?: Record<string, string> } = {}) {
     const s = await setup(over);
-    s.daemon.addPlain("updater", { "boss-man.install": "test" }, UPDATER);
+    const selfName = s.cfg.swap.selfName;
+    s.daemon.addPlain(selfName, { "boss-man.install": "test" }, UPDATER);
+    s.daemon.find(selfName)!.networks["test_updater"] = [...new Set([selfName, s.cfg.swap.selfAlias])];
     const exited: number[] = [];
     const u = createServer(s.deps, KEY, Promise.resolve(), (c) => void exited.push(c));
     await new Promise<void>((r) => u.server.listen(0, "127.0.0.1", r));
@@ -220,5 +224,59 @@ describe("test 11: the updater hands over to the next updater", () => {
     // After the response is sent, the alias is still attached before exit.
     expect(s.daemon.calls.some((c) => c.path === "/networks/test_updater/disconnect")).toBe(true);
     expect(s.daemon.find("updater")!.networks["test_updater"]).toEqual(["updater"]);
+  });
+
+  test("BOS-4285: a transient connect failure after the handover reply is retried and attaches both aliases", async () => {
+    const s = await start({ cfg: { UPDATER_NAME_PROJECT: "acme" } });
+    let failedOnce = false;
+    const isSelfConnect = (c: { path: string; body: unknown }) => c.path === "/networks/test_updater/connect" && (c.body as { Container?: string })?.Container === "acme-updater";
+    s.daemon.onStart = (name) => void (name === "acme-updater-next" && s.post(sha("4")));
+    s.daemon.failCall = (c) => {
+      if (isSelfConnect(c) && !failedOnce) {
+        failedOnce = true;
+        return { status: 500, body: Buffer.from('{"message":"temporary daemon error"}') };
+      }
+      return undefined;
+    };
+    await runMove(s.deps, { version: "0.2.0", serverDigest: sha("7") });
+    await vi.waitFor(() => expect(s.exited).toEqual([0]));
+    expect(failedOnce).toBe(true);
+    expect(s.daemon.calls.filter(isSelfConnect)).toHaveLength(2);
+    expect(s.daemon.find("acme-updater")!.networks["test_updater"]).toEqual(["acme-updater", "updater"]);
+    expect(s.state.get().report).toMatchObject({ level: "info" });
+  });
+
+  test("BOS-4285: if post-reply connect keeps failing, a problem report is recorded and restarting the updater re-attaches both aliases", async () => {
+    const s = await start({ cfg: { UPDATER_NAME_PROJECT: "acme" } });
+    const isSelfConnect = (c: { path: string; body: unknown }) => c.path === "/networks/test_updater/connect" && (c.body as { Container?: string })?.Container === "acme-updater";
+    s.daemon.onStart = (name) => void (name === "acme-updater-next" && s.post(sha("4")));
+    s.daemon.failCall = (c) => (isSelfConnect(c) ? { status: 500, body: Buffer.from('{"message":"daemon unavailable"}') } : undefined);
+    await runMove(s.deps, { version: "0.2.0", serverDigest: sha("7") });
+    await vi.waitFor(() => expect(s.exited).toEqual([0]));
+    // Tried 3 times, left off selfNetwork, and wrote a problem-level report visible to owner/CEO.
+    expect(s.daemon.calls.filter(isSelfConnect)).toHaveLength(3);
+    expect(s.daemon.find("acme-updater")!.networks["test_updater"]).toBeUndefined();
+    expect(s.state.get().report).toMatchObject({ level: "problem", acknowledged: false });
+    expect(s.state.get().report?.text).toMatch(/network/i);
+
+    // Daemon recovers and the new updater restarts: startup heals its selfNetwork membership and both aliases.
+    s.daemon.failCall = undefined;
+    const restartedState = stateStore(s.cfg.stateDir);
+    await recover({ ...s.deps, state: restartedState });
+    expect(s.daemon.find("acme-updater")!.networks["test_updater"]).toEqual(["acme-updater", "updater"]);
+    expect(restartedState.get().report).toMatchObject({ level: "problem", acknowledged: false });
+
+    // A subsequent startup check is a no-op once both aliases are present.
+    const callsBefore = s.daemon.calls.length;
+    expect(await ensureSelfNetwork(s.deps)).toBe("ok");
+    expect(s.daemon.calls.slice(callsBefore).filter((c) => c.method !== "GET")).toEqual([]);
+  });
+
+  test("BOS-4285: startup re-attaches selfNetwork when the container is missing selfAlias (e.g. hand-recreated)", async () => {
+    const s = await setup({ cfg: { UPDATER_NAME_PROJECT: "acme" } });
+    const u = s.daemon.addPlain("acme-updater", { "boss-man.install": "test" }, UPDATER);
+    u.networks["test_updater"] = ["acme-updater"];
+    expect(await ensureSelfNetwork(s.deps)).toBe("reattached");
+    expect(u.networks["test_updater"]).toEqual(["acme-updater", "updater"]);
   });
 });

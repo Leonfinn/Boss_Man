@@ -10,10 +10,57 @@ import type { MoveDeps } from "./move.js";
 import { imageRef } from "./pull.js";
 import type { Release } from "./schema.js";
 import { updaterSpec, type SwapReady } from "./spec.js";
-import type { SwapDeps } from "./swap.js";
+import { realClock, type SwapDeps } from "./swap.js";
 
 export const NEXT_SUFFIX = "-next";
 export const OLD_SUFFIX = "-old";
+
+const NETWORK_ATTACH_ATTEMPTS = 3;
+const NETWORK_ATTACH_RETRY_MS = 500;
+
+/**
+ * Re-attaches `self` to `selfNetwork` with `[self, selfAlias]` (deduplicated), retrying transient daemon errors.
+ * When `connected` is true, detaches first so Docker applies the full alias list on connect.
+ */
+async function attachSelfNetwork(d: Pick<SwapDeps, "cfg" | "docker" | "clock">, connected: boolean): Promise<void> {
+  const sw = d.cfg.swap;
+  const self = sw.selfName;
+  // BOS-2804: the container's own name and the name the server dials (`updater`), which stay apart once the name follows the project.
+  const wanted = [...new Set([self, sw.selfAlias])];
+  const sleep = d.clock?.sleep ?? realClock.sleep;
+  let needDisconnect = connected;
+  for (let attempt = 1; attempt <= NETWORK_ATTACH_ATTEMPTS; attempt++) {
+    try {
+      if (needDisconnect) {
+        await d.docker.disconnect(sw.selfNetwork, self);
+        needDisconnect = false;
+      }
+      await d.docker.connect(sw.selfNetwork, self, wanted);
+      return;
+    } catch (e) {
+      if (attempt === NETWORK_ATTACH_ATTEMPTS) throw e;
+      await sleep(NETWORK_ATTACH_RETRY_MS);
+    }
+  }
+}
+
+/**
+ * BOS-4285: ensures this updater is attached to `selfNetwork` with both `selfName` and `selfAlias`.
+ * Covers a handover whose post-reply connect failed, a restart, or a hand-recreated container.
+ */
+export async function ensureSelfNetwork(d: Pick<MoveDeps, "cfg" | "docker" | "clock">): Promise<"skipped" | "ok" | "reattached"> {
+  const sw = d.cfg.swap;
+  if (!sw) return "skipped";
+  const self = sw.selfName;
+  const wanted = [...new Set([self, sw.selfAlias])];
+  const info = await d.docker.inspectOurs(self);
+  if (!info) return "skipped";
+  const net = info.NetworkSettings?.Networks?.[sw.selfNetwork];
+  const aliases = net?.Aliases ?? [];
+  if (net && wanted.every((a) => aliases.includes(a))) return "ok";
+  await attachSelfNetwork({ cfg: { ...d.cfg, swap: sw }, docker: d.docker, clock: d.clock }, !!net);
+  return "reattached";
+}
 
 /** The one place a /handover request is matched with what the old updater is waiting for. */
 export type HandoverGate = { expecting: { digest: string; run: (beforeNetworkSwap?: () => Promise<void>) => Promise<void> } | null };
@@ -88,11 +135,17 @@ export async function selfUpdate(d: SwapDeps, release: Release, pending: { versi
         // so disconnecting `self` before sending 200 severs the live TCP socket and leaves updater-next retrying until timeout.
         await beforeNetworkSwap?.();
         try {
-          await docker.disconnect(cfg.swap.selfNetwork, self);
-          // BOS-2804: the container's own name and the name the server dials (`updater`), which stay apart once the name follows the project.
-          await docker.connect(cfg.swap.selfNetwork, self, [...new Set([self, cfg.swap.selfAlias])]);
+          await attachSelfNetwork(d, true);
         } catch (e) {
-          console.error(`[updater] attaching network alias after handover failed: ${e instanceof Error ? e.message : String(e)}`);
+          console.error(`[updater] attaching network alias after handover failed after ${NETWORK_ATTACH_ATTEMPTS} attempts: ${e instanceof Error ? e.message : String(e)}`);
+          state.update({
+            report: {
+              level: "problem",
+              text: `The updater updated to ${release.version}, but attaching its network name failed. Restart the updater container so it reconnects; nothing live is affected.`,
+              at: new Date().toISOString(),
+              acknowledged: false,
+            },
+          });
         }
         resolve("called");
       },
