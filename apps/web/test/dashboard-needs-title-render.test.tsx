@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
 import type { Decision, DecisionTally } from "../src/api";
 import { NeedsYou, shortTitle } from "../src/components/DashboardPanels";
+import { contentEdgeProblems } from "./content-edge";
 
 // BOS-4479: each Dashboard "Needs you" card is one compact row: a one-line short title with an ellipsis, its
 // ticket/who/age small line, and the Answer button, at most 3 rows with an "and N more" link to Decisions.
@@ -18,7 +19,7 @@ const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 type Page = {
   setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;
   addStyleTag: (opts: { content: string }) => Promise<unknown>;
-  evaluate: <T>(fn: (arg?: unknown) => T, arg?: unknown) => Promise<T>;
+  evaluate: <T, A = undefined>(fn: (arg: A) => T, arg?: A) => Promise<T>;
   screenshot: (opts: { path: string; fullPage?: boolean }) => Promise<unknown>;
   close: () => Promise<void>;
 };
@@ -63,8 +64,8 @@ const card = (id: string, question: string, kind = "question"): Decision => ({
   companyId: "c1",
   kind,
   question,
-  options: ["Yes", "No"],
-  recommendedOption: kind === "signoff" ? "Sign off" : "Yes",
+  options: kind === "plan" ? ["Approve plan", "Keep planning"] : ["Yes", "No"],
+  recommendedOption: kind === "signoff" ? "Sign off" : kind === "plan" ? "Approve plan" : "Yes",
   tier: "owner",
   createdAt: new Date(Date.now() - 3_600_000).toISOString(),
   companyName: "Boss Man Co",
@@ -80,7 +81,7 @@ const card = (id: string, question: string, kind = "question"): Decision => ({
 const decisions = [
   card("d1", LONG),
   card("d2", HIGH_RISK, "signoff"),
-  card("d3", SHORT),
+  card("d3", SHORT, "plan"),
   card("d4", RELEASE),
 ];
 const three = decisions.slice(0, 3);
@@ -177,6 +178,21 @@ const read = (): Reading => {
   };
 };
 
+// Content-edge check (BOS-3552; docs/28): a clipped one-line title holds its full text node inside an
+// overflow:hidden box, so Range rects report the hidden text. Temporarily let the titles wrap, measure every
+// text line against the panel's padding edge with the shared helper, then remove the probe style.
+const expectContentEdges = async (page: Page) => {
+  await page.evaluate(() => {
+    const s = document.createElement("style");
+    s.id = "bos-4479-edge-probe";
+    s.textContent = ".dash-needs-title { white-space: normal !important; overflow: visible !important; }";
+    document.head.appendChild(s);
+  });
+  const problems = await page.evaluate(contentEdgeProblems, { boxSelector: ".dash-needs" });
+  await page.evaluate(() => document.getElementById("bos-4479-edge-probe")?.remove());
+  expect(problems).toEqual([]);
+};
+
 const shot = async (page: Page, name: string) => {
   if (!scratch) return;
   mkdirSync(scratch, { recursive: true });
@@ -226,6 +242,7 @@ describe.skipIf(!browser)("Dashboard 'Needs you' rows roll up to one short line,
         expect(b.rowH).toBeLessThanOrEqual(80);
       }
       expect(got.buttons[0]!.href).toBe("#/decisions/d1");
+      await expectContentEdges(page);
     } finally {
       await page.close();
     }
@@ -251,6 +268,7 @@ describe.skipIf(!browser)("Dashboard 'Needs you' rows roll up to one short line,
         expect(b.sameRowAsTitle, "the Answer button sits on the row without stacking under it").toBe(true);
         expect(b.rowH, "the phone row is stretched to several lines").toBeLessThanOrEqual(110);
       }
+      await expectContentEdges(page);
     } finally {
       await page.close();
     }
@@ -275,6 +293,7 @@ describe.skipIf(!browser)("Dashboard 'Needs you' rows roll up to one short line,
 
 describe.skipIf(!browser)("BOS-3960 stays fixed under BOS-4479: short titles readable at 400% zoom and wider text spacing", () => {
   const cases = [
+    { name: "safari-1550", width: 1550, height: 1611, ratio: 2, touch: false, spacing: false, wrap: false, shot: "bos-4479-a11y-1550.png" },
     { name: "desktop-1667", width: 1667, height: 724, ratio: 3, touch: true, spacing: false, wrap: false, shot: "bos-4479-a11y-1667.png" },
     { name: "phone-390", width: 390, height: 844, ratio: 2, touch: true, spacing: false, wrap: false, shot: "bos-4479-a11y-390.png" },
     { name: "phone-390-spacing", width: 390, height: 844, ratio: 2, touch: true, spacing: true, wrap: true, shot: "bos-4479-a11y-390-spacing.png" },
@@ -316,6 +335,8 @@ describe.skipIf(!browser)("BOS-3960 stays fixed under BOS-4479: short titles rea
           // The long playbook short title really wraps past one line rather than being cut off.
           expect(got.titles[0]!.boxH, `${c.name}: the long short title did not wrap`).toBeGreaterThan(30);
         }
+        // No text sits on or past the panel's padding edge (BOS-3552; docs/28).
+        await expectContentEdges(page);
         if (c.shot) await shot(page, c.shot);
       } finally {
         await page.close();
