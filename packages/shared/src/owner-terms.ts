@@ -211,7 +211,7 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\blanding turn\b/i,
   },
   {
-    // BOS-4466: the one count the start limit uses, shown on Settings → System as "Work in hand".
+    // BOS-4466: the one count the start limit uses, shown on the limits screen as "Work in hand".
     id: "work-in-hand",
     term: "Work in hand",
     meaning: "A ticket from the first time it starts until it is merged, done or cancelled, whichever column it sits in (in progress, blocked, held or in review). At the limit, no new ticket starts for that agent or company.",
