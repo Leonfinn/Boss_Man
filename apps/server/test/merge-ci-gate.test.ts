@@ -641,7 +641,7 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
     expect(await openSweepCards()).toHaveLength(0);
   });
 
-  it("BOS-4308: alerts CEO once caught up when a kept open-ticket branch or un-deleted leftover is >24h old (with zero extra commit reads for known tickets), and a single thrown transport error does not abort remaining deletes", async () => {
+  it("BOS-4308: never alerts on old open-ticket branches, alerts CEO once caught up when a merged/closed or gone ticket's branch is >24h old and undeleted (with zero extra commit reads for known tickets), and a single thrown transport error does not abort remaining deletes", async () => {
     let ms = Date.now();
     const c = (ctx = await setup({ now: () => new Date(ms) }));
     const warnSpy = vi.spyOn(c.app.log, "warn");
@@ -662,31 +662,35 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
     c.gh.state.deleteThrowBranches.clear();
     expect((await c.review.sweepCiBranches()).deleted).toEqual(["bossman-ci/transport-err"]);
 
-    // Part B: an open ticket idle >= 24h keeps its branch (with zero /git/commits/ API reads) and raises ONE CEO alert card.
+    // Part B: an open ticket idle >= 24h keeps its branch (with zero /git/commits/ API reads) and raises NO CEO alert card.
     await c.db.update(tickets).set({ lastActivityAt: new Date(ms - CI_BRANCH_STALE_MS - 3_600_000) }).where(eq(tickets.id, c.ticket.id));
     c.gh.state.ciBranches.set(`bossman-ci/${c.ticket.id}`, ms - CI_BRANCH_STALE_MS - 3_600_000);
     c.gh.calls.length = 0;
     expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 0 });
     expect(c.gh.calls.filter((u) => /\/git\/commits\//.test(u))).toEqual([]);
-    const keptCards = await openSweepCards();
-    expect(keptCards).toHaveLength(1);
-    expect(keptCards[0]!.tier).toBe("ceo");
-    expect(keptCards[0]!.question).toContain("older than 24 hours once caught up");
-    expect(keptCards[0]!.question).toContain("1 kept for open tickets idle over 24 hours");
+    expect(await openSweepCards()).toHaveLength(0);
 
-    // Once the ticket closes and its branch is deleted, the next clean pass withdraws the open CEO alert card.
+    // Once that ticket is closed/merged and its >24h branch still fails to delete, the sweep raises ONE CEO alert card, then withdraws it once deleted.
     await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, c.ticket.id));
+    c.gh.state.deleteRefusal = { status: 500, message: "Internal Server Error (made-up)" };
+    ms += 30 * 60_000;
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 1 });
+    const closedCards = await openSweepCards();
+    expect(closedCards).toHaveLength(1);
+    expect(closedCards[0]!.tier).toBe("ceo");
+    expect(closedCards[0]!.question).toContain("left 1 un-deleted bossman-ci/* branch older than 24 hours once caught up");
+    c.gh.state.deleteRefusal = null;
     ms += 30 * 60_000;
     expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [`bossman-ci/${c.ticket.id}`], failed: 0 });
     expect(await openSweepCards()).toHaveLength(0);
 
-    // Part C: an un-deleted orphan branch > 24h old whose delete fails raises ONE CEO alert card, then withdraws once cleared.
+    // Part C: an un-deleted orphan (gone-ticket) branch > 24h old whose delete fails raises ONE CEO alert card, then withdraws once cleared.
     c.gh.state.ciBranches.set("bossman-ci/stale-orphan", ms - CI_BRANCH_STALE_MS - 3_600_000);
     c.gh.state.deleteRefusal = { status: 500, message: "Internal Server Error (made-up)" };
     expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 1 });
     const orphanCards = await openSweepCards();
     expect(orphanCards).toHaveLength(1);
-    expect(orphanCards[0]!.question).toContain("1 un-deleted over 24 hours old");
+    expect(orphanCards[0]!.question).toContain("left 1 un-deleted bossman-ci/* branch older than 24 hours once caught up");
     c.gh.state.deleteRefusal = null;
     ms += 30 * 60_000;
     expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: ["bossman-ci/stale-orphan"], failed: 0 });

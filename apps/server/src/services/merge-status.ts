@@ -659,9 +659,9 @@ const ciBranchTicket = (branch: string): string | null => (/^[0-9a-f]{8}-[0-9a-f
 
 /** BOS-4308: maximum bossman-ci/* branch deletes attempted per 30-minute pass (at most 10/hour across all passes). */
 export const CI_BRANCH_MAX_DELETES_PER_PASS = 5;
-/** BOS-4308: live bossman-ci/* branch ceiling per repository (keep under 25 live, 0 older than 24 h once caught up). */
+/** BOS-4308: live bossman-ci/* branch ceiling per repository (keep under 25 live, 0 un-deleted leftovers older than 24 h once caught up). */
 export const CI_BRANCH_CEILING = 25;
-/** BOS-4308: age threshold after which a surviving bossman-ci/* branch (kept open ticket idle >= 24 h, or un-deleted leftover) alerts the CEO once caught up. */
+/** BOS-4308: age threshold after which an un-deleted bossman-ci/* branch whose ticket is merged, closed or gone alerts the CEO once caught up (open tickets are never flagged). */
 export const CI_BRANCH_STALE_MS = 24 * 3_600_000;
 /** BOS-4308: consecutive branch-delete failures allowed before stopping the repo's pass and alerting the CEO (> 5, i.e. 6+). */
 export const CI_BRANCH_MAX_CONSECUTIVE_FAILURES = 5;
@@ -712,7 +712,8 @@ async function clearCiSweepAlert(db: ReviewCtx["db"], companyId: string, repo: s
  * in a later pass. A ticket not in the table any more counts as gone, so its branch uses the 6-hour age rule.
  * BOS-4308: capped at CI_BRANCH_MAX_DELETES_PER_PASS (5) deletes per 30-minute pass (at most 10/hour), routed through BOS-4241's
  * hourly GitHub write limiter. Every delete refusal is logged with branch, token name, HTTP status and redacted message rather than
- * swallowed silently. Raises one CEO alert card if a pass sees > 25 live branches or > 5 consecutive delete failures.
+ * swallowed silently. Raises one CEO alert card (withdrawn once back within limits) if a pass sees > 25 live branches, > 5
+ * consecutive delete failures, or an un-deleted branch > 24 h old whose ticket is merged, closed or gone (never for open tickets).
  */
 export async function sweepCiBranches(
   this: ReviewSelf,
@@ -758,7 +759,6 @@ export async function sweepCiBranches(
       let keptOpen = 0;
       let activeRuns = 0;
       let eligibleLeft = 0;
-      let staleKept = 0;
       let staleUndeleted = 0;
       let deletesStopped = attempted >= maxDeletes;
       for (const b of refs) {
@@ -779,11 +779,13 @@ export async function sweepCiBranches(
         // whose name is not a ticket id, and only those branches cost the extra commit-date read.
         if (info.state === "keep") {
           keptOpen++;
-          if (info.lastActivityAt && nowMs - info.lastActivityAt.getTime() >= CI_BRANCH_STALE_MS) staleKept++;
           continue;
         }
         if (deletesStopped) {
-          if (info.state === "delete") eligibleLeft++;
+          if (info.state === "delete") {
+            eligibleLeft++;
+            if (info.lastActivityAt && nowMs - info.lastActivityAt.getTime() >= CI_BRANCH_STALE_MS) staleUndeleted++;
+          }
           continue;
         }
         let unknownAgeMs: number | null = null;
@@ -839,7 +841,7 @@ export async function sweepCiBranches(
       const overCeiling = refs.length > CI_BRANCH_CEILING;
       const tooManyFailures = streak > CI_BRANCH_MAX_CONSECUTIVE_FAILURES;
       const caughtUp = attempted < maxDeletes || failedThisRepo > 0;
-      const staleOver24h = caughtUp ? staleKept + staleUndeleted : 0;
+      const staleOver24h = caughtUp ? staleUndeleted : 0;
       const hasStaleOver24h = staleOver24h > 0;
       if (overCeiling || tooManyFailures || hasStaleOver24h) {
         if (deps.alert && !(await hasOpenCiSweepAlert(db, p.companyId, repoName).catch(() => false))) {
@@ -852,10 +854,7 @@ export async function sweepCiBranches(
           const reasons: string[] = [];
           if (overCeiling) reasons.push(`saw ${refs.length} live bossman-ci/* branches (ceiling: ${CI_BRANCH_CEILING}; ${breakdown})`);
           if (hasStaleOver24h) {
-            const parts: string[] = [];
-            if (staleKept > 0) parts.push(`${staleKept} kept for open tickets idle over 24 hours`);
-            if (staleUndeleted > 0) parts.push(`${staleUndeleted} un-deleted over 24 hours old`);
-            reasons.push(`left ${staleOver24h} bossman-ci/* ${staleOver24h === 1 ? "branch" : "branches"} older than 24 hours once caught up (${parts.join(", ")})`);
+            reasons.push(`left ${staleOver24h} un-deleted bossman-ci/* ${staleOver24h === 1 ? "branch" : "branches"} older than 24 hours once caught up`);
           }
           if (tooManyFailures) reasons.push(`hit ${streak} consecutive branch-delete failures (limit: ${CI_BRANCH_MAX_CONSECUTIVE_FAILURES}${lastRefusal ? `; last refusal: ${lastRefusal}` : ""})`);
           await deps.alert({
@@ -871,7 +870,6 @@ export async function sweepCiBranches(
                 remaining,
                 keptOpen,
                 eligibleLeft,
-                staleKept,
                 staleUndeleted,
                 consecutiveFailures: streak,
                 ceiling: CI_BRANCH_CEILING,
@@ -879,7 +877,7 @@ export async function sweepCiBranches(
             },
             question:
               `The leftover CI branch sweep on ${repoName} ${reasons.join(" and ")}. ` +
-              `Boss Man caps deletes at ${CI_BRANCH_MAX_DELETES_PER_PASS} per 30-minute pass (at most ${CI_BRANCH_MAX_DELETES_PER_PASS * 2}/hour) through the hourly GitHub write limiter to keep live bossman-ci/* branches under ${CI_BRANCH_CEILING} (0 older than 24 hours once caught up). ` +
+              `Boss Man caps deletes at ${CI_BRANCH_MAX_DELETES_PER_PASS} per 30-minute pass (at most ${CI_BRANCH_MAX_DELETES_PER_PASS * 2}/hour) through the hourly GitHub write limiter to keep live bossman-ci/* branches under ${CI_BRANCH_CEILING} (with no un-deleted branch whose ticket is merged, closed or gone older than 24 hours once caught up). ` +
               `Check server logs for the logged refusals, review merge_line_records (what: "github_calls"), and check ${deleteTokenName}'s access if deletes keep failing.`,
           });
         }
@@ -888,7 +886,7 @@ export async function sweepCiBranches(
           db,
           p.companyId,
           repoName,
-          `CI branch sweep on ${repoName} is back within limits (${remaining} live bossman-ci/* branches, 0 older than 24 hours, 0 consecutive failures).`,
+          `CI branch sweep on ${repoName} is back within limits (${remaining} live bossman-ci/* branches, 0 un-deleted leftovers older than 24 hours, 0 consecutive failures).`,
           now,
         ).catch(() => undefined);
       }
