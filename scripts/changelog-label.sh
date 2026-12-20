@@ -11,9 +11,14 @@
 #
 #   changelog-label.sh check <version> <previous commit> <commit being released>
 #       Release gate (.github/workflows/release.yml). The entries that release will list (the added list lines, as
-#       scripts/release-notes.sh reads them) must each sit under "**In image <version>**" in the commit being released.
-#       Otherwise the page would say "not in an image yet" about an image that has them. Prints file:line lines and a
-#       last plain line, and exits 1. An empty previous commit means every entry counts, as in release-notes.sh.
+#       scripts/release-notes.sh reads them) must each sit under "**In image <version>**" on main (RELEASE_DOCS_RECORD_REF,
+#       default origin/main), not in the commit being released. Otherwise the page would say "not in an image yet" about
+#       an image that has them. Prints file:line lines and a last plain line, and exits 1. An empty previous commit means
+#       every entry counts, as in release-notes.sh.
+#       BOS-3203: labels are read from main's newest commit, not the released commit, for the same reason the docs-check
+#       line is (release-docs-gate.sh): the release takes the newest commit whose docs were checked, and any code merged
+#       after the docs-check sha pushes that back before this week's labels. The website that reads them is built from
+#       main, and no image contains this file, so the labels that matter are the ones on main.
 #
 # Why labelled before the release and not by the release run: a push made with the workflow's own token does not start CI,
 # so no "Publish images" run would build the labelled commit and the release would have no image for it. The label is
@@ -27,6 +32,15 @@ NOT_YET='^[*][*]Not in an image yet:[*][*] ' # bracket form: awk -v would warn o
 
 die() { echo "changelog-label: $*" >&2; exit 1; }
 need_version() { [[ "${1:-}" =~ $VERSION_RE ]] || die "version '${1:-}' is not like 0.1.0 or 0.1.0-beta.1"; }
+
+# Where the labels are read from (BOS-3203): main's newest commit, not the commit being released. Released read, a commit
+# picked before this week's labels landed fails the gate even though the labels are on main, where the website reads them.
+# Falls back to the released commit's own tree only when the ref is missing (a local copy with no origin/main): the older,
+# stricter rule, never a looser one. Matches release-docs-gate.sh's record_ref.
+record_ref() {
+  local ref="${RELEASE_DOCS_RECORD_REF:-origin/main}"
+  if git rev-parse --verify -q "$ref^{commit}" >/dev/null; then echo "$ref"; else echo "$1"; fi
+}
 
 cmd_label() {
   local v="${1:-}" f="${2:-$FILE}"
@@ -61,8 +75,9 @@ cmd_label() {
 cmd_check() {
   local v="${1:-}" prev="${2:-}" sha="${3:?commit being released}"
   need_version "$v"
-  local text added
-  text="$(git show "$sha:$FILE" 2>/dev/null)" || die "$FILE is missing at ${sha:0:12}"
+  local text added ref
+  ref="$(record_ref "$sha")"
+  text="$(git show "$ref:$FILE" 2>/dev/null)" || die "$FILE is missing at ${ref:0:12}"
   if [ -n "$prev" ] && git cat-file -e "$prev^{commit}" 2>/dev/null; then
     added="$(git diff --no-color -U0 "$prev" "$sha" -- "$FILE" | sed -n 's/^+\(- .*\)$/\1/p')"
   else
@@ -81,7 +96,7 @@ cmd_check() {
   rm -f "$tmp"
   if [ -n "$bad" ]; then
     printf '%s\n' "$bad" | head -n 5
-    echo "The What's new entries of $v are not all labelled \"In image $v\" in $FILE at ${sha:0:12}, so the page would say they are not in an image yet. Label them on main first (scripts/changelog-label.sh label $v), and record the docs check (\"Docs checked up to\") on a commit that holds the labels, since a blank commit box releases the newest checked commit; then run the release again."
+    echo "The What's new entries of $v are not all labelled \"In image $v\" in $FILE on main (${ref:0:12}), so the page would say they are not in an image yet. Label them on main (scripts/changelog-label.sh label $v) and land that on main before the release; then run the release again."
     return 1
   fi
 }

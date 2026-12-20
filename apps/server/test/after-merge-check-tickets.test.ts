@@ -921,6 +921,71 @@ describe("BOS-3036: replacing a build's criteria keeps its checks, matched by th
   });
 });
 
+// BOS-4278: BOS-2886's criteria list was cut from 7 linked criteria to 2, and the links stayed at their old numbers:
+// closing with "1 pass; 2 pass" wrote a false pass on the old position 2 (BOS-2931 c4) and none on BOS-3937 c5.
+describe("BOS-4278: replacing a check ticket's own criteria moves or drops its links by their words", () => {
+  const sourceCrit = (n: number) => ({ text: `Live source ${n} shows the new wording`, after: "merge" as const });
+  const seedCheck = async () => {
+    const c = await setup();
+    const sources = [];
+    for (const n of [1, 2, 3]) {
+      const [s] = await c.db
+        .insert(tickets)
+        .values({ companyId: c.co.company.id, projectId: c.project.id, title: `Source ${n}`, systemState: "watching", assigneeAgentId: c.dev.id, mergeCommit: "b".repeat(40), acceptanceCriteria: [sourceCrit(n)] })
+        .returning();
+      sources.push(s!);
+    }
+    const made = await c.create(c.dev.id, { title: "Check three live sources", checksCriterion: { ticket: c.parent.id, criterion: 2 } });
+    expect(made.isError, made.text).toBe(false);
+    await c.db.update(tickets).set({ acceptanceCriteria: [sourceCrit(1).text, sourceCrit(2).text, sourceCrit(3).text], systemState: "in_progress" }).where(eq(tickets.id, made.id!));
+    for (const [i, s] of sources.entries()) {
+      await c.db.insert(checkTicketLinks).values({ checkTicketId: made.id!, ownCriterion: i + 1, ticketId: s.id, criterion: 1, appended: false });
+    }
+    return { c, made, sources };
+  };
+  const linksOf = async (c: Awaited<ReturnType<typeof setup>>, checkId: string) =>
+    (await c.db.select().from(checkTicketLinks).where(eq(checkTicketLinks.checkTicketId, checkId))).map((l) => [l.ownCriterion, l.ticketId]).sort();
+
+  it("keeps old criteria 1 and 3 by their words and drops 2, so closing writes the passes on sources 1 and 3 only", async () => {
+    const { c, made, sources } = await seedCheck();
+    const re = await c.call(c.co.ceo.id, "update_ticket", { ticketId: made.id, acceptanceCriteria: [sourceCrit(1).text, sourceCrit(3).text], reason: "cut to the two live ones" });
+    expect(re.isError, re.text).toBe(false);
+    expect(await linksOf(c, made.id!)).toEqual([[1, sources[0]!.id], [2, sources[2]!.id]]);
+    expect(re.text).toContain(`has the same words at criterion 2 of this check`);
+    expect(re.text).toContain(`Criterion 2 of this check is gone`);
+    expect(re.text).toContain(`was told that this check no longer reports it`);
+
+    const closed = await c.setState(c.dev.id, { ticketId: made.id, state: "done", outcome: "completed", summary: "1 pass: saw source 1; 2 pass: saw source 3" });
+    expect(closed.isError, closed.text).toBe(false);
+    const one = await c.row(sources[0]!.id);
+    const three = await c.row(sources[2]!.id);
+    expect(readVerdicts(one.acceptanceCriteria, one.stateNote).map((r) => r.verdict)).toEqual(["pass"]);
+    expect(readVerdicts(three.acceptanceCriteria, three.stateNote).map((r) => r.verdict)).toEqual(["pass"]);
+    expect(one.stateNote).toContain(`reported: 1 pass`);
+    expect(three.stateNote).toContain(`reported: 1 pass`);
+    expect(three.stateNote).toMatch(/Check ticket [A-Z]+-\d+ reported: 1 pass/);
+    const two = await c.row(sources[1]!.id);
+    expect(readVerdicts(two.acceptanceCriteria, two.stateNote).map((r) => r.verdict)).toEqual([null]);
+    expect(two.stateNote).not.toMatch(/\b[1-9] (pass|fail)\b/);
+  });
+
+  it("tells the source of a removed criterion its check was removed, with no pass or fail", async () => {
+    const { c, made, sources } = await seedCheck();
+    const re = await c.call(c.co.ceo.id, "update_ticket", { ticketId: made.id, acceptanceCriteria: [sourceCrit(1).text, sourceCrit(3).text], reason: "cut to the two live ones" });
+    expect(re.isError, re.text).toBe(false);
+    const two = await c.row(sources[1]!.id);
+    expect(two.stateNote).toContain("no longer reports criterion 1 of this ticket");
+    expect(two.stateNote).toContain("recorded no result");
+    expect(readVerdicts(two.acceptanceCriteria, two.stateNote).map((r) => r.verdict)).toEqual([null]);
+    const acts = await c.db.select().from(activity).where(and(eq(activity.ticketId, sources[1]!.id), eq(activity.kind, "after_merge_check")));
+    expect(acts.some((a) => a.summary.includes("no longer reports criterion 1"))).toBe(true);
+    // A reorder keeps the link on the criterion with the same words, not its old position.
+    const swap = await c.call(c.co.ceo.id, "update_ticket", { ticketId: made.id, acceptanceCriteria: [sourceCrit(3).text, sourceCrit(1).text], reason: "swapped order" });
+    expect(swap.isError, swap.text).toBe(false);
+    expect(await linksOf(c, made.id!)).toEqual([[1, sources[2]!.id], [2, sources[0]!.id]]);
+  });
+});
+
 describe("BOS-3886: a check ticket that waits on another ticket waits in Backlog, not Blocked", () => {
   it("create_ticket checksCriterion with waitsOn on an unmerged ticket: Backlog with the link; a plain waitsOn ticket is still Blocked", async () => {
     const c = await setup();

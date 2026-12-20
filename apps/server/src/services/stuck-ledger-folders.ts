@@ -75,6 +75,7 @@ export async function folderCeilingFaults(
   deps: {
     home: () => Promise<string | null>;
     raise: (f: FolderFault) => Promise<{ id: string } | null | undefined | unknown>;
+    openFault: (companyId: string, key: string) => Promise<{ id: string } | null>;
     capped: (companyId: string, t: Date) => Promise<boolean>;
     tally: (companyId: string, kind: string, at: Date, add: { checked: number; found: number; raised: number }) => Promise<void>;
   },
@@ -95,16 +96,19 @@ export async function folderCeilingFaults(
     const rule = FOLDER_RULES["folder-over-ceiling"];
     for (const flag of flagged) {
       if (raised[flag.key]) continue;
-      if (await deps.capped(home, at)) break;
       const row: ExpectRow = { id: null, companyId: home, kind: "folder-over-ceiling", subject: flag.key, subjectRef: { flag } satisfies FolderRef, startedAt: at, dueAt: at };
-      const card = await deps.raise({ companyId: home, kind: "folder-over-ceiling", key: rule.faultKey(row), ticketId: null, evidence: await rule.words(db, row), fixerAgentId: null, blocksOwner: false, clearWhen: rule.clearWhen(row) as ClearWhen });
+      const key = rule.faultKey(row);
+      const wasOpen = await deps.openFault(home, key);
+      // Folding into an already-open card creates no new fault, so it never checks or trips the 20-an-hour cap.
+      if (!wasOpen && (await deps.capped(home, at))) continue;
+      const card = await deps.raise({ companyId: home, kind: "folder-over-ceiling", key, ticketId: null, evidence: await rule.words(db, row), fixerAgentId: null, blocksOwner: false, clearWhen: rule.clearWhen(row) as ClearWhen });
       // Marked only when a card came back, so a refused raise is tried again on the next pass.
       if (card) {
         raised[flag.key] = at.toISOString();
         dirty = true;
-        count++;
+        if (!wasOpen) count++;
       }
-      await deps.tally(home, "folder-over-ceiling", at, { checked: 1, found: 1, raised: card ? 1 : 0 });
+      await deps.tally(home, "folder-over-ceiling", at, { checked: 1, found: 1, raised: card && !wasOpen ? 1 : 0 });
     }
   }
   if (dirty) await writeRaised(db, raised);
