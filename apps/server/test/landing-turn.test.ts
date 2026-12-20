@@ -294,4 +294,20 @@ describe("holderPhase (BOS-2361)", () => {
     expect(await waitOutFailedSeat(ciWaits, { ciFailure: () => "wait" }, "a", { stopped: true }, async () => {})).toBe("stopped");
     expect(ciWaits.size).toBe(0);
   });
+
+  it("stops with disabled=true when wait-for-ci turns off, and fails safe on transient read errors (BOS-4325)", async () => {
+    const ciWaits = new Map<string, { since: number; waiting: string[] }>();
+    const stop: { stopped: boolean; disabled?: boolean } = { stopped: false };
+    let polls = 0;
+    const ciOff = async () => {
+      polls++;
+      if (polls === 1) throw new Error("transient db blip");
+      return true;
+    };
+    const v = await waitOutFailedSeat(ciWaits, { ciFailure: () => "wait" }, "a", stop, async () => {}, ciOff);
+    expect(v).toBe("stopped");
+    expect(stop).toEqual({ stopped: true, disabled: true });
+    expect(polls).toBe(2);
+    expect(ciWaits.size).toBe(0);
+  });
 });
