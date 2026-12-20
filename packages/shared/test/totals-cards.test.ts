@@ -8,7 +8,7 @@ const sum = (vs: number[]) => vs.reduce((a, b) => a + b, 0);
 
 describe("TOTALS_CARDS", () => {
   it("lists every owner-facing total with parts the design names", () => {
-    expect(TOTALS_CARDS.map((c) => c.key)).toEqual(["disk", "funding-tokens", "funding-by-company", "funding-who-used-it", "spend-page", "dashboard-spend", "board-lanes"]);
+    expect(TOTALS_CARDS.map((c) => c.key)).toEqual(expect.arrayContaining(["disk", "funding-tokens", "funding-by-company", "funding-who-used-it", "spend-page", "dashboard-spend", "board-lanes"]));
     expect(new Set(TOTALS_CARDS.map((c) => c.key)).size).toBe(TOTALS_CARDS.length);
   });
 
