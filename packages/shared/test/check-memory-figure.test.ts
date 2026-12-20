@@ -5,7 +5,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { CHECK_PEAK_GB, CHECK_PEAK_MB } from "../src/check-memory.js";
+import { CHECK_HOST_OVERHEAD_MB, CHECK_PEAK_GB, CHECK_PEAK_MB } from "../src/check-memory.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const read = (rel: string) => readFileSync(path.join(root, rel), "utf8");
@@ -56,6 +56,44 @@ describe("one memory figure for a check (BOS-4104)", () => {
     const page = read("apps/web/src/pages/settings/System.tsx");
     expect(page).toContain("plus {CHECK_PEAK_GB} GB for each check");
     expect(figures(page)).toEqual([]);
+  });
+
+  // Infra review: the prose comment matching is not enough; the compose file's real container limits must follow the figure too,
+  // with the same formula the Settings page uses to write one (apps/web/src/pages/settings/check-worker-compose.ts).
+  it.each(["deploy/check-worker/compose.yaml", "apps/web/src/pages/settings/check-worker-compose.yaml"])(
+    "%s sets mem_limit and memswap_limit from the shared figure",
+    (rel) => {
+      const text = read(rel);
+      const slots = Number(/BOSSMAN_CHECK_SLOTS: "(\d+)"/.exec(text)?.[1]);
+      expect(slots, `${rel} has no BOSSMAN_CHECK_SLOTS`).toBeGreaterThan(0);
+      const want = `${Math.max(8, Math.ceil((slots * CHECK_PEAK_MB + CHECK_HOST_OVERHEAD_MB) / 1024))}g`;
+      expect(/^\s*mem_limit: (\S+)$/m.exec(text)?.[1]).toBe(want);
+      expect(/^\s*memswap_limit: (\S+)$/m.exec(text)?.[1]).toBe(want);
+      const rule = /\((\d+)g per check \+ (\d+)g, never below 8g\)/.exec(text);
+      expect(rule, `${rel} no longer explains its limit as "(Ng per check + Mg, never below 8g)"`).not.toBeNull();
+      expect(Number(rule?.[1])).toBe(CHECK_PEAK_GB);
+      expect(Number(rule?.[2]) * 1024).toBe(CHECK_HOST_OVERHEAD_MB);
+    },
+  );
+
+  // Code review: a worked example ("can run 8 agents at once, or 3 agents plus 1 check") is 1 GB per agent, so the agents it
+  // gives up for checks must equal the per-check figure; the-runner.md kept the 3 GB arithmetic while the line above it said 5.
+  it("every worked memory-line example trades agents for checks at the shared figure", () => {
+    const files = [
+      ...readdirSync(path.join(root, "docs")).filter((f) => f.endsWith(".md")).map((f) => `docs/${f}`),
+      ...readdirSync(path.join(root, "apps/site/src/guides")).filter((f) => f.endsWith(".md")).map((f) => `apps/site/src/guides/${f}`),
+    ];
+    const examples = files.flatMap((rel) =>
+      [...read(rel).matchAll(/can run (\d+) agents at once, or (\d+) agents plus (\d+) checks?/g)].map((m) => ({
+        rel,
+        line: m[0],
+        perCheck: (Number(m[1]) - Number(m[2])) / Number(m[3]),
+      })),
+    );
+    expect(examples.map((e) => e.rel)).toEqual(
+      expect.arrayContaining(["apps/site/src/guides/the-runner.md", "apps/site/src/guides/checks-and-check-workers.md"]),
+    );
+    expect(examples.filter((e) => e.perCheck !== CHECK_PEAK_GB)).toEqual([]);
   });
 
   it("the server's capacity line uses the shared figure, not its own", () => {

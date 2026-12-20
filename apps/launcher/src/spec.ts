@@ -78,7 +78,7 @@ export type LauncherConfig = {
   guardMode?: GuardMode;
   /** BOSSMAN_NETGUARD_ALLOW: extra host:port entries every runner may reach on the private networks. */
   guardAllow?: string[];
-  /** BOSSMAN_CHECK_SLOTS: full checks (merge gate and hand runs) a runner may run at once, 1 to 16. Unset = 1; the runner needs about 3 GB of its memory limit per extra slot. */
+  /** BOSSMAN_CHECK_SLOTS: full checks (merge gate and hand runs) a runner may run at once, 1 to 16. Unset = 1; the runner needs RUNNER_PER_SLOT_BYTES (5 GB, the shared CHECK_PEAK_MB) of its memory limit per extra slot. */
   checkSlots?: number;
   /** BOS-993: the "Checks at once" the owner set in Settings, pushed by the server (PUT /checks). Unset = nothing pushed yet, so `checkSlots` and `memoryBytes` (from .env) apply as before. */
   requestedSlots?: number;

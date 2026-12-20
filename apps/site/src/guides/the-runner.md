@@ -57,7 +57,7 @@ If the wizard lists a problem under **Not connected**, each problem has a **How 
 
 Plan on 16 GB of memory for one company with the default settings, or 8 GB with one agent at a time. Each runner gets 2 GB, plus 1 GB for each agent that may run at once, plus 5 GB for each check. The full table is in [What machine do I need](/guides/install-boss-man#what-machine-do-i-need).
 
-The setup wizard's runner step, and **Settings → Server and runner → Limits and checks**, show a memory line such as "This machine can run 6 agents at once, or 3 agents plus 1 check." If it suggests lowering **Agents at once**, do that, so agents and checks do not run out of memory.
+The setup wizard's runner step, and **Settings → Server and runner → Limits and checks**, show a memory line such as "This machine can run 8 agents at once, or 3 agents plus 1 check." If it suggests lowering **Agents at once**, do that, so agents and checks do not run out of memory.
 
 ## Related
 
