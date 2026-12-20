@@ -783,4 +783,23 @@ describe("the gate's CI branches (BOS-1749): list and delete only bossman-ci/", 
     const h = gitHostService({ fetch: (async () => json(401, { message: "Bad credentials (made-up)" })) as unknown as typeof fetch });
     expect(await h.deleteCiBranch(cfg("github"), "t", "bossman-ci/t1")).toEqual({ ok: false, refusal: { status: 401, said: "Bad credentials (made-up)" } });
   });
+  it("deduplicates non-paginated matching-refs pages and converts thrown delete transport errors into refusals (BOS-4308)", async () => {
+    let listCalls = 0;
+    const hundred = Array.from({ length: 100 }, (_, i) => ({ ref: `refs/heads/bossman-ci/t-${i}`, object: { sha: String(i).padStart(40, "0") } }));
+    const h = gitHostService({
+      fetch: (async (url: string, init?: RequestInit) => {
+        if (String(url).includes("/git/matching-refs/")) {
+          listCalls++;
+          return json(200, hundred);
+        }
+        if (init?.method === "DELETE") throw new Error("socket hang up");
+        return new Response(null, { status: 204 });
+      }) as unknown as typeof fetch,
+    });
+    const refs = await h.ciBranchRefs(cfg("github"), "t");
+    expect(refs).toHaveLength(100);
+    // Page 2 returns the exact same 100 refs -> added === 0 stops pagination instead of fetching 5x duplicates.
+    expect(listCalls).toBe(2);
+    expect(await h.deleteCiBranch(cfg("github"), "t", "bossman-ci/t-0")).toEqual({ ok: false, refusal: { said: "socket hang up" } });
+  });
 });

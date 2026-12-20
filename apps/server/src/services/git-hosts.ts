@@ -634,15 +634,21 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
     async ciBranchRefs(cfg: GitHostConfig, token: string): Promise<Array<{ branch: string; sha: string }>> {
       if (cfg.kind !== "github") return [];
       const refs: Array<{ branch: string; sha: string }> = [];
+      const seen = new Set<string>(); // not state: local to this call
       for (let page = 1; page <= 5; page++) {
         const res = await call(cfg, token, "GET", `/git/matching-refs/heads/${CI_BRANCH_PREFIX}?per_page=100&page=${page}`);
         if (!res.ok || !Array.isArray(res.json)) throw new GitHostError(res.status, `Couldn't list ${CI_BRANCH_PREFIX} branches: ${messageOf(res.json, res.status)}`, rlErr(res));
+        let added = 0;
         for (const r of res.json) {
           const name = typeof r.ref === "string" ? r.ref.replace(/^refs\/heads\//, "") : "";
           const sha = (r.object as { sha?: unknown } | undefined)?.sha;
-          if (name.startsWith(CI_BRANCH_PREFIX) && typeof sha === "string") refs.push({ branch: name, sha });
+          if (name.startsWith(CI_BRANCH_PREFIX) && typeof sha === "string" && !seen.has(name)) {
+            seen.add(name);
+            refs.push({ branch: name, sha });
+            added++;
+          }
         }
-        if (res.json.length < 100) break;
+        if (added === 0 || res.json.length < 100) break;
       }
       return refs;
     },
@@ -656,12 +662,17 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
       return Number.isFinite(when) ? when : 0;
     },
 
-    /** BOS-1749/BOS-4242: deletes one CI branch. Refuses any name outside bossman-ci/ so no other branch can ever be touched. Already gone counts as deleted. A refusal carries its status and own words so a suspended token can pause (BOS-4238). */
+    /** BOS-1749/BOS-4242/BOS-4308: deletes one CI branch. Refuses any name outside bossman-ci/ so no other branch can ever be touched. Already gone counts as deleted. A refusal carries its status and own words so a suspended token can pause (BOS-4238) and the sweep can log it instead of swallowing errors. */
     async deleteCiBranch(cfg: GitHostConfig, token: string, branch: string, meta?: GithubWriteMeta): Promise<DeleteCiBranchResult> {
       if (cfg.kind !== "github" || !branch.startsWith(CI_BRANCH_PREFIX) || branch.includes("..") || branch.length <= CI_BRANCH_PREFIX.length) return { ok: false };
-      const res = await limitedWrite(cfg, "branch_delete", meta, () => call(cfg, token, "DELETE", `/git/refs/heads/${branch.split("/").map(encodeURIComponent).join("/")}`, undefined, { kind: "branch_delete", okStatuses: [404, 422] }));
-      if (res.ok || res.status === 404 || res.status === 422) return { ok: true };
-      return { ok: false, refusal: { status: res.status, said: saidOf(messageOf(res.json, res.status)), ...(res.rateLimited ? { rateLimited: true } : {}) } };
+      try {
+        const res = await limitedWrite(cfg, "branch_delete", meta, () => call(cfg, token, "DELETE", `/git/refs/heads/${branch.split("/").map(encodeURIComponent).join("/")}`, undefined, { kind: "branch_delete", okStatuses: [404, 422] }));
+        if (res.ok || res.status === 404 || res.status === 422) return { ok: true };
+        return { ok: false, refusal: { status: res.status, said: saidOf(messageOf(res.json, res.status)), ...(res.rateLimited ? { rateLimited: true } : {}) } };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { ok: false, refusal: { said: saidOf(msg) } };
+      }
     },
 
     /**
