@@ -440,7 +440,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         continue;
       }
       if (waiting.has(r.run.id)) continue;
-      const idle = t.getTime() - (r.run.lastEventAt ?? r.run.startedAt).getTime();
+      // BOS-4421: measured up to where the server has applied this runner's events (heard), not up to now: a run whose
+      // "started" waits in our own queue on a connected runner is not lost. An offline runner has no backlog, so heard() is `t`.
+      // (The restart window above stays on the clock: a run begun before the runner's restart is gone whatever the queue holds.)
+      const idle = heard(r.runnerId, t).getTime() - (r.run.lastEventAt ?? r.run.startedAt).getTime();
       const stall = isInfiniteModel(r.run.model) ? limits.infiniteStallAfterMs : limits.stallAfterMs;
       if (idle < stall + limits.lostAfterMs) continue;
       if (r.runnerId && opts.isConnected(r.runnerId) && r.run.lastEventAt) continue;

@@ -250,7 +250,7 @@ async function waitUntilQueued() {
  * The runner on a real socket with every event it sends held in the server's queue until `release` (as a slow store did
  * in BOS-4404). The run's last event was stored just now, and the runner's next event, sent straight after, is held.
  */
-async function heldQueue(c: Awaited<ReturnType<typeof setup>>) {
+async function heldQueue(c: Awaited<ReturnType<typeof setup>>, o: { neverStarted?: boolean } = {}) {
   await c.db.update(runners).set({ bootId: "boot-1" });
   const port = (c.app.server.address() as { port: number }).port;
   let release!: () => void;
@@ -263,6 +263,8 @@ async function heldQueue(c: Awaited<ReturnType<typeof setup>>) {
   ws.send(JSON.stringify({ type: "hello", protocol: PROTOCOL_VERSION, runnerVersion: "test", imageVersion: null, bootId: "boot-1" }));
   await welcomed;
   const run = await c.startRun(0);
+  // A run launched just now whose "started" has not been stored yet (it waits in the queue like everything else).
+  if (o.neverStarted) await c.db.update(runs).set({ startedAt: c.clock(), lastEventAt: null }).where(eq(runs.id, run));
   ws.send(JSON.stringify({ type: "event", entry: { seq: 1, at: c.clock().toISOString(), event: { type: "runner.log", level: "info", message: "busy" } } }));
   await waitUntilQueued();
   /** Lets the held event through and waits for its ack (the queue counter is shared by every test in this file). */
@@ -311,6 +313,26 @@ describe("a run whose events wait in the server's own event queue (BOS-4421)", (
     await c.sweeps.run();
     expect(await stallFor()).toHaveLength(1);
     expect((await c.row(q.run)).cancelRequestedAt).toBeNull();
+    q.ws.close();
+  });
+
+  it("a run whose \"started\" still waits is not ended as lost past the lost limit, and is ended once the queue has caught up", async () => {
+    const c = (ctx = await setup({ listen: true }));
+    const q = await heldQueue(c, { neverStarted: true });
+    try {
+      // Past the lost-run limit (5-min stall + 30 min) by the clock, on a connected runner whose events are not applied yet.
+      c.advance(36 * MIN);
+      await c.sweeps.run();
+      const held = await c.row(q.run);
+      expect(held.endedAt).toBeNull();
+      expect(held.cancelRequestedAt).toBeNull();
+      expect(c.cancels()).not.toContain(q.run);
+    } finally {
+      await q.drain();
+    }
+    // Caught up, and its "started" never came: ended as before.
+    await c.sweeps.run();
+    expect((await c.row(q.run)).endedAt).not.toBeNull();
     q.ws.close();
   });
 });
