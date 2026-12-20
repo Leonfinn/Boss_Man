@@ -20,6 +20,7 @@ type Hooks = {
   __bossmanBeforeIssueRunToken?: (db: unknown, scope: { runId: string; companyId: string; agentId: string | null }) => Promise<void>;
   __bossmanCeoBatchMinutes?: (db: unknown) => Promise<number>;
   __bossmanCeoBatchDefaultOn?: boolean;
+  __bossmanDefaultGithubPushWindowMs?: number;
 };
 
 // BOS-513: give the made-up run id a live run row before its token is minted.
@@ -49,6 +50,10 @@ function install() {
   const g = globalThis as Hooks;
   g.__bossmanBeforeIssueRunToken = ensureRunRow;
   g.__bossmanCeoBatchMinutes = batchMinutes;
+  // BOS-4318: keep the 4-pushes-per-window limiter active in tests while compressing the 60 s wall-clock window so
+  // shared-app suites (review.test.ts, merge-train-landing.test.ts) don't sit for minutes between fast fake-runner
+  // merges; production never loads this setup file and always uses PUSH_RATE_WINDOW_MS (60 s).
+  g.__bossmanDefaultGithubPushWindowMs = 5;
 }
 
 // Set once per process (module top) and again before every file, so a shared process keeps them whatever order its files run in.

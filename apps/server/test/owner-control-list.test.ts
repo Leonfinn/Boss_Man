@@ -264,8 +264,8 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
 };
 /** Components the Settings page renders that hold no controls of their own (a wrapper), so need no tab above. */
 // JumpLinks is the "on this page" nav, which holds no controls of its own; HTMLHeadingElement is the focused page
-// title's type in the useRef call.
-const SETTINGS_WRAPPERS = new Set(["Section", "JumpLinks", "HTMLHeadingElement", "NoCompany"]);
+// title's type in the useRef call. SeeAlso is the "See also" line (BOS-3725), a nav of links, no controls.
+const SETTINGS_WRAPPERS = new Set(["Section", "JumpLinks", "HTMLHeadingElement", "NoCompany", "SeeAlso"]);
 // Field components (CheckPicker) are FIELD_COMPONENTS in src/services/guard-scan.ts, with the label scanner.
 
 /** Entries no <button> text shows, each with where it comes from; the test checks those sources instead. */
