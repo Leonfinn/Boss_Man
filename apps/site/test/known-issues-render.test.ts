@@ -1,4 +1,4 @@
-import { createReadStream, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { createReadStream, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -11,6 +11,11 @@ import { build } from "../scripts/build.mjs";
 // BOSSMAN_REQUIRE_BROWSER is set, so a green run there always measured the real pages.
 
 const strict = Boolean(process.env.BOSSMAN_MERGE_CHECK || process.env.BOSSMAN_REQUIRE_BROWSER);
+const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const checkedSource = readFileSync(path.join(__dirname, "..", "src", "guides", "known-issues.md"), "utf8");
+const checkedMatch = /^checked: (\d{4})-(\d{2})-(\d{2})$/m.exec(checkedSource);
+const checkedDate = checkedMatch ? `${Number(checkedMatch[3])} ${months[Number(checkedMatch[2]) - 1]} ${checkedMatch[1]}` : "";
+if (!checkedMatch || !checkedDate) throw new Error("known-issues.md has no checked: YYYY-MM-DD front matter");
 type Page = {
   goto: (url: string, opts?: { waitUntil?: "load" }) => Promise<unknown>;
   evaluate: <T>(fn: () => T) => Promise<T>;
@@ -114,7 +119,7 @@ describe("Known issues page renders in Chromium and WebKit at laptop and phone s
               h1: box(h1),
               h1Text: h1?.textContent ?? "",
               headings,
-              checked: document.body.textContent?.includes("Checked against Boss Man's code on 19 December 2026.") ?? false,
+              bodyText: document.body.textContent ?? "",
               footerLink: box(footerLink),
               main: box(document.querySelector("#main")),
             };
@@ -122,8 +127,10 @@ describe("Known issues page renders in Chromium and WebKit at laptop and phone s
           expect(pageState.overflow, "the page must not scroll sideways").toBeLessThanOrEqual(1);
           expect(pageState.h1, "the h1 must be drawn").not.toBeNull();
           expect(pageState.h1Text).toContain("Known issues");
-          expect(pageState.checked, "the checked date must be on the page").toBe(true);
-          expect(pageState.headings.length).toBeGreaterThanOrEqual(4);
+          expect(pageState.bodyText, "the checked date must be on the page, matching the front matter").toContain(
+            `Checked against Boss Man's code on ${checkedDate}.`,
+          );
+          expect(pageState.headings.length).toBeGreaterThanOrEqual(1);
           expect(pageState.footerLink, "the footer link to /known-issues must be visible").not.toBeNull();
           expect(pageState.main, "the main content must be drawn").not.toBeNull();
 

@@ -363,16 +363,18 @@ describe("Known issues page", () => {
   it("publishes the public known-issues list at /known-issues with its checked date and every re-checked entry", () => {
     const html = read("known-issues.html");
     expect(html).toContain("<h1>Known issues</h1>");
-    expect(html).toContain("Checked against Boss Man's code on 19 December 2026.");
+    const source = readFileSync(path.join(__dirname, "..", "src", "guides", "known-issues.md"), "utf8");
+    const m = /^checked: (\d{4})-(\d{2})-(\d{2})$/m.exec(source);
+    expect(m, "known-issues.md must hold checked: YYYY-MM-DD").not.toBeNull();
+    const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    expect(html).toContain(`Checked against Boss Man's code on ${Number(m![3])} ${months[Number(m![2]) - 1]} ${m![1]}.`);
     expect(html).toContain('id="only-one-person-can-log-in"');
     expect(html).toContain('id="the-server-and-the-database-have-no-memory-limit-unless-you-set-one"');
     expect(html).toContain('id="build-from-source-installs-runner-changes-wait-for-a-runner-update"');
     expect(html).toContain('id="agents-cannot-reach-other-machines-on-your-home-network-until-you-open-them"');
-    // The entries dropped as fixed or unconfirmed on 19 December stay off the public page.
+    // Entries dropped as fixed or unconfirmed stay off the public page.
     expect(html).not.toMatch(/no stop-all|not the tip of main/i);
     expect(html).not.toMatch(/\bBOS-\d+/i);
-    const source = readFileSync(path.join(__dirname, "..", "src", "guides", "known-issues.md"), "utf8");
-    expect(source).toMatch(/^checked: 2026-12-19$/m);
   });
 
   it("is linked from the footer of every page, the install guide and the guides index", () => {
@@ -392,7 +394,7 @@ describe("Known issues page", () => {
     cpSync(realSrc, src, { recursive: true });
     const file = path.join(src, "guides", "known-issues.md");
     const original = readFileSync(file, "utf8");
-    writeFileSync(file, original.replace("checked: 2026-12-19", "checked: 2026-02-30"));
+    writeFileSync(file, original.replace(/^checked: .+$/m, "checked: 2026-02-30"));
     expect(() => build({ srcDir: src, outDir: out, siteUrl: "", portalUrl: "" })).toThrow(/checked must be a real date/);
     writeFileSync(file, original.replace(/^checked:.*\n/m, ""));
     expect(() => build({ srcDir: src, outDir: out, siteUrl: "", portalUrl: "" })).not.toThrow();

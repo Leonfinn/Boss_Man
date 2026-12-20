@@ -305,5 +305,24 @@ MISSING_KI="$(commit "docs checked with no known issues page")"
 out="$(run 0.1.0-beta.3 "$MISSING_KI" "$PREV")" && fail "a release with no known issues page must fail: $out"
 echo "$out" | grep -q 'apps/site/src/guides/known-issues.md is missing' || fail "should say the known issues page is missing: $out"
 known_issues "$(date -u +%F)"
+# BOS-4397: rule 4 reads known-issues.md from main (record_ref), not from the released commit. The Monday docs-vs-code
+# check lands the refreshed list on main after the commit Tuesday's release picks, so a stale list at the released commit
+# with a fresh list on main passes; a stale list on main is still refused.
+git -C "$G" update-ref -d refs/remotes/origin/main 2>/dev/null || true
+echo "Status: beta." >"$G/README.md"
+known_issues "2020-01-01"
+changelog "" "- A new thing you will notice."
+X_KI="$(commit "code with last week's known issues list")"
+changelog "$X_KI" "- A new thing you will notice."
+known_issues "$(date -u +%F)"
+Y_KI="$(commit "Monday docs check: refreshed known issues list on main")"
+git -C "$G" update-ref refs/remotes/origin/main "$Y_KI"
+out="$(run 0.1.0-beta.3 "$X_KI" "$PREV")" || fail "a stale list at the released commit with a fresh list on main must pass: $out"
+echo "$out" | grep -q "ok for 0.1.0-beta.3 (beta)" || fail "pass line: $out"
+known_issues "2020-01-01"
+Z_KI="$(commit "a stale known issues list on main")"
+git -C "$G" update-ref refs/remotes/origin/main "$Z_KI"
+out="$(run 0.1.0-beta.3 "$X_KI" "$PREV")" && fail "a stale known issues list on main must fail: $out"
+echo "$out" | tail -n 1 | grep -q "known issues list is older than the previous release (2020-01-01 before " || fail "the stale main refusal should name both dates: $out"
 
 echo "release-docs-gate.test.sh: ok"

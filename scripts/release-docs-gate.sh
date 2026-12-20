@@ -16,7 +16,7 @@
 #                                             the whole gate: prints one "file:line: reason" per problem, then one line
 #                                             "Release blocked: ..." and exits 1; exits 0 when everything is fine.
 #
-# The four rules (read from the git tree of <sha>, not the working copy; rule 3's line comes from main, see below):
+# The four rules (read from the git tree of <sha>, not the working copy; rules 3 and 4 read their record from main, see below):
 # 1. Stage wording. README.md and the other root guides, docs/*.md, the website source (apps/site/src), the description
 #    of every package.json and the GitHub "About" text (when the API gives it) must not name an OLDER stage than the one
 #    being released ("alpha" in a beta). CHANGELOG.md is left out: it is the history. A real mention that is not about the
@@ -36,6 +36,8 @@
 #    "checked: YYYY-MM-DD" line in its front matter, and when there is a previous release, that date may not be older than
 #    the previous release's commit date. Re-checking the list is part of the Monday docs-vs-code check and every release
 #    (CHANGELOG.md release steps, step 9), so a list nobody refreshed holds the release back instead of going out stale.
+#    BOS-4397: like rule 3, the page is read from main's newest commit (record_ref), because the Monday refresh lands on
+#    main after the commit a Tuesday release picks; the released commit would still hold last week's date.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -100,15 +102,17 @@ path_is_docs() {
   return 1
 }
 
-# The date (YYYY-MM-DD) the public known-issues page says it was checked, from its front matter at commit $1; prints it,
-# or returns 1 with the reason on stderr. One line only, and a real calendar date.
+# The date (YYYY-MM-DD) the public known-issues page says it was checked, from its front matter at main's newest commit
+# (record_ref "$1", falling back to $1 with no main); prints it, or returns 1 with the reason on stderr. One line only,
+# strictly in the front matter (the opening --- to the next ---), and a real calendar date.
 known_issues_checked() {
-  local sha="$1" text n date parsed
-  text="$(git show "$sha:$KNOWN_ISSUES" 2>/dev/null)" || { echo "$KNOWN_ISSUES is missing at ${sha:0:12}" >&2; return 1; }
-  n="$(printf '%s\n' "$text" | sed -n '/^---$/,/^---$/p' | grep -cE '^checked: [0-9]{4}-[0-9]{2}-[0-9]{2}$' || true)"
+  local sha="$1" src text n date parsed
+  src="$(record_ref "$sha")"
+  text="$(git show "$src:$KNOWN_ISSUES" 2>/dev/null)" || { echo "$KNOWN_ISSUES is missing at ${src:0:12}" >&2; return 1; }
+  n="$(printf '%s\n' "$text" | sed -n '1{/^---$/!q}; 2,/^---$/{/^---$/q; p}' | grep -cE '^checked: [0-9]{4}-[0-9]{2}-[0-9]{2}$' || true)"
   if [ "$n" = 0 ]; then echo "$KNOWN_ISSUES has no \"checked: YYYY-MM-DD\" line in its front matter" >&2; return 1; fi
   if [ "$n" != 1 ]; then echo "$KNOWN_ISSUES has $n \"checked:\" lines, it must have exactly one" >&2; return 1; fi
-  date="$(printf '%s\n' "$text" | sed -n '/^---$/,/^---$/p' | sed -nE 's/^checked: ([0-9]{4}-[0-9]{2}-[0-9]{2})$/\1/p')"
+  date="$(printf '%s\n' "$text" | sed -n '1{/^---$/!q}; 2,/^---$/{/^---$/q; p}' | sed -nE 's/^checked: ([0-9]{4}-[0-9]{2}-[0-9]{2})$/\1/p')"
   parsed="$(date -u -d "$date" +%F 2>/dev/null)" || parsed=""
   if [ "$parsed" != "$date" ]; then echo "$KNOWN_ISSUES has \"checked: $date\", which is not a real date" >&2; return 1; fi
   echo "$date"
