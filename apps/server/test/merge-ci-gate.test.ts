@@ -1536,7 +1536,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
         expect(stop.statusCode).toBe(200);
         expect((await waiting.ended).json()).toMatchObject({ outcome: "check_stuck" });
         // Past the 66-minute mark, where the sweep retries an interrupted merge: this one was stopped on purpose.
-        await c.db.update(reviewRequests).set({ decidedAt: new Date(Date.now() - 3 * 3_600_000), createdAt: new Date(Date.now() - 4 * 3_600_000) }).where(eq(reviewRequests.ticketId, c.ticket.id));
+        await c.db.insert(reviewRequests).values({ ticketId: c.ticket.id, kind: "code", round: 1, status: "approved", decidedAt: new Date(Date.now() - 3 * 3_600_000), createdAt: new Date(Date.now() - 4 * 3_600_000) });
         const attemptRows = async () =>
           (await c.db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, c.ticket.id), eq(activity.kind, MERGE_LINE_KIND))))
             .map((r) => r.detail as { event: string })
@@ -1547,7 +1547,6 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
         expect(await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `merge-stuck:${c.ticket.id}`))).toEqual([]);
         // retry_merge is the deliberate new start, and it merges normally once GitHub is green.
         c.gh.state.ci = () => green();
-        await c.db.insert(reviewRequests).values({ ticketId: c.ticket.id, kind: "code", round: 1, status: "approved" });
         await c.review.retryMerge(c.ticket.id, { byAgentId: c.worker.id, companyId: c.company.id });
         await vi.waitFor(async () => expect(await landing(c)).toMatchObject({ state: "finished", outcome: "merged" }), { timeout: 5_000 });
       });

@@ -26,7 +26,7 @@ async function setup() {
   const opened = await openPglite();
   close = opened.close;
   const db = opened.db;
-  const clock = { at: Date.parse("2026-12-11T12:00:00Z") };
+  const clock = { at: Date.now() };
   const [co] = await db.insert(companies).values({ name: "Cancel Co" }).returning();
   const [worker] = await db.insert(agents).values({ companyId: co!.id, name: "Engineer", role: "worker", agentKind: "claude" }).returning();
   const [project] = await db.insert(projects).values({ companyId: co!.id, name: "App", repoUrl: "https://github.com/example/app.git" }).returning();
