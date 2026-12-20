@@ -24,7 +24,7 @@ const KNOWN_JOINS: Record<string, number> = {
   "services/scheduler.ts": 4, // stoppedTree uses ticketBlockerFinished; the watch report lines, fingerprint and parked-note time only describe
   "services/sweeps.ts": 4, // release sweep: two use ticketBlockerOpenSql (incl. the stranded-Blocked prefilter, blockedHolds judges), one reads the finish time; the nothing-startable blocker list (BOS-1662) uses ticketBlockerFinished
   "services/watchdog.ts": 1, // uses ticketBlockerFinished
-  "services/agent-wip.ts": 1, // uses ticketBlockerOpenSql
+  "services/agent-wip.ts": 2, // both use ticketBlockerOpenSql: the "can't move" test, and isRootOfWait (BOS-4466: counts the open link from a started ticket; the answer is the canonical one)
   "services/no-blocker-alert.ts": 1, // BOS-3568: the Board's "no blocker recorded" set; uses ticketBlockerOpenSql
   "services/stuck-ledger.ts": 1, // startForBlockers (BOS-3245): uses ticketBlockerFinished, then reads the stored finish time
   "services/overlap-hold.ts": 1, // releaseLeftOverlapHolds (BOS-2968): uses ticketBlockerFinished, then asks inMergeLine
