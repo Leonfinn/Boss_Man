@@ -195,7 +195,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // branch now is that work. Clear the stale no-code mark and read the diff again (a diff read over the
   // old commit may show nothing), so the review checks code and the branch merges like any other.
   let noCode = t.noCode;
-  if (noCode && changed?.commits.length) {
+  if (noCode && !changed?.staleBase && changed?.commits.length) {
     await db.update(tickets).set({ noCode: false }).where(eq(tickets.id, ticketId));
     await record(db, { companyId: t.companyId, ticketId, kind: "reopened", summary: "Reopened for code: its branch has new commits again, so it is no longer a no-code ticket." });
     noCode = false;
@@ -214,6 +214,15 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // files. Fail closed the way a runner that went away does: land() asks again, and raises its card only when
   // the retries fail too (BOS-1396).
   if (!changed && t.branch) throw new RunnerGone(`The runner couldn't say which files the ticket changes${diffError ? ` (${diffError})` : ""}.`);
+  // BOS-4229: a stale-base diff (BOS-2984) was measured from the ticket's recorded start, not its merge-base with
+  // current defaultBranch, so its file list can include main's own changes to OWNER_APPROVED_PATHS. Trusting it
+  // falsely raises the ticket to high risk and asks the owner to sign off files the branch never touched; ignoring
+  // ownerApprovedFiles would fail open and let a real protected-file edit merge unapproved. Fail closed instead:
+  // nothing merges, risk stays untouched, and no sign-off card is raised. ReviewError lets land() retry once on a
+  // git transport fault (BOS-1860) and otherwise raise a CEO-first merge card naming the cause.
+  if (changed?.staleBase) {
+    throw new ReviewError(409, `The runner couldn't measure this branch against ${defaultBranch} (${changed.staleBase}), so the protected-file check couldn't run and nothing was merged.`);
+  }
   // Keep the files it changes, so the overlap warnings can read them without a runner call (BOS-1411, BOS-2179). Never fails a merge.
   await recordDiffFiles(db, ticketId, changed);
   const ownerFiles = ownerApprovedFiles(changed?.files.map((f) => f.path) ?? []);
