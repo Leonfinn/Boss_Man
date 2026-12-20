@@ -511,44 +511,47 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
   });
 
   it("BOS-4308: caps deletes to 5 per 30-minute pass (<=10/hour), routes through BOS-4241 write limiter, and skips active pre-review runs and <6h branches", async () => {
-    let ms = Date.now();
-    const c = (ctx = await setup({ now: () => new Date(ms) }));
+    // Ticking offset clock: lets BOS-4318's 4-pushes-per-window limiter (5 ms in tests) elapse on the 5th delete while still jumping 30-minute sweep windows.
+    let offsetMs = 0;
+    const clock = () => Date.now() + offsetMs;
+    const c = (ctx = await setup({ takes: false, now: () => new Date(clock()) }));
     const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
     // 12 stale (>6h) leftover branches: must clear across 3 passes (5 + 5 + 2), never >5 in one pass.
     for (let i = 0; i < 12; i++) {
-      c.gh.state.ciBranches.set(`bossman-ci/stale-${String(i).padStart(2, "0")}`, ms - 7 * 3_600_000);
+      c.gh.state.ciBranches.set(`bossman-ci/stale-${String(i).padStart(2, "0")}`, clock() - 7 * 3_600_000);
     }
     // Recent (<6h) leftover branch: must be kept.
-    c.gh.state.ciBranches.set("bossman-ci/recent-orphan", ms - 2 * 3_600_000);
+    c.gh.state.ciBranches.set("bossman-ci/recent-orphan", clock() - 2 * 3_600_000);
     // Ticket with an active pre-review GitHub CI run (ci_preflight_started with no result): must be kept even if ticket is closed.
     const [preflightTicket] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: "Preflight active", number: 400, systemState: "done" } as never).returning();
-    await c.db.insert(checkResults).values({ companyId: co!.id, ticketId: preflightTicket!.id, sha: "d".repeat(40), kind: PREFLIGHT_STARTED_KIND, passed: false, detail: c.worker.id, at: new Date(ms - 60_000) });
-    c.gh.state.ciBranches.set(`bossman-ci/${preflightTicket!.id}`, ms - 12 * 3_600_000);
+    await c.db.insert(checkResults).values({ companyId: co!.id, ticketId: preflightTicket!.id, sha: "d".repeat(40), kind: PREFLIGHT_STARTED_KIND, passed: false, detail: c.worker.id, at: new Date(clock() - 60_000) });
+    c.gh.state.ciBranches.set(`bossman-ci/${preflightTicket!.id}`, clock() - 12 * 3_600_000);
 
     // Default batcher enforces 30-minute spacing (<= 2 passes/hour * 5 = <= 10 deletes/hour).
     expect(CI_BRANCH_MAX_DELETES_PER_PASS).toBe(5);
     expect(CI_BRANCH_BATCH_MS).toBe(30 * 60_000);
     const p1 = await c.review.ciBranchIdle();
     expect(p1).toEqual({ deletes: 5, failed: 0 });
-    // Still inside the 30-minute window at +29 min: no pass runs.
-    ms += 29 * 60_000;
+    // Still inside the 30-minute window at +25 min: no pass runs (leaves 5 min of real-clock headroom under load).
+    offsetMs += 25 * 60_000;
     expect(c.review.ciBranchIdle()).toBeNull();
     // At +30 min: pass 2 deletes the next 5 (total 10 in the hour).
-    ms += 60_000;
+    offsetMs += 5 * 60_000;
     expect(await c.review.ciBranchIdle()).toEqual({ deletes: 5, failed: 0 });
     // At +60 min: pass 3 clears the final 2 stale branches, leaving recent-orphan and the active pre-review branch intact.
-    ms += 30 * 60_000;
+    offsetMs += 30 * 60_000;
     expect(await c.review.ciBranchIdle()).toEqual({ deletes: 2, failed: 0 });
     expect([...c.gh.state.ciBranches.keys()].sort()).toEqual([`bossman-ci/${preflightTicket!.id}`, "bossman-ci/recent-orphan"].sort());
     // Every delete went through BOS-4241's hourly GitHub write limiter.
-    const stats = c.githubWrites.stats24h(ms);
+    const stats = c.githubWrites.stats24h(clock());
     const ciTokenStats = stats.byToken.find((t) => t.token === "GIT_CI_TOKEN");
     expect(ciTokenStats?.counts.branch_delete).toBe(12);
   });
 
   it("BOS-4308: logs delete refusals rather than swallowing them, raises one CEO alert card with breakdown when >25 live branches are seen, and withdraws it once back within limits", async () => {
-    let ms = Date.now();
-    const c = (ctx = await setup({ now: () => new Date(ms) }));
+    let offsetMs = 0;
+    const clock = () => Date.now() + offsetMs;
+    const c = (ctx = await setup({ takes: false, now: () => new Date(clock()) }));
     const warnSpy = vi.spyOn(c.app.log, "warn");
     const openSweepCards = () =>
       c.db
@@ -562,15 +565,15 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
         .where(and(eq(decisions.companyId, c.company.id), sql`${decisions.context}->'ladder'->>'kind' = 'ci_branch_sweep'`));
 
     // Exactly 25 live branches (1 open-ticket kept + 24 recent orphans, all <6h): at ceiling, not over -> no alert card.
-    c.gh.state.ciBranches.set(`bossman-ci/${c.ticket.id}`, ms - 2 * 3_600_000);
+    c.gh.state.ciBranches.set(`bossman-ci/${c.ticket.id}`, clock() - 2 * 3_600_000);
     for (let i = 0; i < CI_BRANCH_CEILING - 1; i++) {
-      c.gh.state.ciBranches.set(`bossman-ci/at-cap-${String(i).padStart(2, "0")}`, ms - 2 * 3_600_000);
+      c.gh.state.ciBranches.set(`bossman-ci/at-cap-${String(i).padStart(2, "0")}`, clock() - 2 * 3_600_000);
     }
     expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 0 });
     expect(await openSweepCards()).toHaveLength(0);
 
     // 26 live branches (>25 ceiling): raises ONE CEO alert card with open-ticket vs eligible breakdown, and logs the refusal.
-    c.gh.state.ciBranches.set("bossman-ci/over-cap-26", ms - 8 * 3_600_000);
+    c.gh.state.ciBranches.set("bossman-ci/over-cap-26", clock() - 8 * 3_600_000);
     c.gh.state.deleteRefusal = { status: 403, message: "Resource not accessible by personal access token" };
     const r = await c.review.sweepCiBranches();
     expect(r.deleted).toEqual([]);
@@ -584,12 +587,12 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
     expect(cards[0]!.question).toContain("1 kept for open tickets");
     expect(cards[0]!.question).toContain("1 eligible for deletion");
     // A second pass while still at 26 branches does NOT raise a duplicate CEO card.
-    ms += 30 * 60_000;
+    offsetMs += 30 * 60_000;
     c.gh.state.deleteRefusal = null;
     await c.review.sweepCiBranches();
     expect(await openSweepCards()).toHaveLength(1);
     // Pass 3 now sees 25 branches (<= ceiling, 0 failures, 0 stale >24h): automatically withdraws the open CEO card.
-    ms += 30 * 60_000;
+    offsetMs += 30 * 60_000;
     await c.review.sweepCiBranches();
     expect(await openSweepCards()).toHaveLength(0);
     const withdrawn = await allSweepCards();
@@ -600,8 +603,10 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
   });
 
   it("BOS-4308: raises one CEO alert card after >5 consecutive delete failures, resets the streak on success, and withdraws the card once recovered", async () => {
-    let ms = Date.now();
-    const c = (ctx = await setup({ now: () => new Date(ms) }));
+    // Ticking offset clock: lets BOS-4318's 4-pushes-per-window limiter (5 ms in tests) elapse on the 5th delete while still jumping 30-minute sweep windows.
+    let offsetMs = 0;
+    const clock = () => Date.now() + offsetMs;
+    const c = (ctx = await setup({ takes: false, now: () => new Date(clock()) }));
     const openSweepCards = () =>
       c.db
         .select()
@@ -610,7 +615,7 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
 
     // 10 stale branches (under the 25-branch ceiling and <24h), all failing with HTTP 500.
     for (let i = 0; i < 10; i++) {
-      c.gh.state.ciBranches.set(`bossman-ci/fail-${String(i).padStart(2, "0")}`, ms - 8 * 3_600_000);
+      c.gh.state.ciBranches.set(`bossman-ci/fail-${String(i).padStart(2, "0")}`, clock() - 8 * 3_600_000);
     }
     c.gh.state.deleteRefusal = { status: 500, message: "Internal Server Error (made-up)" };
     // Pass 1: capped at 5 attempts -> 5 consecutive failures (not > 5 yet, so no alert).
@@ -619,7 +624,7 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
     expect(await openSweepCards()).toHaveLength(0);
 
     // Pass 2: 6th consecutive failure (> 5) stops further deletes in this pass and raises ONE CEO alert card.
-    ms += 30 * 60_000;
+    offsetMs += 30 * 60_000;
     expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 1 });
     const cards = await openSweepCards();
     expect(cards).toHaveLength(1);
@@ -628,13 +633,13 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
     expect(cards[0]!.question).toContain("HTTP 500");
 
     // Pass 3 while still failing and card open: does NOT raise a second card.
-    ms += 30 * 60_000;
+    offsetMs += 30 * 60_000;
     expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 1 });
     expect(await openSweepCards()).toHaveLength(1);
 
     // Recovery: a successful pass resets the streak, deletes 5 branches, and withdraws the open CEO alert card.
     c.gh.state.deleteRefusal = null;
-    ms += 30 * 60_000;
+    offsetMs += 30 * 60_000;
     const recovered = await c.review.sweepCiBranches();
     expect(recovered.failed).toBe(0);
     expect(recovered.deleted).toHaveLength(5);
@@ -642,8 +647,9 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
   });
 
   it("BOS-4308: never alerts on old open-ticket branches, alerts CEO once caught up when a merged/closed or gone ticket's branch is >24h old and undeleted (with zero extra commit reads for known tickets), and a single thrown transport error does not abort remaining deletes", async () => {
-    let ms = Date.now();
-    const c = (ctx = await setup({ now: () => new Date(ms) }));
+    let offsetMs = 0;
+    const clock = () => Date.now() + offsetMs;
+    const c = (ctx = await setup({ takes: false, now: () => new Date(clock()) }));
     const warnSpy = vi.spyOn(c.app.log, "warn");
     const openSweepCards = () =>
       c.db
@@ -652,8 +658,8 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
         .where(and(eq(decisions.companyId, c.company.id), eq(decisions.status, "open"), sql`${decisions.context}->'ladder'->>'kind' = 'ci_branch_sweep'`));
 
     // Part A: a single thrown transport error on branch 1 logs a refusal and does NOT abort deleting branch 2 in the same pass.
-    c.gh.state.ciBranches.set("bossman-ci/transport-err", ms - 8 * 3_600_000);
-    c.gh.state.ciBranches.set("bossman-ci/survives-next", ms - 8 * 3_600_000);
+    c.gh.state.ciBranches.set("bossman-ci/transport-err", clock() - 8 * 3_600_000);
+    c.gh.state.ciBranches.set("bossman-ci/survives-next", clock() - 8 * 3_600_000);
     c.gh.state.deleteThrowBranches.add("bossman-ci/transport-err");
     const transportPass = await c.review.sweepCiBranches();
     expect(transportPass).toEqual({ repos: 1, deleted: ["bossman-ci/survives-next"], failed: 1 });
@@ -663,8 +669,8 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
     expect((await c.review.sweepCiBranches()).deleted).toEqual(["bossman-ci/transport-err"]);
 
     // Part B: an open ticket idle >= 24h keeps its branch (with zero /git/commits/ API reads) and raises NO CEO alert card.
-    await c.db.update(tickets).set({ lastActivityAt: new Date(ms - CI_BRANCH_STALE_MS - 3_600_000) }).where(eq(tickets.id, c.ticket.id));
-    c.gh.state.ciBranches.set(`bossman-ci/${c.ticket.id}`, ms - CI_BRANCH_STALE_MS - 3_600_000);
+    await c.db.update(tickets).set({ lastActivityAt: new Date(clock() - CI_BRANCH_STALE_MS - 3_600_000) }).where(eq(tickets.id, c.ticket.id));
+    c.gh.state.ciBranches.set(`bossman-ci/${c.ticket.id}`, clock() - CI_BRANCH_STALE_MS - 3_600_000);
     c.gh.calls.length = 0;
     expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 0 });
     expect(c.gh.calls.filter((u) => /\/git\/commits\//.test(u))).toEqual([]);
@@ -673,26 +679,26 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
     // Once that ticket is closed/merged and its >24h branch still fails to delete, the sweep raises ONE CEO alert card, then withdraws it once deleted.
     await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, c.ticket.id));
     c.gh.state.deleteRefusal = { status: 500, message: "Internal Server Error (made-up)" };
-    ms += 30 * 60_000;
+    offsetMs += 30 * 60_000;
     expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 1 });
     const closedCards = await openSweepCards();
     expect(closedCards).toHaveLength(1);
     expect(closedCards[0]!.tier).toBe("ceo");
     expect(closedCards[0]!.question).toContain("left 1 un-deleted bossman-ci/* branch older than 24 hours once caught up");
     c.gh.state.deleteRefusal = null;
-    ms += 30 * 60_000;
+    offsetMs += 30 * 60_000;
     expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [`bossman-ci/${c.ticket.id}`], failed: 0 });
     expect(await openSweepCards()).toHaveLength(0);
 
     // Part C: an un-deleted orphan (gone-ticket) branch > 24h old whose delete fails raises ONE CEO alert card, then withdraws once cleared.
-    c.gh.state.ciBranches.set("bossman-ci/stale-orphan", ms - CI_BRANCH_STALE_MS - 3_600_000);
+    c.gh.state.ciBranches.set("bossman-ci/stale-orphan", clock() - CI_BRANCH_STALE_MS - 3_600_000);
     c.gh.state.deleteRefusal = { status: 500, message: "Internal Server Error (made-up)" };
     expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 1 });
     const orphanCards = await openSweepCards();
     expect(orphanCards).toHaveLength(1);
     expect(orphanCards[0]!.question).toContain("left 1 un-deleted bossman-ci/* branch older than 24 hours once caught up");
     c.gh.state.deleteRefusal = null;
-    ms += 30 * 60_000;
+    offsetMs += 30 * 60_000;
     expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: ["bossman-ci/stale-orphan"], failed: 0 });
     expect(await openSweepCards()).toHaveLength(0);
     warnSpy.mockRestore();
