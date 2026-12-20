@@ -10,6 +10,7 @@ import { checkEndedRun, checkUnpricedRun, isUnpricedCheck, reconcileRunCost, typ
 import { closeConnection, openConnection } from "./runner-connections.js";
 import { recordRunChangeAfterEnd } from "./run-changes.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
+import { opencodeMajor, recordOpencodeMajor } from "./opencode-version.js";
 import { redact } from "./error-buffer.js";
 import { costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
 import type { fundingService } from "./funding.js";
@@ -55,6 +56,13 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
   const restartListeners: Array<(runner: Runner, last: LastRestart) => unknown> = [];
   const lostListeners: Array<(runId: string) => unknown> = [];
   let liveRunsDelayMs = LIVE_RUNS_GRACE_MS;
+  // shortcut: tags the after-commit list of a run.ended for a run already ended (BOS-4404), so ingest skips the end hooks; lives for one ingest call, nothing to lose on restart.
+  const quietEnds = new WeakSet<object>();
+  const endedAlready = (): Array<() => Promise<unknown>> => {
+    const none: Array<() => Promise<unknown>> = [];
+    quietEnds.add(none);
+    return none;
+  };
   const resumeListeners: Array<(runner: Runner, pending: Array<{ runId: string; requestId: string }>) => unknown> = [];
   // shortcut: pending requests and live sockets belong to this process; lost on restart, harmless because runners reconnect and callers time out.
   /** Requests waiting for a runner's reply, by request id. */
@@ -89,15 +97,19 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       const [r] = await tx.select({ stopReason: runs.stopReason }).from(runs).where(eq(runs.id, runId));
       if (r?.stopReason) outcome = `stopped: ${r.stopReason}`;
     }
+    const tokens = usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cachedReadTokens: usage.cachedReadTokens, cachedWriteTokens: usage.cachedWriteTokens } : {};
+    // BOS-4404: a run is ended once. The never-started sweep ends a run "lost: never started" and then asks the runner
+    // to drop it; the runner's "cancelled" answer arrived later and rewrote the outcome, and fired the end hooks (chat's
+    // "asked again" wake among them) a second time. A later end now only adds the tokens it carries.
     const [ended] = await tx
       .update(runs)
-      .set({
-        endedAt: at,
-        outcome,
-        ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cachedReadTokens: usage.cachedReadTokens, cachedWriteTokens: usage.cachedWriteTokens } : {}),
-      })
-      .where(eq(runs.id, runId))
+      .set({ endedAt: at, outcome, ...tokens })
+      .where(and(eq(runs.id, runId), isNull(runs.endedAt)))
       .returning({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, purpose: runs.purpose, outcome: runs.outcome, startedAt: runs.startedAt });
+    if (!ended) {
+      if (usage) await tx.update(runs).set(tokens).where(eq(runs.id, runId));
+      return undefined;
+    }
     // BOS-3701: a refusal for a usage limit marks the account used up until the reset the provider gave (else the next
     // 30-minute probe), so the scheduler holds its agents' wakes instead of starting runs that fail at once; a clean run
     // on it ends the hold. Any funding source kind.
@@ -132,7 +144,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       .update(notifications)
       .set({ readAt: at })
       .where(and(isNull(notifications.readAt), sql`${notifications.decisionId} in (select ${decisions.id} from ${decisions} where coalesce(${decisions.context}->>'runId', '') = ${runId} and ${decisions.status} <> 'open')`));
-    if (ended && ended.purpose !== "chat") await record(tx, { companyId: ended.companyId, agentId: ended.agentId, ticketId: ended.ticketId, kind: "run_ended", summary: `Run ended: ${ended.outcome ?? "ended"}`, at });
+    if (ended.purpose !== "chat") await record(tx, { companyId: ended.companyId, agentId: ended.agentId, ticketId: ended.ticketId, kind: "run_ended", summary: `Run ended: ${ended.outcome ?? "ended"}`, at });
     return ended;
   }
 
@@ -361,6 +373,12 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         return [];
       case "run.ended":
         const ended = await markEnded(tx, event.runId, at, event.interrupted ? "interrupted" : event.error ? `error: ${event.error}` : event.stopReason, event.usage);
+        if (!ended) {
+          // Already ended here (BOS-4404): its tokens are kept and costed, but its outcome stands and its end hooks
+          // (chat's "asked again", the scheduler's next launch) have already run once.
+          await reconcileEndedRunCost(tx, event.runId, runner.companyId, at);
+          return endedAlready();
+        }
         // Bring a Claude run's cost to list price when the agent tool's counter priced it at out-of-date rates
         // (BOS-3312). The per-turn run.cost rows stay as recorded; one final adjustment makes the run's total match
         // its tokens at the current price. Only an out-of-band run with a priced model is touched.
@@ -521,7 +539,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         });
         // Landed (applied): the event and its effects are committed, so any tries are history.
         if (inserted) await clearAttempts(runner.id, entry.seq);
-        if (inserted) {
+        if (inserted && !quietEnds.has(afterCommit)) {
           // Only outward-facing work (the permission hook) runs after the commit, and it is repeatable.
           for (const step of afterCommit) await step();
           for (const h of syncHooks) await h(runner, entry.event);
@@ -582,9 +600,9 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     async endRun(runId: string, outcome: string, at: Date = new Date(), how: { interrupted?: boolean } = {}): Promise<boolean> {
       const [run] = await db.select().from(runs).where(and(eq(runs.id, runId), isNull(runs.endedAt)));
       if (!run) return false;
-      await db.transaction(async (tx) => {
-        await markEnded(tx, runId, at, outcome);
-      });
+      const ended = await db.transaction(async (tx) => markEnded(tx, runId, at, outcome));
+      // Ended by someone else since the read above (BOS-4404): their end already ran the hooks.
+      if (!ended) return false;
       await recordRunChangeAfterEnd(db, runId);
       const [runner] = await db.select().from(runners).where(eq(runners.companyId, run.companyId));
       const endedRunner = runner ?? ({ companyId: run.companyId } as Runner);
@@ -649,6 +667,8 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       const [before] = await db.select({ commit: runners.imageCommit }).from(runners).where(eq(runners.id, runner.id));
       const next = imageCommit?.toLowerCase() ?? null;
       await db.update(runners).set({ lastSeenAt: new Date(), imageVersion, imageCommit: next, toolchain: toolchain ?? null, ...(harnessVersions ? { harnessVersions } : {}) }).where(eq(runners.id, runner.id));
+      // BOS-3540: keep when this runner's OpenCode major changed, so a run is judged by the version that served it.
+      if (harnessVersions) await recordOpencodeMajor(db, runner.id, opencodeMajor(harnessVersions.opencode)).catch(() => {});
       // BOS-1161: a hello that brings a different image commit is a finished rebuild; the caller flags the cards it makes moot.
       return { imageChanged: !!next && next !== (before?.commit ?? null) };
     },
@@ -779,6 +799,18 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     /** Every connected runner's add-ons, for the background loop. */
     async checkAllAddons() {
       for (const runnerId of [...connected.keys()]) await this.checkAddons(runnerId).catch(() => null);
+    },
+
+    /**
+     * BOS-4404: a run still setting up said which step it is on (run.setup). Kept on the run only while it has neither
+     * started nor ended, for the run's own company; the never-started sweep reads it. Not behind the event queue, so a
+     * runner whose events wait there still shows it is alive.
+     */
+    async setupSeen(runner: Runner, runId: string, step: string, at = new Date()) {
+      await db
+        .update(runs)
+        .set({ setupStep: step, setupAt: at })
+        .where(and(eq(runs.id, runId), eq(runs.companyId, runner.companyId), isNull(runs.endedAt), isNull(runs.lastEventAt)));
     },
 
     /** Delivers a runner's reply to whoever asked. */
