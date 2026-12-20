@@ -35,6 +35,29 @@ describe("createStageTracker (BOS-1923)", () => {
     expect(t.result().stages).toEqual([{ name: "typecheck", seconds: 10 }]);
   });
 
+  // BOS-4296: BOS-4291 could not tell more test files from slower ones, because a stage carried only its seconds.
+  it("attaches the test-file count to the step that follows it, and only that step", () => {
+    const t = createStageTracker(0);
+    t.feed("PASS  merge check\ncheck-quick: test files 12\nPASS  tests related to @boss-man/server changes\nPASS  build web\n", 30_000);
+    t.feed("check-quick: test files 3\nFAIL  whole-repo tests (apps/web, 3 files) (exit 1)\n", 60_000);
+    expect(t.result().stages).toEqual([
+      { name: "merge check", seconds: 30 },
+      { name: "tests related to @boss-man/server changes", seconds: 0, files: 12 },
+      { name: "build web", seconds: 0 },
+      { name: "whole-repo tests (apps/web, 3 files)", seconds: 30, files: 3 },
+    ]);
+  });
+
+  it("records a related-test step skipped as too broad as its own zero-second stage that leaves the clock alone", () => {
+    const t = createStageTracker(0);
+    t.feed("SKIP related tests: too broad for a hand run or a pre-review check, the merge gate runs them (apps/server; CHECK_QUICK_FORCE_RELATED=1 runs them anyway)\n", 10_000);
+    t.feed("INFO  the nearest tests run instead: 4\ncheck-quick: test files 4\nPASS  tests near @boss-man/server changes (4 files)\n", 70_000);
+    expect(t.result().stages).toEqual([
+      { name: "related tests (apps/server)", seconds: 0, files: 0, skipped: true },
+      { name: "tests near @boss-man/server changes (4 files)", seconds: 70, files: 4 },
+    ]);
+  });
+
   it("a quick-only run is not full, and the list is capped", () => {
     const t = createStageTracker(0);
     for (let i = 0; i < 100; i++) t.feed(`PASS  step ${i}\n`, i * 1000);

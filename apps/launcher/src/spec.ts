@@ -362,6 +362,8 @@ export type MemoryBudget = {
   peerIdleBytes: number;
   /** BOS-4106: companies whose runner got less than the least it should have (6 GB with an agent), even with every other runner idle. */
   short: string[];
+  /** BOS-4429: BOSSMAN_RUNNER_MEMORY in the host's .env (bytes), or null when it is not set. Absent from an older launcher. */
+  envMemoryCap?: number | null;
   /** What the runners need together, before any scaling. */
   needBytes: number;
   /** What the runners are given together. */
@@ -408,7 +410,8 @@ const n = (k: number, one: string, many: string) => `${k} ${k === 1 ? one : many
  */
 export function planChecks(cfg: LauncherConfig, opts: { checks?: boolean } = {}): ChecksPlan {
   const HOST_RESERVE = hostReserveBytes(cfg);
-  // BOS-4032: a company whose checks don't run on its runner (no code project, or a check worker takes them) needs no check memory.
+  // BOS-4032: a company whose checks don't run on its runner (no code project) needs no check memory. BOS-4348: a check worker
+  // does not clear it; the server sends checks: true for every code company, since its runner takes checks beside any worker.
   const slotBytes = opts.checks === false ? 0 : RUNNER_PER_SLOT_BYTES;
   if (cfg.requestedSlots === undefined) {
     const why = `${gb(cfg.memoryBytes)}: ${cfg.envMemoryCap !== undefined ? "set by BOSSMAN_RUNNER_MEMORY in the host's .env" : "the starting size, until Boss Man sends your settings"}.`;
@@ -542,7 +545,7 @@ export function planMemory(cfg: LauncherConfig, slugs: string[], others: HostCon
   const scaled = [...needs].some(([s, p]) => sizes[s]!.memoryBytes < p.memoryBytes);
   // A size over its cap (BOSSMAN_RUNNER_MEMORY, or the 1 GB floor on a tiny host) or a runner short of its least is over.
   const over = short.length > 0 || slugs.some((s) => sizes[s]!.memoryBytes > caps.get(s)!);
-  return { budget: { hostBytes: host, reserveBytes, otherLimitedBytes, guardBytes, others: limited, unlimited, budgetBytes, peerIdleBytes: PEER_IDLE_BYTES, short, needBytes, runnersBytes, scaled, over }, sizes };
+  return { budget: { hostBytes: host, reserveBytes, otherLimitedBytes, guardBytes, others: limited, unlimited, budgetBytes, peerIdleBytes: PEER_IDLE_BYTES, short, envMemoryCap: cfg.envMemoryCap ?? null, needBytes, runnersBytes, scaled, over }, sizes };
 }
 
 /**

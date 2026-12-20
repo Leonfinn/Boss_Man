@@ -280,16 +280,17 @@ export type TrendFault = { companyId: string; kind: "trend-up"; key: string; tic
 
 /**
  * trend-up (design 4G): once a day, store each pile's reading, then for each pile compare it with the same reading 7 days
- * earlier. A pile up more than 30% raises one fault, keyed per pile, to the CEO. A second day still up folds into the open
- * card (adds evidence, wakes nobody); a day back down lets the closer withdraw it. `days`/`alreadyRaisedToday`/`capped` are
- * passed in by stuck-ledger.ts so this file needs none of its private helpers.
+ * earlier. A pile up more than 30% raises one fault, keyed per pile, to the CEO. A second day still up folds once into the
+ * open card (adds evidence, wakes nobody, does not count towards the hourly cap); a day back down lets the closer withdraw
+ * it. `alreadyRaisedToday`/`openFault`/`capped` are passed in by stuck-ledger.ts so this file needs none of its private helpers.
  */
 export async function trendUp(
   db: Db,
   at: Date,
   deps: {
-    raise: (f: TrendFault) => Promise<unknown>;
+    raise: (f: TrendFault) => Promise<{ id: string } | null>;
     alreadyRaisedToday: (companyId: string, key: string, since: Date) => Promise<boolean>;
+    openFault: (companyId: string, key: string) => Promise<{ id: string } | null>;
     capped: (companyId: string, t: Date) => Promise<boolean>;
     tally: (companyId: string, kind: string, at: Date, add: { checked: number; found: number; raised: number }) => Promise<void>;
   },
@@ -309,12 +310,14 @@ export async function trendUp(
       if (!(value > weekAgo * (1 + TREND_GROWTH))) continue;
       const key = `trend-up:${pile}`;
       if (await deps.alreadyRaisedToday(c.id, key, new Date(`${day(at)}T00:00:00.000Z`))) continue;
-      if (await deps.capped(c.id, at)) break;
+      const wasOpen = await deps.openFault(c.id, key);
+      // Folding into an already-open card creates no new fault, so it never checks or trips the 20-an-hour cap.
+      if (!wasOpen && (await deps.capped(c.id, at))) continue;
       const rule = READBACK_RULES["trend-up"];
       const row: ExpectRow = { id: null, companyId: c.id, kind: "trend-up", subject: pile, subjectRef: { pile, value, weekAgo } satisfies TrendRef, startedAt: at, dueAt: at };
-      await deps.raise({ companyId: c.id, kind: "trend-up", key, ticketId: null, evidence: await rule.words(db, row), fixerAgentId: null, blocksOwner: false, clearWhen: rule.clearWhen(row) });
-      await deps.tally(c.id, "trend-up", at, { checked: 1, found: 1, raised: 1 });
-      raised++;
+      const card = await deps.raise({ companyId: c.id, kind: "trend-up", key, ticketId: null, evidence: await rule.words(db, row), fixerAgentId: null, blocksOwner: false, clearWhen: rule.clearWhen(row) });
+      await deps.tally(c.id, "trend-up", at, { checked: 1, found: 1, raised: card && !wasOpen ? 1 : 0 });
+      if (card && !wasOpen) raised++;
     }
   }
   return raised;

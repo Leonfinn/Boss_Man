@@ -5,8 +5,10 @@
 // that keeps finishing steps is slow, not stuck. A hard cap (CHECK_CAP_FACTOR times the limit, from the slot) still stops a check
 // that never ends. A single step that runs past the limit alone is stopped as before.
 
-/** The hard cap on a whole check, as a multiple of its per-step limit. */
-export const CHECK_CAP_FACTOR = 2;
+import { CHECK_CAP_FACTOR } from "@boss-man/shared";
+
+/** The hard cap on a whole check, as a multiple of its per-step limit (BOS-4115: shared with the server's stuck-work ledger). */
+export { CHECK_CAP_FACTOR };
 
 /** True when the output chunk holds a finished-step line as check-quick and check-all print them. */
 export function finishesStep(chunk: string): boolean {

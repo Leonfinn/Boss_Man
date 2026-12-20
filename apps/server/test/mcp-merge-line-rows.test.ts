@@ -90,6 +90,13 @@ describe("jobRow", () => {
     expect(jobRow(job()).ran).toBeNull();
   });
 
+  // BOS-4296
+  it("adds the test-file count and the skipped mark to a step that has them, and leaves older steps as they were", () => {
+    expect(
+      jobRow(job({ stages: JSON.stringify([{ name: "typecheck", seconds: 90 }, { name: "related tests (apps/server)", seconds: 0, files: 0, skipped: true }, { name: "tests near x", seconds: 120, files: 14 }, { name: "bad", seconds: 1, files: "many", skipped: "yes" }]) })).steps,
+    ).toBe("typecheck=90 related_tests_(apps/server)=0/files=0/skipped tests_near_x=120/files=14 bad=1");
+  });
+
   it("keeps busy_at_start only as a number, including zero", () => {
     expect(jobRow(job({ busyAtStart: 0 })).busy_at_start).toBe(0);
     expect(jobRow(job()).busy_at_start).toBeNull();

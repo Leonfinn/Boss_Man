@@ -36,12 +36,13 @@ import { moveTicket } from "./services/ticket-moves.js";
 import { ceoMoveNote, ceoPlanText, IN_PROGRESS_BLOCKED_WARNING, leavesPlan, planHoldsAlerts, planMoveWarning, REVIEW_BLOCKED_REFUSAL, unexpiredPlan, urgentBackwards } from "./services/ceo-plan.js";
 import { conflictNote } from "./services/merge-line-conflicts.js";
 import { subscribeTicket, unsubscribeTicket } from "./services/event-subscriptions.js";
-import { checkTicketDoneRefusal, closableChecks, holdableUnreported, longWatchNote, moveWatchToChecks, noteSkippedFollowUps, openCheckersOf, openLongWatchChecks, retieChecks, retiedNote, tiedCriteria, unreportedUntied } from "./services/after-merge-check-tickets.js";
-import { CARD_CITE_REFUSAL, hostFactRefusal, namesOutsideService, noCriteriaOutsideServiceRefusal, outsideServiceEvidenceRefusal, ownerTextReceiptRefusal, ownSiteHosts, pageShotRefusal, submitReply, uncitedCardPasses } from "./services/host-fact-gate.js";
+import { checkTicketDoneRefusal, closableChecks, holdableUnreported, longWatchNote, moveWatchToChecks, noteSkippedFollowUps, openCheckersOf, openLongWatchChecks, retieCheckLinks, retieChecks, retiedCheckNote, retiedNote, tiedCriteria, unreportedUntied } from "./services/after-merge-check-tickets.js";
+import { CARD_CITE_REFUSAL, asksOutsideServiceResult, hostFactRefusal, noCriteriaOutsideServiceRefusal, outsideServiceEvidenceRefusal, ownerTextReceiptRefusal, ownSiteHosts, pageShotRefusal, submitReply, uncitedCardPasses } from "./services/host-fact-gate.js";
 import { READBACK_MAX_MS, startReadback } from "./services/stuck-ledger.js";
 import { addTicketDependency, blockedHolds, doneLinkRefusal, openBlockers, openCardIds, openOwnerOnlyCard } from "./services/ticket-links.js";
 import { MERGED_BLOCKED_REFUSAL, mergedOrChecksMerged, WATCHING_REFUSAL, watchingRule } from "./services/watching-state.js";
 import { noteBlockedPark, refusalForNamedAgent, refusalForNamedTicket } from "./services/blocked-who-acts.js";
+import { linkParkedWaits, undoParkedLinks, type ParkLinks } from "./services/park-waits.js";
 import { githubOnlyMarkWarning } from "./services/line-holder.js";
 import { OWNER_WAIT_REFUSAL, WAIT_LINK_REFUSAL, ticketHasOpenCard, waitsForNote, waitsOnOwnerNote } from "./services/owner-todo.js";
 import { systemMoveTicket } from "./services/ticket-transition.js";
@@ -644,6 +645,8 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         // BOS-3016: after its merge too, then the check waits for the build's close instead of its merge.
         // BOS-3036: first the open checks follow their criterion's words to its new number, so a reorder opens no second check.
         const retied = acceptanceCriteria !== undefined ? await retieChecks(db, ticketId, t.criteria, { byAgentId: scope.agentId }) : [];
+        // BOS-4278: on a check ticket, its own links move by text with the criteria and removed ones let go (with a word to their source).
+        const retiedLinks = acceptanceCriteria !== undefined ? await retieCheckLinks(db, ticketId, t.criteria, { byAgentId: scope.agentId }) : [];
         const [nowAssigned] = acceptanceCriteria !== undefined ? await db.select({ id: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, ticketId)) : [];
         const longWatches = acceptanceCriteria !== undefined ? await openLongWatchChecks(db, work, ticketId, { byAgentId: scope.agentId, assigneeAgentId: nowAssigned?.id ?? null }) : [];
         const [me] = scope.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, scope.agentId)) : [];
@@ -661,7 +664,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         const markNote = fixesMergeCheck === true ? await githubOnlyMarkWarning(db, ticketId).catch(() => "") : "";
         // The new title or body says "after BOS-n" with no link to it (BOS-1375): advice only, read after the links above are written.
         const orderWarn = title !== undefined || body !== undefined ? unlinkedOrderWarning([title, body], new Set((await db.select({ number: tickets.number }).from(ticketDependencies).innerJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId)).where(eq(ticketDependencies.blockedTicketId, ticketId))).flatMap((r) => (r.number === null ? [] : [r.number])))) : "";
-        return text(`Ticket ${ticketId} updated (version ${u.version}).${setupCorrected ? ` The merged ticket's setup steps are corrected; the owner's card will be raised from them at go-live. ${told.length ? `The ${told.length === 1 ? "reviewer" : `${told.length} reviewers`} who approved ${told.length === 1 ? "was" : "were"} told.` : "No approving reviewer to tell."}` : ""}${waitsLines.length ? ` ${waitsLines.join("; ")}.` : waitsOn ? " No waitsOn link changed." : ""}${acceptanceCriteria !== undefined ? ` Its acceptance criteria are replaced and none is reported yet.${t.state === "review" ? " It is in review: reviews were NOT re-requested, so tell the assignee and reviewers the criteria changed." : ""}${criteriaWarning(acceptanceCriteria)}${retiedNote(retied)}${longWatchNote(longWatches)}` : ""}${acceptanceCriteria !== undefined || body !== undefined ? await stagingWarning(db, scope.companyId, stagingTexts(acceptanceCriteria, body)) : ""}${orderWarn}${urgentNote}${markNote}`);
+        return text(`Ticket ${ticketId} updated (version ${u.version}).${setupCorrected ? ` The merged ticket's setup steps are corrected; the owner's card will be raised from them at go-live. ${told.length ? `The ${told.length === 1 ? "reviewer" : `${told.length} reviewers`} who approved ${told.length === 1 ? "was" : "were"} told.` : "No approving reviewer to tell."}` : ""}${waitsLines.length ? ` ${waitsLines.join("; ")}.` : waitsOn ? " No waitsOn link changed." : ""}${acceptanceCriteria !== undefined ? ` Its acceptance criteria are replaced and none is reported yet.${t.state === "review" ? " It is in review: reviews were NOT re-requested, so tell the assignee and reviewers the criteria changed." : ""}${criteriaWarning(acceptanceCriteria)}${retiedNote(retied)}${retiedCheckNote(retiedLinks)}${longWatchNote(longWatches)}` : ""}${acceptanceCriteria !== undefined || body !== undefined ? await stagingWarning(db, scope.companyId, stagingTexts(acceptanceCriteria, body)) : ""}${orderWarn}${urgentNote}${markNote}`);
       } catch (err) {
         if (err instanceof WorkError) return fail(err.message);
         throw err;
@@ -899,7 +902,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
             const none = noCriteriaOutsideServiceRefusal(own, withCriteria.criteria);
             if (none) return fail(none);
           }
-          if (withCriteria.criteria.some((c) => namesOutsideService(criterionText(c)))) {
+          if (withCriteria.criteria.some((c) => asksOutsideServiceResult(criterionText(c)))) {
             const shots = await db.select({ id: ticketImages.id, createdAt: ticketImages.createdAt }).from(ticketImages).where(eq(ticketImages.ticketId, ticketId));
             const since = live?.liveAt ?? live?.liveMarkedAt ?? live?.mergedAt ?? own?.createdAt ?? null;
             const refusal = outsideServiceEvidenceRefusal(withCriteria.criteria, shots, since, reported ?? "", ownSiteHosts(own?.title, own?.body, withCriteria.criteria.map(criterionText).join("\n")));
@@ -1007,34 +1010,44 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // A ticket waiting on the owner has to show in their Your review lane, which it only does through an open decision.
       // BOS-2967: the watch given with this move is stored by it, so a check ticket's watch counts as its hold already.
       const watchingNow = watching_for?.trim() ? true : undefined;
+      // BOS-4304: parked by date, with a ticket or card named in words: link it, so its finish or answer wakes the assignee (the date is only the deadline).
+      // It runs before the refusals below, which read the holds it makes; a refusal after it takes these links back (failParked), so a refused park leaves none.
+      const parkMade = (state === "blocked" || state === "backlog") && until && scope.agentId
+        ? await linkParkedWaits(db, { companyId: scope.companyId, ticketId, agentId: scope.agentId, text: `${summary ?? ""}\n${blocked_reason ?? ""}`, link: (blockerId) => work.addDependency(ticketId, { ticketId: blockerId, until: "merged" }, scope.agentId) }).catch(() => ({ lines: [], ticketIds: [], cardIds: [] }) as ParkLinks)
+        : ({ lines: [], ticketIds: [], cardIds: [] } as ParkLinks);
+      const parkLinked = parkMade.lines;
+      const failParked = async (message: string) => {
+        await undoParkedLinks(db, ticketId, parkMade).catch(() => undefined);
+        return fail(message);
+      };
       const blockedNow = state === "blocked" || state === "watching" ? await blockedHolds(db, ticketId, { blockedUntil: until ?? null, watching: watchingNow }) : [];
       if (state === "blocked" && !blockedNow.length) {
-        return fail(BLOCKED_REFUSAL);
+        return failParked(BLOCKED_REFUSAL);
       }
       // R36 (BOS-1679): a note that names a colleague needs a link to their ticket; a date only wakes this ticket's own agent.
       // DR-080: a Watching note too (BOS-2141 held it for the merged watch when that lived in Blocked).
       if (state === "blocked" || state === "watching") {
         const named = await refusalForNamedAgent(db, { companyId: scope.companyId, agentId: scope.agentId, text: `${summary ?? ""}\n${blocked_reason ?? ""}`, holds: blockedNow });
-        if (named) return fail(named);
+        if (named) return failParked(named);
         // BOS-2142: the same for a note that names only another ticket, on unmerged and merged-watch work alike.
         const namedTicket = await refusalForNamedTicket(db, { companyId: scope.companyId, ticketId, text: `${summary ?? ""}\n${blocked_reason ?? ""}`, holds: blockedNow });
-        if (namedTicket) return fail(namedTicket);
+        if (namedTicket) return failParked(namedTicket);
       }
       // BOS-2741 (R2): the state note is owner-facing text; a receipt as the result is held (a Blocked note may say it is waiting).
       if (summary) {
         const receiptHold = ownerTextReceiptRefusal(summary, { allowReceipt: state === "blocked" });
-        if (receiptHold) return fail(receiptHold);
+        if (receiptHold) return failParked(receiptHold);
       }
       // BOS-1576: a note that says the ticket waits on the owner needs a card in their queue, in any state.
-      if (state !== "done" && waitsOnOwnerNote(summary) && !(await ticketHasOpenCard(db, ticketId))) return fail(OWNER_WAIT_REFUSAL);
+      if (state !== "done" && waitsOnOwnerNote(summary) && !(await ticketHasOpenCard(db, ticketId))) return failParked(OWNER_WAIT_REFUSAL);
       // BOS-1591 (R21): a ticket parked in Backlog, Ready or Blocked for something needs a link to what settles it (a ticket, a card, an engagement or a date).
-      if ((state === "backlog" || state === "ready" || state === "blocked") && waitsForNote(summary) && !(await blockedHolds(db, ticketId, { blockedUntil: until ?? null, watching: watchingNow })).length) return fail(WAIT_LINK_REFUSAL);
+      if ((state === "backlog" || state === "ready" || state === "blocked") && waitsForNote(summary) && !(await blockedHolds(db, ticketId, { blockedUntil: until ?? null, watching: watchingNow })).length) return failParked(WAIT_LINK_REFUSAL);
       // BOS-1509: finished, reviewed work whose only wait is another ticket's merge stays in review ("Passed, held").
       let waitsOnMergeOnly = false;
       if (state === "blocked" && !sameState && !until && (withCriteria.prev === "review" || withCriteria.prev === "in_progress")) {
         const open = await openBlockers(db, ticketId);
         waitsOnMergeOnly = open.length > 0 && open.every((b) => b.kind === "ticket") && (await blockedHolds(db, ticketId)).every((h) => h.kind === "blocker");
-        if (waitsOnMergeOnly && withCriteria.prev === "review") return fail(REVIEW_BLOCKED_REFUSAL);
+        if (waitsOnMergeOnly && withCriteria.prev === "review") return failParked(REVIEW_BLOCKED_REFUSAL);
       }
       // The move itself is moveTicket's (DR-047): the column, the WIP limit, the field rules, the history line,
       // the merge line's "left" event, and the done, review and feature steps after a real change. This tool
@@ -1065,6 +1078,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
           now: at,
         });
       } catch (e) {
+        await undoParkedLinks(db, ticketId, parkMade).catch(() => undefined);
         if (e instanceof WorkError) return fail(e.message);
         throw e;
       }
@@ -1135,8 +1149,11 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         // BOS-2855: a follow-up an open check ticket already carries is not opened; say which ticket holds it.
         const joined = opened?.filter((o) => o.joined) ?? [];
         if (joined.length) followUp += `\n\n${joined.map((o) => `Follow-up "${o.title}" was not opened: open check ticket ${o.ref} (#/tickets/${o.id}) already carries ${o.carried.length === 1 ? "its criterion" : "its criteria"} (${o.carried.map((c) => `"${c}"`).join(", ")}) and reports the result on this ticket`).join("; ")}. If it was meant as separate work, create it with create_ticket.`;
-        const made = opened?.filter((o) => !o.joined) ?? null;
-        followUp += made && !made.length && joined.length
+        // BOS-4172: a follow-up is not opened when an open ticket in the project has a similar title; name it, as create_ticket does.
+        const similar = opened?.filter((o) => o.similar) ?? [];
+        if (similar.length) followUp += `\n\n${similar.map((o) => `Follow-up "${o.title}" was not opened: open ticket ${o.similar!.ref} (#/tickets/${o.similar!.id}) in this project has a similar title`).join("; ")}. If one of them already covers it, don't file it again; if yours is different, repeat the move with notDuplicateReason on that followUps entry (one line saying why), and the reason is kept on the new ticket.`;
+        const made = opened?.filter((o) => !o.joined && !o.similar) ?? null;
+        followUp += made && !made.length && (joined.length || similar.length)
           ? ""
           : made
           ? `\n\nBoss Man opened ${made.length === 1 ? "the follow-up" : "the follow-ups"}: ${made.map((o) => `${o.ref} (#/tickets/${o.id}) "${o.title}" for ${o.assignee}${o.feature ? `, kept under the unreleased feature "${o.feature}" because it carries its unfinished criterion` : ", filed with no feature (a delivered feature is baselined)"}${o.carried.length ? `, carrying ${o.carried.length === 1 ? "this criterion" : `these ${o.carried.length} criteria`}: ${o.carried.map((c) => `"${c}"`).join(", ")}` : ""}${o.checks.length ? `, with its long watch on check ticket${o.checks.length > 1 ? "s" : ""} ${o.checks.join(", ")}` : ""}`).join("; ")}. Don't create them again.`
@@ -1208,7 +1225,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         const [co] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, scope.companyId));
         ownReviewNote = await moverReviewNote(db, moved.ticket, scope.agentId, ticketRef(co?.prefix, moved.ticket.number) ?? ticketId).catch(() => "");
       }
-      return text(`Ticket ${ticketId} is now ${state}.${heldNote}${moved.urgentOver ? " It started over your WIP limit because it is urgent." : ""}${beingChecked.held ? ` Boss Man queued its quick check (${beingChecked.where}), so it waits in Review as "Being checked" and no reviewer is woken until the check passes. A pass opens the reviews by itself; ${scope.agentId === moved.ticket.assigneeAgentId ? "you are woken only if it fails" : "its assignee is woken if it fails"}. End your turn; don't call request_check or poll.` : ""}${noCheck ? ` ${NO_CHECK_COMMAND} The reviews opened straight away.` : ""}${ownReviewNote}${sameState ? (reAsked.length ? ` It was already in review, so the note changed and no new round opened. ${reAsked.join(" and ")} asked for changes on earlier code and ${reAsked.length > 1 ? "were" : "was"} asked to review again; reviewers who approved were not asked.` : " It was already there, so only the note changed and no reviews were re-requested (no reviewer who asked for changes needed to look again).") : ""}${followUp}${tieNote}${watchNote}${planNote}${warn}${setupHint}${signoffHint}${(await getHold(db)) && !(await runPassedHold(db, scope.runId)) ? ` ${WRAP_UP}` : ""}${waitsOnAdvice(summary)}`);
+      return text(`Ticket ${ticketId} is now ${state}.${heldNote}${moved.urgentOver ? " It started over your WIP limit because it is urgent." : ""}${beingChecked.held ? ` Boss Man queued its quick check (${beingChecked.where}), so it waits in Review as "Being checked" and no reviewer is woken until the check passes. A pass opens the reviews by itself; ${scope.agentId === moved.ticket.assigneeAgentId ? "you are woken only if it fails" : "its assignee is woken if it fails"}. End your turn; don't call request_check or poll.` : ""}${noCheck ? ` ${NO_CHECK_COMMAND} The reviews opened straight away.` : ""}${ownReviewNote}${sameState ? (reAsked.length ? ` It was already in review, so the note changed and no new round opened. ${reAsked.join(" and ")} asked for changes on earlier code and ${reAsked.length > 1 ? "were" : "was"} asked to review again; reviewers who approved were not asked.` : " It was already there, so only the note changed and no reviews were re-requested (no reviewer who asked for changes needed to look again).") : ""}${followUp}${tieNote}${watchNote}${planNote}${parkLinked.length ? `\n\n${parkLinked.join("\n")}` : ""}${warn}${setupHint}${signoffHint}${(await getHold(db)) && !(await runPassedHold(db, scope.runId)) ? ` ${WRAP_UP}` : ""}${waitsOnAdvice(summary)}`);
     },
   );
 }
