@@ -129,6 +129,8 @@ export const STANDALONE_WRAPUP_MS = WAIT_RULES.wrapup.endMin * 60_000;
  * are asked to finish this many minutes before the trial ends: a told agent ends within about a minute of reading the
  * message (15 of 15 runs since 11 Nov), and reads it when the tool call it is in ends, which is minutes for an ordinary
  * step such as a test file in the quick lane. Until then they keep working.
+ * BOS-3963: new agent runs are held only from then too (maintenance.ts holdBlocksStarts with "runs"); only checks are held
+ * from the press. An owner's wrap-up pressed before the server update went live becomes this wrap-up at go-live.
  */
 export const AUTO_WRAPUP_TELL_LEAD_MIN = 10;
 /**
@@ -297,4 +299,12 @@ export async function trackUpdateHoldFloor(db: Db, cls: WorkClass, heldNow: bool
   }
   const ms = prev?.at ? Date.parse(prev.at) : NaN;
   return { floor: Number.isFinite(ms) ? new Date(ms) : null, justEnded: false };
+}
+
+/** Read-only counterpart to trackUpdateHoldFloor: returns the stored floor (or null) without mutating settings. */
+export async function readUpdateHoldFloor(db: Db, cls: WorkClass): Promise<Date | null> {
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, UPDATE_HOLD_FLOOR_KEY(cls)));
+  const prev = row?.value as { held?: boolean; at?: string } | undefined;
+  const ms = prev?.at ? Date.parse(prev.at) : NaN;
+  return Number.isFinite(ms) ? new Date(ms) : null;
 }

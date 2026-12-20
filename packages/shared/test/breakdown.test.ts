@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { breakdown, NOT_ITEMISED } from "../src/breakdown.js";
+import { breakdown, isInsidePart, NOT_ITEMISED } from "../src/breakdown.js";
 
 // BOS-3455: the shared total-and-parts shape. Made-up figures.
 const p = (key: string, value: number) => ({ key, label: key, value });
@@ -40,5 +40,20 @@ describe("breakdown", () => {
     expect(b.apart).toBe(apart);
     expect(b.sum).toBe(40);
     expect(b.remainder).toBe(60);
+  });
+
+  // BOS-3603
+  it("does not add a part that sits inside another part of the list: the lines that are not 'of which' add up", () => {
+    const b = breakdown(100, [p("data", 60), { ...p("history", 45), insideKey: "data" }, p("other", 10)]);
+    expect(b.sum).toBe(70);
+    expect(b.remainder).toBe(30);
+    expect(b.overlap).toBe(0);
+    expect(isInsidePart(b.parts[1]!, b.parts)).toBe(true);
+    expect(isInsidePart(b.parts[0]!, b.parts)).toBe(false);
+  });
+  it("adds a part whose holder is not in the list, or that names itself", () => {
+    expect(breakdown(100, [{ ...p("history", 45), insideKey: "gone" }]).sum).toBe(45);
+    expect(breakdown(100, [{ ...p("history", 45), insideKey: "history" }]).sum).toBe(45);
+    expect(breakdown(100, [{ ...p("history", 45), insideKey: null }]).sum).toBe(45);
   });
 });

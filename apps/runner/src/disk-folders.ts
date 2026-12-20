@@ -4,14 +4,47 @@
 // (the usual install) their size is on the disk but in none of Docker's figures: the Server health card's "used" figure
 // was far bigger than its listed parts for that reason. This reports each one whole, so the card can list them and show
 // what is left over as "Other".
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import type { FolderCeilingKey } from "@boss-man/shared";
 import { diskUsage } from "./workspace.js";
 
 /** The folders this runner reports: one list with the server's ceilings (packages/shared/src/folder-ceilings.ts), so a new folder needs an entry there (BOS-3548). */
 export type FolderKey = FolderCeilingKey;
-export type FolderReport = { key: FolderKey; bytes: number; inDockerVolume: boolean };
+export type FolderReport = { key: FolderKey; bytes: number; inDockerVolume: boolean; /** BOS-3603: the folder in this list that holds this one, so its bytes are inside that one's figure. */ insideKey?: FolderKey };
+
+function realOrResolved(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return path.resolve(dir);
+  }
+}
+
+/**
+ * BOS-3603: for each folder, the other listed folder that holds it on this host's disk (the nearest one, when several do), judged by
+ * path alone. The agents' homes live under the runner's working data, so when HOME or XDG_DATA_HOME point there OpenCode's history is
+ * measured twice: once on its own and once inside the working data's figure. The server needs to know, so the card can say "of which".
+ * A folder that is not inside another is left out of the answer. Two entries on the same path: the earlier in the list holds the later.
+ * Links are followed when the folder exists (a home reached through a link is still the same disk space); one that does not exist is judged by its written path.
+ */
+export function nestedFolders(paths: { key: FolderKey; dir: string }[], real: (dir: string) => string = realOrResolved): Map<FolderKey, FolderKey> {
+  const norm = (d: string) => path.resolve(real(d));
+  const inside = new Map<FolderKey, FolderKey>();
+  paths.forEach((p, i) => {
+    const mine = norm(p.dir);
+    let best: { key: FolderKey; len: number } | null = null;
+    paths.forEach((o, j) => {
+      if (i === j || o.key === p.key) return;
+      const theirs = norm(o.dir);
+      const same = theirs === mine;
+      const under = same ? j < i : mine.startsWith(theirs.endsWith(path.sep) ? theirs : theirs + path.sep);
+      if (under && (!best || theirs.length > best.len)) best = { key: o.key, len: theirs.length };
+    });
+    if (best) inside.set(p.key, (best as { key: FolderKey }).key);
+  });
+  return inside;
+}
 
 /** Walking the folders is slow on a big disk (hundreds of thousands of files), and they change slowly: measure again only after this long. */
 export const FOLDER_REFRESH_MS = 6 * 3_600_000;
@@ -49,7 +82,7 @@ export function inDockerVolume(dir: string, mountinfo: string): boolean {
 }
 
 /** The cache and the walk, injectable so a test needs no real folders. */
-export function folderMeter(deps: { paths: { key: FolderKey; dir: string }[]; usage?: (dir: string) => Promise<number>; mountinfo?: () => string; now?: () => number }) {
+export function folderMeter(deps: { paths: { key: FolderKey; dir: string }[]; usage?: (dir: string) => Promise<number>; mountinfo?: () => string; now?: () => number; realpath?: (dir: string) => string }) {
   const usage = deps.usage ?? diskUsage;
   const mountinfo = deps.mountinfo ?? (() => readFileSync("/proc/self/mountinfo", "utf8"));
   const now = deps.now ?? Date.now;
@@ -67,9 +100,11 @@ export function folderMeter(deps: { paths: { key: FolderKey; dir: string }[]; us
           // No /proc: every folder is then taken as a host folder, which is the safe side for the "Other" line (it can only be too small).
         }
         const folders: FolderReport[] = [];
+        const nested = nestedFolders(deps.paths, deps.realpath);
         for (const p of deps.paths) {
           try {
-            folders.push({ key: p.key, bytes: await usage(p.dir), inDockerVolume: inDockerVolume(p.dir, info) });
+            const holder = nested.get(p.key);
+            folders.push({ key: p.key, bytes: await usage(p.dir), inDockerVolume: inDockerVolume(p.dir, info), ...(holder ? { insideKey: holder } : {}) });
           } catch {
             // left out
           }

@@ -28,6 +28,8 @@ export type SwapConfig = {
   selfMounts: { source: string; target: string; readOnly: boolean }[];
   /** The updater's own private network (the server calls it there). */
   selfNetwork: string;
+  /** Optional dedicated non-internal network attached only to the updater (for HEARTBEAT_URL / external alerts). */
+  egressNetwork: string | null;
   /** This updater's own container name (the next updater takes it over at the hand-over). */
   selfName: string;
   /** BOS-2804: the extra network name the updater answers to (what the server dials), whatever its container is called. */
@@ -75,9 +77,38 @@ export type HelpersConfig = {
   dbReadySeconds: number;
 };
 
+/** BOS-4040: always-on liveness watchman settings (matching BOS-4025's host-deployer.sh defaults and bounds). */
+export type WatchConfig = {
+  enabled: boolean;
+  /** Consecutive missed probes before evidence capture, bounded repair or alert (default 3, 1..30). */
+  downTicks: number;
+  /** Seconds to wait for /api/ready as leader after a repair (default 45, 5..300). */
+  recoveryWaitSeconds: number;
+  /** Max automatic repair attempts per outage (default 2, 0..10). */
+  maxAttempts: number;
+  /** Max automatic repair attempts in any rolling 24-hour window (default 3, 0..50). */
+  maxDaily: number;
+  /** Also send a priority-3 notice on silent auto-recovery (default false). */
+  notifyOnRecovery: boolean;
+  /** Watch tick interval in seconds (default 60, 5..3600). */
+  intervalSeconds: number;
+  /** Proxy host and port on the private front network (default proxy:3100). */
+  proxyHost: string;
+  proxyPort: number;
+  /** Explicit alert settings from images.env (Tier 1 & Tier 3). */
+  ntfyAlertUrl: string | null;
+  ntfyAlertTopic: string | null;
+  ntfyAlertToken: string | null;
+  webhookUrl: string | null;
+  /** External dead-man-switch URL pinged only on healthy leader ticks. */
+  heartbeatUrl: string | null;
+};
+
 export type Config = {
   /** Present when the install defines the swap's names (compose profile `bluegreen`); without it a move stops at ready-to-swap. */
   swap: SwapConfig | null;
+  /** BOS-4040: always-on liveness watchman configuration (active when swap is set and watch.enabled is true). */
+  watch: WatchConfig;
   /** The UPDATER_* settings this updater started with: the next updater is given the same ones (section 8). */
   rawEnv: Record<string, string>;
   /** The GitHub repository whose workflow signs releases, `<owner>/<name>`. */
@@ -137,6 +168,45 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     if (!Number.isInteger(n) || n <= 0) throw new UpdaterError("config", `${name} must be a whole number above zero.`);
     return n;
   };
+  const range = (name: string, dflt: number, min: number, max: number): number => {
+    const raw = env[name]?.trim();
+    if (!raw) return dflt;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < min || n > max) throw new UpdaterError("config", `${name} must be a whole number from ${min} to ${max}.`);
+    return n;
+  };
+  const flag = (name: string, dflt: boolean): boolean => {
+    const raw = env[name]?.trim();
+    if (!raw) return dflt;
+    if (raw === "1") return true;
+    if (raw === "0") return false;
+    throw new UpdaterError("config", `${name} must be 0 or 1.`);
+  };
+  const optUrl = (name: string): string | null => {
+    const raw = env[name]?.trim();
+    if (!raw) return null;
+    if (/[\s\x00-\x1f]/.test(raw) || raw.length > 500) throw new UpdaterError("config", `${name} is not a valid http(s) URL.`);
+    let u: URL;
+    try {
+      u = new URL(raw);
+    } catch {
+      throw new UpdaterError("config", `${name} is not a valid http(s) URL.`);
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") throw new UpdaterError("config", `${name} must start with http:// or https://.`);
+    return raw;
+  };
+  const optTopic = (name: string): string | null => {
+    const raw = env[name]?.trim();
+    if (!raw) return null;
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(raw)) throw new UpdaterError("config", `${name} must be 1 to 64 letters, digits, - or _.`);
+    return raw;
+  };
+  const optToken = (name: string): string | null => {
+    const raw = env[name]?.trim();
+    if (!raw) return null;
+    if (/[\r\n\x00-\x1f]/.test(raw) || raw.length > 500) throw new UpdaterError("config", `${name} is not a valid token.`);
+    return raw;
+  };
   const repo = need("UPDATER_REPO", REPO_RE, "the GitHub repository, like owner/name");
   const registry = need("UPDATER_REGISTRY", REGISTRY_RE, "the registry and namespace, like ghcr.io/example").toLowerCase();
   const installLabel = need("UPDATER_INSTALL_LABEL", LABEL_RE, "key=value carried by this install's containers");
@@ -163,6 +233,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       if (/^BOSSMAN_(IMAGE_INSTALL|RELEASE_REPO|VERSION)=/.test(l)) throw new UpdaterError("config", "UPDATER_SPEC_ENV must not set BOSSMAN_IMAGE_INSTALL, BOSSMAN_RELEASE_REPO or BOSSMAN_VERSION: the updater sets them for each colour from the release it makes.");
       if (/^BOSSMAN_(COLOUR|ROLE)=/.test(l)) throw new UpdaterError("config", "UPDATER_SPEC_ENV must not set BOSSMAN_COLOUR or BOSSMAN_ROLE: the updater sets them for each colour.");
     }
+    const egressRaw = env["UPDATER_EGRESS_NETWORK"]?.trim() || "";
+    if (egressRaw && !NAME_RE.test(egressRaw)) throw new UpdaterError("config", "UPDATER_EGRESS_NETWORK is not valid (a Docker network name).");
     swap = {
       frontNetwork: need("UPDATER_FRONT_NETWORK", NAME_RE, "the private network the proxy and the colours share"),
       launcherNetwork: need("UPDATER_LAUNCHER_NETWORK", NAME_RE, "the network the server shares with the launcher"),
@@ -171,6 +243,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       serverMounts: mounts("UPDATER_SPEC_MOUNTS"),
       selfMounts: mounts("UPDATER_SELF_MOUNTS"),
       selfNetwork: need("UPDATER_SELF_NETWORK", NAME_RE, "the updater's own network"),
+      egressNetwork: egressRaw || null,
       selfName: env["UPDATER_SELF_NAME"]?.trim() || projectName(nameProject, "updater"),
       selfAlias: env["UPDATER_SELF_ALIAS"]?.trim() || "updater",
       nameProject,
@@ -226,8 +299,27 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       };
     }
   }
+  const proxyHostRaw = env["UPDATER_PROXY_HOST"]?.trim() || "proxy";
+  if (!NAME_RE.test(proxyHostRaw)) throw new UpdaterError("config", "UPDATER_PROXY_HOST is not valid (a host name on the front network).");
+  const watch: WatchConfig = {
+    enabled: flag("UPDATER_WATCH_ENABLED", true),
+    downTicks: range("UPDATER_WATCH_DOWN_TICKS", 3, 1, 30),
+    recoveryWaitSeconds: range("UPDATER_WATCH_RECOVERY_WAIT_SECONDS", 45, 5, 300),
+    maxAttempts: range("UPDATER_WATCH_MAX_ATTEMPTS", 2, 0, 10),
+    maxDaily: range("UPDATER_WATCH_MAX_DAILY", 3, 0, 50),
+    notifyOnRecovery: flag("UPDATER_WATCH_NOTIFY_ON_RECOVERY", false),
+    intervalSeconds: range("UPDATER_WATCH_INTERVAL_SECONDS", 60, 5, 3600),
+    proxyHost: proxyHostRaw,
+    proxyPort: range("UPDATER_PROXY_PORT", 3100, 1, 65535),
+    ntfyAlertUrl: optUrl("UPDATER_NTFY_ALERT_URL"),
+    ntfyAlertTopic: optTopic("UPDATER_NTFY_ALERT_TOPIC"),
+    ntfyAlertToken: optToken("UPDATER_NTFY_ALERT_TOKEN"),
+    webhookUrl: optUrl("UPDATER_WEBHOOK_URL"),
+    heartbeatUrl: optUrl("UPDATER_HEARTBEAT_URL"),
+  };
   return {
     swap,
+    watch,
     rawEnv: Object.fromEntries(Object.entries(env).filter((e): e is [string, string] => e[0].startsWith("UPDATER_") && typeof e[1] === "string")),
     repo,
     registry,

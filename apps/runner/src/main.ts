@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { machineMemoryMb, startupMemoryWarning } from "./machine-memory.js";
 import { CpuSampler, appendCpuLogLine, checkGroups } from "./cpu-sampler.js";
-import { agentCeilingFrom, overMessage, RunMemGuard, runnerLimitBytes } from "./run-mem-guard.js";
+import { agentCeilingFrom, fullMessage, oomKillCount, overMessage, RunMemGuard, runnerAnonBytes, runnerLimitBytes } from "./run-mem-guard.js";
 import { checkClaude } from "./claude-check.js";
 import { adapterBin, claudeBin, lockHash, PACK_SOURCE, readPack } from "./claude-pack.js";
 import { GUARD_REASONS, probeGuardWhenReady } from "./guard-probe.js";
@@ -15,7 +15,7 @@ import { readToolchain } from "./toolchain.js";
 import { CheckJobs } from "./check-jobs.js";
 import { DiskGuard, levelsFromEnv } from "./disk-guard.js";
 import { folderMeter, folderPaths } from "./disk-folders.js";
-import { Journal } from "./journal.js";
+import { JOURNAL_MAX_BYTES, Journal } from "./journal.js";
 import { DEFAULT_VACUUM_TIMEOUT_MS, keepDaysFrom, opencodeDataHomes, pruneOpencodeSessions } from "./opencode-prune.js";
 import { RunnerConnection } from "./connection.js";
 import { hostBootAt, markStopped, previousExit } from "./restart-info.js";
@@ -47,8 +47,10 @@ const token = safeRunnerToken(env);
 
 const dataDir = env.BOSSMAN_RUNNER_DATA ?? "/home/node/runner-data";
 mkdirSync(dataDir, { recursive: true });
-const journal = new Journal(path.join(dataDir, "journal.jsonl"));
 const log = (m: string) => console.log(`[runner] ${m}`);
+// BOS-4101: the journal holds at most 5 MB of unsent events; what the server hasn't taken by then is dropped, oldest first.
+const journal = new Journal(path.join(dataDir, "journal.jsonl"), undefined, undefined, (dropped, kept) =>
+  log(`journal over its ${JOURNAL_MAX_BYTES / 1048576} MB limit while the server hasn't taken the events: dropped the ${dropped} oldest, ${Math.round(kept / 1024)} KB kept`));
 // How the last process ended, read before anything else can fail (BOS-594).
 const restart = { previousExit: previousExit(dataDir), hostBootAt: hostBootAt() };
 if (restart.previousExit) log(`previous runner process: ${restart.previousExit === "stopped" ? "stopped from outside" : "ended without being stopped (crash or out of memory)"}`);
@@ -138,6 +140,13 @@ const antigravity = new Antigravity({
   root: path.join(dataDir, "antigravity"),
   emit: (reading) => connection.emit(reading),
   emitModels: (models) => connection.emit({ type: "runner.models", agentKind: "antigravity", models }),
+  // BOS-3995: agy is installed by the first Google sign-in, after hello. Send the tool-version list again so the
+  // server's label shows it without waiting for a runner restart.
+  onInstalled: (version) => {
+    void harnessVersions({ claudeAdapterVersion: claudePackAdapterVersion(), agyVersion: version })
+      .then((v) => connection.updateHarnessVersions(v))
+      .catch((err) => log(`couldn't re-send the tool versions after installing agy: ${String((err as Error)?.message ?? err).slice(0, 200)}`));
+  },
   log,
 });
 antigravity.clearRunDirs();
@@ -145,7 +154,10 @@ const sessions = new SessionManager({
   antigravity,
   mcpUrl: env.BOSSMAN_MCP_URL ?? `${httpBase}/mcp`,
   mcpPreflightMs: Number(env.BOSSMAN_MCP_PREFLIGHT_MS ?? 20_000),
+  oomKills: () => oomKillCount(),
   emit: (event) => connection.emit(event),
+  // BOS-4404: not journalled; a lost report is replaced by the next one 30 s later.
+  setup: (runId, step) => connection.sendDirect({ type: "run.setup", runId, step }),
   resolveEnv: async (runId) => {
     const res = await fetch(`${httpBase}/api/runner/env?runId=${encodeURIComponent(runId)}`, { headers: { authorization: `Bearer ${token}` } });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -178,7 +190,7 @@ connection = new RunnerConnection({
   imageVersion: env.BOSSMAN_IMAGE_VERSION ?? null,
   imageCommit: /^[0-9a-f]{40}$/i.test(env.BOSSMAN_IMAGE_COMMIT ?? "") ? env.BOSSMAN_IMAGE_COMMIT : undefined,
   toolchain: await readToolchain(),
-  harnessVersions: await harnessVersions({ claudeAdapterVersion: claudePackAdapterVersion() }),
+  harnessVersions: await harnessVersions({ claudeAdapterVersion: claudePackAdapterVersion(), agyVersion: antigravity.version() }),
   log,
   onCommand: (command) => sessions.handle(command),
   pendingPermissions: () => sessions.pendingPermissions(),
@@ -302,6 +314,7 @@ const beat = setInterval(() => {
 const cpuLog = path.join(checkQueueDirs(coordDir).gate, "cpu-samples.log");
 const cpuSampler = new CpuSampler({
   runGroups: () => sessions.runGroups(),
+  runRoots: () => sessions.runRoots(),
   checkGroups,
   emit: (message) => appendCpuLogLine(cpuLog, message),
 });
@@ -310,14 +323,26 @@ cpuBeat.unref();
 
 // BOS-4032: one agent run may use at most this much memory before it is stopped, so a runaway agent ends inside its own run
 // and never fills the runner (or, with the runner's limit, the machine). The launcher passes BOSSMAN_AGENT_MEMORY.
-const { bytes: agentCeiling, invalid: agentCeilingFault } = agentCeilingFrom(process.env.BOSSMAN_AGENT_MEMORY, runnerLimitBytes());
+const runnerLimit = runnerLimitBytes();
+const { bytes: agentCeiling, invalid: agentCeilingFault } = agentCeilingFrom(process.env.BOSSMAN_AGENT_MEMORY, runnerLimit);
 if (agentCeilingFault) log(agentCeilingFault);
+const mb = (b: number) => Math.round(b / 1024 ** 2);
 const memGuard = new RunMemGuard({
   runGroups: () => sessions.runGroups(),
+  runRoots: () => sessions.runRoots(),
   ceilingBytes: agentCeiling,
   onOver: (runId, used, ceiling) => {
     const message = overMessage(used, ceiling);
-    log(`run ${runId} stopped for memory: ${Math.round(used / 1024 ** 2)} MB over ${Math.round(ceiling / 1024 ** 2)} MB`);
+    log(`run ${runId} stopped for memory: ${mb(used)} MB over ${mb(ceiling)} MB`);
+    connection.emit({ type: "runner.log", level: "warn", message: `Run ${runId}: ${message}` });
+    sessions.stopForMemory(runId, message);
+  },
+  // BOS-4089: the whole runner nearly full; the run using the most (above an even share) is stopped with a reason.
+  runnerLimit,
+  runnerAnon: () => runnerAnonBytes(),
+  onFull: (runId, used, share, runnerUsed, limit) => {
+    const message = fullMessage(used, share, runnerUsed, limit);
+    log(`run ${runId} stopped for memory: runner at ${mb(runnerUsed)} of ${mb(limit)} MB, run at ${mb(used)} MB over a share of ${mb(share)} MB`);
     connection.emit({ type: "runner.log", level: "warn", message: `Run ${runId}: ${message}` });
     sessions.stopForMemory(runId, message);
   },

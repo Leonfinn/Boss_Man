@@ -445,7 +445,23 @@ base_port="${INSTALL_HOST_PORT:-31100}"; base_portal="${INSTALL_PORTAL_PORT:-311
   echo "BOSSMAN_FRONT_PROXY_IP=172.30.1.18"
 } > "$T/run2.env"
 dc2() { docker compose -p "$P2" --env-file "$T/run2.env" -f docker-compose.images.yml --profile images "$@"; }
-p_before="$(docker ps -aq --filter "label=com.bossman.install=$P" | sort | tr '\n' ' ')"
+# wait_first_idle: wait until the first launcher has no runner work in flight. Its server's size-setting drain can recreate the runner
+# and guard (BOS-4354), and while that job runs the old container is absent and the new one may not be started yet.
+wait_first_idle() {
+  local deadline=$((SECONDS + 30)) busy_out
+  while :; do
+    if busy_out="$(call GET /busy 2>&1)"; then
+      case "$busy_out" in *'"busy":false'*) return 0 ;; esac
+    fi
+    [ "$SECONDS" -lt "$deadline" ] || { echo "note: the first launcher was still busy after 30s: $busy_out"; return 1; }
+    sleep 2
+  done
+}
+wait_first_idle || true
+R1="$(find_name "$P" boss-man.launcher=1)"; G1="$(find_name "$P" boss-man.netguard=1)"
+p_before_pairs="$(docker ps -a --filter "label=com.bossman.install=$P" --format '{{.ID}} {{.Names}}' | sort)"
+p_before="$(printf '%s\n' "$p_before_pairs" | cut -d' ' -f1 | tr '\n' ' ')"
+second_since="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
 second_up=1
 dc2 run --rm setup > "$T/setup-b.log" 2>&1 || { cat "$T/setup-b.log"; bad "setup of the second install"; exit 1; }
 dc2 up -d || { dc2 logs --tail 40; bad "up of the second install"; exit 1; }
@@ -470,7 +486,7 @@ const fs=require("fs");const [m,p,b]=process.argv.slice(1);
 fetch("http://127.0.0.1:3105"+p,{method:m,headers:{authorization:"Bearer "+fs.readFileSync("/run/launcher/key","utf8").trim(),"content-type":"application/json"},body:b||undefined})
  .then(async r=>{console.log(r.status+" "+await r.text());process.exit(r.status<300?0:1)}).catch(e=>{console.log(String(e));process.exit(1)})' "$@"; }
 out2="$(call2 PUT /runners/smoke "{\"token\":\"$tok\"}" 2>&1)" && ok "the second launcher started a runner with the same company name as the first install's" || bad "second install runner start: $out2"
-R1="$(find_name "$P" boss-man.launcher=1)"; R2="$(find_name "$P2" boss-man.launcher=1)"; G1="$(find_name "$P" boss-man.netguard=1)"; G2="$(find_name "$P2" boss-man.netguard=1)"
+R2="$(find_name "$P2" boss-man.launcher=1)"; G2="$(find_name "$P2" boss-man.netguard=1)"
 mounts1="$(docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' "$R1" || true)"
 mounts2="$(docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' "$R2" || true)"
 # BOS-2904 criterion 1: same company, two installs, two runners and two guards, each stamped with its own install label, each launcher
@@ -486,12 +502,30 @@ case "$mounts1$mounts2" in *"boss-man-claude-pack"*) bad "a runner mounts the sh
 remove_second
 left2="$(docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P2"; docker volume ls -q --filter "name=^${P2}_"; docker volume ls -q --filter "label=com.bossman.install=$P2")"
 [ -z "$left2" ] && ok "removing the second install left nothing of it behind" || bad "second install left: ${left2//$'\n'/ }"
-p_after="$(docker ps -aq --filter "label=com.bossman.install=$P" | sort | tr '\n' ' ')"
+wait_first_idle || true
+p_after_pairs="$(docker ps -a --filter "label=com.bossman.install=$P" --format '{{.ID}} {{.Names}}' | sort)"
+p_after="$(printf '%s\n' "$p_after_pairs" | cut -d' ' -f1 | tr '\n' ' ')"
+p_after_names="$(printf '%s\n' "$p_after_pairs" | cut -d' ' -f2 | tr '\n' ' ')"
 # The first install is live the whole time: its own updater may start a container of its own (a check or standby container) between the two
-# reads (BOS-2979). So the proof is that every container the first install had is still there with the same id (none removed or recreated by
-# removing the second); a container that only appears is listed, with its name, but is not a fault of the second's removal.
+# reads (BOS-2979), and its own server may recreate its runner and guard once its size settings reach the launcher (BOS-4354). So a
+# container that only appears is listed, with its name, but is not a fault of the second's removal. Only the runner and guard may be
+# replaced under the same name (the settings drain recreates those two); any other first-install container whose id changed, or whose
+# id and name are both gone, was removed. When the runner or guard was replaced, the launcher's log must show no self-heal or guard
+# reconcile since before the second install, which would mean it was re-made after being removed instead of recreated by the drain.
 p_lost=""
-for id in $p_before; do case " $p_after" in *" $id "*) ;; *) p_lost="$p_lost $id" ;; esac; done
+p_replaced=""
+while read -r id name; do
+  [ -n "$id" ] || continue
+  case " $p_after" in *" $id "*) continue ;; esac
+  case " $p_after_names" in
+    *" $name "*)
+      case " $R1 $G1 " in
+        *" $name "*) p_replaced="$p_replaced $name" ;;
+        *) p_lost="$p_lost $id" ;;
+      esac ;;
+    *) p_lost="$p_lost $id" ;;
+  esac
+done <<< "$p_before_pairs"
 p_new=""
 for id in $p_after; do case " $p_before" in *" $id "*) ;; *) p_new="$p_new $id" ;; esac; done
 if [ -n "$p_new" ]; then
@@ -500,7 +534,19 @@ if [ -n "$p_new" ]; then
   # A GitHub annotation, so the name can be read from the run's summary page without logging in to read the raw log (BOS-2980).
   echo "::notice title=install-images: extra first-install container::$p_new_text"
 fi
-[ -z "$p_lost" ] && ok "none of the first install's containers was removed or recreated when the second was removed" || bad "the first install lost containers: [$p_lost ] before [$p_before] after [$p_after]"
+if [ -n "$p_replaced" ]; then
+  p_replaced_text="first-install container(s) replaced by the install itself since before the second:$p_replaced"
+  echo "note: $p_replaced_text"
+  echo "::notice title=install-images: recreated first-install container::$p_replaced_text"
+  # A settings drain recreates the runner and guard inside the launcher's locked job, so it emits neither message below. These two
+  # come only from the launcher's self-heal and guard reconcile, which means a container was re-made after it was removed.
+  nl_log="$(docker logs --since "$second_since" "$NL" 2>&1)"
+  case "$nl_log" in
+    *"runner made again after it was removed"*|*"network guard started again"*)
+      bad "the first install's launcher re-made a container after it was removed: $(printf '%s\n' "$nl_log" | grep -E 'runner made again after it was removed|network guard started again' | tail -n 5 | cut -c1-400 | tr '\n' ';')" ;;
+  esac
+fi
+[ -z "$p_lost" ] && ok "none of the first install's containers disappeared when the second was removed" || bad "the first install lost containers: [$p_lost ] before [$p_before] after [$p_after]"
 [ "$(docker inspect --format '{{.State.Running}}' "$R1")" = true ] && ok "the first install's runner still runs" || bad "the first install's runner stopped when the second was removed"
 curl -fs -o /dev/null "http://127.0.0.1:${base_port}/api/health" && ok "the first install still answers after the second was removed" || bad "the first install stopped answering after the second was removed"
 [ -n "$(docker volume ls -q --filter "name=^${P}_claude-pack\$")" ] && ok "the first install's pack volume is untouched" || bad "the first install's pack volume is gone"

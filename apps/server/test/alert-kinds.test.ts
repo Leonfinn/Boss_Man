@@ -36,6 +36,7 @@ const RAISE_SITES: Array<{ file: string; kind: string; why: string }> = [
   { file: "services/scheduler.ts", kind: "ticketless_limit", why: "too many runs with no ticket" },
   { file: "services/scheduler.ts", kind: "nudge_loop", why: "two agents nudging each other" },
   { file: "services/scheduler.ts", kind: "could_not_start", why: "a run that couldn't start" },
+  { file: "services/scheduler.ts", kind: "no_serving_source", why: "an agent's model fits none of the funding sources (BOS-3609)" },
   { file: "services/scheduler.ts", kind: "alert", why: "the add-on notice" },
   { file: "services/watchdog.ts", kind: "quota_held", why: "work held by the usage limit" },
   { file: "services/deploys.ts", kind: "deploy_tag", why: "a deploy tag that couldn't be moved (DR-033)" },
@@ -47,6 +48,9 @@ const RAISE_SITES: Array<{ file: string; kind: string; why: string }> = [
   { file: "services/server-health.ts", kind: "server_memory", why: "the server's memory running high or climbing" },
   { file: "services/server-health.ts", kind: "server_freezes", why: "the server freezing again and again" },
   { file: "services/github-watch.ts", kind: "github_watch", why: "the GitHub watcher unable to read the repo (BOS-1393)" },
+  { file: "services/github-calls.ts", kind: "github_calls_refused", why: "more than 5 GitHub calls refused in one hour (BOS-4245)" },
+  { file: "services/github-calls.ts", kind: "github_calls_table_size", why: "github_call_counts over its 20 MB ceiling after daily prune (BOS-4245)" },
+  { file: "services/github-rate-limit.ts", kind: "github_rate_limited", why: "GitHub answered a call with a rate-limit refusal (BOS-4319)" },
 ];
 
 /**

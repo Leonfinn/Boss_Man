@@ -63,7 +63,7 @@ On a setup that is not in the first list, Boss Man still refuses to run agents u
 
 ## Install with one command
 
-This is the install for plain Linux, a Proxmox virtual machine (BOS-3669), a Proxmox LXC container and TrueNAS SCALE (BOS-3691). It does sections 1 to 3 below for you. The script notices an LXC container and a TrueNAS shell by itself; what it does differently there is under "Per-host notes" at the end, and the steps for each are in [Proxmox](#proxmox-a-virtual-machine-or-an-lxc-container) and [TrueNAS SCALE](#truenas-scale). **On TrueNAS the command also needs `--dir`** (a folder on a storage pool): it has no default folder there and asks for one. **The command only works once a release carries the script:** the first one is the weekly release of 8 Dec 2026. Before that, the command fails with `curl: (22)` and you follow "Do it by hand" below. The website's install guides are built from a release's own commit, so they show this command only when that release has the script. With Docker installed (above), find this machine's address on your network, which the command asks for:
+This is the install for plain Linux, a Proxmox virtual machine (BOS-3669), a Proxmox LXC container and TrueNAS SCALE (BOS-3691). It does sections 1 to 3 below for you. The script notices an LXC container and a TrueNAS shell by itself; what it does differently there is under "Per-host notes" at the end, and the steps for each are in [Proxmox](#proxmox-a-virtual-machine-or-an-lxc-container) and [TrueNAS SCALE](#truenas-scale). **On TrueNAS the command also needs `--dir`** (a folder on a storage pool): it has no default folder there and asks for one. **The command only works once a release carries the script:** the first one is 0.1.0-beta.5 (11 Dec 2026; the weekly release of 8 Dec never happened, BOS-4137). Before that, the command fails with `curl: (22)` and you follow "Do it by hand" below. The website's guides do not check this before they show the command, so a release made before the script existed makes the command fail until a newer release is out. With Docker installed (above), find this machine's address on your network, which the command asks for:
 
 ```
 hostname -I
@@ -72,15 +72,15 @@ hostname -I
 It prints one or more addresses; use the first (usually `192.168.…` or `10.…`; the `172.…` ones belong to Docker). Then paste this one command. It finds the newest release (pre-releases included) and runs the `install-images.sh` file that release published:
 
 ```
-curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS https://api.github.com/repos/Leonfinn/Boss_Man/releases | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash
+curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep '"tag_name"' | cut -d '"' -f 4 | head -n 1)/install-images.sh" | bash
 ```
 
 It needs only Docker with Compose, `curl` and `bash`: no `openssl`, `git`, `sudo` or source code. It makes `~/boss-man`, downloads `docker-compose.images.yml` and `images.env` from the release (and checks their signatures when `cosign` is installed; it says so when it is not), asks one question (the address the web page listens on: the address from above, or Enter for `127.0.0.1`, this machine only), writes `BOSSMAN_BIND` into `images.env` (with `BOSSMAN_INSECURE_COOKIES=1` when it is not `127.0.0.1`: login over plain `http://` on your own network; keep the port off the internet), makes the keys (section 3, step 1), starts the stack (step 3) and waits until `/api/health` answers, up to 15 minutes. It ends by printing the link to open and the command that copies the two keys to a file (see "Back up two volumes").
 
-For an unattended run, give the address after `bash -s --`. With no `--host` and no terminal to ask on, the command stops at once with a sentence saying how to give it, before it makes the folder or downloads anything, so nothing is left half-installed. Use `127.0.0.1` for this machine only, or `0.0.0.0` for every address:
+For an unattended run, give the address after `bash -s --`; the command below fills in this machine's own address (the first one `hostname -I` prints), so it can be pasted as it is (BOS-4137: it used to show a `<host-ip>` placeholder, which a shell reads as a redirect). A machine without `hostname -I` uses the plain command above, or types an address after `--host`. With no `--host` and no terminal to ask on, the command stops at once with a sentence saying how to give it, before it makes the folder or downloads anything, so nothing is left half-installed. Use `127.0.0.1` for this machine only, or `0.0.0.0` for every address:
 
 ```
-curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS https://api.github.com/repos/Leonfinn/Boss_Man/releases | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash -s -- --host <host-ip>
+curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep '"tag_name"' | cut -d '"' -f 4 | head -n 1)/install-images.sh" | bash -s -- --host "$(hostname -I | cut -d ' ' -f 1)"
 ```
 
 The other options are `--port <port>` (default 3100), `--dir <folder>` (default `~/boss-man`), `--version <x.y.z>` (a release other than the newest) and `--yes` (ask nothing and, with no `--host`, listen on `127.0.0.1`). `BOSSMAN_DOCKER_SOCK=<path>` in front of `bash` is for a Docker whose socket is not `/var/run/docker.sock`; it is written into `images.env`.
@@ -103,11 +103,16 @@ Make a folder and go into it:
 mkdir -p ~/boss-man && cd ~/boss-man
 ```
 
-On TrueNAS, make it on a dataset instead. The first line lists your storage pools; put one pool's name where the second says `<your pool>`:
+On TrueNAS, make it on a dataset instead. This lists your storage pools:
 
 ```
 cd /mnt && ls
-mkdir -p <your pool>/boss-man && cd <your pool>/boss-man
+```
+
+Go into one: type `cd`, a space and the pool's name (for example `cd tank`), then make the folder there:
+
+```
+mkdir -p boss-man && cd boss-man
 ```
 
 Then find the newest release (the first line prints its tag, such as `v0.1.0-beta.3`; the same list is on the [release page](https://github.com/Leonfinn/Boss_Man/releases)) and download its two files, `docker-compose.images.yml` and `images.env`:
@@ -318,6 +323,27 @@ Then sign in with your old owner account. If step 4 says a table already exists,
 
 Pushes to your phone through your own ntfy server come as one more release file, `docker-compose.ntfy.images.yml`. It is a separate Compose project (`boss-man-ntfy`) and is off until you start it; updates and "Start again from nothing" do not touch it. Steps to start, update, restart and stop it are in [docs/31, "Image install"](31-phone-notifications.md). Not yet confirmed on a real host (28 Nov 2026).
 
+### Automatic crash recovery and outage alerts
+
+The built-in `updater` container checks Boss Man every minute (through `proxy` at `/api/ready`, requiring a leader answer). It stands aside during initial boot, updates, colour switches, soaking trials and rollbacks.
+
+If Boss Man stops answering for 3 consecutive minutes (about 3 minutes):
+
+- The updater saves redacted diagnostics (container states, exit codes and the last 40 log lines of the live server) into its `updater-state` volume (`watch-evidence.log`, rotated once to `watch-evidence.prev.log`, capped at 256 KiB per file / 512 KiB total).
+- If the database container is stopped or unhealthy, the updater does **not** restart the server or database — it alerts your phone straight away.
+- Otherwise, it makes up to 2 automatic start or restart attempts per outage (at most 3 in any rolling 24-hour window), promoting a restarted server colour if it boots in standby.
+- If automatic recovery does not restore Boss Man, the updater sends **one** urgent alert to your phone (and **one** notice when Boss Man answers again). Once you configure ntfy in Settings → Notifications, Boss Man automatically shares that publish route with the updater; you can also set `NTFY_ALERT_URL` or `WEBHOOK_URL` in `images.env`.
+
+**Known limit — stuck Docker daemon or dead host:** because the updater runs inside Docker, it cannot see or report a stuck Docker daemon or a dead host. An outside dead-man-switch heartbeat (`HEARTBEAT_URL` in `images.env`, pinged on every healthy minute) is the only cover for a stuck Docker daemon or a dead host on an images install. Settings → Server and runner → Updates shows whether your outside heartbeat is set. The `updater` container joins a dedicated `egress` network so it can reach outside heartbeat and alert addresses (even when `HEARTBEAT_URL` is not set).
+
+To turn on an outside heartbeat (for example from Healthchecks or Uptime Kuma): if your install was made before this release, first download the newer `docker-compose.images.yml` from the [release page](https://github.com/Leonfinn/Boss_Man/releases) into your install folder (an in-app update does not replace your compose file, and older compose files do not pass `HEARTBEAT_URL`, `WATCH_*`, `NTFY_ALERT_*` or `WEBHOOK_URL` or attach the updater's `egress` network). Then open `images.env`, add a line `HEARTBEAT_URL=` followed by the ping address your monitoring service gives you, and re-run the start command:
+
+```
+docker compose --env-file images.env -f docker-compose.images.yml up -d
+```
+
+To turn off the updater's watchman temporarily, add `WATCH_ENABLED=0` to `images.env` (after updating `docker-compose.images.yml` if your install predates this release) and re-run the start command above. Not yet confirmed on a real host (9 Dec 2026).
+
 ### Penpot and the public portal (optional add-ons)
 
 Penpot (a design tool) comes as the release file `penpot.yml`, and the feedback portal on a public address through a Cloudflare tunnel as `docker-compose.cloudflared.images.yml`. Each is its own Compose project (`boss-man-penpot`, `boss-man-portal`), off until you start it, and untouched by updates and "Start again from nothing". Steps to start, update, stop and back up: [docs/15, "Image install"](15-penpot.md) and [docs/33, "Image install"](33-public-portal-cloudflare.md). Not yet confirmed on a real host (28 Nov 2026).
@@ -333,6 +359,10 @@ Add any of these to `images.env`, then run the start command again (section 3, s
 | `BOSSMAN_BIND`, `BOSSMAN_HOST_PORT` | Which address and port the web page uses. |
 | `BOSSMAN_RUNNER_MEMORY` and the other `BOSSMAN_RUNNER_*` | Runner limits; see "Memory limits" in [docs/00-first-time-install.md](00-first-time-install.md). |
 | `BOSSMAN_LOG_MAX_SIZE`, `BOSSMAN_LOG_MAX_FILE` | How much log Docker keeps for each compose service (default 10m and 3 files, so at most 30 MB each). Docker enforces it, so a container cannot pass it. The containers Boss Man makes itself keep the fixed 10m × 3. |
+| `HEARTBEAT_URL` | Optional dead-man-switch URL pinged by the updater on every healthy minute. Covers a stuck Docker daemon or dead host (the updater itself runs inside Docker and cannot see those). Settings → Server and runner → Updates shows whether this is set. Installs made before this release must download the newer `docker-compose.images.yml` from the release page first. |
+| `WATCH_ENABLED` | `1` (default) keeps the updater's server watchman on; `0` turns it off. |
+| `WATCH_DOWN_TICKS`, `WATCH_RECOVERY_WAIT_SECONDS`, `WATCH_MAX_ATTEMPTS`, `WATCH_MAX_DAILY`, `WATCH_NOTIFY_ON_RECOVERY` | Optional watchman limits: consecutive missed minutes before recovery (`3`, range `1`–`30`), recovery wait (`45`, range `5`–`300`), max restarts per outage (`2`, range `0`–`10`), max restarts per 24 hours (`3`, range `0`–`50`), and whether to send a phone notice even on silent auto-recovery (`0` or `1`). |
+| `NTFY_ALERT_URL`, `NTFY_ALERT_TOPIC`, `NTFY_ALERT_TOKEN`, `WEBHOOK_URL` | Optional explicit phone/webhook outage alert targets for the updater watchman (used instead of or alongside the ntfy route synced automatically from Settings → Notifications). |
 
 #### Container log limit: when an existing install gets it
 
@@ -376,22 +406,10 @@ On Ubuntu or Debian, install Docker with the lines under "Install Docker" above,
 
 **The website's TrueNAS guide leads with the by-hand steps (sections 1 to 3, with the folder on a dataset), and shows the one command after them as a preview.** Reason (BOS-3691): the script has been tested only against a fake Docker and a pretend pool folder, never on a real TrueNAS machine, so the by-hand route stays the lead until a real run shows the command working (BOS-3735). The Apps screen is not a route: it is only where you choose the pool Docker uses.
 
-TrueNAS SCALE 24.10 or newer has Docker; it answers only after a pool is chosen for apps (Apps → Configuration → Choose Pool). Open **System → Shell** (root; not yet confirmed that a newer TrueNAS still gives root there: add `sudo` before `bash` if it does not) and paste the one command (preview) with `--dir` after `bash -s --`, naming a folder inside a storage pool:
+TrueNAS SCALE 24.10 or newer has Docker; it answers only after a pool is chosen for apps (Apps → Configuration → Choose Pool). Open **System → Shell** (root; not yet confirmed that a newer TrueNAS still gives root there: add `sudo` before `bash` if it does not) and paste the one command (preview) with `--dir` after `bash -s --`, naming a folder inside a storage pool. The command names the folder from where you stand, so the path never needs typing out: `cd /mnt && ls` lists your pools; go into one by typing `cd` and its name (for example `cd tank`). Then:
 
 ```
-curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS https://api.github.com/repos/Leonfinn/Boss_Man/releases | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash -s -- --dir /mnt/<your pool>/boss-man
-```
-
-The website's guide gives the same command with the folder named from where you stand, so it never needs the path typed out: `cd /mnt && ls` lists your pools; go into one:
-
-```
-cd <your pool>
-```
-
-Then:
-
-```
-curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS https://api.github.com/repos/Leonfinn/Boss_Man/releases | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash -s -- --dir "$PWD/boss-man"
+curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep '"tag_name"' | cut -d '"' -f 4 | head -n 1)/install-images.sh" | bash -s -- --dir "$PWD/boss-man"
 ```
 
 `/mnt` holds your pools. The command notices a TrueNAS shell, has **no default folder** (the home folder is on the boot disk), and refuses a folder that is not inside a pool that exists (a pool's top, a typo in the pool's name, a folder made straight in `/mnt`, a hidden folder) or is TrueNAS's own `.ix-apps` folder, before it makes anything. With no `--dir` it asks on a terminal, or stops and says how to give it (`--yes` never asks, so with it `--dir` is required). Add `--host <address>` after `--dir` to skip the address question. If Docker does not answer, it says to choose the apps pool. The compose file does not assume TrueNAS: it uses Docker volumes, which TrueNAS's Docker keeps in its own storage pool (the folder holds only the two release files and `images.env`). For backups, snapshots and the self-update helper, the fuller worked example is [docs/06-install-truenas.md](06-install-truenas.md), which builds on the NAS. This route has not been run on a real TrueNAS machine (5 Dec 2026): the script is tested with a fake Docker and a pretend pool folder only. If TrueNAS's shell turns out not to run it, "Do it by hand" (section 1, "On TrueNAS, make it on a dataset instead") is the fallback.
