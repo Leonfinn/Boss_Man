@@ -7,7 +7,7 @@ import { and, eq, inArray, isNotNull, isNull, lt, ne } from "drizzle-orm";
 import { fullLogPointer, HEARTBEAT_MS, type CheckBundleInfo, type CheckLimits, type RunnerCommand, type WorkerCommand, type WorkerRepos } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, checkJobs, companies, runners, tickets } from "../db/schema.js";
-import { bookCeoCheckWatch, ceoCheckWatchNote, consumeCeoCheckWatch, LIVE_CHECK_RESULT_WAKE } from "./ceo-check-watch.js";
+import { bookCeoCheckWatch, ceoCheckWatchNote, consumeCeoCheckWatch, LIVE_CHECK_RESULT_WAKE, pruneCeoCheckWatches } from "./ceo-check-watch.js";
 import { FIX_FIRST_WAKE, fixFirstNote, syncFixFirst, type FixFirstPick } from "./fix-first.js";
 import { isMainRerun } from "./main-rerun.js";
 import type { CheckBundleStore } from "./check-bundles.js";
@@ -190,7 +190,7 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
   }
 
   async function ended(job: CheckJob) {
-    const kept = job.state === "failed" ? await queue.logChars(job.id).catch(() => null) : null;
+    const kept = job.state === "failed" || job.state === "stuck" ? await queue.logChars(job.id).catch(() => null) : null;
     // BOS-4234: if prioritise_merge or setting fixesLive booked a CEO wake for this ticket's next check, consume it on
     // pass/fail/stuck and wake the CEO immediately. Cancelled/superseded checks keep the booking for the real next check.
     let wokenCeoId: string | null = null;
@@ -581,6 +581,7 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
     /** Periodic: running jobs with no output for too long become stuck (and are stopped on the runner); everyone is told why. */
     async sweep(now = new Date()) {
       await queue.pruneLogs(now).catch(() => 0); // BOS-1228: kept logs older than the retention period go
+      await pruneCeoCheckWatches(db).catch(() => 0); // BOS-4234: drop watches/trusted marks for closed, merged or deleted tickets
       const stuck = await queue.sweepStuck(now);
       for (const job of stuck) {
         stopOn(job);

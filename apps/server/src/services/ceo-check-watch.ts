@@ -1,16 +1,17 @@
 // BOS-4234: books the CEO a one-shot wake for the end of a ticket's next check (pass, fail, or stuck) when
 // `prioritise_merge` is called or `fixesLive` is set. Stored in `settings` so a server restart never loses the booking,
 // and consumed atomically on check end via DELETE ... RETURNING so two completions cannot both wake.
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, like, or, sql } from "drizzle-orm";
 import { fullLogPointer, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { settings } from "../db/schema.js";
+import { settings, tickets } from "../db/schema.js";
 import type { CheckJob } from "./check-queue.js";
 
 /** Wake reason when a prioritised or fixesLive ticket's next check finishes. "waiting" class, "immediate" CEO treatment. */
 export const LIVE_CHECK_RESULT_WAKE = "live check result";
 
 export type CeoCheckWatchTrigger = "prioritise_merge" | "fixesLive";
+export type LiveFixTrustedBy = "owner" | "ceo" | "manager" | "reviewer";
 
 export type CeoCheckWatch = {
   companyId: string;
@@ -19,7 +20,72 @@ export type CeoCheckWatch = {
   bookedAt: string;
 };
 
-const KEY = (ticketId: string) => `ceo_check_watch:${ticketId}`;
+const WATCH_PREFIX = "ceo_check_watch:";
+const TRUSTED_PREFIX = "live_fix_trusted:";
+const KEY = (ticketId: string) => `${WATCH_PREFIX}${ticketId}`;
+const TRUSTED_KEY = (ticketId: string) => `${TRUSTED_PREFIX}${ticketId}`;
+
+/**
+ * BOS-4234: record that `fixesLive` on this ticket was set by a trusted role (owner, CEO, manager, or reviewer).
+ * Only trusted marks lift the ticket's quick pre-review checks ahead of merges; an assignee's self-set mark still
+ * shows on the deploy card for review, but does not jump the shared check queue.
+ */
+export async function setLiveFixTrusted(db: Db, ticketId: string, by: LiveFixTrustedBy, now = new Date()): Promise<void> {
+  const value = { by, at: now.toISOString() };
+  await db
+    .insert(settings)
+    .values({ key: TRUSTED_KEY(ticketId), value })
+    .onConflictDoUpdate({ target: settings.key, set: { value } });
+}
+
+/** Clear the trusted `fixesLive` queue-priority mark (e.g. when `fixesLive` is cleared or the ticket closes/merges). */
+export async function clearLiveFixTrusted(db: Db, ticketId: string): Promise<void> {
+  await db.delete(settings).where(eq(settings.key, TRUSTED_KEY(ticketId)));
+}
+
+/** Return the subset of `ticketIds` whose `fixesLive` mark was set by a trusted role. */
+export async function trustedLiveFixTicketIds(db: Db, ticketIds: string[]): Promise<Set<string>> {
+  if (!ticketIds.length) return new Set();
+  const keys = ticketIds.map(TRUSTED_KEY);
+  const rows = await db.select({ key: settings.key }).from(settings).where(inArray(settings.key, keys));
+  return new Set(rows.map((r) => r.key.slice(TRUSTED_PREFIX.length)));
+}
+
+/**
+ * Remove orphaned `ceo_check_watch:*` and `live_fix_trusted:*` rows from `settings`
+ * (tickets that were deleted, closed, merged, marked noCode, or had fixesLive cleared).
+ */
+export async function pruneCeoCheckWatches(db: Db): Promise<number> {
+  const rows = await db
+    .select({ key: settings.key })
+    .from(settings)
+    .where(or(like(settings.key, `${WATCH_PREFIX}%`), like(settings.key, `${TRUSTED_PREFIX}%`)));
+  if (!rows.length) return 0;
+  const ids = [...new Set(rows.map((r) => (r.key.startsWith(WATCH_PREFIX) ? r.key.slice(WATCH_PREFIX.length) : r.key.slice(TRUSTED_PREFIX.length))))];
+  const existing = ids.length
+    ? await db
+        .select({ id: tickets.id, systemState: tickets.systemState, mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, fixesLive: tickets.fixesLive })
+        .from(tickets)
+        .where(inArray(tickets.id, ids))
+    : [];
+  const byId = new Map(existing.map((t) => [t.id, t]));
+  const staleKeys: string[] = [];
+  for (const r of rows) {
+    const isWatch = r.key.startsWith(WATCH_PREFIX);
+    const id = r.key.slice(isWatch ? WATCH_PREFIX.length : TRUSTED_PREFIX.length);
+    const t = byId.get(id);
+    if (!t || t.systemState === "done" || !!t.mergeCommit) {
+      staleKeys.push(r.key);
+    } else if (isWatch && t.noCode) {
+      staleKeys.push(r.key);
+    } else if (!isWatch && !t.fixesLive?.trim()) {
+      staleKeys.push(r.key);
+    }
+  }
+  if (!staleKeys.length) return 0;
+  const gone = await db.delete(settings).where(inArray(settings.key, staleKeys)).returning({ key: settings.key });
+  return gone.length;
+}
 
 /** Book (or refresh) the CEO's one-shot wake for the end of this ticket's next check. */
 export async function bookCeoCheckWatch(db: Db, input: { companyId: string; ticketId: string; trigger: CeoCheckWatchTrigger }, now = new Date()): Promise<void> {

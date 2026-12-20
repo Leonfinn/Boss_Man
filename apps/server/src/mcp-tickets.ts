@@ -12,7 +12,7 @@ import { DAILY_WATCH_NOTE } from "./services/check-wording.js";
 import { DUPLICATE_HELP, duplicateRefusal, similarTickets } from "./services/duplicate-titles.js";
 import { ticketMeaningSearch } from "./services/ticket-meaning.js";
 import { FIXES_LIVE_MAX, fixesLiveProblem } from "./services/decisions.js";
-import { bookCeoCheckWatch, clearCeoCheckWatch } from "./services/ceo-check-watch.js";
+import { bookCeoCheckWatch, clearCeoCheckWatch, clearLiveFixTrusted, setLiveFixTrusted } from "./services/ceo-check-watch.js";
 import { LINT_OVERRIDE_HELP, type LintOverrideInput, lintOverrideSchema, parseStoredOverride } from "./services/lint-override.js";
 import { HOST_TOKEN_HELP, type OwnerSetupFacts, SETUP_LINE_MAX, ownerSetupFacts, ownerSetupShapeProblem, ownerSetupWriteCheck } from "./services/owner-setup-check.js";
 import { loadCompanyFacts } from "./services/company-facts.js";
@@ -346,8 +346,12 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
         .insert(tickets)
         .values({ companyId: scope.companyId, projectId: p.id, title, body, engagementId: engagementId ?? null, createdByAgentId: scope.agentId, risk: risk ?? null, size: isTaskSize(size) ? size : null, planFirst: planFirst ?? (risk ? planFirstByDefault(risk) : false), featureId, parentTicketId: parentTask?.id ?? null, ...(checked ? { checksTicketId: checked.id, checksCriterion: checksCriterion!.criterion } : {}), ...(criteria.length ? { acceptanceCriteria: criteria } : {}), ...(noCodeSet ? { noCode: true } : {}), ...(ownerSetup?.trim() ? { ownerSetup: ownerSetup.trim(), ownerSetupOverride: setup.override, ownerSetupWhy: ownerSetupWhy?.trim() || null, ownerSetupIfSkipped: ownerSetupIfSkipped?.trim() || null } : {}), ...(fixesLive?.trim() ? { fixesLive: fixesLive.trim() } : {}) })
         .returning({ id: tickets.id });
-      // BOS-4234: setting fixesLive books the CEO a wake for the end of this ticket's next check.
-      if (fixesLive?.trim()) await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: t!.id, trigger: "fixesLive" });
+      // BOS-4234: setting fixesLive books the CEO a wake for the end of this ticket's next check (skip noCode tickets).
+      // Only CEO/manager creates get automatic queue priority; a worker's mark still shows on the deploy card for review.
+      if (fixesLive?.trim()) {
+        if (await isManager()) await setLiveFixTrusted(db, t!.id, "manager");
+        if (!noCodeSet) await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: t!.id, trigger: "fixesLive" });
+      }
       // Held through moveTicket (DR-047 point 5, BOS-922): the column and the history line follow, not a blocked insert.
       if (parentTask) await work.waitOnSubtask(parentTask, t!.id, scope.agentId);
       // The checked ticket waits on its check until done (a sub-task link already does that), so it is held in Blocked and woken.
@@ -1102,9 +1106,15 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         throw e;
       }
       // BOS-4234: setting fixesLive books the CEO a wake for the end of this ticket's next check; clearing drops a fixesLive booking.
+      // Only CEO/manager sets grant automatic queue priority (assignee self-set marks do not jump the shared check queue).
       if (fixesLive !== undefined) {
-        if (fixesLive.trim() && state !== "done" && !moved.ticket.mergeCommit) await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId, trigger: "fixesLive" }, at);
-        else if (!fixesLive.trim()) await clearCeoCheckWatch(db, ticketId, "fixesLive");
+        if (fixesLive.trim() && state !== "done" && !moved.ticket.mergeCommit) {
+          if (await managerIn(db, scope)) await setLiveFixTrusted(db, ticketId, "manager", at);
+          if (!moved.ticket.noCode) await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId, trigger: "fixesLive" }, at);
+        } else if (!fixesLive.trim()) {
+          await clearLiveFixTrusted(db, ticketId);
+          await clearCeoCheckWatch(db, ticketId, "fixesLive");
+        }
       }
       // BOS-3249 (design 4F): a ticket parked on an outside service's receipt (Blocked, Watching or Done) gets a readback
       // deadline: the date the agent gave, at most 3 days. The ledger raises one fault to the assignee if it passes with no

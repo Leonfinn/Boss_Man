@@ -14,7 +14,7 @@ import { type CardLint, lintLines } from "./services/steps.js";
 import { cardIdInput, resolveCardId, resolveReplacedBy } from "./services/card-id.js";
 import { ReviewError, type HoldInput } from "./services/review.js";
 import { checkQueue } from "./services/check-queue.js";
-import { bookCeoCheckWatch } from "./services/ceo-check-watch.js";
+import { bookCeoCheckWatch, setLiveFixTrusted } from "./services/ceo-check-watch.js";
 import { otherMergeControls } from "./services/merge-control-log.js";
 import { diffFilesHeading, pageDiff, staleBaseWarning } from "./services/review-diff-page.js";
 import { producedBlock, ticketHasRepo } from "./services/no-repo-wording.js";
@@ -494,7 +494,10 @@ export function registerDecisionTools(
           const bad = fixesLiveProblem(input.fixesLive);
           if (bad) return fail(bad);
           await db.update(tickets).set({ fixesLive: input.fixesLive.trim() }).where(eq(tickets.id, rt.id));
-          if (!rt.mergeCommit && rt.systemState !== "done") await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: rt.id, trigger: "fixesLive" });
+          if (!rt.mergeCommit && rt.systemState !== "done") {
+            await setLiveFixTrusted(db, rt.id, "reviewer");
+            if (!rt.noCode) await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: rt.id, trigger: "fixesLive" });
+          }
           await record(db, { companyId: scope.companyId, agentId: scope.agentId, ticketId: rt.id, kind: "reorganised", summary: `${me.name} marked it as fixing a live problem: ${input.fixesLive.trim()}` });
         }
         // "Passed, hold merge" (BOS-808): the pass stands and the merge waits for the tickets, decisions or date named.
