@@ -1420,21 +1420,23 @@ describe("failure reports left on the commit (BOS-4154)", () => {
     expect(await c.notesOn(made[0]!.id)).not.toContainEqual(expect.stringContaining("failed on main"));
   });
 
-  it("a manual Release run read through the quiet-workflow path and already judged is not opened a second time from its comment", async () => {
+  it("a manual Release run the watcher judged itself (read through the quiet-workflow path) is not opened again from its comment, even once its ticket is done", async () => {
     ctx = await setup();
     const c = ctx;
     c.gh.runs = green();
-    const quiet = run(12, "failure", sha("c"), { event: "workflow_dispatch", name: "Release", path: ".github/workflows/release.yml" });
-    c.gh.quiet = [quiet];
-    c.gh.jobs[12] = [job("release", [["Set up", "success"], ["Sign release.json", "failure"]])];
+    // First pass: no mark yet, so the manual Release run is read through quietWorkflowRuns and judged by the watcher.
+    // Id 60: above the newest listed run (50), so the pass keeps its "judged" mark (it forgets those below the oldest listed run).
+    c.gh.quiet = [run(60, "failure", sha("c"), { event: "workflow_dispatch", name: "Release", path: ".github/workflows/release.yml" })];
+    c.gh.jobs[60] = [job("release", [["Set up", "success"], ["Sign release.json", "failure"]])];
     c.gh.log = "cosign: error during command execution";
-    c.gh.comments = [comment(7)];
     await c.service.run();
-    const made = await c.failingTickets();
-    expect(made).toHaveLength(1);
-    expect(made[0]!.body).toContain("Main was at");
-    // No "failed again" note and no second run link: the watcher judged this run itself.
-    expect((await c.notesOn(made[0]!.id)).filter((n) => n.includes("Failed again on main"))).toEqual([]);
+    const [first] = await c.failingTickets();
+    expect(first!.body).toContain("Main was at");
+    // Its ticket is finished; then the run's own comment is read. The run is already judged, so nothing new opens.
+    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, first!.id));
+    c.gh.comments = [comment(7, { body: body({ ...releaseMeta, runId: 60 }, ["cosign: error during command execution"]) })];
+    await c.service.run();
+    expect(await c.failingTickets()).toHaveLength(1);
   });
 
   it("a comment that can't be read doesn't stop the runs being read", async () => {
