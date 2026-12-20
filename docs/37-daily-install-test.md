@@ -11,9 +11,22 @@ The workflow `.github/workflows/live-install-test.yml` ("Daily install test") ru
 3. It runs each command unchanged, one at a time, each on a clean Docker (everything on the machine's Docker is wiped before and after, so no cached image helps and the port is free). A command with no `--host` asks one question on a terminal; the test answers it with Enter, as a visitor would to listen on this machine only.
 4. Pass: the command ends well and `/api/health` answers `{"ok":true}`. Anything else is a failure, and says why on a line starting `FAIL:` and in `result.json`.
 
-It starts by itself once a day (05:23 UTC), straight after every run of the Install test workflow (which follows each release), and by hand (Actions → Daily install test → Run workflow).
+It starts by itself once a day (05:23 UTC), straight after every Install test run that installed a release, after each website publish Boss Man makes, and by hand (Actions → Daily install test → Run workflow). Between commands, and after the last one, every container, image and named volume on the machine is removed (Docker 23 and newer keep named volumes through `docker system prune --volumes`, so they are removed by name too).
 
-A website publish that Boss Man itself makes (`scripts/publish-site.sh`, run by the Release Manager) cannot start a GitHub run, so a page published that way is tested by the next daily run, at most a day later.
+- **After a release:** the Install test run follows each Release run. Three of the four weekly Release runs make no release; their Install test run ends green with its install jobs skipped, and the first job of this workflow (`gate`) reads that and skips the two machines, so no machine boots for nothing. If the job list cannot be read, the test runs.
+- **After a website publish:** `scripts/publish-site.sh` (run by the Release Manager after every release, and for any other publish) asks GitHub to run this workflow once the deploy finished (step 5 of the script). It needs `GITHUB_TOKEN` in the publish's environment with permission to run workflows (Actions: write). It is best effort and never fails a publish: with no token, a token without that permission, or before this workflow is on `main`, the script says so in its log and the next daily run tests the page, at most a day later. Set `LIVE_INSTALL_WORKFLOW=` (empty) to switch it off.
+- **Docker Hub:** the workflow runs `scripts/use-docker-mirror.sh` first (BOS-4350), so the database and proxy images come through `mirror.gcr.io` with Docker Hub as the fallback, and a Docker Hub refusal on GitHub's shared addresses does not open a ticket. The pasted commands and their pinned digests are not changed.
+
+## Where the CEO reads the last result
+
+`server_status` (the summary, no section needed) has a `dailyInstall` entry: when the newest run started, `pass` or `fail`, a link to the run (its job logs and its kept output are linked from the run page), and the failing steps. Boss Man reads it with main's CI every 10 minutes. A cancelled run does not replace the last result. A failure also opens the CEO ticket described below. Alerting when no run has been seen for 36 hours is BOS-4225.
+
+## The usability walk-through (what the owner sees)
+
+- **Day 1:** the workflow is in the repository and needs no setting, secret or owner step. The first scheduled run (or the first one after a release) reads the live page and runs it. A red run opens one urgent ticket for the CEO.
+- **After a routine update:** nothing is stored on a host of ours, so a server, runner or launcher update changes nothing it depends on. It reads the page that is live and the release that page picks, so a new release or a new page is tested without anyone editing anything. The page's own commands are never copied into the repository.
+- **A week on:** seven scheduled runs, plus one after each release and each publish. Output older than 14 days is deleted by GitHub; the folder per run stays under 5 MB. Three red runs in a row are one ticket, not three (later failures are added to the open ticket).
+- **Owner away:** the whole path is Boss Man's own: GitHub runs the test, the main CI watcher opens the CEO ticket and wakes the CEO, who gives it to the right person. The owner is not asked to run, repeat or press anything.
 
 ## When it fails
 

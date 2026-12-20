@@ -40,6 +40,8 @@ mkdir -p "$T/site/guides" "$T/bin" "$T/home"
 cat > "$T/bin/docker" <<EOF
 #!/usr/bin/env bash
 echo "\$*" >> "$T/docker-calls.log"
+# Two named volumes a real install leaves behind (Docker 23 and newer keep these through "system prune --volumes").
+[ "\$1 \$2 \$3" != "volume ls -q" ] || printf 'boss-man_db-data\nboss-man_config\n'
 EOF
 chmod +x "$T/bin/docker"
 node scripts/live-install-test.fixture-server.mjs "$T/site" "$T/port" &
@@ -52,6 +54,10 @@ base="http://127.0.0.1:$port"
 cat > "$T/site/install-images.sh" <<EOF
 #!/usr/bin/env bash
 [ ! -e "$T/site/fail-install" ] || { echo "the fake install fails"; exit 3; }
+if [ -e "$T/site/rate-then-fail" ]; then
+  if [ ! -e "$T/site/rate-seen" ]; then : > "$T/site/rate-seen"; echo "API rate limit exceeded"; exit 3; fi
+  echo "a real failure on the second try"; exit 3
+fi
 host=""
 while [ "\$#" -gt 0 ]; do case "\$1" in --host) host="\$2"; shift 2 ;; *) shift ;; esac; done
 if [ -z "\$host" ]; then read -r host </dev/tty || host="(no terminal)"; echo "asked: answer=[\$host]"; else echo "given: host=[\$host]"; fi
@@ -94,6 +100,10 @@ grep -q 'asked: answer=\[\]' "$T/pass/output-1.log" && ok "the command with no -
 grep -q 'given: host=\[127.0.0.1\]' "$T/pass/output-2.log" && ok "the --host command ran as shown" || bad "the --host command did not run as shown: $(cat "$T/pass/output-2.log")"
 [ "$(jq -r .ok "$T/pass/health-1.json")" = true ] && ok "the health answer is kept" || bad "no health answer kept"
 grep -q "system prune -af --volumes" "$T/docker-calls.log" && ok "Docker is wiped before and after each command (fake docker saw prune)" || bad "no prune seen: $(cat "$T/docker-calls.log")"
+grep -q "volume rm -f boss-man_db-data boss-man_config" "$T/docker-calls.log" && ok "named volumes are removed by name too (Docker 23+ keeps them through system prune)" || bad "no named-volume removal seen: $(cat "$T/docker-calls.log")"
+# A trailing slash on the site address is accepted (a repository variable often has one).
+run slash LIVE_INSTALL_SITE_URL="$base/" LIVE_INSTALL_OUT_MAX_KB=1
+[ "$(jq -r .site "$T/slash/result.json")" = "$base" ] && ok "a trailing / on the site address is stripped, not refused" || bad "trailing slash: $(cat "$T/slash.out")"
 # The command files are the page's text, byte for byte.
 [ "$(cat "$T/pass/command-2.sh")" = "curl -fsSL \"$base/install-images.sh\" | bash -s -- --host \"\$(echo 127.0.0.1)\"" ] && ok "the command file is the page's text unchanged" || bad "command-2.sh differs: $(cat "$T/pass/command-2.sh")"
 
@@ -117,6 +127,15 @@ EOF
 run stops
 [ "$?" = 1 ] && grep -q "the fake install fails" "$T/stops/output-1.log" && jq -r .reason "$T/stops/result.json" | grep -q "did not install a healthy Boss Man" && ok "a command that stops fails the run and its output is kept" || bad "stopping command: $(cat "$T/stops.out")"
 rm -f "$T/site/fail-install"
+
+# 7b. GitHub's API limit on try 1 is retried; a real failure on try 2 is the finding and is not retried a third time.
+: > "$T/site/rate-then-fail"
+run ratelimit
+[ "$?" = 1 ] && [ "$(jq -r '.commands[0].attempts' "$T/ratelimit/result.json")" = 2 ] && grep -q "a real failure on the second try" "$T/ratelimit/output-1.log" && ok "a rate limit is retried once, then a real failure stops the retries (only the current try's output is read)" || bad "rate-limit case: attempts $(jq -r '.commands[0].attempts' "$T/ratelimit/result.json"): $(cat "$T/ratelimit.out")"
+rm -f "$T/site/rate-then-fail" "$T/site/rate-seen"
+
+# 7c. A failed command's log shows every container on the machine, not only compose's.
+grep -qx "ps -a" "$T/docker-calls.log" && ok "a failure asks Docker for every container (the updater's server and launcher are not compose services)" || bad "no docker ps -a on failure"
 
 # 8. A server that never answers healthy fails, even when the command ended well.
 : > "$T/site/unhealthy"

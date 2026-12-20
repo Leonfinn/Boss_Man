@@ -153,9 +153,46 @@ type ProjectState = {
   gaps?: ReadGap[];
   /** BOS-4159: newest finished Publish images run on main, read before a Release card is raised. */
   latestPublish?: LatestPublishRun;
+  /** BOS-4139: newest finished (green or red) daily install test run on main, shown by server_status; a cancelled run is not kept. */
+  latestDailyInstall?: LatestPublishRun;
   /** BOS-4159: open ticket on the release owner's queue collecting cancelled Release runs when no press ticket is open. */
   cancelledReleaseTicketId?: string;
 };
+
+/** What server_status shows of the daily install test (BOS-4139): when it last ran, whether it passed, and where its output is. */
+export type DailyInstallResult = {
+  project: string;
+  result: "pass" | "fail";
+  /** When GitHub started the run (ISO). */
+  at: string;
+  runNumber?: number;
+  /** The run page: its job logs and the kept output (artifact) are linked from there. */
+  url: string;
+  headSha: string;
+  failedSteps: Array<{ job: string; step: string }>;
+};
+
+/** The newest daily install test run Boss Man has read on main for this company, across its projects, or null if none yet (BOS-4139). */
+export async function latestDailyInstall(db: Db, companyId: string): Promise<DailyInstallResult | null> {
+  const projRows = await db.select({ id: projects.id, name: projects.name }).from(projects).where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt)));
+  let best: DailyInstallResult | null = null;
+  for (const p of projRows) {
+    const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, STATE_KEY(p.id)));
+    const r = (row?.value as ProjectState | undefined)?.latestDailyInstall;
+    if (!r) continue;
+    if (best && Date.parse(best.at) >= Date.parse(r.createdAt)) continue;
+    best = {
+      project: p.name,
+      result: BAD.has(String(r.conclusion)) ? "fail" : "pass",
+      at: r.createdAt,
+      ...(r.runNumber ? { runNumber: r.runNumber } : {}),
+      url: r.url,
+      headSha: r.headSha,
+      failedSteps: r.failedSteps,
+    };
+  }
+  return best;
+}
 
 /** The newest failed Publish images run on main for this company (or one project), or null if green/unknown (BOS-4159). */
 export async function latestPublishFailure(db: Db, companyId: string, projectId?: string | null): Promise<PublishFailureNotice | null> {
@@ -653,7 +690,7 @@ export function mainCiService(
 
   async function watchProject(p: { id: string; companyId: string; name: string; repoUrl: string | null; gitHost: string | null; gitApiBase: string | null; defaultBranch: string }) {
     const prev: ProjectState = (await readState(p.id)) ?? { status: { state: "green" as const, detail: "", at: "" }, open: {} };
-    const state: ProjectState = { status: prev.status, open: { ...prev.open }, judged: { ...prev.judged }, reruns: { ...prev.reruns }, hiccups: { ...prev.hiccups }, gaps: [...(prev.gaps ?? [])], ...(prev.low !== undefined ? { low: prev.low } : {}), ...(prev.seen ? { seen: prev.seen } : {}), ...(prev.latestPublish ? { latestPublish: prev.latestPublish } : {}), ...(prev.cancelledReleaseTicketId ? { cancelledReleaseTicketId: prev.cancelledReleaseTicketId } : {}) };
+    const state: ProjectState = { status: prev.status, open: { ...prev.open }, judged: { ...prev.judged }, reruns: { ...prev.reruns }, hiccups: { ...prev.hiccups }, gaps: [...(prev.gaps ?? [])], ...(prev.low !== undefined ? { low: prev.low } : {}), ...(prev.seen ? { seen: prev.seen } : {}), ...(prev.latestPublish ? { latestPublish: prev.latestPublish } : {}), ...(prev.latestDailyInstall ? { latestDailyInstall: prev.latestDailyInstall } : {}), ...(prev.cancelledReleaseTicketId ? { cancelledReleaseTicketId: prev.cancelledReleaseTicketId } : {}) };
     const stamp = now().toISOString();
     const setStatus = (s: MainCiStatus) => (state.status = { ...s, at: stamp });
     const addr = p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
@@ -886,7 +923,7 @@ export function mainCiService(
         // A ticket opened by hand for this same failure counts: don't open a second one (BOS-1703).
         // (Tickets this watcher opened carry its closing line in the body; one it called green earlier is not "by hand", so a second break opens a fresh one.)
         const [byHand] = (await db.select({ id: tickets.id, title: tickets.title, body: tickets.body }).from(tickets).where(and(eq(tickets.projectId, p.id), ne(tickets.systemState, "done"))))
-          .filter((t) => !(t.body ?? "").includes("Boss Man opens one ticket for each failing step") && t.title.toLowerCase().includes("main's ci is failing") && t.title.toLowerCase().includes(f.job.toLowerCase()) && t.title.toLowerCase().includes(f.step.toLowerCase()));
+          .filter((t) => !(t.body ?? "").includes("Boss Man opens one ticket for each failing step") && t.title.toLowerCase().includes(daily ? "install command fails its daily test" : "main's ci is failing") && t.title.toLowerCase().includes(f.job.toLowerCase()) && t.title.toLowerCase().includes(f.step.toLowerCase()));
         if (byHand) {
           state.open[f.key] = { ticketId: byHand.id, workflow, runs: [run.url] };
           continue;
@@ -1051,6 +1088,27 @@ export function mainCiService(
           };
         }
       }
+    }
+    // BOS-4139: the newest finished daily install test run, for server_status (a green run too, so "passed at <time>" is shown).
+    // A cancelled or skipped run says nothing about the website, so the earlier result stays.
+    for (const [workflow, newest] of latest) {
+      if (workflow !== DAILY_INSTALL_WORKFLOW) continue;
+      const failed = BAD.has(String(newest.conclusion)) || Object.values(state.open).some((o) => o.workflow === workflow && o.runs.includes(newest.url));
+      if (newest.conclusion !== "success" && !failed) continue;
+      const steps = failed
+        ? Object.values(state.open)
+            .filter((o) => o.workflow === workflow && o.runs.includes(newest.url))
+            .map((o) => ({ job: o.job ?? "(job)", step: o.step ?? "(step)" }))
+        : [];
+      state.latestDailyInstall = {
+        runId: newest.id,
+        ...(newest.runNumber ? { runNumber: newest.runNumber } : {}),
+        conclusion: failed ? (BAD.has(String(newest.conclusion)) ? String(newest.conclusion) : "failure") : "success",
+        createdAt: newest.createdAt,
+        headSha: newest.headSha,
+        url: newest.url,
+        failedSteps: steps,
+      };
     }
     // Move the mark up to just below the oldest run not judged yet (still going, or its jobs couldn't be read), so
     // the next pass pages back to it however many runs start meanwhile. A run stuck unfinished for a day stops holding it.

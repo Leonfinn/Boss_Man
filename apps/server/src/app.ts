@@ -124,7 +124,7 @@ import { mergeQueueService, runningCheckJobs, endedMergePlaces } from "./service
 import { setStartHoldCounts } from "./services/agent-wip.js";
 import { mergeJamService } from "./services/merge-jam.js";
 import { checkHoldService } from "./services/check-hold.js";
-import { mainCiService } from "./services/main-ci.js";
+import { latestDailyInstall, mainCiService } from "./services/main-ci.js";
 import { githubWriteLimiter, projectCapReader, type GithubWriteLimiter } from "./services/github-write-limiter.js";
 import { CHANGELOG_PATH, releaseWindowService } from "./services/release-window.js";
 import { secretScanService } from "./services/secret-scan.js";
@@ -825,6 +825,7 @@ export async function buildApp(opts: AppOptions) {
     permissions: (companyId: string) => permLog.summary(companyId),
     // Synthetic's cached quota, for the CEO's server_status in chat and runs (BOS-239).
     syntheticUsage: (companyId: string) => funding.syntheticUsage(companyId),
+    dailyInstall: (companyId: string) => latestDailyInstall(db, companyId),
     claudeQuota: () => funding.claudeQuotaReports(),
     addons: addonFacts,
     hostFacts: () => hostFacts.sync(),

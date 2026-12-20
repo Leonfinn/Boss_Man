@@ -44,6 +44,7 @@ async function realStatus() {
     cpuReserve: async () => ({ on: true, reserved: [10, 11], runners: "0-9", threads: 12, why: "auto: 12 threads" }),
     permissions: () => ({ some: "log" }),
     syntheticUsage: async () => [{ measure: "credits", used: 10, limit: 100 }],
+    dailyInstall: async () => ({ project: "Site", result: "fail", at: "2026-12-05T05:23:00Z", url: "https://github.com/example/site/actions/runs/1", headSha: "abc", failedSteps: [{ job: "live install", step: "Run the install commands from the live website, unchanged" }] }),
     claudeQuota: async () => [{ account: "a", windows: [] }],
     addons: async () => ({ ntfy: { state: "running" }, tailscale: { state: "running" }, penpot: { state: "not_set_up" } }) as never,
     hostFacts: async () => ({ facts: {} }) as never,
@@ -85,6 +86,15 @@ describe("server_status summary (BOS-3678)", () => {
     // The big blocks themselves are not in the summary.
     expect(sm).not.toHaveProperty("checks");
     expect(sm).not.toHaveProperty("wakes");
+  });
+
+  it("BOS-4139: shows the daily install test's last result in the summary itself, and says so when none has been read", async () => {
+    const s = await realStatus();
+    // Red: its time, the run to open for the output, and the step that failed.
+    expect(serverStatusSummary(s).dailyInstall).toMatchObject({ result: "fail", at: "2026-12-05T05:23:00Z", url: "https://github.com/example/site/actions/runs/1", failedSteps: [{ job: "live install" }] });
+    // Green is shown the same way; no run read yet says so in words, never an empty gap.
+    expect(serverStatusSummary({ ...s, dailyInstall: { ...(s.dailyInstall as object), result: "pass", failedSteps: [] } } as unknown as ServerStatus).dailyInstall).toMatchObject({ result: "pass", failedSteps: [] });
+    expect(JSON.stringify(serverStatusSummary({ ...s, dailyInstall: null } as unknown as ServerStatus).dailyInstall)).toContain("no daily install test run has been read yet");
   });
 
   it("stays under the size promise even with a large merge train and long sections", async () => {

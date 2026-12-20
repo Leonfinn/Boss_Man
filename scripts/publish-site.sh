@@ -129,4 +129,23 @@ echo "publish-site: sending the IndexNow notice"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -n "${INDEXNOW_ON_FAILURE+set}" ]; then on_failure="$INDEXNOW_ON_FAILURE"; else on_failure="sh $here/request-ceo-ticket.sh"; fi
 SITE_URL="$site_url" DIST="$dist" INDEXNOW_ON_FAILURE="$on_failure" node "$here/../apps/site/scripts/indexnow.mjs" --previous "$previous" || true
+
+# 5. Ask GitHub to run the daily install test (BOS-4139) against the page that is now live, so a publish is tested at once and
+# not at the next daily run. Best effort and never a failure: it needs GITHUB_TOKEN with permission to run workflows (Actions:
+# write), and the workflow must already be on the branch. When it cannot be started, the next daily run still tests the page,
+# at most a day later; this says so in the log. LIVE_INSTALL_WORKFLOW="" switches it off; LIVE_INSTALL_DISPATCH_REF is the branch (default main).
+live_workflow="${LIVE_INSTALL_WORKFLOW-live-install-test.yml}"
+if [ -z "$live_workflow" ]; then
+  :
+elif [ -z "${GITHUB_TOKEN:-}" ] || [ -z "$repo_slug" ] || ! command -v curl > /dev/null; then
+  echo "publish-site: no GitHub token here, so the daily install test was not started for this publish; the next daily run tests the live page"
+else
+  dispatch_url="https://api.github.com/repos/$repo_slug/actions/workflows/$live_workflow/dispatches"
+  if printf 'header = "authorization: Bearer %s"\n' "$GITHUB_TOKEN" \
+    | curl -fsS --max-time 20 -X POST -K - -H "accept: application/vnd.github+json" -d "{\"ref\":\"${LIVE_INSTALL_DISPATCH_REF:-main}\"}" "$dispatch_url" > /dev/null 2>&1; then
+    echo "publish-site: started the daily install test on the live page ($live_workflow)"
+  else
+    echo "publish-site: could not start the daily install test (the token may lack permission to run workflows); the next daily run tests the live page, at most a day later"
+  fi
+fi
 echo "publish-site: done"

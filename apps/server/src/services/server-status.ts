@@ -58,6 +58,8 @@ export type ServerStatusDeps = {
   permissions?: (companyId: string) => unknown;
   /** Synthetic's cached quota reading, its age, history and this company's agents paid from it (BOS-239). */
   syntheticUsage?: (companyId: string) => Promise<unknown>;
+  /** The daily install test's last result: when, pass or fail, link to the run (main-ci.ts latestDailyInstall, BOS-4139). Absent or null: not run yet. */
+  dailyInstall?: (companyId: string) => Promise<unknown>;
   /** Each Claude subscription's newest stored quota reports, window by window, read-only (funding.claudeQuotaReports, BOS-2676). */
   claudeQuota?: () => Promise<unknown>;
   /** Which add-ons are running (addons.ts, DR-023): server-wide, like commit. Absent: null. */
@@ -246,6 +248,8 @@ export function serverStatusSummary(s: ServerStatus): Record<string, unknown> {
     mergeTrainOn: s.mergeTrainOn,
     mergeTrain,
     landingTurns: turns.length ? landingTurns : { note: "no project is holding a landing turn (empty while the merge train runs)", read: 'server_status section="mergeTrain"' },
+    // BOS-4139: small enough to carry whole (time, pass or fail, run link, failing steps), so the CEO sees it without a section.
+    dailyInstall: s.dailyInstall ?? { note: "no daily install test run has been read yet (it runs every day and after each release; Boss Man reads it with main's CI)" },
     faults: { open: faultCount, note: faultCount ? 'read each open fault with server_status section="faults"' : "no open faults" },
     sections: {
       note: "Each other section, how big it is, and how to read it. Pass section=<name> (and offset=<chars> if it is cut) to read it whole. With no section you get this summary, never the whole block.",
@@ -429,6 +433,8 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         // it are scoped to this company (see funding.syntheticUsage). A failed reading is unknown,
         // never an error, and never blocks this view.
         syntheticUsage: deps.syntheticUsage ? await deps.syntheticUsage(companyId).catch(() => []) : [],
+        // BOS-4139: the website's install command, run daily on a clean machine: last result with its time and a link to the run's output. null: no run read yet (or unreadable).
+        dailyInstall: deps.dailyInstall ? await deps.dailyInstall(companyId).catch(() => null) : null,
         // The newest stored reports per Claude account (BOS-2676): which windows each real report carried, to tell "Anthropic stopped reporting a limit" from "one report carries only some".
         claudeQuota: deps.claudeQuota ? await deps.claudeQuota().catch(() => []) : [],
         // ntfy, Tailscale and Penpot: state (not_set_up, stopped, needs_login, running, unknown), since and source (DR-023).

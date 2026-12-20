@@ -38,6 +38,7 @@ if [ "${GITHUB_ACTIONS:-}" != true ] && [ "${LIVE_INSTALL_THROWAWAY:-}" != yes ]
   echo "live-install-test: refusing to run: it runs the website's commands and wipes Docker on this machine. Run it on a throwaway machine (GitHub Actions sets GITHUB_ACTIONS=true), or set LIVE_INSTALL_THROWAWAY=yes there." >&2
   exit 2
 fi
+site="${site%/}"
 [[ "$site" =~ ^https?://[A-Za-z0-9.:_-]+$ ]] || { echo "live-install-test: LIVE_INSTALL_SITE_URL must be an origin like https://example.com (no path), got '${site}'." >&2; exit 2; }
 
 echo "live-install-test: machine $(uname -m), site $site, pages $pages"
@@ -96,6 +97,9 @@ wipe_docker() {
   command -v docker >/dev/null 2>&1 || return 0
   docker ps -aq | xargs -r docker rm -f >/dev/null || true
   docker system prune -af --volumes || true
+  # Docker 23 and newer: "system prune --volumes" leaves NAMED volumes alone, and the install's compose project uses six of them
+  # (keys, database, config, backups), so a second command would run on the first one's leftovers. Remove every volume by name.
+  docker volume ls -q | xargs -r docker volume rm -f >/dev/null || true
 }
 
 # 3. Run each one on a clean machine: nothing from an earlier command, no cached images.
@@ -113,6 +117,7 @@ while [ "$n" -lt "$count" ]; do
   while [ "$tries" -lt "$attempts" ]; do
     tries=$((tries + 1))
     wipe_docker >> "$log" 2>&1
+    attempt_from="$(wc -c < "$log")"
     home="$(mktemp -d)"
     echo "=== command $n, attempt $tries: $command_text" | tee -a "$log"
     rc=0
@@ -152,11 +157,23 @@ while [ "$n" -lt "$count" ]; do
     if [ "$ok" != true ] && [ -f "$home/boss-man/docker-compose.images.yml" ] && command -v docker >/dev/null 2>&1; then
       (cd "$home/boss-man" && docker compose --env-file images.env -f docker-compose.images.yml ps -a && docker compose --env-file images.env -f docker-compose.images.yml logs --tail 40) >> "$log" 2>&1 || true
     fi
+    # The server and the launcher are made by the updater through Docker's API, not by compose, so compose does not list them.
+    if [ "$ok" != true ] && command -v docker >/dev/null 2>&1; then
+      {
+        echo "=== every container on the machine"
+        docker ps -a
+        for c in $(docker ps -aq --filter label=com.bossman.install); do
+          echo "=== last lines of $(docker inspect --format '{{.Name}}' "$c")"
+          docker logs --tail 40 "$c" 2>&1
+        done
+      } >> "$log" 2>&1 || true
+    fi
     wipe_docker >> "$log" 2>&1
     rm -rf "$home"
     [ "$ok" != true ] || break
     # Only GitHub's anonymous API limit is worth another try; any other failure is the finding, not a hiccup.
-    if grep -qiE 'rate limit|curl: \(22\).*(403|429)' "$log" && [ "$tries" -lt "$attempts" ]; then
+    # Read only this attempt's output: an earlier attempt's limit message must not excuse a real failure on a later one.
+    if tail -c "+$((attempt_from + 1))" "$log" | grep -qiE 'rate limit|curl: \(22\).*(403|429)' && [ "$tries" -lt "$attempts" ]; then
       echo "=== command $n: GitHub's anonymous API limit answered; trying again in ${retry_sleep} s" | tee -a "$log"
       sleep "$retry_sleep"
       continue

@@ -7,7 +7,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, decisions, projects, settings, ticketMessages, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
-import { areaOf, errorLines, knownRedOnly, latestPublishFailure, mainCiFailures, mainCiService, namedFiles, NEVER_WEAKEN, redScope, type OpenFailure } from "../src/services/main-ci.js";
+import { areaOf, errorLines, knownRedOnly, latestDailyInstall, latestPublishFailure, mainCiFailures, mainCiService, namedFiles, NEVER_WEAKEN, redScope, type OpenFailure } from "../src/services/main-ci.js";
 import { GitHostError, stepLogSlice, type CompareDetail, type WorkflowJob, type WorkflowRun } from "../src/services/git-hosts.js";
 import { daysFromToday } from "./helpers/today.js";
 
@@ -451,6 +451,40 @@ describe("the main-CI watcher", () => {
     expect(c.woken.filter((w) => w.agentId === c.ceo.id && w.ticketId === made[0]!.id)).toHaveLength(1);
     expect(c.woken.some((w) => w.agentId === c.dev.id)).toBe(false);
     // The next pass opens nothing new.
+    await c.service.run();
+    expect((await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).filter((t) => t.title.startsWith("The website's install command fails its daily test"))).toHaveLength(1);
+    // server_status reads the same run: red, with the run's link and the failing step (BOS-4139, ticket requirement 4).
+    expect(await latestDailyInstall(c.db, c.company.id)).toMatchObject({ result: "fail", url: "https://github.com/leon/site/actions/runs/71", failedSteps: [{ job: "live install", step }] });
+  });
+
+  it("BOS-4139: the last daily install result is kept, green or red, and a cancelled run does not replace it", async () => {
+    ctx = await setup();
+    const c = ctx;
+    expect(await latestDailyInstall(c.db, c.company.id)).toBeNull();
+    c.gh.runs = [run(80, "success", sha("a"), { event: "schedule", name: "Daily install test", createdAt: "2026-11-11T05:23:00Z" })];
+    await c.service.run();
+    expect(await latestDailyInstall(c.db, c.company.id)).toEqual({ project: "Site", result: "pass", at: "2026-11-11T05:23:00Z", url: "https://github.com/leon/site/actions/runs/80", headSha: sha("a"), failedSteps: [] });
+    // A cancelled run (a newer one on the same workflow) says nothing about the website: the green result stays.
+    c.gh.runs = [run(81, "cancelled", sha("a"), { event: "schedule", name: "Daily install test", createdAt: "2026-11-12T05:23:00Z" }), ...c.gh.runs];
+    await c.service.run();
+    expect(await latestDailyInstall(c.db, c.company.id)).toMatchObject({ result: "pass", url: "https://github.com/leon/site/actions/runs/80" });
+    // A red run replaces it.
+    const step = "Run the install commands from the live website, unchanged";
+    c.gh.runs = [run(82, "failure", sha("a"), { event: "schedule", name: "Daily install test", createdAt: "2026-11-13T05:23:00Z" }), ...c.gh.runs];
+    c.gh.jobs[82] = [job("live install", [["Set up job", "success"], [step, "failure"]])];
+    c.gh.log = "FAIL: command 1 from the live page did not install a healthy Boss Man";
+    await c.service.run();
+    expect(await latestDailyInstall(c.db, c.company.id)).toMatchObject({ result: "fail", url: "https://github.com/leon/site/actions/runs/82", at: "2026-11-13T05:23:00Z" });
+  });
+
+  it("BOS-4139: a ticket the CEO opened by hand for the daily install failure is not opened a second time", async () => {
+    ctx = await setup();
+    const c = ctx;
+    const step = "Run the install commands from the live website, unchanged";
+    await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, title: `The website's install command fails its daily test: live install / ${step}`, systemState: "ready", columnId: (await c.work.board(c.project.id)).columns[0]!.id, assigneeAgentId: c.ceo.id });
+    c.gh.runs = [run(90, "failure", sha("f"), { event: "schedule", name: "Daily install test" })];
+    c.gh.jobs[90] = [job("live install", [["Set up job", "success"], [step, "failure"]])];
+    c.gh.log = "FAIL: x";
     await c.service.run();
     expect((await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).filter((t) => t.title.startsWith("The website's install command fails its daily test"))).toHaveLength(1);
   });
