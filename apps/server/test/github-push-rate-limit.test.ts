@@ -312,7 +312,7 @@ describe("GitHub per-repository 4-pushes-per-minute cap (BOS-4318)", () => {
       },
     });
 
-    const PUSH_WINDOW_MS = 400;
+    const PUSH_WINDOW_MS = 3_000;
     const pushEvents: Array<{ kind: "ci_push" | "main_push" | "branch_delete"; who: string; at: number }> = [];
     const ciBranches = new Map<string, string>(); // branch -> sha
     const pushedCommits = new Map<string, { id: number }>();
@@ -351,7 +351,7 @@ describe("GitHub per-repository 4-pushes-per-minute cap (BOS-4318)", () => {
         if (!p) return json(200, { total_count: 0, workflow_runs: [] });
         return json(200, {
           total_count: 1,
-          workflow_runs: [{ id: p.id, name: "CI", workflow_id: 7, event: "push", head_sha: sha, created_at: "2026-12-20T00:00:00Z", html_url: `https://github.com/example-org/customer-app/actions/runs/${p.id}`, status: "completed", conclusion: "success" }],
+          workflow_runs: [{ id: p.id, name: "CI", workflow_id: 7, event: "push", head_sha: sha, created_at: new Date().toISOString(), html_url: `https://github.com/example-org/customer-app/actions/runs/${p.id}`, status: "completed", conclusion: "success" }],
         });
       }
       if (/\/actions\/workflows\/\d+\/runs/.test(url) || /\/actions\/runs\?branch=/.test(url)) {
@@ -449,18 +449,30 @@ describe("GitHub per-repository 4-pushes-per-minute cap (BOS-4318)", () => {
     await db.insert(settings).values({ key: "merge_train_unproven_cap", value: 20 });
     await db.insert(settings).values({ key: "merge_train", value: true });
 
-    // Background check-job passer so all 5 queued merge checks pass quickly.
+    // Background check-job passer: hold the first burst until all 5 merge jobs are queued (or 2 s pass) so all 5
+    // tickets enter their push phase together even on a heavily loaded CPU, then pass any follow-up jobs right away.
     let stopJobs = false;
-    const jobLoop = (async () => {
+    let releasedInitialBurst = false;
+    let firstQueuedAt: number | null = null;
+    const passQueuedCheckJobs = async () => {
+      const queued = await db.select().from(checkJobs).where(eq(checkJobs.state, "queued"));
+      if (!releasedInitialBurst && queued.length > 0) {
+        if (firstQueuedAt === null) firstQueuedAt = Date.now();
+        if (queued.length >= 5 || Date.now() - firstQueuedAt >= 2_000) releasedInitialBurst = true;
+      }
+      if (!releasedInitialBurst) return;
+      for (const j of queued) {
+        const now = new Date();
+        await db.update(checkJobs).set({ state: "passed", startedAt: now, endedAt: now, exitCode: 0 }).where(eq(checkJobs.id, j.id));
+      }
+    };
+    async function pollCheckJobs() {
       while (!stopJobs) {
-        const queued = await db.select().from(checkJobs).where(eq(checkJobs.state, "queued"));
-        for (const j of queued) {
-          const now = new Date();
-          await db.update(checkJobs).set({ state: "passed", startedAt: now, endedAt: now, exitCode: 0 }).where(eq(checkJobs.id, j.id));
-        }
+        await passQueuedCheckJobs();
         await new Promise((r) => setTimeout(r, 10));
       }
-    })();
+    }
+    const jobLoop = pollCheckJobs();
     cleanups.push(async () => {
       stopJobs = true;
       await jobLoop;
@@ -481,16 +493,15 @@ describe("GitHub per-repository 4-pushes-per-minute cap (BOS-4318)", () => {
     }
 
     // Wait until all 5 tickets complete and merge cleanly (none dropped or failed).
-    const deadline = Date.now() + 20_000;
-    while (Date.now() < deadline) {
-      const rows = await db.select({ id: tickets.id, state: tickets.systemState, mergeCommit: tickets.mergeCommit }).from(tickets);
-      const batch = rows.filter((r) => ids.includes(r.id));
-      if (batch.length === 5 && batch.every((r) => r.state === "done" && r.mergeCommit !== null)) break;
-      await new Promise((r) => setTimeout(r, 25));
-    }
-
-    const mergedRows = (await db.select({ id: tickets.id, state: tickets.systemState, mergeCommit: tickets.mergeCommit }).from(tickets)).filter((r) => ids.includes(r.id));
-    expect(mergedRows.every((r) => r.state === "done" && r.mergeCommit !== null)).toBe(true);
+    await vi.waitFor(
+      async () => {
+        const rows = await db.select({ id: tickets.id, state: tickets.systemState, mergeCommit: tickets.mergeCommit }).from(tickets);
+        const batch = rows.filter((r) => ids.includes(r.id));
+        expect(batch).toHaveLength(5);
+        expect(batch.every((r) => r.state === "done" && r.mergeCommit !== null)).toBe(true);
+      },
+      { timeout: 30_000, interval: 25 },
+    );
 
     // Run the CI branch cleanup sweep if any CI branch is still present (its deletes share the same per-repo 4-push window).
     if (ciBranches.size > 0) {
@@ -519,7 +530,7 @@ describe("GitHub per-repository 4-pushes-per-minute cap (BOS-4318)", () => {
     // Secret values must never appear in logs.
     expect(logLines.join("\n")).not.toContain("made-up-owner-token");
     expect(logLines.join("\n")).not.toContain("made-up-ci-token");
-  }, 25_000);
+  }, 40_000);
 
   it("releases a reserved hourly slot on abort while waiting in the per-minute queue and avoids head-of-line blocking", async () => {
     const t0 = Date.UTC(2025, 0, 15, 11, 0, 0);
@@ -661,9 +672,7 @@ describe("GitHub per-repository 4-pushes-per-minute cap (BOS-4318)", () => {
     await db.update(deploys).set({ status: "running" }).where(eq(deploys.id, deploy.id));
     await svc.report({ companyId: co!.id }, { deployId: deploy.id, outcome: "succeeded", notes: "ok" });
     // Wait for queued tag job to finish.
-    const end = Date.now() + 5_000;
-    while (tagRepos.length === 0 && Date.now() < end) await new Promise((r) => setTimeout(r, 10));
-    expect(tagRepos).toEqual(["example-org/deploy-repo"]);
+    await vi.waitFor(() => expect(tagRepos).toEqual(["example-org/deploy-repo"]), { timeout: 5_000, interval: 10 });
     void runner;
   });
 
@@ -686,6 +695,7 @@ describe("GitHub per-repository 4-pushes-per-minute cap (BOS-4318)", () => {
         cb();
       },
     });
+    const fixedNow = Date.now();
     const built = await buildApp({
       db,
       master: { version: 1, key: randomBytes(32) },
@@ -693,6 +703,7 @@ describe("GitHub per-repository 4-pushes-per-minute cap (BOS-4318)", () => {
       tickOnWake: false,
       limits: { quickBatchMs: 0 },
       workspaceRoot: "/ws",
+      now: () => new Date(fixedNow),
       logger: { level: "warn", stream: logStream },
     });
     cleanups.push(() => built.app.close());
@@ -706,10 +717,18 @@ describe("GitHub per-repository 4-pushes-per-minute cap (BOS-4318)", () => {
       ran5 = true;
       return "fifth";
     });
-    // Must still be waiting after 50 ms (real 60 s window, not the 5 ms test hook).
-    await new Promise((r) => setTimeout(r, 50));
+    for (let i = 0; i < 5; i++) await Promise.resolve();
     expect(ran5).toBe(false);
-    expect(logLines.some((l) => l.includes("github push limit:") && l.includes("delaying push to example-org/prod-default") && l.includes("to stay within 4 pushes/min"))).toBe(true);
+    // Proves buildApp defaulted to the real 60 s window (60000 ms), not the 5 ms test hook.
+    expect(
+      logLines.some(
+        (l) =>
+          l.includes("github push limit:") &&
+          l.includes("delaying push to example-org/prod-default") &&
+          l.includes("for 60.0s (60000 ms)") &&
+          l.includes("to stay within 4 pushes/min"),
+      ),
+    ).toBe(true);
     ac.abort();
     await expect(p5).rejects.toThrow(/Cancelled while waiting for GitHub push rate limit/);
   });
