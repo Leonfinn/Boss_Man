@@ -21,14 +21,21 @@ set -euo pipefail
 (($# > 0)) || { echo "usage: scripts/push-image.sh <command> [args...]" >&2; exit 2; }
 
 # does this attempt's output name a registry-side fault or a network drop rather than a refusal or a build error? <log>
-# The one shared list (BOS-4141: it adds 429 and timeouts this script used to miss); retry-external.sh sits beside this
-# script, also when publish.yml copies the helpers from the workflow's own commit.
+# BOS-4448: only the tail of the log is classified, so a real Dockerfile failure whose build output mentions "timed out"
+# or a heredoc mark "<<EOF" is not retried. A build step that exited nonzero is never a registry fault, even when its
+# command line or output names a timeout or EOF. The one shared list (BOS-4141: it adds 429 and timeouts this script used
+# to miss); retry-external.sh sits beside this script, also when publish.yml copies the helpers from the workflow's own
+# commit.
 transient() {
-  "$(dirname "${BASH_SOURCE[0]}")/retry-external.sh" --is-transient "$1"
+  tail -n 30 "$1" >"$tail_log"
+  if grep -qiE 'did not complete successfully|dockerfile parse error|failed to read dockerfile' "$tail_log"; then
+    return 1
+  fi
+  "$(dirname "${BASH_SOURCE[0]}")/retry-external.sh" --is-transient "$tail_log"
 }
 
-log="$(mktemp)"
-trap 'rm -f "$log"' EXIT
+log="$(mktemp)"; tail_log="$(mktemp)"
+trap 'rm -f "$log" "$tail_log"' EXIT
 
 pause="${PUSH_IMAGE_PAUSE:-30}"
 tries=4

@@ -28,6 +28,13 @@ if (( count <= STUB_FAILS )); then
     deadline) echo "ERROR: failed to push ghcr.io/example/boss-man-server: failed to do request: Put \"https://ghcr.io/v2/x\": context deadline exceeded" >&2 ;;
     denied) echo "ERROR: failed to push ghcr.io/example/boss-man-server: denied: permission_denied: write_package" >&2 ;;
     build) echo "ERROR: failed to solve: process \"/bin/sh -c pnpm build\" did not complete successfully: exit code: 1" >&2 ;;
+    build_eof)
+      echo "#2 [2/3] RUN cat <<EOF > /tmp/x"
+      echo "ERROR: failed to solve: process \"/bin/sh -c cat <<EOF > /tmp/x\" did not complete successfully: exit code: 1" >&2 ;;
+    build_timeout)
+      echo "#2 [2/3] RUN echo check"
+      echo "#2 0.120 upstream timed out"
+      echo "ERROR: failed to solve: process \"/bin/sh -c echo check\" did not complete successfully: exit code: 1" >&2 ;;
   esac
   exit 1
 fi
@@ -79,6 +86,12 @@ grep -q "not retrying" "$t/out" || fail "the no-retry message is missing: $(cat 
 mkstub 999
 STUB_ERROR=build run && fail "a build error passed"
 [ "$(wc -l <"$t/args")" -eq 1 ] || fail "a build error was retried: $(wc -l <"$t/args") attempts"
+# BOS-4448: a build failure whose log mentions a heredoc "<<EOF" or "timed out" fails on the first try.
+for err in build_eof build_timeout; do
+  mkstub 999
+  STUB_ERROR="$err" run && fail "a $err build failure passed"
+  [ "$(wc -l <"$t/args")" -eq 1 ] || fail "a $err build failure was retried: $(wc -l <"$t/args") attempts"
+done
 
 # A registry that keeps failing runs out of tries and fails (it is not retried forever).
 mkstub 999

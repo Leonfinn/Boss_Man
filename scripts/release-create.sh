@@ -33,6 +33,10 @@ trap 'rm -f "$err"' EXIT
 
 # finish_if_made <asset>...: when an earlier try made the release (as a draft, or published without every file), upload
 # every file again (--clobber) and publish it, then exit 0. Returns 1 when GitHub says there is no such release.
+# BOS-4448: `gh release view <tag>` finds a draft by its pending tag name as well as a published release. gh's
+# FetchRelease (pkg/cmd/release/shared/fetch.go) asks GraphQL repository.release(tagName:) for a draft, then reads
+# repos/{owner}/{repo}/releases/{id} because REST cannot find a draft by tag. Confirmed in cli/cli v2.106.0, the GitHub CLI
+# on the ubuntu-24.04 runner image 20261129 (actions/runner-images Ubuntu2404-Readme.md).
 finish_if_made() {
   local rc=0
   "$RETRY" --label "gh release view $tag" -- gh release view "$tag" --json tagName >/dev/null 2>"$err" || rc=$?

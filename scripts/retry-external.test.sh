@@ -52,6 +52,7 @@ refusal_lines=(
   'Error: unknown flag: --bogus'
   'ERROR: failed to solve: process "/bin/sh -c pnpm build" did not complete successfully: exit code: 1'
   'Error: invalid signature when validating ASN.1 encoded signature'
+  'ERROR: failed to solve: process "/bin/sh -c cat <<EOF > /tmp/x" did not complete successfully: exit code: 1'
 )
 for line in "${transient_lines[@]}"; do
   printf '%s\n' "$line" >"$t/log"
