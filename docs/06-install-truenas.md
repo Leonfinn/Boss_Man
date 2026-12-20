@@ -42,7 +42,7 @@ So the source-built install runs Boss Man with the `docker compose` command over
 - A root shell on the NAS: TrueNAS UI > System > Shell, or `su -` over SSH. Every command in this guide is typed there, so none has `sudo` in front.
 - Everything in [docs/00, "What you need first"](00-first-time-install.md#what-you-need-first): an AI provider, a git token and read access to the Boss Man repo.
 
-The commands below are a worked example. They put Boss Man in `/mnt/tank/apps/boss-man`, where `tank` is the pool and `apps` is a dataset you already keep container apps in. Use your own pool and dataset names, and change that path everywhere it appears. The examples use `192.168.1.50` as the NAS's LAN address; replace it, and `<nas-ip>`, with yours. You can find it in the TrueNAS UI under Network.
+The commands below are a worked example. They put Boss Man in `/mnt/tank/apps/boss-man`, where `tank` is the pool and `apps` is a dataset you already keep container apps in. Use your own pool and dataset names, and change that path everywhere it appears. The examples use `192.168.1.50` as the NAS's LAN address; replace it with yours everywhere it appears (the portal step sets it once as `NAS_IP`). You can find it in the TrueNAS UI under Network.
 
 ## 1. Create a dataset
 
@@ -81,7 +81,7 @@ Follow [docs/00-first-time-install.md](00-first-time-install.md) from step 1 to 
 
   If it prints a line, set `BOSSMAN_HOST_PORT` in `.env` to a free port, such as 3101, and use that port in the browser. The TrueNAS web page keeps ports 80 and 443. The examples on this page use 3101.
 
-You end up as docs/00 describes: Boss Man on `http://<nas-ip>:<port>`, a company with a CEO, a project and a first ticket. Moving this install to another host later: see [docs/21](21-move-to-new-host.md).
+You end up as docs/00 describes: Boss Man on `http://192.168.1.50:<port>`, a company with a CEO, a project and a first ticket. Moving this install to another host later: see [docs/21](21-move-to-new-host.md).
 
 The rest of this page is for after the install.
 
@@ -362,11 +362,12 @@ Each company can have a public feedback portal (see `docs/07-feature-requests.md
 The server also has a port that serves only the portal. Inside the container it is 3101; on the NAS it is `BOSSMAN_PORTAL_HOST_PORT`. By default it's bound to the NAS itself (`127.0.0.1`), so nobody else can reach it. To give the portal its own port on your LAN, 3111 here, back up `.env` and set these (check the result with the `grep`):
 
 ```sh
+NAS_IP=192.168.1.50   # put this NAS's LAN address here
 cp -p .env .env.before-portal
 setenv() { if grep -q "^$1=" .env; then sed -i "s#^$1=.*#$1=$2#" .env; else echo "$1=$2" >> .env; fi; }
 setenv BOSSMAN_PORTAL_HOST_PORT 3111
-setenv BOSSMAN_PORTAL_BIND <nas-ip>
-setenv BOSSMAN_PORTAL_URL http://<nas-ip>:3111
+setenv BOSSMAN_PORTAL_BIND "$NAS_IP"
+setenv BOSSMAN_PORTAL_URL "http://$NAS_IP:3111"
 grep -E '^BOSSMAN_PORTAL_' .env
 ```
 
@@ -378,7 +379,7 @@ Then recreate the server so it picks up the new port (single-server install), an
 
 ```sh
 docker compose up -d server
-curl -s -o /dev/null -w '%{http_code}\n' http://<nas-ip>:3111/portal.html
+curl -s -o /dev/null -w '%{http_code}\n' "http://${NAS_IP:-192.168.1.50}:3111/portal.html"
 ```
 
 The second line should print `200`. With blue/green (9d), step 4 there sets the same lines and the proxy serves the portal on 3111.
