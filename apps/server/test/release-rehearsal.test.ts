@@ -168,7 +168,7 @@ describe("the steps are one list for both", () => {
 
   it("signs and checks release.json and the install files under the real identity (release.yml on main)", () => {
     const identity = '--certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main"';
-    const signing = all.filter((s) => /cosign sign-blob/.test(s.run ?? ""));
+    const signing = all.filter((s) => /cosign-sign\.sh sign-blob/.test(s.run ?? ""));
     expect(signing.length).toBe(2);
     for (const s of signing) {
       expect(s.if ?? "", `${s.name} must run in a rehearsal`).not.toMatch(/REHEARSAL/);
