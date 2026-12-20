@@ -248,3 +248,49 @@ describe("BOS-2733: a Surfaces line at the move to review", () => {
     expect(out).toContain("surfaces goes with state review");
   });
 });
+
+// BOS-3472 point 5: a figures card change asks for one real-data reading, the same way surfaces is asked for.
+const SPEND = "apps/web/src/pages/SpendReport.tsx";
+const FIGURES: WorkspaceDiff = { ...BASE, files: [{ path: SPEND, added: 1, removed: 0 }], diff: [`diff --git a/${SPEND} b/${SPEND}`, "+  const onOpen = () => setOpen(true);"].join("\n") };
+const READING = "Spend page, last 30 days: $41.20 + $0.00 = $41.20, leftover 0%";
+
+describe("BOS-3472: a figures reading at the move to review", () => {
+  it("refuses a figures card change without a reading, with the shape to give", async () => {
+    ctx.runner.diff = FIGURES;
+    const t = await ctx.ticket();
+    const out = await toReview(t.id);
+    expect(out).toContain("changes a figures card");
+    expect(out).toContain(SPEND);
+    expect(out).toContain("parts + leftover = total, leftover N%");
+    expect((await stateOf(t.id)).systemState).toBe("in_progress");
+  });
+
+  it("moves with a reading and keeps it in the state note", async () => {
+    ctx.runner.diff = FIGURES;
+    const t = await ctx.ticket();
+    await toReview(t.id, { figuresReading: READING });
+    const row = await stateOf(t.id);
+    expect(row.systemState).toBe("review");
+    expect(row.stateNote).toContain(`Figures reading: ${READING}`);
+  });
+
+  it("counts a reading already in the summary, and does not ask a branch that changes no figures card", async () => {
+    ctx.runner.diff = FIGURES;
+    const a = await ctx.ticket();
+    await toReview(a.id, { summary: `Built it. New words: none. ${READING}` });
+    expect((await stateOf(a.id)).systemState).toBe("review");
+
+    ctx.runner.diff = HANDLER;
+    const b = await ctx.ticket();
+    await toReview(b.id);
+    expect((await stateOf(b.id)).systemState).toBe("review");
+  });
+
+  it("refuses a reading without a leftover share, and one given with another state", async () => {
+    ctx.runner.diff = FIGURES;
+    const t = await ctx.ticket();
+    expect(await toReview(t.id, { figuresReading: "looked fine on the live server" })).toContain("parts + leftover = total, leftover N%");
+    const out = textOf(await (await agent()).callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "in_progress", figuresReading: READING } }));
+    expect(out).toContain("figuresReading goes with state review");
+  });
+});
