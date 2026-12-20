@@ -13,7 +13,7 @@ import { useState, type ReactNode } from "react";
 export function Fold({ stateKey, label, meta, forceOpen, children }: { stateKey: string; label: string; meta?: string | null; forceOpen?: boolean; children: ReactNode }) {
   const [open, setOpen] = useState(() => readFold(stateKey));
   return (
-    <details className="fold funding-roll-up" open={forceOpen || open} onToggle={(e) => rememberFold(stateKey, e.currentTarget.open, setOpen)}>
+    <details className="fold funding-roll-up" open={forceOpen || open} onToggle={(e) => { if (!forceOpen) rememberFold(stateKey, e.currentTarget.open, setOpen); }}>
       <summary>
         {label}
         {meta ? <span className="what">· {meta}</span> : null}

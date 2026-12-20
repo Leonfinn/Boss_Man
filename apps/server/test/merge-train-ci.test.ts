@@ -212,7 +212,10 @@ async function setup(opts: { slots?: number; train?: boolean; holdJobs?: (who: s
       }
       return true;
     },
-    ["carried-check", "check-jobs", "merge-base", "merge-pin", "ci-publish"],
+    // Deliberately omit "check-jobs": this harness drives `checkJobs` directly via `jobLoop` (honouring `parkJobs`/`holdJobs`)
+    // and ignores `check.run`. Advertising "check-jobs" lets the real `checkDispatcher.pump()` (e.g. from `cancelCheck` when a
+    // ticket leaves review) claim parked jobs and set `startedAt`, tripping `train.checkStarted` before `parkJobs` releases them.
+    ["carried-check", "merge-base", "merge-pin", "ci-publish"],
   );
   connect(built);
   /** BOS-4239: the copy now in charge after a hand-over, on the same database and runner, with a fresh train. */
@@ -537,8 +540,8 @@ describe("merge train: one GitHub push per stack (BOS-4239)", () => {
     await approveInOrder(c, [a, b]);
     await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, b));
     expect(await c.outcome(b)).not.toBe("merged");
-    // Still nothing pushed: A's own check has not started.
-    expect(c.gh.pushed.size).toBe(0);
+    // Still nothing pushed: A's own check has not started (wait a beat so a stray check-start or push would be caught).
+    expect(await c.waitFor(() => c.gh.pushed.size > 0, 200)).toBe(false);
     release = true;
     expect(await c.outcome(a)).toBe("merged");
     expect([...c.gh.pushed.values()].map((p) => p.who)).toEqual(["A"]);
@@ -832,6 +835,56 @@ describe("merge train: the fix for a red main lands first, alone (BOS-3983)", ()
     const bAll = await c.db.select({ q: checkJobs.queuedAt }).from(checkJobs).where(and(eq(checkJobs.ticketId, b), eq(checkJobs.kind, "merge")));
     expect(bAll.length).toBeGreaterThan(1);
     expect(new Set(bAll.map((j) => j.q.getTime()))).toEqual(new Set([bQueued]));
+  }, 60_000);
+
+  // BOS-4326, the 16 Dec case: main is red on GitHub only (the gate's check of main passed, so mainState stays green) and the
+  // watcher's "Main's CI is failing" ticket, not marked, is approved behind two seated members. Before this it took seat 3 and was
+  // restacked each time a member ahead failed on the test it fixes (four merge copies, four pushes for BOS-4303).
+  it("main red on GitHub only: the watcher's failure ticket lands first, alone, with no mark and the gate's red untouched", async () => {
+    const fLanded = () => ctx!.git.pushes.some((p) => p.ticket === "F");
+    const c = await setup({ served: true, holdJobs: (who) => who === "B" && !(fLanded() && ctx!.gh.state.cancels.includes("B")) });
+    c.gh.state.ci = (has) => (has.includes("F") ? "passed" : "running");
+    const [a, b] = [await c.ticket("A"), await c.ticket("B")];
+    const f = await c.ticket("F");
+    await approveOneByOne(c, [a, b]);
+    expect(await c.waitFor(() => [...c.gh.pushed.values()].filter((p) => p.who === "A" || p.who === "B").length === 2)).toBe(true);
+    const key = `main_ci:${c.projectId}`;
+    const open = { "CI / check / Run tests": { ticketId: f, workflow: "CI", runs: ["https://github.com/example/repo/actions/runs/1"], job: "check", step: "Run tests", named: ["test/run-wakes.test.ts"], scope: ["apps/elsewhere/"] } };
+    await c.db.insert(settings).values({ key, value: { status: { state: "failing", detail: "", at: "" }, seen: {}, open } });
+    await c.approve(f);
+    expect(await c.waitFor(fLanded)).toBe(true);
+    expect(c.git.seen.filter((s) => s.phase === "prepare" && s.ticket === "F").map((s) => s.base ?? null)).toEqual([null]);
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["F"]);
+    expect(await c.outcome(f)).toBe("merged");
+    for (const id of [a, b]) expect(await c.waitFor(async () => (await c.events(id, "restacked")).some((e) => e.why === "fix_first"))).toBe(true);
+    const [p] = await c.db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, c.projectId));
+    expect(p!.s).toBe("green");
+    // GitHub green again: the watcher drops the failure, and A and B land on the fixed main in their old order.
+    await c.db.update(settings).set({ value: { status: { state: "green", detail: "", at: "" }, seen: {}, open: {} } }).where(eq(settings.key, key));
+    expect([await c.outcome(a), await c.outcome(b)]).toEqual(["merged", "merged"]);
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["F", "A", "B"]);
+  }, 60_000);
+
+  // BOS-4326 criterion 2, the 16 Dec restacks: the members that were ahead of the fix fail on GitHub (the test it fixes) once it is
+  // in line. Before this each failure ahead restacked BOS-4303 (a new merge copy and a new push each time); now it was taken out
+  // of their stack, so it is prepared once, on main alone, and pushed to GitHub once.
+  it("main red on GitHub only: the members ahead failing on the red test never restack the fix (one merge copy, one push)", async () => {
+    const fPrepared = () => ctx!.git.seen.some((s) => s.phase === "prepare" && s.ticket === "F");
+    const c = await setup({ served: true });
+    c.gh.state.ci = (has) => (has.includes("F") ? "passed" : fPrepared() ? "failed" : "running");
+    const [a, b] = [await c.ticket("A"), await c.ticket("B")];
+    const f = await c.ticket("F");
+    await approveOneByOne(c, [a, b]);
+    const key = `main_ci:${c.projectId}`;
+    const open = { "CI / check / Run tests": { ticketId: f, workflow: "CI", runs: ["https://github.com/example/repo/actions/runs/1"], job: "check", step: "Run tests", named: ["test/run-wakes.test.ts"], scope: ["apps/elsewhere/"] } };
+    await c.db.insert(settings).values({ key, value: { status: { state: "failing", detail: "", at: "" }, seen: {}, open } });
+    await c.approve(f);
+    expect(await c.outcome(f)).toBe("merged");
+    expect(c.git.pushes.map((p) => p.ticket)[0]).toBe("F");
+    expect(c.git.seen.filter((s) => s.phase === "prepare" && s.ticket === "F").map((s) => s.base ?? null)).toEqual([null]);
+    expect([...c.gh.pushed.values()].filter((p) => p.who === "F")).toHaveLength(1);
+    expect(await c.events(f, "restacked")).toEqual([]);
+    await c.db.update(settings).set({ value: { status: { state: "green", detail: "", at: "" }, seen: {}, open: {} } }).where(eq(settings.key, key));
   }, 60_000);
 
   // Dougal's point 4: the fix is already the head (its check running) when main turns red. The member behind it is built on the

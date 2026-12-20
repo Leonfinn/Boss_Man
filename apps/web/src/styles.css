@@ -1007,6 +1007,11 @@ button.preset-card { cursor: pointer; }
 .set-jump { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font-size: 13px; }
 .set-jump ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .set-jump a { display: inline-flex; align-items: center; min-height: 32px; color: var(--accent-ink); }
+/* (BOS-3725) The "See also" line on a page that shares a subject with other pages. Its own class, not .set-jump: the
+   walk test and anything else counting "On this page" links must not pick up a link that leaves the page. */
+.set-see-also { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font-size: 13px; padding: 6px 0 2px; }
+.set-see-also ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.set-see-also a { display: inline-flex; align-items: center; min-height: 32px; color: var(--accent-ink); }
 
 @media (min-width: 900px) {
   .set-layout { display: grid; grid-template-columns: 228px minmax(0, 1fr); gap: 28px; align-items: start; }
@@ -1014,7 +1019,7 @@ button.preset-card { cursor: pointer; }
   .set-nav li > a { min-height: 40px; padding: 8px 12px; }
   /* The wizard button sits top right on a wide screen (it was hidden at every wide width, F21). */
   .set-nav .set-wizard { display: none; }
-  .set-jump a { min-height: 24px; }
+  .set-jump a, .set-see-also a { min-height: 24px; }
   /* (BOS-1126 Q8) The bare #/settings menu on a wide screen: each page's one-line hint under its name, two columns of pages (the sidebar beside a page stays names only). */
   .set-nav-index ul { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
   .set-nav-index li > a { display: grid; grid-template-columns: minmax(0, 1fr) auto; row-gap: 2px; min-height: 56px; border: 1px solid var(--line); border-left-width: 4px; height: 100%; box-sizing: border-box; }
@@ -1044,7 +1049,7 @@ button.preset-card { cursor: pointer; }
 }
 /* A touch screen gets 44 px rows even on a wide screen (BOS-1018 §5: 40 px rows, 44 px on touch). */
 @media (pointer: coarse) {
-  .set-nav li > a, .set-jump a { min-height: 44px; }
+  .set-nav li > a, .set-jump a, .set-see-also a { min-height: 44px; }
 }
 @media (max-width: 899px) {
   /* "‹ Settings" at the top takes the page back to the menu (the menu is the phone's opening screen). */
@@ -1061,7 +1066,7 @@ button.preset-card { cursor: pointer; }
   .set-item-chevron { grid-column: 2; grid-row: 1 / span 2; align-self: center; }
   .set-head-wizard { display: none; }
   .set-nav .set-wizard { margin-top: 8px; }
-  .set-jump a { min-height: 44px; }
+  .set-jump a, .set-see-also a { min-height: 44px; }
   .set-page .field .btn, .set-page .btn.primary { min-height: 44px; }
 }
 /* The menu itself is the only page footer; the wizard sits under it (wide screens put it top right). */
@@ -1946,6 +1951,12 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 @media (pointer: coarse) { .mq-front .btn { min-height: 44px; } }
 .mq-next { margin: 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 .mq-next a { color: var(--accent-ink); }
+/* BOS-3945: a seat's GitHub CI restarts. The latest stays on one line; older ones fold behind a small "+N earlier
+   restarts" so a much-restarted seat doesn't push the queue down. */
+.mq-ci-restarts { display: flex; flex-direction: column; gap: 2px; }
+.mq-ci-earlier > summary { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.mq-ci-earlier ul { margin: 4px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 2px; }
+.mq-ci-earlier li { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 
 /* ---------- Page intros: one lead line and a "More about this" fold (P7, BOS-1278) ---------- */
 /* The fold draws its own chevron (P12) rather than the browser's ▸/▾, which some phones did not show. */

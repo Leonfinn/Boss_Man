@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSource, type FundingStatus, type TokenBreakdown as Tokens } from "../api";
 import { usePoll } from "../hooks";
-import { GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, windowHasReset, windowLabel } from "@boss-man/shared";
+import { byCompanyBreakdown, fundingTokensBreakdown, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, whoUsedItBreakdown, windowHasReset, windowLabel } from "@boss-man/shared";
+import { LeftoverLine } from "../components/Breakdown";
 import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
@@ -269,6 +270,9 @@ function ByCompany({ s }: { s: FundingStatus }) {
   const rows = s.byCompany ?? [];
   if (!rows.length) return null;
   const sub = s.source.kind === "subscription";
+  // BOS-3472: against the source's 7-day total (the same window and rows as "Who used it"), so a gap shows as "Not itemised".
+  const b = byCompanyBreakdown(rows, sub, s.whoUsedIt);
+  const boss = b.parts.find((p) => p.key === "bossCalls");
   return (
     <Fold stateKey={fundingFoldKey(s.source.id, "by-company")} label="By company" meta={`${rows.length} ${rows.length === 1 ? "company" : "companies"}`}>
       <ul className="by-company">
@@ -281,6 +285,13 @@ function ByCompany({ s }: { s: FundingStatus }) {
             <TokenSplit t={r.tokens} />
           </li>
         ))}
+        {boss && (
+          <li data-testid="funding-by-company-boss">
+            <span>{boss.label}</span>
+            <span className="mono nowrap">{shortTokens(boss.value)} tokens</span>
+          </li>
+        )}
+        <LeftoverLine id="funding-by-company" breakdown={b} format={sub ? (n) => `${shortTokens(n)} tokens` : usd} as="li" />
       </ul>
     </Fold>
   );
@@ -293,23 +304,29 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
   type Row = { name: string; tokens: Tokens; costMicros: number; share: number; engagement?: boolean; company?: string | null };
   const line = (r: Row, key: string) => (
     <li key={key}>
-      <span>
+      {/* BOS-3472: a long name with no break point (seen at 390 px in the render test) wraps instead of pushing the figures off the card. */}
+      <span style={{ overflowWrap: "anywhere" }}>
         {r.name}
         {r.company ? <span className="muted"> · {r.company}</span> : null}
         {r.engagement ? <span className="muted"> (engagement work, charged here)</span> : null}
-      </span>
+      </span>{" "}
       <span className="mono nowrap">
         {[w.totalTokens.total > 0 ? `${shortTokens(r.tokens.total)} tokens` : null, w.totalMicros > 0 ? usd(r.costMicros) : null, pct(r.share)].filter(Boolean).join(" · ")}
       </span>
       <TokenSplit t={r.tokens} />
     </li>
   );
-  const list = (title: string, rows: Row[], others: { tokens: Tokens; costMicros: number; share: number; count: number } | null | undefined) => (
+  // BOS-3472: each split against the source's total through its TOTALS_CARDS builder, so what no agent or project holds
+  // (a cost row with no run) shows as "Not itemised" with its share, and the shares on screen add up to 100%.
+  const plain = (n: number) => (w.totalMicros > 0 ? usd(n) : `${shortTokens(n)} tokens`);
+  const basis = (n: number) => `${plain(n)} · ${pct(n / (w.totalMicros > 0 ? w.totalMicros : w.totalTokens.total))}`;
+  const list = (title: string, by: "agents" | "projects", rows: Row[], others: { tokens: Tokens; costMicros: number; share: number; count: number } | null | undefined) => (
     <div>
       <span className="muted">{title}</span>
       <ul className="who-rows">
         {rows.map((r, i) => line(r, `${i}`))}
         {others && line({ name: `Everyone else (${others.count})`, ...others }, "others")}
+        <LeftoverLine id={`who-used-${by}`} breakdown={whoUsedItBreakdown(w, by)} format={basis} plainFormat={plain} as="li" />
       </ul>
     </div>
   );
@@ -348,8 +365,8 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
               </ul>
             </div>
           )}
-          {list("Top agents", w.agents, w.agentsOthers)}
-          {list("By project", w.projects, w.projectsOthers)}
+          {list("Top agents", "agents", w.agents, w.agentsOthers)}
+          {list("By project", "projects", w.projects, w.projectsOthers)}
         </>
       )}
     </Fold>
@@ -713,17 +730,16 @@ export function GoogleAccount({ source, startLink = null }: { source: FundingSou
   );
 }
 
-/** All four token kinds added up over the last 7 days, the same runs the chart and by-company rows count (BOS-3425). */
-function dailyTokenTotal(s: FundingStatus): Tokens {
-  const total: Tokens = { total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  for (const d of s.daily) {
-    total.total += d.tokens.total;
-    total.input += d.tokens.input;
-    total.output += d.tokens.output;
-    total.cacheRead += d.tokens.cacheRead;
-    total.cacheWrite += d.tokens.cacheWrite;
-  }
-  return total;
+/**
+ * The card's last-7-day token figure and its four kinds through the card's TOTALS_CARDS builder (BOS-3472).
+ * A server total the four kinds don't cover shows as "Not itemised"; the breakdown itself folds into "How these
+ * figures are counted" (BOS-4144, design BOS-4131 4.2).
+ */
+function cardTokenFigure(s: FundingStatus) {
+  const b = fundingTokensBreakdown(s.daily, s.notRecorded);
+  const kind = (k: string) => b.parts.find((p) => p.key === k)?.value ?? 0;
+  const total: Tokens = { total: b.total, input: kind("input"), output: kind("output"), cacheRead: kind("cacheRead"), cacheWrite: kind("cacheWrite") };
+  return { b, total };
 }
 
 /**
@@ -733,7 +749,7 @@ function dailyTokenTotal(s: FundingStatus): Tokens {
  * "How these figures are counted" (design BOS-4131 4.2), so only the total stays in view here.
  */
 function CardTokens({ s }: { s: FundingStatus }) {
-  const total = dailyTokenTotal(s);
+  const { total } = cardTokenFigure(s);
   const lost = s.notRecorded && s.notRecorded.runs > 0 ? s.notRecorded : null;
   if (total.total <= 0 && !lost) return null;
   const runs = s.daily.reduce((n, d) => n + d.runs, 0);
@@ -875,44 +891,57 @@ export function SourceCard({ s }: { s: FundingStatus }) {
       {/* BOS-4144 (design BOS-4131 4.2/4.4): the token breakdown, the footnotes and the API-credit same-period note all
           fold under one "How these figures are counted", always last on the card. Only drawn when there is at least one
           footnote or the breakdown to hold (5: an empty fold is not drawn). */}
-      {(s.coverage === "boss_man_runs_only" && s.source.kind !== "subscription") || (s.whoUsedIt?.bossCalls?.length ?? 0) > 0 || s.source.provider === "ollama" || s.providerUsage || dailyTokenTotal(s).total > 0 ? (
-        <Fold stateKey={fundingFoldKey(s.source.id, "counted")} label="How these figures are counted">
-          {dailyTokenTotal(s).total > 0 && (
-            <span className="token-breakdown muted" style={{ fontSize: 12 }}>
-              {tokenBreakdown(dailyTokenTotal(s))} (cache reads and writes are most of a run's tokens and most of what the plan is charged for)
-            </span>
-          )}
-          {s.coverage === "boss_man_runs_only" && s.source.kind !== "subscription" && (
-            <span className="muted" style={{ fontSize: 12 }}>
-              Counted from what Boss Man spent: its agents' runs, and its own calls for wiki and meaning search and the permission second opinion. Spend outside Boss Man isn't included: see the{" "}
-              <a href="https://console.anthropic.com/settings/cost" target="_blank" rel="noreferrer">
-                Console cost page
-              </a>
-              .
-            </span>
-          )}
-          {s.providerUsage && (
-            <span className="muted" style={{ fontSize: 12 }}>
-              It isn't the same period as Boss Man's figure above.
-            </span>
-          )}
-          {(s.whoUsedIt?.bossCalls?.length ?? 0) > 0 && (
-            <span className="muted" style={{ fontSize: 12 }}>
-              {ownerTerm("wiki-search-embeddings")?.meaning} {ownerTerm("permission-second-opinion")?.meaning}
-            </span>
-          )}
-          {s.source.provider === "ollama" && (
-            <span className="muted" style={{ fontSize: 12 }}>
-              Cost is the runs' tokens at Ollama Cloud's published prices ({OLLAMA_PRICE_SOURCE}), a list-price estimate, not a
-              bill. Spend outside Boss Man, and Ollama's off-peak rates, aren't included; see the usage page at{" "}
-              <a href="https://ollama.com/settings" target="_blank" rel="noreferrer">
-                ollama.com
-              </a>
-              .
-            </span>
-          )}
-        </Fold>
-      ) : null}
+      {(() => {
+        const { b, total } = cardTokenFigure(s);
+        return (s.coverage === "boss_man_runs_only" && s.source.kind !== "subscription") || (s.whoUsedIt?.bossCalls?.length ?? 0) > 0 || s.source.provider === "ollama" || s.providerUsage || b.total > 0 ? (
+          <Fold stateKey={fundingFoldKey(s.source.id, "counted")} label="How these figures are counted">
+            {b.total > 0 && (
+              <span className="token-breakdown muted" style={{ fontSize: 12 }}>
+                {tokenBreakdown(total)}
+                <LeftoverLine id="funding-tokens" breakdown={b} format={shortTokens} /> (cache reads and writes are most of a run's tokens and most of what the plan is charged for)
+              </span>
+            )}
+            {s.coverage === "boss_man_runs_only" && s.source.kind !== "subscription" && (
+              <span className="muted" style={{ fontSize: 12 }}>
+                Counted from what Boss Man spent: its agents' runs, and its own calls for wiki and meaning search and the permission second opinion. Spend outside Boss Man isn't included: see the{" "}
+                <a href="https://console.anthropic.com/settings/cost" target="_blank" rel="noreferrer">
+                  Console cost page
+                </a>
+                .
+              </span>
+            )}
+            {s.providerUsage && (
+              <span className="muted" style={{ fontSize: 12 }}>
+                It isn't the same period as Boss Man's figure above.
+              </span>
+            )}
+            {(s.whoUsedIt?.bossCalls?.length ?? 0) > 0 && (
+              <span className="muted" style={{ fontSize: 12 }}>
+                {ownerTerm("wiki-search-embeddings")?.meaning} {ownerTerm("permission-second-opinion")?.meaning}
+              </span>
+            )}
+            {s.source.provider === "ollama" && (
+              <span className="muted" style={{ fontSize: 12 }}>
+                Cost is the runs' tokens at Ollama Cloud's published prices ({OLLAMA_PRICE_SOURCE}), a list-price estimate, not a
+                bill. Ollama bills every token as pay-as-you-go, with cached input at its own per-model price and no separate
+                cache-write price. Spend outside Boss Man, and Ollama's off-peak rates, aren't included; see the usage page at{" "}
+                <a href="https://ollama.com/settings" target="_blank" rel="noreferrer">
+                  ollama.com
+                </a>
+                .
+              </span>
+            )}
+          </Fold>
+        ) : null;
+      })()}
+      {s.incompleteSince && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          OpenCode counts only the last model call of each run, not every call in it, so this card's tokens and cost for
+          runs from {when(s.incompleteSince)} read low and can't be corrected after the fact. A runner built with a newer
+          OpenCode counts every call; runs it serves read in full, and this note stays only while some low runs remain in
+          the week shown.
+        </span>
+      )}
     </section>
   );
 }

@@ -49,8 +49,9 @@ if active; then
   exit 0
 fi
 
+# Read the config with the same privilege it is written with (a root-only 0600 daemon.json is read, not mistaken for empty).
 current='{}'
-[[ -s "$conf" ]] && current="$(cat "$conf")"
+if "${priv[@]}" test -s "$conf"; then current="$("${priv[@]}" cat "$conf")"; fi
 updated="$(jq --arg m "$mirror" '.["registry-mirrors"] = (if ((.["registry-mirrors"] // []) | index($m)) then .["registry-mirrors"] else [$m] + (.["registry-mirrors"] // []) end)' <<<"$current")" ||
   { echo "use-docker-mirror.sh: ${conf} is not valid JSON; leaving it alone" >&2; exit 1; }
 
