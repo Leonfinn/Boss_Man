@@ -164,8 +164,12 @@ export function stepSeconds(start: unknown, end: unknown): number | null {
 /** One GitHub Actions run on a branch (BOS-1072): enough to name the run and tell whether it failed. */
 export type WorkflowRun = {
   id: number;
+  /** GitHub Actions run number (#5, #12, …), when returned by the API (BOS-4159). */
+  runNumber?: number;
   attempt: number;
   name: string;
+  /** GitHub Actions display_title, when returned by the API (may carry a version on manual Release runs). */
+  displayTitle?: string;
   event: string;
   status: string;
   conclusion: string | null;
@@ -178,7 +182,7 @@ export type WorkflowRun = {
   updatedAt: string;
 };
 /** `seconds` (BOS-2082): how long the step ran, from GitHub's started_at and completed_at; null while unknown. */
-export type WorkflowStep = { number: number; name: string; status: string; conclusion: string | null; seconds?: number | null };
+export type WorkflowStep = { number: number; name: string; status: string; conclusion: string | null; seconds?: number | null; startedAt?: string | null; completedAt?: string | null };
 /** `runner`: the runner that took the job, null while none has (BOS-1630). */
 export type WorkflowJob = { id: number; name: string; status: string; conclusion: string | null; url: string; runner?: string | null; steps: WorkflowStep[] };
 /** The error annotations a failed check run published, grouped under the check's (the job's) name. */
@@ -231,16 +235,137 @@ export function logExcerpt(log: string): { errors: string[]; tail: string[] } {
   return { errors, tail };
 }
 
+const ISO_LINE_RE = /^(\d{4}-\d\d-\d\dT[\d:.]+Z)\s?(.*)$/;
+const POST_JOB_RE = /^(?:Post job cleanup\.|Cleaning up orphan processes|##\[group\]Post\b)/i;
+const EXIT_CODE_RE = /^##\[error\]Process completed with exit code\b/i;
+
+/** Strip a leading echoed-script `##[group]Run ... ##[endgroup]` block when runtime output follows it (BOS-4159). */
+function stripEchoedScript(lines: string[]): string[] {
+  const firstNonEmpty = lines.findIndex((l) => l.trim().length > 0);
+  if (firstNonEmpty < 0) return lines;
+  const head = lines[firstNonEmpty]!.replace(ISO_LINE_RE, "$2").trim();
+  if (!/^##\[group\]Run\b/.test(head)) return lines;
+  const endIdx = lines.findIndex((l, i) => i > firstNonEmpty && l.replace(ISO_LINE_RE, "$2").trim() === "##[endgroup]");
+  if (endIdx < 0) return lines;
+  const after = lines.slice(endIdx + 1);
+  return after.some((l) => l.replace(ISO_LINE_RE, "$2").trim().length > 0) ? after : lines;
+}
+
+/**
+ * Isolate the failing step's own lines from a GitHub Actions job log (BOS-4159) so earlier passing steps' echoed
+ * scripts and post-job cleanup lines (`Post Checkout`, `Cleaning up orphan processes`) are never quoted as the error.
+ * Uses the step's `startedAt`..`completedAt` window when timestamps exist, else `##[group]` / exit-code boundaries.
+ */
+export function stepLogSlice(
+  log: string,
+  step?: { name?: string; startedAt?: string | null; completedAt?: string | null },
+): { text: string; isolated: boolean } {
+  const raw = log.split(/\r?\n/);
+  const bodyOf = (l: string) => l.replace(ISO_LINE_RE, "$2").trim();
+
+  // 1. Timestamp window from the step's started_at / completed_at (GitHub step timestamps are whole seconds, while
+  //    log lines have sub-second precision, so completedAt + 999ms covers the final second).
+  if (step?.startedAt) {
+    const startMs = Date.parse(step.startedAt);
+    const endMs = step.completedAt ? Date.parse(step.completedAt) + 999 : Infinity;
+    if (Number.isFinite(startMs)) {
+      const picked: string[] = [];
+      let inWindow = false;
+      for (const line of raw) {
+        const m = ISO_LINE_RE.exec(line);
+        if (m) {
+          const ts = Date.parse(m[1]!);
+          inWindow = Number.isFinite(ts) && ts >= startMs && ts <= endMs;
+        }
+        if (inWindow) {
+          if (picked.length && POST_JOB_RE.test(bodyOf(line))) break;
+          picked.push(line);
+        }
+      }
+      if (picked.some((l) => bodyOf(l).length > 0)) {
+        return { text: stripEchoedScript(picked).join("\n"), isolated: true };
+      }
+    }
+  }
+
+  // 2. Boundary fallback: locate the failing step by its `##[error]Process completed with exit code` line (walking
+  //    back to the step's `##[group]` header) or by a `##[group]` matching the step's name.
+  let exitIdx = -1;
+  for (let i = raw.length - 1; i >= 0; i--) {
+    if (EXIT_CODE_RE.test(bodyOf(raw[i]!))) {
+      exitIdx = i;
+      break;
+    }
+  }
+  if (exitIdx >= 0) {
+    let startIdx = 0;
+    for (let i = exitIdx - 1; i >= 0; i--) {
+      const b = bodyOf(raw[i]!);
+      if (/^##\[group\]/.test(b)) {
+        startIdx = i;
+        break;
+      }
+    }
+    const picked = raw.slice(startIdx, exitIdx + 1);
+    return { text: stripEchoedScript(picked).join("\n"), isolated: true };
+  }
+
+  if (step?.name) {
+    const needle = step.name.trim().toLowerCase();
+    const gIdx = needle
+      ? raw.findIndex((l) => {
+          const b = bodyOf(l);
+          return b.startsWith("##[group]") && b.slice("##[group]".length).trim().toLowerCase().includes(needle);
+        })
+      : -1;
+    if (gIdx >= 0) {
+      let endIdx = raw.length;
+      let sawEndgroup = false;
+      for (let i = gIdx + 1; i < raw.length; i++) {
+        const b = bodyOf(raw[i]!);
+        if (POST_JOB_RE.test(b)) {
+          endIdx = i;
+          break;
+        }
+        if (b === "##[endgroup]") sawEndgroup = true;
+        else if (sawEndgroup && /^##\[group\]/.test(b)) {
+          endIdx = i;
+          break;
+        }
+      }
+      const picked = raw.slice(gIdx, endIdx);
+      return { text: stripEchoedScript(picked).join("\n"), isolated: true };
+    }
+  }
+
+  return { text: log, isolated: false };
+}
+
 /**
  * The one reader of a failed job's log, shared by the main-CI watcher and the merge gate's CI send-back (BOS-1667).
  * `lines` is never empty: the error lines, then the end of the log (secrets redacted), or one line saying why the
- * log can't be had. `readable` is true only when real log lines came back. `read` fetches the raw log.
+ * log can't be had. When `step` is given and the step's own lines can be isolated from the job log (BOS-4159), only
+ * that step's own error lines are returned — never the tail of the whole job log. `readable` is true only when real
+ * log lines came back. `read` fetches the raw log.
  */
-export async function readFailureLog(cfg: GitHostConfig, jobId: number, read: () => Promise<string>): Promise<{ lines: string[]; readable: boolean }> {
+export async function readFailureLog(
+  cfg: GitHostConfig,
+  jobId: number,
+  read: () => Promise<string>,
+  step?: { name?: string; startedAt?: string | null; completedAt?: string | null },
+): Promise<{ lines: string[]; readable: boolean }> {
   if (cfg.kind !== "github") return { lines: ["(The job log isn't available from this git host; Boss Man can only read job logs on GitHub.)"], readable: false };
   if (!jobId) return { lines: ["(No job ran, so there is no job log.)"], readable: false };
   try {
-    const { errors, tail } = logExcerpt(await read());
+    const raw = await read();
+    if (step) {
+      const sliced = stepLogSlice(raw, step);
+      if (sliced.isolated) {
+        const lines = errorLines(sliced.text);
+        if (lines.length) return { lines, readable: true };
+      }
+    }
+    const { errors, tail } = logExcerpt(raw);
     if (!errors.length && !tail.length) return { lines: ["(The job log was empty.)"], readable: false };
     return { lines: [...errors, ...(tail.length ? ["… end of the log:", ...tail] : [])], readable: true };
   } catch (e) {
@@ -265,10 +390,13 @@ const MAX_WORKFLOWS = 30;
 
 const toWorkflowRun = (r: Record<string, unknown>): WorkflowRun => {
   const head = (r.head_commit ?? {}) as Record<string, unknown>;
+  const runNumber = Number(r.run_number ?? 0);
   return {
     id: Number(r.id),
+    ...(runNumber > 0 ? { runNumber } : {}),
     attempt: Number(r.run_attempt ?? 1),
     name: String(r.name ?? r.workflow_name ?? "CI"),
+    ...(typeof r.display_title === "string" && r.display_title ? { displayTitle: r.display_title } : {}),
     event: String(r.event ?? ""),
     status: String(r.status ?? ""),
     conclusion: typeof r.conclusion === "string" ? r.conclusion : null,
@@ -825,6 +953,8 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
           status: String(s.status ?? ""),
           conclusion: typeof s.conclusion === "string" ? s.conclusion : null,
           seconds: stepSeconds(s.started_at, s.completed_at),
+          startedAt: typeof s.started_at === "string" ? s.started_at : null,
+          completedAt: typeof s.completed_at === "string" ? s.completed_at : null,
         })),
       }));
     },
