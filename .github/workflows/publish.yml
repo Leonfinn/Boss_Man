@@ -109,13 +109,51 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.sha || github.event.workflow_run.head_sha }}
+      # BOS-3497: this file is the workflow's own commit (github.sha: main's newest on a merge, the release commit on a
+      # Release call), but the checkout above is the commit CI passed, which can be older: CI for an earlier merge can
+      # finish after a newer merge landed. A helper script this file started calling later is then missing from the
+      # checkout (exit 127 on 3 Dec 2026, when push-image.sh was new). So helpers come from the workflow's own commit,
+      # into the runner's temp folder, outside the build context. Add any new helper of this job to the list.
+      # BOS-4141: first in the job, so every step below runs the workflow commit's helpers, retry-external.sh (the one
+      # list of transient faults) among them. This fetch runs before that helper is here, so it retries a GitHub
+      # 429/5xx, timeout or dropped connection itself: up to 4 tries, 15, 30 and 60 s apart; a refusal fails at once.
+      - name: Take the publish helpers from this workflow's own commit (BOS-3497)
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          for try in 1 2 3 4; do
+            if git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA" 2> "$RUNNER_TEMP/fetch.err"; then break; fi
+            cat "$RUNNER_TEMP/fetch.err" >&2
+            grep -qiE 'returned error: (429|5[0-9][0-9])|HTTP (429|5[0-9][0-9])|RPC failed|timed out|could not resolve host|failed to connect|connection (reset|refused|closed)|early EOF|remote end hung up|unexpected disconnect|gnutls_handshake' "$RUNNER_TEMP/fetch.err" || exit 1
+            [ "$try" -lt 4 ] || exit 1
+            sleep $((15 * (1 << (try - 1))))
+          done
+          mkdir -p "$RUNNER_TEMP/publish-tools/scripts"
+          for f in retry-external.sh pull-buildkit.sh docker-login.sh push-image.sh; do
+            git show "$WORKFLOW_SHA:scripts/$f" > "$RUNNER_TEMP/publish-tools/scripts/$f"
+            chmod +x "$RUNNER_TEMP/publish-tools/scripts/$f"
+          done
       # Pull the BuildKit image the builder runs, with retries (BOS-3376), then boot from the cached image so
       # setup-buildx does not fetch it again: one Docker Hub TLS timeout failed a whole run on 2 Dec 2026.
+      # BOS-4344: on 16 Dec 2026 every Docker Hub pull on GitHub's runners failed for over an hour. Pull Docker Hub images
+      # (BuildKit, the node base image) through mirror.gcr.io; the daemon falls back to Docker Hub for anything it lacks.
+      # The script comes from this workflow's own commit (fetched above), since a Release call can check out an older one.
+      - name: Pull Docker Hub images through mirror.gcr.io (BOS-4344)
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git show "$WORKFLOW_SHA:scripts/use-docker-mirror.sh" | bash -s
       - name: Pull BuildKit (retries a network drop; BOS-3376)
-        run: scripts/pull-buildkit.sh
-      - uses: docker/setup-buildx-action@v3
+        run: '"$RUNNER_TEMP/publish-tools/scripts/pull-buildkit.sh"'
+      - uses: docker/setup-buildx-action@v4
         with:
           driver-opts: image=moby/buildkit:buildx-stable-1
+          # The builder is a container with its own BuildKit: it does not read the daemon's mirrors (BOS-4344).
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       # BOS-3366: retried, so one EOF from the registry's token service does not fail the whole publish.
       - name: Log in to ghcr.io
         if: ${{ needs.settings.outputs.ghcr == 'true' }}
@@ -123,42 +161,28 @@ jobs:
           DOCKER_LOGIN_REGISTRY: ghcr.io
           DOCKER_LOGIN_USERNAME: ${{ github.actor }}
           DOCKER_LOGIN_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
-        run: scripts/docker-login.sh
+        run: '"$RUNNER_TEMP/publish-tools/scripts/docker-login.sh"'
       - name: Log in to Docker Hub
         if: ${{ needs.settings.outputs.hub == 'true' }}
         env:
           DOCKER_LOGIN_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKER_LOGIN_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: scripts/docker-login.sh
+        run: '"$RUNNER_TEMP/publish-tools/scripts/docker-login.sh"'
+      # BOS-4141: these builds pull base images and packages, so they go through push-image.sh too (a registry 429/5xx or
+      # timeout is retried; a Dockerfile error is not). image-tests.sh itself uses no network.
       - name: The runner image is published only when it holds no Anthropic code (DR-050)
         if: ${{ matrix.image == 'boss-man-runner' }}
         run: |
-          docker build -f apps/runner/Dockerfile --build-arg BOSSMAN_IMAGE_VERSION=ci -t boss-man-runner:ci .
+          "$RUNNER_TEMP/publish-tools/scripts/push-image.sh" docker build -f apps/runner/Dockerfile --build-arg BOSSMAN_IMAGE_VERSION=ci -t boss-man-runner:ci .
           XFAIL_NO_ANTHROPIC=0 scripts/image-tests.sh no-anthropic
       - name: The add-ons runner image holds no Anthropic code and passes the no-network canary (BOS-2935)
         if: ${{ matrix.image == 'boss-man-runner-addons' }}
         run: |
-          docker build -f apps/runner/Dockerfile --build-arg RUNNER_ADDONS=agent-browser,webkit --build-arg BOSSMAN_IMAGE_VERSION=ci -t boss-man-runner:ci .
+          "$RUNNER_TEMP/publish-tools/scripts/push-image.sh" docker build -f apps/runner/Dockerfile --build-arg RUNNER_ADDONS=agent-browser,webkit --build-arg BOSSMAN_IMAGE_VERSION=ci -t boss-man-runner:ci .
           # Both add-ons must be in it, or the image would be published under a name that promises them.
           docker run --rm --entrypoint cat boss-man-runner:ci /etc/bossman-addons | grep -q '^agent-browser@'
           docker run --rm --entrypoint cat boss-man-runner:ci /etc/bossman-addons | grep -q '^webkit@'
           XFAIL_NO_ANTHROPIC=0 scripts/image-tests.sh no-anthropic canary
-      # BOS-3497: this file is the workflow's own commit (github.sha: main's newest on a merge, the release commit on a
-      # Release call), but the checkout above is the commit CI passed, which can be older: CI for an earlier merge can
-      # finish after a newer merge landed. A helper script this file started calling later is then missing from the
-      # checkout (exit 127 on 3 Dec 2026, when push-image.sh was new). So helpers come from the workflow's own commit,
-      # into the runner's temp folder, outside the build context. Add any new helper of this job to the list.
-      - name: Take the publish helpers from this workflow's own commit (BOS-3497)
-        env:
-          WORKFLOW_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
-          mkdir -p "$RUNNER_TEMP/publish-tools/scripts"
-          for f in push-image.sh; do
-            git show "$WORKFLOW_SHA:scripts/$f" > "$RUNNER_TEMP/publish-tools/scripts/$f"
-            chmod +x "$RUNNER_TEMP/publish-tools/scripts/$f"
-          done
       - name: Build, attach the SBOM and provenance, and push by digest to the first registry
         env:
           NAME: ${{ matrix.image }}
@@ -180,14 +204,14 @@ jobs:
           "$RUNNER_TEMP/publish-tools/scripts/push-image.sh" docker buildx build -f "$df" "${args[@]}" \
             --label "org.opencontainers.image.source=https://github.com/$REPO" \
             --label "org.opencontainers.image.revision=$SHA" \
-            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            --label "org.opencontainers.image.licenses=LicenseRef-PolyForm-Shield-1.0.0" \
             --provenance=mode=max --sbom=true \
             --output "type=image,name=$PRIMARY/$NAME,push-by-digest=true,name-canonical=true,push=true" \
             --metadata-file meta.json .
           mkdir -p digests
           jq -r '."containerimage.digest"' meta.json > "digests/$NAME-$ARCH"
           echo "$NAME $ARCH $(cat "digests/$NAME-$ARCH")"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: digest-${{ matrix.image }}-${{ matrix.arch }}
           path: digests/${{ matrix.image }}-${{ matrix.arch }}
@@ -201,7 +225,9 @@ jobs:
       matrix:
         image: ${{ fromJSON(needs.settings.outputs.images) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10 # longest green run 1.3 min
+    # Longest green run 1.3 min. BOS-4141: 20, not 10, so the bounded retries (about 2.5 minutes per outside call at
+    # worst, across two registries and Sigstore) can run out and fail with their own message instead of the time limit.
+    timeout-minutes: 20
     environment: publish # holds the Docker Hub secrets; only main may use it
     permissions:
       contents: read
@@ -221,15 +247,48 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.sha || github.event.workflow_run.head_sha }}
+      # BOS-3497: this file is the workflow's own commit (github.sha), while the checkout above is the commit CI passed,
+      # which can be older. Copy helpers this job calls from the workflow's own commit into $RUNNER_TEMP.
+      # BOS-4141: first in the job, with the same self-retrying fetch as the build job's (retry-external.sh is not here yet).
+      - name: Take the publish helpers from this workflow's own commit (BOS-3497)
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          for try in 1 2 3 4; do
+            if git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA" 2> "$RUNNER_TEMP/fetch.err"; then break; fi
+            cat "$RUNNER_TEMP/fetch.err" >&2
+            grep -qiE 'returned error: (429|5[0-9][0-9])|HTTP (429|5[0-9][0-9])|RPC failed|timed out|could not resolve host|failed to connect|connection (reset|refused|closed)|early EOF|remote end hung up|unexpected disconnect|gnutls_handshake' "$RUNNER_TEMP/fetch.err" || exit 1
+            [ "$try" -lt 4 ] || exit 1
+            sleep $((15 * (1 << (try - 1))))
+          done
+          mkdir -p "$RUNNER_TEMP/publish-tools/scripts"
+          for f in retry-external.sh pull-buildkit.sh install-cosign.sh docker-login.sh publish-images.sh cosign-sign.sh; do
+            git show "$WORKFLOW_SHA:scripts/$f" > "$RUNNER_TEMP/publish-tools/scripts/$f"
+            chmod +x "$RUNNER_TEMP/publish-tools/scripts/$f"
+          done
       # Pull the BuildKit image the builder runs, with retries (BOS-3376), then boot from the cached image so
       # setup-buildx does not fetch it again: one Docker Hub TLS timeout failed a whole run on 2 Dec 2026.
+      # BOS-4344: on 16 Dec 2026 every Docker Hub pull on GitHub's runners failed for over an hour. Pull Docker Hub images
+      # (BuildKit, the node base image) through mirror.gcr.io; the daemon falls back to Docker Hub for anything it lacks.
+      # The script comes from this workflow's own commit (fetched above), since a Release call can check out an older one.
+      - name: Pull Docker Hub images through mirror.gcr.io (BOS-4344)
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git show "$WORKFLOW_SHA:scripts/use-docker-mirror.sh" | bash -s
       - name: Pull BuildKit (retries a network drop; BOS-3376)
-        run: scripts/pull-buildkit.sh
-      - uses: docker/setup-buildx-action@v3
+        run: '"$RUNNER_TEMP/publish-tools/scripts/pull-buildkit.sh"'
+      - uses: docker/setup-buildx-action@v4
         with:
           driver-opts: image=moby/buildkit:buildx-stable-1
+          # The builder is a container with its own BuildKit: it does not read the daemon's mirrors (BOS-4344).
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       - name: Install cosign v2.4.1 (retries the download, checks a pinned SHA-256; BOS-1726)
-        run: scripts/install-cosign.sh v2.4.1
+        run: '"$RUNNER_TEMP/publish-tools/scripts/install-cosign.sh" v2.4.1'
       # BOS-3366: retried, so one EOF from the registry's token service does not fail the whole publish.
       - name: Log in to ghcr.io
         if: ${{ needs.settings.outputs.ghcr == 'true' }}
@@ -237,14 +296,14 @@ jobs:
           DOCKER_LOGIN_REGISTRY: ghcr.io
           DOCKER_LOGIN_USERNAME: ${{ github.actor }}
           DOCKER_LOGIN_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
-        run: scripts/docker-login.sh
+        run: '"$RUNNER_TEMP/publish-tools/scripts/docker-login.sh"'
       - name: Log in to Docker Hub
         if: ${{ needs.settings.outputs.hub == 'true' }}
         env:
           DOCKER_LOGIN_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKER_LOGIN_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: scripts/docker-login.sh
-      - uses: actions/download-artifact@v4
+        run: '"$RUNNER_TEMP/publish-tools/scripts/docker-login.sh"'
+      - uses: actions/download-artifact@v8
         with:
           pattern: digest-${{ matrix.image }}-*
           merge-multiple: true
@@ -256,15 +315,16 @@ jobs:
           [ "$(ls digests | wc -l)" = 2 ] || { echo "expected one digest per architecture, found: $(ls digests)"; exit 1; }
           sources=""
           for f in digests/*; do sources="$sources $PRIMARY/$NAME@$(cat "$f")"; done
+          # BOS-4141: a registry 429/5xx or timeout is retried; writing the same tag again is harmless.
           # shellcheck disable=SC2086  # one argument per source
-          docker buildx imagetools create -t "$PRIMARY/$NAME:$TAG" $sources
+          "$RUNNER_TEMP/publish-tools/scripts/retry-external.sh" --label "join $NAME" -- docker buildx imagetools create -t "$PRIMARY/$NAME:$TAG" $sources
           # Through the script: a just-written tag can read as "not found" for a few seconds (BOS-2768).
-          digest="$(scripts/publish-images.sh digest "$PRIMARY/$NAME:$TAG")"
+          digest="$("$RUNNER_TEMP/publish-tools/scripts/publish-images.sh" digest "$PRIMARY/$NAME:$TAG")"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Copy it to the other registries by digest (fails if a digest differs)
         env:
           DIGEST: ${{ steps.join.outputs.digest }}
-        run: scripts/publish-images.sh copy "$NAME" "$TAG" "$DIGEST"
+        run: '"$RUNNER_TEMP/publish-tools/scripts/publish-images.sh" copy "$NAME" "$TAG" "$DIGEST"'
       # BOS-2590: the signature lands as a tag sha256-<index digest>.sig, not sha-<commit>.sig, and the SBOM and provenance
       # are attestation-manifest entries inside the index, not a .sbom tag. The next step enforces both, so green means present.
       - name: Sign it in every registry (keyless; the signature is stored per registry)
@@ -272,18 +332,23 @@ jobs:
           DIGEST: ${{ steps.join.outputs.digest }}
         run: |
           set -euo pipefail
-          for p in $(scripts/publish-images.sh prefixes); do
-            cosign sign --yes "$p/$NAME@$DIGEST"
+          for p in $("$RUNNER_TEMP/publish-tools/scripts/publish-images.sh" prefixes); do
+            # BOS-4128: retried on a transient Sigstore/Rekor or registry fault (rekor.sigstore.dev gave up after 4 attempts on 11 Dec 2026).
+            "$RUNNER_TEMP/publish-tools/scripts/cosign-sign.sh" sign --yes "$p/$NAME@$DIGEST"
           done
       - name: Check the signature, SBOM and provenance in every registry
         env:
           DIGEST: ${{ steps.join.outputs.digest }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-        run: scripts/publish-images.sh verify "$NAME" "$DIGEST"
+        run: '"$RUNNER_TEMP/publish-tools/scripts/publish-images.sh" verify "$NAME" "$DIGEST"'
+      # BOS-4141: the pull is retried on a registry 429/5xx or timeout; a missing /NOTICE then fails at once.
       - name: The NOTICE is inside the image
         env:
           DIGEST: ${{ steps.join.outputs.digest }}
-        run: docker run --rm --entrypoint cat "$PRIMARY/$NAME@$DIGEST" /NOTICE > /dev/null
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/publish-tools/scripts/retry-external.sh" --label "pull $NAME" -- docker pull "$PRIMARY/$NAME@$DIGEST" > /dev/null
+          docker run --rm --entrypoint cat "$PRIMARY/$NAME@$DIGEST" /NOTICE > /dev/null
       - name: Summary
         env:
           DIGEST: ${{ steps.join.outputs.digest }}
