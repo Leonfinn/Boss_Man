@@ -1,5 +1,5 @@
 {
-  "id": "b102b7c7-1be1-4b01-8ee1-26496b41eb31",
+  "id": "2dac2bf7-6aa1-4509-848f-022ad40ee522",
   "prevId": "d64537d1-25a7-494d-9b41-bca1f1850b9a",
   "version": "7",
   "dialect": "postgresql",
@@ -1690,6 +1690,13 @@
           "notNull": true,
           "default": "now()"
         },
+        "enqueued_at": {
+          "name": "enqueued_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
         "started_at": {
           "name": "started_at",
           "type": "timestamp with time zone",
@@ -2548,31 +2555,6 @@
         "import_checklist_dismissed_at": {
           "name": "import_checklist_dismissed_at",
           "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "used_up_until": {
-          "name": "used_up_until",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "used_up_since": {
-          "name": "used_up_since",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "used_up_reset_known": {
-          "name": "used_up_reset_known",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "used_up_window": {
-          "name": "used_up_window",
-          "type": "text",
           "primaryKey": false,
           "notNull": false
         },

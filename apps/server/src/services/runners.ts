@@ -681,6 +681,15 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     },
 
     /**
+     * BOS-3995: a harness installed after hello (Google's agy, on the first sign-in) sends the whole
+     * tool-version list again. server_status reads these from the row, so an update here is enough;
+     * nothing else about the runner changes.
+     */
+    async updateHarnessVersions(runner: Runner, harnessVersions: Record<string, string>) {
+      await db.update(runners).set({ harnessVersions }).where(eq(runners.id, runner.id));
+    },
+
+    /**
      * A runner said hello with its boot id (BOS-352). A new id means the process restarted, which
      * silently kills any background check an agent started. The checks parked on a schedule_check
      * keep their booked time (BOS-1075): pulling them forward here fired every pending check on
