@@ -1,7 +1,7 @@
 // BOS-4032: one agent run over its memory ceiling is stopped on its own, before it fills the runner or the machine.
 import { spawn } from "node:child_process";
 import { describe, expect, it } from "vitest";
-import { agentCeilingBytes, anonOf, overMessage, pgrpOf, readProcMem, RunMemGuard, runnerLimitBytes, type ProcMem } from "../src/run-mem-guard.js";
+import { agentCeilingBytes, anonOf, fullMessage, oomKillCount, oomKilledMessage, overMessage, pgrpOf, readProcMem, RunMemGuard, runnerAnonBytes, runnerLimitBytes, type ProcMem } from "../src/run-mem-guard.js";
 
 const GIB = 1024 ** 3;
 
@@ -129,5 +129,86 @@ describe("RunMemGuard", () => {
 
   it("ends the run with a plain reason that names both figures", () => {
     expect(overMessage(18 * GIB, 4.5 * GIB)).toMatch(/^Stopped: this agent's programs used 18\.0 GB of memory, over the 4\.5 GB a single agent may use/);
+  });
+});
+
+describe("RunMemGuard: the whole runner nearly full (BOS-4089)", () => {
+  // Freddy's case from the BOS-4032 review: a 9 GB runner, ceiling 5 GB each, two honest agents near 5 GB. Neither is over its
+  // own ceiling, but together they reach the runner's limit and the container's OOM killer ends one with no reason given.
+  function setup(procs: ProcMem[], runnerAnon: number | null, opts: { ceiling?: number; limit?: number | null; groups?: [number, string][] } = {}) {
+    const over: string[] = [];
+    const full: { runId: string; used: number; share: number; runnerUsed: number; limit: number }[] = [];
+    const groups = new Map(opts.groups ?? [[100, "run-a"], [200, "run-b"]]);
+    const guard = new RunMemGuard({
+      runGroups: () => groups,
+      ceilingBytes: opts.ceiling ?? 5 * GIB,
+      onOver: (runId) => over.push(runId),
+      readProcs: () => procs,
+      runnerLimit: opts.limit === undefined ? 9 * GIB : opts.limit,
+      runnerAnon: () => runnerAnon,
+      onFull: (runId, used, share, runnerUsed, limit) => full.push({ runId, used, share, runnerUsed, limit }),
+    });
+    return { guard, over, full };
+  }
+  const two = (a: number, b: number): ProcMem[] => [
+    { pgrp: 100, anonBytes: a },
+    { pgrp: 200, anonBytes: b },
+  ];
+
+  it("stops the run using the most, with the figures, before the container's OOM killer acts", () => {
+    // 8.4 GB used of a 9 GB runner: past the 8 GB of room (1 GB headroom). Each run is under its 5 GB ceiling.
+    const s = setup(two(4.6 * GIB, 3.6 * GIB), 8.4 * GIB);
+    expect(s.guard.sample()).toEqual(["run-a"]);
+    expect(s.over).toEqual([]);
+    expect(s.full).toEqual([{ runId: "run-a", used: 4.6 * GIB, share: 4 * GIB, runnerUsed: 8.4 * GIB, limit: 9 * GIB }]);
+    // Only once per run.
+    expect(s.guard.sample()).toEqual([]);
+  });
+
+  it("leaves every run alone while the runner has room", () => {
+    const s = setup(two(4.6 * GIB, 3.2 * GIB), 7.9 * GIB);
+    expect(s.guard.sample()).toEqual([]);
+  });
+
+  it("never stops a run within an even share, even when the runner is full (of checks, which have their own guard)", () => {
+    const s = setup(two(1 * GIB, 0.8 * GIB), 8.8 * GIB);
+    expect(s.guard.sample()).toEqual([]);
+    // One run alone gets the whole room as its share: 3 GB of it is not over.
+    const one = setup([{ pgrp: 100, anonBytes: 3 * GIB }], 8.5 * GIB, { groups: [[100, "run-a"]] });
+    expect(one.guard.sample()).toEqual([]);
+  });
+
+  it("does nothing more in a pass that already stopped a run over its own ceiling", () => {
+    const s = setup(two(6 * GIB, 2.5 * GIB), 8.6 * GIB);
+    expect(s.guard.sample()).toEqual(["run-a"]);
+    expect(s.over).toEqual(["run-a"]);
+    expect(s.full).toEqual([]);
+  });
+
+  it("does nothing with measure only (ceiling 0), with no runner limit, or when the runner's memory can't be read", () => {
+    expect(setup(two(4.6 * GIB, 3.6 * GIB), 8.4 * GIB, { ceiling: 0 }).guard.sample()).toEqual([]);
+    expect(setup(two(4.6 * GIB, 3.6 * GIB), 8.4 * GIB, { limit: null }).guard.sample()).toEqual([]);
+    expect(setup(two(4.6 * GIB, 3.6 * GIB), null).guard.sample()).toEqual([]);
+  });
+
+  it("ends the run with a plain reason naming the runner's figures and the run's", () => {
+    expect(fullMessage(4.6 * GIB, 4 * GIB, 8.4 * GIB, 9 * GIB)).toMatch(/^Stopped: this runner had used 8\.4 GB of its 9\.0 GB of memory, and this agent's programs were using the most \(4\.6 GB, over an even share of 4\.0 GB\)/);
+    expect(fullMessage(4.6 * GIB, 4 * GIB, 8.4 * GIB, 9 * GIB)).not.toMatch(/BOS-|\.ts\b|cgroup/);
+    expect(oomKilledMessage).toMatch(/^Stopped: the runner ran out of memory/);
+  });
+});
+
+describe("reading the runner's cgroup (BOS-4089)", () => {
+  it("reads the whole runner's anonymous memory, v2 then v1", () => {
+    const v2: Record<string, string> = { "/sys/fs/cgroup/memory.stat": "file 999\nanon 4294967296\nanon_thp 0\n" };
+    expect(runnerAnonBytes((f) => v2[f] ?? null)).toBe(4 * GIB);
+    const v1: Record<string, string> = { "/sys/fs/cgroup/memory/memory.stat": "rss 1\ntotal_rss 2147483648\n" };
+    expect(runnerAnonBytes((f) => v1[f] ?? null)).toBe(2 * GIB);
+    expect(runnerAnonBytes(() => null)).toBeNull();
+  });
+  it("reads the OOM killer's count, v2 then v1", () => {
+    expect(oomKillCount((f) => (f === "/sys/fs/cgroup/memory.events" ? "low 0\nhigh 0\nmax 12\noom 3\noom_kill 2\n" : null))).toBe(2);
+    expect(oomKillCount((f) => (f === "/sys/fs/cgroup/memory/memory.oom_control" ? "oom_kill_disable 0\nunder_oom 0\noom_kill 5\n" : null))).toBe(5);
+    expect(oomKillCount(() => null)).toBeNull();
   });
 });

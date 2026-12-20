@@ -2,7 +2,7 @@
 // request_check starts it: the branch merged with main goes to bossman-ci/<ticket> (the gate's push, ci-publish.ts), GitHub's
 // run is read, and the result is kept (check_results kind "ci_preflight"), told on the ticket and sent in a wake. The move to
 // review is refused until the run for the branch's current head passed, or the author marked the job not applicable with a reason.
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import type { MergeResult, WorkspaceDiff } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { checkJobs, checkResults, tickets } from "../db/schema.js";
@@ -34,7 +34,10 @@ export type PreflightContext = {
    * edits workflows can have its early run too. Absent: such a branch gets none before review.
    */
   mainWorkflows?: boolean;
-  /** Phase "unpublish", best effort. */
+  /**
+   * Phase "unpublish", best effort. BOS-4242: no longer called at a run's end (the branch stays for the throttled sweep);
+   * kept so a caller that still wants the branch gone at once, and the context's own rate-limit handling, can use it.
+   */
   unpublish: () => Promise<unknown>;
 };
 
@@ -115,6 +118,9 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         return { passed: false, text: `GitHub CI was still running after ${Math.round(timing.ceilingMs / 60_000)} minutes${o.waiting.length ? ` (${o.waiting.join(", ")})` : ""}. Ask again with request_check later, or tell the CEO.` };
       case "not_found":
         return { passed: false, text: `GitHub could not find the pushed branch to read its CI runs (${o.message}). Ask again with request_check; if it keeps happening, tell the CEO.` };
+      case "paused":
+        // The pre-review target has no second account (its re-runs use GIT_TOKEN alone), so this isn't reached from run(); kept so the switch stays complete (BOS-4238).
+        return { passed: false, text: `GitHub CI is paused: GitHub refused the second account's token (${o.said}). That is the account, not your code. Ask again with request_check later; if it keeps happening, tell the CEO.` };
       case "refused":
         return { passed: false, text: `Boss Man can't read GitHub's CI runs for this project (${o.message}). That is the git token's access, not your code: tell the CEO, or mark the job not applicable with a reason if it truly doesn't apply.` };
       case "error":
@@ -213,8 +219,9 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
 
   /**
    * Starts a run and records that it started (a row that survives a restart, see recover). A run for a newer head waits for
-   * the older head's run on the same ticket, so two runs never share the one bossman-ci/<ticket> branch. The branch is removed
-   * whether the run ended or threw.
+   * the older head's run on the same ticket, so two runs never share the one bossman-ci/<ticket> branch. BOS-4242: the branch
+   * is kept after the run, pass or fail; the next run force-moves it, and only the throttled sweep (BOS-1749) deletes it once
+   * the ticket has merged or gone. Before, it was removed at every run's end, so the next run re-created it.
    */
   function launch(t: { id: string; companyId: string; projectId: string }, agentId: string, head: string, ctx: PreflightContext, needsMain = false): boolean {
     // BOS-2300: a branch that edits workflows is pushed only by a runner that swaps in main's workflow files. Checked again at
@@ -224,18 +231,15 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       return false;
     }
     const before = running.get(t.id)?.done ?? Promise.resolve();
-    let superseded = false;
     const done: Promise<void> = before
       .then(async () => {
         await db.insert(checkResults).values({ companyId: t.companyId, ticketId: t.id, sha: head, kind: PREFLIGHT_STARTED_KIND, passed: false, detail: needsMain ? `${agentId}|${WORKFLOW_MARK}` : agentId });
-        superseded = (await run(t, agentId, head, ctx, needsMain)) === "superseded";
+        await run(t, agentId, head, ctx, needsMain);
       })
       .catch(() => undefined)
       .finally(async () => {
-        // BOS-3873: after a newer push the branch carries that run; removing it would pull it from under its owner.
-        if (!superseded) await ctx.unpublish().catch(() => undefined);
         if (running.get(t.id)?.done === done) running.delete(t.id);
-        // BOS-3118: only now, with the result recorded and the branch removed, may a merge held for this run push its own.
+        // BOS-3118: with the result recorded, a merge held for this run may push its own copy (a newer one if the branch is gone).
         await Promise.resolve(deps.releaseHolds?.(t.id)).catch(() => undefined);
       });
     running.set(t.id, { head, done });
@@ -330,6 +334,40 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       return !(await latest(t.id, PREFLIGHT_KIND, d.head))?.passed;
     },
 
+    /**
+     * BOS-4243: the project's GitHub CI setting moved away from "every merge". A ticket of the project that waits for a run
+     * that will now never be started (a "waiting" row for the quick check, or a "started" row with no result) is released the
+     * way the author's own "not applicable" mark releases it: one row for that commit, with the reason, so the "Being checked"
+     * hold and the move to review stop waiting. A run already going in this process is left to end on its own; its result
+     * no longer holds anything. Returns the tickets released. Safe to call twice.
+     */
+    async releaseProject(projectId: string, reason: string): Promise<string[]> {
+      const rows = await db
+        .select({ ticketId: checkResults.ticketId, sha: checkResults.sha, kind: checkResults.kind, at: checkResults.at, companyId: checkResults.companyId, state: tickets.systemState })
+        .from(checkResults)
+        .innerJoin(tickets, eq(tickets.id, checkResults.ticketId))
+        .where(and(eq(tickets.projectId, projectId), inArray(checkResults.kind, [PREFLIGHT_STARTED_KIND, PREFLIGHT_WAITING_KIND])))
+        .orderBy(desc(checkResults.at))
+        .limit(500);
+      const released: string[] = [];
+      const seen = new Set<string>();
+      for (const r of rows) {
+        if (seen.has(r.ticketId) || !r.sha) continue;
+        seen.add(r.ticketId); // only the newest start or wait per ticket matters
+        if (r.state !== "in_progress" && r.state !== "review") continue;
+        const done = await latest(r.ticketId, PREFLIGHT_KIND, r.sha);
+        const na = await latest(r.ticketId, PREFLIGHT_NA_KIND, r.sha);
+        if ((done && done.at >= r.at) || (na && na.at >= r.at)) continue; // already has its answer
+        await db.insert(checkResults).values({ companyId: r.companyId, ticketId: r.ticketId, sha: r.sha, kind: PREFLIGHT_NA_KIND, passed: true, detail: reason.slice(0, 500) });
+        await record(db, { companyId: r.companyId, ticketId: r.ticketId, kind: PREFLIGHT_ACTIVITY, summary: `GitHub's CI jobs before review will not run on ${short(r.sha)}: ${reason.slice(0, 300)} The ticket is no longer held for them.` }).catch(() => undefined);
+        await Promise.resolve(deps.settleHold?.(r.ticketId)).catch(() => undefined);
+        // BOS-3118: an approval that came while the run was going was held for it; with no run coming, that merge starts now.
+        await Promise.resolve(deps.releaseHolds?.(r.ticketId)).catch(() => undefined);
+        released.push(r.ticketId);
+      }
+      return released;
+    },
+
     /** BOS-2284: a pre-review check job ended: start or drop the GitHub run that waited for it. */
     async onQuickEnded(job: { kind: string; ticketId: string }): Promise<void> {
       if (job.kind !== "pre_review") return;
@@ -351,6 +389,9 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         seen.add(s.ticketId); // only the newest start per ticket matters
         if (running.has(s.ticketId)) continue;
         if (await latest(s.ticketId, PREFLIGHT_KIND, s.sha)) continue;
+        // BOS-4243: released by a change of the project's GitHub CI setting (releaseProject): no run is coming back.
+        const released = await latest(s.ticketId, PREFLIGHT_NA_KIND, s.sha);
+        if (released && released.at >= s.at) continue;
         const [t] = await db.select().from(tickets).where(eq(tickets.id, s.ticketId));
         if (!t || (t.systemState !== "in_progress" && t.systemState !== "review")) continue;
         const ctx = await deps.context(t).catch((err) => {

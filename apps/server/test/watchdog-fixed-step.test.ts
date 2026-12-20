@@ -16,6 +16,7 @@ describe("FIXED_STEP", () => {
       stale_in_progress: "nudge",
       stale_blocked: "nudge",
       blocked_until_passed: "nudge",
+      wait_already_ended: "wake",
       stale_review: "chase_review",
       check_line_backed_up: "tell_ceo",
     });

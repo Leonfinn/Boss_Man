@@ -43,10 +43,10 @@ Put Boss Man's folder on one of your storage pools. This lists them:
 cd /mnt && ls
 ```
 
-Then make the folder in one of them. Put the pool's name where it says `<your pool>`:
+Go into one of them: type `cd`, a space and the pool's name, then press Enter. For example, if the list shows a pool called `tank`, type `cd tank`. Then make the folder there:
 
 ```sh Run in the TrueNAS shell
-mkdir -p <your pool>/boss-man && cd <your pool>/boss-man
+mkdir -p boss-man && cd boss-man
 ```
 
 Run every later command in this folder. If you open a new shell, go back into it first with the same `cd`.
@@ -100,20 +100,18 @@ hostname -I
 
 It prints one or more addresses. Use the first, usually starting `192.168.` or `10.`. Ignore any starting `172.`, which belong to Docker.
 
-Boss Man's folder goes on one of your storage pools, never in the shell's home folder, which is on the boot disk. List your pools, then go into one. Put the pool's name where it says `<your pool>`:
+Boss Man's folder goes on one of your storage pools, never in the shell's home folder, which is on the boot disk. List your pools, then go into one:
 
 ```sh Run in the TrueNAS shell
 cd /mnt && ls
 ```
 
-```sh Run in the TrueNAS shell
-cd <your pool>
-```
+Type `cd`, a space and the pool's name, then press Enter. For example, if the list shows a pool called `tank`, type `cd tank`.
 
 Now paste the command. It makes the folder `boss-man` inside the pool you are in:
 
 ```sh Run in the TrueNAS shell
-curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS https://api.github.com/repos/Leonfinn/Boss_Man/releases | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash -s -- --dir "$PWD/boss-man"
+curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep '"tag_name"' | cut -d '"' -f 4 | head -n 1)/install-images.sh" | bash -s -- --dir "$PWD/boss-man"
 ```
 
 It asks one question: the address the web page should listen on. Type the address from above, or press Enter to open Boss Man only in a browser on this machine. The command notices it is on TrueNAS. If the folder is not inside a pool that exists (or is TrueNAS's own `.ix-apps` folder), or Docker is not running, it stops with one sentence saying what to change, before it makes anything. The first start downloads the images, so it takes a few minutes. When it ends, it prints the link to open: carry on with step 9, "Make the owner account".

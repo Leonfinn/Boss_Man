@@ -379,16 +379,18 @@ describe("GitHub CI before review (BOS-1664)", () => {
     expect(logs.some((l) => /runner lookup broke/.test(l))).toBe(true);
   });
 
-  it("the pushed branch is removed even when the run throws after publishing", async () => {
+  it("BOS-4242: the pushed branch stays after the run, even when it throws after publishing (the throttled sweep deletes it)", async () => {
     const s = await setup({ files: [wf] });
     s.publish.mockRejectedValueOnce(new Error("push failed"));
     await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
     await settled(s);
     expect(s.wakes[0]!.note).toMatch(/FAILED/);
-    await vi.waitFor(() => expect(s.unpublish).toHaveBeenCalled(), { timeout: 5000 });
+    // A run that never reached the push records its result; the branch is not deleted at the run's end (BOS-4242).
+    await vi.waitFor(async () => expect((await s.db.select().from(checkResults).where(eq(checkResults.ticketId, s.ticket))).some((r) => r.kind === "ci_preflight")).toBe(true), { timeout: 5000 });
+    expect(s.unpublish).not.toHaveBeenCalled();
   });
 
-  it("BOS-3118: the run's end starts a merge held for it, only after its result is kept and its branch removed", async () => {
+  it("BOS-3118/BOS-4242: the run's end starts a merge held for it, with its result kept and its branch left in place", async () => {
     const s = await setup({ files: [wf], ci: "passed" });
     const seen: Array<{ result: boolean; unpublished: boolean }> = [];
     const svc2 = ciPreflightService(s.db, {
@@ -405,7 +407,7 @@ describe("GitHub CI before review (BOS-1664)", () => {
     const [t] = await s.db.select().from(tickets).where(eq(tickets.id, s.ticket));
     await svc2.start(t!, s.agent, s.d);
     await vi.waitFor(() => expect(seen).toHaveLength(1), { timeout: 5000 });
-    expect(seen[0]).toEqual({ result: true, unpublished: true });
+    expect(seen[0]).toEqual({ result: true, unpublished: false });
   });
 
   it("a branch that changes neither workflows nor image files is never held or run", async () => {
@@ -543,7 +545,8 @@ describe("BOS-3873: a run replaced by a newer push on the same branch never move
     expect(await old.svc.holdState(s.ticket, "headcommit1")).toEqual({ state: "waiting" });
     g.passB = true;
     await vi.waitFor(async () => expect(await neu.svc.holdState(s.ticket, "headcommit1")).toEqual({ state: "passed" }), { timeout: 5000 });
-    await vi.waitFor(() => expect(neu.unpublish).toHaveBeenCalled(), { timeout: 5000 });
+    // BOS-4242: the branch is no longer removed at the run's end (the throttled sweep deletes it).
+    expect(neu.unpublish).not.toHaveBeenCalled();
     expect(settles).toEqual(["settle"]);
   });
 

@@ -40,7 +40,24 @@ SWEEP_TMP_DIR=$T SWEEP_TMP_HOURS=6 SWEEP_TMP_MIN_FREE_PERCENT=99 scripts/sweep-t
 grep -q "disk low" "$T.out" || fail "the low-disk sweep did not say so"
 rm -f "$T.out"
 
+# BOS-4101: a fenced run's fallback check logs in /tmp are cleared after a day (not 6 hours: the runner moves them into the ticket's
+# scratch at its next start), and a newer one stays. On the old code none of them matched a pattern, so they stayed for ever.
+tid=22222222-2222-4222-8222-222222222222
+: >"$T/bossman-scratch-$tid.log"; : >"$T/bossman-scratch-$tid-quick.log"; : >"$T/bossman-scratch-$tid-quick.log.previous"
+: >"$T/bossman-scratch-check-quick.log.123.done"; : >"$T/bossman-scratch-$tid.4242.log"
+old "$T/bossman-scratch-$tid.log" "$T/bossman-scratch-$tid-quick.log" "$T/bossman-scratch-$tid-quick.log.previous" "$T/bossman-scratch-check-quick.log.123.done"
+: >"$T/bossman-scratch-33333333-3333-4333-8333-333333333333.log"; touch -d '10 hours ago' "$T/bossman-scratch-33333333-3333-4333-8333-333333333333.log"
+touch -d '30 hours ago' "$T/bossman-scratch-$tid.4242.log"
+SWEEP_TMP_DIR=$T SWEEP_TMP_HOURS=6 scripts/sweep-tmp.sh >"$T.out"; rm -f "$T.out"
+for gone in "bossman-scratch-$tid.log" "bossman-scratch-$tid-quick.log" "bossman-scratch-$tid-quick.log.previous" "bossman-scratch-check-quick.log.123.done" "bossman-scratch-$tid.4242.log"; do
+  [ ! -e "$T/$gone" ] || fail "BOS-4101: the fallback log $gone, over a day old, was kept"
+done
+[ -e "$T/bossman-scratch-33333333-3333-4333-8333-333333333333.log" ] || fail "BOS-4101: a fallback log 10 hours old was removed (the bar is a day)"
+[ -e "$T/scratch-ticket/check-all.log" ] || fail "BOS-4101: a kept scratch's log removed"
+
 SWEEP_TMP_DIR=$T SWEEP_TMP_HOURS=x scripts/sweep-tmp.sh 2>/dev/null && fail "bad hours accepted"
+SWEEP_TMP_DIR=$T SWEEP_TMP_LOG_HOURS=x scripts/sweep-tmp.sh 2>"$T.err" && fail "bad log hours accepted"
+grep -q "SWEEP_TMP_LOG_HOURS must be a whole number" "$T.err" || fail "the bad log hours were refused for another reason: $(cat "$T.err")"; rm -f "$T.err"
 SWEEP_TMP_DIR=$T SWEEP_TMP_MIN_FREE_PERCENT=x scripts/sweep-tmp.sh 2>/dev/null && fail "bad free-space mark accepted"
 SWEEP_TMP_DIR=$T SWEEP_TMP_EMERGENCY_HOURS=x scripts/sweep-tmp.sh 2>/dev/null && fail "bad emergency hours accepted"
 SWEEP_TMP_DIR=/ scripts/sweep-tmp.sh 2>/dev/null && fail "swept /"
