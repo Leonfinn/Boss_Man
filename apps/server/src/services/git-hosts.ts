@@ -628,8 +628,10 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
 
     /**
      * BOS-1749: the merge gate's CI branches (bossman-ci/*) on the host: names and commit shas only. GitHub only: other hosts
-     * get an empty list. Reads at most 5 pages of 100 refs. BOS-4242: commit dates are a separate read, asked only for
-     * branches that need the 6-hour age rule, so open tickets' branches cost no extra GitHub call.
+     * get an empty list. Reads at most 5 pages of 100 refs, deduplicating across pages because GitHub's matching-refs endpoint
+     * ignores per_page/page and returns all matching refs in one payload (which would otherwise repeat 5x once >=100 refs exist).
+     * BOS-4242: commit dates are a separate read, asked only for branches that need the 6-hour age rule, so open tickets'
+     * branches cost no extra GitHub call.
      */
     async ciBranchRefs(cfg: GitHostConfig, token: string): Promise<Array<{ branch: string; sha: string }>> {
       if (cfg.kind !== "github") return [];
