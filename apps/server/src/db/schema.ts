@@ -2407,6 +2407,8 @@ export const activity = pgTable(
     index("activity_remerge_pending").on(t.ticketId, t.kind, t.at).where(sql`${t.kind} in ('remerge_pending', 'remerge_pending_ended')`),
     // BOS-3889: the yield links a clash send-back made, checked by every sweep pass (releaseStrandedRemergeYields).
     index("activity_remerge_yield").on(t.ticketId).where(sql`${t.kind} = 'overlap_hold' and ${t.detail}->>'remerge' = 'true'`),
+    // BOS-4155: a ticket's first same-files hold and its place-yield rows, read by the hold and by every sweep pass.
+    index("activity_overlap_hold").on(t.ticketId, t.at).where(sql`${t.kind} = 'overlap_hold'`),
   ],
 );
 

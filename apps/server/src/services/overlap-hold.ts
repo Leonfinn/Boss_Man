@@ -11,6 +11,11 @@
 //  - A only in progress, or in review and not approved: nothing held, the BOS-2179 note stays advisory.
 //  - B urgent (urgent flag or fixesLive) and A not: B is never held. A waits on B instead (it waits in review as
 //    "Passed, held" with its approvals kept, BOS-1509).
+//  - BOS-4155: a ticket keeps the place it first asked for. Once B has been held once (its oldest overlap_hold row's
+//    `at`), a later move to review holds it only behind tickets that were already in the merge queue at that time. A
+//    ticket approved later yields to it through the same path (it keeps its approvals and merges afterwards), unless
+//    it is urgent: an urgent ticket is never held behind a non-urgent one. The place yield ends by itself when B leaves
+//    review without merging (releaseStrandedPlaceYields): the approved ticket's merge then starts again.
 //  - B already waits on A through a link the hold didn't make (the author's or the CEO's): nothing held; that link orders
 //    the merges and B waits in review as "Passed, held" (BOS-4384).
 //  - A leaves the line without merging (sent back): the sweep removes the link and releases B (releaseLeftOverlapHolds).
@@ -21,13 +26,13 @@
 //
 // Which links this made is read from the database, never memory: each hold writes an activity row (kind
 // "overlap_hold", detail { blockerIds, files }). Nothing here changes assignment or how approvals reset on a new head.
-import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, companies, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { namedFiles, sharedWithOpenTickets } from "./branch-overlaps.js";
-import { inMergeLine } from "./merge-line-conflicts.js";
+import { inMergeLine, inMergeLineAsOf } from "./merge-line-conflicts.js";
 import { holdsSameFilesPlace, remergePendingNow } from "./remerge-pending.js";
 import { addTicketDependency, openBlockers, openCardIds, ticketBlockerFinished } from "./ticket-links.js";
 import { systemMoveTicket } from "./ticket-transition.js";
@@ -49,8 +54,16 @@ export function overlapHoldNote(ahead: Array<Named & { pending?: boolean }>, fil
   return `Held before review: ${list(ahead.map(nameOf))} ${where}, and ${one ? "it changes" : "they change"} the same files as this branch: ${namedFiles(files)}. Reviewing now would be undone when ${one ? "it lands" : "they land"}, so this ticket waits on ${one ? "it" : "them"} (until merged) and its reviews don't open yet. You'll be woken once ${one ? "it is" : "they are"} on main: merge main if it clashes, then move this ticket to review.`;
 }
 
-export function overlapYieldNote(urgent: Named, files: string[]): string {
-  return `Waits for urgent ${nameOf(urgent)} to land first: it changes the same files (${namedFiles(files)}), and an urgent ticket is never held behind one that isn't. Your approvals are kept; this merges by itself once it has landed, unless the merge then clashes.`;
+export function overlapYieldNote(ahead: Named, files: string[], why: "urgent" | "place" = "urgent"): string {
+  if (why === "place") {
+    return `Waits for ${nameOf(ahead)} to land first: it asked for review before this ticket joined the merge queue, and it changes the same files (${namedFiles(files)}). Your approvals are kept; this merges by itself once it has landed, unless the merge then clashes.`;
+  }
+  return `Waits for urgent ${nameOf(ahead)} to land first: it changes the same files (${namedFiles(files)}), and an urgent ticket is never held behind one that isn't. Your approvals are kept; this merges by itself once it has landed, unless the merge then clashes.`;
+}
+
+/** BOS-4155: the line a place-yielded ticket gets when the ticket it waited for leaves review without merging. */
+export function placeYieldReleasedNote(ahead: Named): string {
+  return `No longer waits: ${nameOf(ahead)} left review without merging, so it no longer holds the place it asked for in the merge queue. Your approvals are kept; this merges by itself, unless main now clashes.`;
 }
 
 /**
@@ -80,6 +93,24 @@ async function post(db: Db, companyId: string, ticketId: string, text: string, a
 }
 
 export type OverlapHoldResult = { held: boolean; behind: string[]; yielded: string[] };
+
+/**
+ * BOS-4155: when this ticket was first held before review by the same-files hold (its oldest real hold row's `at`), or
+ * null when it has never been held. Yield rows (written on the ticket that was made to wait) are skipped: they are not
+ * a hold of this ticket. Read from the activity rows, so a restart or a release keeps the ticket's first place. With
+ * `after` (the ticket's last merge), rows at or before it are ignored: a ticket that merged, reopened and was held
+ * again keeps the place of its current work, not the one it had before that merge.
+ */
+export async function firstOverlapHoldAt(db: Db, ticketId: string, after?: Date | null): Promise<Date | null> {
+  const rows = await db.select({ at: activity.at, detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, ticketId), eq(activity.kind, OVERLAP_HOLD_KIND))).orderBy(asc(activity.at));
+  for (const r of rows) {
+    if (after && r.at.getTime() <= after.getTime()) continue;
+    const d = r.detail as { yieldTo?: unknown } | null;
+    if (d?.yieldTo) continue;
+    return r.at;
+  }
+  return null;
+}
 
 /**
  * Run just before a ticket's review rounds open. True `held` means the ticket was moved to Blocked behind the approved
@@ -116,31 +147,68 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
     const me = { ref: ticketRef(c?.prefix, t.number), title: t.title };
     const at = now();
+    // BOS-4155: the place this ticket first asked for. A ticket that joined the queue after that yields to it. Holds
+    // from before its last merge are ignored, so a reopened ticket keeps the place of its current work.
+    const firstHeldAt = await firstOverlapHoldAt(db, t.id, t.mergedAt);
     const out: OverlapHoldResult = { held: false, behind: [], yielded: [] };
+    // Classify before acting: whether this ticket stays in review decides whether a later-approved ticket yields to it
+    // or is held with the rest. A ticket that is about to be parked in Blocked is not landing first, so nothing yields
+    // to it now; when it comes back, its first-hold time still makes the later tickets yield then.
+    const urgentYields: typeof ahead = [];
+    const placeYields: typeof ahead = [];
     const hold: typeof ahead = [];
     // BOS-4384: links this hold made earlier (a second move to review while A is still ahead) keep holding as before.
     const made = await overlapHoldBlockers(db, t.id);
     for (const a of ahead) {
-      if (isUrgent(t) && !urgentA.has(a.ticketId)) {
+      const aUrgent = urgentA.has(a.ticketId);
+      // A joined the merge queue after this ticket was first held: it yields, keeping its approvals and merging
+      // afterwards. A pending (priority, sent back for a clash) ticket keeps its place, and an urgent one is never
+      // held behind a non-urgent ticket, so neither yields this way.
+      const joinsLater = !aUrgent && !a.pending && !!firstHeldAt && !(await inMergeLineAsOf(db, a.ticketId, firstHeldAt));
+      if (!aUrgent && isUrgent(t)) {
         // BOS-3889: A is out fixing a clash, not approved: nothing to yield, and an urgent B is never held behind it.
         if (a.pending) continue;
-        // The hold goes the other way round: the approved, non-urgent ticket waits for this one.
-        if (!(await linked(db, a.ticketId, t.id)) && !(await linked(db, t.id, a.ticketId))) {
-          await addTicketDependency(db, { companyId: t.companyId, blockedTicketId: a.ticketId, blockerTicketId: t.id, until: "merged", actor: { type: "system" }, now: () => at });
-          await post(db, t.companyId, a.ticketId, overlapYieldNote(me, a.files), at);
-          await record(db, { companyId: t.companyId, ticketId: a.ticketId, kind: OVERLAP_HOLD_KIND, summary: `Waits for urgent ${me.ref ?? me.title} to land first`, detail: { blockerIds: [t.id], files: a.files, yieldTo: true }, at });
-        }
-        out.yielded.push(a.ticketId);
-        continue;
+        urgentYields.push(a);
+      } else if (!aUrgent && joinsLater) {
+        placeYields.push(a);
+      } else {
+        // Already waiting the other way (an urgent yield, or the CEO's own link): holding this one too would deadlock.
+        if (await linked(db, a.ticketId, t.id)) continue;
+        // BOS-4384: the ticket already waits on A through a link someone chose (the author, the CEO), not one this hold made.
+        // That link already orders the merges: the ticket's reviews open and it waits in review as "Passed, held" until A
+        // merges. Holding it here wrote no overlap_hold row, so when A left the merge line releaseLeftOverlapHolds never saw
+        // the link and the ticket sat Blocked, unreviewed, under a "same files" note (BOS-3671 behind BOS-3246, 12 days).
+        if (!made.has(a.ticketId) && (await linked(db, t.id, a.ticketId))) continue;
+        hold.push(a);
       }
-      // Already waiting the other way (an urgent yield, or the CEO's own link): holding this one too would deadlock.
-      if (await linked(db, a.ticketId, t.id)) continue;
-      // BOS-4384: the ticket already waits on A through a link someone chose (the author, the CEO), not one this hold made.
-      // That link already orders the merges: the ticket's reviews open and it waits in review as "Passed, held" until A
-      // merges. Holding it here wrote no overlap_hold row, so when A left the merge line releaseLeftOverlapHolds never saw
-      // the link and the ticket sat Blocked, unreviewed, under a "same files" note (BOS-3671 behind BOS-3246, 12 days).
-      if (!made.has(a.ticketId) && (await linked(db, t.id, a.ticketId))) continue;
-      hold.push(a);
+    }
+    // BOS-4155: a place yield stands only while this ticket really stays in review. When other approved work holds it
+    // (it is parked in Blocked), the later-approved tickets are held too instead of yielding to a ticket that isn't
+    // landing first now.
+    if (hold.length) {
+      for (const a of placeYields) {
+        if (await linked(db, a.ticketId, t.id)) continue;
+        if (!made.has(a.ticketId) && (await linked(db, t.id, a.ticketId))) continue;
+        hold.push(a);
+      }
+      placeYields.length = 0;
+    }
+    // The hold goes the other way round: the approved, non-urgent ticket waits for this one.
+    const yields = [...urgentYields.map((a) => ({ a, why: "urgent" as const })), ...placeYields.map((a) => ({ a, why: "place" as const }))];
+    for (const { a, why } of yields) {
+      if (!(await linked(db, a.ticketId, t.id)) && !(await linked(db, t.id, a.ticketId))) {
+        await addTicketDependency(db, { companyId: t.companyId, blockedTicketId: a.ticketId, blockerTicketId: t.id, until: "merged", actor: { type: "system" }, now: () => at });
+        await post(db, t.companyId, a.ticketId, overlapYieldNote(me, a.files, why), at);
+        await record(db, {
+          companyId: t.companyId,
+          ticketId: a.ticketId,
+          kind: OVERLAP_HOLD_KIND,
+          summary: why === "urgent" ? `Waits for urgent ${me.ref ?? me.title} to land first` : `Waits for ${me.ref ?? me.title} to land first: it asked for review before this ticket joined the merge queue`,
+          detail: { blockerIds: [t.id], files: a.files, yieldTo: true, ...(why === "place" ? { place: true } : {}) },
+          at,
+        });
+      }
+      out.yielded.push(a.ticketId);
     }
     if (!hold.length) return out;
     const added: typeof hold = [];
@@ -293,4 +361,50 @@ export async function releaseLeftOverlapHolds(db: Db, release: (ticketId: string
     await release(r.ticketId);
   }
   return removed;
+}
+
+/**
+ * BOS-4155: sweep step for the place-yield links a later-approved ticket took because a first-held ticket kept its
+ * place. This link is the other way round from a hold: the approved ticket waits for the unreviewed one. It stands only
+ * while that unreviewed ticket is still in review or otherwise holds its place; once it is sent back or parked without
+ * merging it isn't landing first, so the link is removed and the approved ticket's merge starts again by itself
+ * (releaseReadyHolds runs later in the sweep). A finished blocker is the normal release's job (onTicketMerged). The
+ * dependency rows are read without joining the blocker ticket, so the finished test stays the canonical one. Returns
+ * how many links were removed. Never throws.
+ */
+export async function releaseStrandedPlaceYields(db: Db, at: Date = new Date()): Promise<number> {
+  try {
+    const rows = await db
+      .select({ ticketId: activity.ticketId, companyId: activity.companyId, detail: activity.detail })
+      .from(activity)
+      .where(and(eq(activity.kind, OVERLAP_HOLD_KIND), sql`${activity.detail}->>'place' = 'true'`));
+    let removed = 0;
+    for (const r of rows) {
+      if (!r.ticketId) continue;
+      const d = r.detail as { blockerIds?: unknown } | null;
+      const blockerIds = Array.isArray(d?.blockerIds) ? d.blockerIds.filter((id): id is string => typeof id === "string") : [];
+      if (!blockerIds.length) continue;
+      const links = await db
+        .select({ id: ticketDependencies.id, blocked: ticketDependencies.blockedTicketId, blocker: ticketDependencies.blockerTicketId, until: ticketDependencies.until })
+        .from(ticketDependencies)
+        .where(and(eq(ticketDependencies.blockedTicketId, r.ticketId), inArray(ticketDependencies.blockerTicketId, blockerIds)));
+      for (const l of links) {
+        if (!l.blocked || !l.blocker) continue;
+        const [b] = await db.select({ state: tickets.systemState, mergeCommit: tickets.mergeCommit, number: tickets.number, title: tickets.title }).from(tickets).where(eq(tickets.id, l.blocker));
+        if (!b) continue;
+        // A finished blocker is the normal release's job; only one still open but out of review is removed.
+        if (ticketBlockerFinished({ ticketState: b.state, mergeCommit: b.mergeCommit, until: l.until })) continue;
+        // Still in review, or holding its place another way: the place yield stands.
+        if (b.state === "review" || (await holdsSameFilesPlace(db, l.blocker, at))) continue;
+        const gone = await db.delete(ticketDependencies).where(eq(ticketDependencies.id, l.id)).returning({ id: ticketDependencies.id });
+        if (!gone.length) continue;
+        removed++;
+        const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, r.companyId));
+        await post(db, r.companyId, r.ticketId, placeYieldReleasedNote({ ref: ticketRef(c?.prefix, b.number), title: b.title }), at);
+      }
+    }
+    return removed;
+  } catch {
+    return 0;
+  }
 }

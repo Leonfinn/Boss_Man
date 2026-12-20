@@ -2,7 +2,7 @@
 // overlap-hold.test.ts against the real scheduler; this file pins the words themselves, with no database and no clock.
 // Every ref, title and file here is an example.
 import { describe, expect, it } from "vitest";
-import { overlapHoldNote, overlapReleasedLine, overlapYieldNote } from "../src/services/overlap-hold.js";
+import { overlapHoldNote, overlapReleasedLine, overlapYieldNote, placeYieldReleasedNote } from "../src/services/overlap-hold.js";
 
 const ticket = (ref: string | null, title: string) => ({ ref, title });
 
@@ -62,6 +62,24 @@ describe("overlapYieldNote", () => {
   it("names up to five files and counts the rest", () => {
     const note = overlapYieldNote(ticket("APP-7", "Urgent fix"), ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts"]);
     expect(note).toContain("the same files (a.ts, b.ts, c.ts, d.ts, e.ts and 1 more)");
+  });
+
+  it("BOS-4155: the place variant says the other ticket asked first, names the files and keeps the approvals", () => {
+    expect(overlapYieldNote(ticket("APP-7", "Finished fix"), ["scripts/host-deployer.sh"], "place")).toBe(
+      'Waits for APP-7 "Finished fix" to land first: it asked for review before this ticket joined the merge queue, and it changes the same files (scripts/host-deployer.sh). Your approvals are kept; this merges by itself once it has landed, unless the merge then clashes.',
+    );
+  });
+});
+
+describe("placeYieldReleasedNote", () => {
+  it("BOS-4155: says the first ticket left review without merging, that approvals are kept and the merge starts again", () => {
+    expect(placeYieldReleasedNote(ticket("APP-7", "Finished fix"))).toBe(
+      'No longer waits: APP-7 "Finished fix" left review without merging, so it no longer holds the place it asked for in the merge queue. Your approvals are kept; this merges by itself, unless main now clashes.',
+    );
+  });
+
+  it("a ticket with no ref is named by its quoted title", () => {
+    expect(placeYieldReleasedNote(ticket(null, "Finished fix"))).toContain('No longer waits: "Finished fix" left review without merging');
   });
 });
 

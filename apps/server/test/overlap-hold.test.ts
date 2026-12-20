@@ -12,7 +12,9 @@ import { record } from "../src/services/activity.js";
 import { sweepNoReviewerCards } from "../src/services/signoff.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { recordDiffFiles } from "../src/services/branch-overlaps.js";
-import { OVERLAP_HOLD_KIND, overlapHold, overlapLeftNote, releaseLeftOverlapHolds } from "../src/services/overlap-hold.js";
+import { OVERLAP_HOLD_KIND, overlapHold, overlapLeftNote, releaseLeftOverlapHolds, releaseStrandedPlaceYields } from "../src/services/overlap-hold.js";
+import { ensureSystemHold, mergeWaits, releaseReadyHolds } from "../src/services/review-holds.js";
+import { openBlockers } from "../src/services/ticket-links.js";
 import { STALE_REASON } from "../src/services/stale-requests.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -43,6 +45,8 @@ const mk = async (title: string, over: Partial<typeof tickets.$inferInsert> = {}
   (await ctx.db.insert(tickets).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, title, assigneeAgentId: ctx.dev.id, systemState: "review", ...over }).returning())[0]!;
 /** A approved and in the merge line, as the review service records it. */
 const approve = (id: string) => lineEvent(ctx.db, { id, companyId: ctx.co.company.id }, { event: "approved", by: "Reviewer" });
+/** Approve at a chosen time, so a test can put one ticket in the queue before another was first held. */
+const approveAt = (id: string, at: Date) => lineEvent(ctx.db, { id, companyId: ctx.co.company.id }, { event: "approved", by: "Reviewer" }, at);
 const row = async (id: string) => (await ctx.db.select().from(tickets).where(eq(tickets.id, id)))[0]!;
 const deps = (blocked: string) => ctx.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, blocked));
 const reviews = (id: string) => ctx.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, id));
@@ -343,6 +347,206 @@ describe("urgent work is never held behind non-urgent work (BOS-2968)", () => {
     expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
     expect(await deps(a.id)).toEqual([]);
   });
+});
+
+// BOS-4155: a held ticket keeps its first place in the merge queue. A ticket approved after it was first held yields to
+// it (keeps its approvals, merges afterwards) instead of holding it again, so a finished fix is not held for days.
+describe("a ticket keeps the place it first asked for (BOS-4155)", () => {
+  const base = Date.parse("2026-12-07T09:00:00Z");
+  const at = (s: number) => new Date(base + s * 1000);
+  const moveToReview = async (id: string) => {
+    await ctx.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, id));
+  };
+  const mergeA = async (a: { id: string }, commit: string, when: Date) => {
+    await ctx.db.update(tickets).set({ mergeCommit: commit, mergedAt: when }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "merged", commit }, when);
+    await ctx.scheduler.onTicketMerged(a.id);
+  };
+
+  it("first held behind A, let go when A lands, then a later-approved C yields so the ticket's reviews open", async () => {
+    const a = await mk("Early deployer", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approveAt(a.id, at(0));
+    const b = await mk("Finished fix", { diffFiles: DEPLOYER });
+
+    const first = await overlapHold(ctx.db, b.id, { now: () => at(10) });
+    expect(first.behind).toEqual([a.id]);
+    expect((await row(b.id)).systemState).toBe("blocked");
+
+    await mergeA(a, "aaa1111", at(20));
+    expect((await row(b.id)).systemState).not.toBe("blocked");
+
+    // C is approved and joins the merge queue well after B was first held.
+    const c = await mk("Later deployer", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approveAt(c.id, at(40));
+    // C has passed its code review and is approved, as the real approval records it.
+    await ctx.db.insert(reviewRequests).values({ ticketId: c.id, kind: "code", reviewerAgentId: ctx.other.id, round: 1, status: "approved" });
+
+    await moveToReview(b.id);
+    const second = await overlapHold(ctx.db, b.id, { now: () => at(60) });
+
+    expect(second.held).toBe(false);
+    expect(second.yielded).toEqual([c.id]);
+    expect((await row(b.id)).systemState).toBe("review");
+    // B is not linked behind the later-approved C (the finished link to A is left as history).
+    expect((await deps(b.id)).map((d) => d.blockerTicketId)).not.toContain(c.id);
+    // C keeps its state and approvals, and waits for B to land.
+    expect((await row(c.id)).systemState).toBe("review");
+    expect((await deps(c.id)).map((d) => [d.blockerTicketId, d.until])).toEqual([[b.id, "merged"]]);
+    expect((await notes(c.id)).at(-1)).toContain(`Waits for ${ref(b.number)} "Finished fix" to land first: it asked for review before this ticket joined the merge queue`);
+    // C sits in review as "Passed, held" on that link (Boss Man's own hold for the wait).
+    await ensureSystemHold(ctx.db, c.id, [b.id], "Waits on B to land first");
+    await ctx.db.update(tickets).set({ mergeCommit: "bbb2222", mergedAt: at(70) }).where(eq(tickets.id, b.id));
+    await lineEvent(ctx.db, { id: b.id, companyId: ctx.co.company.id }, { event: "merged", commit: "bbb2222" }, at(70));
+    await ctx.scheduler.onTicketMerged(b.id);
+    expect(await openBlockers(ctx.db, c.id)).toEqual([]);
+    // The existing yield path: C's approval stands, its merge waits on nothing, and the sweep starts the merge again.
+    expect((await reviews(c.id))[0]!.status).toBe("approved");
+    expect(await mergeWaits(ctx.db, await row(c.id))).toEqual([]);
+    const started: string[] = [];
+    await releaseReadyHolds(ctx.db, async (id) => void started.push(id));
+    expect(started).toContain(c.id);
+  });
+
+  it("a ticket that was already in the queue at first-hold time still holds it (the first place does not break normal holds)", async () => {
+    const a = await mk("Early deployer", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approveAt(a.id, at(0));
+    const b = await mk("Finished fix", { diffFiles: DEPLOYER });
+    await overlapHold(ctx.db, b.id, { now: () => at(10) });
+
+    // A is still ahead and was in the queue when B was first held: moving back to review holds B behind A again, no new link.
+    await moveToReview(b.id);
+    const second = await overlapHold(ctx.db, b.id, { now: () => at(30) });
+    expect(second.held).toBe(true);
+    expect(second.behind).toEqual([a.id]);
+    expect(await deps(b.id)).toHaveLength(1);
+  });
+
+  it("a later ticket that is urgent still holds it: urgent work is never held behind a non-urgent one", async () => {
+    const a = await mk("Early deployer", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approveAt(a.id, at(0));
+    const b = await mk("Finished fix", { diffFiles: DEPLOYER });
+    await overlapHold(ctx.db, b.id, { now: () => at(10) });
+    await mergeA(a, "aaa1111", at(20));
+
+    const c = await mk("Urgent later", { diffFiles: DEPLOYER, urgent: true, assigneeAgentId: ctx.other.id });
+    await approveAt(c.id, at(40));
+
+    await moveToReview(b.id);
+    const second = await overlapHold(ctx.db, b.id, { now: () => at(60) });
+    expect(second.held).toBe(true);
+    expect(second.behind).toEqual([c.id]);
+    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await deps(b.id)).map((d) => d.blockerTicketId)).toContain(c.id);
+    expect(await deps(c.id)).toEqual([]);
+  });
+
+  it("a later-approved ticket is held too when this ticket is going to be parked behind other approved work, not yielded to it", async () => {
+    // A place yield goes the other way round: the approved ticket waits for the first-held one. That only makes sense
+    // while the first-held ticket really stays in review. If it is parked in Blocked behind an urgent ticket, a
+    // later-approved ticket is held with it instead, so no approved merge waits on a ticket that isn't landing.
+    const a = await mk("Early deployer", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approveAt(a.id, at(0));
+    const b = await mk("Finished fix", { diffFiles: DEPLOYER });
+    await overlapHold(ctx.db, b.id, { now: () => at(10) });
+    await mergeA(a, "aaa1111", at(20));
+
+    const c = await mk("Later deployer", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approveAt(c.id, at(40));
+    const e = await mk("Urgent deployer", { diffFiles: DEPLOYER, urgent: true, assigneeAgentId: ctx.other.id });
+    await approveAt(e.id, at(50));
+
+    await moveToReview(b.id);
+    const second = await overlapHold(ctx.db, b.id, { now: () => at(60) });
+    expect(second.held).toBe(true);
+    expect(second.behind.sort()).toEqual([c.id, e.id].sort());
+    expect((await row(b.id)).systemState).toBe("blocked");
+    // C did not get a place-yield link: it is held behind B with the urgent ticket.
+    expect(await deps(c.id)).toEqual([]);
+    expect((await notes(c.id))).toEqual([]);
+    expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual(expect.arrayContaining([c.id, e.id]));
+  });
+
+  it("a ticket that left the queue after the first hold and came back later yields, even though it was in the queue at first-hold time", async () => {
+    const a = await mk("Early deployer", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approveAt(a.id, at(0));
+    const b = await mk("Finished fix", { diffFiles: DEPLOYER });
+    await overlapHold(ctx.db, b.id, { now: () => at(10) });
+
+    // A leaves the queue after B's first hold, and the sweep lets B go.
+    await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "left", to: "in_progress" }, at(20));
+    expect(await releaseLeftOverlapHolds(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id), () => at(25))).toBe(1);
+
+    // A comes back and is approved again, after B's first hold: its current place was earned then.
+    await ctx.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, a.id));
+    await approveAt(a.id, at(30));
+
+    await moveToReview(b.id);
+    const second = await overlapHold(ctx.db, b.id, { now: () => at(60) });
+    expect(second.held).toBe(false);
+    expect(second.yielded).toEqual([a.id]);
+    expect((await row(b.id)).systemState).toBe("review");
+    expect((await deps(b.id)).map((d) => d.blockerTicketId)).not.toContain(a.id);
+    expect((await deps(a.id)).map((d) => [d.blockerTicketId, d.until])).toEqual([[b.id, "merged"]]);
+  });
+
+  it("a ticket that merged and reopened keeps the place of its new work, not the one it had before that merge", async () => {
+    const a = await mk("Early deployer", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approveAt(a.id, at(0));
+    const b = await mk("Finished fix", { diffFiles: DEPLOYER });
+    await overlapHold(ctx.db, b.id, { now: () => at(10) });
+    await mergeA(a, "aaa1111", at(20));
+    // B landed and was set up again later; the old hold (before its merge) must not keep a first place for the new work.
+    await ctx.db.update(tickets).set({ mergeCommit: "bbb2222", mergedAt: at(70) }).where(eq(tickets.id, b.id));
+    await ctx.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, b.id));
+
+    const c = await mk("Later deployer", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approveAt(c.id, at(80));
+
+    await moveToReview(b.id);
+    const second = await overlapHold(ctx.db, b.id, { now: () => at(100) });
+    expect(second.held).toBe(true);
+    expect(second.behind).toEqual([c.id]);
+    expect(second.yielded).toEqual([]);
+    expect((await deps(b.id)).map((d) => d.blockerTicketId)).toContain(c.id);
+    expect(await deps(c.id)).toEqual([]);
+  });
+
+  for (const state of ["in_progress", "backlog"] as const) {
+    it(`a place yield is released when the first-held ticket moves to ${state} without merging, and the approved merge starts again`, async () => {
+      const a = await mk("Early deployer", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+      await approveAt(a.id, at(0));
+      const b = await mk("Finished fix", { diffFiles: DEPLOYER });
+      await overlapHold(ctx.db, b.id, { now: () => at(10) });
+      await mergeA(a, "aaa1111", at(20));
+
+      const c = await mk("Later deployer", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+      await approveAt(c.id, at(40));
+      await ctx.db.insert(reviewRequests).values({ ticketId: c.id, kind: "code", reviewerAgentId: ctx.other.id, round: 1, status: "approved" });
+
+      await moveToReview(b.id);
+      const second = await overlapHold(ctx.db, b.id, { now: () => at(60) });
+      expect(second.yielded).toEqual([c.id]);
+      expect((await deps(c.id)).map((d) => d.blockerTicketId)).toEqual([b.id]);
+      // C is approved and sits in review as "Passed, held" on that link.
+      await ensureSystemHold(ctx.db, c.id, [b.id], "Waits on B to land first");
+
+      // B leaves review without merging (sent back, or parked).
+      await ctx.db.update(tickets).set({ systemState: state }).where(eq(tickets.id, b.id));
+      expect(await releaseStrandedPlaceYields(ctx.db, at(80))).toBe(1);
+      expect(await deps(c.id)).toEqual([]);
+      expect((await notes(c.id)).at(-1)).toContain(`No longer waits: ${ref(b.number)} "Finished fix" left review without merging`);
+      // Its approval stands and the sweep starts the merge again.
+      expect((await reviews(c.id))[0]!.status).toBe("approved");
+      expect(await mergeWaits(ctx.db, await row(c.id))).toEqual([]);
+      const started: string[] = [];
+      await releaseReadyHolds(ctx.db, async (id) => void started.push(id));
+      expect(started).toContain(c.id);
+
+      // Nothing repeats on the next pass.
+      expect(await releaseStrandedPlaceYields(ctx.db, at(90))).toBe(0);
+    });
+  }
 });
 
 // BOS-3893: a ticket whose quick check passed has sat in review longer than the 10-minute grace, so the "no agent can review"
