@@ -48,7 +48,7 @@ import {
   ticketRef,
 } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { activity, agents, checkTicketLinks, companies, ticketMessages, tickets } from "../db/schema.js";
+import { activity, agents, checkTicketLinks, companies, decisions, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { appendLine, moveWatchToChecks, openTies, closableChecks, tiedCriteria, unreportedUntied } from "./after-merge-check-tickets.js";
 import { openCardIds } from "./ticket-links.js";
@@ -60,14 +60,26 @@ export const EVENT_CHECK_ENDING_REASON = "event check ending";
 export const WATCH_NEEDS_READING_REASON = "watch needs a reading";
 
 /**
- * BOS-4269: true when the ticket's posted owner answers ever say the check did not work ("still wrong", "same result", a
- * timeout). A card that closed on such an answer is no reading, so the criterion it settles is never written as a pass at
- * a watch end. Reads the owner's own words only (ticketMessages, author "owner"): Boss Man's card answers land there.
+ * BOS-4269: the criteria (0-based indexes) whose answered owner card said the check did not work ("still wrong", "same
+ * result", a timeout), mapped to a short excerpt of that answer. Only cards that name the criteria they cover
+ * (context.criterionIndexes) count, and only for those criteria, so an unrelated owner message can never stop a plain
+ * negative watch from passing.
  */
-async function ownerAnswerFailed(db: Db, ticketId: string): Promise<string | null> {
-  const rows = await db.select({ text: ticketMessages.text }).from(ticketMessages).where(and(eq(ticketMessages.ticketId, ticketId), eq(ticketMessages.author, "owner")));
-  for (const r of rows) if (failShapedOwnerAnswer(r.text)) return r.text.replace(/\s+/g, " ").trim().slice(0, 160);
-  return null;
+async function failedOwnerCardCriteria(db: Db, ticketId: string): Promise<Map<number, string>> {
+  const rows = await db
+    .select({ answer: decisions.answer, context: decisions.context })
+    .from(decisions)
+    .where(and(eq(decisions.status, "answered"), eq(decisions.kind, "question"), sql`${decisions.context}->>'type' = 'question'`, sql`${decisions.context}->>'ticketId' = ${ticketId}`));
+  const failed = new Map<number, string>();
+  for (const r of rows) {
+    const ctx = r.context as { criterionIndexes?: unknown; answerNote?: unknown };
+    if (!Array.isArray(ctx.criterionIndexes) || !ctx.criterionIndexes.length) continue;
+    const text = [r.answer ?? "", typeof ctx.answerNote === "string" ? ctx.answerNote : ""].join(" ").trim();
+    if (!failShapedOwnerAnswer(text)) continue;
+    const excerpt = text.replace(/\s+/g, " ").trim().slice(0, 160);
+    for (const i of ctx.criterionIndexes) if (typeof i === "number" && !failed.has(i)) failed.set(i, excerpt);
+  }
+  return failed;
 }
 /** BOS-2934: the wake when an unassigned check ticket of a live build is given the build's assignee. "waiting" class. */
 export const CHECK_ASSIGNED_REASON = "check ticket assigned";
@@ -213,13 +225,13 @@ export async function eventCheckEndSweep(db: Db, deps: EventCheckDeps): Promise<
     const ref = ticketRef(prefix, check.number) ?? check.id.slice(0, 8);
     // BOS-4269: a criterion that needs a positive reading (a paste, a screenshot, a figure), or whose owner card said it
     // did not work, is never written as "pass: not observed". It stays not reported and someone is woken for the reading.
-    const failedAnswer = (await ownerAnswerFailed(db, check.id)) ?? (await ownerAnswerFailed(db, parent.id));
-    const reading = !!failedAnswer || needsOwnerReading(criterionText(criterion));
+    const failedAnswer = (await failedOwnerCardCriteria(db, check.id)).get(n - 1) ?? (await failedOwnerCardCriteria(db, parent.id)).get(n - 1);
+    const reading = failedAnswer !== undefined || needsOwnerReading(criterionText(criterion));
     const w = await warnOnce(db, deps, check, { ref, ends, now, numbers: [n], legacy: [n], line, reading });
     if (w.warned) warned++;
     if (w.ends.getTime() > now.getTime()) continue;
     if (reading) {
-      await wakeNeedsReading(db, deps, check, ref, [n], failedAnswer, now);
+      await wakeNeedsReading(db, deps, check, ref, [n], failedAnswer !== undefined ? new Map([[n, failedAnswer]]) : new Map(), now);
       continue;
     }
     // Past its end and still unreported: the line is the check's result (criterion 1 of the check ticket is the event's own).
@@ -308,10 +320,15 @@ export async function buildWatchSweep(db: Db, deps: EventCheckDeps): Promise<{ w
     });
     // BOS-4269: "not observed" is a pass only for a criterion watching for a fault. One that needs a positive reading
     // (a paste, a screenshot, a figure), or whose owner card got a fail-shaped answer, stays not reported and wakes someone.
-    const failedAnswer = await ownerAnswerFailed(db, t.id);
-    const needsReading = (x: { text: string }) => !!failedAnswer || needsOwnerReading(x.text);
+    const failedCards = await failedOwnerCardCriteria(db, t.id);
+    const needsReading = (x: { n: number; text: string }) => failedCards.has(x.n - 1) || needsOwnerReading(x.text);
     const readings = targets.filter(needsReading);
     const passable = targets.filter((x) => !needsReading(x));
+    const failed = new Map<number, string>();
+    for (const x of readings) {
+      const answer = failedCards.get(x.n - 1);
+      if (answer !== undefined) failed.set(x.n, answer);
+    }
     const from = t.liveAt ?? t.mergedAt;
     if (targets.length && from) {
       const old = t.createdAt < EVENT_CHECK_END_FROM;
@@ -327,13 +344,13 @@ export async function buildWatchSweep(db: Db, deps: EventCheckDeps): Promise<{ w
       const w = await warnOnce(db, deps, t, { ref, ends: due, now, numbers: targets.map((x) => x.n), legacy, line: lineOf(targets[0]!.kind), reading: readings.length > 0 });
       if (w.warned) warned++;
       if (w.ends.getTime() > now.getTime()) continue;
-      for (const x of passable) note = appendLine(note, `${x.n} pass: ${lineOf(x.kind)}`);
-      await db.update(tickets).set({ stateNote: note, stateNoteAt: now }).where(eq(tickets.id, t.id));
       if (passable.length) {
+        for (const x of passable) note = appendLine(note, `${x.n} pass: ${lineOf(x.kind)}`);
+        await db.update(tickets).set({ stateNote: note, stateNoteAt: now }).where(eq(tickets.id, t.id));
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `Watch ended with nothing reported on ${passable.map((x) => `criterion ${x.n}`).join(" and ")}: Boss Man wrote ${passable.map((x) => `"${x.n} pass: ${lineOf(x.kind)}"`).join(", ")}. Not a fail.`, detail: { key: `watch-ended:${t.id}:${passable.map((x) => x.n).join(",")}`, criteria: passable.map((x) => x.n) }, at: now });
         ended++;
       }
-      if (readings.length) await wakeNeedsReading(db, deps, t, ref, readings.map((x) => x.n), failedAnswer, now);
+      if (readings.length) await wakeNeedsReading(db, deps, t, ref, readings.map((x) => x.n), failed, now);
     }
     // Close once nothing but open check tickets is left. Outside Watching a ticket with nothing tied is closed by its
     // assignee as before; in Watching (DR-080) Boss Man closes it once every after-merge criterion is reported.
@@ -359,19 +376,20 @@ export const WATCHED_CHECK_FAILED_REASON = "watched check failed";
  * "not reported": Boss Man records why and wakes the assignee to take the reading and report it, or the CEO when the
  * ticket is already done. Keyed so a later pass over the same ticket does not wake anyone again.
  */
-async function wakeNeedsReading(db: Db, deps: EventCheckDeps, t: typeof tickets.$inferSelect, ref: string, numbers: number[], failedAnswer: string | null, now: Date): Promise<void> {
+async function wakeNeedsReading(db: Db, deps: EventCheckDeps, t: typeof tickets.$inferSelect, ref: string, numbers: number[], failed: Map<number, string>, now: Date): Promise<void> {
   const key = `watch-needs-reading:${t.id}:${numbers.join(",")}`;
   const [told] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, "after_merge_check"), sql`${activity.detail}->>'key' = ${key}`)).limit(1);
   if (told) return;
   const which = numbers.length > 1 ? `criteria ${numbers.join(" and ")}` : `criterion ${numbers[0]}`;
-  const why = failedAnswer ? ` Your card's last answer said it did not work ("${failedAnswer}").` : "";
+  const failedNumbers = numbers.filter((n) => failed.has(n));
+  const why = failedNumbers.length ? ` The owner card covering ${failedNumbers.length > 1 ? "these criteria" : "this criterion"} said it did not work ("${[...new Set(failedNumbers.map((n) => failed.get(n)!))].join("; ")}").` : "";
   const line = `The watch on ${ref} ended with ${which} not reported.${why} Boss Man did not mark ${numbers.length > 1 ? "them" : "it"} as passed, because ${numbers.length > 1 ? "they need" : "it needs"} a real reading (a paste, a screenshot, a measured figure) rather than a fault that never came. Take the reading and report it: "${numbers[0]} pass: <what you saw>" or "${numbers[0]} fail: <why>".`;
-  await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `Watch ended on ${which}, which ${numbers.length > 1 ? "need" : "needs"} a real reading${failedAnswer ? " and whose owner card said it did not work" : ""}: left not reported, not a pass.`, detail: { key, criteria: numbers }, at: now });
+  await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `Watch ended on ${which}, which ${numbers.length > 1 ? "need" : "needs"} a real reading${failedNumbers.length ? " and whose owner card said it did not work" : ""}: left not reported, not a pass.`, detail: { key, criteria: numbers }, at: now });
   if (t.assigneeAgentId) {
     await deps.notify(t.assigneeAgentId, { ticketId: t.id, reason: WATCH_NEEDS_READING_REASON, priority: 2, note: line }).catch(() => null);
     return;
   }
-  const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, t.companyId), eq(agents.role, "ceo")));
+  const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, t.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
   if (ceo) await deps.notify(ceo.id, { ticketId: t.id, reason: WATCH_NEEDS_READING_REASON, priority: 2, note: `${ref} has no assignee. ${line}` }).catch(() => null);
 }
 

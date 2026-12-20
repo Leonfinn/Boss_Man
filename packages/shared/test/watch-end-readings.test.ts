@@ -30,7 +30,7 @@ describe("BOS-4269: needsOwnerReading", () => {
 
 describe("BOS-4269: failShapedOwnerAnswer", () => {
   it("reads a timeout, the same result or still wrong as no reading, and a real figure or pass as a reading", () => {
-    for (const t of ["tried twice, same result", "it timed out", "Boss Man took too long to answer", "still wrong", "still shows the old number", "not fixed", "didn't work", "the problem remains"]) expect(failShapedOwnerAnswer(t), t).toBe(true);
-    for (const t of ["It shows November at $12,340 and the audit's counts are 2, 0, 1", "Done, looks right now", "Pass"]) expect(failShapedOwnerAnswer(t), t).toBe(false);
+    for (const t of ["tried twice, same result", "it timed out", "Boss Man took too long to answer", "still wrong", "not fixed", "didn't work", "remains broken"]) expect(failShapedOwnerAnswer(t), t).toBe(true);
+    for (const t of ["It shows November at $12,340 and the audit's counts are 2, 0, 1", "Done, looks right now", "Pass", "no change", "unchanged", "still shows the old number", "not working", "the problem remains"]) expect(failShapedOwnerAnswer(t), t).toBe(false);
   });
 });

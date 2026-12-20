@@ -8,7 +8,7 @@ import { eq } from "drizzle-orm";
 import { failShapedOwnerAnswer, needsOwnerReading, readVerdicts } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, ticketMessages, tickets } from "../src/db/schema.js";
+import { activity, decisions, ticketMessages, tickets } from "../src/db/schema.js";
 import { WATCH_NEEDS_READING_REASON, watchEndSweeps } from "../src/services/event-check-end.js";
 
 const DAY = 86_400_000;
@@ -48,18 +48,24 @@ async function setup() {
     await endSweep(new Date(Date.now() + 2 * DAY));
   };
   const ownerAnswer = (ticketId: string, text: string) => db.insert(ticketMessages).values({ companyId: company.id, ticketId, author: "owner", text });
-  return { db, work: built.work, company, dev, row, ticket, merged, woken, endSweep, runOut, ownerAnswer };
+  // An answered owner card that covers the named criteria (0-based) and said the check did not work.
+  const ownerCardFailed = (ticketId: string, criterionIndexes: number[], answer: string, answerNote?: string) =>
+    db.insert(decisions).values({ companyId: company.id, kind: "question", question: "Does the live reading match?", options: ["Yes", "No"], recommendedOption: "Yes", status: "answered", answer, answeredAt: new Date(), context: { type: "question", ticketId, criterionIndexes, ...(answerNote ? { answerNote } : {}) } });
+  return { db, work: built.work, company, dev, row, ticket, merged, woken, endSweep, runOut, ownerAnswer, ownerCardFailed };
 }
 
 describe("BOS-4269: a watch end never passes a criterion that needs a reading", () => {
   it("leaves a positive-reading criterion not reported, keeps it in Watching, and wakes its assignee", async () => {
     const c = await setup();
-    const t = await c.merged();
+    const oldNoteAt = new Date(Date.now() - 10 * DAY);
+    const t = await c.merged({ stateNoteAt: oldNoteAt });
     await c.runOut();
     const after = await c.row(t.id);
     // No "pass" was written, so criterion 1 is still not reported.
     expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual([null]);
     expect(after.stateNote ?? "").not.toMatch(/\bpass\b/i);
+    // A reading-only watch end writes nothing to the ticket, so the note's age is untouched.
+    expect(after.stateNoteAt?.getTime()).toBe(oldNoteAt.getTime());
     // It does not close: the reading is still owed.
     expect(after.systemState).toBe("watching");
     expect(c.woken).toEqual([{ agentId: c.dev.id, reason: WATCH_NEEDS_READING_REASON, ticketId: t.id }]);
@@ -72,10 +78,34 @@ describe("BOS-4269: a watch end never passes a criterion that needs a reading", 
     const c = await setup();
     // A build with a negative watch would otherwise pass, but its card answer timed out, so it must not.
     const t = await c.merged({ acceptanceCriteria: [NEGATIVE] as never });
-    await c.ownerAnswer(t.id, "The owner answered your card on this ticket: tried twice, same result");
+    await c.ownerCardFailed(t.id, [0], "Tried twice", "same result");
     await c.runOut();
     const after = await c.row(t.id);
     expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual([null]);
+    expect(after.systemState).toBe("watching");
+    expect(c.woken.map((w) => w.reason)).toEqual([WATCH_NEEDS_READING_REASON]);
+  });
+
+  it("ignores an unrelated owner message saying \"no change\" for a negative-watch criterion", async () => {
+    const c = await setup();
+    const t = await c.merged({ acceptanceCriteria: [NEGATIVE] as never });
+    await c.ownerAnswer(t.id, "no change to the layout, carry on");
+    await c.runOut();
+    const after = await c.row(t.id);
+    expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual(["pass"]);
+    expect(after.systemState).toBe("done");
+    expect(c.woken).toHaveLength(0);
+  });
+
+  it("applies a fail-shaped card answer only to the criterion that card covers", async () => {
+    const c = await setup();
+    const criteria = [NEGATIVE, { text: "For 7 days live, no new stuck alerts appear", after: "merge" as const }];
+    const t = await c.merged({ acceptanceCriteria: criteria as never });
+    await c.ownerCardFailed(t.id, [0], "still wrong");
+    await c.runOut();
+    const after = await c.row(t.id);
+    // Criterion 1 (covered by the failed card) stays unreported; criterion 2 still passes as not observed.
+    expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual([null, "pass"]);
     expect(after.systemState).toBe("watching");
     expect(c.woken.map((w) => w.reason)).toEqual([WATCH_NEEDS_READING_REASON]);
   });
@@ -117,7 +147,7 @@ describe("BOS-4269: the wording the watch end reads", () => {
   });
 
   it("recognises the fail-shaped owner answers (timeout, same result, still wrong) and not a real pass", () => {
-    for (const t of ["tried twice, same result", "it timed out", "Boss Man took too long to answer", "still wrong", "still shows the old number", "not fixed", "didn't work"]) expect(failShapedOwnerAnswer(t)).toBe(true);
-    for (const t of ["It shows November at $12,340 and the audit's counts are 2, 0, 1", "Done, looks right now", "Pass"]) expect(failShapedOwnerAnswer(t)).toBe(false);
+    for (const t of ["tried twice, same result", "it timed out", "Boss Man took too long to answer", "still wrong", "not fixed", "didn't work"]) expect(failShapedOwnerAnswer(t)).toBe(true);
+    for (const t of ["It shows November at $12,340 and the audit's counts are 2, 0, 1", "Done, looks right now", "Pass", "no change to the layout", "still shows the settings page", "not working on the design"]) expect(failShapedOwnerAnswer(t)).toBe(false);
   });
 });

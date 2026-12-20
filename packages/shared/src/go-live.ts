@@ -190,9 +190,10 @@ export function needsOwnerReading(text: string): boolean {
 /**
  * BOS-4269: owner card answers that say the check did not work, so the criterion can never be written as a pass at watch
  * end even if the card has closed. A timeout ("took too long", "timed out"), "same result", "still wrong" and the like all
- * mean no reading was taken. Kept beside the watch helpers: event-check-end reads a ticket's posted owner answers with it.
+ * mean no reading was taken. Narrow on purpose: ordinary phrases like "no change", "still shows" or "not working" do not
+ * fail a criterion, and event-check-end applies this only to the criteria the answered card itself covers.
  */
-const FAIL_SHAPED_ANSWER = /\b(?:timed?\s*out|timeout|took too long|same (?:result|thing|error)|still (?:wrong|broken|failing|fails|shows|the same)|not (?:fixed|working|work)|didn'?t work|doesn'?t work|no change|unchanged|problem (?:remains|persists)|remains broken)\b/i;
+const FAIL_SHAPED_ANSWER = /\b(?:timed?\s*out|timeout|took too long|same (?:result|thing|error)|still (?:wrong|broken|failing|fails|the same)|not fixed|didn'?t work|doesn'?t work|remains broken)\b/i;
 export function failShapedOwnerAnswer(text: string): boolean {
   return FAIL_SHAPED_ANSWER.test(text);
 }
