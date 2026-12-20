@@ -1154,6 +1154,13 @@ export class SessionManager {
       } catch (err) {
         this.opts.log?.(`couldn't make the kept scratch for ticket ${cmd.workspace.ticketId}: ${String((err as Error)?.message ?? err)}`);
       }
+    } else if (!cmd.workspace && cmd.scratchId && typeof this.opts.workspaces?.openNoCheckoutScratch === "function") {
+      // BOS-4472: a run with no checkout (a no-repo ticket, or no ticket) had no BOSSMAN_SCRATCH at all, and the fence refuses /tmp.
+      try {
+        env.BOSSMAN_SCRATCH = this.opts.workspaces.openNoCheckoutScratch(cmd.scratchId);
+      } catch (err) {
+        this.opts.log?.(`couldn't make the kept scratch ${cmd.scratchId}: ${String((err as Error)?.message ?? err)}`);
+      }
     }
     // Which ticket this run is for, so a check script that can't write the scratch itself (a fenced run) leaves its log
     // in /tmp under a name the runner moves into the scratch at its next start (BOS-592).

@@ -252,6 +252,12 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     mode: z.enum(["plan"]).optional(),
     /** Git workspace (R38): the run works in the ticket's worktree instead of cwd. */
     workspace: z.object({ projectId: Uuid, ticketId: Uuid, repoUrl: z.string(), baseRef: z.string(), review: z.boolean().optional() }).optional(),
+    /**
+     * BOS-4472: the name of the kept scratch folder (BOSSMAN_SCRATCH) for a run that has no `workspace`: the ticket's id
+     * for a ticket in a project with no repo, the agent's id for a run with no ticket (CEO batch). A run with a
+     * workspace uses its ticket's id and ignores this; an older runner ignores it and sets no scratch, as before.
+     */
+    scratchId: Uuid.optional(),
     /** The company's extra MCP servers. Only the name of the secret travels, never its value; an older runner ignores this. */
     mcpServers: z
       .array(z.object({ name: z.string(), url: z.string(), transport: z.enum(["http", "sse"]), headerName: z.string(), headerValue: z.string(), secretEnv: z.string().nullable() }))

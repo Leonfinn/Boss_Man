@@ -569,6 +569,27 @@ describe("kept scratch per ticket (BOS-592)", () => {
     expect(existsSync(scratch)).toBe(false);
   });
 
+  it("keeps the scratch of a run with no checkout for the week after its last write, not the few hours of a released ticket (BOS-4472)", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "bm-ws-root-"));
+    const ws = new Workspaces(root);
+    const dir = ws.openNoCheckoutScratch(ids.a);
+    expect(dir).toBe(ws.scratchDir(ids.a));
+    writeFileSync(path.join(dir, "payload.bin"), "x");
+    // Opening it again (the next run) leaves what is there.
+    expect(new Workspaces(root).openNoCheckoutScratch(ids.a)).toBe(dir);
+    expect(readFileSync(path.join(dir, "payload.bin"), "utf8")).toBe("x");
+    // It has no checkout to release, so past the released limit it is still there...
+    const day = await ws.housekeeping(Date.now() + RELEASED_SCRATCH_KEEP_MS + 1000);
+    expect(day.removed).not.toContain(ids.a);
+    expect(existsSync(dir)).toBe(true);
+    // ...and only the week without a write clears it.
+    const week = await ws.housekeeping(Date.now() + SCRATCH_KEEP_MS + 1000);
+    expect(week.removed).toContain(ids.a);
+    expect(existsSync(dir)).toBe(false);
+    // The name has to be an id: nothing can make a folder outside the scratch root.
+    expect(() => ws.openNoCheckoutScratch("../../etc")).toThrow();
+  });
+
   it("only ever touches per-ticket folders of its own scratch, and counts them as used disk", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "bm-ws-root-"));
     const ws = new Workspaces(root);
