@@ -3,12 +3,12 @@ path: /boss-man-vs-paperclip
 title: "Boss Man vs Paperclip: self-hosted AI agent tools compared"
 seoTitle: "Boss Man vs Paperclip: self-hosted AI agent tools compared"
 navTitle: Boss Man vs Paperclip
-description: A dated side-by-side comparison of Boss Man and Paperclip, two open-source apps that run a team of AI agents. Where each is ahead, and who each suits.
+description: A dated side-by-side comparison of Boss Man and Paperclip, two free, self-hosted apps that run a team of AI agents. Where each is ahead, and who each suits.
 group: Questions
 order: 16
-lead: Boss Man and Paperclip are both open-source apps that run a team of AI agents from a board on your own machine. Paperclip is older, far bigger and works with more agent tools. Boss Man is newer and smaller, and is built around reviewing each task and asking before agents push, publish or delete.
+lead: Boss Man and Paperclip are both free apps that run a team of AI agents from a board on your own machine. Paperclip is older, far bigger and works with more agent tools. Boss Man is newer and smaller, and is built around reviewing each task and asking before agents push, publish or delete.
 ---
-This page is for you if you are choosing between the two, or already use Paperclip and are wondering whether to move. Both are open source, and many people will be well served by either. It is written by the Boss Man project, so check the linked Paperclip pages for yourself.
+This page is for you if you are choosing between the two, or already use Paperclip and are wondering whether to move. Both are free to run on your own machine, and many people will be well served by either. Paperclip is open source; Boss Man is source-available. It is written by the Boss Man project, so check the linked Paperclip pages for yourself.
 
 Boss Man was inspired by Paperclip. It is written from scratch, so it runs on its own and does not need Paperclip installed.
 
@@ -19,7 +19,7 @@ Boss Man was inspired by Paperclip. It is written from scratch, so it runs on it
 | | Paperclip | Boss Man |
 |---|---|---|
 | What it is | An app to manage AI agents for work, with an org chart, goals, tasks and budgets ([paperclip.ing](https://paperclip.ing/)) | A web app where AI agents plan, write and review work as tasks on a board, and ask you on a Decisions page ([FAQ](/faq#what-is-boss-man)) |
-| Licence | MIT ([GitHub](https://github.com/paperclipai/paperclip)) | Apache 2.0 |
+| Licence | MIT ([GitHub](https://github.com/paperclipai/paperclip)) | PolyForm Shield 1.0.0, source-available: free to use, including at work, but no competing product ([FAQ](/faq#can-i-use-boss-man-at-work-or-for-my-clients)) |
 | Age and community | Started March 2026. Over 119,000 GitHub stars ([GitHub](https://github.com/paperclipai/paperclip)) | Started October 2026. In beta, with few users so far |
 | Agent tools | Claude Code, Codex, Gemini CLI, Cursor, OpenCode, Pi, Hermes, Grok Build, Kimi Code and OpenClaw, plus any shell command or webhook ([adapters](https://docs.paperclip.ing/reference/adapters/overview/)) | Claude Code, Codex and OpenCode ([Agents and models](/guides/agents-and-models)) |
 | Where it runs | Your computer with Node.js 24 or newer, Docker, or a server ([local install](https://docs.paperclip.ing/reference/deploy/local-development/), [Docker](https://docs.paperclip.ing/reference/deploy/docker/)) | A 64-bit Linux machine with Docker. Mac and Windows are a preview, not yet proven ([Install Boss Man](/guides/install-boss-man#which-platforms-work)) |
