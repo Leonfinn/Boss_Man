@@ -144,7 +144,7 @@ const antigravity = new Antigravity({
   // server's label shows it without waiting for a runner restart.
   onInstalled: (version) => {
     void harnessVersions({ claudeAdapterVersion: claudePackAdapterVersion(), agyVersion: version })
-      .then((v) => connection.sendDirect({ type: "harness.versions", harnessVersions: v }))
+      .then((v) => connection.updateHarnessVersions(v))
       .catch((err) => log(`couldn't re-send the tool versions after installing agy: ${String((err as Error)?.message ?? err).slice(0, 200)}`));
   },
   log,

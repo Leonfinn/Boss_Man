@@ -85,6 +85,31 @@ describe("runner protocol (R31)", () => {
     conn.stop();
   });
 
+  it("keeps agy in the harness versions across a reconnect after it was installed (BOS-3995)", async () => {
+    const journal = new Journal(path.join(mkdtempSync(path.join(tmpdir(), "bm-runner-")), "j.jsonl"));
+    let welcomes = 0;
+    const conn = new RunnerConnection({
+      url: ctx.url,
+      token: ctx.reg.token,
+      journal,
+      runnerVersion: "test",
+      heartbeatMs: HEARTBEAT,
+      harnessVersions: { "claude-code": "2.1.316" },
+      onCommand: () => {},
+      onWelcome: () => welcomes++,
+    });
+    conn.start();
+    await waitFor(async () => welcomes >= 1, Boolean);
+    conn.updateHarnessVersions({ "claude-code": "2.1.316", agy: "1.5.23" });
+    await waitFor(() => ctx.built.serverStatus.status(ctx.companyId), (s) => !!s.runner?.harnessVersions?.agy);
+    // A server restart or socket drop re-sends hello: it must carry agy, not the startup snapshot.
+    conn.breakConnection();
+    await waitFor(async () => welcomes >= 2, Boolean);
+    const status = await waitFor(() => ctx.built.serverStatus.status(ctx.companyId), (s) => !!s.runner?.harnessVersions?.agy);
+    expect(status.runner?.harnessVersions).toEqual({ "claude-code": "2.1.316", agy: "1.5.23" });
+    conn.stop();
+  });
+
   it("stores the image commit from hello, and a later hello without one clears it (BOS-764)", async () => {
     const commit = "ABCDEF0123456789abcdef0123456789ABCDEF01";
     const journal = new Journal(path.join(mkdtempSync(path.join(tmpdir(), "bm-runner-")), "j.jsonl"));
