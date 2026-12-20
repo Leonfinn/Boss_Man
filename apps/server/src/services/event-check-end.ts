@@ -70,7 +70,7 @@ async function failedOwnerCardCriteria(db: Db, ticketId: string): Promise<Map<nu
     .select({ answer: decisions.answer, context: decisions.context })
     .from(decisions)
     .where(and(eq(decisions.status, "answered"), eq(decisions.kind, "question"), sql`${decisions.context}->>'type' = 'question'`, sql`${decisions.context}->>'ticketId' = ${ticketId}`));
-  const failed = new Map<number, string>();
+  const failed = new Map<number, string>(); // not state: a local of this one call
   for (const r of rows) {
     const ctx = r.context as { criterionIndexes?: unknown; answerNote?: unknown };
     if (!Array.isArray(ctx.criterionIndexes) || !ctx.criterionIndexes.length) continue;
