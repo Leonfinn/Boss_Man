@@ -409,6 +409,8 @@ export function schedulerService(
     if (hold?.scope === "queue") return `${hold.reason.replace(/\. It starts by itself.*$/, "")}, so it stays in Ready and starts by itself when the line is shorter. (Not started.)`;
     // BOS-1908: waiting behind the agent's own live run on another ticket, not at a limit: it starts by itself when that run ends.
     if (hold?.scope === "next_up") return `${hold.reason.replace(/^Waiting: /, "")} It stays in Ready and starts by itself then. (Not started.)`;
+    // BOS-4466: the work-in-hand limit holds it. Starting more is no help: landing what is in hand is.
+    if (hold?.scope === "in_hand") return `${hold.reason.replace(/^Waiting: /, "").replace(/; this starts when.*$/, "")}, so it stays in Ready and starts by itself when one is merged, done or cancelled. (Not started.) Spend this run on landing work already in hand.`;
     const oldest = await oldestMovableInProgress(db, t.agentId);
     if (!oldest) return `a WIP limit holds it in Ready, and it starts when there is room. (Not started.)`;
     const [o] = await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, oldest));

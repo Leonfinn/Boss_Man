@@ -175,7 +175,7 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
 
   if (changed) {
     const until = (target === "blocked" || target === "backlog") && updated.blockedUntil && opts.blockedUntil ? ` (until ${updated.blockedUntil.toISOString().slice(0, 16).replace("T", " ")} UTC${updated.blockedUntilReason ? `: ${updated.blockedUntilReason}` : ""})` : "";
-    await record(db, { companyId: t.companyId, agentId: opts.by ?? undefined, ticketId: t.id, kind: "state", summary: `${t.systemState} -> ${target}${opts.note?.trim() ? `: ${opts.note.trim()}` : ""}${until}${urgentOver ? " (urgent: started over the WIP limit)" : ""}`, at });
+    await record(db, { companyId: t.companyId, agentId: opts.by ?? undefined, ticketId: t.id, kind: "state", summary: `${t.systemState} -> ${target}${opts.note?.trim() ? `: ${opts.note.trim()}` : ""}${until}${urgentOver ? " (kept place: started over the usual work limit)" : ""}`, at });
     // Out of review without a merge (sent back, cancelled, closed by hand) ends its pass through the merge line (BOS-769).
     // A merge records "merged" first, and an unapproved ticket was never in the line, so lineEvent writes nothing for either.
     if (t.systemState === "review") await lineEvent(db, t, { event: "left", to: target }, at);

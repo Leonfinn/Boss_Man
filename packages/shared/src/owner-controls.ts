@@ -422,12 +422,13 @@ export const OWNER_FIELDS = {
     // Settings → Server and runner → Agents at once (BOS-1029).
     // Settings → Server and runner → This server → Network guard → Extra addresses for a company (BOS-3267).
     "Company", "Address and port", "Note (optional)", "This is a real device on my network, not part of Boss Man",
+    "Work in hand per agent",
+    "Work in hand, whole company",
     "Tickets in progress per agent (leave empty for no limit)",
     "Tickets in progress, whole company (leave empty for no limit)",
     // Settings → Server and runner → Main's CI (BOS-1072).
     "Watch main's CI and open tickets for failures",
-    // Settings → Server and runner → Tickets in progress: the start hold (BOS-1489).
-    "Hold new starts while this many merges are waiting (leave empty for off)",
+    // Settings → Server and runner → Work in hand and in progress: the start hold (BOS-1489; the merges-waiting field went with BOS-4466).
     "Hold new starts while this many quick checks are queued (leave empty for off)",
     "Hold new starts when this many need you (leave empty for off)",
     // Settings → Checks: how many checks run at once (BOS-798; the choice of who runs them went with BOS-1503).
@@ -534,7 +535,7 @@ export const OWNER_SECTIONS = {
   Watchdog: ["Watchdog"],
   Permissions: ["Permission rules", "Advice on permission cards", "Second opinion", "Second opinion from a model (optional)", "Agent fence", "Setting up a host", "Try a command"],
   Updates: ["Updates", "Other actions", "Now running", "Recent updates", "Stop all work", "Server health", "What the host said"],
-  "Limits and checks": ["Agents at once", "Tickets in progress", "Checks", "Check workers"],
+  "Limits and checks": ["Agents at once", "Work in hand and in progress", "Checks", "Check workers"],
   Runner: ["Runner", "Add-ons", "Workspace disk"],
   Email: ["Outgoing email", "Main's CI"],
   "This server": ["Server", "Company that looks after this server", "This host", "Facts only you can give", "Network guard", "Allowed automatically", "Extra lines from your .env", "Extra addresses for a company"],

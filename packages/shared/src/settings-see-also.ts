@@ -59,7 +59,7 @@ export const SETTINGS_SUBJECTS = [
     subject: "Capacity",
     places: [
       { page: "limits", section: "run-limits-h", sectionLabel: "Agents at once" },
-      { page: "limits", section: "wip-limits-h", sectionLabel: "Tickets in progress" },
+      { page: "limits", section: "wip-limits-h", sectionLabel: "Work in hand and in progress" },
       { route: "agents", label: "Agents" },
       { route: "board", label: "Board" },
     ],

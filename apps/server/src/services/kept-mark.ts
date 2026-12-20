@@ -1,0 +1,23 @@
+// BOS-4466: who marked a ticket urgent or as fixing a live fault, for the work-in-hand limit's kept places.
+// Only the owner's mark and the CEO's mark may take a kept place (`hasKeptMark` in agent-wip.ts reads `tickets.kept_mark_by`). An
+// agent's own mark, a manager's mark and a reviewer's mark do not. The columns are written here and nowhere else, by the
+// owner's routes (`{ owner: true }`) and by the CEO's tools (`{ agentId }` of a CEO). A write of the mark that does not stamp
+// `kept_mark_at` loses the kept mark in the database itself (trigger `tickets_first_start`), so a writer that forgets this
+// helper fails closed: the ticket just waits in line like any other.
+import { eq } from "drizzle-orm";
+import type { Db } from "../db/client.js";
+import { agents, tickets } from "../db/schema.js";
+
+export type KeptMarkBy = "owner" | "ceo" | "system";
+
+/**
+ * The columns to write with an urgent or live-fix mark, or `{}` when this writer's mark takes no kept place. `system` is Boss Man's
+ * own urgent ticket with no agent behind it (main's CI red, a leaked secret, a failed update's diagnosis): those must not wait in line.
+ */
+export async function keptMarkColumns(db: Db, who: { owner?: boolean; system?: boolean; agentId?: string | null }, at: Date): Promise<Pick<typeof tickets.$inferInsert, "keptMarkBy" | "keptMarkAt">> {
+  if (who.owner && !who.agentId) return { keptMarkBy: "owner", keptMarkAt: at };
+  if (who.system && !who.agentId) return { keptMarkBy: "system", keptMarkAt: at };
+  if (!who.agentId) return {};
+  const [a] = await db.select({ role: agents.role }).from(agents).where(eq(agents.id, who.agentId));
+  return a?.role === "ceo" ? { keptMarkBy: "ceo", keptMarkAt: at } : {};
+}

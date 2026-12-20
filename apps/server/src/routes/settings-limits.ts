@@ -9,7 +9,7 @@ import { RISK_TIERS, SENIOR_DEV, riskSummary } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { stagingReachable } from "../mcp-common.js";
 import { agents, companies, runners as runnersTable, settings } from "../db/schema.js";
-import { DEFAULT_AGENT_WIP_LIMIT, readWipLimits } from "../services/agent-wip.js";
+import { DEFAULT_AGENT_WIP_LIMIT, DEFAULT_IN_HAND_LIMITS, readInHandLimits, readWipLimits, WORK_IN_HAND_KEY } from "../services/agent-wip.js";
 import { checkQueue, DEFAULT_CHECK_SLOTS, MACHINE_TAKES, MAX_CHECK_SLOTS } from "../services/check-queue.js";
 import { DEFAULT_BACKGROUND_LANE_AGE_MINUTES, MAX_BACKGROUND_LANE_AGE_MINUTES } from "../services/check-gate.js";
 import { agentsAtOnce, CHECK_MEMORY_CEILING_BYTES, checksRunHere, limitReason, memoryLine, readCompanyNeeds, readRunnerAgents, runnerOff } from "../services/check-limit.js";
@@ -136,8 +136,32 @@ export function settingsLimitsRoutes(
   owner.get("/api/wip-limits", async () => ({ ...(await readWipLimits(db)), defaultAgent: DEFAULT_AGENT_WIP_LIMIT }));
   owner.put("/api/wip-limits", async (req) => {
     const value = z.object({ agent: z.number().int().min(1).max(50).nullable(), company: z.number().int().min(1).max(1000).nullable() }).parse(req.body);
+    const before = await readWipLimits(db);
     await db.insert(settings).values({ key: "wip_limits", value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+    // BOS-4466: each change of a limit leaves a line on every company's history.
+    const word = (n: number | null) => (n == null ? "no limit" : String(n));
+    const changed = (["agent", "company"] as const).filter((k) => before[k] !== value[k]).map((k) => `${k === "agent" ? "in progress per agent" : "in progress per company"} ${word(before[k])} -> ${word(value[k])}`);
+    if (changed.length) for (const c of await db.select({ id: companies.id }).from(companies)) await record(db, { companyId: c.id, kind: "settings", summary: `Owner changed the limits on tickets in progress: ${changed.join(", ")}`, detail: { before, after: value } });
     return { ...value, defaultAgent: DEFAULT_AGENT_WIP_LIMIT };
+  });
+  // BOS-4466: the limit on work in hand (first start to merge, whatever the column): per agent, per company, and how many of the
+  // company's places are kept. Owner only: no agent tool or route writes this setting (a test lists every writer of the key), and
+  // each change leaves a line on every company's history. There is no "no limit": the limit is the point.
+  const inHandView = async () => ({ ...(await readInHandLimits(db)), defaults: DEFAULT_IN_HAND_LIMITS, inProgressPerAgent: (await readWipLimits(db)).agent });
+  owner.get("/api/work-in-hand-limits", async () => inHandView());
+  owner.put("/api/work-in-hand-limits", async (req) => {
+    const value = z
+      .object({ agent: z.number().int().min(1).max(50), company: z.number().int().min(1).max(1000), kept: z.number().int().min(0).max(100) })
+      .strict()
+      .parse(req.body);
+    if (value.kept > value.company) throw Object.assign(new Error("The kept places can't be more than the company's limit."), { statusCode: 400 });
+    const inProgress = (await readWipLimits(db)).agent;
+    if (inProgress != null && value.agent < inProgress) throw Object.assign(new Error(`The limit per agent can't be below the ${inProgress} tickets an agent may have in progress.`), { statusCode: 400 });
+    const before = await readInHandLimits(db);
+    await db.insert(settings).values({ key: WORK_IN_HAND_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+    const changed = (["agent", "company", "kept"] as const).filter((k) => before[k] !== value[k]).map((k) => `${k === "kept" ? "kept places" : k === "agent" ? "per agent" : "company"} ${before[k]} -> ${value[k]}`);
+    if (changed.length) for (const c of await db.select({ id: companies.id }).from(companies)) await record(db, { companyId: c.id, kind: "settings", summary: `Owner changed the limits on work in hand: ${changed.join(", ")}`, detail: { before, after: value } });
+    return inHandView();
   });
   // BOS-798: Settings → Server and runner → Limits and checks. The owner's switch for the server-owned check queue (DR-003) and its slots.
   // Owner only: no agent tool or route writes these settings.

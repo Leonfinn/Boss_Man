@@ -598,6 +598,20 @@ export const tickets = pgTable(
     lastPostAt: timestamp("last_post_at", { withTimezone: true }),
     /** When an owner action made the state note possibly out of date (BOS-123). */
     stateNoteStaleAt: timestamp("state_note_stale_at", { withTimezone: true }),
+    /**
+     * BOS-4466: when the ticket was first started (it first reached In progress, or went straight to Review). Set by a database
+     * trigger on every write path, never by the caller, and cleared when the ticket is done (so a reopened one starts again). A
+     * ticket with this set and not merged or done is "work in hand", whatever column it sits in: the one count the start limits read.
+     */
+    firstStartedAt: timestamp("first_started_at", { withTimezone: true }),
+    /**
+     * BOS-4466: who marked this ticket urgent or as fixing a live fault, when that mark may take one of the kept places past the
+     * work-in-hand limit: "owner" or "ceo". Null for an agent's own mark (or none). A trigger clears it when the mark changes
+     * in a write that did not stamp `keptMarkAt`, so a writer that forgets it fails closed. Written only by `services/kept-mark.ts`.
+     */
+    keptMarkBy: text("kept_mark_by"),
+    /** BOS-4466: when the owner or CEO made the mark `keptMarkBy` names; every such write stamps it (the trigger reads it). */
+    keptMarkAt: timestamp("kept_mark_at", { withTimezone: true }),
     /** When the agent's WIP limit first held this ticket in Ready (BOS-1180). A field, not note text, so a state note can't erase it; cleared when the ticket leaves Ready. */
     wipHeldAt: timestamp("wip_held_at", { withTimezone: true }),
     /**
@@ -638,6 +652,8 @@ export const tickets = pgTable(
     // Read on every scheduler pass (watchDue and monitorDue, every 5 s). BOS-407.
     index("tickets_watcher").on(t.watcherAgentId).where(sql`${t.watcherAgentId} is not null`),
     index("tickets_monitor_at").on(t.monitorAt).where(sql`${t.monitorAt} is not null`),
+    // BOS-4466: the work-in-hand count reads this on every start.
+    index("tickets_in_hand").on(t.companyId, t.assigneeAgentId).where(sql`${t.firstStartedAt} is not null and ${t.mergedAt} is null and ${t.systemState} <> 'done'`),
   ],
 );
 
