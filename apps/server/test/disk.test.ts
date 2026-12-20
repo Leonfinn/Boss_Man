@@ -201,7 +201,12 @@ describe("workspace clean-up and disk caps (R54)", () => {
     const failCard = rows.find((r) => r.dedupeKey?.startsWith("opencode-prune-fail:"));
     expect(capCard?.question).toContain("Busy Developer (12.5 GB, 300 sessions, oldest 4.0 days old)");
     expect(capCard?.question).toContain("14.0 GB across 2 databases in all");
+    expect(capCard?.question).toContain("Settings → Server and runner → Updates → Server health");
+    expect(capCard?.question).toContain("Settings → Server and runner → Runner");
+    expect(capCard?.question).not.toContain("clean-up failures");
     expect(failCard?.question).toContain("Busy Developer (2 passes in a row: database is locked)");
+    expect(failCard?.question).toContain("Settings → Server and runner → Updates → Server health");
+    expect(failCard?.question).toContain("Settings → Server and runner → Runner");
 
     // server_status exposes the newest per-database OpenCode readings under runner.opencodeDatabases.
     const status = await c.serverStatus.status(c.company.id);

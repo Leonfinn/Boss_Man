@@ -613,4 +613,98 @@ describe("OpenCode session prune (BOS-616)", () => {
     expect(snap[1]).toMatchObject({ agentId, consecutiveFailures: 0 });
     expect(snap[1]!.lastFailure).toBeUndefined();
   });
+
+  it("keeps vacuumBlocked sticky across multi-batch cap deletes so whileOpencodeIdle is not retried every odd batch (BOS-4049)", async () => {
+    const { root, bin, stateDir } = setup();
+    const main = dataHome(root, "main", { ses_1: 2.5, ses_2: 2.0, ses_3: 1.5, ses_4: 1.0, ses_5: 0.5 });
+    const file = path.join(main, "opencode", "opencode.db");
+    const db = new DatabaseSync(file);
+    db.exec("create table payload (session_id text, body text)");
+    const ins = db.prepare("insert into payload (session_id, body) values (?, ?)");
+    for (const id of ["ses_1", "ses_2", "ses_3", "ses_4", "ses_5"]) ins.run(id, "q".repeat(120_000));
+    db.close();
+    fakeControl(main, { deleteFromSqlite: true });
+
+    let idleCalls = 0;
+    const logs: string[] = [];
+    // batch: 1 forces 3 cap-delete batches (~600 KB -> ~240 KB live under 300 KB cap).
+    // VACUUM is blocked on the initial reclaim; subsequent batches must not retry whileOpencodeIdle.
+    const r = await pruneOpencodeSessions({
+      keepDays: 3,
+      batch: 1,
+      maxCapBatches: 5,
+      maxDbBytes: 300_000,
+      dataHomes: [main],
+      stateDir,
+      whileOpencodeIdle: async () => {
+        idleCalls++;
+        return null;
+      },
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+      log: (m: string) => logs.push(m),
+    });
+    expect(r).toMatchObject({ databases: 1, deleted: 3, failed: 0, converted: 0, vacuumBlocked: 1 });
+    expect(idleCalls).toBe(1);
+    expect(logs.filter((l) => l.includes("deferred because an OpenCode run is live"))).toHaveLength(1);
+    expect(left(main)).toEqual(["ses_4", "ses_5"]);
+  });
+
+  it("vacuumRetryOnly retries blocked VACUUM without running OpenCode deletes or incrementing failureCounts (BOS-4049)", async () => {
+    const { root, bin, stateDir } = setup();
+    const main = dataHome(root, "main", { ses_old: 10 });
+    const failingHome = dataHome(root, "failing", { ses_f: 10 });
+    fakeControl(failingHome, { listFail: true });
+    const failures: OpencodePruneFailureState = new Map();
+
+    // Regular hourly pass: failingHome records 1 failure; main's VACUUM is blocked.
+    const r1 = await pruneOpencodeSessions({
+      keepDays: 3,
+      dataHomes: [main, failingHome],
+      stateDir,
+      whileOpencodeIdle: async () => null,
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+      failureCounts: failures,
+    });
+    expect(r1).toMatchObject({ databases: 2, deleted: 1, failed: 1, converted: 0, vacuumBlocked: 1 });
+    expect(failures.size).toBe(1);
+    expect([...failures.values()][0]!.count).toBe(1);
+
+    // 5-minute VACUUM retry pass while still blocked: must NOT delete sessions or increment failureCounts.
+    const retryDelays: number[] = [];
+    const r2 = await pruneOpencodeSessions({
+      keepDays: 3,
+      dataHomes: [main, failingHome],
+      stateDir,
+      whileOpencodeIdle: async () => null,
+      scheduleVacuumRetry: (ms) => retryDelays.push(ms),
+      vacuumRetryOnly: true,
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+      failureCounts: failures,
+    });
+    expect(r2).toMatchObject({ databases: 2, deleted: 0, failed: 0, converted: 0, vacuumBlocked: 2 });
+    expect(retryDelays).toHaveLength(1);
+    expect([...failures.values()][0]!.count).toBe(1);
+    expect(left(failingHome)).toEqual(["ses_f"]);
+
+    // 5-minute VACUUM retry pass once idle: converts databases without touching failureCounts or running deletes.
+    const r3 = await pruneOpencodeSessions({
+      keepDays: 3,
+      dataHomes: [main, failingHome],
+      stateDir,
+      whileOpencodeIdle: (fn) => fn(),
+      vacuumRetryOnly: true,
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+      failureCounts: failures,
+    });
+    expect(r3).toMatchObject({ databases: 2, deleted: 0, failed: 0, converted: 2, vacuumBlocked: 0 });
+    expect([...failures.values()][0]!.count).toBe(1);
+  });
 });

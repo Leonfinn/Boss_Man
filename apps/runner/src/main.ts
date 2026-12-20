@@ -281,11 +281,11 @@ const scheduleOpencodeVacuumRetry = (delayMs: number) => {
   if (vacuumRetryTimer) return;
   vacuumRetryTimer = setTimeout(() => {
     vacuumRetryTimer = null;
-    void pruneOpencode();
+    void pruneOpencode(true);
   }, delayMs);
   vacuumRetryTimer.unref();
 };
-const pruneOpencode = async () => {
+const pruneOpencode = async (vacuumRetryOnly = false) => {
   if (pruning) return;
   pruning = true;
   if (vacuumRetryTimer) {
@@ -295,6 +295,7 @@ const pruneOpencode = async () => {
   try {
     const agentsRoot = path.join(dataDir, "agents");
     const dataHomes = opencodeDataHomes(env, agentsRoot);
+    let convertedOrReclaimed = false;
     if (opencodeKeepDays > 0 || opencodeMaxDbBytes > 0) {
       const r = await pruneOpencodeSessions({
         keepDays: opencodeKeepDays,
@@ -308,13 +309,17 @@ const pruneOpencode = async () => {
         onVacuumCut: (cut) => connection.emit({ type: "runner.opencode_vacuum_cut", heldSeconds: Math.round(cut.heldMs / 1000), bytes: cut.bytes, agentHome: cut.agentHome }),
         failureCounts: opencodeFailures,
         scheduleVacuumRetry: scheduleOpencodeVacuumRetry,
+        vacuumRetryOnly,
         log,
       });
-      if (r.deleted || r.failed || r.reclaimedBytes > 0)
-        log(`OpenCode session prune (keep ${opencodeKeepDays}d, cap ${Math.round(opencodeMaxDbBytes / 1024 ** 3)} GB): ${r.deleted} deleted, ${r.failed} failed, ${Math.round(r.reclaimedBytes / 1024 ** 2)} MB given back`);
+      convertedOrReclaimed = r.converted > 0 || r.reclaimedBytes > 0;
+      if (r.deleted || r.failed || r.reclaimedBytes > 0 || r.converted > 0)
+        log(`OpenCode session prune${vacuumRetryOnly ? " (VACUUM retry)" : ""} (keep ${opencodeKeepDays}d, cap ${Math.round(opencodeMaxDbBytes / 1024 ** 3)} GB): ${r.deleted} deleted, ${r.failed} failed, ${Math.round(r.reclaimedBytes / 1024 ** 2)} MB given back`);
     }
-    lastOpencodeDatabases = await inspectOpencodeDatabases({ dataHomes, agentsRoot, failureCounts: opencodeFailures });
-    if (lastDiskReport) connection.emit({ type: "runner.disk", ...withFreeSpace(lastDiskReport) });
+    if (!vacuumRetryOnly || convertedOrReclaimed) {
+      lastOpencodeDatabases = await inspectOpencodeDatabases({ dataHomes, agentsRoot, failureCounts: opencodeFailures });
+      if (lastDiskReport) connection.emit({ type: "runner.disk", ...withFreeSpace(lastDiskReport) });
+    }
   } catch (err) {
     log(`OpenCode session prune failed: ${(err as Error).message}`);
   } finally {

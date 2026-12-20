@@ -85,6 +85,8 @@ export interface OpencodePruneOptions {
   vacuumRetryDelayMs?: number;
   /** Called once at the end of a pass when at least one database's VACUUM was deferred by a live OpenCode run. */
   scheduleVacuumRetry?: (delayMs: number) => void;
+  /** When true, only retry blocked one-off VACUUM conversions without running OpenCode deletes or updating failureCounts (BOS-4049). */
+  vacuumRetryOnly?: boolean;
 }
 
 export interface VacuumCut {
@@ -494,18 +496,21 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
   // OpenCode looks for project config and plugins from its cwd upwards: run it from a folder only the runner writes to.
   const cwd = path.join(opts.stateDir, "cwd");
   mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-  mkdirSync(cwd, { recursive: true, mode: 0o700 });
-  expireBackups(backupDir, opts.backupKeepDays ?? DEFAULT_BACKUP_KEEP_DAYS, now, log);
-  // Closed once per pass (it is safe to repeat). Starting OpenCode unprepared is the outage, so a failure ends the pass.
+  const retryOnly = opts.vacuumRetryOnly === true;
   const configHome = path.join(opts.stateDir, "config");
-  try {
-    mkdirSync(configHome, { recursive: true, mode: 0o700 });
-    const closed = prepareOpencodeConfigHome(configHome);
-    if (!closed.closed) log("OpenCode session prune: OpenCode's config folder could not be made read-only (the runner runs as root): its start may install its plugin and use 3 GB or more.");
-  } catch (err) {
-    log(`OpenCode session prune: nothing is deleted this pass: OpenCode's config folder couldn't be closed against its first-start install: ${String((err as Error)?.message ?? err).slice(0, 300)}`);
-    result.failed++;
-    return result;
+  if (!retryOnly) {
+    mkdirSync(cwd, { recursive: true, mode: 0o700 });
+    expireBackups(backupDir, opts.backupKeepDays ?? DEFAULT_BACKUP_KEEP_DAYS, now, log);
+    // Closed once per pass (it is safe to repeat). Starting OpenCode unprepared is the outage, so a failure ends the pass.
+    try {
+      mkdirSync(configHome, { recursive: true, mode: 0o700 });
+      const closed = prepareOpencodeConfigHome(configHome);
+      if (!closed.closed) log("OpenCode session prune: OpenCode's config folder could not be made read-only (the runner runs as root): its start may install its plugin and use 3 GB or more.");
+    } catch (err) {
+      log(`OpenCode session prune: nothing is deleted this pass: OpenCode's config folder couldn't be closed against its first-start install: ${String((err as Error)?.message ?? err).slice(0, 300)}`);
+      result.failed++;
+      return result;
+    }
   }
 
   const seenKeys = new Set<string>();
@@ -533,9 +538,17 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
       if (!dbFailureReason) dbFailureReason = sanitizeFailureReason(reason);
     };
     if ("refused" in db) {
-      log(`OpenCode session prune: skipping ${dataHome}: ${db.refused}`);
-      failDb("database path is not a regular file or real folder");
-      recordOutcome(key, dbFailed, dbFailureReason);
+      if (!retryOnly) {
+        log(`OpenCode session prune: skipping ${dataHome}: ${db.refused}`);
+        failDb("database path is not a regular file or real folder");
+        recordOutcome(key, dbFailed, dbFailureReason);
+      }
+      continue;
+    }
+    const agentHome = !!opts.agentsRoot && !path.relative(opts.agentsRoot, dataHome).startsWith("..");
+    const cutPath = path.join(backupDir, `${key}.vacuum-cut`);
+    if (retryOnly) {
+      await reclaim(db.file, cutPath, agentHome, opts, now, result, log, failDb, true);
       continue;
     }
     const env = opencodeEnvFor(opts.env ?? process.env, dataHome, configHome);
@@ -599,8 +612,6 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
         }
       }
     }
-    const agentHome = !!opts.agentsRoot && !path.relative(opts.agentsRoot, dataHome).startsWith("..");
-    const cutPath = path.join(backupDir, `${key}.vacuum-cut`);
     const reclaimState = await reclaim(db.file, cutPath, agentHome, opts, now, result, log, failDb, true);
 
     // BOS-4049: per-database size cap. Compare live data (page_count - freelist_count) against maxDbBytes so
@@ -612,6 +623,7 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
       const capStarted = Date.now();
       let capDeleted = 0;
       let state = reclaimState;
+      let vacuumBlocked = reclaimState.vacuumBlocked;
       for (let pass = 0; pass < maxCapBatches && state.liveBytes > maxDbBytes; pass++) {
         if (pass > 0 && Date.now() - capStarted >= maxCapMs) break;
         const capIds = await listSessions(`select id from session order by time_updated limit ${batch + active.size}`);
@@ -620,9 +632,10 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
         const capRes = await deleteBatch(capIds);
         if (capRes.backupFailed || capRes.deleted === 0) break;
         capDeleted += capRes.deleted;
-        const nextState = await reclaim(db.file, cutPath, agentHome, opts, now, result, log, failDb, !state.vacuumBlocked);
+        const nextState = await reclaim(db.file, cutPath, agentHome, opts, now, result, log, failDb, !vacuumBlocked);
         if (!nextState) break;
         state = nextState;
+        if (nextState.vacuumBlocked) vacuumBlocked = true;
         if (dbFailed) break;
       }
       if (capDeleted > 0) {
@@ -633,7 +646,7 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
     }
     recordOutcome(key, dbFailed, dbFailureReason);
   }
-  if (opts.failureCounts) {
+  if (!retryOnly && opts.failureCounts) {
     for (const k of [...opts.failureCounts.keys()]) {
       if (!seenKeys.has(k)) opts.failureCounts.delete(k);
     }
