@@ -1,5 +1,5 @@
 {
-  "id": "3400ae85-73b6-4c4b-ab5e-11cd71d6c408",
+  "id": "3b0ee580-a318-48bc-886b-bf150f1ad379",
   "prevId": "4e3c1027-9d27-4cd0-a56f-635fc61d587d",
   "version": "7",
   "dialect": "postgresql",
@@ -10115,6 +10115,27 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "runner_events_type_time": {
+          "name": "runner_events_type_time",
+          "columns": [
+            {
+              "expression": "type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "occurred_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -10432,13 +10453,6 @@
           "type": "text",
           "primaryKey": false,
           "notNull": false
-        },
-        "stepped_down": {
-          "name": "stepped_down",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
         },
         "started_at": {
           "name": "started_at",

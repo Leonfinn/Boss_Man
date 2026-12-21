@@ -1,0 +1,60 @@
+---
+path: /known-issues
+title: Known issues
+seoTitle: Known issues in Boss Man: beta limits
+description: What still does not work as you might expect in Boss Man's beta, who each known issue affects, and what you can do about it.
+group: Questions
+order: 20
+checked: 2026-12-19
+lead: The problems we know about in Boss Man's beta, and what you can do about each one.
+---
+
+Checked against Boss Man's code on 19 December 2026. Boss Man is in beta and changes often. If you meet a problem that is not listed here, [tell us on GitHub](@repo/issues).
+
+## Only one person can log in
+
+**What you see:** setting up Boss Man creates one owner login. There is no way to add a second person who can sign in.
+
+**Who it affects:** anyone who wants more than one person to use the same Boss Man.
+
+**What to do:** there is no way round this in the app yet. See [Can several people log in?](/faq#can-several-people-log-in) in the FAQ.
+
+## The server and the database have no memory limit unless you set one
+
+**What you see:** if the machine runs short of memory, everything on it slows down, and Boss Man may restart.
+
+**What Boss Man already does:** each runner has its own memory limit, and runners are the first thing stopped if the machine runs out, never the server or the database. An agent run that uses too much memory is stopped on its own, and its work is picked up again on the next run.
+
+**Who it affects:** anyone running Boss Man on a machine with little spare memory, or next to other programs.
+
+**What to do:**
+
+1. Check your machine against [What machine do I need](/guides/install-boss-man#what-machine-do-i-need).
+2. To cap the server and the database as well, set `BOSSMAN_SERVER_MEMORY` and `BOSSMAN_DB_MEMORY` in your `.env`. Measure how much your server uses before you choose a number. The settings are explained in [Memory limits](@repo/blob/main/docs/29-tune-and-troubleshoot.md#memory-limits).
+
+## Build-from-source installs: runner changes wait for a runner update
+
+**What you see:** after an update that changes the runner, agents keep working on the old runner until the runners are updated.
+
+**Who it affects:** build-from-source installs only. On an image install, the runners update with the release.
+
+**What to do:**
+
+- With the host deployer, choose **Deploy, then update runners after the trial** on the Deploy card. Boss Man does both, in order.
+- Otherwise, open **Settings → Server and runner → Updates** and choose **Build and update runners**.
+- Do this about once a week as well, for new Claude Code releases.
+
+See [How updates work](/guides/how-updates-work).
+
+## Agents cannot reach other machines on your home network until you open them
+
+**What you see:** an agent's request to a machine on your home network, such as a NAS, a router or Home Assistant, fails. The network guard refused it.
+
+**Why:** this is on purpose. The network guard keeps agents off your home network. Boss Man opens your git host, the tool servers you added and Penpot by itself. Every other address on your network stays closed until you open it.
+
+**What to do:**
+
+1. Open **Settings → Server and runner → This server** and find **Extra addresses for a company**.
+2. Choose the **Company**, type the **Address and port** (for example `192.168.1.20:8443`) and choose **Add address**.
+
+You do not need to edit `.env` or update the runners. The address is open to that company's runners only. See [The runner](/guides/the-runner).

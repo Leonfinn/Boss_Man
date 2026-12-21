@@ -3,6 +3,8 @@ import { AddToShortcuts } from "../pinned-pages";
 import type { Company } from "../api";
 import { NoCompany } from "../components/NoCompany";
 import { CompanyReviews } from "../components/ReviewPolicy";
+import { SeeAlso } from "../components/SeeAlso";
+import { hashQuery } from "../hooks";
 
 import { Section, useAction } from "./settings/shared";
 import { PurposeSetting } from "./settings/Purpose";
@@ -227,6 +229,11 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
   const found = findSettings(query);
   // A click on a matching jump entry opens its page; once the page has drawn, scroll to the section.
   const pendingJump = useRef<string | null>(null);
+  // A "See also" link (BOS-3725) carries the section in `?at=`: open that page and scroll to the section on arrival.
+  useEffect(() => {
+    const at = hashQuery().get("at");
+    if (at && current && !pendingJump.current) pendingJump.current = at;
+  }, [current]);
   useEffect(() => {
     const id = pendingJump.current;
     if (!id || !current) return;
@@ -490,6 +497,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
       <div className="set-layout">
         {menu}
         <div className="set-page">
+          <SeeAlso page={current.id} companyId={company?.id} labelOf={(id) => settingsEntry(id)?.label ?? id} />
           {current.jump && <JumpLinks items={current.jump} />}
           <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>{panels[current.id]}</div>
         </div>
