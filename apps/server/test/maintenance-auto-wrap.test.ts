@@ -14,7 +14,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, checkJobs, projects, runners, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import { AUTO_WRAP_EVERY_MS, getHold, WRAP_UP_ASKED, WRAP_UP_AUTO, WRAPUP_HOLD_REASON } from "../src/services/maintenance.js";
-import { AUTO_WRAPUP_QUEUED_GRACE_MIN, AUTO_WRAPUP_TELL_LEAD_MIN } from "../src/services/update-waits.js";
+import { activeWaits, AUTO_WRAPUP_QUEUED_GRACE_MIN, AUTO_WRAPUP_TELL_LEAD_MIN } from "../src/services/update-waits.js";
 
 const MIN = 60_000;
 const KEY = "k".repeat(43);
@@ -360,6 +360,11 @@ describe("Boss Man's own wrap-up for a runner update queued behind a trial (BOS-
     const h = await getHold(c.db);
     expect(h).toMatchObject({ kind: "wrapup", forUpdate: "runner", auto: { startsAt: trialEnd.toISOString(), tellAt: new Date(trialEnd.getTime() - AUTO_WRAPUP_TELL_LEAD_MIN * MIN).toISOString() } });
     expect(h!.ownerPressedAt).toBeUndefined();
+    // BOS-4476: after the hand-over the wait is for the runner update and ends from the update chain (trial end plus the
+    // queued grace), not 60 minutes after the owner's press.
+    const wrap = (await activeWaits(c.db)).find((w) => w.kind === "wrapup")!;
+    expect(wrap).toMatchObject({ forUpdate: "runner", endsAt: new Date(trialEnd.getTime() + AUTO_WRAPUP_QUEUED_GRACE_MIN * MIN).toISOString() });
+    expect(wrap.waitingOn).toContain("for the runner update");
     // Within a minute of go-live the assignment held before go-live starts, and so does a nudge.
     c.advance(30_000);
     expect(await c.scheduler.tick()).toMatchObject({ launched: 1 });

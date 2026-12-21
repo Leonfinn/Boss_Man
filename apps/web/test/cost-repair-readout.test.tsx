@@ -62,7 +62,7 @@ describe("Settings → Projects → Cost correction (BOS-3415)", () => {
 
   it("does not render an empty table for an answer with neither report nor audit, and retries", async () => {
     let empty = true;
-    vi.stubGlobal("fetch", vi.fn(async () => (empty ? json({ figuresAt: null, held: null }) : json(readout))));
+    vi.stubGlobal("fetch", vi.fn(async () => (empty ? json({ report: undefined, audit: null, figuresAt: null, held: null }) : json(readout))));
     render(<CostRepairReadout p={project} />);
     // The quiet server's reply has neither report nor audit: that is not the readout, so show the error with Retry.
     await screen.findByText(/Couldn't load the cost correction's figures/);
@@ -71,6 +71,16 @@ describe("Settings → Projects → Cost correction (BOS-3415)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await screen.findByText("2026-11");
     expect(screen.getByRole("table")).toBeTruthy();
+  });
+
+  // BOS-4268: the old cost-row checks are computed at server start, so an early open answers with audit null. The panel says
+  // the check is not ready yet (rather than scanning and timing out), and still shows the per-month figures it does have.
+  it("says the old cost-row check is not ready yet when audit is null, and still shows the monthly figures", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json({ ...readout, audit: null })));
+    render(<CostRepairReadout p={project} />);
+    await screen.findByText("2026-11");
+    expect(screen.getByText(/Old cost-row check: not ready yet\./)).toBeTruthy();
+    expect(screen.queryByText(/with more than one cost row/)).toBeNull();
   });
 
   it("loads once, not on a timer", async () => {
