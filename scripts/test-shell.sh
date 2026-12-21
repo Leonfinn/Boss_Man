@@ -32,7 +32,7 @@ fi
 # switch lives here, not in a workflow step, because GitHub's run before review uses main's workflows but this branch's
 # scripts: a new step would first run on the merge copy, after sign-off. TEST_SHELL_ROOT_TESTS overrides the list for
 # test-shell.test.sh.
-read -r -a root_tests <<<"${TEST_SHELL_ROOT_TESTS:-scripts/host-deployer.test.sh scripts/host-deployer-sweep.test.sh}"
+read -r -a root_tests <<<"${TEST_SHELL_ROOT_TESTS:-scripts/host-deployer.test.sh scripts/host-deployer-sweep.test.sh scripts/host-deployer-backup-modes.test.sh}"
 as_root=0
 if [ -n "${GITHUB_ACTIONS:-}" ] && [ "$EUID" -ne 0 ] && [ -z "${SHELL_TEST_AS_ROOT:-}" ]; then
   for t in "${tests[@]}"; do
@@ -53,6 +53,8 @@ for t in "${tests[@]}"; do
   [ -z "${INSTALL_REGISTRY:-}" ] || extra+=("INSTALL_REGISTRY=$INSTALL_REGISTRY")
   # BOS-2528: also run the helper move (launcher recreated, failing guard check) on the live stack.
   [ -z "${INSTALL_HELPER_MOVE:-}" ] || extra+=("INSTALL_HELPER_MOVE=$INSTALL_HELPER_MOVE")
+  # BOS-4285: also run the live blue/green swap, request-loop flip, spec parity and updater self-update on the live stack.
+  [ -z "${INSTALL_UPDATER_LIVE:-}" ] || extra+=("INSTALL_UPDATER_LIVE=$INSTALL_UPDATER_LIVE")
   # BOS-2890: a caller already running as root (by hand: sudo with this set) passes the marker on.
   [ -z "${SHELL_TEST_AS_ROOT:-}" ] || extra+=("SHELL_TEST_AS_ROOT=$SHELL_TEST_AS_ROOT")
   began=$SECONDS; rc=0

@@ -3,7 +3,7 @@
 // that ticket instead of opening another, and says so on it when main is green again. It is generic: it reads
 // whatever workflows the repo has. It is quiet where it cannot work (no GitHub repo, no token that can read runs,
 // no CI): the reason is kept as a status line the Settings page shows, and no ticket or card is sent.
-import { and, eq, inArray, isNull, ne } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, ne, or } from "drizzle-orm";
 import { redactForModel, type GitHostKind } from "@boss-man/shared";
 import { parseRepoUrl } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
@@ -281,6 +281,29 @@ export function redScope(named: string[], workflowFile: string | null, tree: str
 export type Failure = { key: string; workflow: string; job: string; step: string; jobUrl: string; lines: string[] };
 
 const keyOf = (workflow: string, job: string, step: string) => `${workflow} / ${job} / ${step}`.toLowerCase();
+
+/**
+ * BOS-4342: whether a ticket's title is a "Main's CI is failing" ticket for the same workflow/job/step check.
+ * Standard watcher titles (`Main's CI is failing: W / J / S`) require an exact match (up to the 200-char title
+ * limit) so a step name that is a prefix of another step never false-matches. Hand-titled tickets without the
+ * 3-part format fall back to matching job and step (without crossing into another workflow when one is named).
+ */
+export function matchesFailureCheck(ticketTitle: string, f: Pick<Failure, "workflow" | "job" | "step">): boolean {
+  const t = ticketTitle.trim().toLowerCase();
+  if (!t.includes("main's ci is failing")) return false;
+  const expected = `main's ci is failing: ${f.workflow} / ${f.job} / ${f.step}`.slice(0, 200).trim().toLowerCase();
+  if (t === expected) return true;
+  if (t.startsWith("main's ci is failing:") && t.split(" / ").length >= 3) return false;
+  const wf = /^main's ci is failing:\s*([^/]+?)\s*\//.exec(t);
+  if (wf && wf[1]!.trim() !== f.workflow.toLowerCase()) return false;
+  return t.includes(f.job.toLowerCase()) && t.includes(f.step.toLowerCase());
+}
+
+const parseIsoMs = (s?: string | null): number | null => {
+  if (!s) return null;
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? ms : null;
+};
 
 // The log trimming lives in git-hosts.ts, shared with the merge gate's CI bounce message (BOS-1667).
 export { errorLines };
@@ -777,6 +800,104 @@ export function mainCiService(
     }
     const low = state.low!;
 
+    // BOS-4342: per-pass caches for checking whether a failing run's commit is older than a fix already on main.
+    // not state: a per-pass local.
+    const compareCache = new Map<string, boolean | null>();
+    let mainHeadPromise: Promise<string | null> | null = null;
+    const readMainHead = () => {
+      if (!mainHeadPromise) {
+        mainHeadPromise =
+          typeof deps.gitHosts.branchHead === "function"
+            ? deps.gitHosts.branchHead(cfg, token, p.defaultBranch).catch(() => null)
+            : Promise.resolve(null);
+      }
+      return mainHeadPromise;
+    };
+    const isCommitNewer = async (olderSha: string, newerSha: string, newerAtMs: number | null, olderAtMs: number | null): Promise<boolean> => {
+      if (!olderSha || !newerSha || olderSha === newerSha) return false;
+      const cacheKey = `${olderSha}...${newerSha}`;
+      let ahead = compareCache.get(cacheKey);
+      if (ahead === undefined) {
+        if (typeof deps.gitHosts.compareDetail === "function") {
+          try {
+            const cmp = await deps.gitHosts.compareDetail(cfg, token, olderSha, newerSha);
+            ahead = cmp.status ? cmp.status === "ahead" : cmp.commits.some((c) => c.sha === newerSha);
+          } catch {
+            ahead = null;
+          }
+        } else {
+          ahead = null;
+        }
+        compareCache.set(cacheKey, ahead);
+      }
+      if (ahead !== null) return ahead;
+      return newerAtMs !== null && olderAtMs !== null && newerAtMs > olderAtMs;
+    };
+    const hasNewerCommitOnMain = async (
+      run: WorkflowRun,
+      runCommitAt: number | null,
+      latestMerged: { mergeCommit: string | null; mergedAt: Date | null; stateChangedAt: Date } | undefined,
+    ): Promise<boolean> => {
+      const mainHead = await readMainHead();
+      if (mainHead) {
+        if (mainHead === run.headSha) return false;
+        const headNewer = await isCommitNewer(run.headSha, mainHead, null, null);
+        if (headNewer) return true;
+        if (compareCache.get(`${run.headSha}...${mainHead}`) === false) return false;
+      }
+      if (latestMerged?.mergeCommit) {
+        const mergedAtMs = latestMerged.mergedAt?.getTime() ?? null;
+        if (await isCommitNewer(run.headSha, latestMerged.mergeCommit, mergedAtMs, runCommitAt)) return true;
+      }
+      const newerRun = fetched.find((r) => r.id > run.id && r.headSha && r.headSha !== run.headSha);
+      if (newerRun) {
+        const newerAt = parseIsoMs(newerRun.headTimestamp) ?? parseIsoMs(newerRun.createdAt);
+        if (await isCommitNewer(run.headSha, newerRun.headSha, newerAt, runCommitAt)) return true;
+        if (compareCache.get(`${run.headSha}...${newerRun.headSha}`) === null && newerRun.event === "push" && (newerAt === null || runCommitAt === null || newerAt >= runCommitAt)) return true;
+      }
+      return false;
+    };
+    const fixedByNewerTicket = async (run: WorkflowRun, f: Failure): Promise<{ id: string; companyId: string; title: string } | null> => {
+      if (!run.headSha) return null;
+      const rows = await db
+        .select({
+          id: tickets.id,
+          companyId: tickets.companyId,
+          title: tickets.title,
+          systemState: tickets.systemState,
+          outcome: tickets.outcome,
+          mergeCommit: tickets.mergeCommit,
+          mergedAt: tickets.mergedAt,
+          stateChangedAt: tickets.stateChangedAt,
+        })
+        .from(tickets)
+        .where(and(eq(tickets.projectId, p.id), or(isNotNull(tickets.mergeCommit), eq(tickets.systemState, "done"))));
+      const runMerged = rows.find((t) => t.mergeCommit === run.headSha);
+      const runCommitAt = runMerged?.mergedAt?.getTime() ?? parseIsoMs(run.headTimestamp) ?? parseIsoMs(run.createdAt);
+      const runCreatedAt = parseIsoMs(run.createdAt);
+      const candidates = rows
+        .filter((t) => t.outcome !== "cancelled" && matchesFailureCheck(t.title, f))
+        .sort((a, b) => (b.mergedAt?.getTime() ?? b.stateChangedAt.getTime()) - (a.mergedAt?.getTime() ?? a.stateChangedAt.getTime()));
+      if (!candidates.length) return null;
+      for (const t of candidates) {
+        if (!t.mergeCommit) continue;
+        const fixAt = (t.mergedAt ?? (t.systemState === "done" ? t.stateChangedAt : null))?.getTime() ?? null;
+        if (await isCommitNewer(run.headSha, t.mergeCommit, fixAt, runCommitAt)) return t;
+      }
+      const doneCandidates = candidates.filter((t) => !t.mergeCommit && t.systemState === "done");
+      if (!doneCandidates.length) return null;
+      const latestMerged = rows
+        .filter((t) => !!t.mergeCommit && t.mergeCommit !== run.headSha)
+        .sort((a, b) => (b.mergedAt?.getTime() ?? 0) - (a.mergedAt?.getTime() ?? 0))[0];
+      for (const t of doneCandidates) {
+        const doneAt = t.stateChangedAt.getTime();
+        if (runCommitAt === null || doneAt <= runCommitAt) continue;
+        if (run.event !== "workflow_run" && runCreatedAt !== null && doneAt <= runCreatedAt) continue;
+        if (await hasNewerCommitOnMain(run, runCommitAt, latestMerged)) return t;
+      }
+      return null;
+    };
+
     // The newest finished run of each workflow is what main looks like now.
     const latest = new Map<string, WorkflowRun>();
     for (const r of runs) if (r.status === "completed" && !latest.has(r.name)) latest.set(r.name, r);
@@ -906,10 +1027,10 @@ export function mainCiService(
         }
       }
       for (const f of found) {
-        // BOS-3247: an open shared-check fault for this workflow, job and step takes main's failure as one more finding.
-        if (isFailure && deps.joinFault) await deps.joinFault({ companyId: p.companyId, mainKey: f.key, url: run.url, line: `Main's CI failed at ${f.job} → ${f.step}.` }).catch((err: Error) => deps.log?.(`main CI: joining a check fault failed: ${err.message}`));
         const known = state.open[f.key];
         if (known && (await ticketOpen(known.ticketId))) {
+          // BOS-3247: an open shared-check fault for this workflow, job and step takes main's failure as one more finding.
+          if (isFailure && deps.joinFault) await deps.joinFault({ companyId: p.companyId, mainKey: f.key, url: run.url, line: `Main's CI failed at ${f.job} → ${f.step}.` }).catch((err: Error) => deps.log?.(`main CI: joining a check fault failed: ${err.message}`));
           if (!known.runs.includes(run.url)) {
             known.runs.push(run.url);
             const [t] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, known.ticketId));
@@ -917,6 +1038,7 @@ export function mainCiService(
           }
           continue;
         }
+        if (known) delete state.open[f.key];
         // BOS-4139: the daily install test is about the live website, so it is named for what a visitor loses.
         const daily = f.workflow === DAILY_INSTALL_WORKFLOW;
         const title = (daily ? `The website's install command fails its daily test: ${f.job} / ${f.step}` : `Main's CI is failing: ${f.workflow} / ${f.job} / ${f.step}`).slice(0, 200);
@@ -925,9 +1047,27 @@ export function mainCiService(
         const [byHand] = (await db.select({ id: tickets.id, title: tickets.title, body: tickets.body }).from(tickets).where(and(eq(tickets.projectId, p.id), ne(tickets.systemState, "done"))))
           .filter((t) => !(t.body ?? "").includes("Boss Man opens one ticket for each failing step") && t.title.toLowerCase().includes(daily ? "install command fails its daily test" : "main's ci is failing") && t.title.toLowerCase().includes(f.job.toLowerCase()) && t.title.toLowerCase().includes(f.step.toLowerCase()));
         if (byHand) {
+          if (isFailure && deps.joinFault) await deps.joinFault({ companyId: p.companyId, mainKey: f.key, url: run.url, line: `Main's CI failed at ${f.job} → ${f.step}.` }).catch((err: Error) => deps.log?.(`main CI: joining a check fault failed: ${err.message}`));
           state.open[f.key] = { ticketId: byHand.id, workflow, runs: [run.url] };
           continue;
         }
+        // BOS-4342: don't open a new ticket for a run on a commit older than a merged or done fix for the same check;
+        // add a note to that fix ticket instead so an already-fixed run never wakes an urgent infra run.
+        const fixedBy = await fixedByNewerTicket(run, f);
+        if (fixedBy) {
+          const alreadyNoted = (await db.select({ text: ticketMessages.text }).from(ticketMessages).where(eq(ticketMessages.ticketId, fixedBy.id))).some((m) => m.text.includes(run.url));
+          if (!alreadyNoted) {
+            await say(
+              fixedBy.companyId,
+              fixedBy.id,
+              `Skipped opening a new ticket for an older failed run on ${p.defaultBranch} (${run.headSha.slice(0, 8)}, before this fix): ${run.url} (${f.job} → ${f.step}).`,
+            );
+          }
+          deps.log?.(`main CI: ${workflow}: skipped opening a new ticket for ${f.job} → ${f.step} on ${run.headSha.slice(0, 8)} (already fixed by ticket ${fixedBy.id})`);
+          continue;
+        }
+        // BOS-3247: an open shared-check fault for this workflow, job and step takes main's failure as one more finding.
+        if (isFailure && deps.joinFault) await deps.joinFault({ companyId: p.companyId, mainKey: f.key, url: run.url, line: `Main's CI failed at ${f.job} → ${f.step}.` }).catch((err: Error) => deps.log?.(`main CI: joining a check fault failed: ${err.message}`));
         // BOS-1688: where main was is not what broke it (a scheduled run fails wherever main happens to be). The
         // ticket names both ends of the range and only calls a commit a suspect if it changed the failing job's files.
         const { first, green } = streak(runs, run);

@@ -9,7 +9,7 @@ import { CAP } from "../mcp-common.js";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { migrationsFolder } from "../db/client.js";
-import { agents, runners, runs as runsTable, tickets, wakes } from "../db/schema.js";
+import { agents, runners, runs as runsTable, settings, tickets, wakes } from "../db/schema.js";
 import type { AddonFacts } from "./addons.js";
 import type { HostFactsRecord } from "./host-facts.js";
 import type { BlueGreen } from "./bluegreen.js";
@@ -25,6 +25,9 @@ import { ledgerStatus } from "./stuck-ledger.js";
 import type { StallSummary } from "./stall-monitor.js";
 import type { SlowOwnerRoutesSummary } from "./owner-route-timing.js";
 import type { WatchStatus } from "./self-deploy.js";
+import type { UpdaterWatchStatus } from "./release-watch.js";
+
+type WatchOverview = WatchStatus | UpdaterWatchStatus;
 
 export type ServerStatusDeps = {
   /** "leader", "standby" or "single" (leader.ts). */
@@ -37,6 +40,8 @@ export type ServerStatusDeps = {
   connectedSince?: (runnerId: string) => Date | null;
   /** What the host deployer last reported (selfDeployService.overview). */
   deploy: () => Promise<{ enabled: boolean; status: unknown; available: unknown; pending: boolean; runnerUpdate?: unknown; watch?: WatchStatus | null }>;
+  /** BOS-4040: what the images-install updater watchman last reported, used when deploy.watch is null. */
+  updaterWatch?: () => Promise<UpdaterWatchStatus | null>;
   /** Both colours' /api/health, the same probe as GET /api/bluegreen (DR-020 E). Absent: treated as a single server. */
   colours?: () => Promise<BlueGreen>;
   /** The runner-update hold, if one is on (maintenance). */
@@ -310,7 +315,7 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
       const deploy = await deps.deploy().catch(() => null);
       const status = (deploy?.status as DeployStatus) ?? null;
       const available = (deploy?.available as Available) ?? null;
-      const rawWatch = (deploy as { watch?: WatchStatus | null } | null)?.watch ?? null;
+      const rawWatch: WatchOverview | null = (deploy as { watch?: WatchStatus | null } | null)?.watch ?? (deps.updaterWatch ? await deps.updaterWatch().catch(() => null) : null);
       const watchAlertFailed = rawWatch?.lastIncident?.alertUndelivered === true || rawWatch?.lastIncident?.outcome === "alert_failed";
       const watch = rawWatch
         ? {
@@ -413,6 +418,13 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
               lastSeenAt: runner.lastSeenAt?.toISOString() ?? null, imageVersion: runner.imageVersion, imageCommit: runner.imageCommit, harnessVersions: runner.harnessVersions ?? null,
               // When and why the runner last restarted (BOS-594): update, setting change, owner restart, host, crash or out of memory.
               lastRestart: await lastRestart(db, runner.id),
+              // BOS-4049: newest per-database OpenCode readings from runner.disk (size, sessions, oldest age, failures).
+              opencodeDatabases: await db
+                .select({ value: settings.value })
+                .from(settings)
+                .where(eq(settings.key, `opencode_dbs:${runner.id}`))
+                .then((rows) => rows[0]?.value ?? null)
+                .catch(() => null),
             }
           : null,
         wakes: {
