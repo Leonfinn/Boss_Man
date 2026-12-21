@@ -13,6 +13,7 @@ import { NEXT_SUFFIX, selfUpdate, type HandoverGate } from "./selfupdate.js";
 import { checkLayout, frontAlias, LAYOUT, otherColour } from "./spec.js";
 import type { StateStore } from "./state.js";
 import { type Colours, colourRef, colourRefOf, digestOf, findColours, flipAlias, isSwap, liveColour, PLAIN_MESSAGES, pruneAfterSwap, releaseOf, removeNewColour, soakAndFinish, switchBack, waitReady, runSwap, type Clock, type Probe, type SwapDeps } from "./swap.js";
+import type { Watchman } from "./watch.js";
 
 export type MoveDeps = {
   cfg: Config;
@@ -27,6 +28,8 @@ export type MoveDeps = {
   gate?: HandoverGate;
   /** Tests: whether the launcher reports a run starting (GET /busy). */
   launcherBusy?: () => Promise<boolean>;
+  /** BOS-4040: always-on liveness watchman (present on swap-enabled installs). */
+  watch?: Watchman;
 };
 
 /** The release the install runs now: the live colour's label once a swap has run, else what was last recorded, else the setting. */

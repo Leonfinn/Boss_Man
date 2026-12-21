@@ -19,10 +19,11 @@ import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, detectorTallies, expectations, jobHeartbeats, runs, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { mergeContext } from "./decision-context.js";
 import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
-import { activeWaits, type ActiveWait } from "./update-waits.js";
+import { activeWaits, blocksClass, trackUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
 import { NOT_A_FAULT } from "./alert-kinds.js";
 import { HOLD_REASON, WRAPUP_HOLD_REASON } from "./maintenance.js";
 import { submitReply } from "./host-fact-gate.js";
+import { softHold } from "./deploy-wait-hold.js";
 
 /** The reasons the scheduler writes on a wake an update or wrap-up hold keeps queued (maintenance.ts holdReasonFor). */
 const UPDATE_HOLD_REASONS: readonly string[] = [HOLD_REASON, WRAPUP_HOLD_REASON];
@@ -74,6 +75,23 @@ export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wai
 
 /** BOS-3271: minutes after a regular job reopens by its schedule by which a run must have started on it (the act-by time). */
 export const REGULAR_JOB_START_MIN = 60;
+
+/**
+ * BOS-3992: the deadline kinds that expect an agent to start a run (a wake launching one), which an update hold stopping
+ * new runs holds back. They pause during the hold and count from its end, so held time never raises a fault and a stale
+ * deadline does not fire once on the first pass after. `wake-held-long` is left out: BOS-3714/BOS-3937 already cover it
+ * (its wake is counted from the hold's floor and folds into the update-wait card), so it is not handled twice.
+ */
+const RUN_DEPENDENT_KINDS: ReadonlySet<ExpectKind> = new Set<ExpectKind>([
+  "blocker-done-not-moved",
+  "regular-job-not-started",
+  "blocked-until-passed",
+  "review-no-verdict",
+  "plan-approved-no-run",
+  "run-ended-nothing-next",
+  "slot-free-work-startable",
+  "owner-answer-no-result",
+]);
 
 /** Re-exported for mcp-tickets.ts (the set_ticket_state readback), alert-clearing.ts (the trend-up closer) and scheduler.ts (the feature reconcile). */
 export { trendUpReason, startForFeatures };
@@ -665,6 +683,28 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
 
   /** Due table rows: met stamps metAt; not met raises one fault card and stamps faultId. */
   async function dueRows(t: Date): Promise<{ checked: number; raised: number }> {
+    // BOS-3992: the run-dependent kinds pause across an update hold that stops new runs. One extra minute so a rule that
+    // was due exactly as the hold began is re-judged under it, not before it.
+    const agentHold = (await waits()).some((w) => blocksClass(w.kind, "agent-run")) || (await softHold(db, t)).on;
+    // BOS-3992: move the run-dependent kinds' open rows forward with the hold, in one place, before any is judged. Each open row
+    // takes the later of its start and the hold's floor; while a hold is on the floor is now, so it slides forward with the hold
+    // and is full length again from the moment the hold lifts. Held time is therefore never counted and the backlog does not fire
+    // at once. `justEnded` (the first pass after a hold) keeps them from being judged that pass.
+    const { floor: holdFloor, justEnded } = await trackUpdateHoldFloor(db, "agent-run", agentHold, t);
+    if (agentHold || justEnded) {
+      const open = await db.select().from(expectations).where(and(isNull(expectations.metAt), isNull(expectations.faultId)));
+      for (const row of open) {
+        if (!RUN_DEPENDENT_KINDS.has(row.kind as ExpectKind)) continue;
+        const start = holdFloor && holdFloor.getTime() > row.startedAt.getTime() ? holdFloor : row.startedAt;
+        if (start.getTime() <= row.startedAt.getTime()) continue;
+        // Only the deadline moves: `started_at` stays as the event that began the wait (the unique index `expectations_one_start`
+        // keys on it, and a kind with several open rows for one subject could not share a start). A run since the original
+        // start still counts as meeting it, so moving `due_at` alone gives the wait its full length from the hold's end.
+        const rule = EXPECT_RULES[row.kind as ExpectKind];
+        await db.update(expectations).set({ dueAt: new Date(start.getTime() + rule.dueAfterMin * 60_000) }).where(eq(expectations.id, row.id));
+      }
+    }
+    const holdPause = agentHold || justEnded;
     const due = await db.select().from(expectations).where(and(isNull(expectations.metAt), isNull(expectations.faultId), lte(expectations.dueAt, t))).orderBy(expectations.dueAt).limit(500);
     let checked = 0;
     let raised = 0;
@@ -689,6 +729,13 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
         await tally(db, row.companyId, kind, t, { checked: 1 });
         continue;
       }
+      // BOS-3992: while a hold stops new runs (or on the first pass after it lifts) a run-dependent kind neither acts nor raises;
+      // the pre-pass above moved its start to the hold's floor.
+      if (holdPause && RUN_DEPENDENT_KINDS.has(kind)) {
+        await db.update(expectations).set({ dueAt: new Date(t.getTime() + 60_000) }).where(eq(expectations.id, row.id));
+        await tally(db, row.companyId, kind, t, { checked: 1 });
+        continue;
+      }
       // BOS-3248: Boss Man's own step first. Done: the deadline moves out by the grace and nothing is raised unless it is still
       // not met then. Refused: raised at once, with the refusal in the words. The mark is on the stored row, so a restart keeps it.
       let tail = "";
@@ -706,13 +753,14 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
           tail = ` Boss Man ${ref.did ?? "started it itself"} at ${hhmm(new Date(ref.acted))}, and ${rule.graceMin ?? 5} minutes later it still has not happened.`;
         }
       }
-      // Over the cap the row stays open (no metAt, no faultId) on purpose: stamping it would drop a real stall for good,
-      // while an open row is checked again each pass and raised once the hour's cap frees up (or closed if it is met by then).
-      if (await capped(row.companyId, t)) continue;
       const key = (await rule.joinKey?.(db, r)) ?? rule.faultKey(r);
       // BOS-3714: a find that folds into an open card is found, not raised (1,164 "raised" wake-held-long on 2-5 Dec were
       // mostly folds into a few cards).
       const wasOpen = await openFault(row.companyId, key);
+      // Over the cap the row stays open (no metAt, no faultId) on purpose: stamping it would drop a real stall for good,
+      // while an open row is checked again each pass and raised once the hour's cap frees up (or closed if it is met by then).
+      // Folding into an already-open card creates no new fault, so it never checks or trips the hourly cap.
+      if (!wasOpen && (await capped(row.companyId, t))) continue;
       const card = await raiseFault({ companyId: row.companyId, kind, key, ticketId: kind === "blocker-done-not-moved" ? row.subject : ((await rule.ticketOf?.(db, r)) ?? null), evidence: (await rule.words(db, r, t)) + tail, fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r, t, ruleCtx(t)), clearWhen: rule.clearWhen(r), expectationId: row.id });
       await db.update(expectations).set({ faultId: card?.id ?? null, ...(card ? {} : { metAt: t }) }).where(eq(expectations.id, row.id));
       if (card && rule.afterRaise) await rule.afterRaise(db, r, card, t).catch((e) => deps.log?.(`stuck ledger: afterRaise ${kind}: ${e instanceof Error ? e.message : String(e)}`));
@@ -982,20 +1030,30 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       const trendFaults = await trendUp(db, t, {
         raise: (f) => raiseFault(f),
         alreadyRaisedToday: async (companyId, key, since) => {
+          // A card that stayed open across midnight UTC folds via alertLadder.append (which updates context.lastAppendedAt,
+          // not createdAt), so check both to avoid re-folding on every minute's pass for the rest of the day.
           const [seen] = await db
             .select({ id: decisions.id })
             .from(decisions)
-            .where(and(eq(decisions.companyId, companyId), FAULT_KINDS_SQL, sql`${decisions.context}->'fault'->>'key' = ${key}`, gte(decisions.createdAt, since)))
+            .where(
+              and(
+                eq(decisions.companyId, companyId),
+                FAULT_KINDS_SQL,
+                sql`${decisions.context}->'fault'->>'key' = ${key}`,
+                or(gte(decisions.createdAt, since), sql`coalesce(${decisions.context}->>'lastAppendedAt', '') >= ${since.toISOString()}`),
+              ),
+            )
             .limit(1);
           return !!seen;
         },
+        openFault,
         capped,
         tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add),
       }).catch(() => 0);
       // BOS-3392: once a day, each Claude account's booked use against its own quota reading (one CEO fault per account).
-      const fundingFaults = await fundingFigureMismatch(db, t, { home: deps.homeCompany, raise: (f) => raiseFault(f), capped, tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add) }).catch((e) => (deps.log?.(`funding-figure check failed: ${e instanceof Error ? e.message : String(e)}`), 0));
+      const fundingFaults = await fundingFigureMismatch(db, t, { home: deps.homeCompany, raise: (f) => raiseFault(f), openFault, capped, tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add) }).catch((e) => (deps.log?.(`funding-figure check failed: ${e instanceof Error ? e.message : String(e)}`), 0));
       // BOS-3548: a Boss Man folder that stayed over its ceiling for 24 hours, or grew 7 days in a row with none (stored readings only).
-      const folderFaults = await folderCeilingFaults(db, t, { home: deps.homeCompany, raise: (f) => raiseFault(f), capped, tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add) }).catch((e) => (deps.log?.(`folder-ceiling check failed: ${e instanceof Error ? e.message : String(e)}`), 0));
+      const folderFaults = await folderCeilingFaults(db, t, { home: deps.homeCompany, raise: (f) => raiseFault(f), openFault, capped, tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add) }).catch((e) => (deps.log?.(`folder-ceiling check failed: ${e instanceof Error ? e.message : String(e)}`), 0));
       const climbed = await receipts(t);
       await notFaults();
       return { started, checked: due.checked, raised: due.raised + waitFaults + adapterFaults + trendFaults + fundingFaults + folderFaults + lineRaised, climbed };
