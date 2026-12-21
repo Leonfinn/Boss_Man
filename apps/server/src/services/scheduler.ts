@@ -20,6 +20,8 @@ import { cut, issueRunToken, TREE_REASON } from "../mcp.js";
 export { TREE_REASON };
 import { record } from "./activity.js";
 import { droppedCardWakeSummary, settledCardView, settledCardWake } from "./settled-card-wakes.js";
+import { AFTER_MERGE_REASON, coveredAfterMergeWake } from "./after-merge-wake.js";
+import { WATCH_TRIGGER_REASON } from "./watch-triggers.js";
 import { CHECK_REPORTED_REASON, reportCheckTicket, reportFoldedChecks } from "./after-merge-check-tickets.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { WATCHING_MOVE_REASON, watchingRule } from "./watching-state.js";
@@ -36,7 +38,7 @@ import { limitUnderHold, softHold, softHoldReason } from "./deploy-wait-hold.js"
 import { RETRO_DUTY, RETRO_REASON } from "./retro.js";
 import { SCRUM_MASTER_DUTY, WATCHDOG_REASON, WATCHDOG_REWAKE_REASON } from "./watchdog.js";
 import { HARD_STOP, LEAVE_BUDGET, RAISE_BUDGET, unblockedNote } from "./decisions.js";
-import { ownerActed } from "./stale-requests.js";
+import { ownerActed, STALE_REASON } from "./stale-requests.js";
 import type { fundingService } from "./funding.js";
 import type { runnersService } from "./runners.js";
 import { ceoNotesLines } from "./agent-notes.js";
@@ -178,7 +180,7 @@ import { RENDER_CHECK_REVIEW_GUIDANCE } from "./render-check-gate.js";
 import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
-import { noteOverlapBlockerMerged, overlapHold } from "./overlap-hold.js";
+import { isHeldBeforeReview, noteOverlapBlockerMerged, overlapHold } from "./overlap-hold.js";
 import { serverCompany } from "./server-company.js";
 
 /**
@@ -252,6 +254,8 @@ const SUPERSEDED_REASONS = [CHECK_RESULT_REASON, "check due", "checking an old c
 // Not "event arrived": each one names its own event, and an older unstarted copy is not replaced by a newer, different one.
 /** BOS-1791: wakes that hand a ticket to its assignee; dropped when the ticket was parked or reassigned after they were queued. */
 const PARKED_DROP_REASONS = new Set(["assigned", "check due", "event arrived", CHECK_RESULT_REASON, "unblocked", "chased", "idle slot", "idle agents", "spare capacity", "urgent idle", WATCHDOG_REWAKE_REASON]);
+/** BOS-4177: system wakes dropped if the ticket is now held before review behind another ticket's merge (human messages, nudges, review send-backs and card answers still launch). */
+const HELD_BEFORE_REVIEW_DROP_REASONS = new Set([...PARKED_DROP_REASONS, MISSED_REASON, STALE_REASON]);
 /** BOS-2309: sent to a run still working a ticket that has just finished, and put in the prompt of a run started for a finished ticket. */
 const FINISHED_TICKET_MESSAGE = "Message from Boss Man (ticket finished): this ticket is now done. Unless you owe a review or hold another ticket, record a one-line note, then end your run now: your run slot is needed for other work.";
 const SUPERSEDED_WAKE_REASON = "replaced by a newer wake for the same ticket";
@@ -1189,7 +1193,7 @@ export function schedulerService(
       const holder = await currentHolderInstead(w.agentId, w.ticketId);
       if (holder) return `the ticket was given to ${holder}, so there was nothing to do`;
     }
-    if (!w.ticketId || !PARKED_DROP_REASONS.has(w.reason) || fromOwner(w)) return null;
+    if (!w.ticketId || (!PARKED_DROP_REASONS.has(w.reason) && !HELD_BEFORE_REVIEW_DROP_REASONS.has(w.reason)) || fromOwner(w)) return null;
     const [t] =
       known !== undefined
         ? known
@@ -1205,7 +1209,6 @@ export function schedulerService(
       if (t.state === "review" || t.state === "watching") return `the ticket is already in ${t.state}, so there was nothing to do`;
       if (t.assignee && t.assignee !== w.agentId) return "the ticket was given to another agent, so there was nothing to do";
       if (!t.assignee || t.state === "backlog") return "the ticket was parked or unassigned, so there was nothing to do";
-      return null;
     }
     // BOS-4204: a check_result wake (such as an earlier pre-review CI failure bounce) queued at or before the ticket
     // moved to review or watching is stale once the ticket is already back in review/watching; a check_result created
@@ -1215,8 +1218,15 @@ export function schedulerService(
         return `the ticket is already in ${t.state}, so there was nothing to do`;
       }
     }
-    if (!t.assignee && (t.state === "backlog" || t.state === "ready")) return "the ticket was parked or unassigned, so there was nothing to do";
-    if (t.assignee && t.assignee !== w.agentId && (t.state === "backlog" || t.state === "ready" || t.state === "in_progress")) return "the ticket was given to another agent, so there was nothing to do";
+    if (PARKED_DROP_REASONS.has(w.reason)) {
+      if (!t.assignee && (t.state === "backlog" || t.state === "ready")) return "the ticket was parked or unassigned, so there was nothing to do";
+      if (t.assignee && t.assignee !== w.agentId && (t.state === "backlog" || t.state === "ready" || t.state === "in_progress")) return "the ticket was given to another agent, so there was nothing to do";
+    }
+    // BOS-4177: a stale system wake queued before (or while) the ticket was parked by a same-files overlap hold must not launch a "still held" run.
+    // An open-card re-check (naming the cards to confirm or withdraw) still runs.
+    if (t.state === "blocked" && t.assignee === w.agentId && HELD_BEFORE_REVIEW_DROP_REASONS.has(w.reason) && !(w.reason === STALE_REASON && w.note?.includes("Your cards being re-checked now:")) && (await isHeldBeforeReview(db, w.ticketId))) {
+      return "the ticket is held before review behind another ticket's merge, so there was nothing to do";
+    }
     return null;
   }
 
@@ -2044,10 +2054,13 @@ export function schedulerService(
       // BOS-2172: a note sent after its ticket was finished never joins a wake queued before that: the scheduler drops
       // those by their creation time, and the new note (the owner or a colleague writing on a done ticket) must still wake.
       const [closed] = ticketId ? await db.select({ at: tickets.stateChangedAt }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.systemState, "done"))) : [];
+      // BOS-4355: a "watch trigger" wake and an "after merge" wake for the same ticket on the same go-live update are
+      // the same wake: the second joins the one already waiting instead of starting a second run.
+      const pairedReason = input.reason === AFTER_MERGE_REASON ? WATCH_TRIGGER_REASON : input.reason === WATCH_TRIGGER_REASON ? AFTER_MERGE_REASON : null;
       const [waiting] = await db
         .select()
         .from(wakes)
-        .where(and(eq(wakes.agentId, agentId), eq(wakes.reason, input.reason), ticketId ? eq(wakes.ticketId, ticketId) : isNull(wakes.ticketId), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), closed ? (closed.at ? gt(wakes.createdAt, closed.at) : sql`false`) : undefined))
+        .where(and(eq(wakes.agentId, agentId), pairedReason ? inArray(wakes.reason, [input.reason, pairedReason]) : eq(wakes.reason, input.reason), ticketId ? eq(wakes.ticketId, ticketId) : isNull(wakes.ticketId), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), closed ? (closed.at ? gt(wakes.createdAt, closed.at) : sql`false`) : undefined))
         .orderBy(asc(wakes.createdAt))
         .limit(1);
       // A note that joins a wake already waiting never reaches wake(), so the reply lane is offered here too.
@@ -2074,7 +2087,7 @@ export function schedulerService(
       const replaces = wakeClassOf(input) === "scheduled" && input.reason !== WATCH_REASON && input.reason !== TREE_REASON && !!note;
       const [row] = await db
         .update(wakes)
-        .set({ note: replaces ? note : listed ? waiting.note : [waiting.note, note].filter(Boolean).join(input.reason === REVIEW_REASON ? "\n" : "\n\n"), priority: Math.max(waiting.priority, priority), notBefore, ...(release ? { status: "queued" as const, statusReason: null } : {}) })
+        .set({ ...(pairedReason ? { reason: WATCH_TRIGGER_REASON } : {}), note: replaces ? note : listed ? waiting.note : [waiting.note, note].filter(Boolean).join(input.reason === REVIEW_REASON ? "\n" : "\n\n"), priority: Math.max(waiting.priority, priority), notBefore, ...(release ? { status: "queued" as const, statusReason: null } : {}) })
         .where(eq(wakes.id, waiting.id))
         .returning();
       if (release && deps.tickOnWake !== false) void this.tick().catch((err) => deps.log?.(`scheduler pass after a wake failed: ${(err as Error).message}`));
@@ -2598,6 +2611,15 @@ export function schedulerService(
           result.dropped++;
           continue;
         }
+        // BOS-4355: a queued "after merge" wake adds nothing while an open card on the ticket already covers every
+        // after-merge check still unreported: the owner's answer records them, so don't start a look-only run.
+        const coveredAfterMerge = await coveredAfterMergeWake(db, w);
+        if (coveredAfterMerge) {
+          await db.update(wakes).set({ status: "dropped", statusReason: coveredAfterMerge }).where(eq(wakes.id, w.id));
+          await record(db, { companyId: w.companyId, agentId: w.agentId, ticketId: w.ticketId, kind: "wake_dropped", summary: `Dropped an "after merge" wake instead of starting a run: ${coveredAfterMerge}`, at: now() });
+          result.dropped++;
+          continue;
+        }
         // BOS-3943 (companion to reversing R85's mover-skip): a review wake whose ticket(s) have already been answered (e.g. by the mover in the same run) is dropped or trimmed before starting a run.
         if (w.reason === REVIEW_REASON) {
           const trimmed = await trimAnsweredReviewWake(db, w);
@@ -3068,7 +3090,7 @@ export function schedulerService(
       const [merged] = await db.select({ companyId: tickets.companyId, featureId: tickets.featureId }).from(tickets).where(eq(tickets.id, ticketId));
       // BOS-3249 (design 4G): a merged ticket may be the last of its feature; the ledger books its "not released" deadline.
       if (merged?.featureId) await startForFeatures(db, { featureIds: [merged.featureId] }).catch(() => 0);
-      if (merged) await ownerActed(db, { companyId: merged.companyId, ticketIds: [ticketId], reason: "a ticket it is about merged", skipOverlapHeld: true, now: now(), wake: (input) => this.notify(input.agentId, input) });
+      if (merged) await ownerActed(db, { companyId: merged.companyId, ticketIds: [ticketId], reason: "a ticket it is about merged", skipOverlapHeld: true, rootEvent: "merged", now: now(), wake: (input) => this.notify(input.agentId, input) });
     },
 
     /**
@@ -3089,7 +3111,7 @@ export function schedulerService(
       }
       // A ticket finishing may make "waiting on it" notes and cards out of date (BOS-123).
       const [finished] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));
-      if (finished) await ownerActed(db, { companyId: finished.companyId, ticketIds: [ticketId], reason: "a ticket it waited on finished", skipOverlapHeld: true, now: now(), wake: (input) => this.notify(input.agentId, input) });
+      if (finished) await ownerActed(db, { companyId: finished.companyId, ticketIds: [ticketId], reason: "a ticket it waited on finished", skipOverlapHeld: true, rootEvent: "done", now: now(), wake: (input) => this.notify(input.agentId, input) });
       // BOS-1794: a check ticket writes its result on the criterion it was split out for before the parent is released,
       // so the parent's "unblocked" note already reads the recorded verdict.
       const reported = await reportCheckTicket(db, ticketId, now());

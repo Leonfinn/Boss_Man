@@ -10,8 +10,8 @@ import { QUICK_CEILING_MIN } from "./check-queue.js";
 import { trainFacts, trainProjects } from "./merge-train.js";
 import { checkLimitMs } from "./check-dispatcher.js";
 import { lastLandingAt, openCiWaitSince, passedCheckWaitingToLand, seatAheadStillWorking } from "./merge-line.js";
-import { blocksClass, trackUpdateHoldFloor, WAIT_RULES, type ActiveWait } from "./update-waits.js";
-import { CI_WAIT_OVER_MIN, OVER_LIMIT_GRACE_MIN, ciWaitOver, ciWaitsOf, landingDueFrom, lastMergeCheck, lastProjectCheckEnd, lastNotAFaultAt, lineIsPaused, noLandingHeld, type LineKind } from "./stuck-line-rules.js";
+import { blocksClass, trackUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
+import { CI_WAIT_OVER_MIN, OVER_LIMIT_GRACE_MIN, ciWaitOver, ciWaitsOf, landingDueFrom, lastMergeCheck, lastProjectCheckEnd, lastNotAFaultAt, lineIsPaused, maintenanceHoldOn, noLandingHeld, type LineKind } from "./stuck-line-rules.js";
 import { QUEUE_PASSES, lengthGrowing, recordQueueReading, OLDEST_WAIT_MIN } from "./queue-growth.js";
 import { CHECK_CAP_FACTOR } from "@boss-man/shared";
 
@@ -182,24 +182,27 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
 
   // queue-growing: one reading per pass per company; the fault when the condition holds. Folded into the update wait that is
   // holding new checks when there is one (same key, so one cause is one card).
-  for (const c of await db.select({ id: companies.id }).from(companies)) {
-    const rec = await recordQueueReading(db, c.id, t);
+  // BOS-3992: while an update hold is stopping new checks on purpose, no card is opened (that would open the update-wait key
+  // before the wait is overdue) and the oldest check is measured from the hold's end, so held time never counts after it lifts.
+  const checkWait = (await api.waits()).find((w) => blocksClass(w.kind, "merge-check") || blocksClass(w.kind, "quick-check-runner") || blocksClass(w.kind, "full-check"));
+  const { floor: queueFloor } = await trackUpdateHoldFloor(db, "merge-check", !!checkWait, t);
+  for (const c of checkWait ? [] : await db.select({ id: companies.id }).from(companies)) {
+    const rec = await recordQueueReading(db, c.id, t, queueFloor);
     await api.tally(c.id, "queue-growing", { checked: 1 });
     if (!lengthGrowing(rec.readings) || rec.oldestMin <= OLDEST_WAIT_MIN) continue;
-    const wait = (await api.waits()).find((w) => blocksClass(w.kind, "merge-check") || blocksClass(w.kind, "quick-check-runner") || blocksClass(w.kind, "full-check"));
     const before = rec.readings[rec.readings.length - 1 - QUEUE_PASSES]!.len;
-    const cause = wait ? `; an update is holding new checks (${WAIT_RULES[wait.kind].words}, since ${wait.since.slice(11, 16)} UTC)` : "";
     const card = await api.found("queue-growing", {
       companyId: c.id,
       subject: c.id,
-      ref: { words: `The check queue has grown on ${QUEUE_PASSES} passes in a row (${rec.len} waiting, ${before} ${QUEUE_PASSES} passes ago) and the oldest waiting check has waited ${rec.oldestMin} minutes${cause}.`, len: rec.len, before, oldestMin: rec.oldestMin, ...(wait ? { updateWait: { waitKind: wait.kind, since: wait.since } } : {}) },
+      ref: { words: `The check queue has grown on ${QUEUE_PASSES} passes in a row (${rec.len} waiting, ${before} ${QUEUE_PASSES} passes ago) and the oldest waiting check has waited ${rec.oldestMin} minutes.`, len: rec.len, before, oldestMin: rec.oldestMin },
     });
     if (card) raised++;
   }
   // BOS-3743 / BOS-3937: quick-check-overdue, a pre-review check waiting past QUICK_CEILING_MIN. Not while an update holds
   // quick checks on purpose (that wait has its own overdue fault), and when the hold ends, time held under the hold does not
   // count: a check queued before or during the hold is measured from the hold's end plus QUICK_CEILING_MIN.
-  const quickHeld = (await api.waits()).some((w) => blocksClass(w.kind, "quick-check-runner"));
+  // BOS-3992: a runner update or wrap-up hold blocks checks too, so it pauses this deadline in the same way.
+  const quickHeld = (await api.waits()).some((w) => blocksClass(w.kind, "quick-check-runner")) || (await maintenanceHoldOn(db));
   const { floor: quickFloor } = await trackUpdateHoldFloor(db, "quick-check-runner", quickHeld, t);
   for (const c of quickHeld ? [] : await db.select({ id: companies.id }).from(companies)) {
     await api.tally(c.id, "quick-check-overdue", { checked: 1 });

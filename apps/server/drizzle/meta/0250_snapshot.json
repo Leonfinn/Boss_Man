@@ -1,5 +1,5 @@
 {
-  "id": "540fc604-54fc-493b-9cc4-f61d7ca1e739",
+  "id": "d64537d1-25a7-494d-9b41-bca1f1850b9a",
   "prevId": "d27fe235-8012-42c3-b3ff-a17a442ef9bc",
   "version": "7",
   "dialect": "postgresql",
@@ -165,28 +165,6 @@
           ],
           "isUnique": false,
           "where": "\"activity\".\"kind\" = 'overlap_hold' and \"activity\".\"detail\"->>'remerge' = 'true'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "activity_undelivered_message": {
-          "name": "activity_undelivered_message",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"activity\".\"kind\" = 'undelivered_message'",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -9003,6 +8981,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'every_merge'"
+        },
+        "github_writes_per_hour": {
+          "name": "github_writes_per_hour",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
         },
         "created_at": {
           "name": "created_at",

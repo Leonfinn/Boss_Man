@@ -6,7 +6,7 @@ import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { and, eq, inArray } from "drizzle-orm";
 import type { WorkspaceDiff } from "@boss-man/shared";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, checkJobs, companies, projects, runners, tickets } from "../src/db/schema.js";
+import { activity, agents, checkJobs, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
 import { checkDispatcher } from "../src/services/check-dispatcher.js";
 import { checkQueue } from "../src/services/check-queue.js";
 import { checkRequestService } from "../src/services/check-request.js";
@@ -234,6 +234,134 @@ describe("rule D: while main is red its fix goes first (BOS-3569)", () => {
     expect(await syncFixFirst(s.db)).toEqual([]);
     const rows = await s.db.select({ id: checkJobs.id, f: checkJobs.fixesMain }).from(checkJobs).where(inArray(checkJobs.id, [rerun, gate]));
     expect(rows.map((r) => r.f)).toEqual([false, false]);
+  });
+});
+
+// BOS-4326, 16 Dec: main's GitHub CI failed on a test the gate's quick check of main never ran (an expired date in the run-wakes
+// test), so projects.mainState stayed green, the watcher's "Main's CI is failing" ticket (BOS-4303) was never main's fix, and it
+// was restacked behind tickets failing on the test it fixed. An open main-CI failure now counts as red for this ordering only.
+describe("main red on GitHub only: the watcher's ticket is main's fix (BOS-4326)", () => {
+  const RUN = "https://github.com/example/repo/actions/runs/49820906272";
+  const failing = async (s: Awaited<ReturnType<typeof setup>>, ticketId: string) =>
+    s.db.insert(settings).values({ key: `main_ci:${s.project}`, value: { status: { state: "failing", detail: "", at: "" }, seen: {}, open: { "CI / check / Run tests": { ticketId, workflow: "CI", runs: [RUN], job: "check", step: "Run tests", named: ["test/run-wakes.test.ts"], scope: ["apps/server/"] } } } });
+  const cleared = (s: Awaited<ReturnType<typeof setup>>) => s.db.update(settings).set({ value: { status: { state: "green", detail: "", at: "" }, seen: {}, open: {} } }).where(eq(settings.key, `main_ci:${s.project}`));
+
+  it("the gate sees main green, GitHub's run failed: the failure's ticket and a marked one go first; the gate's red stays green and holds no merge", async () => {
+    const s = await setup();
+    const other = await s.ticket();
+    await s.job(other.id, { kind: "merge", minutesAgo: 60 });
+    const urgent = await s.ticket({ urgent: true });
+    await s.job(urgent.id, { kind: "pre_review", minutesAgo: 30, priority: 0 });
+    const ciTicket = await s.ticket({ title: "Main's CI is failing: CI / check / Run tests" });
+    await s.job(ciTicket.id, { kind: "pre_review", minutesAgo: 2 });
+    await s.job(ciTicket.id, { kind: "merge", minutesAgo: 1 });
+    const marked = await s.ticket({ fixesMergeCheck: true });
+    await s.job(marked.id, { kind: "pre_review", minutesAgo: 1 });
+
+    // Criterion 3: no failure recorded and the gate green: nobody is main's fix and the order is the old one, unchanged.
+    expect(await fixFirstReason(s.db, ciTicket)).toBeNull();
+    expect(await fixFirstReason(s.db, marked)).toBeNull();
+    const before = await s.order();
+    expect(await syncFixFirst(s.db)).toEqual([]);
+    expect(await s.order()).toEqual(before);
+    expect(before[0]).not.toBe(ciTicket.id);
+    expect((await s.q.status(s.co)).main).toEqual([expect.objectContaining({ state: "green", gate: "green", github: [] })]);
+
+    await failing(s, ciTicket.id);
+    // Criterion 4: server_status checks.main says red, with the GitHub run and its ticket; the gate's own record stays green.
+    expect((await s.q.status(s.co)).main).toEqual([expect.objectContaining({ state: "red", gate: "green", github: [{ ticketId: ciTicket.id, workflow: "CI", job: "check", step: "Run tests", runs: [RUN] }] })]);
+    // merge-rounds asks the same question when it queues the merge job. Before BOS-4326 both were null: the gate saw main green.
+    expect(await fixFirstReason(s.db, ciTicket)).toEqual({ why: "ci_ticket", runs: [RUN] });
+    expect(await fixFirstReason(s.db, marked)).toEqual({ why: "marked" });
+    expect(await fixFirstReason(s.db, other)).toBeNull();
+    const picks = await syncFixFirst(s.db);
+    expect(picks.map((p) => p.ticketId).sort()).toEqual([ciTicket.id, marked.id].sort());
+    expect(await s.fixes(ciTicket.id)).toEqual(["merge:true", "pre_review:true"]);
+    expect(await s.fixes(other.id)).toEqual(["merge:false"]);
+    expect((await s.order())[0]).toBe(ciTicket.id);
+    // Ordering only: the gate's own red is untouched, and the other merge is still served (not held as by a gate red).
+    const [p] = await s.db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, s.project));
+    expect(p!.s).toBe("green");
+    expect((await s.q.list(s.co)).rows.find((r) => r.ticketId === other.id)?.heldByMain).toBeFalsy();
+    // Told once per spell.
+    expect(await syncFixFirst(s.db)).toEqual([]);
+
+    // GitHub green again (the watcher drops the failure): the marks go.
+    await cleared(s);
+    expect((await s.q.status(s.co)).main).toEqual([expect.objectContaining({ state: "green", github: [] })]);
+    expect(await syncFixFirst(s.db)).toEqual([]);
+    expect(await s.fixes(ciTicket.id)).toEqual(["merge:false", "pre_review:false"]);
+    expect(await s.fixes(marked.id)).toEqual(["pre_review:false"]);
+  });
+
+  it("the CEO's notice names the watcher's ticket and the failed run", async () => {
+    const s = await setup();
+    const ciTicket = await s.ticket({ title: "Main's CI is failing: CI / check / Run tests" });
+    await s.job(ciTicket.id, { kind: "pre_review", minutesAgo: 1 });
+    await failing(s, ciTicket.id);
+    const woken: Array<{ ticketId: string; note: string }> = [];
+    const d = checkDispatcher(s.db, { send: () => false, isConnected: () => false, can: () => false, wake: async (_a, w) => (woken.push({ ticketId: w.ticketId!, note: w.note }), { id: "w1" }) });
+    await d.pump();
+    await d.pump();
+    expect(woken.map((w) => w.ticketId)).toEqual([ciTicket.id]);
+    expect(woken[0]!.note).toContain(`it is the ticket Boss Man opened for main's failing GitHub CI (${RUN})`);
+  });
+
+  // BOS-3955 item: the order at 1, 3 and 5 slots. The watcher's ticket is queued last, behind an older merge, an urgent quick
+  // check and ordinary ones; whatever the free slots, it is the first job started, and (unlike the gate's red, above) the GitHub
+  // red holds no other merge: the older merge check starts in the same claim once there is a second slot.
+  it.each([1, 3, 5])("main red on GitHub only, at %i slot(s): the watcher's ticket starts first and the other merge check is not held", async (n) => {
+    const s = await setup();
+    await s.q.setSlots(n);
+    const merging = await s.ticket();
+    await s.job(merging.id, { kind: "merge", minutesAgo: 90 });
+    const urgent = await s.ticket({ urgent: true });
+    await s.job(urgent.id, { kind: "pre_review", minutesAgo: 30, priority: 0 });
+    for (let i = 0; i < n + 1; i++) await s.job((await s.ticket()).id, { kind: "pre_review", minutesAgo: 20 - i });
+    const ciTicket = await s.ticket();
+    await s.job(ciTicket.id, { kind: "merge", minutesAgo: 1 });
+    await failing(s, ciTicket.id);
+    await syncFixFirst(s.db);
+
+    const claimed = await s.q.claimNext(null, new Date(), s.co);
+    expect(claimed.length).toBe(n);
+    expect(claimed[0]!.ticketId).toBe(ciTicket.id);
+    if (n > 1) expect(claimed.map((j) => j.ticketId)).toContain(merging.id);
+  });
+
+  // BOS-3955 item: a server restart between the first sync and the second. A GitHub-only red has no start time; its spell key is
+  // the set of open failure tickets (`github:<ids>`), kept in activity, and the marks are on the queued rows, so a fresh
+  // dispatcher over the same database keeps both and doesn't tell the CEO again.
+  it("main red on GitHub only: a restart between syncs keeps the marks and doesn't tell the CEO twice", async () => {
+    const s = await setup();
+    const ciTicket = await s.ticket();
+    await s.job(ciTicket.id, { kind: "pre_review", minutesAgo: 2 });
+    await s.job(ciTicket.id, { kind: "merge", minutesAgo: 1 });
+    await failing(s, ciTicket.id);
+    const woken: string[] = [];
+    const deps = { send: () => false, isConnected: () => false, can: () => false, wake: async (_a: string, w: { ticketId?: string | null }) => (woken.push(w.ticketId!), { id: `w${woken.length}` }) };
+    await checkDispatcher(s.db, deps).pump();
+    expect(woken).toEqual([ciTicket.id]);
+    expect(await s.fixes(ciTicket.id)).toEqual(["merge:true", "pre_review:true"]);
+
+    // Restart: the in-memory train is gone, and a new queue and dispatcher are built over the same database.
+    resetTrains();
+    const after = checkDispatcher(s.db, deps);
+    await after.pump();
+    await after.pump();
+    expect(woken).toEqual([ciTicket.id]);
+    expect(await s.fixes(ciTicket.id)).toEqual(["merge:true", "pre_review:true"]);
+    expect((await checkQueue(s.db).list(s.co)).rows.filter((r) => r.state === "waiting").map((r) => r.ticketId)[0]).toBe(ciTicket.id);
+  });
+
+  it("while the gate sees main red, only the gate's rule picks the fix", async () => {
+    const s = await setup();
+    const ciTicket = await s.ticket();
+    await s.job(ciTicket.id, { kind: "pre_review", minutesAgo: 1 });
+    await failing(s, ciTicket.id);
+    await s.redden([RED]);
+    expect(await fixFirstReason(s.db, ciTicket)).toBeNull();
+    expect(await syncFixFirst(s.db)).toEqual([]);
   });
 });
 

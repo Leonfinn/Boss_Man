@@ -10,6 +10,7 @@ import { checkEndedRun, checkUnpricedRun, isUnpricedCheck, reconcileRunCost, typ
 import { closeConnection, openConnection } from "./runner-connections.js";
 import { recordRunChangeAfterEnd } from "./run-changes.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
+import { opencodeMajor, recordOpencodeMajor } from "./opencode-version.js";
 import { redact } from "./error-buffer.js";
 import { costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
 import type { fundingService } from "./funding.js";
@@ -666,8 +667,19 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       const [before] = await db.select({ commit: runners.imageCommit }).from(runners).where(eq(runners.id, runner.id));
       const next = imageCommit?.toLowerCase() ?? null;
       await db.update(runners).set({ lastSeenAt: new Date(), imageVersion, imageCommit: next, toolchain: toolchain ?? null, ...(harnessVersions ? { harnessVersions } : {}) }).where(eq(runners.id, runner.id));
+      // BOS-3540: keep when this runner's OpenCode major changed, so a run is judged by the version that served it.
+      if (harnessVersions) await recordOpencodeMajor(db, runner.id, opencodeMajor(harnessVersions.opencode)).catch(() => {});
       // BOS-1161: a hello that brings a different image commit is a finished rebuild; the caller flags the cards it makes moot.
       return { imageChanged: !!next && next !== (before?.commit ?? null) };
+    },
+
+    /**
+     * BOS-3995: a harness installed after hello (Google's agy, on the first sign-in) sends the whole
+     * tool-version list again. server_status reads these from the row, so an update here is enough;
+     * nothing else about the runner changes.
+     */
+    async updateHarnessVersions(runner: Runner, harnessVersions: Record<string, string>) {
+      await db.update(runners).set({ harnessVersions }).where(eq(runners.id, runner.id));
     },
 
     /**
