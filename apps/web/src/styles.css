@@ -1417,12 +1417,13 @@ button.link { background: none; border: 0; padding: 0; color: var(--link); text-
 .dash-head-narrow { display: none; }
 .dash-pill { display: none; }
 p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0; }
-.dash-needs-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "tag title btn" ". small btn"; gap: 2px 10px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.dash-needs-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "tag title btn" ". small btn"; gap: 2px 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
 .dash-needs-item:last-child { border-bottom: 0; }
 .dash-needs-item .tag { grid-area: tag; }
-/* BOS-3960: the full question shows at any zoom, text spacing or line-height: the row grows instead of
-   cutting the title after two lines. A minimum height keeps a short title's row the same as before. */
-.dash-needs-title { grid-area: title; color: var(--ink); font-weight: 500; min-height: calc(2 * 1.5em); display: flex; align-items: center; overflow-wrap: anywhere; }
+/* BOS-4479: each row is one short title line with an ellipsis (the full question is in the title attribute and on
+   Decisions). BOS-3960's accessibility fix stays: at 400% zoom / wider text spacing the row wraps the short title
+   in full instead of cutting it off, and the page never scrolls sideways. */
+.dash-needs-title { grid-area: title; color: var(--ink); font-weight: 500; min-width: 0; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; overflow-wrap: anywhere; }
 .dash-needs-item small { grid-area: small; min-width: 0; overflow-wrap: anywhere; }
 .dash-needs-btn { grid-area: btn; text-decoration: none; display: inline-flex; align-items: center; white-space: nowrap; }
 .dash-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--amber-ink); display: inline-block; }
@@ -1443,9 +1444,16 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
   .dash-refresh { display: none; }
   .dash-head-wide { display: none; }
   .dash-head-narrow { display: inline; }
-  .dash-needs-item { grid-template-columns: minmax(0, 1fr); grid-template-areas: "tag" "title" "small" "btn"; gap: 4px; justify-items: start; }
-  .dash-needs-btn { min-height: 44px; }
+  /* BOS-4479: the Answer button stays on the card's row beside the title, not stacked under it. */
+  .dash-needs-item { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "tag title btn" "small small btn"; gap: 4px 8px; padding: 8px 0; }
+  .dash-needs-btn { min-height: 44px; padding: 8px 12px; }
 }
+/* BOS-3960 / BOS-4479: at 400% zoom (a narrow CSS viewport, or a zoomed high-DPI screen) and wider text spacing,
+   the short title wraps fully rather than losing text to the ellipsis. */
+@media (max-width: 360px), (max-width: 640px) and (min-resolution: 3.5dppx) {
+  .dash-needs-title { white-space: normal; overflow: visible; text-overflow: clip; }
+}
+.dash-needs-wide .dash-needs-title { white-space: normal; overflow: visible; text-overflow: clip; }
 .dash-list { list-style: none; margin: 0; padding: 6px 16px; display: flex; flex-direction: column; }
 .dash-list li { display: flex; gap: 10px; align-items: center; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: 14px; min-width: 0; }
 .dash-list li:last-child { border-bottom: 0; }
@@ -1935,6 +1943,12 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 @media (pointer: coarse) { .mq-front .btn { min-height: 44px; } }
 .mq-next { margin: 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 .mq-next a { color: var(--accent-ink); }
+/* BOS-3945: a seat's GitHub CI restarts. The latest stays on one line; older ones fold behind a small "+N earlier
+   restarts" so a much-restarted seat doesn't push the queue down. */
+.mq-ci-restarts { display: flex; flex-direction: column; gap: 2px; }
+.mq-ci-earlier > summary { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.mq-ci-earlier ul { margin: 4px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 2px; }
+.mq-ci-earlier li { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 
 /* ---------- Page intros: one lead line and a "More about this" fold (P7, BOS-1278) ---------- */
 /* The fold draws its own chevron (P12) rather than the browser's ▸/▾, which some phones did not show. */

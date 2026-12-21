@@ -1,9 +1,9 @@
-// BOS-4370: migration 0249 folds the company switch "Wait for GitHub CI before merging" (settings row wait_for_ci) into each
+// BOS-4370: the migration "fold_wait_for_ci_into_project" folds the company switch "Wait for GitHub CI before merging" (settings row wait_for_ci) into each
 // project's GitHub CI setting. The test reads the data step straight out of the committed migration file and runs it against
 // real rows: switch on, off and absent, the oldest company and another one, every stored value, and a project that is not on
 // GitHub. The rule it must keep: a project behaves after the update as it did before.
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { eq, sql } from "drizzle-orm";
@@ -12,13 +12,17 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, companies, projects, settings } from "../src/db/schema.js";
 
-const migrationPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../drizzle/0249_fold_wait_for_ci_into_project.sql");
+// Found by its name, not its number: the merge gate renumbers a migration when main took the number first (docs/10-migrations.md).
+const drizzleDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../drizzle");
+const migrationFile = readdirSync(drizzleDir).filter((f) => /^\d{4}_fold_wait_for_ci_into_project\.sql$/.test(f));
+if (migrationFile.length !== 1) throw new Error(`expected one fold_wait_for_ci_into_project migration, found ${migrationFile.length}`);
+const migrationPath = path.join(drizzleDir, migrationFile[0]!);
 
 /** The data step (WITH ... UPDATE ... INSERT) from the migration file, on its own, ready to run. */
 function dataStep(): string {
   const body = readFileSync(migrationPath, "utf8");
   const start = body.indexOf('WITH "converted"');
-  if (start < 0) throw new Error("0249 has no data step");
+  if (start < 0) throw new Error("the migration has no data step");
   return body.slice(start).trim();
 }
 
@@ -27,7 +31,7 @@ function defaultStep(): string {
   const body = readFileSync(migrationPath, "utf8");
   const start = body.indexOf("ALTER TABLE");
   const end = body.indexOf("--> statement-breakpoint", start);
-  if (start < 0 || end < 0) throw new Error("0249 has no default step");
+  if (start < 0 || end < 0) throw new Error("the migration has no default step");
   return body.slice(start, end).trim();
 }
 
@@ -72,7 +76,7 @@ const ALL: Seed[] = [
   { company: "other", name: "other-off", mode: "off" },
 ];
 
-describe("migration 0249 carries the company switch into each project (BOS-4370)", () => {
+describe("the fold migration carries the company switch into each project (BOS-4370)", () => {
   it("switch on: every project keeps exactly what it had", async () => {
     const out = await run("on", ALL);
     for (const s of ALL) expect(out.get(s.name)).toBe(s.mode);

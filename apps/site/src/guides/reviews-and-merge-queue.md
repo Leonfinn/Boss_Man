@@ -96,6 +96,26 @@ Two settings in the **Checks** box under **Settings → Server and runner → Li
 
 Whether a merge waits on GitHub CI is chosen for each project, on the **Projects** page: press **Edit settings** next to a GitHub project and set **GitHub CI** to **Every merge** to merge only once GitHub CI passes as well as Boss Man's own check. A new project starts on **Off**. It works for projects on GitHub only. Each merge then uses GitHub Actions minutes, which a private repository pays for. If CI fails, the ticket goes back to the agent with the failing jobs and tests.
 
+Each GitHub project can also choose for itself. Open **Projects**, choose **Edit settings** next to the project, set **GitHub CI** and choose **Save**:
+
+- **Every merge**: each merge waits for GitHub CI as well as Boss Man's own check.
+- **Only before review of CI and image changes**: merges never wait on GitHub, and GitHub runs only on a branch that changes CI or image files, before review.
+- **Before a release only**: merges and reviews never wait on GitHub. Every merge runs the project's full check instead, which takes 30 to 50 minutes, so fill in the project's full check command first.
+- **Off**: merges and reviews never wait on GitHub. The usual check for the ticket's risk decides.
+
+With the last two, a locked, suspended or rate-limited GitHub account does not hold up your merges, and the ticket page says "GitHub CI was not used for this merge" and why. GitHub still runs its checks on main after each merge, and a release still needs a passing GitHub CI run on its commit.
+
+A merge that has passed Boss Man's own check and only waits for GitHub CI does not take a merge slot, so other approved merges are checked meanwhile.
+
+Sometimes a merge's GitHub CI run has to start again. Its row on the **Merges** tab and the ticket page then show:
+
+- the attempt and how many restarts, for example "Attempt 4 (3 restarts)"
+- when the latest restart happened and why, or "reason not recorded" when Boss Man has no reason for it
+- older restarts folded under a line such as "+2 earlier restarts", which you can open to see each one's time and reason
+- two waiting times: the minutes of the current GitHub CI run, and in brackets the total minutes since the merge took its place in the merge queue
+
+A merge whose run never restarted shows none of these.
+
 ### The merge banner
 
 When the merge line needs your attention, a banner shows at the top of the **Dashboard** and **Decisions**. Choose it to open the page it names. It goes away by itself when the problem does.

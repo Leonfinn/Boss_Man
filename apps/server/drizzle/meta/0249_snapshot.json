@@ -1,5 +1,5 @@
 {
-  "id": "d070fb60-cd2f-4a95-95a0-bc28766d783f",
+  "id": "d27fe235-8012-42c3-b3ff-a17a442ef9bc",
   "prevId": "6a7aed75-4e91-454b-be1d-143e92ab29a7",
   "version": "7",
   "dialect": "postgresql",
@@ -8980,7 +8980,7 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true,
-          "default": "'off'"
+          "default": "'every_merge'"
         },
         "created_at": {
           "name": "created_at",
@@ -10596,6 +10596,18 @@
         },
         "last_event_at": {
           "name": "last_event_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "setup_step": {
+          "name": "setup_step",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "setup_at": {
+          "name": "setup_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false

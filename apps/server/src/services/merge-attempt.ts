@@ -79,7 +79,7 @@ export type MergeAttempt = {
   flakyCheck: string | null;
 };
 
-export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewer: string, causedByRunId?: string | null, opts?: LandOptions, begun: Date = new Date()): Promise<{ outcome: "done" | "merged" | "pull_request" | "empty" | "verify_failed" | "check_stuck" | "lock_wait" | "conflicts" | "uncommitted" | "carried" | "migration_journal" | "branch_changed"; delivered: string | null; detail?: unknown }> {
+export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewer: string, causedByRunId?: string | null, opts?: LandOptions, begun: Date = new Date()): Promise<{ outcome: "done" | "merged" | "pull_request" | "empty" | "verify_failed" | "check_stuck" | "lock_wait" | "conflicts" | "uncommitted" | "carried" | "migration_journal" | "branch_changed"; delivered: string | null; detail?: unknown; ciBranchPass?: boolean }> {
   const { db, deps, state: reviewState, queue, beatNow, ticketWithRepo, carriedBetween, approvedAndWaiting, refuseUnchecked, refuseCarried, announceMerged, afterMergeLeft, closeAfterMerge, tellCeoLiveFix, pagePriorityMerge, tellCeo, checkStuck, wait, tellAgent, templates, holdForWaits, holdForSharedFailure, refuseIfHeld } = ctx;
   const { t, repoUrl, defaultBranch, verifyCommand, deepVerifyCommand, landing, gitHost, gitApiBase, githubCi } = await ticketWithRepo(ticketId);
   // An answer to an older "merge stuck" ask can arrive after the ticket merged: nothing to do again.
@@ -195,7 +195,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // branch now is that work. Clear the stale no-code mark and read the diff again (a diff read over the
   // old commit may show nothing), so the review checks code and the branch merges like any other.
   let noCode = t.noCode;
-  if (noCode && changed?.commits.length) {
+  if (noCode && !changed?.staleBase && changed?.commits.length) {
     await db.update(tickets).set({ noCode: false }).where(eq(tickets.id, ticketId));
     await record(db, { companyId: t.companyId, ticketId, kind: "reopened", summary: "Reopened for code: its branch has new commits again, so it is no longer a no-code ticket." });
     noCode = false;
@@ -214,6 +214,15 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // files. Fail closed the way a runner that went away does: land() asks again, and raises its card only when
   // the retries fail too (BOS-1396).
   if (!changed && t.branch) throw new RunnerGone(`The runner couldn't say which files the ticket changes${diffError ? ` (${diffError})` : ""}.`);
+  // BOS-4229: a stale-base diff (BOS-2984) was measured from the ticket's recorded start, not its merge-base with
+  // current defaultBranch, so its file list can include main's own changes to OWNER_APPROVED_PATHS. Trusting it
+  // falsely raises the ticket to high risk and asks the owner to sign off files the branch never touched; ignoring
+  // ownerApprovedFiles would fail open and let a real protected-file edit merge unapproved. Fail closed instead:
+  // nothing merges, risk stays untouched, and no sign-off card is raised. ReviewError lets land() retry once on a
+  // git transport fault (BOS-1860) and otherwise raise a CEO-first merge card naming the cause.
+  if (changed?.staleBase) {
+    throw new ReviewError(409, `The runner couldn't measure this branch against ${defaultBranch} (${changed.staleBase}), so the protected-file check couldn't run and nothing was merged.`);
+  }
   // Keep the files it changes, so the overlap warnings can read them without a runner call (BOS-1411, BOS-2179). Never fails a merge.
   await recordDiffFiles(db, ticketId, changed);
   const ownerFiles = ownerApprovedFiles(changed?.files.map((f) => f.path) ?? []);
@@ -425,8 +434,9 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   const attempt: MergeAttempt = { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, ask, sendBack, keepBounce, whileActive, readDiff, changed, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks, ci: null, flakyCheck: null };
   // BOS-1070: the GitHub CI step (merge-ci-step.ts) sets attempt.ci when this merge waits for GitHub CI.
   const ciParts = await ciStep.call(this, ctx, attempt);
+  const { ci } = attempt;
   const { unqueuedChecks } = ciParts;
-  if (!attempt.ci) {
+  if (!ci) {
     const r = await unqueuedChecks({ stopped: false });
     if (r) return r;
   }
@@ -540,10 +550,15 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   await db.update(tickets).set({ mergeCommit: m.commit, ...(checkedSha ? { checkedCommit: checkedSha } : {}) }).where(eq(tickets.id, ticketId));
   // BOS-1821: main moved; merges waiting for another ticket's landing turn ask again whether they can still be carried.
   if (m.status === "merged") landingTurns.landed(t.projectId);
-  // The CI branch has done its job (BOS-1070); deleted so the host doesn't collect one per merge. Best effort.
-  // BOS-4325: when the project's GitHub CI setting is not "Every merge", send zero branch-delete pushes to GitHub.
-  // BOS-4245: dropCiBranch records the branch_delete GitHub call when unpublish runs.
-  if (m.status === "merged" && ciParts.hasPushedCi() && (await ciParts.ciWantedNow())) void ciParts.dropCiBranch();
+  // BOS-4242: the CI branch stays after the merge and only the throttled delete pass (the merge gate asks, the minute sweep
+  // runs a queued pass, the 30-minute idle sweep covers leftovers, at most once every 10 minutes) removes it; before, each
+  // merged ticket deleted its own at once, so five merges cost five separate delete requests (and the branch was gone for
+  // any rebuild). Asking here would race the landing still marked "running" and the riders not yet closed, so the caller
+  // (landVisible / startLanding) asks after the riders are updated and the marker is no longer "running"; the pass then runs
+  // as soon as its window opens (or is queued for the next minute sweep once the window does). Its deletes go through the
+  // hourly write limiter and are recorded by git-hosts.deleteCiBranch (BOS-4241 & BOS-4245) from the project's target config.
+  // BOS-4325: when the project's GitHub CI setting is not "Every merge", no delete pass is asked for.
+  const askCiBranchPass = m.status === "merged" && ciParts.hasPushedCi() && (await ciParts.ciWantedNow(false));
   // BOS-690 (DR-037): the gate renumbered a clashing migration itself. One line, no wake, no card: nothing for anyone to do.
   if (m.status === "merged" && m.renamed?.length) {
     const names = m.renamed.map((r) => `${r.from} landed as ${r.to}`).join("; ");
@@ -572,7 +587,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     await deps.work.updateTicket(c.ticketId, { state: "done", outcome: "completed", overLimit: true });
   }
   // Merge train: a check that failed once and passed its re-run lands, but says so (Brains' build point 1).
-  return { ...mine, delivered: mine.delivered, detail: flakyCheck && mine.detail && typeof mine.detail === "object" ? { ...(mine.detail as object), flaky: `The merge check \`${flakyCheck}\` failed once and passed when run again on the same tree: a flaky test.` } : mine.detail };
+  return { ...mine, delivered: mine.delivered, ...(askCiBranchPass ? { ciBranchPass: true } : {}), detail: flakyCheck && mine.detail && typeof mine.detail === "object" ? { ...(mine.detail as object), flaky: `The merge check \`${flakyCheck}\` failed once and passed when run again on the same tree: a flaky test.` } : mine.detail };
 }
 
 /**
