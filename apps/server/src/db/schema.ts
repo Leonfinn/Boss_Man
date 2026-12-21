@@ -157,6 +157,15 @@ export const companies = pgTable("companies", {
    * on the dashboard (review asked for a way to finish or dismiss it).
    */
   importChecklistDismissedAt: timestamp("import_checklist_dismissed_at", { withTimezone: true }),
+  /**
+   * BOS-3730: the used-up hold of the company's default Claude login, for its Claude agents with no "Paid from" account.
+   * The same four fields and meaning as funding_sources' (BOS-3701, services/account-used-up.ts): such runs record no
+   * funding source, so the hold lives on the company whose login they use.
+   */
+  usedUpUntil: timestamp("used_up_until", { withTimezone: true }),
+  usedUpSince: timestamp("used_up_since", { withTimezone: true }),
+  usedUpResetKnown: boolean("used_up_reset_known").notNull().default(false),
+  usedUpWindow: text("used_up_window"),
   createdAt: createdAt(),
 });
 
@@ -1519,7 +1528,10 @@ export const checkJobs = pgTable(
     ranFull: boolean("ran_full"),
     /** BOS-2218: the machine an out-of-memory retry must not start on while another machine is up: "runner" or a check worker's id. Null for every other job. */
     avoidMachine: text("avoid_machine"),
+    /** The job's place in the check queue: BOS-1328 may carry an earlier merge job's time so a re-queued merge keeps its place. */
     queuedAt: timestamp("queued_at", { withTimezone: true }).notNull().defaultNow(),
+    /** BOS-4327: when this row was actually enqueued (fresh on every new job), so queue-growth does not count earlier runs kept in queuedAt. */
+    enqueuedAt: timestamp("enqueued_at", { withTimezone: true }).notNull().defaultNow(),
     startedAt: timestamp("started_at", { withTimezone: true }),
     lastOutputAt: timestamp("last_output_at", { withTimezone: true }),
     endedAt: timestamp("ended_at", { withTimezone: true }),

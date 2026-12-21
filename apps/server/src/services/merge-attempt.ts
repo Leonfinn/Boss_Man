@@ -5,13 +5,13 @@
 // rounds are in merge-rounds.ts. Both take the setup's values through the attempt object (MergeAttempt below).
 import { and, eq, inArray } from "drizzle-orm";
 import { ownerApprovedFiles } from "@boss-man/shared";
-import { checkFailureFacts, fullCheckAtGate, fullLogPointer, deepChecks, renderTemplate, RISK_TIERS, riskOf, type MergeResult, type PushResult, type VerifyResult, type WorkspaceDiff } from "@boss-man/shared";
+import { checkFailureFacts, fullCheckAtGateOn, fullLogPointer, deepChecks, renderTemplate, RISK_TIERS, riskOf, type MergeResult, type PushResult, type VerifyResult, type WorkspaceDiff } from "@boss-man/shared";
 import { checkJobs, checkResults, checkWorkers, runners, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
 import { GitHostError } from "./git-hosts.js";
 import type { CiTarget } from "./ci-publish.js";
-import { latestRows } from "./review-kinds.js";
+import { hasInconsistentApprovedHeads, latestRows } from "./review-kinds.js";
 import { supersedeSignoffs } from "./decisions.js";
 import { ticketCheckPriority } from "./check-gate.js";
 import { SUPERSEDED_TEXT } from "./check-queue.js";
@@ -95,7 +95,9 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // Nor past a sign-off that isn't recorded (BOS-503, DR-021): a lost card used to let the unmerged-approvals
   // retry and carried-work landing merge a high-risk ticket the owner never saw. Every path into a merge comes
   // through here, so this one check fails them all closed. A card that went missing is raised again.
-  await this.requireSignoff(t, null);
+  // BOS-4454: when the latest round's stamped approvals already disagree (or mix stamped and unstamped rows), let the
+  // approved-heads check below bounce the ticket cleanly instead of throwing a sign-off gate error or raising a card.
+  if (!hasInconsistentApprovedHeads(await latestRows(db, ticketId))) await this.requireSignoff(t, null);
   // A merge under way is activity: the unmerged-approvals sweep waits for it rather than asking again.
   const touch = () => beatNow(ticketId);
   await touch();
@@ -227,6 +229,18 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   }
   // Keep the files it changes, so the overlap warnings can read them without a runner call (BOS-1411, BOS-2179). Never fails a merge.
   await recordDiffFiles(db, ticketId, changed);
+  // BOS-1413 / BOS-1528 / BOS-4454: check that the round's stamped approvals share one commit head BEFORE promoting risk
+  // for owner-approved files or calling requireSignoff(), so Boss Man never raises a doomed sign-off card on a round
+  // passedHead() will immediately reject. Rounds with no stamps at all (from before heads were kept) go on as before.
+  const latest = await latestRows(db, ticketId);
+  const reviewedHead = changed?.head ? await this.passedHead(t, latest).catch(() => null) : null;
+  if (changed?.head && !reviewedHead && hasInconsistentApprovedHeads(latest)) {
+    const shortHead = changed.head.slice(0, 8);
+    await record(db, { companyId: t.companyId, ticketId, kind: "merge_failed", summary: `Not merged: the round's approvals were on different commits (or one had no commit recorded; the branch is at ${shortHead}). The ticket was sent back for a fresh review round.` });
+    await keepBounce(`Boss Man sent this back before merging: the round's approvals were on different commits (or one had no commit recorded; the branch is at ${shortHead}). Check the work, then move the ticket back to review for a fresh round.`);
+    const delivered = await sendBack(`The reviews were approved, but on different commits (or one has no commit recorded), so nothing was merged: the branch is at ${shortHead}. Check the work, then move the ticket back to review for a fresh round.`, "approved heads differ");
+    return { outcome: "branch_changed", delivered, detail: { status: "branch_moved", head: changed.head, pinned: "", why: "approved_heads_differ" } };
+  }
   const ownerFiles = ownerApprovedFiles(changed?.files.map((f) => f.path) ?? []);
   let because: string | undefined;
   if (ownerFiles.length) {
@@ -239,23 +253,13 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   }
   await this.requireSignoff(t, changed ? changed.head : t.branch ? "" : null, because);
   // BOS-1413: this head is the one the reviews and sign-off were checked against. Every merge step of this landing is pinned to
-  // it, so a commit made while the check or a train seat waits is never built, checked or pushed. Only clean main merges
+  // it, so a commit made while the check or a merge slot waits is never built, checked or pushed. Only clean main merges
   // (signoffCovers) move the pin.
   // The pin is the head the approvals were given on (BOS-1173 stamps it), not the head read now: a landing that starts again
   // (lock wait, runner restart, resume, sweep) would otherwise pin whatever the author committed in the pause, and a
   // ticket that needs no sign-off has nothing else that compares it. A different head merges only when signoffCovers
   // says main was merged in cleanly (askMerge); otherwise it goes back for review. No stamped head (older rounds): the
   // head read now. A runner without "merge-pin" ignores the pin, so none is sent: it merges as before.
-  const reviewedHead = changed?.head ? await this.passedHead(t, await latestRows(db, ticketId)).catch(() => null) : null;
-  // BOS-1528: a round that has stamped approvals but no single passed head (mixed, or some unstamped) pins nothing reviewed:
-  // fail closed instead of pinning the head read now. Rounds with no stamps at all (from before heads were kept) go on as before.
-  if (changed?.head && !reviewedHead) {
-    const approvedNow = (await latestRows(db, ticketId)).filter((r) => r.status === "approved");
-    if (approvedNow.some((r) => r.head)) {
-      const delivered = await sendBack(`The reviews were approved, but on different commits (or one has no commit recorded), so nothing was merged: the branch is at ${changed.head.slice(0, 8)}. Check the work, then move the ticket back to review for a fresh round.`, "approved heads differ");
-      return { outcome: "branch_changed", delivered, detail: { status: "branch_moved", head: changed.head, pinned: "" } };
-    }
-  }
   const pinHead = reviewedHead ?? changed?.head;
   // BOS-2303 (BOS-2283 P6): the quick check of the commit about to merge failed, and none of it passed. Send it back
   // now, before the gate builds a merge copy and pushes it to GitHub, which would only find the same failure later.
@@ -290,6 +294,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   if ((changed && !changed.commits.length && !changed.files.length) || (!changed && !t.branch)) {
     // Only a ticket marked "no code" closes on an empty diff; any other is sent back, not closed.
     if (!noCode) {
+      await keepBounce(`Boss Man sent this back before merging: ${NOTHING_CHANGED}`);
       const delivered = await sendBack(`The review was approved, but the ticket can't be closed: ${NOTHING_CHANGED} Then move the ticket back to review.`, "nothing changed");
       return { outcome: "empty", delivered };
     }
@@ -345,7 +350,8 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // The project's check, plus its deeper one for high and critical work (R47, R48).
   // Deep check at the highest risk among this ticket and every ticket landing with it.
   // BOS-4243: a project set to "before a release only" never waits on GitHub, so its own full check runs for every ticket.
-  const needsDeep = fullCheckAtGate(githubCi) || [t.risk, ...together.map((c) => c.risk)].some((r) => deepChecks(r));
+  // BOS-4389: only on a GitHub project; the setting is hidden on any other host, so a stored value there does nothing.
+  const needsDeep = fullCheckAtGateOn(gitHost, githubCi) || [t.risk, ...together.map((c) => c.risk)].some((r) => deepChecks(r));
   // BOS-665: when a different, deeper check runs next on the same tree, the project check is told so (FULL_CHECK_NEXT)
   // and may skip what the deeper one repeats (check-quick.sh drops its typecheck and related tests). It rides in the
   // command string because every way of running a check is `sh -c <command>`, so no runner change is needed; `named`
@@ -469,6 +475,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     }
     await supersedeSignoffs(db, ticketId, { by: "system", note: `The branch changed during the merge (${was} to ${m0.head ? now : "another commit"}).`, at: new Date().toISOString() });
     await record(db, { companyId: t.companyId, ticketId, kind: "merge_failed", summary: `Not merged: the branch changed from ${was} to ${now} after the approval, and the reviewers haven't seen the new code. The ticket was sent back for a new review.` });
+    await keepBounce(`Boss Man sent this back before merging: the review was approved on ${was}, but the branch is now at ${now} (a commit was made after approval). Make sure the work is committed, then move the ticket back to review for a new review round and sign-off.`);
     const delivered = await sendBack(`The review was approved on ${was}, but the branch is now at ${now}: a commit was made after the approval, so nothing was merged. If the new work is meant to go in, make sure it is committed, then move the ticket back to review for a new review round and sign-off.`, "branch changed after approval");
     return { outcome: "branch_changed", delivered, detail: m0 };
   }
@@ -504,14 +511,17 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   }
   if (m.status === "uncommitted") {
     const tpl = (await templates(t.companyId)).commit;
+    await keepBounce(`Boss Man sent this back before merging: these files aren't committed (${m.files.join(", ")}). Commit them, then move the ticket back to review.`);
     const delivered = await sendBack(`The review was approved, but these files aren't committed: ${m.files.join(", ")}. ${renderTemplate(tpl, { branch: t.branch ?? `bossman/${t.id}`, base_ref: defaultBranch, ticket: t.title })} Then move the ticket back to review.`, "commit");
     return { outcome: "uncommitted", delivered, detail: m };
   }
   if (m.status === "migration_journal") {
+    await keepBounce(`Boss Man sent this back before merging: the migration journal would make drizzle skip a migration (${m.problems.join(" ")}).`);
     const delivered = await sendBack(`The review was approved, but the migration journal would make drizzle skip a migration, so nothing was merged. ${m.problems.join(" ")} Then run the checks${verifyCommand ? ` (\`${verifyCommand}\`)` : ""}, commit, and move the ticket back to review.`, "migration journal");
     return { outcome: "migration_journal", delivered, detail: m };
   }
   if (m.status === "conflicts") {
+    await keepBounce(`Boss Man sent this back before merging: the branch conflicts with ${defaultBranch} in ${m.files.join(", ")}.${"why" in m && m.why ? ` The gate refused to renumber the migration: ${m.why}.` : ""}`);
     const delivered = await sendBack(
       `The review was approved, but your branch conflicts with ${defaultBranch} in: ${m.files.join(", ")}.${"why" in m && m.why ? ` The gate tried to renumber the migration itself and refused: ${m.why}.` : ""} Merge origin/${defaultBranch} into your branch, resolve the conflicts keeping both sides' intent, run the checks${verifyCommand ? ` (\`${verifyCommand}\`)` : ""}, commit, then move the ticket back to review.`,
       "merge conflicts",
