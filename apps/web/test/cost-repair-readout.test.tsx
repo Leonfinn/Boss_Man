@@ -83,6 +83,53 @@ describe("Settings → Projects → Cost correction (BOS-3415)", () => {
     expect(screen.queryByText(/with more than one cost row/)).toBeNull();
   });
 
+  // BOS-4489: the Refresh link looked dead because it refetched the same read-only figures with no feedback. While it
+  // runs it says "Refreshing…" and is disabled, then it says whether the figures changed.
+  it("gives visible feedback while refreshing and says when the figures are unchanged", async () => {
+    let release: (res: Response) => void = () => {};
+    let calls = 0;
+    const fetch = vi.fn(async () => {
+      calls++;
+      if (calls === 1) return json(readout);
+      return new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+    });
+    vi.stubGlobal("fetch", fetch);
+    render(<CostRepairReadout p={project} />);
+    await screen.findByText("2026-11");
+    const button = screen.getByRole("button", { name: "Refresh" }) as HTMLButtonElement;
+    fireEvent.click(button);
+    // Immediately busy: the link reads "Refreshing…", is disabled, and the fetch is in flight.
+    const busy = screen.getByRole("button", { name: "Refreshing…" }) as HTMLButtonElement;
+    expect(busy.disabled).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("status")).toBeNull();
+    await act(async () => {
+      release(json(readout));
+    });
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toMatch(/^Figures unchanged — checked /);
+    // The readout is still there, read-only, and the button is back to its normal state.
+    expect(screen.getByText("2026-11")).toBeTruthy();
+    const again = screen.getByRole("button", { name: "Refresh" }) as HTMLButtonElement;
+    expect(again.disabled).toBe(false);
+  });
+
+  it("says the figures were updated when the refreshed readout differs", async () => {
+    let calls = 0;
+    const fetch = vi.fn(async () => {
+      calls++;
+      return json(calls === 1 ? readout : { ...readout, audit: { duplicateRowCount: 0, orphanRowCount: 0, mismatchedRowCount: 0 } });
+    });
+    vi.stubGlobal("fetch", fetch);
+    render(<CostRepairReadout p={project} />);
+    await screen.findByText("2026-11");
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect((await screen.findByRole("status")).textContent).toBe("Figures updated.");
+    expect(screen.getByText(/Old cost-row check: 0 runs with more than one cost row/)).toBeTruthy();
+  });
+
   it("loads once, not on a timer", async () => {
     const fetch = vi.fn(async () => json(readout));
     vi.stubGlobal("fetch", fetch);
