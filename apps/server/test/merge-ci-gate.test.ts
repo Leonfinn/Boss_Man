@@ -17,10 +17,11 @@ vi.hoisted(() => {
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, checkJobs, checkResults, decisions, reviewRequests, settings, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, checkJobs, checkResults, companies, decisions, githubCallCounts, reviewRequests, settings, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { createLeader } from "../src/leader.js";
 import { CANT_RERUN_EXIT, FLAKE_RETRY_KIND, GATE_RERUN_MARK, TOUCHED_EXIT } from "../src/services/ci-flake.js";
 import { CI_GAVE_UP_KIND, CI_GAVE_UP_WINDOW_MS } from "../src/services/merge-ci-step.js";
+import { ciBranchBatcher } from "../src/services/merge-status.js";
 import { pauseCiToken } from "../src/services/ci-token-pause.js";
 import { setLockRetryBase } from "../src/services/review.js";
 import { landingTurns } from "../src/services/landing-turn.js";
@@ -85,6 +86,15 @@ function fakeGitHub() {
     /** BOS-1733: a public repo: annotations read without a token are answered even when the token has no Checks. */
     publicRepo: false,
     ciBranches: new Map<string, number>(),
+    /** BOS-4242: the auth header of CI branch delete requests, and the auth header of CI branch list/commit reads, in order. */
+    deleteAuth: [] as string[],
+    ciReadAuth: [] as string[],
+    /** BOS-4242: when set, CI branch deletes are refused with this answer (made-up wording). */
+    deleteRefusal: null as { status: number; message: string } | null,
+    /** BOS-4242: when set, CI branch commit-date reads are refused with this answer (made-up wording). */
+    commitRefusal: null as { status: number; message: string } | null,
+    /** BOS-4242: when set, the CI branch list read waits for this promise (a slow GitHub). */
+    ciBranchesWait: null as Promise<void> | null,
     /** BOS-2082: the workflow's recent green runs (`/actions/workflows/<id>/runs?status=success`) and their jobs. */
     greenRuns: [] as Array<{ id: number; jobs: Job[] }>,
     /** BOS-2301: "cancel this run" requests, and the status GitHub answers them with. */
@@ -115,13 +125,22 @@ function fakeGitHub() {
       }
     }
     // BOS-1749: the CI branches on the repo (name -> commit time), listed and deleted by the sweep.
-    if (/\/git\/matching-refs\/heads\/bossman-ci\//.test(url)) return json(200, [...state.ciBranches].map(([name]) => ({ ref: `refs/heads/${name}`, object: { sha: fakeSha(name) } })));
+    const auth = String((init?.headers as Record<string, string> | undefined)?.authorization ?? "");
+    if (/\/git\/matching-refs\/heads\/bossman-ci\//.test(url)) {
+      if (state.ciBranchesWait) await state.ciBranchesWait;
+      state.ciReadAuth.push(auth);
+      return json(200, [...state.ciBranches].map(([name]) => ({ ref: `refs/heads/${name}`, object: { sha: fakeSha(name) } })));
+    }
     const commit = /\/git\/commits\/([0-9a-f]{40})/.exec(url);
     if (commit) {
+      state.ciReadAuth.push(auth);
+      if (state.commitRefusal) return json(state.commitRefusal.status, { message: state.commitRefusal.message });
       const hit = [...state.ciBranches].find(([name]) => fakeSha(name) === commit[1]);
       return hit ? json(200, { committer: { date: new Date(hit[1]).toISOString() } }) : json(404, {});
     }
     if (init?.method === "DELETE" && /\/git\/refs\/heads\//.test(url)) {
+      state.deleteAuth.push(auth);
+      if (state.deleteRefusal) return json(state.deleteRefusal.status, { message: state.deleteRefusal.message });
       state.ciBranches.delete(decodeURIComponent(url.split("/git/refs/heads/")[1]!));
       return new Response(null, { status: 204 });
     }
@@ -175,13 +194,13 @@ function fakeGitHub() {
  * own check result (verifyRed; holdVerify keeps it running until release). Since BOS-1503 every merge with checks is a
  * queued job. The tests in "with the server check queue" end their jobs by hand (finishJob) and leave it off.
  */
-async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRed?: boolean; workflows?: boolean; switchOn?: boolean; finishes?: unknown[]; prepares?: unknown[]; prepare?: (c: Extract<RunnerCommand, { type: "workspace.merge" }>) => unknown; changed?: string[]; noCiToken?: boolean; queue?: boolean; afterGatePassMs?: number } = {}) {
+async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRed?: boolean; workflows?: boolean; switchOn?: boolean; finishes?: unknown[]; prepares?: unknown[]; prepare?: (c: Extract<RunnerCommand, { type: "workspace.merge" }>) => unknown; changed?: string[]; noCiToken?: boolean; queue?: boolean; takes?: boolean; afterGatePassMs?: number; publishBranch?: boolean; now?: () => Date } = {}) {
   const gh = fakeGitHub();
   const { db, close } = await openPglite();
   // In charge until a test hands over (BOS-1752): `lead.on = false` plays the blue/green switch on this copy.
   const lead = { on: true };
   const leader = { ...createLeader(), isLeader: () => lead.on };
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: gh.fetch, leader, ciTiming: { pollMs: 10, graceMs: 60, ceilingMs: 3_000, retryMs: 5, ...(opts.afterGatePassMs ? { afterGatePassMs: opts.afterGatePassMs } : {}) } });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: gh.fetch, leader, ...(opts.now ? { now: opts.now } : {}), ciTiming: { pollMs: 10, graceMs: 60, ceilingMs: 3_000, retryMs: 5, ...(opts.afterGatePassMs ? { afterGatePassMs: opts.afterGatePassMs } : {}) } });
   // BOS-3762: the owner rows without POST /api/setup's password hash (about 80 ms of CPU a test); no test here signs in.
   const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
@@ -204,6 +223,15 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
   const reply = (c: { requestId: string }, data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data }));
   const ownCheck = () => (opts.verifyRed ? { ok: false, exitCode: 1, timedOut: false, output: "1 test failed in the gate's own check" } : { ok: true, exitCode: 0, timedOut: false, output: "ok" });
   const queue = opts.queue ? playQueue(built.checks, reg.runnerId, ownCheck, opts.holdVerify ? held : undefined) : null;
+  // BOS-4239: GitHub gets a merge copy only once its queued check has started. Without `queue` the tests end jobs by hand (or
+  // never), so this plays the dispatcher taking each queued job (running, never ended); `takes: false` leaves them queued.
+  let taking = !opts.queue && opts.takes !== false;
+  const taker = (async () => {
+    while (taking) {
+      await db.update(checkJobs).set({ state: "running", startedAt: new Date() }).where(eq(checkJobs.state, "queued")).catch(() => undefined);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  })();
   built.runners.connect(
     reg.runnerId,
     (c) => {
@@ -225,7 +253,11 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
           else reply(c, a);
         }
         else if (c.phase === "prepare") reply(c, opts.prepares?.length ? opts.prepares.shift() : { status: "prepared", commit: MERGE, tree: TREE, targetSha: MAIN });
-        else if (c.phase === "publish") reply(c, { status: "published", branch: `bossman-ci/${c.ticketId}`, commit: c.commit, hasWorkflows: opts.workflows !== false });
+        else if (c.phase === "publish") {
+          // BOS-4242: a test can simulate the branch existing on GitHub from the publish (the real runner pushes it).
+          if (opts.publishBranch) gh.state.ciBranches.set(`bossman-ci/${c.ticketId}`, Date.now());
+          reply(c, { status: "published", branch: `bossman-ci/${c.ticketId}`, commit: c.commit, hasWorkflows: opts.workflows !== false });
+        }
         else if (c.phase === "unpublish") reply(c, { status: "unpublished", branch: `bossman-ci/${c.ticketId}` });
         else if (c.phase === "finish" && opts.finishes?.length) reply(c, opts.finishes.shift());
         else reply(c, { status: "merged", commit: FINAL, ...(c.phase === "finish" ? { checked: { sha: MERGE, tree: TREE, ms: 0 } } : {}) });
@@ -241,7 +273,7 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
   const merges = () => sent.filter((c): c is Extract<RunnerCommand, { type: "workspace.merge" }> => c.type === "workspace.merge").map((c) => c.phase ?? "plain");
   const events = async () => (await db.select({ kind: activity.kind, summary: activity.summary }).from(activity).where(eq(activity.ticketId, ticket.id))).filter((e) => e.kind === "merge_ci").map((e) => e.summary);
   const release = () => held.splice(0).forEach((r) => r());
-  return { ...built, db, close: async () => (queue?.stop(), await close()), req, company, worker, project, ticket, sent, gh, state, merges, events, release, held, lead };
+  return { ...built, db, close: async () => (queue?.stop(), (taking = false), await taker, await close()), req, company, worker, project, ticket, sent, gh, state, merges, events, release, held, lead };
 }
 
 describe("the sweep of leftover CI branches (BOS-1749)", () => {
@@ -257,6 +289,219 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
     expect(c.gh.calls.every((u) => !/heads\/(main|bossman\/)/.test(u))).toBe(true);
     // Run twice: nothing more to delete.
     expect((await c.review.sweepCiBranches()).deleted).toEqual([]);
+  });
+
+  it("BOS-4242: freshly merged tickets lose their branches in one pass regardless of age, open-ticket branches are kept and cost no commit read", async () => {
+    const c = (ctx = await setup());
+    const now = Date.now();
+    // Five tickets, each merged (done), each with a branch committed a minute ago: freshly merged, so the old 6-hour age rule
+    // must not save them.
+    const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: `Merged ${i}`, number: 100 + i, systemState: "done" } as never).returning();
+      ids.push(t!.id);
+      c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, now - 60_000);
+    }
+    // BOS-4242: a merged ticket still in Watching (after-merge checks) does not keep its branch either, however fresh.
+    const [watching] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: "Merged, watching", number: 200, systemState: "watching", mergeCommit: "a".repeat(40) } as never).returning();
+    c.gh.state.ciBranches.set(`bossman-ci/${watching!.id}`, now - 60_000);
+    // One branch of a ticket still open is kept even when old (its ticket hasn't merged).
+    c.gh.state.ciBranches.set(`bossman-ci/${c.ticket.id}`, now - 8 * 3_600_000);
+    // A gone ticket's old branch is deleted; a gone ticket's recent branch and a recent non-ticket name stay under BOS-1749's
+    // 6-hour rule.
+    const goneOld = "00000000-0000-4000-8000-000000000000";
+    const goneRecent = "00000000-0000-4000-8000-000000000001";
+    c.gh.state.ciBranches.set(`bossman-ci/${goneOld}`, now - 8 * 3_600_000);
+    c.gh.state.ciBranches.set(`bossman-ci/${goneRecent}`, now - 30 * 60_000);
+    c.gh.state.ciBranches.set("bossman-ci/recent-no-ticket", now - 30 * 60_000);
+    const deletes = () => c.gh.state.ciBranches.size;
+    const before = deletes();
+    c.gh.calls.length = 0;
+    let clock = now;
+    const batch = ciBranchBatcher({ everyMs: 10 * 60_000, now: () => clock });
+    // Five merges in the ten minutes each ask for a pass: the first runs it, the other four are inside the window and queue
+    // one pending pass instead of dropping it.
+    const first = batch.ask(() => c.review.sweepCiBranches());
+    const more = [batch.ask(() => c.review.sweepCiBranches()), batch.ask(() => c.review.sweepCiBranches()), batch.ask(() => c.review.sweepCiBranches()), batch.ask(() => c.review.sweepCiBranches())];
+    expect(more.every((p) => p === null)).toBe(true);
+    // Five merged branches, the watching merged ticket's branch and the gone ticket's old branch, in one pass.
+    expect(await first).toEqual({ deletes: 7, failed: 0 });
+    expect(before - deletes()).toBe(7);
+    // The open ticket's branch and the two recent unknowns stay; every merged ticket's is gone.
+    expect([...c.gh.state.ciBranches.keys()].sort()).toEqual([`bossman-ci/${c.ticket.id}`, `bossman-ci/${goneRecent}`, "bossman-ci/recent-no-ticket"].sort());
+    expect(ids.every((id) => !c.gh.state.ciBranches.has(`bossman-ci/${id}`))).toBe(true);
+    expect(c.gh.state.ciBranches.has(`bossman-ci/${watching!.id}`)).toBe(false);
+    // API calls: only the three branches whose ticket is unknown/non-UUID needed a commit-date read; known open/merged
+    // branches cost none.
+    const readShas = c.gh.calls.filter((u) => /\/git\/commits\//.test(u)).map((u) => u.split("/git/commits/")[1]!);
+    expect(readShas.sort()).toEqual([fakeSha(`bossman-ci/${goneOld}`), fakeSha(`bossman-ci/${goneRecent}`), fakeSha("bossman-ci/recent-no-ticket")].sort());
+    // Inside the window the minute sweep's pending pass and the idle sweep both wait; the queued pass survives and runs as
+    // soon as the same batcher's clock reaches ten minutes, then finds nothing left.
+    expect(batch.pending(() => c.review.sweepCiBranches())).toBeNull();
+    expect(batch.idle(() => c.review.sweepCiBranches())).toBeNull();
+    clock = now + 10 * 60_000;
+    const queued = batch.pending(() => c.review.sweepCiBranches());
+    expect(queued).not.toBeNull();
+    expect(await queued).toEqual({ deletes: 0, failed: 0 });
+    // The queue is consumed: another minute tick does not hit GitHub again.
+    expect(batch.pending(() => c.review.sweepCiBranches())).toBeNull();
+    // Ten minutes later the idle sweep (30-minute leftover schedule) runs when its window is open and never queues one.
+    clock += 10 * 60_000;
+    expect(await batch.idle(() => c.review.sweepCiBranches())).toEqual({ deletes: 0, failed: 0 });
+    expect(batch.pending(() => c.review.sweepCiBranches())).toBeNull();
+  });
+
+  it("BOS-4242: deletes use GIT_CI_TOKEN when granted, while reads stay on GIT_TOKEN", async () => {
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+    const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: "Merged", number: 300, systemState: "done" } as never).returning();
+    c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, Date.now() - 60_000);
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [`bossman-ci/${t!.id}`], failed: 0 });
+    expect(c.gh.state.deleteAuth).toEqual(["Bearer made-up-ci-token-value"]);
+    expect(c.gh.state.ciReadAuth.length).toBeGreaterThan(0);
+    expect(c.gh.state.ciReadAuth.every((a) => a === "Bearer github-token-value")).toBe(true);
+    const rows = await c.db.select().from(githubCallCounts).where(eq(githubCallCounts.companyId, c.company.id));
+    expect(rows.find((r) => r.kind === "branch_delete")).toMatchObject({ tokenName: "GIT_CI_TOKEN", result: "ok" });
+  });
+
+  it("BOS-4242: with no GIT_CI_TOKEN configured, deletes use GIT_TOKEN", async () => {
+    const c = (ctx = await setup({ noCiToken: true }));
+    const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+    const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: "Merged", number: 301, systemState: "done" } as never).returning();
+    c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, Date.now() - 60_000);
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [`bossman-ci/${t!.id}`], failed: 0 });
+    expect(c.gh.state.deleteAuth).toEqual(["Bearer github-token-value"]);
+    const rows = await c.db.select().from(githubCallCounts).where(eq(githubCallCounts.companyId, c.company.id));
+    expect(rows.find((r) => r.kind === "branch_delete")).toMatchObject({ tokenName: "GIT_TOKEN", result: "ok" });
+  });
+
+  it("BOS-4242/BOS-4238: a stopped refusal of GIT_CI_TOKEN pauses it, never falls back to GIT_TOKEN, and stops further deletes", async () => {
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+    const ids: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: `Merged ${i}`, number: 310 + i, systemState: "done" } as never).returning();
+      ids.push(t!.id);
+      c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, Date.now() - 60_000);
+    }
+    c.gh.state.deleteRefusal = { status: 401, message: "Bad credentials (made-up)" };
+    const r = await c.review.sweepCiBranches();
+    expect(r.deleted).toEqual([]);
+    expect(r.failed).toBe(1);
+    // One delete tried with the second account's token; none with the owner's, and the second branch was not tried.
+    expect(c.gh.state.deleteAuth).toEqual(["Bearer made-up-ci-token-value"]);
+    expect(c.gh.state.ciBranches.size).toBe(2);
+    const pause = await c.db.select().from(settings).where(sql`${settings.key} like 'ci_token_pause:%'`);
+    expect(pause).toHaveLength(1);
+    const cards = await c.db.select({ dedupeKey: decisions.dedupeKey }).from(decisions).where(sql`${decisions.question} like 'GitHub refused the second account''s token for Boss Man%'`);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.dedupeKey).toContain(`owner-todo:ci-token-paused:${c.company.id}:`);
+    // While paused, another sweep makes no delete call at all and uses neither token for one.
+    c.gh.state.deleteRefusal = null;
+    c.gh.state.deleteAuth.length = 0;
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 0 });
+    expect(c.gh.state.deleteAuth).toEqual([]);
+    expect(c.gh.state.ciBranches.size).toBe(2);
+    expect(ids.every((id) => c.gh.state.ciBranches.has(`bossman-ci/${id}`))).toBe(true);
+  });
+
+  it("BOS-4242: a rate-limited delete stops the pass and leaves the remaining branches for the next pass", async () => {
+    let ms = Date.now();
+    const c = (ctx = await setup({ now: () => new Date(ms) }));
+    const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+    const branches: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: `Merged ${i}`, number: 320 + i, systemState: "done" } as never).returning();
+      branches.push(`bossman-ci/${t!.id}`);
+      c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, ms - 60_000);
+    }
+    c.gh.state.deleteRefusal = { status: 429, message: "Too Many Requests (made-up)" };
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 1 });
+    // Only the first delete was tried; the other two were left for the next pass, and only the second account's token was used.
+    expect(c.gh.state.deleteAuth).toEqual(["Bearer made-up-ci-token-value"]);
+    expect(c.gh.state.ciBranches.size).toBe(3);
+    // Rate limiting is not a stopped token: no pause and no owner card.
+    expect(await c.db.select().from(settings).where(sql`${settings.key} like 'ci_token_pause:%'`)).toHaveLength(0);
+    expect(await c.db.select().from(decisions).where(sql`${decisions.question} like 'GitHub refused the second account''s token for Boss Man%'`)).toHaveLength(0);
+    // Once the rate-limit wait passes (BOS-4319 holds calls for a minute) and GitHub stops refusing, the next pass clears the rest.
+    ms += 61_000;
+    c.gh.state.deleteRefusal = null;
+    const next = await c.review.sweepCiBranches();
+    expect(next.failed).toBe(0);
+    expect(next.deleted.sort()).toEqual(branches.sort());
+    expect(c.gh.state.ciBranches.size).toBe(0);
+  });
+
+  it("BOS-4242: a rate-limited commit-date read stops the pass instead of treating the branch as old", async () => {
+    let ms = Date.now();
+    const c = (ctx = await setup({ now: () => new Date(ms) }));
+    const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+    const gone = "00000000-0000-4000-8000-000000000002";
+    c.gh.state.ciBranches.set(`bossman-ci/${gone}`, ms - 8 * 3_600_000);
+    c.gh.state.commitRefusal = { status: 429, message: "Too Many Requests (made-up)" };
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 1 });
+    // The branch was not treated as old and deleted, and no delete call was made while the wait is on.
+    expect(c.gh.state.deleteAuth).toEqual([]);
+    expect(c.gh.state.ciBranches.size).toBe(1);
+    // Once the wait has passed and GitHub answers, the next pass clears the leftover old branch.
+    ms += 61_000;
+    c.gh.state.commitRefusal = null;
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [`bossman-ci/${gone}`], failed: 0 });
+    expect(c.gh.state.ciBranches.size).toBe(0);
+  });
+
+  it("BOS-4242: an active GitHub rate-limit wait skips the delete pass and leaves the branches for a later pass", async () => {
+    let ms = Date.now();
+    const c = (ctx = await setup({ now: () => new Date(ms) }));
+    const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+    const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: "Merged", number: 330, systemState: "done" } as never).returning();
+    c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, ms - 60_000);
+    await c.githubRateLimit.record({ repo: "leon/site", until: new Date(ms + 60_000), status: 429, tokenName: "GIT_CI_TOKEN", said: "Too Many Requests (made-up)" });
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 0 });
+    // No GitHub list or delete call was made while the wait was active.
+    expect(c.gh.state.ciReadAuth).toEqual([]);
+    expect(c.gh.state.deleteAuth).toEqual([]);
+    expect(c.gh.state.ciBranches.size).toBe(1);
+    // Once the wait has passed, the branch is deleted.
+    ms += 61_000;
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [`bossman-ci/${t!.id}`], failed: 0 });
+    expect(c.gh.state.ciBranches.size).toBe(0);
+  });
+
+  it("BOS-4242: a queued delete pass held up at GitHub does not hold the minute sweep loop", async () => {
+    // Fake only Date.now: the batcher's 10-minute window uses it, while PGlite and timers stay real.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    let release: (() => void) | undefined;
+    try {
+      const c = (ctx = await setup());
+      // Start one pass and let it finish so the 10-minute window is closed; the next ask queues a pass for the minute sweep.
+      expect(await c.review.ciBranchPass()).toEqual({ deletes: 0, failed: 0 });
+      expect(c.review.ciBranchPass()).toBeNull();
+      vi.setSystemTime(Date.now() + 10 * 60_000);
+      const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+      const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: "Merged", number: 331, systemState: "done" } as never).returning();
+      c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, Date.now() - 60_000);
+      c.gh.state.ciBranchesWait = new Promise<void>((r) => (release = r));
+      const result = await Promise.race([c.sweeps.run().then(() => "done"), new Promise((r) => setTimeout(() => r("held"), 5_000))]);
+      expect(result).toBe("done");
+      // The queued pass is still waiting on GitHub, so the branch stays until GitHub answers.
+      expect(c.gh.state.ciBranches.size).toBe(1);
+      release!();
+      release = undefined;
+      c.gh.state.ciBranchesWait = null;
+      await vi.waitFor(() => expect(c.gh.state.ciBranches.size).toBe(0), { timeout: 5_000 });
+    } finally {
+      release?.();
+      vi.useRealTimers();
+    }
+  });
+
+  it("BOS-4242: a real approveAndWait merge deletes its own bossman-ci branch in the delete pass that follows, once the landing is no longer running", async () => {
+    const c = (ctx = await setup({ queue: true, publishBranch: true }));
+    expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
+    await vi.waitFor(() => expect(c.gh.state.ciBranches.has(`bossman-ci/${c.ticket.id}`)).toBe(false), { timeout: 5_000 });
+    expect(c.gh.state.deleteAuth).toEqual(["Bearer made-up-ci-token-value"]);
   });
 });
 
@@ -297,7 +542,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
   it("publishes the merge commit, merges once CI passes on it, records the pass and deletes the CI branch", async () => {
     const c = (ctx = await setup({ queue: true }));
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
-    expect(c.merges()).toEqual(["prepare", "publish", "finish", "unpublish"]);
+    expect(c.merges()).toEqual(["prepare", "publish", "finish"]);
     expect(c.sent.find((x) => x.type === "workspace.merge" && x.phase === "publish")).toMatchObject({ commit: MERGE });
     expect(await c.state()).toMatchObject({ systemState: "done", mergeCommit: FINAL });
     const ci = await c.db.select().from(checkResults).where(and(eq(checkResults.ticketId, c.ticket.id), eq(checkResults.kind, "ci")));
@@ -321,8 +566,9 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     expect(res).toMatchObject({ outcome: "verify_failed" });
     expect(res.message).toMatch(/GitHub CI failed .*images \(arm64\)/);
     expect(res.message).not.toMatch(/- check\b/);
-    // BOS-1749: a red CI deletes the CI branch at once.
-    expect(c.merges()).toEqual(["prepare", "publish", "unpublish"]);
+    // BOS-4242: a red CI leaves the CI branch in place (the next push moves it, the throttled sweep deletes it), so nothing
+    // is unheard of: a red is a bounce, and the branch is not deleted between pushes.
+    expect(c.merges()).toEqual(["prepare", "publish"]);
     const [wake] = await c.db.select().from(wakes).where(eq(wakes.agentId, c.worker.id));
     expect(wake!.note).toContain("images (arm64) (https://github.com/leon/site/actions/runs/9/job/7)");
     expect(wake!.note).toContain('failed at step "Build image"');
@@ -385,7 +631,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     const res = (await approveAndWait(c.req, c.ticket.id)).json();
     expect(res).toMatchObject({ outcome: "verify_failed" });
     expect(res.message).toMatch(/GitHub CI failed .*images \(arm64\)/);
-    expect(c.merges()).toEqual(["prepare", "publish", "unpublish"]);
+    expect(c.merges()).toEqual(["prepare", "publish"]);
     // BOS-1733: the gate's own check passed, so GitHub was asked once to re-run the failed jobs; still red, it goes back.
     expect(c.gh.state.failedReruns).toEqual([`${API}/actions/runs/9/rerun-failed-jobs`]);
     expect(await c.state()).toMatchObject({ systemState: "in_progress", mergeCommit: null });
@@ -409,7 +655,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     marked = true;
     const res = (await approved).json();
     expect(res).toMatchObject({ outcome: "held", message: expect.stringMatching(/^This ticket's merge waits on .*"Passed, held"/) });
-    expect(c.merges()).toEqual(["prepare", "publish", "unpublish"]);
+    expect(c.merges()).toEqual(["prepare", "publish"]);
     expect(await c.state()).toMatchObject({ systemState: "review", mergeCommit: null });
     expect(await holdView(c.db, c.ticket.id)).toMatchObject({ system: true });
     // Not sent back: no wake for the author, no loop failure, no CI failure recorded against the ticket.
@@ -543,7 +789,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     expect(c.merges()).toEqual(["prepare", "publish"]);
     done = true;
     expect((await approved).json()).toMatchObject({ outcome: "merged" });
-    expect(c.merges()).toEqual(["prepare", "publish", "finish", "unpublish"]);
+    expect(c.merges()).toEqual(["prepare", "publish", "finish"]);
     // Waited and merged with the owner's kind of token (Checks refused): no card at any point.
     expect(await c.db.select().from(decisions).where(eq(decisions.status, "open"))).toEqual([]);
   });
@@ -651,7 +897,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     c.gh.state.ci = (sha) => (sha === MERGE ? cancelledRun() : green());
     c.gh.state.rerunStatus = 403;
     expect(await landingEnds(c)).toMatchObject({ state: "finished", outcome: "check_stuck" });
-    expect(c.merges()).toEqual(["prepare", "publish", "unpublish"]);
+    expect(c.merges()).toEqual(["prepare", "publish"]);
     expect((await c.events()).some((e) => /GitHub cancelled the run/.test(e))).toBe(true);
     expect(await c.db.select().from(wakes).where(eq(wakes.agentId, c.worker.id))).toEqual([]);
     expect(await c.db.select({ dedupeKey: decisions.dedupeKey }).from(decisions).where(eq(decisions.status, "open"))).toEqual([{ dedupeKey: `merge-stuck:${c.ticket.id}` }]);
@@ -816,7 +1062,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
       landing = (await c.req("GET", `/api/tickets/${c.ticket.id}/landing`)).json().landing;
     }
     expect(landing).toMatchObject({ state: "finished", outcome: "check_stuck" });
-    expect(c.merges()).toEqual(["prepare", "publish", "unpublish"]);
+    expect(c.merges()).toEqual(["prepare", "publish"]);
     expect(await c.db.select({ dedupeKey: decisions.dedupeKey }).from(decisions).where(eq(decisions.status, "open"))).toEqual([{ dedupeKey: `merge-stuck:${c.ticket.id}` }]);
   });
 
@@ -830,7 +1076,8 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
   });
 
   describe("with the server check queue (DR-003)", () => {
-    const serverMode = (c: Awaited<ReturnType<typeof setup>>) => c.db.insert(settings).values({ key: "check_queue_mode", value: "server" });
+    // Main's setup now pre-seeds this row, so it is an upsert (as the later block's own helper already is).
+    const serverMode = (c: Awaited<ReturnType<typeof setup>>) => c.db.insert(settings).values({ key: "check_queue_mode", value: "server" }).onConflictDoUpdate({ target: settings.key, set: { value: "server" } });
     // Plays the dispatcher: ends the next open merge job with the given state.
     const finishJob = async (c: Awaited<ReturnType<typeof setup>>, patch: Record<string, unknown>) => {
       for (let i = 0; i < 100; i++) {
@@ -850,7 +1097,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
       c.gh.state.ci = (sha) => (sha === MERGE ? red([job("check", "failure", 4, "Run tests")]) : green());
       // The queued job is never finished here: CI's failure alone ends the attempt.
       expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "verify_failed" });
-      expect(c.merges()).toEqual(["prepare", "publish", "unpublish"]);
+      expect(c.merges()).toEqual(["prepare", "publish"]);
       expect(await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, c.ticket.id))).toHaveLength(1);
       expect((await c.state()).systemState).toBe("in_progress");
     });
@@ -862,7 +1109,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
       await finishJob(c, { state: "passed", exitCode: 0 });
       expect((await res).json()).toMatchObject({ outcome: "merged" });
       // Round two built the same tree: its queued check is the passed one again, and CI isn't asked for twice.
-      expect(c.merges()).toEqual(["prepare", "publish", "finish", "prepare", "finish", "unpublish"]);
+      expect(c.merges()).toEqual(["prepare", "publish", "finish", "prepare", "finish"]);
       expect(c.gh.reads.get(MERGE)).toBe(1);
     });
 
@@ -879,7 +1126,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
       done = true;
       await finishJob(c, { state: "passed", exitCode: 0 });
       expect((await res).json()).toMatchObject({ outcome: "merged" });
-      expect(c.merges()).toEqual(["prepare", "publish", "finish", "unpublish"]);
+      expect(c.merges()).toEqual(["prepare", "publish", "finish"]);
     });
 
     // BOS-1752: after a blue/green hand-over the old copy's merge loop kept polling the shared check job. It wrote a second
@@ -909,12 +1156,14 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
         expect(c.gh.state.cancels).toEqual([]);
       };
 
-      it("the new leader's CI push supersedes this copy's run: no check_ended, no retry, and the job is left queued for the leader", async () => {
+      it("the new leader's CI push supersedes this copy's run: no check_ended, no retry, and the job is left open for the leader", async () => {
         const c = (ctx = await setup());
         await serverMode(c);
         let handed = false;
         c.gh.state.ci = (sha) => (sha === MERGE ? (handed ? cancelledRun() : running()) : green());
         await approveThenHandOver(c, async () => {
+          // BOS-4239: this copy's run exists only once its check started and it pushed.
+          await vi.waitFor(() => expect(c.merges()).toContain("publish"), { timeout: 5_000 });
           c.gh.state.branchRuns = [
             { id: 10, head_sha: "9".repeat(40), created_at: "2026-11-16T10:05:00Z", status: "in_progress", conclusion: null },
             { id: 9, head_sha: MERGE, created_at: "2026-11-16T10:00:00Z", status: "completed", conclusion: "cancelled" },
@@ -922,7 +1171,8 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
           handed = true;
         });
         await leftNothing(c);
-        expect((await jobs(c)).map((j) => j.state)).toEqual(["queued"]);
+        // BOS-4239: the job had started (GitHub gets the copy only then); this copy leaves it running, never ends or cancels it.
+        expect((await jobs(c)).map((j) => j.state)).toEqual(["running"]);
         expect(c.gh.state.reruns).toEqual([]);
       });
 
@@ -990,7 +1240,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
         const res = approveAndWait(c.req, c.ticket.id);
         await finishJob(c, { state: "passed", exitCode: 0 });
         expect((await res).json()).toMatchObject({ outcome: "merged" });
-        expect(c.merges()).toEqual(["prepare", "publish", "finish", "unpublish"]);
+        expect(c.merges()).toEqual(["prepare", "publish", "finish"]);
         expect(finishes(c)[0]).toMatchObject({ carry: true, commit: MERGE, tree: TREE });
         expect(c.gh.reads.get(MERGE)).toBe(1);
         expect(await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, c.ticket.id))).toHaveLength(1);
@@ -1011,7 +1261,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
         await finishJob(c, { state: "passed", exitCode: 0 });
         await finishJob(c, { state: "passed", exitCode: 0 });
         expect((await res).json()).toMatchObject({ outcome: "merged" });
-        expect(c.merges()).toEqual(["prepare", "publish", "finish", "prepare", "publish", "finish", "unpublish"]);
+        expect(c.merges()).toEqual(["prepare", "publish", "finish", "prepare", "publish", "finish"]);
         expect(finishes(c).map((f) => [f.commit, f.carry])).toEqual([[MERGE, true], [MERGE2, true]]);
         expect(c.gh.reads.get(MERGE2)).toBeGreaterThan(0);
         expect(await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, c.ticket.id))).toHaveLength(2);
@@ -1042,7 +1292,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
         const res = approveAndWait(c.req, c.ticket.id);
         await finishJob(c, { state: "passed", exitCode: 0 });
         expect((await res).json()).toMatchObject({ outcome: "merged" });
-        expect(c.merges()).toEqual(["prepare", "publish", "finish", "finish", "unpublish"]);
+        expect(c.merges()).toEqual(["prepare", "publish", "finish", "finish"]);
       });
 
       it("switch off, or a runner without merge-carry: finish asks for no carry (today's sequence)", async () => {
@@ -1053,7 +1303,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
           const res = approveAndWait(c.req, c.ticket.id);
           await finishJob(c, { state: "passed", exitCode: 0 });
           expect((await res).json()).toMatchObject({ outcome: "merged" });
-          expect(c.merges()).toEqual(["prepare", "publish", "finish", "unpublish"]);
+          expect(c.merges()).toEqual(["prepare", "publish", "finish"]);
           expect(finishes(c)[0]!.carry).toBeUndefined();
           ctx.release();
           await ctx.app.close();
@@ -1110,7 +1360,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
           if (how === "done") landingTurns.done(c.project.id, other.id);
           else await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, other.id));
           expect((await res).json()).toMatchObject({ outcome: "merged" });
-          expect(c.merges()).toEqual(["prepare", "publish", "finish", "unpublish"]);
+          expect(c.merges()).toEqual(["prepare", "publish", "finish"]);
           expect((await lineEvents(c)).some((e) => e.event === "hold_ended" && e.hold === "turn")).toBe(true);
           expect(landingTurns.check(c.project.id).holder).toBeNull();
         } finally {
@@ -1149,9 +1399,9 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
       const refused = { ok: false, why: "main changed dependencies, build, CI or migration files", files: ["scripts/check-x.mjs"] };
 
       it("main changed an always-re-test file while the check waited: the one job takes the new merge before it starts, GitHub runs on it, and it lands with no rebuild", async () => {
-        const c = (ctx = await setup({ features: REFRESH, prepares: preparesThen({ carry: refused }), finishes: [{ status: "merged", commit: FINAL, checked: { sha: MERGE2, tree: TREE2, ms: 0 } }] }));
+        const c = (ctx = await setup({ features: REFRESH, prepares: preparesThen({ carry: refused }), finishes: [{ status: "merged", commit: FINAL, checked: { sha: MERGE2, tree: TREE2, ms: 0 } }], takes: false }));
         await serverMode(c);
-        // The old merge's GitHub run never ends on its own; the new one passes.
+        // The old merge would never pass on GitHub; the new one passes.
         c.gh.state.ci = (sha) => (sha === MERGE ? running() : green());
         const res = approveAndWait(c.req, c.ticket.id);
         await vi.waitFor(async () => expect((await lineEvents(c)).map((e) => e.event)).toContain("refreshed"), { timeout: 10_000 });
@@ -1161,13 +1411,16 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
         const js = await jobs(c);
         expect(js).toHaveLength(1);
         expect(js[0]).toMatchObject({ commit: MERGE2, tree: TREE2 });
-        // The refresh asked about the old merge; GitHub got the new commit, after the old CI branch was deleted.
+        // The refresh asked about the old merge; GitHub got only the new commit (BOS-4239: nothing is pushed while the check
+        // waits for a slot, so the old merge, refreshed before it started, cost no push and no run to cancel; before BOS-4239
+        // this was "publish e", "unpublish", "publish d" and a cancelled run 9). BOS-4242: nothing deletes between pushes, so
+        // the merge leaves no "unpublish" either; the branch stays for the throttled sweep.
         const cmds = mergeCmds(c);
         expect(cmds.filter((m) => m.phase === "prepare")[1]).toMatchObject({ carryFrom: { commit: MERGE, tree: TREE } });
         const steps = cmds.filter((m) => m.phase !== "prepare").map((m) => (m.phase === "publish" ? `publish ${m.commit!.slice(0, 1)}` : m.phase));
-        expect(steps).toEqual(["publish e", "unpublish", "publish d", "finish", "unpublish"]);
-        // BOS-2301: the old copy's run, still going, was cancelled rather than left to finish with nobody waiting.
-        expect(c.gh.state.cancels).toEqual([`${API}/actions/runs/9/cancel`]);
+        expect(steps).toEqual(["publish d", "finish"]);
+        expect(c.gh.reads.get(MERGE)).toBeUndefined();
+        expect(c.gh.state.cancels).toEqual([]);
         expect(cmds.find((m) => m.phase === "finish")).toMatchObject({ commit: MERGE2, tree: TREE2, carry: true });
         expect(c.gh.reads.get(MERGE2)).toBeGreaterThan(0);
         // Recorded as a refresh, never as a rebuild, and it earned no landing turn.
@@ -1177,8 +1430,80 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
         expect(await c.state()).toMatchObject({ systemState: "done", mergeCommit: FINAL });
       });
 
+      // BOS-4242: the branch is not deleted between pushes. Before, a rebuild after a red CI (or a "main moved") deleted the
+      // branch and the next attempt created it again; now each publish force-moves the same bossman-ci/<ticket>.
+      describe("one CI branch, pushed over, for the ticket's life (BOS-4242)", () => {
+        const MERGE3 = "6".repeat(40);
+        const TREE3 = "7".repeat(40);
+        it("main moved twice while the check waited: the queued job takes the newest merge, so only the newest commit is pushed, with no delete", async () => {
+          let prepares = 0;
+          const c = (ctx = await setup({
+            features: REFRESH,
+            // After the newest merge is reached, later refresh polls get the same tree so a slow poll cannot move the job again.
+            prepare: () => {
+              prepares++;
+              if (prepares === 1) return { status: "prepared", commit: MERGE, tree: TREE, targetSha: MAIN };
+              if (prepares === 2) return { status: "prepared", commit: MERGE2, tree: TREE2, targetSha: NEW_MAIN, carry: refused };
+              return { status: "prepared", commit: MERGE3, tree: TREE3, targetSha: NEW_MAIN, carry: refused };
+            },
+            finishes: [{ status: "merged", commit: FINAL, checked: { sha: MERGE3, tree: TREE3, ms: 0 } }],
+            // BOS-4239: nothing is pushed until the check starts, so the job waits while main moves; the test ends it by hand.
+            takes: false,
+          }));
+          await serverMode(c);
+          c.gh.state.ci = (sha) => (sha === MERGE3 ? green() : running());
+          const res = approveAndWait(c.req, c.ticket.id);
+          await vi.waitFor(async () => expect((await lineEvents(c)).filter((e) => e.event === "refreshed").length).toBeGreaterThanOrEqual(2), { timeout: 10_000 });
+          await vi.waitFor(async () => expect((await jobs(c))[0]).toMatchObject({ commit: MERGE3 }), { timeout: 5_000 });
+          await finishJob(c, { state: "passed", exitCode: 0 });
+          expect((await res).json()).toMatchObject({ outcome: "merged" });
+          // BOS-4239 + BOS-4242 together: main moved twice while the check waited, so the job took the newest merge before it
+          // started and only that one was ever pushed; the one push, the merge that follows and its finish never delete the
+          // branch. The branch from the two refreshes that were replaced was never created, so there is no create/delete pair.
+          const phases = mergeCmds(c).map((m) => m.phase ?? "");
+          expect(phases.filter((p) => p === "prepare").length).toBeGreaterThanOrEqual(3);
+          expect(phases.filter((p) => p !== "prepare")).toEqual(["publish", "finish"]);
+          expect(phases).not.toContain("unpublish");
+        });
+
+        it("a red CI goes back and leaves the branch in place (no delete), ready for the next push to move it", async () => {
+          const c = (ctx = await setup({ queue: true }));
+          c.gh.state.ci = (sha) => (sha === MERGE ? { runs: [run("completed", "startup_failure", [])] } : green());
+          expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "verify_failed" });
+          // BOS-4242: the branch from this attempt is not deleted; the fix's next attempt pushes over it.
+          expect(c.merges()).toEqual(["prepare", "publish"]);
+          expect(c.gh.calls.filter((u) => u.includes("DELETE"))).toEqual([]);
+        });
+
+        it("three consecutive pushes (two red CIs, then green) publish over the same branch with no unpublish or DELETE between", async () => {
+          const c = (ctx = await setup({ queue: true }));
+          let reads = 0;
+          c.gh.state.ci = (sha) => {
+            if (sha !== MERGE) return green();
+            reads++;
+            return reads < 3 ? { runs: [run("completed", "startup_failure", [])] } : green();
+          };
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const res = (await approveAndWait(c.req, c.ticket.id)).json();
+            if (attempt < 2) {
+              expect(res).toMatchObject({ outcome: "verify_failed" });
+              await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, c.ticket.id));
+            } else {
+              expect(res).toMatchObject({ outcome: "merged" });
+            }
+          }
+          const phases = c.merges().filter((p) => p !== "prepare");
+          // Three publishes in a row over the one branch, then the finish; nothing deletes it between pushes.
+          expect(phases).toEqual(["publish", "publish", "publish", "finish"]);
+          expect(phases).not.toContain("unpublish");
+          expect(c.gh.calls.filter((u) => /DELETE/.test(u))).toEqual([]);
+          const publishes = c.sent.filter((m): m is Extract<RunnerCommand, { type: "workspace.merge" }> => m.type === "workspace.merge" && m.phase === "publish");
+          expect(publishes.map((p) => p.ticketId)).toEqual([c.ticket.id, c.ticket.id, c.ticket.id]);
+        });
+      });
+
       it("main moved but the pass could still be carried: nothing is moved or published again, and finish carries it", async () => {
-        const c = (ctx = await setup({ features: REFRESH, prepares: preparesThen({ carry: { ok: true } }) }));
+        const c = (ctx = await setup({ features: REFRESH, prepares: preparesThen({ carry: { ok: true } }), takes: false }));
         await serverMode(c);
         let done = false;
         c.gh.state.ci = (sha) => (sha === MERGE && !done ? running() : green());
@@ -1189,27 +1514,28 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
         await finishJob(c, { state: "passed", exitCode: 0 });
         expect((await res).json()).toMatchObject({ outcome: "merged" });
         expect((await jobs(c))[0]).toMatchObject({ commit: MERGE, tree: TREE });
-        expect(mergeCmds(c).filter((m) => m.phase !== "prepare").map((m) => m.phase)).toEqual(["publish", "finish", "unpublish"]);
+        expect(mergeCmds(c).filter((m) => m.phase !== "prepare").map((m) => m.phase)).toEqual(["publish", "finish"]);
         expect(mergeCmds(c).find((m) => m.phase === "finish")).toMatchObject({ commit: MERGE, carry: true });
         expect(c.gh.reads.get(MERGE2)).toBeUndefined();
         expect((await lineEvents(c)).filter((e) => e.event === "refreshed")).toEqual([]);
       });
 
       it("the owner's merge_retarget switch off: no refresh is asked for (today's sequence)", async () => {
-        const c = (ctx = await setup({ features: REFRESH, prepares: preparesThen({ carry: refused }) }));
+        const c = (ctx = await setup({ features: REFRESH, prepares: preparesThen({ carry: refused }), takes: false }));
         await serverMode(c);
         // BOS-1900: turned off the way the owner does it, with the Settings → Checks switch's route.
         expect((await c.req("PUT", "/api/settings/merge-carry", { refresh: false })).json()).toMatchObject({ refresh: false });
-        let done = false;
-        c.gh.state.ci = (sha) => (sha === MERGE && !done ? running() : green());
+        c.gh.state.ci = () => green();
         const res = approveAndWait(c.req, c.ticket.id);
         await vi.waitFor(async () => expect(await jobs(c)).toHaveLength(1), { timeout: 5_000 });
-        // Many refresh intervals pass with the job queued.
-        await vi.waitFor(() => expect(c.gh.reads.get(MERGE) ?? 0).toBeGreaterThan(5), { timeout: 5_000 });
-        expect(mergeCmds(c).map((m) => m.phase)).toEqual(["prepare", "publish"]);
-        done = true;
+        // Many refresh intervals (20 ms here) pass with the job queued: watch for a refresh prepare, which must never come.
+        for (let i = 0; i < 25 && mergeCmds(c).length === 1; i++) await new Promise((r) => setTimeout(r, 20));
+        // BOS-4239: nor is anything pushed to GitHub while the check waits for a slot.
+        expect(mergeCmds(c).map((m) => m.phase)).toEqual(["prepare"]);
         await finishJob(c, { state: "passed", exitCode: 0 });
         expect((await res).json()).toMatchObject({ outcome: "merged" });
+        // BOS-4242: the merge no longer deletes its branch; the throttled sweep does, after the ticket has merged.
+        expect(mergeCmds(c).map((m) => m.phase)).toEqual(["prepare", "publish", "finish"]);
       });
     });
 
@@ -1589,7 +1915,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
       expect((await res).json()).toMatchObject({ outcome: "merged" });
       // Published and read like any CI-gated merge, then landed as the train's head: on exactly the base it was prepared on.
       // (Before BOS-2360 the train was skipped with CI gating on; merge-train-ci.test.ts covers a train of several.)
-      expect(c.merges()).toEqual(["prepare", "publish", "finish", "unpublish"]);
+      expect(c.merges()).toEqual(["prepare", "publish", "finish"]);
       expect(c.gh.reads.get(MERGE)).toBeGreaterThan(0);
       const merges = c.sent.filter((m): m is Extract<RunnerCommand, { type: "workspace.merge" }> => m.type === "workspace.merge");
       expect(merges.find((m) => m.phase === "finish")?.expectBase).toBe(MAIN);
@@ -1966,8 +2292,9 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
         expect(await retryRows(c)).toEqual([]);
         expect(await authorWake(c)).toBeUndefined();
         expect((await c.state()).systemState).toBe("review");
-        // Not cancelled: the server now in charge reuses it for the same commit and tree.
-        expect((await c.db.select().from(checkJobs).where(eq(checkJobs.id, rerun.id)))[0]!.state).toBe("queued");
+        // Not cancelled: the server now in charge reuses it for the same commit and tree. (The fake dispatcher may have
+        // started it meanwhile, BOS-4239; either way it is still open.)
+        expect(["queued", "running"]).toContain((await c.db.select().from(checkJobs).where(eq(checkJobs.id, rerun.id)))[0]!.state);
       });
 
       // BOS-2082: BOS-2066's docs-only merge (run 44731483832): the web-browser step took 698 s against 209 to 343 s that

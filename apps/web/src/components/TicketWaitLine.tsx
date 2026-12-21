@@ -14,6 +14,13 @@ export function TicketWaitLine({ wait }: { wait: WaitLine }) {
         )}
       </strong>{" "}
       <span className="muted">{wait.ownerAction}</span>
+      {/* BOS-3742: the stage word's meaning from the owner terms list, so it is explained where it first appears. */}
+      {wait.stageMeaning && (
+        <>
+          {" "}
+          <span className="muted" data-testid="ticket-wait-line-stage-meaning">{wait.stageMeaning}</span>
+        </>
+      )}
       {/* BOS-3157: with a card open on the ticket, the line names the question and links to it, as the Board card does. */}
       {wait.cardLink && (
         <>

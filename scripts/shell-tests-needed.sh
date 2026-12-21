@@ -24,6 +24,7 @@ needed_path() {
     docs/35-install-from-images.md) return 0 ;; # scripts/install-images.test.sh checks the guide exists
     docs/00-first-time-install.md) return 0 ;; # scripts/install-images-script.test.sh checks it has no placeholder on an install-images.sh line (BOS-4137)
     docs/32-proxmox.md) return 0 ;; # scripts/install-images-script.test.sh checks it names the Nesting setting (BOS-3691)
+    docs/06-install-truenas.md | docs/15-penpot.md | docs/23-updating.md | docs/29-tune-and-troubleshoot.md) return 0 ;; # scripts/host-deployer-backup-modes.test.sh checks their manual backup and lock-down commands (BOS-4367)
     apps/site/src/guides/install-on-*.md) return 0 ;; # scripts/install-images-script.test.sh checks the Linux, Proxmox and TrueNAS guides (BOS-3691)
     apps/site/src/guides/_shared/install/*) return 0 ;; # scripts/install-images.test.sh checks their compose commands and removal steps (BOS-3067)
     apps/site/scripts/build.mjs) return 0 ;; # scripts/release-pick.test.sh checks the notes match its "Built from source" box

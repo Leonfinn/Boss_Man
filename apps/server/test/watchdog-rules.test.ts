@@ -201,6 +201,32 @@ describe("watchdog rules (BOS-58)", () => {
     expect(rules([until(120)])).toEqual(["t1:blocked_until_passed"]);
   });
 
+  // BOS-4304: parked until a date still ahead, but what the note names already ended: one flag now, not when the date passes.
+  it("flags a Blocked or Backlog ticket parked until a future date once what it named has ended (wait_already_ended)", () => {
+    const ahead = new Date(NOW.getTime() + 24 * 3_600_000);
+    const ended = "STA-3078 has merged";
+    for (const state of ["blocked", "backlog"] as const) {
+      const parked = (over: Partial<SnapTicket> = {}) => ticket({ state, stateChangedAt: ago(600), blockedUntil: ahead, ...over });
+      expect(rules([parked()]), `${state}, nothing ended`).toEqual([]);
+      expect(rules([parked({ waitEnded: ended })]), state).toEqual(["t1:wait_already_ended"]);
+      // Nobody to wake: left to the other sweeps. With the owner, or a run live: left alone.
+      expect(rules([parked({ waitEnded: ended, assigneeAgentId: null })]), `${state}, no assignee`).toEqual([]);
+      expect(rules([parked({ waitEnded: ended, withOwner: true })]), `${state}, with owner`).toEqual([]);
+      expect(rules([parked({ waitEnded: ended })], [run({ startedAt: ago(5), endedAt: null })]), `${state}, run live`).toEqual([]);
+      // A wake already queued for its assignee (the card's own answer wake) is the wake: no second one (review of BOS-4304).
+      expect(rules([parked({ waitEnded: ended, scheduled: true })]), `${state}, wake queued`).toEqual([]);
+      // Something still holds it (an open link or card): that hold is judged on its own.
+      expect(rules([parked({ waitEnded: ended })], [], [{ blockedTicketId: "t1", kind: "ticket", holderTicketId: "other", resolved: false }]), `${state}, open hold`).toEqual([]);
+      // A date that has passed is blocked_until_passed's (Blocked) and nobody's (Backlog), never this rule's.
+      expect(rules([parked({ waitEnded: ended, blockedUntil: ago(300) })]).includes("t1:wait_already_ended"), `${state}, date passed`).toBe(false);
+    }
+    // The flag says what ended.
+    const trip = evaluate({ tickets: [ticket({ state: "backlog", stateChangedAt: ago(600), blockedUntil: ahead, waitEnded: ended })], runs: [], holds: [] }, s, NOW)[0]!;
+    expect(trip.detail.ended).toBe(ended);
+    // Backlog with nothing ended stays out of every rule, as before.
+    expect(rules([ticket({ state: "backlog", stateChangedAt: ago(6000), blockedUntil: ahead })])).toEqual([]);
+  });
+
   it("leaves alone what is already with the owner, or waiting on a plan approval", () => {
     expect(rules([ticket({ stateChangedAt: ago(500), withOwner: true })])).toEqual([]);
     expect(rules([ticket({ stateChangedAt: ago(500), awaitingPlan: true })])).toEqual([]);
