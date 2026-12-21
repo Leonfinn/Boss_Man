@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-// BOS-2825: the Credentials table's "Ends in" column now shows the token's real end date (or "No date"), and the add
-// form has an "Ends on" date field for a token kind. Rendered to markup with the real styles.css and read in a headless
+// BOS-2825: the Credentials table's "Ends in" column now shows the token's real end date (or "No end date"), and the add
+// form has an "Ends on" date field for a token kind (opt-in behind "This secret expires" since BOS-4012). Rendered to markup with the real styles.css and read in a headless
 // browser at the owner's two devices and a phone: the date cell stays inside its column on one line, the form's date
 // field sits inside its row, and nothing runs off the table. A real-browser check, not a CSS-text one. Skipped, not
 // failed, where no browser is installed.
@@ -15,7 +15,7 @@ const css = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
 
 const company: Company = { id: "c1", name: "App Co", mission: null, paused: false, agents: [] };
 
-// A long secret name and two dates, so the cell must fit "27 Nov 2027" and "No date" without pushing the row around.
+// A long secret name and two dates, so the cell must fit "27 Nov 2027" and "No end date" without pushing the row around.
 const grants = [
   { id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude setup-token for the whole team", hint: "••••1234", deployTargetId: null, agentIds: [], expiresAt: "2027-11-27" },
   { id: "g2", envName: "GIT_TOKEN", secretId: "s2", secretName: "App Co git token", hint: "••••5678", deployTargetId: null, agentIds: [], expiresAt: null },
@@ -128,7 +128,7 @@ const read = () => {
   return {
     headers,
     cells,
-    looksLikeDate: cells.map((c) => /^\d{1,2} [A-Z][a-z]{2} \d{4}$/.test(c.text) || c.text === "No date"),
+    looksLikeDate: cells.map((c) => /^\d{1,2} [A-Z][a-z]{2} \d{4}$/.test(c.text) || c.text === "No end date"),
     dateFieldShown: !!ib && ib.width > 0 && ib.height > 0,
     dateFieldLabel: txt(document.querySelector("label[for='cred-ends']") ?? null),
     dateFieldInsideForm: !!fb && !!ib && ib.left >= fb.left - 0.5 && ib.right <= fb.right + 0.5,
@@ -148,7 +148,7 @@ describe.skipIf(!browser)("Credentials end date renders on the real page (BOS-28
   it("built the table with the end-date column and the form's date field", () => {
     expect(html).toContain("Ends in");
     expect(html).toContain("27 Nov 2027");
-    expect(html).toContain("No date");
+    expect(html).toContain("No end date");
     expect(html).toContain("cred-ends");
   });
 
@@ -160,7 +160,7 @@ describe.skipIf(!browser)("Credentials end date renders on the real page (BOS-28
         const m = (await page.evaluate(read)) as ReturnType<typeof read>;
         expect(m.headers).toContain("Ends in");
         expect(m.cells).toHaveLength(3);
-        // Each cell is a real date or "No date", inside its row, and the table doesn't scroll sideways.
+        // Each cell is a real date or "No end date", inside its row, and the table doesn't scroll sideways.
         expect(m.looksLikeDate).toEqual([true, true, true]);
         for (const c of m.cells) {
           expect(c.inside).toBe(true);

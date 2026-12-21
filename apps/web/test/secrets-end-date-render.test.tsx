@@ -97,7 +97,7 @@ type Browser = {
   close: () => Promise<void>;
 };
 
-async function launch(): Promise<Browser | null> {
+async function launchChromium(): Promise<Browser | null> {
   let chromium: { launch: (opts?: { executablePath?: string }) => Promise<Browser> };
   try {
     chromium = createRequire(import.meta.url)("playwright").chromium;
@@ -114,13 +114,27 @@ async function launch(): Promise<Browser | null> {
   return null;
 }
 
-const browser = await launch();
+async function launchWebkit(): Promise<Browser | null> {
+  try {
+    const webkit = (createRequire(import.meta.url)("playwright") as { webkit: { launch: () => Promise<Browser> } }).webkit;
+    return await webkit.launch();
+  } catch {
+    return null;
+  }
+}
+
+const engines: Array<{ name: string; browser: Browser }> = [];
+const chromium = await launchChromium();
+if (chromium) engines.push({ name: "chromium", browser: chromium });
+const webkit = await launchWebkit();
+if (webkit) engines.push({ name: "webkit", browser: webkit });
 afterAll(async () => {
-  await browser?.close();
+  for (const e of engines) await e.browser.close();
 });
 
 const scratch = process.env.BOSSMAN_SCRATCH;
-const shotPath = (name: string) => (scratch ? path.join(scratch, `secrets-end-date-${name}.png`) : null);
+const shotPath = (engine: string, name: string) =>
+  scratch ? path.join(scratch, `secrets-end-date-${engine === "chromium" ? "" : `${engine}-`}${name}.png`) : null;
 
 const doc = (html: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}
 body { margin: 0; } main { padding: 16px; }
@@ -160,7 +174,7 @@ const devices = [
 
 const byName = (n: string) => states.find((s) => s.name === n)!;
 
-describe.skipIf(!browser)("Secrets end date is opt-in (BOS-4012)", () => {
+describe.skipIf(!engines.length)("Secrets end date is opt-in (BOS-4012)", () => {
   it("rendered every state the ticket names", () => {
     expect(byName("add-unticked").html).toContain("cred-expires");
     expect(byName("add-unticked").html).not.toContain('id="cred-ends"');
@@ -170,36 +184,38 @@ describe.skipIf(!browser)("Secrets end date is opt-in (BOS-4012)", () => {
     expect(byName("edit-unticked").html).toContain("no end date");
   });
 
-  for (const d of devices) {
-    it(`${d.name}: every state fits, no sideways scroll`, async () => {
-      const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
-      try {
-        for (const s of states) {
-          await page.setContent(doc(s.html), { waitUntil: "load" });
-          const m = (await page.evaluate(read, s.name)) as ReturnType<typeof read>;
-          if (s.name === "add-unticked") {
-            expect(m.addTickChecked, "add tick starts unticked").toBe(false);
-            expect(m.addDateShown, "no date box before ticking").toBe(false);
+  for (const e of engines) {
+    for (const d of devices) {
+      it(`${e.name} ${d.name}: every state fits, no sideways scroll`, async () => {
+        const page = await e.browser.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+        try {
+          for (const s of states) {
+            await page.setContent(doc(s.html), { waitUntil: "load" });
+            const m = (await page.evaluate(read, s.name)) as ReturnType<typeof read>;
+            if (s.name === "add-unticked") {
+              expect(m.addTickChecked, "add tick starts unticked").toBe(false);
+              expect(m.addDateShown, "no date box before ticking").toBe(false);
+            }
+            if (s.name === "add-ticked") {
+              expect(m.addTickChecked, "add tick is ticked").toBe(true);
+              expect(m.addDateShown, "date box shows after ticking").toBe(true);
+            }
+            if (s.name === "add-refused") expect(m.refused, "Save refused with a plain message").toBe(true);
+            if (s.name === "edit-ticked") {
+              expect(m.editTickChecked, "a stored date opens ticked").toBe(true);
+              expect(m.editDateShown, "with its date box").toBe(true);
+            }
+            if (s.name === "edit-unticked") expect(m.editUntickedTickChecked, "no stored date opens unticked").toBe(false);
+            if (s.name === "list") expect(m.noEndDateInList, "the list says 'no end date'").toBe(true);
+            expect(m.pageScroll, `${s.name} doesn't scroll the page sideways`).toBeLessThanOrEqual(1);
+            if (s.name.startsWith("add")) expect(m.credsOverflow, `${s.name} stays within the card`).toBeLessThanOrEqual(1);
+            const out = shotPath(e.name, `${d.name}-${s.name}`);
+            if (out) await page.screenshot({ path: out, fullPage: true });
           }
-          if (s.name === "add-ticked") {
-            expect(m.addTickChecked, "add tick is ticked").toBe(true);
-            expect(m.addDateShown, "date box shows after ticking").toBe(true);
-          }
-          if (s.name === "add-refused") expect(m.refused, "Save refused with a plain message").toBe(true);
-          if (s.name === "edit-ticked") {
-            expect(m.editTickChecked, "a stored date opens ticked").toBe(true);
-            expect(m.editDateShown, "with its date box").toBe(true);
-          }
-          if (s.name === "edit-unticked") expect(m.editUntickedTickChecked, "no stored date opens unticked").toBe(false);
-          if (s.name === "list") expect(m.noEndDateInList, "the list says 'no end date'").toBe(true);
-          expect(m.pageScroll, `${s.name} doesn't scroll the page sideways`).toBeLessThanOrEqual(1);
-          if (s.name.startsWith("add")) expect(m.credsOverflow, `${s.name} stays within the card`).toBeLessThanOrEqual(1);
-          const out = shotPath(`${d.name}-${s.name}`);
-          if (out) await page.screenshot({ path: out, fullPage: true });
+        } finally {
+          await page.close();
         }
-      } finally {
-        await page.close();
-      }
-    });
+      });
+    }
   }
 });
