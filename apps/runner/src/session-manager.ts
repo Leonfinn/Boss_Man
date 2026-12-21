@@ -11,7 +11,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
+import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, runFenceLevelOf, RUN_SETUP_REPEAT_MS, traceKindOf, TRACE_CLIP, type RunFence, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
@@ -113,7 +113,7 @@ export type SessionManagerOptions = {
    * unavailable level, such runs are refused (BOS-373), except board-tools-only ones, which start unfenced. Each run's temp folder goes under runTmpRoot
    * (default: run-tmp beside agentsRoot), outside every agent's home, so it is granted to that run alone (BOS-555).
    */
-  fence?: { level: FenceLevel; agentsRoot: string; runTmpRoot?: string; pnpmStore?: string };
+  fence?: { level: FenceLevel; /** What the start-up test found the kernel cannot do (BOS-4407); reported per run on a partial level. */ missing?: string[]; agentsRoot: string; runTmpRoot?: string; pnpmStore?: string };
   /** The folder check-all.sh's queue and results share across sessions and the merge check (checkQueueEnv). */
   coordDir?: string;
   /** Runs and stops server-queued check jobs (BOS-316). */
@@ -1472,6 +1472,16 @@ export class SessionManager {
         }
       }
     }
+    // BOS-4407 (DR-095 section 6, Jane's C4): the level this run got and its real folders, read here from the runner's own
+    // start-up test and the folders it made, before the agent starts, so nothing the agent writes (its environment, a file,
+    // its output) can reach it. A run that is not fenced says "none" whatever the runner could have done.
+    const runFence: RunFence = {
+      level: fenced === true ? runFenceLevelOf(this.opts.fence?.level) : "none",
+      missing: fenced === true && this.opts.fence?.level === "partial" ? (this.opts.fence.missing ?? ["not reported by the runner"]).slice(0, 10) : [],
+      runDir: path.resolve(cmd.cwd),
+      scratchDir: env.BOSSMAN_SCRATCH ? path.resolve(env.BOSSMAN_SCRATCH) : null,
+      tmpDir: fenced === true ? runTmp : null,
+    };
     // BOS-4044: an unfenced OpenCode run (owner chat on a runner that can't fence) reads the runner's own config folder; closed the same way.
     if (cmd.agentKind === "opencode" && !fenced) {
       const xdg = env.XDG_CONFIG_HOME || (env.HOME ? path.join(env.HOME, ".config") : null);
@@ -1948,7 +1958,7 @@ export class SessionManager {
         emit({ type: "runner.models", agentKind: cmd.agentKind, models: choices });
       }
       this.setupDone(cmd.runId);
-      emit({ type: "run.started", runId: cmd.runId, agentId: cmd.agentId, acpSessionId: session.sessionId, model, resumed: session.resumed, steering: canSteer, ...(fenced === undefined ? {} : { fenced }) });
+      emit({ type: "run.started", runId: cmd.runId, agentId: cmd.agentId, acpSessionId: session.sessionId, model, resumed: session.resumed, steering: canSteer, ...(fenced === undefined ? {} : { fenced }), fence: runFence });
 
       // A session that couldn't be reopened gets the full prompt, so it doesn't miss what the old one knew.
       const first = !session.resumed && cmd.resumeSessionId && cmd.freshPrompt ? cmd.freshPrompt : cmd.prompt;
