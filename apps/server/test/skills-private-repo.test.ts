@@ -168,15 +168,15 @@ describe("BOS-1891: skills from a private GitHub repository", () => {
     expect(missing.statusCode).toBe(404);
     expect(missing.json().message).toContain("git token can't read that repository");
 
-    c.gh.setMode("ratelimit");
-    const limited = await c.addLink("https://github.com/acme/open");
-    expect(limited.statusCode).toBe(429);
-    expect(limited.json().message).toContain("rate-limiting");
-
     c.gh.setMode("forbidden");
     const refused = await c.addLink("https://github.com/acme/open");
     expect(refused.statusCode).toBe(400);
     expect(refused.json().message).toContain("Contents: Read-only");
+
+    c.gh.setMode("ratelimit");
+    const limited = await c.addLink("https://github.com/acme/open");
+    expect(limited.statusCode).toBe(429);
+    expect(limited.json().message).toContain("rate-limiting");
     for (const r of [missing, limited, refused]) expect(r.body).not.toContain(GOOD);
   });
 

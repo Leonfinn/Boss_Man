@@ -113,7 +113,7 @@ describe("finished-run history through MCP", () => {
       const rows = JSON.parse(textOf(await m.callTool(hist({}))));
       expect(rows).toHaveLength(1);
       expect(rows[0]).toMatchObject({ id: finished!.id, agent: "Engineer", model: "m1", outcome: "done", seconds: 90, inputTokens: 10, outputTokens: null, cachedReadTokens: 500, cachedWriteTokens: 70, costMicros: 1_750_000, costCheck: null });
-      expect(Object.keys(rows[0]).sort()).toEqual(["account", "agent", "batchSize", "cachedReadTokens", "cachedWriteTokens", "changedAnything", "costCheck", "costMicros", "endedAt", "id", "inputTokens", "model", "origin", "outcome", "outputTokens", "seconds", "startedAt", "stopReason", "ticket", "wakeReason"]);
+      expect(Object.keys(rows[0]).sort()).toEqual(["account", "agent", "batchSize", "cachedReadTokens", "cachedWriteTokens", "changedAnything", "costCheck", "costMicros", "endedAt", "firstCallInputTokens", "harness", "id", "inputTokens", "model", "origin", "outcome", "outputTokens", "role", "seconds", "startedAt", "stopReason", "ticket", "wakeReason"]);
       await m.close();
     }
     const m = await c.mcp(analyst!.id);

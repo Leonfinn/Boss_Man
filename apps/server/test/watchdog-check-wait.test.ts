@@ -112,4 +112,14 @@ describe("watchdog snapshot: waits in the check queue (BOS-1760)", () => {
     expect(flagged).not.toContain(running.id);
     expect(flagged).toContain(lost.id);
   });
+
+  it("BOS-4243: a start released by a change of the project's GitHub CI setting ends the wait, so it can't hide a stall for hours", async () => {
+    const row = (ticketId: string, kind: string, at: Date) => ctx.db.insert(checkResults).values({ companyId: ctx.companyId, ticketId, sha: "aaa", kind, passed: kind !== "ci_preflight_started", at });
+    const released = await ctx.ticket("GitHub CI released by the setting");
+    await ctx.asked(released.id);
+    await row(released.id, "ci_preflight_started", ctx.ago(100));
+    await row(released.id, "ci_preflight_na", ctx.ago(60));
+    const snap = await ctx.watchdog.snapshot(ctx.companyId);
+    expect(new Map(snap.tickets.map((t) => [t.id, t.checks])).get(released.id)).toEqual([{ from: ctx.ago(100), to: ctx.ago(60) }]);
+  });
 });

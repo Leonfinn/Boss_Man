@@ -8,8 +8,9 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
+import { agents, checkWorkers, projects } from "../src/db/schema.js";
 
-let ctx: Awaited<ReturnType<typeof setup>> | undefined;
+let ctx: { app: { close: () => Promise<unknown> }; close: () => Promise<unknown> } | undefined;
 afterEach(async () => {
   await ctx?.app.close();
   await ctx?.close();
@@ -52,8 +53,60 @@ function fakeLauncher() {
   return { fetch, calls, st };
 }
 
-async function setup() {
-  const fake = fakeLauncher();
+/**
+ * BOS-4348 (infra review): a launcher that shares the host (it sends a budget with peerIdleBytes, as since BOS-4106) and sizes
+ * app-co's runner from the per-company need it was last sent: 2 GB + 1 GB an agent + 5 GB a check when `checks` is true, at most
+ * the 20 GB one runner may have here. Until it is sent a need, the runner keeps its earlier 24 GB (BOS-1498's kept size).
+ * apps/launcher/test/memory-budget.test.ts proves the real launcher's sizing for the same input.
+ */
+function sharingLauncher() {
+  const calls: string[] = [];
+  const CEILING = 20 * GIB;
+  const st = { slots: 1, agents: 6 as number | null, companies: undefined as Record<string, { agents: number; checks: boolean }> | undefined, runnerBytes: 24 * GIB, runnerSlots: 1, bodies: [] as unknown[] };
+  const plan = () => {
+    const need = st.companies?.["app-co"];
+    if (!need) return { plannedBytes: st.runnerBytes, plannedSlots: st.runnerSlots, neededBytes: undefined };
+    const neededBytes = (2 + need.agents + (need.checks ? 5 * st.slots : 0)) * GIB;
+    const plannedBytes = Math.min(CEILING, neededBytes);
+    const plannedSlots = need.checks ? Math.min(st.slots, Math.floor((plannedBytes / GIB - 2 - need.agents) / 5)) : 0;
+    return { plannedBytes, plannedSlots, neededBytes };
+  };
+  const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const method = init?.method ?? "GET";
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push(`${method} ${url.pathname}`);
+    const json = (status: number, b: unknown) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json" } });
+    const checks = () => {
+      const p = plan();
+      const budget = { hostBytes: 40 * GIB, reserveBytes: 6 * GIB, otherLimitedBytes: 8 * GIB, guardBytes: 0, others: [{ name: "some-tool", memoryBytes: 8 * GIB }], unlimited: [], budgetBytes: 26 * GIB, peerIdleBytes: GIB, short: [], needBytes: p.neededBytes ?? p.plannedBytes, runnersBytes: p.plannedBytes, scaled: false, over: false };
+      return { requested: st.slots, slots: p.plannedSlots, memoryBytes: p.plannedBytes, reason: null, agents: st.agents, why: `${p.plannedBytes / GIB} GB.`, ceilingBytes: CEILING, budget, companies: st.companies, runners: [{ slug: "app-co", slots: st.runnerSlots, memoryBytes: st.runnerBytes, ...p }] };
+    };
+    if (method === "GET" && url.pathname === "/runners") return json(200, [{ slug: "app-co", state: "running", status: "Up", image: "boss-man-runner:current", current: true }]);
+    if (method === "GET" && url.pathname === "/checks") return json(200, checks());
+    if (method === "PUT" && url.pathname === "/checks") {
+      st.bodies.push(body);
+      st.slots = body.slots;
+      if (body.agents !== undefined) st.agents = body.agents;
+      if (body.companies !== undefined) st.companies = body.companies;
+      return json(200, checks());
+    }
+    if (method === "PUT") return json(200, { slug: url.pathname.split("/")[2], id: "x" });
+    if (method === "POST" && url.pathname === "/runners/app-co/recreate") {
+      const p = plan();
+      st.runnerBytes = p.plannedBytes;
+      st.runnerSlots = p.plannedSlots;
+      return json(200, { slug: "app-co" });
+    }
+    return json(404, { error: "unknown" });
+  }) as typeof globalThis.fetch;
+  return { fetch, calls, st };
+}
+
+const setup = () => setupWith(fakeLauncher);
+
+async function setupWith<F extends { fetch: typeof globalThis.fetch; calls: string[] }>(make: () => F) {
+  const fake = make();
   const keyFile = path.join(mkdtempSync(path.join(tmpdir(), "bm-key-")), "key");
   writeFileSync(keyFile, `${KEY}\n`);
   const { db, close } = await openPglite();
@@ -135,6 +188,32 @@ describe("Agents at once sizes the runners (BOS-1498)", () => {
     c.fake.st.agents = 3;
     const companyId = ((await c.req("GET", "/api/companies")).json() as { id: string }[])[0]!.id;
     expect((await c.req("GET", `/api/companies/${companyId}/runner`)).json()).toMatchObject({ memoryLine: "8 GB: 3 agents at once and 1 check." });
+  });
+
+  it("a lowered setting with a check worker taking both kinds keeps the runner's check memory, and Settings says why it is under its need (BOS-4348)", async () => {
+    // 16 Dec 2026: Boss Man Co has a code project and a check worker taking both kinds. A lowered setting moved the runner off its
+    // kept size; the server sent checks: false, so the launcher sized it for agents alone (13 GB) while it still ran 3 checks.
+    const c = (ctx = await setupWith(sharingLauncher));
+    const companyId = ((await c.req("GET", "/api/companies")).json() as { id: string }[])[0]!.id;
+    await c.db.insert(projects).values({ companyId, name: "Code", repoUrl: "https://example.com/app.git" });
+    for (let i = 0; i < 12; i++) await c.db.insert(agents).values({ companyId, name: `Agent ${i}`, role: "worker", agentKind: "claude" });
+    await c.db.insert(checkWorkers).values({ name: "worker-a", tokenHash: "hash-a", companyIds: [companyId], takes: "both", slots: 3, enabled: true });
+    await c.req("PUT", "/api/settings/check-queue", { mode: "server", slots: 3 });
+    // The owner lowers Agents at once (4 + 2 background to 4 + 1): the launcher is sent the company's need, checks included.
+    expect((await c.req("PUT", "/api/run-limits", { instance: 8, company: 4, background: 1 })).statusCode).toBe(200);
+    expect(c.fake.st.bodies.at(-1)).toMatchObject({ slots: 3, companies: { "app-co": { agents: 5, checks: true } } });
+    // 2 + 5 + 3 x 5 = 22 GB needed; 20 GB is the most one runner may have here, and Settings says so (not 7 GB for agents alone).
+    const view = (await c.req("GET", "/api/settings/check-queue")).json() as { runner: { memoryLine: string; pending: number } };
+    expect(view.runner.memoryLine).toContain("app-co 20 GB (less than the 22 GB it needs) (has 24 GB until its next restart)");
+    expect(view.runner.memoryLine).toContain("app-co got less memory than its settings need, so fewer agents or checks fit at once.");
+    expect(view.runner.pending).toBe(1);
+    // Once recreated it runs at 20 GB with 2 checks, and still says why it is under its need.
+    await c.maintenance.step();
+    expect(c.fake.calls).toContain("POST /runners/app-co/recreate");
+    expect(c.fake.st).toMatchObject({ runnerBytes: 20 * GIB, runnerSlots: 2 });
+    const after = (await c.req("GET", "/api/settings/check-queue")).json() as { runner: { memoryLine: string; pending: number } };
+    expect(after.runner).toMatchObject({ pending: 0 });
+    expect(after.runner.memoryLine).toContain("app-co 20 GB (less than the 22 GB it needs).");
   });
 
   it("an older launcher that refuses the agents number still gets Checks at once", async () => {

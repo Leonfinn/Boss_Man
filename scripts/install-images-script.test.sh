@@ -234,7 +234,8 @@ grep -q "pattern 'install-images.sh\*'" "$repo_root/.github/workflows/install-te
 # The command in every guide: the newest release's install-images.sh, the file name release.yml publishes.
 for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/one-command.md; do
   grep -qF '/install-images.sh" | bash' "$repo_root/$g" || fail "$g does not show the one pasted command"
-  grep -qF 'curl -fsS https://api.github.com/repos/Leonfinn/Boss_Man/releases | grep -m1' "$repo_root/$g" || fail "$g's command does not find the newest release first"
+  # BOS-4137: "?per_page=1" so the list is one release long, and grep reads all of it (no -m1) so it cannot cut curl off ("curl: (23)").
+  grep -qF "curl -fsS \"https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1\" | grep '\"tag_name\"' | cut -d '\"' -f 4 | head -n 1)" "$repo_root/$g" || fail "$g's command does not find the newest release first"
 done
 for p in install-on-linux install-on-proxmox; do
   grep -q '{{> install/one-command}}' "$repo_root/apps/site/src/guides/$p.md" || fail "$p.md does not lead with the one command"
@@ -249,7 +250,14 @@ grep -qF '/install-images.sh" | bash -s -- --dir "$PWD/boss-man"' "$tn" || fail 
 [ "$(grep -n 'install-images.sh" | bash' "$tn" | head -n 1 | cut -d: -f1)" -gt "$(grep -n '^### 8. Start Boss Man' "$tn" | cut -d: -f1)" ] || fail "the TrueNAS guide shows the unproven one command before the by-hand steps"
 grep -q '^## Preview: the one command' "$tn" || fail "the TrueNAS guide does not label the one command as a preview"
 grep -q 'Why this page leads with the steps' "$tn" || fail "the TrueNAS guide does not say why it leads with the steps"
-grep -qF -- '--dir /mnt/<your pool>/boss-man' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not show the TrueNAS --dir command"
+# shellcheck disable=SC2016 # the text searched for holds a literal $PWD
+grep -qF '/install-images.sh" | bash -s -- --dir "$PWD/boss-man"' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not show the TrueNAS --dir command"
+# BOS-4137: a placeholder in a command line pastes as a shell redirect ("syntax error near unexpected token newline"), so no guide or doc
+# shows the install command with one, and no TrueNAS guide block asks the reader to paste `cd <your pool>`.
+for g in docs/35-install-from-images.md docs/00-first-time-install.md apps/site/src/guides/install-on-truenas.md apps/site/src/guides/install-on-linux.md apps/site/src/guides/install-on-proxmox.md apps/site/src/guides/_shared/install/one-command.md; do
+  if grep 'install-images.sh" | bash' "$repo_root/$g" | grep -q '<[^<>]*>'; then fail "$g: an install-images.sh command line has a <placeholder> in it"; fi
+done
+if grep -qE '^(cd|mkdir -p) <' "$repo_root/docs/35-install-from-images.md" "$tn"; then fail "docs/35 or the TrueNAS guide has a cd or mkdir command with a <placeholder>"; fi
 # The guides name the same two Proxmox settings the script's sentence names.
 grep -qF 'Options → Features, tick Nesting and keyctl' "$S" || fail "the script's LXC sentence changed: update the guides"
 for g in docs/35-install-from-images.md docs/32-proxmox.md; do grep -q 'Nesting' "$repo_root/$g" || fail "$g does not name the Nesting setting"; done
@@ -257,25 +265,36 @@ grep -q 'Nesting' "$repo_root/apps/site/src/guides/install-on-proxmox.md" || fai
 # Changing BOSSMAN_NETGUARD in images.env does not reach the running launcher (compose owns only the updater), so each place that says
 # how to switch it to auto also says to remove the launcher first.
 for g in docs/35-install-from-images.md docs/32-proxmox.md apps/site/src/guides/install-on-proxmox.md; do grep -qF 'docker rm -f boss-man-launcher' "$repo_root/$g" || fail "$g does not say to remove the launcher after changing BOSSMAN_NETGUARD"; done
-# 9. The release step's script handling, run for real on a small git repo (infra review): a commit older than the script's first commit
-# has no scripts/install-images.sh, and the release must still finish (without the script) rather than fail after the images are tagged.
-# The snippet is cut out of release.yml itself, so this tests what the workflow does, not a copy of it.
-snippet="$T/release-snippet.sh"
-{ echo 'set -euo pipefail'; sed -n '/^ *install_script=""$/,/^ *fi$/p' "$rel"; } >"$snippet"
-grep -q 'git ls-tree' "$snippet" || fail "could not cut the script-handling lines out of release.yml"
-G="$T/rel-repo"; mkdir -p "$G/scripts"
-git -C "$G" init -q
-git -C "$G" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m old
-old_sha="$(git -C "$G" rev-parse HEAD)"
-echo '#!/bin/sh' >"$G/scripts/install-images.sh"; git -C "$G" add scripts/install-images.sh
-git -C "$G" -c user.email=t@example.com -c user.name=t commit -q -m new
-new_sha="$(git -C "$G" rev-parse HEAD)"
-# The folder is left at the newer head, as the workflow's checkout is main's head: the file is on disk but not in the old commit.
-( cd "$G" && RELEASE_SHA="$old_sha" bash -c '. "$1"; [ -z "$install_script" ] && echo "no script"' _ "$snippet" ) >"$T/old.out" 2>&1 || fail "the release step failed for a commit with no install script: $(cat "$T/old.out")"
-grep -q '^no script$' "$T/old.out" || fail "a commit with no install script was treated as having one: $(cat "$T/old.out")"
-grep -q '::notice::' "$T/old.out" || fail "a release without the script did not say so"
-( cd "$G" && RELEASE_SHA="$new_sha" bash -c '. "$1"; echo "script=$install_script"' _ "$snippet" ) >"$T/new.out" 2>&1 || fail "the release step failed for a commit with the install script: $(cat "$T/new.out")"
-grep -q '^script=install-images.sh$' "$T/new.out" || fail "a commit with the install script did not pick it: $(cat "$T/new.out")"
+# 9. The release step's script handling, run for real on a small git repo (BOS-4145): from 0.1.0-beta.5 on, a commit lacking
+# scripts/install-images.sh is refused (fails, not a notice); manual runs (workflow_dispatch) for 0.1.0-beta.4 and older keep
+# the legacy path without the script. The snippet is cut out of release.yml itself so this tests what the workflow runs.
+# BOS-2300: during GitHub's pre-review CI ("workflows from main"), release.yml is main's pre-edit copy; skip only the
+# release.yml snippet cut there (scripts/release-install-script.test.sh still tests the helper directly).
+head_subj=""
+if [ -e "$repo_root/.git" ]; then head_subj="$(git -C "$repo_root" log -1 --format=%s)"; fi
+if [ "$head_subj" != "GitHub CI before review (workflows from main)" ]; then
+  snippet="$T/release-snippet.sh"
+  { echo 'set -euo pipefail'; sed -n '/^ *install_script=""$/,/^ *fi$/p' "$rel"; } >"$snippet"
+  grep -q 'release-install-script.sh check-commit' "$snippet" || fail "could not cut the script-handling lines out of release.yml"
+  G="$T/rel-repo"; mkdir -p "$G/scripts"
+  git -C "$G" init -q
+  git -C "$G" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m old
+  old_sha="$(git -C "$G" rev-parse HEAD)"
+  echo '#!/bin/sh' >"$G/scripts/install-images.sh"; git -C "$G" add scripts/install-images.sh
+  git -C "$G" -c user.email=t@example.com -c user.name=t commit -q -m new
+  new_sha="$(git -C "$G" rev-parse HEAD)"
+  cp "$here/release-install-script.sh" "$G/scripts/release-install-script.sh"
+  # The folder is left at the newer head, as the workflow's checkout is main's head: the file is on disk but not in the old commit.
+  if ( cd "$G" && GITHUB_EVENT_NAME=workflow_dispatch VERSION=0.1.0-beta.5 RELEASE_SHA="$old_sha" bash -c '. "$1"; echo "script=$install_script"' _ "$snippet" ) >"$T/beta5-old.out" 2>&1; then
+    fail "release.yml must fail (not pass) for 0.1.0-beta.5 when commit lacks scripts/install-images.sh: $(cat "$T/beta5-old.out")"
+  fi
+  grep -q '::error ' "$T/beta5-old.out" || fail "0.1.0-beta.5 refusal did not emit ::error:: $(cat "$T/beta5-old.out")"
+  ( cd "$G" && GITHUB_EVENT_NAME=workflow_dispatch VERSION=0.1.0-beta.4 RELEASE_SHA="$old_sha" bash -c '. "$1"; [ -z "$install_script" ] && echo "no script"' _ "$snippet" ) >"$T/old.out" 2>&1 || fail "manual 0.1.0-beta.4 release failed for a commit with no install script: $(cat "$T/old.out")"
+  grep -q '^no script$' "$T/old.out" || fail "a commit with no install script was treated as having one: $(cat "$T/old.out")"
+  grep -q '::notice ' "$T/old.out" || fail "a legacy beta.4 release without the script did not emit a notice: $(cat "$T/old.out")"
+  ( cd "$G" && GITHUB_EVENT_NAME=workflow_dispatch VERSION=0.1.0-beta.5 RELEASE_SHA="$new_sha" bash -c '. "$1"; echo "script=$install_script"' _ "$snippet" ) >"$T/new.out" 2>&1 || fail "the release step failed for a commit with the install script: $(cat "$T/new.out")"
+  grep -q '^script=install-images.sh$' "$T/new.out" || fail "a commit with the install script did not pick it: $(cat "$T/new.out")"
+fi
 # 10. The pasted command is `curl ... | bash`: bash reads the script from the pipe as it runs, so a program that reads the same standard
 # input would swallow the rest of the script (Rex's review). The fake `docker compose run` and `up` read their input to the end here;
 # the piped script must still make the keys, start the stack, wait for the server and say it is running.
@@ -346,6 +365,13 @@ grep -qxF "BOSSMAN_NETGUARD=enforce" "$D/images.env" || fail "systemd-detect-vir
 rm -rf "$D" "$T/key-made"
 ( unset BOSSMAN_INSTALL_HOST; FAKE_VIRT=docker run --host 127.0.0.1 ) || fail "a run on a host that reports docker failed"
 grep -q 'NETGUARD' "$D/images.env" && fail "a Docker container was taken for an LXC container"
+# BOS-4186: a normal user cannot open PID 1's environment; the script must say nothing about it. Whether it can be opened is asked by
+# opening it, not by test -r: here the file is owned by this user with mode 0400, so -r says yes and the open is still refused. As
+# root the open works and this line cannot fail; the gate and the runner run as a normal user.
+# test-lines-ok: this only asks "can the file be opened"; the refusal is the answer, not a failure of the test
+if { : </proc/1/environ; } 2>/dev/null; then :; else
+  ! grep -qF 'Permission denied' "$T/out" || fail "a normal user saw 'Permission denied' for PID 1's environment"
+fi
 rm -f "$T/bin/systemd-detect-virt"
 # 12. TrueNAS (BOS-3691): no default folder (the home folder is on the boot disk), asked for like the address; the answer must be on a
 # pool; Docker not answering names the Apps pool setting; with no terminal and no --dir nothing is made. The pools folder is a test

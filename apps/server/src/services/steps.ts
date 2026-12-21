@@ -11,7 +11,7 @@ import { HOST_NAME, OWNER_CONTROLS, parseStep, recurringDutyHits, strayFence, ty
 import { ADDONS, type Addon, type AddonFacts, type AddonState } from "./addons.js";
 import { type ComposeFacts, type ComposeStep, composeFindings } from "./compose-steps.js";
 import { BRANCH_MARKER, formStepFindings } from "./owner-form-steps.js";
-import { hasWalkingSettingsPath, walkingMenuRoot, norm, screenFindings, type Pressed } from "./owner-screens.js";
+import { appPlace, hasWalkingSettingsPath, norm, screenFindings, type Pressed } from "./owner-screens.js";
 import { WHEN_MARKER } from "./owner-setup-when.js";
 
 // The one reading of a step's fences, shared with the web app's renderer so the two can't disagree (BOS-550).
@@ -472,7 +472,6 @@ const HOST_ACTION = /\b(?:re-?start|stop|start|re-?create|pull|edit)\s+(?:[\w.-]
 const HOST_REMOVE = /\b(?:delete|remove)\b[^.;\n]{1,80}?\bfrom\s+(?:[\w-]+\s+){0,3}?(?:\.env(?![\w.-])|(?:docker-)?compose[\w.-]*\.ya?ml|host\.json|containers?|add-?ons?|services?|stacks?|files?)\b/i;
 /** A Boss Man button path: the owner does it in the app, so no command is needed. */
 const SETTINGS_PATH = /\bSettings\s*(?:→|->)\s*\S/;
-const ARROW_PATH = /(?:→|->)\s*\S/;
 /** The pointer the go-live card writes in place of a host fact Boss Man hasn't been told yet (DR-052 point 5). */
 export const THIS_HOST_POINTER = "Settings → Server and runner → This server";
 
@@ -868,10 +867,11 @@ const SITE_LABELS: Record<string, string> = { aws: "AWS", github: "GitHub", gitl
 const capital = (s: string) => SITE_LABELS[s] ?? s.charAt(0).toUpperCase() + s.slice(1);
 
 /**
- * BOS-1660: where one step happens, worked out from the step and never typed by the agent: a command block means the
- * terminal on the host its fence names (R6); an outside site (R19) means that site in the owner's browser; a
- * `Settings →` path (R8/R17) means Boss Man's settings; any other URL means a page in the browser. Null when the step
- * says none of these, so the card is refused ("say where this step happens").
+ * BOS-1660, BOS-4093: where one step happens, worked out from the step and never typed by the agent: a command block
+ * means the terminal on the host its fence names (R6); an outside site (R19) means that site in the owner's browser;
+ * a `Settings →` path, another walking app path, or a named Boss Man screen (e.g. Board, Wiki, Skills) means that
+ * screen in Boss Man; any other URL means a page in the browser. Null when the step says none of these, so the card
+ * is refused (R21).
  */
 export function stepPlace(text: string, serverHost?: string | null): string | null {
   const { blockPieces, prose } = pieces(text);
@@ -879,9 +879,9 @@ export function stepPlace(text: string, serverHost?: string | null): string | nu
   const key = outsideSiteKeys(prose, serverHost)[0];
   if (key) return `${capital(key)}, in your browser`;
   if (SETTINGS_PATH.test(prose)) return "Boss Man, in Settings";
-  // BOS-2117: any owner-menu path the screen walker follows ("Wiki → tick …"), not only Settings →.
-  const menu = ARROW_PATH.test(prose) ? walkingMenuRoot(prose) : null;
-  if (menu) return menu === "Settings" ? "Boss Man, in Settings" : `Boss Man, in ${menu}`;
+  // BOS-2117, BOS-4093: any Boss Man screen path the walker follows (including Board → …) or screen named without an arrow.
+  const app = appPlace(prose);
+  if (app) return app;
   if (/https?:\/\//i.test(prose)) return "Boss Man, in your browser";
   return null;
 }
@@ -917,14 +917,14 @@ export function placeMissingText(missing: readonly number[]): string {
 }
 
 /**
- * BOS-1880: the one place check for every list of owner steps, an agent's card (checkAsk) and a ticket's setup steps
- * (checkOwnerSetup, when written and at go-live). Returns the Where lines and, per step that names no place, an R21
- * finding (never overridable, as on a card). Steps are read as the owner will see them, so a step whose only place is
- * "the go-live card" has none.
+ * BOS-1880, BOS-4093: the one place check for every list of owner steps, an agent's card (checkAsk) and a ticket's
+ * setup steps (checkOwnerSetup, when written and at go-live). Returns the Where lines and, per step that names no
+ * place, an R21 finding (overridable by the CEO via lintOverride so a false refusal can be let through with a reason).
+ * Steps are read as the owner will see them, so a step whose only place is "the go-live card" has none.
  */
 export function placeFindings(steps: readonly string[], serverHost?: string | null): { where: string[]; findings: LintFinding[] } {
   const { where, missing } = ownerWhere(steps, serverHost);
-  return { where, findings: missing.map((step) => ({ step, rule: "R21" as const, problem: "doesn't say where it happens. Say where this step happens: a command block that names its host, a Settings → path, or the website it is on. Boss Man writes the card's Where line from these" })) };
+  return { where, findings: missing.map((step) => ({ step, rule: "R21" as const, problem: "doesn't say where it happens. Say where this step happens: a command block that names its host, a Settings → path or Boss Man screen (such as the Board), or the website it is on. Boss Man writes the card's Where line from these" })) };
 }
 
 /**
@@ -1732,8 +1732,8 @@ export function runnerUpdateFindings(step: number, text: string, commands: strin
 // R14 too (DR-028): its fix is always the same subshell, so there is never a reason to let a bare git step through.
 // R15 too (DR-036): the fix is to leave the update to Boss Man's own card, never to hand-write it.
 // R10 too (DR-024 D and its amendment): an override can't bypass a command that waits for typed input, pages
-// or never returns. R12 (prints nothing) stays overridable: whether a sentence says enough is a judgement.
-export const NOT_OVERRIDABLE: ReadonlySet<LintFinding["rule"]> = new Set(["R3", "R4", "R10", "R14", "R15", "R21"]);
+// or never returns. R12 (prints nothing) and R21 (step location, BOS-4093) stay overridable: both are prose checks.
+export const NOT_OVERRIDABLE: ReadonlySet<LintFinding["rule"]> = new Set(["R3", "R4", "R10", "R14", "R15"]);
 
 /** One line per finding, for the agent's refusal or the CEO's list. */
 export const lintLines = (fs: LintFinding[]) => fs.map((f) => `- ${f.step > 0 ? `Step ${f.step}` : "The setup text"}: ${f.problem}.`).join("\n");
