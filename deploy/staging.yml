@@ -23,17 +23,23 @@ services:
       args:
         # Set by scripts/deploy-staging.sh so /api/health shows the commit staging runs (BOS-1472).
         BOSSMAN_COMMIT: ${BOSSMAN_COMMIT:-dev}
+    labels:
+      boss-man.stack: ${BOSSMAN_STACK:-staging}
     mem_limit: ${BOSSMAN_SERVER_MEMORY:-3g}
     # Same value, like the runners: no swap on top, so a staging container over its limit is killed and restarted, not left
     # swapping the host's disk beside production.
     memswap_limit: ${BOSSMAN_SERVER_MEMORY:-3g}
     oom_score_adj: 200
   db:
+    labels:
+      boss-man.stack: ${BOSSMAN_STACK:-staging}
     mem_limit: ${BOSSMAN_DB_MEMORY:-1g}
     memswap_limit: ${BOSSMAN_DB_MEMORY:-1g}
     oom_score_adj: 200
   launcher:
     image: boss-man-staging-launcher:current
+    labels:
+      boss-man.stack: ${BOSSMAN_STACK:-staging}
     environment:
       BOSSMAN_STACK: ${BOSSMAN_STACK:-staging}
       BOSSMAN_RUNNER_NETWORK: ${COMPOSE_PROJECT_NAME:-boss-man-staging}_default
