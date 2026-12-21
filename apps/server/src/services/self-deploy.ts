@@ -23,9 +23,9 @@ import { sh, step, type HostFacts, type SelfDeployFacts } from "./steps.js";
 import { getHold, runnerCardHold } from "./maintenance.js";
 import { stampCardEnd } from "./card-end.js";
 import { DEPLOY_WAIT_KEY } from "./deploy-wait-hold.js";
-import { allMergeOrder, commitIsLive, liveServerRecord, serverContains, serverHas } from "./go-live-wait.js";
+import { allMergeOrder, builtCommitIsLive, commitIsLive, liveServerRecord, serverContains, serverHas } from "./go-live-wait.js";
 import type { ReleaseHow, ReleaseLog } from "./release-log.js";
-import { imageContains, runnerImageCommit, runnerOnlyTickets } from "./runner-image.js";
+import { runnerImageCommit, runnerOnlyTickets } from "./runner-image.js";
 import type { BlueGreen } from "./bluegreen.js";
 import { withStagingLock } from "./staging-lock.js";
 import { runnerUpdateNeed, wakeCeoIfRunnerNeedUnknown, type RunnerNeed } from "./runner-update-need.js";
@@ -1994,7 +1994,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       if (built === null) launcher = "unknown";
       else {
         const companyId = commit ? await repoCompany() : null;
-        launcher = commit && imageContains(built, commit, companyId ? await allMergeOrder(db, companyId) : []) ? "current" : "behind";
+        launcher = (await builtCommitIsLive(db, companyId, built, commit)) ? "current" : "behind";
       }
     }
     const [card] = await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, DEPLOYER_SCRIPT_CARD), eq(decisions.status, "open")));

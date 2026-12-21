@@ -108,6 +108,16 @@ export async function commitIsLive(
   return serverContains(rec.live ?? (fallback && isSha(fallback) ? fallback : null), commit, order, rec.contains);
 }
 
+/**
+ * BOS-4512: whether an image other than the runners' (the launcher's) was built from `commit` or a later merge, given the
+ * commit it says it was built from. The same rule and merge order as commitIsLive's "runner" side; false when either commit
+ * can't be placed.
+ */
+export async function builtCommitIsLive(db: Db, companyId: string | null, built: string | null, commit: string | null | undefined): Promise<boolean> {
+  if (!built || !commit) return false;
+  return imageContains(built, commit, companyId ? await allMergeOrder(db, companyId) : []);
+}
+
 /** The go-live facts of a merged ticket that every reader needs (liveMarkedAt is required so no caller can forget it). */
 export type GoLiveTicket = { companyId: string; mergeCommit: string | null; touchesRunner: boolean | null; liveMarkedAt: Date | null; liveEvidence?: string | null; deploysNothing?: boolean | null };
 
