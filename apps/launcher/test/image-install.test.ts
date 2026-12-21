@@ -34,14 +34,14 @@ describe("setup", () => {
     expect(code.trim()).toMatch(/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}(-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}){3}$/);
     expect(readSetupCode(dir)).toBe(code.trim());
     expect(setupCodeLines(code.trim())[0]).toBe(`One-time setup code: ${code.trim()}`);
-    // The master key and setup code stay out of the database's folder; the password file is readable by the database's group (999) and not by others.
+    // The master key stays server-only (0400); setup.code is 0440 with gid 0 so setup (0:0 without CAP_DAC_OVERRIDE) can read it back to print it; the password file is readable by the database's group (999) and not by others.
     expect(statSync(path.join(dir, "master.key")).mode & 0o777).toBe(0o400);
-    expect(statSync(path.join(dir, "setup.code")).mode & 0o777).toBe(0o400);
+    expect(statSync(path.join(dir, "setup.code")).mode & 0o777).toBe(0o440);
     expect(statSync(path.join(dbDir, "db_password")).mode & 0o777).toBe(0o440);
     expect(existsSync(path.join(dbDir, "master.key"))).toBe(false);
     expect(existsSync(path.join(dbDir, "setup.code"))).toBe(false);
     expect(existsSync(path.join(dir, "db_password"))).toBe(false);
-    expect(owner).toEqual(["master.key 1000:1000", "db_password 1000:999", "setup.code 1000:1000"]);
+    expect(owner).toEqual(["master.key 1000:1000", "db_password 1000:999", "setup.code 1000:0"]);
     expect(runSetup(dir, dbDir, chown)).toEqual({ created: [], kept: ["master.key", "db_password", "setup.code"] });
     expect(readFileSync(path.join(dir, "master.key"), "utf8")).toBe(key);
     expect(readFileSync(path.join(dbDir, "db_password"), "utf8")).toBe(pw);

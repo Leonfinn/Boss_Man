@@ -21,8 +21,14 @@ export function generateSetupCode(rand: (n: number) => Buffer = randomBytes): st
 export function readSetupCode(dir: string): string | null {
   const file = path.join(dir, "setup.code");
   if (!existsSync(file)) return null;
-  const code = readFileSync(file, "utf8").trim();
-  return code || null;
+  try {
+    const code = readFileSync(file, "utf8").trim();
+    return code || null;
+  } catch (err) {
+    // If permissions were manually tightened (no DAC_OVERRIDE in the setup container), don't crash setup.
+    if ((err as NodeJS.ErrnoException).code === "EACCES") return null;
+    throw err;
+  }
 }
 
 export function setupCodeLines(code: string): string[] {
@@ -43,6 +49,9 @@ export function setupLines(r: SetupResult): string[] {
 
 /** The database's own user (the postgres image). It may read the password file, and nothing else in the install. */
 const DB_GID = 999;
+
+/** Group 0 (setup's gid): setup runs as 0:0 with cap_drop: [ALL] and only CAP_CHOWN (no CAP_DAC_OVERRIDE), so 0440 with gid 0 lets setup read setup.code back on first run and reruns while uid 1000 (server) owns it and nobody else can read it. */
+const SETUP_GID = 0;
 
 type Chown = (f: string, uid: number, gid: number) => void;
 
@@ -110,8 +119,9 @@ export function runSetup(dir: string, dbDir: string, chown: Chown = chownSync, r
     // Hex only, so it needs no escaping in the database address. The database's group may read it too (0440): its start-up
     // script reads the file again after it drops to its own user.
     ["db_password", dbDir, () => `${rand(24).toString("hex")}\n`, 0o440, DB_GID],
-    // One-time setup code for first-owner sign-up (BOS-4208). Server only (0400); inert once an owner exists.
-    ["setup.code", dir, () => `${generateSetupCode(rand)}\n`, 0o400, SERVER_UID],
+    // One-time setup code for first-owner sign-up (BOS-4208). Owned by server (uid 1000) and readable by setup's group (gid 0, mode 0440)
+    // because setup runs without CAP_DAC_OVERRIDE and reads the code back to print it. Inert once an owner exists.
+    ["setup.code", dir, () => `${generateSetupCode(rand)}\n`, 0o440, SETUP_GID],
   ];
   for (const [name, where, make, mode, gid] of files) (writeOnce(path.join(where, name), make(), chown, mode, gid) ? result.created : result.kept).push(name);
   return result;

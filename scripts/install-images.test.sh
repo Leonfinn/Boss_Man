@@ -358,6 +358,7 @@ if ! inst > "$T/inst1.log" 2>&1; then
 fi
 ok "install-images.sh installed and the server answers /api/health"
 grep -q 'made the keys' "$T/inst1.log" && ok "the script made the keys" || bad "the script did not say it made the keys: $(tr '\n' ';' < "$T/inst1.log" | cut -c1-500)"
+grep -Eq 'One-time setup code: [23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}(-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}){3}' "$T/inst1.log" && ok "the script printed the one-time setup code" || bad "the script did not print the one-time setup code: $(tr '\n' ';' < "$T/inst1.log" | cut -c1-500)"
 grep -qxF 'BOSSMAN_BIND=127.0.0.1' "$T/install/images.env" && ok "the script wrote the address into images.env" || bad "images.env lacks BOSSMAN_BIND"
 # Read the files as uid 1000, the server's user (root without capabilities cannot read them), and compare only a hash.
 limg="$(grep '^BOSSMAN_REGISTRY=' "$T/run.env" | cut -d= -f2)/boss-man-launcher@$(grep '^BOSSMAN_LAUNCHER_DIGEST=' "$T/run.env" | cut -d= -f2)"
