@@ -70,8 +70,9 @@ describe.skipIf(!can)("Cost correction Refresh feedback in a real browser (BOS-4
         const geometry = (textSelector: string) =>
           page.evaluate(
             (arg: { panelSelector: string; textSelector: string }) => {
-              const panel = document.querySelector(arg.panelSelector)!.getBoundingClientRect();
-              const button = document.querySelector('button[class="linkish"]') as HTMLElement;
+              const panelEl = document.querySelector(arg.panelSelector)!;
+              const panel = panelEl.getBoundingClientRect();
+              const button = panelEl.querySelector('button[class="linkish"]') as HTMLElement;
               const b = button.getBoundingClientRect();
               return {
                 docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,

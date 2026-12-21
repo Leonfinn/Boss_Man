@@ -466,11 +466,13 @@ export function CostRepairReadout({ p }: { p: Project }) {
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshNote, setRefreshNote] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const latest = useRef<CostRepairReadout | null>(null);
   const load = useCallback((mode: "initial" | "refresh" = "initial") => {
     if (mode === "refresh") {
       setRefreshing(true);
       setRefreshNote(null);
+      setRefreshError(null);
     }
     setError(null);
     api<CostRepairReadout>(`/api/projects/${p.id}/cost-repair`)
@@ -486,7 +488,11 @@ export function CostRepairReadout({ p }: { p: Project }) {
         latest.current = got;
         setR(got);
       })
-      .catch((e: Error) => setError(e.message))
+      .catch((e: Error) => {
+        // BOS-4489: a failed Refresh must say so visibly in the panel; the initial load's error is shown by LoadError.
+        if (mode === "refresh" && latest.current != null) setRefreshError(`Could not refresh: ${e.message}`);
+        else setError(e.message);
+      })
       .finally(() => {
         if (mode === "refresh") setRefreshing(false);
       });
@@ -497,7 +503,7 @@ export function CostRepairReadout({ p }: { p: Project }) {
     <section aria-labelledby={`cost-repair-${p.id}`} style={{ display: "grid", gap: 8, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
       <h3 id={`cost-repair-${p.id}`}>Cost correction</h3>
       {r ? (
-        <CostRepairPanel r={r} onRefresh={refresh} refreshing={refreshing} refreshNote={refreshNote} />
+        <CostRepairPanel r={r} onRefresh={refresh} refreshing={refreshing} refreshNote={refreshNote} refreshError={refreshError} />
       ) : error ? (
         <LoadError what="the cost correction's figures" message={error} onRetry={() => load("initial")} />
       ) : (
@@ -512,7 +518,7 @@ export function CostRepairReadout({ p }: { p: Project }) {
  * stylesheet and measure it (BOS-3719). A reply with no report yet (an older database still doing its one dry run, or
  * none) shows the note and the audit only, never a crash on a missing table.
  */
-export function CostRepairPanel({ r, onRefresh, refreshing, refreshNote }: { r: CostRepairReadout; onRefresh?: () => void; refreshing?: boolean; refreshNote?: string | null }) {
+export function CostRepairPanel({ r, onRefresh, refreshing, refreshNote, refreshError }: { r: CostRepairReadout; onRefresh?: () => void; refreshing?: boolean; refreshNote?: string | null; refreshError?: string | null }) {
   return (
     <>
       <p className="muted" style={{ fontSize: 13, margin: 0 }}>
@@ -525,6 +531,11 @@ export function CostRepairPanel({ r, onRefresh, refreshing, refreshNote }: { r: 
         {refreshNote && (
           <span role="status" style={{ marginLeft: 6 }}>
             {refreshNote}
+          </span>
+        )}
+        {refreshError && (
+          <span role="alert" style={{ marginLeft: 6 }}>
+            {refreshError}
           </span>
         )}
       </p>
