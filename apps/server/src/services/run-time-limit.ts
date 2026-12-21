@@ -17,12 +17,15 @@ export const LEAVE_RUN_LIMIT = "Leave it";
  * BOS-3666: the limit a company starts with when the setup wizard creates it, so a new user's first runaway run
  * has a stop. The owner can change or clear it on the same step and in Settings.
  *
- * The figure comes from the runs history, not a guess. In the BOS-3436 export (368 runs, 26 Nov 15:00 to 3 Dec
- * 15:00 UTC, wiki engineering/bos-3436-runs-export-rows), the longest honest work run — the 100th percentile, i.e.
- * the maximum, the slowest plan refresh in that week — was 397 seconds (6.6 minutes); the slowest "checking an old
- * card" run was 151 seconds. Every other run was shorter, so 397s is the longest of all 368. 90 minutes is over 13x
- * that longest run, so it stops a run that has genuinely hung without cutting off even the slowest honest run, and
- * the owner still gets the "stop or raise it" card if it fires.
+ * The figure comes from the runs history, not a guess. The runs-history export in
+ * engineering/watches/bos-3529-runs-10-dec-1320-1720 (221 runs, 10 Dec 2026 13:20-17:20 UTC) includes ordinary
+ * ticket work: its longest ticket run — the 100th percentile (the maximum) — was 918 seconds (15.3 minutes, Brains
+ * on BOS-4106). The fuller week export in engineering/bos-3436-runs-export-method (8,951 runs, 26 Nov 15:00 to
+ * 3 Dec 15:00 UTC) has ordinary developers' mean run times of 8-15 minutes (Zippy 495 s, George 784 s, Bungle
+ * 904 s; medians 107-201 s), and the longest of its 368 timer-woken runs — also the 100th percentile — was 397
+ * seconds (6.6 minutes). 90 minutes (5,400 s) is 5.9x the longest ticket run and 13.6x the longest timer-woken
+ * run, so it stops a run that has genuinely hung without cutting off even the slowest honest run, and the owner
+ * still gets the "stop or raise it" card if it fires.
  */
 export const DEFAULT_MAX_RUN_MINUTES = 90;
 
