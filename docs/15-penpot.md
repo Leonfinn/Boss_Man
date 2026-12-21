@@ -106,13 +106,13 @@ Registration and checks are as above, with `--env-file images.env -f penpot.yml`
 **Backup.** `scripts/backup-penpot.sh` is not part of an image install. By hand, in the folder with `images.env`, write the database to a file (keep it somewhere other than this machine, with a private copy of `PENPOT_SECRET_KEY` and `PENPOT_DB_PASSWORD`):
 
 ```
-docker compose -p boss-man-penpot --env-file images.env -f penpot.yml exec -T penpot-postgres pg_dump -U penpot penpot | gzip > penpot-db.sql.gz
+(umask 077; docker compose -p boss-man-penpot --env-file images.env -f penpot.yml exec -T penpot-postgres pg_dump -U penpot penpot | gzip > penpot-db.sql.gz)
 ```
 
 And the uploaded files (the volume is named `boss-man-penpot_penpot_assets`):
 
 ```
-docker run --rm -v boss-man-penpot_penpot_assets:/assets:ro -v "$PWD":/out busybox tar -C /assets -czf /out/penpot-assets.tar.gz .
+(umask 077; docker run --rm -v boss-man-penpot_penpot_assets:/assets:ro busybox tar -C /assets -czf - . > penpot-assets.tar.gz)
 ```
 
 Both commands are not yet confirmed on a real host and have not been restored; restore into a throwaway copy before you rely on them (the steps above use the same two file names).

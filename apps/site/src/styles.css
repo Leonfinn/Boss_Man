@@ -29,6 +29,10 @@ body { margin: 0; font-family: var(--sans); font-size: 18px; line-height: 1.6; c
 body > main, body > .guide { flex: 1; }
 main:focus { outline: none; }
 img { display: block; max-width: 100%; height: auto; }
+/* The hidden attribute must win over every display rule (img { display: block }, .promo-play { display: grid }): the
+   browser's own [hidden] { display: none } loses to any author display rule. Without this the promo poster stayed
+   drawn above the playing loop, a 720-px Board picture on top of the 960-px video, in every browser (BOS-4135). */
+[hidden] { display: none !important; }
 h1, h2, h3, p, ul, ol, dl, dd, figure { margin: 0; }
 h1, h2 { font-family: var(--display); font-stretch: 112%; font-weight: 750; line-height: 1.04; letter-spacing: -0.02em; text-wrap: balance; }
 h3 { font-family: var(--display); font-stretch: 100%; font-weight: 650; font-size: 22px; line-height: 1.25; }

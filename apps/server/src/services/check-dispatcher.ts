@@ -6,10 +6,12 @@
 import { and, eq, inArray, isNotNull, isNull, lt, ne } from "drizzle-orm";
 import { fullLogPointer, HEARTBEAT_MS, type CheckBundleInfo, type CheckLimits, type RunnerCommand, type WorkerCommand, type WorkerRepos } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, checkJobs, runners, tickets } from "../db/schema.js";
+import { agents, checkJobs, companies, runners, tickets } from "../db/schema.js";
+import { bookCeoCheckWatch, ceoCheckWatchNote, consumeCeoCheckWatch, LIVE_CHECK_RESULT_WAKE, pruneCeoCheckWatches } from "./ceo-check-watch.js";
 import { FIX_FIRST_WAKE, fixFirstNote, syncFixFirst, type FixFirstPick } from "./fix-first.js";
+import { isMainRerun } from "./main-rerun.js";
 import type { CheckBundleStore } from "./check-bundles.js";
-import { checkQueue, DEFAULT_SLOT_POLICY, MACHINE_RUNNER, isDefaultPolicy, SUPERSEDED_TEXT, type CheckDecline, type CheckJob, type MachineView, type OtherMachine } from "./check-queue.js";
+import { checkQueue, DEFAULT_SLOT_POLICY, MACHINE_RUNNER, isDefaultPolicy, SUPERSEDED_TEXT, type CheckDecline, type CheckJob, type MachineView } from "./check-queue.js";
 
 /** R46: one machine with a free check slot that is not taking a queued job it could take. */
 export type IdleSlot = CheckDecline & { companyId: string; machineKey: string; machine: string; since: Date; minutes: number };
@@ -188,8 +190,32 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
   }
 
   async function ended(job: CheckJob) {
-    if (job.requestedBy && deps.wake) {
-      const kept = job.state === "failed" ? await queue.logChars(job.id).catch(() => null) : null;
+    const kept = job.state === "failed" || job.state === "stuck" ? await queue.logChars(job.id).catch(() => null) : null;
+    // BOS-4234: if prioritise_merge or setting fixesLive booked a CEO wake for this ticket's next check, consume it on
+    // pass/fail/stuck and wake the CEO immediately. Cancelled/superseded checks keep the booking for the real next check.
+    let wokenCeoId: string | null = null;
+    if (deps.wake && !isMainRerun(job)) {
+      const watch = await consumeCeoCheckWatch(db, job);
+      if (watch) {
+        const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, job.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+        if (ceo) {
+          const [t] = await db
+            .select({ number: tickets.number, title: tickets.title, prefix: companies.ticketPrefix })
+            .from(tickets)
+            .innerJoin(companies, eq(companies.id, tickets.companyId))
+            .where(eq(tickets.id, job.ticketId));
+          const wake = deps.wake;
+          const note = ceoCheckWatchNote(job, watch, t ?? null, kept);
+          const told = await tellOnce(`ceo check watch ${job.id}`, async () => wake(ceo.id, { ticketId: job.ticketId, reason: LIVE_CHECK_RESULT_WAKE, note, priority: 2 }), deps.log);
+          if (told) {
+            wokenCeoId = ceo.id;
+          } else {
+            await bookCeoCheckWatch(db, { companyId: watch.companyId, ticketId: watch.ticketId, trigger: watch.trigger }, new Date(watch.bookedAt)).catch(() => undefined);
+          }
+        }
+      }
+    }
+    if (job.requestedBy && deps.wake && job.requestedBy !== wokenCeoId) {
       const where = kept ? `\n\n${fullLogPointer(job.id, job.ticketId, kept)}` : "";
       const tail = (job.logTail ? `\n\nEnd of the log:\n${job.logTail.slice(-1500)}` : "") + where;
       // BOS-2632: a failed result wake is logged, not retried: the job keeps its result (check_log, the ticket's checks), a held
@@ -313,17 +339,11 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
         if (thisKey !== MACHINE_RUNNER && runnerUp && (!long || runnerPolicy!.takes !== "checks")) return true;
         return workers.some((w) => w.id !== thisKey && w.limit > 0 && (!long || (!workerQuickOnly && w.policy?.takes !== "checks")) && !noCodeOn.get(job.id)?.has(w.id));
       };
-      // BOS-3191: one quick-check reserve for the company, not one per machine. Each machine's claim counts the slots the
-      // company's other machines still hold for quick checks: the runner when it is up, and each ready worker that serves
-      // only this company (a shared worker's free slot can be taken by another company's merge, so nothing counts on it).
-      const runnerMachine: OtherMachine | null = runnerUp ? { workerId: null, limit: Math.min(await queue.slots(), runnerSlots.get(runner!.id) ?? Infinity), policy: runnerPolicy! } : null;
-      const workerMachines = workers.filter((w) => !w.shared).map((w): OtherMachine => ({ workerId: w.id, limit: w.limit, policy: w.policy ?? DEFAULT_SLOT_POLICY, quickOnly: workerQuickOnly }));
-      const othersOf = (key: string | null): OtherMachine[] => [...(runnerMachine && key !== null ? [runnerMachine] : []), ...workerMachines.filter((m) => m.workerId !== key)];
       for (const dedicatedOnly of split ? [true, false] : [false]) {
         // The company runner first, so a worker only gets what the runner has no free slot for. BOS-1471: the runner's
         // limit is also capped by the slots it reported in hello.
         if (runnerUp) {
-          const r = await queue.claimNextWhy(runner!.id, new Date(), companyId, runnerSlots.get(runner!.id), { dedicatedOnly, othersUp: otherTakes, others: othersOf(null) });
+          const r = await queue.claimNextWhy(runner!.id, new Date(), companyId, runnerSlots.get(runner!.id), { dedicatedOnly, othersUp: otherTakes });
           if (!dedicatedOnly) declined.set(`runner:${runner!.id}`, { machine: "the company runner", why: r.declined });
           for (const job of r.jobs) {
             const sent = deps.send(runner!.id, runCommand(job, list));
@@ -335,7 +355,7 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
         // BOS-1436: the job starts on the worker once the runner has packed its code (not awaited, so a 190 MB first bundle
         // never holds up the line); a job this worker couldn't get the code for is left to the others.
         for (const w of workers) {
-          const r = await queue.claimOnWhy({ workerId: w.id }, w.limit, new Date(), companyId, (id) => !!noCodeOn.get(id)?.has(w.id), { policy: w.policy, dedicatedOnly, quickOnly: workerQuickOnly, othersUp: otherTakes, others: othersOf(w.id) });
+          const r = await queue.claimOnWhy({ workerId: w.id }, w.limit, new Date(), companyId, (id) => !!noCodeOn.get(id)?.has(w.id), { policy: w.policy, dedicatedOnly, quickOnly: workerQuickOnly, othersUp: otherTakes });
           if (!dedicatedOnly) declined.set(`worker:${w.id}`, { machine: `check worker "${w.name}"`, why: r.declined });
           for (const job of r.jobs) track(codeFor(job, w, list, packer!, false));
         }
@@ -378,7 +398,7 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
     return (await queue.slots()) + workers.reduce((n, w) => n + w.limit, 0);
   }
 
-  async function done(machine: string | { workerId: string }, msg: { jobId: string; commit: string; exitCode: number | null; timedOut: boolean; tail: string; fullLog?: string; stages?: Array<{ name: string; seconds: number }>; ranFull?: boolean }) {
+  async function done(machine: string | { workerId: string }, msg: { jobId: string; commit: string; exitCode: number | null; timedOut: boolean; tail: string; fullLog?: string; stages?: Array<{ name: string; seconds: number; files?: number; skipped?: boolean }>; ranFull?: boolean }) {
     // BOS-1628: the install died of the machine (EAGAIN, ENOSPC, EMFILE), not the branch. Back in line, never a failed check for
     // the agent, up to MACHINE_FAULT_RETRIES times for one job; after that it fails with the reason in the log, so it can't loop.
     if (msg.exitCode === 75 && !msg.timedOut && msg.tail.includes(MACHINE_FAULT_MARKER)) {
@@ -561,6 +581,7 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
     /** Periodic: running jobs with no output for too long become stuck (and are stopped on the runner); everyone is told why. */
     async sweep(now = new Date()) {
       await queue.pruneLogs(now).catch(() => 0); // BOS-1228: kept logs older than the retention period go
+      await pruneCeoCheckWatches(db).catch(() => 0); // BOS-4234: drop watches/trusted marks for closed, merged or deleted tickets
       const stuck = await queue.sweepStuck(now);
       for (const job of stuck) {
         stopOn(job);
