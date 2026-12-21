@@ -146,6 +146,8 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
   else if (target !== "ready" || held) fields.nextUpAt = null;
   // "Being checked" (BOS-1906) is a mark on a ticket in review; any move out of review ends it.
   if (target !== "review" && t.checkHoldAt && fields.checkHoldAt === undefined) fields.checkHoldAt = null;
+  // "Held before review" (BOS-3884) is the same kind of mark; leaving review ends it.
+  if (target !== "review" && t.reviewHeldAt && fields.reviewHeldAt === undefined) fields.reviewHeldAt = null;
   if (t.noCode && t.mergeCommit && !opts.internal && fields.noCode === undefined && changed && REOPEN_STATES.has(target)) fields.noCode = false;
   const set: Partial<typeof tickets.$inferInsert> = {
     ...fields,
