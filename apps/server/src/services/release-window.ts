@@ -179,7 +179,7 @@ export function releaseWindowService(
     if (!addr || p.gitHost !== "github" || !p.gitApiBase) return {};
     const token = await deps.gitToken(p.companyId);
     if (!token) return {};
-    const cfg: GitHostConfig = { kind: p.gitHost as GitHostKind, apiBase: p.gitApiBase, owner: addr.owner, repo: addr.repo };
+    const cfg: GitHostConfig = { kind: p.gitHost as GitHostKind, apiBase: p.gitApiBase, owner: addr.owner, repo: addr.repo, companyId: p.companyId, projectId: p.id, tokenName: "GIT_TOKEN" };
     const prev = await readWindowState(db, p.id);
     const text = await deps.gitHosts.fileText(cfg, token, CHANGELOG_PATH, p.defaultBranch).catch(() => null);
     // Unreadable: undefined, so nothing opens or re-bases on a failed read. A readable file with no single line: null.

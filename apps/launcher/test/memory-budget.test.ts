@@ -3,6 +3,8 @@
 // BOS-4106: a runner's limit is a ceiling, not a booking. On 10 Dec 2026 counting every other runner at its full limit held the one
 // busy runner to 6.25 GB beside four idle runners using 0.1 GB each, and 51 of its programs were stopped in 19 minutes.
 import { describe, expect, it } from "vitest";
+// The launcher image builds only its own code, so the test reads the shared figure from its source (BOS-4104).
+import { CHECK_PEAK_MB } from "../../../packages/shared/src/check-memory.js";
 import { parseCompanies } from "../src/launcher.js";
 import { containerSpec, hostReserveBytes, NETGUARD_MEMORY_BYTES, PEER_IDLE_BYTES, planCompany, planMemory, SIZE_STEP_BYTES, withActual, type HostContainer, type LauncherConfig } from "../src/spec.js";
 
@@ -41,9 +43,9 @@ describe("hostReserveBytes", () => {
 
 // BOS-4106 criterion 1 and 2: the owner's machine on 10 Dec 2026 (docker stats read by the CEO): a 39 GB host, this launcher's
 // three companies (Boss Man Co busy, two idle at about 0.1 GB), staging's two runners (4 GB limits, under 0.1 GB used each) and
-// other containers allowed 14.4 GB in all with the staging runners. A full check peaks at 4.7 GB (BOS-4095's measured figure;
-// BOS-4104 replaces this constant with the one shared value).
-const MEASURED_CHECK_BYTES = 4.7 * GIB;
+// other containers allowed 14.4 GB in all with the staging runners. A full check peaks at 4 to 4.7 GB (BOS-4095); BOS-4104: the
+// check is taken at Boss Man's one shared figure for it, that peak rounded up.
+const MEASURED_CHECK_BYTES = CHECK_PEAK_MB * 1024 ** 2;
 const dec10Companies = { "boss-man-co": { agents: 12, checks: true }, "stainbeck-homelab": { agents: 2, checks: true }, holidayhours: { agents: 2, checks: true } };
 const dec10Others: HostContainer[] = [
   { name: "boss-man-staging-runner-staging-company", memoryBytes: 4 * GIB, runner: true },
@@ -61,7 +63,7 @@ describe("planMemory on the 10 Dec 2026 machine (BOS-4106)", () => {
     const { budget, sizes } = planMemory(dec10, dec10Slugs, dec10Others);
     expect(dec10Others.reduce((t, o) => t + o.memoryBytes, 0)).toBeCloseTo(14.4 * GIB, -6);
     const busy = sizes["boss-man-co"]!;
-    // Was 6.25 GB (6,710,886,400 bytes) on 10 Dec. 2 GB for the runner, 1 GB an agent, and the 4.7 GB check.
+    // Was 6.25 GB (6,710,886,400 bytes) on 10 Dec. 2 GB for the runner, 1 GB an agent, and the 5 GB check.
     expect(busy.memoryBytes).toBeGreaterThanOrEqual(2 * GIB + 12 * GIB + MEASURED_CHECK_BYTES);
     expect(busy.slots).toBe(1);
     expect(budget).toMatchObject({ over: false, short: [], scaled: false });
@@ -152,12 +154,13 @@ describe("planMemory (BOS-4032, BOS-4106)", () => {
     expect(planMemory({ ...cfg, companies: { one: { agents: 0, checks: false } } }, ["one"], others).sizes.one!.memoryBytes).toBe(2 * GIB);
   });
 
-  it("counts a BOSSMAN_RUNNER_MEMORY size as it is, and says when it is more than one runner may have", () => {
+  it("counts a BOSSMAN_RUNNER_MEMORY size as it is, says when it is more than one runner may have, and reports whether it is set", () => {
     // The 9 December stopgap (9 GB each) fits now: one runner may have 40 − 6 − 6 − 2 − 2 = 24 GB.
     const cfg = { ...pushed, companies, hostMemoryBytes: 40 * GIB, envMemoryCap: 9 * GIB };
     const { budget, sizes } = planMemory(cfg, ["big", "small1", "small2"], others);
     expect(Object.values(sizes).map((s) => s.memoryBytes)).toEqual([9 * GIB, 9 * GIB, 9 * GIB]);
-    expect(budget).toMatchObject({ scaled: false, over: false, runnersBytes: 27 * GIB });
+    expect(budget).toMatchObject({ scaled: false, over: false, runnersBytes: 27 * GIB, envMemoryCap: 9 * GIB });
+    expect(planMemory({ ...cfg, envMemoryCap: undefined }, ["big", "small1", "small2"], others).budget!.envMemoryCap).toBeNull();
     // 25 GB each is more than any one runner may have there.
     expect(planMemory({ ...cfg, envMemoryCap: 25 * GIB }, ["big", "small1", "small2"], others).budget!.over).toBe(true);
   });
@@ -232,6 +235,49 @@ describe("planMemory (BOS-4032, BOS-4106)", () => {
     expect(budget!.over).toBe(false);
     // With room for everything, the kept size stands.
     expect(planMemory({ ...cfg, hostMemoryBytes: 64 * GIB }, ["big", "small1", "small2"], []).sizes.big!.memoryBytes).toBe(25 * GIB);
+  });
+
+  it("lowering a setting moves a runner off its kept size to the host's sizing with its checks, not to agents alone (BOS-4348)", () => {
+    // 16 Dec 2026: a 39.1 GiB machine, Boss Man Co with 11 agents at once and 3 checks, an 8 GB tool beside it. The runner had
+    // been kept at a larger earlier size; a lowered setting dropped the kept size, and the server's need said "no checks" (a check
+    // worker took both kinds), so the runner fell to 2 GB + 11 x 1 GB = 13 GB while it still ran three checks.
+    const host = 41_995_321_344;
+    const tool: HostContainer[] = [{ name: "some-tool", memoryBytes: 8 * GIB }];
+    const kept = { bytes: 25 * GIB, slots: 3, agents: 12 };
+    const cfg = (checks: boolean): LauncherConfig => ({ ...pushed, requestedSlots: 3, hostMemoryBytes: host, kept, companies: { "boss-man-co": { agents: 11, checks } } });
+    const was = planMemory(cfg(false), ["boss-man-co"], tool).sizes["boss-man-co"]!;
+    expect(was.memoryBytes).toBe(13 * GIB); // the old input: what memory.max read inside the runner after the 19:53 recreate
+    const now = planMemory(cfg(true), ["boss-man-co"], tool).sizes["boss-man-co"]!;
+    // The server now sends checks: true, so the runner gets the most one runner may have here, and as many checks as fit in it.
+    const room = host - hostReserveBytes({ hostMemoryBytes: host }) - 8 * GIB;
+    expect(now.memoryBytes).toBe(Math.floor(room / SIZE_STEP_BYTES) * SIZE_STEP_BYTES);
+    expect(now.memoryBytes).toBeGreaterThan(24 * GIB);
+    expect(now.slots).toBe(2); // (25 GB - 13 GB for the agents) / 5 GB a check
+    expect(now.neededBytes).toBe(28 * GIB);
+    expect(now.why).toMatch(/less than the 28 GB this company's 11 agents at once and 3 checks need/);
+  });
+
+  it("on a busy shared host, the runner that takes checks fits its agents plus each check slot at the measured peak, beside the others (BOS-4348, infra review)", () => {
+    // BOS-4203's busy-host case for this change: three companies (Boss Man Co with 11 agents and 3 checks), staging's two runners
+    // counted idle, other containers at their limits, the server and database with none, network guards on, and no kept size.
+    const host = 41_995_321_344;
+    const needs = (checks: boolean) => ({ "boss-man-co": { agents: 11, checks }, "stainbeck-homelab": { agents: 2, checks: true }, holidayhours: { agents: 2, checks: false } });
+    const cfg = (checks: boolean): LauncherConfig => ({ ...base, requestedSlots: 3, requestedAgents: 11, hostMemoryBytes: host, companies: needs(checks) });
+    const slugs = Object.keys(needs(true)).sort();
+    const { budget, sizes } = planMemory(cfg(true), slugs, dec10Others);
+    expect(budget!.guardBytes).toBe(3 * NETGUARD_MEMORY_BYTES);
+    const busy = sizes["boss-man-co"]!;
+    expect(busy.slots).toBeGreaterThanOrEqual(1);
+    // Every check slot it is given fits at the measured 4.7 GB beside its 11 agents, so three agents and its checks don't meet a kill.
+    expect(2 * GIB + 11 * GIB + busy.slots * MEASURED_CHECK_BYTES).toBeLessThanOrEqual(busy.memoryBytes);
+    expect(oneBusy("boss-man-co", sizes, dec10Others, budget!.guardBytes)).toBeLessThanOrEqual(host - budget!.reserveBytes);
+    // The other code company keeps its own check; the company with no code gets none (2 + 2 GB, raised to the 6 GB a runner with an agent should have).
+    expect(sizes["stainbeck-homelab"]!.memoryBytes).toBeGreaterThanOrEqual(2 * GIB + 2 * GIB + MEASURED_CHECK_BYTES);
+    expect(sizes.holidayhours!.memoryBytes).toBe(6 * GIB);
+    // The old input (checks: false for Boss Man Co) on the same host: 13 GB, no room for the checks the dispatcher still gave it.
+    const was = planMemory(cfg(false), slugs, dec10Others).sizes["boss-man-co"]!;
+    expect(was.memoryBytes).toBe(13 * GIB);
+    expect(2 * GIB + 11 * GIB + MEASURED_CHECK_BYTES).toBeGreaterThan(was.memoryBytes);
   });
 
   it("says the machine is over when running runners still have their old, larger limits, though the plan fits (infra review)", () => {
