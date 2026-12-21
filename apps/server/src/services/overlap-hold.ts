@@ -11,6 +11,8 @@
 //  - A only in progress, or in review and not approved: nothing held, the BOS-2179 note stays advisory.
 //  - B urgent (urgent flag or fixesLive) and A not: B is never held. A waits on B instead (it waits in review as
 //    "Passed, held" with its approvals kept, BOS-1509).
+//  - B already waits on A through a link the hold didn't make (the author's or the CEO's): nothing held; that link orders
+//    the merges and B waits in review as "Passed, held" (BOS-4384).
 //  - A leaves the line without merging (sent back): the sweep removes the link and releases B (releaseLeftOverlapHolds).
 //    BOS-3889: except a priority A (urgent, fixesLive or owner-signed-off) sent back only for a clash with main: it keeps
 //    its place for up to 4 hours (remerge-pending.ts), holding B tickets that move to review and keeping these links.
@@ -25,6 +27,7 @@ import type { Db } from "../db/client.js";
 import { activity, companies, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { namedFiles, sharedWithOpenTickets } from "./branch-overlaps.js";
+import { closeWaits } from "./event-waits.js";
 import { inMergeLine } from "./merge-line-conflicts.js";
 import { holdsSameFilesPlace, remergePendingNow } from "./remerge-pending.js";
 import { addTicketDependency, openBlockers, openCardIds, ticketBlockerFinished } from "./ticket-links.js";
@@ -116,6 +119,8 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
     const at = now();
     const out: OverlapHoldResult = { held: false, behind: [], yielded: [] };
     const hold: typeof ahead = [];
+    // BOS-4384: links this hold made earlier (a second move to review while A is still ahead) keep holding as before.
+    const made = await overlapHoldBlockers(db, t.id);
     for (const a of ahead) {
       if (isUrgent(t) && !urgentA.has(a.ticketId)) {
         // BOS-3889: A is out fixing a clash, not approved: nothing to yield, and an urgent B is never held behind it.
@@ -131,6 +136,11 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
       }
       // Already waiting the other way (an urgent yield, or the CEO's own link): holding this one too would deadlock.
       if (await linked(db, a.ticketId, t.id)) continue;
+      // BOS-4384: the ticket already waits on A through a link someone chose (the author, the CEO), not one this hold made.
+      // That link already orders the merges: the ticket's reviews open and it waits in review as "Passed, held" until A
+      // merges. Holding it here wrote no overlap_hold row, so when A left the merge line releaseLeftOverlapHolds never saw
+      // the link and the ticket sat Blocked, unreviewed, under a "same files" note (BOS-3671 behind BOS-3246, 12 days).
+      if (!made.has(a.ticketId) && (await linked(db, t.id, a.ticketId))) continue;
       hold.push(a);
     }
     if (!hold.length) return out;
@@ -143,6 +153,10 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
     const files = [...new Set(hold.flatMap((a) => a.files))];
     const behind = list(hold.map((a) => a.ref ?? `"${a.title}"`));
     await systemMoveTicket(db, { ticketId: t.id, from: ["review"], to: "blocked", reason: `Boss Man: held before review behind ${behind} (same files)`, now: at, stateNote: `Held before review: waits for ${behind} to merge (same files). Its reviews open after that.` });
+    // BOS-4177: close any pre-hold event wait or scheduled check so moving into Blocked does not fire an
+    // "event arrived" or "check due" wake while the ticket sits held before review.
+    await closeWaits(db, t.id, "held before review behind another ticket's merge", at);
+    await db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorRestartAt: null }).where(eq(tickets.id, t.id));
     // One note per new link: a second move to review while the same ticket is still ahead posts nothing more.
     if (added.length) {
       await post(db, t.companyId, t.id, overlapHoldNote(hold, files), at);
@@ -180,6 +194,18 @@ export async function overlapLinkBlockers(db: Db, ticketId: string): Promise<Set
     if (Array.isArray(d?.blockerIds)) for (const id of d.blockerIds) if (typeof id === "string") ids.push(id);
   }
   return new Set(ids);
+}
+
+/**
+ * BOS-4177: true while `ticketId` is currently parked in Blocked behind at least one unresolved same-files overlap hold.
+ * Shared by stale-requests.ts and scheduler.ts so every wake guard agrees on what "held before review" means.
+ */
+export async function isHeldBeforeReview(db: Db, ticketId: string): Promise<boolean> {
+  const [t] = await db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, ticketId));
+  if (!t || t.state !== "blocked") return false;
+  const blockers = await overlapHoldBlockers(db, ticketId);
+  if (!blockers.size) return false;
+  return (await openBlockers(db, ticketId)).some((b) => b.kind === "ticket" && !!b.ticketId && blockers.has(b.ticketId));
 }
 
 /**

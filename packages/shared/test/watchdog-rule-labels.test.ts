@@ -16,6 +16,7 @@ const FIXED_RULES = [
   "stale_review",
   "stale_blocked",
   "blocked_until_passed",
+  "wait_already_ended",
   "review_loop",
   "check_line_backed_up",
   "owner_decision_waiting",

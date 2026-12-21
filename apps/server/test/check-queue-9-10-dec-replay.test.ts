@@ -22,11 +22,15 @@ const shared = openPglite();
 afterAll(async () => (await shared).close());
 beforeEach(() => resetTrains());
 
-async function replayDec10(slots: number) {
+// BOS-4243: a project set to "before a release only" runs the full check (30 to 50 minutes) for every merge, not only for high
+// and critical work. `fullMerges` plays the same live day with every merge check as a 40-minute full check.
+const FULL_CHECK_MS = 40 * 60_000;
+
+async function replayDec10(slots: number, opts: { fullMerges?: boolean } = {}) {
   const { db } = await shared;
   await db.delete(checkJobs);
   await db.delete(settings);
-  const [co] = await db.insert(companies).values({ name: `Dec10 Replay ${slots}` }).returning();
+  const [co] = await db.insert(companies).values({ name: `Dec10 Replay ${slots}${opts.fullMerges ? " full" : ""}` }).returning();
   const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Dev" }).returning();
   const [dev] = await db.insert(agents).values({ companyId: co!.id, name: "Dev", role: "worker", agentKind: "claude", title: "Developer" }).returning();
 
@@ -59,9 +63,9 @@ async function replayDec10(slots: number) {
       idx,
       ticketId: ticketIds[idx]!,
       kind: row.kind,
-      scope: row.scope,
+      scope: opts.fullMerges && row.kind === "merge" ? ("full" as const) : row.scope,
       queuedAt: Date.parse(row.queued),
-      durMs: Math.max(10, row.durationSec || 60) * 1000,
+      durMs: opts.fullMerges && row.kind === "merge" ? Math.max(FULL_CHECK_MS, (row.durationSec || 60) * 1000) : Math.max(10, row.durationSec || 60) * 1000,
     }))
     .sort((a, b) => a.queuedAt - b.queuedAt || a.idx - b.idx);
 
@@ -231,6 +235,21 @@ describe("24h live check-line replay 9–10 Dec (BOS-4083 / BOS-3955)", () => {
         expect(r.movedMergeId).not.toBeNull();
         expect(r.movedMergeStartedAheadOfStarved).toBe(true);
       }
+    }, 60_000);
+  }
+
+  // BOS-4243, under the BOS-3955 rule: "before a release only" turns every merge check into a full check. The queue's ordering
+  // is not changed by it (the gate only picks the check's scope), so the same invariants must hold on the same live day with
+  // every merge a 40-minute full check: all jobs start, none is stranded, and no merge waits behind a later pre-review check.
+  for (const slots of [1, 3, 5]) {
+    it(`the same day with every merge a 40-minute full check (before a release only) at ${slots} slot(s): every job starts and no merge waits behind a later pre-review check`, async () => {
+      const r = await replayDec10(slots, { fullMerges: true });
+      expect(r.total).toBeGreaterThan(200);
+      expect(r.started).toBe(r.total);
+      expect(r.remainingQueued).toBe(0);
+      expect(r.mergeWaitViolations).toEqual([]);
+      expect(r.maxWaiting).toBeGreaterThanOrEqual(5);
+      expect(r.restartedMidBacklog).toBe(true);
     }, 60_000);
   }
 });

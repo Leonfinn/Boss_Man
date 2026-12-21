@@ -9,7 +9,7 @@ order: 17
 lead: Boss Man lets you run a team of Claude Code agents from a self-hosted board. You write tasks on a kanban board (a board of cards in columns, one column for each stage of the work) on your own Linux machine. Agents pick them up, work side by side, review each other's work and send their questions to one Decisions page.
 ---
 
-It is free and open source, and there is no hosted version. To try it, start with [Install Boss Man](/guides/install-boss-man).
+It is free to self-host and source-available, and there is no hosted version. To try it, start with [Install Boss Man](/guides/install-boss-man).
 
 ## Why a board instead of many terminals
 

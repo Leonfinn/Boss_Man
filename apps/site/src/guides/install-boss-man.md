@@ -10,6 +10,8 @@ time: {{install-time}}About 5 minutes of your own time once Docker is installed.
 
 {{install-test}}
 
+Known problems in the beta, and what to do about them, are listed on [Known issues](/known-issues).
+
 Still deciding? [What can go wrong with AI agent teams](/what-can-go-wrong) matches published failure stories, such as runaway bills and deleted databases, to what Boss Man does about each, and says where it does nothing yet.
 
 Coming from Paperclip? Install Boss Man first, then follow [Moving a company from Paperclip](/guides/move-from-paperclip) to bring your company, its tickets and its wiki pages across.
@@ -36,7 +38,7 @@ Plan on 16 GB of memory for one company with Boss Man's default settings. 8 GB c
 | Disk | 100 GB free, on an SSD | 250 GB or more, on an SSD or NVMe drive |
 | CPU | 4 cores, 64-bit (x86-64, or arm64 for the image install) | 8 cores or more |
 
-**How memory is shared.** Each company gets one [runner](/guides/the-runner), the sealed-off space its agents work in (a Docker container). Boss Man gives each runner 2 GB, plus 1 GB for each agent that may run at once, plus 3 GB for each [check](/guides/checks-and-check-workers). With the defaults (6 agents and 1 check) that is 11 GB. Boss Man always leaves 2 GB of the machine for its server and database, so on a smaller machine the runner gets less. If the runner gets under 4 GB, Boss Man warns you to run fewer agents. You set both numbers in **Settings → Server and runner → Limits and checks**, under **Agents at once** and **Checks at once**, and the **Checks** section there shows what the runner gets and why.
+**How memory is shared.** Each company gets one [runner](/guides/the-runner), the sealed-off space its agents work in (a Docker container). Boss Man gives each runner 2 GB, plus 1 GB for each agent that may run at once, plus 5 GB for each [check](/guides/checks-and-check-workers). With the defaults (6 agents and 1 check) that is 13 GB. Boss Man always keeps 15% of the machine (at least 4 GB, less on a machine under 10 GB) for its server and database, so on a smaller machine the runner gets less. If the runner gets under 4 GB, Boss Man warns you to run fewer agents. You set both numbers in **Settings → Server and runner → Limits and checks**, under **Agents at once** and **Checks at once**, and the **Checks** section there shows what the runner gets and why.
 
 **More than one company.** Each runner is sized from the whole machine, but a runner with no work uses almost no memory. Add memory for the companies that will be busy at the same time.
 
