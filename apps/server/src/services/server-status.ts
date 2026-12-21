@@ -283,7 +283,7 @@ export function workspaceDiskView(
     workspacesGb: gib(runner.diskUsedBytes),
     readAt: runner.diskCheckedAt.toISOString(),
     ageSeconds: Math.max(0, Math.round((at.getTime() - runner.diskCheckedAt.getTime()) / 1000)),
-    note: "workspacesGb is the figure on Settings → Runner → Workspaces: ticket copies, shared repositories, saved patches and kept scratch. Per-ticket sizes are not stored by the server.",
+    note: "workspacesGb is the figure on the Workspaces line of Settings → Runner: ticket copies, shared repositories, saved patches and kept scratch. Per-ticket sizes are not stored by the server.",
     folders: f
       ? {
           volumeTotalBytes: f.totalBytes,
