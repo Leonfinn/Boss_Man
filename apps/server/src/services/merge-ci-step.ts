@@ -3,7 +3,7 @@
 // context as `ctx` and the attempt's setup values as `a`. It sets `a.ci` and returns the CI wait's closures, which
 // landOnce and the merge rounds (merge-rounds.ts) use.
 import { and, eq, gt, inArray, ne } from "drizzle-orm";
-import { fullCheckAtGate, githubCiMode, githubCiNotUsedLine, ticketRef, usesGithubCi, type GithubCiMode, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS } from "@boss-man/shared";
+import { fullCheckAtGate, fullCheckAtGateOn, githubCiMode, githubCiNotUsedLine, ticketRef, usesGithubCi, type GithubCiMode, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS } from "@boss-man/shared";
 import { agents, checkJobs, checkResults, companies, projects, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
@@ -88,7 +88,8 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
    * its start; a change to this mode while the merge waits adds the project's full check (merge-rounds.ts).
    */
   const fullCheckNow = async (): Promise<string | null> => {
-    if (!fullCheckAtGate(await projectModeNow())) return null;
+    // BOS-4389: the setting only counts on a GitHub project; a project on Gitea keeps its stored value but gets no forced full check.
+    if (!fullCheckAtGateOn(gitHost, await projectModeNow())) return null;
     // The command is read live too: the owner may have set it in the same save as the mode (a transient read error keeps the start's).
     const [row] = await db.select({ v: projects.deepVerifyCommand }).from(projects).where(eq(projects.id, t.projectId)).catch(() => []);
     return row?.v?.trim() || deepVerifyCommand || null;
