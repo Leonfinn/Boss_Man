@@ -209,4 +209,26 @@ describe("BOS-4255: the rule is in withActionsToken, so no caller can forget it"
     expect(outcome).toMatchObject({ kind: "cancelled", rerunTried: false, skippedWhy: OWNER_TOKEN_SKIP });
     expect(gh.calls).toEqual([]);
   });
+
+  // The wiring app.ts uses: the context file builds the target. A new caller or a later edit of it that drops the flag or the
+  // second token would put the owner's token back on a re-run, and only this test sees that (the others build the target here).
+  it("the real context (ci-preflight-context.ts) gives the pre-review run the second account's token, the pause and the never-owner flag", async () => {
+    const { db } = await shared;
+    const [co] = await db.insert(companies).values({ name: `Co ${Math.random()}` }).returning();
+    const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Dev", repoUrl: "https://github.com/example-org/example-repo", gitHost: "github", gitApiBase: "https://api.example.com", githubCi: "every_merge" } as never).returning();
+    await db.insert(runners).values({ companyId: co!.id, name: "r", tokenHash: `h${Math.random()}` } as never);
+    const { preflightContext } = await import("../src/services/ci-preflight-context.js");
+    const make = (env: Record<string, string>) => preflightContext({ db, runners: { can: () => true, request: async () => ({}) } as never, env: async () => env, githubCalls: { record: async () => undefined }, scanList: async () => null, scanListIsSet: async () => false, mergeWaitMs: 1000 })({ id: "t1", companyId: co!.id, projectId: p!.id });
+    const withSecond = (await make({ GIT_TOKEN: OWNER, GIT_CI_TOKEN: SECOND }))!.target;
+    expect(withSecond).toMatchObject({ token: OWNER, actionsToken: SECOND, ownerTokenNeverWrites: true });
+    expect(withSecond.pause).toBeDefined();
+    // No second token: the flag still stands, so a re-run is skipped, never made with the owner's token.
+    const without = (await make({ GIT_TOKEN: OWNER }))!.target;
+    expect(without).toMatchObject({ token: OWNER, ownerTokenNeverWrites: true });
+    expect(without.actionsToken).toBeUndefined();
+    const used: string[] = [];
+    const r = await withActionsToken(without, async (t) => (used.push(t), true), Boolean, () => null);
+    expect(used).toEqual([]);
+    expect(r.skipped).toBeDefined();
+  });
 });
