@@ -1,5 +1,5 @@
 {
-  "id": "80a9e62f-23c5-4cab-a7b2-910984567601",
+  "id": "4e3c1027-9d27-4cd0-a56f-635fc61d587d",
   "prevId": "dcab2b06-cdaa-40ea-bdac-804a3fc5fb3d",
   "version": "7",
   "dialect": "postgresql",
@@ -805,37 +805,6 @@
         "brief_seen_at": {
           "name": "brief_seen_at",
           "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "model_limit_until": {
-          "name": "model_limit_until",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "model_limit_since": {
-          "name": "model_limit_since",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "model_limit_reset_known": {
-          "name": "model_limit_reset_known",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "model_limit_model": {
-          "name": "model_limit_model",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "model_limit_reason": {
-          "name": "model_limit_reason",
-          "type": "text",
           "primaryKey": false,
           "notNull": false
         },
@@ -10448,6 +10417,12 @@
         },
         "context_size": {
           "name": "context_size",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "first_call_input_tokens": {
+          "name": "first_call_input_tokens",
           "type": "integer",
           "primaryKey": false,
           "notNull": false

@@ -102,3 +102,46 @@ export function runnerEventsDays(raw: string | undefined): number {
   const n = Number(raw);
   return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 60;
 }
+
+/**
+ * Deletes quota samples older than `days` (default 30), a few thousand rows per statement so no
+ * transaction runs long (BOS-4164). Keeps the newest sample per (funding_source_id, window) so
+ * latest-reading readers (scheduler, watchdog, Funding card, Antigravity sign-in lapse check and
+ * source-removal history guard) stay intact even for quiet accounts. All ongoing range readers
+ * stay within 14 days (forecasting at most 7 days; limit-requeue at most 14 days; funding-figure
+ * check 2 days), and weekly peaks are kept permanently in `funding_window_summaries`.
+ * `stop` lets a demotion end the pass between batches.
+ */
+export async function pruneQuotaSamples(
+  db: Db,
+  opts: { days: number; batch?: number; now?: Date; stop?: () => boolean; maxBatches?: number },
+): Promise<number> {
+  const batch = opts.batch ?? 2000;
+  const cutoff = new Date((opts.now ?? new Date()).getTime() - opts.days * 86_400_000);
+  let total = 0;
+  for (let i = 0; i < (opts.maxBatches ?? 500); i++) {
+    if (opts.stop?.()) break;
+    const res = await db.execute(sql`
+      delete from quota_samples where id in (
+        select q.id from quota_samples q
+        where q.observed_at < ${cutoff.toISOString()}::timestamptz
+          and exists (
+            select 1 from quota_samples n
+            where n.funding_source_id = q.funding_source_id
+              and n."window" = q."window"
+              and (n.observed_at > q.observed_at or (n.observed_at = q.observed_at and n.id > q.id))
+          )
+        limit ${batch}
+      ) returning id`);
+    const n = (res as { rows?: unknown[] }).rows?.length ?? (Array.isArray(res) ? res.length : 0);
+    total += n;
+    if (n < batch) break;
+  }
+  return total;
+}
+
+/** BOSSMAN_QUOTA_SAMPLES_DAYS: days to keep (default 30, matching provider_quota_readings/provider_usage_readings); 0 or junk falls back to the default. */
+export function quotaSamplesDays(raw: string | undefined): number {
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 30;
+}
