@@ -1149,32 +1149,43 @@ report_docker_facts() { # dir
     # shellcheck disable=SC2086 # docker's own ids, one per line
     dkr inspect -f '{{.RestartCount}}' $ids
   fi
-  # BOS-4108: memory in use and the limit per container (one `docker stats --no-stream`), then each container's log
-  # path, driver and configured size. Root makes the same reads the reporter makes (container_facts in host-report.sh).
+  # BOS-4108: memory in use per container (one `docker stats --no-stream`), then each container's memory limit, log
+  # path, driver and configured size. Root makes the same reads the reporter makes (container_facts in host-report.sh),
+  # over the same three listings (Compose services, launcher containers, and the image install's labelled containers).
   # Root also stats the log file itself, which the reporter (the checkout's owner) may not open, and hands its size
   # over as BOSSMAN_REPORT_LOG_SIZES: one "<id> <bytes>" line per container whose log has a file.
   local fmt_c='{{.ID}}\t{{.Names}}'
   dkr ps -a --filter label=com.docker.compose.project --format "$fmt_c"
   dkr ps -a --filter label=boss-man.launcher=1 --format "$fmt_c"
-  local -a all_ids=()
-  mapfile -t all_ids < <(printf '%s\n' "$ids")
-  local stats_ids="" c
-  for c in "${all_ids[@]}"; do [[ $c =~ ^[0-9a-f]+$ ]] && stats_ids+=" $c"; done
-  if [[ -n ${stats_ids// /} ]]; then
-    # shellcheck disable=SC2086 # docker's own ids, one per line
-    dkr stats --no-stream --format '{{.ID}}\t{{.Name}}\t{{.MemUsage}}' $stats_ids
-    for c in $stats_ids; do
-      dkr inspect -f '{{.LogPath}}|{{.HostConfig.LogConfig.Type}}|{{index .HostConfig.LogConfig.Config "max-size"}}' "$c"
-    done
-    # The log sizes, from root's own stat of each log file (never the file's contents).
-    local logpath logsize
-    for c in $stats_ids; do
-      logpath="$(timeout 10 docker inspect -f '{{.LogPath}}' "$c" 2>/dev/null)" || logpath=""
+  dkr ps -a --filter label=com.bossman.install --format "$fmt_c"
+  local c_lst l_lst i_lst
+  dk_read ps -a --filter label=com.docker.compose.project --format "$fmt_c"; c_lst=$DK_OUT
+  dk_read ps -a --filter label=boss-man.launcher=1 --format "$fmt_c"; l_lst=$DK_OUT
+  dk_read ps -a --filter label=com.bossman.install --format "$fmt_c"; i_lst=$DK_OUT
+  local -a cids=()
+  local seen_c="" ccid ccname
+  while IFS=$'\t' read -r ccid ccname; do
+    [[ $ccid =~ ^[0-9a-f]+$ && ${#ccid} -ge 6 && ${#ccid} -le 64 ]] || continue
+    [[ $ccname =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || continue
+    [[ " $seen_c " == *" $ccname "* ]] && continue
+    seen_c+=" $ccname"; cids+=("$ccid")
+  done < <(printf '%s\n' "$c_lst" "$l_lst" "$i_lst")
+  local state_dir="${STATE:-$dir}"
+  # Reset every tick, so log sizes from containers that are gone are never handed over as today's.
+  : >"$state_dir/report-log-sizes.txt" 2>/dev/null || true
+  if ((${#cids[@]})); then
+    dkr stats --no-stream --format '{{.ID}}\t{{.Name}}\t{{.MemUsage}}' "${cids[@]}"
+    local inspect_fmt='{{.LogPath}}|{{.HostConfig.LogConfig.Type}}|{{index .HostConfig.LogConfig.Config "max-size"}}|{{.HostConfig.Memory}}'
+    local loginfo logpath logsize
+    for ccid in "${cids[@]}"; do
+      dkr inspect -f "$inspect_fmt" "$ccid"
+      dk_read inspect -f "$inspect_fmt" "$ccid"; loginfo=$DK_OUT
+      logpath="${loginfo%%|*}"
       if [[ -n $logpath && $logpath != "<no value>" ]]; then
         logsize="$(stat -c %s "$logpath" 2>/dev/null)" || logsize=""
-        [[ $logsize =~ ^[0-9]+$ ]] && printf '%s %s\n' "$c" "$logsize"
+        [[ $logsize =~ ^[0-9]+$ ]] && printf '%s %s\n' "$ccid" "$logsize"
       fi
-    done >"$STATE/report-log-sizes.txt" 2>/dev/null || true
+    done >"$state_dir/report-log-sizes.txt" 2>/dev/null || true
   fi
   # The ntfy add-on: its name, its networks and start time, its subscriber count, and whether a server shares a network.
   dkr ps --filter label=com.docker.compose.service=ntfy --format '{{.Names}}'

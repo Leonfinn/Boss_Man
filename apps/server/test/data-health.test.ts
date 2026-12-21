@@ -381,27 +381,32 @@ describe("server health", () => {
 // with a fifth of its used space in the parts Docker reports and the rest in the runner's own folders.
 describe("memory by container part (BOS-4108)", () => {
   const MB = 1024 ** 2;
-  it("sums the containers into the parts the owner knows, with the total, and names a log with no size limit", async () => {
+  it("shows each runner and other container part, with the total, and names any log with no size limit", async () => {
     const readings: ContainerReading[] = [
       { name: "bm-server-1", memoryBytes: 900 * MB, memoryLimitBytes: 2 * GB, logBytes: 40 * MB, logLimitBytes: 50 * MB },
       { name: "bm-db-1", memoryBytes: 300 * MB, memoryLimitBytes: 1 * GB, logBytes: 5 * MB, logLimitBytes: 10 * MB },
       { name: "bm-runner-1", memoryBytes: 3 * GB, memoryLimitBytes: 6 * GB, logBytes: 250 * MB, logLimitBytes: null },
-      { name: "bm-worker-2", memoryBytes: 1 * GB, memoryLimitBytes: 4 * GB, logBytes: 0, logLimitBytes: null },
+      { name: "bm-runner-2", memoryBytes: 500 * MB, memoryLimitBytes: 2 * GB, logBytes: 0, logLimitBytes: null },
+      // A container with no memory limit first, then one with a limit: the part must still say it has no limit in all.
       { name: "penpot-frontend", memoryBytes: 200 * MB, memoryLimitBytes: null, logBytes: 2 * MB, logLimitBytes: null },
+      { name: "bm-worker-2", memoryBytes: 1 * GB, memoryLimitBytes: 4 * GB, logBytes: 0, logLimitBytes: null },
     ];
     const { svc } = await setup({ containers: async () => readings });
     const h = await svc.read();
     expect(h.memory).not.toBeNull();
     const m = h.memory!;
-    expect(m.totalBytes).toBe(900 * MB + 300 * MB + 3 * GB + 1 * GB + 200 * MB);
+    expect(m.totalBytes).toBe(900 * MB + 300 * MB + 3 * GB + 500 * MB + 200 * MB + 1 * GB);
     const by = Object.fromEntries(m.parts.map((p) => [p.key, p]));
-    expect(by.server).toMatchObject({ label: "Server", kind: "server", memoryBytes: 900 * MB });
-    expect(by.db).toMatchObject({ label: "Database", memoryBytes: 300 * MB });
-    expect(by.runner).toMatchObject({ label: "Runners", memoryBytes: 3 * GB });
-    // A check worker and a front end are neither the server, the database nor a runner: they land in "other".
-    expect(by.other).toMatchObject({ label: "Other containers", memoryBytes: 1 * GB + 200 * MB });
-    // A container that is up with a log file and no limit is named; one with an empty log is not.
-    expect(m.noLogLimit).toEqual(["bm-runner-1", "penpot-frontend"]);
+    expect(by.server).toMatchObject({ label: "Server", kind: "server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * GB });
+    expect(by.db).toMatchObject({ label: "Database", memoryBytes: 300 * MB, memoryLimitBytes: 1 * GB });
+    // Each runner is its own part, not one combined total.
+    expect(by["runner:bm-runner-1"]).toMatchObject({ label: "Runner bm-runner-1", kind: "runner", memoryBytes: 3 * GB, memoryLimitBytes: 6 * GB });
+    expect(by["runner:bm-runner-2"]).toMatchObject({ label: "Runner bm-runner-2", kind: "runner", memoryBytes: 500 * MB, memoryLimitBytes: 2 * GB });
+    // A check worker and a front end are neither the server, the database nor a runner: they land in "other". One
+    // container with no limit leaves the combined part with no limit.
+    expect(by.other).toMatchObject({ label: "Other containers", memoryBytes: 1 * GB + 200 * MB, memoryLimitBytes: null });
+    // A log with no size limit is named even when it is still empty: it can grow until the disk is full.
+    expect(m.noLogLimit).toEqual(["bm-runner-1", "bm-runner-2", "penpot-frontend", "bm-worker-2"]);
   });
 
   it("is null when the host reported no per-container readings", async () => {
@@ -428,7 +433,7 @@ describe("memory by container part (BOS-4108)", () => {
     const h = await svc.read();
     const by = Object.fromEntries((h.memory?.parts ?? []).map((p) => [p.key, p]));
     expect(by.server?.memoryBytes).toBe(100 * MB);
-    expect(by.runner?.memoryBytes).toBe(200 * MB);
+    expect(by["runner:bm-runner-1"]?.memoryBytes).toBe(200 * MB);
     expect(h.memory?.totalBytes).toBe(300 * MB);
     // The runner's log has data and no limit: it is named as able to fill the disk.
     expect(h.memory?.noLogLimit).toEqual(["bm-runner-1"]);

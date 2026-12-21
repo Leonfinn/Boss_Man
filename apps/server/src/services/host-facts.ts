@@ -185,8 +185,8 @@ export function flattenHostRecord(r: HostRecord): Record<string, string> {
   if (r.ntfy?.serverReach !== undefined) o["ntfy.serverReach"] = String(r.ntfy.serverReach);
   if (r.memory) { o["memory.totalKb"] = String(r.memory.totalKb); o["memory.availableKb"] = String(r.memory.availableKb); }
   // BOS-4108: each container's memory in use, memory limit, log size and log limit, so an agent can say what holds the
-  // memory and which log can grow without limit. Names are the host's container names; a name with a character the
-  // fact key can't carry (`-`) is left out rather than mangled.
+  // memory and which log can grow without limit. Names are the host's own container names (including `-`, allowed for
+  // this fact prefix below).
   if (r.containers) {
     for (const [name, c] of Object.entries(r.containers)) {
       const base = `container.${name}`;

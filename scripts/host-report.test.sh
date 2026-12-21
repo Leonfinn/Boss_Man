@@ -60,10 +60,12 @@ case "$*" in
   "ps -a --filter label=com.docker.compose.project --format {{.ID}}\\t{{.Names}}")
     printf 'abc123def456\tbm-server-1\nabc123def457\tbm-db-1\n' ;;
   "ps -a --filter label=boss-man.launcher=1 --format {{.ID}}\\t{{.Names}}") ;;
+  "ps -a --filter label=com.bossman.install --format {{.ID}}\\t{{.Names}}") ;;
   "ps -a --filter label=com.docker.compose.project --format "*)
     printf 'abc123def456\tbm-server-1\texited\tExited (1) 2 hours ago\t2 hours ago\tboss-man\tserver\t-\t-\n'
     printf 'abc123def457\tbm-db-1\trunning\tUp 2 hours (unhealthy)\t2 hours ago\tboss-man\tdb\t-\t-\n' ;;
   "ps -a --filter label=boss-man.launcher=1 --format "*) ;;
+  "ps -a --filter label=com.bossman.install --format "*) ;;
   "ps -aq --filter label=com.docker.compose.project") printf 'abc123def456\nabc123def457\n' ;;
   "stats --no-stream --format "*)
     # BOS-4108: bm-server-1 is stopped (0 in use), bm-db-1 uses 300MiB of 1GiB.
@@ -71,9 +73,9 @@ case "$*" in
     printf 'abc123def457\tbm-db-1\t300MiB / 1GiB\n' ;;
   "inspect -f {{.LogPath}}|"*)
     case "${*: -1}" in
-      # bm-server-1's json-file log has no size limit (max-size unset): its growth is reported, never stopped.
-      abc123def456) printf '/var/lib/docker/containers/abc123def456/abc123def456-json.log|json-file|<no value>\n' ;;
-      abc123def457) printf '/var/lib/docker/containers/abc123def457/abc123def457-json.log|json-file|10m\n' ;;
+      # bm-server-1's json-file log has no size limit (max-size unset) and no memory limit; bm-db-1 has 10m and 1GiB.
+      abc123def456) printf '/var/lib/docker/containers/abc123def456/abc123def456-json.log|json-file|<no value>|0\n' ;;
+      abc123def457) printf '/var/lib/docker/containers/abc123def457/abc123def457-json.log|json-file|10m|1073741824\n' ;;
     esac ;;
   "ps --filter label=com.docker.compose.service=ntfy --format {{.Names}}") echo bm-ntfy-1 ;;
   "ps --filter label=com.docker.compose.service=server --format {{.ID}}") echo abc123def456 ;;
@@ -179,6 +181,67 @@ has "$K/handed.json" '"containers": {"bm-server-1": {"memoryBytes": 0}, "bm-db-1
 has "$K/logs.json" '"bm-db-1": {"memoryBytes": 314572800, "memoryLimitBytes": 1073741824, "logBytes": 4096, "logLimitBytes": 10485760}'
 has "$K/logs.json" '"bm-server-1": {"memoryBytes": 0, "logBytes": 2048}'
 has "$K/logs.json" '"container_memory": {"noLogLimit": 1, "noLogLimitNames": "bm-server-1"}'
+# 2b-3. BOS-4108: the same fields on an image install, whose containers come from three places: Compose (database, proxy,
+# backup, updater), the launcher (each runner and its network guard) and the updater's own label (server colours,
+# launcher, helpers). The stand-in docker also reports the host's total as stats' limit for a container with no limit;
+# the report must leave that out and take only a configured limit from inspect. Root stats each log file itself.
+IM="$T/image"; mkdir -p "$IM/src/scripts" "$IM/src/apps/server" "$IM/deployer/inbox" "$IM/deployer/outbox" "$IM/deployer/state" "$IM/bin" "$IM/logs"
+sed "s#^export PATH=.*#export PATH=$IM/bin:\$PATH#" "$here/host-report.sh" >"$IM/src/scripts/host-report.sh"
+chmod +x "$IM/src/scripts/host-report.sh"
+cp "$here/host-deployer.sh" "$IM/src/scripts/host-deployer.sh"
+printf 'a\n' >"$IM/src/apps/server/a"
+git init -q -b main "$IM/src"; git -C "$IM/src" add -A; git -C "$IM/src" commit -qm base
+head -c 5000 /dev/zero >"$IM/logs/db.log"
+head -c 7000 /dev/zero >"$IM/logs/proxy.log"
+head -c 6000 /dev/zero >"$IM/logs/runner.log"
+head -c 100 /dev/zero >"$IM/logs/guard.log"
+head -c 8000 /dev/zero >"$IM/logs/server.log"
+head -c 9000 /dev/zero >"$IM/logs/launcher.log"
+cat >"$IM/bin/docker" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  "ps -a --filter label=com.docker.compose.project --format {{.ID}}\\t{{.Names}}")
+    printf 'aa11bb22cc01\tboss-man-db-1\naa11bb22cc02\tboss-man-proxy-1\n' ;;
+  "ps -a --filter label=boss-man.launcher=1 --format {{.ID}}\\t{{.Names}}")
+    printf 'aa11bb22cc03\tboss-man-runner-app-co\naa11bb22cc04\tboss-man-netguard-app-co\n' ;;
+  "ps -a --filter label=com.bossman.install --format {{.ID}}\\t{{.Names}}")
+    printf 'aa11bb22cc01\tboss-man-db-1\naa11bb22cc02\tboss-man-proxy-1\naa11bb22cc03\tboss-man-runner-app-co\naa11bb22cc04\tboss-man-netguard-app-co\naa11bb22cc05\tboss-man-server-blue\naa11bb22cc06\tboss-man-launcher\n' ;;
+  "ps -aq --filter label=com.docker.compose.project") printf 'aa11bb22cc01\naa11bb22cc02\n' ;;
+  "stats --no-stream --format "*)
+    printf 'aa11bb22cc01\tboss-man-db-1\t400MiB / 1GiB\n'
+    printf 'aa11bb22cc02\tboss-man-proxy-1\t20MiB / 15.6GiB\n'
+    printf 'aa11bb22cc03\tboss-man-runner-app-co\t1500MiB / 4GiB\n'
+    printf 'aa11bb22cc04\tboss-man-netguard-app-co\t1MiB / 15.6GiB\n'
+    printf 'aa11bb22cc05\tboss-man-server-blue\t300MiB / 2GiB\n'
+    printf 'aa11bb22cc06\tboss-man-launcher\t30MiB / 15.6GiB\n' ;;
+  "inspect -f {{.LogPath}}|"*)
+    case "${*: -1}" in
+      aa11bb22cc01) printf '%s|json-file|10m|1073741824\n' "$FAKE_LOGS/db.log" ;;
+      aa11bb22cc02) printf '%s|json-file|<no value>|0\n' "$FAKE_LOGS/proxy.log" ;;
+      aa11bb22cc03) printf '%s|json-file|10m|4294967296\n' "$FAKE_LOGS/runner.log" ;;
+      aa11bb22cc04) printf '%s|json-file|<no value>|0\n' "$FAKE_LOGS/guard.log" ;;
+      aa11bb22cc05) printf '%s|json-file|10m|2147483648\n' "$FAKE_LOGS/server.log" ;;
+      aa11bb22cc06) printf '%s|json-file|10m|0\n' "$FAKE_LOGS/launcher.log" ;;
+    esac ;;
+  *) exit 0 ;;
+esac
+FAKE
+chmod +x "$IM/bin/docker"
+# Root's own reads over the image install's three listings, then root's stat of each log file.
+(
+  eval "$(sed -n '/^ADDON_SERVICES=/p;/^have_docker()/p;/^dk_key()/p;/^report_docker_facts() {/,/^}/p' "$here/host-deployer.sh")"
+  declare -F report_docker_facts >/dev/null || fail "report_docker_facts is not in host-deployer.sh"
+  mkdir -p "$IM/root/state"
+  PATH="$IM/bin:$PATH" FAKE_LOGS="$IM/logs" STATE="$IM/root/state" report_docker_facts "$IM/root"
+)
+has "$IM/root/state/report-log-sizes.txt" 'aa11bb22cc03 6000'
+has "$IM/root/state/report-log-sizes.txt" 'aa11bb22cc05 8000'
+(cd "$IM/src" && FAKE_LOGS="$IM/logs" BOSSMAN_REPORT_DOCKER_DIR="$IM/root" BOSSMAN_REPORT_PROBE=failed BOSSMAN_REPORT_LOG_SIZES="$(cat "$IM/root/state/report-log-sizes.txt")" BOSSMAN_REPORT_OUT=- bash scripts/host-report.sh >"$IM/handed.json" 2>"$IM/err") || { cat "$IM/err"; fail "the reporter failed on the image install's containers (BOS-4108)"; }
+has "$IM/handed.json" '"containers": {"boss-man-db-1": {"memoryBytes": 419430400, "memoryLimitBytes": 1073741824, "logBytes": 5000, "logLimitBytes": 10485760}, "boss-man-proxy-1": {"memoryBytes": 20971520, "logBytes": 7000}, "boss-man-runner-app-co": {"memoryBytes": 1572864000, "memoryLimitBytes": 4294967296, "logBytes": 6000, "logLimitBytes": 10485760}, "boss-man-netguard-app-co": {"memoryBytes": 1048576, "logBytes": 100}, "boss-man-server-blue": {"memoryBytes": 314572800, "memoryLimitBytes": 2147483648, "logBytes": 8000, "logLimitBytes": 10485760}, "boss-man-launcher": {"memoryBytes": 31457280, "logBytes": 9000, "logLimitBytes": 10485760}}'
+has "$IM/handed.json" '"container_memory": {"noLogLimit": 2, "noLogLimitNames": "boss-man-proxy-1; boss-man-netguard-app-co"}'
+# By hand, with no root, the memory, memory limit and log limit still show; log sizes come only from root's stat.
+(cd "$IM/src" && FAKE_LOGS="$IM/logs" BOSSMAN_REPORT_PROBE=failed BOSSMAN_REPORT_OUT=- bash scripts/host-report.sh >"$IM/by-hand.json" 2>"$IM/err") || { cat "$IM/err"; fail "the reporter failed by hand on the image install (BOS-4108)"; }
+has "$IM/by-hand.json" '"boss-man-server-blue": {"memoryBytes": 314572800, "memoryLimitBytes": 2147483648, "logLimitBytes": 10485760}'
 # 2c. BOS-2919: Docker's disk use from `docker system df`. The fake reports all four types with sizes and reclaimable; the
 # section names each with its size and reclaimable in bytes (40.5GB -> 40500000000, 12GB (29%) -> 12000000000). By hand
 # (docker itself) and handed root's read, the section is the same, so it is part of the parity above.

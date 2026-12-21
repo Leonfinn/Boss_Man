@@ -121,19 +121,23 @@ describe("Server health", () => {
             parts: [
               { key: "server", label: "Server", kind: "server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * 1024 ** 3 },
               { key: "db", label: "Database", kind: "database", memoryBytes: 300 * MB, memoryLimitBytes: 1024 ** 3 },
-              { key: "runner", label: "Runners", kind: "runner", memoryBytes: 3 * 1024 ** 3, memoryLimitBytes: null },
+              { key: "runner:bm-runner-main", label: "Runner bm-runner-main", kind: "runner", memoryBytes: 3 * 1024 ** 3, memoryLimitBytes: 6 * 1024 ** 3 },
+              { key: "runner:bm-runner-app", label: "Runner bm-runner-app", kind: "runner", memoryBytes: 500 * MB, memoryLimitBytes: 2 * 1024 ** 3 },
+              { key: "other", label: "Other containers", kind: "other", memoryBytes: 300 * MB, memoryLimitBytes: null },
             ],
-            noLogLimit: ["bm-runner-1"],
+            noLogLimit: ["bm-runner-main"],
           },
         }),
       ),
     );
     render(<ServerHealth />);
     const line = await screen.findByTestId("health-memory");
-    expect(line.textContent).toContain("Runners 3.00 GB");
+    expect(line.textContent).toContain("Runner bm-runner-main 3.00 GB of 6.00 GB allowed");
+    expect(line.textContent).toContain("Runner bm-runner-app 500 MB of 2.00 GB allowed");
+    expect(line.textContent).toContain("Other containers 300 MB");
     expect(line.textContent).toContain("Server 900 MB of 2.00 GB allowed");
     expect(line.textContent).toContain("of 5.00 GB in all");
-    expect(text("health-log-no-limit")).toContain("bm-runner-1");
+    expect(text("health-log-no-limit")).toContain("bm-runner-main");
   });
 
   it("shows no memory-by-part line when the host reported no readings", async () => {

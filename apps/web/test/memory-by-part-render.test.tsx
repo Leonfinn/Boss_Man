@@ -55,10 +55,11 @@ const memory: Memory = {
   parts: [
     { key: "server", label: "Server", kind: "server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * GB },
     { key: "db", label: "Database", kind: "database", memoryBytes: 300 * MB, memoryLimitBytes: 1 * GB },
-    { key: "runner", label: "Runners", kind: "runner", memoryBytes: 3 * GB, memoryLimitBytes: 6 * GB },
+    { key: "runner:bm-runner-main", label: "Runner bm-runner-main", kind: "runner", memoryBytes: 3 * GB, memoryLimitBytes: 6 * GB },
+    { key: "runner:bm-runner-app", label: "Runner bm-runner-app", kind: "runner", memoryBytes: 400 * MB, memoryLimitBytes: 2 * GB },
     { key: "other", label: "Other containers", kind: "other", memoryBytes: 200 * MB, memoryLimitBytes: null },
   ],
-  noLogLimit: ["bm-runner-1", "penpot-frontend"],
+  noLogLimit: ["bm-runner-main", "penpot-frontend"],
 };
 
 const html = (m: Memory | null | undefined) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
@@ -100,10 +101,10 @@ describe.skipIf(!browser)("server health memory by part in a real browser (BOS-4
         await page.setContent(html(memory), { waitUntil: "load" });
         const got = await page.evaluate(read);
         expect(got.hasLine).toBe(true);
-        for (const part of ["Server", "Database", "Runners", "Other containers"]) expect(got.text).toContain(part);
+        for (const part of ["Server", "Database", "Runner bm-runner-main", "Runner bm-runner-app", "Other containers"]) expect(got.text).toContain(part);
         expect(got.text).toContain("3.00 GB");
         expect(got.text).toContain("of 5.00 GB in all");
-        expect(got.noLimitText).toContain("bm-runner-1");
+        expect(got.noLimitText).toContain("bm-runner-main");
         expect(got.noLimitText).toContain("penpot-frontend");
         expect(got.lineRight).toBeLessThanOrEqual(got.cardRight + 0.5);
         expect(got.cardRight).toBeLessThanOrEqual(got.pageWidth + 0.5);

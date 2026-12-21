@@ -156,7 +156,7 @@ export function dataHealthService(
         let any = false;
         for (const [key, f] of Object.entries(facts)) {
           const m = /^container\.(.+)\.(memoryBytes|memoryLimitBytes|logBytes|logLimitBytes)$/.exec(key);
-          if (!m) continue;
+          if (!m || !f.value.trim()) continue;
           const n = Number(f.value);
           if (!Number.isFinite(n) || n < 0) continue;
           any = true;
@@ -190,30 +190,35 @@ export function dataHealthService(
   }
 
   /** BOS-4108: the containers' memory grouped into the parts the owner knows (server, database, each runner, other), the
-   * total, and the containers whose log has data but no size limit. Null when nothing per container was reported. */
+   * total, and the containers whose log has no size limit. Null when nothing per container was reported. */
   function memoryByPart(readings: ContainerReading[] | null): MemoryByPart | null {
     if (!readings || !readings.length) return null;
-    // The part a container belongs to, from its docker name: the server, the database, a runner, or anything else. The
-    // names are matched on the same words the stack and launchers use, so a host with its own naming lands in "Other".
+    // The part a container belongs to, from its docker name: the server, the database, each runner on its own, or
+    // anything else. The names are matched on the same words the stack and launchers use, so a host with its own naming
+    // lands in "Other".
     const partOf = (name: string): { key: string; label: string; kind: MemoryByPart["parts"][number]["kind"] } => {
-      if (/(^|[-_])runner|^buildchild/.test(name)) return { key: "runner", label: "Runners", kind: "runner" };
-      if (/(^|[-_])db([-_]|$)|postgres|database/.test(name)) return { key: "db", label: "Database", kind: "database" };
-      if (/(^|[-_])server([-_]|$)/.test(name)) return { key: "server", label: "Server", kind: "server" };
+      if (/(^|[-_])runner([-_]|$)|^buildchild/.test(name)) return { key: `runner:${name}`, label: `Runner ${name}`, kind: "runner" };
+      if (/(^|[-_])db([-_]|$)|postgres|database/i.test(name)) return { key: "db", label: "Database", kind: "database" };
+      if (/(^|[-_])server([-_]|$)/i.test(name)) return { key: "server", label: "Server", kind: "server" };
       return { key: "other", label: "Other containers", kind: "other" };
     };
     const parts = new Map<string, MemoryByPart["parts"][number]>();
+    const unlimited = new Set<string>();
     let totalBytes = 0;
     const noLogLimit: string[] = [];
     for (const c of readings) {
       const p = partOf(c.name);
       const cur = parts.get(p.key) ?? { key: p.key, label: p.label, kind: p.kind, memoryBytes: 0, memoryLimitBytes: null };
       cur.memoryBytes += c.memoryBytes;
-      // A limit is only summed when every container in the part has one; one without a limit means the part has none.
-      if (c.memoryLimitBytes !== null) cur.memoryLimitBytes = (cur.memoryLimitBytes ?? 0) + c.memoryLimitBytes;
-      else cur.memoryLimitBytes = null;
+      // A limit is only summed when every container in the part has one; one without a limit means the part has none,
+      // whichever order the containers are read in.
+      if (c.memoryLimitBytes === null) {
+        unlimited.add(p.key);
+        cur.memoryLimitBytes = null;
+      } else if (!unlimited.has(p.key)) cur.memoryLimitBytes = (cur.memoryLimitBytes ?? 0) + c.memoryLimitBytes;
       parts.set(p.key, cur);
       totalBytes += c.memoryBytes;
-      if (c.logBytes !== null && c.logBytes > 0 && c.logLimitBytes === null) noLogLimit.push(c.name);
+      if (c.logBytes !== null && c.logLimitBytes === null) noLogLimit.push(c.name);
     }
     return { totalBytes, parts: [...parts.values()], noLogLimit };
   }

@@ -181,6 +181,16 @@ describe("host facts settings record (BOS-419)", () => {
     // A log with no limit: the size is there, the limit is missing (which is what the panel reports as "no limit").
     expect(flat["container.bm-runner-1.logBytes"]).toBe("209715200");
     expect(flat["container.bm-runner-1.logLimitBytes"]).toBeUndefined();
+    // The same facts an agent can read through server_status hostFacts (the synced settings record).
+    const { db, close } = await openPglite();
+    const rec = await hostFactsService({ dir, db, now: () => new Date("2026-11-07T08:01:00Z") }).sync();
+    expect(rec.facts["container.bm-server-1.memoryBytes"]).toMatchObject({ value: "754974720", source: "host" });
+    expect(rec.facts["container.bm-server-1.memoryLimitBytes"]?.value).toBe("2147483648");
+    expect(rec.facts["container.bm-db-1.logBytes"]?.value).toBe("10485760");
+    expect(rec.facts["container.bm-db-1.logLimitBytes"]?.value).toBe("10485760");
+    expect(rec.facts["container.bm-runner-1.logBytes"]?.value).toBe("209715200");
+    expect(rec.facts["container.bm-runner-1.logLimitBytes"]).toBeUndefined();
+    await close();
   });
 
   it("reads back each container's figures from the report for the panel (BOS-4108)", async () => {

@@ -248,8 +248,8 @@ docker_bytes() { # "72.3MiB" -> bytes
   docker_size_bytes "$s"
 }
 # BOS-4108: the per-container memory and log readings, so "what is using the memory" needs no owner card. One
-# `docker stats --no-stream` (memory in use and the limit, for every container that is up), then a `docker inspect`
-# per container for its log driver's own file and its configured size, and root's size of that file
+# `docker stats --no-stream` (memory in use, for every container that is up), then a `docker inspect` per container for
+# its configured memory limit, its log driver's own file and its configured size, and root's size of that file
 # (BOSSMAN_REPORT_LOG_SIZES), which the reporter may not open itself. Sets CONTAINER_READINGS (a JSON object of
 # name -> {memoryBytes, memoryLimitBytes, logBytes, logLimitBytes}) and CONTAINER_NO_LOG_LIMIT (the names of containers
 # whose log has data but no size limit, so it can grow until the disk is full). Every read goes through docker_read, so
@@ -257,14 +257,17 @@ docker_bytes() { # "72.3MiB" -> bytes
 container_facts() {
   CONTAINER_READINGS="" CONTAINER_NO_LOG_LIMIT=""
   [[ -n ${BOSSMAN_REPORT_DOCKER_DIR:-} ]] || have_docker || return 0
-  # The containers to read: the same two listings the container-status block uses (a Compose project, a launcher), so
-  # the report covers the server, the database, every runner and anything else Compose or the launcher started.
+  # The containers to read: Compose services (a source install's stack and an image install's database, proxy, backup and
+  # updater), launcher containers (every runner and network guard), and any container carrying the image install's label
+  # (the updater-made server colours, launcher and update helpers). Each listing is deduplicated by container name.
   local fmt_c='{{.ID}}\t{{.Names}}'
   local stats
   stats="$(
     docker_read ps -a --filter label=com.docker.compose.project --format "$fmt_c"
     printf '\n'
     docker_read ps -a --filter label=boss-man.launcher=1 --format "$fmt_c"
+    printf '\n'
+    docker_read ps -a --filter label=com.bossman.install --format "$fmt_c"
   )" || stats=""
   local -a cids=() cnames=()
   local cid cname seen=""
@@ -277,34 +280,35 @@ container_facts() {
   ((${#cids[@]})) || return 0
   # `docker stats --no-stream` with one explicit --format (Jane's BOS-2890 condition). Only containers that are up are
   # in it; a stopped one holds no memory, so it reads as 0 in use (below).
-  local -A mem_use=() mem_lim=()
+  local -A mem_use=()
   stats="$(docker_read stats --no-stream --format '{{.ID}}\t{{.Name}}\t{{.MemUsage}}' "${cids[@]}")" || stats=""
-  local use lim i
+  local use i
   while IFS=$'\t' read -r cid cname use; do
     [[ -n $cid && -n $use ]] || continue
-    # "72.3MiB / 7.9GiB": memory in use, then the limit (a container with no limit reports the machine's total here).
-    lim="${use#*/}"; lim="${lim#"${lim%%[![:space:]]*}"}"; lim="${lim%%[[:space:]]*}"
+    # "72.3MiB / 7.9GiB": memory in use, then the limit docker shows (the machine's total when none is configured, so the
+    # real limit comes from inspect below).
     use="${use%%/*}"; use="${use//[[:space:]]/}"
     # The stats id may be short; match it back to the listing's full id.
     for i in "${!cids[@]}"; do
       [[ ${cids[$i]} == "$cid"* || $cid == "${cids[$i]}"* || ${cnames[$i]} == "$cname" ]] && { cid="${cids[$i]}"; break; }
     done
     [[ -n ${mem_use[$cid]:-} ]] || mem_use[$cid]="$(docker_bytes "$use")"
-    [[ -n ${mem_lim[$cid]:-} ]] || mem_lim[$cid]="$(docker_bytes "$lim")"
   done < <(printf '%s\n' "$stats")
   local out="" sep="" nolog="" nolog_sep=""
-  local loginfo path lsize log_bytes limit_bytes rest
+  local loginfo path lsize log_bytes limit_bytes mem_raw rest
   for i in "${!cids[@]}"; do
     cid="${cids[$i]}" cname="${cnames[$i]}"
-    use="${mem_use[$cid]:-}" lim="${mem_lim[$cid]:-}"
+    use="${mem_use[$cid]:-}"
     [[ $use =~ ^[0-9]+$ ]] || use=0
-    # The log: its driver's own file (docker's .LogPath) and that driver's configured max-size (empty when none is set).
-    # A driver with no LogPath (journald, syslog) keeps no file here, so its log size is left out, never guessed at.
-    loginfo="$(docker_read inspect -f '{{.LogPath}}|{{.HostConfig.LogConfig.Type}}|{{index .HostConfig.LogConfig.Config "max-size"}}' "$cid")" || loginfo=""
+    # The container's configured memory limit, its log driver's own file and that driver's configured max-size (empty when
+    # none is set). A driver with no LogPath (journald, syslog) keeps no file here, so its log size is left out, never
+    # guessed at; HostConfig.Memory is 0 when no limit is configured (stats then shows the host's total instead).
+    loginfo="$(docker_read inspect -f '{{.LogPath}}|{{.HostConfig.LogConfig.Type}}|{{index .HostConfig.LogConfig.Config "max-size"}}|{{.HostConfig.Memory}}' "$cid")" || loginfo=""
     path="${loginfo%%|*}"; rest="${loginfo#*|}"
-    lsize="${rest#*|}"
+    rest="${rest#*|}"; lsize="${rest%%|*}"; mem_raw="${rest#*|}"
     [[ $path == '<no value>' ]] && path=""
     [[ $lsize == '<no value>' ]] && lsize=""
+    [[ $mem_raw == '<no value>' ]] && mem_raw=""
     log_bytes=""
     if [[ -n $path && $path =~ ^/[A-Za-z0-9_./@+-]{1,400}$ ]]; then
       # Root stats the file and hands over one "<id> <bytes>" per line (the reporter may not open a root-owned path).
@@ -315,8 +319,8 @@ container_facts() {
     [[ -n $lsize ]] && limit_bytes="$(docker_bytes "$lsize")"
     [[ $limit_bytes =~ ^[0-9]+$ ]] || limit_bytes=""
     out+="$sep$(jstr "$cname"): {\"memoryBytes\": $use"
-    # A limit of 0 means docker reported none ("0B / 0B"): leave the field out, so the panel can say "no limit".
-    [[ $lim =~ ^[0-9]+$ && $lim -gt 0 ]] && out+=", \"memoryLimitBytes\": $lim"
+    # No configured limit (0) is left out, so the panel can say "no limit" rather than a share of the host's total.
+    [[ $mem_raw =~ ^[0-9]+$ && $mem_raw -gt 0 ]] && out+=", \"memoryLimitBytes\": $mem_raw"
     [[ -n $log_bytes ]] && out+=", \"logBytes\": $log_bytes"
     [[ -n $limit_bytes ]] && out+=", \"logLimitBytes\": $limit_bytes"
     out+="}"; sep=", "
