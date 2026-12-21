@@ -134,6 +134,8 @@ const WAKE_TABLE = {
   // Started by agents.
   nudge: "agent",
   chased: "agent",
+  // Boss Man's own wake for a merged ticket's live after-merge checks (BOS-1021): it ran in this class before BOS-4355 named it.
+  "after merge": "agent",
   feedback: "agent",
   "skill decided": "agent",
   "wiki upkeep": "agent",
@@ -246,6 +248,7 @@ const CEO_TREATMENT = {
   // A note from a colleague or a state change: one window's delay is harmless.
   nudge: "batched",
   chased: "batched",
+  "after merge": "immediate",
   feedback: "batched",
   "skill decided": "batched",
   engagement: "batched",

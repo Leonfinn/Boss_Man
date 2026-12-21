@@ -74,6 +74,7 @@ import { getHold, WRAP_UP } from "./services/maintenance.js";
 import { oldestCompany, serverCompany } from "./services/server-company.js";
 import { ownerTextReceiptRefusal } from "./services/host-fact-gate.js";
 import { ownerFactAnswered, ownerFactHeldLive, recordHeadLine, type GitTokenProbe, ownerSetupFacts, usesOwnerSetupToken } from "./services/owner-record.js";
+import { formatPublishFailureWarning, isReleasePressCard, latestPublishFailure } from "./services/main-ci.js";
 import { cleanSummary, SUMMARY_MAX } from "./services/phone-approve.js";
 import { getStandingRules, STANDING_RULES_MAX, StandingRulesError } from "./services/standing-rules.js";
 import { sectionPart, serverStatusSummary, type serverStatusService } from "./services/server-status.js";
@@ -577,6 +578,21 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       const recordAnswer = await ownerFactAnswered(db, { host: () => hostFacts.sync(), addons, companyId: scope.companyId }, [question, ...options]);
       if (recordAnswer?.kind === "settled" && !stillNeeded?.trim()) return fail(recordAnswer.message);
       const recordLine = recordAnswer ? recordHeadLine(recordAnswer, stillNeeded) : "";
+      // BOS-4159: before a Release card is raised, show the raiser if the newest Publish images run on main failed.
+      let publishWarning = "";
+      if (isReleasePressCard(question, steps)) {
+        const projId = blocksTicketId
+          ? (await db.select({ projectId: tickets.projectId }).from(tickets).where(and(eq(tickets.id, blocksTicketId), eq(tickets.companyId, scope.companyId))))[0]?.projectId ?? null
+          : null;
+        const pubFail = await latestPublishFailure(db, scope.companyId, projId);
+        if (pubFail) {
+          const warn = formatPublishFailureWarning(pubFail);
+          if (!stillNeeded?.trim()) {
+            return fail(`${warn} Check or fix that Publish images failure before asking the owner to run Release, or call raise_decision again with stillNeeded saying why Release should still go ahead.`);
+          }
+          publishWarning = `Publish images warning: ${warn}`;
+        }
+      }
       if (holdsMerge && !blocksTicketId) return fail("holdsMerge holds a ticket's merge, so it goes with blocksTicketId set to that ticket.");
       // A card that records an after-merge check can only be answered once the merge is live: holding that merge would never end.
       if (holdsMerge && criterion !== undefined) return fail("A card that settles an after-merge check can't hold the merge: it can only be answered once the merge is live. Leave holdsMerge out.");
@@ -685,7 +701,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       // the answer records against the criteria the card names, so a card worded differently would record nothing.
       const settle = blocksTicketId ? await afterMergeCardNote(db, blocksTicketId, question, options, criterionIndexes) : "";
       const recordNote = recordAnswer?.kind === "stale" ? recordAnswer.message : recordAnswer ? `Raised with stillNeeded, though Boss Man's record answers it: ${recordAnswer.line}. The card carries that line at its head.` : "";
-      const extra = `${skipped.length ? `\n\n${skipped.join("\n")}` : ""}${settle ? `\n\n${settle}` : ""}${links ? `\n\n${links}` : ""}${unmarkedGoLive ? `\n\n${unmarkedGoLive}` : ""}${askNotes ? `\n\n${askNotes}` : ""}${recordNote ? `\n\n${recordNote}` : ""}`;
+      const extra = `${skipped.length ? `\n\n${skipped.join("\n")}` : ""}${settle ? `\n\n${settle}` : ""}${links ? `\n\n${links}` : ""}${unmarkedGoLive ? `\n\n${unmarkedGoLive}` : ""}${askNotes ? `\n\n${askNotes}` : ""}${recordNote ? `\n\n${recordNote}` : ""}${publishWarning ? `\n\n${publishWarning}` : ""}`;
       if (d.withCeo) return text(`Decision ${d.id} went to the CEO first, because it needs none of the owner's hands, money, secrets or sign-off. If the CEO doesn't settle it within ${CEO_QUESTION_HANDOVER_MINUTES} minutes it reaches the owner. ${OWNER_HANDS_HINT}${criterionIndexes?.length ? " The CEO's answer is a reading and records no verdict on the criterion: you report it yourself once you are woken. Only the owner's own answer records one." : ""} You'll be woken with the answer; don't wait in this turn.${extra}`);
       return text(`Decision ${d.id} is in the owner's queue. You'll be woken with the answer; don't wait in this turn.${extra}`);
     },
