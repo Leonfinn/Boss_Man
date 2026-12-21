@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
-import { ProjectMonthlyTrend, type ProjectMonth } from "../src/components/ProjectMonthlyTrend";
+import { ProjectMonthTable, type ProjectMonth } from "../src/components/ProjectMonthlyTrend";
 import { launch, openApp, startVite } from "./real-page";
 
 // BOS-3630, from the BOS-3620 accessibility walk at 390 px: the "Spend by month" table scrolls sideways but a
@@ -29,10 +29,11 @@ afterAll(async () => {
 const skip = !browser || !server;
 
 // The real component inside the page, plus the tip's "Got it" (same class as the real tip button) so its 24 px
-// target is measured against the real stylesheet too.
+// target is measured against the real stylesheet too. BOS-4144: the month-by-month table moved to ProjectMonthTable, so
+// it is rendered here inside the same "Spend by month" section the trend draws, to keep this keyboard-scroll check.
 const HTML = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}
 body { margin: 0; } main { padding: 16px; }
-</style></head><body><main>${renderToStaticMarkup(<ProjectMonthlyTrend months={months} capMicros={null} />)}
+</style></head><body><main><section aria-label="Spend by month" style="margin-top:16px">${renderToStaticMarkup(<ProjectMonthTable months={months} />)}</section>
 <div class="shortcuts-tip-actions"><button type="button" class="linkish">Got it</button></div></main></body></html>`;
 
 // The owner's screens from the devices tool, plus the 390 px phone the walk used. Width is what matters here.
