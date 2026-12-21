@@ -128,7 +128,6 @@
     "scripts/publish-site.test.sh": 1,
     "scripts/rebuild-live.test.sh": 6,
     "scripts/release-docs-gate.test.sh": 4,
-    "scripts/release-pick.test.sh": 1,
     "scripts/render-image-env.test.sh": 4,
     "scripts/setup-host-deployer.test.sh": 3,
     "scripts/smoke-staging.test.sh": 3,

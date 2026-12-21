@@ -4,7 +4,7 @@
 // service as `this` (so calls to other methods go through the assembled object, where tests spy on them) and the shared
 // context as `ctx`. review.ts keeps one delegate line per method.
 import { and, eq, ne, sql } from "drizzle-orm";
-import { deepChecks, fullCheckAtGate, githubCiNotUsedLine, usesGithubCi, type WorkspaceDiff } from "@boss-man/shared";
+import { deepChecks, fullCheckAtGateOn, githubCiNotUsedLine, usesGithubCi, type WorkspaceDiff } from "@boss-man/shared";
 import { agents, projects, runners, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE, isGitTransportFault } from "./git-transport-fault.js";
@@ -135,8 +135,8 @@ export async function startLanding(this: ReviewSelf, rctx: ReviewCtx, ticketId: 
     }
     throw err;
   }
-  const { t, defaultBranch, verifyCommand, deepVerifyCommand, repoUrl, githubCi } = ctx;
-  const command = repoUrl ? ([verifyCommand, deepChecks(t.risk) || fullCheckAtGate(githubCi) ? deepVerifyCommand : null].filter(Boolean) as string[]).join(" && ") || null : null;
+  const { t, defaultBranch, verifyCommand, deepVerifyCommand, repoUrl, githubCi, gitHost } = ctx;
+  const command = repoUrl ? ([verifyCommand, deepChecks(t.risk) || fullCheckAtGateOn(gitHost, githubCi) ? deepVerifyCommand : null].filter(Boolean) as string[]).join(" && ") || null : null;
   const running: LandingStatus = { state: "running", startedAt, command, startedBy: reviewer };
   landings.set(ticketId, running);
   void (async () => {
@@ -281,7 +281,11 @@ export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, r
       }
       if (r.outcome === "verify_failed") await failed("check_failed", r.detail);
       else if (r.outcome === "conflicts") await failed("conflict");
-      else if (r.outcome === "uncommitted" || r.outcome === "migration_journal") await failed("landing_refused", r.detail, r.outcome);
+      else if (r.outcome === "uncommitted" || r.outcome === "migration_journal" || r.outcome === "branch_changed" || r.outcome === "empty") {
+        const d = r.detail as { why?: unknown; pinned?: unknown } | undefined;
+        const note = r.outcome === "branch_changed" && (d?.why === "approved_heads_differ" || d?.pinned === "") ? "approved_heads_differ" : r.outcome;
+        await failed("landing_refused", r.detail, note);
+      }
       // A stuck check is a gate fault; the quiet stops (left review, handed over) carry a `note` and are not failures.
       else if (r.outcome === "check_stuck" && !(r.detail as { note?: unknown } | undefined)?.note) await failed("gate_fault", r.detail);
       // A lock wait is retried by itself and is no failure until it gives up; a main that moved is one each time.
