@@ -158,7 +158,7 @@ ls deploy/truenas-bluegreen.yml deploy/caddy/Caddyfile
 
 ```sh
 cp -p .env .env.before-bluegreen
-docker compose exec -T db pg_dump -U bossman bossman | gzip > /mnt/tank/apps/boss-man/before-bluegreen.sql.gz
+(umask 077; docker compose exec -T db pg_dump -U bossman bossman | gzip > /mnt/tank/apps/boss-man/before-bluegreen.sql.gz)
 ls -l .env.before-bluegreen /mnt/tank/apps/boss-man/before-bluegreen.sql.gz
 ```
 
@@ -253,7 +253,7 @@ curl -s http://192.168.1.50:3101/api/health; echo     # "role":"leader"; the com
 
 1. Back up the database:
 ```sh
-docker compose exec -T db pg_dump -U bossman bossman | gzip > /mnt/tank/apps/boss-man/before-rebuild.sql.gz && ls -l /mnt/tank/apps/boss-man/before-rebuild.sql.gz
+(umask 077; docker compose exec -T db pg_dump -U bossman bossman | gzip > /mnt/tank/apps/boss-man/before-rebuild.sql.gz) && ls -l /mnt/tank/apps/boss-man/before-rebuild.sql.gz
 ```
 2. Build blue at the checkout's commit, then migrate:
 ```sh
