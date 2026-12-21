@@ -209,4 +209,92 @@ describe("the daily check (BOS-3392)", () => {
     expect(cards).toHaveLength(1);
     expect(((cards[0]!.context as { items?: unknown[] }).items ?? []).length).toBeGreaterThan(1);
   });
+
+  it("BOS-4232: a Day 2 fold into an open card succeeds at the 20-an-hour cap without tripping fault-cap, counting as raised, or retrying", async () => {
+    const capCards = () =>
+      ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), sql`${decisions.dedupeKey} like 'fault-cap:%'`));
+    const a = await ctx.account("Claude Max");
+    await ctx.run(a.id, "2026-11-30T10:00:00", 2_500_000);
+    await ctx.sample(a.id, "2026-11-30T09:00:00", 0.2);
+    await ctx.sample(a.id, "2026-11-30T18:00:00", 0.2);
+    await ctx.built.ledger.pass();
+
+    // Day 2: 20 other faults have already filled the hourly cap, and the open funding mismatch persists.
+    clock = new Date("2026-12-02T14:00:00Z");
+    for (let i = 0; i < 20; i++) {
+      await ctx.db.insert(decisions).values({
+        companyId: ctx.companyId,
+        kind: "question",
+        question: `Other fault ${i}`,
+        options: ["Got it"],
+        recommendedOption: "Got it",
+        tier: "ceo",
+        context: { decisionsKind: "alert:fault", fault: { kind: "blocker-done-not-moved", key: `other-${i}` }, ladder: { rung: "ceo", since: clock.toISOString(), ticketId: null, about: [], hops: [] } },
+        createdAt: clock,
+      });
+    }
+    await ctx.run(a.id, "2026-12-01T10:00:00", 2_000_000);
+    await ctx.sample(a.id, "2026-12-01T09:00:00", 0.2);
+    await ctx.sample(a.id, "2026-12-01T18:00:00", 0.2);
+
+    const p = await ctx.built.ledger.pass();
+    expect(p.raised).toBe(0);
+    expect(await capCards()).toHaveLength(0);
+    const fundingCard = (await ctx.faultCards()).find((c) => (c.context as { fault?: { key?: string } }).fault?.key === `funding-figure-mismatch:${a.id}`);
+    expect((fundingCard!.context as { items: unknown[] }).items).toHaveLength(2);
+    const [day2Tally] = await ctx.db
+      .select()
+      .from(detectorTallies)
+      .where(and(eq(detectorTallies.kind, "funding-figure-mismatch"), eq(detectorTallies.day, "2026-12-02")));
+    expect(day2Tally).toMatchObject({ checked: 1, found: 1, raised: 0 });
+
+    // A minute later: the tally row was written, so it does not retry or fold again.
+    clock = new Date("2026-12-02T14:01:00Z");
+    await ctx.built.ledger.pass();
+    expect(await capCards()).toHaveLength(0);
+    const afterRetry = (await ctx.faultCards()).find((c) => (c.context as { fault?: { key?: string } }).fault?.key === `funding-figure-mismatch:${a.id}`);
+    expect((afterRetry!.context as { items: unknown[] }).items).toHaveLength(2);
+  });
+
+  it("BOS-4232: at the 20-an-hour cap, a new mismatch is skipped while an already-open account still folds and records the tally", async () => {
+    const b = await ctx.account("Claude Max New");
+    const a = await ctx.account("Claude Max Open");
+    await ctx.run(a.id, "2026-11-30T10:00:00", 2_500_000);
+    await ctx.sample(a.id, "2026-11-30T09:00:00", 0.2);
+    await ctx.sample(a.id, "2026-11-30T18:00:00", 0.2);
+    await ctx.built.ledger.pass();
+
+    clock = new Date("2026-12-02T14:00:00Z");
+    for (let i = 0; i < 20; i++) {
+      await ctx.db.insert(decisions).values({
+        companyId: ctx.companyId,
+        kind: "question",
+        question: `Other fault ${i}`,
+        options: ["Got it"],
+        recommendedOption: "Got it",
+        tier: "ceo",
+        context: { decisionsKind: "alert:fault", fault: { kind: "blocker-done-not-moved", key: `other-${i}` }, ladder: { rung: "ceo", since: clock.toISOString(), ticketId: null, about: [], hops: [] } },
+        createdAt: clock,
+      });
+    }
+    // Both accounts mismatch on Day 2: b is brand new (capped), a already has an open card (must still fold).
+    await ctx.run(b.id, "2026-12-01T10:00:00", 2_000_000);
+    await ctx.sample(b.id, "2026-12-01T09:00:00", 0.1);
+    await ctx.sample(b.id, "2026-12-01T18:00:00", 0.1);
+    await ctx.run(a.id, "2026-12-01T10:00:00", 2_000_000);
+    await ctx.sample(a.id, "2026-12-01T09:00:00", 0.2);
+    await ctx.sample(a.id, "2026-12-01T18:00:00", 0.2);
+
+    const p = await ctx.built.ledger.pass();
+    expect(p.raised).toBe(0);
+    const cards = await ctx.faultCards();
+    expect(cards.find((c) => (c.context as { fault?: { key?: string } }).fault?.key === `funding-figure-mismatch:${b.id}`)).toBeUndefined();
+    const cardA = cards.find((c) => (c.context as { fault?: { key?: string } }).fault?.key === `funding-figure-mismatch:${a.id}`);
+    expect((cardA!.context as { items: unknown[] }).items).toHaveLength(2);
+    const [day2Tally] = await ctx.db
+      .select()
+      .from(detectorTallies)
+      .where(and(eq(detectorTallies.kind, "funding-figure-mismatch"), eq(detectorTallies.day, "2026-12-02")));
+    expect(day2Tally).toMatchObject({ checked: 2, found: 2, raised: 0 });
+  });
 });

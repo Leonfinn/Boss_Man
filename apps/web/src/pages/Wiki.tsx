@@ -917,6 +917,10 @@ export function Wiki({ companies, companyId, slug, go }: { companies: Company[];
     `${company?.id ?? "none"}/${q}`,
   );
   const pages = list.data ?? [];
+  // Searching widens the page list, where every title, folder and snippet shows whole (BOS-3998); it used to widen
+  // only while the mouse was over it or the box had focus, so whether the best match's title fitted on one line
+  // depended on the reader's pointer, and a read mid-way through the width change caught it wrapping (BOS-4198).
+  const searching = q.trim().length > 0;
   // BOS-2828: the maintainer banner turns the agent on in one press (a plain un-pause, as on the Agents page).
   const maintainer = company?.agents.find((a) => a.duty === "wiki" && a.paused);
   const [turnedOn, setTurnedOn] = useState(false);
@@ -987,7 +991,7 @@ export function Wiki({ companies, companyId, slug, go }: { companies: Company[];
           <nav
             ref={drawerRef}
             id="wiki-pages"
-            className={`card wiki-list${narrow ? " wiki-drawer" : ""}${narrow && drawer ? " open" : ""}`}
+            className={`card wiki-list${narrow ? " wiki-drawer" : ""}${narrow && drawer ? " open" : ""}${searching ? " wiki-list-searching" : ""}`}
             aria-label="Pages"
             aria-hidden={narrow && !drawer ? true : undefined}
             onClick={(e) => {
