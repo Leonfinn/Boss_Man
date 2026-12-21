@@ -1,5 +1,5 @@
 {
-  "id": "2cfbe258-986a-4921-a7ca-1a00a2ad0eb8",
+  "id": "f79d19e3-2952-4d4e-8f1b-ef424ce3baa3",
   "prevId": "2dac2bf7-6aa1-4509-848f-022ad40ee522",
   "version": "7",
   "dialect": "postgresql",
@@ -2555,6 +2555,31 @@
         "import_checklist_dismissed_at": {
           "name": "import_checklist_dismissed_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "used_up_until": {
+          "name": "used_up_until",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "used_up_since": {
+          "name": "used_up_since",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "used_up_reset_known": {
+          "name": "used_up_reset_known",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "used_up_window": {
+          "name": "used_up_window",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         },
@@ -5649,84 +5674,6 @@
             "funding_source_id",
             "window",
             "resets_at"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.github_account_checks": {
-      "name": "github_account_checks",
-      "schema": "",
-      "columns": {
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "day": {
-          "name": "day",
-          "type": "date",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "login": {
-          "name": "login",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "answer": {
-          "name": "answer",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "status": {
-          "name": "status",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "checked_at": {
-          "name": "checked_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "alerted": {
-          "name": "alerted",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "github_account_checks_company_id_companies_id_fk": {
-          "name": "github_account_checks_company_id_companies_id_fk",
-          "tableFrom": "github_account_checks",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "github_account_checks_company_id_day_pk": {
-          "name": "github_account_checks_company_id_day_pk",
-          "columns": [
-            "company_id",
-            "day"
           ]
         }
       },
