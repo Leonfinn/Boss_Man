@@ -76,9 +76,9 @@ const maint = (tellAt: string, runs: number, checks: number) =>
 
 const states = [
   // Queued at 10:05, under 10 minutes before the trial's end: agents asked at once, 2 runs and 1 merge check left.
-  { name: "asked", m: maint(T("10:05"), 2, 1), now: Date.parse(T("10:06")), ask: /asked agents to finish at/ },
-  // Queued earlier in the trial: the ask is still to come.
-  { name: "ask-to-come", m: maint(T("10:04"), 1, 0), now: Date.parse(T("10:01")), ask: /asks agents to finish/ },
+  { name: "asked", m: maint(T("10:05"), 2, 1), now: Date.parse(T("10:06")), held: /Boss Man is holding new work and checks since/, ask: /asked agents to finish at/, waiting: /Waiting for 2 runs and 1 check to finish/ },
+  // Queued earlier in the trial: the ask is still to come, so only checks are held and agents keep working (BOS-3963).
+  { name: "ask-to-come", m: maint(T("10:04"), 1, 0), now: Date.parse(T("10:01")), held: /Boss Man is holding new checks since/, ask: /agents keep working until [^,]+, when it asks them to finish/, waiting: null },
 ];
 
 const pageHtml = (m: MaintenanceView, now: number) => {
@@ -119,12 +119,13 @@ describe.skipIf(!browser)("Boss Man's own wrap-up on the banner and the Updates 
           await page.setContent(pageHtml(s.m, s.now), { waitUntil: "load" });
           const got = await page.evaluate(read);
           for (const text of [got.box, got.banner]) {
-            expect(text).toMatch(/Boss Man is holding new work and checks since/);
+            expect(text).toMatch(s.held);
             expect(text).toMatch(s.ask);
             expect(text).not.toMatch(/you asked/i);
           }
           expect(got.banner).toMatch(/Nothing for you to press/);
-          expect(got.banner).toMatch(s.name === "asked" ? /Waiting for 2 runs and 1 check to finish/ : /Waiting for 1 run to finish/);
+          if (s.waiting) expect(got.banner).toMatch(s.waiting);
+          else expect(got.banner).not.toMatch(/Waiting for/);
           // The runner time once in the box (the wrap-up line says it; the trial line leaves it out).
           expect(got.box.split("10:14").length - 1).toBe(1);
           expect(got.buttons).toBe(0);
