@@ -1786,3 +1786,61 @@ describe("inline interpreter probes route to CEO / $BOSSMAN_SCRATCH refusal whil
     }
   });
 });
+
+describe("inline computed names, Python vars()/__dict__ and non-literal write targets go to the owner (BOS-4525)", () => {
+  it.each([
+    // Kind A: computed name reached through a local alias or any other object.
+    `node -e 'const f=require("fs"); f["r"+"mSync"](path)'`,
+    `node -e 'const f=require("fs"); f["r"+"mSync"]("/etc/x")'`,
+    `node -e 'const f=require("fs"); f["r" + "m" + "Sync"]("/etc/x")'`,
+    `node -e 'const f=require("fs"); f[ "r" + "mSync" ]("/etc/x")'`,
+    `node -e 'const f=require("fs"); f[("r"+"mSync")]("/etc/x")'`,
+    `node -e 'const f=require("fs"); f["r"+("mSync")]("/etc/x")'`,
+    `node -e 'globalThis["ev"+"al"]("id")'`,
+    `node -e 'const o={ab:1}; console.log(o["a"+"b"])'`,
+    `node -e 'new Map([["a","b"]]).get("a"+"b")'`,
+    // Kind C: Python computed name through .get(), vars() or __dict__.
+    `python3 -c 'import os; os.__dict__.get("sys"+"tem")("id")'`,
+    `python3 -c 'import os; vars(os)["sys"+"tem"]("id")'`,
+    `python3 -c 'import os; vars(os).get("sys"+"tem")("id")'`,
+    `python3 -c 'import os; vars(os)[name]("id")'`,
+    `python3 -c 'import os; os.__dict__[name]("id")'`,
+    `python3 -c 'import os; os.__dict__["sys" "tem"]("id")'`,
+    // Kind E: write target that is not one plain literal, or is a literal outside checkout/scratch//tmp.
+    `node -e 'require("fs").writeFileSync("/et"+"c/x", "y")'`,
+    `node -e 'require("fs").writeFileSync(path.join("/tmp","x"), "y")'`,
+    `node -e 'const p="/tmp/x"; require("fs").writeFileSync(p, "y")'`,
+    "node -e 'require(\"fs\").writeFileSync(`/tmp/x`, \"y\")'",
+    "node -e 'require(\"fs\").writeFileSync(`/tmp/${\"x\"}`, \"y\")'",
+    `node -e 'require("fs").writeFileSync("/etc/x", "y")'`,
+    `node -e 'require("fs").renameSync("/tmp/a", "/et"+"c/b")'`,
+    `python3 -c 'open("/et"+"c/x","w").write("y")'`,
+    `python3 -c 'open(where,"w").write("y")'`,
+    `python3 -c 'import pathlib; pathlib.Path("/et"+"c/x").write_text("y")'`,
+    `python3 -c 'import shutil; shutil.copy("/tmp/a", "/et"+"c/b")'`,
+  ])("routes %j to the owner", (c) => {
+    expect(destroys(c), c).toBe(true);
+    expect(commandRisks(c).some(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  it.each([
+    "node -e 'console.log(process.version)'",
+    "node -e 'console.log(1)'",
+    `node -e 'const {chromium}=require("playwright");console.log("exec:",chromium.executablePath())'`,
+    `python3 -c 'print(1)'`,
+    `node -e 'require("fs").writeFileSync("notes.txt", "y")'`,
+    `node -e 'require("fs").writeFileSync("/tmp/out", "y")'`,
+    `node -e 'require("fs").mkdirSync("dist")'`,
+    `node -e 'require("fs").writeFileSync("/dev/null", "y")'`,
+    `node -e 'const m = new Map([["a","b"]]); console.log(m.get("a"))'`,
+    `node -e 'const o={ab:1}; console.log(o["ab"])'`,
+    `python3 -c 'import pathlib; pathlib.Path("notes.txt").write_text("y")'`,
+    `python3 -c 'open("/tmp/out", "w").write("x")'`,
+    `python3 -c 'open("notes.txt").read()'`,
+  ])("still allows existing probes and safe literal writes: %j", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+});

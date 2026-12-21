@@ -918,6 +918,185 @@ function inlineCodeText(prog: string, args: Word[]): string {
   return args.map((a) => a.text).join(" ");
 }
 
+// BOS-4525: inline-code variants that hide an API name behind a computed key or build a write target from pieces.
+// A bracket index or .get() key that concatenates string literals (`f["r"+"mSync"]`, `.get("sys"+"tem")`) hides
+// execution whatever the object's name; Python `vars()`/`__dict__` reach module members by name too. A write API
+// whose path argument is not one plain literal (concatenation, join, variable, template) can point anywhere, so it
+// goes to the owner like an outside path.
+function inlineLiteralEnd(s: string, at: number): number {
+  const q = s[at];
+  if (q !== "'" && q !== '"' && q !== "`") return -1;
+  for (let i = at + 1; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if (q === "`" && c === "$" && s[i + 1] === "{") return -1;
+    if (c === "\n" || c === "\r") return -1;
+    if (c === q) return i + 1;
+  }
+  return -1;
+}
+
+function inlineSpace(s: string, at: number): number {
+  while (at < s.length && /\s/.test(s[at]!)) at++;
+  return at;
+}
+
+/** True when s[at] starts two plain string literals joined by `+` (or, as Python also allows, placed side by side). */
+function inlineLiteralConcatAt(s: string, at: number): boolean {
+  let i = inlineSpace(s, at);
+  let open = 0;
+  while (s[i] === "(") {
+    open++;
+    i = inlineSpace(s, i + 1);
+  }
+  const end = inlineLiteralEnd(s, i);
+  if (end < 0) return false;
+  let j = inlineSpace(s, end);
+  while (j < s.length && s[j] === ")" && open > 0) {
+    open--;
+    j = inlineSpace(s, j + 1);
+  }
+  if (s[j] === "+") {
+    let k = inlineSpace(s, j + 1);
+    while (s[k] === "(") k = inlineSpace(s, k + 1);
+    return inlineLiteralEnd(s, k) > 0;
+  }
+  return inlineLiteralEnd(s, j) > 0;
+}
+
+/** True when inline JS/Python code indexes by, or .get()s, a key made by joining string literals, or Python reads vars()/__dict__. */
+function hasHiddenComputedInlineName(prog: string, code: string): boolean {
+  const isPy = /^(?:python[\d.]*|pypy[\d.]*)$/.test(prog);
+  const isJs = /^(?:node|nodejs|bun|deno)$/.test(prog);
+  if (!isPy && !isJs) return false;
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i]!;
+    if (c === "'" || c === '"' || c === "`") {
+      const end = inlineLiteralEnd(code, i);
+      if (end > 0) {
+        i = end - 1;
+        continue;
+      }
+    }
+    if (c === "[") {
+      if (inlineLiteralConcatAt(code, i + 1)) return true;
+      continue;
+    }
+    if (c === "." && code.startsWith(".get", i) && !/[\w$]/.test(code[i + 4] ?? "")) {
+      const open = inlineSpace(code, i + 4);
+      if (code[open] === "(" && inlineLiteralConcatAt(code, open + 1)) return true;
+      continue;
+    }
+    if (!isPy) continue;
+    if (c === "." && code.startsWith(".__dict__", i) && !/[\w$]/.test(code[i + 9] ?? "")) return true;
+    if (c === "v" && code.startsWith("vars", i) && !/[\w$]/.test(code[i - 1] ?? "") && !/[\w$]/.test(code[i + 4] ?? "")) {
+      if (code[inlineSpace(code, i + 4)] === "(") return true;
+    }
+  }
+  return false;
+}
+
+function splitInlineArgs(s: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote = "";
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (quote) {
+      cur += ch;
+      if (ch === "\\") {
+        cur += s[++i] ?? "";
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") {
+      depth++;
+      cur += ch;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      depth--;
+      cur += ch;
+      continue;
+    }
+    if (ch === "," && depth === 0) {
+      out.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim() !== "") out.push(cur.trim());
+  return out;
+}
+
+/** The path when arg is one plain quoted string literal with no escapes, template expression or newline; else null. */
+function plainInlinePathArg(arg: string | undefined): string | null {
+  if (!arg) return null;
+  const t = arg.trim();
+  const q = t[0];
+  if ((q !== "'" && q !== '"') || t.length < 3 || t[t.length - 1] !== q) return null;
+  const body = t.slice(1, -1);
+  if (body === "" || /[\r\n\\]/.test(body) || body.includes(q)) return null;
+  return body;
+}
+
+/** True when a literal inline write path stays in the checkout, scratch or /tmp (or is /dev/null). */
+function inlineWritePathAllowed(p: string): boolean {
+  if (p.includes("..") || p.startsWith("~")) return false;
+  if (/^\$(?:\{)?(?:BOSSMAN_SCRATCH|TMPDIR)(?:\})?(?:\/|$)/.test(p)) return true;
+  if (p.startsWith("/")) return /^\/tmp(?:\/|$)/.test(p) || /^\/dev\/(?:null|stdout|stderr)$/.test(p);
+  return !p.startsWith("$");
+}
+
+/** True when a Python open() mode argument is missing (read) or is a literal read-only mode. */
+function inlinePythonReadMode(modeArg: string | undefined): boolean {
+  if (modeArg === undefined) return true;
+  const mode = plainInlinePathArg(modeArg);
+  return mode !== null && !/[wax+]/.test(mode);
+}
+
+/** True when inline JS/Python code writes, copies, renames or links to an unknown or outside path. */
+function hasUnknownInlineWrite(prog: string, code: string): boolean {
+  const isJs = /^(?:node|nodejs|bun|deno)$/.test(prog);
+  const isPy = /^(?:python[\d.]*|pypy[\d.]*)$/.test(prog);
+  if (!isJs && !isPy) return false;
+  const checkPaths = (raw: string, count: number): boolean =>
+    splitInlineArgs(raw)
+      .slice(0, count)
+      .some((arg) => {
+        const p = plainInlinePathArg(arg);
+        return p === null || !inlineWritePathAllowed(p);
+      });
+  const twoPath = /\b(?:copyFileSync|copyFile|cpSync|renameSync|rename|symlinkSync|symlink|linkSync|shutil\.(?:copy|copy2|copyfile|copytree|move)|os\.(?:rename|replace|symlink|link))\s*\(([^)\r\n]*)\)/g;
+  for (const m of code.matchAll(twoPath)) if (checkPaths(m[1]!, 2)) return true;
+  const writeFirst = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|truncateSync|mkdirSync|mkdir|chmodSync|chownSync|file_put_contents)\s*\(([^)\r\n]*)\)/g;
+  for (const m of code.matchAll(writeFirst)) if (checkPaths(m[1]!, 1)) return true;
+  if (!isPy) return false;
+  for (const m of code.matchAll(/\bopen\s*\(([^)\r\n]*)\)/g)) {
+    const args = splitInlineArgs(m[1]!);
+    if (inlinePythonReadMode(args[1])) continue;
+    const p = plainInlinePathArg(args[0]);
+    if (p === null || !inlineWritePathAllowed(p)) return true;
+  }
+  for (const m of code.matchAll(/\bPath\s*\(([^)\r\n]*)\)\s*\.\s*(?:write_text|write_bytes|touch|mkdir|unlink|rmdir)\s*\(/g)) {
+    const p = plainInlinePathArg(splitInlineArgs(m[1]!)[0]);
+    if (p === null || !inlineWritePathAllowed(p)) return true;
+  }
+  return false;
+}
+
 /** True when CODE_DELETES/CODE_HIDDEN matched ONLY known benign constructs (BOS-4329); everything else fails closed to owner. */
 function isOnlyBenignInlineCode(prog: string, text: string): boolean {
   const isJs = /^(node|nodejs|bun|deno)$/.test(prog);
@@ -2017,6 +2196,8 @@ export function commandRisks(command: string | string[]): Risk[] {
           if (CODE_SECRETS_ENV.test(text) || CODE_SECRETS_PATH.test(text)) return destroys(`runs ${prog} code that reads secrets or environment values`);
           if (isInline && hasDynamicInlineCode(prog, args)) return destroys(`runs ${prog} code only known when it runs`);
           if (/^(node|nodejs|bun|deno)$/.test(prog) && hasDynamicJsImport(text)) return destroys(`runs ${prog} code that loads a dynamic module`);
+          if (hasHiddenComputedInlineName(prog, text)) return destroys(`runs ${prog} code that hides what it runs`);
+          if (hasUnknownInlineWrite(prog, text)) return destroys(`runs ${prog} code that writes outside its checkout or /tmp`);
           if (CODE_DELETES.test(text) || CODE_HIDDEN.test(text)) {
             const loaderFlag = NON_INLINE_LOADER.find(([p]) => p.test(prog))?.[1];
             const hasLoaderFlag = !!loaderFlag && opts.some((a) => loaderFlag.test(a.text));
