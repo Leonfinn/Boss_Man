@@ -13,7 +13,7 @@ import { agentSkills, agents, skillProposals, skills } from "../src/db/schema.js
 import { and, eq } from "drizzle-orm";
 import { SKILL_ADD } from "../src/services/decisions.js";
 import { fetchPointedSkills, previewPackage, readPackage } from "../src/services/company-import.js";
-import { LIMITS, needsLine, noInstructionsReason, normalise, parseSkillMd, skillInstructions, skillNeeds, skillPointer, SkillError, type SkillFile } from "../src/services/skills.js";
+import { LIMITS, needsLine, noInstructionsReason, normalise, parseSkillMd, skillInstructions, skillNeeds, skillPointer, SkillError, skillsService, type SkillFile } from "../src/services/skills.js";
 
 vi.mock("node:dns/promises", () => ({
   lookup: async () => {
@@ -313,12 +313,15 @@ describe("company import of a Paperclip export (the HolidayHours path)", () => {
 
   it("short-circuits remaining GitHub pointers on 429 rate limit", async () => {
     let ghCalls = 0;
-    const { built } = useFetch((async () => {
-      ghCalls++;
-      return new Response("rate limited", { status: 429 });
-    }) as typeof fetch);
+    const { db } = useFetch();
+    const reader = skillsService(db, {
+      fetch: (async () => {
+        ghCalls++;
+        return new Response("rate limited", { status: 429 });
+      }) as typeof fetch,
+    });
     const pkg429 = readPackage(paperclipZip());
-    await fetchPointedSkills(pkg429, built.skills, { concurrency: 1 });
+    await fetchPointedSkills(pkg429, reader, { concurrency: 1 });
     expect(ghCalls).toBe(1);
     expect(pkg429.skillsLeftOut.filter((l) => l.includes("rate-limiting"))).toHaveLength(2);
   });
