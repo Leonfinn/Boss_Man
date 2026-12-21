@@ -217,7 +217,7 @@ cat $B/src/.env
 grep '^BOSSMAN_BIND=' $B/src/.env
 ```
 
-It prints, for example, `BOSSMAN_BIND=192.168.1.20`. If it shows another address (a host with Docker or a VPN can list one of those first, such as `172.17.0.1`), open the file with `nano $B/src/.env`, change the address on that line, and save with Ctrl+O, Enter, then Ctrl+X. If it shows nothing after the `=`, the web page is reachable from the host itself only (the compose file then uses `127.0.0.1`).
+It prints, for example, `BOSSMAN_BIND=192.168.1.20`. If it shows another address (a host with Docker or a VPN can list one of its own addresses first), open the file with `nano $B/src/.env`, change the address on that line, and save with Ctrl+O, Enter, then Ctrl+X. If it shows nothing after the `=`, the web page is reachable from the host itself only (the compose file then uses `127.0.0.1`).
 
 ## 5. Build the images and start Boss Man
 

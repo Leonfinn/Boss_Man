@@ -155,7 +155,7 @@ grep '^BOSSMAN_BIND=' $B/src/.env
 :::worked
 It prints the address you will open in the browser, for example `BOSSMAN_BIND=192.168.1.20`.
 
-If that is not the machine's address on your home network (a machine with Docker or a VPN can list one of those first, such as `172.17.0.1`), open the file with `nano $B/src/.env`, change the address on that line, and save with Ctrl+O, Enter, then Ctrl+X.
+If that is not the machine's address on your home network (a machine with Docker or a VPN can list one of its own addresses first), open the file with `nano $B/src/.env`, change the address on that line, and save with Ctrl+O, Enter, then Ctrl+X.
 :::
 
 What the settings do:
