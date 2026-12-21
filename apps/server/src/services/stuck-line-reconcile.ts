@@ -189,6 +189,7 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
   // point, written only once overdue; the progress itself clears the row, and a pause's time is not counted.
   const mergePhases = (await deps.mergePhases?.()) ?? new Map<string, string>();
   const runningMerge = await db.select().from(checkJobs).where(and(eq(checkJobs.kind, "merge"), eq(checkJobs.state, "running")));
+  // not state: rebuilt on every pass from the stored passed check durations
   const expectedByCompany = new Map<string, number>();
   for (const j of runningMerge) {
     if (!j.startedAt) continue;
