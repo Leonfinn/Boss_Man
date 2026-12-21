@@ -18,17 +18,37 @@ const stuckLine: MergeLine = { state: "stuck", cause: "gate_fault", title: "FERN
 const slowLine: MergeLine = { state: "over_capacity", waiting: 17, etaMinutes: 255, etaAt: "2026-11-15T23:25:00.000Z", lastLandedAt: "2026-11-15T19:03:00.000Z", advice: null };
 
 describe("Needs you", () => {
-  it("shows the 5 oldest with their own button, then the shared count and Open Decisions", () => {
+  it("shows the 3 oldest with their own button, an 'and N more' link, the shared count and Open Decisions (BOS-4479)", () => {
     const all = [1, 2, 3, 4, 5, 6, 7].map((n) => card(n));
     render(<NeedsYou decisions={[...all].reverse()} tally={{ open: 9, waiting: 2 }} />);
     const rows = screen.getAllByRole("listitem");
-    expect(rows).toHaveLength(5);
+    expect(rows).toHaveLength(3);
     expect(within(rows[0]!).getByText("Question 1")).toBeTruthy();
+    expect(within(rows[1]!).getByText("Question 2")).toBeTruthy();
+    expect(within(rows[2]!).getByText("Question 3")).toBeTruthy();
     expect(screen.getByRole("heading", { name: /Needs you/ }).textContent).toContain("9");
-    expect(screen.getByText(/4 more need you/)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "and 6 more" }).getAttribute("href")).toBe("#/decisions");
     expect(screen.getByText(/2 with the team, nothing to do yet/)).toBeTruthy();
     expect(screen.getByRole("link", { name: "Open Decisions (all 9)" })).toBeTruthy();
     expect(within(rows[0]!).getByRole("link", { name: /Answer: Question 1/ }).getAttribute("href")).toBe(`#/decisions/${all[0]!.id}`);
+  });
+
+  it("shows no 'and N more' link when all open cards fit in 3 rows (BOS-4479)", () => {
+    render(<NeedsYou decisions={[1, 2, 3].map((n) => card(n))} tally={{ open: 3, waiting: 0 }} />);
+    expect(screen.getAllByRole("listitem")).toHaveLength(3);
+    expect(screen.queryByRole("link", { name: /and \d+ more/ })).toBeNull();
+    expect(screen.getByRole("link", { name: "Open Decisions" }).getAttribute("href")).toBe("#/decisions");
+  });
+
+  it("shows a card's short title (first sentence) and keeps the full question on its title and link (BOS-4479)", () => {
+    const long = "Dark mode has the most votes. Move it to Next on the roadmap?";
+    render(<NeedsYou decisions={[card(1, { question: long })]} tally={{ open: 1, waiting: 0 }} />);
+    const row = screen.getAllByRole("listitem")[0]!;
+    const title = row.querySelector(".dash-needs-title")!;
+    expect(title.textContent).toBe("Dark mode has the most votes.");
+    expect(title.getAttribute("title")).toBe(long);
+    expect(title.getAttribute("href")).toBe(`#/decisions/${card(1).id}`);
+    expect(within(row).getByRole("link", { name: `Answer: ${long}` }).getAttribute("href")).toBe(`#/decisions/${card(1).id}`);
   });
 
   it("says nothing needs you, with a tick and words, when the queue is empty", () => {
@@ -56,6 +76,19 @@ describe("Needs you", () => {
   it("keeps its size while loading", () => {
     render(<NeedsYou decisions={null} tally={null} />);
     expect(screen.getByText("Checking…")).toBeTruthy();
+  });
+
+  it("adds the wrap class only when wider text spacing is set (BOS-3960 / BOS-4479)", () => {
+    const plain = render(<NeedsYou decisions={[card(1)]} tally={{ open: 1, waiting: 0 }} />);
+    expect(plain.container.querySelector(".dash-needs")?.className).not.toContain("dash-needs-wide");
+    cleanup();
+    document.documentElement.style.letterSpacing = "0.12em";
+    try {
+      const spaced = render(<NeedsYou decisions={[card(1)]} tally={{ open: 1, waiting: 0 }} />);
+      expect(spaced.container.querySelector(".dash-needs")?.className).toContain("dash-needs-wide");
+    } finally {
+      document.documentElement.style.letterSpacing = "";
+    }
   });
 
   it("names the button by kind", () => {

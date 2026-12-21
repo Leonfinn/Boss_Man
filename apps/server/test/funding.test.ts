@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { windowHasReset } from "@boss-man/shared";
-import { engagements, costEvents, fundingSources, quotaSamples, runs, tickets } from "../src/db/schema.js";
+import { agents, engagements, costEvents, fundingSources, quotaSamples, runners, runs, settings, tickets } from "../src/db/schema.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 
 let t: TestApp;
@@ -194,6 +194,155 @@ describe("unpriced runs on a funding card", () => {
     expect(status.unpricedRuns).toEqual({ runs: 0, models: [], tokens: 0 });
     // No credential is ever in the card's data (criterion: no API key in any log, record or response).
     expect(res.body).not.toMatch(/sk-[A-Za-z0-9]|api[_-]?key|bearer /i);
+  });
+});
+
+describe("funding card says OpenCode runs read low on a 1.x runner (BOS-3540)", () => {
+  // Each run is judged by the OpenCode version that served it, from the runner's version history (Rex and Dougal: the
+  // current runner's version hidden the note after an upgrade and falsely flagged 2.x runs after a rollback). The window
+  // is the card's own usageWindow (BOS-3593), not a rolling 7×24h.
+  /** The company's runner (one per company); created on first use, its reported version updated after. */
+  const seedRunner = async (companyId: string, opencode: string | undefined) => {
+    const harnessVersions = opencode ? { opencode } : {};
+    const [existing] = await t.db.select().from(runners).where(eq(runners.companyId, companyId));
+    if (existing) {
+      const [updated] = await t.db.update(runners).set({ harnessVersions } as never).where(eq(runners.id, existing.id)).returning();
+      return updated!;
+    }
+    const [created] = await t.db.insert(runners).values({ companyId, tokenHash: `h${Math.random()}`, harnessVersions } as never).returning();
+    return created!;
+  };
+  const recordHistory = (runnerId: string, steps: Array<{ major: number; at: string }>) =>
+    t.db.insert(settings).values({ key: `opencode-version-log:${runnerId}`, value: steps } as never).onConflictDoUpdate({ target: settings.key, set: { value: steps } as never });
+
+  /** A 1.x runner with a history starting 1 Nov for the company, and an OpenCode run at `startedAt` paid from `sourceId`. */
+  async function opencodeRun(appCo: string, sourceId: string, startedAt: Date) {
+    const runner = await seedRunner(appCo, "1.19.3");
+    await recordHistory(runner.id, [{ major: 1, at: "2026-11-01T00:00:00Z" }]);
+    const [agent] = await t.db.insert(agents).values({ companyId: appCo, name: `Freddy ${Math.random()}`, role: "worker", agentKind: "opencode", fundingSourceId: sourceId } as never).returning();
+    const [run] = await t.db.insert(runs).values({ companyId: appCo, agentId: agent!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, outputTokens: 10, startedAt }).returning();
+    await t.db.insert(costEvents).values({ fundingSourceId: sourceId, companyId: appCo, runId: run!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, costMicros: 0 });
+    return { runner, agent: agent!, run: run! };
+  }
+
+  const statusAt = async (sourceId: string, nowIso: string) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(nowIso));
+    try {
+      return (await get(`/api/funding-sources/${sourceId}/status`)).json() as { incompleteSince?: string | null };
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+
+  it("on a 1.x runner, reports the earliest OpenCode run in the window as the moment the low readings start", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const earliest = new Date("2026-12-01T10:00:00Z");
+    for (const startedAt of [new Date("2026-12-03T10:00:00Z"), earliest]) await opencodeRun(appCo, ollama.id, startedAt);
+    const status = await statusAt(ollama.id, "2026-12-05T12:00:00Z");
+    expect(status.incompleteSince).toBe(earliest.toISOString());
+  });
+
+  it("on a 2.x runner with only 2.x runs, says nothing: every model call is counted", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const runner = await seedRunner(appCo, "2.4.4");
+    await recordHistory(runner.id, [{ major: 2, at: "2026-11-01T00:00:00Z" }]);
+    const [agent] = await t.db.insert(agents).values({ companyId: appCo, name: "Freddy", role: "worker", agentKind: "opencode", fundingSourceId: ollama.id } as never).returning();
+    const [run] = await t.db.insert(runs).values({ companyId: appCo, agentId: agent!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, outputTokens: 10, startedAt: new Date("2026-12-01T10:00:00Z") }).returning();
+    await t.db.insert(costEvents).values({ fundingSourceId: ollama.id, companyId: appCo, runId: run!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, costMicros: 0 });
+    const status = await statusAt(ollama.id, "2026-12-05T12:00:00Z");
+    expect(status.incompleteSince ?? null).toBeNull();
+  });
+
+  it("says nothing when the only runs are not OpenCode", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const runner = await seedRunner(appCo, "1.19.3");
+    await recordHistory(runner.id, [{ major: 1, at: "2026-11-01T00:00:00Z" }]);
+    const [claude] = await t.db.insert(agents).values({ companyId: appCo, name: "Ada", role: "worker", agentKind: "claude", fundingSourceId: ollama.id } as never).returning();
+    const [run] = await t.db.insert(runs).values({ companyId: appCo, agentId: claude!.id, model: "claude-opus-4-5", inputTokens: 1000, outputTokens: 10, startedAt: new Date("2026-12-01T10:00:00Z") }).returning();
+    await t.db.insert(costEvents).values({ fundingSourceId: ollama.id, companyId: appCo, runId: run!.id, model: "claude-opus-4-5", inputTokens: 1000, costMicros: 0 });
+    const status = await statusAt(ollama.id, "2026-12-05T12:00:00Z");
+    expect(status.incompleteSince ?? null).toBeNull();
+  });
+
+  it("after an upgrade to 2.x, keeps the note while 1.x runs remain in the window and drops it once only 2.x runs are", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const runner = await seedRunner(appCo, "2.4.4"); // the runner now reports 2.x
+    await recordHistory(runner.id, [
+      { major: 1, at: "2026-11-01T00:00:00Z" },
+      { major: 2, at: "2026-12-03T00:00:00Z" },
+    ]);
+    const [agent] = await t.db.insert(agents).values({ companyId: appCo, name: "Freddy", role: "worker", agentKind: "opencode", fundingSourceId: ollama.id } as never).returning();
+    const before = new Date("2026-12-02T10:00:00Z"); // served by 1.x
+    const after = new Date("2026-12-04T10:00:00Z"); // served by 2.x
+    for (const startedAt of [before, after]) {
+      const [run] = await t.db.insert(runs).values({ companyId: appCo, agentId: agent!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, outputTokens: 10, startedAt }).returning();
+      await t.db.insert(costEvents).values({ fundingSourceId: ollama.id, companyId: appCo, runId: run!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, costMicros: 0 });
+    }
+    // 5 Dec: the 2 Dec 1.x run is still in the window, so the note stands.
+    expect((await statusAt(ollama.id, "2026-12-05T12:00:00Z")).incompleteSince).toBe(before.toISOString());
+    // 11 Dec: the 1.x run has left the window; only 2.x runs remain, so the note goes.
+    expect((await statusAt(ollama.id, "2026-12-11T12:00:00Z")).incompleteSince ?? null).toBeNull();
+  });
+
+  it("after a rollback to 1.x, does not flag runs that 2.x served", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const runner = await seedRunner(appCo, "1.19.3"); // the runner now reports 1.x again
+    await recordHistory(runner.id, [
+      { major: 2, at: "2026-11-20T00:00:00Z" },
+      { major: 1, at: "2026-12-03T00:00:00Z" },
+    ]);
+    const [agent] = await t.db.insert(agents).values({ companyId: appCo, name: "Freddy", role: "worker", agentKind: "opencode", fundingSourceId: ollama.id } as never).returning();
+    const [run] = await t.db.insert(runs).values({ companyId: appCo, agentId: agent!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, outputTokens: 10, startedAt: new Date("2026-12-01T10:00:00Z") }).returning();
+    await t.db.insert(costEvents).values({ fundingSourceId: ollama.id, companyId: appCo, runId: run!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, costMicros: 0 });
+    const status = await statusAt(ollama.id, "2026-12-05T12:00:00Z");
+    expect(status.incompleteSince ?? null).toBeNull();
+  });
+
+  it("a runner first heard from on 2.x does not make the runs before that complete (Dougal, round 3)", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const runner = await seedRunner(appCo, "2.4.4");
+    await recordHistory(runner.id, [{ major: 2, at: "2026-12-03T00:00:00Z" }]); // nothing recorded before 2.x
+    const [agent] = await t.db.insert(agents).values({ companyId: appCo, name: "Freddy", role: "worker", agentKind: "opencode", fundingSourceId: ollama.id } as never).returning();
+    const before = new Date("2026-12-02T10:00:00Z"); // version not known
+    const [run] = await t.db.insert(runs).values({ companyId: appCo, agentId: agent!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, outputTokens: 10, startedAt: before }).returning();
+    await t.db.insert(costEvents).values({ fundingSourceId: ollama.id, companyId: appCo, runId: run!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, costMicros: 0 });
+    expect((await statusAt(ollama.id, "2026-12-05T12:00:00Z")).incompleteSince).toBe(before.toISOString());
+  });
+
+  it("judges each company's runs by its own runner on a source shared across companies", async () => {
+    const appCo = await company("App Co");
+    const otherCo = await company("Other Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    // App Co on 2.x (counts every call); Other Co on 1.x (reads low).
+    const appRunner = await seedRunner(appCo, "2.4.4");
+    await recordHistory(appRunner.id, [{ major: 2, at: "2026-11-01T00:00:00Z" }]);
+    const low = new Date("2026-12-02T10:00:00Z");
+    await opencodeRun(otherCo, ollama.id, low);
+    const [agent2] = await t.db.insert(agents).values({ companyId: appCo, name: "Freddy", role: "worker", agentKind: "opencode", fundingSourceId: ollama.id } as never).returning();
+    const [run2] = await t.db.insert(runs).values({ companyId: appCo, agentId: agent2!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, outputTokens: 10, startedAt: new Date("2026-12-01T10:00:00Z") }).returning();
+    await t.db.insert(costEvents).values({ fundingSourceId: ollama.id, companyId: appCo, runId: run2!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, costMicros: 0 });
+    const status = await statusAt(ollama.id, "2026-12-05T12:00:00Z");
+    // Only Other Co's 1.x run is low, and it is reported.
+    expect(status.incompleteSince).toBe(low.toISOString());
+  });
+
+  it("uses the card's own window start: a run before the first day bar does not set the note", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    // 29 Nov 23:00 UTC is before the 7-day window that starts 1 Dec 00:00 Europe/London (BOS-3593). With "now" at
+    // 7 Dec 12:00, a rolling 7×24h would include it; usageWindow's start (1 Dec) must not.
+    await opencodeRun(appCo, ollama.id, new Date("2026-11-29T23:00:00Z"));
+    const inWindow = new Date("2026-12-05T10:00:00Z");
+    await opencodeRun(appCo, ollama.id, inWindow);
+    const status = await statusAt(ollama.id, "2026-12-07T12:00:00Z");
+    expect(status.incompleteSince).toBe(inWindow.toISOString());
   });
 });
 

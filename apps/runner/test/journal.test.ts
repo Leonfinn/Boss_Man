@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -67,6 +67,43 @@ describe("Journal", () => {
     // A journal that's ahead of the server is left alone.
     again.rebase(10);
     expect(again.lastSeq).toBe(5004);
+  });
+
+  // BOS-4101: while the server is away nothing is acknowledged, so the file used to grow for as long as the outage lasted.
+  it("keeps the file inside its limit while the server never answers, dropping the oldest events", () => {
+    const p = tmpJournal();
+    const drops: number[] = [];
+    const j = new Journal(p, 500, 2000, (n) => drops.push(n));
+    for (let i = 1; i <= 200; i++) j.append(log(`event ${i}`));
+    expect(statSync(p).size).toBeLessThanOrEqual(2000);
+    expect(drops.length).toBeGreaterThan(0);
+    const pending = j.pending();
+    expect(pending[pending.length - 1]!.seq).toBe(200); // the newest is always kept
+    expect(pending.length).toBeGreaterThan(5); // and a useful run of them, not just one
+    // What was dropped counts as acknowledged, so a reconnect says "some events can't be replayed" and goes on.
+    expect(j.ackedUpTo).toBe(pending[0]!.seq - 1);
+    expect(j.lastSeq).toBe(200);
+    // The numbering and the kept events survive a restart.
+    const again = new Journal(p, 500, 2000);
+    expect(again.pending().map((e) => e.seq)).toEqual(pending.map((e) => e.seq));
+    expect(again.append(log("next")).seq).toBe(201);
+  });
+
+  it("cuts a journal that is already over its limit when the runner starts", () => {
+    const p = tmpJournal();
+    const big = new Journal(p, 500, 1_000_000);
+    for (let i = 1; i <= 100; i++) big.append(log(`event ${i}`));
+    expect(statSync(p).size).toBeGreaterThan(2000);
+    const small = new Journal(p, 500, 2000);
+    expect(statSync(p).size).toBeLessThanOrEqual(2000);
+    expect(small.pending().at(-1)!.seq).toBe(100);
+  });
+
+  it("keeps a single event bigger than the whole limit", () => {
+    const p = tmpJournal();
+    const j = new Journal(p, 500, 100);
+    j.append(log("x".repeat(500)));
+    expect(j.pending().map((e) => e.seq)).toEqual([1]);
   });
 
   it("never acks past what it has written", () => {

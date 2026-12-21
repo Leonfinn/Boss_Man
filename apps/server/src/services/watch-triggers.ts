@@ -34,7 +34,7 @@ const UPDATE_WORDS: Partial<Record<WatchTrigger, RegExp>> = {
  * Wakes the assignee of every blocked, merged ticket that is watching for `trigger`. `detail` says which ticket or job
  * it was. Returns how many watchers were woken. A failed wake never stops the event that caused it.
  */
-export async function wakeWatchers(db: Db, notify: WatchNotify | undefined, trigger: WatchTrigger, detail: string, opts?: { exceptTicketId?: string }): Promise<number> {
+export async function wakeWatchers(db: Db, notify: WatchNotify | undefined, trigger: WatchTrigger, detail: string, opts?: { exceptTicketId?: string; liveSince?: Date }): Promise<number> {
   if (!notify || !WATCH_TRIGGERS.includes(trigger)) return 0;
   const words = UPDATE_WORDS[trigger];
   // BOS-3111: the subscription table is the record of who waits on which event; the trigger column and the words stay
@@ -42,7 +42,7 @@ export async function wakeWatchers(db: Db, notify: WatchNotify | undefined, trig
   await pruneEndedSubscriptions(db).catch(() => undefined);
   const subs = await subscribersOf(db, trigger);
   const rows = await db
-    .select({ id: tickets.id, agentId: tickets.assigneeAgentId, title: tickets.title, watchingFor: tickets.watchingFor, watchTrigger: tickets.watchTrigger })
+    .select({ id: tickets.id, agentId: tickets.assigneeAgentId, title: tickets.title, watchingFor: tickets.watchingFor, watchTrigger: tickets.watchTrigger, goLiveWait: tickets.goLiveWait, liveAt: tickets.liveAt })
     .from(tickets)
     .where(
       and(
@@ -57,6 +57,15 @@ export async function wakeWatchers(db: Db, notify: WatchNotify | undefined, trig
   for (const r of rows) {
     if (!r.agentId || r.id === opts?.exceptTicketId) continue;
     if (!subs.includes(r.id) && r.watchTrigger !== trigger && !(words && r.watchingFor && words.test(r.watchingFor))) continue;
+    // BOS-4355: the update that makes this ticket live also releases its go-live wait (releaseGoLiveWaiters), which
+    // wakes it with "after merge". Don't send a second "watch trigger" wake for the same update. This holds while the
+    // ticket still waits (goLiveWait set) and if the go-live release already ran during this update (liveAt since then).
+    const waitMatches = (trigger === "server_update" && (r.goLiveWait === "server" || r.goLiveWait === "both")) || (trigger === "runner_update" && (r.goLiveWait === "runner" || r.goLiveWait === "both"));
+    const wentLiveThisUpdate = !!opts?.liveSince && !!r.liveAt && r.liveAt.getTime() >= opts.liveSince.getTime();
+    if (waitMatches || ((trigger === "server_update" || trigger === "runner_update") && wentLiveThisUpdate)) {
+      if (subs.includes(r.id)) await markFired(db, r.id, trigger, detail);
+      continue;
+    }
     const w = (await notify(r.agentId, { ticketId: r.id, reason: WATCH_TRIGGER_REASON, priority: 2, note: `Your watch fired: ${WHAT[trigger]} (${detail}). You were watching for: ${r.watchingFor ?? r.title}. Look at it now and report on this ticket, or keep watching.` }).catch(() => null)) as { status?: string } | null;
     if (w && w.status !== "dropped") woken++;
     if (subs.includes(r.id)) await markFired(db, r.id, trigger, detail);
@@ -113,7 +122,7 @@ export async function wakeUpdateWatchers(db: Db, notify: WatchNotify | undefined
     const from = new Date((u.started ?? u.ended).getTime() - 10 * 60_000);
     const rec = await wrapUpRecord(db, from, u.ended);
     const wrapUpAt = u.wrapUpAt ?? rec.asked;
-    return await wakeWatchers(db, notify, u.what === "server" ? "server_update" : "runner_update", updateDetail({ ...u, wrapUpAt, wrapLines: rec.lines }));
+    return await wakeWatchers(db, notify, u.what === "server" ? "server_update" : "runner_update", updateDetail({ ...u, wrapUpAt, wrapLines: rec.lines }), { liveSince: u.started ?? u.ended });
   } catch (err) {
     log?.(`waking the ${u.what}-update watchers failed: ${(err as Error).message}`);
     return 0;
