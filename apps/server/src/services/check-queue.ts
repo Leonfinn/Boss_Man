@@ -6,8 +6,9 @@
 //    (BOS-1762, BOS-1822), gate re-runs, then jobs explicitly moved to the front (BOS-4083) and quick pre-review checks of
 //    trusted fixesLive tickets when no merge has waited MERGE_STARVE_MS (BOS-4234, deliberately reversing BOS-3932 for those
 //    quick checks while respecting BOS-1519's quick-only scope bound and BOS-3940/BOS-4083 merge-starvation guards), then merge
-//    jobs that have waited MERGE_STARVE_MS (BOS-3940; alternating turns with starved or live-fix pre-review checks on one-slot
-//    machines, BOS-4083), then pre-review jobs that have waited QUICK_STARVE_MS, then (on machines with two or more slots)
+//    jobs that have waited MERGE_STARVE_MS (BOS-3940; alternating turns with starved, urgent or live-fix pre-review checks on
+//    one-slot machines, BOS-4083), then pre-review jobs that have waited QUICK_STARVE_MS or are urgent/fixesMergeCheck (tier 0,
+//    BOS-4518), then (on machines with two or more slots)
 //    seated merge-queue members (BOS-1504), then the "with the merges" group (every merge job, any pre-review job moved to front,
 //    and any non-yielded trusted fixesLive quick pre-review job), then the other pre-review jobs (BOS-3932: a waiting merge
 //    check starts before any waiting pre-review check, whatever its age or urgency); inside a group, tier (urgent, ordinary,
@@ -406,6 +407,9 @@ export function checkQueue(db: Db) {
     const liveFixLifted = (j: CheckJob) => liveFixPreReview(j) && !liveFixYields(j);
     const withMerges = (j: CheckJob) => j.kind === "merge" || !!j.frontAt || liveFixLifted(j);
     const starved = (j: CheckJob) => j.kind === "pre_review" && now.getTime() - j.queuedAt.getTime() >= QUICK_STARVE_MS;
+    // BOS-4518: an urgent (tier 0) pre-review check (urgent or fixesMergeCheck) lifts like a starved one so it goes ahead of
+    // starved ordinary and background-lane checks; `ranked` reads the ticket's tier now, so marking a ticket urgent moves it at once.
+    const urgentPreReview = (j: CheckJob) => j.kind === "pre_review" && ranked(j) === 0;
     // BOS-1504, merge train on: the train decides which landing goes next, so the queue follows it. A merge job of a ticket still
     // waiting for a seat is held back (it keeps its place: it stays queued, and its landing's own job replaces it once seated). The
     // seated members' merge jobs are served as one block in seat order, at the block's best place: the latest Move to front and
@@ -428,7 +432,7 @@ export function checkQueue(db: Db) {
     // when a pre-review backlog is over an hour deep `tier` still puts it ahead of the starved ordinary and lane checks.
     // Without this, every >= QUICK_STARVE_MS pre-review check sorted ahead of a newly queued urgent one for its first hour.
     const lift = (j: CheckJob) =>
-      ((starved(j) || (j.kind === "pre_review" && ranked(j) === 0)) && !mergeLateCompanies.has(j.companyId)
+      ((starved(j) || urgentPreReview(j)) && !mergeLateCompanies.has(j.companyId)
         ? 2
         : trainFirst && seatOf.has(j.id)
           ? 1
@@ -475,9 +479,9 @@ export function checkQueue(db: Db) {
     // servable merge aged >= MERGE_STARVE_MS lifts merges ahead of starved and live-fix pre-review checks (BOS-3940, BOS-4234).
     // BOS-4083: on a one-slot machine (`!trainFirst`), keeping `mergeLate` off forever let a >= QUICK_STARVE_MS pre-review
     // backlog starve every merge indefinitely (10 Dec: 4 merges waited 101-207 min while quick checks ran back-to-back). Instead,
-    // once a company has both a >= MERGE_STARVE_MS merge and a >= QUICK_STARVE_MS (or trusted fixesLive) pre-review check
-    // waiting, alternate turns using its most recently started check: after a pre-review check starts, the next turn goes to a
-    // merge; once a merge starts, the next turn returns to the pre-review check, so neither side starves.
+    // once a company has both a >= MERGE_STARVE_MS merge and a >= QUICK_STARVE_MS, urgent/fixesMergeCheck or trusted fixesLive
+    // pre-review check waiting, alternate turns using its most recently started check: after a pre-review check starts, the next
+    // turn goes to a merge; once a merge starts, the next turn returns to the pre-review check, so neither side starves.
     const lateMergeCompanies = new Set<string>();
     for (const j of queued) {
       if (j.kind === "merge" && !j.fixesMain && !trainHeld.has(j.id) && !red.has(j.projectId) && now.getTime() - j.queuedAt.getTime() >= MERGE_STARVE_MS) {
@@ -489,7 +493,7 @@ export function checkQueue(db: Db) {
       for (const cid of lateMergeCompanies) mergeLateCompanies.add(cid);
     } else if (lateMergeCompanies.size) {
       for (const cid of lateMergeCompanies) {
-        if (!queued.some((j) => j.companyId === cid && (starved(j) || liveFixPreReview(j)))) continue;
+        if (!queued.some((j) => j.companyId === cid && (starved(j) || urgentPreReview(j) || liveFixPreReview(j)))) continue;
         const [last] = await db
           .select({ kind: checkJobs.kind })
           .from(checkJobs)

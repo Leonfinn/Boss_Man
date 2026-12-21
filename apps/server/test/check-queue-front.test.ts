@@ -9,7 +9,7 @@ import { landingTurns } from "../src/services/landing-turn.js";
 const shared = openPglite();
 afterAll(async () => (await shared).close());
 
-async function setup() {
+async function setup(slots = 1) {
   const { db } = await shared;
   await db.delete(checkJobs);
   await db.delete(settings);
@@ -17,6 +17,7 @@ async function setup() {
   const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Dev" }).returning();
   let n = 0;
   const q = checkQueue(db);
+  await q.setSlots(slots);
   const merge = async (opts: { urgent?: boolean; fixesMain?: boolean; minutesAgo: number }) => {
     n++;
     const [t] = await db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: `T${n}`, number: n, urgent: opts.urgent ?? false }).returning();
@@ -173,26 +174,31 @@ describe("urgent and moved-to-front quick checks (BOS-1519)", () => {
   });
 
   // BOS-4518: when a pre-review backlog is over an hour deep, an urgent (tier 0) pre-review check must still go first.
-  it("an urgent or fixesMergeCheck pre-review check goes ahead of pre-review checks that waited over an hour (BOS-4518)", async () => {
-    const s = await setup();
-    const aged = await quick(s, { minutesAgo: 75 });
-    const starved = await quick(s, { minutesAgo: 95 });
-    const urgent = await quick(s, { minutesAgo: 2, urgent: true });
-    const fixCheck = await quick(s, { minutesAgo: 1 });
-    await s.db.update(tickets).set({ fixesMergeCheck: true }).where(eq(tickets.id, fixCheck.ticketId));
-    expect(await s.order()).toEqual([urgent.ticketId, fixCheck.ticketId, starved.ticketId, aged.ticketId]);
-  });
+  // BOS-3955: ordering rule checked at 1, 3 and 5 slots.
+  for (const slots of [1, 3, 5]) {
+    it(`an urgent or fixesMergeCheck pre-review check goes ahead of pre-review checks that waited over an hour (BOS-4518, ${slots} slots)`, async () => {
+      const s = await setup(slots);
+      const aged = await quick(s, { minutesAgo: 75 });
+      const starved = await quick(s, { minutesAgo: 95 });
+      const urgent = await quick(s, { minutesAgo: 2, urgent: true });
+      const fixCheck = await quick(s, { minutesAgo: 1 });
+      await s.db.update(tickets).set({ fixesMergeCheck: true }).where(eq(tickets.id, fixCheck.ticketId));
+      expect(await s.order()).toEqual([urgent.ticketId, fixCheck.ticketId, starved.ticketId, aged.ticketId]);
+    });
 
-  it("an urgent pre-review check still waits behind a moved-to-front check and a late merge (BOS-4518)", async () => {
-    const s = await setup();
-    await s.q.setSlots(3);
-    const starved = await quick(s, { minutesAgo: 90 });
-    const urgent = await quick(s, { minutesAgo: 0, urgent: true });
-    const moved = await quick(s, { minutesAgo: 2 });
-    await s.q.moveToFront(s.co.id, moved.ticketId, "Sam");
-    const merge = await s.merge({ minutesAgo: 35 });
-    expect(await s.order()).toEqual([moved.ticketId, merge.ticketId, urgent.ticketId, starved.ticketId]);
-  });
+    it(`an urgent pre-review check still waits behind a moved-to-front check and a late merge (BOS-4518, ${slots} slots)`, async () => {
+      const s = await setup(slots);
+      // On 1 slot the late merge takes its turn after a pre-review check ran; seed one that has just started.
+      const seen = await quick(s, { minutesAgo: 120 });
+      await s.db.update(checkJobs).set({ state: "passed", startedAt: new Date(Date.now() - 5 * 60_000), endedAt: new Date(Date.now() - 60_000) }).where(eq(checkJobs.id, seen.jobId));
+      const starved = await quick(s, { minutesAgo: 90 });
+      const urgent = await quick(s, { minutesAgo: 0, urgent: true });
+      const moved = await quick(s, { minutesAgo: 2 });
+      await s.q.moveToFront(s.co.id, moved.ticketId, "Sam");
+      const merge = await s.merge({ minutesAgo: 35 });
+      expect(await s.order()).toEqual([moved.ticketId, merge.ticketId, urgent.ticketId, starved.ticketId]);
+    });
+  }
 
   // BOS-2105: a full pre-review check (request_check scope full) ranks like a quick check among the pre-review checks.
   // BOS-3932: and, like them, after every merge.

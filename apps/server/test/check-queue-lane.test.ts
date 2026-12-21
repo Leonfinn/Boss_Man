@@ -10,7 +10,7 @@ import { checkPriority, isBackgroundLaneTitle, laneWords } from "../src/services
 const shared = openPglite();
 afterAll(async () => (await shared).close());
 
-async function setup() {
+async function setup(slots = 1) {
   const { db } = await shared;
   await db.delete(checkJobs);
   await db.delete(settings);
@@ -21,6 +21,7 @@ async function setup() {
   const dev = await mk("Dev", "Developer");
   let n = 0;
   const q = checkQueue(db);
+  await q.setSlots(slots);
   const merge = async (opts: { lane?: boolean; urgent?: boolean; fixesMain?: boolean; minutesAgo: number; kind?: "merge" | "pre_review"; scope?: "quick" | "full"; command?: string; priority?: number }) => {
     n++;
     const [t] = await db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: `T${n}`, number: n, urgent: opts.urgent ?? false, assigneeAgentId: opts.lane ? lane : dev }).returning();
@@ -71,14 +72,17 @@ describe("merge line: background lane goes last (BOS-1403)", () => {
 });
 
 // BOS-4518: an urgent pre-review check goes ahead of starved ordinary and background-lane pre-review checks.
+// BOS-3955: ordering rule checked at 1, 3 and 5 slots.
 describe("merge line: urgent pre-review check ahead of starved checks (BOS-4518)", () => {
-  it("an urgent quick check goes before a background-lane and an ordinary quick check that waited over an hour", async () => {
-    const s = await setup();
-    const laneStarved = await s.merge({ lane: true, kind: "pre_review", scope: "quick", minutesAgo: 90 });
-    const ordinaryStarved = await s.merge({ kind: "pre_review", scope: "quick", minutesAgo: 75 });
-    const urgent = await s.merge({ urgent: true, kind: "pre_review", scope: "quick", minutesAgo: 0 });
-    expect(await s.order()).toEqual([urgent, ordinaryStarved, laneStarved]);
-  });
+  for (const slots of [1, 3, 5]) {
+    it(`an urgent quick check goes before a background-lane and an ordinary quick check that waited over an hour (${slots} slots)`, async () => {
+      const s = await setup(slots);
+      const laneStarved = await s.merge({ lane: true, kind: "pre_review", scope: "quick", minutesAgo: 90 });
+      const ordinaryStarved = await s.merge({ kind: "pre_review", scope: "quick", minutesAgo: 75 });
+      const urgent = await s.merge({ urgent: true, kind: "pre_review", scope: "quick", minutesAgo: 0 });
+      expect(await s.order()).toEqual([urgent, ordinaryStarved, laneStarved]);
+    });
+  }
 });
 
 // BOS-1803: on 18 Nov a lane merge queued at 04:45 still waited at 12:55 behind ordinary merges queued hours later.
