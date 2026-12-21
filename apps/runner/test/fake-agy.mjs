@@ -64,7 +64,7 @@ if (args[0] === "acp" && args.includes("--login")) {
   } catch {
     // no config file
   }
-  report({ args, autoUpdateOff: process.env.AGY_CLI_DISABLE_AUTO_UPDATE === "true", config, signedIn: existsSync(marker) });
+  report({ args, autoUpdateOff: process.env.AGY_CLI_DISABLE_AUTO_UPDATE === "true", config, signedIn: existsSync(marker), envNames: Object.keys(process.env) });
   const send = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
   const rl = createInterface({ input: process.stdin });
   rl.on("line", (line) => {
