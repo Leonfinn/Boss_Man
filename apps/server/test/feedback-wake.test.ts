@@ -95,7 +95,8 @@ describe("feedback note wakes (BOS-4261)", () => {
     expect(ceoWakes).toHaveLength(1);
     expect(ceoWakes[0]).toMatchObject({ reason: "feedback" });
     expect(ceoWakes[0]!.note).toContain(on.id);
-    expect(ceoWakes[0]!.note).toContain("Use the feedback tool");
+    expect(ceoWakes[0]!.note).toContain(`noteId ${on.id}`);
+    expect(ceoWakes[0]!.note).toContain("with the feedback tool");
   });
 
   it("wakes Support for a portal note, not for a bare portal vote that arrives processed", async () => {

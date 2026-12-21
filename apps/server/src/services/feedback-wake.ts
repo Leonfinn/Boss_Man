@@ -24,7 +24,7 @@ export async function ceoAgentFor(db: Db, companyId: string): Promise<{ id: stri
 
 /** The wake note: names the note id and where it came from, never the note's text (it may be from outside). */
 export function feedbackNoteWakeText(note: { id: string; source: string }, opts: { forCeo: boolean }): string {
-  const lead = `New feedback note ${note.id} is in the feedback inbox (via ${note.source}).`;
-  if (opts.forCeo) return `${lead} Use the feedback tool: read the inbox, link each request to a feature (create one if none fits) with how much it matters to them, and mark each note processed. Don't build anything yet; just triage. The company has no Support agent, so this came to you.`;
-  return `${lead} Use the feedback tool: read the inbox, link each request to a feature (create one if none fits) with how much it matters to them, mark each note processed, or archive it when it is not feedback (a misfiled agent status note, a test, a duplicate).`;
+  const lead = `New feedback note ${note.id} is in the feedback inbox (via ${note.source}). Read it with the feedback tool (action note, noteId ${note.id});`;
+  if (opts.forCeo) return `${lead} read the inbox too, link each request to a feature (create one if none fits) with how much it matters to them, and mark each note processed. Don't build anything yet; just triage. The company has no Support agent, so this came to you.`;
+  return `${lead} read the inbox too, link each request to a feature (create one if none fits) with how much it matters to them, mark each note processed, or archive it when it is not feedback (a misfiled agent status note, a test, a duplicate).`;
 }
