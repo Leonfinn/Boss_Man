@@ -1,0 +1,23 @@
+{
+  "/api/companies/c1/projects": [
+    { "id": "p1", "companyId": "c1", "name": "Development", "repoUrl": "https://example.com/acme/app.git", "defaultBranch": "main", "starred": false }
+  ],
+  "/api/projects/p1/board": {
+    "project": { "id": "p1", "companyId": "c1", "name": "Development", "repoUrl": "https://example.com/acme/app.git", "defaultBranch": "main", "verifyCommand": null, "deepVerifyCommand": null, "landing": "merge", "gitHost": null, "gitApiBase": null, "starred": false, "ticketCostCapMicros": null, "monthlyCapMicros": null, "archivedAt": null },
+    "workingAgents": 0,
+    "withoutTicket": [],
+    "columns": [
+      {
+        "id": "col-review", "name": "Review", "systemState": "review", "wipLimit": null,
+        "tickets": [
+          { "id": "r1", "title": "Fix the login form so a wrong password says so plainly and does not lose the typed email", "number": 1, "systemState": "review", "outcome": null, "assigneeAgentId": "a1", "assignedToOwner": false, "dueDate": null, "blockedBy": [], "branch": "bossman/r1", "risk": "low", "size": 2, "planFirst": false, "plan": null, "planApprovedAt": null, "featureId": null, "body": null, "lastActivityAt": "2026-12-09T12:00:00.000Z", "stateChangedAt": "2026-12-09T12:00:00.000Z", "waitingOnOwner": false, "reviewStage": "awaiting_review", "hold": null },
+          { "id": "m1", "title": "Add a weekly summary email", "number": 2, "systemState": "review", "outcome": null, "assigneeAgentId": "a1", "assignedToOwner": false, "dueDate": null, "blockedBy": [], "branch": "bossman/m1", "risk": "low", "size": 2, "planFirst": false, "plan": null, "planApprovedAt": null, "featureId": null, "body": null, "lastActivityAt": "2026-12-09T12:00:00.000Z", "stateChangedAt": "2026-12-09T12:00:00.000Z", "waitingOnOwner": false, "reviewStage": "merging", "hold": null },
+          { "id": "h1", "title": "Cache the settings page", "number": 3, "systemState": "review", "outcome": null, "assigneeAgentId": "a1", "assignedToOwner": false, "dueDate": null, "blockedBy": [], "branch": "bossman/h1", "risk": "low", "size": 2, "planFirst": false, "plan": null, "planApprovedAt": null, "featureId": null, "body": null, "lastActivityAt": "2026-12-09T12:00:00.000Z", "stateChangedAt": "2026-12-09T12:00:00.000Z", "waitingOnOwner": false, "reviewStage": "held", "hold": { "id": "h", "ticketId": "h1", "system": false, "label": "waits on BOS-9", "reason": "keep it back", "reviewer": "Rex", "waits": [], "ready": false } },
+          { "id": "c1", "title": "Tidy the help text", "number": 4, "systemState": "review", "outcome": null, "assigneeAgentId": "a1", "assignedToOwner": false, "dueDate": null, "blockedBy": [], "branch": "bossman/c1", "risk": "low", "size": 2, "planFirst": false, "plan": null, "planApprovedAt": null, "featureId": null, "body": null, "lastActivityAt": "2026-12-09T12:00:00.000Z", "stateChangedAt": "2026-12-09T12:00:00.000Z", "waitingOnOwner": false, "reviewStage": "checking", "hold": null },
+          { "id": "y1", "title": "Approve the new logo", "number": 5, "systemState": "review", "outcome": null, "assigneeAgentId": "a1", "assignedToOwner": true, "dueDate": null, "blockedBy": [], "branch": "bossman/y1", "risk": "low", "size": 2, "planFirst": false, "plan": null, "planApprovedAt": null, "featureId": null, "body": null, "lastActivityAt": "2026-12-09T12:00:00.000Z", "stateChangedAt": "2026-12-09T12:00:00.000Z", "waitingOnOwner": true, "ownerQuestionId": null, "reviewStage": "awaiting_review", "hold": null }
+        ]
+      },
+      { "id": "col-done", "name": "Done", "systemState": "done", "wipLimit": null, "tickets": [] }
+    ]
+  }
+}
