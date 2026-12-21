@@ -209,6 +209,12 @@ describe("idle engagements (BOS-4301)", () => {
     const soon = new Date(t.getTime() + 10 * 60_000);
     await sweepsAt(c.db, soon, wakes).run(async () => ({ raised: 0 }));
     expect(wakes.filter((w) => w.reason === "idle engagements")).toHaveLength(2); // just the first pass's two
+    // A day later the gate allows the next daily pass (the 7-day re-flag rule still keeps this engagement quiet).
+    const nextDay = new Date(t.getTime() + DAY + 60_000);
+    const pass = await sweepsAt(c.db, nextDay, wakes).run(async () => ({ raised: 0 }));
+    expect(pass.failedSteps).toEqual([]);
+    expect(wakes.filter((w) => w.reason === "idle engagements")).toHaveLength(2);
+    expect((await c.db.select().from(settings).where(eq(settings.key, "idle_engagements_since")))[0]!.value).toEqual({ at: nextDay.toISOString() });
   });
 
   it("wakes no one and raises nothing when every engagement is busy", async () => {

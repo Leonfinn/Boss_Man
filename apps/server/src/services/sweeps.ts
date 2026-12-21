@@ -103,8 +103,10 @@ export type SweepLimits = {
   planGraceMs: number;
   /** One "agents are idle, hand out work" wake to the CEO per company per this long (BOS-615). */
   idleAskEveryMs: number;
-  /** BOS-4301: an open engagement with no message, state change, delivery or sign-off for this long is idle; the check runs at most once a day. */
+  /** BOS-4301: an open engagement with no message, state change, delivery or sign-off for this long is idle. */
   engagementIdleAfterMs: number;
+  /** BOS-4301: how often the idle-engagement check runs; at most once a day. */
+  engagementSweepEveryMs: number;
   /** BOS-4301: an engagement the idle check named is not named again for this long, unless something moved on it. */
   engagementReflagMs: number;
   /** More tickets than this in review and the CEO's idle-agents list puts no-code work first (BOS-615). */
@@ -159,8 +161,9 @@ export const DEFAULT_SWEEP_LIMITS: SweepLimits = {
   emptyRunsBeforeReassign: 3,
   planGraceMs: PLAN_GRACE_MS,
   idleAskEveryMs: 30 * 60_000,
-  // BOS-4301: 3 days idle; the daily gate shares the same figure, and a named engagement stays quiet for 7 days.
+  // BOS-4301: 3 days idle; the check runs daily, and a named engagement stays quiet for 7 days.
   engagementIdleAfterMs: 3 * 86_400_000,
+  engagementSweepEveryMs: 86_400_000,
   engagementReflagMs: 7 * 86_400_000,
   mergeLineLongAt: 10,
   nothingStartableAfterMs: 30 * 60_000,
@@ -2241,10 +2244,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
    * (`engagements.quietUntil`) keeps it quiet until then.
    */
   async function idleEngagements(t: Date) {
-    // The daily gate: one row, checked and set first, so two companies can't both sweep in one day.
+    // The daily gate: one global row, checked and set first, so all companies are swept in one daily pass.
     const [marker] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, IDLE_ENGAGEMENTS_SINCE_KEY));
     const lastRun = Date.parse(((marker?.value as { at?: string } | undefined)?.at ?? "") as string);
-    if (Number.isFinite(lastRun) && t.getTime() - lastRun < limits.engagementIdleAfterMs) return { woken: 0 };
+    if (Number.isFinite(lastRun) && t.getTime() - lastRun < limits.engagementSweepEveryMs) return { woken: 0 };
     await db.insert(settings).values({ key: IDLE_ENGAGEMENTS_SINCE_KEY, value: { at: t.toISOString() } }).onConflictDoUpdate({ target: settings.key, set: { value: { at: t.toISOString() } } });
     const open = await db.select().from(engagements).where(inArray(engagements.status, OPEN_ENGAGEMENT));
     if (open.length === 0) return { woken: 0 };
