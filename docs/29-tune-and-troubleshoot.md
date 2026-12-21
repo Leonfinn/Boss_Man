@@ -152,13 +152,13 @@ If you set `BOSSMAN_BACKUP_DIR`, they go there instead. Backups made by current 
 Only for an install that made backups with older scripts. Those backups may be readable by every user on the host and hold password hashes and sessions. To list the ones that are not owner-only, run:
 
 ```sh
-find $B -maxdepth 1 -type f \( -name 'bossman-*.sql.gz' -o -name 'rebuild-*.sql.gz' -o -name 'restore-test-*.sql.gz' -o -name 'penpot-*.tar' \) -perm /077 -print
+find $B -maxdepth 1 -type f \( -name 'bossman-*.sql.gz' -o -name 'rebuild-*.sql.gz' -o -name 'restore-test-*.sql.gz' -o -name 'before-*.sql.gz' -o -name 'db-backup-before-*.sql.gz' -o -name 'opencode-data-backup-*.tar.gz' -o -name 'penpot-*.tar' \) -perm /077 -print
 ```
 
 To lock them all down, run this once. It is safe to run again, and it only changes files in that folder (not folders below it). If you set `BOSSMAN_BACKUP_DIR`, put that folder in place of `$B`:
 
 ```sh
-find $B -maxdepth 1 -type f \( -name 'bossman-*.sql.gz' -o -name 'rebuild-*.sql.gz' -o -name 'restore-test-*.sql.gz' -o -name 'penpot-*.tar' \) -exec chmod 600 {} +
+find $B -maxdepth 1 -type f \( -name 'bossman-*.sql.gz' -o -name 'rebuild-*.sql.gz' -o -name 'restore-test-*.sql.gz' -o -name 'before-*.sql.gz' -o -name 'db-backup-before-*.sql.gz' -o -name 'opencode-data-backup-*.tar.gz' -o -name 'penpot-*.tar' \) -exec chmod 600 {} +
 ```
 
 Run the first command again: it should print nothing.
@@ -244,6 +244,15 @@ When routine work pauses you get one notification, **Routine work paused**, sayi
 An unknown reading never starts a hold. If Synthetic stops answering, a hold based on the last good reading lifts on its own when the next credits are due back, or 15 minutes after that reading if that is later.
 
 The CEO can read the same numbers from its server status. It sees only its own company's agents named.
+
+## GitHub write budget (CI token)
+
+Boss Man puts its four GitHub CI writes — pushing a `bossman-ci/*` branch, deleting a CI branch, re-running a workflow run or failed jobs, and cancelling an abandoned run — through one rolling hourly limiter per token (`GIT_CI_TOKEN` and `GIT_TOKEN` are counted separately). Pushes to the default branch, pull-request creation or merges, and GitHub Watch comments are outside this cap.
+
+- **Default cap:** **40 writes an hour** per token. GitHub's own secondary rate limit is 80 content-generating requests a minute and 500 an hour; 40 an hour keeps Boss Man far below it even during a busy merge queue so automated activity does not trigger account locks.
+- **Over the cap:** writes wait in a FIFO queue until the next slot in the rolling 1-hour window opens. Nothing is dropped or reported as a failure. While a merge push waits for a slot, the merge gate shows **waiting for GitHub budget, next slot at HH:MM UTC**. The current hour's count is reloaded from the database on restart so a deploy or crash does not reset the budget.
+- **Where to change it:** **Settings → Projects → Edit settings → GitHub writes per hour (CI token)** (1 to 500; leave blank for the default of 40).
+- **Where to see it:** **Settings → Server and runner → Updates → Server health** shows the last 24 hours' write counts per kind (pushes, deletes, re-runs, cancels) and token (read from the database so they survive restarts), along with this hour's use against the cap and any queued writes.
 
 ## Compression
 

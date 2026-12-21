@@ -43,6 +43,43 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     glossary: { guide: "How Boss Man works", path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
   },
   {
+    // BOS-3742: the ticket's Status tag and the Review column on every screen (BOS-3711).
+    id: "in-review",
+    term: "In review",
+    meaning: "The work is handed in and the reviewers are reading it. When they all pass it, Boss Man checks and merges it for you.",
+    pattern: /\bin review\b/i,
+    glossary: { guide: "The board and Decisions", path: "/guides/board-and-decisions#the-three-review-lanes" },
+  },
+  {
+    // BOS-3742: the Review column's own lane on the Board and the ticket's wait line.
+    id: "being-checked",
+    term: "Being checked",
+    meaning: "Handed in, and Boss Man is running the first quick check before anyone reviews it. If that check fails, the work goes back to its agent.",
+    pattern: /(?<!live, )\bbeing checked\b/i,
+  },
+  {
+    // BOS-3742: the Review column's lane for approved work on its way in.
+    id: "approved-merging",
+    term: "Approved, merging",
+    meaning: "Every reviewer approved it, and Boss Man is checking and merging it into the project by itself.",
+    pattern: /\bapproved, merging\b/i,
+    glossary: { guide: "The board and Decisions", path: "/guides/board-and-decisions#the-three-review-lanes" },
+  },
+  {
+    // BOS-3742: the Review column's lane for approved work kept from merging on purpose.
+    id: "passed-held",
+    term: "Passed, held",
+    meaning: "Every reviewer passed it, but the merge waits on purpose: on another task being merged and live, or on a reviewer's hold. Nothing is wrong, and it merges by itself when that ends.",
+    pattern: /\bpassed, held\b/i,
+  },
+  {
+    // BOS-3742: the Review column's lane for tickets whose next step is the owner's.
+    id: "waiting-for-you",
+    term: "Waiting for you",
+    meaning: "The next step is yours: answer the card, review and approve it, or do the step it asks. It moves on as soon as you do.",
+    pattern: /\bwaiting for you\b/i,
+  },
+  {
     // BOS-2934: the Board's "Merged" lane, its card tag and the Dashboard strip count these apart from "watching".
     id: "waiting-for-go-live",
     term: "Waiting for go-live",
@@ -211,6 +248,23 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\blanding turn\b/i,
   },
 ];
+
+/**
+ * BOS-3742: the meaning of each Review lane's heading (and a ticket's stage tag), for the screens that show the words.
+ * A heading the list does not explain has no entry here, so the lane keeps its own hint.
+ */
+const reviewStage = (id: string): string | undefined => OWNER_TERMS.find((t) => t.id === id)?.meaning;
+export const REVIEW_STAGE_WORDS = {
+  inReview: reviewStage("in-review"),
+  beingChecked: reviewStage("being-checked"),
+  approvedMerging: reviewStage("approved-merging"),
+  passedHeld: reviewStage("passed-held"),
+  waitingForYou: reviewStage("waiting-for-you"),
+} as const;
+
+/** The meaning of a review sub-stage word from the list, or undefined; for a screen that only has the stage key. */
+export const reviewStageWords = (stage: "review" | "checking" | "merging" | "held" | "waiting"): string | undefined =>
+  stage === "review" ? REVIEW_STAGE_WORDS.inReview : stage === "checking" ? REVIEW_STAGE_WORDS.beingChecked : stage === "merging" ? REVIEW_STAGE_WORDS.approvedMerging : stage === "held" ? REVIEW_STAGE_WORDS.passedHeld : REVIEW_STAGE_WORDS.waitingForYou;
 
 /** BOS-2934: the meaning of "waiting for go-live", for the screens that show the words. */
 export const GO_LIVE_EXPLAINED = OWNER_TERMS.find((t) => t.id === "waiting-for-go-live")!.meaning;

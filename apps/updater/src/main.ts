@@ -8,6 +8,7 @@ import { callHandover, newGate, OLD_SUFFIX } from "./selfupdate.js";
 import { createServer } from "./server.js";
 import { dropToUnprivileged, readKey } from "./startup.js";
 import { stateStore } from "./state.js";
+import { createWatchman } from "./watch.js";
 
 const log = (m: string) => console.log(`[updater] ${m}`);
 
@@ -20,14 +21,26 @@ async function main() {
     installLabel: cfg.installLabel,
     volume: cfg.packVolume,
     network: cfg.network,
-    networks: sw ? [cfg.network, sw.frontNetwork, sw.launcherNetwork, sw.selfNetwork] : [cfg.network],
+    networks: sw ? [cfg.network, sw.frontNetwork, sw.launcherNetwork, sw.selfNetwork, ...(sw.egressNetwork ? [sw.egressNetwork] : [])] : [cfg.network],
     volumes: sw ? [...sw.serverMounts, ...sw.selfMounts].map((m) => m.source) : [],
     socketBind: sw ? `${sw.socketHostPath}:/var/run/docker.sock` : undefined,
     launcherVolumes: sw?.helpers ? sw.helpers.launcherMounts.map((m) => m.source) : [],
   });
   const state = stateStore(cfg.stateDir);
   const gate = newGate();
-  const deps: MoveDeps = { cfg, docker, state, gate };
+  let settling = false;
+  let firstStartDone = !sw;
+  const watch = sw
+    ? createWatchman({
+        cfg: { ...cfg, swap: sw },
+        docker,
+        state,
+        isBusy: () => settling,
+        initialReady: () => firstStartDone,
+        log,
+      })
+    : undefined;
+  const deps: MoveDeps = { cfg, docker, state, gate, watch };
   // This updater was started by the previous one (section 8): pass its own checks (the Docker socket answers, the state volume is
   // readable, the key was read above), then ask the old updater to hand over. If the old one never answers, stop.
   const s = state.load();
@@ -52,8 +65,8 @@ async function main() {
   void idle;
   // BOS-1227: first start (the launcher and the first server colour, when compose did not make them), reconcile, and the retry of a
   // deferred helper move. Never stops the updater: a failure is a note in the status and a retry.
+  const timers: NodeJS.Timeout[] = [];
   if (sw) {
-    let settling = false;
     const relinkTried = { done: false };
     const pinnedTried = { done: false };
     const settle = async (atStart: boolean) => {
@@ -62,7 +75,10 @@ async function main() {
       settling = true;
       try {
         // Only at start: firstStart removes a half-made `launcher-next`, which at any other time could be a move's own.
-        if (atStart) for (const n of await firstStart(deps)) log(n);
+        if (atStart) {
+          for (const n of await firstStart(deps)) log(n);
+          firstStartDone = true;
+        }
         for (const n of await reconcile(deps)) log(n);
         await converge(deps);
         // BOS-2896: a newer release pinned by the install file moves the server by itself.
@@ -72,13 +88,26 @@ async function main() {
       } catch (e) {
         log(`reconcile failed: ${String((e as Error)?.message ?? e)}`);
       } finally {
+        if (atStart) firstStartDone = true;
         settling = false;
       }
+      if (atStart && watch) void watch.tick();
     };
     void settle(true);
-    setInterval(() => void settle(false), 5 * 60_000).unref();
+    const settleTimer = setInterval(() => void settle(false), 5 * 60_000);
+    settleTimer.unref();
+    timers.push(settleTimer);
+    // BOS-4040: always-on liveness watchman (checks /api/ready every 60s, recovers once within limits, alerts phone).
+    if (watch) {
+      const watchTimer = setInterval(() => void watch.tick(), cfg.watch.intervalSeconds * 1000);
+      watchTimer.unref();
+      timers.push(watchTimer);
+    }
   }
-  const stop = () => server.close(() => process.exit(0));
+  const stop = () => {
+    for (const t of timers) clearInterval(t);
+    server.close(() => process.exit(0));
+  };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
 }
