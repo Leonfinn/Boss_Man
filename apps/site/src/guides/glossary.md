@@ -20,7 +20,7 @@ A term marked **[code only]** comes up only in companies whose agents write code
 - **Agent program**: The program an agent runs in: Claude Code, Codex or OpenCode. Each one can use different AI accounts. ([Agents and models](/guides/agents-and-models#agent-programs-and-accounts))
 - **Agents' briefing**: A page in the **Wiki** that Boss Man writes for your agents about your company, so each one starts a run knowing it. You do not need to read it. Open **Wiki** in the sidebar to find it.
 - **API key**: A password-like code from Anthropic's website that lets Boss Man use Claude and bills you per use. ([Connect a Claude account: plan or API key?](/guides/connect-a-claude-account))
-- **Approved, merging**: The Review lane on the board for tickets that every reviewer approved, while Boss Man checks and merges them. ([The board and Decisions](/guides/board-and-decisions#the-three-review-lanes))
+- **Approved, merging**: Every reviewer approved it, and Boss Man is checking and merging it into the project by itself. ([The board and Decisions](/guides/board-and-decisions#the-three-review-lanes))
 - **Ask**: The notification level for things that need your answer. Urgent asks go to your phone. Choose **All decisions** to get every ask. ([Phone notifications](/guides/phone-notifications#notification-levels))
 - **Awaiting review**: The Review lane on the board for tickets an agent has finished and asked to have reviewed. ([The board and Decisions](/guides/board-and-decisions#the-three-review-lanes))
 
@@ -77,6 +77,7 @@ A term marked **[code only]** comes up only in companies whose agents write code
 ## I
 
 - **In progress**: The board column for tickets an agent is working on. ([The board and Decisions](/guides/board-and-decisions#the-board-s-columns))
+- **In review**: The work is handed in and the reviewers are reading it. When they all pass it, Boss Man checks and merges it for you. ([The board and Decisions](/guides/board-and-decisions#the-three-review-lanes))
 - **In-progress limit**: How many tickets one agent, or the whole company, may have in progress at once, set under **Settings → Server and runner → Limits and checks**. A ticket over the limit waits in Ready and starts by itself when a place frees up. Agents also call it the WIP limit. ([The board and Decisions](/guides/board-and-decisions#in-progress-limits))
 
 ## K

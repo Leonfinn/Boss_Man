@@ -376,6 +376,49 @@ describe("a used-up account (BOS-3701)", () => {
     expect(await heldUsedUp(c)).toHaveLength(0);
   });
 
+  it("2d. with two ranked accounts and no reset time given, probes the first account after 30 minutes even while the fallback is free (BOS-4283)", async () => {
+    const c = (ctx = await setup({ secondAccount: true }));
+    await c.db.update(fundingSources).set({ name: "Plan Alpha" }).where(eq(fundingSources.id, c.source.id));
+    await c.db.update(fundingSources).set({ name: "Plan Beta" }).where(eq(fundingSources.id, c.second!.id));
+    await c.scheduler.wake({ agentId: c.ceo.id, reason: REVIEW_REASON, note: "Review BOS-1" });
+    await c.tick();
+    const first = c.commands.at(-1)!;
+    await c.endRun(first.runId, "Plan Alpha: You've hit your weekly limit");
+    await waitUntil("usedUpUntil recorded", async () => (await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id)))[0]!.usedUpSince !== null);
+
+    // Before the probe time, work falls back to Plan Beta.
+    await c.scheduler.wake({ agentId: c.rex.id, reason: "nudge", note: "before probe" });
+    await c.tick();
+    const beforeProbe = c.commands.at(-1)!;
+    const [rBefore] = await c.db.select().from(runs).where(eq(runs.id, beforeProbe.runId));
+    expect(rBefore!.fundingSourceId).toBe(c.second!.id);
+    await c.endRun(beforeProbe.runId, null);
+
+    // Once the 30-minute probe time passes, one wake probes Plan Alpha even though Plan Beta is free,
+    // and concurrent wakes still use Plan Beta rather than being held.
+    c.clock.t = new Date(START.getTime() + PROBE_MS + MIN);
+    const beforeProbeTick = c.commands.length;
+    await c.scheduler.wake({ agentId: c.rex.id, reason: "nudge", note: "probe candidate 1" });
+    await c.scheduler.wake({ agentId: c.rod.id, reason: "nudge", note: "probe candidate 2" });
+    await c.tick();
+    const launchedAtProbe = c.commands.slice(beforeProbeTick);
+    expect(launchedAtProbe.length).toBeGreaterThanOrEqual(2);
+    const probeRuns = await Promise.all(launchedAtProbe.map(async (cmd) => (await c.db.select().from(runs).where(eq(runs.id, cmd.runId)))[0]!));
+    const onAlpha = probeRuns.filter((r) => r.fundingSourceId === c.source.id);
+    const onBeta = probeRuns.filter((r) => r.fundingSourceId === c.second!.id);
+    expect(onAlpha).toHaveLength(1);
+    expect(onBeta.length).toBeGreaterThanOrEqual(1);
+
+    // A clean probe ends the hold on Plan Alpha; once BOS-463's made-up 1-hour reading expires, runs return to Plan Alpha.
+    for (const r of probeRuns) await c.endRun(r.id, null);
+    await waitUntil("Plan Alpha hold cleared", async () => (await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id)))[0]!.usedUpSince === null);
+    c.clock.t = new Date(START.getTime() + 61 * MIN + SPREAD_MS);
+    await c.scheduler.wake({ agentId: c.rex.id, reason: "nudge", note: "back on alpha" });
+    await c.tick();
+    const [afterClear] = await c.db.select().from(runs).where(eq(runs.id, c.commands.at(-1)!.runId));
+    expect(afterClear!.fundingSourceId).toBe(c.source.id);
+  });
+
   it("3. stall and no-verdict alerts for a reviewer held this way name the account, not the reviewer", async () => {
     const c = (ctx = await setup());
     await firstRefusal(c);
