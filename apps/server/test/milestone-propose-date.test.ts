@@ -7,7 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { and, eq } from "drizzle-orm";
 import { issueRunToken } from "../src/mcp.js";
-import { activity, decisions, milestones, wakes } from "../src/db/schema.js";
+import { activity, agents, decisions, milestones, wakes } from "../src/db/schema.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -78,6 +78,15 @@ describe("roadmap propose_date (BOS-3745)", () => {
   });
 
   it("a worker (not the CEO or a product manager) is refused", async () => {
+    const c = await agent(ctx.engineer.id);
+    const res = await c.callTool({ name: "roadmap", arguments: { action: "propose_date", milestoneId: ctx.milestone.id, targetDate: "2026-11-20", reason: "Moving it." } });
+    expect(isError(res)).toBe(true);
+    expect(await openCards()).toHaveLength(0);
+    await c.close();
+  });
+
+  it("a manager who is not a product manager is refused too (only the CEO and product managers)", async () => {
+    await ctx.db.update(agents).set({ role: "manager" }).where(eq(agents.id, ctx.engineer.id));
     const c = await agent(ctx.engineer.id);
     const res = await c.callTool({ name: "roadmap", arguments: { action: "propose_date", milestoneId: ctx.milestone.id, targetDate: "2026-11-20", reason: "Moving it." } });
     expect(isError(res)).toBe(true);

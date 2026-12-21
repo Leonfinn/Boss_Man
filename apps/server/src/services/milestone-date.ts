@@ -30,9 +30,9 @@ export function milestoneDateService(db: Db, deps: { planning: ReturnType<typeof
       const oldText = ctx.oldTargetDate ?? "no date";
       if (approve && m) {
         await deps.planning.updateMilestone(m.id, { targetDate: ctx.targetDate });
-        await record(db, { companyId, kind: "roadmap", summary: `The owner approved moving the milestone "${title}" from ${oldText} to ${ctx.targetDate}.`, at: now() });
+        await record(db, { companyId, kind: "roadmap", summary: `The owner approved moving the milestone "${title}" from ${oldText} to ${ctx.targetDate}: ${ctx.reason}`, at: now() });
       } else {
-        await record(db, { companyId, kind: "roadmap", summary: `The owner kept the old date for the milestone "${title}" (${oldText}); the proposed ${ctx.targetDate} was not applied.`, at: now() });
+        await record(db, { companyId, kind: "roadmap", summary: `The owner kept the old date for the milestone "${title}" (${oldText}); the proposed ${ctx.targetDate} was not applied: ${ctx.reason}`, at: now() });
       }
       await tell(db, deps, card.raisedByAgentId, !!approve, title, o?.title ?? "its objective", oldText, ctx.targetDate);
       return { applied: approve };

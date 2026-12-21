@@ -370,7 +370,7 @@ export type DecisionContext =
   /** The check on an applied change (part 4): Keep it or Revert it, with the measured result. */
   | { type: "workflow_check"; changeId: string }
   /** BOS-3745: the PM proposes a new milestone date; the owner's Approve changes it, Keep the old date leaves it. */
-  | { type: "milestone_date"; milestoneId: string; targetDate: string; oldTargetDate: string | null; milestoneTitle: string };
+  | { type: "milestone_date"; milestoneId: string; targetDate: string; oldTargetDate: string | null; milestoneTitle: string; reason: string };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -2856,7 +2856,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             recommendedOption: APPROVE_MILESTONE_DATE,
             raisedByAgentId: input.agentId,
             dedupeKey,
-            context: { type: "milestone_date", milestoneId: input.milestoneId, milestoneTitle: input.milestoneTitle, oldTargetDate: input.oldTargetDate, targetDate: input.targetDate } satisfies Extract<DecisionContext, { type: "milestone_date" }>,
+            context: { type: "milestone_date", milestoneId: input.milestoneId, milestoneTitle: input.milestoneTitle, oldTargetDate: input.oldTargetDate, targetDate: input.targetDate, reason: input.reason } satisfies Extract<DecisionContext, { type: "milestone_date" }>,
             createdAt: at,
           })
           .returning({ id: decisions.id });
