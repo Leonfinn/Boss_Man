@@ -7,6 +7,8 @@ import { companies, decisions, runners, serverSizeReadings, settings } from "../
 import { limitCounts } from "../db/limit-counts.js";
 import { trackFolders } from "./folder-ceilings.js";
 import { diskBreakdown, foldersOnThisDisk, type DiskBreakdown, type RunnerFolders } from "./disk-breakdown.js";
+import { DEFAULT_GITHUB_WRITES_PER_HOUR, readGithubWriteHealth, type GithubWriteHealth, type GithubWriteLimiter } from "./github-write-limiter.js";
+import { readActiveGithubRateLimits, type GithubRateLimitEntry } from "./github-rate-limit.js";
 
 export const HEALTH_LIMITS = { warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, growthWarn: 0.5, slowSeconds: 60, diskDaysToFull: 30, diskGrowthWarn: 0.05 };
 const DAY_MS = 86_400_000;
@@ -65,7 +67,11 @@ export type DataHealth = {
    * the host reported no per-container readings (an older reporter, or Docker absent). */
   memory: MemoryByPart | null;
   limits: { statementTimeouts: number; poolFull: number; since: "last 24 hours (since the server started if less)" };
+  /** BOS-4241: last 24 hours' GitHub writes per kind and token from the hourly write limiter. */
+  githubWrites: GithubWriteHealth;
   slowQueries: { seconds: number; query: string }[];
+  /** BOS-4319: active GitHub rate-limit waits (repositories Boss Man is waiting on and until when). Empty when none. */
+  githubRateLimits: { repo: string; until: string; tokenName: string; status: number }[];
   warnings: string[];
 };
 
@@ -95,6 +101,10 @@ export function dataHealthService(
     /** BOS-4108: each container's memory in use, memory limit, log size and log limit, as the host last reported them
      * (empty when none). Null when no per-container reading was reported. Default: the host facts (`container.*`). */
     containers?: () => Promise<ContainerReading[] | null>;
+    /** BOS-4241: the server's GitHub write limiter, for the last 24 hours' write counts per kind and token. */
+    githubWrites?: Pick<GithubWriteLimiter, "stats24h">;
+    /** BOS-4319: active GitHub rate-limit waits (repositories Boss Man is waiting on until GitHub's named reset time). Default: the settings table. */
+    githubRateLimits?: () => Promise<Pick<GithubRateLimitEntry, "repo" | "until" | "tokenName" | "status">[]>;
   } = {},
 ) {
   const now = deps.now ?? (() => new Date());
@@ -142,6 +152,10 @@ export function dataHealthService(
         return null;
       }
     });
+  const githubRateLimits =
+    deps.githubRateLimits ??
+    (async () =>
+      (await readActiveGithubRateLimits(db, now())).map(({ repo, until, tokenName, status }) => ({ repo, until, tokenName, status })));
 
   // BOS-4108: each container's memory and log readings, from the host facts the reporter writes (container.<name>.*). A
   // name roll-up keeps the four figures together; a container with no reading at all is left out. Null when the host has
@@ -418,7 +432,13 @@ export function dataHealthService(
         biggestTables: tables.slice(0, 5).map((t) => ({ ...t, weekAgoBytes: typeof weekAgoTables?.[t.name] === "number" ? Number(weekAgoTables[t.name]) : null })),
         memory: memoryByPart(await containers().catch(() => null)),
         limits: { ...limitCounts(now().getTime()), since: "last 24 hours (since the server started if less)" },
+        githubWrites: await readGithubWriteHealth(db, { limiter: deps.githubWrites, atMs: now().getTime() }).catch(() =>
+          deps.githubWrites
+            ? deps.githubWrites.stats24h(now().getTime())
+            : { windowHours: 24 as const, since: "last 24 hours" as const, defaultCap: DEFAULT_GITHUB_WRITES_PER_HOUR, total: 0, queued: 0, nextSlotAt: null, byToken: [] },
+        ),
         slowQueries: await slowQueries(),
+        githubRateLimits: await githubRateLimits().catch(() => []),
         warnings: warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown),
       };
     },
