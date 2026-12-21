@@ -908,7 +908,8 @@ describe("the main-CI watcher", () => {
   });
 
   describe("BOS-4342: don't open a new ticket for a run on a commit older than a fix already on main", () => {
-    const dec16Now = () => new Date("2026-12-16T19:15:00Z");
+    const day = daysFromToday(0);
+    const dayNow = () => new Date(`${day}T19:15:00Z`);
 
     it("matchesFailureCheck matches exact watcher titles (including 200-char truncation) and hand-titled tickets without prefix or cross-workflow false positives", () => {
       const f = { workflow: "CI", job: "check", step: "Run tests" };
@@ -923,7 +924,7 @@ describe("the main-CI watcher", () => {
     });
 
     it("skips opening a new ticket when a merged fix for the same check is ahead on main (compare status), and notes the older run on the fix ticket once", async () => {
-      ctx = await setup({ now: dec16Now });
+      ctx = await setup({ now: dayNow });
       const c = ctx;
       const doneCol = (await c.work.board(c.project.id)).columns.at(-1)!.id;
       const [fix] = await c.db
@@ -936,8 +937,8 @@ describe("the main-CI watcher", () => {
           outcome: "completed",
           columnId: doneCol,
           mergeCommit: sha("b"),
-          mergedAt: new Date("2026-12-16T18:23:06Z"),
-          stateChangedAt: new Date("2026-12-16T18:25:00Z"),
+          mergedAt: new Date(`${day}T18:23:06Z`),
+          stateChangedAt: new Date(`${day}T18:25:00Z`),
         })
         .returning();
       c.gh.compare[`${sha("a")}...${sha("b")}`] = {
@@ -946,12 +947,12 @@ describe("the main-CI watcher", () => {
         files: ["apps/server/test/run-wakes.test.ts"],
       };
       c.gh.runs = [
-        run(8532, "success", sha("b"), { createdAt: "2026-12-16T18:23:10Z", updatedAt: "2026-12-16T18:24:00Z" }),
-        run(8526, null, sha("a"), { createdAt: "2026-12-16T17:47:09Z", updatedAt: "2026-12-16T18:24:00Z" }),
+        run(8532, "success", sha("b"), { createdAt: `${day}T18:23:10Z`, updatedAt: `${day}T18:24:00Z` }),
+        run(8526, null, sha("a"), { createdAt: `${day}T17:47:09Z`, updatedAt: `${day}T18:24:00Z` }),
       ];
       await c.service.run();
       // Older run 8526 finishes red after the quick green run 8532 on the fix commit.
-      c.gh.runs[1] = run(8526, "failure", sha("a"), { createdAt: "2026-12-16T17:47:09Z", updatedAt: "2026-12-16T18:55:00Z" });
+      c.gh.runs[1] = run(8526, "failure", sha("a"), { createdAt: `${day}T17:47:09Z`, updatedAt: `${day}T18:55:00Z` });
       c.gh.jobs[8526] = [job("check", [["Run pnpm -r --no-bail --reporter-hide-prefix test", "failure"]])];
 
       await c.service.run();
@@ -971,7 +972,7 @@ describe("the main-CI watcher", () => {
     });
 
     it("falls back to commit/merge timestamps when GitHub compare isn't readable (403 token without Contents read)", async () => {
-      ctx = await setup({ now: dec16Now });
+      ctx = await setup({ now: dayNow });
       const c = ctx;
       const doneCol = (await c.work.board(c.project.id)).columns.at(-1)!.id;
       await c.db.insert(tickets).values({
@@ -982,7 +983,7 @@ describe("the main-CI watcher", () => {
         outcome: "completed",
         columnId: doneCol,
         mergeCommit: sha("a"),
-        mergedAt: new Date("2026-12-16T17:31:48Z"),
+        mergedAt: new Date(`${day}T17:31:48Z`),
       });
       const [fix] = await c.db
         .insert(tickets)
@@ -994,11 +995,11 @@ describe("the main-CI watcher", () => {
           outcome: "completed",
           columnId: doneCol,
           mergeCommit: sha("b"),
-          mergedAt: new Date("2026-12-16T18:23:06Z"),
+          mergedAt: new Date(`${day}T18:23:06Z`),
         })
         .returning();
       // c.gh.compare is empty -> compareDetail throws 403.
-      c.gh.runs = [run(901, "failure", sha("a"), { createdAt: "2026-12-16T17:47:09Z", updatedAt: "2026-12-16T18:55:00Z" })];
+      c.gh.runs = [run(901, "failure", sha("a"), { createdAt: `${day}T17:47:09Z`, updatedAt: `${day}T18:55:00Z` })];
       c.gh.jobs[901] = [job("check", [["Run tests", "failure"]])];
 
       await c.service.run();
@@ -1008,7 +1009,7 @@ describe("the main-CI watcher", () => {
     });
 
     it("also suppresses an older commit's failure when the merged fix ticket is still watching after a quick green run cleared state.open", async () => {
-      ctx = await setup({ now: dec16Now });
+      ctx = await setup({ now: dayNow });
       const c = ctx;
       const watchCol = (await c.work.board(c.project.id)).columns[0]!.id;
       const [fix] = await c.db
@@ -1021,16 +1022,16 @@ describe("the main-CI watcher", () => {
           systemState: "watching",
           columnId: watchCol,
           mergeCommit: sha("b"),
-          mergedAt: new Date("2026-12-16T18:23:06Z"),
+          mergedAt: new Date(`${day}T18:23:06Z`),
         })
         .returning();
       c.gh.compare[`${sha("a")}...${sha("b")}`] = { status: "ahead", commits: [{ sha: sha("b"), message: "Merge fix", parents: [sha("a")] }], files: [] };
       c.gh.runs = [
-        run(911, "success", sha("b"), { createdAt: "2026-12-16T18:23:10Z", updatedAt: "2026-12-16T18:24:00Z" }),
-        run(910, null, sha("a"), { createdAt: "2026-12-16T17:47:09Z", updatedAt: "2026-12-16T18:24:00Z" }),
+        run(911, "success", sha("b"), { createdAt: `${day}T18:23:10Z`, updatedAt: `${day}T18:24:00Z` }),
+        run(910, null, sha("a"), { createdAt: `${day}T17:47:09Z`, updatedAt: `${day}T18:24:00Z` }),
       ];
       await c.service.run();
-      c.gh.runs[1] = run(910, "failure", sha("a"), { createdAt: "2026-12-16T17:47:09Z", updatedAt: "2026-12-16T18:55:00Z" });
+      c.gh.runs[1] = run(910, "failure", sha("a"), { createdAt: `${day}T17:47:09Z`, updatedAt: `${day}T18:55:00Z` });
       c.gh.jobs[910] = [job("check", [["Run tests", "failure"]])];
 
       await c.service.run();
@@ -1040,7 +1041,7 @@ describe("the main-CI watcher", () => {
     });
 
     it("suppresses an older commit's failure when a done ticket for that check (without its own mergeCommit) closed after the run and main has moved on (BOS-4335/BOS-4339 shape)", async () => {
-      ctx = await setup({ now: dec16Now });
+      ctx = await setup({ now: dayNow });
       const c = ctx;
       const doneCol = (await c.work.board(c.project.id)).columns.at(-1)!.id;
       // Another ticket (e.g. BOS-4303) merged onto main after sha("a").
@@ -1052,7 +1053,7 @@ describe("the main-CI watcher", () => {
         outcome: "completed",
         columnId: doneCol,
         mergeCommit: sha("b"),
-        mergedAt: new Date("2026-12-16T18:23:06Z"),
+        mergedAt: new Date(`${day}T18:23:06Z`),
       });
       // BOS-4335: closed as done without its own mergeCommit after sha("a")'s run started.
       const [closedWorker] = await c.db
@@ -1064,11 +1065,11 @@ describe("the main-CI watcher", () => {
           systemState: "done",
           outcome: "completed",
           columnId: doneCol,
-          stateChangedAt: new Date("2026-12-16T18:45:00Z"),
+          stateChangedAt: new Date(`${day}T18:45:00Z`),
         })
         .returning();
       c.gh.compare[`${sha("a")}...${sha("b")}`] = { status: "ahead", commits: [{ sha: sha("b"), message: "Merge fix", parents: [sha("a")] }], files: [] };
-      c.gh.runs = [run(920, "failure", sha("a"), { headTimestamp: "2026-12-16T17:31:48Z", createdAt: "2026-12-16T17:47:09Z", updatedAt: "2026-12-16T18:55:00Z" })];
+      c.gh.runs = [run(920, "failure", sha("a"), { headTimestamp: `${day}T17:31:48Z`, createdAt: `${day}T17:47:09Z`, updatedAt: `${day}T18:55:00Z` })];
       c.gh.jobs[920] = [job("check-worker-image", [["Tests inside worker image", "failure"]])];
 
       await c.service.run();
@@ -1079,7 +1080,7 @@ describe("the main-CI watcher", () => {
     });
 
     it("still opens a new ticket when the run is on the fix commit itself, on a newer commit after the fix, or the prior ticket was cancelled or for a different check", async () => {
-      ctx = await setup({ now: dec16Now });
+      ctx = await setup({ now: dayNow });
       const c = ctx;
       const doneCol = (await c.work.board(c.project.id)).columns.at(-1)!.id;
       await c.db.insert(tickets).values([
@@ -1091,7 +1092,7 @@ describe("the main-CI watcher", () => {
           outcome: "completed",
           columnId: doneCol,
           mergeCommit: sha("b"),
-          mergedAt: new Date("2026-12-16T18:23:06Z"),
+          mergedAt: new Date(`${day}T18:23:06Z`),
         },
         {
           companyId: c.company.id,
@@ -1101,13 +1102,13 @@ describe("the main-CI watcher", () => {
           outcome: "cancelled",
           columnId: doneCol,
           mergeCommit: sha("b"),
-          mergedAt: new Date("2026-12-16T18:23:06Z"),
+          mergedAt: new Date(`${day}T18:23:06Z`),
         },
       ]);
       c.gh.compare[`${sha("c")}...${sha("b")}`] = { status: "behind", commits: [], files: [] };
 
       // 1. Failing on the fix commit itself (sha("b")): fix didn't work -> must open a new ticket.
-      c.gh.runs = [run(930, "failure", sha("b"), { createdAt: "2026-12-16T18:23:10Z", updatedAt: "2026-12-16T18:30:00Z" })];
+      c.gh.runs = [run(930, "failure", sha("b"), { createdAt: `${day}T18:23:10Z`, updatedAt: `${day}T18:30:00Z` })];
       c.gh.jobs[930] = [job("check", [["Run tests", "failure"]])];
       await c.service.run();
       expect((await c.failingTickets()).filter((t) => t.title.endsWith("Run tests"))).toHaveLength(2);
@@ -1115,23 +1116,23 @@ describe("the main-CI watcher", () => {
       // 2. Cancelled fix ticket must not suppress an older commit's failure on Typecheck,
       // and a different check with no matching fixed ticket (Lint) still opens a ticket as today.
       c.gh.compare[`${sha("a")}...${sha("b")}`] = { status: "ahead", commits: [{ sha: sha("b"), message: "Merge", parents: [sha("a")] }], files: [] };
-      c.gh.runs.unshift(run(931, "failure", sha("a"), { createdAt: "2026-12-16T17:47:09Z", updatedAt: "2026-12-16T18:35:00Z" }));
+      c.gh.runs.unshift(run(931, "failure", sha("a"), { createdAt: `${day}T17:47:09Z`, updatedAt: `${day}T18:35:00Z` }));
       c.gh.jobs[931] = [job("check", [["Typecheck", "failure"], ["Lint", "failure"]])];
       await c.service.run();
       expect((await c.failingTickets()).filter((t) => t.title.endsWith("Typecheck"))).toHaveLength(2);
       expect((await c.failingTickets()).filter((t) => t.title === "Main's CI is failing: CI / check / Lint")).toHaveLength(1);
 
       // 3. After main goes green, a newer commit sha("c") after the fix sha("b") breaking Run tests must open a fresh ticket.
-      c.gh.runs.unshift(run(932, "success", sha("b"), { createdAt: "2026-12-16T18:40:00Z", updatedAt: "2026-12-16T18:45:00Z" }));
+      c.gh.runs.unshift(run(932, "success", sha("b"), { createdAt: `${day}T18:40:00Z`, updatedAt: `${day}T18:45:00Z` }));
       await c.service.run();
-      c.gh.runs.unshift(run(933, "failure", sha("c"), { createdAt: "2026-12-16T19:00:00Z", updatedAt: "2026-12-16T19:10:00Z" }));
+      c.gh.runs.unshift(run(933, "failure", sha("c"), { createdAt: `${day}T19:00:00Z`, updatedAt: `${day}T19:10:00Z` }));
       c.gh.jobs[933] = [job("check", [["Run tests", "failure"]])];
       await c.service.run();
       expect((await c.failingTickets()).filter((t) => t.title.endsWith("Run tests"))).toHaveLength(3);
     });
 
     it("still opens a new ticket when an unmerged done ticket exists but main has not moved past the failing commit, or the failing run started after the close", async () => {
-      ctx = await setup({ now: dec16Now });
+      ctx = await setup({ now: dayNow });
       const c = ctx;
       const doneCol = (await c.work.board(c.project.id)).columns.at(-1)!.id;
       await c.db.insert(tickets).values({
@@ -1141,21 +1142,21 @@ describe("the main-CI watcher", () => {
         systemState: "done",
         outcome: "completed",
         columnId: doneCol,
-        stateChangedAt: new Date("2026-12-16T18:45:00Z"),
+        stateChangedAt: new Date(`${day}T18:45:00Z`),
       });
       // Main is still at sha("a"): no newer commit on main.
       c.gh.branchHead = sha("a");
-      c.gh.runs = [run(940, "failure", sha("a"), { createdAt: "2026-12-16T17:47:09Z", updatedAt: "2026-12-16T18:55:00Z" })];
+      c.gh.runs = [run(940, "failure", sha("a"), { createdAt: `${day}T17:47:09Z`, updatedAt: `${day}T18:55:00Z` })];
       c.gh.jobs[940] = [job("check", [["Run tests", "failure"]])];
       await c.service.run();
       expect(await c.failingTickets()).toHaveLength(2);
 
       // Even if main moved on, a scheduled run started AFTER the done ticket closed must still open a ticket.
-      c.gh.runs.unshift(run(941, "success", sha("b"), { createdAt: "2026-12-16T18:56:00Z", updatedAt: "2026-12-16T18:57:00Z" }));
+      c.gh.runs.unshift(run(941, "success", sha("b"), { createdAt: `${day}T18:56:00Z`, updatedAt: `${day}T18:57:00Z` }));
       await c.service.run();
       c.gh.branchHead = sha("c");
       c.gh.compare[`${sha("a")}...${sha("c")}`] = { status: "ahead", commits: [{ sha: sha("c"), message: "Merge", parents: [sha("a")] }], files: [] };
-      c.gh.runs.unshift(run(942, "failure", sha("a"), { event: "schedule", headTimestamp: "2026-12-16T17:31:48Z", createdAt: "2026-12-16T19:00:00Z", updatedAt: "2026-12-16T19:10:00Z" }));
+      c.gh.runs.unshift(run(942, "failure", sha("a"), { event: "schedule", headTimestamp: `${day}T17:31:48Z`, createdAt: `${day}T19:00:00Z`, updatedAt: `${day}T19:10:00Z` }));
       c.gh.jobs[942] = [job("check", [["Run tests", "failure"]])];
       await c.service.run();
       expect(await c.failingTickets()).toHaveLength(3);
