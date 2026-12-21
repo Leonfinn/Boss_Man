@@ -927,7 +927,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // follow-up, so closing is the way to finish a ticket whose outcome can't be settled now (a receipt, an owner step).
       const carried = state === "done" && !sameState && (outcome ?? "completed") === "completed" && followUps?.length ? criteriaToCarry(withCriteria.criteria, reported, followUps.flatMap((f) => (f.criterion !== undefined ? [f.criterion] : []))) : [];
       const carriedTexts: Set<string> = new Set((carried ?? []).map(criterionText));
-      const missing = state === "review" ? missingVerdicts(withCriteria.criteria, note, "before") : state === "done" ? (holdAll ? missingVerdicts(withCriteria.criteria, reported).filter((m) => !carriedTexts.has(m)) : unreportedUntied(withCriteria.criteria, reported, tied).filter((m) => !carriedTexts.has(m))) : [];
+      const missing = state === "review" ? missingVerdicts(withCriteria.criteria, note, "before") : state === "done" && (outcome ?? "completed") === "completed" ? (holdAll ? missingVerdicts(withCriteria.criteria, reported).filter((m) => !carriedTexts.has(m)) : unreportedUntied(withCriteria.criteria, reported, tied).filter((m) => !carriedTexts.has(m))) : [];
       if (missing.length)
         return fail(
           state === "done"

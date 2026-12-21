@@ -1138,4 +1138,41 @@ describe("BOS-4460: finishMerged opens long-watch check tickets on merge (not at
     await ctx.finishMerged(await c.row(made.id!), "b".repeat(40), ["apps/server/src/app.ts"]);
     expect(await c.db.select().from(tickets).where(eq(tickets.checksTicketId, made.id!))).toHaveLength(1);
   });
+
+  it("a build ticket cancelled before merge never opens a check ticket", async () => {
+    const c = await setup();
+    const made = await c.create(c.co.ceo.id, { title: "Cancelled before merge", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, WATCH] });
+    expect(made.isError, made.text).toBe(false);
+    expect(await c.db.select().from(tickets).where(eq(tickets.checksTicketId, made.id!))).toEqual([]);
+    const cancelled = await c.setState(c.co.ceo.id, { ticketId: made.id!, state: "done", outcome: "cancelled", summary: "Superseded before build" });
+    expect(cancelled.isError, cancelled.text).toBe(false);
+    expect(await c.db.select().from(tickets).where(eq(tickets.checksTicketId, made.id!))).toEqual([]);
+    expect(await openLongWatchChecks(c.db, c.work, made.id!, { byAgentId: null, onMerge: true })).toEqual([]);
+  });
+
+  it("an existing open check ticket for an unmerged build is left as it is, opens no duplicate at merge, and still writes its result back", async () => {
+    const c = await setup();
+    const ctx = reviewContext(c.db, { work: c.work } as unknown as ReviewDeps);
+    const made = await c.create(c.co.ceo.id, { title: "Pre-existing check build", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, WATCH] });
+    expect(made.isError, made.text).toBe(false);
+    // Simulate an existing check ticket opened before BOS-4460 for an unmerged build.
+    const [legacy] = await c.db
+      .insert(tickets)
+      .values({ companyId: c.co.company.id, projectId: c.project.id, title: "Watch for legacy criterion 2", systemState: "backlog", assigneeAgentId: c.dev.id, noCode: true, checksTicketId: made.id!, checksCriterion: 2, acceptanceCriteria: [WATCH.text] })
+      .returning();
+    // Editing unrelated fields on the unmerged build leaves the existing check open and untouched.
+    const edited = await c.call(c.co.ceo.id, "update_ticket", { ticketId: made.id, body: "More context", reason: "tidy" });
+    expect(edited.isError, edited.text).toBe(false);
+    expect((await c.row(legacy!.id)).systemState).toBe("backlog");
+    // Merging opens no duplicate check ticket.
+    await c.db.update(tickets).set({ stateNote: "1 pass" }).where(eq(tickets.id, made.id!));
+    await ctx.finishMerged(await c.row(made.id!), "c".repeat(40), ["apps/server/src/app.ts"]);
+    const checks = await c.db.select().from(tickets).where(eq(tickets.checksTicketId, made.id!));
+    expect(checks.map((x) => x.id)).toEqual([legacy!.id]);
+    // Closing the existing check still writes its pass back on the build ticket's criterion 2.
+    await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, legacy!.id));
+    const reported = await c.setState(c.dev.id, { ticketId: legacy!.id, state: "done", summary: "1 pass: no main run cancelled in 3 days" });
+    expect(reported.isError, reported.text).toBe(false);
+    expect((await c.row(made.id!)).stateNote).toMatch(/reported: 2 pass/);
+  });
 });
