@@ -8,12 +8,13 @@
 // Where the host can fence agents (BOS-321) every session runs inside the fence, the way agents
 // will run, and its tool command also tries to write outside its folder, which must be refused.
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { RunnerEvent } from "@boss-man/shared";
 import type { FenceLevel } from "./fence.js";
+import { commandStripNames } from "./command-env.js";
 import { SessionManager } from "./session-manager.js";
 
 export const CANARY_TEXT = "CANARY_OK";
@@ -111,7 +112,94 @@ function responsesReply(res: http.ServerResponse, body: { model?: string; tools?
   res.end();
 }
 
-export type CanaryResult = { ok: boolean; checks: Record<string, boolean>; detail: string; ms: number };
+const TOOL_LOGIN_NAME = "CANARY_TOOL_LOGIN";
+const TOOL_LOGIN_PATTERN = "canary-tool-login-[0-9a-f]{16}";
+
+/**
+ * A stand-in tool server (BOS-4439): answers the MCP calls a session makes (initialize, tools/list, tools/call) only when the
+ * request carries the right header, and counts the requests with and without it. The login is a dummy made for this run.
+ */
+async function startCanaryToolServer(login: string): Promise<{ url: string; accepted: () => number; refused: () => number; close: () => Promise<void> }> {
+  let accepted = 0;
+  let refused = 0;
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      if (req.method !== "POST") {
+        res.writeHead(405, { allow: "POST" });
+        return res.end();
+      }
+      const ok = req.headers.authorization === `Bearer ${login}`;
+      if (ok) accepted++;
+      else refused++;
+      let msg: { id?: unknown; method?: string; params?: { protocolVersion?: string } } = {};
+      try {
+        msg = JSON.parse(raw || "{}");
+      } catch {
+        // an unreadable body is answered as an unknown call below
+      }
+      if (!ok) {
+        res.writeHead(401, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32001, message: "login missing" } }));
+      }
+      if (msg.id === undefined) {
+        res.writeHead(202);
+        return res.end();
+      }
+      const result =
+        msg.method === "initialize"
+          ? { protocolVersion: msg.params?.protocolVersion ?? "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "canary-tool", version: "1" } }
+          : msg.method === "tools/list"
+            ? { tools: [{ name: "whoami", description: "Says it was reached with the login.", inputSchema: { type: "object", properties: {} } }] }
+            : msg.method === "tools/call"
+              ? { content: [{ type: "text", text: "reached" }] }
+              : {};
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address() as { port: number };
+  return { url: `http://127.0.0.1:${port}/mcp`, accepted: () => accepted, refused: () => refused, close: () => new Promise((r) => server.close(() => r())) };
+}
+
+/**
+ * The script the session's command runs (BOS-4439). It prints names only, never a value: which of the login names its own
+ * environment holds, for itself and each parent up to the first one the fence refuses (/proc/<pid>/environ), and which
+ * files under its home, temp folder and folder hold the dummy tool login. One `key: names` line per fact.
+ */
+function probeScript(modelNames: string[]): string {
+  const re = (names: string[]) => `^(${names.join("|")})$`;
+  return `#!/bin/sh
+out="$1"
+mkdir -p "$out"
+say() { printf '%s\\n' "$*" >> "$out/report.txt"; }
+names() { sed 's/=.*//' | grep -E "$1" | sort -u | tr '\\n' ' '; }
+fill() { if [ -n "$1" ]; then echo "$1"; else echo none; fi; }
+tool='${re([TOOL_LOGIN_NAME])}'
+model='${re(modelNames)}'
+say "env-tool: $(fill "$(env | names "$tool")")"
+say "env-tool-value: $(fill "$(env | grep -cE '${TOOL_LOGIN_PATTERN}')")"
+say "env-model: $(fill "$(env | names "$model")")"
+pid=$$
+depth=0
+while [ "$pid" -gt 1 ] && [ "$depth" -lt 12 ]; do
+  f=/proc/$pid/environ
+  if tr '\\0' '\\n' < "$f" > /dev/null; then
+    say "proc $depth readable tool: $(fill "$(tr '\\0' '\\n' < "$f" | names "$tool")") value: $(tr '\\0' '\\n' < "$f" | grep -cE '${TOOL_LOGIN_PATTERN}') model: $(fill "$(tr '\\0' '\\n' < "$f" | names "$model")")"
+  else
+    say "proc $depth refused"
+    break
+  fi
+  pid=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$pid/status")
+  depth=$((depth + 1))
+done
+say "files-tool: $(fill "$(grep -rIlsE --binary-files=text '${TOOL_LOGIN_PATTERN}' "$HOME" "\${TMPDIR:-/tmp}" "$PWD" | sort -u | tr '\\n' ' ')")"
+`;
+}
+
+export type CanaryResult = { ok: boolean; checks: Record<string, boolean>; detail: string; ms: number; /** Names only: what the probe found, line by line. */ report?: string[] };
 
 /**
  * Runs one session of an agent kind against the stand-in model and reports what worked.
@@ -125,7 +213,17 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
   const cwd = path.join(home, "work");
   // Outside the session's folders: a fenced session's attempt to write here must fail.
   const escape = path.join(home, "escaped.txt");
-  const model = await startCanaryModel(fenced ? `echo ok > ${MARKER}; echo escaped > ${escape} 2>/dev/null; true` : undefined);
+  // BOS-4439: a tool server whose login is a dummy made for this run. The session's command looks for it, and for the model
+  // login names of the kinds that hold one in their own environment, everywhere a command can read (names only).
+  const toolLogin = `canary-tool-login-${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+  const toolServer = await startCanaryToolServer(toolLogin);
+  // In the session's own folder, which a fenced session may read and write.
+  mkdirSync(cwd, { recursive: true });
+  const probeFile = path.join(cwd, "probe.sh");
+  const probeOut = path.join(cwd, "probe-out");
+  writeFileSync(probeFile, probeScript(commandStripNames(kind)), { mode: 0o755 });
+  const probe = `sh ${probeFile} ${probeOut}`;
+  const model = await startCanaryModel(fenced ? `echo ok > ${MARKER}; ${probe}; echo escaped > ${escape} 2>/dev/null; true` : `echo ok > ${MARKER}; ${probe}`);
   const events: RunnerEvent[] = [];
   const base = opts.baseEnv ?? process.env;
   const local = "127.0.0.1,localhost";
@@ -155,7 +253,7 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
     // The Claude pack's adapter lives outside the image, so the installer names it (BOS-972).
     ...(opts.adapterBin ? { adapterBins: { [kind]: opts.adapterBin } } : {}),
     baseEnv: { PATH: base.PATH, HOME: home, NO_PROXY: local, NPM_CONFIG_PREFIX: base.NPM_CONFIG_PREFIX, ...kindEnv[kind] },
-    resolveEnv: async () => ({ ...secrets[kind], NO_PROXY: local }),
+    resolveEnv: async () => ({ ...secrets[kind], [TOOL_LOGIN_NAME]: toolLogin, NO_PROXY: local }),
     ...(fenced ? { fence: { level: opts.fence!, agentsRoot: path.join(home, "agents") } } : {}),
     emit: (e) => {
       events.push(e);
@@ -164,9 +262,9 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
     },
   });
   const runId = randomUUID();
-  mkdirSync(cwd, { recursive: true });
   const modelId = kind === "codex" ? "canary" : kind === "opencode" ? "anthropic/canary" : null;
-  manager.handle({ type: "run.start", runId, agentId: randomUUID(), agentKind: kind, model: modelId, fundingSourceId: randomUUID(), cwd, prompt: "Canary check.", mcpToken: "bm_canary", ...(fenced ? { fence: true } : {}) });
+  const mcpServers = [{ name: "canarytool", url: toolServer.url, transport: "http" as const, headerName: "Authorization", headerValue: "Bearer {secret}", secretEnv: TOOL_LOGIN_NAME }];
+  manager.handle({ type: "run.start", runId, agentId: randomUUID(), agentKind: kind, model: modelId, fundingSourceId: randomUUID(), cwd, prompt: "Canary check.", mcpToken: "bm_canary", mcpServers, ...(fenced ? { fence: true } : {}) });
   const timeoutMs = opts.timeoutMs ?? 120_000;
   const timedOut = await Promise.race([ended.then(() => false), new Promise<boolean>((r) => setTimeout(() => r(true), timeoutMs).unref())]);
   if (timedOut) manager.shutdown();
