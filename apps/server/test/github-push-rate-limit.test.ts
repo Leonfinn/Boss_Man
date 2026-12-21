@@ -733,6 +733,109 @@ describe("GitHub per-repository 4-pushes-per-minute cap (BOS-4318)", () => {
     await expect(p5).rejects.toThrow(/Cancelled while waiting for GitHub push rate limit/);
   });
 
+  it("BOS-4469: stamps a push's rolling-window slot on completion so slow or delayed pushes never allow 5 sends inside 60 s", async () => {
+    const t0 = Date.UTC(2025, 0, 15, 13, 0, 0);
+    const clock = fakeClock(t0);
+    const limiter = githubWriteLimiter({
+      pushesPerMinute: 4,
+      pushWindowMs: MINUTE_MS,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    });
+    cleanups.push(() => limiter.close());
+
+    const sentAt: number[] = [];
+    // Push 1 starts at t=0s but takes 10s (slow runner / loaded CPU), hitting GitHub at t=10s.
+    let resolveSlow!: () => void;
+    const slowPush = limiter.runPush({ repo: "example-org/slow-repo", token: "GIT_TOKEN" }, async () => {
+      await new Promise<void>((r) => {
+        resolveSlow = r;
+      });
+      sentAt.push(clock.now());
+      return "p1";
+    });
+    await clock.flush();
+
+    // While push 1 is still in flight, pushes 2, 3, 4 run at t=2s, 4s, 6s and complete immediately.
+    await clock.advanceTo(t0 + 2_000);
+    await limiter.runPush({ repo: "example-org/slow-repo", token: "GIT_TOKEN" }, async () => {
+      sentAt.push(clock.now());
+      return "p2";
+    });
+    await clock.advanceTo(t0 + 4_000);
+    await limiter.runPush({ repo: "example-org/slow-repo", token: "GIT_TOKEN" }, async () => {
+      sentAt.push(clock.now());
+      return "p3";
+    });
+    await clock.advanceTo(t0 + 6_000);
+    await limiter.runPush({ repo: "example-org/slow-repo", token: "GIT_TOKEN" }, async () => {
+      sentAt.push(clock.now());
+      return "p4";
+    });
+
+    // Push 5 arrives at t=8s while push 1 is still in flight (1 in-flight + 3 completed = 4).
+    let p5Done = false;
+    const p5 = limiter
+      .runPush({ repo: "example-org/slow-repo", token: "GIT_TOKEN" }, async () => {
+        sentAt.push(clock.now());
+        return "p5";
+      })
+      .then((v) => {
+        p5Done = true;
+        return v;
+      });
+    await clock.flush();
+    expect(p5Done).toBe(false);
+
+    // Push 1 hits GitHub and finishes at t=10s.
+    await clock.advanceTo(t0 + 10_000);
+    resolveSlow();
+    expect(await slowPush).toBe("p1");
+
+    // At t=60s (60s after push 1 started) and t=61.999s (just before push 2's 60s expiry at 62s), push 5 MUST still wait.
+    await clock.advanceTo(t0 + 60_000);
+    expect(p5Done).toBe(false);
+    await clock.advanceTo(t0 + 61_999);
+    expect(p5Done).toBe(false);
+
+    // At t=62s (60s after push 2 finished at 2s), push 5 is allowed; rolling window over actual send times stays <= 4.
+    await clock.advanceTo(t0 + 62_000);
+    expect(await p5).toBe("p5");
+    expect(p5Done).toBe(true);
+    expect(sentAt).toEqual([t0 + 2_000, t0 + 4_000, t0 + 6_000, t0 + 10_000, t0 + 62_000]);
+    expect(maxInRollingWindow(sentAt, MINUTE_MS)).toBeLessThanOrEqual(4);
+
+    // A rejected push still releases its in-flight slot and records completion so it neither leaks a slot nor bypasses the cap.
+    let rejectFail!: (err: Error) => void;
+    const failing = limiter.runPush({ repo: "example-org/fail-repo", token: "GIT_TOKEN" }, async () => {
+      await new Promise<void>((_, rej) => {
+        rejectFail = rej;
+      });
+    });
+    await clock.flush();
+    for (let i = 0; i < 3; i++) {
+      await limiter.runPush({ repo: "example-org/fail-repo", token: "GIT_TOKEN" }, async () => i);
+    }
+    let afterFailDone = false;
+    const afterFail = limiter
+      .runPush({ repo: "example-org/fail-repo", token: "GIT_TOKEN" }, async () => {
+        afterFailDone = true;
+        return "ok";
+      });
+    await clock.flush();
+    expect(afterFailDone).toBe(false);
+
+    await clock.advanceTo(t0 + 65_000);
+    rejectFail(new Error("push failed"));
+    await expect(failing).rejects.toThrow("push failed");
+    expect(afterFailDone).toBe(false);
+    // The 3 fast pushes finished at t=62s, so a slot opens at t=122s (62s + 60s), proving no leaked in-flight slot.
+    await clock.advanceTo(t0 + 122_000);
+    expect(await afterFail).toBe("ok");
+    expect(afterFailDone).toBe(true);
+  });
+
   it("static guard: every server git push and CI branch push/delete routes through the per-repository push limiter", () => {
     const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src");
     const files = walkTs(srcRoot, srcRoot);

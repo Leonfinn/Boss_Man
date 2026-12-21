@@ -1,6 +1,6 @@
 // BOS-1152: the runners follow "Checks at once" after a launcher restart, and a lower limit always says why.
 import { describe, expect, it } from "vitest";
-import { agentsAtOnce, budgetLine, checkLimitReconciler, limitReason, MEMORY_DEADBAND_BYTES, memoryLine, offWhy, runnerMemoryOverText, runnerOff } from "../src/services/check-limit.js";
+import { agentsAtOnce, budgetLine, checkLimitReconciler, isTransientStagingRun, limitReason, MEMORY_DEADBAND_BYTES, memoryLine, offWhy, runnerMemoryOverText, runnerOff, STAGING_TRANSIENT_CAP_MS } from "../src/services/check-limit.js";
 import type { LauncherChecks } from "../src/services/launcher.js";
 
 const GB = 1024 ** 3;
@@ -289,6 +289,41 @@ describe("checkLimitReconciler", () => {
   it("skips quietly when the launcher is off or too old", async () => {
     const rec = checkLimitReconciler({ slots: async () => 3, launch: { enabled: true, setChecks: async () => {}, checks: async () => null }, holdActive: async () => false, startDrain: async () => {} });
     expect(await rec.step()).toBe("off");
+  });
+
+  it("BOS-4484: defers runner drains and budget alerts while an on-demand staging deploy is actively running, then resumes once it finishes", async () => {
+    const calls: string[] = [];
+    let stagingActive = true;
+    const overBudget = { hostBytes: 39 * GB, reserveBytes: 6 * GB, otherLimitedBytes: 12 * GB, others: [], unlimited: [], budgetBytes: 18.75 * GB, needBytes: 23 * GB, runnersBytes: 18.75 * GB, actualRunnersBytes: 23 * GB, scaled: true, over: true };
+    const offRunner = [{ slug: "main", slots: 2, memoryBytes: 23 * GB, plannedBytes: 18.75 * GB, plannedSlots: 1 }];
+    const current = lc({ slots: 1, requested: 3, budget: overBudget, runners: offRunner });
+    const rec = checkLimitReconciler({
+      slots: async () => 3,
+      launch: { enabled: true, setChecks: async () => {}, checks: async () => current },
+      onBudget: async () => { calls.push("budget"); },
+      holdActive: async () => false,
+      startDrain: async () => { calls.push("drain"); },
+      stagingRunning: async () => stagingActive,
+    });
+    // While staging is running, neither onBudget nor startDrain fires.
+    expect(await rec.step()).toBe("waiting");
+    expect(calls).toEqual([]);
+    // Once staging finishes (or fails open past the failsafe cap), enforcement resumes immediately.
+    stagingActive = false;
+    expect(await rec.step()).toBe("draining");
+    expect(calls).toEqual(["budget", "drain"]);
+  });
+});
+
+describe("isTransientStagingRun (BOS-4484)", () => {
+  const now = Date.parse("2026-12-20T16:40:00Z");
+  it("is true only for a fresh running staging status and fails open when stale, finished or invalid", () => {
+    expect(isTransientStagingRun({ result: "running", started: "2026-12-20T16:38:00Z" }, now)).toBe(true);
+    expect(isTransientStagingRun({ result: "running", started: new Date(now - STAGING_TRANSIENT_CAP_MS).toISOString() }, now)).toBe(false);
+    expect(isTransientStagingRun({ result: "running", started: new Date(now + 5 * 60_000).toISOString() }, now)).toBe(false);
+    expect(isTransientStagingRun({ result: "deployed", started: "2026-12-20T16:38:00Z" }, now)).toBe(false);
+    expect(isTransientStagingRun({ result: "running", started: "not-a-date" }, now)).toBe(false);
+    expect(isTransientStagingRun(null, now)).toBe(false);
   });
 });
 
