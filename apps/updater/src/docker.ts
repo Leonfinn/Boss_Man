@@ -140,8 +140,9 @@ export type ContainerInfo = {
   Name?: string;
   Image?: string;
   Created?: string;
+  RestartCount?: number;
   Config: { Labels: Record<string, string> | null; Image?: string; Env?: string[] | null };
-  State: { Status?: string; Running?: boolean; ExitCode?: number; Health?: { Status?: string } };
+  State: { Status?: string; Running?: boolean; ExitCode?: number; OOMKilled?: boolean; StartedAt?: string; FinishedAt?: string; Health?: { Status?: string } };
   NetworkSettings?: { Networks?: Record<string, { Aliases?: string[] | null }> };
 };
 export type ImageInfo = { Id: string; Architecture?: string; RepoDigests?: string[] };
