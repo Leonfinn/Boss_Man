@@ -515,6 +515,12 @@ describe("check queue", () => {
       const [saved] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, j.id));
       expect(JSON.parse(saved!.stages!)).toEqual([{ name: "typecheck", seconds: 90 }, { name: "related tests", seconds: 120 }]);
       expect(saved!.ranFull).toBe(true);
+      // BOS-4296: a test step's file count and a skipped related-test step are saved with the step.
+      const k = (await s.req({ tree: "st2", kind: "pre_review", scope: "quick" })).job;
+      await s.q.claimNext(null);
+      await s.q.complete(k.id, { commit: k.commit, exitCode: 0, logTail: "", runnerId: null, stages: [{ name: "related tests (apps/server)", seconds: 0, files: 0, skipped: true }, { name: "tests near x", seconds: 80, files: 14 }], ranFull: false }, T(0));
+      const [counted] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, k.id));
+      expect(JSON.parse(counted!.stages!)).toEqual([{ name: "related tests (apps/server)", seconds: 0, files: 0, skipped: true }, { name: "tests near x", seconds: 80, files: 14 }]);
       await s.q.pruneLogs(new Date(T(0).getTime() + 13 * 86_400_000));
       expect((await s.db.select().from(checkJobs).where(eq(checkJobs.id, j.id)))[0]!.stages).not.toBeNull();
       await s.q.pruneLogs(new Date(T(0).getTime() + 15 * 86_400_000));

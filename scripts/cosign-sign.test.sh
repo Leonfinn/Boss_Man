@@ -4,6 +4,7 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 script="$here/cosign-sign.sh"
 wf="$here/../.github/workflows/publish.yml"
+release_wf="$here/../.github/workflows/release.yml"
 t="$(mktemp -d)"; trap 'rm -rf "$t"' EXIT
 fail() { echo "FAIL: $*"; exit 1; }
 
@@ -26,6 +27,8 @@ if (( count <= STUB_FAILS )); then
       echo 'main.go:74: error during command execution: signing [ghcr.io/example/boss-man-runner@sha256:0000]: signing digest: Post "https://rekor.sigstore.dev/api/v1/log/entries": POST https://rekor.sigstore.dev/api/v1/log/entries giving up after 4 attempt(s)' >&2 ;;
     503)
       echo 'Error: signing [ghcr.io/example/boss-man-runner@sha256:0000]: [POST /api/v1/log/entries][503] createLogEntryDefault' >&2 ;;
+    429)
+      echo 'Error: signing [ghcr.io/example/boss-man-runner@sha256:0000]: [POST /api/v1/log/entries][429] Too Many Requests' >&2 ;;
     timeout)
       echo 'Error: getting key from Fulcio: Post "https://fulcio.sigstore.dev/api/v2/signingCert": dial tcp: i/o timeout' >&2 ;;
     denied)
@@ -60,10 +63,14 @@ grep -q "Pushing signature to:" "$t/out" || fail "no success after retry: $(cat 
 grep -qF -- "sign --yes $REF" "$t/args" || fail "the command's args were not passed on: $(cat "$t/args")"
 grep -q "try 1/4" "$t/out" || fail "the retry is not reported: $(cat "$t/out")"
 
-# A Rekor/Fulcio 503 or network timeout is retried too.
+# A Rekor/Fulcio 503, 429 or network timeout is retried too.
 mkstub 1
 STUB_ERROR=503 run sign --yes "$REF" || fail "a 503 was not retried: $(cat "$t/out")"
 [ "$(wc -l <"$t/args")" -eq 2 ] || fail "expected 2 attempts on 503, got $(wc -l <"$t/args")"
+
+mkstub 1
+STUB_ERROR=429 run sign --yes "$REF" || fail "a 429 was not retried: $(cat "$t/out")"
+[ "$(wc -l <"$t/args")" -eq 2 ] || fail "expected 2 attempts on 429, got $(wc -l <"$t/args")"
 
 mkstub 1
 STUB_ERROR=timeout run sign-blob --yes --bundle release.json.sigstore.json release.json || fail "a Fulcio timeout on sign-blob was not retried: $(cat "$t/out")"
@@ -121,6 +128,15 @@ if grep -q 'cosign-sign\.sh' "$wf"; then
       if (!fetched["merge"] || !copied["merge", "cosign-sign.sh"]) exit 2
     }
   ' "$wf" || fail "publish.yml merge job must fetch and copy cosign-sign.sh from WORKFLOW_SHA"
+fi
+
+# BOS-4129: release.yml signs release.json and the install files through scripts/cosign-sign.sh (the release job checks
+# out main itself, so the helper is always present at scripts/cosign-sign.sh). Guarded for BOS-2300 pre-review CI, where
+# this branch's test runs against main's workflow file before BOS-4129 merges; once cosign-sign.sh is present in
+# release.yml, every sign-blob call must go through it and no bare `cosign sign-blob` (or `cosign sign`) may remain.
+if grep -q 'cosign-sign\.sh' "$release_wf"; then
+  grep -qF 'scripts/cosign-sign.sh sign-blob --yes' "$release_wf" || fail "release.yml does not sign blobs through scripts/cosign-sign.sh"
+  grep -qE '^[^#]*cosign sign(-blob)?([[:space:]]|$)' "$release_wf" && fail "release.yml still has a bare cosign sign/sign-blob without retries"
 fi
 
 echo "cosign-sign.test.sh: ok"
