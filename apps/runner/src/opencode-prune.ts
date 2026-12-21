@@ -120,7 +120,7 @@ interface BackupReport {
 }
 
 /** Start of every child job: its input from argv, its report (or the error that stopped it) as one JSON line on stdout. */
-const CHILD_PRELUDE = `
+export const CHILD_PRELUDE = `
 const workerData = JSON.parse(process.argv[1]);
 const parentPort = { postMessage: (m) => process.stdout.write(JSON.stringify(m) + "\\n") };
 process.on("uncaughtException", (err) => {
@@ -211,7 +211,7 @@ export class SqliteChildTimeout extends Error {}
  * timeoutMs, the process is killed (SIGKILL) at that point and this rejects with SqliteChildTimeout
  * only once it has exited, so its locks are gone by then. The child gets no runner settings.
  */
-function inChild<T>(source: string, data: Record<string, unknown>, timeoutMs?: number): Promise<T> {
+export function inChild<T>(source: string, data: Record<string, unknown>, timeoutMs?: number): Promise<T> {
   return new Promise((resolve, reject) => {
     const env: NodeJS.ProcessEnv = {};
     for (const k of ["TMPDIR", "SQLITE_TMPDIR"]) if (process.env[k]) env[k] = process.env[k];
@@ -313,7 +313,7 @@ const BACKUP_RETRY_MS = DAY;
  * folder from the agents' root down must be a real folder and the files real files: a link could
  * point the runner's SQLite (which writes the -wal and -shm files) at a file of the runner's.
  */
-function databaseFile(dataHome: string, agentsRoot: string | null | undefined): { file: string } | { refused: string } | null {
+export function databaseFile(dataHome: string, agentsRoot: string | null | undefined): { file: string } | { refused: string } | null {
   const file = path.join(dataHome, "opencode", "opencode.db");
   const st = lstatSync(file, { throwIfNoEntry: false });
   if (!st) return null;
