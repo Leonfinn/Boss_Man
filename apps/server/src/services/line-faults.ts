@@ -67,7 +67,7 @@ export async function openLineFaults(db: Db, companyId: string, at: Date = new D
         holder = { acts, ranAt: r?.at ? r.at.toISOString() : null };
       }
     }
-    out.push({ id: d.id, kind: ctx.fault?.kind ?? "", words: d.question, since: d.createdAt.toISOString(), ownerLevel: (d.context as { decisionsKind?: string }).decisionsKind === "alert:fault_owner", holder });
+    out.push({ id: d.id, kind: ctx.fault?.kind ?? "", words: d.question.replace(/\s*\(found \d+ times?\)\s*$/, ""), since: d.createdAt.toISOString(), ownerLevel: (d.context as { decisionsKind?: string }).decisionsKind === "alert:fault_owner", holder });
   }
   return out;
 }

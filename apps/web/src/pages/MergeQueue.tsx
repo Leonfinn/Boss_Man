@@ -85,7 +85,7 @@ function waited(minutes: number): string {
 
 /** BOS-1070: "Waiting for GitHub CI: images (arm64), check, 12 min so far." */
 export function ciWaitText(ci: { minutes: number; waiting: string[]; rides?: string; restarts?: CiRestart[]; seatMinutes?: number | null }): string {
-  const seat = ci.restarts?.length && ci.seatMinutes != null && ci.seatMinutes > ci.minutes ? ` (${ci.seatMinutes} min since it took its place in the merge line)` : "";
+  const seat = ci.restarts?.length && ci.seatMinutes != null && ci.seatMinutes > ci.minutes ? ` (${ci.seatMinutes} min since it took its place in the merge queue)` : "";
   // BOS-4239: a ticket stacked ahead in the merge queue pushes no copy of its own; it lands on the pass of the one behind it.
   if (ci.rides) return `Waiting for GitHub CI on ${ci.rides}'s run, which includes this change, ${Math.max(0, ci.minutes)} min so far${seat}. It merges only once that run passes.`;
   return `Waiting for GitHub CI${ci.waiting.length ? `: ${ci.waiting.join(", ")}` : ""}, ${Math.max(0, ci.minutes)} min so far${seat}. It merges only once CI passes.`;

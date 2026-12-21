@@ -1169,7 +1169,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             r = await round();
             await lineEvent(db, t, { event: "rerun", check: failedCheck, passed: r.status === "passed" ? true : r.status === "check_failed" ? false : null, ...(failedJob ? { failedJobId: failedJob } : {}) });
             if (r.status === "passed") a.flakyCheck = failedCheck;
-            if (r.status === "passed") await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: `The merge check \`${failedCheck}\` failed, then passed when run again on the same tree: a flaky failure. It is counted in the merge-line record. Nothing to do.` });
+            if (r.status === "passed") await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: `The merge check \`${failedCheck}\` failed, then passed when run again on the same tree: a flaky failure. It is counted in the merge queue record. Nothing to do.` });
           }
           if (r.status === "restack") {
             if (!(await restack(r.why))) return { status: "main_moved" };
@@ -1185,10 +1185,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             }
             if (ce && ce !== "ok") return ce;
             // Only CI stops a train round; never read "stopped" as a pass.
-            throw new Error("A merge-train check round was stopped, but GitHub CI gave no verdict.");
+            throw new Error("A merge queue check round was stopped, but GitHub CI gave no verdict.");
           }
           // The train passes no ciRefresh (BOS-1820): its members' bases are the train's, not main.
-          if (r.status === "refreshed") throw new Error("A merge-train check round was refreshed for a CI wait that the train doesn't run.");
+          if (r.status === "refreshed") throw new Error("A merge queue check round was refreshed for a CI wait that the merge queue doesn't run.");
           if (r.status !== "passed") return settle(r);
           {
             const stop = notMine() ? await goneOrCi() : null;

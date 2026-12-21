@@ -180,10 +180,14 @@ export function MergesStuckBanner({ stuck, slow, paused, brakeOff, companyId, pa
           <span className="merges-banner-sym" aria-hidden="true">!</span>
           <span className="merges-banner-text">
             <strong>Merges are stuck: {showStuck.title}</strong>
-            <span>
-              {sentence(showStuck.reason)}
-              {behind}
-            </span>
+            {showStuck.reason ? (
+              <span>
+                {sentence(showStuck.reason)}
+                {behind}
+              </span>
+            ) : behind ? (
+              <span>{behind.trim()}</span>
+            ) : null}
             <span>Fix: {sentence(showStuck.fix)}</span>
           </span>
           <span className="merges-banner-go">Open Merge queue</span>

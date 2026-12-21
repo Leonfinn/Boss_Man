@@ -39,6 +39,15 @@ describe("Checks in Settings", () => {
     expect(calls.find((c) => c.method === "PUT")!.body).toEqual({ slots: 2, train: false }); // the merge train switch (BOS-1366) is sent as shown: off
   });
 
+  it("the merge-order setting names the merge queue, not the old merge train tag (BOS-4118)", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json(view)));
+    render(<CheckQueueSetting />);
+    const label = (await screen.findByText(/Merge approved work in the order it was approved/)).closest("label")!;
+    expect(label.textContent).toContain("merge queue");
+    expect(label.textContent).not.toMatch(/merge train/i);
+    expect(label.textContent).not.toMatch(/merge line/i);
+  });
+
   it("BOS-1803: the background lane wait shows only when the server knows it, saves 0 to 1440 minutes, and refuses a blank", async () => {
     const calls: Array<{ method: string; body: unknown }> = [];
     const v = { ...view, laneAgeMinutes: 120, defaultLaneAgeMinutes: 120 };

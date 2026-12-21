@@ -120,7 +120,7 @@ describe("a real conflict on the sign-off card (BOS-1411)", () => {
     expect((card!.context as { conflictsBecause?: string }).conflictsBecause).toContain("If you sign now, it'll likely need signing again");
     // The brief the CEO gets carries the same line.
     const brief = await c.briefMarkdown();
-    expect(brief).toContain("Merge-line conflicts");
+    expect(brief).toContain("Merge queue conflicts");
     expect(brief).toContain("ahead in the merge queue");
     // Nothing was linked automatically: no dependency between the two tickets (the sign-off card itself is a
     // dependency on a decision, never on the ticket ahead).
@@ -162,7 +162,7 @@ describe("different parts of one file: no warning (BOS-1411)", () => {
     const [card] = await c.cards(mine.id, "open");
     expect(card!.question).not.toContain("Conflicts with");
     expect((card!.context as { conflictsBecause?: string }).conflictsBecause).toBeUndefined();
-    expect(await c.briefMarkdown()).not.toContain("Merge-line conflicts");
+    expect(await c.briefMarkdown()).not.toContain("Merge queue conflicts");
   });
 });
 

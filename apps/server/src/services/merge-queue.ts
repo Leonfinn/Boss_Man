@@ -465,7 +465,7 @@ export function carriedNoteText(note: string | null | undefined): string {
  */
 export function ciWaitLabel(ci: { minutes: number; waiting: string[]; rides?: string; workflowOnly?: boolean; checkEnd?: MergeCheckEnd; seatMinutes?: number | null }): string {
   const passed = ci.checkEnd === undefined ? "" : ` (${checkEndWords(ci.checkEnd)})`;
-  const seat = ci.seatMinutes === undefined || ci.seatMinutes === null || ci.seatMinutes <= ci.minutes ? "" : ` (${ci.seatMinutes} min since it took its place in the merge line)`;
+  const seat = ci.seatMinutes === undefined || ci.seatMinutes === null || ci.seatMinutes <= ci.minutes ? "" : ` (${ci.seatMinutes} min since it took its place in the merge queue)`;
   // BOS-4239: a ticket stacked ahead in the merge queue pushes no copy of its own; it lands on the pass of the one behind it.
   const on = ci.rides ? `on ${ci.rides}'s run, which includes this change` : "on its merge copy";
   return `waiting for GitHub CI ${on}${ci.waiting.length ? ` (${ci.waiting.join(", ")})` : ""}, ${waitedText(Math.max(0, ci.minutes))} so far${seat}${passed}${ci.workflowOnly ? " (workflow change: GitHub runs every job, usually longer)" : ""}`;

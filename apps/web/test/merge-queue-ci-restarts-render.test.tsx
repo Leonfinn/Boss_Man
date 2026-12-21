@@ -74,7 +74,7 @@ const waitingCi = {
   title: "A landing waiting only on GitHub CI",
   minutes: 6,
   state: "waiting_for_ci" as const,
-  label: "waiting for GitHub CI on its merge copy (CI), 6 min so far (31 min since it took its place in the merge line)",
+  label: "waiting for GitHub CI on its merge copy (CI), 6 min so far (31 min since it took its place in the merge queue)",
   stuck: false,
   next: "It merges by itself once GitHub CI passes.",
   actor: "system" as const,
@@ -82,8 +82,8 @@ const waitingCi = {
   risk: "low",
   urgent: false,
   failedCheck: false,
-  ci: { minutes: 6, waiting: ["CI"], seatMinutes: 31, restarts: [{ at: at(12, 26), reason: "the ticket ahead left the merge line" }] },
-  statusLine: { ...status("waiting for GitHub CI on its merge copy (CI), 6 min so far (31 min since it took its place in the merge line)"), ci: { minutes: 6, waiting: ["CI"], seatMinutes: 31, restarts: [{ at: at(12, 26), reason: "the ticket ahead left the merge line" }] } },
+  ci: { minutes: 6, waiting: ["CI"], seatMinutes: 31, restarts: [{ at: at(12, 26), reason: "the ticket ahead left the merge queue" }] },
+  statusLine: { ...status("waiting for GitHub CI on its merge copy (CI), 6 min so far (31 min since it took its place in the merge queue)"), ci: { minutes: 6, waiting: ["CI"], seatMinutes: 31, restarts: [{ at: at(12, 26), reason: "the ticket ahead left the merge queue" }] } },
 };
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
@@ -147,7 +147,7 @@ describe.skipIf(!browser)("merge queue GitHub CI restarts in a real browser (BOS
         expect(three.restarts).toBe("3");
         expect(three.attempt).toBe("Attempt 4 (3 restarts).");
         expect(three.latest).toContain("its GitHub run failed");
-        expect(three.text).toContain("(37 min since it took its place in the merge line)");
+        expect(three.text).toContain("(37 min since it took its place in the merge queue)");
         expect(three.foldText).toBe("+2 earlier restarts");
         expect(three.foldOpen).toBe(false);
         expect(three.inside).toBe(true);
@@ -166,7 +166,7 @@ describe.skipIf(!browser)("merge queue GitHub CI restarts in a real browser (BOS
         // A landing waiting only on CI shows the same figures through its status line.
         expect(waiting.restarts).toBe("1");
         expect(waiting.attempt).toBe("Attempt 2 (1 restart).");
-        expect(waiting.latest).toContain("the ticket ahead left the merge line");
+        expect(waiting.latest).toContain("the ticket ahead left the merge queue");
 
         for (const row of got) {
           expect(row.inside).toBe(true);

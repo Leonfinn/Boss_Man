@@ -844,6 +844,6 @@ describe("merge queue screen in server mode (BOS-597)", () => {
     const waiting = view.waiting.find((w) => w.ticketId === waitingId)!;
     expect(waiting.ci).toMatchObject(expected);
     expect(waiting.statusLine?.ci).toMatchObject(expected);
-    expect(waiting.label).toContain("35 min since it took its place in the merge line");
+    expect(waiting.label).toContain("35 min since it took its place in the merge queue");
   });
 });

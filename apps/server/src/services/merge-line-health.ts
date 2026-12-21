@@ -153,7 +153,11 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
   // fault covers yet (a deadline not reached).
   if (opts.faults?.length) {
     const f = opts.faults[0]!;
-    return { state: "stuck", cause: "fault", title: upFirst(f.words.split(/(?<=[.!?])\s/)[0] ?? f.words).slice(0, 200), reason: f.words, fix: faultFixText(f), others: opts.faults.length - 1, ownerLevel: f.ownerLevel };
+    const words = f.words.trim();
+    const split = /^([\s\S]+?[.!?])(?:\s+([\s\S]+))?$/.exec(words);
+    const title = upFirst(split?.[1] ?? words).slice(0, 200);
+    const reason = split?.[2]?.trim() ?? "";
+    return { state: "stuck", cause: "fault", title, reason, fix: faultFixText(f), others: opts.faults.length - 1, ownerLevel: f.ownerLevel };
   }
 
   const overLimit = running.filter((r) => r.overLimit);

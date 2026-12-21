@@ -12,7 +12,7 @@ import type { Ladder } from "../src/services/alert-ladder.js";
 import { readFileSync } from "node:fs";
 import { EXPECT_RULES, ledgerStatus, recordFaultPlan, stuckLedger } from "../src/services/stuck-ledger.js";
 import { mergeContext } from "../src/services/decision-context.js";
-import { faultFixText } from "../src/services/line-faults.js";
+import { faultFixText, openLineFaults } from "../src/services/line-faults.js";
 import { mergeJamService } from "../src/services/merge-jam.js";
 import { alertClearing, clearWhenOf } from "../src/services/alert-clearing.js";
 import { CHECK_FAILURE_KIND } from "../src/services/check-failure-key.js";
@@ -95,6 +95,11 @@ describe("no-landing: the 45-minute clock is a stored row (A2, criterion 2)", ()
     const cards = await ctx.faultCards("no-landing");
     expect(cards).toHaveLength(1);
     expect(cards[0]!.question).toContain("Nothing has merged in \"Site\"");
+    expect(cards[0]!.question).toContain("1 merge check is waiting or running in its queue");
+    expect(cards[0]!.question).not.toContain("server_status");
+    expect(cards[0]!.question).not.toContain("merge line");
+    expect(cards[0]!.question).not.toContain("merge train");
+    expect(cards[0]!.question).not.toContain("wait or run");
     expect((cards[0]!.context as { fault: { key: string } }).fault.key).toBe(`no-landing:${ctx.projectId}`);
     // The CEO fixes it (ordering is a choice), and it never reaches the owner by itself.
     expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("ceo");
@@ -103,6 +108,21 @@ describe("no-landing: the 45-minute clock is a stored row (A2, criterion 2)", ()
     ctx.advance(30);
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+  });
+
+  it("uses plural grammar for several waiting merge checks, in plain words", async () => {
+    const a = await ctx.ticket("First change");
+    const b = await ctx.ticket("Second change");
+    await ctx.job(a.id);
+    await ctx.job(b.id);
+    await ctx.built.ledger.pass();
+    ctx.advance(46);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards("no-landing");
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("2 merge checks are waiting or running in its queue");
+    expect(cards[0]!.question).not.toContain("server_status");
+    expect(cards[0]!.question).not.toContain("merge line");
   });
 
   it("a landing before minute 45 meets the deadline: no fault, and the next clock starts from the landing", async () => {
@@ -1508,7 +1528,8 @@ describe("the Merges are stuck banner reads the open fault (criterion 5)", () =>
     await withSeat.pass();
     const line = await lineOf();
     expect(line).toMatchObject({ state: "stuck", cause: "fault", others: 0 });
-    expect(String(line.reason)).toContain('"Seated change" has held a merge slot since 14:00 UTC');
+    expect(String(line.title)).toContain('"Seated change" has held a merge slot since 14:00 UTC');
+    expect(line.reason).toBe("");
     // The fixer rung: the infra engineer has it and has not started a run on it yet.
     expect(line.fix).toBe("Infra has it and has not started a run on it yet.");
     await ctx.db.insert((await import("../src/db/schema.js")).runs).values({ companyId: ctx.companyId, agentId: ctx.infra.id, ticketId: a.id, startedAt: new Date(clock.getTime() + 60_000) });
@@ -1543,6 +1564,20 @@ describe("the Merges are stuck banner reads the open fault (criterion 5)", () =>
     expect((await ledgerStatus(ctx.db, ctx.companyId, clock)).open[0]).toMatchObject({ actsNext: "the owner", planBy: null });
   });
 
+  it("drops a folded '(found N times)' suffix from the banner's fault words", async () => {
+    const a = await ctx.ticket("Waiting change");
+    await ctx.job(a.id);
+    await ctx.built.ledger.pass();
+    ctx.advance(46);
+    await ctx.built.ledger.pass();
+    const card = (await ctx.faultCards("no-landing"))[0]!;
+    await ctx.db.update(decisions).set({ question: `${card.question} (found 2 times)` }).where(eq(decisions.id, card.id));
+    const open = await openLineFaults(ctx.db, ctx.companyId, clock);
+    expect(open).toHaveLength(1);
+    expect(open[0]!.words).not.toContain("(found 2 times)");
+    expect(open[0]!.words).toContain("1 merge check is waiting or running in its queue");
+  });
+
   it("the fault comes ahead of the older causes", async () => {
     const a = await ctx.ticket("Waiting change");
     await ctx.job(a.id);
@@ -1552,7 +1587,13 @@ describe("the Merges are stuck banner reads the open fault (criterion 5)", () =>
     const first = await lineOf();
     expect(first).toMatchObject({ state: "stuck", cause: "fault" });
     expect(first.ownerLevel).toBe(false);
-    expect(String(first.reason)).toContain("Nothing has merged");
+    // BOS-4118: the banner headline is the fault's first sentence, the body is the rest (never the head repeated word for word).
+    expect(String(first.title)).toBe('Nothing has merged in "Site" since 14:00 UTC while 1 merge check is waiting or running in its queue (45 minutes).');
+    expect(String(first.reason)).toBe("Look at the merge queue before anything is moved.");
+    expect(String(first.title)).not.toContain("server_status");
+    expect(String(first.title)).not.toContain("merge line");
+    expect(String(first.title)).not.toContain("(found");
+    expect(String(first.reason)).not.toContain("(found");
   });
 
   it("the jam alert pages the owner for a stuck line a fault explains only when that fault may reach them; older causes alert as before", async () => {

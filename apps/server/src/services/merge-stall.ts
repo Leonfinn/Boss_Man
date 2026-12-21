@@ -161,11 +161,11 @@ export function mergeStallService(
     const held = f.heldAlone.map(heldText);
     if (cause === "empty_seat") {
       const blocking = f.heldAlone.filter((h) => h.holdsLine).map(heldText);
-      const why = blocking.length ? blocking.join("; ") : "no reason known: likely a fault, check server_status mergeTrain";
+      const why = blocking.length ? blocking.join("; ") : "no reason known: likely a fault, check the merge queue records";
       return `Merge queue stalled: a merge slot has been empty for ${ageWords(at - since)} while tickets wait (${facts}). Cause: ${why}.`;
     }
     if (cause === "thrash") {
-      return `Merge queue stalled: tickets in the merge queue have been restacking in a loop for ${ageWords(at - since)}, each going stale before its check could run (${facts}). Each now backs off up to ${Math.round(TRAIN_RESTACK_BACKOFF_MAX_MS / 60_000)} minutes between tries. Likely a fault in the queue's idea of main: check server_status mergeTrain and the merge-line records (restacked rows); turning the merge queue off in Settings → Server and runner → Limits and checks lands tickets one at a time meanwhile.`;
+      return `Merge queue stalled: tickets in the merge queue have been restacking in a loop for ${ageWords(at - since)}, each going stale before its check could run (${facts}). Each now backs off up to ${Math.round(TRAIN_RESTACK_BACKOFF_MAX_MS / 60_000)} minutes between tries. Likely a fault in the queue's idea of main: check the merge queue records (restacked rows); turning the merge queue off in Settings → Server and runner → Limits and checks lands tickets one at a time meanwhile.`;
     }
     const running = f.seated.length
       ? await db.select({ ticketId: checkJobs.ticketId, startedAt: checkJobs.startedAt }).from(checkJobs).where(and(inArray(checkJobs.ticketId, f.seated), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "running")))

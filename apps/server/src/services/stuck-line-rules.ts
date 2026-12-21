@@ -327,7 +327,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       const lastPass = last ? Math.max(last.endedAt.getTime(), last.ci?.at.getTime() ?? 0) : row.startedAt.getTime();
       // The clock started later than the pass when it waited behind a check ahead: say when that check ended.
       const ahead = row.startedAt.getTime() > lastPass ? `, the merge check ahead of it ended at ${hhmm(row.startedAt)}` : "";
-      return `${await ticketTitle(db, row.subject)} ${passed}${ahead}, and has not landed (a passed merge slot should land within ${PASSED_NOT_LANDED_MIN} minutes). Look at the merge queue and server_status mergeTrain before anything is moved.`;
+      return `${await ticketTitle(db, row.subject)} ${passed}${ahead}, and has not landed (a passed merge slot should land within ${PASSED_NOT_LANDED_MIN} minutes). Look at the merge queue before anything is moved.`;
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
     ticketOf: async (_db, row) => row.subject,
@@ -406,7 +406,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     async knownCause(db, row, { now }) {
       if (str(refOf(row).ciTicketId)) return null;
       const waits = await ciWaitsOf(db, now, noLandingProject(row));
-      return waits.length ? { cause: `${waits.length} seat${waits.length === 1 ? " waits" : "s wait"} on GitHub CI`, until: new Date(now.getTime() + CI_RECHECK_MIN * 60_000) } : null;
+      return waits.length ? { cause: `${waits.length} merge slot${waits.length === 1 ? " waits" : "s wait"} on GitHub CI`, until: new Date(now.getTime() + CI_RECHECK_MIN * 60_000) } : null;
     },
     fixer: async () => null,
     blocksOwner: async (_db, row, _now, ctx) => (ctx?.ownerHeld ? ctx.ownerHeld(row.companyId, noLandingProject(row)) : false),
@@ -421,10 +421,10 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
         const from = Date.parse(str(ref.ciFrom) ?? "");
         const minutes = Number.isFinite(from) ? Math.max(CI_WAIT_OVER_MIN, Math.round(((now ?? row.dueAt).getTime() - from) / 60_000)) : CI_WAIT_OVER_MIN;
         const who = t ? (ticketRef(t.prefix, t.number) ?? `"${t.title}"`) : "a ticket";
-        return `Waiting on GitHub CI for ${minutes} minutes on ${who} in ${p ? `"${p.name}"` : "a project"}, past the ${CI_WAIT_OVER_MIN} minutes a CI wait should end within. Look at that merge copy's GitHub run and server_status mergeTrain before anything is moved.`;
+        return `Waiting on GitHub CI for ${minutes} minutes on ${who} in ${p ? `"${p.name}"` : "a project"}, past the ${CI_WAIT_OVER_MIN} minutes a CI wait should end within. Look at that merge copy's GitHub run and the merge queue before anything is moved.`;
       }
       const waiting = typeof ref.waiting === "number" ? ref.waiting : null;
-      return `Nothing has merged in ${p ? `"${p.name}"` : "a project"} since ${hhmm(row.startedAt)} while ${waiting ? `${waiting} merge check${waiting === 1 ? "" : "s"} wait or run in its queue` : "tickets wait in its queue"} (${NO_LANDING_MIN} minutes). Look at server_status mergeTrain and the merge queue before anything is moved.`;
+      return `Nothing has merged in ${p ? `"${p.name}"` : "a project"} since ${hhmm(row.startedAt)} while ${waiting ? `${waiting} merge check${waiting === 1 ? " is" : "s are"} waiting or running in its queue` : "tickets are waiting in its queue"} (${NO_LANDING_MIN} minutes). Look at the merge queue before anything is moved.`;
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
     ticketOf: async (_db, row) => str(refOf(row).ciTicketId) ?? null,
