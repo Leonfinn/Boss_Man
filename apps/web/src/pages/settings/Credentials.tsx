@@ -47,7 +47,7 @@ function GrantAgents({ grant, agents, busy, onSave }: { grant: Grant; agents: Ag
         </fieldset>
         <SaveButton dirty={[...picked].sort().join() !== [...grant.agentIds].sort().join()} saved={false} busy={busy} onClick={() => onSave(picked)} ariaLabel={`Save agents for ${grant.envName}`} />
       </details>
-      <p className="muted" style={{ fontSize: 13, margin: "4px 0 0" }} data-testid={`grant-access-line-${grant.envName}`}>
+      <p className="muted" style={{ fontSize: 13, margin: "4px 0 0", maxWidth: 190 }} data-testid={`grant-access-line-${grant.envName}`}>
         {KEY_ACCESS_LINE}
       </p>
     </div>
