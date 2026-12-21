@@ -1,0 +1,83 @@
+{
+  "/api/funding-sources": [
+    { "id": "fs-google", "name": "Google AI Pro", "kind": "subscription", "provider": "google", "monthlyGrantMicros": null, "signinState": "signed_in", "signinCheckedAt": "2026-12-10T18:40:00Z" },
+    { "id": "fs-claude", "name": "Claude Max 1", "kind": "subscription", "provider": "anthropic", "monthlyGrantMicros": null, "quotaHoldAt": 0.95, "quotaOverage": "pause", "fallbackRank": 1 }
+  ],
+  "/api/funding-sources/fs-google/status": {
+    "source": { "id": "fs-google", "name": "Google AI Pro", "kind": "subscription", "provider": "google", "monthlyGrantMicros": null, "signinState": "signed_in", "signinCheckedAt": "2026-12-10T18:40:00Z" },
+    "credit": null,
+    "quota": [{ "window": "seven_day", "utilization": 0.42, "resetsAt": "2026-12-15T13:00:00.000Z", "status": null, "overageInUse": false, "observedAt": "2026-12-11T09:00:00.000Z" }],
+    "windowsSeen": ["seven_day"],
+    "forecasts": { "seven_day": { "utilization": 0.42, "resetsAt": "2026-12-15T13:00:00.000Z", "perHour": 0.1, "runsOutPerHour": 0.1, "runsOutAt": null, "beforeReset": false } },
+    "daily": [
+      { "day": "2026-12-06", "runs": 22, "tokens": { "total": 120000, "input": 4000, "output": 3000, "cacheRead": 110000, "cacheWrite": 3000 }, "inputTokens": 4000, "outputTokens": 3000, "costMicros": 0 },
+      { "day": "2026-12-07", "runs": 40, "tokens": { "total": 210000, "input": 6000, "output": 5000, "cacheRead": 195000, "cacheWrite": 4000 }, "inputTokens": 6000, "outputTokens": 5000, "costMicros": 0 },
+      { "day": "2026-12-08", "runs": 12, "tokens": { "total": 60000, "input": 2000, "output": 1000, "cacheRead": 56000, "cacheWrite": 1000 }, "inputTokens": 2000, "outputTokens": 1000, "costMicros": 0 },
+      { "day": "2026-12-09", "runs": 30, "tokens": { "total": 150000, "input": 5000, "output": 3000, "cacheRead": 139000, "cacheWrite": 3000 }, "inputTokens": 5000, "outputTokens": 3000, "costMicros": 0 },
+      { "day": "2026-12-10", "runs": 26, "tokens": { "total": 130000, "input": 4000, "output": 2000, "cacheRead": 121000, "cacheWrite": 3000 }, "inputTokens": 4000, "outputTokens": 2000, "costMicros": 0 },
+      { "day": "2026-12-11", "runs": 36, "tokens": { "total": 185000, "input": 6000, "output": 4000, "cacheRead": 172000, "cacheWrite": 3000 }, "inputTokens": 6000, "outputTokens": 4000, "costMicros": 0 }
+    ],
+    "timeZone": "UTC",
+    "notRecorded": { "runs": 2, "tokens": { "total": 3000, "input": 1000, "output": 500, "cacheRead": 1500, "cacheWrite": 0 } },
+    "byCompany": [
+      { "companyId": "c1", "name": "Boss Man Co", "runs": 160, "tokens": { "total": 850000, "input": 26000, "output": 18000, "cacheRead": 790000, "cacheWrite": 16000 }, "costMicros": 0 },
+      { "companyId": "c2", "name": "Holiday Co", "runs": 6, "tokens": { "total": 5000, "input": 800, "output": 200, "cacheRead": 3900, "cacheWrite": 100 }, "costMicros": 0 }
+    ],
+    "whoUsedIt": {
+      "days": 7,
+      "totalTokens": { "total": 855000, "input": 26800, "output": 18200, "cacheRead": 793900, "cacheWrite": 16100 },
+      "totalMicros": 0,
+      "agents": [
+        { "id": "a1", "name": "Zippy - Developer", "tokens": { "total": 600000, "input": 19000, "output": 13000, "cacheRead": 555000, "cacheWrite": 13000 }, "costMicros": 0, "share": 0.7, "engagement": false },
+        { "id": "a2", "name": "Rex - Code Reviewer", "tokens": { "total": 200000, "input": 6000, "output": 4000, "cacheRead": 187000, "cacheWrite": 3000 }, "costMicros": 0, "share": 0.23, "engagement": false }
+      ],
+      "agentsOthers": { "tokens": { "total": 55000, "input": 1800, "output": 1200, "cacheRead": 51000, "cacheWrite": 1000 }, "costMicros": 0, "share": 0.07, "count": 3 },
+      "projects": [
+        { "id": "p1", "name": "Development", "company": "Boss Man Co", "tokens": { "total": 800000, "input": 25000, "output": 17000, "cacheRead": 742000, "cacheWrite": 16000 }, "costMicros": 0, "share": 0.93, "engagement": false }
+      ]
+    },
+    "weeks": [],
+    "totalSpentMicros": 0,
+    "coverage": "boss_man_runs_only"
+  },
+  "/api/funding-sources/fs-claude/status": {
+    "source": { "id": "fs-claude", "name": "Claude Max 1", "kind": "subscription", "provider": "anthropic", "monthlyGrantMicros": null, "quotaHoldAt": 0.95, "quotaOverage": "pause", "fallbackRank": 1 },
+    "credit": null,
+    "quota": [
+      { "window": "five_hour", "utilization": 0.5, "resetsAt": "2026-12-11T20:00:00.000Z", "status": null, "overageInUse": false, "observedAt": "2026-12-11T09:30:00.000Z" },
+      { "window": "seven_day", "utilization": 0.55, "resetsAt": "2026-12-15T13:00:00.000Z", "status": null, "overageInUse": false, "observedAt": "2026-12-11T09:30:00.000Z" }
+    ],
+    "windowsSeen": ["five_hour", "seven_day"],
+    "forecasts": {
+      "five_hour": { "utilization": 0.5, "resetsAt": "2026-12-11T20:00:00.000Z", "perHour": 0.1, "runsOutPerHour": 0.1, "runsOutAt": null, "beforeReset": false },
+      "seven_day": { "utilization": 0.55, "resetsAt": "2026-12-15T13:00:00.000Z", "perHour": 0.1, "runsOutPerHour": 0.1, "runsOutAt": null, "beforeReset": false }
+    },
+    "daily": [
+      { "day": "2026-12-06", "runs": 18, "tokens": { "total": 90000, "input": 3000, "output": 2000, "cacheRead": 83000, "cacheWrite": 2000 }, "inputTokens": 3000, "outputTokens": 2000, "costMicros": 0 },
+      { "day": "2026-12-07", "runs": 30, "tokens": { "total": 160000, "input": 5000, "output": 3000, "cacheRead": 149000, "cacheWrite": 3000 }, "inputTokens": 5000, "outputTokens": 3000, "costMicros": 0 },
+      { "day": "2026-12-08", "runs": 10, "tokens": { "total": 50000, "input": 2000, "output": 1000, "cacheRead": 46000, "cacheWrite": 1000 }, "inputTokens": 2000, "outputTokens": 1000, "costMicros": 0 },
+      { "day": "2026-12-09", "runs": 24, "tokens": { "total": 110000, "input": 4000, "output": 2000, "cacheRead": 101000, "cacheWrite": 3000 }, "inputTokens": 4000, "outputTokens": 2000, "costMicros": 0 },
+      { "day": "2026-12-10", "runs": 20, "tokens": { "total": 95000, "input": 3000, "output": 2000, "cacheRead": 88000, "cacheWrite": 2000 }, "inputTokens": 3000, "outputTokens": 2000, "costMicros": 0 },
+      { "day": "2026-12-11", "runs": 28, "tokens": { "total": 140000, "input": 5000, "output": 3000, "cacheRead": 129000, "cacheWrite": 3000 }, "inputTokens": 5000, "outputTokens": 3000, "costMicros": 0 }
+    ],
+    "timeZone": "UTC",
+    "byCompany": [
+      { "companyId": "c1", "name": "Boss Man Co", "runs": 130, "tokens": { "total": 645000, "input": 22000, "output": 13000, "cacheRead": 596000, "cacheWrite": 14000 }, "costMicros": 0 }
+    ],
+    "whoUsedIt": {
+      "days": 7,
+      "totalTokens": { "total": 645000, "input": 22000, "output": 13000, "cacheRead": 596000, "cacheWrite": 14000 },
+      "totalMicros": 0,
+      "agents": [
+        { "id": "a1", "name": "Zippy - Developer", "tokens": { "total": 500000, "input": 17000, "output": 10000, "cacheRead": 462000, "cacheWrite": 11000 }, "costMicros": 0, "share": 0.78, "engagement": false },
+        { "id": "a2", "name": "Rex - Code Reviewer", "tokens": { "total": 145000, "input": 5000, "output": 3000, "cacheRead": 134000, "cacheWrite": 3000 }, "costMicros": 0, "share": 0.22, "engagement": false }
+      ],
+      "projects": [
+        { "id": "p1", "name": "Development", "company": "Boss Man Co", "tokens": { "total": 645000, "input": 22000, "output": 13000, "cacheRead": 596000, "cacheWrite": 14000 }, "costMicros": 0, "share": 1, "engagement": false }
+      ]
+    },
+    "weeks": [],
+    "totalSpentMicros": 0,
+    "coverage": "boss_man_runs_only"
+  }
+}
