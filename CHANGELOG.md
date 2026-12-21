@@ -134,6 +134,11 @@ Remember to put an empty line after any line you add outside this comment, so th
 - Backups: the backup commands in the guides now write database dumps that only their owner can read. If you installed from source, the host deployer also tightens older dumps and OpenCode data backups that other users on the machine could read, on its next run.
 - Ready-made images install guide: it now says plainly that backups sit on the same disk as your data, so copying them off the machine is up to you for now. Its restore steps have been tried on a real machine.
 - Approving: when the reviewers approved different versions of a task's work, Boss Man no longer raises a sign-off card that could not go through. It sends the task back for a fresh review round and says why on the task.
+- Updates: while an update waits for running checks to finish, the "Waiting for update" banner and the **Updates** box now count and name the same checks the update is waiting for, including checks on a separate check worker. Before, they could show a lower number than the update was really waiting for.
+- Plans: a task's **Approved plan** is now always the plan its planner wrote. Before, a note written while answering the plan card could replace it. Anyone answering a plan card is no longer asked to write a plan of their own. On update, older tasks where this happened get their planner's plan back where the plan card still holds it.
+- Ready-made images install: after the updater updates itself, it checks its own network connection. If the connection did not come back straight away, it reconnects by itself within 5 minutes. A notice says no action is needed, and it clears once the updater has reconnected.
+- Agents that use OpenCode: their runs no longer fail at the start while old sessions are being cleared out. Each agent's old sessions are now cleared only while that agent is not running. This takes effect after you update the runners.
+- Agents at work are no longer stopped as stuck while their latest messages are still waiting to be processed by Boss Man, so fewer working runs are cut off.
 
 ## 20 December 2026
 
