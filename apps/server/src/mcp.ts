@@ -87,7 +87,7 @@ import { buildPaServer } from "./mcp-pa.js";
 import { registerRetro, registerWatchdog } from "./mcp-watchdog.js";
 import { traceCalls } from "./mcp-trace.js";
 import { guardSecrets } from "./mcp-secret-guard.js";
-import { offerByAudience, PROFILE_TOOLS, TOOL_AUDIENCE, type ToolCaller } from "./mcp-audience.js";
+import { offerByAudience, PROFILE_TOOLS, TOOL_AUDIENCE, toolRefusal, type ToolCaller } from "./mcp-audience.js";
 import { registerBoard, registerListMyWork, registerNotes, registerRequestNote, registerRoadmap } from "./mcp-board.js";
 import { registerDecisionTools } from "./mcp-decisions.js";
 import { registerMergeLineExport } from "./mcp-merge-line.js";
@@ -1000,7 +1000,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       if (input.action === "cost") {
         // BOS-3313: the per-turn cost data was readable only through the owner-only route, so neither the CEO nor
         // its Data & Analytics agent could show it. Same read, same readers as history, and the run must be ours.
-        if (me?.role !== "ceo" && me?.template !== "data-analytics") return fail("Only your company's CEO or its Data & Analytics agent can read a run's cost records.");
+        if (me?.role !== "ceo" && me?.template !== "data-analytics") return fail(toolRefusal("runs", null, input)!);
         if (!input.runId) return fail("Give the runId.");
         try {
           const data = await runs.costEvents(input.runId);
@@ -1012,7 +1012,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         }
       }
       if (input.action === "history" || input.action === "wakes") {
-        if (me?.role !== "ceo" && me?.template !== "data-analytics") return fail("Only your company's CEO or its Data & Analytics agent can read finished runs.");
+        if (me?.role !== "ceo" && me?.template !== "data-analytics") return fail(toolRefusal("runs", null, input)!);
         const to = input.to ? new Date(input.to) : new Date();
         const from = input.from ? new Date(input.from) : new Date(to.getTime() - 7 * 86_400_000);
         if (Number.isNaN(to.getTime()) || Number.isNaN(from.getTime())) return fail("from and to must be dates, such as 2026-11-01 or 2026-11-01T00:00:00Z.");
@@ -1048,7 +1048,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
           return { ...r, costMicros: costOf.get(r.id) ?? 0, ticket: number == null ? null : t.ref, origin: number == null ? origin : null, seconds: r.endedAt ? Math.round((r.endedAt.getTime() - r.startedAt.getTime()) / 1000) : null };
         })));
       }
-      if (me?.role !== "ceo") return fail("Only your company's CEO can steer runs.");
+      if (me?.role !== "ceo") return fail(toolRefusal("runs", null, input)!);
       try {
         if (input.action === "list") return text(JSON.stringify(await runs.active(scope.companyId)));
         if (!input.runId) return fail("Give the runId.");
@@ -2041,7 +2041,7 @@ export async function mcpRoutes(app: FastifyInstance, db: Db, services: Services
     const retroAgent = !!scope.agentId && run?.purpose !== "chat" && me?.duty !== "assistant" && (await services.retro.isRetroAgent(scope.companyId, scope.agentId));
     // The server view is the CEO's alone (BOS-224). In chat, only the CEO also gets its run tools:
     // another agent's chat stays board-only, so it can't outgrow its run's restrictions (BOS-58).
-    const ceo = me?.role === "ceo";
+    const ceo = who?.role === "ceo";
     const server =
       me?.duty === "assistant"
         ? buildPaServer(db, services, scope, { registerSharedTools, registerViewImage, registerBoard, registerListMyWork })

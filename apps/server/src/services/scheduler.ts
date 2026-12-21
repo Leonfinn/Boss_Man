@@ -918,7 +918,7 @@ export function schedulerService(
     const notes = agent.role === "ceo" ? await ceoNotesLines(db, agent.companyId, agent.id) : [];
     // The built-in rules sit in the trusted prompt, ahead of the brief whose standing rules add to them (BOS-754).
     // The starter rules (BOS-3259) are built in the same way: every company's generic ones, and the code rules when its purpose turns them on.
-    const lines = [`You are ${me.who}, working through Boss Man.`, ...me.instructions, ...notes, "", ...builtInRulesFor(togglesOf((await readPurpose(db, agent.companyId))?.toggles)), "", await buildBrief(db, { companyId: agent.companyId, agentId: agent.id, role: agent.role, since: agent.briefSeenAt, now: briefAt })];
+    const lines = [`You are ${me.who}, working through Boss Man.`, ...me.instructions, ...notes, "", ...builtInRulesFor(togglesOf((await readPurpose(db, agent.companyId))?.toggles), profile.reportsBackAs === "reviewer"), "", await buildBrief(db, { companyId: agent.companyId, agentId: agent.id, role: agent.role, since: agent.briefSeenAt, now: briefAt })];
     const toolServers = await toolServersFor(agent);
     if (toolServers.length)
       lines.push(
@@ -960,7 +960,7 @@ export function schedulerService(
         lines.push(
           "",
           "Keep working notes in the ticket's state note or the wiki, never as loose files in the repo.",
-          "Keep proofs and check logs (a recording, a screenshot, a long test output, a check log) in $BOSSMAN_SCRATCH, this ticket's folder on the runner's kept disk: it survives runner restarts, where /tmp is wiped. scripts/check-quick.sh and scripts/check-all.sh write their logs there by themselves when it is set. If it isn't set on this run, /tmp is all you have; say where you put the proof in your state note. Never commit proofs or logs to the repo.",
+          `Keep proofs and check logs (a recording, a screenshot, a long test output, a check log) in $BOSSMAN_SCRATCH, this ticket's folder on the runner's kept disk: it survives runner restarts, where /tmp is wiped.${profile.runsChecks ? " scripts/check-quick.sh and scripts/check-all.sh write their logs there by themselves when it is set." : ""} If it isn't set on this run, /tmp is all you have; say where you put the proof in your state note. Never commit proofs or logs to the repo.`,
         );
         // BOS-3713: a reviewer doesn't commit to the ticket's branch: its folder is a copy, and its work is the verdict.
         if (t.repoUrl) {

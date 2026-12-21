@@ -15,10 +15,27 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 export type ToolCaller = { role: string; template: string | null } | null;
 
 /** Who may use a tool: any caller whose role is listed, or whose template is listed. `refusal` is what everyone else is told. */
-export type Audience = { roles: readonly string[]; templates?: readonly string[]; refusal: string };
+export type Audience = {
+  roles: readonly string[];
+  templates?: readonly string[];
+  refusal: string;
+  /** A tool whose refusal depends on the action asked for (runs, security_alert) words it here; `refusal` is the fallback. */
+  refusalFor?: (input: { action?: unknown }) => string | undefined;
+  /**
+   * The table only leaves the tool out of the list; a direct call still reaches the handler, which gives this same refusal in its
+   * own order (assign_ticket: a tree-stopped run is told "outside the tree" first, which tests and agents rely on).
+   */
+  listOnly?: true;
+};
 
 const CEO = ["ceo"] as const;
 const CEO_OR_MANAGER = ["ceo", "manager"] as const;
+
+const RUNS_STEER = "Only your company's CEO can steer runs.";
+const RUNS_HISTORY = "Only your company's CEO or its Data & Analytics agent can read finished runs.";
+const RUNS_COST = "Only your company's CEO or its Data & Analytics agent can read a run's cost records.";
+const ALERT_READ = "Only the security reviewer and the CEO can read GitHub security alerts.";
+const ALERT_CLOSE = "Only the security reviewer and the CEO can close GitHub security alerts.";
 
 /** Every tool that is refused, for every action, to the callers not named. A tool not listed here is offered to all. */
 export const TOOL_AUDIENCE: Readonly<Record<string, Audience>> = {
@@ -39,6 +56,16 @@ export const TOOL_AUDIENCE: Readonly<Record<string, Audience>> = {
   notes: { roles: CEO, refusal: "Notes are only for your company's CEO for now. To suggest one, use request_note." },
   set_ticket_risk: { roles: CEO_OR_MANAGER, refusal: "Only your company's CEO or a manager can rate a ticket's risk." },
   roadmap: { roles: CEO_OR_MANAGER, templates: ["product-manager"], refusal: "Only your company's CEO, a manager or a product manager can change the roadmap." },
+  assign_ticket: { roles: CEO_OR_MANAGER, refusal: "Only your company's CEO or a manager can assign tickets to colleagues.", listOnly: true },
+  // Every action of runs is refused to anyone but the CEO and the Data & Analytics agent; which words depend on the action (the handler's own checks for the Data & Analytics agent stay).
+  runs: {
+    roles: CEO,
+    templates: ["data-analytics"],
+    refusal: RUNS_STEER,
+    refusalFor: ({ action }) => (action === "history" || action === "wakes" ? RUNS_HISTORY : action === "cost" ? RUNS_COST : RUNS_STEER),
+  },
+  security_alert: { roles: CEO, templates: ["security-reviewer"], refusal: ALERT_READ, refusalFor: ({ action }) => (action === "close" ? ALERT_CLOSE : ALERT_READ) },
+  github_reply: { roles: CEO, templates: ["support"], refusal: "Only the Support agent and the CEO can answer on GitHub." },
 };
 
 /** Whether this caller is offered the tool, and may call it. Tools not in the table are for everyone. */
@@ -49,8 +76,10 @@ export function mayUseTool(tool: string, who: ToolCaller): boolean {
 }
 
 /** The refusal for a caller who may not use the tool, or null when they may. */
-export function toolRefusal(tool: string, who: ToolCaller): string | null {
-  return mayUseTool(tool, who) ? null : (TOOL_AUDIENCE[tool]?.refusal ?? null);
+export function toolRefusal(tool: string, who: ToolCaller, input: { action?: unknown } = {}): string | null {
+  if (mayUseTool(tool, who)) return null;
+  const a = TOOL_AUDIENCE[tool];
+  return a ? (a.refusalFor?.(input) ?? a.refusal) : null;
 }
 
 /** The tools a caller is offered out of a list of registered names. */
@@ -70,9 +99,11 @@ export const PROFILE_TOOLS = {
  * What a wake prompt tells a run to do, by the kind of run it is (BOS-3713 made the review wake differ; this is the one place
  * it is decided): a reviewer's folder is a copy of the branch, so it commits nothing, records no ticket state and opens no tickets.
  */
-export type WakeProfile = { commitsWork: boolean; recordsState: boolean; reportsBackAs: "worker" | "reviewer" };
+export type WakeProfile = { commitsWork: boolean; recordsState: boolean; runsChecks: boolean; reportsBackAs: "worker" | "reviewer" };
 export const wakeProfile = (reviewing: boolean): WakeProfile =>
-  reviewing ? { commitsWork: false, recordsState: false, reportsBackAs: "reviewer" } : { commitsWork: true, recordsState: true, reportsBackAs: "worker" };
+  reviewing
+    ? { commitsWork: false, recordsState: false, runsChecks: false, reportsBackAs: "reviewer" }
+    : { commitsWork: true, recordsState: true, runsChecks: true, reportsBackAs: "worker" };
 
 type ListHandler = (request: unknown, extra: unknown) => Promise<{ tools: Array<{ name: string }> }>;
 
@@ -85,19 +116,20 @@ export function offerByAudience<S extends McpServer>(server: S, who: ToolCaller)
   const register = server.registerTool.bind(server);
   let listed = false;
   server.registerTool = ((name: string, config: never, cb: (...a: unknown[]) => unknown) => {
-    const refusal = toolRefusal(name, who);
-    const tool = register(name, config, (refusal ? async () => ({ content: [{ type: "text" as const, text: refusal }], isError: true }) : cb) as never);
+    const refused = !mayUseTool(name, who) && !TOOL_AUDIENCE[name]?.listOnly;
+    const refuse = async (input?: { action?: unknown }) => ({ content: [{ type: "text" as const, text: toolRefusal(name, who, input ?? {}) ?? "Refused." }], isError: true });
+    const tool = register(name, config, (refused ? refuse : cb) as never);
     // The SDK builds its tools/list handler on the first registration; replace it once with one that leaves out what this caller can't use.
     if (!listed) {
       const handlers = (server.server as unknown as { _requestHandlers?: Map<string, ListHandler> })._requestHandlers;
       const original = handlers?.get("tools/list");
-      if (original) {
-        listed = true;
-        handlers!.set("tools/list", async (request, extra) => {
-          const r = await original(request, extra);
-          return { ...r, tools: r.tools.filter((t) => mayUseTool(t.name, who)) };
-        });
-      }
+      // Fail fast: if the SDK moves this private map, every tool would be listed to every caller without a word.
+      if (!original) throw new Error("offerByAudience: the MCP SDK no longer builds tools/list where this expects it; update mcp-audience.ts.");
+      listed = true;
+      handlers!.set("tools/list", async (request, extra) => {
+        const r = await original(request, extra);
+        return { ...r, tools: r.tools.filter((t) => mayUseTool(t.name, who)) };
+      });
     }
     return tool;
   }) as never;

@@ -4,6 +4,7 @@ import { and, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { afterMergeLint, criterionText, isAfterMerge, namesStaging, promisesFollowUp, readVerdicts, stagingLint, stateNoteLine, ticketRef, type Criterion } from "@boss-man/shared";
 import type { Db } from "./db/client.js";
+import { TOOL_AUDIENCE } from "./mcp-audience.js";
 import { agents, companies, deployTargets, projects, runs, tickets, wakes } from "./db/schema.js";
 
 /** Why the watcher is woken when everything in its watched tree has stopped; the wake's note names the tree's root ticket. */
@@ -78,7 +79,7 @@ export async function treeRefusal(db: Db, scope: Scope, ticketId: string | undef
 
 // CEOs and managers hand work to a colleague by name; returns the agent's id or the refusal text.
 export async function delegateTarget(db: Db, scope: Scope, name: string): Promise<{ id: string } | { error: string }> {
-  if (!(await managerIn(db, scope))) return { error: "Only your company's CEO or a manager can assign tickets to colleagues." };
+  if (!(await managerIn(db, scope))) return { error: TOOL_AUDIENCE.assign_ticket!.refusal };
   // The PA only answers the owner from read-only tools, so it can't take ticket work.
   const team_ = await db.select({ id: agents.id, name: agents.name, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, scope.companyId), isNull(agents.retiredAt), sql`${agents.duty} is distinct from 'assistant'`));
   const a = team_.find((x) => x.name.toLowerCase() === name.trim().toLowerCase());
