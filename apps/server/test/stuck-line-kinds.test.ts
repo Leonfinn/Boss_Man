@@ -50,8 +50,10 @@ async function setup() {
   const advance = (minutes: number) => (clock = new Date(clock.getTime() + minutes * MIN));
   const ticket = async (title: string, set: Partial<typeof tickets.$inferInsert> = {}) =>
     (await db.insert(tickets).values({ companyId, projectId: project.id, title, systemState: "review", assigneeAgentId: dev.id, ...set }).returning())[0]!;
-  const job = async (ticketId: string, set: Partial<typeof checkJobs.$inferInsert> = {}) =>
-    (await db.insert(checkJobs).values({ companyId, projectId: project.id, ticketId, kind: "merge", scope: "full", commit: "a".repeat(40), tree: "b".repeat(40), state: "queued", queuedAt: clock, ...set }).returning())[0]!;
+  const job = async (ticketId: string, set: Partial<typeof checkJobs.$inferInsert> = {}) => {
+    const queuedAt = set.queuedAt ?? clock;
+    return (await db.insert(checkJobs).values({ companyId, projectId: project.id, ticketId, kind: "merge", scope: "full", commit: "a".repeat(40), tree: "b".repeat(40), state: "queued", queuedAt, enqueuedAt: queuedAt, ...set }).returning())[0]!;
+  };
   const faultCards = (kind?: string) =>
     db
       .select()

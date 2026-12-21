@@ -120,6 +120,20 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 3cff2aa76d31a124fc43a0f6b9e93f3bcc2bdf35 -->
 
+## 20 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Licence: Boss Man is now under the PolyForm Shield licence 1.0.0 instead of Apache 2.0. It is still free to self-host: you can read and change the code, and use it for your own business or for paid work for your clients. What you can't do is offer Boss Man, or anything that competes with it, to other people. The website now says "free to self-host" and "source-available", and the FAQ has a new answer, **Can I use Boss Man at work, or for my clients?** Releases v0.1.0-beta.1 to v0.1.0-beta.4 stay under Apache 2.0.
+- Runner memory: Boss Man now plans 5 GB of a runner's memory for each check at once, up from 3 GB, matching what a check really uses. With the defaults (6 agents and 1 check) a runner gets 13 GB; a change reaches each runner the next time it restarts. Settings → Server and runner → **Limits and checks** and the install, runner and checks guides use the same figure. A plan of 16 GB for one company with the default settings still holds, and one runaway check is still stopped at 6.9 GB.
+- Totals: every card that shows a total now adds up. It lists the parts, and anything they don't cover shows as **Not itemised**, so you can see where the rest went. This covers the data disk under **Server health**, each source's token figure, "Last 7 days, by company" and "Who used it" on Settings → Money and access → **Funding**, the table on the **Spend** page, the Dashboard's tokens or spend this month, and the Board's task counts, where the filter panel's "Show N tasks" now also counts done tasks that are not loaded yet.
+- Website: a new **Known issues** page lists the known problems in the beta and what to do about each. It is linked from the footer of every page and from the install guide, and it is checked again at each release.
+- Permission cards: you no longer get a card when an agent runs a short script typed straight into a command, such as a reviewer's browser check. Boss Man refuses it at once and tells the agent to save the script in its scratch folder and run it from there, which needs no card. A typed-in script that deletes files, pushes code or reads secrets still comes to you as before. The **Rules** page lists this rule.
+- Settings → Money and access → Funding: the Ollama card now prices cached tokens the way Ollama bills them. When runs in the week shown came through an OpenCode version that counts only the last model call of each run, the card says its tokens and cost for those runs read low.
+- GitHub: Boss Man now limits how many changes it makes on GitHub with the merge gate token each hour (pushes, branch deletes, re-runs and cancels). The limit is 40 an hour per token, and you can change it per project under **Projects** → **Edit settings** → **GitHub writes per hour (CI token)**. A change over the limit waits for the next hour instead of failing, and the **Merges** tab says when a merge is waiting for it. Settings → Server and runner → **Updates** → **Server health** shows the last 24 hours' GitHub writes for each token.
+- Second GitHub account: the install guide, the setup card and the help for **Merge gate token (second account)** on Settings → Secrets now also cover an email address you read, two-factor sign-in, a passkey, saving the recovery codes, and choosing how long the token lasts (90 days, or no expiry). The steps on GitHub's own screens are marked "not yet confirmed".
+- Sign-off cards: a card asking you to approve changes to protected files now lists only files the ticket itself changed. Files that came in from the main branch no longer appear on it or raise the ticket's risk.
+
 ## 19 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).
