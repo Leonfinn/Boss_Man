@@ -27,10 +27,24 @@ const why = (what: string, e?: unknown) => {
   process.stderr.write(`real-page: ${what}${msg ? `: ${msg}` : ""} (TMPDIR length ${(process.env.TMPDIR ?? "").length}, HOME ${process.env.HOME ?? "unset"})\n`);
 };
 
-/** `scrollbars: true` draws real scrollbars, as on the owner's screens (headless Chromium hides them by default). */
-export async function launch(opts: { scrollbars?: boolean } = {}): Promise<Browser | null> {
+/**
+ * `scrollbars: true` draws real scrollbars, as on the owner's screens (headless Chromium hides them by default).
+ * `engine: "webkit"` launches Playwright's WebKit (Safari's engine) instead: a separate download from Chromium, so it is
+ * only used where the caller asks (and skips, saying why, where it is not installed). WebKit has no Chromium flags or
+ * executable override, so those are not passed to it.
+ */
+export async function launch(opts: { scrollbars?: boolean; engine?: "webkit" } = {}): Promise<Browser | null> {
   let chromium: { launch: (opts?: { executablePath?: string; args?: string[]; ignoreDefaultArgs?: string[] }) => Promise<Browser> };
   const ignoreDefaultArgs = opts.scrollbars ? ["--hide-scrollbars"] : [];
+  if (opts.engine === "webkit") {
+    try {
+      const webkit = createRequire(import.meta.url)("playwright").webkit;
+      return await webkit.launch();
+    } catch (e) {
+      why("playwright webkit not loadable or not installed", e);
+      return null;
+    }
+  }
   try {
     chromium = createRequire(import.meta.url)("playwright").chromium;
   } catch (e) {

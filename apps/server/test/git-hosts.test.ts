@@ -707,6 +707,16 @@ describe("reading a branch's Actions runs (BOS-1072)", () => {
     await expect(host(() => json(403, { message: "Resource not accessible" })).compareDetail(cfg("github"), "t", "a", "b")).rejects.toMatchObject({ status: 403 });
   });
 
+  it("reads head_commit.timestamp on workflow runs and status on compareDetail (BOS-4342)", async () => {
+    const h = host((p) =>
+      p.startsWith("/actions/runs?")
+        ? json(200, { workflow_runs: [{ id: 8, name: "CI", event: "push", status: "completed", conclusion: "failure", head_sha: "a".repeat(40), head_commit: { message: "Merge x", timestamp: "2026-12-16T17:31:48Z" } }] })
+        : json(200, { status: "ahead", commits: [{ sha: "b".repeat(40), commit: { message: "Merge fix" }, parents: [{ sha: "a".repeat(40) }] }], files: [] }),
+    );
+    expect((await h.workflowRuns(cfg("github"), "t", "main"))[0]!.headTimestamp).toBe("2026-12-16T17:31:48Z");
+    expect(await h.compareDetail(cfg("github"), "t", "a".repeat(40), "b".repeat(40))).toMatchObject({ status: "ahead" });
+  });
+
   it("asks for the page it is given (BOS-2468)", async () => {
     const asked: string[] = [];
     const h = host((p) => (asked.push(p), json(200, { workflow_runs: [] })));

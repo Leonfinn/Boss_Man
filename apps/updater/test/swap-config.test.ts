@@ -28,7 +28,61 @@ describe("swap settings", () => {
     ["a mount that is not volume:/path", { UPDATER_SPEC_MOUNTS: "/etc:/etc" }, /not volume:\/path/],
     ["a mount with an odd mode", { UPDATER_SPEC_MOUNTS: "vol:/x:rw" }, /not volume:\/path/],
     ["no database container", { UPDATER_DB_CONTAINER: "" }, /UPDATER_DB_CONTAINER is not set/],
+    ["invalid watch enabled flag", { UPDATER_WATCH_ENABLED: "yes" }, /UPDATER_WATCH_ENABLED must be 0 or 1/],
+    ["out-of-range down ticks", { UPDATER_WATCH_DOWN_TICKS: "0" }, /UPDATER_WATCH_DOWN_TICKS must be a whole number from 1 to 30/],
+    ["out-of-range max attempts", { UPDATER_WATCH_MAX_ATTEMPTS: "11" }, /UPDATER_WATCH_MAX_ATTEMPTS must be a whole number from 0 to 10/],
+    ["out-of-range max daily", { UPDATER_WATCH_MAX_DAILY: "51" }, /UPDATER_WATCH_MAX_DAILY must be a whole number from 0 to 50/],
+    ["invalid heartbeat url", { UPDATER_HEARTBEAT_URL: "ftp://example.com/ping" }, /UPDATER_HEARTBEAT_URL must start with http/],
+    ["invalid alert topic", { UPDATER_NTFY_ALERT_TOPIC: "bad topic!" }, /UPDATER_NTFY_ALERT_TOPIC must be 1 to 64/],
+    ["invalid egress network", { UPDATER_EGRESS_NETWORK: "bad network" }, /UPDATER_EGRESS_NETWORK is not valid/],
   ])("stops at start-up with %s", (_n, over, re) => {
     expect(() => swapConfig(over)).toThrowError(re);
+  });
+
+  test("watch settings default to BOS-4025 limits and accept valid overrides", () => {
+    const def = swapConfig();
+    expect(def.watch).toEqual({
+      enabled: true,
+      downTicks: 3,
+      recoveryWaitSeconds: 45,
+      maxAttempts: 2,
+      maxDaily: 3,
+      notifyOnRecovery: false,
+      intervalSeconds: 60,
+      proxyHost: "proxy",
+      proxyPort: 3100,
+      ntfyAlertUrl: null,
+      ntfyAlertTopic: null,
+      ntfyAlertToken: null,
+      webhookUrl: null,
+      heartbeatUrl: null,
+    });
+    expect(def.swap!.egressNetwork).toBeNull();
+    const custom = swapConfig({
+      UPDATER_EGRESS_NETWORK: "boss-man_egress",
+      UPDATER_WATCH_ENABLED: "0",
+      UPDATER_WATCH_DOWN_TICKS: "5",
+      UPDATER_WATCH_RECOVERY_WAIT_SECONDS: "60",
+      UPDATER_WATCH_MAX_ATTEMPTS: "0",
+      UPDATER_WATCH_MAX_DAILY: "0",
+      UPDATER_WATCH_NOTIFY_ON_RECOVERY: "1",
+      UPDATER_HEARTBEAT_URL: "https://hc-ping.example.com/abc",
+      UPDATER_NTFY_ALERT_URL: "https://ntfy.example.com",
+      UPDATER_NTFY_ALERT_TOPIC: "bossman_alerts",
+      UPDATER_WEBHOOK_URL: "https://hooks.example.com/alert",
+    });
+    expect(custom.swap!.egressNetwork).toBe("boss-man_egress");
+    expect(custom.watch).toMatchObject({
+      enabled: false,
+      downTicks: 5,
+      recoveryWaitSeconds: 60,
+      maxAttempts: 0,
+      maxDaily: 0,
+      notifyOnRecovery: true,
+      heartbeatUrl: "https://hc-ping.example.com/abc",
+      ntfyAlertUrl: "https://ntfy.example.com",
+      ntfyAlertTopic: "bossman_alerts",
+      webhookUrl: "https://hooks.example.com/alert",
+    });
   });
 });

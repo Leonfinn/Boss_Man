@@ -175,6 +175,8 @@ export type WorkflowRun = {
   conclusion: string | null;
   headSha: string;
   headMessage: string;
+  /** The head commit's ISO timestamp, when GitHub includes it (BOS-4342). */
+  headTimestamp?: string;
   /** The workflow's file, e.g. .github/workflows/ci.yml (BOS-1688: a commit that changed it is a suspect). */
   path?: string;
   url: string;
@@ -191,7 +193,12 @@ export type MergeAttempt = { merged: true; commit: string | null } | { merged: f
 /** A pull request and the commits that made it: the host lists them in order, oldest first. */
 export type PullRequestCommits = { pull: PullRequest; commits: string[] };
 /** A compare between two commits (BOS-1688): its commits, oldest first, and every file the range changed (old names of renames too). */
-export type CompareDetail = { commits: Array<{ sha: string; message: string; parents: string[] }>; files: string[] };
+export type CompareDetail = {
+  commits: Array<{ sha: string; message: string; parents: string[] }>;
+  files: string[];
+  /** GitHub's compare relation ("ahead" | "behind" | "identical" | "diverged"), when returned (BOS-4342). */
+  status?: string;
+};
 
 /** BOS-1749: every branch the merge gate pushes for CI starts with this (protocol.ts ciBranchFor); the only branches ever deleted. */
 export const CI_BRANCH_PREFIX = "bossman-ci/";
@@ -410,6 +417,7 @@ const toWorkflowRun = (r: Record<string, unknown>): WorkflowRun => {
     conclusion: typeof r.conclusion === "string" ? r.conclusion : null,
     headSha: String(r.head_sha ?? ""),
     headMessage: typeof head.message === "string" ? head.message : "",
+    ...(typeof head.timestamp === "string" && head.timestamp ? { headTimestamp: head.timestamp } : {}),
     ...(typeof r.path === "string" && r.path ? { path: r.path.split("@")[0]! } : {}),
     url: String(r.html_url ?? ""),
     createdAt: String(r.created_at ?? ""),
@@ -1128,6 +1136,7 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
       if (!res.ok || !res.json || Array.isArray(res.json)) throw new GitHostError(res.status, `Couldn't compare ${from.slice(0, 8)} with ${to.slice(0, 8)}: ${messageOf(res.json, res.status)}`, rlErr(res));
       const rows = Array.isArray(res.json.commits) ? (res.json.commits as Array<Record<string, unknown>>) : [];
       const files = Array.isArray(res.json.files) ? (res.json.files as Array<Record<string, unknown>>) : [];
+      const status = typeof res.json.status === "string" && res.json.status ? res.json.status : undefined;
       return {
         commits: rows
           .filter((c) => typeof c.sha === "string" && c.sha)
@@ -1141,6 +1150,7 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
             };
           }),
         files: files.flatMap((f) => [f.filename, f.previous_filename]).filter((n): n is string => typeof n === "string" && !!n),
+        ...(status ? { status } : {}),
       };
     },
 
