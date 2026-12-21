@@ -312,7 +312,7 @@ describe("BOS-4286 rule 2: no stale-blocker alert for approved blockers held onl
     expect((await c.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
   });
 
-  it("still raises a CEO-only stale-blocker alert for unapproved review blockers, sign-off waits, manual reviewer holds, or code check failures", async () => {
+  it("still raises a CEO-only stale-blocker alert for unapproved review blockers, manual reviewer holds, or code check failures (sign-off waits are held by BOS-4275)", async () => {
     const c = (ctx = await setup());
     // Shared fault is open, but blocker A is NOT approved yet (pending review).
     await c.db.insert(decisions).values({
@@ -349,7 +349,8 @@ describe("BOS-4286 rule 2: no stale-blocker alert for approved blockers held onl
     await c.db.insert(reviewHolds).values({ ticketId: pairC.blocker.id, reviewRequestId: null, reviewerAgentId: c.reviewer.id, reason: "Wait for refactor" });
 
     c.advance(25 * HOUR);
-    expect((await c.sweep()).staleBlockers).toEqual({ open: 3, raised: 3 });
+    // A (unapproved) and C (manual hold) raise; B is covered by BOS-4275's open sign-off card rule.
+    expect((await c.sweep()).staleBlockers).toEqual({ open: 2, raised: 2 });
     expect((await c.ownerQueue()).filter((r) => r.kind === "stale_blocker")).toEqual([]);
 
     // D: approved, no shared fault, failed due to check_failed (code failure, not a gate fault).

@@ -565,7 +565,7 @@ describe("stale blockers (R21)", () => {
     ctx.advance(25 * HOUR);
     // Before the merge card exists, the finished blocker looks stale and the BOS-4121 card is raised.
     expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
-    const [first] = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+    const [first] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
 
     // A merge card opened for the blocker (its merge is held, e.g. while merges are paused): the stale card clears.
     await ctx.db.insert(decisions).values({
@@ -608,7 +608,7 @@ describe("stale blockers (R21)", () => {
     await ctx.req("POST", `/api/tickets/${cert.id}/dependencies`, { ticketId: stalled.id });
     ctx.advance(25 * HOUR);
     expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
-    const [card] = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+    const [card] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     expect(card!.question).toContain('"Point DNS"');
     expect(card!.question).toContain('"Renew cert"');
   });
@@ -689,7 +689,7 @@ describe("stale blockers (R21)", () => {
 
     // An unmerged blocker idle over a day still raises a card, as before.
     expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
-    const [card] = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+    const [card] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
 
     // It now merges and watches its own after-merge work. The wait "until merged" is over, so the open card is withdrawn and
     // no new one is raised.
