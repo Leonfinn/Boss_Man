@@ -152,7 +152,8 @@ describe("owner GET timing (BOS-3416)", () => {
     // A plain app with three routes: a fast one hit many times, a 2 s one (well under the 5 s slow line), and a 7 s one.
     let clock = 0;
     const wall = { ms: Date.parse("2026-12-04T09:00:00Z") };
-    const timing = ownerRouteTiming({ log: () => undefined, now: () => clock, wallNow: () => new Date(wall.ms) });
+    const lines: string[] = [];
+    const timing = ownerRouteTiming({ log: (l) => lines.push(l), now: () => clock, wallNow: () => new Date(wall.ms) });
     const app = Fastify();
     apps.push(app);
     let n = 0;
@@ -188,8 +189,11 @@ describe("owner GET timing (BOS-3416)", () => {
     expect(day.routes[1]).toMatchObject({ route: "GET /api/long/:id", count: 20, medianMs: 1_900, p95Ms: 2_800, maxMs: 2_900 });
     expect(day.routes[2]).toMatchObject({ route: "GET /api/two-seconds/:id", count: 1, medianMs: 2_000, maxMs: 2_000 });
     expect(day.routes[3]).toMatchObject({ route: "GET /api/fast/:id", count: 3, medianMs: 100, maxMs: 100 });
-    // The slow line's own list is unchanged: only the 7 s one is over 5 s.
+    // The slow line's own list is unchanged: only the 7 s one is over 5 s, so only that one logs a line (BOS-3623: every other load is kept in memory only).
     expect(timing.summary().routes).toEqual([{ route: "GET /api/slow-seven/:id", count: 1, maxMs: 7_000 }]);
+    expect(lines).toEqual(["slow owner request: GET /api/slow-seven/:id took 7.0 s (answered 200)"]);
+    // The process started less than a day ago, so "since" is the start time (nothing older was counted).
+    expect(day.since).toBe("2026-12-04T09:00:00.000Z");
     // Patterns only, never the id or the URL.
     expect(JSON.stringify(day)).not.toContain(ID);
     expect(day.routes.every((r) => !r.route.includes(ID))).toBe(true);
@@ -238,6 +242,28 @@ describe("owner GET timing (BOS-3416)", () => {
     expect(row).toEqual({ route: "GET /api/many/:id", count: 256, medianMs: 2, p95Ms: 2, maxMs: 2 });
   });
 
+  it("keeps a fixed set of route patterns: a 301st pattern is not timed (BOS-3623)", async () => {
+    let clock = 0;
+    const timing = ownerRouteTiming({ log: () => undefined, now: () => clock });
+    const app = Fastify();
+    apps.push(app);
+    await app.register(async (owner) => {
+      timing.register(owner);
+      for (let k = 0; k < 301; k++) {
+        owner.get(`/api/screen-${k}`, async () => {
+          clock += 10;
+          return "ok";
+        });
+      }
+    });
+    for (let k = 0; k < 301; k++) await app.inject({ method: "GET", url: `/api/screen-${k}` });
+    const day = timing.summary().lastDay;
+    // 300 patterns are kept; the 301st new pattern adds no entry (the map never grows past ROUTE_MAX).
+    expect(day.routes).toHaveLength(300);
+    expect(day.routes.some((r) => r.route === "GET /api/screen-0")).toBe(true);
+    expect(day.routes.some((r) => r.route === "GET /api/screen-300")).toBe(false);
+  });
+
   it("drops samples older than 24 hours and says since (BOS-3623)", async () => {
     let clock = 0;
     const wall = { ms: Date.parse("2026-12-03T09:00:00Z") };
@@ -280,6 +306,30 @@ describe("owner GET timing (BOS-3416)", () => {
       expect(row).toMatchObject({ count: 1 });
       expect(typeof row.medianMs).toBe("number");
       expect(res.body).not.toContain(ID);
+    } finally {
+      await built.app.close();
+      await close();
+    }
+  });
+
+  it("counts a fast owner GET without a database write (BOS-3623)", async () => {
+    const writes: string[] = [];
+    let recording = false;
+    const { db, close } = await openPglite(undefined, {
+      logQuery: (sql) => {
+        if (recording && /^\s*(insert|update|delete|merge|truncate|create|alter|drop)\b/i.test(sql)) writes.push(sql.trim().slice(0, 80));
+      },
+    });
+    const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false });
+    try {
+      const setup = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
+      const cookie = `bm_session=${setup.cookies.find((c) => c.name === "bm_session")!.value}`;
+      recording = true;
+      const res = await built.app.inject({ method: "GET", url: "/api/run-limits", headers: { cookie } });
+      recording = false;
+      expect(res.statusCode).toBe(200);
+      // The last-day figures live in memory only: the owner GET writes nothing to the database.
+      expect(writes).toEqual([]);
     } finally {
       await built.app.close();
       await close();
