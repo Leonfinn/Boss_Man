@@ -9,6 +9,7 @@ import { GITHUB_CI_LABELS, GITHUB_CI_MODES, NO_CHECK, fullCheckAtGate, githubCiM
 import type { Db } from "../db/client.js";
 import { agents, companies, costEvents, fundingSources, projects, runners as runnersTable, runs as runsTable, secretGrants, settings, tickets } from "../db/schema.js";
 import type { gitHostService } from "../services/git-hosts.js";
+import { MAX_GITHUB_WRITES_PER_HOUR } from "../services/github-write-limiter.js";
 import { DEFAULT_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES, WATCH_TOKEN_ENV, type githubWatchService } from "../services/github-watch.js";
 import type { launcherService } from "../services/launcher.js";
 import { record } from "../services/activity.js";
@@ -17,7 +18,7 @@ import { parkedByDateSql } from "../services/go-live-note.js";
 import { BRIEF_TITLES, autoBriefNote, briefSlug, briefTicketBody, findBrief, openBriefTicket } from "../services/project-brief.js";
 import { summarizeCostChecks, listFlaggedRuns, pricedCoverage } from "../services/cost-check.js";
 import { servedByKind } from "../services/served-account.js";
-import { approveHeldCostRepair, COST_REPAIR_HELD, REPAIR_MONTHS, repairReadout, repairReadoutExtras, runCostRepairOnce } from "../services/cost-repair.js";
+import { approveHeldCostRepair, COST_REPAIR_HELD, REPAIR_MONTHS, repairReadout, runCostRepairOnce, storedReadoutExtras } from "../services/cost-repair.js";
 import { monthStartUtc, projectMonthlyTrend, projectPlanUse, projectSpendMicros } from "../services/project-spend.js";
 import { validZone } from "../services/spend-report.js";
 import type { checkPolicy as checkPolicyIn } from "../services/review-policy.js";
@@ -223,6 +224,7 @@ export function projectRoutes(
           .max(500)
           .refine((u) => /^https:\/\//.test(u) || (u.startsWith("http://") && repoUrlAllowed(u)), "Give the API's https:// address, or http:// on a LAN address.")
           .nullable(),
+        githubWritesPerHour: z.number().int().min(1, "Give at least 1 write an hour.").max(MAX_GITHUB_WRITES_PER_HOUR, `Give at most ${MAX_GITHUB_WRITES_PER_HOUR} writes an hour (GitHub's secondary limit).`).nullable(),
       })
       .partial()
       .parse(req.body);
@@ -334,8 +336,11 @@ export function projectRoutes(
     // BOS-3415: this page hung for minutes on the live database because it re-ran the full dry run on every request. The
     // correction has already run, and its dry-run figures never change again, so they are read from the settings row it
     // wrote (cost_repair_3206_figures) instead; a database that has no stored figures yet still does one dry run here.
-    const [figures, extras] = await Promise.all([repairReadout(db, months), repairReadoutExtras(db)]);
-    return { report: figures.report, audit: extras.audit, quota: extras.quota, figuresAt: figures.figuresAt, held: heldOut ? { at: heldOut.at ?? null, novMicros: heldOut.novMicros ?? null } : null };
+    // BOS-4268: the audit/quota scans are never run inside this request. They are computed at server start (off the request
+    // path) and read here; when they are not ready yet, audit is null and the panel says so instead of scanning and timing
+    // out the browser (which is what the owner saw on live, not once but on every open).
+    const [figures, extras] = await Promise.all([repairReadout(db, months), storedReadoutExtras(db)]);
+    return { report: figures.report, audit: extras?.audit ?? null, quota: extras?.quota ?? null, figuresAt: figures.figuresAt, held: heldOut ? { at: heldOut.at ?? null, novMicros: heldOut.novMicros ?? null } : null };
   });
 
   // The owner-only apply route for a held correction (BOS-3206 review, round 5): a held correction cannot be released

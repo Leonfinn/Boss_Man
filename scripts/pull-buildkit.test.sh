@@ -27,6 +27,8 @@ if (( count <= STUB_FAILS )); then
   elif [[ -n ${STUB_HTTP:-} ]]; then
     # The line main's CI printed on 11 Dec 2026 (BOS-4213), with the status swapped in.
     echo "docker: Error response from daemon: Head \"https://registry-1.docker.io/v2/library/registry/manifests/2.8.3\": received unexpected HTTP status: $STUB_HTTP" >&2
+  elif [[ -n ${STUB_LINE:-} ]]; then
+    echo "$STUB_LINE" >&2
   else
     echo "ERROR: Error response from daemon: Head \"https://registry-1.docker.io/v2/moby/buildkit/manifests/buildx-stable-1\": Get \"https://auth.docker.io/token?scope=repository%3Amoby%2Fbuildkit%3Apull\": net/http: TLS handshake timeout" >&2
   fi
@@ -40,7 +42,7 @@ SH
 }
 
 run() {
-  ( PATH="$t/bin:$PATH" PULL_BUILDKIT_PAUSE=0 PULL_BUILDKIT_GAP=0 STUB_REFUSE="${STUB_REFUSE:-}" STUB_HTTP="${STUB_HTTP:-}" STUB_UNAUTH="${STUB_UNAUTH:-}" bash "$script" ) >"$t/out" 2>&1
+  ( PATH="$t/bin:$PATH" PULL_BUILDKIT_PAUSE=0 PULL_BUILDKIT_GAP=0 STUB_REFUSE="${STUB_REFUSE:-}" STUB_HTTP="${STUB_HTTP:-}" STUB_UNAUTH="${STUB_UNAUTH:-}" STUB_LINE="${STUB_LINE:-}" bash "$script" ) >"$t/out" 2>&1
 }
 
 # A transient failure is retried and the pull then succeeds.
@@ -99,6 +101,14 @@ STUB_UNAUTH=1 run && fail "a permanent unauthorized passed"
 mkstub 999
 STUB_HTTP="404 Not Found" run && fail "a 404 passed"
 [ "$(wc -l <"$t/args")" -eq 1 ] || fail "a 404 was retried: $(wc -l <"$t/args") attempts"
+
+# BOS-4141: Docker Hub's pull rate limit (429) and a timeout this script used to miss are retried (the shared list).
+for line in 'Error response from daemon: toomanyrequests: You have reached your pull rate limit.' \
+  'Error response from daemon: Get "https://registry-1.docker.io/v2/": context deadline exceeded'; do
+  mkstub 1
+  STUB_LINE="$line" run || fail "not retried: $line: $(cat "$t/out")"
+  [ "$(wc -l <"$t/args")" -eq 2 ] || fail "expected 2 attempts for: $line"
+done
 
 # A registry that always drops on the network runs out of retries and fails (it is not retried forever).
 mkstub 999

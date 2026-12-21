@@ -376,6 +376,47 @@ sweep_stale_report_runs() {
   return 0
 }
 
+# BOS-4367: tighten any world- or group-readable backup dumps in the backup folder to mode 600.
+# Older manual commands (docs/06-install-truenas.md before-bluegreen.sql.gz / before-rebuild.sql.gz,
+# docs/23-updating.md before-restore-*.sql.gz, or ad-hoc dumps such as opencode-data-backup-*.tar.gz)
+# could leave mode 644 files beside the 600 dated dumps. Runs non-recursively under $D/lock on each
+# normal tick, never follows symlinks, only touches plain files owned by our own UID, and skips any
+# backup folder not owned by our UID or writable by group/others (so root never races a symlink swap
+# in a folder another account can write). Quiet no-op once everything is 600; never fails a tick.
+tighten_backup_modes() {
+  local dir="${BOSSMAN_BACKUP_DIR:-$D/..}" uid dstat p name mode
+  while [[ $dir == */ && $dir != / ]]; do dir="${dir%/}"; done
+  [[ -n $dir && $dir != / && -d $dir && ! -L $dir ]] || return 0
+  uid="$(id -u)"
+  dstat="$(stat -c '%u %a' "$dir" 2>/dev/null)" || return 0
+  [[ $dstat =~ ^([0-9]+)\ ([0-7]{3,4})$ ]] || return 0
+  [[ ${BASH_REMATCH[1]} == "$uid" ]] || return 0
+  (((8#${BASH_REMATCH[2]} & 8#022) == 0)) || return 0
+  while IFS= read -r -d '' p; do
+    name="${p##*/}"
+    [[ $p == "$dir/$name" && ! -L $p && -f $p ]] || continue
+    [[ $(stat -c %u "$p" 2>/dev/null) == "$uid" ]] || continue
+    mode="$(stat -c %a "$p" 2>/dev/null)" || continue
+    [[ $mode =~ ^[0-7]{3,4}$ ]] || continue
+    (((8#$mode & 8#077) != 0)) || continue
+    if ((DRY)); then
+      log "[dry-run] would tighten backup file $name from mode $mode to 600"
+    elif chmod 600 -- "$p" 2>/dev/null; then
+      log "Tightened backup file $name from mode $mode to 600"
+    else
+      log "Could not tighten backup file $name; the next tick tries again."
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 -type f -perm /077 \( \
+    -name 'before-*.sql.gz' -o \
+    -name 'db-backup-before-*.sql.gz' -o \
+    -name 'bossman-*.sql.gz' -o \
+    -name 'rebuild-*.sql.gz' -o \
+    -name 'restore-test-*.sql.gz' -o \
+    -name 'opencode-data-backup-*.tar.gz' \
+  \) -print0 2>/dev/null)
+  return 0
+}
+
 REQ_ID="" TARGET="" COMMIT="" STARTED="" FROM=""
 REFUSAL=0 # 1 while a rate-limit refusal is recorded: write_status then leaves status.json alone (BOS-1469)
 RESTART=0 # 1 while a "restart" request runs the blue/green swap: same commit, different messages, no rollback record
@@ -2706,6 +2747,7 @@ main() {
   # scripts/host-report.sh, which runs without root; this hands it the settings and log. A failure here
   # (or a checkout that has no reporter yet) never stops a deploy.
   write_host_facts || log "This tick went on without a fresh This host report."
+  if ((!ROLLBACK && !ACK)); then tighten_backup_modes || true; fi
   # Free memory against what an update needs (BOS-420), and whether a waiting request is held for it. A failure
   # here never stops a deploy: with no numbers, nothing is held.
   if ((!ROLLBACK)); then

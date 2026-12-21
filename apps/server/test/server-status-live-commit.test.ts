@@ -9,13 +9,14 @@ const NEW = "9c9e1c8e" + "0".repeat(32);
 let close: (() => Promise<void>) | undefined;
 afterEach(async () => { await close?.(); close = undefined; });
 
-async function status(deploy: { status: unknown; available: unknown; watch?: unknown }, hold: unknown = null) {
+async function status(deploy: { status: unknown; available: unknown; watch?: unknown }, hold: unknown = null, updaterWatch?: () => Promise<unknown>) {
   const opened = await openPglite();
   close = opened.close;
   const svc = serverStatusService(opened.db, {
     role: () => "leader", isConnected: () => false, hold: async () => hold as never,
     errors: { recent: () => [], count: () => 0, untagged: () => 0 } as never,
     deploy: async () => ({ enabled: true, pending: false, ...deploy } as never),
+    ...(updaterWatch ? { updaterWatch: updaterWatch as never } : {}),
     commit: OLD, startedAt: new Date(0),
   });
   return (await svc.status(randomUUID())).deploy;
@@ -126,6 +127,31 @@ describe("server_status deploy record", () => {
       heartbeatConfigured: true,
       warning: null,
       lastIncident: expect.objectContaining({ id: "watch-1", cause: "server_exited", outcome: "recovered" }),
+    });
+  });
+
+  it("surfaces updater watchman status in deploy.watch when host deploy.watch is null (BOS-4040)", async () => {
+    const d = await status(
+      { status: null, available: null, watch: null },
+      null,
+      async () => ({
+        version: 1,
+        enabled: true,
+        checkedAt: "2026-12-09T03:06:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "ntfy_local",
+        heartbeatConfigured: false,
+        downSince: null,
+        pausedUntil: null,
+        lastIncident: null,
+      }),
+    );
+    expect(d.watch).toMatchObject({
+      state: "healthy",
+      alertChannel: "ntfy_local",
+      heartbeatConfigured: false,
+      warning: null,
     });
   });
 });

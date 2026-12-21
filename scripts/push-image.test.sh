@@ -24,8 +24,17 @@ if (( count <= STUB_FAILS )); then
   case "$STUB_ERROR" in
     authzd) echo "ERROR: failed to build: failed to solve: failed to push ghcr.io/example/boss-man-netguard: denied: permission_denied: unable to connect to authzd server: twirp error internal: failed to do request: Post \"https://authzd.example.com/twirp/authorizer.Authorizer/Authorize\": circuit breaker rejected the call" >&2 ;;
     503) echo "ERROR: failed to push ghcr.io/example/boss-man-server: unexpected status from PUT request to https://ghcr.io/v2/example/boss-man-server/manifests/sha256:0: 503 Service Unavailable" >&2 ;;
+    429) echo "ERROR: failed to push ghcr.io/example/boss-man-server: unexpected status from PUT request to https://ghcr.io/v2/example/boss-man-server/blobs/uploads/: 429 Too Many Requests" >&2 ;;
+    deadline) echo "ERROR: failed to push ghcr.io/example/boss-man-server: failed to do request: Put \"https://ghcr.io/v2/x\": context deadline exceeded" >&2 ;;
     denied) echo "ERROR: failed to push ghcr.io/example/boss-man-server: denied: permission_denied: write_package" >&2 ;;
     build) echo "ERROR: failed to solve: process \"/bin/sh -c pnpm build\" did not complete successfully: exit code: 1" >&2 ;;
+    build_eof)
+      echo "#2 [2/3] RUN cat <<EOF > /tmp/x"
+      echo "ERROR: failed to solve: process \"/bin/sh -c cat <<EOF > /tmp/x\" did not complete successfully: exit code: 1" >&2 ;;
+    build_timeout)
+      echo "#2 [2/3] RUN echo check"
+      echo "#2 0.120 upstream timed out"
+      echo "ERROR: failed to solve: process \"/bin/sh -c echo check\" did not complete successfully: exit code: 1" >&2 ;;
   esac
   exit 1
 fi
@@ -53,6 +62,13 @@ mkstub 1
 STUB_ERROR=503 run || fail "a 503 was not retried: $(cat "$t/out")"
 [ "$(wc -l <"$t/args")" -eq 2 ] || fail "expected 2 attempts, got $(wc -l <"$t/args")"
 
+# BOS-4141: a 429 and a timeout, which this script used to miss, are retried (the shared list in retry-external.sh).
+for err in 429 deadline; do
+  mkstub 1
+  STUB_ERROR="$err" run || fail "a $err was not retried: $(cat "$t/out")"
+  [ "$(wc -l <"$t/args")" -eq 2 ] || fail "expected 2 attempts on $err, got $(wc -l <"$t/args")"
+done
+
 # A clean push runs once and its output still reaches the job log.
 mkstub 0
 run || fail "a clean push failed: $(cat "$t/out")"
@@ -70,6 +86,12 @@ grep -q "not retrying" "$t/out" || fail "the no-retry message is missing: $(cat 
 mkstub 999
 STUB_ERROR=build run && fail "a build error passed"
 [ "$(wc -l <"$t/args")" -eq 1 ] || fail "a build error was retried: $(wc -l <"$t/args") attempts"
+# BOS-4448: a build failure whose log mentions a heredoc "<<EOF" or "timed out" fails on the first try.
+for err in build_eof build_timeout; do
+  mkstub 999
+  STUB_ERROR="$err" run && fail "a $err build failure passed"
+  [ "$(wc -l <"$t/args")" -eq 1 ] || fail "a $err build failure was retried: $(wc -l <"$t/args") attempts"
+done
 
 # A registry that keeps failing runs out of tries and fails (it is not retried forever).
 mkstub 999

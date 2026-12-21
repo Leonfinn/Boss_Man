@@ -8,7 +8,7 @@ import { DraftTextarea } from "../components/DraftTextarea";
 import { LoadError } from "../components/LoadError";
 
 type Outcome = "allow" | "ceo" | "owner" | "deny";
-type Match = { agentIds?: string[]; safeOnly?: boolean; kinds?: string[]; commandPattern?: string; titlePattern?: string; scratchOnly?: boolean; tempCleanupOnly?: boolean; workingCopyOnly?: boolean; reservedTmpRemoval?: boolean; protectedFileWrite?: boolean; destructive?: boolean; pushing?: boolean };
+type Match = { agentIds?: string[]; safeOnly?: boolean; kinds?: string[]; commandPattern?: string; titlePattern?: string; scratchOnly?: boolean; tempCleanupOnly?: boolean; workingCopyOnly?: boolean; reservedTmpRemoval?: boolean; protectedFileWrite?: boolean; inlineCodeOnly?: boolean; destructive?: boolean; pushing?: boolean };
 type Rule = { id: string; companyId: string | null; name: string; match: Match; outcome: Outcome; position: number; createdAt?: string | null; createdBy?: string | null; sourceDecisionId?: string | null; expiresAt?: string | null };
 
 /** "Expires in 45 min" / "Expires today at 23:59" / "Expired at 15:42" for a timed rule; nothing for one that never ends (BOS-2188). */
@@ -56,6 +56,7 @@ function describeMatch(m: Match, agents: Agent[] = []) {
   if (m.reservedTmpRemoval) parts.push("it removes one of Boss Man's own /tmp entries (a check slot, a skills folder)");
   if (m.protectedFileWrite) parts.push("it writes to a file that holds an agent's permissions, hooks, git settings or shell start-up rules");
   if (m.workingCopyOnly) parts.push("its deletes are plain paths in the agent's own working copy (or /tmp)");
+  if (m.inlineCodeOnly) parts.push("it runs inline interpreter code with no outside deletes, pushes or secrets");
   if (m.safeOnly) parts.push("it is not a destructive or pushing command");
   if (m.pushing) parts.push("the command pushes or publishes");
   return parts.join(" and ");

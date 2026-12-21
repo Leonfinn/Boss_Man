@@ -206,7 +206,7 @@ print_rollback_help() {
   say "  2. Stop the server so nothing writes:"
   say "       docker compose stop server"
   say "  3. Keep a copy of the current data, in case the restore was the wrong call:"
-  say "       docker compose exec -T db pg_dump -U bossman bossman | gzip > ../before-restore-\$(date +%F-%H%M).sql.gz"
+  say "       (umask 077; docker compose exec -T db pg_dump -U bossman bossman | gzip > ../before-restore-\$(date +%F-%H%M).sql.gz)"
   say "  4. Replace the live database. If it says \"being accessed by other users\", go back to step 2:"
   say "       docker compose exec -T db psql -U bossman -d postgres -c 'DROP DATABASE bossman' -c 'CREATE DATABASE bossman OWNER bossman'"
   say "  5. Load the backup, stopping at the first error (the new empty database is half filled if this fails: repeat step 4):"

@@ -27,6 +27,8 @@ if (( count <= STUB_FAILS )); then
       echo 'main.go:74: error during command execution: signing [ghcr.io/example/boss-man-runner@sha256:0000]: signing digest: Post "https://rekor.sigstore.dev/api/v1/log/entries": POST https://rekor.sigstore.dev/api/v1/log/entries giving up after 4 attempt(s)' >&2 ;;
     503)
       echo 'Error: signing [ghcr.io/example/boss-man-runner@sha256:0000]: [POST /api/v1/log/entries][503] createLogEntryDefault' >&2 ;;
+    429)
+      echo 'Error: signing [ghcr.io/example/boss-man-runner@sha256:0000]: [POST /api/v1/log/entries][429] Too Many Requests' >&2 ;;
     timeout)
       echo 'Error: getting key from Fulcio: Post "https://fulcio.sigstore.dev/api/v2/signingCert": dial tcp: i/o timeout' >&2 ;;
     denied)
@@ -61,10 +63,14 @@ grep -q "Pushing signature to:" "$t/out" || fail "no success after retry: $(cat 
 grep -qF -- "sign --yes $REF" "$t/args" || fail "the command's args were not passed on: $(cat "$t/args")"
 grep -q "try 1/4" "$t/out" || fail "the retry is not reported: $(cat "$t/out")"
 
-# A Rekor/Fulcio 503 or network timeout is retried too.
+# A Rekor/Fulcio 503, 429 or network timeout is retried too.
 mkstub 1
 STUB_ERROR=503 run sign --yes "$REF" || fail "a 503 was not retried: $(cat "$t/out")"
 [ "$(wc -l <"$t/args")" -eq 2 ] || fail "expected 2 attempts on 503, got $(wc -l <"$t/args")"
+
+mkstub 1
+STUB_ERROR=429 run sign --yes "$REF" || fail "a 429 was not retried: $(cat "$t/out")"
+[ "$(wc -l <"$t/args")" -eq 2 ] || fail "expected 2 attempts on 429, got $(wc -l <"$t/args")"
 
 mkstub 1
 STUB_ERROR=timeout run sign-blob --yes --bundle release.json.sigstore.json release.json || fail "a Fulcio timeout on sign-blob was not retried: $(cat "$t/out")"

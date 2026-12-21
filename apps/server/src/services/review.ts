@@ -15,7 +15,7 @@ import { landOnce, mergePullRequest } from "./merge-attempt.js";
 import { approve, diff, head, keptRound, landApproved, migrations, needsChanges, unsyncedReason, noteRead, overrule, passedHead, passedThisHead, readFile, reAskChangesRequested, requireSignoff, reviewStall, sendBack, sendBackRound, sequence, settle, signoffCovers, signoffStale, submit, withdrawRepeatRounds, withdrawStaleSignoff } from "./review-rounds.js";
 import { registerBoardBuilds } from "./board-build.js";
 import { afterLandingSweep, cancelMerge, claimLanding, land, landVisible, recordLanded, releaseHolds, retryHeldBy, retryMerge, startLanding } from "./merge-land.js";
-import { branchChecks, branchChecksLine, branchChecksOrThrow, branchClash, ciWaitCount, imagesJobLines, followUpFailedChecks, gitAction, landing, landingActive, landingMergeIds, landingMergesByCompany, landingTurnStatus, landingWaitFacts, seatPhase, mergeLineClashes, mergeState, notifyChecks, recordMissedMerge, recordMissedMerges, runningMerges, setMergeCarry, setMergeRetarget, setMergeTurnMinutes, setTemplates, setWaitForCi, sweepCiBranches, syncPullRequests } from "./merge-status.js";
+import { branchChecks, branchChecksLine, branchChecksOrThrow, branchClash, ciBranchBatcher, type CiBranchPassResult, ciWaitCount, imagesJobLines, followUpFailedChecks, gitAction, landing, landingActive, landingMergeIds, landingMergesByCompany, landingTurnStatus, landingWaitFacts, seatPhase, mergeLineClashes, mergeState, notifyChecks, recordMissedMerge, recordMissedMerges, runningMerges, setMergeCarry, setMergeRetarget, setMergeTurnMinutes, setTemplates, setWaitForCi, sweepCiBranches, syncPullRequests } from "./merge-status.js";
 
 /**
  * The assembled review service: the `this` a moved part (review-hold-actions.ts, merge-attempt.ts and later moves) calls other methods on.
@@ -33,6 +33,24 @@ export function reviewService(
   const ctx = reviewContext(db, deps);
   // `reviewState`, not `state`: settle and others have a local `state` (the review verdict) that would hide it.
   const { state: reviewState, gate, waitForCi, mergeCarry, mergeRetarget, mergeTurnMinutes, templates, ownerSignoffOpen } = ctx;
+  // BOS-4242: the one throttled delete pass for the gate's CI branches; the merge gate asks for it, the minute sweep runs a
+  // queued pass, and the 5/30-minute idle timer runs the BOS-1749 leftover sweep without queueing one.
+  const ciBranches = ciBranchBatcher();
+  const log = deps.log ?? ((message: string) => console.warn(message));
+  const startCiBranchPass = (go: (sweep: () => Promise<{ deleted: string[]; failed: number }>) => Promise<CiBranchPassResult> | null): Promise<CiBranchPassResult> | null => {
+    // Only the server in charge deletes (a standby's own sweep would race it); a standby returns null and the leader runs it.
+    if (deps.isLeader && !deps.isLeader()) return null;
+    const pass = go(() => service.sweepCiBranches());
+    // A failed read or a refused delete is logged here and the pass's clock is already set, so a failing GitHub never turns
+    // into a spin; every failed pass logs its count, so leftovers cannot pile up unseen.
+    pass?.then(
+      (r) => {
+        if (r.failed > 0) log(`CI branch delete pass: ${r.failed} delete(s) failed (${r.deletes} deleted); those branches stay for the next sweep`);
+      },
+      (err: Error) => log(`the CI branch delete pass failed: ${err.message}`),
+    );
+    return pass;
+  };
 
   const service = {
     setWakeHook(hook: NotifyHook) {
@@ -146,6 +164,18 @@ export function reviewService(
 
 
     sweepCiBranches(...a: Rest<typeof sweepCiBranches>) { return sweepCiBranches.call(this, ctx, ...a); },
+    /** BOS-4242: a merge asks for a delete pass; inside the 10-minute window it is queued for the minute sweep instead. */
+    ciBranchPass(): Promise<CiBranchPassResult> | null {
+      return startCiBranchPass((sweep) => ciBranches.ask(sweep));
+    },
+    /** BOS-4242: the minute sweep runs only a queued delete pass once the 10-minute window opens; idle minutes make no GitHub call. */
+    ciBranchPending(): Promise<CiBranchPassResult> | null {
+      return startCiBranchPass((sweep) => ciBranches.pending(sweep));
+    },
+    /** BOS-4242/BOS-1749: the idle leftover-branch sweep; runs when the 10-minute window is open and never queues a pass. */
+    ciBranchIdle(): Promise<CiBranchPassResult> | null {
+      return startCiBranchPass((sweep) => ciBranches.idle(sweep));
+    },
 
     waitForCi,
     setWaitForCi(...a: Rest<typeof setWaitForCi>) { return setWaitForCi.call(this, ctx, ...a); },

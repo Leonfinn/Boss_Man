@@ -658,28 +658,42 @@ export async function repairReadout(db: Db, months?: readonly string[]): Promise
 }
 
 /**
- * The readout's step-0 audit and quota check (BOS-4258). Both scan the whole cost and runner-event tables, so on a live
- * database they took the page past the browser's 30 s timeout. Once the correction has run they never change again, so
- * they are stored next to the figures (COST_REPAIR_FIGURES) the first time they are read after this ships, and served
- * from the row after that: the panel answers at once on every open. A server with no stored figures yet (the correction
- * has not run) still computes them here, which is the only request that pays for the scans.
+ * The stored step-0 audit and quota check, or null when they have not been computed yet (BOS-4268). The readout reads
+ * this and never scans: the startup backfill (backfillReadoutExtras) computes and stores them off the request path, so
+ * the owner's open only ever reads a row. A null answer is "not ready yet", not a reason to scan inside the request:
+ * when the figures are not computed yet, the panel shows the audit as not ready rather than paying for the full scans.
  */
-export async function repairReadoutExtras(db: Db): Promise<{ audit: CostRowAudit; quota: StoredQuota }> {
+export async function storedReadoutExtras(db: Db): Promise<{ audit: CostRowAudit; quota: StoredQuota } | null> {
   const stored = await storedFigures(db);
   if (stored?.audit && stored.quota) return { audit: stored.audit, quota: stored.quota };
+  return null;
+}
+
+/**
+ * Computes the readout's step-0 audit and quota check and stores them on the figures row (BOS-4258). Both scan the whole
+ * cost and runner-event tables, so this is never called inside a request: runCostRepairOnce calls it at server start, and
+ * it is called once more on its own shortly after start (main.ts) so a database whose store failed at start, or whose
+ * figures were written by an older build without them (BOS-3415), gets them without the owner's open ever scanning.
+ *
+ * It only runs once the correction has a done or held marker (its figures are stable then) and has never computed them:
+ * - no marker at all (the correction has not run): nothing to store yet; -1 means "not applicable", so a caller stops.
+ * - a stored row already carries them: nothing to do; returns 0.
+ * Otherwise it computes the two scans and writes them next to the figures. Returns 1 when it wrote them, so the caller
+ * knows the store is fresh and does not retry.
+ */
+export async function backfillReadoutExtras(db: Db): Promise<number> {
+  const stored = await storedFigures(db);
+  if (!stored) return -1;
+  if (stored.audit && stored.quota) return 0;
   const [audit, quota] = await Promise.all([costRowAudit(db), refundQuotaHolds(db, { dryRun: true })]);
-  const result = { audit, quota };
-  // Store it on the figures row so later opens read it instead of scanning. A corrected server that has only a done/held
-  // marker and no figures row (upgraded straight to this code, BOS-3415's backfill) gets the row written here too; only a
-  // server where the correction has not run at all (no marker) is left to compute again, as its figures aren't stable yet.
-  if (stored) {
-    const next = { ...stored, audit, quota };
-    await db
-      .insert(settings)
-      .values({ key: COST_REPAIR_FIGURES, value: next })
-      .onConflictDoUpdate({ target: settings.key, set: { value: next } });
-  }
-  return result;
+  // Fill in from the done/held marker's stored figures (storedFigures fills one in from the marker when there is no
+  // figures row), so the report's months and the two scans stay one row under COST_REPAIR_FIGURES.
+  const next: StoredFigures = { ...stored, audit, quota };
+  await db
+    .insert(settings)
+    .values({ key: COST_REPAIR_FIGURES, value: next })
+    .onConflictDoUpdate({ target: settings.key, set: { value: next } });
+  return 1;
 }
 
 /** The November token-priced total BOS-3205 expects; the dry run outside it means the price assumption is wrong. */
@@ -707,10 +721,10 @@ export async function runCostRepairOnce(db: Db, log: (message: string) => void =
   try {
     const [done] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, COST_REPAIR_DONE));
     if (done) {
-      // BOS-4258: a server corrected before this shipped has its done marker but a figures row with no audit/quota. Backfill
-      // them here at start (off the request path) with the same repairReadoutExtras the readout uses, so the owner's first
-      // open after the deploy reads the stored row instead of running the two full scans inside its 30 s window.
-      await repairReadoutExtras(db).catch((err) => log(`cost repair (BOS-4258) readout backfill failed, will try again on the next start: ${err instanceof Error ? err.message : String(err)}`));
+      // BOS-4258/BOS-4268: a server corrected before this shipped has its done marker but a figures row with no
+      // audit/quota. Backfill them here at start (off the request path), so the owner's open after the deploy reads the
+      // stored row instead of running the two full scans inside its 30 s request.
+      await backfillReadoutExtras(db).catch((err) => log(`cost repair (BOS-4268) readout backfill failed, will try again shortly: ${err instanceof Error ? err.message : String(err)}`));
       return { applied: false, runsChanged: 0, rowsChanged: 0 };
     }
     // Held by the bounds check: no re-scan until someone acts (the review asked for this, so a skip is not three full
@@ -721,9 +735,9 @@ export async function runCostRepairOnce(db: Db, log: (message: string) => void =
       const [approved] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, COST_REPAIR_APPROVED));
       if (!approved) {
         log(`cost repair (BOS-3206) held since ${(held.value as { at?: string }).at ?? "an earlier start"} (November token-priced $${((held.value as { novMicros?: number }).novMicros ?? 0) / 1e6}). The owner can apply it anyway through the owner-only apply route, or it stays held.`);
-        // BOS-4258: the held figures may predate the audit/quota being stored; backfill them at start so the readout serves
-        // them rather than scanning inside the owner's request.
-        await repairReadoutExtras(db).catch((err) => log(`cost repair (BOS-4258) readout backfill failed, will try again on the next start: ${err instanceof Error ? err.message : String(err)}`));
+        // BOS-4258/BOS-4268: the held figures may predate the audit/quota being stored; backfill them at start so the
+        // readout serves them rather than scanning inside the owner's request.
+        await backfillReadoutExtras(db).catch((err) => log(`cost repair (BOS-4268) readout backfill failed, will try again shortly: ${err instanceof Error ? err.message : String(err)}`));
         return { applied: false, runsChanged: 0, rowsChanged: 0 };
       }
       log(`cost repair (BOS-3206) applying the held correction anyway: the owner accepted the figure at $${(((approved.value as { novMicros?: number }).novMicros) ?? 0) / 1e6}.`);
