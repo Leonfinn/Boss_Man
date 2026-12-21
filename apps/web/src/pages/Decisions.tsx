@@ -151,6 +151,11 @@ export function effectOf(d: Decision, option: string, alwaysWho = "any agent"): 
 
 type TicketLanding = { state: "running"; startedAt: string; startedBy: string; stale?: boolean; phase?: string } | { state: "finished"; text?: string };
 const atTime = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+// BOS-3766: a plain money figure for the plan card's cost line: whole dollars normally ("$4"), cents under one dollar ("$0.43").
+const money = (micros: number) => {
+  const cents = micros / 10_000;
+  return cents < 100 ? `$${(Math.round(cents) / 100).toFixed(2)}` : `$${Math.round(cents / 100)}`;
+};
 const PHASE_WORDS: Record<string, string> = { queued: "Queued for a check slot", checking: "Merge check running", merging: "Merging", waiting_to_retry: "Trying again after the runner restarted", retrying_git: "Retrying after a push/fetch failure to the git host" };
 const startedByLabel = (who: string) => (/interrupted merge/i.test(who) ? "the automatic retry" : who);
 const ALREADY_LANDING = /already being checked and merged|merge is running now/i;
@@ -1207,6 +1212,12 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                         <p style={{ margin: "2px 0 0", whiteSpace: "pre-wrap" }}>{d.context.ownerSummary}</p>
                       </div>
                     )}
+                    {/* BOS-3766: what work of this size has cost lately, from finished tickets. Shown only when there is enough history. */}
+                    {d.context?.planCostRange && (
+                      <p data-testid="plan-cost-range" className="plan-cost-range" style={{ margin: "0 0 8px", fontSize: 14, opacity: 0.85 }}>
+                        Similar work cost about {money(d.context.planCostRange.lowMicros)} to {money(d.context.planCostRange.highMicros)}
+                      </p>
+                    )}
                     {d.context?.type === "self_deploy" && d.context.urgent ? (
                       // The question's first paragraph is the heading shown just above; the rest is the usual deploy question.
                       <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n") || d.question} refs={d.refs} /></h2>
@@ -1773,10 +1784,11 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                     const effect = effects.get(o);
                                     const effectId = `effect-${d.id}-${i}`;
                                     const waitsForNote = noteEmpty && noteFor.includes(o);
+                                    // BOS-3906 (WCAG 2.5.3): no aria-label; the spoken name starts with the visible words, then the tag.
                                     const button = (
-                                      <button type="button" key={o} className={`btn${rec ? " primary" : ""}`} aria-label={rec ? `${shown}, recommended` : undefined} aria-describedby={effect ? effectId : waitsForNote ? `note-first-${d.id}` : undefined} disabled={busy === d.id || waitsForNote || (d.context?.type === "workflow_change" && !notes[d.id]?.trim())} title={waitsForNote ? `${NOTE_FIRST}: the box above` : d.context?.type === "workflow_change" && !notes[d.id]?.trim() ? "Type a reason above to Apply or Skip" : undefined} onClick={() => (d.context?.type === "model_change" && o === "Edit" ? setModelEdits((m) => ({ ...m, [d.id]: true })) : o === "Reassign" && d.context?.type === "stale_blocker" && d.context.blockerTicketId ? void openReassign(d) : pressOption(d, o))}>
+                                      <button type="button" key={o} className={`btn${rec ? " primary" : ""}`} aria-describedby={effect ? effectId : waitsForNote ? `note-first-${d.id}` : undefined} disabled={busy === d.id || waitsForNote || (d.context?.type === "workflow_change" && !notes[d.id]?.trim())} title={waitsForNote ? `${NOTE_FIRST}: the box above` : d.context?.type === "workflow_change" && !notes[d.id]?.trim() ? "Type a reason above to Apply or Skip" : undefined} onClick={() => (d.context?.type === "model_change" && o === "Edit" ? setModelEdits((m) => ({ ...m, [d.id]: true })) : o === "Reassign" && d.context?.type === "stale_blocker" && d.context.blockerTicketId ? void openReassign(d) : pressOption(d, o))}>
                                         {shown}
-                                        {rec && !stacked && recTag}
+                                        {rec && !stacked && <> {recTag}</>}
                                       </button>
                                     );
                                     return stacked ? (

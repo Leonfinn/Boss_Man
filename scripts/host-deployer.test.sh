@@ -120,7 +120,7 @@ s.listen(0, "127.0.0.1", () => { console.log(s.address().port); });
 JS
 node "$T/hook.mjs" "$T/hook.out" >"$T/hook.port" & hook_pid=$!
 for _ in $(seq 50); do [[ -s $T/hook.port ]] && break; sleep 0.1; done
-conf() { printf 'REPO=%s\nWEBHOOK_URL=http://127.0.0.1:%s/hook\nWEBHOOK_ON_SUCCESS=%s\nAVAILABLE_REFRESH_SECONDS=0\n' "$T/src" "$(cat "$T/hook.port")" "${1:-0}" >"$D/host.conf"; chmod 600 "$D/host.conf"; }
+conf() { printf 'REPO=%s\nWEBHOOK_URL=http://127.0.0.1:%s/hook\nWEBHOOK_ON_SUCCESS=%s\nAVAILABLE_REFRESH_SECONDS=0\nWATCH_ENABLED=0\n' "$T/src" "$(cat "$T/hook.port")" "${1:-0}" >"$D/host.conf"; chmod 600 "$D/host.conf"; }
 conf 0
 host() { "$here/host-deployer.sh" "$@" >"$T/out" 2>&1 || { cat "$T/out"; fail "host-deployer exited non-zero"; }; }
 # BOS-2890: the "This host" report is scripts/host-report.sh now, a separate script the deployer runs every tick.
@@ -1113,6 +1113,26 @@ printf '{"id":"33333333-3333-3333-3333-333333333333","result":"deployed"}\n' >>"
 req server "$c1" 33333333-3333-3333-3333-333333333333
 host
 has "$D/outbox/status.json" "already handled"
+
+# 3d. BOS-4101: history.jsonl has a size limit. Past BOSSMAN_HISTORY_MAX_BYTES (here 4000 bytes, 5 MB by default) the next entry
+# cuts it to its newest half from a whole line: the oldest entries go, the newest stay, and the cut is logged. On the old code the
+# file only ever grew, so every check below failed.
+for i in $(seq 1 200); do printf '{"id": "00000000-0000-0000-0000-%012d", "result": "deployed"}\n' "$i" >>"$D/outbox/history.jsonl"; done
+[[ $(stat -c %s "$D/outbox/history.jsonl") -gt 10000 ]] || fail "3d: the fixture history is not over the limit"
+req server "$c1" 33333333-3333-3333-3333-333333333333
+BOSSMAN_HISTORY_MAX_BYTES=4000 host
+has "$D/outbox/status.json" "already handled"
+[[ $(stat -c %s "$D/outbox/history.jsonl") -le 4000 ]] || fail "3d: history.jsonl was not cut: $(stat -c %s "$D/outbox/history.jsonl") bytes"
+has "$D/outbox/history.jsonl" '"00000000-0000-0000-0000-000000000200"'
+hasnt "$D/outbox/history.jsonl" '"00000000-0000-0000-0000-000000000001"'
+[[ $(head -c 1 "$D/outbox/history.jsonl") == "{" ]] || fail "3d: the cut left half a line first: $(head -n 1 "$D/outbox/history.jsonl")"
+[[ $(tail -n 1 "$D/outbox/history.jsonl") == *'"33333333-3333-3333-3333-333333333333"'* ]] || fail "3d: the newest entry is not last"
+has "$D/deployer.log" "history.jsonl passed its limit of 4000 bytes"
+# Under the limit nothing is cut.
+before="$(stat -c %s "$D/outbox/history.jsonl")"
+req server "$c1" 33333333-3333-3333-3333-333333333333
+host
+[[ $(stat -c %s "$D/outbox/history.jsonl") -gt "$before" ]] || fail "3d: a file under the limit was cut"
 
 # 4. Rate limit: a second server deploy inside 10 minutes is refused, and the webhook says so.
 c2="$(push apps/server/b)"
@@ -2233,10 +2253,10 @@ for f in host-deployer.sh rebuild-live.sh deploy.sh; do
   # `up -d` or `restart` therefore fails here.
   if grep -nE '(compose|docker)[^#]* (up|run|restart|stop|kill|rm|create|down)\b' "$here/$f" \
     | grep -vE '^[0-9]+:\s*#|exec -T |rm -f |^[0-9]+:\s*finish (partial|failed) ' \
-    | grep -vE '(up|run)\b.*--no-deps .*(server|launcher|migrate|backup|\$\{svcs\[@\]\})|(stop|kill)\b.*"?server' ; then
+    | grep -vE '(up|run)\b.*--no-deps .*(server|launcher|migrate|backup|\$\{svcs\[@\]\})|(stop|kill)\b.*"?server|restart -t "[$]BG_STOP_SECONDS" "?server.*watch-recover|up -d --no-deps --no-recreate proxy.*watch-recover' ; then
     fail "$f has a compose up/run/restart/stop/kill/rm/create/down that is not limited to the server services"
   fi
-  if grep -nE '(compose|docker)[^#]* (up|run|restart|stop|kill|rm|create|down)\b[^#]*\b(db|proxy)\b' "$here/$f" | grep -vE '^[0-9]+:\s*#|exec -T (db|proxy)|--no-deps migrate'; then
+  if grep -nE '(compose|docker)[^#]* (up|run|restart|stop|kill|rm|create|down)\b[^#]*\b(db|proxy)\b' "$here/$f" | grep -vE '^[0-9]+:\s*#|exec -T (db|proxy)|--no-deps migrate|up -d --no-deps --no-recreate proxy.*watch-recover'; then
     fail "$f starts or recreates db or proxy"
   fi
 done
@@ -2451,6 +2471,18 @@ has "$R" "only one staging deploy"
 hasnt "$D/outbox/staging-status.json" "only one staging deploy"
 [[ $(grep -c "^deploy-staging.sh" "$STUB_LOG") == 1 ]] || fail "staging deployed more than once: $(cat "$STUB_LOG")"
 
+# BOS-4101: staging-history.jsonl has the same size limit as history.jsonl. The newest entries stay (the replay check reads them),
+# the oldest go, and the file starts on a whole line. On the old code it only ever grew.
+for i in $(seq 1 200); do printf '{"id": "00000000-0000-0000-0000-%012d", "target": "staging", "result": "deployed"}\n' "$i" >>"$D/outbox/staging-history.jsonl"; done
+[[ $(stat -c %s "$D/outbox/staging-history.jsonl") -gt 10000 ]] || fail "the fixture staging history is not over the limit"
+sreq "$s1" "$sid"; BOSSMAN_HISTORY_MAX_BYTES=4000 host
+has "$R" "already handled"
+[[ $(stat -c %s "$D/outbox/staging-history.jsonl") -le 4000 ]] || fail "staging-history.jsonl was not cut: $(stat -c %s "$D/outbox/staging-history.jsonl") bytes"
+has "$D/outbox/staging-history.jsonl" '"00000000-0000-0000-0000-000000000200"'
+hasnt "$D/outbox/staging-history.jsonl" '"00000000-0000-0000-0000-000000000001"'
+[[ $(head -c 1 "$D/outbox/staging-history.jsonl") == "{" ]] || fail "the staging cut left half a line first"
+has "$D/deployer.log" "staging-history.jsonl passed its limit of 4000 bytes"
+
 # Only main: a commit on a side branch is refused before anything runs.
 rm -f "$D/state/last-staging"; sreq "$side"; host
 has "$R" "is not on main"
@@ -2522,7 +2554,7 @@ unset COMPOSE_FILE
 PL="$T/pl"; PLW="$PL/world"; PLLOG="$PL/docker.log"; PD="$PL/deployer"
 mkdir -p "$PL/bin" "$PLW" "$PD/inbox" "$PD/outbox"; : >"$PLLOG"; : >"$PLW/users"
 sed "s#^export PATH=.*#export PATH=$PL/bin:\$PATH#" "$here/host-deployer.sh" >"$PL/hd.sh"; chmod +x "$PL/hd.sh"
-printf 'REPO=%s\nAVAILABLE_REFRESH_SECONDS=0\n' "$T/src" >"$PD/host.conf"; chmod 600 "$PD/host.conf"
+printf 'REPO=%s\nAVAILABLE_REFRESH_SECONDS=0\nWATCH_ENABLED=0\n' "$T/src" >"$PD/host.conf"; chmod 600 "$PD/host.conf"
 cat >"$PL/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
 # A pretend ntfy container: users in a file, passwords kept apart so the test can compare them. Logs arguments only.
@@ -2581,6 +2613,17 @@ has "$PLLOG" "ntfy user change-pass phone-read"; has "$PLLOG" "ntfy access phone
 plreq reset phone-read alerts "$PUB" "$ID3"; : >"$PLLOG"; plhost
 hasnt "$PLLOG" "change-pass" # the same id again is ignored
 [[ $(plres id) == "$ID3" ]] || fail "PL3: a replay overwrote the answer"
+# PL3b. BOS-4101: the phone sign-in log has a size limit too. Past it, the next entry cuts the log to its newest half; the new id
+# is in it (the replay check above reads this file) and the oldest lines are gone. On the old code it only ever grew.
+for i in $(seq 1 200); do printf '2026-01-01T00:00:00Z 00000000-0000-0000-0000-%012d created phone-read\n' "$i" >>"$PD/state/phone-login.log"; done
+[[ $(stat -c %s "$PD/state/phone-login.log") -gt 10000 ]] || fail "PL3b: the fixture log is not over the limit"
+plreq reset phone-read alerts "$PUB"; BOSSMAN_HISTORY_MAX_BYTES=3000 plhost
+[[ $(plres result) == reset ]] || fail "PL3b: $(cat "$PD/outbox/phone-login.json")"
+[[ $(stat -c %s "$PD/state/phone-login.log") -le 3000 ]] || fail "PL3b: the phone sign-in log was not cut: $(stat -c %s "$PD/state/phone-login.log") bytes"
+has "$PD/state/phone-login.log" " $PLID reset phone-read"
+has "$PD/state/phone-login.log" "0000-000000000200 created"
+hasnt "$PD/state/phone-login.log" "0000-000000000001 created"
+[[ $(head -c 4 "$PD/state/phone-login.log") == 2026 ]] || fail "PL3b: the cut left half a line first"
 # PL4. Reset of a user that is not there.
 cp "$PLW/users" "$PLW/users.keep"; : >"$PLW/users"
 plreq reset phone-read alerts "$PUB"; : >"$PLLOG"; plhost

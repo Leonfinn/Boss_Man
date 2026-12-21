@@ -297,6 +297,11 @@ step() {
   local name=$1 began=$SECONDS rc=0 took budget; shift; "$@" || rc=$?
   took=$((SECONDS - began))
   echo "check-all: step $name took ${took}s (exit $rc, at $(date -u +%H:%M:%S) UTC)"
+  # BOS-4461: existing check workers built before the check-clock fix only match (PASS|FAIL|SKIP) {1,2}\S, not
+  # "check-all: step ... took Ns". Printing one space ("PASS check-all:<name>") restarts their per-step clock
+  # immediately without a worker redeploy, while createStageTracker (which requires two spaces "PASS  ") and
+  # checkLogFacts (FAIL only) ignore it.
+  if [ "$rc" -eq 0 ]; then echo "PASS check-all:$name"; fi
   budget=$(step_budget "$name")
   if [ "$budget" -gt 0 ] 2>/dev/null; then
     if [ "$took" -gt "$budget" ]; then echo "check-all: budget $name ${budget}s: over by $((took - budget))s (a note, not a failure)"
@@ -314,6 +319,7 @@ step guard:screen-inventory scripts/check-guards.sh screen-inventory
 step guard:update-waits scripts/check-guards.sh update-waits
 step guard:served-account scripts/check-guards.sh served-account
 step guard:test-clock scripts/check-guards.sh test-clock
+step guard:live-signal scripts/check-guards.sh live-signal
 # Memory-safe on a shared runner: one package at a time, at most 4 PGlite workers, and a capped heap for tsc only.
 # Callers can override any of these. The 4 is only a ceiling: apps/server/vitest.config.ts also takes the smaller of
 # this slot's CPU and free-memory share (scripts/check-threads.mjs, split across the check slots) and backs off by the

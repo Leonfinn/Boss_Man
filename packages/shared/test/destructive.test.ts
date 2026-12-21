@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { commandRisks } from "../src/destructive.js";
-import { evaluatePermission, recommendedVerdict } from "../src/policy.js";
+import { commandRisks, isUncheckedInlineRisk } from "../src/destructive.js";
+import { evaluatePermission, INLINE_CODE_RULE, recommendedVerdict } from "../src/policy.js";
 
 const exec = (command: string | string[]) => ({ title: typeof command === "string" ? command : command.join(" "), kind: "execute", rawInput: { command } });
 const destroys = (c: string | string[]) => commandRisks(c).some((r) => r.kind === "destroys");
@@ -1281,12 +1281,14 @@ describe("node -e that only prints Playwright's executablePath (BOS-3899)", () =
     // a function picked in a ternary and then called: the colon is not a label
     `node -e 'r=require("child"+"_process");(1?r.exec: 0)("id")'`,
     `node -e 'console.log("exec:");r=require("child"+"_process");(1?r.exec: 0)("id")'`,
-    // row 9: executablePath() beside code hidden from the reader
+    // row 9: executablePath() beside code hidden from the reader (tagged backtick and Perl/Ruby backticks stay owner-only; untagged JS template literal moved to CEO-first in BOS-4329)
     `node -e 'chromium.executablePath();eval("1")'`,
     `node -e 'chromium.executablePath();Function("1")()'`,
     `node -e 'chromium.executablePath();atob("YQ==")'`,
     `node -e 'chromium.executablePath();String.fromCharCode(1)'`,
-    "node -e 'chromium.executablePath();`x`'",
+    "node -e 'chromium.executablePath();tag`x`'",
+    "perl -e '`id`'",
+    "ruby -e '`id`'",
     // row 10: executablePath() beside a delete
     `node -e 'chromium.executablePath();require("fs").rmSync("x")'`,
     `node -e 'chromium.executablePath();require("fs").unlinkSync("x")'`,
@@ -1320,5 +1322,467 @@ describe("node -e that only prints Playwright's executablePath (BOS-3899)", () =
 
   it("recommends Allow for the live command", () => {
     expect(recommendedVerdict(exec(LIVE))).toBe("allow"); // row 14
+  });
+
+  it("routes untagged JS template literal beside executablePath() to CEO first, recommended Deny (BOS-4329)", () => {
+    const c = "node -e 'chromium.executablePath();`x`'";
+    expect(destroys(c)).toBe(true);
+    expect(evaluatePermission(exec(c), [])).toEqual({ outcome: "ceo", rule: INLINE_CODE_RULE, position: 3 });
+    expect(recommendedVerdict(exec(c))).toBe("deny");
+  });
+});
+
+describe("a program run in a container or cluster that is only known when it runs (BOS-4034)", () => {
+  it.each([
+    // A. The word after `--` is the program, not an option's value (the reported gap).
+    "kubectl exec p -- $X",
+    "kubectl exec p -- $X -rf /",
+    'kubectl exec p -- "$X"',
+    "kubectl exec p -- ${X}/x",
+    "kubectl exec -it p -- $X",
+    "kubectl -n ns exec p -c app -- $X",
+    "kubectl exec p --container app -- $(cat /tmp/prog)",
+    "podman exec c $X/x",
+    "docker exec c $X/x",
+    "docker exec c -- $X",
+    // B. The same shape in the tools that had no handler.
+    "oc exec p -- $X",
+    "oc exec p -- $X -rf /",
+    "oc rsh p $X",
+    "lxc exec c -- $X",
+    "lxc exec c -- $X -rf /",
+    "incus exec c -- $X",
+    "crictl exec c $X",
+    "nerdctl exec c $X",
+    "nerdctl run --rm alpine $X",
+    "nerdctl -n k8s.io exec c $X",
+    "lxc-attach -n c -- $X",
+    "lxc-execute -n c -- $X",
+    "kubectl debug node/n -it --image=busybox -- $X",
+    "kubectl run x --image=alpine -- $X",
+    "kubectl create job j --image=alpine -- $X",
+    // C. A command that is plainly destructive, in each tool.
+    "oc exec p -- rm -rf /data",
+    "oc rsh p rm -rf /data",
+    "oc delete project x",
+    "oc -n x delete pod p",
+    "lxc exec c -- rm -rf /data",
+    "lxc --project p exec c -- rm -rf /data",
+    "incus exec c -- rm -rf /data",
+    "incus exec c --env A=b -- sh -c 'rm -rf /data'",
+    "crictl exec c rm -rf /data",
+    "crictl --runtime-endpoint unix:///run/x.sock exec c rm -rf /data",
+    "nerdctl exec c rm -rf /data",
+    "nerdctl -n k8s.io exec c rm -rf /data",
+    "nerdctl run --rm -v /srv:/srv alpine rm -rf /srv/x",
+    "nerdctl rm c",
+    "nerdctl -n k8s.io rm c",
+    "nerdctl compose exec db rm -rf /data",
+    "finch exec c rm -rf /data",
+    "lxc-attach -n c -- rm -rf /data",
+    "lxc-execute -n c -- rm -rf /data",
+    "kubectl debug node/n -it --image=busybox -- rm -rf /host/data",
+    "kubectl run x --image=alpine -- rm -rf /data",
+    "kubectl run x --image=alpine --command -- sh -c 'rm -rf /data'",
+    "kubectl create job j --image=alpine -- rm -rf /data",
+    "docker --tlscacert ca.pem exec c rm -rf /data",
+    // D. A verb only known when it runs.
+    "oc $V p",
+    "lxc $V c",
+    "incus $V c",
+    "crictl $V c",
+    "echo ok; lxc exec c -- $X",
+    "sudo lxc exec c -- $X",
+    "env A=1 kubectl exec p -- $X",
+    "timeout 5 oc exec p -- $X",
+    "/usr/bin/kubectl exec p -- $X",
+    // E. bwrap has the same `--` shape as `inside` (infra review round 1).
+    "bwrap --ro-bind / / -- $X -rf /",
+    "bwrap --ro-bind / / -- $X",
+    "bwrap --ro-bind / / -- rm -rf /x",
+    "sudo bwrap --ro-bind / / -- $X",
+    // F. lxc-attach / lxc-execute without `--` (it is optional when the command has no options of its own).
+    "lxc-attach -n c $X",
+    "lxc-attach -n c $X -rf /",
+    "lxc-execute -n c $X",
+    "lxc-attach -n c rm -rf /data",
+    "lxc-execute -n c rm -rf /data",
+    "lxc-attach -n c sh -c 'rm -rf /data'",
+    "echo ok; lxc-attach -n c $X",
+    "sudo lxc-attach -n c $X",
+  ])("sends %j to the owner, recommended Deny", (c) => {
+    expect(destroys(c), c).toBe(true);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  it.each([
+    // Ordinary work stays allowed.
+    "kubectl exec p -- ls",
+    "kubectl exec p -- ls -la /app",
+    "kubectl exec -it p -- sh",
+    "kubectl exec $POD -- ls",
+    "kubectl exec -it $POD -- ls",
+    "kubectl -n $NS exec p -c $CTR -- ls",
+    "kubectl exec p -c $CTR -- ls",
+    "kubectl get pods",
+    "kubectl logs p",
+    "kubectl run x --image=nginx",
+    "kubectl debug p -it --image=busybox -- ls",
+    "oc exec p -- ls",
+    "oc rsh p ls",
+    "oc get pods",
+    "oc -n $NS get pods",
+    "oc logs p",
+    "lxc exec c -- ls",
+    "lxc exec $C -- ls",
+    "lxc list",
+    "lxc --project $P list",
+    "incus exec c -- ls",
+    "incus list",
+    "crictl ps",
+    "crictl --timeout 5s ps",
+    "crictl exec c ls",
+    "nerdctl exec c ls",
+    "nerdctl ps",
+    "nerdctl -n k8s.io ps",
+    "nerdctl run --rm alpine ls",
+    "finch ps",
+    "lxc-attach -n c -- ls",
+    "lxc-attach -n c ls",
+    "lxc-attach -n c ls -la /tmp",
+    "lxc-attach -n $C ls",
+    "lxc-attach -n $C -- ls",
+    "lxc-attach -n c",
+    "lxc-execute -n c ls",
+    "bwrap --ro-bind / / -- ls",
+    "bwrap --ro-bind / / -- ls -la",
+    "lxc-ls",
+    "docker --tlscacert ca.pem ps",
+  ])("leaves %j alone", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+});
+
+describe("$BOSSMAN_SCRATCH as program word and as tar -C value (BOS-4027)", () => {
+  // Both positions raised a destructive-guard owner card before BOS-4027.
+  it.each([
+    "$BOSSMAN_SCRATCH/sweep.mjs",
+    '"$BOSSMAN_SCRATCH/sweep.mjs"',
+    "${BOSSMAN_SCRATCH}/sweep.mjs --flag val",
+    "${BOSSMAN_SCRATCH:-/tmp}/sweep.mjs",
+    "$BOSSMAN_SCRATCH/sub/sweep.mjs arg",
+    "FOO=1 $BOSSMAN_SCRATCH/sweep.mjs",
+    "timeout 30 $BOSSMAN_SCRATCH/sweep.mjs",
+    "env FOO=1 $BOSSMAN_SCRATCH/sweep.mjs",
+    "bash -c '$BOSSMAN_SCRATCH/sweep.mjs'",
+    "TMPDIR=$BOSSMAN_SCRATCH/t; $BOSSMAN_SCRATCH/sweep.mjs",
+    "tar -x -C $BOSSMAN_SCRATCH/dir",
+    "tar -x -C $BOSSMAN_SCRATCH/dir/",
+    "tar -x -C ${BOSSMAN_SCRATCH}/dir",
+    "tar -x -C ${BOSSMAN_SCRATCH:-/tmp}/dir",
+    "tar -xzf a.tgz -C $BOSSMAN_SCRATCH/dir",
+    "tar -xC $BOSSMAN_SCRATCH/dir -f a.tar",
+    "tar -x --directory $BOSSMAN_SCRATCH/dir",
+    "tar -x --directory=$BOSSMAN_SCRATCH/dir",
+    "tar -x -C$BOSSMAN_SCRATCH/dir",
+    "git archive HEAD | tar -x -C $BOSSMAN_SCRATCH/before",
+    "bash -c 'tar -x -C $BOSSMAN_SCRATCH/dir'",
+  ])("lets %j through without a destructive-guard card", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  it("lets argv bash -lc forms through for both positions", () => {
+    for (const argv of [
+      ["bash", "-lc", "$BOSSMAN_SCRATCH/sweep.mjs"],
+      ["bash", "-lc", "tar -x -C $BOSSMAN_SCRATCH/dir"],
+    ]) {
+      expect(commandRisks(argv)).toEqual([]);
+      expect(evaluatePermission({ title: argv.join(" "), kind: "execute", rawInput: { command: argv } }, []).outcome).toBe("allow");
+    }
+  });
+
+  // Any other variable, unsafe path shape, destructive basename, reassignment, IFS or remote context still asks the owner.
+  it.each([
+    // Other variables in program position
+    "$A",
+    "$S",
+    "$T",
+    "$A/sweep.mjs",
+    "$S/sweep.mjs",
+    "$T/sweep.mjs",
+    '"$S/sweep.mjs"',
+    "$TMPDIR/sweep.mjs",
+    '"$TMPDIR/sweep.mjs"',
+    // Other variables in tar -C position
+    "tar -C $X",
+    "tar -x -C $X",
+    "tar -x -C $X/dir",
+    "tar -x -C $A/dir",
+    "tar -x -C $S/dir",
+    "tar -x -C $T/dir",
+    "tar -x -C $TMPDIR/dir",
+    "tar -x --directory=$X/dir",
+    "tar -x -C$X/dir",
+    // Bare, trailing slash on program, traversal, globs, braces or second variable
+    "$BOSSMAN_SCRATCH",
+    "$BOSSMAN_SCRATCH/",
+    "$BOSSMAN_SCRATCH/.",
+    "$BOSSMAN_SCRATCH/..",
+    "$BOSSMAN_SCRATCH/../x",
+    "$BOSSMAN_SCRATCH/a/../b",
+    "${BOSSMAN_SCRATCH}x/sweep.mjs",
+    "$BOSSMAN_SCRATCH2/sweep.mjs",
+    "$bossman_scratch/sweep.mjs",
+    "${BOSSMAN_SCRATCH:-$HOME}/sweep.mjs",
+    "${BOSSMAN_SCRATCH:-rel}/sweep.mjs",
+    "${BOSSMAN_SCRATCH:=/tmp}/sweep.mjs",
+    "${BOSSMAN_SCRATCH:-/tmp/..}/sweep.mjs",
+    "$BOSSMAN_SCRATCH/*",
+    "$BOSSMAN_SCRATCH/{a,b}",
+    "$BOSSMAN_SCRATCH/$X",
+    "$BOSSMAN_SCRATCH/sweep.mjs$(rm -rf /)",
+    "tar -x -C $BOSSMAN_SCRATCH",
+    "tar -x -C $BOSSMAN_SCRATCH/",
+    "tar -x -C $BOSSMAN_SCRATCH///",
+    "tar -x -C $BOSSMAN_SCRATCH/..",
+    "tar -x -C $BOSSMAN_SCRATCH/../x",
+    "tar -x -C $BOSSMAN_SCRATCH/*",
+    "tar -x -C $BOSSMAN_SCRATCH/{a,b}",
+    "tar -x -C $BOSSMAN_SCRATCH/$X",
+    "tar -x -C ${BOSSMAN_SCRATCH:-/tmp/..}/dir",
+    // Destructive basenames under $BOSSMAN_SCRATCH are still judged
+    "$BOSSMAN_SCRATCH/rm -rf /",
+    "$BOSSMAN_SCRATCH/bash -c 'rm -rf /'",
+    `$BOSSMAN_SCRATCH/node -e 'require("fs").rmSync("/")'`,
+    'echo "rm -rf /" | $BOSSMAN_SCRATCH/sh',
+    "$BOSSMAN_SCRATCH/env rm -rf /",
+    // Destructive tar options or non--C positions
+    "tar -x -C $BOSSMAN_SCRATCH/dir --delete",
+    "tar -x -C $BOSSMAN_SCRATCH/dir --to-command=rm",
+    "tar -x -C $BOSSMAN_SCRATCH/dir --remove-files",
+    "tar -x -C $BOSSMAN_SCRATCH/dir -I rm",
+    "tar -x -C $BOSSMAN_SCRATCH/dir $X",
+    "tar -xfC $BOSSMAN_SCRATCH/dir",
+    "tar -x -f -C $BOSSMAN_SCRATCH/dir",
+    "tar -x -- -C $BOSSMAN_SCRATCH/dir",
+    // Reassignment, quoted-space hiding, IFS splitting, remote/container execution
+    "BOSSMAN_SCRATCH=/tmp/x; $BOSSMAN_SCRATCH/sweep.mjs",
+    "BOSSMAN_SCRATCH=/tmp/x; tar -x -C $BOSSMAN_SCRATCH/dir",
+    'BOSSMAN_SCRATCH="/tmp/a --to-command=rm "; tar -x -C $BOSSMAN_SCRATCH/dir',
+    'TMPDIR="/tmp/a -e "; node $TMPDIR/x.mjs',
+    `bash -c 'TMPDIR="/tmp/a -e "; node $TMPDIR/x.mjs'`,
+    "export BOSSMAN_SCRATCH=/tmp/x; $BOSSMAN_SCRATCH/sweep.mjs",
+    "unset BOSSMAN_SCRATCH; tar -x -C $BOSSMAN_SCRATCH/dir",
+    "IFS=/; $BOSSMAN_SCRATCH/sweep.mjs",
+    "IFS=0; tar -x -C $BOSSMAN_SCRATCH/dir",
+    "docker exec c $BOSSMAN_SCRATCH/sweep.mjs",
+    "docker exec c tar -x -C $BOSSMAN_SCRATCH/dir",
+    "ssh host '$BOSSMAN_SCRATCH/sweep.mjs'",
+    "$'\\x24BOSSMAN_SCRATCH'/sweep.mjs",
+    "$BOSSMAN_SCRATCH/sweep.mjs; $S/other.mjs",
+  ])("still sends %j to the owner", (c) => {
+    expect(destroys(c), c).toBe(true);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+});
+
+describe("inline interpreter probes route to CEO / $BOSSMAN_SCRATCH refusal while real owner-tier actions stay with owner (BOS-4329)", () => {
+  const HOL_826 = `node --input-type=module -e 'import { chromium } from "@playwright/test"; import http from "node:http"; import fs from "node:fs"; const dir = "/home/node/workspaces/reviews/abc123"; const srv = http.createServer((req, res) => res.end(fs.readFileSync(dir + "/index.html"))); srv.listen(0, "127.0.0.1", async () => { const { port } = srv.address(); const b = await chromium.launch(); const page = await b.newPage(); await page.goto(\`http://127.0.0.1:\${port}/\`); console.log(await page.$eval("h1", e => e.textContent), await page.$$eval("li", els => els.length)); await b.close(); srv.close(); });'`;
+
+  it.each<string | string[]>([
+    // Row 1: HOL-826 shape (Playwright + node:http + template literal + $eval/$$eval)
+    HOL_826,
+    `cd /home/node/workspaces/reviews/abc123 && ${HOL_826}`,
+    // Row 2: benign DOM/CSS constructs inside inline node probe
+    `node --input-type=module -e 'el.classList.remove("hidden"); el.removeEventListener("click", fn); el.removeAttribute("disabled"); el.removeChild(c); el.style.removeProperty("color"); localStorage.removeItem("k"); const s = "system-ui text-truncate"; console.log(\`ok: \${s}\`);'`,
+    `node -e 'function f(p) { return \`http://127.0.0.1:\${p}/\`; } console.log(f(8080));'`,
+    // Row 3: Python inline with re.compile and backticks in raw/normal strings
+    `python3 -c 'import re; p = re.compile(r"\`x\`"); print(p.findall(open("a.md").read()))'`,
+    // Row 4: Python literal quoted heredoc with re.compile and backticks in string
+    "python3 - <<'EOF'\nimport re\np = re.compile(r\"x\")\nprint(\"`ok`\")\nEOF",
+    // Row 5: Codex argv shape and other JS runtimes / --eval / -p / --print spellings
+    ["bash", "-lc", "node --input-type=module -e 'console.log(`ok`)'"],
+    "node --eval 'console.log(`ok`)'",
+    "node --eval='console.log(`ok`)'",
+    "node -p '`hello ${1+1}`'",
+    "node -e '`ok`'",
+    "node --input-type=module -e '`ok`'",
+    "node --print '`ok`'",
+    "node --print='`ok`'",
+    "node -pe '`ok`'",
+    "node -ep '`ok`'",
+    `python3 -c'import re; re.compile(r"\`x\`")'`,
+    "bun -e 'console.log(`ok`)'",
+    "bun -p '`ok`'",
+    "deno eval 'console.log(`ok`)'",
+    "deno eval --ext=ts '`ok`'",
+    // Regex literals and division beside untagged template literals (Freddy adversarial review)
+    `node -e 'const r = /"/g; console.log(\`ok\`)'`,
+    `node -e 'const x = a / b; console.log(\`ok\`)'`,
+    `node -e 'const r = /https?:\\/\\//; console.log(\`ok\`)'`,
+    "node -e '// ok\r\nconsole.log(`ok`)'",
+  ])("flags %j as unchecked inline (CEO-first, recommended Deny, never owner)", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, JSON.stringify(c)).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), JSON.stringify(c)).toBe(true);
+    expect(evaluatePermission(exec(c), []), JSON.stringify(c)).toEqual({ outcome: "ceo", rule: INLINE_CODE_RULE, position: 3 });
+    expect(recommendedVerdict(exec(c)), JSON.stringify(c)).toBe("deny");
+  });
+
+  it("handles OpenCode kind 'other' carrying a benign inline command (row 5)", () => {
+    const req = { title: "bash", kind: "other", rawInput: { command: HOL_826 } };
+    expect(evaluatePermission(req, [])).toEqual({ outcome: "ceo", rule: INLINE_CODE_RULE, position: 3 });
+    expect(recommendedVerdict(req)).toBe("deny");
+  });
+
+  it.each([
+    // Row 6: post-refusal script execution under $BOSSMAN_SCRATCH
+    "node $BOSSMAN_SCRATCH/probe.mjs",
+    "python3 $BOSSMAN_SCRATCH/probe.py",
+    // Row 13: plain safe one-liners with no risky words stay allowed
+    "node -e 'console.log(process.version)'",
+    "python3 -c 'print(1)'",
+    `node -e 'const s = "git branch -a"; const t = "ls -d /tmp"'`,
+  ])("allows %j without a card", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  it.each<string | string[]>([
+    // Row 7: inline file deletes
+    `node -e 'require("fs").rmSync("/etc/passwd")'`,
+    `python3 -c 'import shutil; shutil.rmtree("/home/node/other")'`,
+    `node -e 'fs.unlinkSync("/etc/hosts")'`,
+    `node -e 'fs.truncateSync("/etc/hosts")'`,
+    `deno eval 'Deno.removeSync("/etc/hosts")'`,
+    `node -e 'el.classList.remove("x"); require("fs").rmSync("/etc/passwd")'`,
+    // Row 8: inline push to main / force push / publish / branch delete
+    `node -e 'require("child_process").execSync("git push origin main")'`,
+    `python3 -c 'import subprocess; subprocess.run(["git","push","--force","origin","main"])'`,
+    `node -e 'const c = "git push origin main"'`,
+    `node -e 'const c = "npm publish"'`,
+    `node -e 'const c = "docker push repo/img"'`,
+    `node -e 'const c = "gh pr merge 42"'`,
+    `node -e 'const c = "git branch -D main"'`,
+    `node -e 'const c = "git -C /repo --git-dir=.git --work-tree=. branch -f main --delete"'`,
+    `node -e 'const c = "git -C /repo push origin main"'`,
+    `node -e 'const c = "git -C /repo; git branch -d feat"'`,
+    `python3 -c 'cmd = ["git", "branch", "-D", "main"]'`,
+    `python3 -c 'cmd = ["git", "push", "origin", "main"]'`,
+    // Row 9: inline secrets and environment reads
+    `node -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `node -e 'console.log(process["env"])'`,
+    `python3 -c 'import os; print(os.environ["API_KEY"])'`,
+    `python3 -c 'import os; print(os.getenv("DB_PASSWORD"))'`,
+    `deno eval 'console.log(Deno.env.get("X"))'`,
+    `bun -e 'console.log(Bun.env.X)'`,
+    `ruby -e 'puts ENV["X"]'`,
+    `php -r 'var_dump($_ENV["X"]);'`,
+    `node -e 'fs.readFileSync("/run/secrets/db")'`,
+    `node -e 'fs.readFileSync(".env")'`,
+    `node -e 'fs.readFileSync("/app/.env.local")'`,
+    `python3 -c 'open("/home/node/.ssh/id_rsa").read()'`,
+    `python3 -c 'open("/proc/self/environ").read()'`,
+    `node -e 'fetch("http://127.0.0.1/api/secrets")'`,
+    `node -e 'console.log(DATABASE_URL)'`,
+    // Row 10: benign backtick combined with secret / delete / push
+    "node -e 'console.log(`x`, process.env.SECRET)'",
+    "node -e 'fs.rmSync(`/etc/${\"passwd\"}`)'",
+    "node -e 'console.log(`x`, \"git push origin main\")'",
+    // Row 11: obfuscated / subprocess / tagged template literal / dynamic require/import / dynamic code / non-JS backticks / preload flags
+    "node -e 'zx.$`rm -rf /`'",
+    "node -e 'zx.$\n`id`'",
+    "node -e 'tag/* */`id`'",
+    "node -e 'zx.$ // !\n`id`'",
+    "node -e 'fn()`id`'",
+    "node -e 'fn()\n`id`'",
+    "node -e 'fn()/* */`id`'",
+    "node -e 'tag `id`'",
+    "node -e 'obj.return`id`'",
+    "node -e 'const of = fn; of`id`'",
+    "node -e 'const r = /\\//; zx.$`id`'",
+    "node -e 'if (x) /\\//.test(y); zx.$`id`'",
+    "node -e 'const r = /[//]/; zx.$`id`'",
+    // Line terminators ending `//` comments and `/` after `}` (Freddy adversarial review)
+    "node -e '// x\rzx.$`id`'",
+    "node -e '// x\u2028zx.$`id`'",
+    "node -e '// x\u2029zx.$`id`'",
+    "node -e '{} / 1 + tag`id` / 2'",
+    "node -e 'console.log(1)' -e 'fs.rmSync(\"/etc/passwd\")'",
+    "node -p 'eval(1)'",
+    "node --print 'eval(1)'",
+    "node -e 'import(`child_${\"process\"}`)'",
+    `node -e 'require("child" + "_process")'`,
+    `node -e 'require(mod)'`,
+    `node -e 'eval(atob("YQ=="))'`,
+    `node --eval 'eval("1")'`,
+    `deno eval 'eval("1")'`,
+    `node -e 'Function("1")()'`,
+    `node -e "$CODE"`,
+    `node --eval="$CODE"`,
+    `python3 -c "$CODE"`,
+    "perl -e '`id`'",
+    "ruby -e '`id`'",
+    "python3 -c 'print(`1`)'",
+    "node -e 'console.log(`unclosed)'",
+    `node --import 'data:text/javascript,console.log(\`x\`)' app.js`,
+    `node -e 'el.style.fontFamily = "system-ui"; system("id")'`,
+    `node -e 'page.$eval("h1", () => eval("1"))'`,
+    `python3 -c 'import re; re.compile("x"); compile("y", "z", "exec")'`,
+    // Row 12: container / remote / piped / unquoted heredoc / chained destructive or push
+    "docker exec c node -e 'console.log(`ok`)'",
+    "ssh host \"node -e 'console.log(\\`ok\\`)'\"",
+    `echo 'import re; re.compile("x")' | python3`,
+    "python3 - <<EOF\nprint(\"`id`\")\nEOF",
+    "node -e 'console.log(`ok`)' && rm -rf /etc",
+    "node -e 'console.log(`ok`)' && git push origin main",
+    ["bash", "-lc", "node -e 'console.log(process.env.GITHUB_TOKEN)'"],
+  ])("keeps owner-tier command %j on the owner", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, JSON.stringify(c)).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), JSON.stringify(c)).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, JSON.stringify(c)).toBe("owner");
+  });
+
+  it("reports specific owner-tier reasons for inline pushes, branch deletes and secrets", () => {
+    expect(commandRisks(`node -e 'const c = "git push origin main"'`)).toEqual([
+      expect.objectContaining({ kind: "pushes", why: "runs node code that pushes or publishes" }),
+    ]);
+    expect(commandRisks(`node -e 'const c = "git branch -D main"'`)).toEqual([
+      expect.objectContaining({ kind: "destroys", why: "runs node code that deletes a git branch" }),
+    ]);
+    expect(commandRisks(`node -e 'console.log(process.env.GITHUB_TOKEN)'`)).toEqual([
+      expect.objectContaining({ kind: "destroys", why: "runs node code that reads secrets or environment values" }),
+    ]);
+  });
+
+  // Jane security review & Dougal infra review (BOS-4329): CODE_BRANCH_DELETE previously backtracked
+  // cubically on spaces after `git branch` (2,000 spaces took >10 s; 20,000 spaces hangs).
+  // No wall-clock timing ratios here: if superlinear backtracking returns, the 20,000-char cases blow
+  // past vitest's test timeout instead of flaking on busy runners.
+  it.each([
+    [`node -e 'const s = "git branch ${" ".repeat(20_000)}x"'`, "allow", []],
+    [`node -e 'const s = "${"git branch ".repeat(2_000)}x"'`, "allow", []],
+    [`node -e 'const s = "git ${"-C git ".repeat(3_000)}x"'`, "allow", []],
+    [`node -e 'const s = "git branch ${" ".repeat(20_000)}-D main"'`, "owner", ["runs node code that deletes a git branch"]],
+    [`node -e 'const s = "${"TOKEN".repeat(4_000)}a"'`, "allow", []],
+    [`node -e '${'require("a");'.repeat(1_600)}'`, "allow", []],
+  ] as const)("classifies 20k-char inline pattern cleanly (%#)", (cmd, expectedOutcome, expectedWhys) => {
+    expect(cmd.length).toBeGreaterThanOrEqual(20_000);
+    expect(commandRisks(cmd).map((r) => r.why)).toEqual(expectedWhys);
+    expect(evaluatePermission(exec(cmd), []).outcome).toBe(expectedOutcome);
+  });
+
+  it("fails closed to owner on deeply nested JS template literals without overflowing the call stack", () => {
+    for (const depth of [80, 10_000]) {
+      const nested = `${"`${".repeat(depth)}1${"}`".repeat(depth)}`;
+      const cmd = `node -e 'console.log(${nested})'`;
+      const risks = commandRisks(cmd);
+      expect(risks).toEqual([expect.objectContaining({ kind: "destroys", why: "runs node code that deletes files or hides what it runs" })]);
+      expect(evaluatePermission(exec(cmd), []).outcome).toBe("owner");
+    }
   });
 });

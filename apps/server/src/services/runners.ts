@@ -2,14 +2,15 @@
 import { randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, like, lt, max, sql } from "drizzle-orm";
 import { z } from "zod";
-import { AddonReport, isInfiniteModel, recordsPlanCost, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
+import { AddonReport, isInfiniteModel, recordsPlanCost, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
 import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
-import { checkEndedRun, checkUnpricedRun, reconcileRunCost, type UnpricedFinding } from "./cost-check.js";
+import { checkEndedRun, checkUnpricedRun, isUnpricedCheck, reconcileRunCost, type UnpricedFinding } from "./cost-check.js";
 import { closeConnection, openConnection } from "./runner-connections.js";
 import { recordRunChangeAfterEnd } from "./run-changes.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
+import { opencodeMajor, recordOpencodeMajor } from "./opencode-version.js";
 import { redact } from "./error-buffer.js";
 import { costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
 import type { fundingService } from "./funding.js";
@@ -55,6 +56,13 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
   const restartListeners: Array<(runner: Runner, last: LastRestart) => unknown> = [];
   const lostListeners: Array<(runId: string) => unknown> = [];
   let liveRunsDelayMs = LIVE_RUNS_GRACE_MS;
+  // shortcut: tags the after-commit list of a run.ended for a run already ended (BOS-4404), so ingest skips the end hooks; lives for one ingest call, nothing to lose on restart.
+  const quietEnds = new WeakSet<object>();
+  const endedAlready = (): Array<() => Promise<unknown>> => {
+    const none: Array<() => Promise<unknown>> = [];
+    quietEnds.add(none);
+    return none;
+  };
   const resumeListeners: Array<(runner: Runner, pending: Array<{ runId: string; requestId: string }>) => unknown> = [];
   // shortcut: pending requests and live sockets belong to this process; lost on restart, harmless because runners reconnect and callers time out.
   /** Requests waiting for a runner's reply, by request id. */
@@ -89,15 +97,19 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       const [r] = await tx.select({ stopReason: runs.stopReason }).from(runs).where(eq(runs.id, runId));
       if (r?.stopReason) outcome = `stopped: ${r.stopReason}`;
     }
+    const tokens = usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cachedReadTokens: usage.cachedReadTokens, cachedWriteTokens: usage.cachedWriteTokens } : {};
+    // BOS-4404: a run is ended once. The never-started sweep ends a run "lost: never started" and then asks the runner
+    // to drop it; the runner's "cancelled" answer arrived later and rewrote the outcome, and fired the end hooks (chat's
+    // "asked again" wake among them) a second time. A later end now only adds the tokens it carries.
     const [ended] = await tx
       .update(runs)
-      .set({
-        endedAt: at,
-        outcome,
-        ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cachedReadTokens: usage.cachedReadTokens, cachedWriteTokens: usage.cachedWriteTokens } : {}),
-      })
-      .where(eq(runs.id, runId))
+      .set({ endedAt: at, outcome, ...tokens })
+      .where(and(eq(runs.id, runId), isNull(runs.endedAt)))
       .returning({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, purpose: runs.purpose, outcome: runs.outcome, startedAt: runs.startedAt });
+    if (!ended) {
+      if (usage) await tx.update(runs).set(tokens).where(eq(runs.id, runId));
+      return undefined;
+    }
     // BOS-3701: a refusal for a usage limit marks the account used up until the reset the provider gave (else the next
     // 30-minute probe), so the scheduler holds its agents' wakes instead of starting runs that fail at once; a clean run
     // on it ends the hold. Any funding source kind.
@@ -132,7 +144,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       .update(notifications)
       .set({ readAt: at })
       .where(and(isNull(notifications.readAt), sql`${notifications.decisionId} in (select ${decisions.id} from ${decisions} where coalesce(${decisions.context}->>'runId', '') = ${runId} and ${decisions.status} <> 'open')`));
-    if (ended && ended.purpose !== "chat") await record(tx, { companyId: ended.companyId, agentId: ended.agentId, ticketId: ended.ticketId, kind: "run_ended", summary: `Run ended: ${ended.outcome ?? "ended"}`, at });
+    if (ended.purpose !== "chat") await record(tx, { companyId: ended.companyId, agentId: ended.agentId, ticketId: ended.ticketId, kind: "run_ended", summary: `Run ended: ${ended.outcome ?? "ended"}`, at });
     return ended;
   }
 
@@ -184,6 +196,54 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     if (toRequester !== 0) await funding.recordCost({ ...base, costMicros: toRequester, chargedCompanyId: eng.requesterCompanyId, chargedProjectId: eng.requesterProjectId }, tx);
     const rest = delta - toRequester;
     if (rest !== 0) await funding.recordCost({ ...base, costMicros: rest }, tx);
+  }
+
+  /**
+   * BOS-3970: prices a run that was moved to a source that can serve (and so price) its model, when its end-of-run cost
+   * left it `skipped:no_list_price` on the old account. Only a run still marked unpriced is touched, so a run the end
+   * path already priced normally is left alone. The figure is a single `list_estimate` on the serving account; a stale
+   * $0 row left on the wrong account is removed so the run never holds two rows. A model the source has no price for is
+   * left as the card shows it (never guessed, BOS-3208). Never throws: a failure leaves the row for the start-up pass.
+   */
+  async function bookMovedRun(tx: Tx, runId: string, fundingSourceId: string, at: Date) {
+    try {
+      const [run] = await tx.select().from(runs).where(eq(runs.id, runId));
+      if (!run || !isUnpricedCheck(run.costCheck) || isInfiniteModel(run.model)) return;
+      const [src] = await tx.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, fundingSourceId));
+      const tokens = { input: run.inputTokens ?? 0, output: run.outputTokens ?? 0, cacheRead: run.cachedReadTokens ?? 0, cacheWrite: run.cachedWriteTokens ?? 0 };
+      const costMicros = standardCostMicros(run.model, tokens, src?.provider ?? null);
+      if (costMicros === null || costMicros <= 0) return;
+      const existing = await tx.select({ id: costEvents.id, fundingSourceId: costEvents.fundingSourceId, costMicros: costEvents.costMicros }).from(costEvents).where(eq(costEvents.runId, runId));
+      if (existing.some((e) => e.fundingSourceId === fundingSourceId && Number(e.costMicros) > 0)) {
+        await tx.update(runs).set({ costCheck: "ok" }).where(eq(runs.id, runId));
+        return;
+      }
+      for (const row of existing) await tx.delete(costEvents).where(eq(costEvents.id, row.id));
+      const ticketId = run.ticketId ?? run.runTicketId;
+      const [ticketRow] = ticketId ? await tx.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, ticketId)) : [];
+      await funding.recordCost(
+        {
+          fundingSourceId,
+          companyId: run.companyId,
+          projectId: ticketRow?.projectId ?? null,
+          runId,
+          agentId: run.agentId ?? null,
+          engagementId: run.engagementId ?? null,
+          model: run.model,
+          inputTokens: tokens.input,
+          outputTokens: tokens.output,
+          cacheReadTokens: tokens.cacheRead,
+          cacheWriteTokens: tokens.cacheWrite,
+          costMicros,
+          basis: "list_estimate",
+          occurredAt: at,
+        },
+        tx,
+      );
+      await tx.update(runs).set({ costCheck: "ok" }).where(eq(runs.id, runId));
+    } catch (err) {
+      console.warn(`moved-run reprice failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   /** The first SQLSTATE five-character code found on the error or the errors it wraps, if any. */
@@ -312,11 +372,21 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
           .onConflictDoUpdate({ target: runs.id, set: { acpSessionId: event.acpSessionId, model: event.model, lastEventAt: at } });
         return [];
       case "run.ended":
-        await markEnded(tx, event.runId, at, event.interrupted ? "interrupted" : event.error ? `error: ${event.error}` : event.stopReason, event.usage);
+        const ended = await markEnded(tx, event.runId, at, event.interrupted ? "interrupted" : event.error ? `error: ${event.error}` : event.stopReason, event.usage);
+        if (!ended) {
+          // Already ended here (BOS-4404): its tokens are kept and costed, but its outcome stands and its end hooks
+          // (chat's "asked again", the scheduler's next launch) have already run once.
+          await reconcileEndedRunCost(tx, event.runId, runner.companyId, at);
+          return endedAlready();
+        }
         // Bring a Claude run's cost to list price when the agent tool's counter priced it at out-of-date rates
         // (BOS-3312). The per-turn run.cost rows stay as recorded; one final adjustment makes the run's total match
         // its tokens at the current price. Only an out-of-band run with a priced model is touched.
         await reconcileEndedRunCost(tx, event.runId, runner.companyId, at);
+        // BOS-3970: a run the scheduler moved to a source that can price its model at launch is costed there from its
+        // tokens, so it stops reading "no price" after the move. The BOS-3377 reprice already ran (its guard is set)
+        // and would not catch a moved row, so the move itself prices it. One row on the serving account, never two.
+        if (ended?.fundingSourceId) await bookMovedRun(tx, event.runId, ended.fundingSourceId, at);
         // The cost sanity check (BOS-1866): stored with the run's end; the CEO alert goes out after the commit.
         const costAlert = await checkEndedRun(tx, event.runId);
         // A model with no price on a dollar-measured source (BOS-3383): the first such run raises one fault per source and model.
@@ -469,7 +539,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         });
         // Landed (applied): the event and its effects are committed, so any tries are history.
         if (inserted) await clearAttempts(runner.id, entry.seq);
-        if (inserted) {
+        if (inserted && !quietEnds.has(afterCommit)) {
           // Only outward-facing work (the permission hook) runs after the commit, and it is repeatable.
           for (const step of afterCommit) await step();
           for (const h of syncHooks) await h(runner, entry.event);
@@ -530,9 +600,9 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     async endRun(runId: string, outcome: string, at: Date = new Date(), how: { interrupted?: boolean } = {}): Promise<boolean> {
       const [run] = await db.select().from(runs).where(and(eq(runs.id, runId), isNull(runs.endedAt)));
       if (!run) return false;
-      await db.transaction(async (tx) => {
-        await markEnded(tx, runId, at, outcome);
-      });
+      const ended = await db.transaction(async (tx) => markEnded(tx, runId, at, outcome));
+      // Ended by someone else since the read above (BOS-4404): their end already ran the hooks.
+      if (!ended) return false;
       await recordRunChangeAfterEnd(db, runId);
       const [runner] = await db.select().from(runners).where(eq(runners.companyId, run.companyId));
       const endedRunner = runner ?? ({ companyId: run.companyId } as Runner);
@@ -597,8 +667,19 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       const [before] = await db.select({ commit: runners.imageCommit }).from(runners).where(eq(runners.id, runner.id));
       const next = imageCommit?.toLowerCase() ?? null;
       await db.update(runners).set({ lastSeenAt: new Date(), imageVersion, imageCommit: next, toolchain: toolchain ?? null, ...(harnessVersions ? { harnessVersions } : {}) }).where(eq(runners.id, runner.id));
+      // BOS-3540: keep when this runner's OpenCode major changed, so a run is judged by the version that served it.
+      if (harnessVersions) await recordOpencodeMajor(db, runner.id, opencodeMajor(harnessVersions.opencode)).catch(() => {});
       // BOS-1161: a hello that brings a different image commit is a finished rebuild; the caller flags the cards it makes moot.
       return { imageChanged: !!next && next !== (before?.commit ?? null) };
+    },
+
+    /**
+     * BOS-3995: a harness installed after hello (Google's agy, on the first sign-in) sends the whole
+     * tool-version list again. server_status reads these from the row, so an update here is enough;
+     * nothing else about the runner changes.
+     */
+    async updateHarnessVersions(runner: Runner, harnessVersions: Record<string, string>) {
+      await db.update(runners).set({ harnessVersions }).where(eq(runners.id, runner.id));
     },
 
     /**
@@ -727,6 +808,18 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     /** Every connected runner's add-ons, for the background loop. */
     async checkAllAddons() {
       for (const runnerId of [...connected.keys()]) await this.checkAddons(runnerId).catch(() => null);
+    },
+
+    /**
+     * BOS-4404: a run still setting up said which step it is on (run.setup). Kept on the run only while it has neither
+     * started nor ended, for the run's own company; the never-started sweep reads it. Not behind the event queue, so a
+     * runner whose events wait there still shows it is alive.
+     */
+    async setupSeen(runner: Runner, runId: string, step: string, at = new Date()) {
+      await db
+        .update(runs)
+        .set({ setupStep: step, setupAt: at })
+        .where(and(eq(runs.id, runId), eq(runs.companyId, runner.companyId), isNull(runs.endedAt), isNull(runs.lastEventAt)));
     },
 
     /** Delivers a runner's reply to whoever asked. */

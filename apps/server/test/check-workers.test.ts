@@ -5,6 +5,7 @@ import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { agents, checkJobs, checkWorkers, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
 import { CHECK_QUEUE_MODE_KEY, CHECK_SLOTS_KEY, MAX_CHECK_SLOTS, checkQueue } from "../src/services/check-queue.js";
+import { DEPLOY_WAIT_KEY } from "../src/services/deploy-wait-hold.js";
 import { checkDispatcher } from "../src/services/check-dispatcher.js";
 import { BUNDLE_FEATURE, WORKER_REPLACED_CLOSE, checkWorkersService, workerLimit, workerMemoryWarning } from "../src/services/check-workers.js";
 import { hashToken } from "../src/auth.js";
@@ -47,11 +48,18 @@ async function setup(opts: { runnerSlots?: number; graceMs?: number } = {}) {
     // BOS-1436: the runner "packs" at once; the code itself is covered in check-bundles.test.ts.
     bundles: { store: { remove: (id) => void removed.push(id), sweep: () => [] }, canPack: () => true, pack: async () => ({ sha256: "f".repeat(64), bytes: 1, mainRef: "refs/remotes/origin/main", mainCommit: COMMIT, empty: false }) },
   });
-  // A worker's job starts once its code is packed, after pump returns: every call here waits for that too.
+  // A worker's job starts once its code is packed, after pump returns: every async call here waits for that too.
+  // Synchronous readers (like idleSlots) return their value directly so runtime behavior matches `typeof dispatcher`.
   const d = new Proxy(dispatcher, {
     get: (t, k) => {
       const v = (t as Record<string | symbol, unknown>)[k];
-      return typeof v === "function" && k !== "settled" ? async (...a: unknown[]) => { const r = await (v as (...x: unknown[]) => unknown)(...a); await t.settled(); return r; } : v;
+      if (typeof v !== "function" || k === "settled") return v;
+      return (...a: unknown[]) => {
+        const r = (v as (...x: unknown[]) => unknown)(...a);
+        return r && typeof (r as PromiseLike<unknown>).then === "function"
+          ? Promise.resolve(r).then(async (out) => (await t.settled(), out))
+          : r;
+      };
     },
   }) as typeof dispatcher;
   const q = checkQueue(db);
@@ -181,12 +189,51 @@ describe("check workers: scheduling (BOS-1435)", () => {
       expect(s.workers.readiness(lacking, s.co.id, COMMIT, tc(TOOLS, fp))).toEqual({ ok: true, limit: 1 });
     });
 
-    it("goes idle when a tool differs, and the reason names the tool", async () => {
+    it("keeps a connected worker taking queued jobs after an update hold lifts and the runner rebuilt onto a newer Node minor/patch of the same major, even with old raw fingerprints (BOS-4073)", async () => {
       const s = await setup({ runnerSlots: 1 });
-      const w = await withTools(s, tc({ ...TOOLS, node: "22.10.0" }), tc(TOOLS));
+      const workerTools = { ...TOOLS, node: "22.23.0" };
+      const runnerTools = { ...TOOLS, node: "22.24.0" };
+      // Distinct pre-BOS-4073 fingerprints hashed from the full Node version strings: matching reads the tool maps directly.
+      const w = await withTools(s, tc(workerTools, "a".repeat(64)), tc(runnerTools, "b".repeat(64)));
+      expect(s.workers.readiness(w, s.co.id, COMMIT, tc(runnerTools, "b".repeat(64)))).toEqual({ ok: true, limit: 1 });
+      expect((await s.workers.eligible(s.co.id)).map((e) => e.id)).toEqual([w.id]);
+      // Server update hold is active: merge checks wait; lifting the hold dispatches to both runner and worker on the next pass.
+      await s.db.insert(settings).values({ key: DEPLOY_WAIT_KEY, value: { phase: "window", approvedAt: new Date().toISOString() } });
+      const a = await s.req(s.co, { kind: "merge", scope: "full" });
+      const b = await s.req(s.co, { kind: "merge", scope: "full" });
+      await s.d.pump();
+      expect((await s.job(a.id)).state).toBe("queued");
+      expect((await s.job(b.id)).state).toBe("queued");
+      await s.db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
+      await s.d.pump();
+      expect((await s.job(a.id)).runnerId).toBe(s.co.runnerId);
+      expect((await s.job(b.id)).workerId).toBe(w.id);
+      expect((await s.q.status(s.co.id)).running).toHaveLength(2);
+      expect(s.d.idleSlots(s.co.id)).toEqual([]);
+    });
+
+    it("goes idle when a Node major or another tool differs, names the tool, and surfaces in idleSlots while work waits (BOS-1570, BOS-4073)", async () => {
+      const s = await setup({ runnerSlots: 1 });
+      const w = await withTools(s, tc({ ...TOOLS, node: "20.19.0" }), tc({ ...TOOLS, node: "22.24.0" }));
       expect(await s.workers.eligible(s.co.id)).toEqual([]);
       const row = (await s.workers.list()).find((x) => x.id === w.id)!;
-      expect(row.companies[0]!.reason).toMatch(/Out of date.*node 22\.10\.0 here, 22\.11\.0 on your runner.*Redeploy.*no file edit/);
+      expect(row.companies[0]!.reason).toMatch(/Out of date.*node 20\.19\.0 here, 22\.24\.0 on your runner.*Redeploy.*no file edit/);
+      const a = await s.req(s.co, { kind: "merge", scope: "full" });
+      const b = await s.req(s.co, { kind: "pre_review", scope: "quick" });
+      await s.d.pump();
+      expect((await s.job(a.id)).runnerId).toBe(s.co.runnerId);
+      expect((await s.job(b.id)).state).toBe("queued");
+      expect((await s.q.status(s.co.id)).running).toHaveLength(1);
+      const [idle] = s.d.idleSlots(s.co.id);
+      expect(idle).toMatchObject({ machineKey: `worker:${w.id}`, code: "not_ready", expected: false, jobId: b.id });
+      expect(idle!.text).toMatch(/out of date.*node 20\.19\.0 here, 22\.24\.0 on your runner/i);
+      // Shifting the oldest queued job keeps the worker's idle clock instead of resetting the 5-minute alarm.
+      const since = idle!.since.getTime();
+      const c = await s.req(s.co, { kind: "pre_review", scope: "quick" });
+      await s.q.cancel(b.id, "dropped");
+      await s.d.pump();
+      expect(s.d.idleSlots(s.co.id)[0]).toMatchObject({ jobId: c.id, code: "not_ready" });
+      expect(s.d.idleSlots(s.co.id)[0]!.since.getTime()).toBe(since);
     });
 
     it("says 'worker code too old' when a worker's protocol is refused, instead of a bare Offline", async () => {
@@ -233,54 +280,16 @@ describe("check workers: scheduling (BOS-1435)", () => {
     expect((await s.job(m2.id)).state).toBe("queued");
   });
 
-  describe("one quick-check reserve per company (BOS-3191)", () => {
-    const running = async (s: Awaited<ReturnType<typeof setup>>) => {
-      const rows = await s.db.select().from(checkJobs).where(eq(checkJobs.state, "running"));
-      return { merge: rows.filter((r) => r.kind === "merge").length, quick: rows.filter((r) => r.kind !== "merge").length };
-    };
-    const line = async (s: Awaited<ReturnType<typeof setup>>) => {
-      const merges = [];
-      for (let i = 0; i < 6; i++) merges.push(await s.req(s.co, { kind: "merge", scope: "full" }));
-      const quicks = [await s.req(s.co), await s.req(s.co)];
-      return { merges, quicks };
-    };
-
-    it("runner 3 slots + worker 2, a busy line: 4 merge checks and 1 quick run (per machine it was 3 + 2), and a freed slot goes to the waiting quick check", async () => {
-      const s = await setup({ runnerSlots: 3 });
-      const w = await s.worker({ slots: 2, reported: 2 });
-      const { quicks } = await line(s);
-      await s.d.pump();
-      expect(await running(s)).toEqual({ merge: 4, quick: 1 });
-      const first = (await s.db.select().from(checkJobs).where(eq(checkJobs.state, "running"))).find((r) => r.kind !== "merge")!;
-      // The quick check ends: its slot goes to the other waiting quick check, not to a fifth merge.
-      const done = { jobId: first.id, commit: first.commit, exitCode: 0, timedOut: false, tail: "ok" };
-      if (first.workerId) await s.d.onWorkerDone(w.id, done);
-      else await s.d.onDone(s.co.runnerId, done);
-      await s.d.pump();
-      expect(await running(s)).toEqual({ merge: 4, quick: 1 });
-      expect((await s.job(first.id)).state).toBe("passed");
-      expect(quicks.map((q) => q.id).filter((id) => id !== first.id)).toContain((await s.db.select().from(checkJobs).where(eq(checkJobs.state, "running"))).find((r) => r.kind !== "merge")!.id);
-    });
-
-    it("one machine alone keeps its own reserve, as before: 3 slots run 2 merges and 1 quick", async () => {
-      const s = await setup({ runnerSlots: 3 });
-      await line(s);
-      await s.d.pump();
-      expect(await running(s)).toEqual({ merge: 2, quick: 1 });
-    });
-
-    it("a worker shared with another company is not counted as room: the runner keeps its own quick slot, and the worker may fill up", async () => {
-      const s = await setup({ runnerSlots: 3 });
-      const other = await s.company("Other");
-      const w = await s.worker({ companyIds: [s.co.id, other.id], slots: 2, reported: 2 });
-      await line(s);
-      await s.d.pump();
-      const rows = await s.db.select().from(checkJobs).where(eq(checkJobs.state, "running"));
-      // The runner (first) can't count the shared worker, so it keeps its last slot for a quick check: 2 merges + 1 quick.
-      expect(rows.filter((r) => !r.workerId).map((r) => r.kind).sort()).toEqual(["merge", "merge", "pre_review"]);
-      // The worker may count the runner's kept slot (only this company's jobs use it), so it takes 2 merges.
-      expect(rows.filter((r) => r.workerId === w.id).map((r) => r.kind)).toEqual(["merge", "merge"]);
-    });
+  it("BOS-4292 (DR-082 reverted): runner 3 slots + worker 2, a busy line: each machine keeps its own quick slot, so 3 merge checks and 2 quick run, not 4 and 1", async () => {
+    const s = await setup({ runnerSlots: 3 });
+    await s.worker({ slots: 2, reported: 2 });
+    for (let i = 0; i < 6; i++) await s.req(s.co, { kind: "merge", scope: "full" });
+    await s.req(s.co);
+    await s.req(s.co);
+    await s.d.pump();
+    const rows = await s.db.select().from(checkJobs).where(eq(checkJobs.state, "running"));
+    expect(rows.filter((r) => !r.workerId).map((r) => r.kind).sort()).toEqual(["merge", "merge", "pre_review"]);
+    expect(rows.filter((r) => r.workerId).map((r) => r.kind).sort()).toEqual(["merge", "pre_review"]);
   });
 
   it("sends the worker's per-check caps with the job, and the owner's private-details list only with a merge job", async () => {
