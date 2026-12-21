@@ -173,7 +173,8 @@ export async function fundingFigureMismatch(
   at: Date,
   deps: {
     home: () => Promise<string | null>;
-    raise: (f: FundingFault) => Promise<unknown>;
+    raise: (f: FundingFault) => Promise<{ id: string } | null>;
+    openFault: (companyId: string, key: string) => Promise<{ id: string } | null>;
     capped: (companyId: string, t: Date) => Promise<boolean>;
     tally: (companyId: string, kind: string, at: Date, add: { checked: number; found: number; raised: number }) => Promise<void>;
   },
@@ -197,12 +198,15 @@ export async function fundingFigureMismatch(
     const v = await fundingFigureVerdict(db, s.id, at);
     if (!v || v.verdict === "agree") continue;
     found++;
-    if (await deps.capped(home, at)) return raised;
     const rule = FUNDING_RULES["funding-figure-mismatch"];
     const ref: FundingRef = { sourceId: s.id, name: v.name, day: v.day, verdict: v.verdict, tokens: v.tokens, readings: v.readings, level: v.verdict === "booked-flat" ? v.level : null, rose: v.verdict === "reading-moved" ? v.rose : [] };
     const row: ExpectRow = { id: null, companyId: home, kind: "funding-figure-mismatch", subject: s.id, subjectRef: ref, startedAt: at, dueAt: at };
-    await deps.raise({ companyId: home, kind: "funding-figure-mismatch", key: rule.faultKey(row), ticketId: null, evidence: await rule.words(db, row), fixerAgentId: null, blocksOwner: false, clearWhen: rule.clearWhen(row) as ClearWhen });
-    raised++;
+    const key = rule.faultKey(row);
+    const wasOpen = await deps.openFault(home, key);
+    // Folding into an already-open card creates no new fault, so it never checks or trips the 20-an-hour cap.
+    if (!wasOpen && (await deps.capped(home, at))) continue;
+    const card = await deps.raise({ companyId: home, kind: "funding-figure-mismatch", key, ticketId: null, evidence: await rule.words(db, row), fixerAgentId: null, blocksOwner: false, clearWhen: rule.clearWhen(row) as ClearWhen });
+    if (card && !wasOpen) raised++;
   }
   // Written last: a failure above leaves no row, so the next pass tries again.
   await deps.tally(home, "funding-figure-mismatch", at, { checked: sources.length, found, raised });
