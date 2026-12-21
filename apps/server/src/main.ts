@@ -9,7 +9,7 @@ import { parseClientHeader, parseTrustedProxies } from "./portal-ip.js";
 import { closeOpenOnStart, pruneConnections } from "./services/runner-connections.js";
 import { failureSignaturesDays, pruneExpiredPolicyRules, pruneFailureSignatures, prunePermissionDecisions, permissionLogDays, pruneQuotaSamples, pruneRunnerEvents, quotaSamplesDays, runnerEventsDays } from "./services/housekeeping.js";
 import { providerLiveValidator } from "./services/secrets.js";
-import { checkLimitReconciler, readCompanyNeeds, readRunnerAgents, runnerBudgetWatch } from "./services/check-limit.js";
+import { checkLimitReconciler, isTransientStagingRun, readCompanyNeeds, readRunnerAgents, runnerBudgetWatch } from "./services/check-limit.js";
 import { serverCompany } from "./services/server-company.js";
 import { checkQueue } from "./services/check-queue.js";
 import { getHold } from "./services/maintenance.js";
@@ -98,6 +98,8 @@ const checkLimit = checkLimitReconciler({
   launch: launcher,
   holdActive: async () => !!(await getHold(db)),
   startDrain: () => maintenance.start({ kind: "settings" }),
+  // BOS-4484: defer runner drains/alerts during an active on-demand staging deploy (capped at 35 min failsafe).
+  stagingRunning: async () => isTransientStagingRun(await selfDeploy.stagingStatus().catch(() => null)),
 });
 const bg = createBackground(
   [

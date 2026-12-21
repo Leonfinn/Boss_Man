@@ -3,9 +3,9 @@
 // exist, are released (uncommitted work is kept as a patch and the branch stays), and the
 // owner hears once a day while a company is over its disk cap.
 import { and, eq, inArray, isNull } from "drizzle-orm";
-import type { DiskReport, RunnerCommand } from "@boss-man/shared";
+import { OPENCODE_DB_MAX_BYTES, type DiskReport, type RunnerCommand } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { companies, decisions, runners, runs, tickets } from "../db/schema.js";
+import { agents, companies, decisions, runners, runs, settings, tickets } from "../db/schema.js";
 import { dataHealthService, type DockerDf } from "./data-health.js";
 
 /**
@@ -17,6 +17,8 @@ export type DiskLimits = { defaultCapBytes: number; retentionDays: number; warnP
 export const DEFAULT_DISK_LIMITS: DiskLimits = { defaultCapBytes: 20 * 1024 ** 3, retentionDays: 7, warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, releaseMerged: true, mergedGraceMs: 6 * 3_600_000 };
 
 const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ageDays = (ms: number | null) => (ms === null ? "no sessions" : `${(ms / 86_400_000).toFixed(1)} days old`);
 
 export function diskService(db: Db, deps: { send: (runnerId: string, command: RunnerCommand) => boolean; limits?: Partial<DiskLimits>; now?: () => Date; dockerDf?: () => Promise<DockerDf | null> }) {
   const limits = { ...DEFAULT_DISK_LIMITS, ...deps.limits };
@@ -119,9 +121,82 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
           lowSpaceAlerted = rows.length > 0;
         }
       }
+      // BOS-4049: keep the runner's per-database OpenCode readings so future checks need no owner paste,
+      // and alert once a day if any database exceeds 10 GB or fails pruning twice in a row.
+      let opencodeOverCapAlerted = false;
+      let opencodePruneFailAlerted = false;
+      if (report.opencodeDatabases) {
+        const key = `opencode_dbs:${runner.id}`;
+        const value = { checkedAt: at.toISOString(), databases: report.opencodeDatabases };
+        await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+
+        const overCap = report.opencodeDatabases.filter((d) => d.bytes > OPENCODE_DB_MAX_BYTES).sort((a, b) => b.bytes - a.bytes);
+        const failing = report.opencodeDatabases.filter((d) => (d.consecutiveFailures ?? 0) >= 2).sort((a, b) => (b.consecutiveFailures ?? 0) - (a.consecutiveFailures ?? 0));
+        if (company && (overCap.length || failing.length)) {
+          const agentUuids = [...new Set([...overCap, ...failing].map((d) => d.agentId).filter((id): id is string => !!id && UUID_RE.test(id)))];
+          const agentRows = agentUuids.length
+            ? await db
+                .select({ id: agents.id, name: agents.name })
+                .from(agents)
+                .where(and(eq(agents.companyId, runner.companyId), inArray(agents.id, agentUuids)))
+            : [];
+          const nameOf = (agentId: string | null) => {
+            if (!agentId) return "the runner";
+            return agentRows.find((a) => a.id === agentId)?.name ?? agentId;
+          };
+
+          if (overCap.length) {
+            const totalBytes = report.opencodeDatabases.reduce((sum, d) => sum + d.bytes, 0);
+            const listed = overCap
+              .slice(0, 5)
+              .map((d) => `${nameOf(d.agentId)} (${gb(d.bytes)}, ${d.sessions} sessions, oldest ${ageDays(d.oldestSessionAgeMs)})`);
+            const rows = await db
+              .insert(decisions)
+              .values({
+                companyId: runner.companyId,
+                kind: "question",
+                tier: "owner",
+                question:
+                  `${company.name} has ${overCap.length === 1 ? "an OpenCode history database" : `${overCap.length} OpenCode history databases`} over the ${gb(OPENCODE_DB_MAX_BYTES)} cap: ${listed.join(", ")}` +
+                  ` (${gb(totalBytes)} across ${report.opencodeDatabases.length} database${report.opencodeDatabases.length === 1 ? "" : "s"} in all).` +
+                  ` This is a warning: nothing is stopped by it. The runner's hourly clean-up trims the oldest idle sessions automatically; if a database stays over ${gb(OPENCODE_DB_MAX_BYTES)}, check free disk space under Settings → Server and runner → Updates → Server health and runner status under Settings → Server and runner → Runner.`,
+                options: ["Got it"],
+                recommendedOption: "Got it",
+                dedupeKey: `opencode-db-cap:${runner.companyId}:${at.toISOString().slice(0, 10)}`,
+                context: { type: "question" },
+              })
+              .onConflictDoNothing()
+              .returning({ id: decisions.id });
+            opencodeOverCapAlerted = rows.length > 0;
+          }
+
+          if (failing.length) {
+            const listed = failing
+              .slice(0, 5)
+              .map((d) => `${nameOf(d.agentId)} (${d.consecutiveFailures} passes in a row${d.lastFailure ? `: ${d.lastFailure}` : ""})`);
+            const rows = await db
+              .insert(decisions)
+              .values({
+                companyId: runner.companyId,
+                kind: "question",
+                tier: "owner",
+                question:
+                  `${company.name}'s hourly OpenCode history clean-up has failed on consecutive passes for ${listed.join("; ")}.` +
+                  ` This is a warning: runs carry on, but old OpenCode sessions are not being removed on those database(s) until the error clears. Check free disk space under Settings → Server and runner → Updates → Server health and runner status under Settings → Server and runner → Runner.`,
+                options: ["Got it"],
+                recommendedOption: "Got it",
+                dedupeKey: `opencode-prune-fail:${runner.companyId}:${at.toISOString().slice(0, 10)}`,
+                context: { type: "question" },
+              })
+              .onConflictDoNothing()
+              .returning({ id: decisions.id });
+            opencodePruneFailAlerted = rows.length > 0;
+          }
+        }
+      }
       // BOS-2380: the server's own disk and database size ride on this hourly pass; one notice a day, and a failure here never fails the report.
       await health.checkWarnings().catch((err) => console.error("[data-health] check failed:", err instanceof Error ? err.message : err));
-      return { released, alerted, capBytes: cap, lowSpaceAlerted };
+      return { released, alerted, capBytes: cap, lowSpaceAlerted, opencodeOverCapAlerted, opencodePruneFailAlerted };
     },
   };
 }
