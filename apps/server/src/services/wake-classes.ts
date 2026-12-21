@@ -73,6 +73,8 @@ const WAKE_TABLE = {
   "check ticket assigned": "waiting",
   // DR-080 (BOS-3108): a ticket in Watching had an after-merge check reported as a fail; Boss Man moved it back to In progress. Never dropped.
   "watched check failed": "waiting",
+  // BOS-4269: a watch ended with a criterion that needs the owner's reading (or whose owner card failed) left not reported; the assignee takes the reading. Never dropped.
+  "watch needs a reading": "waiting",
   // DR-085 (BOS-3245): a stuck-work fault card wakes its fixer (on the ticket) or the CEO. The ledger checks the wake
   // started and climbs the card if it did not. BOS-3363: an update hold holds it (the receipt waits for the swap).
   fault: "waiting",
@@ -260,6 +262,7 @@ const CEO_TREATMENT = {
   "after-merge check reported": "batched",
   "check ticket assigned": "batched",
   "watched check failed": "batched",
+  "watch needs a reading": "batched",
   "event arrived": "batched",
   "event check ending": "batched",
   check_result: "batched",
