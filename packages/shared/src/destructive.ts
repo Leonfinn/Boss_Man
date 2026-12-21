@@ -938,6 +938,102 @@ function isOnlyBenignInlineCode(prog: string, text: string): boolean {
   return !CODE_HIDDEN.test(withoutBenignHidden);
 }
 
+// BOS-4419: inline-code variants from the BOS-4329 reviews that hide execution, secret reads or outside writes from the
+// word lists. Each check is by kind (computed names, built-in modules, process env, write targets), not by exact string.
+// A computed member index that concatenates string literals hides an API name: fs["r"+"m"+"Sync"], globalThis["ev"+"al"],
+// os.__dict__["sys"+"tem"], process["e"+"nv"], module["_"+"load"].
+const HIDDEN_COMPUTED_MEMBER = /(?:\b(?:fs|os|globalThis|module|process)\b|require\s*\(\s*['"](?:node:)?(?:fs|os|module)['"]\s*\)|\bimport\s*\(\s*['"](?:node:)?(?:fs|os|module)['"]\s*\))(?:\s*\.\s*[A-Za-z_$][\w$]*)*\s*\[\s*(?:'[^'\r\n]*'|"[^"\r\n]*")\s*(?:\+\s*(?:'[^'\r\n]*'|"[^"\r\n]*")\s*)+\]/;
+// vm and module built-ins run code or load modules the word list misses; .constructor reaches Function without the word.
+const HIDDEN_JS_BUILTIN = /\brequire\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)|\bfrom\s+['"](?:node:)?(?:vm|module)['"]|\bimport\s+['"](?:node:)?(?:vm|module)['"]|\bimport\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)|\bgetBuiltinModule\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)|\b(?:runInNewContext|runInThisContext)\b|\.\s*constructor\b/;
+// Reading process without process.env: env destructuring, any computed index on process, or an env-named key beside process.
+const HIDDEN_PROCESS_ENV = /\{[^{}\r\n]*\benv\b[^{}\r\n]*\}\s*=\s*(?:globalThis\s*\.\s*)?process\b|\bprocess\s*\[|\bprocess\b[^;\r\n]{0,2000}?['"]env['"]/;
+
+/** True when inline code uses a computed-name, vm/module built-in or constructor pattern that hides execution. */
+function hasHiddenInlineExecution(prog: string, code: string): boolean {
+  if (HIDDEN_COMPUTED_MEMBER.test(code)) return true;
+  if (/^(?:node|nodejs|bun|deno)$/.test(prog) && HIDDEN_JS_BUILTIN.test(code)) return true;
+  return false;
+}
+
+/** True when inline code reads the environment without the usual process.env / os.environ spelling. */
+function hasHiddenInlineSecretRead(code: string): boolean {
+  return HIDDEN_PROCESS_ENV.test(code);
+}
+
+function splitInlineCallArgs(s: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote = "";
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (quote) {
+      cur += ch;
+      if (ch === "\\") { cur += s[++i] ?? ""; continue; }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") { quote = ch; cur += ch; continue; }
+    if (ch === "(" || ch === "[" || ch === "{") { depth++; cur += ch; continue; }
+    if (ch === ")" || ch === "]" || ch === "}") { depth--; cur += ch; continue; }
+    if (ch === "," && depth === 0) { out.push(cur.trim()); cur = ""; continue; }
+    cur += ch;
+  }
+  if (cur.trim() !== "") out.push(cur.trim());
+  return out;
+}
+
+function inlineLiteralPath(arg: string | undefined): string | null {
+  if (!arg) return null;
+  const m = /^(?:'([^'\r\n]*)'|"([^"\r\n]*)"|`([^`$\\\r\n]*)`)$/.exec(arg.trim());
+  if (!m) return null;
+  const p = m[1] ?? m[2] ?? m[3] ?? "";
+  if (p === "" || /[$`]/.test(p)) return null;
+  return p;
+}
+
+function pathOutsideScratchOrTmp(p: string): boolean {
+  if (p.includes("..") || p.startsWith("~") || p.startsWith("$HOME") || p.startsWith("${HOME}")) return true;
+  if (/^\$(?:\{)?(?:BOSSMAN_SCRATCH|TMPDIR)(?:\})?(?:\/|$)/.test(p)) return false;
+  if (p.startsWith("/")) return !/^\/tmp(?:\/|$)/.test(p) && !/^\/dev\/(?:null|stdout|stderr)$/.test(p);
+  return false;
+}
+
+function pythonModeWrites(modeArg: string | undefined): boolean {
+  if (!modeArg) return false;
+  const mode = inlineLiteralPath(modeArg);
+  return mode === null || /[wax+]/.test(mode);
+}
+
+/** True when inline code writes, renames, copies or moves to a literal path outside its checkout, scratch or /tmp. */
+function writesOutsideInline(prog: string, code: string): boolean {
+  const isJs = /^(?:node|nodejs|bun|deno)$/.test(prog);
+  const isPy = /^(?:python[\d.]*|pypy[\d.]*)$/.test(prog);
+  if (!isJs && !isPy) return false;
+  const twoPath = /\b(?:copyFileSync|copyFile|cpSync|renameSync|rename|symlinkSync|symlink|linkSync|shutil\.(?:copy|copy2|copyfile|copytree|move)|os\.(?:rename|replace|symlink|link))\s*\(([^)\r\n]*)\)/g;
+  for (const m of code.matchAll(twoPath)) {
+    for (const arg of splitInlineCallArgs(m[1]!).slice(0, 2)) {
+      const p = inlineLiteralPath(arg);
+      if (p !== null && pathOutsideScratchOrTmp(p)) return true;
+    }
+  }
+  const writeFirst = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|truncateSync|mkdirSync|mkdir|chmodSync|chownSync|file_put_contents)\s*\(([^)\r\n]*)\)/g;
+  for (const m of code.matchAll(writeFirst)) {
+    const p = inlineLiteralPath(splitInlineCallArgs(m[1]!)[0]);
+    if (p !== null && pathOutsideScratchOrTmp(p)) return true;
+  }
+  if (!isPy) return false;
+  for (const m of code.matchAll(/\bopen\s*\(([^)\r\n]*)\)/g)) {
+    const args = splitInlineCallArgs(m[1]!);
+    const p = inlineLiteralPath(args[0]);
+    if (p !== null && pathOutsideScratchOrTmp(p) && pythonModeWrites(args[1])) return true;
+  }
+  for (const m of code.matchAll(/\bPath\s*\(\s*(['"])([^'"\r\n]*)\1\s*\)\s*\.\s*(?:write_text|write_bytes|touch|mkdir|unlink|rmdir)\s*\(/g)) {
+    if (pathOutsideScratchOrTmp(m[2]!)) return true;
+  }
+  return false;
+}
+
 // Database clients (BOS-393): the options that hand them SQL, the ones that read SQL from a file, and other options that take a value.
 const SQL_CLIENTS: Record<string, { code: string[]; file: string[]; valued: string[] }> = {
   psql: {
@@ -2014,9 +2110,11 @@ export function commandRisks(command: string | string[]): Risk[] {
           // stay owner-only even when no other CODE_DELETES/CODE_HIDDEN word appears.
           if (CODE_PUSHES.test(text) || hasInlineGitPush(text)) return add("pushes", `runs ${prog} code that pushes or publishes`, all, plain);
           if (CODE_BRANCH_DELETE_ARGV.test(text) || hasInlineBranchDelete(text)) return destroys(`runs ${prog} code that deletes a git branch`);
-          if (CODE_SECRETS_ENV.test(text) || CODE_SECRETS_PATH.test(text)) return destroys(`runs ${prog} code that reads secrets or environment values`);
+          if (CODE_SECRETS_ENV.test(text) || CODE_SECRETS_PATH.test(text) || hasHiddenInlineSecretRead(text)) return destroys(`runs ${prog} code that reads secrets or environment values`);
           if (isInline && hasDynamicInlineCode(prog, args)) return destroys(`runs ${prog} code only known when it runs`);
           if (/^(node|nodejs|bun|deno)$/.test(prog) && hasDynamicJsImport(text)) return destroys(`runs ${prog} code that loads a dynamic module`);
+          if (hasHiddenInlineExecution(prog, text)) return destroys(`runs ${prog} code that hides what it runs`);
+          if (writesOutsideInline(prog, text)) return destroys(`runs ${prog} code that writes outside its checkout or /tmp`);
           if (CODE_DELETES.test(text) || CODE_HIDDEN.test(text)) {
             const loaderFlag = NON_INLINE_LOADER.find(([p]) => p.test(prog))?.[1];
             const hasLoaderFlag = !!loaderFlag && opts.some((a) => loaderFlag.test(a.text));
