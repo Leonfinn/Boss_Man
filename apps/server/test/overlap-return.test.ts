@@ -21,7 +21,7 @@ async function setup() {
   const co = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
   const dev = (await req("POST", `/api/companies/${co.company.id}/agents`, { name: "Dev" })).json() as { id: string };
   const project = (await req("POST", `/api/companies/${co.company.id}/projects`, { name: "Customer app" })).json() as { id: string };
-  return { ...built, db, close, co, dev, project };
+  return { ...built, db, close, co, dev, project, req };
 }
 
 beforeEach(async () => {
@@ -161,6 +161,66 @@ describe("BOS-4495: every release that does not return the ticket says why", () 
     expect(cleanVerdictOf({ status: "migration_journal" })).toMatchObject({ clean: false, why: "clash" });
     expect(cleanVerdictOf({ status: "main_moved" })).toMatchObject({ clean: false, why: "no_answer" });
     expect(cleanVerdictOf(null)).toMatchObject({ clean: false, why: "no_answer" });
+  });
+});
+
+describe("BOS-4495: ten held branches released at once all go back to review, one clean-with-main try at a time", () => {
+  it("through the real release and a runner that answers: all ten in review, no author wake, never two tries in flight; a try with no answer says so", async () => {
+    await ctx.req("PATCH", `/api/projects/${ctx.project.id}`, { repoUrl: "https://github.com/example/site.git" });
+    const reg = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/runner`, {})).json() as { runnerId: string };
+    let inFlight = 0;
+    let peak = 0;
+    let tries = 0;
+    let answer: "prepared" | "error" = "prepared";
+    const seen: string[] = [];
+    ctx.runners.connect(reg.runnerId, (c) => {
+      seen.push(c.type);
+      if (c.type === "workspace.diff") queueMicrotask(() => ctx.runners.resolveReply({ requestId: c.requestId, ok: true, data: { baseCommit: "a".repeat(40), head: HEAD, commits: [], files: [], diff: "", truncated: false } }));
+      if (c.type === "workspace.merge") {
+        tries++;
+        inFlight++;
+        peak = Math.max(peak, inFlight);
+        // The runner takes a while per try (a real merge does), so tries that overlap would show.
+        setTimeout(() => {
+          inFlight--;
+          ctx.runners.resolveReply(answer === "prepared" ? { requestId: c.requestId, ok: true, data: { status: "prepared", commit: "d".repeat(40), tree: "t".repeat(40), targetSha: "e".repeat(40) } } : { requestId: c.requestId, ok: false, error: "The runner lost the workspace." });
+        }, 5);
+      }
+      return true;
+    }, []);
+    const a = await mk("Deployer self-update", { assigneeAgentId: null });
+    const { addTicketDependency } = await import("../src/services/ticket-links.js");
+    const held10 = [];
+    for (let i = 0; i < 10; i++) {
+      const b = await mk(`Held branch ${i}`, { systemState: "blocked", branch: `bossman/held-${i}` });
+      await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b.id, kind: OVERLAP_HOLD_KIND, summary: "held", detail: { blockerIds: [a.id], files: ["x"] } });
+      await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: b.id, blockerTicketId: a.id, until: "merged", actor: { type: "system" }, now: () => new Date() });
+      await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: b.id, kind: "pre_review", scope: "quick", commit: HEAD, tree: "tree-1", state: "passed" });
+      held10.push(b);
+    }
+    await ctx.db.update(tickets).set({ mergeCommit: "abc1234", mergedAt: new Date() }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "merged", commit: "abc1234" });
+    // Two merges a minute apart used to release overlapping batches: every release asked at once.
+    await Promise.race([Promise.all(held10.map((b) => ctx.scheduler.releaseIfUnblocked(b.id))), new Promise((_, rej) => setTimeout(() => rej(new Error(`stuck: ${JSON.stringify(seen)}`)), 15000))]);
+    expect(tries).toBe(10);
+    expect(peak).toBe(1);
+    for (const b of held10) {
+      expect((await row(b.id)).systemState).toBe("review");
+      expect(await unblocked(b.id)).toEqual([]);
+    }
+
+    // A runner whose try fails (the real wait for no reply at all is 10 minutes, so the failure is a reply that says so): the
+    // ticket is woken as before, and the record says no answer, not a clash.
+    answer = "error";
+    const c = await mk("Held branch silent", { systemState: "blocked", branch: "bossman/held-silent" });
+    await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: c.id, kind: OVERLAP_HOLD_KIND, summary: "held", detail: { blockerIds: [a.id], files: ["x"] } });
+    await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: c.id, blockerTicketId: a.id, until: "merged", actor: { type: "system" }, now: () => new Date() });
+    await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: c.id, kind: "pre_review", scope: "quick", commit: HEAD, tree: "tree-1", state: "passed" });
+    expect(await ctx.scheduler.releaseIfUnblocked(c.id)).toBe(true);
+    expect((await row(c.id)).systemState).toBe("ready");
+    expect(await unblocked(c.id)).toHaveLength(1);
+    const why = (await ctx.db.select().from(activity).where(and(eq(activity.ticketId, c.id), eq(activity.kind, OVERLAP_DECLINED_KIND)))).map((r) => (r.detail as { why: string }).why);
+    expect(why).toEqual(["no_answer"]);
   });
 });
 

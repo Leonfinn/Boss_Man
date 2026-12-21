@@ -207,8 +207,7 @@ describe("BOS-4495: a queued wake is work in hand; one fault per release", () =>
       await ctx.db.insert(ticketDependencies).values({ blockedTicketId: w!.id, blockerTicketId: blockerId, until: "merged" });
       return w!;
     };
-    const second = await mkWaiting("Export the sounds", ctx.blocker.id);
-    const third = await mkWaiting("Export the fonts", ctx.blocker.id);
+    const others = [await mkWaiting("Export the sounds", ctx.blocker.id), await mkWaiting("Export the fonts", ctx.blocker.id), await mkWaiting("Export the icons", ctx.blocker.id), await mkWaiting("Export the maps", ctx.blocker.id)];
     const [other] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.project, title: "Add the import button", systemState: "review", assigneeAgentId: ctx.ceo.id }).returning();
     const elsewhere = await mkWaiting("Import the designs", other!.id);
     await ctx.merge();
@@ -218,17 +217,27 @@ describe("BOS-4495: a queued wake is work in hand; one fault per release", () =>
     ctx.advance(30);
     await ctx.built.ledger.pass();
     const cards = await blockerCards();
-    // One card for the blocker's three tickets, one for the other blocker's ticket.
+    // One card for the blocker's five tickets, one for the other blocker's ticket.
     expect(cards).toHaveLength(2);
-    const shared = cards.find((c) => (c.context as { items?: unknown[] }).items?.length === 3)!;
+    const shared = cards.find((c) => (c.context as { items?: unknown[] }).items?.length === 5)!;
     const items = (shared.context as { items: Array<{ question: string }> }).items.map((i) => i.question).join("\n");
-    for (const title of ["Export the designs", second.title, third.title]) expect(items).toContain(title);
+    for (const title of ["Export the designs", ...others.map((o) => o.title)]) expect(items).toContain(title);
     expect(items).not.toContain(elsewhere.title);
     // Only the first find wakes a fixer; the joined ones add evidence.
     expect((await ctx.faultWakes()).filter((w) => w.ticketId !== elsewhere.id)).toHaveLength(1);
     // Every expectation row of the shared card points at it.
     const rows = await ctx.db.select().from(expectations).where(and(eq(expectations.kind, "blocker-done-not-moved"), eq(expectations.faultId, shared.id)));
-    expect(rows).toHaveLength(3);
+    expect(rows).toHaveLength(5);
+  });
+
+  it("with no wake on record for the assignee since the release, it raises at 30 minutes and says so", async () => {
+    await ctx.merge({ wakeStays: true });
+    await ctx.db.delete(wakes).where(eq(wakes.ticketId, ctx.waiting.id));
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    const cards = await blockerCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("No wake for its assignee is on record since");
   });
 });
 
