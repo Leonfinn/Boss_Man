@@ -1,0 +1,18 @@
+{
+  "/api/companies/c1/projects": [
+    { "id": "p1", "companyId": "c1", "name": "Development", "repoUrl": "https://example.com/acme/dev.git", "defaultBranch": "main", "verifyCommand": "pnpm test", "deepVerifyCommand": null, "landing": "merge", "gitHost": "github", "gitApiBase": "https://api.example.com", "starred": true, "ticketCostCapMicros": null, "monthlyCapMicros": null, "archivedAt": null },
+    { "id": "p2", "companyId": "c1", "name": "Marketing site", "repoUrl": null, "defaultBranch": "main", "verifyCommand": null, "deepVerifyCommand": null, "landing": "merge", "gitHost": null, "gitApiBase": null, "starred": false, "ticketCostCapMicros": null, "monthlyCapMicros": null, "archivedAt": null },
+    { "id": "p3", "companyId": "c1", "name": "Old site", "repoUrl": null, "defaultBranch": "main", "verifyCommand": null, "deepVerifyCommand": null, "landing": "merge", "gitHost": null, "gitApiBase": null, "starred": false, "ticketCostCapMicros": null, "monthlyCapMicros": null, "archivedAt": "2026-12-01T10:00:00.000Z" }
+  ],
+  "/api/companies/c1/projects-summary": {
+    "projects": [
+      { "projectId": "p1", "open": 3, "inReview": 1, "blocked": 0, "pointsLeft": 7, "unsized": 0, "finishedLast30Days": 12, "monthMicros": 0, "monthPricedCoverage": "complete", "monthlyCapMicros": null, "lastMergeAt": "2026-12-14T09:00:00.000Z" },
+      { "projectId": "p2", "open": 0, "inReview": 0, "blocked": 0, "pointsLeft": 0, "unsized": 0, "finishedLast30Days": 4, "monthMicros": 0, "monthPricedCoverage": "complete", "monthlyCapMicros": null, "lastMergeAt": null },
+      { "projectId": "p3", "open": 0, "inReview": 0, "blocked": 0, "pointsLeft": 0, "unsized": 0, "finishedLast30Days": 0, "monthMicros": 0, "monthPricedCoverage": "complete", "monthlyCapMicros": null, "lastMergeAt": "2026-11-20T09:00:00.000Z" }
+    ]
+  },
+  "/api/projects/p1/check-presets": { "detected": [], "standard": [], "none": { "id": "none", "label": "Nothing", "command": null, "plain": "No check.", "needs": [] }, "tools": null, "error": null },
+  "/api/projects/p1/cost-repair": { "report": { "dryRun": false, "months": [], "runsChanged": 0, "rowsChanged": 0 }, "audit": { "duplicateRowCount": 0, "orphanRowCount": 0, "mismatchedRowCount": 0 }, "figuresAt": null, "held": null },
+  "/api/projects/p2/check-presets": { "detected": [], "standard": [], "none": { "id": "none", "label": "Nothing", "command": null, "plain": "No check.", "needs": [] }, "tools": null, "error": null },
+  "/api/projects/p2/cost-repair": { "report": { "dryRun": false, "months": [], "runsChanged": 0, "rowsChanged": 0 }, "audit": { "duplicateRowCount": 0, "orphanRowCount": 0, "mismatchedRowCount": 0 }, "figuresAt": null, "held": null }
+}

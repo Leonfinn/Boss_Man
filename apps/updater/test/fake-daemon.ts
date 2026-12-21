@@ -19,6 +19,11 @@ export type Fc = {
   networks: Record<string, string[]>;
   restart: string;
   created: number;
+  /** Optional custom health status and log output for watchman tests (BOS-4040). */
+  healthStatus?: "healthy" | "unhealthy" | "none";
+  logs?: string;
+  oomKilled?: boolean;
+  restartCount?: number;
 };
 
 export const PACK_HASH = "0123456789abcdef01234567";
@@ -124,12 +129,18 @@ export class FakeDaemon {
   names = () => [...this.containers.keys()].filter((n) => n !== "test-db");
 
   private info(c: Fc) {
+    const health = c.healthStatus
+      ? { Health: { Status: c.healthStatus } }
+      : "com.bossman.helper" in c.labels
+        ? { Health: { Status: c.running ? (c.healthy ? "healthy" : "unhealthy") : "none" } }
+        : {};
     return {
       Id: c.id,
       Name: `/${c.name}`,
       Image: c.image,
+      RestartCount: c.restartCount ?? 0,
       Config: { Labels: c.labels, Image: c.image, Env: c.env },
-      State: { Running: c.running, Status: c.running ? "running" : "exited", ExitCode: c.exitCode, ...("com.bossman.helper" in c.labels ? { Health: { Status: c.running ? (c.healthy ? "healthy" : "unhealthy") : "none" } } : {}) },
+      State: { Running: c.running, Status: c.running ? "running" : "exited", ExitCode: c.exitCode, OOMKilled: c.oomKilled ?? false, ...health },
       NetworkSettings: { Networks: Object.fromEntries(Object.entries(c.networks).map(([n, a]) => [n, { Aliases: a }])) },
     };
   }
@@ -155,7 +166,10 @@ export class FakeDaemon {
       const rows = [...this.containers.values()].filter((c) => f.label.every((l) => (l.includes("=") ? c.labels[l.split("=")[0]!] === l.split("=")[1] : l in c.labels)));
       return j(200, rows.map((c) => ({ Id: c.id })));
     }
-    if (method === "GET" && /^\/containers\/[^/]+\/logs\?/.test(path)) return { status: 200, body: framed(`[claude-pack] ready: /opt/bossman-claude/${PACK_HASH} (Claude Code 2.1.0)\n`) };
+    if (method === "GET" && (m = /^\/containers\/([^/]+)\/logs\?/.exec(path))) {
+      const c = this.find(m[1]!);
+      return { status: 200, body: framed(c?.logs ?? `[claude-pack] ready: /opt/bossman-claude/${PACK_HASH} (Claude Code 2.1.0)\n`) };
+    }
     if (method === "GET" && (m = /^\/containers\/([^/]+)\/json$/.exec(path))) {
       const c = this.find(m[1]!);
       return c ? j(200, this.info(c)) : j(404, { message: "no such container" });
