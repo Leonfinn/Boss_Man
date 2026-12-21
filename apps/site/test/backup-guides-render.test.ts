@@ -183,5 +183,78 @@ describeInBrowsers("Backup guide commands render on laptop and phone (BOS-4375)"
       },
       120_000,
     );
+
+    browserTest(
+      `${width}px (${size}): the same-disk warning and confirmed restore link are drawn inside the window`,
+      async (browser, engineName) => {
+        const page = await browser.newPage({ viewport: { width, height } });
+        try {
+          await page.goto(`${base}/guides/updates-and-backups.html`, { waitUntil: "load" });
+          const result = await page.evaluate(() => {
+            const warning = Array.from(document.querySelectorAll("p")).find((el) =>
+              (el.textContent ?? "").includes("Backups sit on the same disk as your data."),
+            );
+            const link = Array.from(document.querySelectorAll("p a")).find((el) =>
+              /\/docs\/35-install-from-images\.md$/.test((el as HTMLAnchorElement).href),
+            );
+            const measure = (el: Element | undefined) => {
+              if (!el) return null;
+              el.scrollIntoView({ block: "center" });
+              const box = el.getBoundingClientRect();
+              const cs = getComputedStyle(el);
+              return {
+                text: el.textContent ?? "",
+                href: el instanceof HTMLAnchorElement ? el.href : "",
+                left: box.left,
+                right: box.right,
+                width: box.width,
+                height: box.height,
+                drawn: box.width > 0 && box.height > 0 && cs.visibility !== "hidden" && cs.display !== "none",
+              };
+            };
+            return {
+              warning: measure(warning),
+              link: measure(link),
+              restoreText: Array.from(document.querySelectorAll("p"))
+                .map((el) => el.textContent ?? "")
+                .find((text) => text.includes("Move the file off the machine.")),
+            };
+          });
+          expect(result.warning, "the same-disk warning was not found").not.toBeNull();
+          expect(result.warning!.drawn, "the same-disk warning is not drawn").toBe(true);
+          expect(result.warning!.text).toContain("Copying them off the machine is a step you do yourself for now.");
+          expect(result.warning!.left).toBeGreaterThanOrEqual(-1);
+          expect(result.warning!.right).toBeLessThanOrEqual(width + 1);
+          expect(result.link, "the confirmed restore link was not found").not.toBeNull();
+          expect(result.link!.drawn, "the confirmed restore link is not drawn").toBe(true);
+          expect(result.link!.left).toBeGreaterThanOrEqual(-1);
+          expect(result.link!.right).toBeLessThanOrEqual(width + 1);
+          expect(result.restoreText).toContain("confirmed on a Debian 12 machine with Docker on 20 December 2026");
+          if (process.env.BOSSMAN_SCRATCH) {
+            const shotsDir = path.join(process.env.BOSSMAN_SCRATCH, "shots");
+            mkdirSync(shotsDir, { recursive: true });
+            const screenshot = (opts: { path: string; fullPage?: boolean }) =>
+              (page as unknown as { screenshot: (opts: { path: string; fullPage?: boolean }) => Promise<unknown> }).screenshot(opts);
+            for (const [name, snippet] of [
+              ["same-disk", "Backups sit on the same disk as your data."],
+              ["restore-link", "Move the file off the machine."],
+            ] as const) {
+              await page.evaluate((text: string) => {
+                const paragraph = Array.from(document.querySelectorAll("p")).find((el) => (el.textContent ?? "").includes(text));
+                if (!paragraph) throw new Error(`no paragraph containing ${text}`);
+                paragraph.scrollIntoView({ block: "start" });
+                window.scrollBy(0, -90);
+              }, snippet);
+              await screenshot({ path: path.join(shotsDir, `${name}-${engineName}-${width}.png`) });
+            }
+            await page.evaluate(() => window.scrollTo(0, 0));
+            await screenshot({ path: path.join(shotsDir, `updates-and-backups-full-${engineName}-${width}.png`), fullPage: true });
+          }
+        } finally {
+          await page.close();
+        }
+      },
+      120_000,
+    );
   }
 });
