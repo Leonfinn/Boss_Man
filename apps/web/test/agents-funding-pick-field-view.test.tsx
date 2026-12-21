@@ -83,6 +83,32 @@ describe("paid from follows the model (BOS-3335)", () => {
     expect(select.value).toBe("a");
   });
 
+  it("shows the only account that pays on the Hire form with Model on Default (BOS-3586)", async () => {
+    // Criterion 1: leaving Model on Default (blank) reads "Paid from: Claude Max", never a refusal or no account.
+    stub([], [source("plan", "Claude Max", "anthropic")]);
+    render(<Agents company={company} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: /hire/i }));
+    expect(await screen.findByText("Paid from: Claude Max, the only source for this agent's default model.")).toBeTruthy();
+  });
+
+  it("lets the owner choose between two accounts on the Hire form with Model on Default (BOS-3586)", async () => {
+    // Criterion 2: two Claude accounts can pay for a Default Claude Code hire, so the Hire form is a real choice and
+    // the chosen account is what the agent is saved with.
+    stub([], [source("b", "Claude Max 2", "anthropic", { fallbackRank: 2 }), source("a", "Claude Max", "anthropic", { fallbackRank: 1 }), source("openai", "OpenAI", "openai")]);
+    const fetchMock = vi.mocked(fetch);
+    render(<Agents company={company} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: /hire/i }));
+    const select = (await screen.findByRole("combobox", { name: "Paid from" })) as HTMLSelectElement;
+    expect([...select.options].map((o) => o.textContent)).toEqual(["Claude Max", "Claude Max 2"]);
+    expect(select.value).toBe("a");
+    fireEvent.change(select, { target: { value: "b" } });
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Ada" } });
+    fireEvent.click(screen.getByRole("button", { name: "Hire Ada" }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([u, i]) => String(u).includes("/agents") && (i as RequestInit)?.method === "POST")).toBe(true));
+    const post = fetchMock.mock.calls.find(([u, i]) => String(u).includes("/agents") && (i as RequestInit)?.method === "POST")!;
+    expect(JSON.parse(String((post[1] as RequestInit).body))).toMatchObject({ model: null, fundingSourceId: "b", agentKind: "claude" });
+  });
+
   it("a row with no account links to its own Paid from choice, not the setup page (BOS-3586)", async () => {
     // The company has accounts but none can run a Claude Code agent on this harness, so the row warns and its
     // link opens the agent's own settings (where Paid from lives), never a page that says "Connected".
@@ -97,6 +123,17 @@ describe("paid from follows the model (BOS-3335)", () => {
     // The agent's own settings panel opens (with its Save button), not a setup page that says "Connected".
     await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeTruthy());
     expect(document.querySelector('a[href="#/setup"]')).toBeNull();
+  });
+
+  it("a row with no account when the company has no account at all links to the setup step to connect one (BOS-3586)", async () => {
+    // Criterion 3: with no funding source connected, there is nowhere to choose from, so the warning opens the setup
+    // step that connects an account instead.
+    stub([agent({ model: null, agentKind: "claude", fundingSourceId: null, funding: null })], []);
+    render(<Agents company={company} onChanged={() => {}} />);
+    const warning = await screen.findByTestId("no-account-a1");
+    const link = warning.querySelector("a")!;
+    expect(link.getAttribute("href")).toBe("#/setup");
+    expect(link.textContent).toContain("Connect one");
   });
 
   it("says no source can pay for the model and blocks saving", async () => {

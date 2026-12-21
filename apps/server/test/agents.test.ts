@@ -1,11 +1,11 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import type { RunnerCommand } from "@boss-man/shared";
+import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { AGENT_TEMPLATES } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, ceoChapters, fundingSources, runs, settings, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, ceoChapters, fundingSources, runners, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import { UNPAID_AGENT_BACKFILL_DONE, linkUnpaidDefaultAgentsOnce, teamCostLine } from "../src/services/agents.js";
 import { NO_LIST_PRICE_CHECK } from "../src/services/cost-check.js";
 
@@ -25,9 +25,12 @@ async function setup() {
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+  const [runnerRow] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
   const sent: RunnerCommand[] = [];
   built.runners.connect(reg.runnerId, (c) => (sent.push(c), true));
-  return { ...built, db, close, req, company, ceo, project, sent };
+  let seq = 0;
+  const emit = (event: RunnerEvent) => built.runners.ingest(runnerRow!, { seq: ++seq, at: new Date().toISOString(), event });
+  return { ...built, db, close, req, company, ceo, project, sent, emit };
 }
 
 describe("the Agents tab (R62)", () => {
@@ -348,8 +351,8 @@ describe("the Agents tab (R62)", () => {
   });
 
   it("records a default-model run against the account that paid for it (BOS-3586)", async () => {
-    // Criterion 5: a run by a default-model agent is booked to its account, so its tokens show on that account's
-    // Funding card. The scheduler reads the agent's funding source when a run starts.
+    // Criterion 5: a run by a default-model agent is booked to its account, and when it ends its tokens appear on
+    // that account's Funding card. The scheduler reads the agent's funding source when a run starts.
     const c = (ctx = await setup());
     const [claude] = await c.db.insert(fundingSources).values({ name: "Claude Max", kind: "subscription", provider: "anthropic" }).returning();
     const hired = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Default Dev", template: "engineer", agentKind: "claude", model: null })).json() as { id: string; fundingSourceId: string | null };
@@ -359,6 +362,11 @@ describe("the Agents tab (R62)", () => {
     const run = (await c.db.select().from(runs).where(eq(runs.agentId, hired.id)))[0]!;
     expect(run.fundingSourceId).toBe(claude!.id);
     expect(run.model).toBeNull();
+    // The run ends with tokens: they are recorded against the same account and counted on its Funding card.
+    await c.emit({ type: "run.ended", runId: run.id, stopReason: "end_turn", error: null, usage: { inputTokens: 1200, outputTokens: 300, cachedReadTokens: 0, cachedWriteTokens: 0 } });
+    const status = (await c.req("GET", `/api/funding-sources/${claude!.id}/status`)).json() as { whoUsedIt: { totalTokens: { total: number }; agents: Array<{ name: string; tokens: { total: number } }> } };
+    expect(status.whoUsedIt.totalTokens.total).toBe(1500);
+    expect(status.whoUsedIt.agents).toContainEqual(expect.objectContaining({ name: "Default Dev", tokens: expect.objectContaining({ total: 1500 }) }));
   });
 
   it("refuses saving a non-Claude model on a Claude subscription, and leaves the stored setup untouched (BOS-3609)", async () => {
