@@ -4,6 +4,7 @@
 // to use each tool so Claude Code's tool search finds them.
 import { checkRequestService, CheckRequestError } from "./services/check-request.js";
 import { checkQueue } from "./services/check-queue.js";
+import { failureKeyFor, KNOWN_FAILURE_TEXT_MAX, KNOWN_FAILURES_MAX, recordKnownFailure, refOf, seenBeforeLine } from "./services/known-failures.js";
 import { setKeyResultValue } from "./services/key-result-readings.js";
 import { failedChecksText } from "./services/check-failures.js";
 import { HOW_TO_RUN_CHECK, changedWorkflowFiles, workflowWarningLine, FULL_LOG_RETENTION_DAYS, PLAN_REAL_USE_REFUSAL, planSummaryCheck, realUseWalkthrough, usabilityGated, settledFactRefusal } from "@boss-man/shared";
@@ -271,7 +272,7 @@ function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, 
   registerRunTools(server, db, services, scope, hooks, undefined, withServerStatus);
   registerRoadmap(server, db, services.work, services.planning, scope);
   registerTicketMoves(server, db, { review: services.review, work: services.work, feedback: services.feedback, skillProposals: services.skillProposals, hostFacts: services.hostFacts, checkRequests: services.checkRequests }, scope, hooks, false);
-  registerSharedTools(server, db, { notes: services.notes, wiki: services.wiki, skills: services.skills, skillProposals: services.skillProposals, review: services.review, agents: services.agents }, scope);
+  registerSharedTools(server, db, { notes: services.notes, wiki: services.wiki, skills: services.skills, skillProposals: services.skillProposals, review: services.review, agents: services.agents }, scope, hooks.wake);
   registerViewImage(server, services.images, scope);
   registerNotes(server, db, scope, false, { ticketChat: services.ticketChat });
   registerRequestNote(server, db, scope, hooks);
@@ -1461,15 +1462,15 @@ function registerViewImage(server: McpServer, images: Services["images"], scope:
   );
 }
 
-function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, skillProposals, review, agents: team }: Pick<Services, "notes" | "wiki" | "skills" | "skillProposals" | "review" | "agents">, scope: Scope) {
+function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, skillProposals, review, agents: team }: Pick<Services, "notes" | "wiki" | "skills" | "skillProposals" | "review" | "agents">, scope: Scope, wake?: McpHooks["wake"]) {
   server.registerTool(
     "tickets",
     {
       description:
-        "Look up your company's tickets. Each has a reference like HOL-12, which you can use anywhere this tool takes a ticketId. find (optional q to search titles and descriptions, or a reference, optional state, optional assignee: an agent's name, exact, any case, optional since: an ISO time, only tickets created at or after it or finished (merged, or done) at or after it, each row's \"since\" says created and/or finished, optional noFeature: true, only tickets with no feature, optional milestone: a milestone's id or exact title, only its tickets, its own or through their feature, open and merged-not-done unless you give a state, each with merged and countsTowardPointsLeft (and notCountedBecause), plus a line with the milestone's points left) lists matches, 40 a page, newest activity first, with their ids and references, createdAt, size (points, or \"no size\"), milestone (id and title, or null; a ticket's own, else its feature's), feature (id and title, or null) and, for watching tickets, watchEndsAt (the Board's watch end date or \"no end date\", plus watchEndDefault: true when using the 14-day default); a line after the list gives the total, when state=watching a count of matching watches with no end date, and when more exist, \"continue with tickets find offset=N\" (pass offset for the next page); read (ticketId) gives one ticket: description (long ones are cut; pass offset to continue), state, assignee, watch end date when watching, its branch, what it produced (wiki pages, repo files, links) and its recent conversation; file (ticketId, path, optional offset) reads a file from that ticket's work in the repo, such as a document it wrote, even if it was never merged; long files come in parts of 40000 characters; check_log (ticketId, optional jobId, optional offset) without a jobId lists the ticket's failed checks (job id, kind, time, first failing line); with a jobId it reads that job's whole redacted log, kept 14 days.",
-      inputSchema: { action: z.enum(["find", "read", "file", "check_log"]), q: z.string().max(200).optional(), state: z.enum(STATES).optional(), ticketId: z.string().max(40).optional(), path: z.string().max(500).optional(), offset: z.number().int().min(0).optional(), jobId: z.string().uuid().optional(), assignee: z.string().max(100).optional(), since: z.string().max(40).optional(), noFeature: z.boolean().optional(), milestone: z.string().max(200).optional() },
+        "Look up your company's tickets. Each has a reference like HOL-12, which you can use anywhere this tool takes a ticketId. find (optional q to search titles and descriptions, or a reference, optional state, optional assignee: an agent's name, exact, any case, optional since: an ISO time, only tickets created at or after it or finished (merged, or done) at or after it, each row's \"since\" says created and/or finished, optional noFeature: true, only tickets with no feature, optional milestone: a milestone's id or exact title, only its tickets, its own or through their feature, open and merged-not-done unless you give a state, each with merged and countsTowardPointsLeft (and notCountedBecause), plus a line with the milestone's points left) lists matches, 40 a page, newest activity first, with their ids and references, createdAt, size (points, or \"no size\"), milestone (id and title, or null; a ticket's own, else its feature's), feature (id and title, or null) and, for watching tickets, watchEndsAt (the Board's watch end date or \"no end date\", plus watchEndDefault: true when using the 14-day default); a line after the list gives the total, when state=watching a count of matching watches with no end date, and when more exist, \"continue with tickets find offset=N\" (pass offset for the next page); read (ticketId) gives one ticket: description (long ones are cut; pass offset to continue), state, assignee, watch end date when watching, its branch, what it produced (wiki pages, repo files, links) and its recent conversation; file (ticketId, path, optional offset) reads a file from that ticket's work in the repo, such as a document it wrote, even if it was never merged; long files come in parts of 40000 characters; check_log (ticketId, optional jobId, optional offset) without a jobId lists the ticket's failed checks (job id, kind, time, first failing line); with a jobId it reads that job's whole redacted log, kept 14 days; record_failure (ticketId, optional jobId, cause, fix: each up to 300 characters) records what caused a failed check of that ticket and how it was fixed, once you have proven it: the next check, on any ticket, that fails with the same signature (its first failing step and line, with paths, ids, hashes, times and numbers left out) gets a \"Seen before\" line with your cause, fix and this ticket on its bounce message. Without a jobId it records the ticket's newest failure, which also covers GitHub CI at the gate. Recording the same signature again replaces its cause and fix.",
+      inputSchema: { action: z.enum(["find", "read", "file", "check_log", "record_failure"]), cause: z.string().min(1).max(KNOWN_FAILURE_TEXT_MAX).optional(), fix: z.string().min(1).max(KNOWN_FAILURE_TEXT_MAX).optional(), q: z.string().max(200).optional(), state: z.enum(STATES).optional(), ticketId: z.string().max(40).optional(), path: z.string().max(500).optional(), offset: z.number().int().min(0).optional(), jobId: z.string().uuid().optional(), assignee: z.string().max(100).optional(), since: z.string().max(40).optional(), noFeature: z.boolean().optional(), milestone: z.string().max(200).optional() },
     },
-    async ({ action, q, state, ticketId: given, path, offset, jobId, assignee, since, noFeature, milestone }) => {
+    async ({ action, q, state, ticketId: given, path, offset, jobId, assignee, since, noFeature, milestone, cause, fix }) => {
       const asRef = given ? REF.exec(given) : null;
       const ref = await refsOf(db, scope.companyId);
       const idStartsWith = (p: string) => sql`${tickets.id}::text like ${`${p.toLowerCase()}%`}`;
@@ -1492,6 +1493,14 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
           if (err instanceof ReviewError) return fail(err.message);
           throw err;
         }
+      }
+      if (action === "record_failure") {
+        // BOS-3671: the known-failures record, shown as "Seen before" on the next bounce with the same signature.
+        if (!ticketId || !cause?.trim() || !fix?.trim()) return fail("Give the ticketId of the ticket whose check failed, the cause and the fix (each up to 300 characters).");
+        const key = await failureKeyFor(db, scope.companyId, ticketId, jobId);
+        if (!key) return fail(jobId ? "No failure signature for that job: it is not a failed check of this ticket, or its log named no failing step or line. List the ticket's failed checks with tickets check_log." : "This ticket has no failed check with a signature on record. List its failed checks with tickets check_log.");
+        const r = await recordKnownFailure(db, { companyId: scope.companyId, key, cause, fix, foundTicketId: ticketId, agentId: scope.agentId ?? null }, { wakeCeo: wake ? (ceo, note) => wake(ceo, { reason: "alert", note, ticketId: null }) : undefined });
+        return text(`${r.updated ? "Updated" : "Recorded"} the known failure with signature: ${r.signature}\nThe next check that fails with this signature gets on its bounce message: ${seenBeforeLine({ signature: r.signature, cause, fix, foundRef: await refOf(db, scope.companyId, ticketId) })}${r.dropped.length ? `\nThe record was full (${KNOWN_FAILURES_MAX}), so the one matched longest ago was dropped; the CEO ${r.ceoWoken ? "was told" : "was told earlier today"}.` : ""}`);
       }
       if (action === "check_log") {
         // BOS-1228: the whole, redacted log of a failed check job of this company's ticket.
@@ -1866,7 +1875,7 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
   if (withRunTools) registerRunTools(server, db, services, scope, hooks, CHAT_SKIP);
   registerListMyWork(server, db, scope);
   registerRequestNote(server, db, scope, hooks);
-  registerSharedTools(server, db, { notes, wiki, skills, skillProposals, review, agents: team }, scope);
+  registerSharedTools(server, db, { notes, wiki, skills, skillProposals, review, agents: team }, scope, hooks.wake);
   registerViewImage(server, images, scope);
   registerOwnerAnswers(server, db, scope, services.ownerAnswerEmbedder);
   registerAgentSetup(server, db, scope);
