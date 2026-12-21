@@ -25,7 +25,8 @@ afterEach(async () => {
 });
 
 const b64 = (s: string) => Buffer.from(s).toString("base64");
-const md = (extra = "") => `---\nname: tidy\ndescription: Tidies notes.\n---\n${extra}`;
+// BOS-3613: a skill with no instructions is refused, so the default draft has a line of them.
+const md = (extra = "Tidy the notes.\n") =>`---\nname: tidy\ndescription: Tidies notes.\n---\n${extra}`;
 
 // A fake GitHub repo "acme/kit" with one skill; `repo.files` can change between calls.
 const repo = { commit: "1".repeat(40), files: { "tidy/SKILL.md": md("Steps."), "tidy/notes.md": "n" } as Record<string, string> };
@@ -574,7 +575,7 @@ describe("decision and install", () => {
 
   // BOS-3617: the owner pressed Add on a pinned link and GitHub failed at install (HolidayHours, humanizer): the approval must survive.
   it("a link: when GitHub fails at install the card stays open with a plain message, and a later Add installs", async () => {
-    let nowMs = Date.parse("2026-12-17T10:00:00.000Z");
+    let nowMs = Date.now();
     const c = (ctx = await setup({ now: () => new Date(nowMs) }));
     repo.commit = "7".repeat(40);
     repo.files = { "tidy/SKILL.md": md("Steps."), "tidy/notes.md": "n" };

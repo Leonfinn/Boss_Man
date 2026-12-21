@@ -8,9 +8,11 @@ import { branchCommitFor, imagesJobLines as imagesJobLines_ } from "./images-job
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { isGateMergeOf, MAIN_LOG_MAX, mergeMessageTicket, wakeCeoIfLiveUnplaced } from "./missed-merges.js";
 import { mergeFacts, recordedMergeKeys, recordTicketMerge } from "./ticket-merges.js";
-import { ciBranchFor, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
+import { ciBranchFor, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, usesGithubCi, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
 import { agents, checkResults, companies, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
-import { CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
+import { actionsRefusalKind, CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
+import { activeCiPause, pauseCiToken } from "./ci-token-pause.js";
+import { ciBudgetWaitWords } from "./github-write-limiter.js";
 import { clearMergeCards } from "./decisions.js";
 import { record } from "./activity.js";
 import { mergeLineApproved } from "./merge-line-conflicts.js";
@@ -110,6 +112,9 @@ export async function mergeState(this: ReviewSelf, ctx: ReviewCtx, ticketId: str
   // BOS-2119 (R43): waiting for another ticket's landing turn: the Merges tab's words, not a bare "merging".
   // BOS-2605 (F1): holderPhase's order, CI wait first. A landing whose check still holds a slot is "checking": GitHub runs
   // beside it, and the wait only counts once the check is over (the Merges tab's rule).
+  // BOS-4241: waiting for the hourly GitHub write budget before pushing the CI copy.
+  const budget = ctx.ciBudgetWaits?.get(ticketId);
+  if (budget) return `merge ${ciBudgetWaitWords(budget.nextSlotAt)}`;
   const ci = ctx.ciWaits.get(ticketId);
   if (ci && !(await holdsCheckSlot(ctx, ticketId))) return `merge ${ciPhaseWords(ci.since, (await endedMergeAt(ctx.db, [ticketId])).get(ticketId), ci.rides)}`;
   const turn = ctx.turnWaits.get(ticketId);
@@ -150,12 +155,13 @@ export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, tick
   let sha: string;
   let copy: string | undefined;
   try {
-    sha = await deps.gitHosts.branchHead(cfg, token, t.branch);
+    // BOS-4372: a display lookup (board, ticket page, `tickets read`): a branch the host answered "not found" for is not asked again for a while.
+    sha = await deps.gitHosts.branchHead(cfg, token, t.branch, { rememberMissing: true });
   } catch (err) {
     if (!ciCopy || !(err instanceof GitHostError) || err.status !== 404) throw err;
     copy = ciBranchFor(t.id);
     try {
-      sha = await deps.gitHosts.branchHead(cfg, token, copy);
+      sha = await deps.gitHosts.branchHead(cfg, token, copy, { rememberMissing: true });
     } catch (err2) {
       if (err2 instanceof GitHostError && err2.status === 404) throw new NoCiCopy(copy);
       throw err2;
@@ -171,6 +177,12 @@ export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, tick
  */
 export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<string | null> {
   try {
+    // BOS-4243: a project set to "before a release only" or "off" never pushes a merge copy, so the "no CI copy yet" line below
+    // would promise one. Say what is true instead; the ticket itself carries the "GitHub CI was not used" line at its merge.
+    const own = await ctx.ticketWithRepo(ticketId, companyId);
+    if (own.gitHost === "github" && !usesGithubCi(own.githubCi) && !own.t.mergeCommit && own.t.systemState !== "done") {
+      return `GitHub CI is not used for this project (set to "${GITHUB_CI_LABELS[githubCiMode(own.githubCi)].label}"): Boss Man pushes no merge copy, so there is no CI run on this ticket.`;
+    }
     const r = await this.branchChecksOrThrow(ticketId, companyId, true);
     if (!r) return null;
     const c = r;
@@ -251,15 +263,16 @@ export async function ciWaitCount(this: ReviewSelf, ctx: ReviewCtx, refined = fa
 }
 
 /** Every merge this process has running, with its phase, for the merge queue screen (BOS-587). */
-export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketId: string; startedAt: string; startedBy: string; phase?: "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git"; ci?: { since: string; waiting: string[]; rides?: string }; turn?: TurnWait; pushingSince?: string }> {
-  const { landings, phases, ciWaits, turnWaits } = ctx;
+export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketId: string; startedAt: string; startedBy: string; phase?: "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git"; ci?: { since: string; waiting: string[]; rides?: string }; ciBudget?: { since: string; nextSlotAt: string }; turn?: TurnWait; pushingSince?: string }> {
+  const { landings, phases, ciWaits, ciBudgetWaits, turnWaits } = ctx;
   return [...landings.entries()].flatMap(([ticketId, l]) => {
     if (l.state !== "running") return [];
     const ci = ciWaits.get(ticketId);
+    const budget = ciBudgetWaits?.get(ticketId);
     const turn = turnWaits.get(ticketId);
     // BOS-2479: a push to main under way, the one merge state a runner swap waits for; the Merges tab shows it in Running now.
     const push = pushingSince(ctx, ticketId);
-    return [{ ticketId, startedAt: l.startedAt, startedBy: l.startedBy, phase: phases.get(ticketId) ?? ("checking" as const), ...(ci ? { ci: { since: new Date(ci.since).toISOString(), waiting: ci.waiting, ...(ci.rides ? { rides: ci.rides } : {}) } } : {}), ...(turn ? { turn } : {}), ...(push ? { pushingSince: push } : {}) }];
+    return [{ ticketId, startedAt: l.startedAt, startedBy: l.startedBy, phase: phases.get(ticketId) ?? ("checking" as const), ...(ci ? { ci: { since: new Date(ci.since).toISOString(), waiting: ci.waiting, ...(ci.rides ? { rides: ci.rides } : {}) } } : {}), ...(budget ? { ciBudget: { since: new Date(budget.since).toISOString(), nextSlotAt: new Date(budget.nextSlotAt).toISOString() } } : {}), ...(turn ? { turn } : {}), ...(push ? { pushingSince: push } : {}) }];
   });
 }
 
@@ -268,7 +281,9 @@ export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketI
  * building the merge copy or pushing ("merging" covers both: one phase marks the start of a landing and its push), waiting
  * for another ticket's turn, or "no merge running" when it has none on this server (it will start again, DR-026).
  */
-export function holderPhase(ctx: Pick<ReviewCtx, "landings" | "phases" | "ciWaits" | "turnWaits">, ticketId: string, checkEnd?: MergeCheckEnd): string {
+export function holderPhase(ctx: Pick<ReviewCtx, "landings" | "phases" | "ciWaits" | "turnWaits"> & Partial<Pick<ReviewCtx, "ciBudgetWaits">>, ticketId: string, checkEnd?: MergeCheckEnd): string {
+  const budget = ctx.ciBudgetWaits?.get(ticketId);
+  if (budget) return ciBudgetWaitWords(budget.nextSlotAt);
   const ci = ctx.ciWaits.get(ticketId);
   if (ci) return ciPhaseWords(ci.since, checkEnd, ci.rides);
   if (ctx.turnWaits.has(ticketId)) return "waiting for another ticket's landing turn";
@@ -636,12 +651,23 @@ export async function syncPullRequests(this: ReviewSelf, ctx: ReviewCtx) {
 }
 
 /**
+ * BOS-4242: the branch's ticket id, or null when the name is not a ticket's branch (bossman-ci/<uuid>). Only such a branch
+ * can outlive its ticket, so only such a branch is kept by the sweep for an open ticket.
+ */
+const ciBranchTicket = (branch: string): string | null => (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(branch.slice(CI_BRANCH_PREFIX.length)) ? branch.slice(CI_BRANCH_PREFIX.length) : null);
+
+/**
  * BOS-1749: deletes bossman-ci/* branches on each GitHub project's repo whose commit is older than `maxAgeMs` and whose ticket
  * has no CI wait running here. Catches what the gate's own cleanup missed (a restart mid-check, a refused delete). Only
  * branches named bossman-ci/ are ever listed or deleted (git-hosts.ts). Repos and tokens come from the projects themselves.
+ * BOS-4242: it is also the one place the gate's CI branches are deleted, in one pass (never at each push or merge), so a
+ * ticket's branch lives from its first push until it merges or its ticket is gone. A branch is kept while its ticket is open
+ * and unmerged (backlog, ready, in progress, blocked, waiting, review) and while a merge of that ticket is running; a merged
+ * ticket, including one still watching its after-merge checks, has its branch deleted in the next pass. A ticket not in the
+ * table any more counts as gone, so its branch goes as before.
  */
 export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs = 6 * 3_600_000): Promise<{ repos: number; deleted: string[]; failed: number }> {
-  const { db, deps, ciWaits, prTarget } = ctx;
+  const { db, deps, ciWaits, prTarget, landings } = ctx;
   const out = { repos: 0, deleted: [] as string[], failed: 0 };
   if (!deps.gitHosts) return out;
   const rows = await db.select({ id: projects.id, companyId: projects.companyId, repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase }).from(projects).where(eq(projects.gitHost, "github"));
@@ -654,16 +680,110 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
     seen.add(key);
     out.repos++;
     try {
-      for (const b of await deps.gitHosts.ciBranches(target.cfg, target.token)) {
-        if (Date.now() - b.committedAt < maxAgeMs || ciWaits.has(b.branch.slice(CI_BRANCH_PREFIX.length))) continue;
-        if (await deps.gitHosts.deleteCiBranch(target.cfg, target.token, b.branch)) out.deleted.push(b.branch);
-        else out.failed++;
+      // BOS-4242: while GitHub's rate-limit wait for this repo is active (BOS-4319), make no call and keep its branches for
+      // a later pass instead of sleeping on the wait inside the delete pass.
+      if (await deps.githubRateLimit?.active(`${target.cfg.owner}/${target.cfg.repo}`).catch(() => null)) continue;
+      // BOS-4242/BOS-4238: ref and commit reads stay on GIT_TOKEN; deletes go out with the second account's GIT_CI_TOKEN
+      // when the company granted one (never falling back to GIT_TOKEN), and make no call while that token is paused.
+      const ciToken = await deps.gitCiToken?.(p.companyId).catch(() => undefined);
+      const ciDelete = !!ciToken && ciToken !== target.token;
+      if (ciDelete && (await activeCiPause(db, p.companyId).catch(() => null))) continue;
+      const deleteTokenName = ciDelete ? "GIT_CI_TOKEN" : "GIT_TOKEN";
+      const deleteCfg = ciDelete ? { ...target.cfg, tokenName: "GIT_CI_TOKEN" } : target.cfg;
+      const deleteToken = ciDelete ? ciToken! : target.token;
+      for (const b of await deps.gitHosts.ciBranchRefs(target.cfg, target.token)) {
+        if (ciWaits.has(b.branch.slice(CI_BRANCH_PREFIX.length))) continue;
+        const id = ciBranchTicket(b.branch);
+        const state = id ? await ciBranchState(db, id, landings) : "unknown";
+        // BOS-4242: a known open (or running) ticket keeps its branch; a known merged/done ticket loses it in this pass
+        // whatever the commit age. BOS-1749's 6-hour rule applies only to a branch whose ticket is gone from the table or
+        // whose name is not a ticket id, and only those branches cost the extra commit-date read.
+        if (state === "keep") continue;
+        if (state === "unknown" && Date.now() - (await deps.gitHosts.ciBranchCommittedAt(target.cfg, target.token, b.sha)) < maxAgeMs) continue;
+        const res = await deps.gitHosts.deleteCiBranch(deleteCfg, deleteToken, b.branch, { tokenName: deleteTokenName, companyId: p.companyId, projectId: p.id });
+        if (res.ok) {
+          out.deleted.push(b.branch);
+          continue;
+        }
+        out.failed++;
+        const refusal = res.refusal;
+        const kind = refusal ? actionsRefusalKind(refusal.status, refusal.said, { rateLimited: refusal.rateLimited }) : "other";
+        // BOS-4242: a rate-limited refusal stops this pass so it stops asking GitHub for every remaining branch; the rest
+        // wait for the next pass (at least ten minutes on).
+        if (kind === "rate_limited") break;
+        // BOS-4238: a refused second account (suspended, blocked or revoked) pauses it and stops further deletes for this
+        // company; GIT_TOKEN is never used in its place.
+        if (ciDelete && refusal && kind === "stopped") {
+          await pauseCiToken(db, p.companyId, refusal).catch(() => undefined);
+          break;
+        }
       }
-    } catch {
+    } catch (err) {
       out.failed++;
+      deps.log?.(`CI branch sweep for ${p.repoUrl ?? "a project"} failed: ${(err as Error).message}`);
     }
   }
   return out;
+}
+
+/**
+ * BOS-4242: a ticket's branch state for the sweep. `keep`: the ticket is open and unmerged, or its merge is running (or the
+ * server started one and lost it); `delete`: the ticket exists and has merged or closed, including one still `watching` its
+ * after-merge checks; `unknown`: there is no such ticket, so BOS-1749's 6-hour age rule decides.
+ */
+async function ciBranchState(db: ReviewCtx["db"], ticketId: string, landings: ReviewCtx["landings"]): Promise<"keep" | "delete" | "unknown"> {
+  const [row] = await db.select({ state: tickets.systemState, mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, ticketId));
+  if (!row) return "unknown";
+  if (landings.get(ticketId)?.state === "running") return "keep";
+  return row.mergeCommit === null && row.state !== "done" ? "keep" : "delete";
+}
+
+/** BOS-4242: the longest the gate's CI branches may wait between delete passes; a merge or a push can only bring the next pass forward, never run one of its own. */
+export const CI_BRANCH_BATCH_MS = 10 * 60_000;
+
+export type CiBranchPassResult = { deletes: number; failed: number };
+
+/**
+ * BOS-4242: the one delete pass for the gate's bossman-ci/* branches, at most once every CI_BRANCH_BATCH_MS. Three callers
+ * share one throttle and one clock:
+ * - `ask()` is the merge gate after a merge: it brings the pass forward, and if the window is closed (or a pass is running)
+ *   it queues the pass for `pending()` instead of dropping it.
+ * - `pending()` is the minute sweep: it runs only a queued pass, so idle minutes make no GitHub request.
+ * - `idle()` is the BOS-1749 leftover sweep (first at 5 minutes, then every 30): it runs when the window is open and never queues.
+ * `everyMs` and the clock are tests'.
+ */
+export function ciBranchBatcher(o: { everyMs?: number; now?: () => number } = {}) {
+  const everyMs = o.everyMs ?? CI_BRANCH_BATCH_MS;
+  const now = o.now ?? Date.now;
+  // shortcut: in-process throttle; lost on restart, harmless because a fresh process runs one pass at once and the sweep is idempotent.
+  let last = -Infinity;
+  let busy: Promise<CiBranchPassResult> | null = null;
+  let pending = false;
+  const start = (sweep: () => Promise<{ deleted: string[]; failed: number }>): Promise<CiBranchPassResult> | null => {
+    if (busy) return null;
+    if (now() - last < everyMs) return null;
+    last = now();
+    pending = false;
+    const p = sweep()
+      .then((r) => ({ deletes: r.deleted.length, failed: r.failed }))
+      .finally(() => {
+        busy = null;
+      });
+    busy = p;
+    return p;
+  };
+  return {
+    /** A merge asks: run now if the window is open, else queue the pass for `pending()`; null when nothing ran now. */
+    ask: (sweep: () => Promise<{ deleted: string[]; failed: number }>): Promise<CiBranchPassResult> | null => {
+      const pass = start(sweep);
+      if (!pass) pending = true;
+      return pass;
+    },
+    /** The minute sweep: run a queued pass once the window opens; null when none is queued, one is running or still throttled. */
+    pending: (sweep: () => Promise<{ deleted: string[]; failed: number }>): Promise<CiBranchPassResult> | null => (pending ? start(sweep) : null),
+    /** The idle BOS-1749 sweep: run if the window is open, never queue. */
+    idle: (sweep: () => Promise<{ deleted: string[]; failed: number }>): Promise<CiBranchPassResult> | null => start(sweep),
+  };
 }
 
 export async function setWaitForCi(this: ReviewSelf, ctx: ReviewCtx, on: boolean) {

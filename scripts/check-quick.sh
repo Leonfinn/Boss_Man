@@ -235,6 +235,50 @@ whole_repo_closure() { # whole_repo_closure <file> <helper>...: the file and eve
 # folders (deploy/, docker-compose*.yml, docs/, scripts/, .github/ ...), one per line; a file inside a package already
 # touches that package. Known limit: a path built from pieces ("deploy", file) never names the file and is missed.
 wr_outside="$(grep -vE '^(apps/(launcher|runner|server|web)|packages/shared)/' <<<"$changed" || true)"
+# BOS-4294 (BOS-4291 F1): the browser tests of apps/web (a file naming real-page, playwright or chromium) were 60 files on 30 Nov
+# and 140 on 11 Dec, and every branch touching apps/web ran them all as whole-repo tests: that step went from 3.9 to 8.2 minutes.
+# Now a browser test runs because apps/web is touched only when the change can reach it: it imports or renders a changed page,
+# component or helper, names a changed file (styles.css), or mounts the whole app while a file under src/ changed
+# (scripts/web-browser-tests.mjs has the rules). A change it cannot tie to files (root config, vite.config.ts, a setup file, shared
+# code that is not source) runs them all, as before. A browser test that reads another package by path still runs when that
+# package is touched. GitHub CI and the full check run every browser test. CHECK_QUICK_BROWSER_ALL=1 runs them all here too.
+web_browser_narrow=0 web_browser_keep="" web_browser_why=""
+web_browser_pick() { # sets web_browser_narrow (1 when only web_browser_keep may run on apps/web's own account), web_browser_keep and web_browser_why
+  local out errf
+  web_browser_narrow=0 web_browser_keep="" web_browser_why=""
+  [ "${CHECK_QUICK_BROWSER_ALL:-}" != 1 ] || return 0
+  [ -f scripts/web-browser-tests.mjs ] || return 0
+  # The script's reasons (one line per test: "test/x.test.ts: imports a changed file ...", or "ALL: <why>") go to stderr: keep them
+  # for the log (web_browser_info) instead of throwing them away.
+  errf="$(mktemp 2>/dev/null)" || errf=/dev/null
+  # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+  out="$(WEB_BROWSER_TESTS_EXPLAIN=1 WEB_SHARED_NAMES="${shared_names:-}" node scripts/web-browser-tests.mjs $changed 2>"$errf")" || { rm -f "$errf"; return 0; }
+  [ "$errf" = /dev/null ] || { web_browser_why="$(cat "$errf" 2>/dev/null || true)"; rm -f "$errf"; }
+  [ "$out" != ALL ] || return 0
+  web_browser_narrow=1 web_browser_keep="$out"
+}
+web_browser_info() { # web_browser_info <files>: say how many of apps/web's browser tests the narrowing left out of this run, and why each ran
+  local total ran first
+  web_browser_pick
+  if [ "$web_browser_narrow" -ne 1 ]; then
+    # nothing narrowed: say why, when the script said (CHECK_QUICK_BROWSER_ALL=1 says nothing: the owner asked for them all)
+    if [ -n "$web_browser_why" ]; then
+      first="${web_browser_why%%$'\n'*}"
+      echo "INFO  browser tests (apps/web): all of them run, because ${first#ALL: } (BOS-4294)"
+    fi
+    return 0
+  fi
+  total="$(find apps/web -name node_modules -prune -o -type f \( -name '*.test.ts' -o -name '*.test.tsx' \) -exec grep -lE "$whole_repo_browser" {} + | grep -c . || true)"
+  # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+  ran="$( (cd apps/web && grep -lE "$whole_repo_browser" $1 2>/dev/null) | grep -c . || true)"
+  echo "INFO  browser tests (apps/web): $ran of $total run; the change cannot reach the other $((total - ran)) (GitHub CI and the full check run them all; CHECK_QUICK_BROWSER_ALL=1 runs them here too; BOS-4294)"
+  # which ones the pick chose, and why (at most 60 lines; the rest are counted)
+  if [ -n "$web_browser_why" ]; then
+    echo "INFO  browser tests (apps/web) the change can reach, and why:"
+    sed -n '1,60s/^/INFO    /p' <<<"$web_browser_why"
+    [ "$(grep -c . <<<"$web_browser_why")" -le 60 ] || echo "INFO    ... and $(( $(grep -c . <<<"$web_browser_why") - 60 )) more"
+  fi
+}
 whole_repo_tests() { # whole_repo_tests <package dir> [<touched dir>...]: its whole-repo test files to run, relative to the package, sorted
   # A test runs when its package is touched, when a package it reads is, or when it names a changed file in $wr_outside.
   local d=$1 all cands helpers new f t h reads p want out="" closure
@@ -271,13 +315,22 @@ whole_repo_tests() { # whole_repo_tests <package dir> [<touched dir>...]: its wh
     done
     [ "$d" != apps/web ] || grep -lE "$whole_repo_browser" $all </dev/null 2>/dev/null || true
   } | sort -u)"
+  web_browser_narrow=0
+  [ "$d" != apps/web ] || web_browser_pick
   for t in $want; do
     # shellcheck disable=SC2086  # one argument per file; paths have no spaces
     closure="$(whole_repo_closure "$t" $helpers)"
     # shellcheck disable=SC2086
     reads="$d $(whole_repo_pkgs_in $closure)"
     for p in $reads; do
-      case " ${touched[*]-} " in *" $p "*) out="$out$t"$'\n'; continue 2 ;; esac
+      case " ${touched[*]-} " in
+        *" $p "*)
+          # BOS-4294: apps/web touched is no reason for a browser test the change cannot reach; another package it reads still is.
+          if [ "$p" = "$d" ] && [ "$web_browser_narrow" -eq 1 ] && grep -qE "$whole_repo_browser" "$t" && ! grep -qxF -- "${t#"$d"/}" <<<"$web_browser_keep"; then continue; fi
+          out="$out$t"$'\n'
+          continue 2
+          ;;
+      esac
     done
     # shellcheck disable=SC2086
     if [ -n "$wr_outside" ] && [ -n "$closure" ] && grep -qF -f <(printf '%s\n' "$wr_outside") $closure </dev/null 2>/dev/null; then out="$out$t"$'\n'; fi
@@ -780,6 +833,9 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
       files="$kept"
       [ "$left_out" -eq 0 ] || echo "INFO  $left_out test files left out of the whole-repo step ($d): an earlier step of this check ran them (BOS-3878)"
       [ -n "$files" ] || continue
+      # Not on a queued pre-review check that skipped the browser sweep: its SKIP line above is the whole story there, and a
+      # "N of M run" or "all of them run" line would contradict it.
+      if [ "$d" = apps/web ] && ! { pre_review_skip_browser && [[ " ${pkgs[*]-} " == *" apps/web "* ]]; }; then web_browser_info "$files"; fi
       name="$(node -p "require('./$d/package.json').name")"
       # The browser tests of apps/web open the built app (apps/web/dist) and skip when it is missing: build it first, here in
       # the slot, so they really run. The build step after the slot wait is then left out (web_built_early). A browser test
@@ -906,11 +962,19 @@ fi
 # If the heavy phase already built apps/web before running browser tests (web_built_early), skip building it again.
 if [ "$web_build" -eq 1 ] && [ "$web_built_early" -eq 0 ]; then step "build web" pnpm --filter @boss-man/web build; fi
 
-# BOS-2484: the report-only squeeze. Each new or changed vitest file (web, server, shared, launcher, updater; not the runner, and
+# BOS-2484: the squeeze step. Each new or changed vitest file (web, server, shared, launcher, updater; not the runner, and
 # not scripts/squeeze-skip.txt) runs on one slow, busy CPU (scripts/squeeze-test.sh). In BOS-1754 that showed 4 of 6 new tests
-# that later failed only on GitHub and none of 23 good files. It runs here, after the check slot was released, only when every
-# step above passed, for at most 3 files (the rest are counted). A finding is a SQUEEZE line and a closing note, never a FAIL:
-# the run's exit code does not change. CHECK_QUICK_SQUEEZE=0 switches it off.
+# that later failed only on GitHub and none of 23 good files. It runs here (after the local check-all slot was released on a
+# hand run; on the server-owned check queue the whole check-quick run holds a runner/worker slot), only when every step above
+# passed, for at most 3 files (the rest are counted). A finding is a SQUEEZE line and a closing note: it never changes the
+# exit code (so a good test the squeeze wrongly fails can't hold up the line; the step is still counted, BOS-2506).
+# BOS-3954: on a pre-review check a FAILED line is a must-fix before approval. The server reads the line off the passed job
+# (check-hold writes it on the ticket, and the review tool shows it to each reviewer), so the wording of that line must stay
+# one line ending in ": <file>". At the merge gate it stays report only. CHECK_QUICK_SQUEEZE=0 switches it off.
+# BOS-4496: on queued pre-review checks (BOSSMAN_MERGE_CHECK + BOSSMAN_PRE_REVIEW_CHECK) the squeeze step holds a check slot,
+# so it runs 1 pass per file (CHECK_QUICK_SQUEEZE_RUNS, default 1) within a total wall-clock cap across files
+# (CHECK_QUICK_SQUEEZE_MAX_SECONDS, default 180 s), clamping each file's SQUEEZE_STOP_SECONDS and skipping remaining files
+# once fewer than CHECK_QUICK_SQUEEZE_MIN_SECONDS (default 20 s) remain. Hand runs keep squeeze-test.sh's 2-run / 200 s default.
 squeeze_note=""
 squeeze_files() { # prints the added or changed test files to squeeze (added first), one per line
   local f skip="" kind
@@ -933,29 +997,70 @@ elif [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" 
     sq_total=$(grep -c . <<<"$sq_all"); sq_run=0 sq_bad=0 sq_none=0 sq_err=0
     # BOS-2603: the report must never push a passing check past the job's time limit. The budget is the runner's real limit for
     # this job (BOSSMAN_CHECK_TIME_LIMIT_SECONDS), else CHECK_QUICK_BUDGET_SECONDS, else 1800 (a check job's default limit). It is
-    # counted from the start of this script; a file is squeezed only when its own stop (SQUEEZE_STOP_SECONDS, default 200)
-    # plus CHECK_QUICK_SQUEEZE_MARGIN (default 300) still fits in what is left.
+    # counted from the start of this script; a file is squeezed only when its own stop (SQUEEZE_STOP_SECONDS, default 200,
+    # clamped to the pre-review cap below) plus CHECK_QUICK_SQUEEZE_MARGIN (default 300) still fits in what is left.
     sq_budget="${BOSSMAN_CHECK_TIME_LIMIT_SECONDS:-${CHECK_QUICK_BUDGET_SECONDS:-1800}}"; [[ "$sq_budget" =~ ^[0-9]+$ ]] || sq_budget=1800
     sq_margin="${CHECK_QUICK_SQUEEZE_MARGIN:-300}"; [[ "$sq_margin" =~ ^[0-9]+$ ]] || sq_margin=300
     sq_stop="${SQUEEZE_STOP_SECONDS:-200}"; [[ "$sq_stop" =~ ^[0-9]+$ ]] || sq_stop=200
-    sq_skip=0
+    sq_pre_review=0
+    [ -z "${BOSSMAN_MERGE_CHECK:-}" ] || [ -z "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] || sq_pre_review=1
+    sq_runs="${CHECK_QUICK_SQUEEZE_RUNS:-}"
+    if [ -z "$sq_runs" ] && [ "$sq_pre_review" -eq 1 ]; then sq_runs=1; fi
+    if [ -n "$sq_runs" ] && ! [[ "$sq_runs" =~ ^[1-9][0-9]*$ ]]; then
+      if [ "$sq_pre_review" -eq 1 ]; then sq_runs=1; else sq_runs=""; fi
+    fi
+    sq_max="${CHECK_QUICK_SQUEEZE_MAX_SECONDS:-}"
+    if [ -z "$sq_max" ] && [ "$sq_pre_review" -eq 1 ]; then sq_max=180; fi
+    if [ -n "$sq_max" ] && ! [[ "$sq_max" =~ ^[0-9]+$ ]]; then
+      if [ "$sq_pre_review" -eq 1 ]; then sq_max=180; else sq_max=""; fi
+    fi
+    sq_min="${CHECK_QUICK_SQUEEZE_MIN_SECONDS:-20}"; [[ "$sq_min" =~ ^[0-9]+$ ]] || sq_min=20
+    if [ -n "$sq_max" ] && [ "$sq_max" -gt 0 ] && [ -z "${CHECK_QUICK_SQUEEZE_MIN_SECONDS:-}" ] && [ "$sq_min" -gt "$sq_max" ]; then
+      sq_min=1
+    fi
+    sq_started=$SECONDS
+    sq_skip=0 sq_skip_reason=""
     while IFS= read -r sq_f; do
       [ "$sq_run" -lt 3 ] || break
+      sq_file_stop=$sq_stop
+      if [ -n "$sq_max" ]; then
+        sq_cap_left=$((sq_max - (SECONDS - sq_started)))
+        if [ "$sq_cap_left" -le 0 ] || [ "$sq_cap_left" -lt "$sq_min" ]; then
+          [ "$sq_cap_left" -ge 0 ] || sq_cap_left=0
+          sq_skip=$(( (sq_total < 3 ? sq_total : 3) - sq_run ))
+          sq_skip_reason="${sq_cap_left}s left of ${sq_max}s squeeze cap"
+          break
+        fi
+        sq_eff_runs="${sq_runs:-2}"
+        sq_run_cap=$((sq_cap_left / sq_eff_runs))
+        [ "$sq_run_cap" -ge 1 ] || sq_run_cap=1
+        if [ "$sq_file_stop" -gt "$sq_run_cap" ]; then sq_file_stop=$sq_run_cap; fi
+      fi
       sq_left_s=$((sq_budget - SECONDS))
-      if [ "$sq_left_s" -lt $((sq_stop + sq_margin)) ]; then sq_skip=$(( (sq_total < 3 ? sq_total : 3) - sq_run )); break; fi
+      if [ "$sq_left_s" -lt $((sq_file_stop + sq_margin)) ]; then
+        sq_skip=$(( (sq_total < 3 ? sq_total : 3) - sq_run ))
+        sq_skip_reason="${sq_left_s}s"
+        break
+      fi
       sq_run=$((sq_run + 1)); sq_rc=0
-      sq_out="$(scripts/squeeze-test.sh "$sq_f" 2>&1 </dev/null)" || sq_rc=$?
+      if [ -n "$sq_runs" ]; then
+        sq_out="$(SQUEEZE_STOP_SECONDS="$sq_file_stop" scripts/squeeze-test.sh "$sq_f" "" "$sq_runs" 2>&1 </dev/null)" || sq_rc=$?
+      else
+        sq_out="$(SQUEEZE_STOP_SECONDS="$sq_file_stop" scripts/squeeze-test.sh "$sq_f" 2>&1 </dev/null)" || sq_rc=$?
+      fi
       case "$sq_rc" in
         0) echo "SQUEEZE  pass: $sq_f" ;;
-        1) sq_bad=$((sq_bad + 1)); echo "SQUEEZE  FAILED on a slow, busy CPU (report only, does not fail this check): $sq_f"
+        1) sq_bad=$((sq_bad + 1)); echo "SQUEEZE  FAILED on a slow, busy CPU (a must-fix before approval; at the merge gate it is report only): $sq_f"
            echo "      GitHub's machines are 2.5 to 5 times slower: look for a time limit or a short fixed sleep. Rerun: scripts/squeeze-test.sh $sq_f"
-           printf '%s\n' "$sq_out" | tail -n 12 | sed 's/^/      /' ;;
+           # BOS-3954: the server reads the FAILED lines off the job's last 8 KB of output, so the shown lines are few and cut short,
+           # and three long failures cannot push a FAILED line out of it.
+           printf '%s\n' "$sq_out" | tail -n 8 | cut -c1-240 | sed 's/^/      /' ;;
         3) sq_none=$((sq_none + 1)); echo "SQUEEZE  no answer (stopped before it finished; neither pass nor fail): $sq_f" ;;
         *) sq_err=$((sq_err + 1)); echo "SQUEEZE  could not run (exit $sq_rc; not a finding): $sq_f"; printf '%s\n' "$sq_out" | tail -n 4 | sed 's/^/      /' ;;
       esac
     done <<<"$sq_all"
     if [ "$sq_skip" -gt 0 ]; then
-      echo "SQUEEZE  skipped: $sq_skip files, not enough time left ($((sq_budget - SECONDS))s)"
+      echo "SQUEEZE  skipped: $sq_skip files, not enough time left ($sq_skip_reason)"
     fi
     sq_left=$((sq_total - sq_run - sq_skip)); [ "$sq_left" -ge 0 ] || sq_left=0
     [ "$sq_left" -le 0 ] || [ "$sq_skip" -gt 0 ] || echo "SQUEEZE  $sq_left more changed test file(s) were not squeezed (at most 3 a check)"

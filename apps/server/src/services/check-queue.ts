@@ -17,13 +17,14 @@ import type { Db } from "../db/client.js";
 import { agents, checkJobLogs, checkJobs, checkWorkers, companies, projects, settings, tickets } from "../db/schema.js";
 import { BACKGROUND_LANE_AGE_KEY, checkPriority, isBackgroundLaneTitle, laneAgeMinutes, laneWords, readLaneAgeMinutes } from "./check-gate.js";
 import { record } from "./activity.js";
-import { checkFailureFacts, checkLogFacts, firstFailingLine, FULL_LOG_RETENTION_DAYS, prepareFullLog, ticketRef } from "@boss-man/shared";
+import { checkFailureFacts, checkLogFacts, firstFailingLine, FULL_LOG_RETENTION_DAYS, prepareFullLog, squeezeFailures as squeezeFailings, ticketRef } from "@boss-man/shared";
 import { stageLine } from "./check-stage-line.js";
 import { softHold } from "./deploy-wait-hold.js";
 import { WAIT_RULES, blocksClass } from "./update-waits.js";
 import { agedTier, frontWaiting, retierWaiting, setTrainLaneAge, TRAIN_UNPROVEN_CAP, trainView } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { GATE_RERUN_MARK } from "./ci-flake.js";
+import { mainCiFailures } from "./main-ci.js";
 import { failingTestFiles, isMainRerun, MAIN_RED_KIND, MAIN_RERUN_RESULT_KIND, mainRerunFiles, rerunVerdict, sameFile } from "./main-rerun.js";
 
 /** BOS-2453: the merge gate's re-run of the test files GitHub CI failed (gateRerunCommand), which starts at the front. */
@@ -802,6 +803,21 @@ export function checkQueue(db: Db) {
     return rows.map((r) => ({ jobId: r.jobId, kind: r.kind, scope: r.scope, commit: r.commit, state: r.state, endedAt: r.endedAt, firstLine: firstFailingLine(r.logTail ?? "") ?? r.reason ?? null, logChars: r.logChars ?? null }));
   }
 
+  /**
+   * BOS-3954: the test files the newest passed pre-review check of this exact commit reported as `SQUEEZE  FAILED`. The
+   * squeeze never changes a check's exit code, so without this a passed check's finding reaches nobody: the review tool
+   * shows them to a reviewer as a must-fix. A job for another commit (code since changed) counts for nothing.
+   */
+  async function squeezeFindings(ticketId: string, commit: string): Promise<string[]> {
+    const [row] = await db
+      .select({ logTail: checkJobs.logTail })
+      .from(checkJobs)
+      .where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.commit, commit), eq(checkJobs.kind, "pre_review"), eq(checkJobs.state, "passed")))
+      .orderBy(desc(checkJobs.endedAt))
+      .limit(1);
+    return squeezeFailings(row?.logTail ?? "");
+  }
+
   /** A kept log, if it belongs to a job of this company's ticket. */
   async function readLog(companyId: string, ticketId: string, jobId: string | null): Promise<{ jobId: string; log: string; chars: number; endedAt: Date | null; scope: string } | null> {
     const [row] = await db
@@ -901,7 +917,21 @@ export function checkQueue(db: Db) {
       .slice(0, 5)
       .map((j) => ({ id: j.id, ticketId: j.ticketId, kind: j.kind, state: j.state, reason: j.reason }));
     const mains = await db.select({ id: projects.id, name: projects.name, state: projects.mainState, since: projects.mainStateSince, commit: projects.mainStateCommit }).from(projects).where(eq(projects.companyId, companyId));
-    return { slots: await slots(), running, queued, held, recent, main: mains.map((m) => ({ projectId: m.id, project: m.name, state: m.state, since: m.since, commit: m.commit })) };
+    // BOS-4326: `state` is red while the gate's own check of main failed (`gate`) or GitHub's CI on main is failing (`github`:
+    // the watcher's open failures, each with its ticket and runs). On 16 Dec it said green for hours while three "Main's CI is
+    // failing" tickets were open. Only the gate's red holds merges in this queue; a GitHub red puts its fix first (fix-first.ts).
+    const main = await Promise.all(
+      mains.map(async (m) => {
+        // A failed read of the watcher's record is logged and shown as no GitHub failure, so the status itself still answers.
+        const open = await mainCiFailures(db, m.id).catch((err: unknown) => {
+          console.warn(`check status: main CI record for project ${m.id} unreadable: ${err instanceof Error ? err.message : String(err)}`);
+          return [];
+        });
+        const github = open.map((o) => ({ ticketId: o.ticketId, workflow: o.workflow, job: o.job ?? null, step: o.step ?? null, runs: o.runs }));
+        return { projectId: m.id, project: m.name, state: m.state === "red" || github.length ? "red" : m.state, gate: m.state, since: m.since, commit: m.commit, github };
+      }),
+    );
+    return { slots: await slots(), running, queued, held, recent, main };
   }
 
   /**
@@ -1088,5 +1118,5 @@ export function checkQueue(db: Db) {
     return order[0] ?? null;
   }
 
-  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, trainUnprovenCap, spareSlots, laneAge, setLaneAge, place, liveMergeOrder, liveMergeSince, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, nextForWorker, progress, complete, readLog, failedJobs, logChars, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
+  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, trainUnprovenCap, spareSlots, laneAge, setLaneAge, place, liveMergeOrder, liveMergeSince, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, nextForWorker, progress, complete, readLog, failedJobs, logChars, squeezeFindings, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
 }

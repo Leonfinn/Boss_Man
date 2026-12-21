@@ -8,12 +8,13 @@ import type { Db } from "./db/client.js";
 import { agents, decisions as decisionsTable, tickets, tickets as ticketsTable } from "./db/schema.js";
 import { record } from "./services/activity.js";
 import { AnswerError, OPENING_WHY_MAX, adviceOf, checkAsk, FIXES_LIVE_MAX, fixesLiveProblem, isSystemCard } from "./services/decisions.js";
-import { EDGE_CASE_REVIEW_LINE } from "./services/hand-offs.js";
+import { EDGE_CASE_REVIEW_LINE, TEST_SHAPES_REVIEW_LINE } from "./services/hand-offs.js";
 import { LINT_OVERRIDE_HELP, lintOverrideSchema } from "./services/lint-override.js";
 import { type CardLint, lintLines } from "./services/steps.js";
 import { cardIdInput, resolveCardId, resolveReplacedBy } from "./services/card-id.js";
 import { ReviewError, type HoldInput } from "./services/review.js";
 import { checkQueue } from "./services/check-queue.js";
+import { otherMergeControls } from "./services/merge-control-log.js";
 import { diffFilesHeading, pageDiff, staleBaseWarning } from "./services/review-diff-page.js";
 import { producedBlock, ticketHasRepo } from "./services/no-repo-wording.js";
 import { resolveReviewer } from "./services/review-policy.js";
@@ -416,13 +417,18 @@ export function registerDecisionTools(
           const r = await review.releaseHold(input.ticketId, by, { companyId: scope.companyId, background: true, causedByRunId: scope.runId });
           return text(`Hold released: ${r.delivered ?? "the merge goes on"}.`);
         }
+        // BOS-4336: the CEO may have more than one run going, each with these controls: every answer lists what the others did lately.
+        const othersSaid = async (said: string) => {
+          const others = await otherMergeControls(db, scope.companyId, scope.runId).catch(() => "");
+          return text(others ? `${said}\n\n${others}` : said);
+        };
         if (input.action === "retry_merge") {
           await review.retryMerge(input.ticketId, { byAgentId: scope.agentId!, companyId: scope.companyId, causedByRunId: scope.runId });
-          return text("The merge is being tried again in the background: the whole check runs again on the runner. If it is refused or fails, the ticket says why or raises a card.");
+          return othersSaid("The merge is being tried again in the background: the whole check runs again on the runner. If it is refused or fails, the ticket says why or raises a card.");
         }
         if (input.action === "cancel_merge") {
-          await review.cancelMerge(input.ticketId, { by: `the CEO (${me.name})`, byAgentId: scope.agentId!, companyId: scope.companyId });
-          return text("The merge attempt is being stopped: it gives up its place in line within about 30 seconds. The ticket stays approved and in review; use retry_merge to start a fresh attempt.");
+          await review.cancelMerge(input.ticketId, { by: `the CEO (${me.name})`, byAgentId: scope.agentId!, companyId: scope.companyId, runId: scope.runId });
+          return othersSaid("The merge attempt is being stopped: it gives up its place in line within about 30 seconds. The ticket stays approved and in review; use retry_merge to start a fresh attempt.");
         }
         if (input.action === "sequence") {
           const woken = await review.sequence(input.ticketId, input.order ?? [], scope.agentId!, scope.companyId);
@@ -460,11 +466,17 @@ export function registerDecisionTools(
             ? `Fixes live: ${rt.fixesLive.trim()}\nWhen this merges the deploy card is headed "Urgent: contains the fix for" these words and pages the owner. Check it names a real live symptom this change fixes; correct it with submit fixesLive, or request changes.\n\n`
             : "";
           const gate = usabilityGateBlock(rt, d.files.map((f) => f.path), d.diff);
+          // BOS-3954: a passed quick check's squeeze finding (report only in the log) is a must-fix, so it heads the diff.
+          const squeezed = d.head ? await checkQueue(db).squeezeFindings(rt.id, d.head).catch(() => [] as string[]) : [];
+          const squeeze =
+            squeezed.length > 0
+              ? `SQUEEZE FAILED, a must-fix before you approve: the quick check of this head passed, but its squeeze step ran these changed test files on one slow, busy CPU and they failed: ${squeezed.join(", ")}. They pass at the gate and fail on GitHub's 2.5 to 5 times slower machines. Request changes until each is fixed (a time limit tuned to our machines, or a short fixed sleep), and the fix shows the old test failing and the fixed one passing under scripts/squeeze-test.sh.\n\n`
+              : "";
           const moved = movedMidRead ? "The branch moved since your first page; start again from offset 0 so you read one head throughout.\n\n" : "";
           // BOS-2986: a diff the runner couldn't measure from main says so first, and its file list isn't called the branch's.
           // BOS-3123: a branch that changes GitHub workflows says its new CI steps haven't run yet.
           const wfLine = workflowWarningLine(changedWorkflowFiles(d.files.map((f) => f.path)));
-          return text(`${staleBaseWarning(d.staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${moved}${checklist}${setup}${live}${gate}${EDGE_CASE_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${d.staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(d.staleBase)}\n${files || "(none)"}\n\n${patch}${d.truncated ? "\n[diff truncated by the runner]" : ""}`);
+          return text(`${staleBaseWarning(d.staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${moved}${checklist}${setup}${live}${squeeze}${gate}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${d.staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(d.staleBase)}\n${files || "(none)"}\n\n${patch}${d.truncated ? "\n[diff truncated by the runner]" : ""}`);
         }
         if (!input.verdict) return fail("Give the verdict.");
         // BOS-2864: a ticket made after the rule can't be approved holding a criterion no agent can observe from the runner.

@@ -2,7 +2,7 @@
 # Checks check-quick.sh in a scratch repo with stub pnpm/node/shellcheck commands that log what they were asked to run.
 set -euo pipefail
 # The merge gate runs this with BOSSMAN_MERGE_CHECK set; the cases below set it themselves where they need it.
-unset BOSSMAN_MERGE_CHECK CHECK_QUICK_FORCE_RELATED
+unset BOSSMAN_MERGE_CHECK BOSSMAN_PRE_REVIEW_CHECK CHECK_QUICK_FORCE_RELATED CHECK_QUICK_SQUEEZE_MAX_SECONDS CHECK_QUICK_SQUEEZE_RUNS CHECK_QUICK_SQUEEZE_MIN_SECONDS
 # Test this branch's slot wait, not the runner's shared check-slot.sh (BOS-614).
 unset BOSSMAN_CHECK_SLOT BOSSMAN_CHECK_SLOT_HELD CHECK_ALL_PRE_DONE
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -10,7 +10,7 @@ t="$(mktemp -d)"; holder=""; trap '[ -z "$holder" ] || kill "$holder" 2>/dev/nul
 fail() { echo "FAIL: $*"; exit 1; }
 
 repo="$t/repo"; mkdir -p "$repo/scripts" "$t/bin"
-cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/check-awk.sh" "$here/shell-tests-for-changes.sh" "$here/related-tests-count.mjs" "$here/route-tests.mjs" "$repo/scripts/"
+cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/check-awk.sh" "$here/shell-tests-for-changes.sh" "$here/related-tests-count.mjs" "$here/route-tests.mjs" "$here/web-browser-tests.mjs" "$repo/scripts/"
 cat >"$repo/scripts/check-shell.sh" <<'S'
 #!/usr/bin/env bash
 echo "check-shell" >>"$LOG"
@@ -44,6 +44,8 @@ fi
 if [[ "${1:-}" == *related-tests-count.mjs ]]; then exec "$REAL_NODE" "$@"; fi
 # BOS-3411: so does the route pick (route-tests.mjs).
 if [[ "${1:-}" == *route-tests.mjs ]]; then exec "$REAL_NODE" "$@"; fi
+# BOS-4294: and the web browser pick (web-browser-tests.mjs).
+if [[ "${1:-}" == *web-browser-tests.mjs ]]; then exec "$REAL_NODE" "$@"; fi
 echo "node $*" >>"$LOG"
 # REAL_TEST_LINES=1 (BOS-3007): the ratchet runs for real, so its verdict on the merged tree is the script's own.
 if [ -n "${REAL_TEST_LINES:-}" ] && [[ "$1" == *check-test-lines.mjs ]]; then exec "$REAL_NODE" "$@"; fi
@@ -383,6 +385,55 @@ g checkout -q -B dedupe2 origin/main; commit apps/web/src/lib/once-only-web.ts
 run 0 "a web change whose related run reaches a browser test" env BOSSMAN_MERGE_CHECK=1
 logged "pnpm --filter @boss-man/web exec vitest related --run src/lib/once-only-web.ts" "dedupe: web related run"
 logged "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts test/shell-layout.test.ts test/zz-twice-browser.test.ts" "dedupe: a browser test is never left out"
+
+# BOS-4294 (BOS-4291 F1): a web change runs only the browser tests it can reach. A render test runs when it imports a changed file
+# (or one that imports it), names a changed file by name (the style sheet it reads), or mounts the whole app (real-page) while a
+# file under src/ changed. A browser test that reaches none of them stays out, and the log says how many. A change the pick cannot
+# tie to files (vite.config.ts, a setup file under test/) runs all of them; CHECK_QUICK_BROWSER_ALL=1 does too.
+g checkout -q main
+wr apps/web/src/lib/render-a.ts 'export const a = 1;'
+wr apps/web/src/lib/render-b.ts 'export const b = 1;'
+wr apps/web/src/styles.css 'body { margin: 0; }'
+wr apps/web/test/zz-render-a.test.ts 'import { a } from "../src/lib/render-a"; import { chromium } from "playwright"; it("x", () => [a, chromium]);'
+wr apps/web/test/zz-render-b.test.ts 'import { b } from "../src/lib/render-b"; import { chromium } from "playwright"; it("x", () => [b, chromium]);'
+wr apps/web/test/zz-render-css.test.ts 'import { readFileSync } from "node:fs"; import { chromium } from "playwright"; const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8"); it("x", () => [css, chromium]);'
+wr apps/web/vitest.config.ts 'export default {};'
+# a whole-app test that starts its own Vite server (board-wheel.test.ts and others): no real-page, no dist
+wr apps/web/test/zz-vite.test.ts 'import { chromium } from "playwright"; const vite = await import("vite"); const server = await vite.createServer({}); it("x", () => [chromium, server]);'
+g add -A; g commit -q -m "render tests"; g update-ref refs/remotes/origin/main HEAD
+g checkout -q -B browser1 origin/main; commit apps/web/src/lib/render-a.ts
+run 0 "a web change reaches one render test" env BOSSMAN_MERGE_CHECK=1
+logged "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts test/shell-layout.test.ts test/zz-render-a.test.ts test/zz-twice-browser.test.ts test/zz-vite.test.ts" "browser pick: the importer and the whole-app tests run, the Vite-mounted one too"
+notlogged "zz-render-b.test.ts" "browser pick: a render test of another file stays out"
+notlogged "zz-render-css.test.ts" "browser pick: a style-sheet test stays out when no style sheet changed"
+wrt "INFO  browser tests (apps/web): 4 of 6 run; the change cannot reach the other 2" "browser pick: the log says how many it left out"
+# the log lists each test that ran and why (review of BOS-4294: it printed only the count)
+wrt "INFO  browser tests (apps/web) the change can reach, and why:" "browser pick: the log lists the tests"
+wrt "INFO    test/zz-render-a.test.ts: imports a changed file, or is one" "browser pick: the log says why the importer ran"
+wrt "INFO    test/zz-vite.test.ts: mounts the whole app" "browser pick: the log says why the Vite-mounted test ran"
+g checkout -q -B browser2 origin/main; commit apps/web/src/styles.css
+run 0 "a style sheet change" env BOSSMAN_MERGE_CHECK=1
+logged "test/shell-layout.test.ts test/zz-render-a.test.ts test/zz-render-b.test.ts test/zz-render-css.test.ts" "browser pick: a style sheet change runs every browser test"
+wrt "INFO  browser tests (apps/web): all of them run, because apps/web/src/styles.css changed" "browser pick: the log says why a style sheet runs them all"
+g checkout -q -B browser3 origin/main; commit apps/web/vitest.config.ts
+run 0 "a web config change" env BOSSMAN_MERGE_CHECK=1
+logged "test/zz-render-a.test.ts test/zz-render-b.test.ts test/zz-render-css.test.ts" "browser pick: a change it cannot tie to files runs every browser test"
+! grep -q "browser tests (apps/web): [0-9]* of" "$t/out" || fail "browser pick: no narrowing line when everything runs: $(cat "$t/out")"
+wrt "INFO  browser tests (apps/web): all of them run, because apps/web/vitest.config.ts changed" "browser pick: the log says why a config change runs them all"
+g checkout -q -B browser4 origin/main; commit apps/web/src/lib/render-a.ts
+run 0 "all browser tests on request" env BOSSMAN_MERGE_CHECK=1 CHECK_QUICK_BROWSER_ALL=1
+logged "test/zz-render-a.test.ts test/zz-render-b.test.ts test/zz-render-css.test.ts" "browser pick: CHECK_QUICK_BROWSER_ALL=1 runs every browser test"
+# A browser test is still run for a package it reads by path when that package changes: only apps/web's own change is narrowed.
+g checkout -q main
+wr apps/web/test/zz-reads-server.test.ts 'import { readFileSync } from "node:fs"; import { chromium } from "playwright"; readFileSync(new URL("../../server/src/app.ts", import.meta.url)); it("x", () => chromium);'
+g add -A; g commit -q -m "browser test that reads the server"; g update-ref refs/remotes/origin/main HEAD
+g checkout -q -B browser5 origin/main; commit apps/server/src/other.ts
+run 0 "a server change at the gate" env BOSSMAN_MERGE_CHECK=1
+logged "pnpm --filter @boss-man/web exec vitest run test/zz-reads-server.test.ts" "browser pick: a browser test that reads the changed package runs"
+notlogged "zz-render-a.test.ts" "browser pick: a server change reaches no render test"
+g checkout -q -B browser6 origin/main; commit apps/web/src/lib/render-b.ts
+run 0 "a web change, the server-reading browser test" env BOSSMAN_MERGE_CHECK=1
+notlogged "zz-reads-server.test.ts" "browser pick: a browser test is not run for a web change it cannot reach"
 
 # BOS-2334: a shared change runs the other packages' tests that use the names it exports. BOS-2327 changed OWNER_TABS in
 # packages/shared/src/owner-controls.ts; the server's owner-screens test reaches it through its owner-screens service,
@@ -927,6 +978,8 @@ cp "$t/repo/scripts/check-shell.sh" "$repo/scripts/"
 cat >"$repo/scripts/squeeze-test.sh" <<'S'
 #!/usr/bin/env bash
 echo "squeeze $1" >>"$LOG"
+echo "squeeze-args argc=$# loops=${2-} runs=${3-} stop=${SQUEEZE_STOP_SECONDS:-} file=$1" >>"$LOG"
+[ -z "${SQ_SLEEP:-}" ] || sleep "$SQ_SLEEP"
 case "$1" in
   *fails*) echo "run 1/2: FAIL (exit 1, 3 s)"; echo "AssertionError: too slow"; exit 1 ;;
   *hangs*) echo "run 1/2: no answer (over 200 s)"; exit 3 ;;
@@ -953,7 +1006,9 @@ logged "squeeze apps/server/test/fails.test.ts" "squeeze"
 notlogged "squeeze apps/runner/test/r.test.ts" "squeeze runner"
 notlogged "squeeze $skipped_file" "squeeze skip list"
 grep -q "^SQUEEZE  pass: apps/server/test/ok.test.ts" "$t/out" || fail "squeeze pass line: $(cat "$t/out")"
-grep -q "^SQUEEZE  FAILED on a slow, busy CPU (report only, does not fail this check): apps/server/test/fails.test.ts" "$t/out" || fail "squeeze fail line: $(cat "$t/out")"
+grep -q "^SQUEEZE  FAILED on a slow, busy CPU (a must-fix before approval; at the merge gate it is report only): apps/server/test/fails.test.ts" "$t/out" || fail "squeeze fail line: $(cat "$t/out")"
+# BOS-3954: the server reads the finding off a passed job as the text after the last ": " of the FAILED line, so it must hold the path alone.
+grep "^SQUEEZE  FAILED" "$t/out" | sed 's/.*: //' | grep -qxF "apps/server/test/fails.test.ts" || fail "squeeze fail line does not end in the file path: $(cat "$t/out")"
 grep -q "AssertionError: too slow" "$t/out" || fail "squeeze fail output not shown"
 grep -q "^check-quick: all steps passed" "$t/out" || fail "squeeze fail changed the verdict"
 grep -q "^check-quick: squeeze (report only): 2 of 2 test files run on a slow CPU, 1 failed, 0 no answer, 0 could not run, 0 skipped for lack of time, 0 left out" "$t/out" || fail "squeeze note: $(cat "$t/out")"
@@ -977,12 +1032,40 @@ grep -q "^SKIP  squeeze (report only): not run at the merge gate" "$t/out" || fa
 ! grep -q "^SQUEEZE " "$t/out" || fail "squeeze lines shown at the merge gate"
 ! grep -q "^check-quick: squeeze (report only)" "$t/out" || fail "squeeze summary shown at the merge gate"
 grep -q "^check-quick: all steps passed" "$t/out" || fail "squeeze merge-gate skip changed the verdict"
-# Queued pre-review checks also set BOSSMAN_MERGE_CHECK=1 plus BOSSMAN_PRE_REVIEW_CHECK=1: they must still squeeze.
+# Queued pre-review checks also set BOSSMAN_MERGE_CHECK=1 plus BOSSMAN_PRE_REVIEW_CHECK=1: they must still squeeze,
+# bounded to 1 run per file and CHECK_QUICK_SQUEEZE_MAX_SECONDS (default 180 s) total across files (BOS-4496).
 run 0 "squeeze: pre-review check" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
 [ "$(grep -c '^squeeze ' "$LOG")" -eq 3 ] || fail "squeeze in pre-review check: $(cat "$LOG")"
+[ "$(grep -c '^squeeze-args argc=3 loops= runs=1 ' "$LOG")" -eq 3 ] || fail "pre-review squeeze should default to 1 run: $(cat "$LOG")"
+! grep -q '^squeeze-args .* stop=200 ' "$LOG" || fail "pre-review squeeze should clamp 200s stop to 180s cap: $(cat "$LOG")"
+while IFS= read -r s; do
+  if [ "$s" -lt 1 ] || [ "$s" -gt 180 ]; then fail "pre-review squeeze stop out of 1..180 range ('$s'): $(cat "$LOG")"; fi
+done < <(sed -n 's/^squeeze-args .* stop=\([0-9]*\) .*/\1/p' "$LOG")
 ! grep -q "^SKIP  squeeze (report only)" "$t/out" || fail "squeeze skipped in pre-review check: $(cat "$t/out")"
 grep -q "^SQUEEZE " "$t/out" || fail "squeeze lines missing in pre-review check: $(cat "$t/out")"
 grep -q "^check-quick: squeeze (report only):" "$t/out" || fail "squeeze summary missing in pre-review check: $(cat "$t/out")"
+# Hand runs keep squeeze-test.sh's own default (no runs override, 200 s stop).
+run 0 "squeeze: hand run defaults" env
+[ "$(grep -c '^squeeze-args argc=1 loops= runs= stop=200 ' "$LOG")" -eq 3 ] || fail "hand run squeeze should keep default args and 200s stop: $(cat "$LOG")"
+# BOS-4496: spending the pre-review squeeze cap skips remaining files cleanly with a pass verdict and accurate summary.
+run 0 "squeeze: pre-review cap exhausted" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_SQUEEZE_MAX_SECONDS=3 CHECK_QUICK_SQUEEZE_MIN_SECONDS=2 SQ_SLEEP=2
+[ "$(grep -c '^squeeze ' "$LOG")" -eq 1 ] || fail "squeeze cap should stop after 1 slow file: $(cat "$LOG")"
+grep -Eq "^squeeze-args argc=3 loops= runs=1 stop=[23] " "$LOG" || fail "first file should clamp stop to <=3s cap: $(cat "$LOG")"
+grep -Eq "^SQUEEZE  skipped: 2 files, not enough time left \([0-9]+s left of 3s squeeze cap\)$" "$t/out" || fail "squeeze cap skip line: $(cat "$t/out")"
+grep -q "^check-quick: all steps passed" "$t/out" || fail "squeeze cap skip changed the verdict"
+grep -q "1 of 5 test files run on a slow CPU, .* 2 skipped for lack of time, 2 left out" "$t/out" || fail "squeeze cap summary: $(cat "$t/out")"
+# BOS-4496: CHECK_QUICK_SQUEEZE_MAX_SECONDS=0 skips all files without running squeeze-test.sh.
+run 0 "squeeze: pre-review cap zero" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_SQUEEZE_MAX_SECONDS=0
+notlogged "squeeze " "squeeze with zero cap"
+grep -q "^SQUEEZE  skipped: 3 files, not enough time left (0s left of 0s squeeze cap)$" "$t/out" || fail "squeeze zero-cap skip line: $(cat "$t/out")"
+grep -q "^check-quick: all steps passed" "$t/out" || fail "squeeze zero-cap changed the verdict"
+# BOS-4496: remaining squeeze cap clamps SQUEEZE_STOP_SECONDS downward for subsequent files.
+run 0 "squeeze: pre-review remaining cap clamp" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_SQUEEZE_MAX_SECONDS=50 CHECK_QUICK_SQUEEZE_MIN_SECONDS=10 SQUEEZE_STOP_SECONDS=200 SQ_SLEEP=2
+[ "$(grep -c '^squeeze ' "$LOG")" -eq 3 ] || fail "squeeze clamp should run all 3 files: $(cat "$LOG")"
+sq_stop1="$(sed -n 's/^squeeze-args .* stop=\([0-9]*\) .*/\1/p' "$LOG" | sed -n '1p')"
+sq_stop2="$(sed -n 's/^squeeze-args .* stop=\([0-9]*\) .*/\1/p' "$LOG" | sed -n '2p')"
+[ "$sq_stop1" -le 50 ] || fail "first file stop should clamp to <=50, got '$sq_stop1': $(cat "$LOG")"
+[ "$sq_stop2" -lt "$sq_stop1" ] || fail "second file stop should clamp below first ('$sq_stop1'), got '$sq_stop2': $(cat "$LOG")"
 # BOS-2603: with too little of the time budget left the squeeze is skipped, said so, and the verdict stays a pass.
 run 0 "squeeze: no time left" env CHECK_QUICK_BUDGET_SECONDS=10
 notlogged "squeeze " "squeeze with no time left"
@@ -1066,6 +1149,17 @@ notlogged "css-render.test.tsx" "pre-review web skips path-reading browser test"
 notlogged "zz-twice-browser.test.ts" "pre-review web skips unrelated browser test"
 notlogged "removed-browser.test.tsx" "pre-review web skips other unrelated browser test"
 [ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "pre-review web: web built not exactly once: $(cat "$LOG")"
+
+# 1b. (BOS-4294, infra review) With the browser-pick script present, a pre-review check that skipped the browser sweep prints the
+#     SKIP line and no "N of M run" / "all of them run" line beside it (that would contradict it), while the merge gate, which runs the
+#     sweep, does print one. The script is copied in only for these two runs, so the cases around them are unchanged.
+cp "$here/web-browser-tests.mjs" "$repo/scripts/"
+run 0 "pre-review web change with the browser pick present" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+grep -q "^SKIP  whole-repo browser tests (apps/web" "$t/out" || fail "pre-review web (pick present): missing SKIP line: $(cat "$t/out")"
+! grep -q "INFO  browser tests (apps/web)" "$t/out" || fail "pre-review web (pick present): an INFO line contradicts the SKIP line: $(cat "$t/out")"
+run 0 "merge gate with the browser pick present" env BOSSMAN_MERGE_CHECK=1
+grep -q "INFO  browser tests (apps/web): [0-9]* of [0-9]* run" "$t/out" || fail "merge gate (pick present): no browser-pick INFO line: $(cat "$t/out")"
+rm "$repo/scripts/web-browser-tests.mjs"
 
 # 2. Real merge-gate check (no BOSSMAN_PRE_REVIEW_CHECK) and explicit CHECK_QUICK_WHOLE_REPO=1 keep running all 4 browser tests.
 run 0 "merge gate keeps full browser sweep" env BOSSMAN_MERGE_CHECK=1

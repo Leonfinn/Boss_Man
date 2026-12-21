@@ -1222,17 +1222,17 @@ describe("rules judge: quoted targets, obfuscated -c strings, more shells, shred
     }
   });
 
-  it("stays fast on nested -c shells: the work is capped across every level (Dougal's three shapes)", () => {
-    const shapes = [
-      ('bash -c "' + "sh -c ".repeat(1600) + '"').slice(0, 10000),
-      ("bash -c '" + "sh -c ls; ".repeat(900) + "'").slice(0, 10000),
-      ('bash -c "'.repeat(9) + "sh -c sh -c ".repeat(500) + "ls" + '"'.repeat(9)).slice(0, 10000),
-    ];
-    for (const cmd of shapes) {
-      const r = judge(cmd);
-      expect(slowdown(judge, cmd)).toBeLessThan(SLOWDOWN_LIMIT);
-      expect(r.verdict).not.toBe("allow"); // out of budget or unplaceable: never Allow
-    }
+  // BOS-4373: one test per shape. All three in one test took 7.6 s on a crowded GitHub run and hit vitest's 5 s per-test timeout
+  // (0.6 s here); the ratio is CPU time and was fine. Each shape now has its own timeout, with the same assertions and limit.
+  const nestedShapes: [string, string][] = [
+    ["sh -c repeated inside one bash -c", ('bash -c "' + "sh -c ".repeat(1600) + '"').slice(0, 10000)],
+    ["sh -c ls; repeated inside one bash -c", ("bash -c '" + "sh -c ls; ".repeat(900) + "'").slice(0, 10000)],
+    ["nine bash -c levels around sh -c sh -c", ('bash -c "'.repeat(9) + "sh -c sh -c ".repeat(500) + "ls" + '"'.repeat(9)).slice(0, 10000)],
+  ];
+  it.each(nestedShapes)("stays fast on nested -c shells: the work is capped across every level (Dougal's shape: %s)", (_name, cmd) => {
+    const r = judge(cmd);
+    expect(slowdown(judge, cmd)).toBeLessThan(SLOWDOWN_LIMIT);
+    expect(r.verdict).not.toBe("allow"); // out of budget or unplaceable: never Allow
   });
 });
 

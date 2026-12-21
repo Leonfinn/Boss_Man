@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { autoTempCleanup, cleanupScope, explainCommand, tempCleanup } from "../src/explain.js";
-import { commandOf, decidePermission, evaluatePermission, isBossmanCall, isBossmanTool, looksLikeBossmanTool, recommendedVerdict, shadowedRoutingRules, RESERVED_TMP_REMOVAL_RULE, SCRATCH_RULE, TEMP_CLEANUP_AUTO_RULE, TEMP_CLEANUP_RULE, UNKNOWN_TOOL_RULE, UNMATCHED_RULE, WORKING_COPY_RULE, type PolicyRuleSpec } from "../src/policy.js";
+import { commandOf, decidePermission, evaluatePermission, INLINE_CODE_RULE, isBossmanCall, isBossmanTool, looksLikeBossmanTool, recommendedVerdict, shadowedRoutingRules, RESERVED_TMP_REMOVAL_RULE, SCRATCH_RULE, TEMP_CLEANUP_AUTO_RULE, TEMP_CLEANUP_RULE, UNKNOWN_TOOL_RULE, UNMATCHED_RULE, WORKING_COPY_RULE, type PolicyRuleSpec } from "../src/policy.js";
 
 const exec = (command: string) => ({ title: command, kind: "execute", rawInput: { command } });
 /** The company's switch for the automatic /tmp cleanup allow (BOS-1453) turned off: today's CEO-first routing. */
@@ -1230,5 +1230,28 @@ describe("automatic temp-file cleanup allow (BOS-1453)", () => {
   it("is rules only: the decision is made without any model or network call", () => {
     // decidePermission is synchronous and takes only the request, the rules and the switch.
     expect(decidePermission(exec("rm -rf /tmp/a"), [])).toMatchObject({ outcome: "allow", rule: TEMP_CLEANUP_AUTO_RULE });
+  });
+});
+
+describe("inline interpreter code guard (BOS-4329)", () => {
+  const probe = `node --input-type=module -e 'import { chromium } from "@playwright/test"; await page.goto(\`http://127.0.0.1:\${port}/\`);'`;
+
+  it("applies in every company by default with no custom rules", () => {
+    expect(evaluatePermission(exec(probe), [])).toEqual({ outcome: "ceo", rule: INLINE_CODE_RULE, position: 3 });
+  });
+
+  it("cannot be lifted by a company allow rule (row 3 guard wins over row 5)", () => {
+    const allowNode: PolicyRuleSpec = { name: "Allow node", match: { kinds: ["execute"], commandPattern: "\\bnode\\b" }, outcome: "allow" };
+    const allowAll: PolicyRuleSpec = { name: "Allow all shell", match: { kinds: ["execute"] }, outcome: "allow" };
+    expect(evaluatePermission(exec(probe), [allowNode])).toEqual({ outcome: "ceo", rule: INLINE_CODE_RULE, position: 3 });
+    expect(evaluatePermission(exec(probe), [allowAll])).toEqual({ outcome: "ceo", rule: INLINE_CODE_RULE, position: 3 });
+    expect(evaluatePermission(exec(probe), [SCRATCH_RULE])).toEqual({ outcome: "ceo", rule: INLINE_CODE_RULE, position: 3 });
+  });
+
+  it("respects a company deny rule (row 4) and a company routing rule (row 7)", () => {
+    const denyInline: PolicyRuleSpec = { name: "No inline node", match: { kinds: ["execute"], commandPattern: "\\bnode\\b.*-e\\b" }, outcome: "deny" };
+    expect(evaluatePermission(exec(probe), [denyInline])).toEqual({ outcome: "deny", rule: "No inline node", position: 4 });
+    const toOwner: PolicyRuleSpec = { name: "Owner checks node", match: { kinds: ["execute"], commandPattern: "\\bnode\\b" }, outcome: "owner" };
+    expect(evaluatePermission(exec(probe), [toOwner])).toEqual({ outcome: "owner", rule: "Owner checks node", position: 7 });
   });
 });

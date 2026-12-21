@@ -13,7 +13,7 @@
 import { and, desc, eq, gt, gte, inArray, isNotNull, lt, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { ticketRef } from "@boss-man/shared";
-import { activity, checkJobs, companies, decisions, projects, reviewHolds, reviewHoldWaits, tickets } from "../db/schema.js";
+import { activity, checkJobs, companies, decisions, projects, reviewHolds, reviewHoldWaits, settings, tickets } from "../db/schema.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { NOT_A_FAULT } from "./alert-kinds.js";
 import { CI_WAIT_CEILING_MS } from "./ci-wait-budget.js";
@@ -21,7 +21,8 @@ import type { ExpectRow, ExpectRule } from "./stuck-ledger.js";
 import { infraEngineer } from "./stuck-fixers.js";
 import { QUICK_CEILING_MIN } from "./check-queue.js";
 import { softHold } from "./deploy-wait-hold.js";
-import { MERGE_LINE_KIND, lastLandingAt, openCiWaits, openCiWaitSince, passedCheckWaitingToLand } from "./merge-line.js";
+import { MAINTENANCE_KEY, type HoldKind } from "./maintenance.js";
+import { MERGE_LINE_KIND, lastLandingAt, openCiWaits, openCiWaitSince, passedCheckWaitingToLand, seatAheadStillWorking } from "./merge-line.js";
 import { queueGrowthOverReason } from "./queue-growth.js";
 import { CHECK_CAP_FACTOR } from "@boss-man/shared";
 import { activeWaits, blocksClass, readUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
@@ -184,9 +185,21 @@ async function ticketTitle(db: Db, id: string): Promise<string> {
   return t ? `"${t.title}"` : "a ticket";
 }
 
-/** Why new checks are paused on purpose now (a server update's hold, or the project's main red), or null. Read from stored rows only. */
+/**
+ * BOS-3992: whether a runner update or wrap-up hold is stopping new merge/quick/full checks right now. `WAIT_RULES` marks every
+ * maintenance hold kind (runner building, drain, owner-force, wrap-up) as blocking "merge-check", but this file imports no runtime
+ * code from the ledger; it reads the same `maintenance` row the update writes. Any live hold stops checks, so any `since` counts.
+ */
+export async function maintenanceHoldOn(db: Db): Promise<boolean> {
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, MAINTENANCE_KEY));
+  const hold = row?.value as { kind?: HoldKind; since?: string } | undefined;
+  return !!hold?.since;
+}
+
+/** Why new checks are paused on purpose now (a server or runner update hold, or the project's main red), or null. Read from stored rows only. */
 export async function lineIsPaused(db: Db, projectId: string | null, now: Date): Promise<string | null> {
   if ((await softHold(db, now)).on) return "new checks are paused for a server update";
+  if (await maintenanceHoldOn(db)) return "new checks are paused for a runner update or wrap-up";
   if (projectId) {
     const [p] = await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, projectId));
     if (p?.s === "red") return "main is red, so merges wait for its fix";
@@ -239,6 +252,12 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       if (await openCiWaitSince(db, t.id, now)) return "waiting for GitHub CI";
       // BOS-3674: its own check passed and a merge check ahead of it is still working: it waits its turn to land.
       if (await passedCheckWaitingToLand(db, t.id, t.projectId)) return "its check passed and it waits to land behind a running check";
+      // BOS-3990: a seat ahead still waiting on GitHub CI or still running/queued its check is why this seat's own check or
+      // GitHub CI ended with no new one: it waits for attribution or its turn. The seats ahead were stored on this row when its
+      // clock started, so a restart keeps them. A row written before BOS-3990 carries no `ahead` list; it falls through to the
+      // fault exactly as it did before this change, so an in-flight row from the old code is never quietly excused.
+      const ahead = (row.subjectRef as { ahead?: unknown } | undefined)?.ahead;
+      if (Array.isArray(ahead) && ahead.length && (await seatAheadStillWorking(db, ahead as string[], now))) return "it waits for a seat ahead that still runs its check or waits on GitHub CI";
       // Between checks (prepare, a restack) the merge line writes its own rows: a seated member that moved since the seat was
       // seen is not stuck.
       const [moved] = await db
@@ -285,6 +304,12 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       // BOS-3674: a check ahead started after this row and is still working: the seat waits its turn. The reconcile starts a new
       // row clocked from that check's end.
       if (await passedCheckWaitingToLand(db, t.id, t.projectId)) return "it waits to land behind a running check";
+      // BOS-3990 / BOS-4202: a seat ahead still waiting on GitHub CI or still running/queued its check is why this seat's own
+      // check and GitHub CI ended with no new one: it waits for attribution or its turn. The seats ahead were stored on this row
+      // when its clock started, so a restart keeps them. A row written before BOS-3990 carries no `ahead` list; it falls through
+      // to the fault exactly as it did before this change.
+      const ahead = (row.subjectRef as { ahead?: unknown } | undefined)?.ahead;
+      if (Array.isArray(ahead) && ahead.length && (await seatAheadStillWorking(db, ahead as string[], now))) return "it waits for a seat ahead that still runs its check or waits on GitHub CI";
       // A row the line writes after the pass (a restack, an attempt) means the seat moved on; the pass's own rows do not.
       const [moved] = await db
         .select({ id: activity.id })
