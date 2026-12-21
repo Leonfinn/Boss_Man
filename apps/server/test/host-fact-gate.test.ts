@@ -2,7 +2,7 @@
 // never a "pass" in the note or an owner card answer. These tests pin the gate's pure helpers.
 import { describe, expect, it } from "vitest";
 import type { Criterion } from "@boss-man/shared";
-import { CARD_CITE_REFUSAL, citedOpenCard, hostFactRefusal, namesOutsideService, noCriteriaOutsideServiceRefusal, outsideServiceEvidenceRefusal, ownerTextReceiptRefusal, ownLine, ownSiteHosts, pageShotRefusal, uncitedCardPasses } from "../src/services/host-fact-gate.js";
+import { CARD_CITE_REFUSAL, asksOutsideServiceResult, citedOpenCard, hostFactRefusal, namesOutsideService, noCriteriaOutsideServiceRefusal, outsideServiceEvidenceRefusal, ownerTextReceiptRefusal, ownLine, ownSiteHosts, pageShotRefusal, uncitedCardPasses } from "../src/services/host-fact-gate.js";
 import type { HostFact } from "../src/services/host-facts.js";
 
 const after = (text: string): Criterion => ({ text, after: "merge" });
@@ -224,6 +224,25 @@ describe("outsideServiceEvidenceRefusal", () => {
   });
   it("finds the own-site hosts in ticket text, leaving out outside services", () => {
     expect(ownSiteHosts("Submit https://example.com/sitemap.xml to https://search.google.com/x", null)).toEqual(["example.com"]);
+  });
+});
+
+// BOS-4282: BOS-4252 was a no-code measurement whose criterion only mentioned the GitHub suspension in brackets.
+describe("asksOutsideServiceResult (BOS-4282)", () => {
+  const BACKGROUND = "A before and after table from our own runner's logs (quick checks did not run during the GitHub suspension) says whether checks stay within the limit";
+  const GITHUB_RESULT = "GitHub shows the workflow run is green";
+
+  it("ignores a passing mention of a service in brackets or a timed condition", () => {
+    expect(asksOutsideServiceResult(BACKGROUND)).toBe(false);
+    expect(asksOutsideServiceResult("The report explains the slowdown during the GitHub suspension")).toBe(false);
+    expect(outsideServiceEvidenceRefusal([BACKGROUND], [], LIVE, '1 pass: "busiest window 8.2 cores vs cap 8, 10.1 before lanes"')).toBeNull();
+  });
+
+  it("still catches a criterion asking for GitHub's own result or a send to a service", () => {
+    expect(asksOutsideServiceResult(GITHUB_RESULT)).toBe(true);
+    expect(asksOutsideServiceResult("pushed to GitHub")).toBe(true);
+    expect(asksOutsideServiceResult("Google Search Console shows the sitemap read")).toBe(true);
+    expect(outsideServiceEvidenceRefusal([GITHUB_RESULT], [], LIVE, "1 pass")).toContain("needs evidence");
   });
 });
 

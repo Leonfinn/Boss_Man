@@ -33,19 +33,19 @@ Check the kernel with `uname -r`. It must print 5.19 or newer. 6.12 or newer giv
 
 {{> install/install-docker}}
 
-### 3. Install Boss Man
+### 3. Install Boss Man with one command
 
 {{> install/one-command}}
 
 ### 4. Make the owner account
 
-Open `http://` and the address you gave, followed by `:3100`. On the machine itself you can also open `http://localhost:3100`.
+Open the link the command printed. It is `http://` and the address you gave, followed by `:3100`. On the machine itself you can also open `http://localhost:3100`.
 
 {{> install/owner-account}}
 
 ## Do it by hand
 
-These steps install Boss Man one step at a time. When you have started it, carry on with step 4 above, "Make the owner account", with the address from step 7 below.
+The one command above does steps 1 to 6 below for you. Use these if you would rather run each step yourself, or if the command stops and you want to see which step it was on. When you have started Boss Man, carry on with step 4 above, "Make the owner account", with the address from step 7 below.
 
 ### 1. Make the folder
 
