@@ -68,6 +68,25 @@ export function stagingFaultLine(d: HostFactsView): string | null {
   return `Staging: ${bits.join("; ")}. This doesn't affect your live Boss Man.`;
 }
 
+/**
+ * BOS-4485: add-ons the host reports as deliberately stopped (set up before, containers down on purpose, volumes kept).
+ * Not a warning: the panel shows them as stopped with how to start them again, and raises no alert.
+ */
+export function stoppedAddonLine(d: HostFactsView): string | null {
+  const stopped = Object.entries(d.facts)
+    .filter(([k, f]) => k.startsWith("addon.") && f.value.trim().toLowerCase() === "stopped")
+    .map(([k]) => k.slice("addon.".length))
+    .sort();
+  if (!stopped.length) return null;
+  const label = (a: string) => ({ tailscale: "private-network", ntfy: "phone-notification", penpot: "design-tool (Penpot)" }[a] ?? a);
+  const names = stopped.map(label);
+  const one = names.length === 1;
+  const how = stopped.includes("penpot")
+    ? " To start Penpot again, run its start command on the host from the Boss Man checkout: docker compose -p boss-man-penpot --env-file .env -f deploy/penpot.yml --profile penpot up -d."
+    : " To start it again, start its containers on the host when you need it.";
+  return `The ${names.join(", ")} add-on${one ? " is" : "s are"} stopped (set up before and taken down on purpose), so this isn't a warning and Boss Man has raised no alert.${one ? how : " Start the one you need again with its own start command on the host."}`;
+}
+
 /** The flattened value of the named stopped containers (the server writes it; see host-facts.ts). */
 export const STOPPED_CONTAINERS_KEY = "check.container_status.stopped.names";
 

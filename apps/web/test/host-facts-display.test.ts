@@ -1,6 +1,6 @@
 import { actionClaim } from "@boss-man/shared";
 import { describe, expect, it } from "vitest";
-import { NORMALLY_EMPTY_FACTS, STOPPED_CONTAINERS_KEY, UNHEALTHY_CONTAINERS_KEY, failingCheckText, problemText, stagingFaultLine, stoppedContainerNames, warningAdvice, type HostFactsView } from "../src/host-facts-display";
+import { NORMALLY_EMPTY_FACTS, STOPPED_CONTAINERS_KEY, UNHEALTHY_CONTAINERS_KEY, failingCheckText, problemText, stagingFaultLine, stoppedAddonLine, stoppedContainerNames, warningAdvice, type HostFactsView } from "../src/host-facts-display";
 
 // BOS-986: the "This host" panel says in plain words what is missing and what failed, rather than the raw
 // dotted key ("check.container_status.notRunning" told the owner nothing). These tests pin the wording the
@@ -222,6 +222,16 @@ describe("failingCheckText: what a failing check says (BOS-986)", () => {
   it("asks the owner only for a fact only they can give (BOS-2674)", () => {
     const a = warningAdvice("network.publicAddress", undefined, undefined);
     expect(a.needs).toMatch(/^Yes/);
+  });
+
+  it("shows a deliberately stopped add-on as stopped with how to start it again, not as a warning (BOS-4485)", () => {
+    expect(stoppedAddonLine(view({}))).toBeNull();
+    expect(stoppedAddonLine(view({ "addon.penpot": "running" }))).toBeNull();
+    const t = stoppedAddonLine(view({ "addon.penpot": "stopped" }));
+    expect(t).toContain("design-tool (Penpot) add-on is stopped");
+    expect(t).toContain("isn't a warning");
+    expect(t).toContain("To start Penpot again");
+    expect(t).toContain("docker compose -p boss-man-penpot --env-file .env -f deploy/penpot.yml --profile penpot up -d");
   });
 
   it("never leaks a raw dotted key for any check it knows", () => {

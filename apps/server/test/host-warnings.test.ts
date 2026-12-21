@@ -34,9 +34,13 @@ function setup(open = false) {
 }
 
 describe("warningKeys", () => {
+  const f = (o: Record<string, string>) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, { value: v }]));
   it("lists failing checks and add-ons that are not running, and nothing else", () => {
-    const f = Object.fromEntries(Object.entries({ "check.container_status.unhealthy": "1", "check.container_status.total": "9", "addon.ntfy": "stopped", "addon.penpot": "running", "repo.probe": "ok" }).map(([k, v]) => [k, { value: v }]));
-    expect(warningKeys(f)).toEqual(["addon.ntfy", "check.container_status.unhealthy"]);
+    expect(warningKeys(f({ "check.container_status.unhealthy": "1", "check.container_status.total": "9", "addon.ntfy": "needs_login", "addon.penpot": "running", "repo.probe": "ok" }))).toEqual(["addon.ntfy", "check.container_status.unhealthy"]);
+  });
+  it("treats a deliberately stopped add-on as not a warning (BOS-4485)", () => {
+    expect(warningKeys(f({ "addon.penpot": "stopped", "addon.ntfy": "running" }))).toEqual([]);
+    expect(warningKeys(f({ "addon.penpot": "not_set_up" }))).toEqual(["addon.penpot"]);
   });
 });
 
@@ -65,7 +69,7 @@ describe("host warning watch", () => {
     const [co] = await db.insert(companies).values({ name: "Co" }).returning();
     const svc = hostWarningService(db, {
       now: () => NOW,
-      facts: async () => rec(reportAt, { "addon.ntfy": "stopped" }),
+      facts: async () => rec(reportAt, { "addon.ntfy": "needs_login" }),
       homeCompany: async () => co!.id,
       isOpen: async (k) => (k.includes("owner") ? raised.length > 0 : status === "open"),
       card: async () => ({ id: "00000000-0000-4000-8000-000000000001", status, createdAt: cardAt, answer: status === "open" ? null : "On it: restarted ntfy." }),
@@ -88,7 +92,7 @@ describe("host warning watch", () => {
     let reportAt = "2026-11-26T11:58:00Z";
     const svc = hostWarningService(db, {
       now: () => NOW,
-      facts: async () => rec(reportAt, { "addon.ntfy": "stopped" }),
+      facts: async () => rec(reportAt, { "addon.ntfy": "needs_login" }),
       homeCompany: async () => "co-1",
       isOpen: async () => true,
       card: async () => ({ id: "00000000-0000-4000-8000-000000000001", status: "open", createdAt: new Date(NOW.getTime() - 20 * 60_000), answer: null }),
@@ -102,18 +106,18 @@ describe("host warning watch", () => {
 
   it("starts the count again when the warning goes away between reports", async () => {
     const t = setup();
-    t.report("2026-11-26T11:50:00Z", { "addon.ntfy": "stopped" });
+    t.report("2026-11-26T11:50:00Z", { "addon.ntfy": "needs_login" });
     await t.svc.check();
     t.report("2026-11-26T11:51:00Z", {});
     await t.svc.check();
-    t.report("2026-11-26T11:52:00Z", { "addon.ntfy": "stopped" });
+    t.report("2026-11-26T11:52:00Z", { "addon.ntfy": "needs_login" });
     expect(await t.svc.check()).toEqual([]);
   });
 
   it("carries the open ticket that names the warning into what the panel shows", async () => {
     const svc = hostWarningService(db, {
       now: () => NOW,
-      facts: async () => rec("2026-11-26T11:59:00Z", { "addon.ntfy": "stopped", "check.container_status.unhealthy": "1" }),
+      facts: async () => rec("2026-11-26T11:59:00Z", { "addon.ntfy": "needs_login", "check.container_status.unhealthy": "1" }),
       homeCompany: async () => "co-1",
       isOpen: async () => false,
       ticketFor: async (k) => (k === "addon.ntfy" ? { ref: "BOS-7", title: "Restart ntfy" } : null),
@@ -127,16 +131,29 @@ describe("host warning watch", () => {
 
   it("ignores a report that is too old to trust", async () => {
     const t = setup();
-    t.report("2026-11-26T09:00:00Z", { "addon.ntfy": "stopped" });
+    t.report("2026-11-26T09:00:00Z", { "addon.ntfy": "needs_login" });
     expect(await t.svc.check()).toEqual([]);
+  });
+
+  it("raises no alert for an add-on that is deliberately stopped (BOS-4485)", async () => {
+    const t = setup();
+    t.report("2026-11-26T11:58:00Z", { "addon.penpot": "stopped" });
+    await t.svc.check();
+    t.report("2026-11-26T11:59:00Z", { "addon.penpot": "stopped" });
+    expect(await t.svc.check()).toEqual([]);
+    expect(t.raised).toEqual([]);
+    expect(await t.svc.handling()).toEqual({});
   });
 });
 
 describe("the closer", () => {
   it("holds while the host still reports the warning and lets go when it does not", async () => {
     const put = (facts: Record<string, string>) => db.insert(settings).values({ key: HOST_FACTS_KEY, value: rec("2026-11-26T11:59:00Z", facts) }).onConflictDoUpdate({ target: settings.key, set: { value: rec("2026-11-26T11:59:00Z", facts) } });
-    await put({ "addon.ntfy": "stopped" });
+    await put({ "addon.ntfy": "needs_login" });
     expect(await hostWarningGoneReason(db, "addon.ntfy")).toBeNull();
+    await put({ "addon.ntfy": "stopped" });
+    expect(await hostWarningGoneReason(db, "addon.ntfy")).toContain("no longer reports");
+    await put({ "addon.ntfy": "needs_login" });
     await put({ "addon.ntfy": "running" });
     expect(await hostWarningGoneReason(db, "addon.ntfy")).toContain("no longer reports");
   });

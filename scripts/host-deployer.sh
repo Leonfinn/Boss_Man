@@ -1232,6 +1232,12 @@ report_docker_facts() { # dir
   for pair in $ADDON_SERVICES; do
     name="${pair%%:*}" svc="${pair#*:}"
     dkr ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}'
+    # BOS-4485: Penpot's Compose volumes, so a deliberate stop (containers gone, volumes kept) is reported as stopped
+    # rather than not set up. Filtered by the volume label deploy/penpot.yml gives them, never by project or host name.
+    if [[ $name == penpot ]]; then
+      dkr volume ls --filter label=com.docker.compose.volume=penpot_postgres_v15 --format '{{.Name}}'
+      dkr volume ls --filter label=com.docker.compose.volume=penpot_assets --format '{{.Name}}'
+    fi
     if [[ $name == tailscale ]] && ! command -v tailscale >/dev/null 2>&1; then
       local tids tre=$' running(\n|$)' tfirst # a line ending in " running" (it was a grep, a head and a cut)
       dk_read ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}'; tids=$DK_OUT

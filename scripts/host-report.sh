@@ -438,14 +438,32 @@ host_extra_facts() {
   ma="$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo 2>/dev/null)" || ma=""
   if [[ $mt =~ ^[0-9]+$ && $ma =~ ^[0-9]+$ ]]; then out+="$sep\"memory\": {\"totalKb\": $mt, \"availableKb\": $ma}"; fi
   # --- add-ons (DR-023): found by their Compose service label; only not_set_up | stopped | needs_login | running
+  # BOS-4485: Penpot was set up and then stopped on purpose (`docker compose down`, keeping its volumes and settings).
+  # With no containers, it is `stopped` when any of its settings exist or its Compose volumes remain, and `not_set_up`
+  # only when neither does (never installed).
+  penpot_configured() {
+    [[ -n ${PENPOT_SECRET_KEY:-} || -n ${PENPOT_DB_PASSWORD:-} || -n ${PENPOT_BIND:-} || -n ${PENPOT_PUBLIC_URI:-} ]] && return 0
+    grep -qsE '^[[:space:]]*(export[[:space:]]+)?PENPOT_(SECRET_KEY|DB_PASSWORD|BIND|PUBLIC_URI)[[:space:]]*=' "$REPO/.env"
+  }
+  penpot_volume_remains() {
+    local v
+    for v in penpot_postgres_v15 penpot_assets; do
+      [[ -n "$(docker_read volume ls --filter "label=com.docker.compose.volume=$v" --format '{{.Name}}')" ]] && return 0
+    done
+    return 1
+  }
   local pair name svc state ids ts adds="" adsep=""
   for pair in $ADDON_SERVICES; do
     name="${pair%%:*}" svc="${pair#*:}" state=not_set_up
-    if have_docker; then
+    if have_docker || [[ -n ${BOSSMAN_REPORT_DOCKER_DIR:-} ]]; then
       ids="$(docker_read ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}')" || ids=""
       if [[ -n $ids ]]; then
         if grep -q ' running$' <<<"$ids"; then state=running; else state=stopped; fi
+      elif [[ $name == penpot ]] && { penpot_configured || penpot_volume_remains; }; then
+        state=stopped
       fi
+    elif [[ $name == penpot ]] && penpot_configured; then
+      state=stopped
     fi
     if [[ $name == tailscale ]]; then
       ts=""

@@ -67,6 +67,7 @@ case "$*" in
   "ps --filter label=com.docker.compose.service=server-"*) ;;
   "ps -a --filter label=com.docker.compose.service=tailscale --format {{.ID}} {{.State}}") echo 'fedcba987654 running' ;;
   "ps -a --filter label=com.docker.compose.service="*) ;;
+  "volume ls --filter label=com.docker.compose.volume="*) ;;
   "inspect -f {{range "*) echo bm_default ;;
   "inspect -f {{.State.Health.FailingStreak}}"*) printf '3\n1 "probe failed"\n' ;;
   "inspect -f {{.HostConfig.RestartPolicy.Name}}"*) echo unless-stopped ;;
@@ -495,5 +496,38 @@ bg_env_run() { printf '%s' "$1" >"$BGD/proxy/active.caddy"
 # The values reach the reporter through the one block it reads.
 grep -qF 'BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR' "$here/host-deployer.sh" || fail "report_env_block does not carry the blue/green facts"
 grep -qF 'BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR)' "$here/host-report.sh" || fail "the reporter does not accept the blue/green facts"
+
+# 10. BOS-4485: Penpot taken down on purpose (containers removed, volumes and settings kept) is reported as stopped,
+# never not_set_up; only a host where Penpot was never set up reports not_set_up.
+PD="$T/penpot"; mkdir -p "$PD/bin" "$PD/deployer/outbox" "$PD/deployer/state"
+cp -a "$I/src" "$PD/src"
+cp "$here/host-deployer.sh" "$PD/src/scripts/host-deployer.sh"
+sed "s#^export PATH=.*#export PATH=$PD/bin:\$PATH#" "$here/host-report.sh" >"$PD/src/scripts/host-report.sh"
+cat >"$PD/bin/docker" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  "ps -a --filter label=com.docker.compose.service="*) ;;
+  "volume ls --filter label=com.docker.compose.volume="*)
+    [[ ${FAKE_PENPOT_VOLUMES:-0} == 1 ]] && echo myhost_penpot_postgres_v15 ;;
+  *) ;;
+esac
+exit 0
+FAKE
+chmod +x "$PD/bin/docker"
+pd_run() { # volumes(0|1): run the reporter by hand with Penpot's settings in its environment unset
+  (cd "$PD/src" && env -u PENPOT_SECRET_KEY -u PENPOT_DB_PASSWORD -u PENPOT_BIND -u PENPOT_PUBLIC_URI \
+    BOSSMAN_DEPLOYER="$PD/deployer" BOSSMAN_REPORT_OUT=- FAKE_PENPOT_VOLUMES="$1" bash scripts/host-report.sh)
+}
+rm -f "$PD/src/.env"
+pd_run 0 >"$PD/never.json" || fail "the reporter failed with Penpot never set up"
+has "$PD/never.json" '"penpot": "not_set_up"'
+pd_run 1 >"$PD/volumes.json" || fail "the reporter failed with Penpot's volumes remaining"
+has "$PD/volumes.json" '"penpot": "stopped"'
+printf 'PENPOT_BIND=192.0.2.10\nPENPOT_PUBLIC_URI=http://192.0.2.10:9001\n' >"$PD/src/.env"
+pd_run 0 >"$PD/settings.json" || fail "the reporter failed with Penpot's settings remaining"
+has "$PD/settings.json" '"penpot": "stopped"'
+pd_run 1 >"$PD/both.json" || fail "the reporter failed with Penpot's settings and volumes remaining"
+has "$PD/both.json" '"penpot": "stopped"'
+rm -rf "$PD"
 
 echo "host-report.test.sh: ok"
