@@ -22,7 +22,7 @@ export function opencodeVacuumAlerts(deps: { alert: (input: AlertInput) => Promi
           `The runner's clean-up of old OpenCode history ran too long and was stopped. It was shrinking ${which} (${gb(cut.bytes)}) and had held every new OpenCode run for ${minutes} min. ` +
           `Nothing is lost: OpenCode runs are going again, the half-done clean-up was undone, and old sessions are still removed, but the file doesn't shrink yet. ` +
           `The runner tries again tomorrow. If this card comes back, the runner's disk is probably slow or nearly full: look at Settings → Server and runner → Runner. ` +
-          `To turn the clean-up off instead, set BOSSMAN_OPENCODE_SESSION_DAYS=0.`,
+          `To turn the clean-up off instead, set both BOSSMAN_OPENCODE_SESSION_DAYS=0 and BOSSMAN_OPENCODE_MAX_DB_GB=0.`,
         dedupeKey: `opencode-vacuum:${runner.id}:${at.toISOString().slice(0, 10)}`,
       });
     },
