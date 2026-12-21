@@ -222,8 +222,8 @@ describe("publishing the merge commit for the git host's CI (BOS-1070)", () => {
     const stale = o.mainSha();
     git(repo, "update-ref", `refs/remotes/origin/${ciBranch}`, stale);
     expect(git(repo, "rev-parse", `refs/remotes/origin/${ciBranch}`)).toBe(stale);
-    const prep = (await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" })) as { commit: string };
-    expect(await ws.merge(spec, "main", "x", {}, null, { phase: "publish", commit: prep.commit })).toMatchObject({ status: "published", commit: prep.commit });
+    const prep = (await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" })) as { commit: string };
+    expect(await ws.merge(spec, "main", "x", {}, { phase: "publish", commit: prep.commit })).toMatchObject({ status: "published", commit: prep.commit });
     // The publish moved the branch on the host and dropped the stale ref: it no longer points at the old commit.
     expect(git(o.url, "rev-parse", `refs/heads/${ciBranch}`)).toBe(prep.commit);
     expect(() => git(repo, "rev-parse", "--verify", "--quiet", `refs/remotes/origin/${ciBranch}`)).toThrow();
@@ -237,8 +237,8 @@ describe("publishing the merge commit for the git host's CI (BOS-1070)", () => {
     const commits: string[] = [];
     for (let i = 0; i < 3; i++) {
       if (i) o.pushChange("other.txt", `other ${i}\n`);
-      const prep = (await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" })) as { commit: string };
-      expect(await ws.merge(spec, "main", "x", {}, null, { phase: "publish", commit: prep.commit })).toEqual({ status: "published", branch: ciBranch, commit: prep.commit, hasWorkflows: true });
+      const prep = (await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" })) as { commit: string };
+      expect(await ws.merge(spec, "main", "x", {}, { phase: "publish", commit: prep.commit })).toEqual({ status: "published", branch: ciBranch, commit: prep.commit, hasWorkflows: true });
       expect(git(o.url, "rev-parse", `refs/heads/${ciBranch}`)).toBe(prep.commit);
       commits.push(prep.commit);
     }
