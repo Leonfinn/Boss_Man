@@ -7,7 +7,7 @@ import { deploysNothing, ticketRef, touchesRunnerCode } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, checkJobs, checkResults, companies, decisions, projects, reviewHolds, reviewHoldWaits, reviewRequests, ticketDependencies, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
+import { PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { CI_TIMING } from "./ci-publish.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { mainCiFailures } from "./main-ci.js";
@@ -277,7 +277,8 @@ export const PREFLIGHT_HOLD_MAX_MS = CI_TIMING.ceilingMs + 30 * 60_000;
 export async function pendingPreflight(db: Db, ticketId: string, now: Date = new Date()): Promise<{ id: string; commit: string; at: Date } | null> {
   const [started] = await db.select({ id: checkResults.id, sha: checkResults.sha, at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), eq(checkResults.kind, PREFLIGHT_STARTED_KIND))).orderBy(desc(checkResults.at)).limit(1);
   if (!started?.sha || now.getTime() - started.at.getTime() > PREFLIGHT_HOLD_MAX_MS) return null;
-  const [ended] = await db.select({ at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), eq(checkResults.kind, PREFLIGHT_KIND), eq(checkResults.sha, started.sha))).orderBy(desc(checkResults.at)).limit(1);
+  const [ended] = await db.select({ at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), inArray(checkResults.kind, [PREFLIGHT_KIND, PREFLIGHT_NA_KIND]), eq(checkResults.sha, started.sha))).orderBy(desc(checkResults.at)).limit(1);
+  // BOS-4243: a result row ends the wait, and so does the "not applicable" row a change of the project's GitHub CI setting writes.
   if (ended && ended.at >= started.at) return null;
   return { id: started.id, commit: started.sha, at: started.at };
 }
@@ -350,6 +351,39 @@ export async function ensureSystemHold(db: Db, ticketId: string, blockerIds: str
     return { hold: open, added: await setSystemWaits(db, open.id, blockerIds, false) };
   }
   return { hold: await createHold(db, { ticketId, reviewRequestId: null, reviewerAgentId: null, reason, releaseAt: null, waits: blockerIds.map((id) => ({ ticketId: id })) }), added: true };
+}
+
+/**
+ * BOS-4238: puts an approved ticket in "Passed, held" until `until`, while GitHub CI is paused (the second account's token was
+ * refused as suspended, blocked or revoked; ci-token-pause.ts). Boss Man's own hold, with no reviewer, no review row and no
+ * waits: releaseReadyHolds starts the merge again once the date has come (or earlier, when a new token ends the pause and
+ * moves the date to now). A reviewer's open hold already holds every merge path and is left alone. Returns whether it was new.
+ */
+export async function ensurePauseHold(db: Db, ticketId: string, until: Date, reason: string): Promise<{ hold: ReviewHold; added: boolean }> {
+  const open = await openHold(db, ticketId);
+  if (!open) return { hold: await createHold(db, { ticketId, reviewRequestId: null, reviewerAgentId: null, reason, releaseAt: until, waits: [] }), added: true };
+  if (open.reviewerAgentId || open.reviewRequestId) return { hold: open, added: false };
+  // Boss Man's own hold for something else (a wait on a ticket, its quick check): it also keeps the date, so the merge isn't started early.
+  if (open.releaseAt && open.releaseAt.getTime() >= until.getTime()) return { hold: open, added: false };
+  const [h] = await db.update(reviewHolds).set({ releaseAt: until }).where(eq(reviewHolds.id, open.id)).returning();
+  return { hold: h ?? open, added: false };
+}
+
+/**
+ * BOS-4238: ends the date ensurePauseHold gave Boss Man's own open holds (those with no reviewer and no review row), for one
+ * company or, with no id, every company: the pause is over, or "Wait for GitHub CI" was turned off. Only the date goes: a hold
+ * that also waits on a ticket keeps that wait, and one with nothing else left is released by releaseReadyHolds. No other
+ * system hold sets a date, so every dated one is a pause's (even one that began as a hold for something else). Returns the count.
+ */
+export async function clearPauseDates(db: Db, companyId?: string, projectId?: string): Promise<number> {
+  // BOS-4243: with a project id only that project's tickets lose the date (its GitHub CI setting moved off "every merge").
+  const mine = projectId ? db.select({ id: tickets.id }).from(tickets).where(eq(tickets.projectId, projectId)) : companyId ? db.select({ id: tickets.id }).from(tickets).where(eq(tickets.companyId, companyId)) : null;
+  const rows = await db
+    .update(reviewHolds)
+    .set({ releaseAt: null })
+    .where(and(eq(reviewHolds.status, "open"), isNull(reviewHolds.reviewerAgentId), isNull(reviewHolds.reviewRequestId), isNotNull(reviewHolds.releaseAt), mine ? inArray(reviewHolds.ticketId, mine) : undefined))
+    .returning({ id: reviewHolds.id });
+  return rows.length;
 }
 
 /**
@@ -430,6 +464,8 @@ export async function releaseReadyHolds(db: Db, start: (ticketId: string) => Pro
     // Boss Man's own hold is ready when what it waits on now is (systemHoldWaits, BOS-1694). A reviewer's hold waits
     // on exactly what the reviewer named, so its stored list decides.
     const system = !h.reviewerAgentId && !h.reviewRequestId;
+    // BOS-4238: Boss Man's hold while GitHub CI is paused keeps its date: the merge starts again when it comes. No other system hold sets a date.
+    if (system && h.releaseAt && h.releaseAt.getTime() > Date.now()) continue;
     // BOS-2303: Boss Man's hold for the ticket's own quick check stays until that check has ended; its end starts this again.
     // BOS-3118: the same for its GitHub CI before review (ci-preflight starts this again when the run ends).
     if (system && (await pendingOwnCheck(db, h.ticketId))) continue;
