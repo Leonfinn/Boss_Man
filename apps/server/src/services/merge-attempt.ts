@@ -357,6 +357,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   const combinedName = fullNext ? `${verifyCommand} && ${deepVerifyCommand}` : null;
   const named = (command: string) => (combinedCommand && command === combinedCommand ? combinedName! : command === project && verifyCommand ? verifyCommand : command);
   const checks = opts?.skipChecks ? [] : [project, needsDeep ? deepVerifyCommand : null].filter((c): c is string => !!c);
+  // not state: a local of this one attempt (one entry per full check added mid-merge); it ends with the attempt.
   const deepAdded = new Set<string>();
   const kindOf = (command: string) => (deepAdded.has(command) || command === combinedCommand ? "deep_verify" : named(command) === deepVerifyCommand && named(command) !== verifyCommand ? "deep_verify" : "verify");
   // A merge check through a slot, timed for the merge-line record (BOS-769): queued, started when `slot` grants it,
