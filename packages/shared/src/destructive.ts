@@ -957,7 +957,9 @@ function hasHiddenInlineExecution(prog: string, code: string): boolean {
 
 /** True when inline code reads the environment without the usual process.env / os.environ spelling. */
 function hasHiddenInlineSecretRead(code: string): boolean {
-  return HIDDEN_PROCESS_ENV.test(code);
+  if (HIDDEN_PROCESS_ENV.test(code)) return true;
+  // An env-named key anywhere beside process (for example Object.entries(process).find(... k === "env")).
+  return /\bprocess\b/.test(code) && /(['"])env\1/.test(code);
 }
 
 function splitInlineCallArgs(s: string): string[] {
