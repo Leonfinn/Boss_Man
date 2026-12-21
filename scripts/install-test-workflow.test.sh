@@ -62,4 +62,151 @@ grep -q "Website: publishes from this release's commit once its install test fin
 grep -q 'NOT republished' "$t/log" && fail "a stale NOT republished line was kept"
 grep -q 'Install test passed' "$t/log" || fail "the other release notes were dropped"
 
+# 5. BOS-4006: a Release run that made no release (its `release` job skipped, a weekly run inside the 120-hour wait) must
+# not boot the install machines or fail red. The gate job reads the Release run's jobs; install and record wait on it.
+gate="$(job gate)"
+install="$(job install)"
+[ -n "$gate" ] || fail "no gate job found"
+printf '%s\n' "$gate" | grep -q 'actions: read' || fail "the gate job must have actions: read (private forks)"
+printf '%s\n' "$gate" | grep -q 'timeout-minutes:' || fail "the gate job must have a timeout"
+printf '%s\n' "$install" | grep -q '^    needs: gate$' || fail "install must wait on the gate job"
+printf '%s\n' "$install" | grep -q "needs.gate.outputs.release_skipped != 'true'" || fail "install must skip when the release job was skipped"
+printf '%s\n' "$record" | grep -q "needs.gate.outputs.release_skipped != 'true'" || fail "record must skip when the release job was skipped"
+printf '%s\n' "$record" | grep -q '^    needs: \[gate, install\]$' || fail "record must wait on gate and install"
+# The red failure stays: a Release run whose release job succeeded but made no release still fails the version step.
+grep -q 'The Release run succeeded but no release made since' "$wf" || fail "the red failure for a successful Release run with no release is gone"
+
+gate_step="$(printf '%s\n' "$gate" | awk '/^        run: \|$/ {on=1; next} on {sub(/^          /, ""); print}')"
+[ -n "$gate_step" ] || fail "no gate script found"
+printf '%s\n' "$gate_step" > "$t/gate.sh"
+# A fake gh: answers the jobs query with a jobs list in which the job named release has the conclusion in FAKE_CONCLUSION
+# ("none" = no such job), and applies the workflow's own --jq filter to it with the real jq; fails when FAKE_FAIL is set.
+cat > "$t/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_LOG"
+[ -z "${FAKE_FAIL:-}" ] || exit 1
+filter=""
+while [ $# -gt 0 ]; do if [ "$1" = --jq ]; then filter="$2"; fi; shift; done
+jq -n -r --arg c "$FAKE_CONCLUSION" '{jobs: ([{name: "resolve", conclusion: "success"}, {name: "addons / publish", conclusion: "skipped"}]
+  + (if $c == "none" then [] else [{name: "release", conclusion: $c}] end))}' | jq -r "$filter"
+EOF
+chmod +x "$t/gh"
+run_gate() { # event conclusion [fail] -> prints the release_skipped value; the log holds the notices
+  : > "$t/log"; : > "$t/out"
+  env -i PATH="$t:$PATH" FAKE_LOG="$t/log" FAKE_CONCLUSION="$2" FAKE_FAIL="${3:-}" GATE_RETRY_SLEEP=0 \
+    GITHUB_REPOSITORY=o/r GITHUB_OUTPUT="$t/out" EVENT_NAME="$1" RELEASE_RUN_ID=12345 bash "$t/gate.sh" > "$t/stdout" \
+    || fail "the gate step failed (event $1, release job $2)"
+  sed -n 's/^release_skipped=//p' "$t/out"
+}
+[ "$(run_gate workflow_run skipped)" = true ] || fail "a skipped release job must set release_skipped=true"
+grep -q '::notice::.*made no release' "$t/stdout" || fail "a skipped release job must say so in a notice"
+grep -q 'repos/o/r/actions/runs/12345/jobs' "$t/log" || fail "the gate must read the Release run's jobs"
+[ "$(run_gate workflow_run success)" = false ] || fail "a release job that succeeded must still be tested"
+[ "$(run_gate workflow_run none)" = false ] || fail "no release job in the list must still be tested"
+[ "$(run_gate workflow_run failure)" = false ] || fail "a failed release job must still go on to the test"
+[ "$(run_gate workflow_run x fail)" = false ] || fail "an unreadable job list must fall through to the test, not hide a failure"
+grep -q '::warning::' "$t/stdout" || fail "an unreadable job list must warn"
+[ "$(grep -c . "$t/log")" = 3 ] || fail "an unreadable job list must be tried 3 times"
+[ "$(run_gate workflow_dispatch skipped)" = false ] || fail "a hand-started run is always tested"
+[ ! -s "$t/log" ] || fail "a hand-started run must not read any Release run"
+
+# 6. BOS-4145: Install test fails when a beta.5+ (or automatic) release lacks install-images.sh, runs the command text
+# extracted from the built guide page, and keeps the legacy path only for manual runs of 0.1.0-beta.4 and older.
+# BOS-2300: skip reading the edited install-test.yml only when GitHub pre-review CI swapped in main's workflow files.
+head_subj=""
+if [ -e "$here/../.git" ]; then head_subj="$(git -C "$here/.." log -1 --format=%s)"; fi
+if [ "$head_subj" != "GitHub CI before review (workflows from main)" ]; then
+  dl_step="$(printf '%s\n' "$install" | awk '/^      - name: Download the release files and check their signature/ {on=1; next} on && /^      - / {exit} on {print}')"
+  dl_body="$(printf '%s\n' "$dl_step" | awk '/^        run: \|$/ {on=1; next} on {sub(/^          /, ""); print}')"
+  [ -n "$dl_body" ] || fail "no download step script found in install-test.yml"
+  printf '%s\n' "$dl_body" > "$t/dl.sh"
+  mkdir -p "$t/dlbin"
+  cat > "$t/dlbin/gh" <<'EOF'
+#!/usr/bin/env bash
+dir=""
+while [ $# -gt 0 ]; do if [ "$1" = --dir ]; then dir="$2"; shift 2; else shift; fi; done
+for f in release.json images.env docker-compose.images.yml; do
+  echo "data" > "$dir/$f"; echo "sig" > "$dir/$f.sigstore.json"
+done
+if [ -n "${FAKE_HAS_SCRIPT:-}" ]; then
+  echo "#!/bin/sh" > "$dir/install-images.sh"
+  echo "sig" > "$dir/install-images.sh.sigstore.json"
+fi
+EOF
+  cat > "$t/dlbin/cosign" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_COSIGN_LOG"
+EOF
+  chmod +x "$t/dlbin/gh" "$t/dlbin/cosign"
+  run_dl() {
+    local ev="$1" ver="$2" has="$3"
+    local rt="$t/rt-$ev-$ver-$has"
+    rm -rf "$rt"; mkdir -p "$rt"; : > "$t/cosign.log"; : > "$t/genv"
+    (cd "$here/.." && env -i PATH="$t/dlbin:$PATH" RUNNER_TEMP="$rt" GITHUB_ENV="$t/genv" \
+      GITHUB_EVENT_NAME="$ev" GITHUB_REPOSITORY=example/boss-man VERSION="$ver" \
+      FAKE_HAS_SCRIPT="$has" FAKE_COSIGN_LOG="$t/cosign.log" bash "$t/dl.sh")
+  }
+  if run_dl workflow_run 0.1.0-beta.5 "" >"$t/dl.out" 2>&1; then
+    fail "install-test.yml must fail for 0.1.0-beta.5 when release lacks install-images.sh"
+  fi
+  if run_dl workflow_dispatch 0.1.0-beta.5 "" >"$t/dl.out" 2>&1; then
+    fail "install-test.yml must fail for manual 0.1.0-beta.5 when release lacks install-images.sh"
+  fi
+  run_dl workflow_dispatch 0.1.0-beta.4 "" >"$t/dl.out" 2>&1 \
+    || fail "install-test.yml must keep the legacy path for manual 0.1.0-beta.4 without install-images.sh: $(cat "$t/dl.out")"
+  grep -qx 'LEGACY_PRE_SCRIPT=yes' "$t/genv" || fail "manual 0.1.0-beta.4 without script must set LEGACY_PRE_SCRIPT=yes"
+  run_dl workflow_run 0.1.0-beta.5 1 >"$t/dl.out" 2>&1 \
+    || fail "install-test.yml must pass for 0.1.0-beta.5 with install-images.sh: $(cat "$t/dl.out")"
+  grep -qx 'LEGACY_PRE_SCRIPT=no' "$t/genv" || fail "beta.5 with script must set LEGACY_PRE_SCRIPT=no"
+  grep -q 'install-images.sh$' "$t/cosign.log" || fail "beta.5 download step must cosign-verify install-images.sh"
+
+  guide_step="$(printf '%s\n' "$install" | awk '/^      - name: Install with the guide'\''s pasted command/ {on=1; next} on && /^      - / {exit} on {print}')"
+  [ -n "$guide_step" ] || fail "install-test.yml lacks the built-guide-command install step"
+  printf '%s\n' "$guide_step" | grep -q "env.LEGACY_PRE_SCRIPT != 'yes'" || fail "built-guide-command step must skip only on LEGACY_PRE_SCRIPT=yes"
+  printf '%s\n' "$guide_step" | grep -q 'node apps/site/scripts/build.mjs' || fail "built-guide-command step must build the site"
+  printf '%s\n' "$guide_step" | grep -q 'scripts/release-install-script.sh run-guide-command' || fail "built-guide-command step must run the extracted guide command"
+  guide_body="$(printf '%s\n' "$guide_step" | awk '/^        run: \|$/ {on=1; next} on {sub(/^          /, ""); print}')"
+  [ -n "$guide_body" ] || fail "no built-guide-command step script found in install-test.yml"
+  printf '%s\n' "$guide_body" > "$t/guide.sh"
+  mkdir -p "$t/guide-repo/scripts" "$t/guide-bin"
+  cat > "$t/guide-bin/node" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  cat > "$t/guide-repo/scripts/release-install-script.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'EXPECT_VERSION=%s ARGS=%s\n' "${EXPECT_VERSION:-}" "$*" > "$FAKE_GUIDE_OUT"
+EOF
+  chmod +x "$t/guide-bin/node" "$t/guide-repo/scripts/release-install-script.sh"
+  (cd "$t/guide-repo" && env -i PATH="$t/guide-bin:$PATH" RUNNER_TEMP="$t/grt" \
+    GITHUB_EVENT_NAME=workflow_run VERSION=0.1.0-beta.5 FAKE_GUIDE_OUT="$t/guide-wr.out" bash "$t/guide.sh") \
+    || fail "built-guide-command step failed on workflow_run"
+  grep -q '^EXPECT_VERSION=0.1.0-beta.5 ' "$t/guide-wr.out" \
+    || fail "workflow_run must pass EXPECT_VERSION=\$VERSION to run-guide-command (got: $(cat "$t/guide-wr.out"))"
+  (cd "$t/guide-repo" && env -i PATH="$t/guide-bin:$PATH" RUNNER_TEMP="$t/grt" \
+    GITHUB_EVENT_NAME=workflow_dispatch VERSION=0.1.0-beta.5 FAKE_GUIDE_OUT="$t/guide-wd.out" bash "$t/guide.sh") \
+    || fail "built-guide-command step failed on workflow_dispatch"
+  grep -q '^EXPECT_VERSION= ' "$t/guide-wd.out" \
+    || fail "workflow_dispatch must leave EXPECT_VERSION empty (got: $(cat "$t/guide-wd.out"))"
+fi
+
+# 7. BOS-4350: the install job (one run per architecture, from the matrix) routes Docker Hub pulls through the mirror before
+# anything pulls: the mirror step is there, only for an installable release, and comes before the registry login and
+# before the step that installs from the images (the first pulls of pgvector and caddy).
+inst="$(job install)"
+[ -n "$inst" ] || fail "no install job found"
+mirror_line="$(printf '%s\n' "$inst" | grep -n 'run: scripts/use-docker-mirror.sh$' | cut -d: -f1 || true)"
+[ -n "$mirror_line" ] || fail "the install job must run scripts/use-docker-mirror.sh (BOS-4350)"
+[ "$(printf '%s\n' "$mirror_line" | wc -l)" = 1 ] || fail "the install job must run the mirror script once"
+login_line="$(printf '%s\n' "$inst" | grep -n 'run: scripts/docker-login.sh$' | cut -d: -f1)"
+pull_line="$(printf '%s\n' "$inst" | grep -n 'scripts/install-images.test.sh' | head -n 1 | cut -d: -f1)"
+[ -n "$login_line" ] || fail "the install job lost its registry login"
+[ -n "$pull_line" ] || fail "the install job lost its install step"
+[ "$mirror_line" -lt "$login_line" ] || fail "the mirror step must come before the registry login"
+[ "$mirror_line" -lt "$pull_line" ] || fail "the mirror step must come before the install from the images"
+printf '%s\n' "$inst" | grep -B3 'run: scripts/use-docker-mirror.sh$' | grep -qF "env.INSTALLABLE == 'yes'" \
+  || fail "the mirror step must run only when the release can be installed"
+printf '%s\n' "$inst" | grep -qx '          - arch: amd64' || fail "the install job lost its amd64 run"
+printf '%s\n' "$inst" | grep -qx '          - arch: arm64' || fail "the install job lost its arm64 run"
+
 echo "install-test-workflow: ok"

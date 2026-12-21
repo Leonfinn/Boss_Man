@@ -8,7 +8,7 @@ order: 14
 lead: Only for companies whose agents work on code. Four words come up again and again, repo, branch, merge and pull request, and this page explains each in a sentence or two.
 ---
 
-You need this page only if you picked **Code in a git repository** in the setup wizard. If your team works on documents and research, see [Using Boss Man for work that isn't code](/guides/work-that-isnt-code) instead.
+You need this page only if you picked **Code on git** in the setup wizard. If your team works on documents and research, see [Using Boss Man for work that isn't code](/guides/work-that-isnt-code) instead.
 
 ![A repo, a branch and a merge: the main version of the code runs along the top; a task's branch splits off it, collects the agent's saved changes, and joins the main version again when the work is approved.](/img/code-words.svg =720x340 "A task's branch splits off the main version of the code and joins it again when the work is approved.")
 

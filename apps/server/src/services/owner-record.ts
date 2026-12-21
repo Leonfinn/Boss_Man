@@ -8,7 +8,7 @@ import type { Db } from "../db/client.js";
 import { failingChecks, parseRepoUrl } from "@boss-man/shared";
 import { checkWorkers, projects, runners, settings } from "../db/schema.js";
 import type { AddonFacts } from "./addons.js";
-import { isWorkerOnline, onlineWorkerCount } from "./check-workers.js";
+import { isWorkerOnline, onlineWorkerCount, onlineWorkerReadiness } from "./check-workers.js";
 import { clip, day, searchOwnerAnswers } from "./owner-answers.js";
 import { ANSWERED_LOOKBACK_MS } from "./stale-requests.js";
 import type { GitHostConfig } from "./git-hosts.js";
@@ -56,12 +56,12 @@ export function gitTokenActionsProbe(deps: {
     const hit = cache.get(companyId);
     if (hit && now() - hit.at < (deps.ttlMs ?? 600_000)) return hit.value;
     try {
-      const rows = await deps.db.select({ repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase }).from(projects).where(eq(projects.companyId, companyId));
+      const rows = await deps.db.select({ id: projects.id, repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase }).from(projects).where(eq(projects.companyId, companyId));
       const p = rows.find((r) => r.gitHost === "github" && r.repoUrl && r.gitApiBase);
       const addr = p?.repoUrl ? parseRepoUrl(p.repoUrl) : null;
       const token = await deps.gitToken(companyId);
       if (!p || !addr || !token) return "unknown";
-      const r = await deps.gitHosts.checkAccess({ kind: "github", apiBase: p.gitApiBase!, owner: addr.owner, repo: addr.repo }, token);
+      const r = await deps.gitHosts.checkAccess({ kind: "github", apiBase: p.gitApiBase!, owner: addr.owner, repo: addr.repo, companyId, projectId: p.id, tokenName: "GIT_TOKEN" }, token);
       if (!r.ok) return "unknown"; // refused or unreachable: the token itself may be the fault, so don't claim anything
       const value = r.canReadChecks ? "yes" : "no";
       cache.set(companyId, { at: now(), value });
@@ -106,7 +106,26 @@ export const kindsOf = (w: { takes: string; mergeKept: number }) =>
  * before offering to change it. Read live; nothing is stored.
  */
 export async function workerSetupLines(db: Db, companyId: string): Promise<string[]> {
-  const workers = (await db.select({ id: checkWorkers.id, name: checkWorkers.name, takes: checkWorkers.takes, mergeKept: checkWorkers.mergeKept, enabled: checkWorkers.enabled, companyIds: checkWorkers.companyIds }).from(checkWorkers)).filter((w) => w.companyIds.includes(companyId));
+  const workers = (
+    await db
+      .select({
+        id: checkWorkers.id,
+        name: checkWorkers.name,
+        takes: checkWorkers.takes,
+        mergeKept: checkWorkers.mergeKept,
+        enabled: checkWorkers.enabled,
+        companyIds: checkWorkers.companyIds,
+        slots: checkWorkers.slots,
+        reportedSlots: checkWorkers.reportedSlots,
+        imageCommit: checkWorkers.imageCommit,
+        toolchain: checkWorkers.toolchain,
+        features: checkWorkers.features,
+      })
+      .from(checkWorkers)
+  ).filter((w) => w.companyIds.includes(companyId));
+  const [runner] = workers.some((w) => w.enabled && isWorkerOnline(w.id))
+    ? await db.select({ commit: runners.imageCommit, toolchain: runners.toolchain }).from(runners).where(eq(runners.companyId, companyId))
+    : [];
   const since = new Date(Date.now() - ANSWERED_LOOKBACK_MS);
   const lines: string[] = [];
   for (const w of workers) {
@@ -115,7 +134,12 @@ export async function workerSetupLines(db: Db, companyId: string): Promise<strin
     const hits = name ? (await searchOwnerAnswers(db, { companyId, q: name, since, kinds: ["card"], limit: 50 })).filter((h) => `${h.question ?? ""} ${h.answer} ${h.ownerNote ?? ""}`.toLowerCase().includes(name.toLowerCase())) : [];
     const last = hits.sort((a, b) => b.at.getTime() - a.at.getTime())[0];
     const word = last ? `owner's last word: card ${last.sourceId.slice(0, 8)}${last.ticketRef ? ` (${last.ticketRef})` : ""} ${day(last.at).slice(0, 10)}, asked "${clip(last.question ?? "", 100)}", owner: "${clip(last.answer, 100)}"` : "no owner card on it in 30 days";
-    lines.push(`- Worker ${clip(name, 40)}: ${kindsOf(w)} · ${w.enabled ? "on" : "switched off"} · ${isWorkerOnline(w.id) ? "online" : "offline"} · ${word}`);
+    const online = isWorkerOnline(w.id);
+    // BOS-4073: an enabled, online worker whose tools or features no longer match the company runner takes no checks;
+    // say so on its line so the CEO brief never reports it as a bare "online" machine taking work.
+    const r = online && w.enabled ? onlineWorkerReadiness(w, companyId, w.features ?? [], runner?.commit ?? null, runner?.toolchain ?? null) : null;
+    const status = online ? (r && !r.ok ? `online (not taking checks: ${clip(r.reason, 180)})` : "online") : "offline";
+    lines.push(`- Worker ${clip(name, 40)}: ${kindsOf(w)} · ${w.enabled ? "on" : "switched off"} · ${status} · ${word}`);
   }
   return lines;
 }

@@ -28,10 +28,10 @@ An image install makes two kinds of database backup. Both go into the same Docke
 - **Before every update**, the updater backs up the database. It keeps the newest 3, named `bossman-YYYYMMDD-HHMMSS.sql.gz`.
 - **Every day**, a service called `backup` (it is in `docker-compose.images.yml`, and you set nothing up) makes a new backup when the newest one is more than 24 hours old. It keeps the newest 14, named `daily-YYYY-MM-DD-HHMM.sql.gz`. Settings shows when the last one was made. To stop the service, run `docker compose --env-file images.env -f docker-compose.images.yml stop backup`.
 
-These copies are on the same machine. To keep them somewhere else, this copies the whole volume, both kinds of file, into one file, `boss-man-backups.tgz`, in the folder you are in. Not yet confirmed on a real image install.
+These copies are on the same machine. To keep them somewhere else, this copies the whole volume, both kinds of file, into one file, `boss-man-backups.tgz`, in the folder you are in. The file is readable only by you. Not yet confirmed on a real image install.
 
 ```sh Run in the folder with images.env
-docker run --rm -v boss-man_backups:/from:ro -v "$PWD":/to pgvector/pgvector:0.8.7-pg17-bookworm tar czf /to/boss-man-backups.tgz -C /from .
+(umask 077 && docker run --rm -v boss-man_backups:/from:ro pgvector/pgvector:0.8.7-pg17-bookworm tar czf - -C /from . > boss-man-backups.tgz)
 ```
 
 Move the file off the machine. Tested steps to restore one of these backups on an image install are not written yet. If an update fails, Boss Man goes back to the version you had by itself, and your data stays as it was.
@@ -41,10 +41,10 @@ Move the file off the machine. Tested steps to restore one of these backups on a
 The master key is in the volume `boss-man_config` and the database password in `boss-man_db-secret`. Without the master key, Boss Man cannot read your stored secrets again. Without the database password, the server cannot reach its database. This copies both into one file, `boss-man-keys.tgz`, in the folder you are in. It is the same command the setup step prints at the end of the "Make the keys" step of the install (pick your machine's page under [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on)).
 
 ```sh Run in the folder with images.env
-docker run --rm -v boss-man_config:/from/config:ro -v boss-man_db-secret:/from/db-secret:ro -v "$PWD":/to pgvector/pgvector:0.8.7-pg17-bookworm tar czf /to/boss-man-keys.tgz -C /from .
+(umask 077 && docker run --rm -v boss-man_config:/from/config:ro -v boss-man_db-secret:/from/db-secret:ro pgvector/pgvector:0.8.7-pg17-bookworm tar czf - -C /from . > boss-man-keys.tgz)
 ```
 
-The file holds your keys. Move it off the machine to somewhere only you can open, then delete it here with `rm boss-man-keys.tgz`.
+The file is readable only by you and holds your keys. Move it off the machine to somewhere only you can open, then delete it here with `rm boss-man-keys.tgz`.
 
 [Export a company](#export-a-company), at the end of this page, works the same on both installs.
 
@@ -79,7 +79,7 @@ cd $B/src && scripts/update-runner.sh
 It builds a new runner image and checks it with networking off. If the check fails, the script says "The safety check failed, so nothing changed: the runners keep running the image they have now", and the runners keep the old image. If the check passes, the script also rebuilds the launcher, the part that starts each company's runner. Then the runners move to the new image:
 
 - **With the host deployer set up** (see below), Boss Man stops starting new runs, lets the current ones finish, and swaps each company's runner when it is idle.
-- **Without the host deployer**, the runners stay on the old image until you start the swap. Open **Settings > Server and runner**, find **Updates**, and choose **Update runners (finish runs first)**.
+- **Without the host deployer**, the runners stay on the old image until you start the swap. Open **Settings → Server and runner**, find **Updates**, and choose **Update runners (finish runs first)**.
 - **If no launcher is running**, the script restarts the runners at once. This cuts off any runs in progress.
 
 Follow the swap in **Updates**, which also has **Cancel the update**. While the swap waits for agents, **Ask agents to wrap up** asks them to save their work and stop sooner (see [Stopping work](/guides/stopping-work#ask-agents-to-wrap-up)). To undo, run `scripts/update-runner.sh --rollback`.
@@ -91,7 +91,7 @@ With the optional host deployer, you can update from Boss Man. The host deployer
 Once it is set up:
 
 - when the main branch moves, a card on Decisions asks whether to deploy, with **Deploy** and **Not now**
-- **Settings > Server and runner > Updates** shows the same offer (**Review and deploy**, or **Check for updates now** when there is none), and has **Build and update runners** and **Restart the server**
+- **Settings → Server and runner → Updates** shows the same offer (**Review and deploy**, or **Check for updates now** when there is none), and has **Build and update runners** and **Restart the server**
 
 A server deploy updates the server only, never the runners. When an update changes the runners' code, the Deploy card says so, and Boss Man raises a second card later to update the runners. On that Deploy card you can also choose **Deploy, then update runners after the trial**. You can also choose **Build and update runners** yourself.
 
@@ -131,7 +131,7 @@ Run every command as root from `$B/src`. These steps are for a single-server ins
 
 1. Test the backup you chose on the throwaway database with `scripts/restore-test.sh ../bossman-YYYY-MM-DD-HHMM.sql.gz`. The output must end with a line starting `OK:`. If it does not, choose another file.
 2. Stop the server so nothing writes: `docker compose stop server`.
-3. Keep a copy of the current data, in case the restore was the wrong call: `docker compose exec -T db pg_dump -U bossman bossman | gzip > ../before-restore-$(date +%F-%H%M).sql.gz`.
+3. Keep a copy of the current data, in case the restore was the wrong call: `(umask 077; docker compose exec -T db pg_dump -U bossman bossman | gzip > ../before-restore-$(date +%F-%H%M).sql.gz)`. The file is readable only by you.
 4. Replace the live database. First run `docker compose exec -T db psql -U bossman -d postgres -c 'DROP DATABASE bossman' -c 'CREATE DATABASE bossman OWNER bossman'`. If it says the database is "being accessed by other users", go back to step 2. Then run `gunzip -c ../bossman-YYYY-MM-DD-HHMM.sql.gz | docker compose exec -T db psql -v ON_ERROR_STOP=1 -q -U bossman -d bossman`.
 5. Start Boss Man again: `docker compose up -d`.
 
@@ -141,4 +141,4 @@ Run every command as root from `$B/src`. These steps are for a single-server ins
 
 ## Export a company
 
-**Settings > Import and export** downloads a company as `<company>.bossman.zip`, with its wiki and its open or all tickets if you choose. Secret values, logins, runs and costs are never exported. An import always makes a new company, with every agent paused and no secrets.
+**Settings → Import and export** downloads a company as `<company>.bossman.zip`, with its wiki and its open or all tickets if you choose. Secret values, logins, runs and costs are never exported. An import always makes a new company, with every agent paused and no secrets.

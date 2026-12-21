@@ -220,7 +220,7 @@ export function highestRisk(risks: Array<RiskTier | null | undefined>): RiskTier
 export type CarriedInfo = CarriedTicket & { title: string; risk: RiskTier | null };
 
 /** What one landing attempt ends with (landOnce). */
-export type LandOnceResult = { outcome: "done" | "merged" | "pull_request" | "empty" | "verify_failed" | "check_stuck" | "lock_wait" | "conflicts" | "uncommitted" | "carried" | "migration_journal"; delivered: string | null; detail?: unknown };
+export type LandOnceResult = { outcome: "done" | "merged" | "pull_request" | "empty" | "verify_failed" | "check_stuck" | "lock_wait" | "conflicts" | "uncommitted" | "carried" | "migration_journal"; delivered: string | null; detail?: unknown; ciBranchPass?: boolean };
 
 
 /** Narrow on purpose: only the owner's "Merge without the check" uses skipChecks, for one landing. */
@@ -232,8 +232,10 @@ export type LandOptions = { skipChecks?: boolean; adopt?: { commit: string; tree
  * that one answer, so it is a normal wait, never a failure and never a merge-retry card.
  */
 export class SignoffPendingError extends ReviewError {
-  constructor() {
+  readonly decisionId?: string;
+  constructor(decisionId?: string) {
     super(409, "The owner's sign-off for this ticket is still open, so nothing was merged. Approve and merge on the ticket settles that sign-off and merges in one press.");
+    this.decisionId = decisionId;
   }
 }
 

@@ -143,6 +143,8 @@ describe("the collapsible Work panel", () => {
     localStorage.clear();
     vi.stubGlobal("fetch", stub({}));
     vi.stubGlobal("innerWidth", 1440);
+    // A tall screen (BOS-3845: a 724px-tall screen starts the Work panel folded, so the short-screen case is below).
+    vi.stubGlobal("innerHeight", 1200);
     const first = render(<Ticket id="t1" companies={[company]} />);
     const hide = await screen.findByRole("button", { name: "Hide" });
     expect(first.container.querySelector("#ticket-props-body")!.hasAttribute("hidden")).toBe(false);
@@ -165,8 +167,31 @@ describe("the collapsible Work panel", () => {
     await screen.findByRole("button", { name: "Show" });
     tablet.unmount();
     vi.stubGlobal("innerWidth", 1440);
+    vi.stubGlobal("innerHeight", 1200);
     render(<Ticket id="t1" companies={[company]} />);
     await screen.findByRole("button", { name: "Hide" });
+  });
+
+  it("stays expanded on an ordinary laptop screen, where there is room for the Work panel (BOS-3845)", async () => {
+    localStorage.clear();
+    vi.stubGlobal("fetch", stub({}));
+    vi.stubGlobal("innerWidth", 1440);
+    vi.stubGlobal("innerHeight", 900);
+    const { container } = render(<Ticket id="t1" companies={[company]} />);
+    await screen.findByRole("button", { name: "Hide" });
+    expect(container.querySelector("#ticket-props-body")!.hasAttribute("hidden")).toBe(false);
+  });
+
+  it("starts collapsed on a short screen, where an open panel would push the reply box below the fold (BOS-3845)", async () => {
+    localStorage.clear();
+    vi.stubGlobal("fetch", stub({ assignee: "Bungle" }));
+    vi.stubGlobal("innerWidth", 1667);
+    vi.stubGlobal("innerHeight", 724);
+    const { container } = render(<Ticket id="t1" companies={[company]} />);
+    await screen.findByRole("button", { name: "Show" });
+    expect(container.querySelector("#ticket-props-body")!.hasAttribute("hidden")).toBe(true);
+    // The folded heading still says the status and assignee, so a short laptop does not lose them.
+    expect(screen.getByText("· In review · Bungle")).toBeTruthy();
   });
 
   it("starts collapsed on a phone, with the status and assignee on the one-line heading (BOS-245)", async () => {

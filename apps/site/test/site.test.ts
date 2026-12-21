@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -7,10 +7,12 @@ import { checkSite, xmlProblem } from "../scripts/check.mjs";
 
 let tmp: string;
 let dist: string;
+const realSrc = path.join(__dirname, "..", "src");
 beforeAll(() => {
   tmp = mkdtempSync(path.join(tmpdir(), "site-test-"));
   dist = path.join(tmp, "dist");
-  build({ outDir: dist, siteUrl: "", portalUrl: "" });
+  // Builds the real src/ unchanged, so a ticket number left in a real guide or page fails the build.
+  build({ srcDir: realSrc, outDir: dist, siteUrl: "", portalUrl: "" });
 });
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
@@ -80,8 +82,13 @@ describe("build", () => {
     expect(hero).toContain('<script src="/promo.js" defer></script>');
     expect(hero).toContain('<button class="promo-play" type="button" aria-label="Play the silent loop"></button>');
     // "Watch the full video" is a real control on the site, not a link to GitHub, and it does not claim sound: the
-    // promo video has no audio track.
-    expect(hero).toContain('Watch the full video. <button class="promo-watch" type="button" aria-controls="promo">Play the full video (1 minute 3 seconds)</button>');
+    // promo video has no audio track. The length is measured from docs/promo/facts.json (BOS-3694), not typed by hand.
+    // The line beside it introduces the button without saying "the full video" a second time (BOS-4135).
+    expect(hero).toContain('Prefer the whole thing? <button class="promo-watch" type="button" aria-controls="promo">Play the full video (1 minute 4 seconds)</button>');
+    // The visible caption says "the full video" once (the button); it used to say it twice, as did the intro line.
+    const caption = hero.match(/<figcaption[^>]*promo-caption[^>]*>([\s\S]*?)<\/figcaption>/)?.[1] ?? "";
+    expect(caption.match(/full video/gi)?.length).toBe(1);
+    expect(hero).toContain('aria-label="The full Boss Man promo video, 1 minute 4 seconds long."');
     expect(hero).not.toMatch(/with sound/i);
     expect(hero).not.toMatch(/github\.com/);
     for (const f of ["img/promo-loop.mp4", "img/promo-full.mp4", "img/promo-poster.jpg", "promo.js"]) expect(existsSync(path.join(dist, f)), f).toBe(true);
@@ -179,7 +186,7 @@ describe("build", () => {
   it("adds canonical links and a sitemap only when SITE_URL is set", () => {
     expect(existsSync(path.join(dist, "sitemap.xml"))).toBe(false);
     const withUrl = path.join(tmp, "dist-url");
-    build({ outDir: withUrl, siteUrl: "https://example.test/", portalUrl: "" });
+    build({ srcDir: realSrc, outDir: withUrl, siteUrl: "https://example.test/", portalUrl: "" });
     expect(readFileSync(path.join(withUrl, "guides/install-boss-man.html"), "utf8")).toContain('<link rel="canonical" href="https://example.test/guides/install-boss-man">');
     const sitemap = readFileSync(path.join(withUrl, "sitemap.xml"), "utf8");
     expect(sitemap).toContain("<loc>https://example.test/guides/install-boss-man</loc>");
@@ -194,7 +201,7 @@ describe("build", () => {
     expect(read("index.html")).not.toContain("whats-new.xml");
     expect(read("whats-new.html")).not.toContain("Follow by feed");
     const withUrl = path.join(tmp, "dist-feed");
-    build({ outDir: withUrl, siteUrl: "https://example.test", portalUrl: "" });
+    build({ srcDir: realSrc, outDir: withUrl, siteUrl: "https://example.test", portalUrl: "" });
     const feed = readFileSync(path.join(withUrl, "whats-new.xml"), "utf8");
     const source = readFileSync(path.join(__dirname, "..", "..", "..", "CHANGELOG.md"), "utf8");
     const first = /^## (.+)$/m.exec(source)![1];
@@ -218,7 +225,7 @@ describe("build", () => {
     const days = Array.from({ length: 25 }, (_, i) => `## ${25 - i} October 2026\n\n**In image 0.1.0-beta.1**\n\n- Change ${i}\n`).join("\n");
     writeFileSync(f, `# Title\n\n${days}`);
     const out = path.join(tmp, "dist-long");
-    build({ outDir: out, siteUrl: "https://example.test", portalUrl: "", changelogFile: f });
+    build({ srcDir: realSrc, outDir: out, siteUrl: "https://example.test", portalUrl: "", changelogFile: f });
     const feed = readFileSync(path.join(out, "whats-new.xml"), "utf8");
     expect(feed.match(/<entry>/g)).toHaveLength(20);
     expect(feed).toContain("<updated>2026-10-25T00:00:00Z</updated>\n  <entry>");
@@ -227,7 +234,7 @@ describe("build", () => {
 
   it("the site check fails when the feed is missing or not well-formed", () => {
     const withUrl = path.join(tmp, "dist-feed-check");
-    build({ outDir: withUrl, siteUrl: "https://example.test", portalUrl: "" });
+    build({ srcDir: realSrc, outDir: withUrl, siteUrl: "https://example.test", portalUrl: "" });
     const file = path.join(withUrl, "whats-new.xml");
     const good = readFileSync(file, "utf8");
     writeFileSync(file, good.replace("</feed>", ""));
@@ -265,6 +272,51 @@ describe("build", () => {
     // The built page's <title> and <h1> show no quote marks, whichever page used quoted front matter.
     expect(read("boss-man-vs-paperclip.html")).not.toMatch(/<title>[^<]*&quot;|<h1>[^<]*&quot;/);
     expect(read("guides/what-agents-cost.html")).not.toMatch(/<title>[^<]*&quot;|<h1>[^<]*&quot;/);
+  });
+  it("fails the build for a ticket number in a guide or a page, naming the file and the number (BOS-3793)", () => {
+    const src = path.join(tmp, "ticket-src");
+    const out = path.join(tmp, "ticket-out");
+    cpSync(realSrc, src, { recursive: true });
+    const guide = (body: string) =>
+      writeFileSync(path.join(src, "guides", "add-ons.md"), `---\ntitle: Add-ons\ndescription: Add-ons\ngroup: Start here\norder: 1\nlead: Add-ons.\npath: /guides/add-ons\n---\n${body}\n`);
+
+    guide("The release files are being worked on (BOS-2913).");
+    expect(() => build({ srcDir: src, outDir: out, siteUrl: "", portalUrl: "" })).toThrow(/add-ons\.md: "BOS-2913" looks like a ticket number/);
+
+    // The include a guide pulls in is checked too.
+    writeFileSync(path.join(src, "guides", "_shared", "block.md"), "See BOS-12 for the fix.\n");
+    guide("{{> block}}");
+    expect(() => build({ srcDir: src, outDir: dist, siteUrl: "", portalUrl: "" })).toThrow(/["\u201c]BOS-12["\u201d] looks like a ticket number/);
+
+    // A page's body is checked, but an HTML comment in it is not.
+    guide("Plain words only.");
+    writeFileSync(path.join(src, "pages", "owned.html"), "---\ntitle: A\ndescription: A\npath: /a\n---\n<p>See BOS-7.</p>\n");
+    expect(() => build({ srcDir: src, outDir: out, siteUrl: "", portalUrl: "" })).toThrow(/owned\.html: "BOS-7" looks like a ticket number/);
+    writeFileSync(path.join(src, "pages", "owned.html"), "---\ntitle: A\ndescription: A\npath: /a\n---\n<!-- approved on BOS-1080 -->\n<p>Plain words.</p>\n");
+    expect(() => build({ srcDir: src, outDir: out, siteUrl: "", portalUrl: "" })).not.toThrow();
+
+    // The real site's CSS carries ticket numbers in its comments and is never checked.
+    expect(readFileSync(path.join(__dirname, "..", "src", "styles.css"), "utf8")).toMatch(/BOS-\d+/);
+    expect(() => build({ srcDir: realSrc, outDir: dist, siteUrl: "", portalUrl: "" })).not.toThrow();
+    rmSync(src, { recursive: true, force: true });
+  });
+
+  it("matches the ticket-number check against a number added to a real guide (BOS-3793)", () => {
+    const src = path.join(tmp, "ticket-real");
+    const out = path.join(tmp, "ticket-real-out");
+    cpSync(realSrc, src, { recursive: true });
+    const file = path.join(src, "guides", "how-boss-man-works.md");
+    const original = readFileSync(file, "utf8").replace(/^(---\n[\s\S]*?\n---\n)/, "$1\nFixed in BOS-4242.\n\n");
+    writeFileSync(file, original);
+    expect(() => build({ srcDir: src, outDir: out, siteUrl: "", portalUrl: "" })).toThrow(/how-boss-man-works\.md: "BOS-4242" looks like a ticket number/);
+    rmSync(src, { recursive: true, force: true });
+  });
+
+  it("has no allowed list: a ticket number is refused on the What's new page and in a guide alike", () => {
+    expect(() => parseChangelog("## 1 December 2026\n**In image 0.1.0**\n- A change (BOS-1658).\n")).toThrow(/"BOS-1658" looks like a ticket number/);
+    expect(() => parsePage("---\ntitle: A\ndescription: A\npath: /a\n---\n<p>BOS-7</p>\n", "a.html")).toThrow(/a\.html: "BOS-7" looks like a ticket number/);
+    expect(() => parsePage("---\ntitle: A\ndescription: A\npath: /a\n---\n<p>Fixed in bos-7.</p>\n", "a.html")).toThrow(/"bos-7" looks like a ticket number/);
+    expect(() => parsePage("---\ntitle: A\ndescription: A\npath: /a\n---\n<p>Version BOSS-7 and BOS7 are not ticket numbers.</p>\n", "a.html")).not.toThrow();
   });
 });
 
@@ -304,6 +356,49 @@ describe("About page", () => {
     }
     expect(read("about.html")).toContain('<a href="/about" aria-current="page">About</a>');
     expect(read("index.html")).not.toContain('href="/about" aria-current');
+  });
+});
+
+describe("Known issues page", () => {
+  it("publishes the public known-issues list at /known-issues with its checked date and every re-checked entry", () => {
+    const html = read("known-issues.html");
+    expect(html).toContain("<h1>Known issues</h1>");
+    const source = readFileSync(path.join(__dirname, "..", "src", "guides", "known-issues.md"), "utf8");
+    const m = /^checked: (\d{4})-(\d{2})-(\d{2})$/m.exec(source);
+    expect(m, "known-issues.md must hold checked: YYYY-MM-DD").not.toBeNull();
+    const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    expect(html).toContain(`Checked against Boss Man's code on ${Number(m![3])} ${months[Number(m![2]) - 1]} ${m![1]}.`);
+    expect(html).toContain('id="only-one-person-can-log-in"');
+    expect(html).toContain('id="the-server-and-the-database-have-no-memory-limit-unless-you-set-one"');
+    expect(html).toContain('id="build-from-source-installs-runner-changes-wait-for-a-runner-update"');
+    expect(html).toContain('id="agents-cannot-reach-other-machines-on-your-home-network-until-you-open-them"');
+    // Entries dropped as fixed or unconfirmed stay off the public page.
+    expect(html).not.toMatch(/no stop-all|not the tip of main/i);
+    expect(html).not.toMatch(/\bBOS-\d+/i);
+  });
+
+  it("is linked from the footer of every page, the install guide and the guides index", () => {
+    for (const f of htmlFiles()) {
+      const html = read(f);
+      const footer = html.slice(html.indexOf('<nav aria-label="Footer">'));
+      expect(footer, f).toContain('<a href="/known-issues">Known issues</a>');
+    }
+    expect(read("guides/install-boss-man.html")).toContain('href="/known-issues"');
+    expect(read("guides/install-boss-man.html")).toContain("Known problems in the beta");
+    expect(read("guides/index.html")).toContain('href="/known-issues"');
+  });
+
+  it("refuses a checked date that is not a real YYYY-MM-DD date", () => {
+    const src = path.join(tmp, "checked-src");
+    const out = path.join(tmp, "checked-out");
+    cpSync(realSrc, src, { recursive: true });
+    const file = path.join(src, "guides", "known-issues.md");
+    const original = readFileSync(file, "utf8");
+    writeFileSync(file, original.replace(/^checked: .+$/m, "checked: 2026-02-30"));
+    expect(() => build({ srcDir: src, outDir: out, siteUrl: "", portalUrl: "" })).toThrow(/checked must be a real date/);
+    writeFileSync(file, original.replace(/^checked:.*\n/m, ""));
+    expect(() => build({ srcDir: src, outDir: out, siteUrl: "", portalUrl: "" })).not.toThrow();
+    rmSync(src, { recursive: true, force: true });
   });
 });
 
@@ -397,7 +492,7 @@ describe("What's new page", () => {
   it("shows each label as a badge, links an in-image badge to its GitHub release, and keeps the note beside the not-yet badge", () => {
     // A fixed changelog, so a real release relabelling an entry can never fail this: both badge kinds are always here.
     const fixture = "# What's new\n\n## 16 November 2026\n\n**Not in an image yet:** comes with the next weekly image (Tuesdays).\n\n- A change.\n\n## 2 November 2026\n\n**In image 0.1.0-beta.3**\n\n- An older change.\n";
-    const { content: html } = whatsNewPage(parseChangelog(fixture), { vars: { repo: "https://github.com/Leonfinn/Boss_Man" }, feed: false });
+    const { content: html } = whatsNewPage(parseChangelog(fixture), { vars: { repo: "https://github.com/Leonfinn/Boss_Man" }, feed: false, releasedVersions: ["0.1.0-beta.3"] });
     expect(html).toContain('<a class="wn-badge in" href="https://github.com/Leonfinn/Boss_Man/releases/tag/v0.1.0-beta.3">');
     expect(html).toContain("In image 0.1.0-beta.3");
     expect(html).toContain('<span class="wn-badge not">');
@@ -407,6 +502,46 @@ describe("What's new page", () => {
     const rows = (html.match(/class="wn-badge-row/g) ?? []).length;
     const labels = (html.match(/In image 0\.1\.0-beta/g) ?? []).length + (html.match(/Not in an image yet<\/span>/g) ?? []).length;
     expect(rows).toBe(labels);
+  });
+
+  it("links an In image badge only to a release that exists; until then it says Not in a release yet with no link", () => {
+    const fixture = "# What's new\n\n## 11 December 2026\n\n**In image 0.1.0-beta.6**\n\n- A newer change.\n\n## 8 December 2026\n\n**In image 0.1.0-beta.5**\n\n- An older change.\n";
+    const repo = "https://github.com/Leonfinn/Boss_Man";
+    const published = whatsNewPage(parseChangelog(fixture), { vars: { repo }, feed: false, releasedVersions: ["v0.1.0-beta.5"] }).content;
+    expect(published).toContain('<a class="wn-badge in" href="https://github.com/Leonfinn/Boss_Man/releases/tag/v0.1.0-beta.5">');
+    expect(published).toContain("In image 0.1.0-beta.5</a>");
+    expect(published).toContain("Not in a release yet</span>");
+    expect(published).not.toContain("In image 0.1.0-beta.6");
+    expect(published).not.toContain("releases/tag/v0.1.0-beta.6");
+
+    // Once the release exists, the same label becomes the link.
+    const released = whatsNewPage(parseChangelog(fixture), { vars: { repo }, feed: false, releasedVersions: ["0.1.0-beta.5", "0.1.0-beta.6"] }).content;
+    expect(released).toContain('<a class="wn-badge in" href="https://github.com/Leonfinn/Boss_Man/releases/tag/v0.1.0-beta.6">');
+    expect(released).toContain("In image 0.1.0-beta.6</a>");
+    expect(released).not.toContain("Not in a release yet");
+
+    // With no release list (an offline build), it fails closed: no release link is guessed.
+    const unknown = whatsNewPage(parseChangelog(fixture), { vars: { repo }, feed: false }).content;
+    expect(unknown).not.toContain("releases/tag/");
+    expect(unknown.match(/Not in a release yet<\/span>/g)).toHaveLength(2);
+  });
+
+  it("builds the badge state from the RELEASED_VERSIONS list and never links a release it does not name", () => {
+    const f = path.join(tmp, "CHANGELOG-releases.md");
+    writeFileSync(f, "# What's new\n\n## 11 December 2026\n\n**In image 0.1.0-beta.6**\n\n- A newer change.\n\n## 8 December 2026\n\n**In image 0.1.0-beta.5**\n\n- An older change.\n");
+    const missing = path.join(tmp, "dist-release-missing");
+    build({ srcDir: realSrc, outDir: missing, siteUrl: "https://example.test", portalUrl: "", changelogFile: f, releasedVersions: ["0.1.0-beta.5"] });
+    const missingPage = readFileSync(path.join(missing, "whats-new.html"), "utf8");
+    expect(missingPage).toContain("Not in a release yet</span>");
+    expect(missingPage).not.toContain("releases/tag/v0.1.0-beta.6");
+    expect(readFileSync(path.join(missing, "whats-new.xml"), "utf8")).toContain("Not in a release yet");
+    expect(readFileSync(path.join(missing, "whats-new.xml"), "utf8")).not.toContain("In image 0.1.0-beta.6");
+
+    const present = path.join(tmp, "dist-release-present");
+    build({ srcDir: realSrc, outDir: present, siteUrl: "https://example.test", portalUrl: "", changelogFile: f, releasedVersions: "0.1.0-beta.5,0.1.0-beta.6" });
+    const presentPage = readFileSync(path.join(present, "whats-new.html"), "utf8");
+    expect(presentPage).toContain("releases/tag/v0.1.0-beta.6");
+    expect(presentPage).not.toContain("Not in a release yet");
   });
 
   it("renders the repo's real changelog with exactly one badge per entry, whatever the releases have labelled", () => {
@@ -467,7 +602,7 @@ describe("roadmap portal link", () => {
 
   it("shows in the menu, the footer and the home page, in the same tab, once an address is set", () => {
     const out = path.join(tmp, "dist-portal");
-    build({ outDir: out, siteUrl: "", portalUrl: "https://roadmap.example.com/p/abc" });
+    build({ srcDir: realSrc, outDir: out, siteUrl: "", portalUrl: "https://roadmap.example.com/p/abc" });
     const html = readFileSync(path.join(out, "index.html"), "utf8");
     expect(html.match(/href="https:\/\/roadmap\.example\.com\/p\/abc"/g)?.length).toBe(3); // menu, home box, footer
     expect(html).toContain("Open the Boss Man roadmap");
@@ -563,7 +698,7 @@ describe("check", () => {
     expect(blocked).toContain("robots.txt blocks the whole site (Disallow: /)");
     expect(missing).toContain("robots.txt is missing");
     const withUrl = path.join(tmp, "dist-robots");
-    build({ outDir: withUrl, siteUrl: "https://example.test", portalUrl: "" });
+    build({ srcDir: realSrc, outDir: withUrl, siteUrl: "https://example.test", portalUrl: "" });
     writeFileSync(path.join(withUrl, "robots.txt"), "User-agent: *\nAllow: /\n");
     expect(checkSite(withUrl, { siteUrl: "https://example.test" })).toContain("robots.txt does not point to sitemap.xml");
   });
@@ -623,7 +758,7 @@ describe("Umami page statistics", () => {
   let tracked: string;
   beforeAll(() => {
     tracked = path.join(tmp, "dist-umami");
-    build({ outDir: tracked, siteUrl: "https://example.test", portalUrl: "https://roadmap.example.com/p/abc", umamiScriptUrl: scriptUrl, umamiWebsiteId: websiteId });
+    build({ srcDir: realSrc, outDir: tracked, siteUrl: "https://example.test", portalUrl: "https://roadmap.example.com/p/abc", umamiScriptUrl: scriptUrl, umamiWebsiteId: websiteId });
   });
   const umami = { scriptUrl, origin: "https://stats.example.com", websiteId };
 

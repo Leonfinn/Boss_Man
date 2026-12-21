@@ -297,6 +297,11 @@ step() {
   local name=$1 began=$SECONDS rc=0 took budget; shift; "$@" || rc=$?
   took=$((SECONDS - began))
   echo "check-all: step $name took ${took}s (exit $rc, at $(date -u +%H:%M:%S) UTC)"
+  # BOS-4461: existing check workers built before the check-clock fix only match (PASS|FAIL|SKIP) {1,2}\S, not
+  # "check-all: step ... took Ns". Printing one space ("PASS check-all:<name>") restarts their per-step clock
+  # immediately without a worker redeploy, while createStageTracker (which requires two spaces "PASS  ") and
+  # checkLogFacts (FAIL only) ignore it.
+  if [ "$rc" -eq 0 ]; then echo "PASS check-all:$name"; fi
   budget=$(step_budget "$name")
   if [ "$budget" -gt 0 ] 2>/dev/null; then
     if [ "$took" -gt "$budget" ]; then echo "check-all: budget $name ${budget}s: over by $((took - budget))s (a note, not a failure)"
@@ -314,6 +319,7 @@ step guard:screen-inventory scripts/check-guards.sh screen-inventory
 step guard:update-waits scripts/check-guards.sh update-waits
 step guard:served-account scripts/check-guards.sh served-account
 step guard:test-clock scripts/check-guards.sh test-clock
+step guard:live-signal scripts/check-guards.sh live-signal
 # Memory-safe on a shared runner: one package at a time, at most 4 PGlite workers, and a capped heap for tsc only.
 # Callers can override any of these. The 4 is only a ceiling: apps/server/vitest.config.ts also takes the smaller of
 # this slot's CPU and free-memory share (scripts/check-threads.mjs, split across the check slots) and backs off by the
@@ -321,6 +327,9 @@ step guard:test-clock scripts/check-guards.sh test-clock
 # Was 2 until BOS-1924: measured on 19 Nov with all 3 slots busy, the server tests took 1049-1072 s at 2 workers and
 # 520-707 s at 4, and the check peaked at 4.1 GB (2.5-2.8 GB at 2) of its 6.9 GB ceiling.
 export BOSSMAN_TEST_MAX_WORKERS="${BOSSMAN_TEST_MAX_WORKERS:-4}"
+# BOS-3923: server test files that apps/server/test/process-sharing.ts calls safe share a process (less start-up CPU per file).
+# BOSSMAN_TEST_SHARE_PROCESS=0 in the caller's environment gives every file its own process again, as before.
+export BOSSMAN_TEST_SHARE_PROCESS="${BOSSMAN_TEST_SHARE_PROCESS:-1}"
 # /tmp fills with the tests' own scratch (BOS-568), and a check that starts on a full one fails oddly. Say so up front,
 # in the kept log, instead: 64 MB written and read back once per check. A probe that can't finish in 20 s is left as is.
 if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ] && [ -z "${BOSSMAN_SKIP_TMP_PROBE:-}" ]; then

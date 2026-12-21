@@ -47,6 +47,8 @@ const WAKE_TABLE = {
   "line holder sent back": "waiting",
   // Line holder stuck (R40, BOS-1685): a main fix has held the merge line over 2 hours; the CEO picks quarantine or revert, once per fix.
   "line holder stuck": "waiting",
+  // BOS-3569: main is red and Boss Man picked a ticket as its fix (its checks now go first); the CEO hears which and why, once per ticket.
+  "fix first picked": "waiting",
   // The start brake has no limit and the merge line has grown for an hour (R47): the CEO hears once per stretch. Never dropped.
   "merge start brake off": "waiting",
   // Nothing can start (BOS-1662): free slots and idle agents, but every open ticket waits on another. The CEO must hear it.
@@ -130,6 +132,8 @@ const WAKE_TABLE = {
   // Started by agents.
   nudge: "agent",
   chased: "agent",
+  // Boss Man's own wake for a merged ticket's live after-merge checks (BOS-1021): it ran in this class before BOS-4355 named it.
+  "after merge": "agent",
   feedback: "agent",
   "skill decided": "agent",
   "wiki upkeep": "agent",
@@ -229,6 +233,7 @@ const CEO_TREATMENT = {
   "idle check slot": "immediate",
   "line holder sent back": "immediate",
   "line holder stuck": "immediate",
+  "fix first picked": "immediate",
   "merge start brake off": "immediate",
   "nothing startable": "immediate",
   "ticket moved off plan": "immediate",
@@ -239,6 +244,7 @@ const CEO_TREATMENT = {
   // A note from a colleague or a state change: one window's delay is harmless.
   nudge: "batched",
   chased: "batched",
+  "after merge": "immediate",
   feedback: "batched",
   "skill decided": "batched",
   engagement: "batched",

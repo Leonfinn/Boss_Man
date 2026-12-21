@@ -9,7 +9,7 @@ const parse = (text: string) => parseYaml(text, { merge: true, logLevel: "error"
 
 // BOS-395: a container with no memory limit can take the whole host (BOS-392). Keep the limits in compose.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
-type Service = { cpu_shares?: number; mem_limit?: string | number; oom_score_adj?: number; profiles?: string[]; command?: string[] };
+type Service = { cpu_shares?: number; mem_limit?: string | number; memswap_limit?: string | number; oom_score_adj?: number; profiles?: string[]; command?: string[] };
 const services = (file: string): Record<string, Service> => parse(readFileSync(path.join(root, file), "utf8")).services;
 // Build-only or parked services that never run a process of their own.
 const NOT_RUN = new Set(["netguard"]);
@@ -101,6 +101,25 @@ describe("compose memory limits", () => {
       const m = /^(\d+)s$/.exec(String(s!.stop_grace_period));
       expect(m, `${n} stop_grace_period`).not.toBeNull();
       expect(Number(m![1]), n).toBeGreaterThanOrEqual(60);
+    }
+  });
+
+  // BOS-4038: staging sits beside production on one host. Its server and database get a default limit and are not protected
+  // ahead of production's runners; the launcher counts the limits in the host's total (BOS-4032).
+  it("staging's server and database have a default limit and a kill preference between the runners and production's server", () => {
+    const stg = services("deploy/staging.yml");
+    const main = services("docker-compose.yml");
+    const runner = parse(readFileSync(path.join(root, "docker-compose.yml"), "utf8"))["x-runner"];
+    expect(String(stg.server!.mem_limit)).toBe("${BOSSMAN_SERVER_MEMORY:-3g}");
+    expect(String(stg.db!.mem_limit)).toBe("${BOSSMAN_DB_MEMORY:-1g}");
+    // No swap on top of the limit (the docs promise a restart, not a slowdown): memswap_limit follows mem_limit, as the runners' does.
+    expect(String(stg.server!.memswap_limit)).toBe("${BOSSMAN_SERVER_MEMORY:-3g}");
+    expect(String(stg.db!.memswap_limit)).toBe("${BOSSMAN_DB_MEMORY:-1g}");
+    for (const [n, s] of [["server", stg.server], ["db", stg.db]] as const) {
+      expect(s!.oom_score_adj, n).toBeGreaterThan(0);
+      // Killed after the runners (the launcher remakes those) but long before production's protected server and database.
+      expect(s!.oom_score_adj, n).toBeLessThan(runner.oom_score_adj);
+      expect(s!.oom_score_adj, n).toBeGreaterThan(main[n]!.oom_score_adj!);
     }
   });
 

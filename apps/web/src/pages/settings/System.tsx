@@ -8,7 +8,7 @@ import { setHold, useHold } from "../../hold";
 import { MoreAbout } from "../../components/MoreAbout";
 import { Loader } from "../../components/Loader";
 import { Breakdown } from "../../components/Breakdown";
-import type { Breakdown as BreakdownData } from "@boss-man/shared";
+import { CHECK_PEAK_GB, type Breakdown as BreakdownData } from "@boss-man/shared";
 import { LoadError } from "../../components/LoadError";
 import { NumberField } from "../../components/NumberField";
 import { when } from "../Runs";
@@ -88,15 +88,57 @@ type ServerHealthView = {
   /** BOS-3455: the used space as parts that add up to it, with "Not itemised" as the rest. Absent from an older server. */
   breakdown?: DiskBreakdownView | null;
   /** BOS-3455: the database's biggest tables today. */
-  biggestTables?: { name: string; bytes: number }[];
+  biggestTables?: { name: string; bytes: number; weekAgoBytes?: number | null }[];
   limits: { statementTimeouts: number; poolFull: number };
+  /** BOS-4241: last 24 hours' GitHub writes per kind and token from the hourly write limiter. */
+  githubWrites?: GithubWriteHealthView;
   slowQueries: { seconds: number; query: string }[];
+  /** BOS-4319: active GitHub rate-limit waits (repositories Boss Man is waiting on and until when). Absent from an older server. */
+  githubRateLimits?: { repo: string; until: string; tokenName?: string; status?: number }[];
   warnings: string[];
+};
+export type GithubWriteHealthView = {
+  windowHours: 24;
+  defaultCap: number;
+  total: number;
+  queued: number;
+  nextSlotAt: string | null;
+  byToken: Array<{
+    token: "GIT_CI_TOKEN" | "GIT_TOKEN";
+    total: number;
+    lastHour: number;
+    cap: number;
+    queued: number;
+    nextSlotAt: string | null;
+    counts: { push: number; branch_delete: number; rerun: number; cancel: number };
+  }>;
 };
 type DiskBreakdownView = BreakdownData;
 const healthGb = (b: number | null) => (b === null ? "not available" : b < 1024 ** 3 ? `${(b / 1024 ** 2).toFixed(0)} MB` : `${(b / 1024 ** 3).toFixed(1)} GB`);
 const healthChange = (diff: number) => `${diff < 0 ? "−" : "+"}${healthGb(Math.abs(diff))}`;
+const formatUtcUntil = (iso: string) => {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC` : iso;
+};
 const DAY_MS = 86_400_000;
+
+/** BOS-4319: shows when Boss Man is waiting on a GitHub rate-limit refusal, naming each repository and until when. */
+export function GithubRateLimitLine({ limits }: { limits: ServerHealthView["githubRateLimits"] }) {
+  const rows = limits ?? [];
+  if (!rows.length) return null;
+  return (
+    <li data-testid="health-github-rate-limit" style={{ overflowWrap: "anywhere" }}>
+      <strong>Waiting on GitHub:</strong>{" "}
+      {rows.map((r, i) => (
+        <span key={`${r.repo}:${r.until}`}>
+          {i > 0 ? "; " : ""}
+          rate-limited on {r.repo}, waiting until {formatUtcUntil(r.until)}
+        </span>
+      ))}
+      . Calls to {rows.length === 1 ? "that repository" : "those repositories"} with either token wait until then.
+    </li>
+  );
+}
 
 /** BOS-2487: one row per recorded day with the change from the day before; a day that grew over 10% is marked. */
 export function DbHistory({ history }: { history: { day: string; bytes: number }[] | undefined }) {
@@ -246,12 +288,71 @@ export function tableWords(name: string): string {
 }
 
 /** BOS-3455: the database's biggest tables, so a growing database says what grew. BOS-3981: in the owner's words, not the table names. */
-export function BiggestTables({ tables }: { tables: { name: string; bytes: number }[] | undefined }) {
+export function BiggestTables({ tables }: { tables: { name: string; bytes: number; weekAgoBytes?: number | null }[] | undefined }) {
   if (!tables?.length) return null;
+  // BOS-3476: each part shows its change in 7 days when a week-old reading names it; no reading, no change shown (never a guessed zero).
+  const change = (t: { bytes: number; weekAgoBytes?: number | null }) => (typeof t.weekAgoBytes === "number" ? ` (${healthChange(t.bytes - t.weekAgoBytes)} in 7 days)` : "");
   return (
     <p className="muted" style={{ margin: "4px 0", fontSize: 13 }} data-testid="health-tables">
-      Biggest parts of the database now: {tables.map((t) => `${tableWords(t.name)} ${healthGb(t.bytes)}`).join(", ")}.
+      Biggest parts of the database now: {tables.map((t) => `${tableWords(t.name)} ${healthGb(t.bytes)}${change(t)}`).join(", ")}.
     </p>
+  );
+}
+
+/** BOS-4241: last 24 hours' GitHub writes per kind and token, plus any writes waiting for the hourly budget. */
+export function GithubWritesLine({ writes }: { writes: GithubWriteHealthView | undefined }) {
+  if (!writes) return null;
+  const KINDS: Array<{ key: "push" | "branch_delete" | "rerun" | "cancel"; label: string }> = [
+    { key: "push", label: "Pushes" },
+    { key: "branch_delete", label: "Deletes" },
+    { key: "rerun", label: "Re-runs" },
+    { key: "cancel", label: "Cancels" },
+  ];
+  const hhmm = (iso: string) => new Date(iso).toISOString().slice(11, 16);
+  return (
+    <li data-testid="health-github-writes" style={{ minWidth: 0 }}>
+      GitHub writes (last 24 hours):{" "}
+      {writes.total === 0 && writes.queued === 0 ? (
+        <span className="muted">none yet (default cap {writes.defaultCap}/hour per token).</span>
+      ) : (
+        <>
+          <strong>{writes.total}</strong> in all
+          {writes.queued > 0 && writes.nextSlotAt ? (
+            <span className="muted" data-testid="health-github-writes-queued">
+              {" "}· {writes.queued} waiting for GitHub budget, next slot at {hhmm(writes.nextSlotAt)} UTC
+            </span>
+          ) : null}
+          <div style={{ display: "grid", gap: 6, marginTop: 6 }}>
+            {writes.byToken.map((row) => (
+              <div
+                key={row.token}
+                data-testid={`health-github-writes-${row.token}`}
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: "4px 12px",
+                  alignItems: "baseline",
+                  padding: "6px 10px",
+                  border: "1px solid var(--line)",
+                  borderRadius: 6,
+                  fontSize: 13,
+                  minWidth: 0,
+                }}
+              >
+                <span className="mono" style={{ fontWeight: 600 }}>{row.token}</span>
+                <span>{row.total} in 24 h ({row.lastHour}/{row.cap} this hour)</span>
+                <span className="muted">{KINDS.map((k) => `${k.label}: ${row.counts[k.key]}`).join(" · ")}</span>
+                {row.queued > 0 && row.nextSlotAt ? (
+                  <span className="muted">
+                    {row.queued} queued, next slot at {hhmm(row.nextSlotAt)} UTC
+                  </span>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+    </li>
   );
 }
 
@@ -271,6 +372,7 @@ export function ServerHealth() {
             <p key={w} className="error" role="alert">{w}</p>
           ))}
           <ul style={{ fontSize: 14, margin: 0, paddingLeft: 18, minWidth: 0 }}>
+            <GithubRateLimitLine limits={v.githubRateLimits} />
             <li data-testid="health-disk">Data disk: {v.disk ? `${healthGb(v.disk.freeBytes)} free of ${healthGb(v.disk.totalBytes)} (${v.disk.freePercent.toFixed(0)}% free)` : "not available"}<DiskHistory history={v.diskHistory} trend={v.diskTrend} /></li>
             <DiskBreakdown breakdown={v.breakdown} />
             <DockerLine docker={v.docker} />
@@ -281,6 +383,7 @@ export function ServerHealth() {
               <DbHistory history={v.history} />
             </li>
             <li data-testid="health-limits">Last 24 hours (since the server started, if less): {v.limits.statementTimeouts} queries cut off for running too long, {v.limits.poolFull} times the connection pool was full.</li>
+            <GithubWritesLine writes={v.githubWrites} />
             <li data-testid="health-slow">
               {v.slowQueries?.length ? "Running over 60 seconds now:" : "No query is running over 60 seconds."}
               {(v.slowQueries ?? []).map((q, i) => (
@@ -1012,7 +1115,7 @@ export function RunLimits({ updatesHref }: { updatesHref?: string } = {}) {
         </p>
       ) : null}
       <p className="muted" style={{ fontSize: 14 }}>
-        Each agent always does one piece of work at a time (it has one working folder), plus one chat with you. Your chats are never held by these limits. A company's runner is given memory to match: 2 GB, plus 1 GB for each agent it can run at once (one company's number plus the background number), plus 3 GB for each check; a change reaches each runner the next time it restarts.
+        Each agent always does one piece of work at a time (it has one working folder), plus one chat with you. Your chats are never held by these limits. A company's runner is given memory to match: 2 GB, plus 1 GB for each agent it can run at once (one company's number plus the background number), plus {CHECK_PEAK_GB} GB for each check; a change reaches each runner the next time it restarts.
       </p>
       <div>
         <SaveButton
@@ -1132,7 +1235,7 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
   );
 }
 
-type CheckQueueView = { slots: number; effectiveSlots?: number; runnerSlotsReported?: number | null; maxSlots: number; defaultSlots: number; runnersTooOld: string[]; train?: boolean; runnersTooOldForTrain?: string[]; applying?: boolean; runner?: { slots: number; memoryBytes: number; perCheckBytes?: number; reason: string | null; pending: number; applying: boolean; runnerCount?: number; memoryLine?: string | null } | null; workers?: CheckWorkerView[]; runnerPolicy?: SlotPolicy; laneAgeMinutes?: number; defaultLaneAgeMinutes?: number };
+type CheckQueueView = { slots: number; effectiveSlots?: number; runnerSlotsReported?: number | null; maxSlots: number; defaultSlots: number; runnersTooOld: string[]; train?: boolean; runnersTooOldForTrain?: string[]; applying?: boolean; runner?: { slots: number; memoryBytes: number; perCheckBytes?: number; reason: string | null; pending: number; applying: boolean; runnerCount?: number; shared?: boolean; memoryLine?: string | null } | null; workers?: CheckWorkerView[]; runnerPolicy?: SlotPolicy; laneAgeMinutes?: number; defaultLaneAgeMinutes?: number };
 /** BOS-1803: the server's MAX_BACKGROUND_LANE_AGE_MINUTES (a day); the server refuses anything above it. */
 const MAX_LANE_AGE_MINUTES = 1440;
 
@@ -1266,7 +1369,9 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
         )}
         {d.runner && (
           <p style={{ fontSize: 14 }} data-testid="check-runner-limit">
-            Limit in force on the runners: <strong>{d.runner.slots} at once</strong> ({Math.round((d.runner.memoryBytes / 1024 ** 3) * 10) / 10} GB memory limit for the whole runner, shared by its agents and every check).
+            Limit in force on the runners: <strong>{d.runner.slots} at once</strong>
+            {/* BOS-4032: a launcher that shares the machine gives each company its own size, listed in the memory line below. */}
+            {d.runner.shared ? <> (each company's runner has its own memory limit, shared by its agents and every check).</> : <> ({Math.round((d.runner.memoryBytes / 1024 ** 3) * 10) / 10} GB memory limit for the whole runner, shared by its agents and every check).</>}
             {/* BOS-1498: what the runner is given and why, from Agents at once and Checks at once. */}
             {d.runner.memoryLine ? <> Runner memory: <span data-testid="runner-memory-line">{d.runner.memoryLine}</span></> : null} That runner limit is a cap, not memory set aside: a runner only uses what its agents and checks need, and the machine's own free memory is never reserved.
             {d.runner.perCheckBytes ? <> Separately, Boss Man's own check script stops a single check with a clear message if it uses more than {Math.round((d.runner.perCheckBytes / 1024 ** 3) * 10) / 10} GB, so one runaway check cannot starve the others. A check command you choose for your own project is not stopped at that figure: it can use memory until the runner's whole limit is reached. Keep <strong>Checks at once</strong> low enough for the checks your project runs; on a check worker, <strong>Memory limit per check</strong> sets the most memory one check may use on that machine.</> : null}
@@ -1274,7 +1379,7 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
             {d.runner.applying || d.runner.pending > 0 ? <> <span className="tag">Applying</span> {d.runner.pending} runner{d.runner.pending === 1 ? "" : "s"} still on the old limit. Each is restarted when its company has no run going, and agents are woken afterwards.</> : null}
           </p>
         )}
-        {d.runner && (d.runner.runnerCount ?? 0) > 1 && (
+        {d.runner && !d.runner.shared && (d.runner.runnerCount ?? 0) > 1 && (
           <p className="muted" style={{ fontSize: 14 }} data-testid="check-runner-shared-host">
             This machine runs {d.runner.runnerCount} runners (one per company). Each is sized from the machine's whole memory, not a share of it, so together they can be promised more than the machine has. If several companies run checks at once, keep the number low.
           </p>
@@ -1357,7 +1462,7 @@ export function WaitForCiSetting() {
         <span>
           <strong>Wait for GitHub CI before merging</strong> <span className="tag">GitHub only</span>{" "}
           <span className="muted">
-            Before each merge Boss Man pushes the exact merged result to a bossman-ci/ branch on GitHub and merges only once GitHub CI passes on it, while its own check runs at the same time. A CI failure goes back to the agent with the failing jobs and tests. Each merge uses GitHub Actions minutes, which a private repo pays for. Projects on other git hosts, or whose CI doesn't run on bossman-ci/ branches, merge on Boss Man's own check as before.
+            Before each merge Boss Man pushes the exact merged result to a bossman-ci/ branch on GitHub and merges only once GitHub CI passes on it, while its own check runs at the same time. A CI failure goes back to the agent with the failing jobs and tests. Each merge uses GitHub Actions minutes, which a private repo pays for. Projects on other git hosts, or whose CI doesn't run on bossman-ci/ branches, merge on Boss Man's own check as before. This applies to projects whose "GitHub CI" setting (on the Projects page) is "Every merge"; a project set to "Before a release only" or "Off" never sends anything to GitHub.
           </span>
         </span>
       </label>

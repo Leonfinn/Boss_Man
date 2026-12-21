@@ -3,8 +3,28 @@
 # listener. Nothing here touches docker or the network. Run: scripts/host-deployer.test.sh
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-T="$(mktemp -d)"; trap 'kill "${hook_pid:-0}" 2>/dev/null || true; rm -rf "$T"' EXIT
-fail() { echo "FAIL: $*"; [[ -z ${DEBUG:-} ]] || { cat "${DL:-/dev/null}" "$D/deployer.log"; }; exit 1; }
+T="$(mktemp -d)"
+# BOS-3987: a command that fails under `set -e` with nothing printed (a helper whose output goes to /dev/null) used to end
+# the suite with exit 1 and no line saying where: GitHub's annotation then held only the last 15 lines of openssl noise.
+# The ERR trap remembers the last failing command of this shell (not of a $(...) subshell, where it is often expected), and
+# the EXIT trap prints it when the suite ends non-zero without `fail` having spoken (a helper that signals this shell
+# with TERM, such as gpush, prints its own FAIL line first, so exit 143 is left alone).
+set -E
+last_err=""; failed_loud=""
+trap '[[ $BASHPID != "$$" ]] || last_err="line $LINENO, ${FUNCNAME[0]:-top level}: $BASH_COMMAND"' ERR
+on_exit() {
+  local rc=$?
+  # A failure the ERR trap saw in this shell was fatal (set -e), so last_err is only set when the suite died of it.
+  if ((rc != 0 && rc != 143)) && [[ -z $failed_loud && -n $last_err ]]; then echo "FAIL: the suite stopped (exit $rc) on a command that failed under set -e, at $last_err"; fi
+  kill "${hook_pid:-0}" 2>/dev/null || true; rm -rf "$T"
+}
+trap on_exit EXIT
+fail() { failed_loud=1; echo "FAIL: $*"; [[ -z ${DEBUG:-} ]] || { cat "${DL:-/dev/null}" "$D/deployer.log"; }; exit 1; }
+# nextn: a number nobody has used yet in this run, kept in a file so a call inside $(...) still counts. The helpers below
+# wrote $RANDOM into a file and committed it; when it came out the same as what the file already held, `git commit` had
+# nothing to commit, printed that on stdout (which the callers send to /dev/null) and ended the whole suite with exit 1.
+seqf="$T/seq"; : >"$seqf"
+nextn() { local n; n="$(cat "$seqf")"; n=$((${n:-0} + 1)); printf '%s' "$n" >"$seqf"; echo "$n"; }
 # BOS-2890: on GitHub, scripts/test-shell.sh runs this suite as root too (SHELL_TEST_AS_ROOT=1). A real host finds the
 # deployer folder at its default beside the checkout, both root-owned and at mode 755, and root runs the deployer there:
 # the deployer file, its config and folders are its neighbours. The temp root jumps around, so here the deployer has
@@ -64,7 +84,7 @@ git -C "$T/w" add -A; git -C "$T/w" commit -qm base; gpush "$T/w" origin HEAD:ma
 base="$(git -C "$T/w" rev-parse HEAD)"
 quiet_clone "$T/origin.git" "$T/src"
 push() { # file: change a file and push main; prints the new sha
-  mkdir -p "$(dirname "$T/w/$1")"; echo "$RANDOM" >"$T/w/$1"
+  mkdir -p "$(dirname "$T/w/$1")"; nextn >"$T/w/$1"
   git -C "$T/w" add -A; git -C "$T/w" commit -qm "change $1"; gpush "$T/w" origin HEAD:main
   # Exactly one 40-char sha, or end the whole test naming the helper (BOS-1817): a stray line or an empty
   # value would otherwise only show up later as the deployer rejecting the request's shape. push runs in a
@@ -100,7 +120,7 @@ s.listen(0, "127.0.0.1", () => { console.log(s.address().port); });
 JS
 node "$T/hook.mjs" "$T/hook.out" >"$T/hook.port" & hook_pid=$!
 for _ in $(seq 50); do [[ -s $T/hook.port ]] && break; sleep 0.1; done
-conf() { printf 'REPO=%s\nWEBHOOK_URL=http://127.0.0.1:%s/hook\nWEBHOOK_ON_SUCCESS=%s\nAVAILABLE_REFRESH_SECONDS=0\n' "$T/src" "$(cat "$T/hook.port")" "${1:-0}" >"$D/host.conf"; chmod 600 "$D/host.conf"; }
+conf() { printf 'REPO=%s\nWEBHOOK_URL=http://127.0.0.1:%s/hook\nWEBHOOK_ON_SUCCESS=%s\nAVAILABLE_REFRESH_SECONDS=0\nWATCH_ENABLED=0\n' "$T/src" "$(cat "$T/hook.port")" "${1:-0}" >"$D/host.conf"; chmod 600 "$D/host.conf"; }
 conf 0
 host() { "$here/host-deployer.sh" "$@" >"$T/out" 2>&1 || { cat "$T/out"; fail "host-deployer exited non-zero"; }; }
 # BOS-2890: the "This host" report is scripts/host-report.sh now, a separate script the deployer runs every tick.
@@ -1094,6 +1114,26 @@ req server "$c1" 33333333-3333-3333-3333-333333333333
 host
 has "$D/outbox/status.json" "already handled"
 
+# 3d. BOS-4101: history.jsonl has a size limit. Past BOSSMAN_HISTORY_MAX_BYTES (here 4000 bytes, 5 MB by default) the next entry
+# cuts it to its newest half from a whole line: the oldest entries go, the newest stay, and the cut is logged. On the old code the
+# file only ever grew, so every check below failed.
+for i in $(seq 1 200); do printf '{"id": "00000000-0000-0000-0000-%012d", "result": "deployed"}\n' "$i" >>"$D/outbox/history.jsonl"; done
+[[ $(stat -c %s "$D/outbox/history.jsonl") -gt 10000 ]] || fail "3d: the fixture history is not over the limit"
+req server "$c1" 33333333-3333-3333-3333-333333333333
+BOSSMAN_HISTORY_MAX_BYTES=4000 host
+has "$D/outbox/status.json" "already handled"
+[[ $(stat -c %s "$D/outbox/history.jsonl") -le 4000 ]] || fail "3d: history.jsonl was not cut: $(stat -c %s "$D/outbox/history.jsonl") bytes"
+has "$D/outbox/history.jsonl" '"00000000-0000-0000-0000-000000000200"'
+hasnt "$D/outbox/history.jsonl" '"00000000-0000-0000-0000-000000000001"'
+[[ $(head -c 1 "$D/outbox/history.jsonl") == "{" ]] || fail "3d: the cut left half a line first: $(head -n 1 "$D/outbox/history.jsonl")"
+[[ $(tail -n 1 "$D/outbox/history.jsonl") == *'"33333333-3333-3333-3333-333333333333"'* ]] || fail "3d: the newest entry is not last"
+has "$D/deployer.log" "history.jsonl passed its limit of 4000 bytes"
+# Under the limit nothing is cut.
+before="$(stat -c %s "$D/outbox/history.jsonl")"
+req server "$c1" 33333333-3333-3333-3333-333333333333
+host
+[[ $(stat -c %s "$D/outbox/history.jsonl") -gt "$before" ]] || fail "3d: a file under the limit was cut"
+
 # 4. Rate limit: a second server deploy inside 10 minutes is refused, and the webhook says so.
 c2="$(push apps/server/b)"
 req server "$c2"
@@ -1986,7 +2026,7 @@ pushc() { # file content...: change a file to exactly this content (one line per
   git -C "$T/w" add -A; git -C "$T/w" commit -qm "set $1"; gpush "$T/w" origin HEAD:main; git -C "$T/w" rev-parse HEAD
 }
 pushc2() { # two files in one commit: file1 content1 file2 (a random line)
-  mkdir -p "$(dirname "$T/w/$1")" "$(dirname "$T/w/$3")"; printf '%s\n' "$2" >"$T/w/$1"; echo "$RANDOM" >"$T/w/$3"
+  mkdir -p "$(dirname "$T/w/$1")" "$(dirname "$T/w/$3")"; printf '%s\n' "$2" >"$T/w/$1"; nextn >"$T/w/$3"
   git -C "$T/w" add -A; git -C "$T/w" commit -qm "set $1 and $3"; gpush "$T/w" origin HEAD:main; git -C "$T/w" rev-parse HEAD
 }
 hand_of() { # live-commit: what the host reports for the tip now on main
@@ -2007,10 +2047,10 @@ pushc apps/synB/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev
 pushc apps/synC/Dockerfile 'FROM scratch' >/dev/null
 sBase="$(pushc svc-server '#yaml' 'image: srv' 'environment:' '  A: one')"
 # a compose file nothing renders from, an updater Dockerfile and an unloaded overlay: automatic
-live="$sBase"; pushc docker-compose.images.yml "x$RANDOM" >/dev/null; auto "$live" "an unloaded compose file"
-pushc apps/updater/Dockerfile "x$RANDOM" >/dev/null; auto "$live" "a Dockerfile"
-pushc deploy/check-worker/compose.yaml "x$RANDOM" >/dev/null; auto "$live" "an unloaded overlay"
-pushc .npmrc "x$RANDOM" >/dev/null; auto "$live" ".npmrc"
+live="$sBase"; pushc docker-compose.images.yml "x$(nextn)" >/dev/null; auto "$live" "an unloaded compose file"
+pushc apps/updater/Dockerfile "x$(nextn)" >/dev/null; auto "$live" "a Dockerfile"
+pushc deploy/check-worker/compose.yaml "x$(nextn)" >/dev/null; auto "$live" "an unloaded overlay"
+pushc .npmrc "x$(nextn)" >/dev/null; auto "$live" ".npmrc"
 # BOS-2910: a Dockerfile change that keeps its syntax line (or has none) stays automatic
 pushc apps/synA/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' 'RUN echo b' >/dev/null; auto "$live" "a RUN edit that keeps the syntax line"
 pushc apps/synC/Dockerfile 'FROM scratch' 'RUN echo c' >/dev/null; auto "$live" "a Dockerfile with no syntax line"
@@ -2034,21 +2074,21 @@ pushc2 svc-server $'#yaml\nimage: srv\nvolumes:\n  - type: volume\n    source: d
 live="$(pushc svc-server '#yaml' 'image: srv' 'privileged: true')"
 pushc2 svc-server $'#yaml\nimage: srv2\nprivileged: true' docker-compose.yml >/dev/null; auto "$live" "a reach that was already there"
 # a render that fails: hand, and the reason says so
-pushc docker-compose.yml "x$RANDOM" >/dev/null
+pushc docker-compose.yml "x$(nextn)" >/dev/null
 FAKE_NO_RENDER=1 handed "$live" docker-compose.yml "could not compare"
 # files that are not Compose settings stay hand-only: the Caddyfile is mounted, so a render can't see it change
-pushc deploy/caddy/Caddyfile "x$RANDOM" >/dev/null; handed "$live" deploy/caddy/Caddyfile ""
+pushc deploy/caddy/Caddyfile "x$(nextn)" >/dev/null; handed "$live" deploy/caddy/Caddyfile ""
 hasnt "$D/outbox/available.json" handReason
-pushc deploy/prometheus.toml "x$RANDOM" >/dev/null; handed "$live" deploy/prometheus.toml ""
-pushc deploy/cfg/app.xml "x$RANDOM" >/dev/null; handed "$live" deploy/cfg/app.xml ""
+pushc deploy/prometheus.toml "x$(nextn)" >/dev/null; handed "$live" deploy/prometheus.toml ""
+pushc deploy/cfg/app.xml "x$(nextn)" >/dev/null; handed "$live" deploy/cfg/app.xml ""
 # a build-only change next to a hand-only one lists only the hand-only file
 # BOS-2901: phoneTip is the newest commit before the first hand change whose net change from what runs needs no hand.
-pL="$(pushc .npmrc "x$RANDOM")"
-pS1="$(pushc .npmrc "x$RANDOM")"
-pushc docs/phone-tip-note.md "x$RANDOM" >/dev/null
-pS2="$(pushc .npmrc "x$RANDOM")"
-pushc deploy/caddy/Caddyfile "x$RANDOM" >/dev/null
-pushc .npmrc "x$RANDOM" >/dev/null
+pL="$(pushc .npmrc "x$(nextn)")"
+pS1="$(pushc .npmrc "x$(nextn)")"
+pushc docs/phone-tip-note.md "x$(nextn)" >/dev/null
+pS2="$(pushc .npmrc "x$(nextn)")"
+pushc deploy/caddy/Caddyfile "x$(nextn)" >/dev/null
+pushc .npmrc "x$(nextn)" >/dev/null
 handed "$pL" deploy/caddy/Caddyfile ""
 [[ $(jget "$D/outbox/available.json" phoneTip) == "$pS2" ]] || fail "phoneTip should be the newest safe commit before the hand change: $(cat "$D/outbox/available.json")"
 has "$D/outbox/available.json" '"phonePaths": ['
@@ -2058,11 +2098,11 @@ has "$D/outbox/available.json" '"infraPaths": ["deploy/caddy/Caddyfile"]' # the 
 # BOS-2975: with approve in effect (the run wrapper started the run), the phone card names only the root-run scripts the
 # phone deploy takes. rootPaths is the whole waiting range up to the tip; phoneRootPaths stops at phoneTip.
 export BOSSMAN_RUN_WRAPPER=1
-pR0="$(pushc .npmrc "x$RANDOM")"
-pR1="$(pushc scripts/daily-backup.sh "x$RANDOM")"
-pR2="$(pushc .npmrc "x$RANDOM")"
-pushc deploy/caddy/Caddyfile "x$RANDOM" >/dev/null
-pushc scripts/deploy.sh "x$RANDOM" >/dev/null
+pR0="$(pushc .npmrc "x$(nextn)")"
+pR1="$(pushc scripts/daily-backup.sh "x$(nextn)")"
+pR2="$(pushc .npmrc "x$(nextn)")"
+pushc deploy/caddy/Caddyfile "x$(nextn)" >/dev/null
+pushc scripts/deploy.sh "x$(nextn)" >/dev/null
 handed "$pR0" deploy/caddy/Caddyfile ""
 [[ $(jget "$D/outbox/available.json" phoneTip) == "$pR2" ]] || fail "root-run phoneTip should be the newest safe commit: $(cat "$D/outbox/available.json")"
 [[ $(jget "$D/outbox/available.json" rootPaths) == *scripts/deploy.sh* ]] || fail "the tip's own root list should hold deploy.sh: $(cat "$D/outbox/available.json")"
@@ -2070,22 +2110,22 @@ handed "$pR0" deploy/caddy/Caddyfile ""
 unset BOSSMAN_RUN_WRAPPER
 : "$pR1"
 # the first commit after what runs is already a hand change: no phoneTip
-pB="$(pushc .npmrc "x$RANDOM")"; pushc deploy/caddy/Caddyfile "y$RANDOM" >/dev/null; pL2="$(pushc .npmrc "x$RANDOM")"
+pB="$(pushc .npmrc "x$(nextn)")"; pushc deploy/caddy/Caddyfile "y$(nextn)" >/dev/null; pL2="$(pushc .npmrc "x$(nextn)")"
 handed "$pB" deploy/caddy/Caddyfile ""
 ! grep -q phoneTip "$D/outbox/available.json" || fail "unexpected phoneTip: $(cat "$D/outbox/available.json")"
 # the tip is itself safe: nothing to split, no phoneTip, no hand list
-pT="$(pushc .npmrc "x$RANDOM")"; pushc .npmrc "x$RANDOM" >/dev/null
+pT="$(pushc .npmrc "x$(nextn)")"; pushc .npmrc "x$(nextn)" >/dev/null
 auto "$pT" "a safe tip"
 ! grep -q phoneTip "$D/outbox/available.json" || fail "unexpected phoneTip on a safe tip: $(cat "$D/outbox/available.json")"
 # a hand file changed and put back: the net change from what runs is clean, so the tip itself goes from the phone (no phoneTip)
-pR="$(pushc .npmrc "x$RANDOM")"
-pushc deploy/caddy/Caddyfile "z$RANDOM" >/dev/null
+pR="$(pushc .npmrc "x$(nextn)")"
+pushc deploy/caddy/Caddyfile "z$(nextn)" >/dev/null
 git -C "$T/w" checkout -q "$pR" -- deploy/caddy/Caddyfile; git -C "$T/w" commit -qm "revert caddy"; gpush "$T/w" origin HEAD:main
-pushc .npmrc "x$RANDOM" >/dev/null
+pushc .npmrc "x$(nextn)" >/dev/null
 auto "$pR" "a reverted hand change"
 ! grep -q phoneTip "$D/outbox/available.json" || fail "unexpected phoneTip on a revert pair: $(cat "$D/outbox/available.json")"
 : "$pS1$pL2"
-pushc apps/updater/Dockerfile "x$RANDOM" >/dev/null; [[ $(hand_of "$live") != *updater/Dockerfile* ]] || fail "a Dockerfile was listed as a hand file"
+pushc apps/updater/Dockerfile "x$(nextn)" >/dev/null; [[ $(hand_of "$live") != *updater/Dockerfile* ]] || fail "a Dockerfile was listed as a hand file"
 # BOS-2910: a change to a "# syntax=" line picks the build frontend, which can read the host's .env: hand
 pushc apps/synA/Dockerfile '# syntax=example.com/evil/frontend:1' 'FROM scratch' 'RUN echo b' >/dev/null; handed "$live" apps/synA/Dockerfile ""
 pushc apps/synB/Dockerfile 'FROM scratch' >/dev/null; handed "$live" apps/synB/Dockerfile ""
@@ -2131,7 +2171,7 @@ pushc apps/synJ/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' 'RUN 
 # BOS-2974: with ROOT_SCRIPTS=approve (the run wrapper set) a root-run script that bash cannot parse is not taken in: only the
 # deployer script has a copy to put back, so a broken deploy.sh in the checkout would be the first thing the fixing deploy runs.
 export BOSSMAN_RUN_WRAPPER=1
-rbase="$(pushc docs/root-parse-base.md "x$RANDOM")"
+rbase="$(pushc docs/root-parse-base.md "x$(nextn)")"
 pushc scripts/update-runner.sh '#!/bin/bash' 'echo fine' >/dev/null; pushc scripts/daily-backup.sh '#!/bin/bash' 'echo fine' >/dev/null
 auto "$rbase" "root-run scripts that parse"; auto "$rbase" "root-run scripts that parse (second run)"
 pushc scripts/deploy.sh '#!/bin/bash' 'if true; then' 'echo broken' >/dev/null
@@ -2162,11 +2202,11 @@ unset BOSSMAN_RUN_WRAPPER
 # A by-hand card pins the checkout ahead of what runs; the files in between (here a hand-only file and a db change, as on 28 Nov
 # docker-compose.yml and this script) must still show. rn0 runs, rn1 is the checkout, rnT the tip.
 export COMPOSE_FILE="docker-compose.yml:deploy/truenas.yml:deploy/truenas-bluegreen.yml" # blue/green on, blue live (reset_world)
-rn0="$(pushc .npmrc "x$RANDOM")"
-pushc svc-db "x$RANDOM" >/dev/null
-rnH="$(pushc deploy/caddy/Caddyfile "x$RANDOM")"
-rn1="$(pushc .npmrc "x$RANDOM")"
-rnT="$(pushc .npmrc "x$RANDOM")"
+rn0="$(pushc .npmrc "x$(nextn)")"
+pushc svc-db "x$(nextn)" >/dev/null
+rnH="$(pushc deploy/caddy/Caddyfile "x$(nextn)")"
+rn1="$(pushc .npmrc "x$(nextn)")"
+rnT="$(pushc .npmrc "x$(nextn)")"
 runs() { printf '%s\n' "PATH=/usr/bin" "BOSSMAN_COMMIT=$1" "OTHER=1" >"$W/env.${2:-cid}"; } # commit [container id]: the image's environment
 fell_back() { # the card counts from the checkout: nothing in the range needs hands, nothing from before it shows
   [[ $(avail deployed) == "$rn1" ]] || fail "BOS-3038 $1: deployed: $(cat "$D/outbox/available.json")"
@@ -2213,10 +2253,10 @@ for f in host-deployer.sh rebuild-live.sh deploy.sh; do
   # `up -d` or `restart` therefore fails here.
   if grep -nE '(compose|docker)[^#]* (up|run|restart|stop|kill|rm|create|down)\b' "$here/$f" \
     | grep -vE '^[0-9]+:\s*#|exec -T |rm -f |^[0-9]+:\s*finish (partial|failed) ' \
-    | grep -vE '(up|run)\b.*--no-deps .*(server|launcher|migrate|backup|\$\{svcs\[@\]\})|(stop|kill)\b.*"?server' ; then
+    | grep -vE '(up|run)\b.*--no-deps .*(server|launcher|migrate|backup|\$\{svcs\[@\]\})|(stop|kill)\b.*"?server|restart -t "[$]BG_STOP_SECONDS" "?server.*watch-recover|up -d --no-deps --no-recreate proxy.*watch-recover' ; then
     fail "$f has a compose up/run/restart/stop/kill/rm/create/down that is not limited to the server services"
   fi
-  if grep -nE '(compose|docker)[^#]* (up|run|restart|stop|kill|rm|create|down)\b[^#]*\b(db|proxy)\b' "$here/$f" | grep -vE '^[0-9]+:\s*#|exec -T (db|proxy)|--no-deps migrate'; then
+  if grep -nE '(compose|docker)[^#]* (up|run|restart|stop|kill|rm|create|down)\b[^#]*\b(db|proxy)\b' "$here/$f" | grep -vE '^[0-9]+:\s*#|exec -T (db|proxy)|--no-deps migrate|up -d --no-deps --no-recreate proxy.*watch-recover'; then
     fail "$f starts or recreates db or proxy"
   fi
 done
@@ -2225,7 +2265,7 @@ hget() { jget "$D/outbox/health.json" "$1"; }
 swap() { # a good swap to a new commit, blue -> green; then a clean log and webhook file
   local c
   reset_world blue "$cur"; git -C "$T/src" reset -q --hard "$P"
-  c="$(push "apps/server/hc$RANDOM")"; bgreq "$c"; bg
+  c="$(push "apps/server/hc$(nextn)")"; bgreq "$c"; bg
   [[ $(status result) == deployed ]] || fail "setup swap: $(cat "$D/outbox/status.json") $(cat "$T/out")"
   SW="$c"; : >"$DL"; : >"$T/hook.out"
 }
@@ -2431,6 +2471,18 @@ has "$R" "only one staging deploy"
 hasnt "$D/outbox/staging-status.json" "only one staging deploy"
 [[ $(grep -c "^deploy-staging.sh" "$STUB_LOG") == 1 ]] || fail "staging deployed more than once: $(cat "$STUB_LOG")"
 
+# BOS-4101: staging-history.jsonl has the same size limit as history.jsonl. The newest entries stay (the replay check reads them),
+# the oldest go, and the file starts on a whole line. On the old code it only ever grew.
+for i in $(seq 1 200); do printf '{"id": "00000000-0000-0000-0000-%012d", "target": "staging", "result": "deployed"}\n' "$i" >>"$D/outbox/staging-history.jsonl"; done
+[[ $(stat -c %s "$D/outbox/staging-history.jsonl") -gt 10000 ]] || fail "the fixture staging history is not over the limit"
+sreq "$s1" "$sid"; BOSSMAN_HISTORY_MAX_BYTES=4000 host
+has "$R" "already handled"
+[[ $(stat -c %s "$D/outbox/staging-history.jsonl") -le 4000 ]] || fail "staging-history.jsonl was not cut: $(stat -c %s "$D/outbox/staging-history.jsonl") bytes"
+has "$D/outbox/staging-history.jsonl" '"00000000-0000-0000-0000-000000000200"'
+hasnt "$D/outbox/staging-history.jsonl" '"00000000-0000-0000-0000-000000000001"'
+[[ $(head -c 1 "$D/outbox/staging-history.jsonl") == "{" ]] || fail "the staging cut left half a line first"
+has "$D/deployer.log" "staging-history.jsonl passed its limit of 4000 bytes"
+
 # Only main: a commit on a side branch is refused before anything runs.
 rm -f "$D/state/last-staging"; sreq "$side"; host
 has "$R" "is not on main"
@@ -2502,7 +2554,7 @@ unset COMPOSE_FILE
 PL="$T/pl"; PLW="$PL/world"; PLLOG="$PL/docker.log"; PD="$PL/deployer"
 mkdir -p "$PL/bin" "$PLW" "$PD/inbox" "$PD/outbox"; : >"$PLLOG"; : >"$PLW/users"
 sed "s#^export PATH=.*#export PATH=$PL/bin:\$PATH#" "$here/host-deployer.sh" >"$PL/hd.sh"; chmod +x "$PL/hd.sh"
-printf 'REPO=%s\nAVAILABLE_REFRESH_SECONDS=0\n' "$T/src" >"$PD/host.conf"; chmod 600 "$PD/host.conf"
+printf 'REPO=%s\nAVAILABLE_REFRESH_SECONDS=0\nWATCH_ENABLED=0\n' "$T/src" >"$PD/host.conf"; chmod 600 "$PD/host.conf"
 cat >"$PL/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
 # A pretend ntfy container: users in a file, passwords kept apart so the test can compare them. Logs arguments only.
@@ -2561,6 +2613,17 @@ has "$PLLOG" "ntfy user change-pass phone-read"; has "$PLLOG" "ntfy access phone
 plreq reset phone-read alerts "$PUB" "$ID3"; : >"$PLLOG"; plhost
 hasnt "$PLLOG" "change-pass" # the same id again is ignored
 [[ $(plres id) == "$ID3" ]] || fail "PL3: a replay overwrote the answer"
+# PL3b. BOS-4101: the phone sign-in log has a size limit too. Past it, the next entry cuts the log to its newest half; the new id
+# is in it (the replay check above reads this file) and the oldest lines are gone. On the old code it only ever grew.
+for i in $(seq 1 200); do printf '2026-01-01T00:00:00Z 00000000-0000-0000-0000-%012d created phone-read\n' "$i" >>"$PD/state/phone-login.log"; done
+[[ $(stat -c %s "$PD/state/phone-login.log") -gt 10000 ]] || fail "PL3b: the fixture log is not over the limit"
+plreq reset phone-read alerts "$PUB"; BOSSMAN_HISTORY_MAX_BYTES=3000 plhost
+[[ $(plres result) == reset ]] || fail "PL3b: $(cat "$PD/outbox/phone-login.json")"
+[[ $(stat -c %s "$PD/state/phone-login.log") -le 3000 ]] || fail "PL3b: the phone sign-in log was not cut: $(stat -c %s "$PD/state/phone-login.log") bytes"
+has "$PD/state/phone-login.log" " $PLID reset phone-read"
+has "$PD/state/phone-login.log" "0000-000000000200 created"
+hasnt "$PD/state/phone-login.log" "0000-000000000001 created"
+[[ $(head -c 4 "$PD/state/phone-login.log") == 2026 ]] || fail "PL3b: the cut left half a line first"
 # PL4. Reset of a user that is not there.
 cp "$PLW/users" "$PLW/users.keep"; : >"$PLW/users"
 plreq reset phone-read alerts "$PUB"; : >"$PLLOG"; plhost

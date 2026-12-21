@@ -41,6 +41,11 @@ export type AntigravityOpts = {
   emit: (reading: AgyReading) => void;
   /** The models agy offers the signed-in account, read from its own ACP session (no prompt, no allowance spent). */
   emitModels?: (models: Array<{ value: string; name: string; description?: string | null }>) => void;
+  /**
+   * BOS-3995: agy is installed after hello, on the first sign-in. Called once the pinned binary is in place, so the
+   * runner can send its tool-version report again without waiting for a restart.
+   */
+  onInstalled?: (version: string) => void;
   log?: (message: string) => void;
   pin?: AgyPin;
   platform?: AgyPlatform | null;
@@ -67,7 +72,7 @@ const PASS_ENV = ["PATH", "LANG", "TZ", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
 type Ran = { code: number | null; stdout: string; stderr: string };
 
 export class Antigravity {
-  private pending: { child: ChildProcess; timer: NodeJS.Timeout; exited: Promise<number | null> } | null = null;
+  private pending: { child: ChildProcess; timer: NodeJS.Timeout | null; exited: Promise<number | null> } | null = null;
   private reading: Promise<AgyReading> | null = null;
   private installing: Promise<string> | null = null;
   private timer: NodeJS.Timeout | null = null;
@@ -156,6 +161,7 @@ export class Antigravity {
       rmSync(staging, { recursive: true, force: true });
     }
     this.opts.log?.(`agy ${this.pin.version} installed from Google's release, checksum matched`);
+    this.opts.onInstalled?.(this.pin.version);
     return this.binPath();
   }
 
@@ -196,9 +202,8 @@ export class Antigravity {
       if (this.pending?.child === child) this.stopSignIn();
       else if (child.exitCode === null) child.kill("SIGKILL");
     };
-    const timer = setTimeout(stopMine, waitMs);
-    timer.unref?.();
-    this.pending = { child, timer, exited };
+    this.pending = { child, timer: null, exited };
+    let linkTimer: NodeJS.Timeout | undefined;
     const url = await new Promise<string>((resolve, reject) => {
       let seen = "";
       const look = (d: Buffer) => {
@@ -210,11 +215,21 @@ export class Antigravity {
       child.stderr?.on("data", look);
       child.on("error", (err) => reject(new Error(`agy couldn't start: ${err.message}`)));
       void exited.then((code) => reject(new Error(`agy's sign-in ended before it showed Google's link (exit ${code}).`)));
-      setTimeout(() => reject(new Error("agy didn't show Google's sign-in link within 60 seconds.")), 60_000).unref?.();
-    }).catch((err) => {
-      stopMine();
-      throw err;
-    });
+      linkTimer = setTimeout(() => reject(new Error("agy didn't show Google's sign-in link within 60 seconds.")), 60_000);
+      linkTimer.unref?.();
+    })
+      .finally(() => clearTimeout(linkTimer))
+      .catch((err) => {
+        stopMine();
+        throw err;
+      });
+    // Start the code-wait timeout only after agy prints Google's link (matching expiresAt),
+    // so slow process startup never races signInTimeoutMs (BOS-3989).
+    if (this.pending?.child === child) {
+      const timer = setTimeout(stopMine, waitMs);
+      timer.unref?.();
+      this.pending.timer = timer;
+    }
     return { url, expiresAt: new Date(Date.now() + waitMs).toISOString() };
   }
 
@@ -223,7 +238,7 @@ export class Antigravity {
     const p = this.pending;
     if (!p) return;
     this.pending = null;
-    clearTimeout(p.timer);
+    if (p.timer) clearTimeout(p.timer);
     if (p.child.exitCode === null) p.child.kill("SIGKILL");
   }
 

@@ -1,5 +1,62 @@
-import { expect, it } from "vitest";
-import { createBackground } from "../src/background.js";
+import { expect, it, vi } from "vitest";
+import { createBackground, safeLoop } from "../src/background.js";
+
+it("safeLoop: a failing pass (async or sync throw) never rejects, backs off by doubling, and a good pass resets it (BOS-4031)", async () => {
+  vi.useFakeTimers();
+  const errors: number[] = [];
+  let mode: "async" | "sync" | "ok" = "async";
+  let runs = 0;
+  const loop = safeLoop({
+    name: "t",
+    everyMs: 100,
+    maxBackoffMs: 400,
+    run: () => {
+      runs++;
+      if (mode === "sync") throw new Error("sync boom");
+      return mode === "async" ? Promise.reject(new Error("db timeout")) : Promise.resolve();
+    },
+    onError: (_e, _n, wait) => void errors.push(wait),
+  });
+  try {
+    await expect(loop.run()).resolves.toBeUndefined(); // failure 1 → wait 200
+    mode = "sync";
+    await vi.advanceTimersByTimeAsync(100); // skipped (backing off)
+    expect(runs).toBe(1);
+    await vi.advanceTimersByTimeAsync(100); // runs: failure 2 → wait 400
+    expect(runs).toBe(2);
+    await vi.advanceTimersByTimeAsync(400); // runs at the 400 cap: failure 3 → wait 400 (capped)
+    expect(runs).toBe(3);
+    expect(errors).toEqual([200, 400, 400]);
+    mode = "ok";
+    await vi.advanceTimersByTimeAsync(400);
+    expect(runs).toBe(4);
+    await vi.advanceTimersByTimeAsync(100); // reset: back to every tick
+    expect(runs).toBe(5);
+    expect(errors).toHaveLength(3);
+  } finally {
+    loop.stop();
+    vi.useRealTimers();
+  }
+});
+
+it("safeLoop: a throwing onError does not turn the error back into a rejection, and stop ends the ticks", async () => {
+  vi.useFakeTimers();
+  let runs = 0;
+  const loop = safeLoop({ name: "t", everyMs: 50, run: async () => void runs++, onError: () => { throw new Error("logger down"); } });
+  try {
+    await vi.advanceTimersByTimeAsync(50);
+    expect(runs).toBe(1);
+    loop.stop();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(runs).toBe(1);
+    const bad = safeLoop({ name: "b", everyMs: 50, run: async () => Promise.reject(new Error("x")), onError: () => { throw new Error("logger down"); } });
+    await expect(bad.run()).resolves.toBeUndefined();
+    bad.stop();
+    await bad.drain();
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it("runs loops on their interval and stop waits for a pass in flight", async () => {
   let started = 0;
