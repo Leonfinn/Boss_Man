@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { checkFailureFacts, checkFailureSentence, checkLogFacts, failedFilesSentence, failingLines, firstFailingLine, fullLogPointer, prepareFullLog, withCheckFacts } from "../src/check-log.js";
+import { squeezeFailures, checkFailureFacts, checkFailureSentence, checkLogFacts, failedFilesSentence, failingLines, firstFailingLine, fullLogPointer, prepareFullLog, withCheckFacts } from "../src/check-log.js";
 
 const LOG = "PASS  merge check\nFAIL  typecheck (exit 2)\n      error TS1\nFAIL  related tests (exit 1)\n       FAIL  test/a.test.ts > suite > first\n       FAIL  test/b.test.ts > second\ncheck-quick: FAILED\n";
 
@@ -62,6 +62,29 @@ describe("check log facts (BOS-1220)", () => {
 });
 
 // BOS-1723: one line per failed job for check_log's list, and the failing lines a bounce record keeps.
+describe("squeeze findings (BOS-3954)", () => {
+  it("lists each FAILED file once, in order, and nothing from pass, no-answer or could-not-run lines", () => {
+    expect(
+      squeezeFailures(
+        [
+          "PASS  lint",
+          "SQUEEZE  pass: apps/server/test/ok.test.ts",
+          "SQUEEZE  FAILED on a slow, busy CPU (a must-fix before approval; at the merge gate it is report only): apps/web/test/a.test.tsx",
+          "      AssertionError: too slow",
+          "SQUEEZE  no answer (stopped before it finished; neither pass nor fail): apps/server/test/b.test.ts",
+          "SQUEEZE  could not run (exit 2; not a finding): apps/server/test/c.test.ts",
+          "SQUEEZE  FAILED on a slow, busy CPU (a must-fix before approval; at the merge gate it is report only): apps/web/test/a.test.tsx",
+          "\u001b[32mSQUEEZE  FAILED x: packages/shared/test/d.test.ts\u001b[0m",
+          "check-quick: squeeze (report only): 4 of 4 test files run on a slow CPU, 1 failed",
+          "check-quick: all steps passed",
+        ].join("\r\n"),
+      ),
+    ).toEqual(["apps/web/test/a.test.tsx", "packages/shared/test/d.test.ts"]);
+    expect(squeezeFailures("check-quick: all steps passed")).toEqual([]);
+    expect(squeezeFailures("")).toEqual([]);
+  });
+});
+
 describe("first failing line and failing lines (BOS-1723)", () => {
   it("prefers the failing test, then the failed step, then an error-looking line", () => {
     expect(firstFailingLine(LOG)).toBe("test/a.test.ts > suite > first");

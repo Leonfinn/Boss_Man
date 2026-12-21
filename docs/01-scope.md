@@ -43,7 +43,7 @@ Sending these as pull requests upstream is impractical. Paperclip's CONTRIBUTING
 - **R1.** It runs as one Docker Compose stack on **any standard Docker host**. The first deployment is TrueNAS SCALE (Debian 12 based).
 - **R2.** It is written in TypeScript throughout: a Node server, a React UI and Postgres.
 - **R3.** It has a single owner account in v1. It is reached over the LAN or Tailscale and is never exposed at the router.
-- **R4.** It is licensed under Apache-2.0.
+- **R4.** It is licensed under the PolyForm Shield License 1.0.0 (source-available; see Q38 in [05-decision-log.md](05-decision-log.md)). Releases made before the switch, including v0.1.0-beta.1 to beta.4, stay Apache-2.0.
 
 ### Agents and models
 

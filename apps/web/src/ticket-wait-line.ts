@@ -1,4 +1,4 @@
-import { blockGroupKey, isParkedByDate, watchEndsAt } from "@boss-man/shared";
+import { blockGroupKey, isParkedByDate, reviewStageWords, watchEndsAt } from "@boss-man/shared";
 import { dayAndTimeWords, dayWords } from "./dates";
 
 /** The facts of a ticket the wait line reads (all already in the ticket page's data). */
@@ -41,6 +41,8 @@ export type WaitLine = {
   kind: "watching" | "go-live" | "blocked-until" | "checking" | "blocked-on-ticket" | "blocked-on-event";
   text: string;
   ownerAction: string;
+  /** BOS-3742: the owner terms list's meaning of the stage word this line uses ("Being checked"), so it is explained where it first appears. */
+  stageMeaning?: string;
   /** BOS-3163: the task it waits on, linked, after `text`; `after` closes the sentence. */
   link?: { label: string; href: string; after: string };
   /** BOS-3157: the card's link when one is open on the ticket. */
@@ -87,7 +89,7 @@ export function waitLine(t: WaitLineTicket, reviewsOpen: boolean, waitsOn: WaitL
     return { kind: "blocked-until", text: blockedUntilWords(t, now), ownerAction: parked ? "Nothing is stuck. This repeating job runs again by itself on that day." : "Nothing for you to do. It carries on by itself after that time." };
   }
   if (t.systemState === "review" && t.checkHoldAt && !reviewsOpen) {
-    return { kind: "checking", text: "Being checked: its quick check is queued or running. Reviewers are woken when it passes.", ownerAction: "Nothing for you to do yet." };
+    return { kind: "checking", text: "Being checked: its quick check is queued or running. Reviewers are woken when it passes.", ownerAction: "Nothing for you to do yet.", stageMeaning: reviewStageWords("checking") };
   }
   return null;
 }
