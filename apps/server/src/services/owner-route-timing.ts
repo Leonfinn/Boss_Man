@@ -20,7 +20,7 @@ export type SlowOwnerRequest = { at: string; route: string; ms: number; outcome:
 /** BOS-3623: one route pattern's speeds over the last DAY_MS, every owner GET counted (not only the slow ones). */
 export type OwnerRouteSpeed = {
   route: string;
-  /** Requests in the last 24 hours (since the server started, if less). */
+  /** Requests kept in the last 24 hours (since the server started, if less): at most the 256-sample ring, so a busy route caps at 256. */
   count: number;
   medianMs: number;
   p95Ms: number;

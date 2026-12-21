@@ -177,7 +177,7 @@ function splitRoute(route: string): { method: string; pattern: string } {
 /** Plain words for a route pattern. Known screens get their name; an unknown one says only that it is a screen. */
 export function screenName(route: string): string {
   const { pattern } = splitRoute(route);
-  return SCREEN_BY_PATTERN[pattern] ?? `A screen (${pattern.replace(/^\/api\//, "").replace(/\/:id\b/g, "")})`;
+  return SCREEN_BY_PATTERN[pattern] ?? `A screen (${pattern.replace(/^\/api\//, "").replace(/\/:[^/]+/g, "")})`;
 }
 
 /** "2.3 s", "850 ms": times in words the owner can compare at a glance. */

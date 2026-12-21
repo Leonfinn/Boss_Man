@@ -97,8 +97,8 @@ type ServerHealthView = {
   /** BOS-4319: active GitHub rate-limit waits (repositories Boss Man is waiting on and until when). Absent from an older server. */
   githubRateLimits?: { repo: string; until: string; tokenName?: string; status?: number }[];
   warnings: string[];
-  /** BOS-3623: each screen's typical and slowest load time over the last day, route patterns only. Absent from an older server. */
-  screenSpeed?: { windowMs: number; since: string; routes: OwnerRouteSpeed[] };
+  /** BOS-3623: each screen's typical and slowest load time over the last day, route patterns only. Null when unmeasured; absent from an older server. */
+  screenSpeed?: { windowMs: number; since: string; routes: OwnerRouteSpeed[] } | null;
 };
 export type GithubWriteHealthView = {
   windowHours: 24;
@@ -309,8 +309,9 @@ export function BiggestTables({ tables }: { tables: { name: string; bytes: numbe
  * nothing is cut off and the page never scrolls sideways.
  */
 export function ScreenSpeed({ speed }: { speed: ServerHealthView["screenSpeed"] }) {
-  const rows = slowestScreens(speed?.routes);
-  const since = speed?.since ? when(speed.since) : null;
+  if (!speed) return null;
+  const rows = slowestScreens(speed.routes);
+  const since = speed.since ? when(speed.since) : null;
   return (
     <li data-testid="health-screen-speed">
       How long your screens take to load, over the last day{since ? ` (since ${since})` : ""}.

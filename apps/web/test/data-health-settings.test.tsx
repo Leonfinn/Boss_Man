@@ -94,27 +94,24 @@ describe("Server health", () => {
   });
 
   it("shows the 10 slowest screens over the last day with plain names, typical and slowest times (BOS-3623)", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () =>
-        json({
-          disk: null,
-          database: { bytes: 1, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null },
-          limits: { statementTimeouts: 0, poolFull: 0 },
-          slowQueries: [],
-          warnings: [],
-          screenSpeed: {
-            windowMs: 86_400_000,
-            since: "2026-12-03T18:00:00Z",
-            routes: [
-              { route: "GET /api/companies/:id/dashboard", count: 40, medianMs: 820, p95Ms: 2_400, maxMs: 9_100 },
-              { route: "GET /api/projects/:id/board", count: 12, medianMs: 450, p95Ms: 1_200, maxMs: 3_400 },
-              { route: "GET /api/some-new-route", count: 2, medianMs: 100, p95Ms: 150, maxMs: 200 },
-            ],
-          },
-        }),
-      ),
-    );
+    stubFetchByUrl({
+      "/api/data-health": {
+        disk: null,
+        database: { bytes: 1, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null },
+        limits: { statementTimeouts: 0, poolFull: 0 },
+        slowQueries: [],
+        warnings: [],
+        screenSpeed: {
+          windowMs: 86_400_000,
+          since: "2026-12-03T18:00:00Z",
+          routes: [
+            { route: "GET /api/companies/:id/dashboard", count: 40, medianMs: 820, p95Ms: 2_400, maxMs: 9_100 },
+            { route: "GET /api/projects/:id/board", count: 12, medianMs: 450, p95Ms: 1_200, maxMs: 3_400 },
+            { route: "GET /api/some-new-route", count: 2, medianMs: 100, p95Ms: 150, maxMs: 200 },
+          ],
+        },
+      },
+    });
     render(<ServerHealth />);
     const table = await screen.findByTestId("health-screen-speed-table");
     const rows = table.querySelectorAll("tbody tr");
@@ -133,10 +130,9 @@ describe("Server health", () => {
   it("shows only the 10 slowest screens when more routes were timed", async () => {
     // 25 distinct patterns, each slower than the last.
     const distinct = Array.from({ length: 25 }, (_, i) => ({ route: `GET /api/unknown-${i}`, count: 1, medianMs: i, p95Ms: i, maxMs: i }));
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => json({ disk: null, database: { bytes: 1, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null }, limits: { statementTimeouts: 0, poolFull: 0 }, slowQueries: [], warnings: [], screenSpeed: { windowMs: 86_400_000, since: "2026-12-03T18:00:00Z", routes: distinct } })),
-    );
+    stubFetchByUrl({
+      "/api/data-health": { disk: null, database: { bytes: 1, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null }, limits: { statementTimeouts: 0, poolFull: 0 }, slowQueries: [], warnings: [], screenSpeed: { windowMs: 86_400_000, since: "2026-12-03T18:00:00Z", routes: distinct } },
+    });
     render(<ServerHealth />);
     const table = await screen.findByTestId("health-screen-speed-table");
     expect(table.querySelectorAll("tbody tr")).toHaveLength(10);
@@ -144,14 +140,22 @@ describe("Server health", () => {
   });
 
   it("says so when no screen has been opened since the server started", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => json({ disk: null, database: { bytes: 1, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null }, limits: { statementTimeouts: 0, poolFull: 0 }, slowQueries: [], warnings: [], screenSpeed: { windowMs: 86_400_000, since: "2026-12-04T09:00:00Z", routes: [] } })),
-    );
+    stubFetchByUrl({
+      "/api/data-health": { disk: null, database: { bytes: 1, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null }, limits: { statementTimeouts: 0, poolFull: 0 }, slowQueries: [], warnings: [], screenSpeed: { windowMs: 86_400_000, since: "2026-12-04T09:00:00Z", routes: [] } },
+    });
     render(<ServerHealth />);
     await screen.findByTestId("health-screen-speed");
     expect(text("health-screen-speed")).toContain("No screen has been opened");
     expect(screen.queryByTestId("health-screen-speed-table")).toBeNull();
+  });
+
+  it("hides the screen-speed line when unmeasured or the server is older (BOS-3623)", async () => {
+    stubFetchByUrl({
+      "/api/data-health": { disk: null, database: { bytes: 1, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null }, limits: { statementTimeouts: 0, poolFull: 0 }, slowQueries: [], warnings: [], screenSpeed: null },
+    });
+    render(<ServerHealth />);
+    await screen.findByTestId("health-slow");
+    expect(screen.queryByTestId("health-screen-speed")).toBeNull();
   });
 
   it("says so when there is no history or no disk reading", async () => {
