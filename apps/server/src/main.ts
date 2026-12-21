@@ -7,7 +7,7 @@ import { createBackground } from "./background.js";
 import { buildPortalApp } from "./portal.js";
 import { parseClientHeader, parseTrustedProxies } from "./portal-ip.js";
 import { closeOpenOnStart, pruneConnections } from "./services/runner-connections.js";
-import { failureSignaturesDays, pruneExpiredPolicyRules, pruneFailureSignatures, prunePermissionDecisions, permissionLogDays, pruneRunnerEvents, runnerEventsDays } from "./services/housekeeping.js";
+import { failureSignaturesDays, pruneExpiredPolicyRules, pruneFailureSignatures, prunePermissionDecisions, permissionLogDays, pruneQuotaSamples, pruneRunnerEvents, quotaSamplesDays, runnerEventsDays } from "./services/housekeeping.js";
 import { providerLiveValidator } from "./services/secrets.js";
 import { checkLimitReconciler, readCompanyNeeds, readRunnerAgents, runnerBudgetWatch } from "./services/check-limit.js";
 import { serverCompany } from "./services/server-company.js";
@@ -190,6 +190,8 @@ const bg = createBackground(
     { name: "runner events prune", everyMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_FIRST_MS ?? 15 * 60_000), run: () => pruneRunnerEvents(db, { days: runnerEventsDays(env.BOSSMAN_RUNNER_EVENTS_DAYS), stop: () => leader.role() !== "leader" }) },
     // Failure signatures are only read over the two-hour loop-guard window (loop-guards.ts, BOS-611); the rest go daily, in small batches. // leader-only
     { name: "failure signatures prune", everyMs: Number(env.BOSSMAN_FAILURE_SIGNATURES_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_FIRST_MS ?? 15 * 60_000), run: () => pruneFailureSignatures(db, { days: failureSignaturesDays(env.BOSSMAN_FAILURE_SIGNATURES_DAYS), stop: () => leader.role() !== "leader" }) },
+    // Quota samples older than BOSSMAN_QUOTA_SAMPLES_DAYS (default 30) go daily in small batches, keeping the newest per (source, window) (BOS-4164). // leader-only
+    { name: "quota samples prune", everyMs: Number(env.BOSSMAN_QUOTA_SAMPLES_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_FIRST_MS ?? 15 * 60_000), run: () => pruneQuotaSamples(db, { days: quotaSamplesDays(env.BOSSMAN_QUOTA_SAMPLES_DAYS), stop: () => leader.role() !== "leader" }) },
     // Deleted wiki pages are removed for good once they have waited 30 days in the Deleted pages list (BOS-2197). // leader-only
     { name: "deleted wiki pages purge", everyMs: Number(env.BOSSMAN_WIKI_PURGE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_FIRST_MS ?? 15 * 60_000), run: () => wiki.purgeDeleted() },
     // GitHub call counts older than 90 days are removed daily, and the table's 20 MB ceiling is checked (BOS-4245). // leader-only
