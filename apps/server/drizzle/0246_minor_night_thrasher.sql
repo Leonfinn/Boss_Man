@@ -1,0 +1,1 @@
+CREATE INDEX "runner_events_type_time" ON "runner_events" USING btree ("type","occurred_at");
