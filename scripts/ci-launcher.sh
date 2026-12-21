@@ -59,6 +59,13 @@ stop_watch() {
   fi
 }
 
+# Pull the database image first, with retries: `compose up` pulls it once, and on 11 Dec 2026 Docker Hub's token
+# server timed out for that one pull and failed the whole job (BOS-4214). pull-buildkit.sh retries a network drop
+# (the Get "https://auth..." family) and still fails at once on a refusal. The image name comes from the compose
+# file, so a version bump there needs no change here.
+db_image="$(docker compose config --format json | node -e 'let s="";process.stdin.on("data",(d)=>(s+=d)).on("end",()=>console.log(JSON.parse(s).services.db.image))')"
+PULL_BUILDKIT_IMAGE="$db_image" scripts/pull-buildkit.sh
+
 docker compose up -d --no-build db server launcher
 base="http://127.0.0.1:$BOSSMAN_HOST_PORT"
 for _ in $(seq 60); do curl -fs "$base/api/health" >/dev/null && break; sleep 2; done

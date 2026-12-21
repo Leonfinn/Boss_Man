@@ -84,7 +84,8 @@ detect_host() {
   if command -v systemd-detect-virt >/dev/null 2>&1; then v="$(systemd-detect-virt --container 2>/dev/null || true)"; fi
   case "$v" in lxc|lxc-libvirt) echo lxc; return ;; esac
   # Without systemd-detect-virt, PID 1's environment names an LXC container (readable by root only: a plain user falls through).
-  if tr '\0' '\n' </proc/1/environ 2>/dev/null | grep -qx 'container=lxc'; then echo lxc; return; fi
+  # The group takes the 2>/dev/null: a failing < redirect is reported before a 2>/dev/null written after it takes effect.
+  if { tr '\0' '\n' </proc/1/environ | grep -qx 'container=lxc'; } 2>/dev/null; then echo lxc; return; fi
   if command -v midclt >/dev/null 2>&1 || grep -qis truenas /etc/version 2>/dev/null; then echo truenas; return; fi
   echo plain
 }
