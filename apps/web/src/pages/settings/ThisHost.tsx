@@ -64,6 +64,17 @@ function problemLine(p: { missing: string[]; failing: string[]; addonsDown: stri
   return bits.length ? bits.join(" · ") : null;
 }
 
+/** BOS-4485: the quiet stopped-add-ons line, real component of Settings → This host so a render test can measure it. */
+export function StoppedAddonsLine({ d }: { d: HostFactsView }) {
+  const line = stoppedAddonLine(d);
+  if (!line) return null;
+  return (
+    <p className="muted" data-testid="stopped-addons" style={{ fontSize: 14 }}>
+      {line}
+    </p>
+  );
+}
+
 /** BOS-2674: the three plain lines under a warning: does it matter, what Boss Man is doing, does the owner need to act. */
 export function AdviceLines({ k, d }: { k: string; d: HostFactsView }) {
   const a = warningAdvice(k, d.impact, d.handling?.[k]);
@@ -106,7 +117,6 @@ export function ThisHost() {
   const stopped = stoppedContainerNames(d.facts[STOPPED_CONTAINERS_KEY]?.value ?? "");
   const probeWhy = d.facts["repo.probeWhy"]?.value?.trim() ?? "";
   const stagingLine = stagingFaultLine(d); // BOS-2781: a quiet info line, never a warning
-  const stoppedLine = stoppedAddonLine(d); // BOS-4485: deliberately stopped add-ons, a quiet info line with how to start again
   const problemTexts = [...problems.missing, ...problems.failing].map((k) => ({ key: k, text: problemText(k, d, stopped, probeWhy) }));
   const toggle = () => {
     const next = !open;
@@ -144,11 +154,7 @@ export function ThisHost() {
           {stagingLine}
         </p>
       )}
-      {stoppedLine && (
-        <p className="muted" data-testid="stopped-addons" style={{ fontSize: 14 }}>
-          {stoppedLine}
-        </p>
-      )}
+      <StoppedAddonsLine d={d} />
       {keys.length > 0 && (
         <div className="host-facts">
           <button type="button" className="host-facts-toggle" aria-expanded={open} aria-controls="host-facts-body" onClick={toggle}>
