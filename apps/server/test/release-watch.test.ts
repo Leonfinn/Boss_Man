@@ -166,6 +166,10 @@ describe("install through the updater", () => {
     await db.delete(settings);
     const calls: Array<{ url: string; method: string; auth: string | null; body: unknown }> = [];
     let status: Record<string, unknown> = { stage: "idle", version: null, error: null, report: null };
+    const sentNotes: NotifyInput[] = [];
+    const wokeCeo: Array<{ note: string; reason: string }> = [];
+    let alertRouteStatus = 200;
+    let ntfyRoute: { url: string; topic: string; token: string | null } | null = null;
     const svc = releaseWatchService(db, {
       env,
       readKey: () => "the-key\n",
@@ -180,12 +184,23 @@ describe("install through the updater", () => {
         if (u.endsWith("/status")) return new Response(JSON.stringify(status), { status: 200 });
         if (u.endsWith("/move")) return new Response(JSON.stringify(opts.moveStatus === 409 ? { error: "busy" } : opts.moveStatus === 400 ? { error: "bad_request", message: "version is not a release number." } : { accepted: true }), { status: opts.moveStatus ?? 202 });
         if (u.endsWith("/ack")) return new Response(JSON.stringify(status), { status: 200 });
+        if (u.endsWith("/watch/alert-route")) return new Response(JSON.stringify({ ok: alertRouteStatus === 200 }), { status: alertRouteStatus });
         return new Response("{}", { status: 404 });
       }) as unknown as typeof fetch,
-      notify: async () => undefined,
+      notify: async (n) => void sentNotes.push(n),
       hasNtfy: async () => false,
+      readNtfyRoute: async () => ntfyRoute,
+      wakeCeo: async (note, reason) => void wokeCeo.push({ note, reason }),
     });
-    return { svc, calls, setStatus: (s: Record<string, unknown>) => void (status = s) };
+    return {
+      svc,
+      calls,
+      sentNotes,
+      wokeCeo,
+      setStatus: (s: Record<string, unknown>) => void (status = s),
+      setAlertRouteStatus: (s: number) => void (alertRouteStatus = s),
+      setNtfyRoute: (r: { url: string; topic: string; token: string | null } | null) => void (ntfyRoute = r),
+    };
   }
 
   it("sends the updater exactly the version on offer and the server digest from release.json, with the key", async () => {
@@ -284,5 +299,61 @@ describe("install through the updater", () => {
       const t = await linkedSetup({ ...LINKED, BOSSMAN_UPDATER_URL: url });
       expect(await t.svc.status()).toMatchObject({ install: { linked: false } });
     }
+  });
+
+  it("BOS-4040: parses updater watch status, syncs ntfy alert route (ignoring 404 on older updaters), and reports each outage incident once", async () => {
+    const t = await linkedSetup();
+    const watchPayload = {
+      version: 1,
+      enabled: true,
+      checkedAt: "2026-12-09T03:05:00Z",
+      state: "healthy",
+      consecutiveFails: 0,
+      alertChannel: "ntfy_local",
+      heartbeatConfigured: true,
+      downSince: null,
+      pausedUntil: null,
+      lastIncident: {
+        id: "watch-101",
+        startedAt: "2026-12-09T03:00:00Z",
+        recoveredAt: "2026-12-09T03:03:15Z",
+        cause: "server_exited",
+        action: "start_server",
+        outcome: "recovered",
+        paged: false,
+        alertUndelivered: false,
+        evidenceFile: "/state/watch-evidence.log",
+      },
+    };
+    t.setStatus({ stage: "idle", version: null, error: null, report: null, watch: watchPayload });
+
+    const view = await t.svc.status();
+    expect(view).toMatchObject({ active: true, install: { linked: true, updater: { watch: { state: "healthy", alertChannel: "ntfy_local", heartbeatConfigured: true } } } });
+    expect(await t.svc.watchStatus()).toMatchObject({ state: "healthy", heartbeatConfigured: true });
+
+    // Sync saved ntfy route to updater
+    t.setNtfyRoute({ url: "http://ntfy:80", topic: "bm_topic", token: "tk_test_token" });
+    expect(await t.svc.syncAlertRoute()).toBe(true);
+    expect(t.calls.find((c) => c.url.endsWith("/watch/alert-route"))).toMatchObject({
+      method: "PUT",
+      auth: "Bearer the-key",
+      body: { ntfy: { url: "http://ntfy:80", topic: "bm_topic", token: "tk_test_token" } },
+    });
+
+    // Older updater returning 404 silently returns false without throwing
+    t.setAlertRouteStatus(404);
+    expect(await t.svc.syncAlertRoute({ url: "http://ntfy:80", topic: "bm_topic", token: null })).toBe(false);
+
+    // Syncing incident raises one quiet browser-only flag and wakes CEO once (deduped on repeat)
+    expect(await t.svc.syncWatchIncident()).toBe(true);
+    expect(t.sentNotes).toHaveLength(1);
+    expect(t.sentNotes[0]).toMatchObject({ level: "flag", noPush: true, title: "Boss Man recovered from an outage", link: "#/settings/updates" });
+    expect(t.wokeCeo).toHaveLength(1);
+    expect(t.wokeCeo[0]!.note).toContain("watch-101");
+
+    // Second sync with same incident id does nothing
+    expect(await t.svc.syncWatchIncident()).toBe(false);
+    expect(t.sentNotes).toHaveLength(1);
+    expect(t.wokeCeo).toHaveLength(1);
   });
 });
