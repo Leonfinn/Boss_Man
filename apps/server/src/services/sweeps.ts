@@ -1586,6 +1586,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       if (done.has(agentId)) continue;
       // Blocked the way decisions.ts decides it: any dependency not yet resolved.
       if ((await openBlockers(db, ticket.id)).length) continue;
+      // BOS-4177: a Ready ticket held by a start hold (merge/check/owner queue, WIP limit, Next up) cannot start yet;
+      // waking the agent only launches a refused run that writes "still held".
+      if (ticket.systemState === "ready" && (await agentWipHold(db, ticket)).hold) continue;
       // Active means a run on this ticket that hasn't ended; the last run's end counts as activity.
       const ticketRuns = await db.select({ lastEventAt: runs.lastEventAt, endedAt: runs.endedAt }).from(runs).where(eq(runs.ticketId, ticket.id));
       if (ticketRuns.some((r) => !r.endedAt)) continue;

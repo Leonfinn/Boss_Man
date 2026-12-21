@@ -29,6 +29,7 @@ import type { Db } from "../db/client.js";
 import { activity, companies, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { namedFiles, sharedWithOpenTickets } from "./branch-overlaps.js";
+import { closeWaits } from "./event-waits.js";
 import { inMergeLine } from "./merge-line-conflicts.js";
 import { holdsSameFilesPlace, remergePendingNow } from "./remerge-pending.js";
 import { addTicketDependency, linkFinished, openBlockers, openCardIds, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
@@ -159,13 +160,15 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
     // BOS-3884: the ticket's own work is finished, so it stays in Review, marked held (no review round opens while the mark
     // is set), never Blocked: Blocked is for work that can't go on, and set_ticket_state refuses the same move from an agent.
     // Guarded on the state, so a ticket moved out of review meanwhile is left alone.
+    // BOS-4177: also clear any pre-hold scheduled check and close pre-hold event waits so holding does not fire them while held.
     const marked = await db
       .update(tickets)
-      .set({ reviewHeldAt: t.reviewHeldAt ?? at, stateNote: heldStateNote(behind), stateNoteAt: at, stateNoteStaleAt: null, lastActivityAt: at })
+      .set({ reviewHeldAt: t.reviewHeldAt ?? at, stateNote: heldStateNote(behind), stateNoteAt: at, stateNoteStaleAt: null, lastActivityAt: at, monitorAt: null, monitorNote: null, monitorRestartAt: null })
       .where(and(eq(tickets.id, t.id), eq(tickets.systemState, "review")))
       .returning({ id: tickets.id });
     if (!marked.length) return out;
     if (!t.reviewHeldAt) await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_held", summary: `Boss Man: held before review behind ${behind} (same files). It stays in Review; its reviews open after that merges.`, at });
+    await closeWaits(db, t.id, "held before review behind another ticket's merge", at);
     // One note per new link: a second move to review while the same ticket is still ahead posts nothing more.
     if (added.length) {
       await post(db, t.companyId, t.id, overlapHoldNote(hold, files), at);
@@ -241,6 +244,21 @@ export async function overlapLinkBlockers(db: Db, ticketId: string): Promise<Set
     if (Array.isArray(d?.blockerIds)) for (const id of d.blockerIds) if (typeof id === "string") ids.push(id);
   }
   return new Set(ids);
+}
+
+/**
+ * BOS-4177 / BOS-3884: true while `ticketId` is currently held before review behind at least one unresolved same-files overlap hold
+ * (in Review with `reviewHeldAt` set, or still parked in Blocked before migration).
+ * Shared by stale-requests.ts and scheduler.ts so every wake guard agrees on what "held before review" means.
+ */
+export async function isHeldBeforeReview(db: Db, ticketId: string): Promise<boolean> {
+  const [t] = await db.select({ state: tickets.systemState, reviewHeldAt: tickets.reviewHeldAt }).from(tickets).where(eq(tickets.id, ticketId));
+  if (!t) return false;
+  if (t.state === "review") return !!t.reviewHeldAt && (await heldBeforeReviewBy(db, ticketId)).length > 0;
+  if (t.state !== "blocked") return false;
+  const blockers = await overlapHoldBlockers(db, ticketId);
+  if (!blockers.size) return false;
+  return (await openBlockers(db, ticketId)).some((b) => b.kind === "ticket" && !!b.ticketId && blockers.has(b.ticketId));
 }
 
 /**

@@ -38,7 +38,7 @@ import { limitUnderHold, softHold, softHoldReason } from "./deploy-wait-hold.js"
 import { RETRO_DUTY, RETRO_REASON } from "./retro.js";
 import { SCRUM_MASTER_DUTY, WATCHDOG_REASON, WATCHDOG_REWAKE_REASON } from "./watchdog.js";
 import { HARD_STOP, LEAVE_BUDGET, RAISE_BUDGET, unblockedNote } from "./decisions.js";
-import { ownerActed } from "./stale-requests.js";
+import { ownerActed, STALE_REASON } from "./stale-requests.js";
 import type { fundingService } from "./funding.js";
 import type { runnersService } from "./runners.js";
 import { ceoNotesLines } from "./agent-notes.js";
@@ -179,7 +179,7 @@ import { RENDER_CHECK_REVIEW_GUIDANCE } from "./render-check-gate.js";
 import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
-import { heldBeforeReviewBy, noteOverlapBlockerMerged, overlapHold } from "./overlap-hold.js";
+import { heldBeforeReviewBy, isHeldBeforeReview, noteOverlapBlockerMerged, overlapHold } from "./overlap-hold.js";
 import { serverCompany } from "./server-company.js";
 
 /**
@@ -253,6 +253,8 @@ const SUPERSEDED_REASONS = [CHECK_RESULT_REASON, "check due", "checking an old c
 // Not "event arrived": each one names its own event, and an older unstarted copy is not replaced by a newer, different one.
 /** BOS-1791: wakes that hand a ticket to its assignee; dropped when the ticket was parked or reassigned after they were queued. */
 const PARKED_DROP_REASONS = new Set(["assigned", "check due", "event arrived", CHECK_RESULT_REASON, "unblocked", "chased", "idle slot", "idle agents", "spare capacity", "urgent idle", WATCHDOG_REWAKE_REASON]);
+/** BOS-4177: system wakes dropped if the ticket is now held before review behind another ticket's merge (human messages, nudges, review send-backs and card answers still launch). */
+const HELD_BEFORE_REVIEW_DROP_REASONS = new Set([...PARKED_DROP_REASONS, MISSED_REASON, STALE_REASON]);
 /** BOS-2309: sent to a run still working a ticket that has just finished, and put in the prompt of a run started for a finished ticket. */
 const FINISHED_TICKET_MESSAGE = "Message from Boss Man (ticket finished): this ticket is now done. Unless you owe a review or hold another ticket, record a one-line note, then end your run now: your run slot is needed for other work.";
 const SUPERSEDED_WAKE_REASON = "replaced by a newer wake for the same ticket";
@@ -313,7 +315,7 @@ const PLAN_REAL_USE_LINE = `If the ticket has a "Usability gate" criterion, end 
 export type TickResult = { launched: number; deferred: number; waiting: number; dropped: number; paused: boolean };
 
 /** BOS-3815: what a queue pass reads once about each ticket its wakes name, instead of once per wake per question. */
-type PassTicket = Pick<typeof tickets.$inferSelect, "systemState" | "stateChangedAt" | "assigneeAgentId" | "urgent" | "projectId" | "title"> & {
+type PassTicket = Pick<typeof tickets.$inferSelect, "systemState" | "stateChangedAt" | "assigneeAgentId" | "urgent" | "projectId" | "title" | "reviewHeldAt"> & {
   cap: (typeof tickets.$inferSelect)["costCapMicros"];
   projectCap: (typeof projects.$inferSelect)["ticketCostCapMicros"];
   projectName: string;
@@ -1187,14 +1189,20 @@ export function schedulerService(
       const holder = await currentHolderInstead(w.agentId, w.ticketId);
       if (holder) return `the ticket was given to ${holder}, so there was nothing to do`;
     }
-    if (!w.ticketId || !PARKED_DROP_REASONS.has(w.reason) || fromOwner(w)) return null;
+    if (!w.ticketId || (!PARKED_DROP_REASONS.has(w.reason) && !HELD_BEFORE_REVIEW_DROP_REASONS.has(w.reason)) || fromOwner(w)) return null;
     const [t] =
       known !== undefined
         ? known
-          ? [{ state: known.systemState, assignee: known.assigneeAgentId, stateChangedAt: known.stateChangedAt }]
+          ? [{ state: known.systemState, assignee: known.assigneeAgentId, stateChangedAt: known.stateChangedAt, reviewHeldAt: known.reviewHeldAt }]
           : []
-        : await db.select({ state: tickets.systemState, assignee: tickets.assigneeAgentId, stateChangedAt: tickets.stateChangedAt }).from(tickets).where(eq(tickets.id, w.ticketId));
+        : await db.select({ state: tickets.systemState, assignee: tickets.assigneeAgentId, stateChangedAt: tickets.stateChangedAt, reviewHeldAt: tickets.reviewHeldAt }).from(tickets).where(eq(tickets.id, w.ticketId));
     if (!t) return null;
+    // BOS-4177 / BOS-3884: a stale system wake queued before (or while) the ticket was held before review by a same-files
+    // overlap hold (in Review with reviewHeldAt, or still in Blocked before migration) must not launch a "still held" run.
+    // An open-card re-check (naming the cards to confirm or withdraw) still runs.
+    if ((t.state === "blocked" || (t.state === "review" && !!t.reviewHeldAt)) && t.assignee === w.agentId && HELD_BEFORE_REVIEW_DROP_REASONS.has(w.reason) && !(w.reason === STALE_REASON && w.note?.includes("Your cards being re-checked now:")) && (await isHeldBeforeReview(db, w.ticketId))) {
+      return "the ticket is held before review behind another ticket's merge, so there was nothing to do";
+    }
     // BOS-4201: a watchdog re-wake only makes sense while the ticket is still in an actionable working state
     // (ready, in_progress, blocked) for its assignee. Once it moves to review, watching, done or backlog, or is
     // unassigned/reassigned, launching the queued re-wake only wastes a run.
@@ -1203,7 +1211,6 @@ export function schedulerService(
       if (t.state === "review" || t.state === "watching") return `the ticket is already in ${t.state}, so there was nothing to do`;
       if (t.assignee && t.assignee !== w.agentId) return "the ticket was given to another agent, so there was nothing to do";
       if (!t.assignee || t.state === "backlog") return "the ticket was parked or unassigned, so there was nothing to do";
-      return null;
     }
     // BOS-4204: a check_result wake (such as an earlier pre-review CI failure bounce) queued at or before the ticket
     // moved to review or watching is stale once the ticket is already back in review/watching; a check_result created
@@ -1213,8 +1220,10 @@ export function schedulerService(
         return `the ticket is already in ${t.state}, so there was nothing to do`;
       }
     }
-    if (!t.assignee && (t.state === "backlog" || t.state === "ready")) return "the ticket was parked or unassigned, so there was nothing to do";
-    if (t.assignee && t.assignee !== w.agentId && (t.state === "backlog" || t.state === "ready" || t.state === "in_progress")) return "the ticket was given to another agent, so there was nothing to do";
+    if (PARKED_DROP_REASONS.has(w.reason)) {
+      if (!t.assignee && (t.state === "backlog" || t.state === "ready")) return "the ticket was parked or unassigned, so there was nothing to do";
+      if (t.assignee && t.assignee !== w.agentId && (t.state === "backlog" || t.state === "ready" || t.state === "in_progress")) return "the ticket was given to another agent, so there was nothing to do";
+    }
     return null;
   }
 
@@ -2447,7 +2456,7 @@ export function schedulerService(
           ids.length
             ? (
                 await db
-                  .select({ id: tickets.id, systemState: tickets.systemState, stateChangedAt: tickets.stateChangedAt, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent, projectId: tickets.projectId, title: tickets.title, cap: tickets.costCapMicros, projectCap: projects.ticketCostCapMicros, projectName: projects.name, monthlyCap: projects.monthlyCapMicros })
+                  .select({ id: tickets.id, systemState: tickets.systemState, stateChangedAt: tickets.stateChangedAt, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent, projectId: tickets.projectId, title: tickets.title, reviewHeldAt: tickets.reviewHeldAt, cap: tickets.costCapMicros, projectCap: projects.ticketCostCapMicros, projectName: projects.name, monthlyCap: projects.monthlyCapMicros })
                   .from(tickets)
                   .innerJoin(projects, eq(projects.id, tickets.projectId))
                   .where(inArray(tickets.id, ids))
@@ -3047,7 +3056,7 @@ export function schedulerService(
       const [merged] = await db.select({ companyId: tickets.companyId, featureId: tickets.featureId }).from(tickets).where(eq(tickets.id, ticketId));
       // BOS-3249 (design 4G): a merged ticket may be the last of its feature; the ledger books its "not released" deadline.
       if (merged?.featureId) await startForFeatures(db, { featureIds: [merged.featureId] }).catch(() => 0);
-      if (merged) await ownerActed(db, { companyId: merged.companyId, ticketIds: [ticketId], reason: "a ticket it is about merged", skipOverlapHeld: true, now: now(), wake: (input) => this.notify(input.agentId, input) });
+      if (merged) await ownerActed(db, { companyId: merged.companyId, ticketIds: [ticketId], reason: "a ticket it is about merged", skipOverlapHeld: true, rootEvent: "merged", now: now(), wake: (input) => this.notify(input.agentId, input) });
     },
 
     /**
@@ -3068,7 +3077,7 @@ export function schedulerService(
       }
       // A ticket finishing may make "waiting on it" notes and cards out of date (BOS-123).
       const [finished] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));
-      if (finished) await ownerActed(db, { companyId: finished.companyId, ticketIds: [ticketId], reason: "a ticket it waited on finished", skipOverlapHeld: true, now: now(), wake: (input) => this.notify(input.agentId, input) });
+      if (finished) await ownerActed(db, { companyId: finished.companyId, ticketIds: [ticketId], reason: "a ticket it waited on finished", skipOverlapHeld: true, rootEvent: "done", now: now(), wake: (input) => this.notify(input.agentId, input) });
       // BOS-1794: a check ticket writes its result on the criterion it was split out for before the parent is released,
       // so the parent's "unblocked" note already reads the recorded verdict.
       const reported = await reportCheckTicket(db, ticketId, now());
