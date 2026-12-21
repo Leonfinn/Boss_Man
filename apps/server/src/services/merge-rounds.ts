@@ -563,7 +563,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       }, started);
       // BOS-4388: the quick check passed and the merge waited on GitHub; the project changed to "Before a release only" during
       // that wait (the GitHub wait ended as no longer needed). The full check runs on this same merge before it lands.
-      if (!r && (await addFullCheckIfSwitched())) {
+      if (!r && !(await leftReview()) && (await addFullCheckIfSwitched())) {
         const end = await runRound(ref, { refresh: retargetOn, leftReview, skip: queuedChecks.length - 1 });
         r = end.status === "passed" || end.status === "stopped" ? null : end;
       }
@@ -606,7 +606,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       if (r) return r;
       // BOS-4388: this merge began with no check of its own; the project changed to "Before a release only" while it waited on
       // GitHub, so the full check runs on the merge copy before it lands (the queue takes it as it does any merge check).
-      if (await addFullCheckIfSwitched(true)) {
+      // A ticket that left review while it waited queues nothing (and writes no note). Once the full check was added it stays on
+      // the list, so a rebuilt merge (main moved after the full check passed) runs it again on the new merge copy.
+      if (await leftReview()) return { status: "left_review" };
+      if ((await addFullCheckIfSwitched(true)) || fullCheckAdded) {
         const ref = { prep };
         const end = await runRound(ref, { refresh: async () => false, leftReview });
         if (end.status !== "passed" && end.status !== "stopped") {

@@ -1292,6 +1292,30 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A"]);
   }, 60_000);
 
+  // BOS-4388 (round 2 reviews): the full check added mid-merge stays on the list. If main moves while it runs, the rebuilt merge
+  // is a new tree: it must run the full check again before it lands, not land with nothing run on it.
+  it("a merge that began with no check runs the added full check again on the rebuilt merge when main moves while it runs", async () => {
+    let release = false;
+    const c = await setup({ train: false, holdJobs: (who) => who === "A" && !release });
+    c.gh.state.ci = () => "running";
+    expect((await c.req("PATCH", `/api/projects/${c.projectId}`, { verifyCommand: null, deepVerifyCommand: "pnpm test:full" })).statusCode).toBe(200);
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await c.events(a, "ci_wait_started")).length === 1)).toBe(true);
+    const jobs = async () => (await c.db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, a), eq(checkJobs.kind, "merge"))).orderBy(asc(checkJobs.queuedAt))).map((j) => [j.command, j.state]);
+
+    expect((await c.req("PATCH", `/api/projects/${c.projectId}`, { githubCi: "before_release" })).statusCode).toBe(200);
+    // The full check is now running on the first merge copy; main moves under it.
+    expect(await c.waitFor(async () => (await jobs()).length === 1 && (await jobs())[0]![1] === "running")).toBe(true);
+    c.git.advance("X");
+    release = true;
+
+    expect(await c.outcome(a)).toBe("merged");
+    // The first copy's pass could not land (main moved); the rebuilt copy ran the full check too before it landed.
+    expect(await jobs()).toEqual([["pnpm test:full", "passed"], ["pnpm test:full", "passed"]]);
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A"]);
+  }, 60_000);
+
   // BOS-3955 (restart rule): a server restart partway through a merge-queue / GitHub CI wait after wait_for_ci is unticked
   // resumes both the in-flight head and the queued waiter with wait_for_ci = false, zero new bossman-ci pushes, and lands both.
   it("server restart partway through the wait after untick: resumed attempts read wait_for_ci = false, push no bossman-ci, and land on Boss Man's own check", async () => {
