@@ -1,6 +1,6 @@
 // BOS-3642 (plain-words sweep BOS-3621, findings C1 to C6, C8, C9, C12, C13): the words the owner reads about a merge waiting in
 // line say "a place in the merge line" and "background work", never "train", "seat" or "lane". This test reads the owner-facing
-// strings of the five files that build them and fails on those words. A name in code (waiting_for_seat, data-check-lane) has no
+// strings of the files that build them and fails on those words. A name in code (waiting_for_seat, data-check-lane) has no
 // space in it and is not a sentence, so it is left alone; comments are never read.
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -10,6 +10,7 @@ import { describe, expect, it } from "vitest";
 const here = dirname(fileURLToPath(import.meta.url));
 const FILES = [
   "../src/services/merge-queue.ts",
+  "../src/services/ci-wait-restarts.ts",
   "../src/services/check-queue.ts",
   "../src/services/check-gate.ts",
   "../src/services/priority-watch.ts",
@@ -81,7 +82,7 @@ export function jsxTexts(src: string): string[] {
   return [...blanked.matchAll(/>([^<>{}=;]*[A-Za-z][^<>{}=;]*)</g)].map((m) => m[1]!);
 }
 
-describe("merge line plain words: the five files that word a waiting merge (BOS-3642)", () => {
+describe("merge line plain words: the files that word a waiting merge (BOS-3642)", () => {
   it("the reader skips comments and regular expressions and reads template text and the parts inside ${}", () => {
     const src = [
       "// a seat in a comment",

@@ -25,7 +25,8 @@ afterEach(async () => {
 });
 
 const b64 = (s: string) => Buffer.from(s).toString("base64");
-const md = (extra = "") => `---\nname: tidy\ndescription: Tidies notes.\n---\n${extra}`;
+// BOS-3613: a skill with no instructions is refused, so the default draft has a line of them.
+const md = (extra = "Tidy the notes.\n") =>`---\nname: tidy\ndescription: Tidies notes.\n---\n${extra}`;
 
 // A fake GitHub repo "acme/kit" with one skill; `repo.files` can change between calls.
 const repo = { commit: "1".repeat(40), files: { "tidy/SKILL.md": md("Steps."), "tidy/notes.md": "n" } as Record<string, string> };
@@ -46,9 +47,9 @@ const fakeFetch = (async (input: string | URL) => {
   return new Response("", { status: 404 });
 }) as typeof fetch;
 
-async function setup() {
+async function setup(opts: { now?: () => Date } = {}) {
   const { db, close } = await openPglite();
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: fakeFetch });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: fakeFetch, ...(opts.now ? { now: opts.now } : {}) });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
   const cookie = await signedInOwner(db);
@@ -574,7 +575,8 @@ describe("decision and install", () => {
 
   // BOS-3617: the owner pressed Add on a pinned link and GitHub failed at install (HolidayHours, humanizer): the approval must survive.
   it("a link: when GitHub fails at install the card stays open with a plain message, and a later Add installs", async () => {
-    const c = (ctx = await setup());
+    let nowMs = Date.now();
+    const c = (ctx = await setup({ now: () => new Date(nowMs) }));
     repo.commit = "7".repeat(40);
     repo.files = { "tidy/SKILL.md": md("Steps."), "tidy/notes.md": "n" };
     const p = await c.svc.propose({ companyId: c.company.id, byAgentId: c.ceo.id, source: "link", url: "https://github.com/acme/kit/tree/main/tidy", why: "x", agentIds: [c.worker.id] });
@@ -600,6 +602,8 @@ describe("decision and install", () => {
       expect((await c.svc.get(c.company.id, p.id)).status, label).toBe("awaiting_owner");
       expect((await openDecision(c)).map((x) => x.id), label).toEqual([d!.id]);
       expect(await c.db.select().from(skills), label).toHaveLength(0);
+      // BOS-4319: rate-limit refusals hold calls to acme/kit until the reset time passes; advance past it before the next case.
+      nowMs += 2 * 60_000;
     }
     // GitHub recovers: the same card, answered again, installs the reviewed files.
     Object.assign(down, { status: 0, headers: undefined, network: false });
