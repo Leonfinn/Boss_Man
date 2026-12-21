@@ -11,7 +11,7 @@ import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHori
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
 import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, windowLabel, AGY_CODE_MAX, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, type RunnerCommand } from "@boss-man/shared";
-import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret } from "@boss-man/shared";
+import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret, usesGithubCi } from "@boss-man/shared";
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
 import type { MasterKey } from "./crypto.js";
 import type { Db } from "./db/client.js";
@@ -24,6 +24,8 @@ import { modelsService } from "./services/models.js";
 import { modelProbeService } from "./services/model-probe.js";
 import { assetPathOf, PRECOMPRESSED_SUFFIX_LIST } from "@boss-man/shared";
 import { gitHostService } from "./services/git-hosts.js";
+import { classifyGitPushError, githubCallsService, type GithubCallsService } from "./services/github-calls.js";
+import { githubRateLimitService, parseGitPushRateLimitUntil, type GithubRateLimitGate } from "./services/github-rate-limit.js";
 import { setupService } from "./services/setup.js";
 import { starterJobsService } from "./services/starter-jobs.js";
 import { recommendedSetupService } from "./services/recommended-setup.js";
@@ -36,10 +38,10 @@ import { watchCiTokenGrant } from "./services/ci-identity-card.js";
 import { AnswerError, UPDATE_RUNNERS, clearOwnerTodo, decisionsService, setDecisionSettledListener, setOwnerTodoFacts } from "./services/decisions.js";
 import { githubWatchService, WATCH_TOKEN_ENV } from "./services/github-watch.js";
 import { markOwnerOpened, recentClosedNotices } from "./services/closed-notice.js";
-import { getHold, holdBlocksStarts, maintenanceService } from "./services/maintenance.js";
+import { checkHoldWait, getHold, maintenanceService } from "./services/maintenance.js";
 import { serverCeo, serverCompany } from "./services/server-company.js";
 import { runnerBusy, runnerChecks, serverWaitChecks, updateCheckMarks, updateWaitCountsRun, workerChecks } from "./services/runner-busy.js";
-import { activeWaits, checkCountingWaits, runnerHoldWait } from "./services/update-waits.js";
+import { activeWaits, checkCountingWaits } from "./services/update-waits.js";
 import { runnerWatchService } from "./services/runner-watch.js";
 import { runnerReportService } from "./services/runner-report.js";
 import { createErrorBuffer, logCompany, logMessage } from "./services/error-buffer.js";
@@ -93,6 +95,7 @@ import { returnHeldToReview } from "./services/overlap-return.js";
 import { isSignoffPending, MERGE_WAIT_MS, ReviewError, ReviewHeldError, reviewService } from "./services/review.js";
 import { CI_TIMING as CI_PUBLISH_TIMING, type CiTiming } from "./services/ci-publish.js";
 import { ciPreflightService, homeCompanyOnly, type PreflightHoldState } from "./services/ci-preflight.js";
+import { preflightContext } from "./services/ci-preflight-context.js";
 import { checkPolicy as checkPolicyIn, effectivePolicy } from "./services/review-policy.js";
 import { listReviews } from "./services/review-kinds.js";
 import { openSignoffCard, signoffState } from "./services/signoff.js";
@@ -123,9 +126,10 @@ import { setStartHoldCounts } from "./services/agent-wip.js";
 import { mergeJamService } from "./services/merge-jam.js";
 import { checkHoldService } from "./services/check-hold.js";
 import { mainCiService } from "./services/main-ci.js";
+import { githubWriteLimiter, projectCapReader, type GithubWriteLimiter } from "./services/github-write-limiter.js";
 import { CHANGELOG_PATH, releaseWindowService } from "./services/release-window.js";
 import { secretScanService } from "./services/secret-scan.js";
-import { PRIORITY_WATCH_REASON, priorityWatchService } from "./services/priority-watch.js";
+import { CEO_EVERY_MS, PRIORITY_WATCH_REASON, priorityWatchService } from "./services/priority-watch.js";
 import { checkIdleService, IDLE_CHECK_SLOT_REASON, idleView } from "./services/check-idle.js";import { MERGE_STALL_REASON, mergeStallService, mergeTrainStatus, stallStanding } from "./services/merge-stall.js";
 import { milestoneRiskService } from "./services/milestone-risk.js";
 import { watchEndSweeps } from "./services/event-check-end.js";
@@ -166,7 +170,7 @@ import { goLiveNote, openUpdateCards } from "./services/go-live-note.js";
 import { checkRequestService, projectCheckCommand } from "./services/check-request.js";
 import { checkQueue } from "./services/check-queue.js";
 import { retierWaiting, trainFacts } from "./services/merge-train.js";
-import { runnerIngestWaiting, runnerSocketRoutes } from "./routes/runner-socket.js";
+import { runnerCaughtUpTo, runnerIngestWaiting, runnerSocketRoutes } from "./routes/runner-socket.js";
 import { serverAdminRoutes } from "./routes/server-admin.js";
 import { settingsLimitsRoutes } from "./routes/settings-limits.js";
 import { emailSettingsRoutes } from "./routes/email-settings.js";
@@ -227,6 +231,8 @@ export type AppOptions = {
   logger?: FastifyServerOptions["logger"];
   /** BOS-3416: when an owner GET counts as slow and its time limit (defaults 5 s and 60 s); tests lower them. */
   ownerGetTiming?: { slowMs?: number; limitMs?: number };
+  /** BOS-4318: rolling window for the 4-pushes-per-minute per-repository GitHub push cap (default 60 s); tests shorten it. */
+  githubPushWindowMs?: number;
   /** Quiet time before a wiki page is embedded after a write. Default 30s. */
   semanticDebounceMs?: number;
   /** Runner heartbeat interval; tests shorten it. */
@@ -466,11 +472,8 @@ export async function buildApp(opts: AppOptions) {
     // BOS-2786: a wrap-up (the owner's or Boss Man's own) is its own row, which blocks every runner check as its message to
     // agents says ("no new checks either"); it used to be read through runnerCardHold, which leaves a wrap-up out, so merge
     // and quick checks kept starting during one.
-    drainPending: async () => {
-      const h = await getHold(db);
-      if (!h || !holdBlocksStarts(h, opts.now?.() ?? new Date())) return null;
-      return h.kind === "wrapup" ? "wrapup" : runnerHoldWait(h);
-    },
+    // BOS-3963: asked as "checks" (maintenance.ts checkHoldWait), so Boss Man's own wrap-up keeps checks held from its start.
+    drainPending: checkHoldWait(db, () => opts.now?.() ?? new Date()),
     scanList: () => privateDetails.forRunner(),
     scanListWarning,
     send: (id, c) => runners.send(id, c),
@@ -561,12 +564,15 @@ export async function buildApp(opts: AppOptions) {
   const secondOpinion = secondOpinionService(db, { reveal: (id) => secretsSvc.reveal(id), fetch: opts.fetch, workspaceRoot: opts.workspaceRoot ?? "/home/node/workspaces", now: opts.now, costs: bossCosts });
   decisionsSvc.setSecondOpinion(secondOpinion);
   app.addHook("onClose", async () => decisionsSvc.drainSecondOpinions());
+  // BOS-4318: late binding for services constructed before githubWrites so deploy tags and adoptMerge pushes share the per-repository 4/min push cap.
+  let githubWritesLate: GithubWriteLimiter | null = null;
   const deploysSvc = deploysService(db, {
     now: opts.now,
     // DR-033: the runner resolves a deploy's commit and moves its tag; a tag it can't move goes to the CEO (`alerts` is built below).
     runners,
     alert: (input) => alerts.raise(input),
     log: (m) => app.log.warn(m),
+    runGithubPush: (repo, fn) => (githubWritesLate ? githubWritesLate.runPush({ repo, token: "GIT_TOKEN", kind: "push" }, fn) : fn()),
     // BOS-1472: the host deployer's staging lane (its own files; off until the host sets STAGING_DIR).
     staging: { on: () => selfDeploy.stagingLane(), submit: (id, commit, by) => selfDeploy.writeStagingRequest(id, commit, by), origin: () => selfDeploy.stagingOrigin(), status: () => selfDeploy.stagingStatus(), pending: () => selfDeploy.stagingPending() },
     onShipped: async (ticketId) => {
@@ -596,6 +602,8 @@ export async function buildApp(opts: AppOptions) {
   const trace = chatTraceService();
   const chat = chatService(db, {
     notify: (agentId, input) => scheduler.notify(agentId, input),
+    // BOS-4404: a chat run that never started is asked again later, not at once.
+    later: (agentId, input, until, why) => scheduler.wake({ ...input, agentId, defer: { until, why } }),
     workspaceRoot: opts.workspaceRoot ?? "/home/node/workspaces",
     trace,
     flag: (n) => notes.notify({ ...n, level: "flag" }),
@@ -641,10 +649,13 @@ export async function buildApp(opts: AppOptions) {
           const [t] = await db.select({ projectId: tickets.projectId, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, id));
           if (!t) return null;
           const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, t.companyId));
-          const [p] = await db.select({ defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, t.projectId));
+          const [p] = await db.select({ defaultBranch: projects.defaultBranch, gitHost: projects.gitHost, repoUrl: projects.repoUrl }).from(projects).where(eq(projects.id, t.projectId));
           // Only a runner that has the step: an older one would drop the command and the branch would stay clashing.
           if (!runner || !p || !runners.can(runner.id, "migration-adopt")) return null;
-          const r = await runners.request<AdoptMergeResult>(runner.id, (requestId) => ({ type: "workspace.adoptMerge", requestId, projectId: t.projectId, ticketId: id, target: p.defaultBranch }) as never, MERGE_WAIT_MS).catch(() => null);
+          const parsedRepo = p.gitHost === "github" && p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
+          const repoName = parsedRepo ? `${parsedRepo.owner}/${parsedRepo.repo}` : null;
+          const sendAdopt = () => runners.request<AdoptMergeResult>(runner.id, (requestId) => ({ type: "workspace.adoptMerge", requestId, projectId: t.projectId, ticketId: id, target: p.defaultBranch }) as never, MERGE_WAIT_MS).catch(() => null);
+          const r = repoName && githubWritesLate ? await githubWritesLate.runPush({ repo: repoName, token: "GIT_TOKEN", kind: "push" }, sendAdopt) : await sendAdopt();
           return r?.status === "adopted" ? r.renamed : null;
         },
         settle: async (id) => checkHold?.settle(id),
@@ -801,6 +812,8 @@ export async function buildApp(opts: AppOptions) {
     isSettling: (id, at) => runners.isSettling(id, at),
     connectedSince: (id) => runners.connectedSince(id),
     deploy: () => selfDeploy.overview(),
+    // BOS-4040: on an images install (no host deployer), surface the updater's watchman status in server_status.
+    updaterWatch: () => releaseWatch.watchStatus(),
     // Both colours, the same probe as GET /api/bluegreen (DR-020 E). `build` is defined further down; this only runs per request.
     colours: () => probeColours(colour(), build),
     hold: async () => {
@@ -850,7 +863,18 @@ export async function buildApp(opts: AppOptions) {
   const dashboard = dashboardService(db, { now: opts.now, decisions: decisionsSvc, runnerConnected: (id) => runners.isConnected(id), updateWait: () => deployWait.status(), runLimit: async () => (await scheduler.limitsInForce()).allCompanies });
   const workflow = workflowService(db, { now: opts.now });
   // Read fresh on each import (BOS-1891): a token added or rotated in Settings → Secrets counts at once. With a run, that agent's grant limits apply.
-  const skillsSvc = skillsService(db, { fetch: opts.fetch, gitToken: async (companyId, runId) => (await secretsSvc.resolveCompanyEnv(companyId, "skill_import", runId)).GIT_TOKEN });
+  let githubCallsLate: GithubCallsService | null = null;
+  let githubRateLimitLate: GithubRateLimitGate | null = null;
+  const skillsSvc = skillsService(db, {
+    fetch: opts.fetch,
+    gitToken: async (companyId, runId) => (await secretsSvc.resolveCompanyEnv(companyId, "skill_import", runId)).GIT_TOKEN,
+    onCall: (event) => githubCallsLate?.record(event),
+    rateLimit: {
+      active: (repo) => (githubRateLimitLate ? githubRateLimitLate.active(repo) : Promise.resolve(null)),
+      record: (input) => (githubRateLimitLate ? githubRateLimitLate.record(input) : Promise.resolve(null)),
+    },
+    now: opts.now,
+  });
   const recovery = recoveryService(db);
   recovery.setWakeHook((w) => scheduler.wake(w));
   // A runner that comes back gets any permission verdicts it missed (R22).
@@ -943,7 +967,7 @@ export async function buildApp(opts: AppOptions) {
     if (event.type === "run.ended") void chapters.onRunEnded(event.runId).catch((err) => app.log.error({ err, companyId: runner.companyId }, "chapter close failed"));
     // The owner chat's answers.
     if (event.type === "run.update" && (event.update as { kind?: string } | null)?.kind === "agent_message") {
-      void chat.onAgentMessage(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "chat reply failed"));
+      void chat.onAgentMessage(event.runId, String((event.update as { text?: unknown }).text ?? ""), (event.update as { blocks?: unknown }).blocks).catch((err) => app.log.error({ err, companyId: runner.companyId }, "chat reply failed"));
       void pa.onAgentMessage(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "PA relay failed"));
       void ticketChat.onAgentMessage(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "ticket reply failed"));
     }
@@ -1049,6 +1073,11 @@ export async function buildApp(opts: AppOptions) {
       .then((closed) => (closed ? notes.syncDecisions() : null))
       .catch((err) => app.log.error({ err, companyId: runner.companyId }, "closing a stall alert failed"));
     // A clean run (or the ticket finishing, or the deploy settling) can clear other cards too.
+    // BOS-4404: only when a run ends. This hook is awaited before each event is acknowledged, and one runner's events
+    // are applied one at a time, so a check over every open card on each streamed update put the runner's queue
+    // minutes behind: a run's "started" waited past the never-started limit and a working run was ended as lost.
+    // The sweep (clearAlerts) runs the same check every pass for every other kind of condition.
+    if (event.type !== "run.ended") return;
     await clearing
       .check()
       .then((closed) => (closed ? notes.syncDecisions() : null))
@@ -1080,6 +1109,13 @@ export async function buildApp(opts: AppOptions) {
     // The merge line jam alert (BOS-766) reads the same view the Merge queue screen does; `mergeQueue` is
     // built below, so this resolves it per pass.
     mergeJam: () => mergeJam.run(),
+    // BOS-4242: only a delete pass a merge queued is run here, once its 10-minute window opens; idle minutes make no GitHub
+    // call. The pass is started without awaiting it (as the idle timer below does), so a slow or rate-limited GitHub call
+    // cannot hold the minute sweep or a blue/green demotion waiting for background passes to finish.
+    ciBranchSweep: () => {
+      void review.ciBranchPending()?.catch(() => undefined);
+      return Promise.resolve(undefined);
+    },
     checkHold: async () => {
       await checkHold?.sweepProgress().catch(() => undefined); // BOS-2114
       return checkHold?.sweep();
@@ -1149,6 +1185,7 @@ export async function buildApp(opts: AppOptions) {
     wake: (input) => scheduler.notify(input.agentId, input),
     isConnected: (runnerId) => runners.isConnected(runnerId),
     runnerSettling: (runnerId) => runners.isSettling(runnerId, (opts.now ?? (() => new Date()))()),
+    caughtUpTo: runnerCaughtUpTo,
     runnerRestartedAt: (runnerId) => runners.restartedAt(runnerId),
     endRun: (runId, outcome, at, how) => runners.endRun(runId, outcome, at, how),
     // Free run slots go to idle in-progress work (BOS-574, DR-029).
@@ -1300,6 +1337,24 @@ export async function buildApp(opts: AppOptions) {
   runners.setCostAlertHook((a) => raiseCostAlert((input) => ledger.raiseFault({ kind: "cost_out_of_band", input: input as unknown as Parameters<typeof alerts.raise>[0] }), a));
   // BOS-3383: the first run on a funding source whose model has no list price raises one fault per source and model.
   runners.setUnpricedAlertHook((a) => raiseUnpricedAlert((input) => ledger.raiseFault({ kind: "unpriced_model", input: input as unknown as Parameters<typeof alerts.raise>[0] }), a));
+  // BOS-4245: hourly counts of every GitHub call the server makes (90-day retention, 20 MB ceiling and >5 refused/hour CEO alerts).
+  const githubCalls = githubCallsService(db, {
+    alert: (input) => alerts.raise(input),
+    homeCompany: serverCo,
+    now: opts.now,
+    log: (m) => app.log.warn(m),
+  });
+  githubCallsLate = githubCalls;
+  // BOS-4319: per-repository wait when GitHub answers with a rate-limit refusal (both tokens wait until GitHub's named time, CEO alert at first refusal, shown on Health).
+  const githubRateLimit = githubRateLimitService({
+    db,
+    alert: (input) => alerts.raise(input),
+    homeCompany: serverCo,
+    now: opts.now,
+    log: (m) => app.log.warn(m),
+  });
+  githubRateLimitLate = githubRateLimit;
+  app.addHook("onClose", async () => githubRateLimit.close());
   // The GitHub watcher (BOS-1393): main.ts runs runDue() on the leader's timer; the owner's routes save the setting and check now.
   const githubWatch = githubWatchService(db, {
     fetch: opts.fetch,
@@ -1313,6 +1368,8 @@ export async function buildApp(opts: AppOptions) {
     closeTicket: (ticketId, note) => work.updateTicket(ticketId, { state: "done", outcome: "completed", stateNote: note }),
     // BOS-2085 (R54): a security alert opening or closing sends the company's open go-live cards back for a re-check.
     alertChanged: (companyId, input) => securityAlertChanged(db, { companyId, ...input, wake: (w) => scheduler.notify(w.agentId, w as { ticketId: string; reason: string; note: string; priority?: number }), now: opts.now?.() }),
+    onCall: (event) => githubCalls.record(event),
+    rateLimit: githubRateLimit,
     log: (m) => app.log.warn(m),
   });
   // Offline runners and the post-deploy "every runner is back" check (BOS-467).
@@ -1393,7 +1450,14 @@ export async function buildApp(opts: AppOptions) {
     },
     log: (m) => app.log.warn(m),
   });
-  const gitHosts = gitHostService({ fetch: opts.fetch });
+  // BOS-4241 / BOS-4318: one write limiter shared by gitHosts (re-runs, cancels, API deletes, PR merges), the merge gate, pre-flight CI pushes/deletes, adoptMerge and deploy tags.
+  // Enforces both the per-token rolling 1-hour CI write cap (seeded at boot from `github_call_counts`) and the per-repository 4-pushes-per-minute cap across all tokens.
+  const defaultPushWindowMs = (globalThis as { __bossmanDefaultGithubPushWindowMs?: number }).__bossmanDefaultGithubPushWindowMs;
+  const githubWrites = githubWriteLimiter({ capForProject: projectCapReader(db), now: opts.now ? () => opts.now!().getTime() : undefined, pushWindowMs: opts.githubPushWindowMs ?? defaultPushWindowMs, log: (m) => app.log.warn(m) });
+  githubWritesLate = githubWrites;
+  await githubWrites.seedFromDb(db).catch((err) => app.log.warn(`github write limiter boot seed failed: ${String(err)}`));
+  app.addHook("onClose", async () => githubWrites.close());
+  const gitHosts = gitHostService({ fetch: opts.fetch, onCall: (event) => githubCalls.record(event), rateLimit: githubRateLimit, writeLimiter: githubWrites, now: opts.now });
   const gitTokenProbe = gitTokenActionsProbe({ db, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN, now: opts.now });
   const setup = setupService(db, { isConnected: (id) => runners.isConnected(id), hire: (companyId, input) => agentsSvc.hire(companyId, input) });
   const review = reviewService(db, {
@@ -1401,6 +1465,7 @@ export async function buildApp(opts: AppOptions) {
     work,
     loops,
     gitHosts,
+    githubWrites,
     gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN,
     gitCiToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_CI_TOKEN,
     notes,
@@ -1424,6 +1489,9 @@ export async function buildApp(opts: AppOptions) {
     ownerHeld: (companyId, projectId) => ownerSignedOffHeld(db, companyId, projectId, new Date()),
     // BOS-2686: when a merge goes live, the features its ticket delivers get their release rule worked out again.
     onLive: (ticketId) => feedback.syncFeaturesOf([ticketId]),
+    recordGithubCall: (event) => githubCalls.record(event),
+    githubRateLimit,
+    log: (m) => app.log.warn(m),
   });
   review.setWakeHook((agentId, w) => scheduler.notify(agentId, w));
   // The main-CI watcher (BOS-1072): a ticket for each distinct failing step of GitHub CI on main.
@@ -1644,6 +1712,9 @@ export async function buildApp(opts: AppOptions) {
       const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
       return ceo ? scheduler.notify(ceo.id, { reason: PRIORITY_WATCH_REASON, ticketId, priority: 2, note }) : null;
     },
+    // BOS-4404: "nothing is under way" wakes the ticket's own assignee first; the CEO is woken at most every 30 minutes.
+    wakeAssignee: ({ agentId, ticketId, note }) => scheduler.notify(agentId, { reason: PRIORITY_WATCH_REASON, ticketId, priority: 2, note }),
+    ceoEveryMs: CEO_EVERY_MS,
     notify: (input) => notes.notify(input),
     now: opts.now,
     log: (m) => app.log.warn(m),
@@ -1739,37 +1810,11 @@ export async function buildApp(opts: AppOptions) {
     settleHold: async (ticketId) => (await checkHold?.settle(ticketId)) ?? "none",
     // BOS-3118: an approval that came while the run went was held; the run's end starts that merge.
     releaseHolds: (ticketId) => review.releaseHolds(ticketId),
-    context: homeCompanyOnly(db, async (t) => {
-      const [p] = await db.select({ repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase, defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, t.projectId));
-      const repo = p?.repoUrl ? parseRepoUrl(p.repoUrl) : null;
-      if (!p || p.gitHost !== "github" || !p.gitApiBase || !repo) return null;
-      const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, t.companyId));
-      // "ci-publish-scan": only a runner that applies the owner's private-details list before the push gets the early run;
-      // an older one pushes unscanned (or without the list), and the push can't be undone (the sha stays readable).
-      if (!runner || !runners.can(runner.id, "ci-publish") || !runners.can(runner.id, "ci-publish-scan")) return null;
-      const token = (await secretsSvc.resolveCompanyEnv(t.companyId, "pull_request")).GIT_TOKEN;
-      if (!token) return null;
-      const mainWorkflows = runners.can(runner.id, "ci-publish-main-workflows");
-      const merge = (phase: "prepare" | "publish" | "unpublish", extra: Record<string, unknown> = {}) =>
-        runners.request<MergeResult>(runner.id, (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId: t.id, target: p.defaultBranch, message: phase === "prepare" ? "GitHub CI before review" : phase === "publish" ? "publish for CI" : "unpublish", phase, ...extra }) as never, MERGE_WAIT_MS);
-      return {
-        target: { cfg: { kind: "github" as const, apiBase: p.gitApiBase, owner: repo.owner, repo: repo.repo }, token },
-        prepare: () => merge("prepare"),
-        publish: async (commit, needsMainWorkflows) => {
-          // Read again at send time: the runner may have reconnected without the feature since the context was built.
-          const canSwap = runners.can(runner.id, "ci-publish-main-workflows");
-          if (needsMainWorkflows && !canSwap) throw new Error("Not pushed to GitHub: this branch edits workflow files and the runner can't push main's workflow files instead.");
-          const scanList = await preflightScanList.forScan();
-          // A list that is set but can't be read is not skipped: the push can't be taken back.
-          if (!scanList && (await privateDetails.isSet().catch(() => true))) throw new Error("Not pushed to GitHub: the owner's private-details list couldn't be read, so the scan before the push couldn't run in full. Saving the list again in Settings fixes it.");
-          // BOS-2300: the early run always pushes main's workflow files (the branch's are the same unless it edits them), so an
-          // edit to a workflow never reaches GitHub before review. Only a runner that says so honours the field.
-          return merge("publish", { commit, ...(scanList ? { scanList } : {}), ...(canSwap ? { mainWorkflows: true } : {}) });
-        },
-        mainWorkflows,
-        unpublish: () => merge("unpublish"),
-      };
-    }),
+    // BOS-4243: the context (and the project's GitHub CI setting it reads first) lives in ci-preflight-context.ts, where a test drives it.
+    // BOS-4245: it also counts each push and branch delete per hour and per token name.
+    // BOS-4319: and waits while GitHub's rate-limit refusal for the repository is active.
+    // BOS-4241: and sends every push and branch delete through the hourly GitHub write limiter.
+    context: homeCompanyOnly(db, preflightContext({ db, runners, env: (companyId) => secretsSvc.resolveCompanyEnv(companyId, "pull_request"), githubCalls, scanList: () => preflightScanList.forScan(), scanListIsSet: () => privateDetails.isSet(), mergeWaitMs: MERGE_WAIT_MS, githubRateLimit, githubWrites, now: opts.now })),
   });
   ciPreflightLate = ciPreflight;
   // BOS-3262: the project's own check, else the repo's script when the branch has it, else none. The runner says "There's
@@ -1788,12 +1833,35 @@ export async function buildApp(opts: AppOptions) {
   app.addHook("onClose", async () => stopPreflightRecover());
   // BOS-2663: an install from the published images looks for a newer release at least daily and tells the owner once per version.
   // Without the three BOSSMAN_ values the updater hands each server colour (a source install), the service is off and offers nothing.
-  const releaseWatch = releaseWatchService(db, { fetch: opts.fetch, now: opts.now, notify: (n) => notes.notify(n), hasNtfy: async () => !!(await notes.getSettings()).ntfy, isLeader: () => leader.isLeader(), log: (m) => app.log.warn(m) });
+  // BOS-4040: also syncs the owner's saved ntfy route to the updater watchman and reports recorded outage incidents to the feed & CEO.
+  const readNtfyRoute = async () => {
+    const ntfy = (await notes.getSettings()).ntfy;
+    if (!ntfy) return null;
+    const token = ntfy.tokenSecretId ? await secretsSvc.reveal(ntfy.tokenSecretId).catch(() => null) : null;
+    return { url: ntfy.url, topic: ntfy.topic, token };
+  };
+  const releaseWatch = releaseWatchService(db, {
+    fetch: opts.fetch,
+    now: opts.now,
+    notify: (n) => notes.notify(n),
+    hasNtfy: async () => !!(await notes.getSettings()).ntfy,
+    isLeader: () => leader.isLeader(),
+    log: (m) => app.log.warn(m),
+    readNtfyRoute,
+    wakeCeo: async (note, reason) => {
+      const ceo = await serverCeo(db, { notify: (n) => notes.notify(n) });
+      if (!ceo) return;
+      await scheduler.notify(ceo.id, { reason, note });
+    },
+  });
   const stopReleaseWatch = releaseWatch.start();
   app.addHook("onClose", async () => stopReleaseWatch());
   // BOS-1749: bossman-ci/* branches the gate's own cleanup missed (a restart mid-check, a refused delete) are deleted from GitHub.
-  // First sweep 5 minutes after start (so old leftovers go without anyone asking), then every 30 minutes; branches under 6 hours old stay.
-  const sweepCi = () => void review.sweepCiBranches().catch(() => undefined);
+  // BOS-4242: through the one throttled pass, so a merge can bring it forward and a queued pass runs on the minute sweep, never
+  // more than once in 10 minutes. This idle timer stays the 30-minute leftover schedule: first 5 minutes after start (so old
+  // leftovers go without anyone asking), then every 30 minutes; branches under 6 hours old with no ticket, and branches of
+  // tickets still open, stay.
+  const sweepCi = () => void review.ciBranchIdle()?.catch(() => undefined);
   const ciSweepFirst = setTimeout(sweepCi, 5 * 60_000);
   const ciSweepEvery = setInterval(sweepCi, 30 * 60_000);
   ciSweepFirst.unref();
@@ -2212,7 +2280,7 @@ export async function buildApp(opts: AppOptions) {
         throw err;
       }
     });
-    settingsLimitsRoutes(owner, { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers: checkWorkersSvc, dockerDf: () => hostFacts.dockerDf() });
+    settingsLimitsRoutes(owner, { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers: checkWorkersSvc, dockerDf: () => hostFacts.dockerDf(), githubWrites, now: opts.now });
 
     // BOS-419: Settings → This host. The facts the host reported (with source and any conflict) and the ones only the owner can give.
     owner.get("/api/host-facts", async () => {
@@ -2233,7 +2301,8 @@ export async function buildApp(opts: AppOptions) {
       }
     });
     // Notification settings (R44, BOS-243): what is on, the ntfy server and topic, and a test push.
-    notificationSettingsRoutes(owner, { notes, phoneApprove, secretsSvc, hostFacts, phoneLogin: phoneLoginService({ dir: opts.deployerDir, fact: (k) => hostFacts.value(k), now: () => (opts.now ? opts.now().getTime() : Date.now()), saveSetup: ntfySetupSaver({ notes, secretsSvc }) }) });
+    const onNtfySaved = (route: { url: string; topic: string; token: string | null } | null) => releaseWatch.syncAlertRoute(route);
+    notificationSettingsRoutes(owner, { notes, phoneApprove, secretsSvc, hostFacts, onNtfySaved, phoneLogin: phoneLoginService({ dir: opts.deployerDir, fact: (k) => hostFacts.value(k), now: () => (opts.now ? opts.now().getTime() : Date.now()), saveSetup: ntfySetupSaver({ notes, secretsSvc, onNtfySaved }) }) });
     // BOS-2199: the Notifications page, "Other places to send alerts".
     alertDestinationRoutes(owner, { db, secretsSvc, webhooks, notes });
     // BOS-1387: Settings → Outgoing email.
@@ -2255,7 +2324,7 @@ export async function buildApp(opts: AppOptions) {
       const [r] = await db.select().from(runnersTable).where(eq(runnersTable.companyId, id));
       const launcher = await launch.status(id);
       // BOS-1498: what this company's runner is given and why, for the wizard's runner step.
-      const memory = launcher ? memoryLine(await launch.checks(), launcher.slug, await checksRunHere(db, await checkWorkersSvc.list(), id)) : null;
+      const memory = launcher ? memoryLine(await launch.checks(), launcher.slug, await checksRunHere(db, id)) : null;
       if (!r) return { registered: false, launcher, memoryLine: memory };
       const report = await runnerReport.companyPanel(id);
       // One entry per safety feature for Settings' cards (DR-049 point 1): proven, or the owner chose to run without it on this platform.
@@ -2670,7 +2739,7 @@ export async function buildApp(opts: AppOptions) {
     };
 
     // Projects, their review policy, spend, checks and brief, and the setup wizard: routes/projects.ts, on this owner scope.
-    projectRoutes(owner, db, { recommended: recommendedSetupService(db, { setup, agents: agentsSvc, starterJobs }), work, launch, gitHosts, setup, runners, secretsSvc, checkPolicy, teamCheck, githubWatch, now: opts.now });
+    projectRoutes(owner, db, { recommended: recommendedSetupService(db, { setup, agents: agentsSvc, starterJobs }), work, launch, gitHosts, setup, runners, secretsSvc, checkPolicy, teamCheck, githubWatch, githubCi: { releasePreflight: (projectId, reason) => ciPreflight.releaseProject(projectId, reason), startCiWaiters: (projectId) => review.startCiWaiters(projectId), releaseHolds: () => review.releaseHolds(), notify: (n) => notes.notify(n) }, now: opts.now });
 
     // The Spend page's read (BOS-2194): routes/spend-report.ts.
     spendReportRoutes(owner, db, { now: opts.now });
@@ -3512,5 +3581,5 @@ export async function buildApp(opts: AppOptions) {
   const briefUpkeep = () => refreshBriefs(db, { work, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "check")).GIT_TOKEN, log: (m) => app.log.warn(m) });
   /** BOS-2159: removes login rows past their expiry (they are refused already; this stops the table growing). Returns how many. */
   const sweepExpiredSessions = async () => (await db.delete(sessions).where(lte(sessions.expiresAt, new Date())).returning({ h: sessions.tokenHash })).length;
-  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
+  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
 }
