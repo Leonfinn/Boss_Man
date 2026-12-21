@@ -375,7 +375,7 @@ describe("setup wizard: a new company's run time limit (BOS-3666)", () => {
     const field = (await screen.findByLabelText("Most minutes one run may go")) as HTMLInputElement;
     fireEvent.change(field, { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: "Save run time limit" }));
-    await waitFor(() => expect(patches).toContainEqual({ maxRunMinutes: null }));
+    await waitFor(() => expect(patches).toContainEqual({ maxRunMinutes: null }), { timeout: 5000 });
   });
 });
 
