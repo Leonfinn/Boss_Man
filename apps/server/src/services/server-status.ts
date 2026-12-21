@@ -259,6 +259,40 @@ export function serverStatusSummary(s: ServerStatus): Record<string, unknown> {
   };
 }
 
+const GIB = 1024 ** 3;
+const gib = (bytes: number) => Math.round((bytes / GIB) * 10) / 10;
+
+/**
+ * BOS-4498: the last workspace disk report the company's runner sent, read from what the server already stored
+ * (runners.diskUsedBytes, diskCheckedAt, diskFolders: the very columns Settings → Runner "Workspaces" and the Server health card read).
+ * `workspacesGb` is the Settings "Workspaces" figure: ticket copies + shared repositories + saved patches + kept scratch, as the runner's
+ * hourly clean-up counts them. `folders` are the whole folders the runner measures every few hours (a different, larger measure; absent
+ * from an older runner). The per-ticket sizes are not stored by the server, so they are not here. Null when no report has arrived.
+ */
+export function workspaceDiskView(
+  runner: { diskUsedBytes: number | null; diskCheckedAt: Date | null; diskFolders: { totalBytes: number | null; folders: { key: string; bytes: number; inDockerVolume: boolean; insideKey?: string }[] } | null } | undefined,
+  at: Date,
+) {
+  if (!runner || runner.diskUsedBytes == null || !runner.diskCheckedAt) {
+    return { reported: false as const, note: runner ? "The runner has not sent a workspace disk report yet; one arrives after its hourly clean-up." : "This company has no runner." };
+  }
+  const f = runner.diskFolders;
+  return {
+    reported: true as const,
+    workspacesBytes: runner.diskUsedBytes,
+    workspacesGb: gib(runner.diskUsedBytes),
+    readAt: runner.diskCheckedAt.toISOString(),
+    ageSeconds: Math.max(0, Math.round((at.getTime() - runner.diskCheckedAt.getTime()) / 1000)),
+    note: "workspacesGb is the figure on Settings → Runner → Workspaces: ticket copies, shared repositories, saved patches and kept scratch. Per-ticket sizes are not stored by the server.",
+    folders: f
+      ? {
+          volumeTotalBytes: f.totalBytes,
+          list: f.folders.map((x) => ({ key: x.key, bytes: x.bytes, gb: gib(x.bytes), inDockerVolume: x.inDockerVolume, ...(x.insideKey ? { insideKey: x.insideKey } : {}) })),
+        }
+      : null,
+  };
+}
+
 export function serverStatusService(db: Db, deps: ServerStatusDeps) {
   const now = deps.now ?? (() => new Date());
 
@@ -266,7 +300,7 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
     /** The whole read-only server status, filtered to one company wherever it could name another's work. */
     async status(companyId: string) {
       const at = now();
-      const [runner] = await db.select({ id: runners.id, imageVersion: runners.imageVersion, imageCommit: runners.imageCommit, harnessVersions: runners.harnessVersions, lastSeenAt: runners.lastSeenAt }).from(runners).where(eq(runners.companyId, companyId));
+      const [runner] = await db.select({ id: runners.id, imageVersion: runners.imageVersion, imageCommit: runners.imageCommit, harnessVersions: runners.harnessVersions, lastSeenAt: runners.lastSeenAt, diskUsedBytes: runners.diskUsedBytes, diskCheckedAt: runners.diskCheckedAt, diskFolders: runners.diskFolders }).from(runners).where(eq(runners.companyId, companyId));
       // swapping: an update hold is on and the runner is away (mid-swap). It clears the moment the runner connects (BOS-382).
       // settling: the runner only just came back and is starting its queued runs; "never started" alerts wait while this is true.
       const connected = runner ? deps.isConnected(runner.id) : false;
@@ -416,6 +450,8 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
               lastRestart: await lastRestart(db, runner.id),
             }
           : null,
+        // BOS-4498: the runner's last stored workspace disk report, the same stored figure Settings → Runner "Workspaces" reads. Nothing is measured here.
+        workspaceDisk: workspaceDiskView(runner, at),
         wakes: {
           waiting: waiting.map((w) => ({ id: w.id, agent: w.agent, reason: w.reason, ticketId: w.ticketId, urgent: !!w.ticketUrgent, held: w.statusReason, waitingSeconds: ageSeconds(w.createdAt, at) })),
           failed: failedWakes.map((w) => ({ id: w.id, agent: w.agent, reason: w.reason, why: w.statusReason, at: w.createdAt.toISOString(), ageSeconds: ageSeconds(w.createdAt, at) })),
