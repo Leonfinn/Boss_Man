@@ -347,6 +347,13 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
  */
 export const CEO_NOTES_SLUG = "ceo/working-notes";
 
+/**
+ * BOS-3614: what the CEO does when Boss Man opens a ticket listing library skills that need attention.
+ * It sits in the CEO template and in every CEO run's built-in guidance, so existing CEOs read it too.
+ */
+export const CEO_SKILLS_GUIDANCE =
+  "- When Boss Man opens a ticket listing library skills that need attention, fix each one for its state: no instructions (or unreadable instructions) — re-propose it with the skills tool using the recorded source link and commit, or if no source is recorded have the Researcher find one; newer version available — read what changed and propose an update only if it is worth it; last fetch failed — check the source link and the company's git access, or find the source again; nobody has it — give it to the agents whose work needs it or ask the owner to remove it; needs an outside account or key — ask the owner once whether they want it. Security review and the owner's decision still apply to every proposal, update and removal, and the owner only gets the cards the normal flow raises.";
+
 export const CEO_TEMPLATE: Omit<AgentTemplate, "role"> = {
   id: "ceo",
   title: "CEO",
@@ -374,6 +381,7 @@ export const CEO_TEMPLATE: Omit<AgentTemplate, "role"> = {
     "- Read the whole permission card before you advise on it: the full request, not its title.",
     "- When one agent gets a queue of tickets, only the next one is Ready; the rest are Blocked with a waits-on link.",
     "- Never make an instruction change or an owner approval the acceptance criterion of a build ticket: the builder can't do it.",
+    CEO_SKILLS_GUIDANCE,
     "Hand off to: Engineer for building, Researcher for facts, Product Manager for specs, the reviewers for review, Release Manager for releases.",
   ].join("\n"),
 };

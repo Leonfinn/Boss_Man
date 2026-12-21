@@ -420,10 +420,21 @@ export function skillsService(
     gitToken?: (companyId: string, runId?: string) => Promise<string | undefined>;
     onCall?: (event: GithubCallEvent) => Promise<void> | void;
     rateLimit?: Pick<GithubRateLimitGate, "active" | "record">;
+    /** BOS-3614: told when the library changed, so skills that need attention reach the CEO. Never breaks the owner's action. */
+    onLibraryChange?: (companyId: string, opts?: { upstream?: Record<string, UpstreamResult> }) => unknown;
+    log?: (message: string) => void;
     now?: () => Date;
   } = {},
 ) {
   const now = deps.now ?? (() => new Date());
+  async function libraryChanged(companyId: string, opts?: { upstream?: Record<string, UpstreamResult> }) {
+    if (!deps.onLibraryChange) return;
+    try {
+      await deps.onLibraryChange(companyId, opts);
+    } catch (e) {
+      deps.log?.(`skills needs-attention refresh failed for company ${companyId}: ${(e as Error).message}`);
+    }
+  }
   /** `url`: a link to another host doesn't read the secret at all (each read is an entry in the secrets' access log). */
   async function authFor(scope: FetchScope | undefined, url?: string): Promise<Auth> {
     const forGitHub = url === undefined || TOKEN_HOSTS.has(URL.canParse(url) ? new URL(url).hostname : "");
@@ -651,7 +662,7 @@ export function skillsService(
    * `emptyOk`: only the Write form (whose empty-body save the owner confirms) and a proposal's install (checked when it
    * was proposed, and the owner has decided) may store a SKILL.md with no instructions; every import is refused (BOS-3613).
    */
-  async function save(companyId: string, input: { files: SkillFile[]; source: "written" | "link" | "upload" | "retro"; sourceUrl?: string | null; sourceRef?: string | null; name?: string | null; replaceId?: string | null; pack?: string | null; packUrl?: string | null; emptyOk?: boolean }) {
+  async function save(companyId: string, input: { files: SkillFile[]; source: "written" | "link" | "upload" | "retro"; sourceUrl?: string | null; sourceRef?: string | null; name?: string | null; replaceId?: string | null; pack?: string | null; packUrl?: string | null; emptyOk?: boolean; /** A batch import reports once after all its saves. */ skipAttention?: boolean }) {
     const n = normalise(input.files);
     if (!input.emptyOk) requireInstructions(n.files, n.folder ? `${n.folder}/SKILL.md` : "SKILL.md");
     const md = parseSkillMd(unb64(n.files[0]!.content).toString("utf8"));
@@ -668,9 +679,11 @@ export function skillsService(
       if (existing?.source === "builtin") throw new SkillError(400, "This skill is built in to Boss Man, so its text can't be edited here.");
       const [s] = await db.update(skills).set(values).where(and(eq(skills.id, input.replaceId), eq(skills.companyId, companyId))).returning();
       if (!s) throw new SkillError(404, "No such skill.");
+      if (!input.skipAttention) await libraryChanged(companyId);
       return s;
     }
     const [s] = await db.insert(skills).values({ companyId, ...values }).returning();
+    if (!input.skipAttention) await libraryChanged(companyId);
     return s!;
   }
 
@@ -783,7 +796,17 @@ export function skillsService(
     async upstream(companyId: string): Promise<Record<string, UpstreamResult>> {
       const rows = await db.select({ id: skills.id, sourceUrl: skills.sourceUrl, sourceRef: skills.sourceRef }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.source, "link")));
       const out: Record<string, UpstreamResult> = {};
-      for (const r of rows) if (r.sourceUrl && r.sourceRef && /^[0-9a-f]{40}$/.test(r.sourceRef)) out[r.id] = await checkUpstream(companyId, { sourceUrl: r.sourceUrl, sourceRef: r.sourceRef });
+      const sig = (r: UpstreamResult | undefined) => (!r ? "none" : r.status === "newer" ? `newer:${r.commit}:${r.date ?? ""}` : r.status === "error" ? `error:${r.reason}` : r.status);
+      let changed = false;
+      for (const r of rows) {
+        if (!r.sourceUrl || !r.sourceRef || !/^[0-9a-f]{40}$/.test(r.sourceRef)) continue;
+        const prev = upstreamCache.get(`${companyId}|${r.sourceUrl}|${r.sourceRef}`)?.result;
+        const res = await checkUpstream(companyId, { sourceUrl: r.sourceUrl, sourceRef: r.sourceRef });
+        out[r.id] = res;
+        if (sig(prev) !== sig(res)) changed = true;
+      }
+      // Only on a real change, so the page's poll never re-wakes the CEO for a state it already reported.
+      if (changed) await libraryChanged(companyId, { upstream: out });
       return out;
     },
     /** For the proposals flow: read a link, optionally at an exact commit (never re-resolving a branch). */
@@ -853,6 +876,7 @@ export function skillsService(
       // Not the pack: the copy is one skill, so a pack's update and give-all don't reach it.
       const { id: _id, companyId: _company, pack: _pack, packUrl: _packUrl, createdAt: _created, ...values } = src;
       const [s] = await db.insert(skills).values({ ...values, companyId, updatedAt: new Date() }).returning({ id: skills.id, name: skills.name });
+      await libraryChanged(companyId);
       const note = needsLine(s!.name, src.files);
       return { ...s!, ...(note ? { notes: [note] } : {}) };
     },
@@ -928,13 +952,16 @@ export function skillsService(
         const clashes = names.length ? await db.select({ name: skills.name }).from(skills).where(and(eq(skills.companyId, companyId), inArray(skills.name, names))) : [];
         if (clashes.length) throw new SkillError(409, `There's already a skill called ${clashes.map((c) => c.name).join(", ")}.`);
         const added = [];
-        for (const f of found) added.push(await save(companyId, { files: f.files, source: "link", sourceUrl: f.url, sourceRef: gh.commit, name: skillNameOf(f), pack, packUrl: pack ? url : null }));
+        for (const f of found) added.push(await save(companyId, { files: f.files, source: "link", sourceUrl: f.url, sourceRef: gh.commit, name: skillNameOf(f), pack, packUrl: pack ? url : null, skipAttention: true }));
+        await libraryChanged(companyId);
         return { added, skipped };
       }
       // Anything else must be a single SKILL.md file.
       const bytes = (await fetchOk(url, "bytes", LIMITS.bytes, await authFor({ companyId }, url))) as Buffer;
       // Nothing versions a plain link, so it is pinned by its content: a later check can tell if it changed.
-      return { added: [await save(companyId, { files: [{ path: "SKILL.md", content: bytes.toString("base64") }], source: "link", sourceUrl: url, sourceRef: `sha256:${sha256(bytes)}` })], skipped: [] as string[] };
+      const added = await save(companyId, { files: [{ path: "SKILL.md", content: bytes.toString("base64") }], source: "link", sourceUrl: url, sourceRef: `sha256:${sha256(bytes)}`, skipAttention: true });
+      await libraryChanged(companyId);
+      return { added: [added], skipped: [] as string[] };
     },
 
     // No refresh here: a new version of a skill goes through a proposal (services/skill-proposals.ts), so it is reviewed and the owner decides.
@@ -959,6 +986,7 @@ export function skillsService(
         const names = held.length > 3 ? `${held.slice(0, 3).map((a) => a.name).join(", ")} and ${held.length - 3} more` : held.map((a) => a.name).join(held.length === 2 ? " and " : ", ");
         throw new SkillError(409, `${s.name} can't be removed yet: ${names} still ${held.length === 1 ? "has" : "have"} it. Open the skill, untick ${held.length === 1 ? "that agent" : "those agents"} under "Who has it", save, then remove it.`);
       }
+      await libraryChanged(companyId);
       return { name: s.name, source: s.source, pack: s.pack };
     },
 
@@ -973,6 +1001,7 @@ export function skillsService(
     async removePack(companyId: string, pack: string) {
       const gone = await db.delete(skills).where(and(eq(skills.companyId, companyId), eq(skills.pack, pack))).returning({ id: skills.id });
       if (!gone.length) throw new SkillError(404, "No such pack.");
+      await libraryChanged(companyId);
     },
 
     async setHolders(companyId: string, skillId: string, agentIds: string[], by: string | null = null) {
@@ -985,6 +1014,7 @@ export function skillsService(
         await tx.delete(agentSkills).where(eq(agentSkills.skillId, skillId));
         if (team.length) await tx.insert(agentSkills).values(team.map((a) => ({ agentId: a.id, skillId, assignedByAgentId: by })));
       });
+      await libraryChanged(companyId);
     },
 
     async give(companyId: string, skillName_: string, agentId: string, by: string | null) {
@@ -1001,6 +1031,7 @@ export function skillsService(
       if (!s || !a) throw new SkillError(404, !s ? `No skill called ${skillName_}.` : "No such agent in this company.");
       await fits([agentId], s.id);
       await db.insert(agentSkills).values({ agentId, skillId: s.id, assignedByAgentId: by }).onConflictDoNothing();
+      await libraryChanged(companyId);
     },
 
     async take(companyId: string, skillName_: string, agentId: string) {
@@ -1012,6 +1043,7 @@ export function skillsService(
       const [s] = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.name, skillName_)));
       if (!s) throw new SkillError(404, `No skill called ${skillName_}.`);
       await db.delete(agentSkills).where(and(eq(agentSkills.agentId, agentId), eq(agentSkills.skillId, s.id)));
+      await libraryChanged(companyId);
     },
 
   };

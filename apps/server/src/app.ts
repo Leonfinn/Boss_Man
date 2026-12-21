@@ -140,6 +140,7 @@ import { checkGate } from "./services/check-gate.js";
 import { RetroError, retroService } from "./services/retro.js";
 import { workflowService } from "./services/workflow.js";
 import { SkillError, skillsService } from "./services/skills.js";
+import { skillAttentionService } from "./services/skill-attention.js";
 import { skillProposalsService } from "./services/skill-proposals.js";
 import { TicketChatError, ticketChatService } from "./services/ticket-chat.js";
 import { ownerRepliesService } from "./services/owner-replies.js";
@@ -864,6 +865,8 @@ export async function buildApp(opts: AppOptions) {
   // Read fresh on each import (BOS-1891): a token added or rotated in Settings → Secrets counts at once. With a run, that agent's grant limits apply.
   let githubCallsLate: GithubCallsService | null = null;
   let githubRateLimitLate: GithubRateLimitGate | null = null;
+  // BOS-3614: the needs-attention service needs work.createTicket, built further down; this runs per library change, after it exists.
+  let skillsAttentionLate: ReturnType<typeof skillAttentionService> | null = null;
   const skillsSvc = skillsService(db, {
     fetch: opts.fetch,
     gitToken: async (companyId, runId) => (await secretsSvc.resolveCompanyEnv(companyId, "skill_import", runId)).GIT_TOKEN,
@@ -872,6 +875,8 @@ export async function buildApp(opts: AppOptions) {
       active: (repo) => (githubRateLimitLate ? githubRateLimitLate.active(repo) : Promise.resolve(null)),
       record: (input) => (githubRateLimitLate ? githubRateLimitLate.record(input) : Promise.resolve(null)),
     },
+    onLibraryChange: async (companyId, changeOpts) => skillsAttentionLate?.refresh(companyId, changeOpts),
+    log: (message) => app.log.warn(message),
     now: opts.now,
   });
   const recovery = recoveryService(db);
@@ -1239,6 +1244,14 @@ export async function buildApp(opts: AppOptions) {
   });
   // BOS-3264: the starter regular jobs, made when the role that does each is hired (hooks above and in agentsSvc).
   const starterJobs = starterJobsService(db, { work, wiki });
+  // BOS-3614: one CEO ticket per company when library skills need attention, updated from library changes.
+  const skillsAttention = skillAttentionService(db, {
+    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    updateTicket: (ticketId, patch) => work.updateTicket(ticketId, patch),
+    now: opts.now,
+    log: (message) => app.log.warn(message),
+  });
+  skillsAttentionLate = skillsAttention;
   // The CEO's proposed skills (BOS-86): review by the Security Reviewer where required, the owner's decision, then install.
   const skillProposals = skillProposalsService(db, skillsSvc, {
     createTicket: (projectId, input) => work.createTicket(projectId, input),
@@ -2938,6 +2951,8 @@ export async function buildApp(opts: AppOptions) {
         if (awaitingOwner.length)
           done.checklist.push(`${awaitingOwner.length} skill${awaitingOwner.length === 1 ? " was" : "s were"} fetched from ${awaitingOwner.length === 1 ? "its" : "their"} source pointer${awaitingOwner.length === 1 ? "" : "s"} and ${awaitingOwner.length === 1 ? "is" : "are"} waiting for your decision before any agent gets ${awaitingOwner.length === 1 ? "it" : "them"}: ${awaitingOwner.join(", ")}.`);
       }
+      // BOS-3614: the imported library may hold skills that need attention (for example nobody has them).
+      await skillsAttention.refresh(done.companyId).catch((err) => app.log.warn({ err }, "skills needs-attention refresh after import failed"));
       for (const pageId of done.wikiPageIds) semantic.enqueue(done.companyId, pageId);
       // BOS-3269: the import no longer raises a separate "Left to do" card. The one ordered "Finish moving in" list on
       // the company page replaces it: it ticks each step from live facts (services/import-checklist.ts). Nothing here
@@ -3611,5 +3626,5 @@ export async function buildApp(opts: AppOptions) {
   const briefUpkeep = () => refreshBriefs(db, { work, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "check")).GIT_TOKEN, log: (m) => app.log.warn(m) });
   /** BOS-2159: removes login rows past their expiry (they are refused already; this stops the table growing). Returns how many. */
   const sweepExpiredSessions = async () => (await db.delete(sessions).where(lte(sessions.expiresAt, new Date())).returning({ h: sessions.tokenHash })).length;
-  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
+  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, skillsAttention, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
 }

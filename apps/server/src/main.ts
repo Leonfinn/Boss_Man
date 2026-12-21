@@ -50,7 +50,7 @@ const leader = createLeader({
 
 const trustedProxies = (env.BOSSMAN_TRUSTED_PROXIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
-const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, launcher, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
+const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, skillsAttention, launcher, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
   db,
   master,
   liveValidator: providerLiveValidator,
@@ -246,6 +246,12 @@ leader.onPromote(async () => {
   void repriceRunsOnSourceChange(db)
     .then(({ runs: priced }) => priced.length && app.log.info(`source-change reprice (BOS-3970): costed ${priced.length} previously-unpriced run${priced.length === 1 ? "" : "s"}.`))
     .catch((err) => app.log.warn({ err }, "source-change reprice failed"));
+  // BOS-3614: once after this ships, scan every company's library so skills already needing attention (for example
+  // body-less rows) get their CEO ticket too. Guarded by a setting, so it runs once; a failure leaves the guard unset.
+  void skillsAttention
+    .scanOnce()
+    .then((r) => !r.skipped && app.log.info(`skills needs-attention scan (BOS-3614): ${r.companies} compan${r.companies === 1 ? "y" : "ies"} scanned${r.failed ? `, ${r.failed} failed` : ""}.`))
+    .catch((err) => app.log.warn({ err }, "skills needs-attention scan failed"));
 });
 leader.onDemote(() => bg.stopBackground());
 // Host signals only (no HTTP endpoint changes the role): SIGUSR1 = hand over, SIGUSR2 = take over.
