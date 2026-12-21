@@ -6,7 +6,8 @@ import { blockBucket, blockedHeading, boardLane, groupBlocked, isParkedByDate, B
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
-import { MessageText } from "../components/MessageText";
+import { linked } from "../components/MessageText";
+import type { LinkContext } from "../links";
 import { art } from "../brand";
 import { watchingWords } from "../ticket-wait-line";
 import { dayWords } from "../dates";
@@ -687,7 +688,7 @@ function FeatureChip({ title, href, open, onCut }: { title: string; href: string
   return href ? <a className="fchip" href={href}>{inner}</a> : <span className="fchip">{inner}</span>;
 }
 
-export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, companyId, tiers, numberOf, onRunNow, runState, mergeLine, quiet, select }: { sameAs?: BoardTicket[]; waiters?: BoardTicket[]; select?: { checked: boolean; onClick: (id: string, shift: boolean) => void }; quiet?: boolean; runState?: { busy: boolean; error?: string }; mergeLine?: StatusLine; t: BoardTicket; mine: boolean; merging: boolean; who: Company["agents"][number] | undefined; name: string; prefix: string | null | undefined; companyId?: string; tiers: RiskTiers; numberOf: (id: string) => number | null | undefined; onRunNow: (id: string) => void }) {
+export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, companyId, tickets, tiers, numberOf, onRunNow, runState, mergeLine, quiet, select }: { sameAs?: BoardTicket[]; waiters?: BoardTicket[]; select?: { checked: boolean; onClick: (id: string, shift: boolean) => void }; quiet?: boolean; runState?: { busy: boolean; error?: string }; mergeLine?: StatusLine; t: BoardTicket; mine: boolean; merging: boolean; who: Company["agents"][number] | undefined; name: string; prefix: string | null | undefined; companyId?: string; /** The board's tickets, so a reference in the card's first line can open that ticket (BOS-4167). */ tickets?: LinkContext["tickets"]; tiers: RiskTiers; numberOf: (id: string) => number | null | undefined; onRunNow: (id: string) => void }) {
   const [open, setOpen] = useState(false);
   const [featureCut, setFeatureCut] = useState(false);
   const bodyId = useId();
@@ -773,14 +774,13 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
       <h3>
         <a ref={titleRef} className={open ? undefined : "clamp2"} href={`#/tickets/${t.id}`} data-shortcut-open title={hover(titleCut, t.title)}>{t.title}</a>
       </h3>
-      {/* BOS-4167: in Your review the card's own first line is shown, with the links a decision card has (a wiki page
-          opens in one click); other lanes keep the short plain line they had. The whole line is still one link to the card. */}
+      {/* BOS-4167: in Your review the owner's question keeps the links a decision card has (a wiki page opens in one
+          click, a ticket reference opens its ticket); the line stays plain text, never wrapped in the card's own link,
+          because a link inside a link is invalid and the button below still opens the card. */}
       {mine && t.ownerQuestion ? (
-        <a href={t.ownerQuestionId ? `#/decisions/${t.ownerQuestionId}` : "#/decisions"} className="note" style={{ color: "inherit", textDecoration: "none" }} title={hover(noteCut, noteText)}>
-          <span ref={noteRef} className={open ? undefined : "clamp2"} style={{ whiteSpace: "pre-wrap" }}>
-            <MessageText text={t.ownerQuestion.split("\n")[0]!} wikiCompanyId={companyId} ctx={{ prefix }} />
-          </span>
-        </a>
+        <span ref={noteRef} className={`note${open ? "" : " clamp2"}`} title={hover(noteCut, noteText)}>
+          {linked(noteText, companyId, { prefix, tickets })}
+        </span>
       ) : mine ? (
         <span ref={noteRef} className={`note${open ? "" : " clamp2"}`} title={hover(noteCut, noteText)}>{noteText}</span>
       ) : null}
@@ -1579,6 +1579,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                 name={named(t)}
                 prefix={company?.ticketPrefix}
                 companyId={company?.id}
+                tickets={(board.data?.columns ?? []).flatMap((c) => c.tickets).map((x) => ({ id: x.id, number: x.number ?? null, prefix: company?.ticketPrefix }))}
                 tiers={tiers}
                 numberOf={(id) => (board.data?.columns ?? []).flatMap((c) => c.tickets).find((x) => x.id === id)?.number}
                 onRunNow={(id) => void runNow(id)}

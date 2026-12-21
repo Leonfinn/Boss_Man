@@ -480,8 +480,8 @@ p { margin: 0; }
 .ticket .clamp1 { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .ticket .waits-open { display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
 @media (hover: none) { .ticket .row .icon-btn.expand { width: 44px; height: 44px; } }
-.ticket .note { font-size: 12px; color: var(--muted); }
-.ticket .note a { color: var(--type-ink); }
+.ticket .note { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.ticket .note a { color: var(--type-ink); overflow-wrap: anywhere; }
 .type { align-self: flex-start; }
 .type.sub { background: none; border: 1px solid var(--line-strong); }
 .fchip { align-self: flex-start; display: inline-flex; align-items: flex-start; gap: 6px; max-width: 100%; font-size: 12px; line-height: 16px; padding: 2px 8px 2px 3px; border-radius: 10px; background: var(--purple-soft); color: var(--purple-ink); }

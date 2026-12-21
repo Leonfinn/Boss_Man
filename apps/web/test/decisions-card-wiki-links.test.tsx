@@ -4,12 +4,17 @@
 // uses the one shared builder (links.ts), so every card kind gets it, and the server works out refs with
 // the same whole-word rule.
 import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
-import type { Company, Decision } from "../src/api";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BoardTicket, Company, Decision } from "../src/api";
+import { TicketOpenCards } from "../src/components/TicketOpenCards";
 import { linkPieces } from "../src/links";
+import { TicketCard } from "../src/pages/Board";
 import { Decisions } from "../src/pages/Decisions";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 const COMPANY = "8c7f803d-8266-4cae-b17b-79e289142018";
 const ctx = {
@@ -97,5 +102,79 @@ describe("a decision card's renderer (BOS-4167)", () => {
     show(decision({ about: [], question: "The report: (page engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes)." }));
     // No link is made from inside the old plain slug, and no ticket is linked to it either.
     expect(screen.queryAllByRole("link", { name: /bos-3455/i })).toEqual([]);
+  });
+});
+
+const SLUG = "engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes";
+const ARCH = "engineering/architecture/cock-ups-answer-3-dec-2026";
+
+const boardCard = (over: Partial<BoardTicket> = {}): BoardTicket =>
+  ({
+    id: "t4167",
+    number: 4167,
+    title: "Wiki pages on decision cards",
+    systemState: "review",
+    outcome: null,
+    assigneeAgentId: null,
+    assignedToOwner: false,
+    dueDate: null,
+    blockedBy: [],
+    branch: null,
+    risk: null,
+    planFirst: false,
+    hasPlan: false,
+    planApprovedAt: null,
+    lastActivityAt: new Date().toISOString(),
+    featureId: null,
+    featureTitle: null,
+    waitingOnOwner: true,
+    ownerQuestionId: "d1",
+    ...over,
+  }) as BoardTicket;
+
+describe("the Board's Your review card keeps the card's links (BOS-4167)", () => {
+  it("links the page and the standalone ticket, never the number inside the slug, with no link inside a link", () => {
+    const { container } = render(
+      <TicketCard
+        t={boardCard({
+          ownerQuestion: `BOS-3455 "Where the 253 GB goes" is done.\n\nThe report: "Where the 253 GB goes" (page [[${SLUG}]]), and #/wiki/${COMPANY}/${ARCH}.`,
+        })}
+        mine
+        merging={false}
+        who={undefined}
+        name="Boss Man"
+        prefix="BOS"
+        companyId={COMPANY}
+        tickets={[{ id: "t3455", number: 3455, prefix: "BOS" }]}
+        tiers={[]}
+        numberOf={() => null}
+        onRunNow={() => {}}
+      />,
+    );
+    const page = screen.getByRole("link", { name: SLUG });
+    expect(page.getAttribute("href")).toBe(`#/wiki/${COMPANY}/${SLUG}`);
+    expect(screen.getByRole("link", { name: `wiki/${COMPANY}/${ARCH}` }).getAttribute("href")).toBe(`#/wiki/${COMPANY}/${ARCH}`);
+    expect(screen.getAllByRole("link", { name: "BOS-3455" }).map((a) => a.getAttribute("href"))).toEqual(["#/tickets/t3455"]);
+    // The page link is its own anchor, not nested inside the card's title or answer link (invalid HTML, and a click
+    // could not open the page). The note line is no longer wrapped in an anchor at all.
+    expect(page.closest("a")).toBe(page);
+    expect(screen.getByText(/Waiting on your decision:/).closest("a")).toBeNull();
+    expect(container.querySelectorAll("a a")).toHaveLength(0);
+  });
+});
+
+describe("the ticket page's open-card box keeps the card's links (BOS-4167)", () => {
+  it("links [[slug]] and #/wiki/... on the card's first line, without turning the slug's number into a ticket", async () => {
+    const waitsOn = [
+      { dependencyId: "d1", kind: "decision", id: "c1", title: `The plan is on [[${SLUG}]]; see also #/wiki/${COMPANY}/${ARCH}.`, state: "open", open: true, link: "#/decisions/c1" },
+      { dependencyId: "d2", kind: "decision", id: "c2", title: `The report: (page [[${SLUG}]]).`, state: "open", open: true, link: "#/decisions/c2" },
+    ];
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ waitsOn, blocks: [] }), { status: 200 })));
+    const { container } = render(<TicketOpenCards ticketId="t4167" companyId={COMPANY} prefix="BOS" />);
+    const pages = await screen.findAllByRole("link", { name: SLUG });
+    expect(pages.map((a) => a.getAttribute("href"))).toEqual([`#/wiki/${COMPANY}/${SLUG}`, `#/wiki/${COMPANY}/${SLUG}`]);
+    expect(screen.getByRole("link", { name: `wiki/${COMPANY}/${ARCH}` }).getAttribute("href")).toBe(`#/wiki/${COMPANY}/${ARCH}`);
+    expect(screen.queryAllByRole("link", { name: /^BOS-\d+$/ })).toEqual([]);
+    expect(container.querySelectorAll("a a")).toHaveLength(0);
   });
 });
