@@ -3,6 +3,7 @@ import { defaultEndsOn, endsOnDay } from "@boss-man/shared";
 import { api, type Agent, type Company } from "../../api";
 import { usePoll } from "../../hooks";
 import { SaveButton, useSaveState } from "../../components/SaveButton";
+import { AgentChoice, NOBODY_CHOSEN, whoBody, whoIsChosen, whoSentence, type WhoGetsIt } from "../../components/AgentChoice";
 import { LoadError } from "../../components/LoadError";
 import { Loader } from "../../components/Loader";
 import { Section, useAction } from "./shared";
@@ -61,8 +62,10 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
   const [existing, setExisting] = useState("");
   // The day a new token stops working (BOS-2825). Filled in when the owner picks a token kind; they can change it or clear it.
   const [endsOn, setEndsOn] = useState("");
+  // BOS-4444: who gets the key is chosen before it is saved; nothing is chosen to start with.
+  const [who, setWho] = useState<WhoGetsIt>(NOBODY_CHOSEN);
   const act = useAction();
-  const sv = useSaveState({ choice, name, value, env, existing, endsOn });
+  const sv = useSaveState({ choice, name, value, env, existing, endsOn, who });
   const c = CREDENTIALS[choice];
   // A pasted key file (e.g. a Google service-account JSON) only fits "Other".
   const looksLikeJson = !!c && c.kind !== "generic" && value.trim().startsWith("{");
@@ -112,6 +115,7 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
   const add = (e: FormEvent) => {
     e.preventDefault();
     void act.run(async () => {
+      if (!whoIsChosen(who)) throw new Error("Choose which agents get this key: every agent, or the ones you tick.");
       let secretId = existing;
       let warnings: string[] = [];
       if (!secretId) {
@@ -119,7 +123,8 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
         secretId = created.secret.id;
         warnings = created.warnings;
       }
-      await api(`/api/secrets/${secretId}/grants`, { method: "POST", body: { companyId: company.id, envName: env } });
+      await api(`/api/secrets/${secretId}/grants`, { method: "POST", body: { companyId: company.id, envName: env, ...whoBody(who) } });
+      const said = whoSentence(who, company.agents, env);
       // Each new credential starts from a blank form, so nothing carries over from the last one.
       setValue("");
       setName("");
@@ -127,11 +132,12 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
       setChoice(-1);
       setEnv("");
       setEndsOn("");
-      sv.markSaved({ choice: -1, name: "", value: "", env: "", existing: "", endsOn: "" });
+      setWho(NOBODY_CHOSEN);
+      sv.markSaved({ choice: -1, name: "", value: "", env: "", existing: "", endsOn: "", who: NOBODY_CHOSEN });
       grants.reload();
       secrets.reload();
       onChanged?.();
-      return `Saved. ${company.name}'s agents now get it as ${env}.${warnings.length ? ` Note: ${warnings.join(" ")}` : ""}`;
+      return `Saved. ${said}${warnings.length ? ` Note: ${warnings.join(" ")}` : ""}`;
     });
   };
 
@@ -251,13 +257,14 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
             <input id="cred-ends" type="date" aria-describedby="cred-ends-hint" value={endsOn} onChange={(e) => setEndsOn(e.target.value)} />
           </div>
         )}
+        <AgentChoice agents={company.agents} value={who} onChange={setWho} />
         <div style={{ display: "flex", gap: 8 }}>
           {!existing && (
             <button className="btn" type="button" disabled={act.busy || !value.trim() || !c} onClick={check}>
               Check
             </button>
           )}
-          <SaveButton {...sv} busy={act.busy} />
+          <SaveButton {...sv} busy={act.busy} disabled={!whoIsChosen(who)} />
         </div>
       </form>
       {!existing && (

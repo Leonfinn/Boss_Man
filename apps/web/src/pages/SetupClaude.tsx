@@ -37,7 +37,8 @@ export async function existingConnection(company: Company): Promise<ConnectOptio
  * new or rotated key actually takes effect (not a second secret, and never a silent reuse of the old value).
  */
 export async function runConnect(o: ConnectOption & { secret: NonNullable<ConnectOption["secret"]> }, company: Company, value: string, made: Made, known: SourceBySecret): Promise<string> {
-  const grantBody = { companyId: company.id, envName: o.secret.envName };
+  // BOS-4444: the model login goes to every agent on purpose, so every agent can start in this one pass (and any agent hired later too); the step says so, and Settings → Secrets can narrow it afterwards.
+  const grantBody = { companyId: company.id, envName: o.secret.envName, everyAgent: true };
   // An already save grants this option's key: that secret is used again, and its value replaced with the new one,
   // so changing a revoked key works and no second secret is made. The `replaced` flag stops a retry rotating twice.
   if (!made.secretId) made.secretId = known[`env:${o.secret.envName}`];
@@ -291,6 +292,9 @@ function ConnectDetail({ o, company, onSaved, known }: { o: ConnectOption; compa
         <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={act.busy || !value.trim()}>
           {act.busy ? "Saving…" : "Save and connect"}
         </button>
+        <small className="muted" style={{ fontSize: 13 }}>
+          This login goes to every agent in {company.name}, so each one can start. You can limit it to named agents later under Settings → Secrets.
+        </small>
       </form>
       {act.view}
     </div>

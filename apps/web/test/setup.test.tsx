@@ -191,7 +191,9 @@ describe("setup wizard: connect and runner steps (BOS-1495, BOS-2815)", () => {
     const mine = calls.filter((c) => c.method !== "GET" && c.url !== "/api/setup-progress");
     expect(mine.map((c) => `${c.method} ${c.url}`)).toEqual(["POST /api/secrets", "POST /api/secrets/s1/grants", "POST /api/funding-sources", "PATCH /api/agents/a1"]);
     expect(mine[0]!.body).toMatchObject({ kind: "claude_oauth_token" });
-    expect(mine[1]!.body).toMatchObject({ envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    // BOS-4444: the model login goes to every agent as an explicit choice, so a new company's agents can all start in this pass; the step says so.
+    expect(mine[1]!.body).toEqual({ companyId: "c1", envName: "CLAUDE_CODE_OAUTH_TOKEN", everyAgent: true });
+    expect(screen.getByText(/This login goes to every agent in .*, so each one can start/)).toBeTruthy();
     expect(mine[2]!.body).toMatchObject({ kind: "subscription", provider: "anthropic", secretId: "s1" });
     expect(mine[3]!.body).toEqual({ fundingSourceId: "f1" });
   });

@@ -190,18 +190,33 @@ export function secretsService(db: Db, master: MasterKey, live?: LiveValidator) 
     },
 
     /** A grant tied to a deploy target is only handed to runs carrying out an approved deploy there. */
-    async grant(secretId: string, companyId: string, envName: string, deployTargetId?: string) {
+    /**
+     * BOS-4444: `agentIds` (a non-empty list) makes the grant and its agent list in one step, so a key the owner
+     * limited to named agents is never held by every agent for even a moment. Left out, the grant goes to every
+     * agent of the company, as it always did (the stored meaning of "no agent rows").
+     */
+    async grant(secretId: string, companyId: string, envName: string, deployTargetId?: string, agentIds?: string[]) {
       if (deployTargetId) {
         const [t] = await db.select({ id: deployTargets.id }).from(deployTargets).where(and(eq(deployTargets.id, deployTargetId), eq(deployTargets.companyId, companyId)));
         if (!t) throw new Error("That deploy target isn't in this company.");
       }
-      const [row] = await db.insert(secretGrants).values({ secretId, companyId, envName, deployTargetId: deployTargetId ?? null }).returning();
-      changed([row!]);
+      const ids = [...new Set(agentIds ?? [])];
+      if (ids.length) {
+        const mine = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, ids)));
+        if (mine.length !== ids.length) throw new Error("Every agent must belong to this company.");
+      }
+      const row = await db.transaction(async (tx) => {
+        const [made] = await tx.insert(secretGrants).values({ secretId, companyId, envName, deployTargetId: deployTargetId ?? null }).returning();
+        if (ids.length) await tx.insert(secretGrantAgents).values(ids.map((agentId) => ({ grantId: made!.id, agentId })));
+        return made!;
+      });
+      changed([row]);
       // The line names the secret's label and the variable name only, never the value (BOS-2062).
       const [s] = await db.select({ name: secrets.name }).from(secrets).where(eq(secrets.id, secretId));
       const [co] = await db.select({ name: companies.name }).from(companies).where(eq(companies.id, companyId));
       await record(db, { companyId, kind: "settings", summary: `Owner gave ${co?.name ?? "the company"} the secret ${s?.name ?? "(unnamed)"} as ${envName}` });
-      return row!;
+      if (ids.length) await record(db, { companyId, kind: "settings", summary: `Owner limited ${envName} to ${ids.length} agent${ids.length === 1 ? "" : "s"}` });
+      return row;
     },
 
     async revoke(grantId: string) {

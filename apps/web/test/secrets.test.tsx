@@ -232,10 +232,71 @@ describe("adding a credential", () => {  it("starts with no kind chosen and poin
     // A blank name under Other takes the variable name, so it isn't typed twice.
     fireEvent.change(screen.getByLabelText("Variable name"), { target: { value: "GSC_SERVICE_ACCOUNT_JSON" } });
     expect((screen.getByLabelText("Name") as HTMLInputElement).placeholder).toBe("GSC_SERVICE_ACCOUNT_JSON");
+    // BOS-4444: Save waits for the owner's choice of who gets the key.
+    fireEvent.change(screen.getAllByLabelText("Value").at(-1)!, { target: { value: "plain-value" } });
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("radio", { name: "Every agent in this company" }));
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await vi.waitFor(() => expect(posts.find((p) => p.url === "/api/secrets")?.body.name).toBe("GSC_SERVICE_ACCOUNT_JSON"));
     // The next one starts blank: no kind, no variable name carried over.
     await vi.waitFor(() => expect((screen.getByLabelText("Variable name") as HTMLInputElement).value).toBe(""));
     expect(kind.value).toBe("");
+  });
+
+  // BOS-4444: a new key says who gets it before it is saved; ticking nothing is not "every agent".
+  describe("who gets a new key", () => {
+    const agent = (id: string, name: string) => ({ id, companyId: "c1", name, role: "worker" as const, agentKind: "claude", model: null, fundingSourceId: null, paused: false, starred: false, duty: null });
+    const co: Company = { ...company, agents: [agent("a1", "Ada"), agent("a2", "Bo")] };
+
+    async function fill() {
+      const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: RequestInit) => {
+          if (init?.method === "POST") posts.push({ url, body: JSON.parse(String(init.body)) });
+          return json(init?.method === "POST" && url === "/api/secrets" ? { secret: { id: "s9" }, warnings: [] } : init?.method === "POST" ? {} : []);
+        }),
+      );
+      render(<Credentials company={co} />);
+      const kind = (await screen.findByLabelText("Add")) as HTMLSelectElement;
+      fireEvent.change(kind, { target: { value: String(Array.from(kind.options).findIndex((o) => o.text === "Other") - 1) } });
+      fireEvent.change(screen.getByLabelText("Variable name"), { target: { value: "NAS_KEY" } });
+      fireEvent.change(screen.getAllByLabelText("Value").at(-1)!, { target: { value: "plain-value" } });
+      return posts;
+    }
+    const save = () => screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+
+    it("starts with nothing chosen, shows the every-agent warning, and cannot save yet", async () => {
+      const posts = await fill();
+      expect((screen.getByRole("radio", { name: "Every agent in this company" }) as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByRole("radio", { name: "Only the agents I tick" }) as HTMLInputElement).checked).toBe(false);
+      expect(screen.getByText(/Anything an agent holds can be sent out to the internet/)).toBeTruthy();
+      expect(save().disabled).toBe(true);
+      fireEvent.submit(save().closest("form")!);
+      await vi.waitFor(() => expect(screen.getByText(/Choose which agents get this key/)).toBeTruthy());
+      expect(posts).toEqual([]);
+    });
+
+    it("'Only the agents I tick' with none ticked cannot be saved; with one ticked it sends just that agent", async () => {
+      const posts = await fill();
+      fireEvent.click(screen.getByRole("radio", { name: "Only the agents I tick" }));
+      expect(save().disabled).toBe(true);
+      expect(screen.getByText("Tick at least one agent.")).toBeTruthy();
+      fireEvent.click(screen.getByRole("checkbox", { name: "Bo" }));
+      expect(save().disabled).toBe(false);
+      fireEvent.click(save());
+      await vi.waitFor(() => expect(posts.find((p) => p.url === "/api/secrets/s9/grants")?.body).toEqual({ companyId: "c1", envName: "NAS_KEY", agentIds: ["a2"] }));
+      expect(await screen.findByText(/Only Bo gets it as NAS_KEY/)).toBeTruthy();
+      // The next key starts with nothing chosen again.
+      expect((screen.getByRole("radio", { name: "Only the agents I tick" }) as HTMLInputElement).checked).toBe(false);
+    });
+
+    it("'Every agent' is an explicit choice and is sent as one", async () => {
+      const posts = await fill();
+      fireEvent.click(screen.getByRole("radio", { name: "Every agent in this company" }));
+      fireEvent.click(save());
+      await vi.waitFor(() => expect(posts.find((p) => p.url === "/api/secrets/s9/grants")?.body).toEqual({ companyId: "c1", envName: "NAS_KEY", everyAgent: true }));
+      expect(await screen.findByText(/Every agent gets it as NAS_KEY/)).toBeTruthy();
+    });
   });
 });
