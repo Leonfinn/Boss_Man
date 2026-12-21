@@ -87,43 +87,39 @@ async function ticketTag(over: Record<string, unknown>): Promise<string> {
   return tag.textContent ?? "";
 }
 
+/** The Dashboard's recent-task tag (the real Dashboard row component) for a ticket. */
+async function dashboardTag(t: { state: string; outcome: string | null; reviewStage?: "awaiting_review" | "checking" | "merging" | "held" | null; waitingOnOwner?: boolean }): Promise<string> {
+  cleanup();
+  render(<RecentTaskTag t={t} />);
+  return (screen.getByText(/In review|Being checked|Approved, merging|Passed, held|Waiting for you|Blocked|Watching|In progress/)).textContent ?? "";
+}
+
 describe("one stage word on every screen (BOS-3711)", () => {
-  it("a ticket awaiting review reads 'In review' on the Board lane, its page and the Dashboard", async () => {
-    board({ reviewStage: "awaiting_review" });
-    expect((await screen.findByRole("heading", { name: "In review" })).textContent).toBe("In review");
+  it.each([
+    ["In review", "awaiting_review", {}, {}],
+    ["Being checked", "checking", { checkHoldAt: new Date().toISOString() }, {}],
+    ["Passed, held", "held", { hold: { id: "h1", system: true, reason: "waits on BOS-9", reviewer: null, releaseAt: null, ready: false, label: "waits on BOS-9", waits: [] } }, {}],
+  ] as const)("a review ticket reads %s on the Board lane, its page and the Dashboard", async (word, reviewStage, pageOver, cardOver) => {
+    board({ reviewStage, ...cardOver });
+    expect((await screen.findByRole("heading", { name: word })).textContent).toBe(word);
     cleanup();
-    expect(await ticketTag({})).toBe("In review");
-    cleanup();
-    render(<RecentTaskTag t={{ state: "review", outcome: null }} />);
-    expect(screen.getByText("In review")).toBeTruthy();
+    expect(await ticketTag(pageOver)).toBe(word);
+    expect(await dashboardTag({ state: "review", outcome: null, reviewStage })).toBe(word);
     // The one function gives the same word for the same facts.
-    expect(ticketStage({ systemState: "review", reviewStage: "awaiting_review" }).words).toBe("In review");
+    expect(ticketStage({ systemState: "review", reviewStage }).words).toBe(word);
+  });
+
+  it("a ticket awaiting review uses the one base word when only the stored state is known", async () => {
     expect(ticketStage({ systemState: "review" }).words).toBe("In review");
+    expect(await dashboardTag({ state: "review", outcome: null })).toBe("In review");
   });
 
-  it("a ticket being checked reads 'Being checked' on the Board and its page", async () => {
-    board({ reviewStage: "checking" });
-    // The Board's checking lane says so, and the card carries the tag too.
-    expect(await screen.findByRole("heading", { name: "Being checked" })).toBeTruthy();
-    expect(screen.getAllByText("Being checked").length).toBeGreaterThan(0);
-    cleanup();
-    expect(await ticketTag({ checkHoldAt: new Date().toISOString() })).toBe("Being checked");
-    expect(ticketStage({ systemState: "review", reviewStage: "checking" }).words).toBe("Being checked");
-  });
-
-  it("a passed, held ticket reads 'Passed, held' on the Board and its page", async () => {
-    board({ reviewStage: "held", hold: { id: "h1", system: true, reason: "waits on BOS-9", reviewer: null, releaseAt: null, ready: false, label: "waits on BOS-9", waits: [] } });
-    expect(await screen.findByRole("heading", { name: "Passed, held" })).toBeTruthy();
-    cleanup();
-    expect(await ticketTag({ hold: { id: "h1", system: true, reason: "waits on BOS-9", reviewer: null, releaseAt: null, ready: false, label: "waits on BOS-9", waits: [] } })).toBe("Passed, held");
-    expect(ticketStage({ systemState: "review", reviewStage: "held" }).words).toBe("Passed, held");
-  });
-
-  it("a ticket waiting on the owner reads 'Waiting for you' on its page, not its raw stored state", async () => {
+  it("a ticket waiting on the owner reads 'Waiting for you' on its page and the Dashboard, not its raw stored state", async () => {
     // The bug: a ticket in the Board's "Your review" lane read Blocked / Watching / In review on its own page.
     for (const systemState of ["blocked", "watching", "in_progress"]) {
       cleanup();
       expect(await ticketTag({ systemState, ownerSignoff: false, signoff: "waiting" })).toBe("Waiting for you");
+      expect(await dashboardTag({ state: systemState, outcome: null, waitingOnOwner: true })).toBe("Waiting for you");
     }
     for (const systemState of ["blocked", "watching", "in_progress", "review"]) {
       expect(ticketStage({ systemState, waitingOnOwner: true }).words).toBe("Waiting for you");

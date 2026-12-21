@@ -49,6 +49,8 @@ export async function selfUpdate(d: SwapDeps, release: Release, pending: { versi
     await docker.connect(cfg.swap.frontNetwork, nextName, []);
     // BOS-1227: the next updater asks the launcher whether a run is starting, so it needs the launcher's network (and key, a self mount).
     if (cfg.swap.helpers) await docker.connect(cfg.swap.launcherNetwork, nextName, []);
+    // BOS-4040: connect the next updater to the dedicated egress network when the install defines one (best-effort so older installs without it still self-update).
+    if (cfg.swap.egressNetwork) await docker.connect(cfg.swap.egressNetwork, nextName, []).catch(() => undefined);
     await docker.start(nextName);
   } catch (e) {
     await docker.remove(nextName).catch(() => undefined);

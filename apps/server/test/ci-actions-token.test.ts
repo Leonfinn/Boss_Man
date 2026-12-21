@@ -114,7 +114,7 @@ describe("BOS-2345: the refusal path through the real GitHub client shows no tok
 describe("withActionsToken", () => {
   it("doesn't ask twice when the second account's token is the same as GIT_TOKEN", async () => {
     const used: string[] = [];
-    const { got, first } = await withActionsToken({ cfg, token: "same", actionsToken: "same" }, async (t) => (used.push(t), false), Boolean);
+    const { got, first } = await withActionsToken({ cfg, token: "same", actionsToken: "same" }, async (t) => (used.push(t), false), Boolean, () => null);
     expect(used).toEqual(["same"]);
     expect(got).toBe(false);
     expect(first).toBeUndefined();

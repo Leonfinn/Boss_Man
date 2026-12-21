@@ -89,6 +89,15 @@ write_entry() { printf '%s\nrules=%s\nboot=%s\n' "$FOLDER" "$RULES" "$BOOT" >"$q
 # never a silent wait: a slot file that cannot be opened would otherwise read as "busy" forever.
 lock_unusable() { echo "check-all: cannot use the check lock folder: $1 (set CHECK_ALL_LOCK to a writable path)" >&2; exit 2; }
 mkdir -p "$QDIR" 2>/dev/null || lock_unusable "cannot create $QDIR"
+# BOS-4101: a check killed outright (SIGKILL, a runner restart) never runs its exit trap, so its age marker ($LOCK.age.<pid>), its
+# replaced marker and its private lock folder ($LOCK.held.<random>) stayed for ever (256 and 63 of them, the oldest weeks old).
+# Each time a check enters the line it removes the ones older than CHECK_ALL_MARKER_KEEP_MINUTES (default 1440, one day: no check
+# runs that long, so none of these belongs to a live one). Best effort; never stops the check.
+KEEP_MIN=${CHECK_ALL_MARKER_KEEP_MINUTES:-1440}; [[ $KEEP_MIN =~ ^[0-9]{1,7}$ ]] || KEEP_MIN=1440; KEEP_MIN=$((10#$KEEP_MIN))
+for f in "$LOCK".age.* "$LOCK".replaced.* "$LOCK".held.*; do
+  { [ -e "$f" ] || [ -L "$f" ]; } 2>/dev/null || continue
+  [ -z "$(find "$f" -maxdepth 0 -mmin "+$KEEP_MIN" -print 2>/dev/null)" ] || rm -rf -- "$f" 2>/dev/null || true
+done
 qfile="$QDIR/$prio-$(date +%s%N)-$$"
 { write_entry; } 2>/dev/null || lock_unusable "cannot write $qfile"
 trap 'rm -f "$qfile" "$AGEREF" "$REPLACED"' EXIT

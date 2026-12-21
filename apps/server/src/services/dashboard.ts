@@ -1,14 +1,17 @@
 // The dashboard (R74): what a company's agents are doing, the headline numbers, the last
 // 14 days of runs and tickets, and what happened recently. One read, for the home screen.
-import { and, desc, eq, gte, inArray, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, costEvents, decisions, fundingSources, notifications, runners as runnersTable, runs, tickets, wakes } from "../db/schema.js";
+import { agents, costEvents, decisions, fundingSources, notifications, reviewRequests, runners as runnersTable, runs, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { liveRuns, runOriginQuery } from "./runs.js";
 import { pricedCoverage } from "./cost-check.js";
 import { servedByKind } from "./served-account.js";
 import { cantMoveSql, isWorkingRun, waitsOnCheckFor } from "./agent-wip.js";
 import { currentAgents } from "./agents.js";
 import { passedReviewTickets } from "./review-kinds.js";
+import { heldTicketIds } from "./review-holds.js";
+import { derivedSignoff } from "./signoff.js";
+import { hiddenWhileRechecked } from "./card-validity.js";
 import { blockedSplit, parkedByDateSql, watchCounts } from "./go-live-note.js";
 import type { LimitInForce } from "./deploy-wait-hold.js";
 
@@ -239,13 +242,61 @@ export function dashboardService(
 
       // BOS-3162: a repeating job parked until its date carries that date (the same rule as the Board's "Parked until" lane), so the list does not tag it Blocked.
       const recentRows = await db
-        .select({ id: tickets.id, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, assignee: agents.name, lastActivityAt: tickets.lastActivityAt, parked: parkedByDateSql, blockedUntil: tickets.blockedUntil })
+        .select({ id: tickets.id, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, assignee: agents.name, lastActivityAt: tickets.lastActivityAt, parked: parkedByDateSql, blockedUntil: tickets.blockedUntil, checkHoldAt: tickets.checkHoldAt, pullRequestUrl: tickets.pullRequestUrl })
         .from(tickets)
         .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
         .where(eq(tickets.companyId, companyId))
         .orderBy(desc(tickets.lastActivityAt))
         .limit(10);
-      const recentTickets = recentRows.map(({ parked, blockedUntil, ...t }) => (parked && blockedUntil ? { ...t, parkedUntil: blockedUntil.toISOString() } : t));
+      // BOS-3711: the Dashboard's recent list uses the same stage words as the Board and the ticket page, so it carries
+      // each recent ticket's review sub-stage (being checked, approved and merging, passed and held) and whether its next
+      // step is the owner's. The rules match the Board's lane signals in work.ts.
+      const recentIds = recentRows.map((r) => r.id);
+      const reviewIds = recentRows.filter((r) => r.state === "review").map((r) => r.id);
+      const passed = await passedReviewTickets(db, reviewIds);
+      const holds = await heldTicketIds(db, reviewIds);
+      const cardDeps = recentIds.length
+        ? await db
+            .select({ blockedTicketId: ticketDependencies.blockedTicketId, blockerDecisionId: ticketDependencies.blockerDecisionId })
+            .from(ticketDependencies)
+            .where(and(inArray(ticketDependencies.blockedTicketId, recentIds), isNotNull(ticketDependencies.blockerDecisionId)))
+        : [];
+      const cardIds = [...new Set(cardDeps.map((d) => d.blockerDecisionId!))];
+      const openOwnerCards = cardIds.length
+        ? await db
+            .select({ id: decisions.id, question: decisions.question, staleAt: decisions.staleAt, recheckStage: decisions.recheckStage, context: decisions.context, raisedByAgentId: decisions.raisedByAgentId })
+            .from(decisions)
+            .where(and(inArray(decisions.id, cardIds), eq(decisions.status, "open"), eq(decisions.tier, "owner")))
+        : [];
+      const hiddenCards = await hiddenWhileRechecked(db, openOwnerCards);
+      const visibleCardIds = new Set(openOwnerCards.filter((c) => !hiddenCards.has(c.id)).map((c) => c.id));
+      const cardWaiting = new Set(cardDeps.filter((d) => d.blockerDecisionId && visibleCardIds.has(d.blockerDecisionId)).map((d) => d.blockedTicketId));
+      const reviewRequestsRows = reviewIds.length
+        ? await db.select({ ticketId: reviewRequests.ticketId, status: reviewRequests.status, reviewerAgentId: reviewRequests.reviewerAgentId }).from(reviewRequests).where(inArray(reviewRequests.ticketId, reviewIds))
+        : [];
+      const pendingAny = new Set(reviewRequestsRows.filter((r) => r.status === "pending" || r.status === "approved").map((r) => r.ticketId));
+      const unreviewed = new Set(reviewRequestsRows.filter((r) => r.status === "pending" && !r.reviewerAgentId).map((r) => r.ticketId));
+      const reviewTicketRows = reviewIds.length ? await db.select().from(tickets).where(inArray(tickets.id, reviewIds)) : [];
+      const signoffWaiting = new Set<string>();
+      for (const rt of reviewTicketRows) {
+        const d = await derivedSignoff(db, rt);
+        if (d.state === "waiting") signoffWaiting.add(rt.id);
+      }
+      const withPr = new Set(recentRows.filter((r) => r.pullRequestUrl).map((r) => r.id));
+      for (const r of recentRows) {
+        if (r.state !== "review") continue;
+        if (!r.checkHoldAt && !pendingAny.has(r.id) && !withPr.has(r.id) && !signoffWaiting.has(r.id) && !cardWaiting.has(r.id)) unreviewed.add(r.id);
+      }
+      const recentTickets = recentRows.map(({ parked, blockedUntil, checkHoldAt, pullRequestUrl, ...t }) => {
+        const waitingOnOwner = t.state !== "done" && (cardWaiting.has(t.id) || (t.state === "review" && (signoffWaiting.has(t.id) || unreviewed.has(t.id))));
+        const reviewStage = t.state !== "review" || waitingOnOwner ? null : checkHoldAt ? ("checking" as const) : holds.has(t.id) ? ("held" as const) : passed.has(t.id) || !!pullRequestUrl ? ("merging" as const) : ("awaiting_review" as const);
+        return {
+          ...t,
+          ...(parked && blockedUntil ? { parkedUntil: blockedUntil.toISOString() } : {}),
+          ...(waitingOnOwner ? { waitingOnOwner: true } : {}),
+          ...(reviewStage ? { reviewStage } : {}),
+        };
+      });
       const recentActivity = await db
         .select({ id: notifications.id, title: notifications.title, body: notifications.body, link: notifications.link, level: notifications.level, agent: agents.name, createdAt: notifications.createdAt })
         .from(notifications)

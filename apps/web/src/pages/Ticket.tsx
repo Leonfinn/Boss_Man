@@ -18,7 +18,7 @@ import { TicketChecks } from "../components/TicketChecks";
 import { TicketStateHistory } from "../components/TicketStateHistory";
 import { ScrumMasterLog } from "../components/ScrumMasterLog";
 import { TicketOutputs, type Artifact } from "../components/TicketOutputs";
-import { criterionText, criteriaText, goLiveWaitWords, isAfterMerge, readVerdicts, stateWords, SYSTEM_STATES, ticketStage, unreportedAfterMerge, type Criterion } from "@boss-man/shared";
+import { criterionText, criteriaText, goLiveWaitWords, isAfterMerge, ownerTerm, readVerdicts, reviewStageWords, stateWords, SYSTEM_STATES, ticketStage, unreportedAfterMerge, type Criterion } from "@boss-man/shared";
 import { usePoll } from "../hooks";
 import { clearDraft, readDraft, saveDraft as keepDraftText } from "../drafts";
 import { DraftTextarea } from "../components/DraftTextarea";
@@ -1216,6 +1216,13 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                 "waiting for you"
               }
             >
+              {/* BOS-3742: the ticket's stage word, in plain words from the owner terms list, where the Review box first shows it. */}
+              {(beingChecked || approvedMerging || heldNotOwner) && (
+                <p className="muted" data-testid="ticket-review-stage-words" style={{ fontSize: 14, marginTop: 0 }}>
+                  <strong>{beingChecked ? "Being checked:" : approvedMerging ? "Approved, merging:" : "Passed, held:"}</strong>{" "}
+                  {reviewStageWords(beingChecked ? "checking" : approvedMerging ? "merging" : "held")}
+                </p>
+              )}
               {landing?.state === "running" && !landing.stale && (
                 <div className="banner" role="status" aria-live="polite" style={{ flexWrap: "wrap" }}>
                   <span>
@@ -1338,6 +1345,13 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
             </dt>
             <dd>
               <span className={`tag ${pageStage.stage === "waiting_for_you" ? "amber" : (t.systemState === "review" && (t.signoff === "waiting" || t.signoff === "missing") ? "amber" : (STATE_TONE[t.systemState] ?? ""))}`}>{pageStage.words}</span>
+              {/* BOS-3742: the Status tag is where the owner first meets the stage word "In review" (and "Watching"), so it carries the owner terms list's plain meaning here. */}
+              {t.systemState === "review" && (
+                <small className="muted" data-testid="ticket-status-in-review-words" style={{ display: "block" }}>{reviewStageWords("review")}</small>
+              )}
+              {t.systemState === "watching" && (
+                <small className="muted" data-testid="ticket-status-watching-words" style={{ display: "block" }}>{ownerTerm("watching")!.meaning}</small>
+              )}
               {t.recurring && <RecurringTag />}
               <StatusMovesMenu t={t} refusal={moveRefusal} onMove={(state) => void moveTo(state)} />
               {blocking && (

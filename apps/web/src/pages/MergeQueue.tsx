@@ -16,13 +16,17 @@ import { figureText, lineEstimateText, type EstimateUnreliable, type OwnerFigure
 import { filterWords, matchesFilter, searchableText, shownCountText, shownOfTotalText } from "../merge-queue-filter";
 
 type Phase = "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git";
-type RunningNow = { ticketId: string; ref: string | null; title: string; phase: Phase; startedAt: string; startedBy: string; minutes: number; what: "merge_check" | "agent_check"; slot: number; overLimit: boolean; ci?: { minutes: number; waiting: string[] }; ranOn?: string | null; statusLine?: StatusLine };
+/** BOS-3945: one earlier GitHub CI run of a seat, with the cause the merge records give it. */
+export type CiRestart = { at: string; reason: string };
+/** BOS-3945: a seat's GitHub CI wait. Restarts and the total seat wait are absent when it never restarted. */
+export type CiWaitInfo = { minutes: number; waiting: string[]; /** BOS-4239: it pushed nothing itself; it rides on this ticket's run (BOS-n). */ rides?: string; restarts?: CiRestart[]; seatMinutes?: number | null };
+type RunningNow = { ticketId: string; ref: string | null; title: string; phase: Phase; startedAt: string; startedBy: string; minutes: number; what: "merge_check" | "agent_check"; slot: number; overLimit: boolean; ci?: CiWaitInfo; ciBudget?: { since: string; nextSlotAt: string }; ranOn?: string | null; statusLine?: StatusLine };
 export type WaitingState = "waiting_for_seat" | "waiting_for_slot" | "check_failed_retrying" | "needs_you" | "waiting_for_sign_off" | "waiting_for_check_capacity" | "checking" | "waiting_host" | "waiting_for_decision" | "waiting_for_other_ticket" | "held" | "waiting_for_ci" | "waiting_for_turn";
 /** Approved work held by the carried-work guard (BOS-130, BOS-766): the ticket(s) it waits for. */
 type CarriedHold = { ticketId: string | null; ref: string | null; title: string };
 /** The card a waiting merge is held by (BOS-1078): named, with who raised it and a link straight to it. */
 type HoldingCard = { id: string; kind: "sign_off" | "hold" | "merge"; question: string; raisedBy: string | null; raisedAt: string; staleHint: string | null };
-type WaitingRow = { ticketId: string; ref: string | null; title: string; minutes: number; state: WaitingState; label: string; stuck: boolean; next: string | null; actor: "agent" | "ceo" | "owner" | "system" | null; decisionId: string | null; risk: string; urgent: boolean; failedCheck: boolean; carried?: CarriedHold[]; card?: HoldingCard | null; signedOffAt?: string | null; place?: number | null; why?: string | null; ranOn?: string | null; statusLine?: StatusLine };
+type WaitingRow = { ticketId: string; ref: string | null; title: string; minutes: number; state: WaitingState; label: string; stuck: boolean; next: string | null; actor: "agent" | "ceo" | "owner" | "system" | null; decisionId: string | null; risk: string; urgent: boolean; failedCheck: boolean; carried?: CarriedHold[]; card?: HoldingCard | null; signedOffAt?: string | null; place?: number | null; why?: string | null; ranOn?: string | null; ci?: CiWaitInfo; statusLine?: StatusLine };
 type RecentRow = { ticketId: string; ref: string | null; title: string; result: "merged" | "check_failed"; detail: string; at: string; stageLine?: string };
 type MergeQueueData = { companyId: string; slots: number; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; running: RunningNow[]; waiting: WaitingRow[]; recent: RecentRow[]; waitingCount: number; lineCount?: number; line?: MergeLine; clearAt?: string | null; clearTickets?: Array<{ ticketId: string; ref: string }>; estimateUnreliable?: EstimateUnreliable | null; landingTurns?: LandingTurn[]; updateWait?: UpdateWait; releaseWindows?: ReleaseWindow[] };
 /** BOS-3211: a project's open release window (server: release-window.ts companyReleaseWindows). */
@@ -80,8 +84,16 @@ function waited(minutes: number): string {
 }
 
 /** BOS-1070: "Waiting for GitHub CI: images (arm64), check, 12 min so far." */
-export function ciWaitText(ci: { minutes: number; waiting: string[] }): string {
-  return `Waiting for GitHub CI${ci.waiting.length ? `: ${ci.waiting.join(", ")}` : ""}, ${Math.max(0, ci.minutes)} min so far. It merges only once CI passes.`;
+export function ciWaitText(ci: { minutes: number; waiting: string[]; rides?: string; restarts?: CiRestart[]; seatMinutes?: number | null }): string {
+  const seat = ci.restarts?.length && ci.seatMinutes != null && ci.seatMinutes > ci.minutes ? ` (${ci.seatMinutes} min since it took its place in the merge line)` : "";
+  // BOS-4239: a ticket stacked ahead in the merge queue pushes no copy of its own; it lands on the pass of the one behind it.
+  if (ci.rides) return `Waiting for GitHub CI on ${ci.rides}'s run, which includes this change, ${Math.max(0, ci.minutes)} min so far${seat}. It merges only once that run passes.`;
+  return `Waiting for GitHub CI${ci.waiting.length ? `: ${ci.waiting.join(", ")}` : ""}, ${Math.max(0, ci.minutes)} min so far${seat}. It merges only once CI passes.`;
+}
+
+/** BOS-4241: "Waiting for GitHub budget, next slot at 14:30 UTC." */
+export function ciBudgetWaitText(budget: { nextSlotAt: string }): string {
+  return `Waiting for GitHub budget, next slot at ${new Date(budget.nextSlotAt).toISOString().slice(11, 16)} UTC.`;
 }
 
 /** "12:55" today, "9 Nov, 12:55" on another day. */
@@ -92,7 +104,47 @@ export function clockText(iso: string, now = new Date()): string {
 }
 
 /** BOS-1517: the one status line of a ticket in the merge pipeline, from the server's live view (the queue and the ticket page show the same). */
-export type StatusLine = { step: string; since: string; next: string; blocker: string | null; /** BOS-2359: estimated land time (ISO), when the server could work one out. */ landsAt?: string };
+export type StatusLine = { step: string; since: string; next: string; blocker: string | null; /** BOS-2359: estimated land time (ISO), when the server could work one out. */ landsAt?: string; /** BOS-3945: a GitHub CI wait's restart history, when it restarted. */ ci?: CiWaitInfo };
+
+/** "Attempt 4 (3 restarts)." — BOS-3945: the attempt number and the count of restarts, shown only when the run restarted. */
+export function attemptText(restarts: number): string {
+  return `Attempt ${restarts + 1} (${restarts} restart${restarts === 1 ? "" : "s"}).`;
+}
+
+/** "+2 earlier restarts" — BOS-3945: the collapsed line for restarts older than the latest. */
+export function earlierRestartsText(count: number): string {
+  return `+${count} earlier restart${count === 1 ? "" : "s"}`;
+}
+
+/**
+ * BOS-3945: a seat's GitHub CI restarts. The latest is one line ("Restarted 12:26: …"); older ones fold behind a
+ * "+N earlier restarts" line. Nothing at all when the run never restarted.
+ */
+export function CiRestarts({ ci }: { ci: Pick<CiWaitInfo, "restarts"> }) {
+  const restarts = ci.restarts ?? [];
+  if (!restarts.length) return null;
+  const latest = restarts[restarts.length - 1]!;
+  const earlier = restarts.slice(0, -1);
+  return (
+    <div className="mq-ci-restarts" data-ci-restarts={restarts.length}>
+      <p className="mq-line" data-ci-restart-line="true">
+        <strong data-ci-attempt="true">{attemptText(restarts.length)}</strong> <span data-ci-restart-latest="true">Restarted {clockText(latest.at)}: {latest.reason}.</span>
+      </p>
+      {earlier.length ? (
+        <details className="mq-ci-earlier">
+          <summary>{earlierRestartsText(earlier.length)}</summary>
+          <ul>
+            {earlier.map((r, i) => (
+              <li key={`${r.at}-${i}`} data-ci-earlier-restart="true">
+                Restarted {clockText(r.at)}: {r.reason}.
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
+    </div>
+  );
+}
 
 /** BOS-2359: " Expected to land about 15:12." or "" when no estimate. */
 function landsText(line: StatusLine): string {
@@ -127,12 +179,15 @@ export function landingTurnText(t: LandingTurn): string {
 /** "Waiting for a place in the merge line · since 20:39 (12m). Next: …. In the way: …." */
 export function StatusLineView({ line }: { line: StatusLine }) {
   return (
-    <p className="mq-line" data-status-line="true">
-      <strong>{upFirst(line.step)}</strong> · since {clockText(line.since)} ({waited(Math.max(0, Math.round((Date.now() - new Date(line.since).getTime()) / 60_000)))}).
-      {line.next ? <span className="mq-sl-part"> Next: {line.next.replace(/\.$/, "")}.</span> : null}
-      {line.blocker ? <span className="mq-sl-part" data-in-the-way="true"> In the way: {line.blocker.replace(/\.$/, "")}.</span> : null}
-      {line.landsAt ? <span className="mq-sl-part" data-lands-at="true">{landsText(line)}</span> : null}
-    </p>
+    <>
+      <p className="mq-line" data-status-line="true">
+        <strong>{upFirst(line.step)}</strong> · since {clockText(line.since)} ({waited(Math.max(0, Math.round((Date.now() - new Date(line.since).getTime()) / 60_000)))}).
+        {line.next ? <span className="mq-sl-part"> Next: {line.next.replace(/\.$/, "")}.</span> : null}
+        {line.blocker ? <span className="mq-sl-part" data-in-the-way="true"> In the way: {line.blocker.replace(/\.$/, "")}.</span> : null}
+        {line.landsAt ? <span className="mq-sl-part" data-lands-at="true">{landsText(line)}</span> : null}
+      </p>
+      {line.ci ? <CiRestarts ci={line.ci} /> : null}
+    </>
   );
 }
 
@@ -257,10 +312,18 @@ export function Running({ rows, slots, paused, serverHost, slotSplit, updateWait
                 </p>
               )}
               <PlaceLine ranOn={r.ranOn} serverHost={serverHost} mark={updateWait?.checks.find((m) => m.kind === "merge" && m.ticketId === r.ticketId)} update={updateWait?.update} />
-              {r.ci && (
-                <p className="mq-line" data-ci-wait>
-                  {ciWaitText(r.ci)}
+              {r.ciBudget && (
+                <p className="mq-line" data-ci-budget-wait>
+                  {ciBudgetWaitText(r.ciBudget)}
                 </p>
+              )}
+              {r.ci && (
+                <>
+                  <p className="mq-line" data-ci-wait>
+                    {ciWaitText(r.ci)}
+                  </p>
+                  <CiRestarts ci={r.ci} />
+                </>
               )}
               {r.overLimit && <p className="mq-next">Next: Boss Man keeps trying by itself; if it can't finish, it puts a card in your Decisions.</p>}
             </article>

@@ -1,7 +1,8 @@
 // The home screen (R74): what the company's agents are doing, the headline numbers, the last
 // 14 days at a glance, and what happened recently.
 import { useEffect, useState } from "react";
-import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS, ownerTerm, providerLabel, stateWords } from "@boss-man/shared";
+import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS, dashboardTokensBreakdown, ownerTerm, providerLabel, stateWords, ticketStage } from "@boss-man/shared";
+import { LeftoverLine } from "../components/Breakdown";
 import { setCompanyPause } from "./settings/Team";
 import { api, type Company, type Decision, type DecisionTally, type PricedCoverage, type RunRow } from "../api";
 import { MoneyFigure, moneyText } from "../components/MoneyFigure";
@@ -19,7 +20,7 @@ import { MergesStuckBanner, brakeOffSummary, pausedSummary, slowSummary, stuckSu
 import { RunLabelLink } from "./Runs";
 import { StartBlockBar, useStartBlock } from "../components/StartBlock";
 import { ImportChecklist } from "../components/ImportChecklist";
-import { tokenBreakdown, tokenTotal } from "../tokens";
+import { tokenBreakdown } from "../tokens";
 
 type Result = "running" | "succeeded" | "failed" | "other";
 type AgentCard = {
@@ -46,7 +47,7 @@ type DashboardData = {
   stats: { agents: number; running: number; paused: number; inProgress: number; inReview: number; /** inReview split (BOS-667); missing from an older server. */ awaitingReview?: number; approvedToMerge?: number; /** BOS-1909: in progress without the work that can't move, and the groups that move by themselves; missing from an older server. */ inProgressCounted?: number; nextUp?: number; beingChecked?: number; watching?: number; /** BOS-2934: merged, waiting for the update; apart from watching. Missing from an older server. */ waitingGoLive?: number; open: number; blocked: number; /** Merged work in Blocked that only waits for its live check, not counted in blocked (BOS-1636); missing from an older server. */ waitingLiveCheck?: number; /** BOS-3106: recurring jobs parked until a date, not in blocked; missing when none or from an older server. */ parkedUntil?: number; /** BOS-2467: the longest real block; missing from an older server. */ oldestBlocked?: { at: string; ticketId: string; ref: string | null } | null; decisionsWaiting: number; monthCostMicros: number; /** BOS-3381: how much of the month's API money has a price; missing from an older server. */ monthCostCoverage?: PricedCoverage; monthSubscriptionTokens: { input: number; output: number; /** cache read/written run tokens, counted in the headline total (BOS-3428); missing from an older server. */ cacheRead?: number; cacheWrite?: number }; monthSubscriptionRuns: number; monthSubscriptionUnrecorded: number };
   runsByDay: Day[];
   ticketsByDay: Day[];
-  recentTickets: Array<{ id: string; title: string; state: string; outcome: string | null; assignee: string | null; lastActivityAt: string; /** BOS-3162: the date a repeating job is parked until (so it is not tagged Blocked); missing otherwise and from an older server. */ parkedUntil?: string | null }>;
+  recentTickets: Array<{ id: string; title: string; state: string; outcome: string | null; assignee: string | null; lastActivityAt: string; /** BOS-3162: the date a repeating job is parked until (so it is not tagged Blocked); missing otherwise and from an older server. */ parkedUntil?: string | null; /** BOS-3711: the review sub-stage and owner-wait the stage words read; missing from an older server. */ reviewStage?: "awaiting_review" | "checking" | "merging" | "held" | null; waitingOnOwner?: boolean }>;
   /** The "Right now" lines the server reads (BOS-1507); absent on an older server, so those lines say "not known". */
   health?: HealthData;
 };
@@ -60,6 +61,11 @@ export function uncountedLine(s: { nextUp?: number; beingChecked?: number; waiti
 
 export function ago(iso: string, now = Date.now()) {
   return raisedAgo(iso, now);
+}
+
+/** BOS-4169: an answer carries the dashboard only when it holds a stats object. A page's index.html parsed as an answer, or a half-built reply, has none, so it is treated as not loaded yet rather than read as figures. */
+export function hasStats(d: DashboardData | null | undefined): d is DashboardData {
+  return !!d && typeof d.stats === "object" && d.stats !== null && typeof d.stats.monthSubscriptionTokens === "object" && d.stats.monthSubscriptionTokens !== null;
 }
 
 /** BOS-2467: how long the longest real block has lasted, linking to that ticket. A sibling of the card's own link (links can't nest). Nothing when none is blocked. */
@@ -81,9 +87,10 @@ const RESULT: Record<Result, { icon: string; label: string; tone: string }> = {
 };
 const STATE_TONE: Record<string, string> = { backlog: "grey", ready: "amber", in_progress: "blue", blocked: "red", review: "purple", done: "green" };
 
-/** The recent-task tag (BOS-3711): its stored state in the one shared word ("In review", never "Review"), or a repeating job's park date. */
-export function RecentTaskTag({ t }: { t: { state: string; outcome: string | null; parkedUntil?: string | null } }) {
-  return <span className={`tag ${t.parkedUntil ? "" : (STATE_TONE[t.state] ?? "")}`}>{t.parkedUntil ? `Parked until ${dayWords(t.parkedUntil)}` : stateWords(t.state, t.outcome)}</span>;
+/** The recent-task tag (BOS-3711): its stage in the one shared words ("In review", never "Review"; "Waiting for you" for the owner's turn), or a repeating job's park date. */
+export function RecentTaskTag({ t }: { t: { state: string; outcome: string | null; parkedUntil?: string | null; reviewStage?: "awaiting_review" | "checking" | "merging" | "held" | null; waitingOnOwner?: boolean } }) {
+  const stage = ticketStage({ systemState: t.state, outcome: t.outcome, reviewStage: t.reviewStage ?? null, waitingOnOwner: t.waitingOnOwner });
+  return <span className={`tag ${t.parkedUntil ? "" : stage.stage === "waiting_for_you" ? "amber" : (STATE_TONE[t.state] ?? "")}`}>{t.parkedUntil ? `Parked until ${dayWords(t.parkedUntil)}` : stage.words}</span>;
 }
 
 /** The Agents section's cards (BOS-3652): each shows the model the agent is set to run on now, under its name. */
@@ -254,10 +261,12 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
   if (!company) return <NoCompany />;
   if (data.error && !away(data.error)) return <LoadError what="the dashboard" message={data.error.message} onRetry={data.reload} />;
   const d = data.data;
-  if (!d) return <Loader label="Loading the dashboard" />;
+  if (!hasStats(d)) return <Loader label="Loading the dashboard" />;
   const s = d.stats;
   const t = s.monthSubscriptionTokens;
-  const tokens = tokenTotal(t);
+  // BOS-3472: the card's TOTALS_CARDS builder; the total is the four kinds, so its leftover line only shows if that ever changes.
+  const tokenCard = dashboardTokensBreakdown(t);
+  const tokens = tokenCard.total;
   // While the company is paused nothing moves, so a stuck-merges banner would only be noise.
   const stuck = merges.data && !company.paused ? stuckSummary(merges.data) : null;
   const slow = merges.data && !company.paused ? slowSummary(merges.data) : null;
@@ -334,6 +343,7 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
                 ]
                   .filter(Boolean)
                   .join(" · ")}
+                <LeftoverLine id="dashboard-tokens" breakdown={tokenCard} format={compact} />
               </small>
               {tokens > 0 && (t.cacheRead || t.cacheWrite) ? (
                 <small className="muted">{ownerTerm("cached-read")?.meaning} {ownerTerm("cached-write")?.meaning}</small>
@@ -369,7 +379,7 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
             { key: "backlog", label: "Backlog", tone: "grey" },
             { key: "ready", label: "Ready", tone: "amber" },
             { key: "in_progress", label: "In progress", tone: "blue" },
-            { key: "review", label: "Review", tone: "purple" },
+            { key: "review", label: stateWords("review"), tone: "purple" },
             { key: "blocked", label: "Blocked", tone: "red" },
             { key: "done", label: "Done", tone: "green" },
           ]}
