@@ -11,6 +11,7 @@ import { runnerIngestWaiting } from "../src/routes/runner-socket.js";
 import { openPglite } from "../src/db/client.js";
 import { runners, runs, wakes } from "../src/db/schema.js";
 import { START_RETRY_NOTE, chatRetryDelayMs } from "../src/services/chat.js";
+import { SILENCE_MARK } from "../src/services/chat-silence.js";
 import { neverStartedTries } from "../src/services/sweeps.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 
@@ -53,8 +54,10 @@ async function setup(opts: { listen?: boolean } = {}) {
   const advance = (ms: number) => (offset += ms);
   const sweep = async () => (await req("POST", "/api/sweep")).json() as { neverStartedRuns: number };
   const chat = async () => (await req("GET", `/api/companies/${company.id}/chat`)).json().items as Array<{ role: string; text: string }>;
+  // BOS-3659: the 180 s silence lines are a separate kind of line; these tests count the "couldn't start" line only.
+  const startLines = async () => (await chat()).filter((m) => m.role === "system" && !m.text.startsWith(SILENCE_MARK));
   const chatStarts = () => sent.filter((c): c is Start => c.type === "run.start" && !!c.boardToolsOnly);
-  return { ...built, db, req, company, ceo, reg, sent, connect, emit, advance, sweep, chat, chatStarts, clock };
+  return { ...built, db, req, company, ceo, reg, sent, connect, emit, advance, sweep, chat, startLines, chatStarts, clock };
 }
 
 describe("a chat run that never starts (BOS-4404)", () => {
@@ -91,7 +94,7 @@ describe("a chat run that never starts (BOS-4404)", () => {
     expect(retries).toHaveLength(answered.size);
     expect(retries.filter((w) => w.note?.includes("the earlier start never began"))).toEqual([]);
     // One line in the chat, updated with each failure, saying when the next try is.
-    const lines = (await c.chat()).filter((m) => m.role === "system");
+    const lines = await c.startLines();
     expect(lines).toHaveLength(1);
     expect(lines[0]!.text).toMatch(/^CEO couldn't start \(.+\)\. Boss Man is trying again at \d\d:\d\d UTC; your message is kept\. Tries so far: \d\./);
     // The owner is flagged once, on the second failure in a row.
@@ -152,7 +155,7 @@ describe("a run the runner says is still setting up (BOS-4404)", () => {
     expect((await c.sweep()).neverStartedRuns).toBe(1);
     const [ended] = await c.db.select({ outcome: runs.outcome, setupStep: runs.setupStep }).from(runs).where(eq(runs.id, run!.id));
     expect(ended).toEqual({ outcome: "lost: never started (last step: session open)", setupStep: "session open" });
-    const lines = (await c.chat()).filter((m) => m.role === "system");
+    const lines = await c.startLines();
     expect(lines).toHaveLength(1);
     expect(lines[0]!.text).toContain("last step: session open");
   });
