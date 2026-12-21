@@ -139,6 +139,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 - Ready-made images install: after the updater updates itself, it checks its own network connection. If the connection did not come back straight away, it reconnects by itself within 5 minutes. A notice says no action is needed, and it clears once the updater has reconnected.
 - Agents that use OpenCode: their runs no longer fail at the start while old sessions are being cleared out. Each agent's old sessions are now cleared only while that agent is not running. This takes effect after you update the runners.
 - Agents at work are no longer stopped as stuck while their latest messages are still waiting to be processed by Boss Man, so fewer working runs are cut off.
+- Settings → Funding: each card is shorter. Details such as **Who used it**, **By company**, **Last 8 weeks**, **Hold settings** and **How these figures are counted** now fold away under their own heading, with a short summary beside it. Click a heading to open it. Your browser remembers which ones you opened. **Hold settings** stays open while it has unsaved changes, and **About this sign-in** stays open until a Google account is signed in. **Caps per project** folds the same way.
 
 ## 20 December 2026
 
