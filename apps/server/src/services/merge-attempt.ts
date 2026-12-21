@@ -5,12 +5,13 @@
 // rounds are in merge-rounds.ts. Both take the setup's values through the attempt object (MergeAttempt below).
 import { and, eq, inArray } from "drizzle-orm";
 import { ownerApprovedFiles } from "@boss-man/shared";
-import { checkFailureFacts, fullLogPointer, deepChecks, renderTemplate, RISK_TIERS, riskOf, type MergeResult, type PushResult, type VerifyResult, type WorkspaceDiff } from "@boss-man/shared";
+import { checkFailureFacts, fullCheckAtGateOn, fullLogPointer, deepChecks, renderTemplate, RISK_TIERS, riskOf, type MergeResult, type PushResult, type VerifyResult, type WorkspaceDiff } from "@boss-man/shared";
 import { checkJobs, checkResults, checkWorkers, runners, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
-import { GitHostError, type GitHostConfig } from "./git-hosts.js";
-import { latestRows } from "./review-kinds.js";
+import { GitHostError } from "./git-hosts.js";
+import type { CiTarget } from "./ci-publish.js";
+import { hasInconsistentApprovedHeads, latestRows } from "./review-kinds.js";
 import { supersedeSignoffs } from "./decisions.js";
 import { ticketCheckPriority } from "./check-gate.js";
 import { SUPERSEDED_TEXT } from "./check-queue.js";
@@ -25,6 +26,8 @@ import type { ReviewSelf } from "./review.js";
 import { ciStep } from "./merge-ci-step.js";
 import { recordDiffFiles } from "./branch-overlaps.js";
 import { ensureSystemHold, failedQuickCheck } from "./review-holds.js";
+import { agentLimitHold } from "./agent-wip.js";
+import { holdInReady } from "./ready-hold-send-back.js";
 import { CHECK_MAIN_FAULT_KIND, failingTestFiles } from "./main-rerun.js";
 import { redCovers } from "./main-rot.js";
 import { mergeRounds } from "./merge-rounds.js";
@@ -49,11 +52,15 @@ export type MergeAttempt = {
   landing: TicketRepo["landing"];
   gitHost: TicketRepo["gitHost"];
   gitApiBase: TicketRepo["gitApiBase"];
+  /** BOS-4243: the project's GitHub CI setting, read with the ticket. */
+  githubCi: TicketRepo["githubCi"];
+  /** BOS-4243: the project's full check command; with none, "before a release only" has no full check to run. */
+  deepVerifyCommand: TicketRepo["deepVerifyCommand"];
   touch: () => ReturnType<ReviewCtx["beatNow"]>;
   inReview: () => Promise<boolean>;
   leftReview: () => Promise<boolean>;
   ask: <T>(build: (requestId: string) => Parameters<ReviewCtx["deps"]["runners"]["send"]>[1], timeoutMs: number) => Promise<T>;
-  sendBack: (text: string, reason: string, what?: string) => Promise<Awaited<ReturnType<ReviewCtx["tellAgent"]>>>;
+  sendBack: (text: string, reason: string, what?: string, checkFailed?: string) => Promise<Awaited<ReturnType<ReviewCtx["tellAgent"]>>>;
   keepBounce: (text: string) => Promise<void>;
   whileActive: <T>(work: () => Promise<T>) => Promise<T>;
   readDiff: () => Promise<WorkspaceDiff | null>;
@@ -67,14 +74,14 @@ export type MergeAttempt = {
   checkFailed: (command: string, v: VerifyResult) => Promise<{ outcome: "verify_failed" | "check_stuck" | "lock_wait"; delivered: string | null; detail: unknown }>;
   checkPrio: number;
   serverChecks: boolean;
-  ci: { cfg: GitHostConfig; token: string } | null;
+  ci: CiTarget | null;
   // Merge train: the check that failed once, then passed its one re-run (a flaky test), named on the landing's result.
   flakyCheck: string | null;
 };
 
-export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewer: string, causedByRunId?: string | null, opts?: LandOptions, begun: Date = new Date()): Promise<{ outcome: "done" | "merged" | "pull_request" | "empty" | "verify_failed" | "check_stuck" | "lock_wait" | "conflicts" | "uncommitted" | "carried" | "migration_journal" | "branch_changed"; delivered: string | null; detail?: unknown }> {
+export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewer: string, causedByRunId?: string | null, opts?: LandOptions, begun: Date = new Date()): Promise<{ outcome: "done" | "merged" | "pull_request" | "empty" | "verify_failed" | "check_stuck" | "lock_wait" | "conflicts" | "uncommitted" | "carried" | "migration_journal" | "branch_changed"; delivered: string | null; detail?: unknown; ciBranchPass?: boolean }> {
   const { db, deps, state: reviewState, queue, beatNow, ticketWithRepo, carriedBetween, approvedAndWaiting, refuseUnchecked, refuseCarried, announceMerged, afterMergeLeft, closeAfterMerge, tellCeoLiveFix, pagePriorityMerge, tellCeo, checkStuck, wait, tellAgent, templates, holdForWaits, holdForSharedFailure, refuseIfHeld } = ctx;
-  const { t, repoUrl, defaultBranch, verifyCommand, deepVerifyCommand, landing, gitHost, gitApiBase } = await ticketWithRepo(ticketId);
+  const { t, repoUrl, defaultBranch, verifyCommand, deepVerifyCommand, landing, gitHost, gitApiBase, githubCi } = await ticketWithRepo(ticketId);
   // An answer to an older "merge stuck" ask can arrive after the ticket merged: nothing to do again.
   if (t.systemState === "done") return { outcome: "done", delivered: null, detail: { note: "It was already finished, so nothing ran again." } };
   // A retry must not merge past the owner's sign-off (BOS-149): if a "Merge it, or send it back?"
@@ -86,7 +93,9 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // Nor past a sign-off that isn't recorded (BOS-503, DR-021): a lost card used to let the unmerged-approvals
   // retry and carried-work landing merge a high-risk ticket the owner never saw. Every path into a merge comes
   // through here, so this one check fails them all closed. A card that went missing is raised again.
-  await this.requireSignoff(t, null);
+  // BOS-4454: when the latest round's stamped approvals already disagree (or mix stamped and unstamped rows), let the
+  // approved-heads check below bounce the ticket cleanly instead of throwing a sign-off gate error or raising a card.
+  if (!hasInconsistentApprovedHeads(await latestRows(db, ticketId))) await this.requireSignoff(t, null);
   // A merge under way is activity: the unmerged-approvals sweep waits for it rather than asking again.
   const touch = () => beatNow(ticketId);
   await touch();
@@ -128,12 +137,26 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
       throw new ReviewError(409, (err as Error).message);
     }
   };
+  /** BOS-4086: moves the ticket from review to Ready, held, when its assignee is at the In progress limit. Null: it has room, is urgent, or is no longer in review. */
+  const holdAtLimit = async (failing: string) => {
+    const [now] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
+    const hold = now?.systemState === "review" ? await agentLimitHold(db, now) : null;
+    if (!hold) return null;
+    const line = failing.replace(/\s+/g, " ").trim().replace(/\.$/, "");
+    return (await holdInReady(db, ticketId, `The review was approved, but ${line}, so nothing was merged.`, hold, new Date())) ? hold : null;
+  };
   // `what`: one line for the CEO when this ticket holds the merge line (R32); defaults to the reason.
-  const sendBack = async (text: string, reason: string, what?: string) => {
-    await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true });
+  // BOS-4086: `checkFailed` is set only by the check-failure send-backs (the quick check, the gate's own check, GitHub's CI on the
+  // merge copy): one line naming the failing step. When the assignee already holds its limit of In progress tickets, such a
+  // ticket goes to Ready, held, with that line in its note and nobody is woken now (the idle-slot sweep wakes the agent when a
+  // slot frees, BOS-4062). With room, or urgent, or for any other reason (a clash, nothing changed, a head that moved), it goes
+  // to In progress and the agent is woken as before.
+  const sendBack = async (text: string, reason: string, what?: string, checkFailed?: string) => {
+    const held = checkFailed ? await holdAtLimit(checkFailed) : null;
+    if (!held) await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true });
     // BOS-3889: a priority ticket sent back only for a clash with main keeps its place in the line for up to 4 hours.
     await markRemergePending(db, ticketId, reason);
-    const delivered = await tellAgent({ ...t, systemState: "in_progress" }, text, reason, causedByRunId);
+    const delivered = held ? "not woken now: its assignee is at the limit of In progress tickets, so it waits in Ready and the assignee is woken with it when a slot frees" : await tellAgent({ ...t, systemState: "in_progress" }, text, reason, causedByRunId);
     await tellCeoLineHolderSentBack(db, deps.fault, t, what ?? reason);
     return delivered;
   };
@@ -174,7 +197,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // branch now is that work. Clear the stale no-code mark and read the diff again (a diff read over the
   // old commit may show nothing), so the review checks code and the branch merges like any other.
   let noCode = t.noCode;
-  if (noCode && changed?.commits.length) {
+  if (noCode && !changed?.staleBase && changed?.commits.length) {
     await db.update(tickets).set({ noCode: false }).where(eq(tickets.id, ticketId));
     await record(db, { companyId: t.companyId, ticketId, kind: "reopened", summary: "Reopened for code: its branch has new commits again, so it is no longer a no-code ticket." });
     noCode = false;
@@ -193,8 +216,29 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // files. Fail closed the way a runner that went away does: land() asks again, and raises its card only when
   // the retries fail too (BOS-1396).
   if (!changed && t.branch) throw new RunnerGone(`The runner couldn't say which files the ticket changes${diffError ? ` (${diffError})` : ""}.`);
+  // BOS-4229: a stale-base diff (BOS-2984) was measured from the ticket's recorded start, not its merge-base with
+  // current defaultBranch, so its file list can include main's own changes to OWNER_APPROVED_PATHS. Trusting it
+  // falsely raises the ticket to high risk and asks the owner to sign off files the branch never touched; ignoring
+  // ownerApprovedFiles would fail open and let a real protected-file edit merge unapproved. Fail closed instead:
+  // nothing merges, risk stays untouched, and no sign-off card is raised. ReviewError lets land() retry once on a
+  // git transport fault (BOS-1860) and otherwise raise a CEO-first merge card naming the cause.
+  if (changed?.staleBase) {
+    throw new ReviewError(409, `The runner couldn't measure this branch against ${defaultBranch} (${changed.staleBase}), so the protected-file check couldn't run and nothing was merged.`);
+  }
   // Keep the files it changes, so the overlap warnings can read them without a runner call (BOS-1411, BOS-2179). Never fails a merge.
   await recordDiffFiles(db, ticketId, changed);
+  // BOS-1413 / BOS-1528 / BOS-4454: check that the round's stamped approvals share one commit head BEFORE promoting risk
+  // for owner-approved files or calling requireSignoff(), so Boss Man never raises a doomed sign-off card on a round
+  // passedHead() will immediately reject. Rounds with no stamps at all (from before heads were kept) go on as before.
+  const latest = await latestRows(db, ticketId);
+  const reviewedHead = changed?.head ? await this.passedHead(t, latest).catch(() => null) : null;
+  if (changed?.head && !reviewedHead && hasInconsistentApprovedHeads(latest)) {
+    const shortHead = changed.head.slice(0, 8);
+    await record(db, { companyId: t.companyId, ticketId, kind: "merge_failed", summary: `Not merged: the round's approvals were on different commits (or one had no commit recorded; the branch is at ${shortHead}). The ticket was sent back for a fresh review round.` });
+    await keepBounce(`Boss Man sent this back before merging: the round's approvals were on different commits (or one had no commit recorded; the branch is at ${shortHead}). Check the work, then move the ticket back to review for a fresh round.`);
+    const delivered = await sendBack(`The reviews were approved, but on different commits (or one has no commit recorded), so nothing was merged: the branch is at ${shortHead}. Check the work, then move the ticket back to review for a fresh round.`, "approved heads differ");
+    return { outcome: "branch_changed", delivered, detail: { status: "branch_moved", head: changed.head, pinned: "", why: "approved_heads_differ" } };
+  }
   const ownerFiles = ownerApprovedFiles(changed?.files.map((f) => f.path) ?? []);
   let because: string | undefined;
   if (ownerFiles.length) {
@@ -207,23 +251,13 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   }
   await this.requireSignoff(t, changed ? changed.head : t.branch ? "" : null, because);
   // BOS-1413: this head is the one the reviews and sign-off were checked against. Every merge step of this landing is pinned to
-  // it, so a commit made while the check or a train seat waits is never built, checked or pushed. Only clean main merges
+  // it, so a commit made while the check or a merge slot waits is never built, checked or pushed. Only clean main merges
   // (signoffCovers) move the pin.
   // The pin is the head the approvals were given on (BOS-1173 stamps it), not the head read now: a landing that starts again
   // (lock wait, runner restart, resume, sweep) would otherwise pin whatever the author committed in the pause, and a
   // ticket that needs no sign-off has nothing else that compares it. A different head merges only when signoffCovers
   // says main was merged in cleanly (askMerge); otherwise it goes back for review. No stamped head (older rounds): the
   // head read now. A runner without "merge-pin" ignores the pin, so none is sent: it merges as before.
-  const reviewedHead = changed?.head ? await this.passedHead(t, await latestRows(db, ticketId)).catch(() => null) : null;
-  // BOS-1528: a round that has stamped approvals but no single passed head (mixed, or some unstamped) pins nothing reviewed:
-  // fail closed instead of pinning the head read now. Rounds with no stamps at all (from before heads were kept) go on as before.
-  if (changed?.head && !reviewedHead) {
-    const approvedNow = (await latestRows(db, ticketId)).filter((r) => r.status === "approved");
-    if (approvedNow.some((r) => r.head)) {
-      const delivered = await sendBack(`The reviews were approved, but on different commits (or one has no commit recorded), so nothing was merged: the branch is at ${changed.head.slice(0, 8)}. Check the work, then move the ticket back to review for a fresh round.`, "approved heads differ");
-      return { outcome: "branch_changed", delivered, detail: { status: "branch_moved", head: changed.head, pinned: "" } };
-    }
-  }
   const pinHead = reviewedHead ?? changed?.head;
   // BOS-2303 (BOS-2283 P6): the quick check of the commit about to merge failed, and none of it passed. Send it back
   // now, before the gate builds a merge copy and pushes it to GitHub, which would only find the same failure later.
@@ -231,7 +265,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   const failed = pinHead ? await failedQuickCheck(db, ticketId, pinHead).catch(() => null) : null;
   if (failed && pinHead) {
     const tail = failed.logTail ? `\n\nEnd of the log:\n${failed.logTail.slice(-1500)}` : "";
-    const delivered = await sendBack(`The review was approved, but the quick check of ${pinHead.slice(0, 8)} failed (${failed.reason ?? "no reason recorded"}), so nothing was merged and no merge copy went to GitHub. Fix it, commit, and move the ticket back to review.${tail}`, "quick check failed", `its quick check of ${pinHead.slice(0, 8)} failed`);
+    const delivered = await sendBack(`The review was approved, but the quick check of ${pinHead.slice(0, 8)} failed (${failed.reason ?? "no reason recorded"}), so nothing was merged and no merge copy went to GitHub. Fix it, commit, and move the ticket back to review.${tail}`, "quick check failed", `its quick check of ${pinHead.slice(0, 8)} failed`, `its quick check of ${pinHead.slice(0, 8)} failed (${(failed.reason ?? "no reason recorded").slice(0, 200)})`);
     await keepBounce(`Boss Man sent this back before merging: the quick check of ${pinHead.slice(0, 8)} failed (${(failed.reason ?? "no reason recorded").slice(0, 300)}). No merge copy was pushed.`);
     return { outcome: "verify_failed", delivered, detail: { quickCheck: failed.id, commit: pinHead } };
   }
@@ -258,6 +292,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   if ((changed && !changed.commits.length && !changed.files.length) || (!changed && !t.branch)) {
     // Only a ticket marked "no code" closes on an empty diff; any other is sent back, not closed.
     if (!noCode) {
+      await keepBounce(`Boss Man sent this back before merging: ${NOTHING_CHANGED}`);
       const delivered = await sendBack(`The review was approved, but the ticket can't be closed: ${NOTHING_CHANGED} Then move the ticket back to review.`, "nothing changed");
       return { outcome: "empty", delivered };
     }
@@ -312,7 +347,9 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
 
   // The project's check, plus its deeper one for high and critical work (R47, R48).
   // Deep check at the highest risk among this ticket and every ticket landing with it.
-  const needsDeep = [t.risk, ...together.map((c) => c.risk)].some((r) => deepChecks(r));
+  // BOS-4243: a project set to "before a release only" never waits on GitHub, so its own full check runs for every ticket.
+  // BOS-4389: only on a GitHub project; the setting is hidden on any other host, so a stored value there does nothing.
+  const needsDeep = fullCheckAtGateOn(gitHost, githubCi) || [t.risk, ...together.map((c) => c.risk)].some((r) => deepChecks(r));
   // BOS-665: when a different, deeper check runs next on the same tree, the project check is told so (FULL_CHECK_NEXT)
   // and may skip what the deeper one repeats (check-quick.sh drops its typecheck and related tests). It rides in the
   // command string because every way of running a check is `sh -c <command>`, so no runner change is needed; `named`
@@ -392,7 +429,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     // The failing lines come from the whole kept log when there is one: the tail often starts after the failure.
     const whole = v.keptLog ? ((await queue.readLog(t.companyId, ticketId, v.keptLog.jobId).catch(() => null))?.log ?? null) : null;
     await keepBounce(gateBounceRecord({ command, why, output: whole ?? v.output, jobId: v.keptLog?.jobId, ticketId }));
-    const delivered = await sendBack(`The review was approved, but the check \`${command}\` ${why}, so the ticket can't be merged yet. Fix it, then move the ticket back to review. If the failure isn't caused by your branch (the same step fails on main, or the check itself is broken), don't change your code: tell the CEO, who marks the ticket fixing the check (update_ticket fixesMergeCheck), then move this ticket back to review on the same commit; its approvals and sign-off are kept and it waits, held, for that fix.${facts ? `\n\nWhat failed: ${facts}.` : ""}\n\nLast output:\n${v.output.slice(-4000)}${v.keptLog ? `\n\n${fullLogPointer(v.keptLog.jobId, v.keptLog.ticketId, v.keptLog.chars)}` : ""}${loop.circular ? DIFFERENT_APPROACH(loop.count) : ""}`, "verify failed", `the gate's check \`${command}\` ${why}${facts ? ` (${facts})` : ""}`);
+    const delivered = await sendBack(`The review was approved, but the check \`${command}\` ${why}, so the ticket can't be merged yet. Fix it, then move the ticket back to review. If the failure isn't caused by your branch (the same step fails on main, or the check itself is broken), don't change your code: tell the CEO, who marks the ticket fixing the check (update_ticket fixesMergeCheck), then move this ticket back to review on the same commit; its approvals and sign-off are kept and it waits, held, for that fix.${facts ? `\n\nWhat failed: ${facts}.` : ""}\n\nLast output:\n${v.output.slice(-4000)}${v.keptLog ? `\n\n${fullLogPointer(v.keptLog.jobId, v.keptLog.ticketId, v.keptLog.chars)}` : ""}${loop.circular ? DIFFERENT_APPROACH(loop.count) : ""}`, "verify failed", `the gate's check \`${command}\` ${why}${facts ? ` (${facts})` : ""}`, `the gate's check \`${command}\` ${why}${facts ? ` (${facts})` : ""}`);
     return { outcome: "verify_failed", delivered, detail: v };
   };
   // BOS-316 (DR-003): the merged result is checked by a job in the check queue, not inside the merge request. Since BOS-1503
@@ -400,7 +437,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   const checkPrio = await ticketCheckPriority(db, t); // BOS-1403: urgent/fixesMergeCheck 0, ordinary 1, background lane 2
   const serverChecks = landing !== "pull_request" && checks.length > 0;
 
-  const attempt: MergeAttempt = { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, touch, inReview, leftReview, ask, sendBack, keepBounce, whileActive, readDiff, changed, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks, ci: null, flakyCheck: null };
+  const attempt: MergeAttempt = { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, ask, sendBack, keepBounce, whileActive, readDiff, changed, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks, ci: null, flakyCheck: null };
   // BOS-1070: the GitHub CI step (merge-ci-step.ts) sets attempt.ci when this merge waits for GitHub CI.
   const ciParts = await ciStep.call(this, ctx, attempt);
   const { ci } = attempt;
@@ -434,6 +471,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     }
     await supersedeSignoffs(db, ticketId, { by: "system", note: `The branch changed during the merge (${was} to ${m0.head ? now : "another commit"}).`, at: new Date().toISOString() });
     await record(db, { companyId: t.companyId, ticketId, kind: "merge_failed", summary: `Not merged: the branch changed from ${was} to ${now} after the approval, and the reviewers haven't seen the new code. The ticket was sent back for a new review.` });
+    await keepBounce(`Boss Man sent this back before merging: the review was approved on ${was}, but the branch is now at ${now} (a commit was made after approval). Make sure the work is committed, then move the ticket back to review for a new review round and sign-off.`);
     const delivered = await sendBack(`The review was approved on ${was}, but the branch is now at ${now}: a commit was made after the approval, so nothing was merged. If the new work is meant to go in, make sure it is committed, then move the ticket back to review for a new review round and sign-off.`, "branch changed after approval");
     return { outcome: "branch_changed", delivered, detail: m0 };
   }
@@ -469,14 +507,17 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   }
   if (m.status === "uncommitted") {
     const tpl = (await templates(t.companyId)).commit;
+    await keepBounce(`Boss Man sent this back before merging: these files aren't committed (${m.files.join(", ")}). Commit them, then move the ticket back to review.`);
     const delivered = await sendBack(`The review was approved, but these files aren't committed: ${m.files.join(", ")}. ${renderTemplate(tpl, { branch: t.branch ?? `bossman/${t.id}`, base_ref: defaultBranch, ticket: t.title })} Then move the ticket back to review.`, "commit");
     return { outcome: "uncommitted", delivered, detail: m };
   }
   if (m.status === "migration_journal") {
+    await keepBounce(`Boss Man sent this back before merging: the migration journal would make drizzle skip a migration (${m.problems.join(" ")}).`);
     const delivered = await sendBack(`The review was approved, but the migration journal would make drizzle skip a migration, so nothing was merged. ${m.problems.join(" ")} Then run the checks${verifyCommand ? ` (\`${verifyCommand}\`)` : ""}, commit, and move the ticket back to review.`, "migration journal");
     return { outcome: "migration_journal", delivered, detail: m };
   }
   if (m.status === "conflicts") {
+    await keepBounce(`Boss Man sent this back before merging: the branch conflicts with ${defaultBranch} in ${m.files.join(", ")}.${"why" in m && m.why ? ` The gate refused to renumber the migration: ${m.why}.` : ""}`);
     const delivered = await sendBack(
       `The review was approved, but your branch conflicts with ${defaultBranch} in: ${m.files.join(", ")}.${"why" in m && m.why ? ` The gate tried to renumber the migration itself and refused: ${m.why}.` : ""} Merge origin/${defaultBranch} into your branch, resolve the conflicts keeping both sides' intent, run the checks${verifyCommand ? ` (\`${verifyCommand}\`)` : ""}, commit, then move the ticket back to review.`,
       "merge conflicts",
@@ -519,8 +560,15 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   await db.update(tickets).set({ mergeCommit: m.commit, ...(checkedSha ? { checkedCommit: checkedSha } : {}) }).where(eq(tickets.id, ticketId));
   // BOS-1821: main moved; merges waiting for another ticket's landing turn ask again whether they can still be carried.
   if (m.status === "merged") landingTurns.landed(t.projectId);
-  // The CI branch has done its job (BOS-1070); deleted so the host doesn't collect one per merge. Best effort.
-  if (ci && m.status === "merged") void ask<MergeResult>((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message: "unpublish", phase: "unpublish" }), MERGE_WAIT_MS).catch(() => undefined);
+  // BOS-4242: the CI branch stays after the merge and only the throttled delete pass (the merge gate asks, the minute sweep
+  // runs a queued pass, the 30-minute idle sweep covers leftovers, at most once every 10 minutes) removes it; before, each
+  // merged ticket deleted its own at once, so five merges cost five separate delete requests (and the branch was gone for
+  // any rebuild). Asking here would race the landing still marked "running" and the riders not yet closed, so the caller
+  // (landVisible / startLanding) asks after the riders are updated and the marker is no longer "running"; the pass then runs
+  // as soon as its window opens (or is queued for the next minute sweep once the window does). Its deletes go through the
+  // hourly write limiter and are recorded by git-hosts.deleteCiBranch (BOS-4241 & BOS-4245) from the project's target config.
+  // BOS-4325: when "Wait for GitHub CI before merging" (or the project's GitHub CI setting) is off, no delete pass is asked for.
+  const askCiBranchPass = m.status === "merged" && ciParts.hasPushedCi() && (await ciParts.ciWantedNow(false));
   // BOS-690 (DR-037): the gate renumbered a clashing migration itself. One line, no wake, no card: nothing for anyone to do.
   if (m.status === "merged" && m.renamed?.length) {
     const names = m.renamed.map((r) => `${r.from} landed as ${r.to}`).join("; ");
@@ -549,7 +597,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     await deps.work.updateTicket(c.ticketId, { state: "done", outcome: "completed", overLimit: true });
   }
   // Merge train: a check that failed once and passed its re-run lands, but says so (Brains' build point 1).
-  return { ...mine, delivered: mine.delivered, detail: flakyCheck && mine.detail && typeof mine.detail === "object" ? { ...(mine.detail as object), flaky: `The merge check \`${flakyCheck}\` failed once and passed when run again on the same tree: a flaky test.` } : mine.detail };
+  return { ...mine, delivered: mine.delivered, ...(askCiBranchPass ? { ciBranchPass: true } : {}), detail: flakyCheck && mine.detail && typeof mine.detail === "object" ? { ...(mine.detail as object), flaky: `The merge check \`${flakyCheck}\` failed once and passed when run again on the same tree: a flaky test.` } : mine.detail };
 }
 
 /**
@@ -562,7 +610,7 @@ export async function mergePullRequest(this: ReviewSelf, ctx: ReviewCtx, ticketI
   const { t, repoUrl, defaultBranch, gitHost, gitApiBase } = await ticketWithRepo(ticketId);
   if (!t.pullRequestNumber) throw new ReviewError(409, "This ticket has no pull request.");
   if (t.systemState === "done") return { outcome: "merged", delivered: null };
-  const { cfg, token } = await prTarget(t.companyId, repoUrl, gitHost, gitApiBase);
+  const { cfg, token } = await prTarget(t.companyId, repoUrl, gitHost, gitApiBase, t.projectId);
   // A hand-merge is the same merge as approval's: a branch carrying another open ticket's
   // unmerged work doesn't land here either (BOS-130).
   try {
