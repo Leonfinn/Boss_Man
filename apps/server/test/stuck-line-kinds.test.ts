@@ -1684,6 +1684,104 @@ describe("the five folded alarms raise through the ledger, listed by raise site 
   });
 });
 
+// BOS-4499: "nothing merged in 45 min" must not fire while merge slots hold checks that are still working within the
+// recorded full-check time. A slot past the recorded time is its own one fault, naming the ticket and its phase.
+describe("no-landing: only when the merge queue is really stuck (BOS-4499)", () => {
+  /** Keep both builders busy so the unrelated ready-supply-low fault does not appear in these line-only tests. */
+  const keepBuildersBusy = async () => {
+    await ctx.ticket("Developer's work", { systemState: "in_progress", assigneeAgentId: ctx.dev.id });
+    await ctx.ticket("Infra's work", { systemState: "in_progress", assigneeAgentId: ctx.infra.id });
+  };
+  /** Seed three passed merge checks of `minutes` each, so usualMergeCheck gives that as the expected check time. */
+  const seedUsual = async (minutes: number) => {
+    for (let i = 0; i < 3; i++) {
+      const t = await ctx.ticket(`Past check ${i}`);
+      await ctx.job(t.id, {
+        state: "passed",
+        queuedAt: new Date(clock.getTime() - (minutes + 30) * MIN),
+        startedAt: new Date(clock.getTime() - (minutes + 20 + i) * MIN),
+        endedAt: new Date(clock.getTime() - (20 + i) * MIN),
+      });
+    }
+  };
+
+  it("3 tickets in merge slots with checks working under the full-check time, last landing 50 min ago: no fault", async () => {
+    await keepBuildersBusy();
+    await seedUsual(50);
+    const last = await ctx.ticket("Already landed");
+    await lineEvent(ctx.db, { id: last.id, companyId: ctx.companyId }, { event: "merged", commit: "c".repeat(40) }, new Date(clock.getTime() - 50 * MIN));
+    for (let i = 0; i < 3; i++) {
+      const t = await ctx.ticket(`Merging change ${i}`);
+      await ctx.job(t.id, {
+        state: "running",
+        queuedAt: new Date(clock.getTime() - 25 * MIN),
+        startedAt: new Date(clock.getTime() - 20 * MIN),
+        lastOutputAt: new Date(clock.getTime() - (2 + i) * MIN),
+      });
+    }
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    // And it stays quiet a few minutes later while the slots are still moving.
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+  });
+
+  it("a ticket in a merge slot with no progress past the full-check time: one fault naming that ticket and its phase", async () => {
+    await keepBuildersBusy();
+    await seedUsual(50);
+    const t = await ctx.ticket("Stuck merge check");
+    await ctx.job(t.id, {
+      state: "running",
+      queuedAt: new Date(clock.getTime() - 70 * MIN),
+      startedAt: new Date(clock.getTime() - 60 * MIN),
+      lastOutputAt: new Date(clock.getTime() - 60 * MIN),
+    });
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect((cards[0]!.context as { fault: { kind: string; key: string } }).fault).toMatchObject({ kind: "merge-slot-stalled", key: `merge-slot-stalled:${t.id}` });
+    expect(cards[0]!.question).toContain('"Stuck merge check"');
+    expect(cards[0]!.question).toContain('phase "running its full merge check"');
+    expect(cards[0]!.question).toContain("usually takes about 50 minutes");
+    // One card, not one per pass.
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+  });
+
+  it("one fault per cause: an open empty-seat stall keeps the 45-minute no-landing fault from raising a second card", async () => {
+    await keepBuildersBusy();
+    const t = await ctx.ticket("Queued behind empty seat");
+    await ctx.job(t.id);
+    await ctx.built.ledger.found("merge-line-stalled", { companyId: ctx.companyId, subject: ctx.projectId, ticketId: t.id, ref: { projectId: ctx.projectId, cause: "empty_seat", words: "Merge line stalled." }, once: true });
+    await ctx.built.ledger.pass();
+    ctx.advance(46);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+    expect(await ctx.faultCards("merge-line-stalled")).toHaveLength(1);
+  });
+
+  it("the expected time comes from recorded check durations: a slow worker's 50-minute check is not flagged at 45", async () => {
+    await keepBuildersBusy();
+    await seedUsual(50);
+    const t = await ctx.ticket("Slow worker change");
+    await ctx.job(t.id, {
+      state: "running",
+      queuedAt: new Date(clock.getTime() - 50 * MIN),
+      startedAt: new Date(clock.getTime() - 45 * MIN),
+      lastOutputAt: new Date(clock.getTime() - 45 * MIN),
+    });
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    ctx.advance(6); // 51 minutes without progress, past the recorded 50-minute check
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("usually takes about 50 minutes");
+  });
+});
+
 // BOS-4020 (BOS-3955 replay rule): 24 hours of live merge-line rows (7-8 Dec, anonymised, test/fixtures/merge-line-8-dec.ts: 69
 // landings, 16 spells of 30 minutes or more with no landing, 108 GitHub CI waits that ran 12 to 79 minutes) are written into a
 // real database at their recorded times, and the real ledger judges the line every 5 minutes. Every plain alert is answered "Not a
@@ -1757,13 +1855,12 @@ describe("replay: 24 hours of live merge-line rows through the ledger (BOS-4020)
         if (!ci) await answerNotAFault(c.id);
       }
     }
-    // Two plain alerts in 24 hours, both with no seat waiting on GitHub CI (so the line really had nothing moving); each was
-    // answered above and did not come back. No wait ran past its limit (the longest was 48 minutes after its check passed, under
-    // the 70 of CI_WAIT_OVER_MIN), so no CI alert: that shape is the cases above.
-    expect(fired).toEqual([
-      { kind: "plain", at: "12-08T01:35", seatsOnCi: 0, oldestWaitMin: 0 },
-      { kind: "plain", at: "12-08T09:05", seatsOnCi: 0, oldestWaitMin: 0 },
-    ]);
+    // BOS-4499: the old plain alert fired here while running merge checks held the slots, so it now stands down and the
+    // slot's own progress fault (merge-slot-stalled) covers a check that makes no progress past the recorded check time.
+    // No wait ran past its CI limit (the longest was 48 minutes after its check passed, under the 70 of CI_WAIT_OVER_MIN),
+    // so no CI alert either: both shapes are the cases above.
+    expect(fired).toEqual([]);
+    expect((await ctx.faultCards("merge-slot-stalled")).length).toBeGreaterThan(0);
   }, 600_000);
 });
 

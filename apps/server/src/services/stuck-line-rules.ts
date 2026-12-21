@@ -10,7 +10,7 @@
  *    ledger's `found`, which keeps one card per key. Their `met` is only a stub for the closer: the card closes by its own
  *    `clearWhen`, so nothing reads `met` for them except the guard test, which expects a truthy answer on a stray row.
  */
-import { and, desc, eq, gt, gte, inArray, isNotNull, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, lt, lte, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { ticketRef } from "@boss-man/shared";
 import { activity, checkJobs, companies, decisions, projects, reviewHolds, reviewHoldWaits, settings, tickets } from "../db/schema.js";
@@ -26,12 +26,14 @@ import { MERGE_LINE_KIND, lastLandingAt, openCiWaits, openCiWaitSince, passedChe
 import { queueGrowthOverReason } from "./queue-growth.js";
 import { CHECK_CAP_FACTOR } from "@boss-man/shared";
 import { activeWaits, blocksClass, readUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
+import { usualMergeCheck } from "./landing-turn-eta.js";
 
 export const LINE_KINDS = [
   "seat-no-check",
   "passed-not-landed",
   "check-over-limit",
   "no-landing",
+  "merge-slot-stalled",
   "queue-growing",
   "quick-check-overdue",
   "shared-check-failure",
@@ -183,6 +185,45 @@ const noLandingProject = (row: ExpectRow): string => str(refOf(row).projectId) ?
 async function ticketTitle(db: Db, id: string): Promise<string> {
   const [t] = await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, id));
   return t ? `"${t.title}"` : "a ticket";
+}
+
+/** BOS-4499: until recorded check durations exist, the old 45-minute threshold is the fallback. */
+const SLOT_EXPECTED_FALLBACK_MS = NO_LANDING_MIN * 60_000;
+/** Merge-line rows that count as the merge moving phase for a slot whose check is running. */
+const SLOT_PROGRESS_EVENTS = ["check_queued", "check_started", "check_ended", "restacked", "rerun", "ci_wait_started", "ci_wait_ended", "ci_covered", "rebuilt", "refreshed", "carried_across", "landing_turn", "attempt_failed", "merged", "left"];
+
+/** BOS-4499: the expected length of a merge check, from passed merge checks already recorded (not a fixed 45 minutes). */
+export async function expectedMergeCheckMs(db: Db, companyId: string, now: Date): Promise<number> {
+  const usual = await usualMergeCheck(db, companyId, now).catch(() => null);
+  return usual?.ms ?? SLOT_EXPECTED_FALLBACK_MS;
+}
+
+/**
+ * BOS-4499: when a running merge check last showed progress: its newest output, its start, or a merge-line event that
+ * moved its phase. Read from stored rows only, so a restart keeps it.
+ */
+export async function latestMergeSlotProgress(db: Db, job: { ticketId: string; lastOutputAt?: Date | null; startedAt?: Date | null; queuedAt?: Date | null }, now?: Date): Promise<Date> {
+  let at = Math.max(job.lastOutputAt?.getTime() ?? 0, job.startedAt?.getTime() ?? 0, job.queuedAt?.getTime() ?? 0);
+  const [row] = await db
+    .select({ at: activity.at })
+    .from(activity)
+    .where(and(eq(activity.ticketId, job.ticketId), eq(activity.kind, MERGE_LINE_KIND), inArray(sql`${activity.detail}->>'event'`, SLOT_PROGRESS_EVENTS), now ? lte(activity.at, now) : undefined))
+    .orderBy(desc(activity.at))
+    .limit(1);
+  if (row) at = Math.max(at, row.at.getTime());
+  return new Date(at);
+}
+
+async function slotTicketName(db: Db, id: string): Promise<string> {
+  const [t] = await db
+    .select({ title: tickets.title, number: tickets.number, prefix: companies.ticketPrefix })
+    .from(tickets)
+    .leftJoin(companies, eq(companies.id, tickets.companyId))
+    .where(eq(tickets.id, id))
+    .limit(1);
+  if (!t) return "a ticket";
+  const ref = ticketRef(t.prefix, t.number);
+  return ref ? `${ref} ("${t.title}")` : `"${t.title}"`;
 }
 
 /**
@@ -374,6 +415,14 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       if (!p) return "the project is gone";
       const paused = await lineIsPaused(db, p.id, now);
       if (paused) return paused;
+      // BOS-4499: one fault per real cause: when the merge line's own stall fault (an empty seat or thrash) is open for
+      // this project, this no-landing clock stands down instead of raising a second card for the same stall.
+      const [stall] = await db
+        .select({ id: decisions.id })
+        .from(decisions)
+        .where(and(eq(decisions.companyId, row.companyId), eq(decisions.status, "open"), sql`${decisions.context}->'fault'->>'kind' = 'merge-line-stalled'`, sql`${decisions.context}->'fault'->>'key' = ${`merge-stall:${p.id}`}`))
+        .limit(1);
+      if (stall) return "the merge line's own stall fault covers it";
       // BOS-4020: a row for one GitHub CI wait that ran past its limit is met when that wait ends (or its ticket leaves the line).
       const ref = refOf(row);
       const ciTicket = str(ref.ciTicketId);
@@ -391,6 +440,14 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
         .where(and(eq(checkJobs.projectId, p.id), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])))
         .limit(1);
       if (!live) return "no ticket waits in the merge line";
+      // BOS-4499: a running merge check holds a merge slot and the line is moving; a slow one is the slot's own fault
+      // (merge-slot-stalled), judged from its output and phase against the recorded check time, never this fixed clock.
+      const [slot] = await db
+        .select({ id: checkJobs.id })
+        .from(checkJobs)
+        .where(and(eq(checkJobs.projectId, p.id), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "running")))
+        .limit(1);
+      if (slot) return "merge checks hold the merge slots and are judged by their own progress";
       const landed = await lastLandingAt(db, row.companyId, p.id, now);
       if (landed && landed.getTime() > row.startedAt.getTime()) return `a ticket landed at ${hhmm(landed)}`;
       const [merged] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.projectId, p.id), gte(tickets.mergedAt, new Date(row.startedAt.getTime() + 1)))).limit(1);
@@ -428,6 +485,55 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
     ticketOf: async (_db, row) => str(refOf(row).ciTicketId) ?? null,
+  },
+
+  // BOS-4499: a ticket in a merge slot (its merge check holds a check slot) has not moved phase or written check output
+  // for longer than a merge check usually takes (recorded passed merge checks, usualMergeCheck). One row per ticket and
+  // progress point, started by the reconcile once overdue; it closes the moment the check progresses or ends. The fixed
+  // 45-minute no-landing clock stands down while a merge slot is occupied, so a slow-but-working check raises nothing.
+  "merge-slot-stalled": {
+    dueAfterMin: 0,
+    actByMin: 30,
+    source: "table",
+    async met(db, row, { now }) {
+      const ref = refOf(row);
+      const ticketId = str(ref.slotTicketId) ?? row.subject;
+      const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
+      if (!t) return "the ticket is gone";
+      if (t.mergedAt || t.mergeCommit) return "the ticket has merged";
+      if (t.systemState !== "review") return `the ticket left review (${t.systemState})`;
+      const paused = await lineIsPaused(db, str(ref.projectId) ?? t.projectId, now);
+      if (paused) return paused;
+      const jobId = str(ref.jobId);
+      const [j] = await db
+        .select()
+        .from(checkJobs)
+        .where(jobId ? and(eq(checkJobs.id, jobId), eq(checkJobs.kind, "merge")) : and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "running")))
+        .limit(1);
+      if (!j) return "its merge check is gone";
+      if (j.state !== "running") return `its merge check ended (${j.state})`;
+      const last = await latestMergeSlotProgress(db, j, now);
+      if (last.getTime() > row.startedAt.getTime()) return "its merge check moved or wrote output since";
+      const since = Date.parse(str(ref.lastProgress) ?? "");
+      if (Number.isFinite(since) && last.getTime() > since && last.getTime() > row.startedAt.getTime()) return "its merge check moved or wrote output since";
+      const expectedMs = await expectedMergeCheckMs(db, row.companyId, now);
+      return now.getTime() - row.startedAt.getTime() <= expectedMs ? "it is within the usual merge-check time" : null;
+    },
+    fixer: async (db, row) => (await infraEngineer(db, row.companyId))?.id ?? null,
+    blocksOwner: async () => false,
+    faultKey: (row) => `merge-slot-stalled:${str(refOf(row).slotTicketId) ?? row.subject}`,
+    async words(db, row, now) {
+      const ref = refOf(row);
+      const ticketId = str(ref.slotTicketId) ?? row.subject;
+      const who = await slotTicketName(db, ticketId);
+      const phase = str(ref.phase) ?? "running its full merge check";
+      const expectedMin = typeof ref.expectedMin === "number" ? ref.expectedMin : Math.round((await expectedMergeCheckMs(db, row.companyId, now ?? row.dueAt)) / 60_000);
+      const at = now ?? row.dueAt;
+      const silent = Math.max(0, Math.round((at.getTime() - row.startedAt.getTime()) / 60_000));
+      return `${who} is in a merge slot in phase "${phase}" and has made no progress for ${silent} minutes; a merge check usually takes about ${expectedMin} minutes. Look at its check output, its runner and server_status before anything is moved.`;
+    },
+    clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
+    ticketOf: async (_db, row) => str(refOf(row).slotTicketId) ?? row.subject,
   },
 
   // Section 10 row 1: the stored queue length has been higher than 3 passes before on 3 passes in a row and the oldest waiting
