@@ -23,8 +23,10 @@ case "${1:-}" in
 esac
 
 # does this attempt's output name a transient Sigstore, registry or network fault rather than a refusal or usage error? <log>
+# The one shared list (BOS-4141), so this helper and the others cannot drift apart; it sits beside this script, also when
+# publish.yml copies the helpers from the workflow's own commit.
 transient() {
-  grep -qiE 'giving up after [0-9]+ attempt|unexpected status( from [A-Z]+ request to [^ ]+)?: (429|5[0-9][0-9])|status( code)? (429|5[0-9][0-9])([^0-9]|$)|\[(429|5[0-9][0-9])\]|(429 Too Many Requests|500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Time-?out)|(InternalServerError|ServiceUnavailable|BadGateway|GatewayTimeout|TooManyRequests)|authzd|circuit breaker|twirp error internal|: EOF$|unexpected EOF|(TLS|tls: )?handshake (timeout|failure)|connection (reset|refused)|i/o timeout|context deadline exceeded|Client\.Timeout exceeded|temporary failure|network is unreachable|no such host|dial tcp' "$1"
+  "$(dirname "${BASH_SOURCE[0]}")/retry-external.sh" --is-transient "$1"
 }
 
 log="$(mktemp)"

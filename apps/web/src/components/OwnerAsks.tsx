@@ -69,7 +69,7 @@ export function OwnerAsksStrip({ waiting, decisionsOpen, refOf }: { waiting: Wai
   );
 }
 
-export function OwnerAsksLaneHead({ waiting, decisionsOpen }: { waiting: Waiter[]; decisionsOpen?: number | null }) {
+export function OwnerAsksLaneHead({ waiting, decisionsOpen, hint }: { waiting: Waiter[]; decisionsOpen?: number | null; hint?: string }) {
   const cards = askCount(waiting);
   const extra = cardsWithoutTask(waiting, decisionsOpen);
   return (
@@ -82,6 +82,12 @@ export function OwnerAsksLaneHead({ waiting, decisionsOpen }: { waiting: Waiter[
         <span className="lane-hint" data-testid="owner-asks-lane-hint">
           {cards !== waiting.length && `${cards === 1 ? "1 question" : `${cards} questions`} hold${cards === 1 ? "s" : ""} ${waiting.length} tasks. One answer releases every task on the same question.`}
           {extra > 0 && `${cards !== waiting.length ? " " : ""}${noTaskWords(extra)}`}
+        </span>
+      )}
+      {/* BOS-3742: the lane's heading says "Your review"; the owner terms list explains the ticket stage word "Waiting for you". */}
+      {hint && (
+        <span className="lane-hint" data-testid="owner-asks-lane-stage-words">
+          {hint}
         </span>
       )}
     </header>

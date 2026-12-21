@@ -48,6 +48,10 @@ wait_running() { for _ in $(seq 15); do [ "$(running)" = true ] && return 0; sle
 
 echo "== start the sidecar alone (no key, so it waits for a login)"
 dc config -q
+# Pull the tailscale image first, with retries: `compose up` pulls it once, and Docker Hub 5xx or token timeouts
+# failed CI's host-steps job on that single pull (BOS-4215). pull-buildkit.sh retries transient network drops and
+# 5xx responses while still failing at once on a refusal.
+PULL_BUILDKIT_IMAGE="$image" scripts/pull-buildkit.sh
 dc up -d --no-deps tailscale
 sleep 10
 wait_running || fail "sidecar is not running after start"

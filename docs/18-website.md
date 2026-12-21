@@ -16,9 +16,15 @@ pnpm --filter @boss-man/site test
 
 `SITE_OUT` builds somewhere other than `apps/site/dist`.
 
+`RELEASED_VERSIONS` (comma- or space-separated version numbers, a leading `v` is dropped) is the list of releases that exist. On the What's new page, an "In image <version>" label whose version is not in this list, or when the list is absent, shows "Not in a release yet" with no link, so a badge never names or links to a release that does not exist. `scripts/publish-site.sh` fills it from the public GitHub releases list before building; when it cannot read the list it passes an empty one.
+
 `INDEXNOW_KEY` (8 to 128 letters, digits or dashes; kept in Boss Man's Secrets, never in the repo) makes the build write `/<key>.txt` holding just the key, as IndexNow requires. Sitemap dates (`<lastmod>`) come from each source file's git history; with no history (a shallow clone) the date is left out rather than guessed.
 
 After a successful deploy, the publish step runs `node apps/site/scripts/indexnow.mjs --previous <old sitemap>` (before the deploy, `--fetch-previous <file>` saves the live sitemap). It sends only changed pages to IndexNow, retries once, runs the shell command in `INDEXNOW_ON_FAILURE` after a second failure, and always exits 0 so a publish never fails because of it. That command (the publish step supplies it) prints one `RAISE-CEO-TICKET:` line; the publishing agent, whose run the publish happens in, reads it and reports the failure with `create_ticket`. Google reads changes from the sitemap.
+
+## Known issues page
+
+`src/guides/known-issues.md` builds the public `/known-issues` page, linked from the footer on every page and from the install guide. Its first paragraph says when the list was last checked against the code, and its front matter carries the same day as `checked: YYYY-MM-DD` (the build refuses an invalid date). Re-check the list on every Monday docs-vs-code check and before any release: the release docs gate (`scripts/release-docs-gate.sh`, rule 4) refuses a release whose checked date is older than the previous release's commit date. The step is in the release steps comment at the top of `CHANGELOG.md`.
 
 ## Publishing
 
@@ -54,6 +60,7 @@ Boss Man's publish is the normal path. GitHub never needs the Cloudflare setting
 | `INDEXNOW_KEY` | `build.mjs` (key file), `indexnow.mjs` | Settings → Secrets. Not there: no key file and no IndexNow notice. | The owner | Yes: the key file has to be on the live site. |
 | `INDEXNOW_ON_FAILURE` | `indexnow.mjs` | Supplied by the publish step: `scripts/request-ceo-ticket.sh`, which prints a `RAISE-CEO-TICKET:` line the publishing agent reports with `create_ticket`. Set to empty to only print a failure. | Release Manager | No |
 | `portalUrl` (portal address) | `build.mjs` (Roadmap links) | `apps/site/src/site.json` in the repo. A `PORTAL_URL` environment variable overrides it. | Anyone, through a reviewed and merged change | Yes |
+| `RELEASED_VERSIONS` | `publish-site.sh` (fills it), `build.mjs` (What's new badges) | Not normally set: `publish-site.sh` reads the release list from GitHub; an empty or absent list links no release. | Release Manager | No |
 | `WRANGLER`, `DIST_TMP`, `SITE_OUT`, `INDEXNOW_ENDPOINT`, `INDEXNOW_RETRY_DELAY_MS` | `publish-site.sh`, `build.mjs`, `indexnow.mjs` | Not normally set: the defaults apply. | Release Manager | No |
 
 To change a Secrets value, the owner edits the entry in Settings → Secrets. The Release Manager then republishes from the live commit and checks the live page source for the change.
