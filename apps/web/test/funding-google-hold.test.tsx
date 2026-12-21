@@ -84,9 +84,9 @@ describe("a Google subscription's hold settings", () => {
     expect(screen.getAllByText("Not used yet")).toHaveLength(2);
     expect(card.textContent).not.toMatch(/1970/);
     expect(card.textContent).not.toContain("No reading since its reset");
-    // Pace line appears for active windows, not for unstarted ones.
-    expect(card.textContent).toContain("Won't run out before it resets");
-    expect(card.textContent).not.toContain("Not rising at the moment");
+    // Pace line appears for active windows (joined on the reset line for calm forecasts since BOS-4144), not for unstarted ones.
+    expect(card.textContent).toContain("won't run out before then");
+    expect(card.textContent).not.toMatch(/not rising at the moment/i);
     // Hold checkboxes exist for every group and are checked (on) by default.
     const boxes = [...card.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
     expect(boxes).toHaveLength(5);

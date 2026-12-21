@@ -131,24 +131,38 @@ const read = () => {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && r.left >= box.left - 0.5 && r.right <= box.right + 0.5;
   };
+  // First measure the at-a-glance card with folds in their default closed state (BOS-4144).
+  const closedText = card.innerText;
+  const closedOverflow = card.scrollWidth - card.clientWidth;
   const bars = [...card.querySelectorAll(".bar")];
+  const barBoxes = bars.map((b) => b.getBoundingClientRect());
+  const barOverlap = barBoxes.some((r, i) => i > 0 && r.top < barBoxes[i - 1]!.bottom - 0.5);
+  const barsInside = bars.every(inside);
+  const tokenLinesInside = [...card.querySelectorAll(".card-tokens > span")].every(inside);
+  const notUsedCount = [...card.querySelectorAll("span")].filter((s) => s.textContent?.trim() === "Not used yet").length;
+
+  // Then open folds (including "Hold settings") to measure the per-group hold switches inside the card.
+  for (const d of card.querySelectorAll("details")) (d as HTMLDetailsElement).open = true;
+  const openBox = card.getBoundingClientRect();
+  const insideOpen = (el: Element) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.left >= openBox.left - 0.5 && r.right <= openBox.right + 0.5;
+  };
   const holdRows = [...card.querySelectorAll("label.window-hold")];
   const holdBoxes = holdRows.map((l) => l.getBoundingClientRect());
   const holdOverlap = holdBoxes.some((r, i) => i > 0 && r.top < holdBoxes[i - 1]!.bottom - 0.5);
-  const barBoxes = bars.map((b) => b.getBoundingClientRect());
-  const barOverlap = barBoxes.some((r, i) => i > 0 && r.top < barBoxes[i - 1]!.bottom - 0.5);
-  const notUsedCount = [...card.querySelectorAll("span")].filter((s) => s.textContent?.trim() === "Not used yet").length;
   return {
-    text: card.innerText,
-    overflow: card.scrollWidth - card.clientWidth,
+    text: closedText,
+    openText: card.innerText,
+    overflow: Math.max(closedOverflow, card.scrollWidth - card.clientWidth),
     barCount: bars.length,
-    barsInside: bars.every(inside),
+    barsInside,
     barOverlap,
     holdCount: holdRows.length,
-    holdInside: holdRows.every(inside),
+    holdInside: holdRows.every(insideOpen),
     holdOverlap,
     holdChecked: holdRows.map((l) => (l.querySelector('input[type="checkbox"]') as HTMLInputElement).checked),
-    tokenLinesInside: [...card.querySelectorAll(".card-tokens > span")].every(inside),
+    tokenLinesInside,
     notUsedCount,
   };
 };
@@ -172,12 +186,12 @@ describe.skipIf(!browser)("Google funding card with Gemini, Claude & GPT, and fu
         expect(got.text).toContain("Claude and GPT models: 5-hour window");
         expect(got.text).toContain("Claude and GPT models: this week");
         expect(got.text).toContain("Mistral models: this week");
-        expect(got.text).toContain("Won't run out before it resets");
+        expect(got.text).toContain("won't run out before then");
         expect(got.text).toContain("tokens in the last 7 days across all models");
         expect(got.text).toContain("By model group: Gemini models: 210k tokens (4 runs) · Claude and GPT models: 110k tokens (3 runs)");
         expect(got.notUsedCount).toBe(2);
-        expect(got.text).not.toMatch(/1970/);
-        expect(got.text).not.toContain("Not rising at the moment");
+        expect(got.openText).not.toMatch(/1970/);
+        expect(got.openText).not.toMatch(/not rising at the moment/i);
 
         expect(got.barCount).toBe(5);
         expect(got.barsInside).toBe(true);
