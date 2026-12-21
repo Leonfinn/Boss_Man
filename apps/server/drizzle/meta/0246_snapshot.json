@@ -1,5 +1,5 @@
 {
-  "id": "835b1785-0470-4277-9e58-24bed85945c5",
+  "id": "3b0ee580-a318-48bc-886b-bf150f1ad379",
   "prevId": "4e3c1027-9d27-4cd0-a56f-635fc61d587d",
   "version": "7",
   "dialect": "postgresql",
@@ -6460,62 +6460,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.merge_restart_holds": {
-      "name": "merge_restart_holds",
-      "schema": "",
-      "columns": {
-        "ticket_id": {
-          "name": "ticket_id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "since": {
-          "name": "since",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "merge_restart_holds_since_idx": {
-          "name": "merge_restart_holds_since_idx",
-          "columns": [
-            {
-              "expression": "since",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "merge_restart_holds_ticket_id_tickets_id_fk": {
-          "name": "merge_restart_holds_ticket_id_tickets_id_fk",
-          "tableFrom": "merge_restart_holds",
-          "tableTo": "tickets",
-          "columnsFrom": [
-            "ticket_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.milestones": {
       "name": "milestones",
       "schema": "",
@@ -10162,6 +10106,27 @@
             },
             {
               "expression": "seq",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "runner_events_type_time": {
+          "name": "runner_events_type_time",
+          "columns": [
+            {
+              "expression": "type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "occurred_at",
               "isExpression": false,
               "asc": true,
               "nulls": "last"

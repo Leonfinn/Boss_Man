@@ -45,6 +45,8 @@ describe("update waits guard (BOS-2058)", () => {
     "services/self-deploy.ts",
     "services/stuck-line-rules.ts", // BOS-3247: reads the soft hold only to stand down while it lasts (no-landing, seat-no-check); it holds no work back
     "services/seat-wait-reason.ts", // BOS-4217: reads the hold only to name why a merge waits for a place on the Merge queue page; it holds no work back
+    "services/stuck-ledger.ts", // BOS-3992: stands the run-dependent kinds down across a soft hold (they count from its end); it holds no work back
+    "services/stuck-ledger-runs.ts", // BOS-3992: a host-free check of a soft hold for the run/wake kinds; it holds no work back
     "services/sweeps.ts",
     "services/update-waits.ts",
     "services/watchdog.ts",

@@ -3,8 +3,9 @@
 // "ceo" and "owner" outcomes become decision-queue rows; the agent waits for the answer.
 
 import { z } from "zod";
-import { commandRisks, type Risk } from "./destructive.js";
+import { commandRisks, DESTRUCTIVE, PUSHING, type Risk } from "./destructive.js";
 import { autoTempCleanup, cleanupScope, explainCommand, readPush, removesReservedTmpEntry, TEMP_DELETE, tempCleanup, writesBeyondTmp } from "./explain.js";
+import { isBenignInlineOnly } from "./inline-code.js";
 
 export type PolicyOutcome = "allow" | "deny" | "ceo" | "owner";
 
@@ -35,6 +36,8 @@ export type PolicyMatch = {
   workingCopyOnly?: boolean;
   /** Only matches a shell command that removes (rm, unlink, rmdir, with or without flags) one of Boss Man's reserved /tmp entries, such as a check slot (BOS-1545, removesReservedTmpEntry in explain.ts). */
   reservedTmpRemoval?: boolean;
+  /** Only matches a shell command whose every risk is unchecked inline interpreter code with no deletes, pushes, secrets or hidden execution (BOS-4329, isBenignInlineOnly in inline-code.ts). Built-in rule only. */
+  inlineCodeOnly?: boolean;
   /** Only matches a shell command that deletes or destroys data, judged by what each part runs (BOS-116, destructive.ts). */
   destructive?: boolean;
   /** Only matches a shell command that pushes or publishes, judged the same way. */
@@ -48,17 +51,14 @@ export type PolicyRuleSpec = { name: string; match: PolicyMatch; outcome: Policy
 /** The owner's opt-in standing rule for scratch work (Rules page switch). */
 export const SCRATCH_RULE: PolicyRuleSpec = { name: "Always allow commands that only work in /tmp", match: { kinds: ["execute"], scratchOnly: true }, outcome: "allow" };
 
-// The old text patterns, kept as a second net under commandRisks (BOS-116): anything they caught is still caught.
-// rm's -r/-f may come after other flags or the paths (GNU rm reads `rm x -rf`), or be spelled long; find deletes with -delete or -exec.
-export const DESTRUCTIVE = String.raw`\brm\s+(?:[^\s;&|]+\s+)*?(?:-[a-zA-Z]*[rf][a-zA-Z]*|--(?:recursive|force))\b|\bfind\b[^;&|\n]*\s-(?:delete|exec(?:dir)?\s+(?:rm|rmdir|unlink|shred|truncate))\b|\bmkfs\b|\bdd\s+if=|\bdocker\s+(rm|rmi|system\s+prune|volume\s+rm)\b|\bgit\s+push\s+.*--force\b|\bzfs\s+destroy\b|\bshred\b`;
-
-export const PUSHING = String.raw`\b(git\s+push|npm\s+publish|docker\s+push)\b`;
+export { DESTRUCTIVE, PUSHING };
 
 export const TEMP_CLEANUP_RULE = "Temp-file cleanup goes to the CEO first";
 /** The rule name logged when a plain /tmp cleanup is allowed without a card (BOS-1453). */
 export const TEMP_CLEANUP_AUTO_RULE = "Temp-file cleanup that only deletes entries in /tmp is allowed";
 export const RESERVED_TMP_REMOVAL_RULE = "Removing Boss Man's own /tmp entries (check slots, skills) goes to the CEO first";
 export const WORKING_COPY_RULE = "Deletes in the agent's own working copy go to the CEO first";
+export const INLINE_CODE_RULE = "Inline interpreter code goes to the CEO first";
 
 // Boss Man's own tool server is named "bossman"; each harness spells the tool title its own way: Claude Code mcp__bossman__wiki,
 // Codex mcp.bossman.wiki or "Tool: bossman/wiki", OpenCode bossman_wiki, other adapters "bossman: wiki". Matched case-insensitively.
@@ -125,6 +125,8 @@ export const BUILTIN_GUARDS: PolicyRuleSpec[] = [
   { name: TEMP_CLEANUP_RULE, match: { kinds: ["execute"], destructive: true, tempCleanupOnly: true }, outcome: "ceo" },
   // The same for plain relative paths in the agent's checkout; the server sends it to the owner when the run has no checkout (BOS-120).
   { name: WORKING_COPY_RULE, match: { kinds: ["execute"], destructive: true, workingCopyOnly: true }, outcome: "ceo" },
+  // Benign/unchecked inline interpreter code goes to the CEO first (and is refused at once with a $BOSSMAN_SCRATCH hint when online, BOS-4329).
+  { name: INLINE_CODE_RULE, match: { kinds: ["execute"], destructive: true, inlineCodeOnly: true }, outcome: "ceo" },
   { name: "Destructive commands go to the owner", match: { destructive: true }, outcome: "owner" },
   { name: "Pushing and publishing go to the owner", match: { pushing: true }, outcome: "owner" },
   // Plain rm, unlink and rmdir aren't "destructive", but of a check slot or another run's folder they are (BOS-1545): the CEO decides.
@@ -282,6 +284,12 @@ export function matches(rule: PolicyMatch, info: PermissionInfo): boolean {
   const shellCmd = (info.rawInput as Record<string, unknown> | null)?.["command"];
   if (rule.tempCleanupOnly && !(typeof shellCmd === "string" && tempCleanup(shellCmd))) return false;
   if (rule.workingCopyOnly && !(typeof shellCmd === "string" && cleanupScope(shellCmd)?.workingCopy.length)) return false;
+  if (rule.inlineCodeOnly) {
+    const raw = info.rawInput && typeof info.rawInput === "object" ? (info.rawInput as Record<string, unknown>) : {};
+    const argv = raw["command"] ?? raw["cmd"];
+    const cmd = Array.isArray(argv) && argv.every((x) => typeof x === "string") ? argv : commandOf(info.rawInput) ?? (info.kind === "execute" ? info.title : null);
+    if (!cmd || !isBenignInlineOnly(cmd)) return false;
+  }
   if (rule.reservedTmpRemoval) {
     // A string only, like the cleanup rules; an argv array is joined so a split `rm` `/tmp/bossman…` is still seen.
     const cmd = typeof shellCmd === "string" ? shellCmd : Array.isArray(info.rawInput && (info.rawInput as Record<string, unknown>)["command"]) ? ((info.rawInput as Record<string, unknown>)["command"] as unknown[]).join(" ") : null;
@@ -292,7 +300,7 @@ export function matches(rule: PolicyMatch, info: PermissionInfo): boolean {
     if (!info.title || !re || !re.test(info.title)) return false;
   }
   if (rule.bossmanCall && !isBossmanCall(info)) return false;
-  return Boolean(rule.kinds || rule.commandPattern || rule.titlePattern || rule.scratchOnly || rule.destructive || rule.pushing || rule.bossmanCall || rule.reservedTmpRemoval);
+  return Boolean(rule.kinds || rule.commandPattern || rule.titlePattern || rule.scratchOnly || rule.destructive || rule.pushing || rule.bossmanCall || rule.reservedTmpRemoval || rule.inlineCodeOnly);
 }
 
 /**
