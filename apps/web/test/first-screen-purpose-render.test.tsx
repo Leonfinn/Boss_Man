@@ -2,9 +2,9 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
-import { PURPOSES } from "@boss-man/shared";
+import { PURPOSES, starterRolesFor } from "@boss-man/shared";
 import type { Company } from "../src/api";
-import { FirstScreenSetup } from "../src/pages/Setup";
+import { FirstScreenSetup, StarterRolesPanel } from "../src/pages/Setup";
 
 // BOS-3864: a company made from the company list lands on its board before any project exists. When its purpose was
 // skipped, its first screen offers the purpose ("Pick what this company is for") with the four cards and a one-line
@@ -47,13 +47,24 @@ afterAll(async () => {
 });
 
 const company: Company = { id: "c1", name: "Fernleaf Studio", mission: null, paused: false, purpose: null, agents: [], projects: [] };
-const body = renderToStaticMarkup(<FirstScreenSetup company={company} onChanged={() => {}} />);
+const body = renderToStaticMarkup(<FirstScreenSetup company={company} onChanged={() => {}} onDone={() => {}} />);
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="setup-frame" style="padding:24px">${body}</main></body></html>`;
+
+const teamBody = renderToStaticMarkup(
+  <div style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 720 }}>
+    <h1 style={{ margin: 0 }}>Approve your starter team</h1>
+    <StarterRolesPanel roles={starterRolesFor("code")} unticked={new Set()} onToggle={() => {}} busy={false} onHire={() => {}} note={null} />
+    <button type="button" className="linkish" style={{ alignSelf: "flex-start" }}>
+      Do this later
+    </button>
+  </div>,
+);
+const teamHtml = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="setup-frame" style="padding:24px">${teamBody}</main></body></html>`;
 
 const read = () => {
   const h1 = document.querySelector("h1")?.textContent?.trim() ?? "";
   const options = [...document.querySelectorAll("input[type='radio']")].map((r) => r.closest("label")?.textContent?.trim() ?? "");
-  return { h1, options, hasSkip: !!document.querySelector("a.linkish") };
+  return { h1, options, hasSkip: !![...document.querySelectorAll("a.linkish, button.linkish")].find((el) => (el.textContent ?? "").includes("Skip")) };
 };
 
 describe.skipIf(!browser)("a new company with no purpose shows the purpose prompt first (BOS-3864)", () => {
@@ -72,6 +83,24 @@ describe.skipIf(!browser)("a new company with no purpose shows the purpose promp
         expect(r.options.length).toBe(PURPOSES.length);
         for (const info of PURPOSES) expect(r.options.some((o) => o.includes(info.label) && o.includes(info.summary))).toBe(true);
         expect(r.hasSkip).toBe(true);
+      } finally {
+        await p.close();
+      }
+    });
+
+    it(`${d.name}: a purpose already chosen opens on the starter team, not the project prompt`, async () => {
+      const p = await browser!.newPage({ viewport: d.viewport, hasTouch: d.hasTouch, isMobile: d.isMobile, deviceScaleFactor: d.deviceScaleFactor });
+      try {
+        await p.setContent(teamHtml, { waitUntil: "load" });
+        const r = await p.evaluate(() => ({
+          h1: document.querySelector("h1")?.textContent?.trim() ?? "",
+          roles: [...document.querySelectorAll(".starter-team-card li[data-role]")].map((el) => el.querySelector("strong")?.textContent ?? ""),
+          hire: [...document.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Hire the starter team"),
+        }));
+        if (process.env.BOSSMAN_SCRATCH) await p.screenshot({ path: `${process.env.BOSSMAN_SCRATCH}/first-screen-team-${d.name}.png` });
+        expect(r.h1).toBe("Approve your starter team");
+        expect(r.roles).toContain("Senior Developer");
+        expect(r.hire).toBe(true);
       } finally {
         await p.close();
       }

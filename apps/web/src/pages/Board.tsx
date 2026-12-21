@@ -22,7 +22,7 @@ import { away } from "../server-watch";
 import { GoalSelect, STATUS_TONE, type GoalLink, type Tree } from "./Features";
 import { StarButton } from "./Agents";
 import { ProjectBudget } from "./ProjectBudget";
-import { FirstScreenSetup } from "./Setup";
+import { FirstScreenSetup, needsFirstScreen } from "./Setup";
 import { WatchdogHealth } from "../components/WatchdogHealth";
 import { QueuedBehindLine } from "../components/QueuedBehindLine";
 import { ArchiveProject, ProjectBrief, ProjectRow } from "./settings/Projects";
@@ -1301,6 +1301,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   const openForm = (a: Adding) => setAdding({ ...a, n: (adding?.n ?? 0) + 1 });
   const agents = new Map(companies.flatMap((c) => c.agents.map((a) => [a.id, a] as const)));
   const tiers = useRiskTiers(current?.companyId);
+  const [setupLeft, setSetupLeft] = useState<string | null>(null);
 
   if (companies.length === 0) {
     return (
@@ -1317,11 +1318,12 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
       </State>
     );
   }
-  // BOS-3864: a company made from the company list lands here before any project exists. If its purpose was skipped, this
-  // is the company's first screen, so it offers the purpose and the starter team here rather than asking for a project
+  // BOS-3864: a company made from the company list lands here before any project exists. This is the company's first
+  // screen, so it offers the purpose (when skipped) and then the starter team here rather than asking for a project
   // name first (and rather than burying the purpose in Settings).
-  if (companies.length === 1 && projects.data && !current && !companies[0]!.purpose) {
-    return <FirstScreenSetup company={companies[0]!} onChanged={onCompaniesChanged} />;
+  const firstScreen = needsFirstScreen(companies, !!current, setupLeft);
+  if (projects.data && firstScreen) {
+    return <FirstScreenSetup company={firstScreen} onChanged={onCompaniesChanged} onDone={() => setSetupLeft(firstScreen.id)} />;
   }
   if (projects.data && !current) {
     return (

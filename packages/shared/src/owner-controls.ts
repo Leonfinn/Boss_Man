@@ -108,9 +108,9 @@ export const OWNER_CONTROLS = {
     "Select", "Done selecting", "Backlog", "Ready", "Blocked", "Assign", "Priority 1 on", "Priority 1 off", "Clear",
     // The toolbar's CSV of the tickets shown (BOS-2258).
     "Download CSV",
-    // BOS-3864: a new company with no purpose shows the starter-team card on its first screen (the board), so the
-    // same hire button and busy label Setup lists appear here too.
-    "Hire the starter team", "Hiring",
+    // BOS-3864: a new company's first screen (the board) shows the purpose prompt and the starter-team card, with a
+    // way past each, so the same buttons and busy label Setup lists appear here too.
+    "Hire the starter team", "Hiring", "Skip for now", "Continue to create your first project", "Do this later",
   ],
   Ticket: [
     // BOS-3263: a regular job's schedule panel.

@@ -273,15 +273,27 @@ export function StarterTeamCard({ company, purpose, onHired }: { company: Compan
   );
 }
 
+/** Whether the board should show the new-company first screen: a single company with no project yet, and the owner hasn't moved past it. */
+export function needsFirstScreen(companies: Company[], hasProject: boolean, left: string | null): Company | null {
+  const c = companies.length === 1 ? companies[0] : undefined;
+  return c && !hasProject && left !== c.id ? c : null;
+}
+
 /**
  * A company's first screen when it is made from the company list (BOS-3864): the create form there asks the name and
  * maybe the purpose, so this offers the purpose (the same four cards as the setup guide) and then the starter team,
  * before the board asks for a project name. Picking a purpose stores it and reloads, so the rest fills in.
  */
-export function FirstScreenSetup({ company, onChanged }: { company: Company; onChanged: () => void }) {
+export function FirstScreenSetup({ company, onChanged, onDone }: { company: Company; onChanged: () => void; onDone: () => void }) {
   const [purpose, setPurpose] = useState<Purpose | null>(company.purpose ?? null);
   const [picking, setPicking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [hired, setHired] = useState(false);
+  const team = usePoll(
+    (signal) => (purpose ? api<StarterTeamData>(`/api/companies/${company.id}/starter-team`, { signal }) : Promise.resolve<StarterTeamData>({ purpose: null, roles: [], hired: false })),
+    60_000,
+    `first-screen-team-${company.id}-${purpose ?? "none"}`,
+  );
   const pick = async (p: Purpose) => {
     setPicking(true);
     setError(null);
@@ -308,14 +320,33 @@ export function FirstScreenSetup({ company, onChanged }: { company: Company; onC
             {error}
           </p>
         )}
-        <a href="#/settings" className="linkish">Skip for now</a>
+        <button type="button" className="linkish" style={{ alignSelf: "flex-start" }} onClick={onDone}>
+          Skip for now
+        </button>
       </div>
     );
   }
+  const teamReady = hired || !!team.data?.hired;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 720 }}>
       <h1 style={{ margin: 0 }}>Approve your starter team</h1>
-      <StarterTeamCard company={company} purpose={purpose} onHired={onChanged} />
+      <StarterTeamCard
+        company={company}
+        purpose={purpose}
+        onHired={() => {
+          setHired(true);
+          onChanged();
+        }}
+      />
+      {teamReady ? (
+        <button type="button" className="btn primary" style={{ alignSelf: "flex-start" }} onClick={onDone}>
+          Continue to create your first project
+        </button>
+      ) : (
+        <button type="button" className="linkish" style={{ alignSelf: "flex-start" }} onClick={onDone}>
+          Do this later
+        </button>
+      )}
     </div>
   );
 }
