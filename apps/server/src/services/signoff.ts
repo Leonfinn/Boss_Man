@@ -8,7 +8,7 @@ import { RISK_TIERS, riskOf, ruleFor, type RiskTier } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, projects, reviewHolds, reviewRequests, ticketDependencies, ticketReviews, tickets } from "../db/schema.js";
 import { APPROVE_MERGE, APPROVE_WORK, SIGNOFF_SEND_BACK, signoffWords, supersedeSignoffs } from "./decisions.js";
-import { evaluate, latestRows } from "./review-kinds.js";
+import { evaluate, hasInconsistentApprovedHeads, latestRows } from "./review-kinds.js";
 import { effectivePolicy } from "./review-policy.js";
 import { addTicketDependency } from "./ticket-links.js";
 import { overlapHold } from "./overlap-hold.js";
@@ -98,6 +98,9 @@ export async function derivedSignoff(db: Db, t: Ticket, head?: string | null): P
   let since: Date;
   if (rows.length) {
     if (evaluate(rows) !== "passed") return { state: "reviews_pending" };
+    // BOS-4454: a round whose stamped approvals disagree (or mix stamped and unstamped rows) will be rejected by
+    // passedHead at merge time, so it is never ready for an owner sign-off card.
+    if (hasInconsistentApprovedHeads(rows)) return { state: "reviews_pending" };
     since = new Date(Math.max(...rows.map((r) => (r.decidedAt ?? r.createdAt).getTime())));
   } else if (latest?.verdict === "approved") since = latest.at;
   else return { state: "reviews_pending" };
