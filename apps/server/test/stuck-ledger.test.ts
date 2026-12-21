@@ -45,9 +45,14 @@ async function setup() {
   await db.delete(wakes);
   const advance = (minutes: number) => (clock = new Date(clock.getTime() + minutes * 60_000));
   /** The blocker merges now, and the scheduler hears of it (the event-time write). */
-  const merge = async (opts: { event?: boolean } = {}) => {
+  const merge = async (opts: { event?: boolean; wakeStays?: boolean } = {}) => {
     await db.update(tickets).set({ mergedAt: clock, mergeCommit: "abc1234" }).where(eq(tickets.id, blocker!.id));
     if (opts.event !== false) await built.scheduler.onTicketMerged(blocker!.id);
+    // BOS-4495: a queued wake for the assignee is work in hand, so these tests (a release nobody acts on) lose the wake the
+    // release sent, as a dropped wake does; the BOS-4495 tests ask `wakeStays` to keep it queued.
+    if (!opts.wakeStays) await db.update(wakes).set({ status: "dropped", statusReason: "chain too deep" }).where(and(eq(wakes.ticketId, waiting!.id), eq(wakes.reason, "unblocked")));
+    // The wake row's created_at is the database's own clock; the tests run on an injected one, so set it to that.
+    else await db.update(wakes).set({ createdAt: clock }).where(and(eq(wakes.ticketId, waiting!.id), eq(wakes.reason, "unblocked")));
   };
   const faultCards = () => db.select().from(decisions).where(and(eq(decisions.companyId, companyId), sql`${decisions.context}->>'decisionsKind' in ('alert:fault', 'alert:fault_owner')`));
   const faultWakes = () => db.select().from(wakes).where(eq(wakes.reason, "fault"));
@@ -108,7 +113,7 @@ describe("blocker-done-not-moved (criterion 1)", () => {
     ctx.advance(15);
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards()).toHaveLength(0);
-    const [row] = await ctx.db.select().from(expectations);
+    const [row] = await ctx.db.select().from(expectations).where(eq(expectations.kind, "blocker-done-not-moved"));
     expect(row!.metAt).not.toBeNull();
   });
 
@@ -142,6 +147,88 @@ describe("restart safety (criterion 2)", () => {
     const [row] = await ctx.db.select().from(expectations);
     expect(row!.startedAt.toISOString()).toBe("2026-12-01T14:00:00.000Z");
     expect(await ctx.faultCards()).toHaveLength(1);
+  });
+});
+
+describe("BOS-4495: a queued wake is work in hand; one fault per release", () => {
+  const blockerCards = async () => (await ctx.faultCards()).filter((c) => (c.context as { fault?: { kind?: string } }).fault?.kind === "blocker-done-not-moved");
+  const unblockedWake = async () => (await ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, ctx.waiting.id), eq(wakes.reason, "unblocked"))))[0]!;
+
+  it("a wake queued for the assignee since the release means no fault at 30 minutes; with no hold behind it, one at the 45-minute ceiling naming the wake", async () => {
+    await ctx.merge({ wakeStays: true });
+    expect((await unblockedWake()).status).toBe("queued");
+    // The 21 Dec burst: the wake waits behind the check line and the run slots, with no hold reason written on it.
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(0);
+    ctx.advance(14);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(0);
+    ctx.advance(2);
+    await ctx.built.ledger.pass();
+    const cards = await blockerCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("has been waiting for a run slot");
+  });
+
+  it("the same wake dropped (or the assignee's run started) raises at 30 minutes, or none at all; a dropped wake is named", async () => {
+    await ctx.merge({ wakeStays: true });
+    await ctx.db.update(wakes).set({ status: "dropped", statusReason: "chain too deep" }).where(eq(wakes.id, (await unblockedWake()).id));
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    const cards = await blockerCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("Its wake was dropped (chain too deep)");
+  });
+
+  it("a wake held because the agent's run slots are busy inside their time limit waits that run out; once it ends the fault raises", async () => {
+    await ctx.merge({ wakeStays: true });
+    const [live] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: ctx.blocker.id, startedAt: clock }).returning();
+    await ctx.db.update(wakes).set({ status: "queued", statusReason: "at a concurrency limit: this agent is busy" }).where(eq(wakes.id, (await unblockedWake()).id));
+    // Past the 45-minute ceiling, still held by a live run: not a stall.
+    for (let i = 0; i < 6; i++) {
+      ctx.advance(15);
+      await ctx.built.ledger.pass();
+    }
+    expect(await blockerCards()).toHaveLength(0);
+    // The agent's run ends and, past the short grace, the wake is still queued: now it is a stall. (The run on the blocker's
+    // ticket is not a run on the waiting one, so the rule's own run test stays unmet.)
+    await ctx.db.update(runs).set({ endedAt: clock, outcome: "done" }).where(eq(runs.id, live!.id));
+    for (let i = 0; i < 4; i++) {
+      ctx.advance(15);
+      await ctx.built.ledger.pass();
+    }
+    expect(await blockerCards()).toHaveLength(1);
+  });
+
+  it("tickets one merge released join one fault that lists them all; a ticket released by another blocker gets its own", async () => {
+    const mkWaiting = async (title: string, blockerId: string) => {
+      const [w] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.project, title, systemState: "blocked", assigneeAgentId: ctx.dev.id }).returning();
+      await ctx.db.insert(ticketDependencies).values({ blockedTicketId: w!.id, blockerTicketId: blockerId, until: "merged" });
+      return w!;
+    };
+    const second = await mkWaiting("Export the sounds", ctx.blocker.id);
+    const third = await mkWaiting("Export the fonts", ctx.blocker.id);
+    const [other] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.project, title: "Add the import button", systemState: "review", assigneeAgentId: ctx.ceo.id }).returning();
+    const elsewhere = await mkWaiting("Import the designs", other!.id);
+    await ctx.merge();
+    await ctx.db.update(tickets).set({ mergedAt: clock, mergeCommit: "def5678" }).where(eq(tickets.id, other!.id));
+    await ctx.built.scheduler.onTicketMerged(other!.id);
+    await ctx.db.update(wakes).set({ status: "dropped", statusReason: "chain too deep" }).where(eq(wakes.reason, "unblocked"));
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    const cards = await blockerCards();
+    // One card for the blocker's three tickets, one for the other blocker's ticket.
+    expect(cards).toHaveLength(2);
+    const shared = cards.find((c) => (c.context as { items?: unknown[] }).items?.length === 3)!;
+    const items = (shared.context as { items: Array<{ question: string }> }).items.map((i) => i.question).join("\n");
+    for (const title of ["Export the designs", second.title, third.title]) expect(items).toContain(title);
+    expect(items).not.toContain(elsewhere.title);
+    // Only the first find wakes a fixer; the joined ones add evidence.
+    expect((await ctx.faultWakes()).filter((w) => w.ticketId !== elsewhere.id)).toHaveLength(1);
+    // Every expectation row of the shared card points at it.
+    const rows = await ctx.db.select().from(expectations).where(and(eq(expectations.kind, "blocker-done-not-moved"), eq(expectations.faultId, shared.id)));
+    expect(rows).toHaveLength(3);
   });
 });
 
@@ -569,7 +656,7 @@ describe("trend-up (BOS-3249 criterion 2)", () => {
     expect(await capCards()).toHaveLength(0);
     const trendCard = (await ctx.faultCards()).find((c) => (c.context as { fault?: { key?: string } }).fault?.key === "trend-up:blocked");
     expect((trendCard!.context as { items: unknown[] }).items).toHaveLength(3);
-    const blockerCard = (await ctx.faultCards()).find((c) => (c.context as { fault?: { kind?: string } }).fault?.kind === "blocker-done-not-moved");
+    const blockerCard = (await ctx.faultCards()).find((c) => (c.context as { fault?: { key?: string } }).fault?.key === `blocker-done-not-moved:${ctx.waiting.id}`);
     expect((blockerCard!.context as { items: unknown[] }).items).toHaveLength(2);
   });
 });
