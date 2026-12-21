@@ -1406,13 +1406,17 @@ describe("quick-check-overdue: a quick check waits past the line's promised ceil
   it("does not fire on a background-lane quick check inside its 120-minute lane-age deferral, and fires once deferral plus 90 minutes has passed", async () => {
     const bg = (await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: "Bg Dev", title: "Background Developer", role: "worker", agentKind: "claude" }).returning())[0]!;
     const t = await ctx.ticket("Background quick change", { assigneeAgentId: bg.id });
+    const ordinary = await ctx.ticket("Newer ordinary quick change");
     await ctx.job(t.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 150 * MIN), priority: 2 });
+    const ordJob = await ctx.job(ordinary.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 20 * MIN) });
 
-    // 150 minutes raw is past 90, but 120 minutes of it is lane-age deferral: 30 minutes of non-yielding wait.
+    // 150 minutes raw is past 90, but 120 minutes of it is lane-age deferral: 30 minutes of non-yielding wait. The newer
+    // ordinary check (20m) is the work it intentionally yields behind.
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards("quick-check-overdue")).toHaveLength(0);
 
-    // 61 more minutes: 211 raw - 120 deferral = 91 past the deferral, past the 90-minute ceiling.
+    // 61 more minutes with the ordinary check gone: 211 raw - 120 deferral = 91 past the deferral, past the 90-minute ceiling.
+    await ctx.db.update(checkJobs).set({ state: "running", startedAt: clock }).where(eq(checkJobs.id, ordJob.id));
     ctx.advance(61);
     await ctx.built.ledger.pass();
     const cards = await ctx.faultCards("quick-check-overdue");

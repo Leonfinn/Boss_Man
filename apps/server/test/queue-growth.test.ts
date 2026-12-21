@@ -9,6 +9,7 @@ import { checkQueue } from "../src/services/check-queue.js";
 import { resetTrains, trainFor } from "../src/services/merge-train.js";
 import {
   OLDEST_WAIT_MIN,
+  effectiveWaitStart,
   lengthGrowing,
   queueGrowing,
   queueGrowthOverReason,
@@ -516,6 +517,31 @@ describe("background-lane deferral in queueNow and queueGrowing (BOS-4116)", () 
     const fixMainAt = new Date(now.getTime() - 72 * MIN);
     await s.addJob(bgTicket, fixMainAt, { kind: "merge", priority: 2, fixesMain: true });
     expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 1, oldestQueuedAt: fixMainAt });
+  });
+
+  // BOS-4463: when a starved tier-1 and a starved tier-2 pre_review check are both queued, check-queue ranks the ordinary
+  // one ahead (lift ties at 2, then tier) until the tier-2 check reaches background_lane_age_minutes.
+  it("keeps a starved tier-2 pre_review check deferring behind a starved tier-1 one until the lane age", async () => {
+    const s = await setup({ train: false });
+    const bgDev = await s.addAgent("Background Developer");
+    const ordDev = await s.addAgent("Developer");
+    const bgTicket = await s.addTicket(s.projectId, s.companyId, { assigneeAgentId: bgDev });
+    const ordTicket = await s.addTicket(s.projectId, s.companyId, { assigneeAgentId: ordDev });
+    const now = new Date("2026-12-10T21:00:00Z");
+    const bgAt = new Date(now.getTime() - 110 * MIN);
+    const ordAt = new Date(now.getTime() - 70 * MIN);
+    await s.addJob(bgTicket, bgAt, { kind: "pre_review", scope: "quick", priority: 2 });
+    await s.addJob(ordTicket, ordAt, { kind: "pre_review", scope: "quick", priority: 1 });
+
+    expect(effectiveWaitStart({ kind: "pre_review", enqueuedAt: bgAt, priority: 2, fixesMain: false, frontAt: null }, 120 * MIN)?.toISOString()).toBe(
+      new Date(bgAt.getTime() + 120 * MIN).toISOString(),
+    );
+    // Default 120m lane age: the 110m background check is still deferring, so the 70m ordinary check pins the wait.
+    expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 2, oldestQueuedAt: ordAt });
+
+    // Lane age 30m: the background check aged 80m ago (after its 30m deferral), so it is no longer yielding and is oldest.
+    await s.db.insert(settings).values({ key: BACKGROUND_LANE_AGE_KEY, value: 30 }).onConflictDoUpdate({ target: settings.key, set: { value: 30 } });
+    expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 2, oldestQueuedAt: new Date(bgAt.getTime() + 30 * MIN) });
   });
 });
 
