@@ -16,7 +16,7 @@ import { sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { runners, settings } from "../src/db/schema.js";
-import { COST_REPAIR_DONE, refundQuotaHolds, runCostRepairOnce } from "../src/services/cost-repair.js";
+import { COST_REPAIR_DONE, COST_REPAIR_FIGURES, refundQuotaHolds, runCostRepairOnce } from "../src/services/cost-repair.js";
 
 // At or above the live volume: November alone recorded five figures of dollars of cost events. The runner-event journal
 // is the slow quota path's input (50 days of events, 60% of them pre-cutoff runs and resumed loads). Seeding is kept to a
@@ -244,5 +244,35 @@ describe("cost-repair readout speed at live volume (BOS-4258)", () => {
     const body = res.json() as { audit: { duplicateRowCount: number }; quota: { fixes: unknown[] } };
     expect(body.audit.duplicateRowCount).toBeGreaterThan(0);
     expect(body.quota.fixes).toEqual([]);
+  }, 60_000);
+
+  // BOS-4268: the live server still timed out because a request FILLED IN the audit/quota when it found them missing, so
+  // every open paid for the two full scans (and the first one that timed out stored nothing, so the next open scanned
+  // again). The request must only ever READ now. This is the exact live start state: the done marker stands and an older
+  // build left a figures row with the months but no audit/quota. The open must not scan; it answers with audit null, and
+  // the start-time backfill (the separate pass main.ts runs shortly after start) fills them in so the next open shows them.
+  it("never scans on an open when the stored figures have no audit/quota yet (BOS-4268)", async () => {
+    await ctx.db.execute(sql`delete from settings where key in (${COST_REPAIR_DONE}, 'cost_repair_3206_figures', 'cost_repair_3206_held', 'cost_repair_3206_apply_anyway')`);
+    await ctx.db.insert(settings).values({ key: COST_REPAIR_DONE, value: { at: "2026-11-20T00:00:00Z", runsChanged: 0, rowsChanged: 0, months: [{ month: "2026-10", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }, { month: "2026-11", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }] } });
+    await ctx.db.insert(settings).values({ key: COST_REPAIR_FIGURES, value: { at: "2026-11-20T00:00:00Z", months: [{ month: "2026-10", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }, { month: "2026-11", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }], runsChanged: 0, rowsChanged: 0, runs: [], projects: [] } });
+
+    // The open BEFORE the start-time backfill has run: it must not scan, and must answer with audit null (not ready).
+    const before = ctx.queries.length;
+    const first = await ctx.req("GET", routeUrl());
+    expect(first.statusCode).toBe(200);
+    const firstScan = ctx.queries.slice(before).filter((t) => /from\s+"?(cost_events|runner_events|runs)"?/i.test(t));
+    expect(firstScan, `an open with no stored audit/quota scanned instead of answering not-ready:\n${firstScan.join("\n")}`).toEqual([]);
+    expect((first.json() as { audit: unknown }).audit).toBeNull();
+
+    // The start-time backfill (runCostRepairOnce at start, and the separate pass that retries shortly after) fills them in.
+    await runCostRepairOnce(ctx.db, () => {});
+    const beforeSecond = ctx.queries.length;
+    const second = await ctx.req("GET", routeUrl());
+    expect(second.statusCode).toBe(200);
+    const secondScan = ctx.queries.slice(beforeSecond).filter((t) => /from\s+"?(cost_events|runner_events|runs)"?/i.test(t));
+    expect(secondScan).toEqual([]);
+    const body = second.json() as { audit: { duplicateRowCount: number } | null; quota: { fixes: unknown[] } | null };
+    expect(body.audit!.duplicateRowCount).toBeGreaterThan(0);
+    expect(body.quota!.fixes).toEqual([]);
   }, 60_000);
 });

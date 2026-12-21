@@ -7,6 +7,7 @@
 // Like the real OpenCode, it runs any plugin under .opencode/plugin/ in its cwd or a folder above.
 import { appendFileSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 for (let at = process.cwd(); ; at = path.dirname(at)) {
   const plugins = path.join(at, ".opencode", "plugin");
@@ -34,12 +35,15 @@ if (args[0] === "db") {
     process.stderr.write("database is locked\n");
     process.exit(1);
   }
-  const m = args[1].match(/^select id from session where time_updated < (\d+) order by time_updated limit (\d+)$/);
-  if (!m || args[2] !== "--format" || args[3] !== "json") {
+  const byAge = args[1].match(/^select id from session where time_updated < (\d+) order by time_updated limit (\d+)$/);
+  const oldest = args[1].match(/^select id from session order by time_updated limit (\d+)$/);
+  if ((!byAge && !oldest) || args[2] !== "--format" || args[3] !== "json") {
     process.stderr.write(`unexpected query: ${args.join(" ")}\n`);
     process.exit(2);
   }
-  const rows = sessions.filter((s) => s.time_updated < Number(m[1])).sort((a, b) => a.time_updated - b.time_updated).slice(0, Number(m[2]));
+  const rows = (byAge ? sessions.filter((s) => s.time_updated < Number(byAge[1])) : sessions)
+    .sort((a, b) => a.time_updated - b.time_updated)
+    .slice(0, Number(byAge ? byAge[2] : oldest[1]));
   process.stdout.write(JSON.stringify(rows.map((s) => ({ id: s.id })), null, 2));
 } else if (args[0] === "session" && args[1] === "delete") {
   if (control.fail === args[2]) {
@@ -47,6 +51,20 @@ if (args[0] === "db") {
     process.exit(1);
   }
   writeFileSync(file, JSON.stringify(sessions.filter((s) => s.id !== args[2])));
+  const dbPath = path.join(dir, "opencode.db");
+  if (control.deleteFromSqlite && existsSync(dbPath)) {
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.prepare("delete from session where id = ?").run(args[2]);
+      try {
+        db.prepare("delete from payload where session_id = ?").run(args[2]);
+      } catch {
+        // no payload table
+      }
+    } finally {
+      db.close();
+    }
+  }
   process.stdout.write(`Session ${args[2]} deleted\n`);
 } else {
   process.exit(3);
