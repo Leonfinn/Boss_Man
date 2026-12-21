@@ -1057,7 +1057,7 @@ describe('moving a project off "Every merge" mid-flight (BOS-4325, BOS-4370)', (
     expect(await c.waitFor(async () => (await c.events(a, "ci_wait_started")).length === 1)).toBe(true);
 
     // Untick and immediately move A out of review without waiting for A's watch poll to notice wait_for_ci = false.
-    expect((await c.req("PUT", "/api/settings/wait-for-ci", { on: false })).json()).toEqual({ on: false });
+    expect((await c.req("PATCH", `/api/projects/${c.projectId}`, { githubCi: "review_only" })).statusCode).toBe(200);
     await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a));
     expect(await c.outcome(a)).not.toBe("merged");
 
