@@ -8,6 +8,8 @@ import { limitCounts } from "../db/limit-counts.js";
 import { trackFolders } from "./folder-ceilings.js";
 import { diskBreakdown, foldersOnThisDisk, type DiskBreakdown, type RunnerFolders } from "./disk-breakdown.js";
 import type { OwnerRoutesLastDay } from "./owner-route-timing.js";
+import { DEFAULT_GITHUB_WRITES_PER_HOUR, readGithubWriteHealth, type GithubWriteHealth, type GithubWriteLimiter } from "./github-write-limiter.js";
+import { readActiveGithubRateLimits, type GithubRateLimitEntry } from "./github-rate-limit.js";
 
 export const HEALTH_LIMITS = { warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, growthWarn: 0.5, slowSeconds: 60, diskDaysToFull: 30, diskGrowthWarn: 0.05 };
 const DAY_MS = 86_400_000;
@@ -57,7 +59,11 @@ export type DataHealth = {
   /** BOS-3455: the database's biggest tables today, so a growing database says what grew. Empty when they could not be read. */
   biggestTables: { name: string; bytes: number; /** BOS-3476: its size 7 days ago; null when no week-old reading names it. */ weekAgoBytes: number | null }[];
   limits: { statementTimeouts: number; poolFull: number; since: "last 24 hours (since the server started if less)" };
+  /** BOS-4241: last 24 hours' GitHub writes per kind and token from the hourly write limiter. */
+  githubWrites: GithubWriteHealth;
   slowQueries: { seconds: number; query: string }[];
+  /** BOS-4319: active GitHub rate-limit waits (repositories Boss Man is waiting on and until when). Empty when none. */
+  githubRateLimits: { repo: string; until: string; tokenName: string; status: number }[];
   warnings: string[];
   /** BOS-3623: each owner screen's typical and slowest load over the last day (route patterns only). Null: not measured. */
   screenSpeed: OwnerRoutesLastDay | null;
@@ -88,6 +94,10 @@ export function dataHealthService(
     backupsBytes?: () => Promise<number | null>;
     /** BOS-3623: each owner screen's typical and slowest load over the last day (owner-route-timing.ts). Absent: not shown. */
     screenSpeed?: () => OwnerRoutesLastDay;
+    /** BOS-4241: the server's GitHub write limiter, for the last 24 hours' write counts per kind and token. */
+    githubWrites?: Pick<GithubWriteLimiter, "stats24h">;
+    /** BOS-4319: active GitHub rate-limit waits (repositories Boss Man is waiting on until GitHub's named reset time). Default: the settings table. */
+    githubRateLimits?: () => Promise<Pick<GithubRateLimitEntry, "repo" | "until" | "tokenName" | "status">[]>;
   } = {},
 ) {
   const now = deps.now ?? (() => new Date());
@@ -135,6 +145,10 @@ export function dataHealthService(
         return null;
       }
     });
+  const githubRateLimits =
+    deps.githubRateLimits ??
+    (async () =>
+      (await readActiveGithubRateLimits(db, now())).map(({ repo, until, tokenName, status }) => ({ repo, until, tokenName, status })));
 
   /** The database's ten biggest tables (data and indexes), or none when this database cannot say. The card shows five; the day's ten are kept (BOS-3476). */
   async function biggestTables(): Promise<{ name: string; bytes: number }[]> {
@@ -345,7 +359,13 @@ export function dataHealthService(
         breakdown,
         biggestTables: tables.slice(0, 5).map((t) => ({ ...t, weekAgoBytes: typeof weekAgoTables?.[t.name] === "number" ? Number(weekAgoTables[t.name]) : null })),
         limits: { ...limitCounts(now().getTime()), since: "last 24 hours (since the server started if less)" },
+        githubWrites: await readGithubWriteHealth(db, { limiter: deps.githubWrites, atMs: now().getTime() }).catch(() =>
+          deps.githubWrites
+            ? deps.githubWrites.stats24h(now().getTime())
+            : { windowHours: 24 as const, since: "last 24 hours" as const, defaultCap: DEFAULT_GITHUB_WRITES_PER_HOUR, total: 0, queued: 0, nextSlotAt: null, byToken: [] },
+        ),
         slowQueries: await slowQueries(),
+        githubRateLimits: await githubRateLimits().catch(() => []),
         warnings: warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown),
         // BOS-3623: what the owner came to see on this page: how long each screen takes over the last day.
         screenSpeed: deps.screenSpeed ? deps.screenSpeed() : null,

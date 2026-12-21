@@ -2,7 +2,7 @@
 // test. needsList keeps the cards that need the owner now and puts the oldest first.
 import { describe, expect, it } from "vitest";
 import type { Decision } from "../src/api";
-import { needsList } from "../src/components/DashboardPanels";
+import { needsList, shortTitle } from "../src/components/DashboardPanels";
 
 const card = (id: string, createdAt: string, waiting: string | null = null): Decision => ({
   id,
@@ -54,5 +54,21 @@ describe("needsList", () => {
     const b = card("b", "2026-11-10T09:00:00.000Z", "Waiting");
     const c = card("c", "2026-11-11T09:00:00.000Z");
     expect(needsList([a, b, c]).map((d) => d.id)).toEqual(["c", "a"]);
+  });
+});
+
+describe("shortTitle (BOS-4479)", () => {
+  it("uses the first sentence of the question", () => {
+    expect(shortTitle("Dark mode has the most votes. Move it to Next on the roadmap?")).toBe("Dark mode has the most votes.");
+    expect(shortTitle("Update Boss Man now? 12 changes are ready.")).toBe("Update Boss Man now?");
+  });
+
+  it("uses the first non-empty line when the question has line breaks", () => {
+    expect(shortTitle("\n  First line here\nSecond line here")).toBe("First line here");
+  });
+
+  it("returns the whole question when it has no sentence end, and never adds words", () => {
+    expect(shortTitle("Approve plan")).toBe("Approve plan");
+    expect(shortTitle("")).toBe("");
   });
 });

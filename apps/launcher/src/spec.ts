@@ -5,6 +5,14 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 
 export const SLUG = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+/**
+ * BOS-4089: a per-company record's own entry for `slug`, or undefined. A plain `rec[slug]` reads Object.prototype for a company
+ * slugged "constructor" (the one Object.prototype name SLUG allows) and would size it from a built-in function.
+ */
+export function ownEntry<T>(rec: Record<string, T> | undefined, slug: string): T | undefined {
+  return rec && Object.hasOwn(rec, slug) ? rec[slug] : undefined;
+}
 export const LABEL = "boss-man.launcher";
 export const COMPANY_LABEL = "boss-man.company";
 /** The network guard (BOS-324): a sidecar in each runner's network namespace that blocks private networks. */
@@ -70,7 +78,7 @@ export type LauncherConfig = {
   guardMode?: GuardMode;
   /** BOSSMAN_NETGUARD_ALLOW: extra host:port entries every runner may reach on the private networks. */
   guardAllow?: string[];
-  /** BOSSMAN_CHECK_SLOTS: full checks (merge gate and hand runs) a runner may run at once, 1 to 16. Unset = 1; the runner needs about 3 GB of its memory limit per extra slot. */
+  /** BOSSMAN_CHECK_SLOTS: full checks (merge gate and hand runs) a runner may run at once, 1 to 16. Unset = 1; the runner needs RUNNER_PER_SLOT_BYTES (5 GB, the shared CHECK_PEAK_MB) of its memory limit per extra slot. */
   checkSlots?: number;
   /** BOS-993: the "Checks at once" the owner set in Settings, pushed by the server (PUT /checks). Unset = nothing pushed yet, so `checkSlots` and `memoryBytes` (from .env) apply as before. */
   requestedSlots?: number;
@@ -266,7 +274,8 @@ export const RUNNER_BASE_BYTES = 11 * GIB;
 /**
  * What one full check is planned at. BOS-4106: a full check of Boss Man's own code peaks at 4 to 4.7 GB (BOS-2215, BOS-4095),
  * so BOS-993's 3 GB left no room for it beside the agents; 5 GB is that peak rounded up, the check worker's figure too.
- * BOS-4104 moves this, the check worker's and the guides' figures to one shared value.
+ * BOS-4104: a copy of CHECK_PEAK_MB (packages/shared/src/check-memory.ts), Boss Man's one figure for a check, because this
+ * image builds only its own code (R55); test/check-figure.test.ts fails when the two differ.
  */
 export const RUNNER_PER_SLOT_BYTES = 5 * GIB;
 /**
@@ -354,6 +363,8 @@ export type MemoryBudget = {
   peerIdleBytes: number;
   /** BOS-4106: companies whose runner got less than the least it should have (6 GB with an agent), even with every other runner idle. */
   short: string[];
+  /** BOS-4429: BOSSMAN_RUNNER_MEMORY in the host's .env (bytes), or null when it is not set. Absent from an older launcher. */
+  envMemoryCap?: number | null;
   /** What the runners need together, before any scaling. */
   needBytes: number;
   /** What the runners are given together. */
@@ -400,7 +411,8 @@ const n = (k: number, one: string, many: string) => `${k} ${k === 1 ? one : many
  */
 export function planChecks(cfg: LauncherConfig, opts: { checks?: boolean } = {}): ChecksPlan {
   const HOST_RESERVE = hostReserveBytes(cfg);
-  // BOS-4032: a company whose checks don't run on its runner (no code project, or a check worker takes them) needs no check memory.
+  // BOS-4032: a company whose checks don't run on its runner (no code project) needs no check memory. BOS-4348: a check worker
+  // does not clear it; the server sends checks: true for every code company, since its runner takes checks beside any worker.
   const slotBytes = opts.checks === false ? 0 : RUNNER_PER_SLOT_BYTES;
   if (cfg.requestedSlots === undefined) {
     const why = `${gb(cfg.memoryBytes)}: ${cfg.envMemoryCap !== undefined ? "set by BOSSMAN_RUNNER_MEMORY in the host's .env" : "the starting size, until Boss Man sends your settings"}.`;
@@ -453,7 +465,7 @@ export function planChecks(cfg: LauncherConfig, opts: { checks?: boolean } = {})
 
 /** BOS-4032: one company's plan on its own: its own agents number and whether its checks run here, else the instance-wide ones. */
 export function planCompany(cfg: LauncherConfig, slug: string): ChecksPlan {
-  const c = cfg.companies?.[slug];
+  const c = ownEntry(cfg.companies, slug);
   return c ? planChecks({ ...cfg, requestedAgents: c.agents }, { checks: c.checks }) : planChecks(cfg);
 }
 
@@ -514,7 +526,7 @@ export function planMemory(cfg: LauncherConfig, slugs: string[], others: HostCon
     caps.set(s, cap);
     const p = needs.get(s)!;
     if (cfg.envMemoryCap !== undefined || p.memoryBytes <= cap) continue;
-    const c = cfg.companies?.[s];
+    const c = ownEntry(cfg.companies, s);
     const agents = c?.agents ?? cfg.requestedAgents;
     const base = RUNNER_AGENT_BASE_BYTES + RUNNER_PER_AGENT_BYTES * agents;
     const memoryBytes = Math.max(RUNNER_FLOOR_BYTES, Math.floor(cap / SIZE_STEP_BYTES) * SIZE_STEP_BYTES);
@@ -534,7 +546,7 @@ export function planMemory(cfg: LauncherConfig, slugs: string[], others: HostCon
   const scaled = [...needs].some(([s, p]) => sizes[s]!.memoryBytes < p.memoryBytes);
   // A size over its cap (BOSSMAN_RUNNER_MEMORY, or the 1 GB floor on a tiny host) or a runner short of its least is over.
   const over = short.length > 0 || slugs.some((s) => sizes[s]!.memoryBytes > caps.get(s)!);
-  return { budget: { hostBytes: host, reserveBytes, otherLimitedBytes, guardBytes, others: limited, unlimited, budgetBytes, peerIdleBytes: PEER_IDLE_BYTES, short, needBytes, runnersBytes, scaled, over }, sizes };
+  return { budget: { hostBytes: host, reserveBytes, otherLimitedBytes, guardBytes, others: limited, unlimited, budgetBytes, peerIdleBytes: PEER_IDLE_BYTES, short, envMemoryCap: cfg.envMemoryCap ?? null, needBytes, runnersBytes, scaled, over }, sizes };
 }
 
 /**
@@ -544,7 +556,8 @@ export function planMemory(cfg: LauncherConfig, slugs: string[], others: HostCon
  */
 export function withActual(budget: MemoryBudget, sizes: Record<string, RunnerSize>, actual: Record<string, number>): MemoryBudget {
   const slugs = [...new Set([...Object.keys(sizes), ...Object.keys(actual)])];
-  const limit = (s: string) => Math.max(sizes[s]?.memoryBytes ?? 0, actual[s] ?? 0);
+  // BOS-4089: own-property reads, so a "constructor" slug listed on one side only isn't read as Object.prototype's function (NaN).
+  const limit = (s: string) => Math.max(ownEntry(sizes, s)?.memoryBytes ?? 0, ownEntry(actual, s) ?? 0);
   const stale = Object.entries(actual).some(([s, b]) => b > capOf(budget.budgetBytes, slugs.filter((t) => t !== s).map(limit)));
   const actualRunnersBytes = Object.values(actual).reduce((t, b) => t + b, 0);
   return { ...budget, actualRunnersBytes, over: budget.over || stale };
