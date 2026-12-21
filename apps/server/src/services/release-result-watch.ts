@@ -121,7 +121,7 @@ export function releaseResultWatchService(
   async function watchProject(p: Project): Promise<number> {
     const addr = p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
     if (!addr || addr.kind !== "github" || p.gitHost !== "github" || !p.gitApiBase) return 0;
-    const cfg: GitHostConfig = { kind: p.gitHost as GitHostKind, apiBase: p.gitApiBase, owner: addr.owner, repo: addr.repo };
+    const cfg: GitHostConfig = { kind: p.gitHost as GitHostKind, apiBase: p.gitApiBase, owner: addr.owner, repo: addr.repo, companyId: p.companyId, projectId: p.id, tokenName: "GIT_TOKEN" };
     const before = await stateOf(p.id);
     let list: PublishedRelease[];
     try {

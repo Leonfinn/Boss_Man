@@ -10,6 +10,9 @@
 # BOS-3367). This pre-pull retries it the way install-cosign.sh retries its download (BOS-1726); setup-buildx then
 # boots from the cached image.
 #
+# PULL_BUILDKIT_IMAGE names any other image to pull the same way: ci.yml's "Install from the images" step pulls the
+# throwaway registry (registry:2.8.3) through it (BOS-4213: one Docker Hub 500 failed main's CI on 11 Dec 2026).
+#
 # Pinned by tag, not digest: buildx-stable-1 is the moving tag setup-buildx uses by default, and pinning the same
 # tag here keeps the two in step. A genuine "not found" (a wrong tag) still fails, because a retry cannot heal it.
 #
@@ -20,9 +23,16 @@ set -euo pipefail
 
 image="${PULL_BUILDKIT_IMAGE:-moby/buildkit:buildx-stable-1}"
 
-# does this attempt's error name a network drop rather than a refusal? <log file>
+# does this attempt's error name a network drop or a registry fault rather than a refusal? <log file>
 transient() {
-  grep -qiE 'EOF|(TLS|tls: )?handshake (timeout|failure)|connection (reset|refused)|dial tcp|no such host|i/o timeout|temporary failure|network is unreachable|Get "https?://[^"]+": ' "$1"
+  # "unauthorized: incorrect username or password" is the one 4xx that is matched here (BOS-4344): every caller pulls
+  # before any `docker login` (publish.yml, release.yml, ci.yml), so no credential is in play and Docker Hub's token
+  # service answering a bad-login error to an anonymous Head is its own fault. On 16 Dec 2026 it failed "Publish images"
+  # on main's f02c7713 (run 49892345998) with that line, in 0 s, with no retry; the run before it failed the same minute.
+  # Everything else is the one shared list (BOS-4141): HTTP 429 (Docker Hub's "toomanyrequests") and 5xx (BOS-4213: Docker
+  # Hub answered a Head with 500), timeouts and dropped connections. A 4xx such as a wrong tag or no access cannot heal.
+  grep -qiE 'unauthorized: incorrect username or password' "$1" \
+    || "$(dirname "${BASH_SOURCE[0]}")/retry-external.sh" --is-transient "$1"
 }
 
 errlog="$(mktemp)"
