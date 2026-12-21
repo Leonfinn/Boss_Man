@@ -5,10 +5,10 @@
 //
 // It only reads runs, wakes and messages and writes chat lines (plus one `notify` to start a run), so it runs in every sweep, update
 // hold included: a restart or an update is itself a named reason. It keeps no state of its own: the lines it posted are the memory.
-import { and, asc, count, desc, eq, gt, gte, inArray, isNotNull, isNull, like, not } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, gte, inArray, isNotNull, isNull, like, not, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { agents, companies, ownerChatMessages, runs, wakes } from "../db/schema.js";
-import { CHAT_REASON, RUNNER_OFFLINE, stopWords } from "./chat.js";
+import { CHAT_REASON, CHAT_RETRY_GIVE_UP_MS, NO_REPLY_NOTE, RUNNER_OFFLINE, stopWords } from "./chat.js";
 import { HELD_CHAT } from "./fair-share.js";
 import { swapUntilForScreen } from "./maintenance.js";
 import { PA_BRIEF_START } from "./pa.js";
@@ -104,15 +104,26 @@ export function chatSilenceService(db: Db, deps: { notify: (agentId: string, inp
 
     // Nothing running and nothing queued: say how the last chat run for this message ended.
     const [last] = await db
-      .select({ outcome: runs.outcome, startedAt: runs.startedAt, endedAt: runs.endedAt, cancelRequestedAt: runs.cancelRequestedAt, stopReason: runs.stopReason })
+      .select({ id: runs.id, outcome: runs.outcome, startedAt: runs.startedAt, endedAt: runs.endedAt, cancelRequestedAt: runs.cancelRequestedAt, stopReason: runs.stopReason })
       .from(runs)
       .where(and(eq(runs.companyId, companyId), eq(runs.agentId, agent.id), eq(runs.purpose, "chat"), isNotNull(runs.endedAt), gte(runs.endedAt, waitingSince)))
       .orderBy(desc(runs.endedAt))
       .limit(1);
     if (last) {
       const when = `at ${clock(last.endedAt!)}`;
-      if (last.cancelRequestedAt && !last.stopReason) return { text: `${name}'s chat run was stopped by hand ${when}, so I did not start it again. Your message is kept; sending another message starts a new run.`, restart: false };
-      if (last.outcome && MODEL_SILENT.has(last.outcome)) return { text: `${name}'s chat run ended ${when} without a reply (${endedWords(last.outcome)}). Your message is kept; sending another message starts a new run.`, restart: false };
+      const kept = "Your message is kept; sending another message starts a new run.";
+      if (last.cancelRequestedAt && !last.stopReason) return { text: `${name}'s chat run was stopped by hand ${when}, so I did not start it again. ${kept}`, restart: false };
+      if (last.outcome && MODEL_SILENT.has(last.outcome)) return { text: `${name}'s chat run ended ${when} without a reply (${endedWords(last.outcome)}). ${kept}`, restart: false };
+      if (last.outcome?.startsWith("lost: ")) {
+        // chat.ts keeps its own back-off chain for a run that never started (BOS-4404) and tells the owner "Boss Man has stopped trying" after
+        // CHAT_RETRY_GIVE_UP_MS: past that this step must not start one more.
+        if (t.getTime() - waitingSince.getTime() >= CHAT_RETRY_GIVE_UP_MS) return { text: `${name}'s chat run ended ${when} before it replied (${endedWords(last.outcome)}), and Boss Man has stopped trying to start it. ${kept}`, restart: false };
+      } else {
+        // chat.ts asks again once after a silent end (BOS-1734), and a run started by that one, or by this step, carries NO_REPLY_NOTE:
+        // a second silent end is not asked again, so this step doesn't start a third run and set chat.ts off on yet another.
+        const [asked] = await db.select({ id: wakes.id }).from(wakes).where(and(eq(wakes.runId, last.id), sql`position(${NO_REPLY_NOTE} in coalesce(${wakes.note}, '')) > 0`)).limit(1);
+        if (asked) return { text: `${name}'s chat run ended ${when} before it replied (${endedWords(last.outcome)}), and it was already a second try, so I did not start it again. ${kept}`, restart: false };
+      }
       return { text: `${name}'s chat run ended ${when} before it replied (${endedWords(last.outcome)}).`, restart: true };
     }
     const [dropped] = await db
@@ -170,7 +181,8 @@ export function chatSilenceService(db: Db, deps: { notify: (agentId: string, inp
       if ((tries?.n ?? 0) >= MAX_RESTARTS) {
         tail = ` I started it ${MAX_RESTARTS} times and it did not answer, so I have stopped. Your message is kept; sending another message starts a new run.`;
       } else {
-        await deps.notify(agentId, { reason: CHAT_REASON, priority: 4, note: SILENCE_RESTART_NOTE });
+        // NO_REPLY_NOTE too: if this run also ends without a reply, chat.ts treats it as the second try and doesn't ask a third time.
+        await deps.notify(agentId, { reason: CHAT_REASON, priority: 4, note: `${SILENCE_RESTART_NOTE} ${NO_REPLY_NOTE}` });
         restarted = true;
         tail = ` ${RESTARTED_WORDS} just now.`;
       }
@@ -184,10 +196,15 @@ export function chatSilenceService(db: Db, deps: { notify: (agentId: string, inp
     /** The minute sweep: every thread with an unanswered owner message from the last day. Never throws for one thread's sake. */
     async sweep(t: Date = now()): Promise<{ lines: number; restarted: number; failed: number }> {
       const since = new Date(t.getTime() - GIVE_UP_AFTER_MS);
-      const threads = await db
-        .selectDistinct({ companyId: ownerChatMessages.companyId, agentId: ownerChatMessages.agentId })
-        .from(ownerChatMessages)
-        .where(and(eq(ownerChatMessages.role, "owner"), isNotNull(ownerChatMessages.agentId), gt(ownerChatMessages.createdAt, since)));
+      // One query per company, on (company_id, created_at): without the company the filter is a scan of the whole table every minute.
+      const threads: Array<{ companyId: string; agentId: string | null }> = [];
+      for (const co of await db.select({ id: companies.id }).from(companies)) {
+        const rows = await db
+          .selectDistinct({ agentId: ownerChatMessages.agentId })
+          .from(ownerChatMessages)
+          .where(and(eq(ownerChatMessages.companyId, co.id), gt(ownerChatMessages.createdAt, since), eq(ownerChatMessages.role, "owner"), isNotNull(ownerChatMessages.agentId)));
+        threads.push(...rows.map((r) => ({ companyId: co.id, agentId: r.agentId })));
+      }
       const out = { lines: 0, restarted: 0, failed: 0 };
       for (const th of threads) {
         try {

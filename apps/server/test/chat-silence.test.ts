@@ -7,7 +7,7 @@ import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, ownerChatMessages, runs, wakes } from "../src/db/schema.js";
-import { CHAT_REASON, RUNNER_OFFLINE } from "../src/services/chat.js";
+import { CHAT_REASON, CHAT_RETRY_GIVE_UP_MS, NO_REPLY_NOTE, RUNNER_OFFLINE } from "../src/services/chat.js";
 import { chatSilenceService, MAX_RESTARTS, RESTARTED_WORDS, SILENCE_MARK } from "../src/services/chat-silence.js";
 import { HELD_CHAT } from "../src/services/fair-share.js";
 
@@ -17,8 +17,11 @@ afterEach(async () => {
   ctx = undefined;
 });
 
-const T0 = new Date("2026-12-04T20:00:00Z");
+// Worked out from the clock at run time (a fixed date goes stale), on a whole minute so the "HH:MM UTC" words below are exact.
+const T0 = new Date(Math.floor(Date.now() / 60_000) * 60_000);
 const at = (secs: number) => new Date(T0.getTime() + secs * 1000);
+/** How the line words a time: the same "HH:MM UTC" the service prints, worked out from the same instant. */
+const hm = (secs: number) => `${at(secs).toISOString().slice(11, 16)} UTC`;
 
 async function setup() {
   let clock = T0;
@@ -54,8 +57,8 @@ describe("owner chat silence line (BOS-3659)", () => {
 
     await c.silence.sweep(at(185));
     const [line] = await c.lines(c.company.id, c.ceo.id);
-    expect(line).toContain("Your message from 20:00 UTC has waited 3 min");
-    expect(line).toContain("started at 19:56 UTC");
+    expect(line).toContain(`Your message from ${hm(0)} has waited 3 min`);
+    expect(line).toContain(`started at ${hm(-240)}`);
     expect(line).toContain("it waits for that run, which is busy");
     expect(line).toContain("last reported");
     expect(c.notified).toEqual([]);
@@ -108,7 +111,7 @@ describe("owner chat silence line (BOS-3659)", () => {
     await c.silence.sweep(at(75));
     expect(c.notified).toMatchObject([{ agentId: c.ceo.id, reason: CHAT_REASON }]);
     const [line] = await c.lines(c.company.id, c.ceo.id);
-    expect(line).toContain("ended at 20:00 UTC before it replied (it was cancelled");
+    expect(line).toContain(`ended at ${hm(13)} before it replied (it was cancelled`);
     expect(line).toContain(`${RESTARTED_WORDS} just now`);
   });
 
@@ -139,14 +142,55 @@ describe("owner chat silence line (BOS-3659)", () => {
     await c.owner(c.company.id, c.ceo.id, 0);
     await c.chatRun(c.company.id, c.ceo.id, -100, { endedAt: at(10), outcome: "cancelled", cancelRequestedAt: at(9) });
     await c.silence.sweep(at(200));
-    expect((await c.lines(c.company.id, c.ceo.id))[0]).toContain("was stopped by hand at 20:00 UTC, so I did not start it again");
+    expect((await c.lines(c.company.id, c.ceo.id))[0]).toContain(`was stopped by hand at ${hm(10)}, so I did not start it again`);
     expect(c.notified).toEqual([]);
 
     await c.owner(c.company.id, c.pa.id, 0);
     await c.chatRun(c.company.id, c.pa.id, -100, { endedAt: at(10), outcome: "end_turn" });
     await c.silence.sweep(at(200));
-    expect((await c.lines(c.company.id, c.pa.id))[0]).toContain('ended at 20:00 UTC without a reply (it ended its turn without writing one; stop reason "end_turn")');
+    expect((await c.lines(c.company.id, c.pa.id))[0]).toContain(`ended at ${hm(10)} without a reply (it ended its turn without writing one; stop reason "end_turn")`);
     expect(c.notified).toEqual([]);
+  });
+
+  it("does not start a run again once chat.ts has stopped trying to start it (BOS-4404 give-up)", async () => {
+    const c = await setup();
+    await c.owner(c.company.id, c.ceo.id, 0);
+    const wait = CHAT_RETRY_GIVE_UP_MS / 1000;
+    // The runner never started the last try; the message has now waited past the 6 hours chat.ts tries for.
+    await c.chatRun(c.company.id, c.ceo.id, wait - 200, { endedAt: at(wait - 20), outcome: "lost: never started" });
+    await c.silence.sweep(at(wait));
+    expect(c.notified).toEqual([]);
+    expect((await c.lines(c.company.id, c.ceo.id))[0]).toContain("Boss Man has stopped trying to start it");
+  });
+
+  it("still starts a run that never started when it is inside chat.ts' 6 hours (its chain was broken, e.g. by a restart)", async () => {
+    const d = await setup();
+    const wait = CHAT_RETRY_GIVE_UP_MS / 1000;
+    await d.owner(d.company.id, d.ceo.id, 0);
+    await d.chatRun(d.company.id, d.ceo.id, wait - 400, { endedAt: at(wait - 220), outcome: "lost: never started" });
+    await d.silence.sweep(at(wait - 200));
+    expect(d.notified).toHaveLength(1);
+  });
+
+  it("does not start a third run after a second silent end (BOS-1734), and its own restart is that second try", async () => {
+    const c = await setup();
+    await c.owner(c.company.id, c.ceo.id, 0);
+    // The run chat.ts asked for after the first silent end: its wake carries NO_REPLY_NOTE, and it was cut off too.
+    const second = await c.chatRun(c.company.id, c.ceo.id, -100, { endedAt: at(10), outcome: "cancelled" });
+    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.ceo.id, reason: CHAT_REASON, status: "launched", runId: second.id, note: NO_REPLY_NOTE });
+    await c.silence.sweep(at(200));
+    expect(c.notified).toEqual([]);
+    expect((await c.lines(c.company.id, c.ceo.id))[0]).toContain("it was already a second try, so I did not start it again");
+
+  });
+
+  it("starts a cut-off run that has no retry behind it once, with NO_REPLY_NOTE so chat.ts does not ask a third time", async () => {
+    const d = await setup();
+    await d.owner(d.company.id, d.ceo.id, 0);
+    await d.chatRun(d.company.id, d.ceo.id, -100, { endedAt: at(10), outcome: "cancelled" });
+    await d.silence.sweep(at(200));
+    expect(d.notified).toHaveLength(1);
+    expect(d.notified[0]!.note).toContain(NO_REPLY_NOTE);
   });
 
   it("says plainly when it cannot tell, and starts a run", async () => {
@@ -162,7 +206,7 @@ describe("owner chat silence line (BOS-3659)", () => {
     await c.owner(c.company.id, c.ceo.id, 0);
     await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.ceo.id, reason: CHAT_REASON, status: "deferred", statusReason: "the Claude Max 2 plan's 5-hour limit is used up", notBefore: at(3600) });
     await c.silence.sweep(at(200));
-    expect((await c.lines(c.company.id, c.ceo.id))[0]).toContain("held: the Claude Max 2 plan's 5-hour limit is used up, until 21:00 UTC");
+    expect((await c.lines(c.company.id, c.ceo.id))[0]).toContain(`held: the Claude Max 2 plan's 5-hour limit is used up, until ${hm(3600)}`);
     expect(c.notified).toEqual([]);
 
     await c.db.update(wakes).set({ status: "queued", statusReason: RUNNER_OFFLINE, notBefore: null }).where(eq(wakes.agentId, c.ceo.id));
@@ -180,7 +224,7 @@ describe("owner chat silence line (BOS-3659)", () => {
     await c.owner(c.company.id, c.pa.id, 0);
     await c.db.insert(ownerChatMessages).values({ companyId: c.company.id, agentId: c.ceo.id, role: "owner", text: "Your PA is passing this on from the owner.\nThe owner asked: why", createdAt: at(0) });
     await c.silence.sweep(at(200));
-    expect((await c.lines(c.company.id, c.pa.id))[0]).toContain("Pip's chat run started at 19:59 UTC");
+    expect((await c.lines(c.company.id, c.pa.id))[0]).toContain(`Pip's chat run started at ${hm(-50)}`);
     expect(await c.lines(c.company.id, c.ceo.id)).toEqual([]);
   });
 
