@@ -1,10 +1,10 @@
-import { createReadStream, existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { createReadStream, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, expect } from "vitest";
 import { build } from "../scripts/build.mjs";
+import { describeInBrowsers, type Page } from "./site-browser.js";
 
 // BOS-3781: the keyboard fixes from the BOS-3780 accessibility walk, measured in a real browser on the built site:
 //   1. a focus ring you can see on light pages (ink, at least 3:1 against what is behind it, WCAG 1.4.11), with the
@@ -13,55 +13,10 @@ import { build } from "../scripts/build.mjs";
 //      scroller is a named region reachable by Tab;
 //   3. on a phone the Menu button comes before the links it opens, so Enter then Tab goes into the menu; the open menu
 //      closes when focus leaves it.
-// The build, server and browser launch follow layout.test.ts: the pages link /styles.css and /menu.js from the site
-// root, so they are served over HTTP. A missing browser skips on a developer's machine and fails at the merge gate and
-// on GitHub CI, so a green run there always measured the pages.
-
-const strict = Boolean(process.env.BOSSMAN_MERGE_CHECK || process.env.BOSSMAN_REQUIRE_BROWSER || process.env.CI);
-
-type Box = { x: number; y: number; width: number; height: number };
-type Page = {
-  goto: (url: string, opts?: { waitUntil?: "load" }) => Promise<unknown>;
-  evaluate: <T>(fn: () => T) => Promise<T>;
-  keyboard: { press: (key: string) => Promise<void> };
-  viewportSize: () => { width: number; height: number } | null;
-  close: () => Promise<void>;
-};
-type Browser = {
-  newPage: (opts?: { viewport?: { width: number; height: number } }) => Promise<Page>;
-  close: () => Promise<void>;
-};
-
-const LAUNCH_ARGS = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-crash-reporter", `--crash-dumps-dir=${tmpdir()}`, "--disable-gpu"];
-
-let reason = "";
-async function launch(): Promise<Browser | null> {
-  let chromium: { launch: (opts?: { executablePath?: string; args?: string[] }) => Promise<Browser> };
-  try {
-    chromium = createRequire(import.meta.url)("playwright").chromium;
-  } catch {
-    try {
-      chromium = createRequire(path.join(process.cwd(), "package.json"))("playwright").chromium;
-    } catch {
-      reason = "the playwright module is not installed";
-      return null;
-    }
-  }
-  for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
-    try {
-      return await chromium.launch(executablePath ? { executablePath, args: LAUNCH_ARGS } : { args: LAUNCH_ARGS });
-    } catch (error) {
-      reason = `no Chromium could be started (${error instanceof Error ? error.message.split("\n")[0] : String(error)})`;
-    }
-  }
-  return null;
-}
-
-const browser = await launch();
-afterAll(async () => {
-  await browser?.close();
-});
-const needsBrowser = strict ? it : it.skipIf(!browser);
+// The build and server follow layout.test.ts: the pages link /styles.css and /menu.js from the site root, so they are
+// served over HTTP. Every case runs in Chromium and in WebKit through the shared harness (BOS-4146), so a ring Safari's
+// engine draws badly, or fails to draw, fails here. A ring is checked as drawn (a real box on screen with an outline or
+// inset shadow of at least 2px), not only as a declared style.
 
 let tmp = "";
 let out = "";
@@ -157,8 +112,12 @@ function focusProbe() {
     }
     return { r: 255, g: 255, b: 255, a: 1 };
   };
-  (window as unknown as { ringOf: (el: Element) => { colour: Rgb; width: number; ratio: number } }).ringOf = (el) => {
+  (window as unknown as { ringOf: (el: Element) => { colour: Rgb; width: number; ratio: number; drawn: boolean } }).ringOf = (el) => {
     const cs = getComputedStyle(el);
+    const box = el.getBoundingClientRect();
+    // Drawn, not only declared: the element has a real box on screen and the ring is at least 2px of outline or inset
+    // shadow. A ring on a collapsed or hidden element is drawn nowhere, however its style reads.
+    const shown = box.width > 0 && box.height > 0 && cs.visibility !== "hidden" && cs.display !== "none";
     // A dense list row draws an inset ring (box-shadow inset) inside the row, over the row's own fill, so neighbours
     // never touch it (BOS-3781): read that ring and measure it against the row's fill. Chromium writes the value
     // "rgb(...) 0px 0px 0px 3px inset", so the inset word comes last.
@@ -166,20 +125,20 @@ function focusProbe() {
       const m = /rgba?\([^)]+\)/.exec(cs.boxShadow);
       const lengths = [...cs.boxShadow.matchAll(/(\d+(?:\.\d+)?)px/g)].map((x) => parseFloat(x[1]));
       const w = lengths.length >= 4 ? lengths[3] : 0;
-      if (m && w >= 2) return { colour: parse(m[0]), width: w, ratio: contrast(parse(m[0]), fill(el)) };
+      if (m && w >= 2) return { colour: parse(m[0]), width: w, ratio: contrast(parse(m[0]), fill(el)), drawn: shown };
     }
     const width = cs.outlineStyle === "none" ? 0 : parseFloat(cs.outlineWidth) || 0;
     const colour = parse(cs.outlineColor);
-    return { colour, width, ratio: contrast(colour, background(el, width)) };
+    return { colour, width, ratio: contrast(colour, background(el, width)), drawn: shown && width >= 2 };
   };
 }
 
 const RULE = `(${focusProbe.toString()})();`;
 
-type RingWindow = Window & { ringOf: (el: Element) => { colour: { r: number; g: number; b: number }; width: number; ratio: number } };
+type RingWindow = Window & { ringOf: (el: Element) => { colour: { r: number; g: number; b: number }; width: number; ratio: number; drawn: boolean } };
 
-const newPage = async (width: number, height: number) => {
-  const page = await browser!.newPage({ viewport: { width, height } });
+const newPage = async (browser: import("./site-browser.js").Browser, width: number, height: number) => {
+  const page = await browser.newPage({ viewport: { width, height } });
   await page.addInitScript({ content: RULE });
   return page;
 };
@@ -189,19 +148,15 @@ const visit = async (page: Page, route = "/") => {
 };
 
 // The header's own links are dark-page links; a main-section link or button is what a light page shows.
-describe("A focus ring you can see on light pages and dark ones (BOS-3781)", () => {
-  needsBrowser("has a browser to measure the pages", () => {
-    expect(browser, `rendering needs a browser: ${reason}`).not.toBeNull();
-  });
-
-  needsBrowser("on the home page and a guide page, at 1667 and 390 px, the ring is at least 3:1 on every link and button", async () => {
+describeInBrowsers("A focus ring you can see on light pages and dark ones (BOS-3781)", (browserTest) => {
+  browserTest("on the home page and a guide page, at 1667 and 390 px, the ring is at least 3:1 on every link and button", async (browser) => {
     const routes = ["/", "/guides/install-boss-man"];
     const sizes = [
       [1667, 1100],
       [390, 780],
     ];
     for (const width of sizes) {
-      const page = await newPage(width[0], width[1]);
+      const page = await newPage(browser, width[0], width[1]);
       try {
         for (const route of routes) {
           await visit(page, route);
@@ -218,10 +173,11 @@ describe("A focus ring you can see on light pages and dark ones (BOS-3781)", () 
             for (const el of els) {
               el.focus();
               const ring = win.ringOf(el);
-              if (ring.width < 2 || ring.ratio < 3) {
+              // Drawn as well as contrast: a ring below 2px, or on an element that draws no box, fails here.
+              if (!ring.drawn || ring.width < 2 || ring.ratio < 3) {
                 const chain = [];
                 for (let e = el; e; e = e.parentElement) chain.push(e.tagName + (typeof e.className === "string" && e.className ? "." + e.className.trim().split(/\s+/).join(".") : ""));
-                out.push(`${el.tagName}.${el.className} "${el.textContent?.trim().slice(0, 30)}" ${ring.ratio.toFixed(2)}:1 ring=${getComputedStyle(el).outlineColor} chain=${chain.slice(0, 6).join(" < ")}`);
+                out.push(`${el.tagName}.${el.className} "${el.textContent?.trim().slice(0, 30)}" ${ring.ratio.toFixed(2)}:1 drawn=${ring.drawn} ring=${getComputedStyle(el).outlineColor} chain=${chain.slice(0, 6).join(" < ")}`);
               }
             }
             return out;
@@ -236,8 +192,8 @@ describe("A focus ring you can see on light pages and dark ones (BOS-3781)", () 
 
   // The every-link sweep above skips the phone menu's links (no box while the panel is closed). Open it and measure
   // those links too: they sit on the dark panel under the header, so their rings must be amber there (Rex's point 3).
-  needsBrowser("at 390 px with the menu open, every menu link keeps a ring you can see on the dark panel", async () => {
-    const page = await newPage(390, 800);
+  browserTest("at 390 px with the menu open, every menu link keeps a ring you can see on the dark panel", async (browser) => {
+    const page = await newPage(browser, 390, 800);
     try {
       await visit(page, "/");
       await page.evaluate(() => (document.querySelector(".menu") as HTMLElement).click());
@@ -249,7 +205,7 @@ describe("A focus ring you can see on light pages and dark ones (BOS-3781)", () 
           if (box.width <= 0 || box.height <= 0) continue;
           el.focus();
           const ring = win.ringOf(el);
-          if (ring.width < 2 || ring.ratio < 3) out.push(`${el.tagName}.${el.className} "${el.textContent?.trim().slice(0, 20)}" ${ring.ratio.toFixed(2)}:1`);
+          if (!ring.drawn || ring.width < 2 || ring.ratio < 3) out.push(`${el.tagName}.${el.className} "${el.textContent?.trim().slice(0, 20)}" ${ring.ratio.toFixed(2)}:1 drawn=${ring.drawn}`);
         }
         return out;
       });
@@ -259,8 +215,8 @@ describe("A focus ring you can see on light pages and dark ones (BOS-3781)", () 
     }
   }, 60_000);
 
-  needsBrowser("the header keeps the amber ring, which is 9:1 on the dark bar", async () => {
-    const page = await newPage(1667, 1100);
+  browserTest("the header keeps the amber ring, which is 9:1 on the dark bar", async (browser) => {
+    const page = await newPage(browser, 1667, 1100);
     try {
       await visit(page, "/");
       const ring = await page.evaluate(() => {
@@ -269,6 +225,7 @@ describe("A focus ring you can see on light pages and dark ones (BOS-3781)", () 
         link.focus();
         return win.ringOf(link);
       });
+      expect(ring.drawn).toBe(true);
       expect(ring.width).toBeGreaterThanOrEqual(2);
       expect(ring.ratio).toBeGreaterThanOrEqual(3);
       // Amber, not ink: the bar is dark, and the walk found amber fine there.
@@ -283,8 +240,8 @@ describe("A focus ring you can see on light pages and dark ones (BOS-3781)", () 
   // --night bar), never ink: ink on --night is about 1:1. The skip link floats at the top of the page over the same
   // dark header bar, so it needs an amber ring there too (its own amber fill is beside the gap, not under the ring).
   // Both are read against the surface behind the ring, not the element's own fill.
-  needsBrowser("the Install button in the dark header and the skip link over the page each keep a ring you can see", async () => {
-    const page = await newPage(1667, 1100);
+  browserTest("the Install button in the dark header and the skip link over the page each keep a ring you can see", async (browser) => {
+    const page = await newPage(browser, 1667, 1100);
     try {
       await visit(page, "/");
       const rings = await page.evaluate(() => {
@@ -296,13 +253,16 @@ describe("A focus ring you can see on light pages and dark ones (BOS-3781)", () 
         skip.focus();
         const skipRing = win.ringOf(skip);
         return {
-          install: { ratio: installRing.ratio, colour: installRing.colour },
-          skip: { ratio: skipRing.ratio, colour: skipRing.colour },
+          install: { ratio: installRing.ratio, colour: installRing.colour, drawn: installRing.drawn },
+          skip: { ratio: skipRing.ratio, colour: skipRing.colour, drawn: skipRing.drawn },
         };
       });
       // Both are at least 3:1 against the surface the ring is drawn on.
       expect(rings.install.ratio, `install ${JSON.stringify(rings.install)}`).toBeGreaterThanOrEqual(3);
       expect(rings.skip.ratio, `skip ${JSON.stringify(rings.skip)}`).toBeGreaterThanOrEqual(3);
+      // Both rings are really drawn.
+      expect(rings.install.drawn, "install ring is drawn").toBe(true);
+      expect(rings.skip.drawn, "skip ring is drawn").toBe(true);
       // Both sit over the dark header bar, so both rings are amber (not ink).
       expect(rings.install.colour.r).toBeGreaterThan(200);
       expect(rings.install.colour.b).toBeLessThan(150);
@@ -314,9 +274,9 @@ describe("A focus ring you can see on light pages and dark ones (BOS-3781)", () 
   }, 60_000);
 });
 
-describe("The guide list stays inside the window and in reach (BOS-3781)", () => {
-  needsBrowser("a tall list scrolls in the window, stays a nav landmark, and its scroller can be reached and scrolled by keyboard", async () => {
-    const page = await newPage(1667, 1100);
+describeInBrowsers("The guide list stays inside the window and in reach (BOS-3781)", (browserTest) => {
+  browserTest("a tall list scrolls in the window, stays a nav landmark, and its scroller can be reached and scrolled by keyboard", async (browser) => {
+    const page = await newPage(browser, 1667, 1100);
     try {
       await visit(page, "/guides/");
       const nav = await page.evaluate(() => {
@@ -343,10 +303,15 @@ describe("The guide list stays inside the window and in reach (BOS-3781)", () =>
           innerOverflow: ics?.overflowY ?? "",
           innerScroll: inner?.scrollHeight ?? 0,
           innerClient: inner?.clientHeight ?? 0,
+          // Drawn: the scroller really has a box on screen, so Tab reaches something a user can see.
+          innerBox: inner ? { width: inner.getBoundingClientRect().width, height: inner.getBoundingClientRect().height } : null,
           viewport: window.innerHeight,
         };
       });
       expect(nav, "the guide list is on the page").not.toBeNull();
+      expect(nav!.innerBox, "the scroller draws a box").not.toBeNull();
+      expect(nav!.innerBox!.width).toBeGreaterThan(0);
+      expect(nav!.innerBox!.height).toBeGreaterThan(0);
       // The list scrolls inside itself: its links are taller than the box it is given, so the last of them is reached
       // by scrolling it, not by moving the whole page (the fault: it was 1795px tall beside an 1100px window).
       expect(nav!.innerScroll, `nav box ${JSON.stringify(nav)}`).toBeGreaterThan(nav!.innerClient);
@@ -354,17 +319,30 @@ describe("The guide list stays inside the window and in reach (BOS-3781)", () =>
       // The box it scrolls in fits a window: the inner element is capped at the window's height less its sticky offset.
       expect(nav!.innerMax, `max-height ${nav!.innerMax}`).not.toBe("none");
       // Inside the window: the last guide-list link is on screen after Tab reaches it (criterion: at 1667x1100 its
-      // box is inside the window). Tab from the page start into the nav and its links.
+      // box is inside the window). Reach it the way a keyboard user does: focus the scroller, then Tab through its
+      // links (a programmatic .focus() does not scroll a nested scroller in WebKit, but a real Tab does, and that is
+      // what the criterion is about). Stop when the last link is the active element, then measure its drawn box.
       await page.evaluate(() => (document.querySelector(".g-nav .g-scroll") as HTMLElement).focus());
+      const linkCount = await page.evaluate(() => (document.querySelector(".g-nav .g-scroll") as HTMLElement).querySelectorAll("a").length);
+      for (let i = 0; i < linkCount + 2; i++) {
+        const onLast = await page.evaluate(() => {
+          const a = document.activeElement as HTMLElement | null;
+          const links = [...(document.querySelector(".g-nav .g-scroll") as HTMLElement).querySelectorAll("a")];
+          return Boolean(a && links.length && a === links[links.length - 1]);
+        });
+        if (onLast) break;
+        await page.keyboard.press("Tab");
+      }
       const lastLinkSeen = await page.evaluate(() => {
         const inner = document.querySelector(".g-nav .g-scroll") as HTMLElement;
         const links = inner.querySelectorAll("a");
         const last = links[links.length - 1] as HTMLElement;
-        last.focus();
         const box = last.getBoundingClientRect();
-        return { top: box.top, bottom: box.bottom, height: box.height, viewport: window.innerHeight };
+        return { top: box.top, bottom: box.bottom, height: box.height, focused: document.activeElement === last, viewport: window.innerHeight };
       });
-      // Focusing the last link scrolls the list box to it: it must then be inside the window (not below the fold).
+      // Tabbing to the last link scrolls the list box to it: it must then be focused and inside the window (not below
+      // the fold).
+      expect(lastLinkSeen.focused, "Tab reached the last guide link").toBe(true);
       expect(lastLinkSeen.top).toBeGreaterThanOrEqual(0);
       expect(lastLinkSeen.bottom, `last link box ${JSON.stringify(lastLinkSeen)}`).toBeLessThanOrEqual(lastLinkSeen.viewport + 1);
       // Stays a navigation landmark (Rex, round 3): role="region" had replaced it, so screen-reader users lost the
@@ -381,8 +359,8 @@ describe("The guide list stays inside the window and in reach (BOS-3781)", () =>
     }
   }, 60_000);
 
-  needsBrowser("at 390 px the 'All guides' summary is the only Tab stop before the first guide link", async () => {
-    const page = await newPage(390, 800);
+  browserTest("at 390 px the 'All guides' summary is the only Tab stop before the first guide link", async (browser) => {
+    const page = await newPage(browser, 390, 800);
     try {
       await visit(page, "/guides/");
       // On a phone the list folds behind "All guides" (menu.js removes `open`). While closed, the list must add exactly
@@ -436,9 +414,9 @@ describe("The guide list stays inside the window and in reach (BOS-3781)", () =>
   }, 60_000);
 });
 
-describe("The phone menu reads in order and closes when focus leaves it (BOS-3781)", () => {
-  needsBrowser("Enter on Menu then Tab lands on the first link; Tab through the links reaches the page and closes the menu", async () => {
-    const page = await newPage(390, 800);
+describeInBrowsers("The phone menu reads in order and closes when focus leaves it (BOS-3781)", (browserTest) => {
+  browserTest("Enter on Menu then Tab lands on the first link; Tab through the links reaches the page and closes the menu", async (browser) => {
+    const page = await newPage(browser, 390, 800);
     try {
       await visit(page, "/");
       const toButton = await page.evaluate(() => {
@@ -482,8 +460,8 @@ describe("The phone menu reads in order and closes when focus leaves it (BOS-378
     }
   }, 60_000);
 
-  needsBrowser("Escape closes the menu and returns focus to the button", async () => {
-    const page = await newPage(390, 800);
+  browserTest("Escape closes the menu and returns focus to the button", async (browser) => {
+    const page = await newPage(browser, 390, 800);
     try {
       await visit(page, "/");
       await page.evaluate(() => (document.querySelector(".menu") as HTMLElement).focus());
@@ -501,8 +479,8 @@ describe("The phone menu reads in order and closes when focus leaves it (BOS-378
     }
   }, 60_000);
 
-  needsBrowser("moving focus out of the open menu closes it", async () => {
-    const page = await newPage(390, 800);
+  browserTest("moving focus out of the open menu closes it", async (browser) => {
+    const page = await newPage(browser, 390, 800);
     try {
       await visit(page, "/");
       await page.evaluate(() => (document.querySelector(".menu") as HTMLElement).focus());

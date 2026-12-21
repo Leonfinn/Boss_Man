@@ -17,6 +17,7 @@ import type { checkDispatcher } from "../services/check-dispatcher.js";
 import type { mainCiService } from "../services/main-ci.js";
 import { MEMORY_MB_MAX, MEMORY_MB_MIN, THREADS_MAX, type CheckWorkersService } from "../services/check-workers.js";
 import { dataHealthService, type BackupsReport, type DockerDf } from "../services/data-health.js";
+import type { GithubWriteLimiter } from "../services/github-write-limiter.js";
 import { checkMachineStats } from "../services/check-machine-stats.js";
 import { checkLineStats } from "../services/check-line-stats.js";
 import { runnerImageCommit } from "../services/runner-image.js";
@@ -52,9 +53,13 @@ export function settingsLimitsRoutes(
     dockerDf?: () => Promise<DockerDf | null>;
     /** BOS-4053: database backup folder sizes as the host last reported them, for the server health breakdown and alert. */
     backupsReport?: () => Promise<BackupsReport | null>;
+    /** BOS-4241: the server's hourly GitHub write limiter, for the Health panel's 24-hour counts. */
+    githubWrites?: GithubWriteLimiter;
+    /** Clock override for tests (used by data-health, e.g. active GitHub rate-limit waits). */
+    now?: () => Date;
   },
 ) {
-  const { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers, dockerDf, backupsReport } = deps;
+  const { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers, dockerDf, backupsReport, githubWrites, now } = deps;
 
   /** What each risk tier means, in the server's own words, for the help next to every risk picker (R61). */
   // With ?companyId the reviewer and sign-off come from that company's review policy.
@@ -117,7 +122,7 @@ export function settingsLimitsRoutes(
       // BOS-4032 (infra review): the same per-company list the reconciler sends, to a launcher that shares the host (it reports a
       // budget); an older launcher gets the two numbers only. Runners are compared with their own share, by the reconciler's rule.
       const before = await launch.checks();
-      const companyNeeds = before && before.budget !== undefined ? await readCompanyNeeds(db, scheduler.limits, (await checkWorkers?.list()) ?? []) : undefined;
+      const companyNeeds = before && before.budget !== undefined ? await readCompanyNeeds(db, scheduler.limits) : undefined;
       await launch.setChecks(await checkQueueSvc.slots(), await readRunnerAgents(db, scheduler.limits), companyNeeds);
       const lc = await launch.checks();
       if (lc?.runners.some((r) => runnerOff(r, lc))) {
@@ -153,7 +158,7 @@ export function settingsLimitsRoutes(
           // A lower limit always carries a reason (BOS-1152), also while the launcher has not yet been sent the setting.
           reason: limitReason(slots, lc),
           // BOS-1498: what a runner is given and why, in one line.
-          memoryLine: memoryLine(lc, undefined, await checksRunHere(db, (await checkWorkers?.list()) ?? [])),
+          memoryLine: memoryLine(lc, undefined, await checksRunHere(db)),
           runnerCount: lc.runners.length,
           // BOS-4032: true when the launcher sizes all runners together against the machine (it reports a budget); the panel then
           // shows each company's size, not one runner's limit, and drops the old "not a share of it" warning.
@@ -293,8 +298,8 @@ export function settingsLimitsRoutes(
     w.disconnect(id, WORKER_OFF_CLOSE, "worker removed");
     return { ok: true };
   });
-  // BOS-2380: server health for the server health box, read on demand. BOS-2919: with Docker's disk use.
-  const dataHealth = dataHealthService(db, { dockerDf, backupsReport });
+  // BOS-2380: server health for the server health box, read on demand. BOS-2919: with Docker's disk use. BOS-4053: with database backup sizes. BOS-4241: with GitHub write counts.
+  const dataHealth = dataHealthService(db, { dockerDf, backupsReport, githubWrites, now });
   owner.get("/api/data-health", async () => dataHealth.read());
   // BOS-2373: each machine's last 7 days of checks (read-only; its own block).
   owner.get("/api/settings/check-workers/stats", async (req) => checkMachineStats(db, new Date(), z.object({ companyId: Uuid.optional() }).parse(req.query).companyId));

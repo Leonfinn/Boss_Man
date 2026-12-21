@@ -23,7 +23,7 @@ import path from "node:path";
 
 const SOURCE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const TEST = /\.(test|spec)\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
-const IMPORT = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*|^\s*import\s+)["'](\.{1,2}\/[^"']*)["']/gm;
+export const IMPORT = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*|^\s*import\s+)["'](\.{1,2}\/[^"']*)["']/gm;
 
 function walk(dir, out) {
   let names;
@@ -47,7 +47,7 @@ function walk(dir, out) {
 }
 
 const EXTS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
-function resolve(from, spec, known) {
+export function resolve(from, spec, known) {
   const base = path.resolve(path.dirname(from), spec);
   const stem = base.replace(/\.(js|jsx|mjs|cjs)$/, "");
   const tries = [base, ...EXTS.map((e) => stem + e), ...EXTS.map((e) => path.join(base, "index" + e))];

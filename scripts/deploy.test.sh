@@ -119,6 +119,7 @@ grep -q "compose logs --no-color --tail 20 server" "$FAKE_LOG" || { echo "FAIL: 
 # BOS-867: the restore help follows Guide 10: test the backup, keep a copy, stop at the first error.
 grep -q "scripts/restore-test.sh" "$t/unhealthy.out" || { echo "FAIL: rollback help doesn't ask to test the backup"; exit 1; }
 grep -q "before-restore-" "$t/unhealthy.out" || { echo "FAIL: rollback help doesn't keep a copy of the current data"; exit 1; }
+grep -q "umask 077.*before-restore-" "$t/unhealthy.out" || { echo "FAIL: rollback help doesn't keep before-restore copy owner-only (umask 077)"; exit 1; }
 grep -q "ON_ERROR_STOP=1" "$t/unhealthy.out" || { echo "FAIL: restore load doesn't stop at the first error"; exit 1; }
 grep -q "To go back to the old code (does not touch the database)" "$t/unhealthy.out" || { echo "FAIL: the old-code rollback line changed"; exit 1; }
 # BOS-874: Guide 10's last two steps: check the restore worked, and how to undo it.
