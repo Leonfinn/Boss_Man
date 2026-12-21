@@ -1,7 +1,7 @@
 // R38 against a real local "remote" repo: worktree per ticket, pinned base, patch save and
 // restore, serialised creation, and credentials that never touch disk.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -410,6 +410,46 @@ describe("git workspaces (R38)", () => {
     expect(merged.staleBase).toBeUndefined();
   });
 
+  it("excludes main's CLAUDE.md and check-script changes after main is merged into a server-only branch, and flags staleBase when origin cannot be fetched (BOS-4229)", async () => {
+    const r = remote();
+    mkdirSync(path.join(r.dir, "scripts"), { recursive: true });
+    mkdirSync(path.join(r.dir, "apps", "server", "src"), { recursive: true });
+    writeFileSync(path.join(r.dir, "CLAUDE.md"), "# rules v1\n");
+    writeFileSync(path.join(r.dir, "scripts", "check-all.sh"), "#!/bin/sh\necho v1\n");
+    writeFileSync(path.join(r.dir, "scripts", "check-threads.mjs"), "export const v = 1;\n");
+    writeFileSync(path.join(r.dir, "apps", "server", "src", "funding.ts"), "export const f = 1;\n");
+    git(r.dir, "add", ".");
+    git(r.dir, "commit", "-qm", "Seed protected and server files");
+
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    await ws.ensure(spec);
+
+    // Main changes CLAUDE.md, scripts/check-all.sh and scripts/check-threads.mjs.
+    writeFileSync(path.join(r.dir, "CLAUDE.md"), "# rules v2\n");
+    writeFileSync(path.join(r.dir, "scripts", "check-all.sh"), "#!/bin/sh\necho v2\n");
+    writeFileSync(path.join(r.dir, "scripts", "check-threads.mjs"), "export const v = 2;\n");
+    git(r.dir, "commit", "-qam", "Main updates protected files");
+
+    // Ticket branch merges main and changes only a server file.
+    git(ws.ticketDir(ids.a), "fetch", "-q", "origin");
+    git(ws.ticketDir(ids.a), "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", "--no-edit", "origin/main");
+    writeFileSync(path.join(ws.ticketDir(ids.a), "apps", "server", "src", "funding.ts"), "export const f = 2;\n");
+    git(ws.ticketDir(ids.a), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "Server-only change");
+
+    // Against current main's merge-base: only the server file, zero owner-approved files, no staleBase.
+    const fresh = await ws.diff(spec, undefined, "main");
+    expect(fresh.staleBase).toBeUndefined();
+    expect(fresh.files.map((f) => f.path)).toEqual(["apps/server/src/funding.ts"]);
+    expect(ownerApprovedFiles(fresh.files.map((f) => f.path))).toEqual([]);
+
+    // When origin/<baseRef> cannot be fetched, the fallback to recorded start includes main's protected files
+    // and carries staleBase so merge-attempt.ts refuses to act on it.
+    const stale = await ws.diff(spec, undefined, "no-such-branch");
+    expect(stale.staleBase).toMatch(/^reading origin\/no-such-branch failed/);
+    expect(ownerApprovedFiles(stale.files.map((f) => f.path))).toEqual(["CLAUDE.md", "scripts/check-all.sh", "scripts/check-threads.mjs"]);
+  });
+
   it("reports the tree of the head it read, even when a commit lands mid-diff", async () => {
     const r = remote();
     const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
@@ -591,22 +631,23 @@ describe("kept scratch per ticket (BOS-592)", () => {
     expect(existsSync(mine)).toBe(false);
   });
 
-  // BOS-4051: a live ticket's scratch over the ceiling is reported, never deleted: its proofs live there.
-  it("keeps a live ticket's over-ceiling scratch and reports its size, so the agent can be warned", async () => {
+  // BOS-4051: a live ticket's scratch over the 5 GiB ceiling is reported, never deleted: its proofs live there.
+  it("keeps a live ticket's 6 GiB scratch (a sparse file) and reports its size, so the agent can be warned", async () => {
     const r = remote();
     const root = mkdtempSync(path.join(tmpdir(), "bm-ws-root-"));
     const ws = new Workspaces(root);
     await ws.ensure({ projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" });
     const dir = ws.scratchDir(ids.a);
     mkdirSync(dir, { recursive: true });
-    // A 6 MiB file that really holds data (a sparse file would count as nothing where blocks are reported: diskUsage counts
-    // allocated blocks, and falls back to the file's size where the filesystem reports 0 blocks for real data, as tmpfs does).
-    writeFileSync(path.join(dir, "soak.bin"), Buffer.alloc(6 * 1024 ** 2, 7));
+    // A 6 GiB sparse file: its size is over the 5 GiB ceiling even though it takes almost no blocks on disk.
+    const big = path.join(dir, "soak.bin");
+    writeFileSync(big, "");
+    truncateSync(big, 6 * 1024 ** 3);
     const report = await ws.housekeeping();
     expect(report.removed).toEqual([]);
-    expect(existsSync(path.join(dir, "soak.bin"))).toBe(true);
+    expect(existsSync(big)).toBe(true);
     expect(report.scratch).toEqual([{ ticketId: ids.a, bytes: expect.any(Number) }]);
-    expect(report.scratch![0]!.bytes).toBeGreaterThanOrEqual(6 * 1024 ** 2);
+    expect(report.scratch![0]!.bytes).toBeGreaterThanOrEqual(6 * 1024 ** 3);
   });
 
   it("moves a ticket's own /tmp leftovers into its scratch, once, without following links or overwriting a kept file", () => {
