@@ -10,7 +10,7 @@ import { record } from "./activity.js";
 import { byLoad, securityReviewers } from "./review-policy.js";
 import { SKILL_ADD, SKILL_CONDITIONS, SKILL_OVERRIDE, SKILL_REJECT } from "./decisions.js";
 import { hashFiles, scriptFilesOf, sha256, skillChangeEntry, skillDelta, skillSide, unreadableFile } from "./skill-files.js";
-import { LIMITS, normalise, parseSkillMd, skillName, skillNameOf, SkillError, type SkillFile, type skillsService } from "./skills.js";
+import { LIMITS, normalise, parseSkillMd, requireInstructions, skillName, skillNameOf, SkillError, type SkillFile, type skillsService } from "./skills.js";
 
 type SkillsSvc = ReturnType<typeof skillsService>;
 type Proposal = typeof skillProposals.$inferSelect;
@@ -308,6 +308,8 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
           sourceUrl = input.url;
         }
       }
+      // BOS-3613: a skill with no instructions would do nothing when loaded; refuse it before anyone reviews it.
+      requireInstructions(files);
       const bad = unreadableFile(files);
       if (bad) throw new SkillError(400, `${bad} isn't a readable text file (it has binary data or isn't UTF-8). Nobody could review it, so a skill with such a file is refused.`);
       if (!name || (input.source !== "link" && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name))) throw new SkillError(400, "A skill needs a name: lower-case letters, digits and hyphens.");
@@ -408,6 +410,95 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
     },
 
     /**
+     * BOS-3613: routes a skill fetched from a source pointer during company import through security review and the
+     * owner's decision; nothing is written to `skills` or given to agents until the owner approves. Imported agents
+     * start paused, so a paused Security Reviewer (or CEO when there is no Security Reviewer) is assigned its review
+     * ticket and will review it once unpaused; if the company has no reviewer/CEO or no project, the owner decides
+     * directly with the unreviewed checklist and Reject recommended.
+     */
+    async proposeImported(input: { companyId: string; name: string; sourceUrl: string; pinnedRef: string; files: SkillFile[]; agentIds: string[]; why: string }) {
+      const files = normalise(input.files, { skipSizeLimits: true }).files;
+      requireInstructions(files, `${input.name}/SKILL.md`);
+      const bad = unreadableFile(files);
+      if (bad) throw new SkillError(400, `${bad} isn't a readable text file (it has binary data or isn't UTF-8). Nobody could review it, so a skill with such a file is refused.`);
+      const name = skillName(input.name);
+      const { fileHashes, bundleHash } = hashFiles(files);
+      const totalBytes = files.reduce((n, f) => n + Buffer.from(f.content, "base64").length, 0);
+      const broken: string[] = [];
+      if (files.length > LIMITS.files) broken.push(`it has ${files.length} files, and a skill can have at most ${LIMITS.files}`);
+      if (totalBytes > LIMITS.bytes) broken.push(`it is ${totalBytes} bytes in all, and the library holds at most ${LIMITS.bytes / 1024 / 1024} MB for one skill`);
+      if (totalBytes > MAX_TOTAL_BYTES) broken.push(`a new skill is over ${MAX_TOTAL_BYTES / 1_000_000} MB in all (${totalBytes} bytes), too big for a reviewer to read in full`);
+      if (broken.length) throw new SkillError(400, `This skill can't be proposed: ${broken.join("; and ")}.`);
+      const scripts = scriptFilesOf(files);
+      const hasScripts = scripts.length > 0;
+      const agentIds = [...new Set(input.agentIds)];
+
+      const projectId = await reviewProject(input.companyId);
+      let reviewBy: Proposal["reviewBy"] = "owner";
+      let reviewer: { id: string; name: string } | null = null;
+      if (projectId) {
+        const secPool = await securityReviewers(db, input.companyId);
+        if (secPool.length) {
+          reviewer = (await byLoad(db, secPool))[0] ?? null;
+          if (reviewer) reviewBy = "reviewer";
+        } else {
+          const [ceo] = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, input.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+          if (ceo) {
+            reviewer = ceo;
+            reviewBy = "ceo";
+          }
+        }
+      }
+
+      const [row] = await db
+        .insert(skillProposals)
+        .values({
+          companyId: input.companyId,
+          name,
+          source: "link",
+          sourceUrl: input.sourceUrl,
+          pinnedRef: input.pinnedRef,
+          files,
+          fileHashes,
+          bundleHash,
+          why: input.why,
+          proposedAgentIds: agentIds,
+          proposedByAgentId: null,
+          replacesSkillId: null,
+          replacesBundleHash: null,
+          hasScripts,
+          scriptFiles: scripts,
+          reviewRequired: true,
+          reviewBy,
+        })
+        .returning();
+      let p: Proposal = row!;
+      await record(db, {
+        companyId: input.companyId,
+        kind: "skill.proposed",
+        agentId: null,
+        summary: `Proposed adding the skill ${name} from company import pointer (${input.sourceUrl} at ${input.pinnedRef.slice(0, 7)}, ${files.length} file${files.length === 1 ? "" : "s"}). ${reviewBy === "owner" ? "No reviewer or project is ready in this company yet: the owner decides with the checklist." : reviewBy === "ceo" ? "No Security Reviewer: the CEO reviews it, then the owner decides." : "Security review required: every skill is reviewed."}${scripts.length ? ` The skill contains a script (${scripts.slice(0, 3).join(", ")}${scripts.length > 3 ? ", …" : ""}).` : ""}`,
+      });
+      if (reviewBy === "owner") {
+        try {
+          return await this.toOwner(p);
+        } catch (e) {
+          await db.delete(skillProposals).where(eq(skillProposals.id, p.id));
+          throw e;
+        }
+      }
+      try {
+        const t = await deps.createTicket(projectId!, { title: reviewTitle(p), body: reviewBody(p, null), assigneeAgentId: reviewer!.id, state: "ready", risk: "high", planFirst: false, noCode: true, createdByAgentId: null });
+        p = (await db.update(skillProposals).set({ status: "in_review", reviewTicketId: t.id, updatedAt: new Date() }).where(eq(skillProposals.id, p.id)).returning())[0]!;
+        await record(db, { companyId: input.companyId, ticketId: t.id, agentId: null, kind: "skill.review_requested", summary: `Security review of ${name} sent to ${reviewer!.name}${reviewBy === "ceo" ? " (the CEO: the company has no Security Reviewer)" : ""}.` });
+      } catch (e) {
+        await db.delete(skillProposals).where(eq(skillProposals.id, p.id));
+        throw e;
+      }
+      return p;
+    },
+
+    /**
      * The Security Reviewer's verdict, on its own review ticket only. The findings are checked
      * against the stored files; the verdict counts only for the exact bundle that was reviewed.
      */
@@ -470,11 +561,11 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
       // Who gave the verdict is part of what the owner weighs: the CEO is not independent of the company's own work.
       const reviewer = p.reviewBy === "ceo" ? "the CEO" : "the Security Reviewer";
       const review = unreviewed
-        ? `NOT REVIEWED. Nobody has reviewed this skill: the CEO wrote it and the company has no Security Reviewer. Check it yourself against this list: ${SKILL_REVIEW_CHECKLIST.map((l, i) => `${i + 1}. ${l}`).join(" ")}`
+        ? `NOT REVIEWED. Nobody has reviewed this skill: ${p.proposedByAgentId ? "the CEO wrote it and the company has no Security Reviewer" : "it was fetched from a source pointer during company import and no reviewer or project was ready to review it"}. Check it yourself against this list: ${SKILL_REVIEW_CHECKLIST.map((l, i) => `${i + 1}. ${l}`).join(" ")}`
         : p.verdict
           ? `${p.reviewBy === "ceo" ? "Review by the CEO, not an independent Security Reviewer (the company has none)" : "Security review"}: ${VERDICT_WORDS[p.verdict]}. ${p.verdictSummary ?? ""}${p.conditions?.length ? ` Conditions: ${p.conditions.join("; ")}.` : ""}${p.findings?.length ? ` ${p.findings.length} finding(s); open the card for each file and line.` : ""}`
           : "Security review pending.";
-      const who = p.source === "retro" ? "The workflow retro" : "The CEO";
+      const who = p.source === "retro" ? "The workflow retro" : p.proposedByAgentId ? "The CEO" : p.replacesSkillId ? "An update check" : "A company import";
       // An update says how much of it was reviewed and how much is what you already have (BOS-3827).
       const base = await baselineOf(p);
       const change = base ? skillDelta(p.files, p.fileHashes, base) : null;
@@ -515,7 +606,7 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
           again = normalise([{ path: "SKILL.md", content: bytes.toString("base64") }]).files;
         } else if (p.pinnedRef) {
           if (!/^[0-9a-f]{40}$/.test(p.pinnedRef)) return { ok: false, reason: "the pinned version isn't an exact commit" };
-          const gh = await skillsSvc.readGitHub(p.sourceUrl!, p.pinnedRef, { companyId: p.companyId });
+          const gh = await skillsSvc.readGitHub(p.sourceUrl!, p.pinnedRef, { companyId: p.companyId }, undefined, { exactDir: true });
           const f = gh?.found.find((x) => x.url === p.sourceUrl);
           again = f ? normalise(f.files).files : null;
         } else {
@@ -593,7 +684,7 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
         else {
           // An update overwrites the library copy: keep its old bytes for the log below (BOS-181).
           const [old] = p.replacesSkillId ? await db.select().from(skills).where(and(eq(skills.id, p.replacesSkillId), eq(skills.companyId, companyId))) : [];
-          const saved = await skillsSvc.save(companyId, { files: p.files, source: p.source === "link" ? "link" : p.source === "retro" ? "retro" : "written", sourceUrl: p.sourceUrl, sourceRef: p.pinnedRef, name: p.name, replaceId: p.replacesSkillId });
+          const saved = await skillsSvc.save(companyId, { files: p.files, source: p.source === "link" ? "link" : p.source === "retro" ? "retro" : "written", sourceUrl: p.sourceUrl, sourceRef: p.pinnedRef, name: p.name, replaceId: p.replacesSkillId, emptyOk: true });
           skill = saved;
           if (old) {
             const entry = skillChangeEntry(old.id, skillSide(old), skillSide(saved), (from, to, was) => `${by} approved an update to the skill ${saved.name}${was} from ${from} to ${to}`, " Through the add-a-skill review; full text in detail.");
