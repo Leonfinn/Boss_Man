@@ -59,6 +59,9 @@ hostbinds="$(echo "$cfg" | jq -r '.services[].volumes[]? | select(.type == "bind
 [ "$hostbinds" = "/var/run/docker.sock" ] && ok "the only host path is the Docker socket" || bad "host paths bound: $hostbinds"
 sock="$(BOSSMAN_DOCKER_SOCK=/run/user/1000/docker.sock docker compose --env-file "$T/images.env" -f docker-compose.images.yml config --format json | jq -r '.services.updater.volumes[] | select(.target == "/var/run/docker.sock") | .source')"
 [ "$sock" = "/run/user/1000/docker.sock" ] && ok "BOSSMAN_DOCKER_SOCK picks the socket" || bad "socket setting: $sock"
+# BOS-4492: a removal by the install label must reach every container compose makes, the backup and setup ones too.
+unlab="$(echo "$cfg" | jq -r '.services | to_entries[] | select((.value.labels["com.bossman.install"] // "") == "") | .key' | tr '\n' ' ')"
+[ -z "$unlab" ] && ok "every compose service carries the install label" || bad "compose services without the install label: $unlab"
 echo "$cfg" | jq -e '.services.setup.network_mode == "none" and (.services.setup.cap_add == ["CHOWN"])' >/dev/null && ok "setup has no network and one capability" || bad "setup is not locked down"
 echo "$cfg" | jq -e '[.services.setup.volumes[] | select(.target == "/updater-key")] | length == 1' >/dev/null && ok "setup makes the updater's key" || bad "setup does not mount the updater key volume"
 echo "$cfg" | jq -e '.services.updater.cap_add == ["SETGID","SETUID"] or .services.updater.cap_add == ["SETUID","SETGID"]' >/dev/null && ok "the updater keeps only SETUID and SETGID" || bad "updater capabilities"
@@ -124,6 +127,10 @@ for guide in docs/35-install-from-images.md apps/site/src/guides/_shared/install
   if grep -qF -- '--filter label=com.bossman.install ' "$guide" || grep -qE -- '--filter label=com\.bossman\.install([^=]|$)' "$guide"; then bad "$guide uses a label-exists filter (label=com.bossman.install with no value), which matches every labelled container"; else ok "$guide never uses a label-without-value install filter"; fi
   # BOS-2851: the "remove from a host that runs only this install" caveat is gone; another install on the host is untouched.
   if grep -qF 'runs only this install' "$guide" || grep -qF 'runs just this install' "$guide"; then bad "$guide still says to remove only from a host that runs only this install"; else ok "$guide drops the 'runs only this install' caveat"; fi
+done
+# BOS-4492: the install guide also removes containers and networks by Compose's own project label (the website's guide follows in BOS-4491's wake).
+for c in 'docker ps -aq --filter label=com.docker.compose.project=boss-man | xargs -r docker rm -f' 'docker network ls -q --filter label=com.docker.compose.project=boss-man | xargs -r docker network rm' 'docker network ls -q --filter label=com.docker.compose.project=boss-man'; do
+  grep -qF -- "$c" docs/35-install-from-images.md && ok "docs/35 has the removal command: $c" || bad "docs/35 lacks the removal command: $c"
 done
 echo "$cfg" | jq -r '.services.updater.environment.UPDATER_LAUNCHER_ENV' | grep -q '^BOSSMAN_INSTALL_LABEL=com.bossman.install=' && ok "the launcher gets the install label to stamp on runners, guards and the pack volume" || bad "UPDATER_LAUNCHER_ENV lacks BOSSMAN_INSTALL_LABEL"
 # BOS-2788: docker-compose.images.yml is not a default Compose file name, so every guide step that runs compose with images.env must
@@ -269,6 +276,8 @@ guide_removal() {
     docker ps -aq --filter "label=com.bossman.install=$P" | xargs -r docker rm -f
     docker ps -aq --filter "label=com.bossman.install=$P" --filter label=boss-man.launcher=1 | xargs -r docker rm -f
     docker ps -aq --filter "label=com.bossman.install=$P" --filter label=boss-man.netguard=1 | xargs -r docker rm -f
+    # BOS-4492: the guide's second container command, by Compose's own project label (catches a backup container made before it had the install label).
+    docker ps -aq --filter "label=com.docker.compose.project=$P" | xargs -r docker rm -f
     # The guide's handling of older unlabelled runners and guards: list them by inspecting each one's install label, then the operator
     # removes the ones that are this install's. Here every unlabelled one on the host is this install's (the guard above refused to start
     # otherwise, unless INSTALL_ALLOW_SHARED_HOST was set), so the test removes the unlabelled ones it listed.
@@ -281,6 +290,8 @@ guide_removal() {
     docker volume ls -q --filter name=boss-man-claude-pack | xargs -r docker volume rm
     # Compose left config and data behind in CI (nothing mounted them); the guide's last removal takes what is named for the project.
     docker volume ls -q --filter "name=^${P}_" | xargs -r docker volume rm
+    # BOS-4492: the guide's network command, for when down could not read the compose files.
+    docker network ls -q --filter "label=com.docker.compose.project=$P" | xargs -r docker network rm
   } >> "$T/removal.log" 2>&1
 }
 # Remove the second install by its label, then its compose project and volumes (the same order as the guide, scoped to one install).
@@ -325,8 +336,12 @@ cleanup() {
   # The second install (BOS-2804) is counted by its own label too.
   left_c="$(docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P"; docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P2"; docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P3"; docker ps -a --format '{{.Names}}' --filter label=boss-man.launcher=1 --filter "label=com.bossman.install=$P"; unlabelled_ids boss-man.launcher=1; docker ps -a --format '{{.Names}}' --filter label=boss-man.netguard=1 --filter "label=com.bossman.install=$P"; unlabelled_ids boss-man.netguard=1)"
   left_v="$(docker volume ls -q --filter "name=${P}_"; docker volume ls -q --filter "label=com.bossman.install=$P2"; docker volume ls -q --filter "name=^${P3}_"; docker volume ls -q --filter "label=com.bossman.install=$P"; docker volume ls -q --filter name=boss-man-claude-pack)"
-  if [ -n "$left_c$left_v" ]; then
-    bad "removal left behind (containers: ${left_c//$'\n'/ }; volumes: ${left_v//$'\n'/ })"
+  # BOS-4492: the project's networks too, and any container Compose started for the project that carries no install label.
+  left_n="$(docker network ls -q --filter "label=com.docker.compose.project=$P")"
+  left_pc="$(docker ps -a --format '{{.Names}}' --filter "label=com.docker.compose.project=$P")"
+  [ -z "$left_pc" ] || left_c="$left_c $left_pc"
+  if [ -n "$left_c$left_v$left_n" ]; then
+    bad "removal left behind (containers: ${left_c//$'\n'/ }; volumes: ${left_v//$'\n'/ }; networks: ${left_n//$'\n'/ })"
     # Say why: the output of down, every container left on the host with its labels, and who still mounts each leftover volume.
     echo "--- down -v said: $(tail -n 12 "$T/down.log" 2>&1 | tr '\n' ';' | cut -c1-600)"
     echo "--- containers left: $(docker ps -a --format '{{.Names}} {{.Status}} {{.Label "com.bossman.install"}}' | tr '\n' ';' | cut -c1-600)"

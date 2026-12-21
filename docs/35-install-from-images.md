@@ -434,6 +434,12 @@ The order matters. The updater made the server and the launcher, and the launche
    docker ps -aq --filter label=com.bossman.install=boss-man | xargs -r docker rm -f
    ```
 
+   The database's daily backup container carries the install label only since BOS-4492. One made by an older compose file has no label, and while it exists Docker will not remove the `backups` and `db-secret` volumes. This second command catches it, by the project label Compose puts on every container it starts (it finds only this project's, so another install is left alone):
+
+   ```
+   docker ps -aq --filter label=com.docker.compose.project=boss-man | xargs -r docker rm -f
+   ```
+
 2. Remove this install's launcher runners, then its network guards, found by the install label:
 
    ```
@@ -462,6 +468,12 @@ The order matters. The updater made the server and the launcher, and the launche
    docker compose -f docker-compose.images.yml --env-file images.env down -v --remove-orphans
    ```
 
+   Compose removes its four private networks (`launcher`, `updater`, `egress` and `front`) and its default one with it, but only when this command can read the compose file and `images.env` of the install. If it could not (the files were deleted first, or you used another project name), remove the project's networks by the project label Compose put on them. A command that finds nothing prints nothing:
+
+   ```
+   docker network ls -q --filter label=com.docker.compose.project=boss-man | xargs -r docker network rm
+   ```
+
 4. Remove the Claude pack volume. A launcher from a release that includes the install label puts it on this volume. An older install made it with no label, under the name `boss-man-claude-pack`, so the second command catches that one:
 
    ```
@@ -478,17 +490,25 @@ The order matters. The updater made the server and the launcher, and the launche
    docker volume ls -q --filter name=^boss-man_ | xargs -r docker volume rm
    ```
 
-5. Check nothing is left. Both commands only list, and both must print nothing:
+5. Check nothing is left. The commands only list, and every one must print nothing:
 
    ```
    docker ps -a --format '{{.Names}}' --filter label=com.bossman.install=boss-man
    ```
 
    ```
+   docker ps -a --format '{{.Names}}' --filter label=com.docker.compose.project=boss-man
+   ```
+
+   ```
    docker volume ls -q --filter name=boss-man
    ```
 
-If either command prints a name, something is still holding it: run `docker ps -a` and remove that container with `docker rm -f <name>`, then repeat steps 3 to 5. Not yet confirmed on a real host after this change; the release install test runs these same steps after each real install (scripts/install-images.test.sh).
+   ```
+   docker network ls -q --filter label=com.docker.compose.project=boss-man
+   ```
+
+If any command prints a name, something is still holding it: run `docker ps -a` and remove that container with `docker rm -f <name>`, then repeat steps 3 to 5. Not yet confirmed on a real host after this change; the release install test runs these same steps after each real install (scripts/install-images.test.sh).
 
 ## What the install changes on your machine
 

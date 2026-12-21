@@ -32,6 +32,9 @@ services:
     profiles: ["setup"]
     restart: "no"
     command: ["node", "dist/setup.js"]
+    # BOS-4492: every container of this install carries the install label, so removing the install by label leaves none behind.
+    labels:
+      com.bossman.install: ${COMPOSE_PROJECT_NAME:-boss-man}
     # Only so the "Setup is done" message can name the real volumes and the image that copies them (BOS-2846).
     environment:
       BOSSMAN_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-boss-man}
@@ -90,6 +93,9 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    # BOS-4492: without the install label this container survived a removal by label and kept the backups and db-secret volumes in use.
+    labels:
+      com.bossman.install: ${COMPOSE_PROJECT_NAME:-boss-man}
     environment:
       PGHOST: db
       PGUSER: bossman
