@@ -1,0 +1,1 @@
+ALTER TABLE "projects" ADD COLUMN "github_writes_per_hour" integer;

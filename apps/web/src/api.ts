@@ -11,6 +11,10 @@ export class ApiError extends Error {
     message: string,
     /** Which field a save conflict is about (BOS-905): title, body or acceptanceCriteria. */
     readonly field?: string,
+    /** True when the server sent its own sentence (a `message`), not only a code. */
+    readonly sentByServer = false,
+    /** The server's short code, when it sent one. */
+    readonly code?: string,
   ) {
     super(message);
   }
@@ -23,6 +27,7 @@ const PLAIN_ERROR_CODES: Record<string, string> = {
   unknown_reference: "Something this refers to has been removed. Reload and try again.",
   constraint_violated: "That change clashes with existing data, so it wasn't saved.",
   internal_error: "Something went wrong on the server. Try again; if it keeps happening, tell the CEO.",
+  already_set_up: "This Boss Man already has an owner account. Sign in instead.",
 };
 
 /** What a failed request means in plain words, for when the server sent no message of its own. */
@@ -32,6 +37,10 @@ export function plainStatus(status: number, error?: unknown): string {
   if (status === 401) return "You have been signed out. Sign in again, then repeat that.";
   const plain = typeof error === "string" && Object.hasOwn(PLAIN_ERROR_CODES, error) ? PLAIN_ERROR_CODES[error] : undefined;
   if (plain) return plain;
+  // A code we have no words for: say so in a sentence and keep the code only as a reference at the end.
+  if (typeof error === "string" && /^[a-z][a-z0-9_]*$/.test(error)) {
+    return `Something went wrong (code ${status}). Nothing needs doing from you; try again, and tell the CEO if it keeps happening. Reference: ${error}.`;
+  }
   return typeof error === "string" && error ? error : `Something went wrong (code ${status}). Nothing needs doing from you; try again, and tell the CEO if it keeps happening.`;
 }
 
@@ -107,7 +116,7 @@ async function sendOnce<T>(path: string, init: { method?: string; body?: unknown
   if (!res.ok) {
     // A rejected secret lists what's wrong with it; other errors carry a message.
     const problems = Array.isArray(data.problems) ? (data.problems as string[]).join(" ") : null;
-    const failed = new ApiError(res.status, problems ?? String(data.message ?? plainStatus(res.status, data.error)), typeof data.field === "string" ? data.field : undefined);
+    const failed = new ApiError(res.status, problems ?? String(data.message ?? plainStatus(res.status, data.error)), typeof data.field === "string" ? data.field : undefined, problems !== null || typeof data.message === "string", typeof data.error === "string" ? data.error : undefined);
     reportFailure(failed);
     throw failed;
   }
@@ -117,7 +126,7 @@ async function sendOnce<T>(path: string, init: { method?: string; body?: unknown
 // ---------- Shapes the screens use ----------
 
 export type Agent = { id: string; companyId: string; name: string; role: "ceo" | "manager" | "worker"; agentKind: string; model: string | null; fundingSourceId: string | null; paused: boolean; starred: boolean; duty: string | null; title?: string | null; template?: string | null; avatarAt?: string | null };
-export type Company = { id: string; name: string; mission: string | null; paused: boolean; purpose?: "code" | "documents" | "homelab" | "media" | null; purposeToggles?: Record<string, boolean | string[]> | null; goalCheckDays?: number; nudgesPerHour?: number; adviceTimeoutMinutes?: number; maxRunMinutes?: number | null; standingRules?: string | null; standingRulesBy?: string | null; standingRulesAt?: string | null; permissionJudge?: "off" | "watch" | "advise" | "act"; autoTempCleanup?: boolean; fenceMode?: "off" | "watch" | "enforce"; fenceModeChosenAt?: string | null; diskCapBytes?: number | null; holdStartsMergesWaiting?: number | null; holdStartsQuickChecksQueued?: number | null; holdStartsOwnerWaiting?: number | null; ticketPrefix?: string | null; nextTicketNumber?: number; agents: Agent[]; projects?: { id: string; name: string; starred: boolean }[] };
+export type Company = { id: string; name: string; mission: string | null; paused: boolean; purpose?: "code" | "documents" | "homelab" | "media" | null; purposeToggles?: Record<string, boolean | string[]> | null; mergeTrainOn?: boolean | null; goalCheckDays?: number; nudgesPerHour?: number; adviceTimeoutMinutes?: number; maxRunMinutes?: number | null; standingRules?: string | null; standingRulesBy?: string | null; standingRulesAt?: string | null; permissionJudge?: "off" | "watch" | "advise" | "act"; autoTempCleanup?: boolean; fenceMode?: "off" | "watch" | "enforce"; fenceModeChosenAt?: string | null; diskCapBytes?: number | null; holdStartsMergesWaiting?: number | null; holdStartsQuickChecksQueued?: number | null; holdStartsOwnerWaiting?: number | null; ticketPrefix?: string | null; nextTicketNumber?: number; agents: Agent[]; projects?: { id: string; name: string; starred: boolean }[] };
 export type Project = {
   id: string;
   companyId: string;
@@ -131,9 +140,13 @@ export type Project = {
   landing: "merge" | "pull_request";
   gitHost: "github" | "gitea" | null;
   gitApiBase: string | null;
+  /** BOS-4243: whether Boss Man sends this project's work to GitHub for CI: "every_merge", "before_release" or "off". */
+  githubCi?: "every_merge" | "before_release" | "off";
   starred: boolean;
   ticketCostCapMicros: number | null;
   monthlyCapMicros: number | null;
+  /** BOS-4241: hourly cap on GitHub writes per token (null = default 40). */
+  githubWritesPerHour?: number | null;
 };
 
 /** Review routing per risk tier (step 1): "ceo", "senior-dev" or an agent id; the plan column also takes "owner" and "none". */
@@ -254,7 +267,7 @@ export type Decision = {
   doAfter?: string[];
   /** (BOS-551) A short label for the card this one must be done before, for each one. */
   doBefore?: string[];
-  context?: { type?: string; /** An owner to-do's target (BOS-3074), such as "server". */ target?: string; /** BOS-1755: the card's ticket finished while it was still unanswered; it stays open for the owner. */ keptOpen?: { note: string; at: string }; /** BOS-2742: options the raiser marked as needing a screenshot, on top of the ones whose words promise one. */ attachOptions?: string[]; /** BOS-2798: options the raiser marked as needing text in the note. */ noteOptions?: string[]; /** BOS-2085: a go-live card's live line on the high or critical repo security alerts open now. */ openAlerts?: string;/** A stale blocker: the ticket in the way (absent when it is an engagement). */ blockerTicketId?: string | null; advice?: Advice; handoverRanOut?: { at: string }; /** A skill the CEO proposed. */ proposalId?: string; /** Numbered steps when the owner must do something. */ steps?: string[]; /** Where each step's clicks came from (R19), by step (BOS-1665). */ stepSources?: Array<import("@boss-man/shared").StepSource | null>; /** BOS-1660: why and how long from the agent, where written by Boss Man from the steps. */ opening?: { why: string; minutes: number; where: string[] }; /** What the owner-step lint flagged (BOS-417), and a CEO override with its reason. */ lint?: { warn: Array<{ step: number; problem: string }>; override?: { reason: string; findings: Array<{ step: number; rule?: string; problem: string }>; /** One per reason, with the findings it covers (R35). */ entries?: Array<{ reason: string; findings: Array<{ step: number; rule?: string; problem: string }> }> }; /** How the host commands were proven (R11, DR-024): shown as a banner. */ proof?: { rehearsed: true; script: string; commit: string } | { rehearsed: false; part: string } }; /** An owner to-do (BOS-122): how to check the approved change worked. */ check?: string; /** An owner to-do: how to roll it back. */ rollback?: string; /** An owner to-do: the note from the last "A step failed". */ lastFailure?: { note: string; at: string }; /** What the agent tried first, and why it needs the owner. */ triedFirst?: string; /** An instruction change: the full new text (the question holds only its start). */ instructions?: string; /** A standing-rules change: the exact text that will be saved (already stripped and capped). */ text?: string; hires?: Array<{ name: string; template?: string; title?: string | null; model?: string | null; harness?: string; provider?: string; fundingSourceId?: string | null; fundingSourceName?: string; /** BOS-2824: the funding source's kind, for the plan's cost line and each hire's folded details. */ fundingSourceKind?: string; skills?: string[]; reason: string }>; /** BOS-2824: the team plan's one-line cost, in plain words, and who already covers what. */ costLine?: string; covered?: string; /** A hire: the proposal the owner is being asked to approve. */ proposal?: { skills?: string[] }; /** A model-setup change: current and proposed values, and when it was applied. */ agentId?: string; before?: ModelConfigView; proposed?: ModelConfigView; applied?: { at: string; afterRunId: string | null; config?: ModelConfigView }; output?: string; planText?: string | null; /** BOS-3339: the planner's plain-words summary of a plan, shown first on the plan card. */ ownerSummary?: string; ticketId?: string | null; /** A Boss Man update card or to-do: what it contains, in plain words. */ update?: DeployUpdate; /** A Boss Man update carrying the fix for a live problem (BOS-639): its heading leads the card. */ urgent?: { heading: string; fixes: Array<{ ticketId: string; ref: string; symptom: string }>; repeat?: boolean }; /** A hand-apply card: the steps the owner will need to do, shown before approval. */ handSteps?: string[]; /** A self-update that needs applying by hand (infra change). */ infra?: boolean; explain?: PermissionExplanation; /** The rules judge's reading (BOS-337); `reason` is a fixed label. */ judge?: { mode: "watch" | "advise"; verdict: "allow" | "deny"; reason: string; /** The model second opinion (BOS-338); `reason` is the model's cleaned line, or why it failed. */ second?: { state: "pending" | "allow" | "deny" | "failed"; reason?: string } }; always?: Array<{ label: string; what?: string }>; /** The agent an "always" rule is limited to unless the owner widens it (BOS-294). */ alwaysAgent?: { id: string; name: string }; rule?: { name: string; outcome: string; match: { kinds?: string[]; commandPattern?: string; titlePattern?: string; safeOnly?: boolean } }; /** A hand-applied server update's to-do (BOS-420): how quiet the machine is. */ quiet?: { ready: boolean; runs: number; checks: number; /** BOS-3116: merges waiting on GitHub CI now (shown beside the running checks; they never hold the update). */ ciWaiting?: number; freeMb: number | null; needMb: number | null; why: string[]; at: string }; /** A sign-off card (BOS-1236): who reviewed and what they said, the last quick check, the risk, the size of the change and who built it. */ reviews?: Array<{ name: string; kind: string; verdict: "passed" | "changes" | "waiting" | "overruled" }>; quickCheck?: { result: "passed" | "failed"; sha: string; at: string } | null; files?: number | null; builder?: string | null; risk?: string };
+  context?: { type?: string; /** An owner to-do's target (BOS-3074), such as "server". */ target?: string; /** BOS-1755: the card's ticket finished while it was still unanswered; it stays open for the owner. */ keptOpen?: { note: string; at: string }; /** BOS-2742: options the raiser marked as needing a screenshot, on top of the ones whose words promise one. */ attachOptions?: string[]; /** BOS-2798: options the raiser marked as needing text in the note. */ noteOptions?: string[]; /** BOS-2085: a go-live card's live line on the high or critical repo security alerts open now. */ openAlerts?: string;/** A stale blocker: the ticket in the way (absent when it is an engagement). */ blockerTicketId?: string | null; advice?: Advice; handoverRanOut?: { at: string }; /** A skill the CEO proposed. */ proposalId?: string; /** Numbered steps when the owner must do something. */ steps?: string[]; /** Where each step's clicks came from (R19), by step (BOS-1665). */ stepSources?: Array<import("@boss-man/shared").StepSource | null>; /** BOS-1660: why and how long from the agent, where written by Boss Man from the steps. */ opening?: { why: string; minutes: number; where: string[] }; /** What the owner-step lint flagged (BOS-417), and a CEO override with its reason. */ lint?: { warn: Array<{ step: number; problem: string }>; override?: { reason: string; findings: Array<{ step: number; rule?: string; problem: string }>; /** One per reason, with the findings it covers (R35). */ entries?: Array<{ reason: string; findings: Array<{ step: number; rule?: string; problem: string }> }> }; /** How the host commands were proven (R11, DR-024): shown as a banner. */ proof?: { rehearsed: true; script: string; commit: string } | { rehearsed: false; part: string } }; /** An owner to-do (BOS-122): how to check the approved change worked. */ check?: string; /** An owner to-do: how to roll it back. */ rollback?: string; /** An owner to-do: the note from the last "A step failed". */ lastFailure?: { note: string; at: string }; /** What the agent tried first, and why it needs the owner. */ triedFirst?: string; /** An instruction change: the full new text (the question holds only its start). */ instructions?: string; /** A standing-rules change: the exact text that will be saved (already stripped and capped). */ text?: string; hires?: Array<{ name: string; template?: string; title?: string | null; model?: string | null; harness?: string; provider?: string; fundingSourceId?: string | null; fundingSourceName?: string; /** BOS-2824: the funding source's kind, for the plan's cost line and each hire's folded details. */ fundingSourceKind?: string; skills?: string[]; reason: string }>; /** BOS-2824: the team plan's one-line cost, in plain words, and who already covers what. */ costLine?: string; covered?: string; /** A hire: the proposal the owner is being asked to approve. */ proposal?: { skills?: string[] }; /** A model-setup change: current and proposed values, and when it was applied. */ agentId?: string; before?: ModelConfigView; proposed?: ModelConfigView; applied?: { at: string; afterRunId: string | null; config?: ModelConfigView }; output?: string; planText?: string | null; /** BOS-3339: the planner's plain-words summary of a plan, shown first on the plan card. */ ownerSummary?: string; /** BOS-3766: what work of the ticket's size has cost lately, shown as one line on a plan card; absent when there is too little history. */ planCostRange?: { lowMicros: number; highMicros: number }; ticketId?: string | null; /** A Boss Man update card or to-do: what it contains, in plain words. */ update?: DeployUpdate; /** A Boss Man update carrying the fix for a live problem (BOS-639): its heading leads the card. */ urgent?: { heading: string; fixes: Array<{ ticketId: string; ref: string; symptom: string }>; repeat?: boolean }; /** A hand-apply card: the steps the owner will need to do, shown before approval. */ handSteps?: string[]; /** A self-update that needs applying by hand (infra change). */ infra?: boolean; explain?: PermissionExplanation; /** The rules judge's reading (BOS-337); `reason` is a fixed label. */ judge?: { mode: "watch" | "advise"; verdict: "allow" | "deny"; reason: string; /** The model second opinion (BOS-338); `reason` is the model's cleaned line, or why it failed. */ second?: { state: "pending" | "allow" | "deny" | "failed"; reason?: string } }; always?: Array<{ label: string; what?: string }>; /** The agent an "always" rule is limited to unless the owner widens it (BOS-294). */ alwaysAgent?: { id: string; name: string }; rule?: { name: string; outcome: string; match: { kinds?: string[]; commandPattern?: string; titlePattern?: string; safeOnly?: boolean } }; /** A hand-applied server update's to-do (BOS-420): how quiet the machine is. */ quiet?: { ready: boolean; runs: number; checks: number; /** BOS-3116: merges waiting on GitHub CI now (shown beside the running checks; they never hold the update). */ ciWaiting?: number; freeMb: number | null; needMb: number | null; why: string[]; at: string }; /** A sign-off card (BOS-1236): who reviewed and what they said, the last quick check, the risk, the size of the change and who built it. */ reviews?: Array<{ name: string; kind: string; verdict: "passed" | "changes" | "waiting" | "overruled" }>; quickCheck?: { result: "passed" | "failed"; sha: string; at: string } | null; files?: number | null; builder?: string | null; risk?: string };
   /** For a stalled run: what the owner needs to judge it, worked out by the server when asked. */
   evidence?: StallEvidence | null;
 };
@@ -289,6 +302,8 @@ export type Ticket = {
   wipExempt?: "waits" | "plan" | "live" | "busy" | null;
   /** BOS-2879: this In progress ticket's own quick check is queued or running; it counts as "being checked", not "in progress". */
   ownCheck?: boolean;
+  /** BOS-3531: on an In progress ticket with no run going, the server's own reason: held by a server/runner update, or waiting after a failed check. Null otherwise (the card's own fields, or "no reason recorded"). */
+  idleReason?: "update_hold" | "failed_check" | null;
   /** BOS-1908: the ticket this In progress ticket's agent is running instead ("Agent busy on BOS-N"). */
   busyOnTicketId?: string | null;
   busyOnNumber?: number | null;
@@ -298,7 +313,7 @@ export type Ticket = {
   nextUp?: boolean;
   /** BOS-2911: in Ready, the tickets that fill the assignee's in-progress limit ("BOS-4"); null when it is not queued behind any. */
   queuedBehind?: string[] | null;
-  blockedBy: Array<{ ticketId: string | null; until?: "merged" | "done" | null;ticketTitle?: string | null; ticketNumber?: number | null; /** BOS-3106: the blocker's state, for the Blocked lane's "wait on BOS-N (in review)". */ ticketState?: string | null; engagementId: string | null; decisionId: string | null }>;
+  blockedBy: Array<{ ticketId: string | null; until?: "merged" | "done" | null;ticketTitle?: string | null; ticketNumber?: number | null; /** BOS-3106: the blocker's state, for the Blocked lane's "wait on BOS-N (in review)". */ ticketState?: string | null; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the label names the lane ("approved, waiting to merge"), not its stored state. */ ticketReviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null; ticketWaitingOnOwner?: boolean | null; engagementId: string | null; decisionId: string | null }>;
   /** BOS-3106: when a blocked ticket may start again (ISO); sent only when set. */
   blockedUntil?: string | null;
   /** BOS-3106: the event a blocked ticket waits for (a WATCH_TRIGGERS name); sent only when set. */
@@ -420,7 +435,7 @@ export type FundingStatus = {
   /** Whether new runs are going to this account right now (the owner's ranked Claude accounts, BOS-383). */
   claudeActive?: boolean;
   /** Per window: when it runs out at its pace so far (R78, BOS-1012); null with no readings. */
-  forecasts: Record<string, { utilization: number; resetsAt: string | null; perHour: number | null; runsOutPerHour: number | null; runsOutAt: string | null; beforeReset: boolean } | null>;
+  forecasts: Record<string, { utilization: number; resetsAt: string | null; perHour: number | null; runsOutPerHour: number | null; runsOutAt: string | null; beforeReset: boolean; usedUpUntil?: string | null; weekRunsOutAt?: string | null } | null>;
   /** Synthetic's own used/limit reading, cached on the server; null for other providers, null counts mean unknown. */
   providerQuota?: {
     used: number | null;
@@ -446,6 +461,8 @@ export type FundingStatus = {
   } | null;
   /** The last 7 days, oldest first, cut in `timeZone`; counts the runs this account served (BOS-3385). `tokens` is all four kinds (BOS-3425). */
   daily: Array<{ day: string; runs: number; tokens: TokenBreakdown; inputTokens: number; outputTokens: number; costMicros: number }>;
+  /** BOS-3540: when this source's OpenCode runs started reading low (the earliest OpenCode run in the window) that were served by an OpenCode major below 2 (1.x counts only the last model call; a run whose version is not known reads low too); null when every OpenCode run in the window was served by 2.x (every call counted) or no run is OpenCode. Each run is judged by the version in force when it started, not the runner's current version. The card says those runs read low and can't be corrected. */
+  incompleteSince?: string | null;
   /** The zone the days are cut in: the server's own. */
   timeZone?: string;
   /** Runs of the last 7 days with no record of the account that served them, whose agents are set to this source; kept out of the bars and totals. */
@@ -667,7 +684,7 @@ export type PlanNode = {
 };
 export type Plan = { nodes: PlanNode[]; edges: Array<{ id: string; from: string; to: string }>; columns: string[][]; startHold?: { reason: string; tickets: Array<{ id: string; title: string; link: string }> } | null };
 export type TicketLinks = {
-  waitsOn: Array<{ dependencyId: string; kind: "ticket" | "engagement" | "decision"; id: string; /** A blocking ticket's number (BOS-3163); absent for cards and engagements and from an older server. */ number?: number | null; title: string; state: string; open: boolean; until?: "merged" | "done"; link: string }>;
+  waitsOn: Array<{ dependencyId: string; kind: "ticket" | "engagement" | "decision"; id: string; /** A blocking ticket's number (BOS-3163); absent for cards and engagements and from an older server. */ number?: number | null; title: string; state: string; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the line names its lane ("approved, waiting to merge"), not its stored state. Absent from an older server. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null; waitingOnOwner?: boolean; open: boolean; until?: "merged" | "done"; link: string }>;
   blocks: Array<{ dependencyId: string; id: string; title: string; state: string; link: string }>;
 };
 

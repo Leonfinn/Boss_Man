@@ -19,10 +19,11 @@ import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, detectorTallies, expectations, runs, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { mergeContext } from "./decision-context.js";
 import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
-import { activeWaits, type ActiveWait } from "./update-waits.js";
+import { activeWaits, blocksClass, trackUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
 import { NOT_A_FAULT } from "./alert-kinds.js";
 import { HOLD_REASON, WRAPUP_HOLD_REASON } from "./maintenance.js";
 import { submitReply } from "./host-fact-gate.js";
+import { softHold } from "./deploy-wait-hold.js";
 
 /** The reasons the scheduler writes on a wake an update or wrap-up hold keeps queued (maintenance.ts holdReasonFor). */
 const UPDATE_HOLD_REASONS: readonly string[] = [HOLD_REASON, WRAPUP_HOLD_REASON];
@@ -36,6 +37,7 @@ import { RUN_KINDS, RUN_RULES, startRunKinds, type RunKind } from "./stuck-ledge
 import { DETECTOR_ACT_BY_MIN, type DetectedFault, type DetectorKind } from "./stuck-ledger-detectors.js";
 import { READBACK_KINDS, READBACK_RULES, readbackStart, startForFeatures, startReadbackKinds, trendUp, trendUpReason, type ReadbackKind } from "./stuck-ledger-readback.js";
 import { FUNDING_KINDS, FUNDING_RULES, fundingFigureMismatch, type FundingKind } from "./stuck-ledger-funding.js";
+import { FOLDER_KINDS, FOLDER_RULES, folderCeilingFaults, type FolderKind } from "./stuck-ledger-folders.js";
 import { EVENT_WAIT_KINDS, EVENT_WAIT_RULES, startEventWaitKinds, type EventWaitKind } from "./stuck-ledger-event-waits.js";
 import { SUPPLY_KINDS, SUPPLY_RULES, startSupplyKinds, type SupplyKind } from "./stuck-ledger-supply.js";
 
@@ -45,11 +47,28 @@ export type DetectorFaultKind = "cost_out_of_band" | "unpriced_model" | "spend_r
 export const READBACK_MAX_MS = 3 * 86_400_000;
 
 // BOS-3248 adds the hand-over kinds (stuck-ledger-handover.ts); BOS-3249 the readback ones (stuck-ledger-readback.ts); BOS-3247 the merge line's (stuck-line-rules.ts); BOS-3430 the supply one (stuck-ledger-supply.ts); BOS-3450 the event-wait one (stuck-ledger-event-waits.ts).
-export type ExpectKind = "blocker-done-not-moved" | "update-wait-overdue" | "regular-job-not-started" | HandoverKind | RunKind | ReadbackKind | FundingKind | LineKind | SupplyKind | EventWaitKind;
-export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", "regular-job-not-started", ...HANDOVER_KINDS, ...RUN_KINDS, ...READBACK_KINDS, ...FUNDING_KINDS, ...LINE_KINDS, ...SUPPLY_KINDS, ...EVENT_WAIT_KINDS];
+export type ExpectKind = "blocker-done-not-moved" | "update-wait-overdue" | "regular-job-not-started" | HandoverKind | RunKind | ReadbackKind | FundingKind | FolderKind | LineKind | SupplyKind | EventWaitKind;
+export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", "regular-job-not-started", ...HANDOVER_KINDS, ...RUN_KINDS, ...READBACK_KINDS, ...FUNDING_KINDS, ...FOLDER_KINDS, ...LINE_KINDS, ...SUPPLY_KINDS, ...EVENT_WAIT_KINDS];
 
 /** BOS-3271: minutes after a regular job reopens by its schedule by which a run must have started on it (the act-by time). */
 export const REGULAR_JOB_START_MIN = 60;
+
+/**
+ * BOS-3992: the deadline kinds that expect an agent to start a run (a wake launching one), which an update hold stopping
+ * new runs holds back. They pause during the hold and count from its end, so held time never raises a fault and a stale
+ * deadline does not fire once on the first pass after. `wake-held-long` is left out: BOS-3714/BOS-3937 already cover it
+ * (its wake is counted from the hold's floor and folds into the update-wait card), so it is not handled twice.
+ */
+const RUN_DEPENDENT_KINDS: ReadonlySet<ExpectKind> = new Set<ExpectKind>([
+  "blocker-done-not-moved",
+  "regular-job-not-started",
+  "blocked-until-passed",
+  "review-no-verdict",
+  "plan-approved-no-run",
+  "run-ended-nothing-next",
+  "slot-free-work-startable",
+  "owner-answer-no-result",
+]);
 
 /** Re-exported for mcp-tickets.ts (the set_ticket_state readback), alert-clearing.ts (the trend-up closer) and scheduler.ts (the feature reconcile). */
 export { trendUpReason, startForFeatures };
@@ -90,6 +109,12 @@ export type ExpectRule = {
   act?: (db: Db, row: ExpectRow, ctx: RuleCtx) => Promise<ActResult>;
   /** Minutes Boss Man's own step has to take effect (default 5). */
   graceMin?: number;
+  /**
+   * BOS-3714: a cause Boss Man already records that explains the wait and has its own end (an agent busy with a run inside
+   * its time limit, an update inside its own end time, a used-up account with its own alert). The deadline moves to `until`
+   * and nothing is raised; at `until` the rule is judged again, so a cause that outlives its own end still raises.
+   */
+  knownCause?: (db: Db, row: ExpectRow, ctx: RuleCtx) => Promise<{ cause: string; until: Date } | null>;
   /** BOS-3248: after the fault is raised, the owner-facing part (a backed status line in their chat), where the owner is the one waiting. Never throws into the pass. */
   afterRaise?: (db: Db, row: ExpectRow, card: { id: string }, now: Date) => Promise<void>;
   /** BOS-3248: the key of an open fault this one joins (one fault per hold), or null to use its own key. */
@@ -97,7 +122,7 @@ export type ExpectRule = {
   /** One card per key: a second find with the same key adds evidence to the open card. */
   faultKey: (row: ExpectRow) => string;
   /** The evidence line, in plain words. */
-  words: (db: Db, row: ExpectRow) => Promise<string>;
+  words: (db: Db, row: ExpectRow, now?: Date) => Promise<string>;
   /** The ticket a fault wakes its fixer on (BOS-3248), or null for none. Left out: only blocker-done-not-moved, on its subject. */
   ticketOf?: (db: Db, row: ExpectRow) => Promise<string | null>;
   /** "table": rows in `expectations`; "adapter": read from another table each pass (never copied). */
@@ -164,7 +189,7 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
   },
-  // Design 6, the adapter: an update wait (DR-072, update-waits.ts) past its own expected end. Read from activeWaits() each
+  // Design 6, the adapter: an update wait (DR-072, update-waits.ts) still on past its own end (BOS-3714: not its expected time). Read from activeWaits() each
   // pass, never copied: the wait's rows are already stored, so a restart keeps every `since`.
   "update-wait-overdue": {
     dueAfterMin: 0,
@@ -181,7 +206,7 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
     faultKey: (row) => `update-wait:${(row.subjectRef as WaitRef).waitKind}:${(row.subjectRef as WaitRef).since}`,
     async words(_db, row) {
       const ref = row.subjectRef as WaitRef;
-      return `The ${ref.forUpdate === "none" ? "" : `${ref.forUpdate} `}update has waited since ${hhmm(row.startedAt)} for ${ref.waitingOn}; it was expected to be done by ${hhmm(row.dueAt)}.`;
+      return `The ${ref.forUpdate === "none" ? "" : `${ref.forUpdate} `}update has waited since ${hhmm(row.startedAt)} for ${ref.waitingOn}; it should have gone ahead or ended by itself by ${hhmm(row.dueAt)}.`;
     },
     clearWhen: (row) => ({ kind: "updateWaitGone", waitKind: (row.subjectRef as WaitRef).waitKind, since: (row.subjectRef as WaitRef).since }),
   },
@@ -232,6 +257,8 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
   ...RUN_RULES,
   ...READBACK_RULES,
   ...FUNDING_RULES,
+  // BOS-3548: a Boss Man folder over its ceiling for 24 hours, or growing 7 days in a row with none.
+  ...FOLDER_RULES,
   ...SUPPLY_RULES,
   // BOS-3450: a "wake me when X" wait's deadline.
   ...EVENT_WAIT_RULES,
@@ -327,6 +354,8 @@ const QUEUED_RECEIPT_MIN = 10;
 /** Outcomes of a run that never really started (sweeps.ts neverStartedRuns, a launch error). */
 const START_FAILED_OUTCOME = /never started|could not start|failed to start|start failed/i;
 const SUPERSEDED = "replaced by a newer wake for the same ticket";
+/** BOS-3714: past an update wait's own end, the minutes the sweep that ends it has before the wait counts as not ended. */
+export const WAIT_END_GRACE_MS = 5 * 60_000;
 
 /** alert-clearing.ts expectationMet: why the card can go (its rule's `met`), or null while the wait is still not over. */
 export async function expectationMetReason(db: Db, expectationId: string, now: Date, waits?: () => Promise<ActiveWait[]>): Promise<string | null> {
@@ -455,6 +484,28 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
 
   /** Due table rows: met stamps metAt; not met raises one fault card and stamps faultId. */
   async function dueRows(t: Date): Promise<{ checked: number; raised: number }> {
+    // BOS-3992: the run-dependent kinds pause across an update hold that stops new runs. One extra minute so a rule that
+    // was due exactly as the hold began is re-judged under it, not before it.
+    const agentHold = (await waits()).some((w) => blocksClass(w.kind, "agent-run")) || (await softHold(db, t)).on;
+    // BOS-3992: move the run-dependent kinds' open rows forward with the hold, in one place, before any is judged. Each open row
+    // takes the later of its start and the hold's floor; while a hold is on the floor is now, so it slides forward with the hold
+    // and is full length again from the moment the hold lifts. Held time is therefore never counted and the backlog does not fire
+    // at once. `justEnded` (the first pass after a hold) keeps them from being judged that pass.
+    const { floor: holdFloor, justEnded } = await trackUpdateHoldFloor(db, "agent-run", agentHold, t);
+    if (agentHold || justEnded) {
+      const open = await db.select().from(expectations).where(and(isNull(expectations.metAt), isNull(expectations.faultId)));
+      for (const row of open) {
+        if (!RUN_DEPENDENT_KINDS.has(row.kind as ExpectKind)) continue;
+        const start = holdFloor && holdFloor.getTime() > row.startedAt.getTime() ? holdFloor : row.startedAt;
+        if (start.getTime() <= row.startedAt.getTime()) continue;
+        // Only the deadline moves: `started_at` stays as the event that began the wait (the unique index `expectations_one_start`
+        // keys on it, and a kind with several open rows for one subject could not share a start). A run since the original
+        // start still counts as meeting it, so moving `due_at` alone gives the wait its full length from the hold's end.
+        const rule = EXPECT_RULES[row.kind as ExpectKind];
+        await db.update(expectations).set({ dueAt: new Date(start.getTime() + rule.dueAfterMin * 60_000) }).where(eq(expectations.id, row.id));
+      }
+    }
+    const holdPause = agentHold || justEnded;
     const due = await db.select().from(expectations).where(and(isNull(expectations.metAt), isNull(expectations.faultId), lte(expectations.dueAt, t))).orderBy(expectations.dueAt).limit(500);
     let checked = 0;
     let raised = 0;
@@ -467,6 +518,22 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       checked++;
       if (why) {
         await db.update(expectations).set({ metAt: t }).where(eq(expectations.id, row.id));
+        await tally(db, row.companyId, kind, t, { checked: 1 });
+        continue;
+      }
+      // BOS-3714: a known cause with its own end comes before any step or fault. At least a minute on, so a cause whose end
+      // has just passed is judged again on a later pass, not in a loop.
+      const known = rule.knownCause ? await rule.knownCause(db, r, ruleCtx(t)) : null;
+      if (known) {
+        const until = new Date(Math.max(known.until.getTime(), t.getTime() + 60_000));
+        await db.update(expectations).set({ dueAt: until, subjectRef: { ...(row.subjectRef as object), knownCause: known.cause } }).where(eq(expectations.id, row.id));
+        await tally(db, row.companyId, kind, t, { checked: 1 });
+        continue;
+      }
+      // BOS-3992: while a hold stops new runs (or on the first pass after it lifts) a run-dependent kind neither acts nor raises;
+      // the pre-pass above moved its start to the hold's floor.
+      if (holdPause && RUN_DEPENDENT_KINDS.has(kind)) {
+        await db.update(expectations).set({ dueAt: new Date(t.getTime() + 60_000) }).where(eq(expectations.id, row.id));
         await tally(db, row.companyId, kind, t, { checked: 1 });
         continue;
       }
@@ -487,28 +554,40 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
           tail = ` Boss Man ${ref.did ?? "started it itself"} at ${hhmm(new Date(ref.acted))}, and ${rule.graceMin ?? 5} minutes later it still has not happened.`;
         }
       }
+      const key = (await rule.joinKey?.(db, r)) ?? rule.faultKey(r);
+      // BOS-3714: a find that folds into an open card is found, not raised (1,164 "raised" wake-held-long on 2-5 Dec were
+      // mostly folds into a few cards).
+      const wasOpen = await openFault(row.companyId, key);
       // Over the cap the row stays open (no metAt, no faultId) on purpose: stamping it would drop a real stall for good,
       // while an open row is checked again each pass and raised once the hour's cap frees up (or closed if it is met by then).
-      if (await capped(row.companyId, t)) continue;
-      const card = await raiseFault({ companyId: row.companyId, kind, key: (await rule.joinKey?.(db, r)) ?? rule.faultKey(r), ticketId: kind === "blocker-done-not-moved" ? row.subject : ((await rule.ticketOf?.(db, r)) ?? null), evidence: (await rule.words(db, r)) + tail, fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r, t, ruleCtx(t)), clearWhen: rule.clearWhen(r), expectationId: row.id });
+      // Folding into an already-open card creates no new fault, so it never checks or trips the hourly cap.
+      if (!wasOpen && (await capped(row.companyId, t))) continue;
+      const card = await raiseFault({ companyId: row.companyId, kind, key, ticketId: kind === "blocker-done-not-moved" ? row.subject : ((await rule.ticketOf?.(db, r)) ?? null), evidence: (await rule.words(db, r, t)) + tail, fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r, t, ruleCtx(t)), clearWhen: rule.clearWhen(r), expectationId: row.id });
       await db.update(expectations).set({ faultId: card?.id ?? null, ...(card ? {} : { metAt: t }) }).where(eq(expectations.id, row.id));
       if (card && rule.afterRaise) await rule.afterRaise(db, r, card, t).catch((e) => deps.log?.(`stuck ledger: afterRaise ${kind}: ${e instanceof Error ? e.message : String(e)}`));
-      await tally(db, row.companyId, kind, t, { checked: 1, found: 1, raised: card ? 1 : 0 });
-      if (card) raised++;
+      await tally(db, row.companyId, kind, t, { checked: 1, found: 1, raised: card && !wasOpen ? 1 : 0 });
+      if (card && !wasOpen) raised++;
     }
     return { checked, raised };
   }
 
-  /** The update-wait adapter: each wait past its expected end raises once (key = kind + start), never copied into the table. */
+  /**
+   * The update-wait adapter: each wait still on past its own end raises once (key = kind + start), never copied into the table.
+   *
+   * BOS-3714: judged at the wait's end (`endsAt`, plus a pass's grace), not its expected time. Every wait goes ahead or gives
+   * up by itself at its end (update-waits.ts atEnd), so between the two the update is still doing what it was built to do:
+   * "the machine to be quiet" waits on merge checks of 30 to 50 minutes against an expected 30, and raised on 25 waits out
+   * of 25 on 2-5 Dec. A wait still listed after its own end is one that did not end: that is the fault.
+   */
   async function overdueWaits(t: Date): Promise<number> {
     const home = await deps.homeCompany();
     if (!home) return 0;
     let raised = 0;
     for (const w of await waits()) {
-      const expected = new Date(w.expectedAt);
+      const expected = new Date(Date.parse(w.endsAt) + WAIT_END_GRACE_MS);
       if (expected.getTime() > t.getTime()) continue;
       const rule = EXPECT_RULES["update-wait-overdue"];
-      const row: ExpectRow = { id: null, companyId: home, kind: "update-wait-overdue", subject: `${w.kind}:${w.since}`, subjectRef: { waitKind: w.kind, since: w.since, forUpdate: w.forUpdate, waitingOn: w.waitingOn } satisfies WaitRef, startedAt: new Date(w.since), dueAt: expected };
+      const row: ExpectRow = { id: null, companyId: home, kind: "update-wait-overdue", subject: `${w.kind}:${w.since}`, subjectRef: { waitKind: w.kind, since: w.since, forUpdate: w.forUpdate, waitingOn: w.waitingOn } satisfies WaitRef, startedAt: new Date(w.since), dueAt: new Date(w.endsAt) };
       const key = rule.faultKey(row);
       // Once per wait: any card that ever had this key (open or answered) means it was raised already.
       const [seen] = await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.companyId, home), FAULT_KINDS_SQL, sql`${decisions.context}->'fault'->>'key' = ${key}`)).limit(1);
@@ -670,21 +749,33 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       const trendFaults = await trendUp(db, t, {
         raise: (f) => raiseFault(f),
         alreadyRaisedToday: async (companyId, key, since) => {
+          // A card that stayed open across midnight UTC folds via alertLadder.append (which updates context.lastAppendedAt,
+          // not createdAt), so check both to avoid re-folding on every minute's pass for the rest of the day.
           const [seen] = await db
             .select({ id: decisions.id })
             .from(decisions)
-            .where(and(eq(decisions.companyId, companyId), FAULT_KINDS_SQL, sql`${decisions.context}->'fault'->>'key' = ${key}`, gte(decisions.createdAt, since)))
+            .where(
+              and(
+                eq(decisions.companyId, companyId),
+                FAULT_KINDS_SQL,
+                sql`${decisions.context}->'fault'->>'key' = ${key}`,
+                or(gte(decisions.createdAt, since), sql`coalesce(${decisions.context}->>'lastAppendedAt', '') >= ${since.toISOString()}`),
+              ),
+            )
             .limit(1);
           return !!seen;
         },
+        openFault,
         capped,
         tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add),
       }).catch(() => 0);
       // BOS-3392: once a day, each Claude account's booked use against its own quota reading (one CEO fault per account).
-      const fundingFaults = await fundingFigureMismatch(db, t, { home: deps.homeCompany, raise: (f) => raiseFault(f), capped, tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add) }).catch((e) => (deps.log?.(`funding-figure check failed: ${e instanceof Error ? e.message : String(e)}`), 0));
+      const fundingFaults = await fundingFigureMismatch(db, t, { home: deps.homeCompany, raise: (f) => raiseFault(f), openFault, capped, tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add) }).catch((e) => (deps.log?.(`funding-figure check failed: ${e instanceof Error ? e.message : String(e)}`), 0));
+      // BOS-3548: a Boss Man folder that stayed over its ceiling for 24 hours, or grew 7 days in a row with none (stored readings only).
+      const folderFaults = await folderCeilingFaults(db, t, { home: deps.homeCompany, raise: (f) => raiseFault(f), openFault, capped, tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add) }).catch((e) => (deps.log?.(`folder-ceiling check failed: ${e instanceof Error ? e.message : String(e)}`), 0));
       const climbed = await receipts(t);
       await notFaults();
-      return { started, checked: due.checked, raised: due.raised + waitFaults + trendFaults + fundingFaults + lineRaised, climbed };
+      return { started, checked: due.checked, raised: due.raised + waitFaults + trendFaults + fundingFaults + folderFaults + lineRaised, climbed };
     },
   };
 }

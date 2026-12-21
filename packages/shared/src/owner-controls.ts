@@ -80,6 +80,8 @@ export const OWNER_CONTROLS = {
     "All projects", "Company-wide",
     "Reassign to the one I picked", "Let the CEO decide", "Back to the options", "Write my own answer", "Use suggestion",
     "Send my answer", "Ask the CEO for advice",
+    // BOS-3865: the info-only card's "Ask a question" reveals a box; this sends the question.
+    "Send my question",
     // An update card's ticket list (BOS-809): "+N more" opens it, "Show fewer" folds it back.
     "Show fewer",
     // The Answered list's export button (BOS-2312).
@@ -143,7 +145,9 @@ export const OWNER_CONTROLS = {
   Config: ["Re-detect", "Refresh brief", "Write brief", "Archive", "Unarchive"],
   // Each project is a collapsed row; "Edit settings" opens its form and "Hide settings" folds it away (BOS-1876).
   // "Download CSV" saves the active projects' figures in the chosen sort (BOS-2502).
-  Projects: ["Open …", "Unarchive", "Saving", "Re-detect", "Check now", "Edit settings", "Hide settings", "Download CSV"],
+  // "Refresh" reloads the one-time cost correction's read-only figures (BOS-3415).
+  // "Archive" is the same section the Config tab shows, now inside the open row (BOS-4302).
+  Projects: ["Open …", "Archive", "Unarchive", "Saving", "Re-detect", "Check now", "Edit settings", "Hide settings", "Download CSV", "Refresh"],
   // "Copy link" in the header says "Copied" for a moment after a copy (BOS-2233).
   Run: ["Send after this turn", "Interrupt and send", "Stop run", "Copy link", "Copied", "Download", "Preparing", "Previous", "Next"],
   // The Runs page's emergency stop: every run going now, in every company (BOS-837).
@@ -155,7 +159,8 @@ export const OWNER_CONTROLS = {
   // The Merge queue page's two views (BOS-1174).
   // Below three recently finished checks, "Show N more" opens the rest (BOS-1239).
   // BOS-2473: Merge history's CSV of the rows shown.
-  "Merge queue": ["Merges", "Quick checks", "Show …", "Move to front", "Stop this merge", "Download CSV"],
+  // BOS-3944: the one search box at the top, and its "Clear it" when nothing matches.
+  "Merge queue": ["Merges", "Quick checks", "Show …", "Move to front", "Stop this merge", "Download CSV", "Clear it"],
   Roadmap: [
     "Save", "Delete", "Add a milestone", "Add", "Cancel", "Mark done", "Remove", "Reopen", "Add objective", "Milestones", "Change", "Download CSV",
     // BOS-2581: the "CEO manages at risk" switch on a milestone, and for all of a company's milestones.
@@ -315,10 +320,13 @@ export const OWNER_FIELDS = {
     "Git token", "Name",
     "Editing …", "New funding source", "Kind", "Provider", "Monthly grant (USD)", "Cycle starts on",
     "Reviews for this project", "Cost cap per task (USD)", "Monthly spend cap (USD)", "Git repo", "Default branch",
-    "When work is approved", "Before merging, Boss Man will", "For high-risk work, also",
+    "When work is approved", "GitHub CI", "Before merging, Boss Man will", "For high-risk work, also", "GitHub writes per hour (CI token)",
   ],
   Decisions: [
     "Harness", "Provider", "Model", "Paid from", "What went wrong (if a step failed)", "Note for", "Paste your output here for",
+    // BOS-3865: a question option ("I have a question (in my note)") gets a question box, not a paste prompt; a plain
+    // note gets a note box; the info-only card's "Ask a question" opens a "Your question" box.
+    "Type your question (only if you press", "Leave a note (only if you press", "Your question",
     "Why (shown on the Changes table, required)", "Wiki page that explains it (optional)",
     "Your answer, in your own words. It goes to …", "What's unclear (optional, one line)",
     "Every agent in this company",
@@ -355,11 +363,11 @@ export const OWNER_FIELDS = {
   // The project settings (ProjectRow): on a project's Config tab and, for every project, on the Projects page.
   Config: [
     "Reviews for this project", "Name", "Cost cap per task (USD)", "Monthly spend cap (USD)", "Git repo", "Default branch",
-    "When work is approved", "Before merging, Boss Man will", "For high-risk work, also",
+    "When work is approved", "GitHub CI", "Before merging, Boss Man will", "For high-risk work, also", "GitHub writes per hour (CI token)",
   ],
   Projects: [
     "Reviews for this project", "Name", "Cost cap per task (USD)", "Monthly spend cap (USD)", "Git repo", "Default branch",
-    "When work is approved", "Before merging, Boss Man will", "For high-risk work, also",
+    "When work is approved", "GitHub CI", "Before merging, Boss Man will", "For high-risk work, also", "GitHub writes per hour (CI token)",
     // The GitHub feedback watcher panel (BOS-1393).
     "Watch this repo", "GitHub repo (owner/name)", "Check every (minutes, at least 15)", "Issues", "Discussions",
     "Skip posts by these GitHub logins (yours, Boss Man's account)",

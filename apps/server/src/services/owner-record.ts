@@ -8,13 +8,14 @@ import type { Db } from "../db/client.js";
 import { failingChecks, parseRepoUrl } from "@boss-man/shared";
 import { checkWorkers, projects, runners, settings } from "../db/schema.js";
 import type { AddonFacts } from "./addons.js";
-import { isWorkerOnline, onlineWorkerCount } from "./check-workers.js";
+import { isWorkerOnline, onlineWorkerCount, onlineWorkerReadiness } from "./check-workers.js";
 import { clip, day, searchOwnerAnswers } from "./owner-answers.js";
 import { ANSWERED_LOOKBACK_MS } from "./stale-requests.js";
 import type { GitHostConfig } from "./git-hosts.js";
 import type { HostFactsRecord } from "./host-facts.js";
 import { HOST_REPORT_FRESH_MS } from "./host-facts.js";
 import { PHONE_TEST_KEY, type PhoneTestRecord } from "./notifications.js";
+import { agentSetups, shortAgentName, type AgentSetup } from "./agent-setup.js";
 
 export type OwnerRecordFacts = {
   checkWorkers: {
@@ -55,12 +56,12 @@ export function gitTokenActionsProbe(deps: {
     const hit = cache.get(companyId);
     if (hit && now() - hit.at < (deps.ttlMs ?? 600_000)) return hit.value;
     try {
-      const rows = await deps.db.select({ repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase }).from(projects).where(eq(projects.companyId, companyId));
+      const rows = await deps.db.select({ id: projects.id, repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase }).from(projects).where(eq(projects.companyId, companyId));
       const p = rows.find((r) => r.gitHost === "github" && r.repoUrl && r.gitApiBase);
       const addr = p?.repoUrl ? parseRepoUrl(p.repoUrl) : null;
       const token = await deps.gitToken(companyId);
       if (!p || !addr || !token) return "unknown";
-      const r = await deps.gitHosts.checkAccess({ kind: "github", apiBase: p.gitApiBase!, owner: addr.owner, repo: addr.repo }, token);
+      const r = await deps.gitHosts.checkAccess({ kind: "github", apiBase: p.gitApiBase!, owner: addr.owner, repo: addr.repo, companyId, projectId: p.id, tokenName: "GIT_TOKEN" }, token);
       if (!r.ok) return "unknown"; // refused or unreachable: the token itself may be the fault, so don't claim anything
       const value = r.canReadChecks ? "yes" : "no";
       cache.set(companyId, { at: now(), value });
@@ -105,7 +106,26 @@ export const kindsOf = (w: { takes: string; mergeKept: number }) =>
  * before offering to change it. Read live; nothing is stored.
  */
 export async function workerSetupLines(db: Db, companyId: string): Promise<string[]> {
-  const workers = (await db.select({ id: checkWorkers.id, name: checkWorkers.name, takes: checkWorkers.takes, mergeKept: checkWorkers.mergeKept, enabled: checkWorkers.enabled, companyIds: checkWorkers.companyIds }).from(checkWorkers)).filter((w) => w.companyIds.includes(companyId));
+  const workers = (
+    await db
+      .select({
+        id: checkWorkers.id,
+        name: checkWorkers.name,
+        takes: checkWorkers.takes,
+        mergeKept: checkWorkers.mergeKept,
+        enabled: checkWorkers.enabled,
+        companyIds: checkWorkers.companyIds,
+        slots: checkWorkers.slots,
+        reportedSlots: checkWorkers.reportedSlots,
+        imageCommit: checkWorkers.imageCommit,
+        toolchain: checkWorkers.toolchain,
+        features: checkWorkers.features,
+      })
+      .from(checkWorkers)
+  ).filter((w) => w.companyIds.includes(companyId));
+  const [runner] = workers.some((w) => w.enabled && isWorkerOnline(w.id))
+    ? await db.select({ commit: runners.imageCommit, toolchain: runners.toolchain }).from(runners).where(eq(runners.companyId, companyId))
+    : [];
   const since = new Date(Date.now() - ANSWERED_LOOKBACK_MS);
   const lines: string[] = [];
   for (const w of workers) {
@@ -114,7 +134,12 @@ export async function workerSetupLines(db: Db, companyId: string): Promise<strin
     const hits = name ? (await searchOwnerAnswers(db, { companyId, q: name, since, kinds: ["card"], limit: 50 })).filter((h) => `${h.question ?? ""} ${h.answer} ${h.ownerNote ?? ""}`.toLowerCase().includes(name.toLowerCase())) : [];
     const last = hits.sort((a, b) => b.at.getTime() - a.at.getTime())[0];
     const word = last ? `owner's last word: card ${last.sourceId.slice(0, 8)}${last.ticketRef ? ` (${last.ticketRef})` : ""} ${day(last.at).slice(0, 10)}, asked "${clip(last.question ?? "", 100)}", owner: "${clip(last.answer, 100)}"` : "no owner card on it in 30 days";
-    lines.push(`- Worker ${clip(name, 40)}: ${kindsOf(w)} · ${w.enabled ? "on" : "switched off"} · ${isWorkerOnline(w.id) ? "online" : "offline"} · ${word}`);
+    const online = isWorkerOnline(w.id);
+    // BOS-4073: an enabled, online worker whose tools or features no longer match the company runner takes no checks;
+    // say so on its line so the CEO brief never reports it as a bare "online" machine taking work.
+    const r = online && w.enabled ? onlineWorkerReadiness(w, companyId, w.features ?? [], runner?.commit ?? null, runner?.toolchain ?? null) : null;
+    const status = online ? (r && !r.ok ? `online (not taking checks: ${clip(r.reason, 180)})` : "online") : "offline";
+    lines.push(`- Worker ${clip(name, 40)}: ${kindsOf(w)} · ${w.enabled ? "on" : "switched off"} · ${status} · ${word}`);
   }
   return lines;
 }
@@ -220,6 +245,8 @@ export type AskRecord = {
   host?: HostFactsRecord;
   /** The add-on states server_status shows. */
   addons?: AddonFacts;
+  /** The company's live agents with their setup and latest runs (BOS-3921): what the agent_setup tool shows. */
+  agents?: AgentSetup[];
 };
 
 /** The record's answer to a question. `fresh` false: the record has a value but can't vouch it still holds (`staleWhy`). */
@@ -236,6 +263,12 @@ const ON_OWNER_DEVICE = /\bon (?:your|the|their) (?:own )?(?:phone|tablet|laptop
 const sameUrl = (a: string | null | undefined, b: string | null | undefined) => !!a && !!b && a.trim().replace(/\/+$/, "").toLowerCase() === b.trim().replace(/\/+$/, "").toLowerCase();
 const utc = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
 const ADDON_NAMES: Record<string, string> = { ntfy: "ntfy", tailscale: "Tailscale", penpot: "Penpot" };
+/** A card that offers a choice or proposes a change asks the owner to decide, not to state a fact the record holds. */
+const CHOICE = /\b(?:should|shall|would you|do you want|prefer|choose|pick|switch(?:ing)?|chang(?:e|es|ing)|mov(?:e|es|ing)|approve|propos(?:e|es|ed|al)|hire|upgrade|downgrade|swap|instead of)\b/i;
+/** The live agents a text names, by full name or short name ("Zippy"), as written: names are proper nouns, so "kit" in lower case is not Kit. */
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const namedAgents = (text: string, agents: AgentSetup[] | undefined) =>
+  (agents ?? []).filter((a) => [a.name, shortAgentName(a.name)].some((n) => n.length >= 3 && new RegExp(String.raw`(?<![\w-])${escapeRe(n)}(?![\w-])`).test(text)));
 
 const ASK_TABLE: AskRow[] = [
   {
@@ -303,6 +336,41 @@ const ASK_TABLE: AskRow[] = [
     asks: (t) => /\bpublic (?:address|url)\b/i.test(t) && /\b(?:have you|did you|is there|do you have|is (?:a|the|your) public|has (?:a|the) public)\b/i.test(t) && isQuestion(t),
     answer: (r) => [{ value: r.publicUrl ? `the public address saved on the Notifications page is ${r.publicUrl.replace(/\/+$/, "")}` : "no public address is saved on the Notifications page", source: "server_status ownerSetup (Notifications → public address)", at: null, fresh: true }],
   },
+  {
+    // BOS-3921, card 23a84405: Zippy asked the owner what Freddy runs on. Every agent can read it (agent_setup), so the
+    // owner is not the one to ask. Only a question about what an agent runs on now: "Which model should Freddy move to?"
+    // is the owner's choice and passes. The text must name a live agent; a card that names none is never answered here.
+    key: "agent.setup",
+    asks: (t) => isQuestion(t) && !CHOICE.test(t) && /\b(?:model|harness|provider|funding source|paid (?:from|by)|(?:runs?|running) on)\b/i.test(t),
+    answer: (r, text) =>
+      namedAgents(text, r.agents).map((a) => ({
+        value: `${shortAgentName(a.name)} runs on ${a.harnessLabel}, provider ${a.providerLabel ?? "not set"}, model ${a.model}, paid from ${a.paidFrom ? `${a.paidFrom.name} (${a.paidFrom.kind})` : "no funding source"}`,
+        source: `agent_setup ${shortAgentName(a.name)}`,
+        at: null,
+        fresh: true,
+      })),
+  },
+  {
+    // The same card's second question: which account a run was booked to. Booked means what the Runs page shows as the run's account.
+    key: "agent.lastRunBooked",
+    asks: (t) =>
+      isQuestion(t) &&
+      !CHOICE.test(t) &&
+      /\b(?:account|funding source|source|plan|subscription)\b/i.test(t) &&
+      /\b(?:paid|booked|billed|charged|counted)\b/i.test(t) &&
+      /\bruns?\b/i.test(t),
+    answer: (r, text) =>
+      namedAgents(text, r.agents).flatMap((a) => {
+        const last = a.runs[0];
+        if (!last) return [];
+        return [{
+          value: `${shortAgentName(a.name)}'s latest run (started ${utc(last.startedAt)}${last.endedAt ? "" : ", still running"}) was booked to ${last.bookedTo ?? "no account"}, model ${last.model ?? "not recorded"}, ${last.inputTokens} input and ${last.outputTokens} output tokens`,
+          source: `agent_setup ${shortAgentName(a.name)} runs`,
+          at: last.startedAt,
+          fresh: true,
+        }];
+      }),
+  },
 ];
 
 /** What the record says about the questions a card asks: settled (refuse unless stillNeeded), stale (warn), or null (unknown or not asked). */
@@ -334,7 +402,7 @@ export function answerFromRecord(texts: Array<string | null | undefined>, r: Ask
 /** Reads the record the ask rows need and answers the card's question from it (BOS-1797). Only for owner asks: raise_decision and notify_owner. */
 export async function ownerFactAnswered(
   db: Db,
-  sources: { host?: () => Promise<HostFactsRecord>; addons?: () => Promise<AddonFacts>; now?: () => Date },
+  sources: { host?: () => Promise<HostFactsRecord>; addons?: () => Promise<AddonFacts>; now?: () => Date; /** BOS-3921: the asking agent's company, for the agent rows (none: they say nothing). */ companyId?: string },
   texts: Array<string | null | undefined>,
 ): Promise<AskAnswered | null> {
   const text = texts.filter(Boolean).join("\n");
@@ -347,6 +415,8 @@ export async function ownerFactAnswered(
     phoneTest: (test?.value as PhoneTestRecord | undefined) ?? null,
     host: sources.host ? await sources.host().catch(() => undefined) : undefined,
     addons: sources.addons ? await sources.addons().catch(() => undefined) : undefined,
+    // Read only when a card asks about an agent: the setups and each one's latest run, never every run.
+    agents: sources.companyId && ASK_TABLE.some((row) => row.key.startsWith("agent.") && row.asks(text)) ? await agentSetups(db, sources.companyId, { runCount: 1 }).catch(() => undefined) : undefined,
   };
   return answerFromRecord([text], record);
 }

@@ -14,7 +14,10 @@ import { useWheelToPage } from "../wheel-to-page";
  *
  * It must come right after the scroller in the same parent: it finds the board as its previous
  * sibling. It is aria-hidden because the board itself stays a keyboard-scrollable region; this is
- * a second handle for the mouse.
+ * a second handle for the mouse. It is also kept out of the Tab order (tabIndex -1, BOS-3905):
+ * Chromium makes a sideways scroller focusable by itself, which would give a keyboard user a
+ * nameless stop with nothing announced (the bar is aria-hidden). The columns' own scroll is
+ * already reachable by keyboard; the bar only adds the mouse and touch handle.
  */
 export function SidewaysBar() {
   const bar = useRef<HTMLDivElement | null>(null);
@@ -28,32 +31,94 @@ export function SidewaysBar() {
     const el = bar.current;
     const board = el?.previousElementSibling;
     if (!el || !(board instanceof HTMLElement)) return;
-    const measure = () => {
-      if (spacer.current) spacer.current.style.width = `${board.scrollWidth}px`;
-      setNeeded(board.scrollWidth > board.clientWidth + 1);
-      if (Math.abs(el.scrollLeft - board.scrollLeft) >= 1) el.scrollLeft = board.scrollLeft;
+    // BOS-4121: writing `el.scrollLeft` inside every board `scroll` event forces Chromium to
+    // repaint the full document twice per scroll step (custom ::-webkit-scrollbar sticky scroller)
+    // and lets the lagging bar scroll echo fight touch flings. Sync the bar once the board settles
+    // (`scrollend`, with an idle fallback for browsers without it), while dragging the bar still
+    // moves the board immediately. Echo guards stop either side's programmatic update from bouncing
+    // back to the other.
+    let syncTimer: ReturnType<typeof setTimeout> | null = null;
+    let syncedBarLeft: number | null = null;
+    let syncedBoardLeft: number | null = null;
+    let lastWidth = -1;
+    const clearSyncTimer = () => {
+      if (syncTimer !== null) {
+        clearTimeout(syncTimer);
+        syncTimer = null;
+      }
     };
-    // Each side follows the other. Setting the same position again fires no scroll event, so the
-    // two can't drive each other round in a loop.
-    const fromBar = () => { if (Math.abs(board.scrollLeft - el.scrollLeft) >= 1) board.scrollLeft = el.scrollLeft; };
-    const fromBoard = () => { if (Math.abs(el.scrollLeft - board.scrollLeft) >= 1) el.scrollLeft = board.scrollLeft; };
+    const syncBarToBoard = () => {
+      clearSyncTimer();
+      const target = board.scrollLeft;
+      if (Math.abs(el.scrollLeft - target) < 1) return;
+      const before = el.scrollLeft;
+      el.scrollLeft = target;
+      const after = el.scrollLeft;
+      if (after !== before) syncedBarLeft = after;
+    };
+    const measure = () => {
+      const w = board.scrollWidth;
+      if (spacer.current && w !== lastWidth) {
+        spacer.current.style.width = `${w}px`;
+        lastWidth = w;
+      }
+      setNeeded(w > board.clientWidth + 1);
+      if (syncTimer === null) syncBarToBoard();
+    };
+    const fromBar = () => {
+      const cur = el.scrollLeft;
+      if (syncedBarLeft !== null && Math.abs(cur - syncedBarLeft) < 1) {
+        syncedBarLeft = null;
+        return;
+      }
+      syncedBarLeft = null;
+      clearSyncTimer();
+      if (Math.abs(board.scrollLeft - cur) >= 1) {
+        const before = board.scrollLeft;
+        board.scrollLeft = cur;
+        const after = board.scrollLeft;
+        if (after !== before) syncedBoardLeft = after;
+      }
+    };
+    const hasScrollEnd = "onscrollend" in window;
+    const fromBoard = () => {
+      if (syncedBoardLeft !== null && Math.abs(board.scrollLeft - syncedBoardLeft) < 1) {
+        syncedBoardLeft = null;
+        return;
+      }
+      syncedBoardLeft = null;
+      if (hasScrollEnd) return;
+      clearSyncTimer();
+      syncTimer = setTimeout(syncBarToBoard, 150);
+    };
+    const onBoardScrollEnd = () => {
+      if (syncedBoardLeft !== null && Math.abs(board.scrollLeft - syncedBoardLeft) < 1) {
+        syncedBoardLeft = null;
+        return;
+      }
+      syncedBoardLeft = null;
+      syncBarToBoard();
+    };
     measure();
     el.addEventListener("scroll", fromBar, { passive: true });
-    board.addEventListener("scroll", fromBoard, { passive: true });
+    if (!hasScrollEnd) board.addEventListener("scroll", fromBoard, { passive: true });
+    board.addEventListener("scrollend", onBoardScrollEnd, { passive: true });
     window.addEventListener("resize", measure);
     // Lanes fill in when the board's data arrives and grow when a filter changes.
     const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
     ro?.observe(board);
     if (board.firstElementChild) ro?.observe(board.firstElementChild);
     return () => {
+      clearSyncTimer();
       el.removeEventListener("scroll", fromBar);
-      board.removeEventListener("scroll", fromBoard);
+      if (!hasScrollEnd) board.removeEventListener("scroll", fromBoard);
+      board.removeEventListener("scrollend", onBoardScrollEnd);
       window.removeEventListener("resize", measure);
       ro?.disconnect();
     };
   }, []);
   return (
-    <div className="sideways-bar" ref={setBar} aria-hidden="true" hidden={!needed}>
+    <div className="sideways-bar" ref={setBar} aria-hidden="true" tabIndex={-1} hidden={!needed}>
       <div ref={spacer} />
     </div>
   );

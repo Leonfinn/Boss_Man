@@ -10,7 +10,8 @@ import { LoadError } from "../components/LoadError";
 import { usePoll } from "../hooks";
 import { buildCsv, download } from "../csv";
 import { away } from "../server-watch";
-import { RECONCILE_BAND } from "@boss-man/shared";
+import { RECONCILE_BAND, spendTableBreakdown } from "@boss-man/shared";
+import { LeftoverLine } from "../components/Breakdown";
 
 export type SpendRow = {
   date: string;
@@ -262,7 +263,8 @@ export function SpendTable({ data, by }: { data: SpendData; by: Split }) {
   const list = prev ? (by === "agent" ? prev.agents : by === "feature" ? prev.features : by === "project" ? prev.projects : prev.models) : undefined;
   const lines = prev ? withPrevious(totals, list) : totals.map((t) => ({ ...t, before: 0, gone: false }));
   return (
-    <div className="table-wrap">
+    // BOS-3839: a sideways-scrolling table must be reachable (and scrollable) by keyboard, not mouse only.
+    <div className="table-wrap" role="region" aria-label={`Spend by ${heading.toLowerCase()}`} tabIndex={0}>
       <table style={{ minWidth: 0 }}>
         <thead>
           <tr>
@@ -285,6 +287,8 @@ export function SpendTable({ data, by }: { data: SpendData; by: Split }) {
               {prev ? <td className="mono" style={{ textAlign: "right" }}>{changeText(t.micros, t.before)}</td> : null}
             </tr>
           ))}
+          {/* BOS-3472: the rows against the report's total through the card's TOTALS_CARDS builder: a gap is its own line. */}
+          <LeftoverLine id="spend-table" breakdown={spendTableBreakdown(totals, data.totalMicros)} format={usd} as="tr" trailingCells={prev ? 3 : 1} />
           <tr>
             <th scope="row">Total</th>
             <td className="mono" style={{ textAlign: "right", fontWeight: 600 }}><MoneyFigure micros={data.totalMicros} coverage={data.pricedCoverage} /></td>
@@ -326,7 +330,8 @@ export function ModelTable({ models, previous, modelCoverage }: { models: SpendM
     : models.map((m) => ({ key: m.model, name: m.model, micros: m.micros, m, before: 0, gone: false }));
   const prevAll = previous?.models.reduce((n, m) => n + m.micros, 0) ?? 0;
   return (
-    <div className="table-wrap">
+    // BOS-3839: a sideways-scrolling table must be reachable (and scrollable) by keyboard, not mouse only.
+    <div className="table-wrap" role="region" aria-label="Spend by model" tabIndex={0}>
       <table style={{ minWidth: 0 }}>
         <thead>
           <tr>
@@ -385,7 +390,8 @@ export function TopTicketsTable({ data }: { data: SpendData }) {
   return (
     <section>
       <h2>Costliest tickets</h2>
-      <div className="table-wrap">
+      {/* BOS-3839: a sideways-scrolling table must be reachable (and scrollable) by keyboard, not mouse only. */}
+      <div className="table-wrap" role="region" aria-label="Costliest tickets" tabIndex={0}>
         <table style={{ minWidth: 0 }}>
           <thead>
             <tr>

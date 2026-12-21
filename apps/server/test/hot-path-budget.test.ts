@@ -29,7 +29,7 @@ import { refundQuotaHolds, repairReadout } from "../src/services/cost-repair.js"
 // the 3-4 s freeze this test exists for.
 const LIMIT_MS = process.env.GITHUB_ACTIONS === "true" ? 300 : 100;
 const ITERATIONS = 7;
-const COUNTS = { runs: 20_000, costEvents: 50_000, decisions: 2_000, tickets: 1_000 };
+const COUNTS = { runs: 20_000, costEvents: 50_000, decisions: 2_000, tickets: 1_000, wakes: 100 };
 
 /** Looser ceiling for KNOWN_SLOW items: still catches a real regression (the BOS-643 dateIn loop blocked 3-4 s). Removing the entry tightens the item to LIMIT_MS. */
 const KNOWN_SLOW_CEILING_MS = 1000;
@@ -38,9 +38,6 @@ const KNOWN_SLOW_CEILING_MS = 1000;
 const KNOWN_SLOW: Record<string, string> = {
   // Three heavy reads (tickets by created_at 66 ms, latest run per agent 38 ms, token sums 34 ms): 100-115 ms.
   "route: dashboard": "BOS-672",
-  // The readout's audit scans every cost event by run three ways (duplicates, orphans, mismatches), 220-290 ms here.
-  // Its dry run is gone (BOS-3415); the audit is read-only and not on the owner's polling path, so it stays held, not fixed.
-  "route: cost-repair readout": "BOS-3415",
 };
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -67,7 +64,10 @@ async function setup() {
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const [runner] = await db.select().from(runners);
   // BOS-3415: the cost-repair readout serves these stored figures; without them it would run its one-off dry run in the measurement.
-  await db.insert(settings).values({ key: "cost_repair_3206_figures", value: { at: new Date().toISOString(), months: [{ month: "2026-10", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }, { month: "2026-11", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }], runsChanged: 0, rowsChanged: 0, runs: [], projects: [] } });
+  // BOS-4258: the audit and quota check are stored beside the figures so the readout serves them instead of scanning every
+  // cost and runner event on each open; without them the first open here would pay for both scans inside the measurement.
+  const auditEmpty = { duplicateRuns: [], duplicateRowCount: 0, orphanRows: [], orphanRowCount: 0, orphanMicros: 0, mismatchedRows: [], mismatchedRowCount: 0 };
+  await db.insert(settings).values({ key: "cost_repair_3206_figures", value: { at: new Date().toISOString(), months: [{ month: "2026-10", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }, { month: "2026-11", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }], runsChanged: 0, rowsChanged: 0, runs: [], projects: [], audit: auditEmpty, quota: { dryRun: true, fixes: [], samplesChanged: 0, summariesLowered: 0 } } });
   // The reader's whole "nothing was ever resumed" answer, which the readout's quota part asks first: it reads the resumed
   // run.update events from the runner_events JSONB. A correction that has run has none left in the recent history.
   await db.insert(settings).values({ key: "cost_repair_3206", value: { at: new Date().toISOString(), runsChanged: 0, rowsChanged: 0, months: [] } });
@@ -138,6 +138,9 @@ async function seed() {
     COUNTS.costEvents,
   );
   await fill("decisions", { company_id: co, status: `(case when g % 50 = 0 then 'open' else 'answered' end)::decision_status` }, COUNTS.decisions);
+  // BOS-3815: the burst a sweep makes (BOS-3799 measured 96 wakes at once), waiting because the runner isn't connected, so
+  // "pass: queue pass, 100 waiting wakes" (and the tick) measure a pass over all of them, as after a restart or when a hold lifts.
+  await fill("wakes", { company_id: co, agent_id: `(select id from ag where rn = 1 + g % ${nAgents})`, ticket_id: `(select id from tk where rn = 1 + g % ${nTickets})`, reason: "'assigned'", status: "'queued'::wake_status" }, COUNTS.wakes);
   await q(ctx, "analyze");
 }
 
@@ -265,6 +268,8 @@ function items(): Record<string, () => Promise<unknown>> {
   return {
     // background passes (main.ts)
     "pass: scheduler tick": () => ctx.scheduler.tick(),
+    // BOS-3815: one queue pass on its own over the seeded 100 waiting wakes, judged like every item against the reference scan.
+    "pass: queue pass, 100 waiting wakes": () => ctx.scheduler.tickOnce(),
     "pass: watch and monitor": () => ctx.scheduler.slow(),
     "pass: notification sync": () => ctx.notes.syncDecisions(),
     "pass: sweep": () => ctx.sweeps.run(),
@@ -287,10 +292,11 @@ function items(): Record<string, () => Promise<unknown>> {
     "route: notifications": get("/api/notifications"),
     "route: live runs": get("/api/runs"),
     "route: recent runs": get("/api/runs/recent"),
-    // BOS-3415: the cost-repair readout once hung for minutes because it re-ran the whole Oct/Nov dry run per request.
-    // It must read the stored figures (settings cost_repair_3206_figures) and stay cheap: the setup writes them, so this
-    // measures the served path, not the one-off dry run a database with no figures still does. Its audit scans every
-    // cost event by run, which cannot fit the 100 ms budget on the test's 50k rows (see KNOWN_SLOW).
+    // BOS-3415/BOS-4258: the readout once hung for minutes because it re-ran the whole Oct/Nov dry run per request, then
+    // still scanned every cost event (audit) and every runner event (quota check) on each open. It now serves the stored
+    // figures, audit and quota (settings cost_repair_3206_figures); the setup writes them, so this measures the served
+    // path. The first open of an already-corrected server computes and stores the audit once (BOS-4258's own test covers
+    // that), so the steady state has no scans and fits the normal budget.
     "route: cost-repair readout": get(`/api/projects/${ctx.project.id}/cost-repair`),
     // The same readout's pieces, one per item, so the report names what the route spends its time on.
     "cost-repair: stored figures read": () => repairReadout(ctx.db),
@@ -326,6 +332,7 @@ describe("hot-path budget (BOS-653)", () => {
     expect(await n("cost_events")).toBeGreaterThanOrEqual(COUNTS.costEvents);
     expect(await n("decisions")).toBeGreaterThanOrEqual(COUNTS.decisions);
     expect(await n("tickets")).toBeGreaterThanOrEqual(COUNTS.tickets);
+    expect(await n("wakes where status = 'queued'")).toBeGreaterThanOrEqual(COUNTS.wakes);
   });
 
   // Proves the meter sees a block like the dateIn freeze (BOS-643): a loop 2.5x the limit (250 ms here) must read as over it,

@@ -1,6 +1,7 @@
 ---
 title: "Your agents' workspace (the runner)"
-description: What the runner is, why your agents work there and not on the rest of your machine, what "Not connected" and "Runner offline" mean and what to do, and how big a machine it needs.
+seoTitle: The runner: your AI agents' workspace
+description: What the runner is, why there is one per company, and how it keeps agent work separate.
 group: Everyday use
 order: 9
 lead: The runner is the separate, locked-down workspace your agents work in. You start it once and it keeps running.
@@ -39,7 +40,7 @@ If the network guard cannot start, Boss Man pauses the runner on purpose, with i
 2. Anywhere else, open **Settings → Server and runner → Runner**. Choose **Start runner** if it is stopped, or **Reconnect runner** if it is not. Reconnect gives the runner a new container, and work in progress carries on from where it stopped.
 3. Wait for it to say **Connected**.
 
-Do not use **Update runners** for this. That builds a new version of the runner, which takes longer and does not fix a stopped one.
+Do not use **Build and update runners** for this. That builds a new version of the runner, which takes longer and does not fix a stopped one.
 
 If the wizard lists a problem under **Not connected**, each problem has a **How to fix it** link. If it still will not connect, follow [The runner says Offline](/guides/troubleshooting#the-runner-says-offline-or-not-started-or-never-says-connected) in Troubleshooting, or tell the CEO in chat what the page says.
 
@@ -54,9 +55,9 @@ If the wizard lists a problem under **Not connected**, each problem has a **How 
 
 ## How big a machine it needs
 
-Plan on 16 GB of memory for one company with the default settings, or 8 GB with one agent at a time. Each runner gets 2 GB, plus 1 GB for each agent that may run at once, plus 3 GB for each check. The full table is in [What machine do I need](/guides/install-boss-man#what-machine-do-i-need).
+Plan on 16 GB of memory for one company with the default settings, or 8 GB with one agent at a time. Each runner gets 2 GB, plus 1 GB for each agent that may run at once, plus 5 GB for each check. The full table is in [What machine do I need](/guides/install-boss-man#what-machine-do-i-need).
 
-The setup wizard's runner step, and **Settings → Server and runner → Limits and checks**, show a memory line such as "This machine can run 6 agents at once, or 3 agents plus 1 check." If it suggests lowering **Agents at once**, do that, so agents and checks do not run out of memory.
+The setup wizard's runner step, and **Settings → Server and runner → Limits and checks**, show a memory line such as "This machine can run 8 agents at once, or 3 agents plus 1 check." If it suggests lowering **Agents at once**, do that, so agents and checks do not run out of memory.
 
 ## Related
 

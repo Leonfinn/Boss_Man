@@ -76,12 +76,45 @@ export const agentBusyElsewhereFor = (t: Pick<TicketsOrAlias, "id" | "assigneeAg
   where br.agent_id = ${t.assigneeAgentId} and br.ended_at is null and br.ticket_id <> ${t.id}
   and (br.purpose is null or br.purpose <> 'chat') and brt.system_state not in ('backlog', 'ready')
 )`;
-export const cantMoveFor = (t: TicketsOrAlias) => sql`(
+/**
+ * BOS-4008: whether a ticket currently has an open plan approval card (ExitPlanMode permission or submit_plan question).
+ * Matches BOS-4005's watchdog rule: unplanned plan-first tickets and "Keep planning" send-backs have no open plan card,
+ * so they wait on their assignee rather than on plan approval.
+ */
+export const openPlanCardFor = (t: Pick<TicketsOrAlias, "id">) => sql`exists (
+  select 1 from decisions pd
+  where pd.status = 'open'
+    and pd.context->>'plan' = 'true'
+    and pd.context->>'type' in ('permission', 'question')
+    and pd.context->>'ticketId' = ${t.id}::text
+)`;
+export const awaitingPlanApprovalFor = (t: Pick<TicketsOrAlias, "id" | "planFirst" | "planApprovedAt">) =>
+  sql`(${t.planFirst} and ${t.planApprovedAt} is null and ${openPlanCardFor(t)})`;
+export const awaitingPlanApprovalSql = awaitingPlanApprovalFor(tickets);
+
+export async function hasOpenPlanCard(db: Db, ticketId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: decisions.id })
+    .from(decisions)
+    .where(
+      and(
+        eq(decisions.status, "open"),
+        sql`${decisions.context}->>'plan' = 'true'`,
+        sql`${decisions.context}->>'type' in ('permission', 'question')`,
+        sql`${decisions.context}->>'ticketId' = ${ticketId}`,
+      ),
+    )
+    .limit(1);
+  return !!row;
+}
+
+/** `keepBusy` (BOS-4062): leave out the "agent busy elsewhere" exemption, so a ticket parked behind its agent's live run still counts. */
+export const cantMoveFor = (t: TicketsOrAlias, opts?: { planByCard?: boolean; keepBusy?: boolean }) => sql`(
   exists (select 1 from ticket_dependencies d join tickets b on b.id = d.blocker_ticket_id
           where d.blocked_ticket_id = ${t.id} and ${ticketBlockerOpenSql("d", "b")})
-  or (${t.planFirst} and ${t.planApprovedAt} is null and ${t.plan} is not null)
+  or ${opts?.planByCard ? awaitingPlanApprovalFor(t) : sql`(${t.planFirst} and ${t.planApprovedAt} is null and ${t.plan} is not null)`}
   or ${t.mergedAt} is not null
-  or ${agentBusyElsewhereFor(t)}
+  ${opts?.keepBusy ? sql`` : sql`or ${agentBusyElsewhereFor(t)}`}
 )`;
 export const cantMoveSql = cantMoveFor(tickets);
 
@@ -97,7 +130,7 @@ export const heldByCardFor = (t: Pick<TicketsOrAlias, "id">) => sql`exists (
   where hd.blocked_ticket_id = ${t.id} and (hdec.status = 'open' or (heng.id is not null and heng.status <> 'signed_off'))
 )`;
 /** Whether an in-progress or ready ticket is something nobody can work on now: it can't move, or a card or engagement holds it. */
-export const nothingToDoFor = (t: TicketsOrAlias) => sql`(${cantMoveFor(t)} or ${heldByCardFor(t)})`;
+export const nothingToDoFor = (t: TicketsOrAlias, opts?: { planByCard?: boolean }) => sql`(${cantMoveFor(t, opts)} or ${heldByCardFor(t)})`;
 
 /**
  * The ticket's request_check job is queued or running (BOS-1479): it has nothing to do but wait for the check line,
@@ -124,6 +157,14 @@ export function wipExemptKind(t: { planFirst: boolean; planApprovedAt: Date | nu
 }
 
 export const agentWipCount = (db: Db, agentId: string, exceptId?: string) => countInProgress(db, eq(tickets.assigneeAgentId, agentId), exceptId);
+
+/**
+ * BOS-4062: the agent's in-progress tickets that hold a slot for a failed check's send-back: the same as `agentWipCount`, but a ticket
+ * parked behind the agent's own live run still counts. An agent running one of its 2 tickets holds 2, not 1 (the busy exemption
+ * would count only the one running), and a third ticket must wait in Ready rather than join them.
+ */
+export const agentHeldCount = (db: Db, agentId: string, exceptId?: string) =>
+  countWip(db, and(eq(tickets.systemState, "in_progress"), sql`not ${cantMoveFor(tickets, { keepBusy: true })}`, eq(tickets.assigneeAgentId, agentId)), exceptId);
 
 /**
  * BOS-1906: tickets an agent has in "Being checked" (in review, held for a quick check). They count toward neither WIP limit
@@ -216,13 +257,19 @@ export async function startHoldExempt(db: Db, t: Pick<typeof tickets.$inferSelec
  * quick checks and for cards that need the owner ("6 need you (limit 5)", the Dashboard badge's own words, R43); every one
  * that applies is named. Null when no setting is on, every count is under its limit, or the ticket passes them all.
  */
-export async function queueStartHold(db: Db, t: Pick<typeof tickets.$inferSelect, "companyId" | "urgent" | "fixesLive" | "assigneeAgentId">): Promise<WipHold | null> {
+export async function queueStartHold(db: Db, t: Pick<typeof tickets.$inferSelect, "companyId" | "urgent" | "fixesLive" | "assigneeAgentId" | "noCode">): Promise<WipHold | null> {
   if (!startHoldCounts) return null;
   const [c] = await db.select({ merges: companies.holdStartsMergesWaiting, checks: companies.holdStartsQuickChecksQueued, owner: companies.holdStartsOwnerWaiting }).from(companies).where(eq(companies.id, t.companyId));
   if (!c || (c.merges == null && c.checks == null && c.owner == null)) return null;
   // One exemption for all three limits (BOS-2201), read only when a limit is on.
   if (await startHoldExempt(db, t)) return null;
-  const { merges, checks, owner } = c;
+  // BOS-3956: a no-code ticket (research, report, wiki) never takes a merge seat or a check slot, so the merge-line and quick-check
+  // limits don't hold it, on every start path (they all reach here through agentWipHold). It can still raise owner cards, so the
+  // "cards need you" limit still holds it.
+  const { owner } = c;
+  const merges = t.noCode ? null : c.merges;
+  const checks = t.noCode ? null : c.checks;
+  if (merges == null && checks == null && owner == null) return null;
   const counts = await startHoldCounts(t.companyId, { owner: owner != null });
   const parts: string[] = [];
   let limit = 0;
@@ -236,14 +283,28 @@ export async function queueStartHold(db: Db, t: Pick<typeof tickets.$inferSelect
 }
 
 /**
+ * BOS-4062: only the agent's own limit, for any ticket (started before or not): the agent already has `limits.agent` tickets in
+ * progress, not counting `t`. Null when it has room, has no limit, or the ticket is urgent (it may go over, as a new start may).
+ * Read by a failed quick check's send-back, to choose Ready over In progress, and by `agentWipHold` for a ticket that send-back held.
+ */
+export async function agentLimitHold(db: Db, t: Pick<typeof tickets.$inferSelect, "id" | "assigneeAgentId" | "urgent">): Promise<WipHold | null> {
+  if (!t.assigneeAgentId || t.urgent) return null;
+  const limit = (await readWipLimits(db)).agent;
+  if (limit == null || (await agentHeldCount(db, t.assigneeAgentId, t.id)) < limit) return null;
+  const [a] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, t.assigneeAgentId));
+  return { limit, scope: "agent", reason: `Waiting: ${a?.name ?? "the agent"} is at the limit of ${limit} in-progress ticket${limit === 1 ? "" : "s"}; starts when one finishes.` };
+}
+
+/**
  * Whether a move of `t` into in_progress is a new start that the limit holds. Only backlog or ready tickets
- * are held, and never one that was in progress before. An urgent ticket may start one over (the caller
- * says so on the ticket).
+ * are held, and never one that was in progress before, except a ticket a failed quick check sent back to Ready because its agent was
+ * at the limit (`wipHeldAt` set, BOS-4062): it waits for the agent's limit alone, not for the merge line or a run. An urgent ticket may
+ * start one over (the caller says so on the ticket).
  */
 export async function agentWipHold(db: Db, t: typeof tickets.$inferSelect, opts: { by?: string | null } = {}): Promise<{ hold: WipHold | null; urgentOver: boolean }> {
   const none = { hold: null, urgentOver: false };
   if (!t.assigneeAgentId || (t.systemState !== "backlog" && t.systemState !== "ready")) return none;
-  if (await wasStarted(db, t.id)) return none;
+  if (await wasStarted(db, t.id)) return t.wipHeldAt ? { hold: await agentLimitHold(db, t), urgentOver: false } : none;
   const limits = await readWipLimits(db);
   let hold: WipHold | null = null;
   if (limits.agent != null) {
@@ -336,7 +397,7 @@ export async function ticketIsBlocked(db: Db, ticketId: string): Promise<boolean
  */
 export async function canStartNow(db: Db, t: typeof tickets.$inferSelect): Promise<boolean> {
   if (t.systemState !== "ready" || !t.assigneeAgentId) return false;
-  if (t.planFirst && !t.planApprovedAt) return false;
+  if (t.planFirst && !t.planApprovedAt && (await hasOpenPlanCard(db, t.id))) return false;
   if (await agentBusy(db, t.assigneeAgentId, t.id)) return false;
   if ((await agentWipHold(db, t)).hold) return false;
   return !(await ticketIsBlocked(db, t.id));

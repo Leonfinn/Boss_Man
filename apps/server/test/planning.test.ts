@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { eq, inArray } from "drizzle-orm";
-import { activity, decisions, features, ticketDependencies, tickets } from "../src/db/schema.js";
+import { activity, decisions, features, reviewHolds, reviewRequests, ticketDependencies, tickets } from "../src/db/schema.js";
 import { effectiveSize, forecastMilestone } from "../src/services/planning.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
+import { daysFromToday } from "./helpers/today.js";
 
 let t: TestApp | undefined;
 afterEach(async () => {
@@ -66,7 +67,7 @@ describe("milestone What's left (BOS-2580)", () => {
   it("puts every unfinished ticket in one group, read from its state, waits-on links and open cards", async () => {
     const c = await setup();
     const obj = (await c.req("POST", `/api/companies/${c.company.id}/objectives`, { title: "Ship it", priority: 1 })).json();
-    const m = (await c.req("POST", `/api/objectives/${obj.id}/milestones`, { title: "Launch", targetDate: "2026-12-30" })).json() as { id: string };
+    const m = (await c.req("POST", `/api/objectives/${obj.id}/milestones`, { title: "Launch", targetDate: daysFromToday(26) })).json() as { id: string };
     const mk = (title: string, state: string) => c.ticket(title, { milestoneId: m.id, state });
     const [card, held, quiet, running, building, note, doneT] = [await mk("Needs card", "blocked"), await mk("Held by ticket", "blocked"), await mk("Quiet check", "blocked"), await mk("Live check", "blocked"), await mk("Being built", "in_progress"), await mk("Note only", "blocked"), await mk("Finished", "done")];
     const [d] = await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: "Which provider?", options: ["A", "B"], recommendedOption: "A", context: { type: "question" } }).returning();
@@ -221,6 +222,21 @@ describe("plan", () => {
     expect((await c.db.select().from(tickets).where(eq(tickets.id, api.id)))[0]!.systemState).toBe("ready");
     expect((await c.req("GET", `/api/companies/${c.company.id}/open-tickets`)).json()).toHaveLength(4);
   });
+
+  // BOS-3636: the ticket page's "waits on" line names the blocker by the lane its card is in. An approved blocker held
+  // behind another ticket's merge reads as "approved, waiting to merge" (reviewStage "held"), not its stored state "review".
+  it("names a held blocker's lane on the ticket page's waits-on line (BOS-3636)", async () => {
+    const c = await setup();
+    const blocker = await c.ticket("Approved and held");
+    const waiting = await c.ticket("Waits on the held one");
+    await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, blocker.id));
+    await c.db.insert(reviewRequests).values({ ticketId: blocker.id, kind: "code", round: 1, status: "approved" });
+    await c.db.insert(reviewHolds).values({ ticketId: blocker.id, reason: "held behind another ticket's merge", status: "open" });
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: waiting.id, blockerTicketId: blocker.id, until: "merged" });
+
+    const link = (await c.req("GET", `/api/tickets/${waiting.id}/links`)).json().waitsOn.find((w: { id: string }) => w.id === blocker.id);
+    expect(link).toMatchObject({ kind: "ticket", reviewStage: "held", waitingOnOwner: false });
+  });
 });
 
 describe("related tickets", () => {
@@ -334,7 +350,10 @@ describe("milestone forecast (points and pace)", () => {
   });
 
   it("sums 5+3 done, 8+2 left, ignores unsized points, and finishes two weeks out at 20 points per 28 days", () => {
+    // forecastMilestone reads only the target and start days it is given, never the real clock (BOS-3564): these fixed
+    // days stay two weeks apart for ever, so the finish day is a fixed answer, not one that expires.
     const rows = [{ size: 5, done: true }, { size: 3, done: true }, { size: 8, done: false }, { size: 2, done: false }, { size: null, done: false }];
+    // test-clock-ok: forecastMilestone takes both days as arguments and never reads Date.now (BOS-3564).
     expect(forecastMilestone(rows, 20 / 4, "2026-12-30", "2026-11-23")).toMatchObject({ pointsDone: 8, pointsLeft: 10, unsized: 1, expectedFinish: "2026-12-07" });
   });
 

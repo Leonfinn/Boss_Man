@@ -14,8 +14,8 @@ export interface OwnerTerm {
   meaning: string;
   /** Matches the word in a screen's text. The render test uses it to find the word on a screen. */
   pattern: RegExp;
-  /** The glossary entry's link: the guide number and its section, when the glossary carries this term. */
-  glossary?: { guide: number; path: string };
+  /** The glossary entry's link: the guide's title (the link text; BOS-3791, never "Guide N") and its section, when the glossary carries this term. */
+  glossary?: { guide: string; path: string };
 }
 
 export const OWNER_TERM_MIN_CHARS = 20;
@@ -26,21 +26,58 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     term: "Points",
     meaning: "How big a ticket is: a number it is given when it is planned. A bigger number means more work. The Roadmap adds up the points still to do to forecast when a milestone finishes.",
     pattern: /\bpoints?\b/i,
-    glossary: { guide: 1, path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
+    glossary: { guide: "How Boss Man works", path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
   },
   {
     id: "no-size",
     term: "No size",
     meaning: "A ticket nobody has given points yet. It adds nothing to the points left, so a forecast with unsized tickets is only as good as the sized ones.",
     pattern: /\bno size\b/i,
-    glossary: { guide: 1, path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
+    glossary: { guide: "How Boss Man works", path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
   },
   {
     id: "pace",
     term: "Pace",
     meaning: "How many points of a milestone were finished each week over the last 4 weeks. Boss Man uses it to guess when the rest will be finished.",
     pattern: /\bpace\b/i,
-    glossary: { guide: 1, path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
+    glossary: { guide: "How Boss Man works", path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
+  },
+  {
+    // BOS-3742: the ticket's Status tag and the Review column on every screen (BOS-3711).
+    id: "in-review",
+    term: "In review",
+    meaning: "The work is handed in and the reviewers are reading it. When they all pass it, Boss Man checks and merges it for you.",
+    pattern: /\bin review\b/i,
+    glossary: { guide: "The board and Decisions", path: "/guides/board-and-decisions#the-three-review-lanes" },
+  },
+  {
+    // BOS-3742: the Review column's own lane on the Board and the ticket's wait line.
+    id: "being-checked",
+    term: "Being checked",
+    meaning: "Handed in, and Boss Man is running the first quick check before anyone reviews it. If that check fails, the work goes back to its agent.",
+    pattern: /(?<!live, )\bbeing checked\b/i,
+  },
+  {
+    // BOS-3742: the Review column's lane for approved work on its way in.
+    id: "approved-merging",
+    term: "Approved, merging",
+    meaning: "Every reviewer approved it, and Boss Man is checking and merging it into the project by itself.",
+    pattern: /\bapproved, merging\b/i,
+    glossary: { guide: "The board and Decisions", path: "/guides/board-and-decisions#the-three-review-lanes" },
+  },
+  {
+    // BOS-3742: the Review column's lane for approved work kept from merging on purpose.
+    id: "passed-held",
+    term: "Passed, held",
+    meaning: "Every reviewer passed it, but the merge waits on purpose: on another task being merged and live, or on a reviewer's hold. Nothing is wrong, and it merges by itself when that ends.",
+    pattern: /\bpassed, held\b/i,
+  },
+  {
+    // BOS-3742: the Review column's lane for tickets whose next step is the owner's.
+    id: "waiting-for-you",
+    term: "Waiting for you",
+    meaning: "The next step is yours: answer the card, review and approve it, or do the step it asks. It moves on as soon as you do.",
+    pattern: /\bwaiting for you\b/i,
   },
   {
     // BOS-2934: the Board's "Merged" lane, its card tag and the Dashboard strip count these apart from "watching".
@@ -169,7 +206,65 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     meaning: "Prompt text a run saves into the model's cache the first time, so later turns can read it back. It counts as tokens a run spends, beside input and output.",
     pattern: /\bcached write\b/i,
   },
+  {
+    // BOS-3719: the read-only panel on the Projects page that shows the one-time correction of past cost figures.
+    id: "cost-correction",
+    term: "Cost correction",
+    meaning: "A one-time read-only page that shows how Boss Man fixed earlier cost figures that were worked out before it knew a model's real price. It changes nothing; it only shows the figures it saw and did.",
+    pattern: /\bcost correction\b/i,
+  },
+  {
+    id: "token-priced",
+    term: "Token-priced",
+    meaning: "A cost worked out from the tokens a run actually used at the model's price, rather than a rough estimate. Boss Man shows it beside the recorded figure so the two can be compared.",
+    pattern: /\btoken-priced\b/i,
+  },
+  {
+    // BOS-3649: one place an agent can run at a time, on the Runs page and the Merge queue.
+    id: "slot",
+    term: "Slot",
+    meaning: "One place to run an agent at once, using memory and CPU on the machine. When every slot is busy, work waits in a queue until one frees.",
+    pattern: /\bslots?\b/i,
+  },
+  {
+    // BOS-3649: the program an agent runs in (Claude Code, Codex, OpenCode), on the Skills page as "Agent program".
+    id: "harness",
+    term: "Harness",
+    meaning: "The program an agent runs in: Claude Code, Codex or OpenCode. Some can load skills and some can't, and each can use different AI accounts.",
+    pattern: /\bharness(es)?\b/i,
+  },
+  {
+    // BOS-3649: a saved point in an agent's run, shown as "Checkpoint" on the ticket page and the run transcript.
+    id: "checkpoint",
+    term: "Checkpoint",
+    meaning: "A saved point in an agent's run: the work that had changed when one of its turns finished, kept so you can see what each turn did.",
+    pattern: /\bcheckpoints?\b/i,
+  },
+  {
+    // BOS-3649: the Merge queue's one-at-a-time turn for a change, shown as "Landing turn" on Settings → Checks.
+    id: "landing-turn",
+    term: "Landing turn",
+    meaning: "A change's turn to go into the code while the other approved changes wait, so two changes rebuilt after main moved don't keep pushing past each other.",
+    pattern: /\blanding turn\b/i,
+  },
 ];
+
+/**
+ * BOS-3742: the meaning of each Review lane's heading (and a ticket's stage tag), for the screens that show the words.
+ * A heading the list does not explain has no entry here, so the lane keeps its own hint.
+ */
+const reviewStage = (id: string): string | undefined => OWNER_TERMS.find((t) => t.id === id)?.meaning;
+export const REVIEW_STAGE_WORDS = {
+  inReview: reviewStage("in-review"),
+  beingChecked: reviewStage("being-checked"),
+  approvedMerging: reviewStage("approved-merging"),
+  passedHeld: reviewStage("passed-held"),
+  waitingForYou: reviewStage("waiting-for-you"),
+} as const;
+
+/** The meaning of a review sub-stage word from the list, or undefined; for a screen that only has the stage key. */
+export const reviewStageWords = (stage: "review" | "checking" | "merging" | "held" | "waiting"): string | undefined =>
+  stage === "review" ? REVIEW_STAGE_WORDS.inReview : stage === "checking" ? REVIEW_STAGE_WORDS.beingChecked : stage === "merging" ? REVIEW_STAGE_WORDS.approvedMerging : stage === "held" ? REVIEW_STAGE_WORDS.passedHeld : REVIEW_STAGE_WORDS.waitingForYou;
 
 /** BOS-2934: the meaning of "waiting for go-live", for the screens that show the words. */
 export const GO_LIVE_EXPLAINED = OWNER_TERMS.find((t) => t.id === "waiting-for-go-live")!.meaning;
@@ -317,7 +412,7 @@ const knownWord = (w: string, branch: readonly BranchOwnerTerm[]): boolean => {
 export const ownerTermsIn = (text: string): OwnerTerm[] => OWNER_TERMS.filter((t) => t.pattern.test(text));
 
 /** The glossary line for a term, as it stands in apps/site/src/guides/glossary.md. */
-export const glossaryLine = (t: OwnerTerm): string | null => (t.glossary ? `- **${t.term}**: ${t.meaning} ([Guide ${t.glossary.guide}](${t.glossary.path}))` : null);
+export const glossaryLine = (t: OwnerTerm): string | null => (t.glossary ? `- **${t.term}**: ${t.meaning} ([${t.glossary.guide}](${t.glossary.path}))` : null);
 
 // --- The "New words:" line on an approval of work that touches an owner screen ---
 

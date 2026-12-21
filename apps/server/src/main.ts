@@ -7,16 +7,21 @@ import { createBackground } from "./background.js";
 import { buildPortalApp } from "./portal.js";
 import { parseClientHeader, parseTrustedProxies } from "./portal-ip.js";
 import { closeOpenOnStart, pruneConnections } from "./services/runner-connections.js";
-import { failureSignaturesDays, pruneExpiredPolicyRules, pruneFailureSignatures, prunePermissionDecisions, permissionLogDays, pruneRunnerEvents, runnerEventsDays } from "./services/housekeeping.js";
+import { failureSignaturesDays, pruneExpiredPolicyRules, pruneFailureSignatures, prunePermissionDecisions, permissionLogDays, pruneQuotaSamples, pruneRunnerEvents, quotaSamplesDays, runnerEventsDays } from "./services/housekeeping.js";
 import { providerLiveValidator } from "./services/secrets.js";
-import { checkLimitReconciler, readRunnerAgents } from "./services/check-limit.js";
+import { checkLimitReconciler, readCompanyNeeds, readRunnerAgents, runnerBudgetWatch } from "./services/check-limit.js";
+import { serverCompany } from "./services/server-company.js";
 import { checkQueue } from "./services/check-queue.js";
 import { getHold } from "./services/maintenance.js";
 import { backfillEventSubscriptions } from "./services/event-subscriptions.js";
 import { runCostRepairOnce } from "./services/cost-repair.js";
-import { repriceUnpricedRunsOnce } from "./services/cost-check.js";
+import { repriceRunsOnSourceChange, repriceUnpricedRunsOnce } from "./services/cost-check.js";
+import { repairRunSourcesOnce } from "./services/run-source-repair.js";
 import { recordTakeover, takeoverCause } from "./services/merge-line.js";
+import { installRejectionGuard } from "./process-guards.js";
 
+// BOS-4031: first, so a missed rejection anywhere below (start-up included) is logged instead of ending the server.
+const rejectionGuard = installRejectionGuard();
 const env = process.env;
 // The password may live in a file (BOS-974); the rest of start-up, including the leader lock, then reads DATABASE_URL as before.
 const resolvedUrl = databaseUrl(env);
@@ -45,7 +50,7 @@ const leader = createLeader({
 
 const trustedProxies = (env.BOSSMAN_TRUSTED_PROXIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
-const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, launcher, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
+const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, launcher, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
   db,
   master,
   liveValidator: providerLiveValidator,
@@ -69,10 +74,25 @@ const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, rele
   },
 });
 
+// From here a missed rejection goes to the app log at error level, which the error buffer counts (BOS-2160).
+rejectionGuard.setLog((err) => app.log.error({ err }, "unhandled rejection (kept running, BOS-4031)"));
+
 const checkQueueSvc = checkQueue(db);
 const checkLimit = checkLimitReconciler({
   slots: () => checkQueueSvc.slots(),
   agents: () => readRunnerAgents(db, scheduler.limits),
+  // BOS-4032: each company's own agents and checks, so runners are sized together against the host. BOS-4348: check workers
+  // don't enter it; the runner takes checks beside them.
+  companies: async () => readCompanyNeeds(db, scheduler.limits),
+  // BOS-4032: one card while the runners and other containers are promised more memory than the machine has.
+  onBudget: runnerBudgetWatch(db, {
+    homeCompany: () => serverCompany(db, { notify: (n) => notes.notify(n) }),
+    raise: async (input) => {
+      const r = await alerts.raise(input);
+      if (r) await notes.syncDecisions();
+      return r;
+    },
+  }),
   launch: launcher,
   holdActive: async () => !!(await getHold(db)),
   startDrain: () => maintenance.start({ kind: "settings" }),
@@ -169,8 +189,12 @@ const bg = createBackground(
     { name: "runner events prune", everyMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_FIRST_MS ?? 15 * 60_000), run: () => pruneRunnerEvents(db, { days: runnerEventsDays(env.BOSSMAN_RUNNER_EVENTS_DAYS), stop: () => leader.role() !== "leader" }) },
     // Failure signatures are only read over the two-hour loop-guard window (loop-guards.ts, BOS-611); the rest go daily, in small batches. // leader-only
     { name: "failure signatures prune", everyMs: Number(env.BOSSMAN_FAILURE_SIGNATURES_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_FIRST_MS ?? 15 * 60_000), run: () => pruneFailureSignatures(db, { days: failureSignaturesDays(env.BOSSMAN_FAILURE_SIGNATURES_DAYS), stop: () => leader.role() !== "leader" }) },
+    // Quota samples older than BOSSMAN_QUOTA_SAMPLES_DAYS (default 30) go daily in small batches, keeping the newest per (source, window) (BOS-4164). // leader-only
+    { name: "quota samples prune", everyMs: Number(env.BOSSMAN_QUOTA_SAMPLES_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_FIRST_MS ?? 15 * 60_000), run: () => pruneQuotaSamples(db, { days: quotaSamplesDays(env.BOSSMAN_QUOTA_SAMPLES_DAYS), stop: () => leader.role() !== "leader" }) },
     // Deleted wiki pages are removed for good once they have waited 30 days in the Deleted pages list (BOS-2197). // leader-only
     { name: "deleted wiki pages purge", everyMs: Number(env.BOSSMAN_WIKI_PURGE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_FIRST_MS ?? 15 * 60_000), run: () => wiki.purgeDeleted() },
+    // GitHub call counts older than 90 days are removed daily, and the table's 20 MB ceiling is checked (BOS-4245). // leader-only
+    { name: "github call counts prune", everyMs: Number(env.BOSSMAN_GITHUB_CALLS_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_GITHUB_CALLS_PRUNE_FIRST_MS ?? 35 * 60_000), run: () => githubCalls.prune({ stop: () => leader.role() !== "leader" }) },
   ],
   (err, name) => app.log.error({ err }, `${name} failed`),
 );
@@ -185,9 +209,12 @@ let signalled = false; // shortcut: lost on restart, harmless because it only ma
 leader.onPromote(async () => {
   resumeMergesSince = new Date();
   const commit = env.BOSSMAN_COMMIT || null;
-  const cause = await takeoverCause(db, { first: promotions++ === 0, signalled, commit });
+  // BOS-4031: a slow database here must not stop startBackground() below (leader.run() would swallow the error and
+  // leave this server leading with no background loops), so both merge-line writes fall back and carry on.
+  const first = promotions++ === 0;
+  const cause = await takeoverCause(db, { first, signalled, commit }).catch((err) => (app.log.warn({ err }, "takeover cause unreadable; recorded as restart"), "restart" as const));
   signalled = false;
-  await recordTakeover(db, { cause, commit }); // one row per company, merge waiting or not
+  await recordTakeover(db, { cause, commit }).catch((err) => app.log.warn({ err }, "recording the takeover failed")); // one row per company, merge waiting or not
   await closeOpenOnStart(db, processStartedAt).catch((err) => app.log.warn({ err }, "closing runner connection rows left open failed")); // BOS-2459
   // BOS-3111: the move of today's watches onto event subscriptions. Idempotent; only watches the old trigger path already wakes are mapped, so it changes no wake.
   await backfillEventSubscriptions(db).catch((err) => app.log.warn({ err }, "event subscription backfill failed"));
@@ -202,6 +229,17 @@ leader.onPromote(async () => {
   // Cloud's table), so an owner's past runs stop reading as free. Guarded by a setting so it runs once; a failure leaves
   // the guard unset for the next start. Runs after startBackground() so it never delays the loops.
   void repriceUnpricedRunsOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "unpriced reprice failed"));
+  // BOS-3609: once after this ships, move the runs booked to a source that can't serve their model (a kimi run on a
+  // Claude Max card) to the source that did, so they leave the wrong card and count on the right one. Guarded by a
+  // setting so it runs once; a failure leaves the guard unset for the next start. Never delays the loops. A run left
+  // with no source that serves it raises one owner card, so it is not silent (BOS-3609 review).
+  void repairRunSourcesOnce(db, (m) => app.log.info(m), (input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]).then(() => undefined)).catch((err) => app.log.warn({ err }, "run-source repair failed"));
+  // BOS-3970: every start, cost any run still marked unpriced whose booked source now prices its model (a run BOS-3609/
+  // BOS-3920 moved to the Ollama account), with no once-guard so moved rows keep being priced. Cheap: it reads only runs
+  // still marked unpriced. Runs after the one-time source repair so a run it moves is costed on the same start.
+  void repriceRunsOnSourceChange(db)
+    .then(({ runs: priced }) => priced.length && app.log.info(`source-change reprice (BOS-3970): costed ${priced.length} previously-unpriced run${priced.length === 1 ? "" : "s"}.`))
+    .catch((err) => app.log.warn({ err }, "source-change reprice failed"));
 });
 leader.onDemote(() => bg.stopBackground());
 // Host signals only (no HTTP endpoint changes the role): SIGUSR1 = hand over, SIGUSR2 = take over.
@@ -215,13 +253,20 @@ process.on("SIGUSR2", () => {
 memory.start();
 
 const shutdown = async () => {
-  memory.stop();
-  await leader.stop();
-  await bg.stopBackground();
-  await semantic.drain(); // embed queued wiki pages instead of dropping them
-  await app.close();
-  await close();
-  process.exit(0);
+  let code = 0;
+  try {
+    memory.stop();
+    await leader.stop();
+    await bg.stopBackground();
+    await semantic.drain(); // embed queued wiki pages instead of dropping them
+    await app.close();
+    await close();
+  } catch (err) {
+    code = 1;
+    console.error(`boss-man: shutdown step failed: ${(err as Error)?.stack ?? String(err)}`); // BOS-4031: exit with the reason, not an unhandled rejection
+  } finally {
+    process.exit(code);
+  }
 };
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);

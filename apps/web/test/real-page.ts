@@ -27,10 +27,24 @@ const why = (what: string, e?: unknown) => {
   process.stderr.write(`real-page: ${what}${msg ? `: ${msg}` : ""} (TMPDIR length ${(process.env.TMPDIR ?? "").length}, HOME ${process.env.HOME ?? "unset"})\n`);
 };
 
-/** `scrollbars: true` draws real scrollbars, as on the owner's screens (headless Chromium hides them by default). */
-export async function launch(opts: { scrollbars?: boolean } = {}): Promise<Browser | null> {
+/**
+ * `scrollbars: true` draws real scrollbars, as on the owner's screens (headless Chromium hides them by default).
+ * `engine: "webkit"` launches Playwright's WebKit (Safari's engine) instead: a separate download from Chromium, so it is
+ * only used where the caller asks (and skips, saying why, where it is not installed). WebKit has no Chromium flags or
+ * executable override, so those are not passed to it.
+ */
+export async function launch(opts: { scrollbars?: boolean; engine?: "webkit" } = {}): Promise<Browser | null> {
   let chromium: { launch: (opts?: { executablePath?: string; args?: string[]; ignoreDefaultArgs?: string[] }) => Promise<Browser> };
   const ignoreDefaultArgs = opts.scrollbars ? ["--hide-scrollbars"] : [];
+  if (opts.engine === "webkit") {
+    try {
+      const webkit = createRequire(import.meta.url)("playwright").webkit;
+      return await webkit.launch();
+    } catch (e) {
+      why("playwright webkit not loadable or not installed", e);
+      return null;
+    }
+  }
   try {
     chromium = createRequire(import.meta.url)("playwright").chromium;
   } catch (e) {
@@ -137,10 +151,10 @@ export async function stubApi(page: Page, api: Record<string, unknown> = API): P
 export async function openApp(
   browser: Browser,
   server: Server,
-  opts: { width: number; height: number; pixelRatio?: number; hasTouch?: boolean; hash?: string; sideCollapsed?: boolean; toolbarGap?: number },
+  opts: { width: number; height: number; pixelRatio?: number; hasTouch?: boolean; hash?: string; sideCollapsed?: boolean; toolbarGap?: number; api?: Record<string, unknown> },
 ): Promise<Page> {
   const page = (await browser.newPage({ viewport: { width: opts.width, height: opts.height }, deviceScaleFactor: opts.pixelRatio, hasTouch: opts.hasTouch, isMobile: opts.hasTouch })) as Page;
-  await stubApi(page);
+  await stubApi(page, opts.api ? { ...API, ...opts.api } : API);
   if (opts.sideCollapsed !== undefined) {
     // Set the saved choice before the app boots, so its first render already has it.
     await page.addInitScript((v: boolean) => {
@@ -151,8 +165,14 @@ export async function openApp(
       }
     }, opts.sideCollapsed);
   }
-  await page.goto(`${server.resolvedUrls.local[0]}${opts.hash ?? "#board/p1"}`, { waitUntil: "networkidle" });
-  await page.waitForSelector(".board-scroll .ticket h3", { timeout: 15_000 });
+  // BOS-3979: "networkidle" as a goto condition is a fixed 30 s wait and, on a slow shared GitHub `check` runner where the
+  // app keeps polling `/api/*`, it can run out before the page is wrong in any way (the same trap status-tags-feed-render.ts
+  // documents). Wait for the document, give the network a bounded chance to go quiet, and let the selector below with its
+  // own generous deadline decide when the board has painted. The timeout is 30 s: a cold lazy-load of the board chunk on a
+  // busy machine can take well over the old 15 s, which is what timed the whole file out under the squeeze (BOS-3979).
+  await page.goto(`${server.resolvedUrls.local[0]}${opts.hash ?? "#board/p1"}`, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  await page.waitForLoadState("networkidle", { timeout: 10_000 }).catch(() => undefined);
+  await page.waitForSelector(".board-scroll .ticket h3", { timeout: 30_000 });
   if (opts.toolbarGap !== undefined && opts.toolbarGap > 0) await page.evaluate(SHORT_DVH, opts.toolbarGap);
   return page;
 }

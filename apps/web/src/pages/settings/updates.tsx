@@ -183,9 +183,9 @@ export function WrapBanner({ words }: { words: WrapWordsView }) {
  * worded from the chain it is tied to by the same function as the status box, so the two can't disagree. BOS-3139: the
  * standalone wrap-up names the Updates page and links to it, where the Cancel wrap-up button is.
  */
-export function wrapUpBannerText(m: { runs: number; checks?: number; wrapSince?: string; since?: string; wrapForUpdate?: "server" | "runner" | "none"; wrapTie?: WrapTieView }, now: number = Date.now()): ReactNode {
+export function wrapUpBannerText(m: { runs: number; checks?: number; checksList?: { ticket: string | null }[]; wrapSince?: string; since?: string; wrapForUpdate?: "server" | "runner" | "none"; wrapTie?: WrapTieView }, now: number = Date.now()): ReactNode {
   // BOS-2786: `checks` are the runner's checks the runner update waits for (sent only for a wrap-up tied to one).
-  if (m.wrapTie) return <WrapBanner words={wrapUpWords(m.wrapTie, m.runs, atTime, m.checks ?? 0, now)} />;
+  if (m.wrapTie) return <WrapBanner words={wrapUpWords(m.wrapTie, m.runs, atTime, m.checks ?? 0, now, (m.checksList ?? []).map((c) => c.ticket))} />;
   const { forUpdate, at } = wrapUpFor({ ...m, kind: "wrapup" });
   const runs = m.runs > 0 ? ` Waiting for ${plural(m.runs, "run", "runs")} to finish.` : "";
   if (forUpdate === "server") return `Wrapping up for the server update${at ? ` (asked at ${atTime(at)})` : ""}. Nothing new starts until it goes in; this lifts by itself then.${runs}`;
@@ -274,9 +274,10 @@ export function ago(iso: string, now: number): string {
 
 /** The host's failure messages in plain words (BOS-1214). The raw text always stays under "What the host said". */
 export const PLAIN_REASONS: { match: RegExp; reason: string }[] = [
-  { match: /smoke test .*failed/i, reason: "the update failed its first check (the setup page didn't answer)" },
-  { match: /did not come up as a standby/i, reason: "the update didn't start in time" },
-  { match: /migration (?:failed|stopped)|The migration failed/i, reason: "the database update failed and was undone; your data is unchanged" },
+  // BOS-3773: the host now words these three without "smoke test", "standby" or "migration"; the old words stay so history rows written before still map.
+  { match: /smoke test .*failed|its first check failed/i, reason: "the update failed its first check (the setup page didn't answer)" },
+  { match: /did not come up as a standby|didn't start within/i, reason: "the update didn't start in time" },
+  { match: /migration (?:failed|stopped)|The migration failed|database update failed and was undone/i, reason: "the database update failed and was undone; your data is unchanged" },
   { match: /^Rejected: the request file/i, reason: "the request was damaged and refused; nothing changed" },
   { match: /^Rolled back to /i, reason: "a check failed during the trial, so Boss Man switched back" },
 ];
@@ -461,7 +462,7 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
     const offerLine = offered && !tied && !auto ? " The update is ready: it can go in whenever you like, and this wrap-up still lifts by itself if you don't." : "";
     // BOS-2672: the box's words are the banner's, from the one tie record.
     if (wrap.wrapTie) {
-      const words = wrapUpWords(wrap.wrapTie, n, atTime, maint.checks ?? 0, now);
+      const words = wrapUpWords(wrap.wrapTie, n, atTime, maint.checks ?? 0, now, (maint.checksList ?? []).map((c) => c.ticket));
       const normal = offered && !tied && !auto ? offer.normal : [];
       return { tone: "amber", tag: "Wrapping up", say: words.say, more: words.more + offerLine, next: null, ...offer, normal };
     }

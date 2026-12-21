@@ -61,6 +61,16 @@ describe("installing the pinned agy", () => {
     expect(urls).toHaveLength(1);
   });
 
+  // BOS-3995: an install after hello tells the runner so it can send its tool versions again.
+  it("calls onInstalled with the pinned version once the binary is in place", async () => {
+    const tar = archive();
+    const versions: string[] = [];
+    const a = new Antigravity({ root: path.join(dir, "antigravity"), emit: () => {}, platform: "linux-x64", pin: pinFor(createHash("sha512").update(tar).digest("hex")), download: async () => tar, onInstalled: (v) => versions.push(v) });
+    expect(versions).toEqual([]);
+    await a.install();
+    expect(versions).toEqual(["9.9.9"]);
+  });
+
   // Freddy's round 3 note: a stalled download held the install forever, so every later Sign in waited on it until a restart.
   it("gives up a download that never finishes, and the next press downloads afresh", async () => {
     const tar = archive();
@@ -123,6 +133,10 @@ describe("signing in with agy's own sign-in", () => {
 
   it("stops a sign-in nobody finished once its time is up", async () => {
     const a = make({ signInTimeoutMs: 300 });
+    // Even if agy takes longer than signInTimeoutMs to print its link (e.g. a slow CI CPU),
+    // the code-wait timeout starts only after the link is printed (BOS-3989).
+    mkdirSync(a.home(), { recursive: true });
+    writeFileSync(path.join(a.home(), "fake-agy-slow-link"), "400");
     await a.startSignIn();
     const deadline = Date.now() + 10_000;
     while (a.signInWaiting() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));

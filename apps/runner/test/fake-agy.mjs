@@ -41,16 +41,22 @@ if (args[0] === "acp" && args.includes("--login")) {
   // EPIPE) but keeps running for a second.
   const closeInput = existsSync(path.join(home, "fake-agy-close-stdin"));
   if (closeInput) closeSync(0);
-  process.stdout.write("Open https://accounts.google.com/o/oauth2/v2/auth?client_id=fake&state=xyz in a browser,\nthen paste the authorization code, or the full URL of the page you land on:\n");
-  if (closeInput) setTimeout(() => process.exit(1), 1000);
-  else createInterface({ input: process.stdin }).once("line", (line) => {
-    // The code reaches agy's prompt; the stand-in records only whether it was the right one, never the code.
-    report({ login: line.trim() === "good-code" ? "accepted" : "refused" });
-    if (line.trim() !== "good-code") process.exit(1);
-    mkdirSync(path.dirname(marker), { recursive: true });
-    writeFileSync(marker, "x", { mode: 0o600 });
-    process.exit(0);
-  });
+  const slowFile = path.join(home, "fake-agy-slow-link");
+  const delayMs = existsSync(slowFile) ? Number(readFileSync(slowFile, "utf8").trim()) || 400 : 0;
+  const prompt = () => {
+    process.stdout.write("Open https://accounts.google.com/o/oauth2/v2/auth?client_id=fake&state=xyz in a browser,\nthen paste the authorization code, or the full URL of the page you land on:\n");
+    if (closeInput) setTimeout(() => process.exit(1), 1000);
+    else createInterface({ input: process.stdin }).once("line", (line) => {
+      // The code reaches agy's prompt; the stand-in records only whether it was the right one, never the code.
+      report({ login: line.trim() === "good-code" ? "accepted" : "refused" });
+      if (line.trim() !== "good-code") process.exit(1);
+      mkdirSync(path.dirname(marker), { recursive: true });
+      writeFileSync(marker, "x", { mode: 0o600 });
+      process.exit(0);
+    });
+  };
+  if (delayMs > 0) setTimeout(prompt, delayMs);
+  else prompt();
 } else if (args[0] === "acp") {
   let config = null;
   try {

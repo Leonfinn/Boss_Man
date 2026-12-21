@@ -199,7 +199,8 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
       const since = new Date(t.getTime() - days * DAY);
       const since90 = new Date(t.getTime() - HISTORY_DAYS * DAY);
       const [company] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, companyId));
-      const team = await db.select({ id: agents.id, name: agents.name, title: agents.title, role: agents.role, template: agents.template }).from(agents).where(eq(agents.companyId, companyId));
+      const team = await db.select({ id: agents.id, name: agents.name, title: agents.title, role: agents.role, template: agents.template, retiredAt: agents.retiredAt }).from(agents).where(eq(agents.companyId, companyId));
+      const current = team.filter((a) => a.retiredAt === null);
       const agentById = new Map(team.map((a) => [a.id, a]));
       const roleOf = (agentId: string | null | undefined) => {
         const a = agentId ? agentById.get(agentId) : undefined;
@@ -229,7 +230,7 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
         if (c === undefined) continue;
         allCycles.push(c);
         const role = roleOf(r.assigneeAgentId);
-        if (role) cyclesByRole.set(role, [...(cyclesByRole.get(role) ?? []), c]);
+        if (role) (cyclesByRole.get(role) ?? cyclesByRole.set(role, []).get(role)!).push(c);
       }
       const company90 = spread(allCycles);
       const trusted = company90.samples >= MIN_SAMPLES;
@@ -254,7 +255,7 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
         const role = roleOf(r.assigneeAgentId);
         if (!role) continue;
         const k = cellKey(role, r.size!);
-        cells.set(k, { role, size: r.size!, rows: [...(cells.get(k)?.rows ?? []), r] });
+        (cells.get(k) ?? cells.set(k, { role, size: r.size!, rows: [] }).get(k)!).rows.push(r);
       }
       const cycleList = (rows: typeof sizedRows) => rows.flatMap((r) => (cycleOf.has(r.id) ? [cycleOf.get(r.id)!] : []));
       const sizes: SizeRow[] = [...cells.values()]
@@ -328,7 +329,7 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
             const k = r.agentId ? key(r.agentId) : null;
             if (!k) continue;
             keys.add(k);
-            m.set(k, [...(m.get(k) ?? []), r]);
+            (m.get(k) ?? m.set(k, []).get(k)!).push(r);
           }
           return m;
         };
@@ -338,7 +339,7 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
           return { key: k, ...stats(d.get(k) ?? [], (f.get(k) ?? []).length, ans.length, ans.filter((x) => x.answer !== x.recommended).length, (who) => !!who && key(who) === k) };
         });
       };
-      const byRole = rowFor(roleOf).map(({ key, ...s }) => ({ role: key, agents: team.filter((a) => roleOf(a.id) === key).length, ...s })).sort((x, y) => y.done - x.done || x.role.localeCompare(y.role));
+      const byRole = rowFor(roleOf).map(({ key, ...s }) => ({ role: key, agents: current.filter((a) => roleOf(a.id) === key).length, ...s })).sort((x, y) => y.done - x.done || x.role.localeCompare(y.role));
       const byAgent = rowFor((id) => (agentById.has(id) ? id : null))
         .map(({ key, ...s }) => ({ agentId: key, name: agentById.get(key)!.name, title: agentById.get(key)!.title, role: roleOf(key)!, ...s }))
         .sort((x, y) => y.done - x.done || x.name.localeCompare(y.name));
@@ -357,10 +358,19 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
       const ticketIds = [...new Set(assigned.map((a) => a.ticketId!))];
       const allAssigned = ticketIds.length ? await db.select({ ticketId: activity.ticketId, at: activity.at }).from(activity).where(and(inArray(activity.ticketId, ticketIds), eq(activity.kind, "assigned"))).orderBy(asc(activity.at)) : [];
       const ticketRuns = ticketIds.length ? await db.select({ ticketId: runs.ticketId, agentId: runs.agentId, startedAt: runs.startedAt }).from(runs).where(inArray(runs.ticketId, ticketIds)).orderBy(asc(runs.startedAt)) : [];
+      // BOS-3727: looked up per ticket, not scanned across every ticket's rows for each assignment (a 1 s event-loop stall on 5 Dec).
+      const assignsOf = new Map<string, Date[]>();
+      for (const x of allAssigned) assignsOf.set(x.ticketId!, [...(assignsOf.get(x.ticketId!) ?? []), x.at]);
+      const runsOf = new Map<string, typeof ticketRuns>();
+      for (const r of ticketRuns) {
+        const list = runsOf.get(r.ticketId!);
+        if (list) list.push(r);
+        else runsOf.set(r.ticketId!, [r]);
+      }
       for (const a of assigned) {
         // The assignee's first run after the assignment and before the next one.
-        const end = allAssigned.find((x) => x.ticketId === a.ticketId && x.at > a.at)?.at;
-        const run = ticketRuns.find((r) => r.ticketId === a.ticketId && r.startedAt >= a.at && (!end || r.startedAt < end));
+        const end = assignsOf.get(a.ticketId!)?.find((at) => at > a.at);
+        const run = runsOf.get(a.ticketId!)?.find((r) => r.startedAt >= a.at && (!end || r.startedAt < end));
         const to = roleOf(run?.agentId);
         if (run && to) add(roleOf(a.agentId) ?? "owner", to, "assign", run.startedAt.getTime() - a.at.getTime());
       }

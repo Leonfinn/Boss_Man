@@ -25,6 +25,8 @@ export type SnapTicket = {
   queuedBehind?: string[];
   /** BOS-3143: refs of the tickets whose merge holds this one before review (the same-file overlap hold, BOS-2968) while that merge is still ahead: it is held, not stalled. */
   heldBehind?: string[];
+  /** BOS-4003: held in Ready by an active non-agent start hold (merge/check/owner queue, company WIP limit, or Next up behind the assignee's live run): it cannot start yet, so `unstarted` skips it. Agent-limit holds stay on `queuedBehind` (BOS-2875). */
+  startHeld?: boolean;
   /** Send-backs so far. */
   bounces: number;
   /**
@@ -39,6 +41,11 @@ export type SnapTicket = {
    * `checks` list misses (a newer cancelled row, a pass waiting on GitHub's CI) cannot turn the wait into a "no movement in review" flag.
    */
   beingChecked?: boolean;
+  /**
+   * BOS-4304: a Blocked or Backlog ticket parked until a date still ahead: what its own reason or note names (a ticket, a card)
+   * has ended since it was parked, and nothing links it (a link's end is told by the release notice). One plain line saying what.
+   */
+  waitEnded?: string;
 };
 
 export type SnapRun = { id: string; ticketId: string; agentId: string | null; startedAt: Date; endedAt: Date | null; outcome: string | null };
@@ -54,7 +61,7 @@ export type Snapshot = { tickets: SnapTicket[]; runs: SnapRun[]; holds: SnapHold
 export type Trip = {
   ticketId: string;
   rule: WatchdogRule;
-  detail: { idleMs?: number; limitMs?: number; runId?: string; runOutcome?: string | null; decisionId?: string; holds?: number; bounces?: number; blockedUntil?: string; queuePosition?: number; queuedBehind?: string[] };
+  detail: { idleMs?: number; limitMs?: number; runId?: string; runOutcome?: string | null; decisionId?: string; holds?: number; bounces?: number; blockedUntil?: string; queuePosition?: number; queuedBehind?: string[]; ended?: string };
 };
 
 /** BOS-2875: a Ready ticket whose assignee is at their in-progress limit is "queued behind" their tickets, and is flagged "ready, no run started" only after this long. */
@@ -110,7 +117,8 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
   const trips: Trip[] = [];
   for (const x of snap.tickets) {
     // DR-080: Watching is Boss Man's own state for merged work; its end sweep closes or hands it back, so no rule applies.
-    if (x.state === "done" || x.state === "backlog" || x.state === "watching") continue;
+    // BOS-4304: a Backlog ticket is looked at only for an ended wait (below); every other rule skips Backlog.
+    if (x.state === "done" || (x.state === "backlog" && !x.waitEnded) || x.state === "watching") continue;
     const add = (rule: WatchdogRule, detail: Trip["detail"] = {}) => trips.push({ ticketId: x.id, rule, detail: { ...detail, ...(holding.get(x.id) ? { holds: holding.get(x.id) } : {}) } });
     const since = x.stateChangedAt.getTime();
     const runs = (runsBy.get(x.id) ?? []).filter((r) => r.startedAt.getTime() <= t);
@@ -139,6 +147,15 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
     }
     // Nobody is chased while a run is working on it: the clock is stopped.
     if (live) continue;
+
+    // BOS-4304: parked until a date still ahead, but what the reason or note names has already ended (a ticket merged or done,
+    // a card answered): the assignee is woken with what ended, not when the date passes. Nothing links it, or the release notice has it.
+    // A queued wake for the assignee on this ticket (the card's own answer wake, say) is that wake already: no second one.
+    if ((x.state === "blocked" || x.state === "backlog") && x.waitEnded && !x.scheduled && x.assigneeAgentId && x.blockedUntil && x.blockedUntil.getTime() > t) {
+      add("wait_already_ended", { ended: x.waitEnded, blockedUntil: x.blockedUntil.toISOString(), idleMs: t - since });
+      continue;
+    }
+    if (x.state === "backlog") continue;
 
     if (x.state === "in_progress") {
       // A scheduled check (waiting on CI, a deploy) or a queued wake is a plan, not a stall.
@@ -193,7 +210,8 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
       // started. The short grace lets the scheduler start it first; a ticket made ready with no blocker was
       // never waiting to be started, so it is left to the missed-work sweep.
       // BOS-3143: held before review behind another ticket's merge (same files): it waits for that merge, so "no run started" is false news.
-      if (x.heldBehind?.length) continue;
+      // BOS-4003: held by a non-agent start hold (merge/check/owner queue, company WIP limit, or Next up): it cannot start yet, so waking the assignee only burns a refused run.
+      if (x.heldBehind?.length || x.startHeld) continue;
       if (!runs.length && x.unblockedAt) {
         const idle = t - Math.max(since, x.unblockedAt.getTime());
         // BOS-2875: an assignee at their in-progress limit cannot start it: it is queued behind the tickets that fill their limit,
@@ -250,6 +268,8 @@ export const FIXED_STEP: Partial<Record<WatchdogRule, "wake" | "nudge" | "chase_
   stale_in_progress: "nudge",
   stale_blocked: "nudge",
   blocked_until_passed: "nudge",
+  // BOS-4304: what a date-parked ticket named has ended before its date: wake the assignee with what ended.
+  wait_already_ended: "wake",
   stale_review: "chase_review",
   check_line_backed_up: "tell_ceo",
 };
@@ -265,6 +285,9 @@ export function ruleLimitMs(rule: WatchdogRule, s: WatchdogSettings) {
       return s.blockedHours * H;
     case "blocked_until_passed":
       return Math.max(s.blockedUntilGraceHours, 1) * H;
+    case "wait_already_ended":
+      // One wake per condition until it clears: the date is days off, so nothing repeats it within a day.
+      return BACKOFF_CAP_MS;
     case "owner_decision_waiting":
       return 24 * H;
     case "idle_agent":
