@@ -29,12 +29,18 @@ import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { OPENCODE_DB_MAX_BYTES, type OpencodeDatabaseReport } from "@boss-man/shared";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
 import { BASE_ENV_KEYS } from "./session-manager.js";
+
+/** Tracks consecutive prune failures per database (keyed by backupKey(dataHome)) across hourly passes (BOS-4049). */
+export type OpencodePruneFailureState = Map<string, { count: number; reason: string }>;
 
 export interface OpencodePruneOptions {
   /** Sessions not updated for this many days go; 0 or less turns the prune off. */
   keepDays: number;
+  /** Per-database size cap in bytes (default 10 GB, 0 = off): oldest non-active sessions go when a DB stays over this (BOS-4049). */
+  maxDbBytes?: number;
   /** At most this many sessions per database per pass, so one pass stays short. */
   batch?: number;
   /** XDG data folders that may hold an `opencode/opencode.db`. */
@@ -62,13 +68,25 @@ export interface OpencodePruneOptions {
   whileOpencodeIdle?: <T>(fn: () => Promise<T>) => Promise<T | null>;
   /** Free bytes on the disk holding a folder (for tests); the VACUUM needs about twice the file. */
   freeBytes?: (dir: string) => number;
-  /** Pages per incremental_vacuum step (default 2000, 8 MB at 4 KB pages) and steps per pass (default 64). */
+  /** Pages per incremental_vacuum step (default 2000, 8 MB at 4 KB pages) and steps per pass (default 512, up to 4 GB). */
   stepPages?: number;
   maxSteps?: number;
   /** The longest the one-off VACUUM may hold OpenCode runs (default 30 minutes) before it is killed. */
   vacuumTimeoutMs?: number;
   /** Told once each time a VACUUM is killed at the cap (main.ts turns it into a CEO alert). */
   onVacuumCut?: (cut: VacuumCut) => void;
+  /** Mutable map carried across passes to count consecutive failures per database (BOS-4049). */
+  failureCounts?: OpencodePruneFailureState;
+  /** Max size-cap delete batches per database per pass (default 10, i.e. up to 500 sessions). */
+  maxCapBatches?: number;
+  /** Wall-clock budget for size-cap delete batches per database per pass (default 5 minutes). */
+  maxCapMs?: number;
+  /** Delay before retrying a VACUUM deferred by a live OpenCode run (default 5 minutes, BOS-4049). */
+  vacuumRetryDelayMs?: number;
+  /** Called once at the end of a pass when at least one database's VACUUM was deferred by a live OpenCode run. */
+  scheduleVacuumRetry?: (delayMs: number) => void;
+  /** When true, only retry blocked one-off VACUUM conversions without running OpenCode deletes or updating failureCounts (BOS-4049). */
+  vacuumRetryOnly?: boolean;
 }
 
 export interface VacuumCut {
@@ -90,6 +108,8 @@ export interface OpencodePruneResult {
   converted: number;
   /** Databases backed up and checked this pass. */
   backedUp: number;
+  /** Databases whose one-off VACUUM was deferred because an OpenCode run was live (BOS-4049). */
+  vacuumBlocked: number;
 }
 
 interface BackupReport {
@@ -141,6 +161,8 @@ interface VacuumReport {
   steps: number;
   freedBytes: number;
   bytes: number;
+  liveBytes: number;
+  freelistBytes: number;
 }
 
 // Runs in a child process (node:sqlite is synchronous). Pragmas only: nothing here depends on OpenCode's schema.
@@ -171,7 +193,11 @@ try {
     if (steps) db.exec("pragma wal_checkpoint(PASSIVE)");
   }
   const after = get("page_count");
-  parentPort.postMessage({ mode, converted, steps, freedBytes: (before - after) * pageSize, bytes: after * pageSize });
+  const freelist = get("freelist_count");
+  const bytes = after * pageSize;
+  const freelistBytes = Math.max(0, freelist * pageSize);
+  const liveBytes = Math.max(0, (after - freelist) * pageSize);
+  parentPort.postMessage({ mode, converted, steps, freedBytes: (before - after) * pageSize, bytes, liveBytes, freelistBytes });
 } finally {
   db.close();
 }
@@ -217,19 +243,47 @@ function inChild<T>(source: string, data: Record<string, unknown>, timeoutMs?: n
   });
 }
 
+const INSPECT_WORKER = `${CHILD_PRELUDE}
+const { DatabaseSync } = require("node:sqlite");
+const { file } = workerData;
+const db = new DatabaseSync(file, { readOnly: true });
+try {
+  db.exec("pragma busy_timeout = 5000");
+  const row = db.prepare("select count(*) as n, min(time_updated) as oldest from session").get();
+  const sessions = Number(row && row.n ? row.n : 0);
+  const oldest = row && row.oldest != null ? Number(row.oldest) : null;
+  parentPort.postMessage({ sessions, oldest: Number.isFinite(oldest) ? oldest : null });
+} finally {
+  db.close();
+}
+`;
+
 const vacuumInChild = (file: string, convert: boolean, stepPages: number, maxSteps: number, timeoutMs?: number) =>
   inChild<VacuumReport>(VACUUM_WORKER, { file, convert, stepPages, maxSteps }, timeoutMs);
 
 export const DEFAULT_VACUUM_TIMEOUT_MS = 30 * 60_000;
+/** Delay before retrying a VACUUM deferred by a live OpenCode run (5 minutes, BOS-4049). */
+export const DEFAULT_VACUUM_RETRY_DELAY_MS = 5 * 60_000;
 
 const defaultFreeBytes = (dir: string) => {
   const s = statfsSync(dir);
   return s.bavail * s.bsize;
 };
 
-export const DEFAULT_KEEP_DAYS = 14;
+/** BOS-4049: default 3-day retention keeps active OpenCode databases well under the 10 GB per-agent / 35 GB total ceiling. */
+export const DEFAULT_KEEP_DAYS = 3;
+export const DEFAULT_MAX_DB_BYTES = OPENCODE_DB_MAX_BYTES;
 const DEFAULT_BATCH = 50;
+const DEFAULT_MAX_CAP_BATCHES = 10;
+const DEFAULT_MAX_CAP_MS = 5 * 60_000;
 const SESSION_ID = /^ses_[A-Za-z0-9]+$/;
+
+/** Strip absolute file paths from failure reasons shown on owner cards (BOS-4049). */
+const sanitizeFailureReason = (reason: string) =>
+  reason
+    .replace(/\/(?:[\w.@-]+\/)+[\w.@-]*/g, "<path>")
+    .trim()
+    .slice(0, 300);
 
 /** BOSSMAN_OPENCODE_SESSION_DAYS: a whole number of days, 0 to turn the prune off. Anything else falls back to the default. */
 export function keepDaysFrom(value: string | undefined, warn?: (m: string) => void): number {
@@ -238,6 +292,15 @@ export function keepDaysFrom(value: string | undefined, warn?: (m: string) => vo
   if (Number.isInteger(n) && n >= 0) return n;
   warn?.(`BOSSMAN_OPENCODE_SESSION_DAYS=${JSON.stringify(value.slice(0, 40))} isn't a whole number of days: using ${DEFAULT_KEEP_DAYS}`);
   return DEFAULT_KEEP_DAYS;
+}
+
+/** BOSSMAN_OPENCODE_MAX_DB_GB: whole GB per OpenCode database, 0 to turn the size cap off. Anything else falls back to 10 GB. */
+export function maxDbBytesFrom(value: string | undefined, warn?: (m: string) => void): number {
+  if (value === undefined || value.trim() === "") return DEFAULT_MAX_DB_BYTES;
+  const n = Number(value);
+  if (Number.isInteger(n) && n >= 0) return n * 1024 ** 3;
+  warn?.(`BOSSMAN_OPENCODE_MAX_DB_GB=${JSON.stringify(value.slice(0, 40))} isn't a whole number of GB: using ${DEFAULT_MAX_DB_BYTES / 1024 ** 3}`);
+  return DEFAULT_MAX_DB_BYTES;
 }
 
 const DAY = 86_400_000;
@@ -367,9 +430,59 @@ function run(bin: string, args: string[], env: NodeJS.ProcessEnv, cwd: string): 
   });
 }
 
+const dbFileSize = (file: string) => statSync(file).size + (statSync(`${file}-wal`, { throwIfNoEntry: false })?.size ?? 0);
+
+/** Fenced agent folder name (typically the agent UUID) under agentsRoot, or null for the runner's own OpenCode home. */
+function agentIdFor(dataHome: string, agentsRoot: string | null | undefined): string | null {
+  if (!agentsRoot) return null;
+  const rel = path.relative(agentsRoot, dataHome);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  return rel.split(path.sep)[0] || null;
+}
+
+/**
+ * Read-only snapshot of every OpenCode database's size, session count, oldest session age and
+ * consecutive prune failures, sent in `runner.disk` so future readings need no owner paste (BOS-4049).
+ */
+export async function inspectOpencodeDatabases(opts: {
+  dataHomes: string[];
+  agentsRoot?: string | null;
+  now?: number;
+  failureCounts?: OpencodePruneFailureState;
+}): Promise<OpencodeDatabaseReport[]> {
+  const now = opts.now ?? Date.now();
+  const reports: OpencodeDatabaseReport[] = [];
+  for (const dataHome of opts.dataHomes) {
+    const db = databaseFile(dataHome, opts.agentsRoot);
+    if (!db) continue;
+    const agentId = agentIdFor(dataHome, opts.agentsRoot);
+    const fail = opts.failureCounts?.get(backupKey(dataHome));
+    const failFields = fail ? { consecutiveFailures: fail.count, lastFailure: fail.reason } : { consecutiveFailures: 0 };
+    if ("refused" in db) {
+      reports.push({ agentId, bytes: 0, sessions: 0, oldestSessionAgeMs: null, ...failFields });
+      continue;
+    }
+    let bytes = 0;
+    try {
+      bytes = dbFileSize(db.file);
+    } catch {
+      continue;
+    }
+    try {
+      const r = await inChild<{ sessions: number; oldest: number | null }>(INSPECT_WORKER, { file: db.file }, 30_000);
+      const oldestSessionAgeMs = r.oldest !== null ? Math.max(0, Math.floor(now - r.oldest)) : null;
+      reports.push({ agentId, bytes, sessions: Math.max(0, Math.floor(r.sessions)), oldestSessionAgeMs, ...failFields });
+    } catch {
+      reports.push({ agentId, bytes, sessions: 0, oldestSessionAgeMs: null, ...failFields });
+    }
+  }
+  return reports;
+}
+
 export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise<OpencodePruneResult> {
-  const result: OpencodePruneResult = { databases: 0, deleted: 0, failed: 0, reclaimedBytes: 0, converted: 0, backedUp: 0 };
-  if (!(opts.keepDays > 0)) return result;
+  const result: OpencodePruneResult = { databases: 0, deleted: 0, failed: 0, reclaimedBytes: 0, converted: 0, backedUp: 0, vacuumBlocked: 0 };
+  const maxDbBytes = opts.maxDbBytes ?? DEFAULT_MAX_DB_BYTES;
+  if (!(opts.keepDays > 0) && !(maxDbBytes > 0)) return result;
   const bin = opts.bin ?? "opencode";
   const batch = opts.batch ?? DEFAULT_BATCH;
   const log = opts.log ?? (() => {});
@@ -383,67 +496,164 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
   // OpenCode looks for project config and plugins from its cwd upwards: run it from a folder only the runner writes to.
   const cwd = path.join(opts.stateDir, "cwd");
   mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-  mkdirSync(cwd, { recursive: true, mode: 0o700 });
-  expireBackups(backupDir, opts.backupKeepDays ?? DEFAULT_BACKUP_KEEP_DAYS, now, log);
-  // Closed once per pass (it is safe to repeat). Starting OpenCode unprepared is the outage, so a failure ends the pass.
+  const retryOnly = opts.vacuumRetryOnly === true;
   const configHome = path.join(opts.stateDir, "config");
-  try {
-    mkdirSync(configHome, { recursive: true, mode: 0o700 });
-    const closed = prepareOpencodeConfigHome(configHome);
-    if (!closed.closed) log("OpenCode session prune: OpenCode's config folder could not be made read-only (the runner runs as root): its start may install its plugin and use 3 GB or more.");
-  } catch (err) {
-    log(`OpenCode session prune: nothing is deleted this pass: OpenCode's config folder couldn't be closed against its first-start install: ${String((err as Error)?.message ?? err).slice(0, 300)}`);
-    result.failed++;
-    return result;
+  if (!retryOnly) {
+    mkdirSync(cwd, { recursive: true, mode: 0o700 });
+    expireBackups(backupDir, opts.backupKeepDays ?? DEFAULT_BACKUP_KEEP_DAYS, now, log);
+    // Closed once per pass (it is safe to repeat). Starting OpenCode unprepared is the outage, so a failure ends the pass.
+    try {
+      mkdirSync(configHome, { recursive: true, mode: 0o700 });
+      const closed = prepareOpencodeConfigHome(configHome);
+      if (!closed.closed) log("OpenCode session prune: OpenCode's config folder could not be made read-only (the runner runs as root): its start may install its plugin and use 3 GB or more.");
+    } catch (err) {
+      log(`OpenCode session prune: nothing is deleted this pass: OpenCode's config folder couldn't be closed against its first-start install: ${String((err as Error)?.message ?? err).slice(0, 300)}`);
+      result.failed++;
+      return result;
+    }
   }
+
+  const seenKeys = new Set<string>();
+  const recordOutcome = (key: string, failed: boolean, reason: string) => {
+    if (!opts.failureCounts) return;
+    if (failed) {
+      const prev = opts.failureCounts.get(key)?.count ?? 0;
+      opts.failureCounts.set(key, { count: prev + 1, reason: sanitizeFailureReason(reason || "prune failed") || "prune failed" });
+    } else {
+      opts.failureCounts.delete(key);
+    }
+  };
 
   for (const dataHome of opts.dataHomes) {
     const db = databaseFile(dataHome, opts.agentsRoot);
     if (!db) continue;
+    const key = backupKey(dataHome);
+    seenKeys.add(key);
     result.databases++;
-    if ("refused" in db) {
-      log(`OpenCode session prune: skipping ${dataHome}: ${db.refused}`);
+    let dbFailed = false;
+    let dbFailureReason = "";
+    const failDb = (reason: string) => {
       result.failed++;
+      dbFailed = true;
+      if (!dbFailureReason) dbFailureReason = sanitizeFailureReason(reason);
+    };
+    if ("refused" in db) {
+      if (!retryOnly) {
+        log(`OpenCode session prune: skipping ${dataHome}: ${db.refused}`);
+        failDb("database path is not a regular file or real folder");
+        recordOutcome(key, dbFailed, dbFailureReason);
+      }
+      continue;
+    }
+    const agentHome = !!opts.agentsRoot && !path.relative(opts.agentsRoot, dataHome).startsWith("..");
+    const cutPath = path.join(backupDir, `${key}.vacuum-cut`);
+    if (retryOnly) {
+      await reclaim(db.file, cutPath, agentHome, opts, now, result, log, failDb, true);
       continue;
     }
     const env = opencodeEnvFor(opts.env ?? process.env, dataHome, configHome);
     const active = new Set(opts.activeSessionIds?.() ?? []);
-    // The cutoff is a number we built, so the query has nothing from outside in it.
-    const query = `select id from session where time_updated < ${cutoff} order by time_updated limit ${batch + active.size}`;
-    const listed = await run(bin, ["db", query, "--format", "json"], env, cwd);
-    if (listed.code === 127) return result; // no OpenCode on this runner: nothing of ours wrote these
-    if (listed.code !== 0) {
-      log(`OpenCode session prune: couldn't list old sessions in ${dataHome}: ${listed.stderr.trim().slice(0, 300)}`);
-      result.failed++;
-      continue;
-    }
-    let ids: string[];
-    try {
-      const rows = JSON.parse(listed.stdout.trim() || "[]") as Array<{ id?: unknown }>;
-      ids = rows.map((r) => String(r.id ?? "")).filter((id) => SESSION_ID.test(id) && !active.has(id)).slice(0, batch);
-    } catch {
-      log(`OpenCode session prune: unexpected output listing sessions in ${dataHome}`);
-      result.failed++;
-      continue;
-    }
-    if (ids.length) {
+
+    const listSessions = async (query: string): Promise<"enoent" | string[] | null> => {
+      const listed = await run(bin, ["db", query, "--format", "json"], env, cwd);
+      if (listed.code === 127) return "enoent"; // no OpenCode on this runner: nothing of ours wrote these
+      if (listed.code !== 0) {
+        const msg = listed.stderr.trim().slice(0, 300);
+        log(`OpenCode session prune: couldn't list old sessions in ${dataHome}: ${msg}`);
+        failDb(msg || "couldn't list sessions");
+        return null;
+      }
+      try {
+        const rows = JSON.parse(listed.stdout.trim() || "[]") as Array<{ id?: unknown }>;
+        return rows.map((r) => String(r.id ?? "")).filter((id) => SESSION_ID.test(id) && !active.has(id)).slice(0, batch);
+      } catch {
+        log(`OpenCode session prune: unexpected output listing sessions in ${dataHome}`);
+        failDb("unexpected output listing sessions");
+        return null;
+      }
+    };
+
+    const deleteBatch = async (ids: string[]): Promise<{ deleted: number; backupFailed: boolean }> => {
+      if (!ids.length) return { deleted: 0, backupFailed: false };
       const backup = await ensureBackup(dataHome, db.file, backupDir, opts, now, log);
       if (!backup) {
-        result.failed++;
-        continue;
+        failDb("backup failed or not enough free disk");
+        return { deleted: 0, backupFailed: true };
       }
       if (backup === "made") result.backedUp++;
-    }
-    for (const id of ids) {
-      const r = await run(bin, ["session", "delete", id], env, cwd);
-      if (r.code === 0) result.deleted++;
-      else {
-        result.failed++;
-        log(`OpenCode session prune: couldn't delete ${id}: ${r.stderr.trim().slice(0, 300)}`);
+      let deletedHere = 0;
+      for (const id of ids) {
+        const r = await run(bin, ["session", "delete", id], env, cwd);
+        if (r.code === 0) {
+          result.deleted++;
+          deletedHere++;
+        } else {
+          const msg = r.stderr.trim().slice(0, 300);
+          failDb(`couldn't delete ${id}: ${msg}`);
+          log(`OpenCode session prune: couldn't delete ${id}: ${msg}`);
+        }
+      }
+      return { deleted: deletedHere, backupFailed: false };
+    };
+
+    // The cutoff is a number we built, so the query has nothing from outside in it.
+    if (opts.keepDays > 0) {
+      const ids = await listSessions(`select id from session where time_updated < ${cutoff} order by time_updated limit ${batch + active.size}`);
+      if (ids === "enoent") return result;
+      if (ids === null) {
+        recordOutcome(key, dbFailed, dbFailureReason);
+        continue;
+      }
+      if (ids.length) {
+        const batchRes = await deleteBatch(ids);
+        if (batchRes.backupFailed) {
+          recordOutcome(key, dbFailed, dbFailureReason);
+          continue;
+        }
       }
     }
-    const agentHome = !!opts.agentsRoot && !path.relative(opts.agentsRoot, dataHome).startsWith("..");
-    await reclaim(db.file, path.join(backupDir, `${backupKey(dataHome)}.vacuum-cut`), agentHome, opts, now, result, log);
+    const reclaimState = await reclaim(db.file, cutPath, agentHome, opts, now, result, log, failDb, true);
+
+    // BOS-4049: per-database size cap. Compare live data (page_count - freelist_count) against maxDbBytes so
+    // an unconverted or VACUUM-blocked database never loops deleting recent sessions without freeing disk.
+    // Bounded multi-batch recovery lets an oversized database drop below the cap within hours, not days.
+    if (maxDbBytes > 0 && !dbFailed && reclaimState) {
+      const maxCapBatches = Math.max(1, Math.floor(opts.maxCapBatches ?? DEFAULT_MAX_CAP_BATCHES));
+      const maxCapMs = Math.max(1_000, Math.floor(opts.maxCapMs ?? DEFAULT_MAX_CAP_MS));
+      const capStarted = Date.now();
+      let capDeleted = 0;
+      let state = reclaimState;
+      let vacuumBlocked = reclaimState.vacuumBlocked;
+      for (let pass = 0; pass < maxCapBatches && state.liveBytes > maxDbBytes; pass++) {
+        if (pass > 0 && Date.now() - capStarted >= maxCapMs) break;
+        const capIds = await listSessions(`select id from session order by time_updated limit ${batch + active.size}`);
+        if (capIds === "enoent") return result;
+        if (!capIds || !capIds.length) break;
+        const capRes = await deleteBatch(capIds);
+        if (capRes.backupFailed || capRes.deleted === 0) break;
+        capDeleted += capRes.deleted;
+        const nextState = await reclaim(db.file, cutPath, agentHome, opts, now, result, log, failDb, !vacuumBlocked);
+        if (!nextState) break;
+        state = nextState;
+        if (nextState.vacuumBlocked) vacuumBlocked = true;
+        if (dbFailed) break;
+      }
+      if (capDeleted > 0) {
+        log(`OpenCode session prune: ${dataHome} exceeded ${gib(maxDbBytes)} cap; deleted ${capDeleted} oldest session(s) (now ${gib(state.fileBytes)} on disk, ${gib(state.liveBytes)} live)`);
+      } else if (state.fileBytes > maxDbBytes && state.liveBytes <= maxDbBytes) {
+        log(`OpenCode session prune: ${dataHome} is ${gib(state.fileBytes)} on disk (${gib(state.liveBytes)} live, ${gib(state.freelistBytes)} free pages); skipping cap deletes until VACUUM reclaims free space`);
+      }
+    }
+    recordOutcome(key, dbFailed, dbFailureReason);
+  }
+  if (!retryOnly && opts.failureCounts) {
+    for (const k of [...opts.failureCounts.keys()]) {
+      if (!seenKeys.has(k)) opts.failureCounts.delete(k);
+    }
+  }
+  if (result.vacuumBlocked > 0) {
+    const retryDelayMs = Math.max(1_000, Math.floor(opts.vacuumRetryDelayMs ?? DEFAULT_VACUUM_RETRY_DELAY_MS));
+    opts.scheduleVacuumRetry?.(retryDelayMs);
   }
   return result;
 }
@@ -451,23 +661,51 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
 /** After a VACUUM was killed at the cap, it isn't tried on that database again for this long. */
 const VACUUM_RETRY_MS = DAY;
 
+interface ReclaimState {
+  mode: number;
+  fileBytes: number;
+  liveBytes: number;
+  freelistBytes: number;
+  vacuumBlocked: boolean;
+}
+
 /** Gives freed pages back to the disk: small steps on a converted database, the one-off conversion when OpenCode is idle. */
-async function reclaim(file: string, cutPath: string, agentHome: boolean, opts: OpencodePruneOptions, now: number, result: OpencodePruneResult, log: (m: string) => void) {
+async function reclaim(
+  file: string,
+  cutPath: string,
+  agentHome: boolean,
+  opts: OpencodePruneOptions,
+  now: number,
+  result: OpencodePruneResult,
+  log: (m: string) => void,
+  failDb: (reason: string) => void,
+  tryConvert: boolean,
+): Promise<ReclaimState | null> {
   const stepPages = Math.max(1, Math.floor(opts.stepPages ?? 2000));
-  const maxSteps = Math.max(1, Math.floor(opts.maxSteps ?? 64));
+  const maxSteps = Math.max(1, Math.floor(opts.maxSteps ?? 512));
+  const retryDelayMs = Math.max(1_000, Math.floor(opts.vacuumRetryDelayMs ?? DEFAULT_VACUUM_RETRY_DELAY_MS));
   try {
     const r = await vacuumInChild(file, false, stepPages, maxSteps);
     result.reclaimedBytes += Math.max(0, r.freedBytes);
-    if (r.mode !== 0 || !opts.whileOpencodeIdle) return;
+    const state: ReclaimState = {
+      mode: r.mode,
+      fileBytes: dbFileSize(file),
+      liveBytes: r.liveBytes,
+      freelistBytes: r.freelistBytes,
+      vacuumBlocked: false,
+    };
+    if (r.mode !== 0 || !opts.whileOpencodeIdle || !tryConvert) return state;
     const cutAt = existsSync(cutPath) ? Number(readFileSync(cutPath, "utf8")) || 0 : 0;
-    if (cutAt && now - cutAt < VACUUM_RETRY_MS) return; // killed at the cap less than a day ago
+    if (cutAt && now - cutAt < VACUUM_RETRY_MS) return state; // killed at the cap less than a day ago
     const size = statSync(file).size;
     const free = (opts.freeBytes ?? defaultFreeBytes)(path.dirname(file));
     // VACUUM writes a compacted copy to a temp file and back through the WAL: up to twice the file.
     // The backup copy is already on disk by now (it is made first), so this free figure counts it.
-    if (free < 2 * size + 1024 ** 3) {
-      log(`OpenCode session prune: ${file} needs one VACUUM to give space back, but only ${gib(free)} is free and it needs ${gib(2 * size + 1024 ** 3)}`);
-      return;
+    const needed = 2 * size + 1024 ** 3;
+    if (free < needed) {
+      log(`OpenCode session prune: ${file} needs one VACUUM to give space back, but only ${gib(free)} is free and it needs ${gib(needed)}`);
+      failDb(`not enough free disk for VACUUM (need ${gib(needed)}, have ${gib(free)})`);
+      return state;
     }
     const started = Date.now();
     const cap = opts.vacuumTimeoutMs ?? DEFAULT_VACUUM_TIMEOUT_MS;
@@ -479,19 +717,34 @@ async function reclaim(file: string, cutPath: string, agentHome: boolean, opts: 
       // The child has exited, so the hold is released and its locks are gone; SQLite rolls the VACUUM back.
       const heldMs = Date.now() - started;
       writeFileSync(cutPath, String(now));
-      result.failed++;
+      failDb(`VACUUM killed after ${Math.round(heldMs / 1000)} s`);
       log(`OpenCode session prune: stopped the VACUUM of ${file} after ${Math.round(heldMs / 1000)} s (the cap is ${Math.round(cap / 60_000)} min) and let OpenCode runs go again; SQLite undoes the half-done VACUUM, so the database is unchanged. Not trying it again for a day`);
       opts.onVacuumCut?.({ heldMs, bytes: size, agentHome });
-      return;
+      return state;
     }
-    if (!done) return; // an OpenCode run is live: try again next pass
+    if (!done) {
+      result.vacuumBlocked++;
+      state.vacuumBlocked = true;
+      const retryLabel = retryDelayMs >= 60_000 ? `${Math.round(retryDelayMs / 60_000)} min` : `${Math.round(retryDelayMs / 1000)} s`;
+      log(`OpenCode session prune: VACUUM of ${file} (${gib(size)}) deferred because an OpenCode run is live; retrying in ${retryLabel}`);
+      return state;
+    }
     rmSync(cutPath, { force: true });
     result.reclaimedBytes += Math.max(0, done.freedBytes);
     if (done.converted) result.converted++;
     log(`OpenCode session prune: switched ${file} to incremental vacuum in ${Math.round((Date.now() - started) / 1000)} s (${gib(size)} -> ${gib(done.bytes)})`);
+    return {
+      mode: done.mode,
+      fileBytes: dbFileSize(file),
+      liveBytes: done.liveBytes,
+      freelistBytes: done.freelistBytes,
+      vacuumBlocked: false,
+    };
   } catch (err) {
-    result.failed++;
-    log(`OpenCode session prune: couldn't reclaim space in ${file}: ${String((err as Error)?.message ?? err).slice(0, 300)}`);
+    const msg = String((err as Error)?.message ?? err).slice(0, 300);
+    failDb(`couldn't reclaim space: ${msg}`);
+    log(`OpenCode session prune: couldn't reclaim space in ${file}: ${msg}`);
+    return null;
   }
 }
 

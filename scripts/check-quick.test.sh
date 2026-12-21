@@ -2,7 +2,7 @@
 # Checks check-quick.sh in a scratch repo with stub pnpm/node/shellcheck commands that log what they were asked to run.
 set -euo pipefail
 # The merge gate runs this with BOSSMAN_MERGE_CHECK set; the cases below set it themselves where they need it.
-unset BOSSMAN_MERGE_CHECK CHECK_QUICK_FORCE_RELATED
+unset BOSSMAN_MERGE_CHECK BOSSMAN_PRE_REVIEW_CHECK CHECK_QUICK_FORCE_RELATED CHECK_QUICK_SQUEEZE_MAX_SECONDS CHECK_QUICK_SQUEEZE_RUNS CHECK_QUICK_SQUEEZE_MIN_SECONDS
 # Test this branch's slot wait, not the runner's shared check-slot.sh (BOS-614).
 unset BOSSMAN_CHECK_SLOT BOSSMAN_CHECK_SLOT_HELD CHECK_ALL_PRE_DONE
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -978,6 +978,8 @@ cp "$t/repo/scripts/check-shell.sh" "$repo/scripts/"
 cat >"$repo/scripts/squeeze-test.sh" <<'S'
 #!/usr/bin/env bash
 echo "squeeze $1" >>"$LOG"
+echo "squeeze-args argc=$# loops=${2-} runs=${3-} stop=${SQUEEZE_STOP_SECONDS:-} file=$1" >>"$LOG"
+[ -z "${SQ_SLEEP:-}" ] || sleep "$SQ_SLEEP"
 case "$1" in
   *fails*) echo "run 1/2: FAIL (exit 1, 3 s)"; echo "AssertionError: too slow"; exit 1 ;;
   *hangs*) echo "run 1/2: no answer (over 200 s)"; exit 3 ;;
@@ -1030,12 +1032,40 @@ grep -q "^SKIP  squeeze (report only): not run at the merge gate" "$t/out" || fa
 ! grep -q "^SQUEEZE " "$t/out" || fail "squeeze lines shown at the merge gate"
 ! grep -q "^check-quick: squeeze (report only)" "$t/out" || fail "squeeze summary shown at the merge gate"
 grep -q "^check-quick: all steps passed" "$t/out" || fail "squeeze merge-gate skip changed the verdict"
-# Queued pre-review checks also set BOSSMAN_MERGE_CHECK=1 plus BOSSMAN_PRE_REVIEW_CHECK=1: they must still squeeze.
+# Queued pre-review checks also set BOSSMAN_MERGE_CHECK=1 plus BOSSMAN_PRE_REVIEW_CHECK=1: they must still squeeze,
+# bounded to 1 run per file and CHECK_QUICK_SQUEEZE_MAX_SECONDS (default 180 s) total across files (BOS-4496).
 run 0 "squeeze: pre-review check" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
 [ "$(grep -c '^squeeze ' "$LOG")" -eq 3 ] || fail "squeeze in pre-review check: $(cat "$LOG")"
+[ "$(grep -c '^squeeze-args argc=3 loops= runs=1 ' "$LOG")" -eq 3 ] || fail "pre-review squeeze should default to 1 run: $(cat "$LOG")"
+! grep -q '^squeeze-args .* stop=200 ' "$LOG" || fail "pre-review squeeze should clamp 200s stop to 180s cap: $(cat "$LOG")"
+while IFS= read -r s; do
+  if [ "$s" -lt 1 ] || [ "$s" -gt 180 ]; then fail "pre-review squeeze stop out of 1..180 range ('$s'): $(cat "$LOG")"; fi
+done < <(sed -n 's/^squeeze-args .* stop=\([0-9]*\) .*/\1/p' "$LOG")
 ! grep -q "^SKIP  squeeze (report only)" "$t/out" || fail "squeeze skipped in pre-review check: $(cat "$t/out")"
 grep -q "^SQUEEZE " "$t/out" || fail "squeeze lines missing in pre-review check: $(cat "$t/out")"
 grep -q "^check-quick: squeeze (report only):" "$t/out" || fail "squeeze summary missing in pre-review check: $(cat "$t/out")"
+# Hand runs keep squeeze-test.sh's own default (no runs override, 200 s stop).
+run 0 "squeeze: hand run defaults" env
+[ "$(grep -c '^squeeze-args argc=1 loops= runs= stop=200 ' "$LOG")" -eq 3 ] || fail "hand run squeeze should keep default args and 200s stop: $(cat "$LOG")"
+# BOS-4496: spending the pre-review squeeze cap skips remaining files cleanly with a pass verdict and accurate summary.
+run 0 "squeeze: pre-review cap exhausted" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_SQUEEZE_MAX_SECONDS=3 CHECK_QUICK_SQUEEZE_MIN_SECONDS=2 SQ_SLEEP=2
+[ "$(grep -c '^squeeze ' "$LOG")" -eq 1 ] || fail "squeeze cap should stop after 1 slow file: $(cat "$LOG")"
+grep -Eq "^squeeze-args argc=3 loops= runs=1 stop=[23] " "$LOG" || fail "first file should clamp stop to <=3s cap: $(cat "$LOG")"
+grep -Eq "^SQUEEZE  skipped: 2 files, not enough time left \([0-9]+s left of 3s squeeze cap\)$" "$t/out" || fail "squeeze cap skip line: $(cat "$t/out")"
+grep -q "^check-quick: all steps passed" "$t/out" || fail "squeeze cap skip changed the verdict"
+grep -q "1 of 5 test files run on a slow CPU, .* 2 skipped for lack of time, 2 left out" "$t/out" || fail "squeeze cap summary: $(cat "$t/out")"
+# BOS-4496: CHECK_QUICK_SQUEEZE_MAX_SECONDS=0 skips all files without running squeeze-test.sh.
+run 0 "squeeze: pre-review cap zero" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_SQUEEZE_MAX_SECONDS=0
+notlogged "squeeze " "squeeze with zero cap"
+grep -q "^SQUEEZE  skipped: 3 files, not enough time left (0s left of 0s squeeze cap)$" "$t/out" || fail "squeeze zero-cap skip line: $(cat "$t/out")"
+grep -q "^check-quick: all steps passed" "$t/out" || fail "squeeze zero-cap changed the verdict"
+# BOS-4496: remaining squeeze cap clamps SQUEEZE_STOP_SECONDS downward for subsequent files.
+run 0 "squeeze: pre-review remaining cap clamp" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_SQUEEZE_MAX_SECONDS=50 CHECK_QUICK_SQUEEZE_MIN_SECONDS=10 SQUEEZE_STOP_SECONDS=200 SQ_SLEEP=2
+[ "$(grep -c '^squeeze ' "$LOG")" -eq 3 ] || fail "squeeze clamp should run all 3 files: $(cat "$LOG")"
+sq_stop1="$(sed -n 's/^squeeze-args .* stop=\([0-9]*\) .*/\1/p' "$LOG" | sed -n '1p')"
+sq_stop2="$(sed -n 's/^squeeze-args .* stop=\([0-9]*\) .*/\1/p' "$LOG" | sed -n '2p')"
+[ "$sq_stop1" -le 50 ] || fail "first file stop should clamp to <=50, got '$sq_stop1': $(cat "$LOG")"
+[ "$sq_stop2" -lt "$sq_stop1" ] || fail "second file stop should clamp below first ('$sq_stop1'), got '$sq_stop2': $(cat "$LOG")"
 # BOS-2603: with too little of the time budget left the squeeze is skipped, said so, and the verdict stays a pass.
 run 0 "squeeze: no time left" env CHECK_QUICK_BUDGET_SECONDS=10
 notlogged "squeeze " "squeeze with no time left"

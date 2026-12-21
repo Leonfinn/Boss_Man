@@ -175,6 +175,7 @@ export function landingText(r: { outcome: string; detail?: unknown }, ctx: { bra
     case "migration_journal":
       return `Approved, but not merged: the migration journal would make drizzle skip a migration (${(d.problems ?? []).join(" ")}). ${back} to fix.`;
     case "branch_changed":
+      if (d.why === "approved_heads_differ") return `Approved, but not merged: the round's approvals were on different commits (or one had no commit recorded). ${back} and the ticket needs a fresh review round.`;
       return `Approved, but not merged: new code was added to the branch after the approval, so the reviewers haven't seen it. ${back} and the ticket needs a new review.`;
     case "uncommitted":
       if (d.foreign?.length) return `Approved, but not merged: the ticket's copy on the runner holds changes that aren't this ticket's work (${d.foreign.join(", ")}). The CEO has been told; the branch itself is unchanged.`;
