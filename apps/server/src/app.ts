@@ -690,6 +690,8 @@ export async function buildApp(opts: AppOptions) {
     // BOS-1645: `review` is built further down; this only runs during a drain pass.
     landingMerges: () => review.landingMergesByCompany(),
     landingMergeIds: () => review.landingMergeIds(),
+    // BOS-4473: the same gate count the deploy wait's checksRunning adds, so the wrap-up banner counts what that wait counts.
+    gateChecksRunning: () => review.gateState().running,
     landingEndsAt: async () => (await review.landingWaitFacts()).endsAt,
     // BOS-2672: the owner's wrap-up is tied to the whole update chain it was pressed for (`deployWait` is built further down; this only runs on a pass).
     updateChain: (tied) => readUpdateChain(db, { wait: () => deployWait.get(), trialUntil: () => selfDeploy.trialUntil(), facts: () => selfDeploy.chainFacts() }, tied),
