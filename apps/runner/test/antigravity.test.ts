@@ -61,6 +61,16 @@ describe("installing the pinned agy", () => {
     expect(urls).toHaveLength(1);
   });
 
+  // BOS-3995: an install after hello tells the runner so it can send its tool versions again.
+  it("calls onInstalled with the pinned version once the binary is in place", async () => {
+    const tar = archive();
+    const versions: string[] = [];
+    const a = new Antigravity({ root: path.join(dir, "antigravity"), emit: () => {}, platform: "linux-x64", pin: pinFor(createHash("sha512").update(tar).digest("hex")), download: async () => tar, onInstalled: (v) => versions.push(v) });
+    expect(versions).toEqual([]);
+    await a.install();
+    expect(versions).toEqual(["9.9.9"]);
+  });
+
   // Freddy's round 3 note: a stalled download held the install forever, so every later Sign in waited on it until a restart.
   it("gives up a download that never finishes, and the next press downloads afresh", async () => {
     const tar = archive();

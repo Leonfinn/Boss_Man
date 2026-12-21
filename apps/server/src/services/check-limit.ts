@@ -3,6 +3,7 @@
 // BOS-993 pushed the setting to the launcher only when the owner changed it or a runner was recreated. A launcher that lost its copy
 // (a rebuilt or replaced launcher with no saved file) fell back to 1 slot, the server never sent the setting again, and the panel
 // showed "1 at once" with no reason because the launcher's number was not the setting it had been sent. This service closes that gap.
+import { CHECK_PEAK_GB } from "@boss-man/shared";
 import { and, count, eq, isNotNull, like } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { agents, decisions, projects, settings } from "../db/schema.js";
@@ -157,10 +158,13 @@ function ceilingLine(b: LauncherBudget, runners: RunnerRow[]): string {
   return `${base} ${who}${under}${over}${fix}`;
 }
 
-/** BOS-1498 sizing, the same as the launcher's: 2 GB for the runner, 1 GB per agent, 5 GB per check (BOS-4106: was 3 GB). */
+/**
+ * BOS-1498 sizing, the same as the launcher's: 2 GB for the runner, 1 GB per agent, and the shared per-check figure
+ * (BOS-4104: CHECK_PEAK_MB, 5 GB; BOS-4106: was 3 GB).
+ */
 const BASE_GB = 2;
 const AGENT_GB = 1;
-const CHECK_GB = 5;
+const CHECK_GB = CHECK_PEAK_GB;
 const agentsWord = (k: number) => `${k} ${k === 1 ? "agent" : "agents"}`;
 
 /**

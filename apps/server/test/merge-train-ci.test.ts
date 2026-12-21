@@ -212,7 +212,10 @@ async function setup(opts: { slots?: number; train?: boolean; holdJobs?: (who: s
       }
       return true;
     },
-    ["carried-check", "check-jobs", "merge-base", "merge-pin", "ci-publish"],
+    // Deliberately omit "check-jobs": this harness drives `checkJobs` directly via `jobLoop` (honouring `parkJobs`/`holdJobs`)
+    // and ignores `check.run`. Advertising "check-jobs" lets the real `checkDispatcher.pump()` (e.g. from `cancelCheck` when a
+    // ticket leaves review) claim parked jobs and set `startedAt`, tripping `train.checkStarted` before `parkJobs` releases them.
+    ["carried-check", "merge-base", "merge-pin", "ci-publish"],
   );
   connect(built);
   /** BOS-4239: the copy now in charge after a hand-over, on the same database and runner, with a fresh train. */
@@ -537,8 +540,8 @@ describe("merge train: one GitHub push per stack (BOS-4239)", () => {
     await approveInOrder(c, [a, b]);
     await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, b));
     expect(await c.outcome(b)).not.toBe("merged");
-    // Still nothing pushed: A's own check has not started.
-    expect(c.gh.pushed.size).toBe(0);
+    // Still nothing pushed: A's own check has not started (wait a beat so a stray check-start or push would be caught).
+    expect(await c.waitFor(() => c.gh.pushed.size > 0, 200)).toBe(false);
     release = true;
     expect(await c.outcome(a)).toBe("merged");
     expect([...c.gh.pushed.values()].map((p) => p.who)).toEqual(["A"]);

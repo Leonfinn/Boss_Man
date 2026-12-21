@@ -811,6 +811,8 @@ export async function buildApp(opts: AppOptions) {
     isSettling: (id, at) => runners.isSettling(id, at),
     connectedSince: (id) => runners.connectedSince(id),
     deploy: () => selfDeploy.overview(),
+    // BOS-4040: on an images install (no host deployer), surface the updater's watchman status in server_status.
+    updaterWatch: () => releaseWatch.watchStatus(),
     // Both colours, the same probe as GET /api/bluegreen (DR-020 E). `build` is defined further down; this only runs per request.
     colours: () => probeColours(colour(), build),
     hold: async () => {
@@ -964,7 +966,7 @@ export async function buildApp(opts: AppOptions) {
     if (event.type === "run.ended") void chapters.onRunEnded(event.runId).catch((err) => app.log.error({ err, companyId: runner.companyId }, "chapter close failed"));
     // The owner chat's answers.
     if (event.type === "run.update" && (event.update as { kind?: string } | null)?.kind === "agent_message") {
-      void chat.onAgentMessage(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "chat reply failed"));
+      void chat.onAgentMessage(event.runId, String((event.update as { text?: unknown }).text ?? ""), (event.update as { blocks?: unknown }).blocks).catch((err) => app.log.error({ err, companyId: runner.companyId }, "chat reply failed"));
       void pa.onAgentMessage(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "PA relay failed"));
       void ticketChat.onAgentMessage(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "ticket reply failed"));
     }
@@ -1830,7 +1832,27 @@ export async function buildApp(opts: AppOptions) {
   app.addHook("onClose", async () => stopPreflightRecover());
   // BOS-2663: an install from the published images looks for a newer release at least daily and tells the owner once per version.
   // Without the three BOSSMAN_ values the updater hands each server colour (a source install), the service is off and offers nothing.
-  const releaseWatch = releaseWatchService(db, { fetch: opts.fetch, now: opts.now, notify: (n) => notes.notify(n), hasNtfy: async () => !!(await notes.getSettings()).ntfy, isLeader: () => leader.isLeader(), log: (m) => app.log.warn(m) });
+  // BOS-4040: also syncs the owner's saved ntfy route to the updater watchman and reports recorded outage incidents to the feed & CEO.
+  const readNtfyRoute = async () => {
+    const ntfy = (await notes.getSettings()).ntfy;
+    if (!ntfy) return null;
+    const token = ntfy.tokenSecretId ? await secretsSvc.reveal(ntfy.tokenSecretId).catch(() => null) : null;
+    return { url: ntfy.url, topic: ntfy.topic, token };
+  };
+  const releaseWatch = releaseWatchService(db, {
+    fetch: opts.fetch,
+    now: opts.now,
+    notify: (n) => notes.notify(n),
+    hasNtfy: async () => !!(await notes.getSettings()).ntfy,
+    isLeader: () => leader.isLeader(),
+    log: (m) => app.log.warn(m),
+    readNtfyRoute,
+    wakeCeo: async (note, reason) => {
+      const ceo = await serverCeo(db, { notify: (n) => notes.notify(n) });
+      if (!ceo) return;
+      await scheduler.notify(ceo.id, { reason, note });
+    },
+  });
   const stopReleaseWatch = releaseWatch.start();
   app.addHook("onClose", async () => stopReleaseWatch());
   // BOS-1749: bossman-ci/* branches the gate's own cleanup missed (a restart mid-check, a refused delete) are deleted from GitHub.
@@ -2278,7 +2300,8 @@ export async function buildApp(opts: AppOptions) {
       }
     });
     // Notification settings (R44, BOS-243): what is on, the ntfy server and topic, and a test push.
-    notificationSettingsRoutes(owner, { notes, phoneApprove, secretsSvc, hostFacts, phoneLogin: phoneLoginService({ dir: opts.deployerDir, fact: (k) => hostFacts.value(k), now: () => (opts.now ? opts.now().getTime() : Date.now()), saveSetup: ntfySetupSaver({ notes, secretsSvc }) }) });
+    const onNtfySaved = (route: { url: string; topic: string; token: string | null } | null) => releaseWatch.syncAlertRoute(route);
+    notificationSettingsRoutes(owner, { notes, phoneApprove, secretsSvc, hostFacts, onNtfySaved, phoneLogin: phoneLoginService({ dir: opts.deployerDir, fact: (k) => hostFacts.value(k), now: () => (opts.now ? opts.now().getTime() : Date.now()), saveSetup: ntfySetupSaver({ notes, secretsSvc, onNtfySaved }) }) });
     // BOS-2199: the Notifications page, "Other places to send alerts".
     alertDestinationRoutes(owner, { db, secretsSvc, webhooks, notes });
     // BOS-1387: Settings → Outgoing email.

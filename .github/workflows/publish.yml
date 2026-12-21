@@ -204,7 +204,7 @@ jobs:
           "$RUNNER_TEMP/publish-tools/scripts/push-image.sh" docker buildx build -f "$df" "${args[@]}" \
             --label "org.opencontainers.image.source=https://github.com/$REPO" \
             --label "org.opencontainers.image.revision=$SHA" \
-            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            --label "org.opencontainers.image.licenses=LicenseRef-PolyForm-Shield-1.0.0" \
             --provenance=mode=max --sbom=true \
             --output "type=image,name=$PRIMARY/$NAME,push-by-digest=true,name-canonical=true,push=true" \
             --metadata-file meta.json .

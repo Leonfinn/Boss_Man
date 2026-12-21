@@ -28,7 +28,7 @@ import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
-import { finishesStep, stepLimitMs } from "./check-clock.js";
+import { createStepWatch, stepLimitMs } from "./check-clock.js";
 import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
 import type { SecretScanResult } from "@boss-man/shared";
@@ -1881,7 +1881,9 @@ export class Workspaces {
         }
       };
       const stageTracker = createStageTracker(started);
+      const stepWatch = createStepWatch();
       const onData = (chunk: string) => {
+        const stepFinished = job ? stepWatch.feed(chunk) : false;
         if (job) {
           keepLog(chunk);
           stageTracker.feed(chunk, Date.now());
@@ -1892,8 +1894,8 @@ export class Workspaces {
           slotTaken = true;
           slotTakenAt = Date.now();
           arm(timeoutMs);
-        } else if (job && (slotTaken || !queued) && finishesStep(chunk)) {
-          // BOS-2877: a finished step restarts the clock (up to the hard cap), so a slow host is not mistaken for a stuck check.
+        } else if (job && (slotTaken || !queued) && stepFinished) {
+          // BOS-2877 / BOS-4461: a finished step restarts the clock (up to the hard cap), so a slow host is not mistaken for a stuck check.
           const left = stepLimitMs({ now: Date.now(), slotTakenAt, limitMs: timeoutMs });
           arm(Math.max(left, 1));
         } else if (!slotTaken && tail.includes(CHECK_QUEUED_MARKER)) {
