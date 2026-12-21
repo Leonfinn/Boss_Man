@@ -8,7 +8,7 @@ import { openPglite } from "../src/db/client.js";
 import { activity, checkJobs, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { OVERLAP_HOLD_KIND } from "../src/services/overlap-hold.js";
-import { OVERLAP_RETURN_KIND, returnHeldToReview } from "../src/services/overlap-return.js";
+import { cleanVerdictOf, OVERLAP_DECLINED_KIND, OVERLAP_RETURN_KIND, oneAtATime, returnHeldToReview } from "../src/services/overlap-return.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -102,6 +102,90 @@ describe("a lifted same-file hold goes back to review by itself (BOS-3143)", () 
     await ctx.scheduler.onTicketMerged(a.id);
     expect((await row(b.id)).systemState).toBe("ready");
     expect(await unblocked(b.id)).toHaveLength(1);
+  });
+});
+
+describe("BOS-4495: every release that does not return the ticket says why", () => {
+  /** The hold's blocker merged and the real release ran (it declined, as it has no runner); back to Blocked, with its rows cleared, to try the function alone. */
+  const released = async () => {
+    const h = await held();
+    await merge(h.a);
+    await ctx.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, h.b.id));
+    await ctx.db.delete(activity).where(and(eq(activity.ticketId, h.b.id), eq(activity.kind, OVERLAP_DECLINED_KIND)));
+    return h;
+  };
+  const declined = async (id: string) => (await ctx.db.select().from(activity).where(and(eq(activity.ticketId, id), eq(activity.kind, OVERLAP_DECLINED_KIND)))).map((r) => (r.detail as { why: string }).why);
+
+  it("a changed head, an unreadable head, a failed check, no check, a clash and a lost answer each leave one row naming the cause", async () => {
+    const { b } = await released();
+    expect(await returnHeldToReview(ctx.db, b.id, deps({ head: async () => null }))).toBe(false);
+    expect(await returnHeldToReview(ctx.db, b.id, deps({ head: async () => "2222222bbbbbbb" }))).toBe(false);
+    expect(await returnHeldToReview(ctx.db, b.id, deps({ cleanWithMain: async () => false }))).toBe(false);
+    expect(await returnHeldToReview(ctx.db, b.id, deps({ cleanWithMain: async () => ({ clean: false, why: "no_answer", detail: "no reply within the wait" }) }))).toBe(false);
+    expect(await returnHeldToReview(ctx.db, b.id, deps({ cleanWithMain: async () => { throw new Error("runner gone"); } }))).toBe(false);
+    await ctx.db.update(checkJobs).set({ state: "failed" }).where(eq(checkJobs.ticketId, b.id));
+    expect(await returnHeldToReview(ctx.db, b.id, deps())).toBe(false);
+    await ctx.db.delete(checkJobs).where(eq(checkJobs.ticketId, b.id));
+    expect(await returnHeldToReview(ctx.db, b.id, deps())).toBe(false);
+    expect(await declined(b.id)).toEqual(["head_unreadable", "new_head", "clash", "no_answer", "error", "no_passing_check", "no_passing_check"]);
+    const [row1] = await ctx.db.select().from(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, OVERLAP_DECLINED_KIND)));
+    expect(row1!.summary).toContain("branch head could not be read");
+  });
+
+  it("a renumbered branch, a ticket that is not held and a move that is refused each leave a row too; a return leaves none", async () => {
+    const { a, b } = await held();
+    await merge(a);
+    await ctx.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, b.id));
+    await ctx.db.delete(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, OVERLAP_DECLINED_KIND)));
+    expect(await returnHeldToReview(ctx.db, b.id, deps({ adoptMigrations: async () => [{ from: "0220_cost", to: "0222_cost" }] }))).toBe(false);
+    // The ticket changed under the move (the version moved on): the move is lost.
+    expect(await returnHeldToReview(ctx.db, b.id, deps({ cleanWithMain: async () => { await ctx.db.update(tickets).set({ version: 99 }).where(eq(tickets.id, b.id)); return true; } }))).toBe(false);
+    const plain = await mk("Never held", { systemState: "blocked" });
+    expect(await returnHeldToReview(ctx.db, plain.id, deps())).toBe(false);
+    const done = await mk("Finished", { systemState: "done" });
+    expect(await returnHeldToReview(ctx.db, done.id, deps())).toBe(false);
+    expect(await declined(b.id)).toEqual(["migration_renumbered", "move_lost"]);
+    expect(await declined(plain.id)).toEqual(["no_hold_rows"]);
+    expect(await declined(done.id)).toEqual(["not_eligible"]);
+  });
+
+  it("a clean return writes no declined row", async () => {
+    const { b } = await released();
+    expect(await returnHeldToReview(ctx.db, b.id, deps())).toBe(true);
+    expect(await declined(b.id)).toEqual([]);
+  });
+
+  it("cleanVerdictOf: only an answer that names a problem in the branch is a clash; no answer and a moved main are not", () => {
+    expect(cleanVerdictOf({ status: "prepared" })).toEqual({ clean: true });
+    expect(cleanVerdictOf({ status: "conflicts" })).toMatchObject({ clean: false, why: "clash" });
+    expect(cleanVerdictOf({ status: "migration_journal" })).toMatchObject({ clean: false, why: "clash" });
+    expect(cleanVerdictOf({ status: "main_moved" })).toMatchObject({ clean: false, why: "no_answer" });
+    expect(cleanVerdictOf(null)).toMatchObject({ clean: false, why: "no_answer" });
+  });
+});
+
+describe("BOS-4495: clean-with-main tries run one at a time", () => {
+  it("20 tries started together never overlap and run in the order they came; a try that throws does not stop the rest", async () => {
+    const one = oneAtATime();
+    let running = 0;
+    let peak = 0;
+    const order: number[] = [];
+    const tries = Array.from({ length: 20 }, (_, i) =>
+      one(async () => {
+        running++;
+        peak = Math.max(peak, running);
+        await new Promise((r) => setImmediate(r));
+        order.push(i);
+        running--;
+        if (i === 3) throw new Error("runner gone");
+        return i;
+      }).catch(() => -1),
+    );
+    const results = await Promise.all(tries);
+    expect(peak).toBe(1);
+    expect(order).toEqual(Array.from({ length: 20 }, (_, i) => i));
+    expect(results[3]).toBe(-1);
+    expect(results[19]).toBe(19);
   });
 });
 

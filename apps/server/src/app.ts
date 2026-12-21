@@ -91,7 +91,7 @@ import { deploysService } from "./services/deploys.js";
 import { runsService } from "./services/runs.js";
 import { recoveryService } from "./services/recovery.js";
 import { holdView } from "./services/review-holds.js";
-import { returnHeldToReview } from "./services/overlap-return.js";
+import { cleanVerdictOf, oneAtATime, returnHeldToReview } from "./services/overlap-return.js";
 import { isSignoffPending, MERGE_WAIT_MS, ReviewError, ReviewHeldError, reviewService } from "./services/review.js";
 import { CI_TIMING as CI_PUBLISH_TIMING, type CiTiming } from "./services/ci-publish.js";
 import { ciPreflightService, homeCompanyOnly, type PreflightHoldState } from "./services/ci-preflight.js";
@@ -618,6 +618,8 @@ export async function buildApp(opts: AppOptions) {
     auditRate: Number(process.env.PA_AUDIT_RATE ?? 0.1),
     timeZone: async () => (await notes.getSettings()).quietHours?.timeZone,
   });
+  // BOS-4495: the clean-with-main tries of released same-file holds go through one queue (see oneAtATime).
+  const cleanTries = oneAtATime();
   const scheduler = schedulerService(db, {
     runners,
     chapters,
@@ -640,9 +642,10 @@ export async function buildApp(opts: AppOptions) {
           const [t] = await db.select({ projectId: tickets.projectId, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, id));
           const [runner] = t ? await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, t.companyId)) : [];
           const [p] = t ? await db.select({ defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, t.projectId)) : [];
-          if (!t || !runner || !p) return false;
-          const r = await runners.request<MergeResult>(runner.id, (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId: id, target: p.defaultBranch, message: "Check before review", phase: "prepare" }) as never, MERGE_WAIT_MS).catch(() => null);
-          return r?.status === "prepared";
+          if (!t || !runner || !p) return { clean: false, why: "no_runner" } as const;
+          // BOS-4495: one try at a time (releases from two merges used to send ~20 at once and time out together), each with
+          // the runner to itself for its full wait; the answer says clash or no answer, and only a clash is the branch's fault.
+          return cleanTries(async () => cleanVerdictOf(await runners.request<MergeResult>(runner.id, (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId: id, target: p.defaultBranch, message: "Check before review", phase: "prepare" }) as never, MERGE_WAIT_MS).catch(() => null)));
         },
         adoptMigrations: async (id) => {
           const [t] = await db.select({ projectId: tickets.projectId, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, id));

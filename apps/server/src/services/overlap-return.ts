@@ -30,11 +30,62 @@ export async function consumeMigrationRenamedMarker(db: Db, ticketId: string) {
   await db.delete(activity).where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MIGRATION_RENAMED_MARKER_KIND)));
 }
 
+/** BOS-4495: one row per release that did not go back to review by itself, so the next burst can be read (it was silent before). */
+export const OVERLAP_DECLINED_KIND = "overlap_return_declined";
+
+/** BOS-4495: why a lifted hold did not return the ticket to review. `clash` and `new_head` are the two that rightly wake the author. */
+export const DECLINED_WHY = {
+  not_eligible: "the ticket is not a held, assigned, unmerged code ticket",
+  still_waiting: "it still waits on something else",
+  no_hold_rows: "no same-file hold is on record for it",
+  migration_renumbered: "its update number clashed with main and was renumbered on the branch, so the head changed",
+  head_unreadable: "the branch head could not be read (no diff, or the workspace is not synced)",
+  no_passing_check: "it has no quick check before review on record, or the last one did not pass",
+  new_head: "the branch head moved since its last passing quick check",
+  clash: "the branch does not merge cleanly with main",
+  no_answer: "the runner gave no answer to the clean-with-main try",
+  no_runner: "no runner or project was found to try the merge with main",
+  move_lost: "the move to review was refused or lost (the ticket changed meanwhile)",
+  error: "an error stopped the return",
+} as const;
+export type DeclinedWhy = keyof typeof DECLINED_WHY;
+
+/** BOS-4495: the answer to the clean-with-main try. A plain boolean still works (true is clean, false is a clash). */
+export type CleanVerdict = { clean: true } | { clean: false; why: "clash" | "no_answer" | "no_runner"; detail?: string };
+
+/**
+ * BOS-4495: runs the clean-with-main tries one after another. Two merges a minute apart lifted about 20 holds, and 20
+ * `workspace.merge` prepare requests at once on one runner ran out their 10-minute wait together, which read as "does not
+ * merge cleanly" and woke every author. One at a time, each try has the runner to itself for its own full wait. A try that
+ * throws never stops the ones behind it.
+ */
+export function oneAtATime() {
+  // lost on restart, harmless because a restart drops every pending try and the next release asks again
+  let tail: Promise<unknown> = Promise.resolve();
+  return <T>(work: () => Promise<T>): Promise<T> => {
+    const run = tail.then(work, work);
+    tail = run.catch(() => undefined);
+    return run;
+  };
+}
+
+/**
+ * BOS-4495: what the runner's "prepare" answer says about merging with main. Only an answer that names a problem in the
+ * branch itself (a clash, a journal problem, uncommitted files) is a clash; no answer, or a main that moved while it tried,
+ * is "no_answer", which is told apart in the record and is not read as the branch's fault.
+ */
+export function cleanVerdictOf(r: { status: string } | null): CleanVerdict {
+  if (!r) return { clean: false, why: "no_answer", detail: "no reply within the wait" };
+  if (r.status === "prepared") return { clean: true };
+  if (r.status === "conflicts" || r.status === "migration_journal" || r.status === "uncommitted") return { clean: false, why: "clash", detail: r.status };
+  return { clean: false, why: "no_answer", detail: r.status };
+}
+
 export type OverlapReturnDeps = {
   /** The head of the ticket's branch now (null when it can't be read). */
   head: (ticketId: string) => Promise<string | null>;
-  /** Whether the branch merges cleanly with main as it is now (a read-only try); false when unsure. */
-  cleanWithMain: (ticketId: string) => Promise<boolean>;
+  /** Whether the branch merges cleanly with main as it is now (a read-only try); not clean when unsure, with the reason (BOS-4495). */
+  cleanWithMain: (ticketId: string) => Promise<boolean | CleanVerdict>;
   /**
    * BOS-3327: when the branch's only clash with main is a database-update number, renumber it on the branch itself (the
    * gate's own step) and return what moved; none/refused/absent when there is nothing to do or it can't be done safely.
@@ -57,13 +108,21 @@ export const returnedNote = (head: string, at: Date) => ({
 
 /** True when the ticket went back to review by itself and its author needs no wake. Never throws. */
 export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapReturnDeps): Promise<boolean> {
+  let companyId: string | null = null;
+  /** BOS-4495: say why this release is not going back to review by itself. A failed write never changes the answer. */
+  const declined = async (why: DeclinedWhy, detail: Record<string, unknown> = {}) => {
+    if (companyId) await record(db, { companyId, ticketId, kind: OVERLAP_DECLINED_KIND, summary: `Not put back in review by itself: ${DECLINED_WHY[why]}.`, detail: { why, ...detail }, at: d.now?.() }).catch(() => undefined);
+    return false;
+  };
   try {
     const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
-    if (!t || (t.systemState !== "blocked" && t.systemState !== "ready" && t.systemState !== "backlog") || !t.assigneeAgentId || t.noCode || t.mergedAt) return false;
+    if (!t) return false;
+    companyId = t.companyId;
+    if ((t.systemState !== "blocked" && t.systemState !== "ready" && t.systemState !== "backlog") || !t.assigneeAgentId || t.noCode || t.mergedAt) return declined("not_eligible", { state: t.systemState });
     // Still waiting on something: not released, so not ours to return.
-    if ((await openBlockers(db, ticketId)).length) return false;
+    if ((await openBlockers(db, ticketId)).length) return declined("still_waiting");
     // Only a ticket the overlap hold sent out of review: its rows name the blockers.
-    if (!(await overlapHoldBlockers(db, ticketId)).size) return false;
+    if (!(await overlapHoldBlockers(db, ticketId)).size) return declined("no_hold_rows");
     // BOS-3327: if main took this branch's update number, renumber it on the branch now, so the author doesn't hand-edit the
     // journal. The head changes with the renumber, so the quick check no longer covers it: the author is woken (below the
     // early return), with the wake's note saying what moved. A clash beyond update numbers, or no clash, falls through.
@@ -73,21 +132,24 @@ export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapRet
       await record(db, { companyId: t.companyId, ticketId, kind: "migration_renamed", summary: `Migration ${renamed.map((r) => `${r.from} became ${r.to}`).join("; ")}; the SQL is unchanged, renumbered on the branch with main's numbers because another ticket took the number first.`, detail: { renamed }, at });
       await markMigrationRenamed(db, ticketId, t.companyId, renamed, at);
       await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId, author: "system", text: `Boss Man merged main into your branch and renumbered your database update (${renamed.map((r) => `${r.from} to ${r.to}`).join(", ")}): another ticket had taken its number. The SQL is unchanged. Run your checks, then move this ticket to review.` });
-      return false;
+      return declined("migration_renumbered", { renamed });
     }
     const head = await d.head(ticketId);
-    if (!head) return false;
+    if (!head) return declined("head_unreadable");
     const [last] = await db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "pre_review"))).orderBy(desc(checkJobs.queuedAt)).limit(1);
-    if (!last || last.state !== "passed" || last.commit !== head) return false;
-    if (!(await d.cleanWithMain(ticketId))) return false;
+    if (!last || last.state !== "passed") return declined("no_passing_check", { head: head.slice(0, 8), lastCheck: last?.state ?? "none" });
+    if (last.commit !== head) return declined("new_head", { head: head.slice(0, 8), checkedHead: last.commit?.slice(0, 8) ?? null });
+    const clean = await d.cleanWithMain(ticketId);
+    const verdict: CleanVerdict = typeof clean === "boolean" ? (clean ? { clean: true } : { clean: false, why: "clash" }) : clean;
+    if (!verdict.clean) return declined(verdict.why, { head: head.slice(0, 8), ...(verdict.detail ? { detail: verdict.detail.slice(0, 200) } : {}) });
     const at = d.now?.() ?? new Date();
     const moved = await moveTicket(db, ticketId, "review", { from: ["blocked", "ready", "backlog"], expectedVersion: t.version, internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: the same-file hold lifted and the branch is unchanged and merges cleanly", fields: { checkHoldAt: at, ...returnedNote(head, at) }, now: at }).then((r) => r.changed, () => false);
-    if (!moved) return false;
+    if (!moved) return declined("move_lost", { head: head.slice(0, 8) });
     await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId, author: "system", text: `The ticket it was held behind has merged. Your branch is unchanged since its passing quick check (${head.slice(0, 8)}) and merges cleanly with main, so Boss Man put it back in review itself. You need to do nothing.` });
     await record(db, { companyId: t.companyId, ticketId, kind: OVERLAP_RETURN_KIND, summary: `Back in review by itself: the same-file hold lifted, head ${head.slice(0, 8)} unchanged since its passing quick check.`, at });
     await Promise.resolve(d.settle(ticketId)).catch(() => undefined);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    return declined("error", { message: String((err as Error)?.message ?? err).slice(0, 200) });
   }
 }
