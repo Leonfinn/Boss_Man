@@ -15,7 +15,7 @@ import { readToolchain } from "./toolchain.js";
 import { CheckJobs } from "./check-jobs.js";
 import { DiskGuard, levelsFromEnv } from "./disk-guard.js";
 import { folderMeter, folderPaths } from "./disk-folders.js";
-import { Journal } from "./journal.js";
+import { JOURNAL_MAX_BYTES, Journal } from "./journal.js";
 import { DEFAULT_VACUUM_TIMEOUT_MS, keepDaysFrom, opencodeDataHomes, pruneOpencodeSessions } from "./opencode-prune.js";
 import { RunnerConnection } from "./connection.js";
 import { hostBootAt, markStopped, previousExit } from "./restart-info.js";
@@ -47,8 +47,10 @@ const token = safeRunnerToken(env);
 
 const dataDir = env.BOSSMAN_RUNNER_DATA ?? "/home/node/runner-data";
 mkdirSync(dataDir, { recursive: true });
-const journal = new Journal(path.join(dataDir, "journal.jsonl"));
 const log = (m: string) => console.log(`[runner] ${m}`);
+// BOS-4101: the journal holds at most 5 MB of unsent events; what the server hasn't taken by then is dropped, oldest first.
+const journal = new Journal(path.join(dataDir, "journal.jsonl"), undefined, undefined, (dropped, kept) =>
+  log(`journal over its ${JOURNAL_MAX_BYTES / 1048576} MB limit while the server hasn't taken the events: dropped the ${dropped} oldest, ${Math.round(kept / 1024)} KB kept`));
 // How the last process ended, read before anything else can fail (BOS-594).
 const restart = { previousExit: previousExit(dataDir), hostBootAt: hostBootAt() };
 if (restart.previousExit) log(`previous runner process: ${restart.previousExit === "stopped" ? "stopped from outside" : "ended without being stopped (crash or out of memory)"}`);
@@ -138,6 +140,13 @@ const antigravity = new Antigravity({
   root: path.join(dataDir, "antigravity"),
   emit: (reading) => connection.emit(reading),
   emitModels: (models) => connection.emit({ type: "runner.models", agentKind: "antigravity", models }),
+  // BOS-3995: agy is installed by the first Google sign-in, after hello. Send the tool-version list again so the
+  // server's label shows it without waiting for a runner restart.
+  onInstalled: (version) => {
+    void harnessVersions({ claudeAdapterVersion: claudePackAdapterVersion(), agyVersion: version })
+      .then((v) => connection.updateHarnessVersions(v))
+      .catch((err) => log(`couldn't re-send the tool versions after installing agy: ${String((err as Error)?.message ?? err).slice(0, 200)}`));
+  },
   log,
 });
 antigravity.clearRunDirs();
@@ -146,6 +155,8 @@ const sessions = new SessionManager({
   mcpUrl: env.BOSSMAN_MCP_URL ?? `${httpBase}/mcp`,
   mcpPreflightMs: Number(env.BOSSMAN_MCP_PREFLIGHT_MS ?? 20_000),
   emit: (event) => connection.emit(event),
+  // BOS-4404: not journalled; a lost report is replaced by the next one 30 s later.
+  setup: (runId, step) => connection.sendDirect({ type: "run.setup", runId, step }),
   resolveEnv: async (runId) => {
     const res = await fetch(`${httpBase}/api/runner/env?runId=${encodeURIComponent(runId)}`, { headers: { authorization: `Bearer ${token}` } });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -185,7 +196,7 @@ connection = new RunnerConnection({
   imageVersion: env.BOSSMAN_IMAGE_VERSION ?? null,
   imageCommit: /^[0-9a-f]{40}$/i.test(env.BOSSMAN_IMAGE_COMMIT ?? "") ? env.BOSSMAN_IMAGE_COMMIT : undefined,
   toolchain: await readToolchain(),
-  harnessVersions: await harnessVersions({ claudeAdapterVersion: claudePackAdapterVersion() }),
+  harnessVersions: await harnessVersions({ claudeAdapterVersion: claudePackAdapterVersion(), agyVersion: antigravity.version() }),
   log,
   onCommand: (command) => sessions.handle(command),
   pendingPermissions: () => sessions.pendingPermissions(),
