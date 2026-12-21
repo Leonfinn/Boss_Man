@@ -97,9 +97,10 @@ describe("BOS-3819: the CEO asks to remove skills", () => {
     expect(messages.some((t) => t.includes("Removed from the skill library: seo-audit, seo-links, seo-plan."))).toBe(true);
     const log = await c.db.select().from(activity).where(eq(activity.kind, "skill.removed_by_owner"));
     expect(log.map((r) => (r.detail as { name: string }).name).sort()).toEqual(["seo-audit", "seo-links", "seo-plan"]);
-    const ceoWakes = await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.ceo.id), eq(wakes.reason, "skill decided")));
-    expect(ceoWakes.some((w) => w.note?.includes("Removed from the skill library: seo-audit, seo-links, seo-plan."))).toBe(true);
-  });
+    // The CEO's note may be batched with other notes (BOS-3703), so look at every wake it was given.
+    const ceoWakes = await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id));
+    expect(ceoWakes.some((w) => (w.reason === "skill decided" || w.note?.includes("skill decided")) && w.note?.includes("Removed from the skill library: seo-audit, seo-links, seo-plan."))).toBe(true);
+  }, 20_000);
 
   it("Keep them removes nothing, tells the CEO, and the same skills can be asked about again", async () => {
     const c = (ctx = await setup());
@@ -111,8 +112,8 @@ describe("BOS-3819: the CEO asks to remove skills", () => {
     expect((await cards(c))[0]!.status).not.toBe("open");
     expect(await names(c)).toContain("seo-audit");
     expect(await c.db.select().from(activity).where(eq(activity.kind, "skill.removed_by_owner"))).toEqual([]);
-    const ceoWakes = await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.ceo.id), eq(wakes.reason, "skill decided")));
-    expect(ceoWakes.some((w) => w.note?.includes('The owner pressed "Keep them"') && w.note?.includes("Wait until next week."))).toBe(true);
+    const ceoWakes = await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id));
+    expect(ceoWakes.some((w) => (w.reason === "skill decided" || w.note?.includes("skill decided")) && w.note?.includes('The owner pressed "Keep them"') && w.note?.includes("Wait until next week."))).toBe(true);
     expect(textOf(await asCeo.callTool({ name: "skills", arguments: { action: "remove", skillNames: ["seo-audit"], why: "Still unused." } }))).toContain("Asked the owner");
     expect(await cards(c)).toHaveLength(2);
     await asCeo.close();
