@@ -740,7 +740,12 @@ export const decisions = pgTable("decisions", {
 },
   // The open queue is read on the dashboard, brief and ladder, and the notifications sweep scans status (BOS-407).
   // Every hot read also names the company, so the two go together (BOS-546); status alone still serves the sweeps that cross companies.
-  (t) => [index("decisions_status").on(t.status), index("decisions_company_status").on(t.companyId, t.status)],
+  // BOS-4264: a finished ticket's report reads the owner's newest answer on it, scoped to the company and ordered by time.
+  (t) => [
+    index("decisions_status").on(t.status),
+    index("decisions_company_status").on(t.companyId, t.status),
+    index("decisions_company_answered_at").on(t.companyId, t.answeredAt).where(sql`${t.status} = 'answered'`),
+  ],
 );
 
 export const engagementStatus = pgEnum("engagement_status", [
