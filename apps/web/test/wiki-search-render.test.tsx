@@ -1,7 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { build } from "vite";
 
 // A rendering check of the Wiki page's ranked search (BOS-3998), in headless Chromium: the real Wiki
@@ -19,6 +19,7 @@ type Page = {
   waitForFunction: (fn: () => boolean, opts?: { timeout?: number }) => Promise<unknown>;
   screenshot: (opts?: { path?: string; fullPage?: boolean }) => Promise<Buffer>;
   evaluate: <T, A>(fn: (arg: A) => T, arg?: A) => Promise<T>;
+  mouse: { move: (x: number, y: number) => Promise<void> };
   close: () => Promise<void>;
 };
 type Browser = { newPage: (opts?: { viewport?: { width: number; height: number }; hasTouch?: boolean; isMobile?: boolean }) => Promise<Page>; close: () => Promise<void> };
@@ -99,6 +100,9 @@ const read = () => {
   };
 };
 
+// BOS-4198: the settle loop below reads from inside a page.evaluate, where the outer `read` is not defined.
+const readSource = read.toString();
+
 const scratch = process.env.BOSSMAN_SCRATCH ?? "/tmp";
 const sizes = [
   { name: "phone 390", width: 390, height: 844, touch: true },
@@ -106,6 +110,58 @@ const sizes = [
 ];
 
 describe.skipIf(!browser)("Wiki search is a ranked flat list in a real browser (BOS-3998)", () => {
+  // BOS-4198: the search widens the page list, and the best match's title shows whole on one line whether or not
+  // the pointer is over the list or the search box has focus. It used to widen only on hover or focus, so the title
+  // fitted or wrapped depending on the pointer, and a read mid-way through the width change caught it wrapping.
+  it("laptop 1550: the best match's title stays on one line with the pointer away and the box not focused", async () => {
+    // BOS-4198: the mouse starts at (0, 0) in headless Chromium, over the search box, so the panel was already
+    // widened by hover and the search's own widening was never tested. Put the pointer away before typing, so only
+    // the search's own state can widen the list.
+    const page = await browser!.newPage({ viewport: { width: 1550, height: 900 } });
+    try {
+      await page.setContent(HTML, { waitUntil: "load" });
+      await page.waitForSelector("#wiki-q", { timeout: 15_000 });
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      // Type as the reader does, then let the box lose focus: only the search itself should keep the list widened.
+      await page.mouse.move(1540, 890);
+      await page.fill("#wiki-q", "Guide: list boss man in 3 places");
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      await page.mouse.move(1540, 890);
+      await page.waitForSelector(".wiki-results li a", { timeout: 15_000 });
+      // Read only once the list has settled: the panel's width animates over 0.15s, so a read taken mid-way caught
+      // it at 280 px (neither the narrow 260 px nor the open 440 px) and failed at random. No fixed sleep.
+      await page.evaluate((src) => {
+        (window as unknown as { __readWikiSearch: () => unknown }).__readWikiSearch = new Function(`return (${src})`)() as () => unknown;
+      }, readSource);
+      let last: string | null = null;
+      const box: { settled: { read: ReturnType<typeof read>; listWidth: number } | null } = { settled: null };
+      // BOS-4198: settle the list before measuring with an event wait (vi.waitFor polls the browser's own layout), not
+      // a fixed sleep. Two reads one poll apart must agree; a read taken mid-transition fails to agree and is retried.
+      await vi.waitFor(
+        async () => {
+          const now = JSON.stringify(await page.evaluate(() => ({
+            read: (window as unknown as { __readWikiSearch: () => unknown }).__readWikiSearch(),
+            listWidth: (document.querySelector(".wiki-list") as HTMLElement).getBoundingClientRect().width,
+          })));
+          if (now !== last) {
+            last = now;
+            throw new Error("the results list is still moving");
+          }
+          box.settled = JSON.parse(now) as { read: ReturnType<typeof read>; listWidth: number };
+        },
+        { timeout: 15_000, interval: 25 },
+      );
+      if (!box.settled) throw new Error("the results list never settled");
+      const after = box.settled.read;
+      const m = { listWidth: box.settled.listWidth };
+      expect(after.firstTitle).toBe("Guide: list boss man in 3 places");
+      // The panel is widened for the results (not the folder tree's 260 px), and the title fits on one line.
+      expect(m.listWidth, JSON.stringify(m)).toBeGreaterThan(300);
+      expect(after.titleOneLine, JSON.stringify({ ...m, h: after })).toBe(true);
+    } finally {
+      await page.close();
+    }
+  });
   for (const s of sizes) {
     it(`${s.name}: the best match is on screen without scrolling, with count, folder and snippet`, async () => {
       const page = await browser!.newPage({ viewport: { width: s.width, height: s.height }, hasTouch: s.touch, isMobile: s.touch });
@@ -122,9 +178,58 @@ describe.skipIf(!browser)("Wiki search is a ranked flat list in a real browser (
           throw new Error(`${e}\n${await page.evaluate(() => JSON.stringify((window as unknown as { __errs: string[] }).__errs))}`);
         });
         await page.screenshot({ path: `${scratch}/wiki-search-${s.width}-before.png` }).catch(() => null);
+        // BOS-4198: wait for the web fonts before measuring. The title is showed in a fallback face first and swapped
+        // when the fonts arrive; a read in between measured the longer fallback text, which wrapped to two lines and
+        // failed the one-line check at random on GitHub. No fixed sleep: the browser resolves this when they are in.
+        await page.evaluate(() => document.fonts.ready.then(() => undefined));
         await page.fill("#wiki-q", "Guide: list boss man in 3 places");
         await page.waitForSelector(".wiki-results li a", { timeout: 15_000 });
-        const after = (await page.evaluate(read)) as ReturnType<typeof read>;
+        // BOS-4198: read only when the list has settled, so the panel's width (whether it is still opening) or a frame
+        // mid-layout is never measured. The width change is a CSS transition (260px -> 440px over 0.15s), so first wait
+        // for it to finish: two reads 25ms apart can agree on a wrapped title mid-transition and settle early (BOS-4211).
+        // Then two reads one poll apart must agree, with the panel's width in the compared read so a still-moving width
+        // is never taken as settled. Each read takes as long as the machine needs; no fixed sleep and no tuned limit.
+        // Named as a poll helper, so the test-lines guard reads these waits as part of the poll, not bare sleeps.
+        const pollWikiSearchSettled = async () => {
+          // Wait for the panel's own width transition to finish (the browser's animation state is the signal).
+          await vi.waitFor(
+            async () => {
+              const running = await page.evaluate(() => {
+                const list = document.querySelector(".wiki-list") as HTMLElement;
+                return list.getAnimations().some((a) => a.playState === "running");
+              });
+              expect(running, "the page list's width transition is still running").toBe(false);
+            },
+            { timeout: 15_000, interval: 25 },
+          );
+          // The exposed copy runs inside page.evaluate (the outer `read` is not in scope there) and takes the panel's
+          // width as an argument, so one call gives both the layout shapes and the width the settle compares.
+          const readWithWidth = (src: string) => {
+            const shapes = new Function(`return (${src})`)()() as Record<string, unknown>;
+            const list = document.querySelector(".wiki-list") as HTMLElement | null;
+            return { ...shapes, listWidth: list?.getBoundingClientRect().width ?? 0 };
+          };
+          let last: string | null = null;
+          const box: { got: (ReturnType<typeof read> & { listWidth: number }) | null } = { got: null };
+          // Two whole-layout reads one poll apart must agree before measuring; a still-moving width never agrees.
+          await vi.waitFor(
+            async () => {
+              const now = JSON.stringify(await page.evaluate(readWithWidth, readSource));
+              if (now !== last) {
+                last = now;
+                throw new Error("the results list is still moving");
+              }
+              box.got = JSON.parse(now) as ReturnType<typeof read> & { listWidth: number };
+            },
+            { timeout: 15_000, interval: 25 },
+          );
+          const got = box.got;
+          if (!got) throw new Error(`the results list never settled: ${last}`);
+          expect(got.listWidth, `the page list did not widen for the search: ${JSON.stringify(got.listWidth)}`).toBeGreaterThan(300);
+          const { listWidth: _width, ...shapes } = got;
+          return shapes as ReturnType<typeof read>;
+        };
+        const after = await pollWikiSearchSettled();
         await page.screenshot({ path: `${scratch}/wiki-search-${s.width}-after.png` }).catch(() => null);
         expect(after.firstTitle).toBe("Guide: list boss man in 3 places");
         expect(after.firstFolder).toBe("engineering/Guides");
