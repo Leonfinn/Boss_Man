@@ -12,7 +12,7 @@ import { DAILY_WATCH_NOTE } from "./services/check-wording.js";
 import { DUPLICATE_HELP, duplicateRefusal, similarTickets } from "./services/duplicate-titles.js";
 import { ticketMeaningSearch } from "./services/ticket-meaning.js";
 import { FIXES_LIVE_MAX, fixesLiveProblem } from "./services/decisions.js";
-import { bookCeoCheckWatch, clearCeoCheckWatch, clearLiveFixTrusted, setLiveFixTrusted } from "./services/ceo-check-watch.js";
+import { bookCeoCheckWatch, clearCeoCheckWatch, clearLiveFixTrusted, setLiveFixTrusted, trustedLiveFixTicketIds } from "./services/ceo-check-watch.js";
 import { LINT_OVERRIDE_HELP, type LintOverrideInput, lintOverrideSchema, parseStoredOverride } from "./services/lint-override.js";
 import { HOST_TOKEN_HELP, type OwnerSetupFacts, SETUP_LINE_MAX, ownerSetupFacts, ownerSetupShapeProblem, ownerSetupWriteCheck } from "./services/owner-setup-check.js";
 import { loadCompanyFacts } from "./services/company-facts.js";
@@ -1076,6 +1076,25 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // the merge line's "left" event, and the done, review and feature steps after a real change. This tool
       // only says whom to wake: the chain depth of this run goes with each wake.
       const at = new Date();
+      // BOS-4234: when a manager/CEO moves to review and sets fixesLive in the same call, pre-write fixesLive and
+      // live_fix_trusted (guarded by expected_version, rolled back if moveTicket fails) before holdForReview so
+      // checkPlace reports the lifted position and there is no window before the trusted mark is stored.
+      let preLiveFix: { prevFixesLive: string | null; hadTrusted: boolean } | null = null;
+      if (state === "review" && !sameState && checkRequests && fixesLive?.trim() && (await managerIn(db, scope))) {
+        const [cur] = await db.select({ fixesLive: tickets.fixesLive, version: tickets.version }).from(tickets).where(eq(tickets.id, ticketId));
+        if (cur && (expected_version === undefined || cur.version === expected_version)) {
+          const hadTrusted = (await trustedLiveFixTicketIds(db, [ticketId])).has(ticketId);
+          const updated = await db
+            .update(tickets)
+            .set({ fixesLive: fixesLive.trim() })
+            .where(expected_version === undefined ? eq(tickets.id, ticketId) : and(eq(tickets.id, ticketId), eq(tickets.version, expected_version)))
+            .returning({ id: tickets.id });
+          if (updated.length) {
+            await setLiveFixTrusted(db, ticketId, "manager", at);
+            preLiveFix = { prevFixesLive: cur.fixesLive, hadTrusted };
+          }
+        }
+      }
       // BOS-1906: with no passing quick check on the head, Boss Man queues it and the ticket waits in review as "Being checked":
       // no review round opens and no reviewer is woken until it passes.
       const beingChecked = state === "review" && !sameState && checkRequests ? await checkRequests.holdForReview({ companyId: scope.companyId, agentId: scope.agentId, ticketId }) : { held: false as const };
@@ -1101,6 +1120,10 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
           now: at,
         });
       } catch (e) {
+        if (preLiveFix) {
+          await db.update(tickets).set({ fixesLive: preLiveFix.prevFixesLive }).where(eq(tickets.id, ticketId)).catch(() => undefined);
+          if (!preLiveFix.hadTrusted) await clearLiveFixTrusted(db, ticketId).catch(() => undefined);
+        }
         await undoParkedLinks(db, ticketId, parkMade).catch(() => undefined);
         if (e instanceof WorkError) return fail(e.message);
         throw e;
@@ -1109,7 +1132,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // Only CEO/manager sets grant automatic queue priority (assignee self-set marks do not jump the shared check queue).
       if (fixesLive !== undefined) {
         if (fixesLive.trim() && state !== "done" && !moved.ticket.mergeCommit) {
-          if (await managerIn(db, scope)) await setLiveFixTrusted(db, ticketId, "manager", at);
+          if (!preLiveFix && (await managerIn(db, scope))) await setLiveFixTrusted(db, ticketId, "manager", at);
           if (!moved.ticket.noCode) await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId, trigger: "fixesLive" }, at);
         } else if (!fixesLive.trim()) {
           await clearLiveFixTrusted(db, ticketId);

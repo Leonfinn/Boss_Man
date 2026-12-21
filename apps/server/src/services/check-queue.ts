@@ -371,15 +371,15 @@ export function checkQueue(db: Db) {
   }
 
   /** The queued jobs in serving order, leaving out those a red main holds back. */
-  async function servable(now = new Date(), trainFirst = true): Promise<CheckJob[]> {
-    return (await serving(now, trainFirst)).order;
+  async function servable(now = new Date(), trainFirst = true, crossCompanyYield = false): Promise<CheckJob[]> {
+    return (await serving(now, trainFirst, crossCompanyYield)).order;
   }
 
   /** Why a queued job of a ticket waiting for its train seat is not in the serving order (BOS-1504). */
   const TRAIN_HELD = "waiting for a place in the merge line";
 
   /** The serving order, and the queued jobs the merge train holds back (BOS-1504); the rest left out are a red main's. */
-  async function serving(now = new Date(), trainFirst = true): Promise<{ order: CheckJob[]; trainHeld: Set<string> }> {
+  async function serving(now = new Date(), trainFirst = true, crossCompanyYield = false): Promise<{ order: CheckJob[]; trainHeld: Set<string>; liveFixLiftedIds: Set<string> }> {
     const queued = await db.select().from(checkJobs).where(eq(checkJobs.state, "queued"));
     const red = new Set((await db.select({ id: projects.id }).from(projects).where(eq(projects.mainState, "red"))).map((p) => p.id));
     // DR-056: a quick pre-review job that has waited QUICK_AGE_MS sorts with the merges, by queue time, so a long line of quick checks drains.
@@ -400,7 +400,9 @@ export function checkQueue(db: Db) {
     // and the lift yields whenever any servable merge has waited >= MERGE_STARVE_MS (respecting BOS-3940, BOS-4083 1-slot turn
     // alternation, and other companies' starved merges on shared check workers).
     const liveFixPreReview = (j: CheckJob) => j.kind === "pre_review" && j.scope === "quick" && !!marks.get(j.ticketId)?.fixesLiveTrusted;
-    const liveFixYields = (j: CheckJob) => mergeLateCompanies.has(j.companyId) || lateMergeCompanies.size > (lateMergeCompanies.has(j.companyId) ? 1 : 0);
+    // Cross-company yielding applies only on shared check workers (`crossCompanyYield`): a company's dedicated runner
+    // cannot run another company's merges, so another company's late merge must not suppress this company's live-fix lift.
+    const liveFixYields = (j: CheckJob) => mergeLateCompanies.has(j.companyId) || (crossCompanyYield && lateMergeCompanies.size > (lateMergeCompanies.has(j.companyId) ? 1 : 0));
     const liveFixLifted = (j: CheckJob) => liveFixPreReview(j) && !liveFixYields(j);
     const withMerges = (j: CheckJob) => j.kind === "merge" || !!j.frontAt || liveFixLifted(j);
     const starved = (j: CheckJob) => j.kind === "pre_review" && now.getTime() - j.queuedAt.getTime() >= QUICK_STARVE_MS;
@@ -523,7 +525,8 @@ export function checkQueue(db: Db) {
           a.id.localeCompare(b.id)
         );
       });
-    return { order, trainHeld };
+    const liveFixLiftedIds = new Set(order.filter(liveFixLifted).map((j) => j.id));
+    return { order, trainHeld, liveFixLiftedIds };
   }
 
   /**
@@ -648,7 +651,7 @@ export function checkQueue(db: Db) {
     const worker = isWorker(machine) ? machine.workerId : null;
     const policy = opts.policy ?? DEFAULT_SLOT_POLICY;
     const no = (declined: CheckDecline | null): ClaimResult => ({ jobs: [], declined: opts.dedicatedOnly ? null : declined });
-    const ofCompany = (await servable(now, limit >= 2)).filter((j) => !companyId || j.companyId === companyId);
+    const ofCompany = (await servable(now, limit >= 2, !!worker && !companyId)).filter((j) => !companyId || j.companyId === companyId);
     // BOS-3654: in the update's standby window (the update is live) the company runner may still run `runnerQuick` quick
     // checks at once; every other phase parks it. A runner update queued behind the window holds the runner on its own
     // (BOS-2786's wrap-up, read by the dispatcher), so these never stretch a runner drain either.
@@ -1004,6 +1007,7 @@ export function checkQueue(db: Db) {
     const row = (j: CheckJob, position: number | null, heldBy: string | null) => {
       const r = info.get(j.id)!;
       const waitedMs = now.getTime() - j.queuedAt.getTime();
+      const isLiveFixLifted = j.state === "queued" && served.liveFixLiftedIds.has(j.id);
       return {
         id: j.id,
         ticketId: j.ticketId,
@@ -1016,14 +1020,14 @@ export function checkQueue(db: Db) {
         minutes: minutes(j.state === "running" ? j.startedAt : j.queuedAt),
         fixesMain: j.fixesMain,
         // BOS-1384: why this one is ahead of the others, in the owner's words (null for an ordinary place).
-        why: j.state !== "queued" ? null : j.fixesMain ? "fixes main" : j.kind === "merge" && landingTurns.holds(j.projectId, j.ticketId) ? "holds the landing turn" : isGateRerun(j) ? "re-runs the tests GitHub failed, for a merge under way" : j.frontAt ? `moved to front by ${j.frontBy ?? "the owner"}` : j.kind === "pre_review" && j.scope === "quick" && !!marks.get(j.ticketId)?.fixesLiveTrusted ? "fixes a live problem" : r.urgent ? "urgent" : null,
+        why: j.state !== "queued" ? null : j.fixesMain ? "fixes main" : j.kind === "merge" && landingTurns.holds(j.projectId, j.ticketId) ? "holds the landing turn" : isGateRerun(j) ? "re-runs the tests GitHub failed, for a merge under way" : j.frontAt ? `moved to front by ${j.frontBy ?? "the owner"}` : isLiveFixLifted ? "fixes a live problem" : r.urgent ? "urgent" : null,
         heldBy,
         // BOS-1517: held because the ticket has no merge-train seat yet (its check isn't waiting for a slot at all).
         heldBySeat: j.state === "queued" && served.trainHeld.has(j.id),
         // BOS-1803: place among the tickets waiting for a train seat (1 = seated next); null when not waiting for one.
         seatPlace: j.state === "queued" ? seatPlace(j) : null,
         // BOS-1803: "background lane: …" while it waits (null for ordinary work, an urgent one, or a moved-to-front one).
-        lane: j.state !== "queued" || j.frontAt || j.fixesMain || isGateRerun(j) || (j.kind === "pre_review" && j.scope === "quick" && !!marks.get(j.ticketId)?.fixesLiveTrusted) ? null : laneWords(marks.get(j.ticketId)?.tier ?? j.priority, waitedMs, ageMs),
+        lane: j.state !== "queued" || j.frontAt || j.fixesMain || isGateRerun(j) || isLiveFixLifted ? null : laneWords(marks.get(j.ticketId)?.tier ?? j.priority, waitedMs, ageMs),
         // True only for checks a red main holds back; "all slots are busy" fills heldBy too but is plain queueing (BOS-1262).
         heldByMain: heldBy !== null && heldBy.startsWith("main is red"),
         // BOS-1435: where a running check runs: the company's runner, or a check worker by name.

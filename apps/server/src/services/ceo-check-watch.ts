@@ -24,6 +24,7 @@ const WATCH_PREFIX = "ceo_check_watch:";
 const TRUSTED_PREFIX = "live_fix_trusted:";
 const KEY = (ticketId: string) => `${WATCH_PREFIX}${ticketId}`;
 const TRUSTED_KEY = (ticketId: string) => `${TRUSTED_PREFIX}${ticketId}`;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * BOS-4234: record that `fixesLive` on this ticket was set by a trusted role (owner, CEO, manager, or reviewer).
@@ -56,12 +57,19 @@ export async function trustedLiveFixTicketIds(db: Db, ticketIds: string[]): Prom
  * (tickets that were deleted, closed, merged, marked noCode, or had fixesLive cleared).
  */
 export async function pruneCeoCheckWatches(db: Db): Promise<number> {
-  const rows = await db
+  const rawRows = await db
     .select({ key: settings.key })
     .from(settings)
     .where(or(like(settings.key, `${WATCH_PREFIX}%`), like(settings.key, `${TRUSTED_PREFIX}%`)));
+  // SQL LIKE treats `_` as a single-character wildcard; filter to exact prefixes before inspecting suffixes.
+  const rows = rawRows.filter((r) => r.key.startsWith(WATCH_PREFIX) || r.key.startsWith(TRUSTED_PREFIX));
   if (!rows.length) return 0;
-  const ids = [...new Set(rows.map((r) => (r.key.startsWith(WATCH_PREFIX) ? r.key.slice(WATCH_PREFIX.length) : r.key.slice(TRUSTED_PREFIX.length))))];
+  const parsed = rows.map((r) => {
+    const isWatch = r.key.startsWith(WATCH_PREFIX);
+    const id = r.key.slice(isWatch ? WATCH_PREFIX.length : TRUSTED_PREFIX.length);
+    return { key: r.key, isWatch, id };
+  });
+  const ids = [...new Set(parsed.map((p) => p.id).filter((id) => UUID_RE.test(id)))];
   const existing = ids.length
     ? await db
         .select({ id: tickets.id, systemState: tickets.systemState, mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, fixesLive: tickets.fixesLive })
@@ -70,16 +78,14 @@ export async function pruneCeoCheckWatches(db: Db): Promise<number> {
     : [];
   const byId = new Map(existing.map((t) => [t.id, t]));
   const staleKeys: string[] = [];
-  for (const r of rows) {
-    const isWatch = r.key.startsWith(WATCH_PREFIX);
-    const id = r.key.slice(isWatch ? WATCH_PREFIX.length : TRUSTED_PREFIX.length);
-    const t = byId.get(id);
+  for (const p of parsed) {
+    const t = UUID_RE.test(p.id) ? byId.get(p.id) : undefined;
     if (!t || t.systemState === "done" || !!t.mergeCommit) {
-      staleKeys.push(r.key);
-    } else if (isWatch && t.noCode) {
-      staleKeys.push(r.key);
-    } else if (!isWatch && !t.fixesLive?.trim()) {
-      staleKeys.push(r.key);
+      staleKeys.push(p.key);
+    } else if (p.isWatch && t.noCode) {
+      staleKeys.push(p.key);
+    } else if (!p.isWatch && !t.fixesLive?.trim()) {
+      staleKeys.push(p.key);
     }
   }
   if (!staleKeys.length) return 0;

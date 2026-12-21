@@ -299,6 +299,9 @@ describe("fixesLive pre-review check queue priority (BOS-4234)", () => {
     await s.enqueue(starvedMerge.id, { kind: "merge", minutesAgo: Math.ceil(MERGE_STARVE_MS / 60_000) + 5 });
     await s.enqueue(liveFix.id, { kind: "pre_review", minutesAgo: 1 });
     expect(await s.order(3)).toEqual([starvedMerge.id, liveFix.id]);
+    // When yielded to a late merge, list() does not label the live-fix check as lifted ahead of merges.
+    const listedYielded = await s.q.list(s.co.id, new Date(), 3);
+    expect(listedYielded.rows.find((r) => r.ticketId === liveFix.id)?.why).toBeNull();
 
     // 2) 1-slot turn alternation (BOS-4083): after a pre_review starts, next turn goes to the starved merge; after that merge starts, next turn goes back to fixesLive.
     const s1 = await setup();
@@ -324,15 +327,28 @@ describe("fixesLive pre-review check queue priority (BOS-4234)", () => {
     const [c3] = await s1.q.claimNext(s1.runner.id, new Date(), s1.co.id, 1);
     expect(c3!.ticketId).toBe(lf2.id);
 
-    // 3) Cross-company shared check worker: Company B has a merge past MERGE_STARVE_MS -> Company A's trusted fixesLive yields.
+    // 3) Cross-company isolation vs shared worker: Company B has a merge past MERGE_STARVE_MS.
+    //    - On Company A's own dedicated runner (and in list(coA)), Company B's late merge MUST NOT suppress Company A's trusted fixesLive lift.
+    //    - On a shared check worker, Company A's trusted fixesLive yields to Company B's late merge.
     const sCross = await setup();
     const [coB] = await sCross.db.insert(companies).values({ name: `CoB ${Math.random()}`, ticketPrefix: "OTR" }).returning();
     const [pB] = await sCross.db.insert(projects).values({ companyId: coB!.id, name: "Other" }).returning();
     const mB = await sCross.addTicket({ companyId: coB!.id, projectId: pB!.id });
+    const mA = await sCross.addTicket();
     const lfA = await sCross.addTicket({ fixesLive: "Company A outage" });
     await sCross.enqueue(mB.id, { kind: "merge", minutesAgo: Math.ceil(MERGE_STARVE_MS / 60_000) + 5, companyId: coB!.id, projectId: pB!.id });
+    await sCross.enqueue(mA.id, { kind: "merge", minutesAgo: 5 });
     await sCross.enqueue(lfA.id, { kind: "pre_review", minutesAgo: 1 });
 
+    // Dedicated runner view & claim for Company A: lfA stays lifted ahead of Company A's own non-late merge mA!
+    const listA = await sCross.q.list(sCross.co.id, new Date(), 3);
+    expect(listA.rows.map((r) => r.ticketId)).toEqual([lfA.id, mA.id]);
+    expect(listA.rows[0]!.why).toBe("fixes a live problem");
+    const claimedDedicated = await sCross.q.claimNext(sCross.runner.id, new Date(), sCross.co.id, 1);
+    expect(claimedDedicated.map((j) => j.ticketId)).toEqual([lfA.id]);
+
+    // Put lfA back to queued and verify shared check worker yields to Company B's starved merge mB.
+    await sCross.db.update(checkJobs).set({ state: "queued", runnerId: null, startedAt: null }).where(eq(checkJobs.id, claimedDedicated[0]!.id));
     const [workerCross] = await sCross.db.insert(checkWorkers).values({ name: "SharedWorker2", tokenHash: `wh-${Math.random()}` }).returning();
     const claimed = await sCross.q.claimOn({ workerId: workerCross!.id }, 1, new Date());
     expect(claimed.map((j) => j.ticketId)).toEqual([mB.id]);
@@ -459,15 +475,26 @@ describe("CEO check-end wake on prioritise_merge and fixesLive (BOS-4234)", () =
     expect(await hasCeoCheckWatch(s.db, toMerge.id)).toBe(false);
     expect((await trustedLiveFixTicketIds(s.db, [toMerge.id])).has(toMerge.id)).toBe(false);
 
-    // sweep() prunes orphaned settings rows (e.g. deleted ticket or already merged ticket).
+    // sweep() prunes orphaned settings rows (e.g. deleted ticket or already merged ticket),
+    // ignores unrelated keys matched by SQL LIKE `_` wildcard, and handles non-UUID suffixes without throwing.
     const orphanId = randomUUID();
     await bookCeoCheckWatch(s.db, { companyId: s.co.id, ticketId: orphanId, trigger: "prioritise_merge" });
     await setLiveFixTrusted(s.db, orphanId, "ceo");
+    const wildcardKey = "ceoXcheckXwatch:unrelated";
+    const nonUuidKey = "ceo_check_watch:not-a-uuid";
+    await s.db.insert(settings).values([
+      { key: wildcardKey, value: { keep: true } },
+      { key: nonUuidKey, value: { stale: true } },
+    ]);
     const wakes: Array<{ agentId: string; ticketId: string; reason: string; note: string }> = [];
     const disp = makeDispatcher(s, wakes);
     await disp.sweep(new Date());
     expect(await hasCeoCheckWatch(s.db, orphanId)).toBe(false);
     expect((await trustedLiveFixTicketIds(s.db, [orphanId])).has(orphanId)).toBe(false);
+    const [keptWildcard] = await s.db.select().from(settings).where(eq(settings.key, wildcardKey));
+    expect(keptWildcard).toBeTruthy();
+    const [prunedNonUuid] = await s.db.select().from(settings).where(eq(settings.key, nonUuidKey));
+    expect(prunedNonUuid).toBeUndefined();
 
     // Clearing fixesLive clears a fixesLive booking, does NOT clear a prioritise_merge booking, and CEO self-request doesn't double-wake.
     const created = await work.createTicket(board.id, { title: "Live outage 2", fixesLive: "webhooks dropped" });
