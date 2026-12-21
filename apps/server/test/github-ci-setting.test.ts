@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import type { MergeResult, RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
-import { GITHUB_CI_LABELS, GITHUB_CI_MODES, fullCheckAtGate, githubCiMode, gatesMerges, githubCiNotUsedLine, runsBeforeReview } from "@boss-man/shared";
+import { GITHUB_CI_LABELS, GITHUB_CI_MODES, fullCheckAtGate, fullCheckAtGateOn, githubCiMode, gatesMerges, githubCiNotUsedLine, runsBeforeReview } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, checkJobs, checkResults, companies, decisions, notifications, projects, runners, settings, tickets, wakes } from "../src/db/schema.js";
@@ -169,6 +169,19 @@ describe("the merge gate with the project's GitHub CI setting (BOS-4243)", () =>
     expect(c.githubCalls).toEqual([]);
     expect(res.message).toContain('GitHub CI was not used for this merge: this project is set to "Only before review of CI and image changes".');
     expect(c.checkCommands().join(" ")).not.toContain("pnpm test:full");
+  });
+
+  // BOS-4389: the setting is hidden once the project's repo is on another host, so a stored "before a release only" must stop forcing the full check.
+  it("a project moved to Gitea keeps its stored 'before a release only' but is not forced into the full check, and the ticket carries no GitHub line", async () => {
+    const c = (ctx = await setup("before_release"));
+    await c.db.update(projects).set({ gitHost: "gitea", gitApiBase: "https://git.example.com/api/v1", repoUrl: "https://git.example.com/example-org/site.git" }).where(eq(projects.id, c.project.id));
+    expect(fullCheckAtGateOn("gitea", "before_release")).toBe(false);
+    const res = (await approveAndWait(c.req, c.ticket.id)).json();
+    expect(res).toMatchObject({ outcome: "merged" });
+    expect(c.githubCalls).toEqual([]);
+    // A low-risk ticket gets the project's usual check only, as on any project not on this setting.
+    expect(c.checkCommands().join(" ")).not.toContain("pnpm test:full");
+    expect(res.message).not.toContain("GitHub CI was not used");
   });
 
   // The control: the same refused account on a project left at "every merge" does stop the merge (the failure these settings remove).
@@ -356,6 +369,29 @@ describe("the project's setting needs a full check command for \"before a releas
     expect((await c.req("PATCH", `/api/projects/${c.project.id}`, { githubCi: "before_release", deepVerifyCommand: "pnpm test:full" })).statusCode).toBe(200);
     expect((await c.req("PATCH", `/api/projects/${c.project.id}`, { deepVerifyCommand: null })).statusCode).toBe(409);
     expect((await c.db.select().from(projects).where(eq(projects.id, c.project.id)))[0]!.deepVerifyCommand).toBe("pnpm test:full");
+  });
+
+  // BOS-4389 review: the setting is hidden on a Gitea project, so it must not refuse an edit there, and a move back to GitHub must not strand it.
+  it("a Gitea project with a stored 'before a release only' can clear its full check command; moving back to GitHub then resets the setting to every merge", async () => {
+    const c = (ctx = await setup("before_release"));
+    const url = `/api/projects/${c.project.id}`;
+    const row = async () => (await c.db.select().from(projects).where(eq(projects.id, c.project.id)))[0]!;
+    // On GitHub the refusal still stands.
+    expect((await c.req("PATCH", url, { deepVerifyCommand: null })).statusCode).toBe(409);
+    // Move to Gitea (host given with the address, so no detection call), keeping the stored value.
+    expect((await c.req("PATCH", url, { repoUrl: "https://git.example.com/example-org/site.git", gitHost: "gitea", gitApiBase: "https://git.example.com/api/v1" })).statusCode).toBe(200);
+    expect((await row()).githubCi).toBe("before_release");
+    // The owner cannot see the setting here, so clearing the command is accepted.
+    expect((await c.req("PATCH", url, { deepVerifyCommand: null })).statusCode).toBe(200);
+    expect((await row()).deepVerifyCommand).toBeNull();
+    // Back to GitHub with no full check command: the setting resets rather than leaving a state the next save refuses.
+    expect((await c.req("PATCH", url, { repoUrl: "https://github.com/example-org/site.git", gitHost: "github", gitApiBase: "https://api.github.com" })).statusCode).toBe(200);
+    expect((await row()).githubCi).toBe("every_merge");
+    // Back on GitHub with a command it is kept, and a move to Gitea and back leaves it alone.
+    expect((await c.req("PATCH", url, { githubCi: "before_release", deepVerifyCommand: "pnpm test:full" })).statusCode).toBe(200);
+    expect((await c.req("PATCH", url, { gitHost: "gitea" })).statusCode).toBe(200);
+    expect((await c.req("PATCH", url, { gitHost: "github" })).statusCode).toBe(200);
+    expect((await row()).githubCi).toBe("before_release");
   });
 
   it("a project that has none (set before this rule) is told at the gate that only its usual check ran", async () => {

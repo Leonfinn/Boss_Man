@@ -1047,6 +1047,24 @@ describe('moving a project off "Every merge" mid-flight (BOS-4325, BOS-4370)', (
     expect(c.git.seen.filter((s) => s.phase === "unpublish")).toEqual([]);
   }, 60_000);
 
+  // BOS-4471: when a slot leaves review right after untick (before its CI watch poll sees wait_for_ci = false and sets
+  // stop.disabled), halt() stops the wait first; cancelAbandoned must still re-read ciWantedNow() and send zero cancel calls.
+  it("a slot leaving review right after untick sends zero GitHub cancel calls even if halt beats the CI watch poll (BOS-4471)", async () => {
+    const c = await setup({ slots: 2, holdJobs: (who) => who === "A" });
+    c.gh.state.ci = () => "running";
+    const a = await c.ticket("A");
+    await approveOneByOne(c, [a]);
+    expect(await c.waitFor(async () => (await c.events(a, "ci_wait_started")).length === 1)).toBe(true);
+
+    // Untick and immediately move A out of review without waiting for A's watch poll to notice wait_for_ci = false.
+    expect((await c.req("PUT", "/api/settings/wait-for-ci", { on: false })).json()).toEqual({ on: false });
+    await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a));
+    expect(await c.outcome(a)).not.toBe("merged");
+
+    expect(c.gh.state.cancels).toEqual([]);
+    expect(c.git.seen.filter((s) => s.phase === "unpublish")).toEqual([]);
+  }, 60_000);
+
   it("a deferred merge slot riding on the slot behind's GitHub run (BOS-4239) lands immediately on untick without pushing", async () => {
     const c = await setup({ slots: 2 });
     c.gh.state.ci = () => "running";
