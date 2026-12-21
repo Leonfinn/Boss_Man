@@ -89,12 +89,19 @@ const read = () => {
   const body = (card.querySelector(".body") as HTMLElement | null) ?? card;
   const bodyBox = body.getBoundingClientRect();
   const block = card.querySelector('[data-testid="plan-owner-summary"]') as HTMLElement | null;
+  const costLine = card.querySelector('[data-testid="plan-cost-range"]') as HTMLElement | null;
   const heading = card.querySelector("h2") as HTMLElement | null;
   const r = block?.getBoundingClientRect();
+  const c = costLine?.getBoundingClientRect();
   const h = heading?.getBoundingClientRect();
   return {
     hasBlock: !!block,
     text: block?.innerText ?? null,
+    hasCostLine: !!costLine,
+    costText: costLine?.innerText ?? null,
+    // The cost line sits below the summary block (BOS-3766), and inside the card's body.
+    costBelowSummary: !!c && !!r && c.top >= r.bottom - 0.5,
+    costInside: !c || (c.left >= bodyBox.left - 0.5 && c.right <= bodyBox.right + 0.5),
     // The summary sits above the question's heading, and inside the card's body.
     above: !!r && !!h && r.bottom <= h.top + 0.5,
     inside: !r || (r.left >= bodyBox.left - 0.5 && r.right <= bodyBox.right + 0.5),
@@ -129,6 +136,8 @@ const withOutcomeWarning = page(
   }),
 );
 const without = page(plan({ context: { type: "permission", planText: "1. Do it." } }));
+// BOS-3766: a plan card with the past-work cost range line, and one without it.
+const withCost = page(plan({ context: { type: "permission", ownerSummary: SUMMARY, planText: "1. Do it.", planCostRange: { lowMicros: 4_000_000, highMicros: 11_000_000 } } }));
 
 describe.skipIf(!browser)("plan card summary in a real browser (BOS-3339)", () => {
   for (const d of devices) {
@@ -201,6 +210,24 @@ describe.skipIf(!browser)("plan card summary in a real browser (BOS-3339)", () =
       const g = await p.evaluate(read);
       expect(g).not.toBeNull();
       expect(g!.hasBlock).toBe(false);
+      expect(g!.hasCostLine).toBe(false);
+    } finally {
+      await p.close();
+    }
+  });
+
+  it("a plan card with a cost range shows one plain line below the summary, inside the card (BOS-3766)", async () => {
+    const p = await browser!.newPage({ viewport: { width: 1550, height: 900 } });
+    try {
+      await p.setContent(withCost, { waitUntil: "load" });
+      const g = await p.evaluate(read);
+      expect(g).not.toBeNull();
+      expect(g!.hasCostLine).toBe(true);
+      expect(g!.costText).toBe("Similar work cost about $4 to $11");
+      expect(g!.costBelowSummary).toBe(true);
+      expect(g!.costInside).toBe(true);
+      const path = scratch ? (await import("node:path")).join(scratch, "plan-cost-range.png") : null;
+      if (path) await p.screenshot({ path, fullPage: true });
     } finally {
       await p.close();
     }

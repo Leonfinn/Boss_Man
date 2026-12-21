@@ -220,7 +220,7 @@ export function highestRisk(risks: Array<RiskTier | null | undefined>): RiskTier
 export type CarriedInfo = CarriedTicket & { title: string; risk: RiskTier | null };
 
 /** What one landing attempt ends with (landOnce). */
-export type LandOnceResult = { outcome: "done" | "merged" | "pull_request" | "empty" | "verify_failed" | "check_stuck" | "lock_wait" | "conflicts" | "uncommitted" | "carried" | "migration_journal"; delivered: string | null; detail?: unknown };
+export type LandOnceResult = { outcome: "done" | "merged" | "pull_request" | "empty" | "verify_failed" | "check_stuck" | "lock_wait" | "conflicts" | "uncommitted" | "carried" | "migration_journal"; delivered: string | null; detail?: unknown; ciBranchPass?: boolean };
 
 
 /** Narrow on purpose: only the owner's "Merge without the check" uses skipChecks, for one landing. */
