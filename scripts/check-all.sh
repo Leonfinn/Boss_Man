@@ -297,6 +297,11 @@ step() {
   local name=$1 began=$SECONDS rc=0 took budget; shift; "$@" || rc=$?
   took=$((SECONDS - began))
   echo "check-all: step $name took ${took}s (exit $rc, at $(date -u +%H:%M:%S) UTC)"
+  # BOS-4461: existing check workers built before the check-clock fix only match (PASS|FAIL|SKIP) {1,2}\S, not
+  # "check-all: step ... took Ns". Printing one space ("PASS check-all:<name>") restarts their per-step clock
+  # immediately without a worker redeploy, while createStageTracker (which requires two spaces "PASS  ") and
+  # checkLogFacts (FAIL only) ignore it.
+  if [ "$rc" -eq 0 ]; then echo "PASS check-all:$name"; fi
   budget=$(step_budget "$name")
   if [ "$budget" -gt 0 ] 2>/dev/null; then
     if [ "$took" -gt "$budget" ]; then echo "check-all: budget $name ${budget}s: over by $((took - budget))s (a note, not a failure)"

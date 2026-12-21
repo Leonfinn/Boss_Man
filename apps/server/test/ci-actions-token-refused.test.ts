@@ -105,7 +105,7 @@ describe("BOS-4238: what counts as GitHub refusing the account, not its permissi
 const PUSH = "Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: ";
 const RECORDED = `${PUSH}remote: Your account is suspended. Please visit https://support.github`;
 describe("BOS-4254: reading a refused push from the runner's error text", () => {
-  it.each<[string, string, { status: number } | null, "stopped" | "other" | null]>([
+  it.each<[string, string, { status: number } | null, "stopped" | "other" | "rate_limited" | null]>([
     // [name, text, expected refusal status, kind]
     ["the recorded wording, no status line", RECORDED, { status: 403 }, "stopped"],
     ["the recorded wording plus git's 403 line", `${RECORDED}\nfatal: unable to access 'https://example.com/acme/app.git/': The requested URL returned error: 403`, { status: 403 }, "stopped"],
@@ -117,7 +117,7 @@ describe("BOS-4254: reading a refused push from the runner's error text", () => 
     ["a leading space or newline does not hide it", `\n  ${RECORDED}`, { status: 403 }, "stopped"],
     ["a plain 'Permission to ... denied' 403", `${PUSH}remote: Permission to acme/app.git denied to ci-user.\nfatal: unable to access 'https://example.com/acme/app.git/': The requested URL returned error: 403`, { status: 403 }, "other"],
     ["a workflow-scope refusal", `${PUSH}remote: error: refusing to allow a Personal Access Token to create or update workflow \`.github/workflows/ci.yml\` without \`workflow\` scope\nThe requested URL returned error: 403`, { status: 403 }, "other"],
-    ["a 429", `${PUSH}fatal: unable to access 'https://example.com/acme/app.git/': The requested URL returned error: 429`, { status: 429 }, "other"],
+    ["a 429", `${PUSH}fatal: unable to access 'https://example.com/acme/app.git/': The requested URL returned error: 429`, { status: 429 }, "rate_limited"],
     ["a 502", `${PUSH}The requested URL returned error: 502`, { status: 502 }, "other"],
     ["a suspended-looking word but a 502 line", `${PUSH}remote: Your account is suspended.\nThe requested URL returned error: 502`, { status: 502 }, "other"],
     ["a non-fast-forward", `${PUSH}! [rejected] abc -> bossman-ci/6d1f (non-fast-forward)`, null, null],
