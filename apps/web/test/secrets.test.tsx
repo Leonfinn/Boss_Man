@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { KEY_ACCESS_LINE } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { Secrets } from "../src/pages/Secrets";
 import { Credentials } from "../src/pages/Settings";
@@ -157,6 +158,21 @@ describe("secrets page", () => {
 });
 
 describe("agents per key", () => {
+  it("says on every key's Every agent / Only … line what the key lets those agents do (BOS-4438)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url === "/api/companies/c1/grants" ? json([{ id: "g1", secretId: "s1", envName: "GIT_TOKEN", secretName: "Token", hint: "Y1S4", deployTargetId: null, agentIds: [] }]) : json([]),
+      ),
+    );
+    render(<Secrets companies={[company]} companyId="c1" />);
+    const line = await screen.findByTestId("grant-access-line-GIT_TOKEN");
+    expect(line.textContent).toBe(KEY_ACCESS_LINE);
+    expect(line.textContent).toMatch(/any command or script/);
+    expect(line.textContent).toMatch(/cannot see or limit what it does on the other machine/);
+    expect(line.textContent).toMatch(/only to the agents that need it/);
+  });
+
   it("saves which agents get a key", async () => {
     const calls: string[] = [];
     const agent = (id: string, name: string) => ({ id, companyId: "c1", name, role: "worker" as const, agentKind: "claude", model: null, fundingSourceId: null, paused: false, starred: false, duty: null });

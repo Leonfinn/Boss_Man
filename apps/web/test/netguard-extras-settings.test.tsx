@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
+import { ADDRESS_OPEN_ALLOWS, ADDRESS_SSH_ALLOWS, ADDRESS_WHILE_GUARD_OPEN } from "@boss-man/shared";
 import { NetguardAllow } from "../src/pages/Settings";
 import { stubFetchByUrl } from "./stub-fetch";
 
@@ -88,6 +89,37 @@ describe("Extra addresses for a company", () => {
     expect(status.textContent).toContain("saved, but the runner couldn't be reached");
     expect(calls).toBe(2);
     expect(f).toHaveBeenCalled();
+  });
+
+  it("says next to the address field what opening an address allows, including an ssh port (BOS-4438)", async () => {
+    stubFetchByUrl({
+      "/api/netguard-allow": report,
+      "/api/netguard-extras": { extras: [], companies: COMPANIES, limits: LIMITS },
+    });
+    render(<NetguardAllow />);
+    const hint = await screen.findByTestId("netguard-extras-allows");
+    expect(hint.textContent).toContain(ADDRESS_OPEN_ALLOWS);
+    expect(hint.textContent).toContain(ADDRESS_SSH_ALLOWS);
+    expect(hint.textContent).toMatch(/port forwarding, a SOCKS proxy/);
+    const field = screen.getByLabelText("Address and port");
+    expect(field.getAttribute("aria-describedby")).toBe("netguard-extra-address-hint");
+  });
+
+  it("says an added address changes nothing while the guard is off or a runner cannot load it, and keeps the line above the lists (BOS-4438)", async () => {
+    stubFetchByUrl({
+      "/api/netguard-allow": { report: { ...report.report, mode: "off" } },
+      "/api/netguard-extras": { extras: [], companies: COMPANIES, limits: LIMITS },
+    });
+    render(<NetguardAllow />);
+    expect((await screen.findByTestId("netguard-extras-guard-open")).textContent).toBe(ADDRESS_WHILE_GUARD_OPEN);
+    expect(screen.getByText("The network guard is turned off (BOSSMAN_NETGUARD=off), so these lists aren't used.")).toBeTruthy();
+    cleanup();
+    stubFetchByUrl({
+      "/api/netguard-allow": { report: { ...report.report, mode: "auto", guardUnavailable: true } },
+      "/api/netguard-extras": { extras: [], companies: COMPANIES, limits: LIMITS },
+    });
+    render(<NetguardAllow />);
+    expect((await screen.findByTestId("netguard-extras-guard-open")).textContent).toBe(ADDRESS_WHILE_GUARD_OPEN);
   });
 
   it("removes an address and says it closes within about 15 seconds", async () => {

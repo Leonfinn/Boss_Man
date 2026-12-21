@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { defaultEndsOn, endsOnDay } from "@boss-man/shared";
+import { defaultEndsOn, endsOnDay, KEY_ACCESS_LINE } from "@boss-man/shared";
 import { api, type Agent, type Company } from "../../api";
 import { usePoll } from "../../hooks";
 import { SaveButton, useSaveState } from "../../components/SaveButton";
@@ -32,20 +32,25 @@ function GrantAgents({ grant, agents, busy, onSave }: { grant: Grant; agents: Ag
   const [picked, setPicked] = useState(grant.agentIds);
   const names = agents.filter((a) => grant.agentIds.includes(a.id)).map((a) => a.name);
   return (
-    <details onToggle={(e) => e.currentTarget.open && setPicked(grant.agentIds)}>
-      <summary aria-label={`Agents for ${grant.envName}`}>
-        {names.length ? `Only ${names.join(", ")}` : "Every agent"} <span className="muted">({names.length ? "change" : "limit to some"})</span>
-      </summary>
-      <fieldset style={{ border: 0, padding: 0, margin: "6px 0" }}>
-        <legend className="muted" style={{ fontSize: 13 }}>Leave all unticked to give the key to every agent in this company.</legend>
-        {agents.map((a) => (
-          <label key={a.id} style={{ display: "block" }}>
-            <input type="checkbox" checked={picked.includes(a.id)} onChange={(e) => setPicked(e.target.checked ? [...picked, a.id] : picked.filter((id) => id !== a.id))} /> {a.name}
-          </label>
-        ))}
-      </fieldset>
-      <SaveButton dirty={[...picked].sort().join() !== [...grant.agentIds].sort().join()} saved={false} busy={busy} onClick={() => onSave(picked)} ariaLabel={`Save agents for ${grant.envName}`} />
-    </details>
+    <div>
+      <details onToggle={(e) => e.currentTarget.open && setPicked(grant.agentIds)}>
+        <summary aria-label={`Agents for ${grant.envName}`}>
+          {names.length ? `Only ${names.join(", ")}` : "Every agent"} <span className="muted">({names.length ? "change" : "limit to some"})</span>
+        </summary>
+        <fieldset style={{ border: 0, padding: 0, margin: "6px 0" }}>
+          <legend className="muted" style={{ fontSize: 13 }}>Leave all unticked to give the key to every agent in this company.</legend>
+          {agents.map((a) => (
+            <label key={a.id} style={{ display: "block" }}>
+              <input type="checkbox" checked={picked.includes(a.id)} onChange={(e) => setPicked(e.target.checked ? [...picked, a.id] : picked.filter((id) => id !== a.id))} /> {a.name}
+            </label>
+          ))}
+        </fieldset>
+        <SaveButton dirty={[...picked].sort().join() !== [...grant.agentIds].sort().join()} saved={false} busy={busy} onClick={() => onSave(picked)} ariaLabel={`Save agents for ${grant.envName}`} />
+      </details>
+      <p className="muted" style={{ fontSize: 13, margin: "4px 0 0" }} data-testid={`grant-access-line-${grant.envName}`}>
+        {KEY_ACCESS_LINE}
+      </p>
+    </div>
   );
 }
 

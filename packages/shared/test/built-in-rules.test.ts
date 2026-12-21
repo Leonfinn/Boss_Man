@@ -1,15 +1,24 @@
 import { describe, expect, it } from "vitest";
 import { BUILT_IN_RULES } from "../src/built-in-rules.js";
+import { ASK_FOR_ADDRESS, NO_ROUTE_TO_HOST } from "../src/permission-words.mjs";
 
 // BOS-754 / QA BOS-821. The server tests check that a run's prompt contains these lines, but
 // `toContain(rules.join("\n"))` also passes when the list is empty, so the rules are pinned here.
 describe("built-in rules", () => {
   const text = BUILT_IN_RULES.join("\n");
 
-  it("has a heading and the five rules", () => {
-    expect(BUILT_IN_RULES).toHaveLength(6);
+  it("has a heading and the six rules", () => {
+    expect(BUILT_IN_RULES).toHaveLength(7);
     expect(BUILT_IN_RULES[0]).toMatch(/built-in rules/i);
     expect(BUILT_IN_RULES.slice(1).every((l) => l.startsWith("- "))).toBe(true);
+  });
+
+  it("tells agents what No route to host means on a guarded runner and how to ask for an address (BOS-4438)", () => {
+    expect(text).toContain(NO_ROUTE_TO_HOST);
+    expect(text).toContain(ASK_FOR_ADDRESS);
+    expect(text).toMatch(/decision card/);
+    expect(text).toMatch(/ssh opens what it reaches/);
+    expect(text).toMatch(/port and what a connection to it allows/);
   });
 
   it("forbids writing a token, key or password anywhere", () => {

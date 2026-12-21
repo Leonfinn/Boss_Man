@@ -50,7 +50,7 @@ Open **Settings → Permissions** and find **Agent fence**. A line says how well
 - "This host fences agents partly", with what is not covered.
 - "This host can't fence agents": see [If a lock can't be proven](#if-a-lock-can-t-be-proven) below.
 
-The **Fence** setting below it starts on **Watch** for a new company: agents run inside the fence, and every refusal is logged. **Off** runs agents without the fence, and then they can read the runner's key and your company's git login. A stricter **Enforce** setting is listed but not available yet.
+The **Fence** setting below it starts on **Watch** for a new company: agents run inside the fence, and every refusal is logged. **Off** runs agents without the fence. {{fenceOffConsequence}} {{fenceOffIsolation}} A stricter **Enforce** setting is listed but not available yet.
 
 ## The network guard: agents stay off your home network
 
@@ -80,6 +80,12 @@ Two gaps are known. A port that your machine publishes on its own public address
 
 Sometimes agents need a service at home, such as a design tool. Boss Man opens each project's git host and each tool server by itself. For another service at home, such as a NAS or Home Assistant, open Settings → Server and runner → This server → Network guard → Extra addresses for a company, pick the company, type the address and port (for example `192.168.1.20:9001`) and click Add address. It opens for that company only, takes about 15 seconds and needs no file edit or runner rebuild. If every company needs the same address, add it to `BOSSMAN_NETGUARD_ALLOW` in your `.env` file instead, for example `BOSSMAN_NETGUARD_ALLOW="192.168.1.20:9001"`. The full steps are in [`docs/27-netguard.md`](@repo/blob/main/docs/27-netguard.md).
 
+{{addressOpenAllows}} {{addressSshAllows}} {{addressWhileGuardOpen}}
+
+A key under **Settings → Secrets** goes to the agents it is granted to. {{keyAccessLine}}
+
+{{noRouteToHost}} {{askForAddress}}
+
 ## If a lock can't be proven
 
 The runner tests both locks each time it starts. If either one can't be proven on your machine, Boss Man holds agent work: no task starts. Chat with the CEO still works, because it cannot run commands or touch files.
@@ -87,7 +93,7 @@ The runner tests both locks each time it starts. If either one can't be proven o
 A card on **Decisions** asks what to do:
 
 - **Keep agents stopped** (recommended): fix the machine first, then restart the runner.
-- **Run agents without the fence**, or **Run agents without the network guard**: agents work, without that lock.
+- **Run agents without the fence**, or **Run agents without the network guard**: agents work, without that lock. For the network guard, that choice means: {{guardOffLine}}
 
 Your choice is kept for this machine. A new machine or kernel asks again.
 

@@ -804,14 +804,12 @@ export type MigrationsResult =
  */
 export const FENCE_MODES = ["off", "watch", "enforce"] as const;
 export type FenceMode = (typeof FENCE_MODES)[number];
-/** What Off means, in BOS-373's words, said wherever the owner chooses Off (BOS-940): Settings and the fence card. */
-export const FENCE_OFF_CONSEQUENCE = "With the fence Off, agents can read the runner's key and this company's git login.";
 /**
  * Why a runner ends a run asked to be fenced that it can't fence (BOS-373, DR-047), instead of starting it unfenced.
  * The server holds such a company's work as soon as it sees the runner's report, so this covers the gap before that.
  */
 export const FENCE_UNAVAILABLE_ERROR =
-  "This run was asked to run inside the agent fence, but this runner can't fence agents, so it didn't start: unfenced, an agent could read the runner's key and this company's git login. It runs again once the host can fence, or after the owner chooses Off (Settings → Permissions → Agent fence).";
+  "This run was asked to run inside the agent fence, but this runner can't fence agents, so it didn't start: unfenced, an agent could read the runner's key and this company's git login, and other agents' keys. It runs again once the host can fence, or after the owner chooses Off (Settings → Permissions → Agent fence).";
 /**
  * How the runner's run-end error starts when the agent process died (BOS-3741): `The agent process exited (code N). <stderr tail>`.
  * Everything after it is the process's stderr, text the agent's own session may be able to write, so the server never takes

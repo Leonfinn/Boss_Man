@@ -13,7 +13,7 @@
 //    unchosen Watch was set to Off here, which let agents run unfenced with nobody choosing it.)
 // The sweep runs with the others (about once a minute), so it covers a boot as well as each runner report.
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { FENCE_OFF_CONSEQUENCE, platformFingerprint, type SandboxReport } from "@boss-man/shared";
+import { FENCE_OFF_CONSEQUENCE, FENCE_OFF_ISOLATION, GUARD_OFF_LINE, platformFingerprint, type SandboxReport } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, decisions, notifications, runners } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -98,7 +98,7 @@ export async function fenceDefaultSweep(db: Db, now: Date): Promise<{ raised: nu
         question:
           `${c.name}'s agent work is held: its fence setting is ${c.fenceMode === "off" ? "Off by Boss Man's old default, which nobody chose" : "on"}, but its runner can't fence agents (the host's kernel has no usable Landlock, or the container blocks it). Chat with the CEO still works.` +
           ` Either fix the host (Settings → Permissions → Agent fence → Setting up a host) and restart the runner; work starts again by itself once the runner can fence, and this card goes.` +
-          ` Or run agents without the fence. ${FENCE_OFF_CONSEQUENCE} Agent runs can also read each other's memory and start-up keys.`,
+          ` Or run agents without the fence. ${FENCE_OFF_CONSEQUENCE} ${FENCE_OFF_ISOLATION}`,
         options: [FENCE_KEEP_STOPPED, FENCE_RUN_UNFENCED],
         recommendedOption: FENCE_KEEP_STOPPED,
         dedupeKey: fenceUnavailableKey(c.id),
@@ -293,7 +293,7 @@ export async function guardHoldSweep(db: Db, now: Date): Promise<{ raised: numbe
           question:
             `${c.name}'s agent work is held: its runner can't keep agents off your home network (the network guard isn't on: ${c.sandbox?.guard?.reason ?? "no reason given"}). Chat with the CEO still works.` +
             ` Either fix the host (Settings → Server and runner) and restart the runner; work starts again by itself once the guard is proven, and this card goes.` +
-            ` Or run agents without the network guard: they could then reach other devices on your network. The choice is kept for this host and kernel only; a new one asks again.`,
+            ` Or run agents without the network guard. ${GUARD_OFF_LINE} The choice is kept for this host and kernel only; a new one asks again.`,
           options: [GUARD_KEEP_STOPPED, GUARD_RUN_WITHOUT],
           recommendedOption: GUARD_KEEP_STOPPED,
           dedupeKey: guardUnavailableKey(c.id),

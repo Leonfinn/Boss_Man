@@ -777,9 +777,18 @@ export async function buildApp(opts: AppOptions) {
   // BOS-770: the owner's BOSSMAN_NETGUARD_ALLOW entries, and (BOS-791) what the guard opens by itself; null when neither
   // the launcher nor the host has anything to say.
   const netguardAllow = async () => {
-    const [launcher, env] = await Promise.all([launch.netguardConfig(), hostFacts.netguardEnv().catch(() => null)]);
+    const [launcher, env, unavailable] = await Promise.all([
+      launch.netguardConfig(),
+      hostFacts.netguardEnv().catch(() => null),
+      db
+        .select({ id: runnersTable.id })
+        .from(runnersTable)
+        .where(sql`${runnersTable.sandbox}->'guard'->>'state' = 'absent'`)
+        .limit(1)
+        .catch(() => []),
+    ]);
     if (!launcher && !env) return null;
-    return netguardAllowReport({ launcher, env, ...(await launch.ownAllows()) });
+    return netguardAllowReport({ launcher, env, ...(await launch.ownAllows()), guardUnavailable: unavailable.length > 0 });
   };
   // BOS-3477: the merge line's "last one expected by" time against what really landed (merge-estimates.ts).
   const mergeEstimates = mergeEstimateService(db);

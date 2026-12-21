@@ -2,6 +2,7 @@
 // Settings → Server and runner: one card per safety feature the runner hasn't proven, with two buttons (DR-049 point 1, BOS-938).
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { GUARD_OFF_LINE } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { Runner } from "../src/pages/Settings";
 
@@ -36,6 +37,8 @@ describe("the safety cards", () => {
     expect(card.textContent).toContain("no proven network guard");
     expect(card.textContent).toContain("Agents are stopped");
     expect(card.textContent).toContain(fingerprint);
+    expect(card.textContent).toContain(GUARD_OFF_LINE);
+    expect(card.textContent).toMatch(/every agent of every company on this runner can reach every machine on your home network with any key it holds/);
     expect(screen.queryByTestId("safety-card-fence")).toBeNull();
     expect(screen.getByText("Keep agents stopped").getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(screen.getByText("Run agents without the network guard"));

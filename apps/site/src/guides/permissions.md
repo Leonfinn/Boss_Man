@@ -60,7 +60,15 @@ You can also turn on a **Second opinion**. It can only make the advice stricter,
 
 ## Agent fence
 
-The **Agent fence** keeps agents away from the runner's key and the company's git login. Set it under **Settings → Permissions**. For what it and the network guard let agents reach, and which machines give the full fence, see [What keeps agents fenced in](/guides/what-keeps-agents-fenced-in).
+The **Agent fence** keeps agents away from the runner's key and the company's git login. Set it under **Settings → Permissions**. {{fenceOffConsequence}} {{fenceOffIsolation}} For what it and the network guard let agents reach, and which machines give the full fence, see [What keeps agents fenced in](/guides/what-keeps-agents-fenced-in).
+
+## Keys and other machines
+
+The address you open and the key you give are what protect another machine, not a permission card. {{addressOpenAllows}} {{addressSshAllows}} {{addressWhileGuardOpen}} If you choose to run agents without the network guard: {{guardOffLine}}
+
+A key under **Settings → Secrets** goes to the agents it is granted to. {{keyAccessLine}}
+
+{{noRouteToHost}} {{askForAddress}}
 
 ## Standing rules
 
@@ -68,6 +76,6 @@ Standing rules are different. They are a block of text, up to 6,000 characters, 
 
 Your standing rules add to Boss Man's built-in rules. You can't remove or edit those, and they don't use any of your 6,000 characters. Every agent reads them in every company:
 
-- the safety rules, such as never writing a token into a file;
+- the safety rules, such as never writing a token into a file and what "No route to host" means on a guarded runner;
 - five working rules: say when a fix is only a temporary workaround (a stopgap), never sit in In progress while waiting, say whether a step on an outside website or tool was really checked, treat a reply such as "accepted" from an outside service as received rather than done, and finish work before starting more (at most 2 tickets in progress at once);
 - four code rules, when **Starter rules: the code rules** is on in **Settings → Company → Purpose and toggles**. The Code purpose turns it on. They cover scratch copies of the code, branches, failed checks that the change didn't cause, and what to run before review.

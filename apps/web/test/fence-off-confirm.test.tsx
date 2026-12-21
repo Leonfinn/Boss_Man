@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FENCE_OFF_CONSEQUENCE } from "@boss-man/shared";
+import { FENCE_OFF_CONSEQUENCE, FENCE_OFF_ISOLATION } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { FenceSetting } from "../src/pages/Settings";
 
@@ -39,6 +39,8 @@ describe("Agent fence in Settings", () => {
     fireEvent.change(await screen.findByLabelText("Fence"), { target: { value: "off" } });
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining(FENCE_OFF_CONSEQUENCE));
     expect(FENCE_OFF_CONSEQUENCE).toContain("agents can read the runner's key and this company's git login");
+    expect(FENCE_OFF_CONSEQUENCE).toContain("other agents' keys");
+    expect(FENCE_OFF_ISOLATION).toContain("other agents' keys");
     await new Promise((r) => setTimeout(r, 20));
     expect(patches(calls)).toHaveLength(0);
   });
@@ -86,5 +88,7 @@ describe("Agent fence in Settings", () => {
     cleanup();
     render(<FenceSetting company={company({ fenceMode: "off", fenceModeChosenAt: "2026-11-09T10:00:00Z" })} onChanged={() => {}} />);
     expect(await screen.findByText(`You chose Off. ${FENCE_OFF_CONSEQUENCE}`)).toBeTruthy();
+    expect(screen.getByText(FENCE_OFF_ISOLATION)).toBeTruthy();
+    expect(screen.getByText(FENCE_OFF_ISOLATION).textContent).toContain("other agents' keys");
   });
 });

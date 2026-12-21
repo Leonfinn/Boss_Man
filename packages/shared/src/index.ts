@@ -2,6 +2,7 @@ export * from "./billing.js";
 export * from "./redact.js";
 export * from "./quota.js";
 export * from "./secrets.js";
+export * from "./permission-words.mjs";
 export * from "./protocol.js";
 export * from "./policy.js";
 export * from "./board.js";
