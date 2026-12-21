@@ -51,7 +51,7 @@ const view = (stopped: string[]): HostFactsView => ({
   hostName: "host-a",
   reportedAt: "2026-12-21T09:00:00Z",
   ownerFacts: [],
-  facts: Object.fromEntries(stopped.map((a) => [`addon.${a}`, { value: "stopped", source: "host" as const, at: "2026-12-21T09:00:00Z" }])),
+  facts: Object.fromEntries(stopped.map((a) => [`addon.${a}`, { value: "taken_down", source: "host" as const, at: "2026-12-21T09:00:00Z" }])),
 });
 
 const html = (d: HostFactsView) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}

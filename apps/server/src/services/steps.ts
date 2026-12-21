@@ -73,7 +73,7 @@ const ADDON_WORDS: Record<Addon, { label: string; re: RegExp }> = {
   ntfy: { label: "ntfy", re: /\bntfy\b|\btest push(?:es)?\b|\btest notifications?\b|\bphone notifications?\b/i },
   penpot: { label: "Penpot", re: /\bpenpot\b/i },
 };
-const ADDON_STATE_WORDS: Record<AddonState, string> = { not_set_up: "not set up", stopped: "stopped", needs_login: "waiting for a login", running: "running", unknown: "unknown" };
+const ADDON_STATE_WORDS: Record<AddonState, string> = { not_set_up: "not set up", taken_down: "stopped on purpose", stopped: "stopped", needs_login: "waiting for a login", running: "running", unknown: "unknown" };
 /** What the lint can be given: add-on facts for R9 (and the add-on this card sets up, whose steps are exempt),
  * the host facts for R6 (BOS-427) and the name the server runs on (BOS-774), the host a CEO-marked card is setting
  * up and that Boss Man has no record for yet (`newHost`, DR-046), the card's options, and the machine's own update

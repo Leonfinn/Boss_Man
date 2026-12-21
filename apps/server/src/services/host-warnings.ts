@@ -25,10 +25,10 @@ export const HOST_WARNING_OWNER_AFTER_MS = 30 * 60_000;
 type Streaks = Record<string, { reports: number; since: string; cardId?: string }>;
 type Streak = { lastReportedAt: string | null; warnings: Streaks };
 
-/** Add-on states that are not a warning: running, or deliberately stopped (set up before, containers down on purpose, BOS-4485). */
-export const ADDON_NOT_A_WARNING = new Set(["running", "stopped"]);
+/** Add-on states that are not a warning: running, or taken down on purpose (set up before, containers gone, BOS-4485). */
+export const ADDON_NOT_A_WARNING = new Set(["running", "taken_down"]);
 
-/** The reported facts that are a warning now: a failing check, or an add-on that is neither running nor stopped. */
+/** The reported facts that are a warning now: a failing check, or an add-on that is neither running nor taken down. */
 export function warningKeys(facts: Record<string, { value: string }>): string[] {
   const out: string[] = [];
   for (const [k, f] of Object.entries(facts)) {

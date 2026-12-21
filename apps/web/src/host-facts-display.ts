@@ -69,12 +69,13 @@ export function stagingFaultLine(d: HostFactsView): string | null {
 }
 
 /**
- * BOS-4485: add-ons the host reports as deliberately stopped (set up before, containers down on purpose, volumes kept).
- * Not a warning: the panel shows them as stopped with how to start them again, and raises no alert.
+ * BOS-4485: add-ons the host reports as `taken_down`: set up before, containers gone on purpose, volumes kept.
+ * Not a warning: the panel shows them as stopped with how to start them again, and raises no alert. `stopped` is
+ * different: containers exist but are not running (a crash), which stays a warning and is not shown here.
  */
 export function stoppedAddonLine(d: HostFactsView): string | null {
   const stopped = Object.entries(d.facts)
-    .filter(([k, f]) => k.startsWith("addon.") && f.value.trim().toLowerCase() === "stopped")
+    .filter(([k, f]) => k.startsWith("addon.") && f.value.trim().toLowerCase() === "taken_down")
     .map(([k]) => k.slice("addon.".length))
     .sort();
   if (!stopped.length) return null;

@@ -8,7 +8,7 @@
     "impact": { "runnersTotal": 1, "runnersConnected": 1, "runsGoing": 0 },
     "handling": {},
     "facts": {
-      "addon.penpot": { "value": "stopped", "source": "host", "at": "2026-12-21T09:00:00Z" },
+      "addon.penpot": { "value": "taken_down", "source": "host", "at": "2026-12-21T09:00:00Z" },
       "addon.ntfy": { "value": "running", "source": "host", "at": "2026-12-21T09:00:00Z" },
       "addon.tailscale": { "value": "running", "source": "host", "at": "2026-12-21T09:00:00Z" },
       "check.container_status.total": { "value": "6", "source": "host", "at": "2026-12-21T09:00:00Z" },

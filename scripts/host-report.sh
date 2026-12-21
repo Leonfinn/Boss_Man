@@ -56,7 +56,7 @@ if [[ -n ${BOSSMAN_REPORT_ENV:-} ]]; then
         BOSSMAN_BIND | BOSSMAN_HOST_PORT | BOSSMAN_PORTAL_BIND | BOSSMAN_PORTAL_HOST_PORT | PENPOT_BIND | PENPOT_HOST_PORT | \
         NTFY_BIND | NTFY_HOST_PORT | BOSSMAN_REPORT_DOCKER_DIR | BOSSMAN_REPORT_PROBE | BOSSMAN_REPORT_PROBE_AT | \
         BOSSMAN_REPORT_PROBE_ENC | BOSSMAN_REPORT_HOLD_SIZE | BOSSMAN_REPORT_NETGUARD_ENV | BOSSMAN_REPORT_NETGUARD_LINES | \
-        BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR)
+        BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR | BOSSMAN_REPORT_PENPOT_CONFIGURED)
         export "${_kv%%=*}=${_kv#*=}"; _report_env_keys+=" ${_kv%%=*}" ;;
     esac
   done < <(printf '%s' "$BOSSMAN_REPORT_ENV" | base64 -d 2>/dev/null || true)
@@ -437,13 +437,29 @@ host_extra_facts() {
   mt="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo 2>/dev/null)" || mt=""
   ma="$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo 2>/dev/null)" || ma=""
   if [[ $mt =~ ^[0-9]+$ && $ma =~ ^[0-9]+$ ]]; then out+="$sep\"memory\": {\"totalKb\": $mt, \"availableKb\": $ma}"; fi
-  # --- add-ons (DR-023): found by their Compose service label; only not_set_up | stopped | needs_login | running
-  # BOS-4485: Penpot was set up and then stopped on purpose (`docker compose down`, keeping its volumes and settings).
-  # With no containers, it is `stopped` when any of its settings exist or its Compose volumes remain, and `not_set_up`
-  # only when neither does (never installed).
+  # --- add-ons (DR-023): found by their Compose service label; only not_set_up | taken_down | stopped | needs_login | running
+  # BOS-4485: `taken_down` is the deliberate case: Penpot was set up and then stopped on purpose (`docker compose down`,
+  # keeping its volumes and settings), so no containers exist but any of its settings or Compose volumes remain. It is
+  # not a warning. `stopped` stays the warning state for containers that exist (or a Tailscale login) but are not running,
+  # such as a crashed, exited or killed add-on. `not_set_up` only when neither settings nor volumes exist (never installed).
   penpot_configured() {
+    # Root reads the checkout's .env (which the reporter may not be able to open) and hands over only this yes/no fact.
+    if [[ -n ${BOSSMAN_REPORT_PENPOT_CONFIGURED:-} ]]; then
+      [[ $BOSSMAN_REPORT_PENPOT_CONFIGURED == yes ]] && return 0
+      return 1
+    fi
     [[ -n ${PENPOT_SECRET_KEY:-} || -n ${PENPOT_DB_PASSWORD:-} || -n ${PENPOT_BIND:-} || -n ${PENPOT_PUBLIC_URI:-} ]] && return 0
-    grep -qsE '^[[:space:]]*(export[[:space:]]+)?PENPOT_(SECRET_KEY|DB_PASSWORD|BIND|PUBLIC_URI)[[:space:]]*=' "$REPO/.env"
+    [[ -r $REPO/.env ]] || return 1
+    local l v
+    while IFS= read -r l || [[ -n $l ]]; do
+      if [[ $l =~ ^[[:space:]]*(export[[:space:]]+)?PENPOT_(SECRET_KEY|DB_PASSWORD|BIND|PUBLIC_URI)[[:space:]]*=(.*)$ ]]; then
+        v="${BASH_REMATCH[3]}"
+        v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+        v="${v%\"}"; v="${v#\"}"; v="${v%\'}"; v="${v#\'}"
+        [[ -n $v ]] && return 0
+      fi
+    done <"$REPO/.env"
+    return 1
   }
   penpot_volume_remains() {
     local v
@@ -460,10 +476,10 @@ host_extra_facts() {
       if [[ -n $ids ]]; then
         if grep -q ' running$' <<<"$ids"; then state=running; else state=stopped; fi
       elif [[ $name == penpot ]] && { penpot_configured || penpot_volume_remains; }; then
-        state=stopped
+        state=taken_down
       fi
     elif [[ $name == penpot ]] && penpot_configured; then
-      state=stopped
+      state=taken_down
     fi
     if [[ $name == tailscale ]]; then
       ts=""

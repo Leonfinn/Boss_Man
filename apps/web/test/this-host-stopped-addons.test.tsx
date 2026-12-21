@@ -10,11 +10,16 @@ const view = (facts: Record<string, string>): HostFactsView => ({
   facts: Object.fromEntries(Object.entries(facts).map(([k, value]) => [k, { value, source: "host" as const, at: "2026-12-21T09:00:00Z" }])),
 });
 
-describe("This host problems with a stopped add-on (BOS-4485)", () => {
-  it("does not count addon.penpot = stopped as an add-on not running", () => {
-    const p = reportedProblems(view({ "addon.penpot": "stopped", "addon.ntfy": "running" }));
+describe("This host problems with add-ons stopped on purpose vs crashed (BOS-4485)", () => {
+  it("does not count addon.penpot = taken_down as an add-on not running", () => {
+    const p = reportedProblems(view({ "addon.penpot": "taken_down", "addon.ntfy": "running" }));
     expect(p.addonsDown).toEqual([]);
     expect(p).toEqual({ missing: [], failing: [], addonsDown: [] });
+  });
+
+  it("still counts a crashed add-on whose containers exist but are not running (stopped)", () => {
+    const p = reportedProblems(view({ "addon.penpot": "taken_down", "addon.ntfy": "stopped" }));
+    expect(p.addonsDown).toEqual(["ntfy"]);
   });
 
   it("still counts an add-on that never got set up", () => {

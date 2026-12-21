@@ -224,10 +224,11 @@ describe("failingCheckText: what a failing check says (BOS-986)", () => {
     expect(a.needs).toMatch(/^Yes/);
   });
 
-  it("shows a deliberately stopped add-on as stopped with how to start it again, not as a warning (BOS-4485)", () => {
+  it("shows a deliberately stopped add-on (taken_down) as stopped with how to start it again, not as a warning (BOS-4485)", () => {
     expect(stoppedAddonLine(view({}))).toBeNull();
     expect(stoppedAddonLine(view({ "addon.penpot": "running" }))).toBeNull();
-    const t = stoppedAddonLine(view({ "addon.penpot": "stopped" }));
+    expect(stoppedAddonLine(view({ "addon.penpot": "stopped" }))).toBeNull(); // a crash is still a warning, not this line
+    const t = stoppedAddonLine(view({ "addon.penpot": "taken_down" }));
     expect(t).toContain("design-tool (Penpot) add-on is stopped");
     expect(t).toContain("isn't a warning");
     expect(t).toContain("To start Penpot again");

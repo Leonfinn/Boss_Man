@@ -29,10 +29,10 @@ const readHostFactsOpen = () => {
   }
 };
 
-/** An add-on state saying it is not up (host-deployer.sh's states: running, stopped, needs_login, not installed). */
+/** An add-on state saying it is not up (host-report.sh's states: running, taken_down, stopped, needs_login, not_set_up). */
 const ADDON_RUNNING = "running";
-/** BOS-4485: deliberately stopped is not a warning (set up before, containers down on purpose). */
-const ADDON_STOPPED = "stopped";
+/** BOS-4485: taken down on purpose is not a warning (set up before, containers gone). `stopped` still is (a crash). */
+const ADDON_TAKEN_DOWN = "taken_down";
 /** An add-on's name as the owner knows it (BOS-986), for the "isn't running" line. */
 const ADDON_NAME: Record<string, string> = { tailscale: "private-network", ntfy: "phone-notification", penpot: "design-tool" };
 
@@ -48,7 +48,7 @@ export function reportedProblems(d: HostFactsView): { missing: string[]; failing
     const v = f.value.trim();
     const lv = v.toLowerCase();
     if (!v) { if (!NORMALLY_EMPTY_FACTS.has(k) && !missing.includes(k)) missing.push(k); }
-    else if (k.startsWith("addon.") && lv !== ADDON_RUNNING && lv !== ADDON_STOPPED) addonsDown.push(k.slice("addon.".length));
+    else if (k.startsWith("addon.") && lv !== ADDON_RUNNING && lv !== ADDON_TAKEN_DOWN) addonsDown.push(k.slice("addon.".length));
     else if (isFailingCheck(k, v)) failing.push(k);
   }
   for (const k of d.ownerFacts) if (!d.facts[k]?.value.trim() && !missing.includes(k)) missing.push(k);
