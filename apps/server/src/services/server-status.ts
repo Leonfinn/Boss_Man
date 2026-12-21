@@ -9,7 +9,7 @@ import { CAP } from "../mcp-common.js";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { migrationsFolder } from "../db/client.js";
-import { agents, runners, runs as runsTable, tickets, wakes } from "../db/schema.js";
+import { agents, runners, runs as runsTable, settings, tickets, wakes } from "../db/schema.js";
 import type { AddonFacts } from "./addons.js";
 import type { HostFactsRecord } from "./host-facts.js";
 import type { BlueGreen } from "./bluegreen.js";
@@ -419,6 +419,13 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
               lastSeenAt: runner.lastSeenAt?.toISOString() ?? null, imageVersion: runner.imageVersion, imageCommit: runner.imageCommit, harnessVersions: runner.harnessVersions ?? null,
               // When and why the runner last restarted (BOS-594): update, setting change, owner restart, host, crash or out of memory.
               lastRestart: await lastRestart(db, runner.id),
+              // BOS-4049: newest per-database OpenCode readings from runner.disk (size, sessions, oldest age, failures).
+              opencodeDatabases: await db
+                .select({ value: settings.value })
+                .from(settings)
+                .where(eq(settings.key, `opencode_dbs:${runner.id}`))
+                .then((rows) => rows[0]?.value ?? null)
+                .catch(() => null),
             }
           : null,
         wakes: {

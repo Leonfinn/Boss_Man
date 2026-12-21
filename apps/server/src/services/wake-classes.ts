@@ -51,6 +51,8 @@ const WAKE_TABLE = {
   "merge fix marked": "waiting",
   // BOS-3569: main is red and Boss Man picked a ticket as its fix (its checks now go first); the CEO hears which and why, once per ticket.
   "fix first picked": "waiting",
+  // BOS-4234: a prioritised or fixesLive ticket's next check ended (pass, fail or stuck); the CEO hears at once. Never dropped.
+  "live check result": "waiting",
   // The start brake has no limit and the merge line has grown for an hour (R47): the CEO hears once per stretch. Never dropped.
   "merge start brake off": "waiting",
   // Nothing can start (BOS-1662): free slots and idle agents, but every open ticket waits on another. The CEO must hear it.
@@ -73,6 +75,8 @@ const WAKE_TABLE = {
   "check ticket assigned": "waiting",
   // DR-080 (BOS-3108): a ticket in Watching had an after-merge check reported as a fail; Boss Man moved it back to In progress. Never dropped.
   "watched check failed": "waiting",
+  // BOS-4269: a watch ended with a criterion that needs the owner's reading (or whose owner card failed) left not reported; the assignee takes the reading. Never dropped.
+  "watch needs a reading": "waiting",
   // DR-085 (BOS-3245): a stuck-work fault card wakes its fixer (on the ticket) or the CEO. The ledger checks the wake
   // started and climbs the card if it did not. BOS-3363: an update hold holds it (the receipt waits for the swap).
   fault: "waiting",
@@ -237,6 +241,7 @@ const CEO_TREATMENT = {
   "line holder stuck": "immediate",
   "merge fix marked": "immediate",
   "fix first picked": "immediate",
+  "live check result": "immediate",
   "merge start brake off": "immediate",
   "nothing startable": "immediate",
   "ticket moved off plan": "immediate",
@@ -259,6 +264,7 @@ const CEO_TREATMENT = {
   "after-merge check reported": "batched",
   "check ticket assigned": "batched",
   "watched check failed": "batched",
+  "watch needs a reading": "batched",
   "event arrived": "batched",
   "event check ending": "batched",
   check_result: "batched",

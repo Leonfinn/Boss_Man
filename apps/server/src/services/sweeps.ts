@@ -478,7 +478,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         continue;
       }
       if (waiting.has(r.run.id)) continue;
-      const idle = t.getTime() - (r.run.lastEventAt ?? r.run.startedAt).getTime();
+      // BOS-4421: measured up to where the server has applied this runner's events (heard), not up to now: a run whose
+      // "started" waits in our own queue on a connected runner is not lost. An offline runner has no backlog, so heard() is `t`.
+      // (The restart window above stays on the clock: a run begun before the runner's restart is gone whatever the queue holds.)
+      const idle = heard(r.runnerId, t).getTime() - (r.run.lastEventAt ?? r.run.startedAt).getTime();
       const stall = isInfiniteModel(r.run.model) ? limits.infiniteStallAfterMs : limits.stallAfterMs;
       if (idle < stall + limits.lostAfterMs) continue;
       if (r.runnerId && opts.isConnected(r.runnerId) && r.run.lastEventAt) continue;
@@ -628,7 +631,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     // raised, so an open alert is closed for the same reasons a new one would not be raised.
     const busy = new Map<string, string>();
     const idleOf = async (run: (typeof live)[number], withBusyChecks: boolean) => {
-      const idle = t.getTime() - (run.run.lastEventAt ?? run.run.startedAt).getTime();
+      // BOS-4421: silence is measured up to where the server has applied this runner's events (heard), not up to now.
+      const idle = heard(run.runnerId, t).getTime() - (run.run.lastEventAt ?? run.run.startedAt).getTime();
       // Infinite mode (BOS-279) is slow between tokens, so its runs get a longer silence before they count as stalled.
       const infinite = isInfiniteModel(run.run.model);
       const stallAfter = infinite ? Math.max(limits.stallAfterMs, limits.infiniteStallAfterMs) : limits.stallAfterMs;
@@ -745,7 +749,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     for (const r of live) {
       // A runner that only just reconnected has not replayed its events yet: a healthy run's lastEventAt can be old (BOS-3409).
       if (waiting.has(r.run.id) || !r.runnerId || !opts.isConnected(r.runnerId) || opts.runnerSettling?.(r.runnerId)) continue;
-      const idle = t.getTime() - r.run.lastEventAt!.getTime();
+      // BOS-4421: measured up to where the server has applied this runner's events, not up to now: a run whose events wait
+      // in our own queue behind other runs' events is working, not hung. Once the queue has caught up, heard() is `t`.
+      const idle = heard(r.runnerId, t).getTime() - r.run.lastEventAt!.getTime();
       const infinite = isInfiniteModel(r.run.model);
       const own = infinite ? Math.max(limits.hungAfterMs, limits.hungInCommandAfterMs) : limits.hungAfterMs;
       // During a drain a quiet run with no command going gets the short limit; an infinite-mode run is silent between tokens by nature and keeps its own.
@@ -1587,6 +1593,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       if (done.has(agentId)) continue;
       // Blocked the way decisions.ts decides it: any dependency not yet resolved.
       if ((await openBlockers(db, ticket.id)).length) continue;
+      // BOS-4177: a Ready ticket held by a start hold (merge/check/owner queue, WIP limit, Next up) cannot start yet;
+      // waking the agent only launches a refused run that writes "still held".
+      if (ticket.systemState === "ready" && (await agentWipHold(db, ticket)).hold) continue;
       // Active means a run on this ticket that hasn't ended; the last run's end counts as activity.
       const ticketRuns = await db.select({ lastEventAt: runs.lastEventAt, endedAt: runs.endedAt }).from(runs).where(eq(runs.ticketId, ticket.id));
       if (ticketRuns.some((r) => !r.endedAt)) continue;
