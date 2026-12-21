@@ -15,7 +15,7 @@ const src = join(dirname(fileURLToPath(import.meta.url)), "../src");
 const ALLOWED: Record<string, [number, string]> = {
   "background.ts": [2, "the shared wrappers themselves: createBackground's pass() and safeLoop's pass() catch every error"],
   "leader.ts": [1, "tick(): attempt() is all inside one try, so it never rejects"],
-  "app.ts": [1, "sweepCi: void review.sweepCiBranches().catch(...)"],
+  "app.ts": [1, "sweepCi: void review.ciBranchIdle()?.catch(...)"],
   "routes/runner-socket.ts": [1, "heartbeat: synchronous ping and terminate, no promise"],
   "routes/check-worker-socket.ts": [1, "heartbeat: synchronous ping and terminate, no promise"],
   "services/lane-watch.ts": [1, "a synchronous log line only"],

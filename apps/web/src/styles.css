@@ -62,6 +62,13 @@ button { cursor: pointer; }
 :where(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="button"], [type="submit"], [type="reset"], [type="color"], [type="image"], [type="hidden"]), select, textarea):focus-visible {
   outline: 2px solid var(--accent-dark); outline-offset: 1px; border-color: var(--accent-dark);
 }
+/* BOS-3843: in WebKit (Safari's engine) a date box's focus sits on its inner segment, so the field itself never
+   matches :focus-visible and the ring rule above is skipped; the same ring is drawn through :focus-within so
+   tabbing to a date box shows where the keyboard is. Chromium and Firefox already match :focus-visible, and this
+   paints the same two values there, so they look unchanged. */
+:where(input[type="date"]):focus-within {
+  outline: 2px solid var(--accent-dark); outline-offset: 1px; border-color: var(--accent-dark);
+}
 h1, h2, h3 { margin: 0; color: var(--head); }
 p { margin: 0; }
 
@@ -805,6 +812,28 @@ code { font-family: var(--mono); font-size: 0.92em; }
   .plan-page .pl-refresh { min-height: 32px; padding: 4px 12px; }
   .plan-page .pl-causes-toggle { min-height: 40px; }
 }
+/* A short screen (BOS-3845): one line per part, so the title gets a single line and the reply box and approve
+   controls keep their place above the fold. It goes by height alone (a mouse screen can be short too), so the
+   only touch-sized target here, the title's link, keeps its 44px. */
+@media (max-height: 900px) {
+  .app > main:has(> .page-head.ticket-head) { padding-top: 16px; padding-bottom: 32px; gap: 16px; }
+  .ticket-head { gap: 2px 12px; align-items: flex-start; }
+  .ticket-head > div { width: 100%; }
+  .ticket-head .label { font-size: 13px; margin: 0; }
+  .ticket-head h1 { font-size: 24px; }
+  .ticket-head .ticket-head-more { margin-top: 2px; }
+  .ticket-head .ticket-head-more > summary { min-height: 32px; display: flex; align-items: center; }
+}
+/* On a short screen the owner's first jobs come first, as on a phone: the approval, any pending decision box
+   and the reply box sit above the description, details and record cards, so replying or approving never needs a
+   scroll (BOS-3845). It goes by height alone, so a short mouse screen gets the same order. A tall screen keeps
+   the source order. `.ticket-main` is a flex column at this width, so `order` moves the cards; an empty Scrum
+   Master log has no height and stays put. */
+@media (min-width: 641px) and (max-height: 800px) {
+  .ticket-main > .review-card { order: -3; }
+  .ticket-main > [data-testid="ticket-open-cards"] { order: -2; }
+  .ticket-main > .activity { order: -1; }
+}
 
 /* ---------- CEO chapters ---------- */
 .chapter-text { margin: 8px 0 0; padding: 12px; max-height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--sans); font-size: 13.5px; background: var(--ground); border-radius: 8px; }
@@ -962,6 +991,11 @@ button.preset-card { cursor: pointer; }
 .set-jump { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font-size: 13px; }
 .set-jump ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .set-jump a { display: inline-flex; align-items: center; min-height: 32px; color: var(--accent-ink); }
+/* (BOS-3725) The "See also" line on a page that shares a subject with other pages. Its own class, not .set-jump: the
+   walk test and anything else counting "On this page" links must not pick up a link that leaves the page. */
+.set-see-also { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font-size: 13px; padding: 6px 0 2px; }
+.set-see-also ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.set-see-also a { display: inline-flex; align-items: center; min-height: 32px; color: var(--accent-ink); }
 
 @media (min-width: 900px) {
   .set-layout { display: grid; grid-template-columns: 228px minmax(0, 1fr); gap: 28px; align-items: start; }
@@ -969,7 +1003,7 @@ button.preset-card { cursor: pointer; }
   .set-nav li > a { min-height: 40px; padding: 8px 12px; }
   /* The wizard button sits top right on a wide screen (it was hidden at every wide width, F21). */
   .set-nav .set-wizard { display: none; }
-  .set-jump a { min-height: 24px; }
+  .set-jump a, .set-see-also a { min-height: 24px; }
   /* (BOS-1126 Q8) The bare #/settings menu on a wide screen: each page's one-line hint under its name, two columns of pages (the sidebar beside a page stays names only). */
   .set-nav-index ul { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
   .set-nav-index li > a { display: grid; grid-template-columns: minmax(0, 1fr) auto; row-gap: 2px; min-height: 56px; border: 1px solid var(--line); border-left-width: 4px; height: 100%; box-sizing: border-box; }
@@ -999,7 +1033,7 @@ button.preset-card { cursor: pointer; }
 }
 /* A touch screen gets 44 px rows even on a wide screen (BOS-1018 §5: 40 px rows, 44 px on touch). */
 @media (pointer: coarse) {
-  .set-nav li > a, .set-jump a { min-height: 44px; }
+  .set-nav li > a, .set-jump a, .set-see-also a { min-height: 44px; }
 }
 @media (max-width: 899px) {
   /* "‹ Settings" at the top takes the page back to the menu (the menu is the phone's opening screen). */
@@ -1016,7 +1050,7 @@ button.preset-card { cursor: pointer; }
   .set-item-chevron { grid-column: 2; grid-row: 1 / span 2; align-self: center; }
   .set-head-wizard { display: none; }
   .set-nav .set-wizard { margin-top: 8px; }
-  .set-jump a { min-height: 44px; }
+  .set-jump a, .set-see-also a { min-height: 44px; }
   .set-page .field .btn, .set-page .btn.primary { min-height: 44px; }
 }
 /* The menu itself is the only page footer; the wizard sits under it (wide screens put it top right). */
@@ -1178,14 +1212,26 @@ a.btn { display: inline-flex; align-items: center; text-decoration: none; }
 /* The page list stays narrow and one line per page while you read; pointing at it or tabbing into it widens it over the reading pane, with full titles and who changed them. */
 .wiki-list { display: flex; flex-direction: column; gap: 10px; position: sticky; top: 12px; z-index: 5; width: 260px; max-height: calc(100vh - 24px); overflow-y: auto; transition: width 0.15s ease, box-shadow 0.15s ease; }
 .wiki-list:hover, .wiki-list:focus-within { width: 440px; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35); }
+/* The widening belongs to the folder tree, where a narrow list ellipses titles. Searching needs it too: the best match's
+   title is wider than the narrow panel, and showing it whole on one line is the search's job (BOS-3998). It follows the
+   search from the page's own state (wiki-list-searching), not :focus-within or hover, so the one-line title never
+   depends on whether the reader has clicked or pointed at the panel, or on where a mouse move lands mid-way through a
+   width transition (BOS-4198). */
+.wiki-list.wiki-list-searching { width: 440px; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35); }
 .wiki-list li a .t { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.wiki-list:is(:hover, :focus-within) li a .t { white-space: normal; }
+.wiki-list:is(:hover, :focus-within) li a .t, .wiki-list.wiki-list-searching li a .t { white-space: normal; }
 .wiki-list li small { display: none; }
-.wiki-list:is(:hover, :focus-within) li small { display: block; }
+.wiki-list:is(:hover, :focus-within) li small, .wiki-list.wiki-list-searching li small { display: block; }
 .wiki-list ul { display: flex; flex-direction: column; gap: 2px; list-style: none; margin: 0; padding: 0; }
 .wiki-list li a { display: block; padding: 7px 10px; border-radius: 6px; color: var(--ink); text-decoration: none; }
 .wiki-list li a[aria-current="page"] { background: var(--ground); font-weight: 600; }
 .wiki-list li small { color: var(--muted); font-size: 12px; font-weight: 400; }
+/* Search results (BOS-3998): a flat ranked list, so the title, folder and snippet show at once, not only on hover. */
+.wiki-match-count { margin: 0; font-size: 13px; }
+.wiki-results li a .t { white-space: normal; overflow: visible; text-overflow: clip; }
+.wiki-results .wiki-results-folder { display: block; }
+.wiki-results .wiki-results-snippet { display: -webkit-box; white-space: normal; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.wiki-list:is(:hover, :focus-within) .wiki-results .wiki-results-snippet { display: block; -webkit-line-clamp: unset; }
 .wiki-editor textarea { width: 100%; min-height: 420px; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 8px; font-family: var(--mono, "IBM Plex Mono", monospace); font-size: 14px; background: var(--field); color: var(--ink); }
 /* The page list is a drawer below the tablet mark (the same 1180px the chat uses): the page gets the full width, a Menu button opens the list over it, and tapping the dimmed page closes it. */
 @media (max-width: 1180px) {
@@ -1371,12 +1417,13 @@ button.link { background: none; border: 0; padding: 0; color: var(--link); text-
 .dash-head-narrow { display: none; }
 .dash-pill { display: none; }
 p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0; }
-.dash-needs-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "tag title btn" ". small btn"; gap: 2px 10px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.dash-needs-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "tag title btn" ". small btn"; gap: 2px 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
 .dash-needs-item:last-child { border-bottom: 0; }
 .dash-needs-item .tag { grid-area: tag; }
-/* BOS-3960: the full question shows at any zoom, text spacing or line-height: the row grows instead of
-   cutting the title after two lines. A minimum height keeps a short title's row the same as before. */
-.dash-needs-title { grid-area: title; color: var(--ink); font-weight: 500; min-height: calc(2 * 1.5em); display: flex; align-items: center; overflow-wrap: anywhere; }
+/* BOS-4479: each row is one short title line with an ellipsis (the full question is in the title attribute and on
+   Decisions). BOS-3960's accessibility fix stays: at 400% zoom / wider text spacing the row wraps the short title
+   in full instead of cutting it off, and the page never scrolls sideways. */
+.dash-needs-title { grid-area: title; color: var(--ink); font-weight: 500; min-width: 0; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; overflow-wrap: anywhere; }
 .dash-needs-item small { grid-area: small; min-width: 0; overflow-wrap: anywhere; }
 .dash-needs-btn { grid-area: btn; text-decoration: none; display: inline-flex; align-items: center; white-space: nowrap; }
 .dash-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--amber-ink); display: inline-block; }
@@ -1397,9 +1444,16 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
   .dash-refresh { display: none; }
   .dash-head-wide { display: none; }
   .dash-head-narrow { display: inline; }
-  .dash-needs-item { grid-template-columns: minmax(0, 1fr); grid-template-areas: "tag" "title" "small" "btn"; gap: 4px; justify-items: start; }
-  .dash-needs-btn { min-height: 44px; }
+  /* BOS-4479: the Answer button stays on the card's row beside the title, not stacked under it. */
+  .dash-needs-item { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "tag title btn" "small small btn"; gap: 4px 8px; padding: 8px 0; }
+  .dash-needs-btn { min-height: 44px; padding: 8px 12px; }
 }
+/* BOS-3960 / BOS-4479: at 400% zoom (a narrow CSS viewport, or a zoomed high-DPI screen) and wider text spacing,
+   the short title wraps fully rather than losing text to the ellipsis. */
+@media (max-width: 360px), (max-width: 640px) and (min-resolution: 3.5dppx) {
+  .dash-needs-title { white-space: normal; overflow: visible; text-overflow: clip; }
+}
+.dash-needs-wide .dash-needs-title { white-space: normal; overflow: visible; text-overflow: clip; }
 .dash-list { list-style: none; margin: 0; padding: 6px 16px; display: flex; flex-direction: column; }
 .dash-list li { display: flex; gap: 10px; align-items: center; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: 14px; min-width: 0; }
 .dash-list li:last-child { border-bottom: 0; }
@@ -1510,6 +1564,9 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 .ticket-layout.props-collapsed { grid-template-columns: minmax(0, 1fr) auto; }
 .ticket-layout.props-collapsed > .ticket-main { grid-column: 1; grid-row: 1; }
 .ticket-layout.props-collapsed > .ticket-props { grid-column: 2; grid-row: 1; min-width: 0; }
+/* Folded, the panel is a one-line card on every screen (BOS-3845, BOS-245): the heading says the status and
+   assignee, so a short laptop that starts it folded loses nothing, and Show brings the full panel back. */
+.props-glance { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ticket-props small { font-size: 12px; }
 /* Settings → This host (BOS-924): the reported facts fold away behind a one-line header. Long values
    (compose files, IP lists) wrap inside their column instead of running past the panel; the label column
@@ -1627,7 +1684,6 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
   .ticket-main > .activity { order: -1; }
   .activity-feed { max-height: none; overflow-y: visible; }
   .props-head { flex-wrap: wrap; }
-  .props-glance { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* The description's fold and its Edit button need a thumb-sized target too. */
   .card > h2 > .link, .card > div > .btn { min-height: 44px; }
 }
@@ -1887,6 +1943,12 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 @media (pointer: coarse) { .mq-front .btn { min-height: 44px; } }
 .mq-next { margin: 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 .mq-next a { color: var(--accent-ink); }
+/* BOS-3945: a seat's GitHub CI restarts. The latest stays on one line; older ones fold behind a small "+N earlier
+   restarts" so a much-restarted seat doesn't push the queue down. */
+.mq-ci-restarts { display: flex; flex-direction: column; gap: 2px; }
+.mq-ci-earlier > summary { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.mq-ci-earlier ul { margin: 4px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 2px; }
+.mq-ci-earlier li { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 
 /* ---------- Page intros: one lead line and a "More about this" fold (P7, BOS-1278) ---------- */
 /* The fold draws its own chevron (P12) rather than the browser's ▸/▾, which some phones did not show. */

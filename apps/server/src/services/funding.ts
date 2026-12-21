@@ -8,6 +8,10 @@ import {
   dateIn,
   currentReportSamples,
   forecastQuota,
+  applyWeeklyFirst,
+  applyWeeklyUsedUp,
+  weeklyUsedUntil,
+  windowCap,
   FORECAST_WINDOW_MS,
   formatDate,
   parseClaudeRateLimit,
@@ -26,6 +30,7 @@ import {
 import type { Db } from "../db/client.js";
 import { isUnpricedCheck, NO_LIST_PRICE_CHECK, pricedCoverage } from "./cost-check.js";
 import { notRecorded, servedBy } from "./served-account.js";
+import { majorAt, opencodeTransitions, type OpencodeTransition } from "./opencode-version.js";
 import { endUsedUpOnReading } from "./account-used-up.js";
 import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runners, runs, secretGrants, settings, tickets } from "../db/schema.js";
 
@@ -665,7 +670,12 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     const quota = source.kind === "subscription" ? await latestQuota(source, now) : [];
     const since = new Date(now.getTime() - lookbackFor(quota, now));
     const recent = quota.length ? await db.select().from(quotaSamples).where(and(eq(quotaSamples.fundingSourceId, fundingSourceId), gte(quotaSamples.observedAt, since))) : [];
-    return { quota, forecasts: Object.fromEntries(quota.map((q) => [q.window, forecastQuota(recent.filter((r) => r.window === q.window), now)])) };
+    // Each limit runs out at its own cap (Fable's is 50%), and none outlasts the account's weekly limit (BOS-3633).
+    const usedUpUntil = weeklyUsedUntil(quota, source.quotaHoldAt ?? 0.95, source.quotaDisabledWindows ?? [], now);
+    return {
+      quota,
+      forecasts: applyWeeklyFirst(Object.fromEntries(quota.map((q) => [q.window, applyWeeklyUsedUp(forecastQuota(recent.filter((r) => r.window === q.window), now, windowCap(q.window)), usedUpUntil)]))),
+    };
   }
 
   return {
@@ -762,6 +772,13 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         byCompany: await this.byCompany(id, now, 7, timeZone),
         whoUsedIt: await this.whoUsedIt(id, now, 7, 5, timeZone),
         unpricedRuns: await this.unpricedRuns(id, now, 7, timeZone),
+        /**
+         * BOS-3540: on OpenCode 1.x an OpenCode run records only its last model call's tokens (and, for a tokens-priced
+         * source, too little cost), and that can't be re-costed. This is the earliest such run in the chart's window, or
+         * null when every OpenCode run in it was served by OpenCode 2.x (every call counted) or none is OpenCode; see
+         * `incompleteSince`.
+         */
+        incompleteSince: await this.incompleteSince(id, now, 7, timeZone),
         totalSpentMicros: spend.total,
         // Boss Man only sees its own runs (spike S3: no Admin API on individual accounts).
         coverage: "boss_man_runs_only" as const,
@@ -790,6 +807,45 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       const since = usageWindow(now, timeZone, days).start; // the chart's window (BOS-3593)
       const c = await pricedCoverage(db, and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id)));
       return { runs: c.unpricedRuns, models: c.unpricedModels, tokens: c.unpricedTokens };
+    },
+
+    /**
+     * BOS-3540: on OpenCode 1.x a run records only its last model call's tokens (the ACP prompt reply carries one
+     * step, and 1.x sends no per-call token figure the runner could sum), so an OpenCode run's tokens — and, for a
+     * source priced from tokens (Ollama Cloud), its money — read low by about the number of calls in the turn. Those
+     * figures were never stored apart from the low reply and cannot be re-costed. The real fix is the runner moving to
+     * OpenCode 2.x, whose reply carries the whole turn (its own ticket, after BOS-4046); this ticket makes the card
+     * say so instead of quietly claiming the low days are complete.
+     *
+     * Each run is judged by the OpenCode version that actually served it, from the runner's version history
+     * (`opencode-version.ts`), not by what the runner reports now (Rex and Dougal: judging by the current runner hid
+     * the note the moment a 2.x runner replaced a 1.x one, while up to a week of 1.x runs still read low, and a rollback
+     * falsely flagged 2.x runs). A run whose version is unknown reads low. The window is the same `usageWindow` the
+     * day bars and totals use (BOS-3593). A Claude or Codex run is unaffected (their reply already adds up every step).
+     */
+    async incompleteSince(id: string, now = new Date(), days = 7, timeZone = "Europe/London"): Promise<Date | null> {
+      const since = usageWindow(now, timeZone, days).start; // the chart's window (BOS-3593)
+      // A funding source is shared across companies and a runner is per company, so each OpenCode run is judged by the
+      // version history of the runner of the company it ran for. `runners.company_id` is unique, so the join is one row.
+      const rows = await db
+        .select({ startedAt: runs.startedAt, runnerId: runners.id })
+        .from(runs)
+        .innerJoin(agents, eq(agents.id, runs.agentId))
+        .leftJoin(runners, eq(runners.companyId, runs.companyId))
+        .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), eq(agents.agentKind, "opencode"), servedBy(id)))
+        .orderBy(runs.startedAt);
+      const histories = new Map<string, OpencodeTransition[]>();
+      const historyOf = async (runnerId: string | null) => {
+        if (!runnerId) return []; // no runner row for that company: its version is unknown, so the run reads low
+        let h = histories.get(runnerId);
+        if (!h) {
+          h = await opencodeTransitions(db, runnerId);
+          histories.set(runnerId, h);
+        }
+        return h;
+      };
+      for (const r of rows) if (majorAt(await historyOf(r.runnerId), r.startedAt) < 2) return r.startedAt;
+      return null;
     },
 
     /**
