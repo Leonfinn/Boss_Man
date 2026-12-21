@@ -172,6 +172,12 @@ describe("workspace clean-up and disk caps (R54)", () => {
     await c.report([{ ticketId: t.id, bytes: 2000 }]);
     expect(c.sent).toContainEqual({ type: "workspace.release", projectId: c.project.id, ticketId: t.id });
 
+    // A watch run reads only, so it doesn't keep the copy either: the clean-up releases it.
+    c.sent.length = 0;
+    await c.db.update(runs).set({ purpose: null, origin: "ticket watch" }).where(eq(runs.id, chatRun));
+    await c.report([{ ticketId: t.id, bytes: 2000 }]);
+    expect(c.sent).toContainEqual({ type: "workspace.release", projectId: c.project.id, ticketId: t.id });
+
     // A live work run does: no release while it lasts.
     c.sent.length = 0;
     await c.db.update(runs).set({ purpose: null, origin: null }).where(eq(runs.id, chatRun));

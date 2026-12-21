@@ -2911,7 +2911,7 @@ export function schedulerService(
 
     /** BOS-4305: a run ended, so the last run on a done ticket may be gone: free that ticket's working copy now. */
     async releaseFinishedWorkspace(runId: string) {
-      const [run] = await db.select({ ticketId: runs.ticketId, companyId: runs.companyId }).from(runs).where(eq(runs.id, runId));
+      const [run] = await db.select({ ticketId: runs.ticketId }).from(runs).where(eq(runs.id, runId));
       if (!run?.ticketId) return false;
       const [t] = await db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, run.ticketId));
       if (t?.state !== "done") return false;

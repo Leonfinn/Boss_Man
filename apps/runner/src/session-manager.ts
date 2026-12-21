@@ -523,10 +523,10 @@ export class SessionManager {
   /** BOS-4305: the releases whose last run on their ticket has just ended. A ticket a run has taken up again is left to that run. */
   private flushPendingReleases() {
     for (const [ticketId, spec] of [...this.pendingReleases]) {
-      if (this.activeOnTicket(ticketId).length) continue;
-      this.pendingReleases.delete(ticketId);
       // A fresh run may have started for the ticket between the release being asked for and its last old run ending (a
       // reviewer's copy and the author's are separate folders): it has the copy now, so the release is dropped.
+      this.pendingReleases.delete(ticketId);
+      if (this.activeOnTicket(ticketId).length) continue;
       this.releaseWorkspaceNow(spec);
     }
   }
@@ -1141,8 +1141,10 @@ export class SessionManager {
     if (!spec || !workspaces) return false;
     const dir = run.cwd ?? (spec.review ? workspaces.reviewDir(spec.ticketId) : workspaces.ticketDir(spec.ticketId));
     if (!this.runs.has(runId)) return true;
+    if (existsSync(dir)) return false;
     this.opts.log?.(`run ${runId}: ticket ${spec.ticketId}'s working folder is gone (${dir}); ending the run.`);
     if (run.end) run.end(workspaceGoneError(spec.ticketId));
+    else if (run.abort) run.abort();
     else run.cancel();
     return true;
   }
@@ -2055,6 +2057,8 @@ export class SessionManager {
       turnEnded();
       countTokens(result);
       await checkpoint("after a turn");
+      // BOS-4305: the copy may have vanished during the turn (a checkpoint failure is only a warning), so end cleanly here too.
+      this.workspaceGone(cmd.runId, state);
       // Messages that arrived during the turn continue the same session (R37).
       while (state.queued.length && this.runs.has(cmd.runId)) {
         // BOS-4305: a working copy that went missing between turns ends the run here, before the agent reads its next one.
@@ -2068,6 +2072,7 @@ export class SessionManager {
         turnEnded();
         countTokens(result);
         await checkpoint("after a turn");
+        this.workspaceGone(cmd.runId, state);
       }
       finish(result.stopReason, null);
     } catch (err) {

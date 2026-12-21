@@ -112,6 +112,21 @@ describe("a release waits for the run that is working the ticket (BOS-4305)", ()
     expect(ref).toMatch(/^[0-9a-f]{40}$/);
   }, 60_000);
 
+  it("keeps a live run going when a message arrives and its working copy is still there", async () => {
+    const h = start(true);
+    await waitFor(() => h.events.some((e) => e.type === "run.started"));
+    // A message for a run whose copy is intact is queued for the next turn, not mistaken for a vanished folder.
+    h.manager.handle({ type: "run.message", runId: h.runId, text: "Carry on.", interrupt: false });
+    expect(h.events.some((e) => e.type === "run.ended")).toBe(false);
+    expect(existsSync(path.join(h.dir, ".git"))).toBe(true);
+    h.releaseTurn();
+    await h.ended;
+    const end = h.events.find((e) => e.type === "run.ended") as { error: string | null };
+    expect(end.error).toBeNull();
+    expect(calls(h.dump).map((c) => c.text)).toEqual(["Work.", "Carry on."]);
+    h.manager.shutdown();
+  }, 60_000);
+
   it("drops a pending release when a fresh run for the same ticket is already going when the old one ends", async () => {
     const h = start(true);
     await waitFor(() => h.events.some((e) => e.type === "run.started"));
