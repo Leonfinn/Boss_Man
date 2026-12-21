@@ -1,0 +1,35 @@
+{
+  "/api/decisions": [
+    {
+      "id": "d-plan",
+      "companyId": "c1",
+      "kind": "approval",
+      "question": "Approve Dougal's plan for \"Stuck-work ledger: job heartbeats and a watcher\"?",
+      "options": ["Approve plan", "Keep planning"],
+      "recommendedOption": "Approve plan",
+      "tier": "owner",
+      "createdAt": "2026-12-06T17:35:00.000Z",
+      "companyName": "Boss Man Co",
+      "agentName": "Dougal",
+      "blocks": [],
+      "about": [],
+      "projects": [],
+      "score": 10,
+      "parts": { "blocking": 0, "urgency": 0, "age": 0, "liveRun": 0 },
+      "reasons": [],
+      "ageReason": "",
+      "dueDate": null,
+      "context": {
+        "type": "permission",
+        "ownerSummary": "Stuck jobs are noticed within a minute and the person who can fix them is woken. You will see one plain card per stuck job instead of finding it by chance hours later. If the check itself breaks, no stuck job is reported until it is fixed.",
+        "planText": "For the owner: Stuck jobs are noticed within a minute.\n\n1. Add a heartbeat column to the job table.\n2. Add a watcher that reads it every minute.\n3. Raise a card when a job misses three beats.",
+        "planCostRange": { "lowMicros": 4000000, "highMicros": 11000000 }
+      }
+    }
+  ],
+  "/api/decisions/tally": { "open": 1, "waiting": 0 },
+  "/api/decisions/advised": [],
+  "/api/decisions/with-team": [],
+  "/api/decisions/closed-notices": [],
+  "/api/decisions/answered": { "items": [], "next": null }
+}

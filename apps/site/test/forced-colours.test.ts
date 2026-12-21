@@ -1,62 +1,19 @@
 import { createReadStream, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, expect } from "vitest";
 import { build } from "../scripts/build.mjs";
+import { describeInBrowsers, type Page } from "./site-browser.js";
 
 // BOS-3800: the website accessibility walk (BOS-3798, part 2) found that with forced colours on (Windows High
 // Contrast) the header "Install" button and the home page "Install Boss Man" and "Read the install guide" buttons
 // drew as plain text. Their amber fill is dropped by forced colours, and `.btn { border: 0 }` left no border either,
 // so nothing marked them as buttons. The fix is a `@media (forced-colors: active)` rule giving `.btn` a 2px solid
-// ButtonText border. This builds the site, emulates forced colours in a real browser and reads each named button's
-// computed border. A missing browser skips on a developer's machine and fails at the merge gate and on GitHub CI,
-// like keyboard.test.ts, so a green run there always measured the pages.
-
-const strict = Boolean(process.env.BOSSMAN_MERGE_CHECK || process.env.BOSSMAN_REQUIRE_BROWSER || process.env.CI);
-
-type Page = {
-  goto: (url: string, opts?: { waitUntil?: "load" }) => Promise<unknown>;
-  evaluate: <T>(fn: () => T) => Promise<T>;
-  emulateMedia: (opts: { forcedColors?: "active" | "none" }) => Promise<void>;
-  close: () => Promise<void>;
-};
-type Browser = {
-  newPage: (opts?: { viewport?: { width: number; height: number } }) => Promise<Page>;
-  close: () => Promise<void>;
-};
-
-const LAUNCH_ARGS = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-crash-reporter", `--crash-dumps-dir=${tmpdir()}`, "--disable-gpu"];
-
-let reason = "";
-async function launch(): Promise<Browser | null> {
-  let chromium: { launch: (opts?: { executablePath?: string; args?: string[] }) => Promise<Browser> };
-  try {
-    chromium = createRequire(import.meta.url)("playwright").chromium;
-  } catch {
-    try {
-      chromium = createRequire(path.join(process.cwd(), "package.json"))("playwright").chromium;
-    } catch {
-      reason = "the playwright module is not installed";
-      return null;
-    }
-  }
-  for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
-    try {
-      return await chromium.launch(executablePath ? { executablePath, args: LAUNCH_ARGS } : { args: LAUNCH_ARGS });
-    } catch (error) {
-      reason = `no Chromium could be started (${error instanceof Error ? error.message.split("\n")[0] : String(error)})`;
-    }
-  }
-  return null;
-}
-
-const browser = await launch();
-afterAll(async () => {
-  await browser?.close();
-});
-const needsBrowser = strict ? it : it.skipIf(!browser);
+// ButtonText border. This builds the site, emulates forced colours in a real browser and reads what each named button
+// draws: its computed border and, as the drawn check, the border box (the border is part of the box, so a real border
+// widens the element by 2px each side). Every case runs in Chromium and in WebKit through the shared harness
+// (BOS-4146), so a Safari-engine regression fails here too.
 
 let tmp = "";
 let out = "";
@@ -86,9 +43,14 @@ beforeAll(async () => {
   base = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
 });
 
-// The border a visitor sees for one element: the width (px), whether it is a real line, and the colour so a failure
-// says whether forced colours painted it (ButtonText) or left it alone.
-type Border = { width: string; style: string; colour: string };
+afterAll(() => {
+  server?.close();
+  if (tmp) rmSync(tmp, { recursive: true, force: true });
+});
+
+// The border a visitor sees for one element: the computed width/style/colour, whether it draws a real line (a width with
+// a style that is not "none"), and the drawn box so a failure shows the element really has size on the page.
+type Border = { width: string; style: string; colour: string; drawn: boolean; box: { width: number; height: number } };
 
 const probe = async (page: Page, route: string, selector: string): Promise<Border | null> => {
   await page.goto(`${base}${route}`, { waitUntil: "load" });
@@ -96,19 +58,22 @@ const probe = async (page: Page, route: string, selector: string): Promise<Borde
     const el = document.querySelector(sel);
     if (!el) return null;
     const cs = getComputedStyle(el);
-    return { width: cs.borderTopWidth, style: cs.borderTopStyle, colour: cs.borderTopColor };
+    const box = el.getBoundingClientRect();
+    return {
+      width: cs.borderTopWidth,
+      style: cs.borderTopStyle,
+      colour: cs.borderTopColor,
+      drawn: (parseFloat(cs.borderTopWidth) || 0) > 0 && cs.borderTopStyle !== "none",
+      box: { width: box.width, height: box.height },
+    };
   }, selector);
 };
 
-describe("Buttons keep an outline in forced colours (BOS-3800)", () => {
-  needsBrowser("has a browser to measure the pages", () => {
-    expect(browser, `rendering needs a browser: ${reason}`).not.toBeNull();
-  });
-
+describeInBrowsers("Buttons keep an outline in forced colours (BOS-3800)", (browserTest) => {
   // The three buttons the walk named: the header Install link, the hero "Install Boss Man" and the install
   // section's "Read the install guide". Each must draw a 2px solid border under forced colours.
-  needsBrowser("the header Install, Install Boss Man and Read the install guide buttons draw a 2px border", async () => {
-    const page = await browser!.newPage({ viewport: { width: 1667, height: 1100 } });
+  browserTest("the header Install, Install Boss Man and Read the install guide buttons draw a 2px border", async (browser) => {
+    const page = await browser.newPage({ viewport: { width: 1667, height: 1100 } });
     try {
       await page.emulateMedia({ forcedColors: "active" });
       const buttons = [
@@ -121,6 +86,10 @@ describe("Buttons keep an outline in forced colours (BOS-3800)", () => {
         expect(border, `${button.label} is on ${button.route}`).not.toBeNull();
         expect(border!.style, button.label).toBe("solid");
         expect(parseFloat(border!.width), `${button.label} border width (${border!.width})`).toBeGreaterThanOrEqual(2);
+        // Drawn, not only declared: the round button has size and the border is a real line.
+        expect(border!.drawn, `${button.label} border is drawn`).toBe(true);
+        expect(border!.box.width, `${button.label} draws a box`).toBeGreaterThan(0);
+        expect(border!.box.height, `${button.label} draws a box`).toBeGreaterThan(0);
       }
     } finally {
       await page.close();
@@ -129,8 +98,8 @@ describe("Buttons keep an outline in forced colours (BOS-3800)", () => {
 
   // The guide page's "Read the install guide" button and the guide page's own buttons too: the rule is on `.btn`,
   // so a rendering check runs on a guide page as well as the home page.
-  needsBrowser("on a guide page the buttons draw the same 2px border", async () => {
-    const page = await browser!.newPage({ viewport: { width: 1667, height: 1100 } });
+  browserTest("on a guide page the buttons draw the same 2px border", async (browser) => {
+    const page = await browser.newPage({ viewport: { width: 1667, height: 1100 } });
     try {
       await page.emulateMedia({ forcedColors: "active" });
       const buttons = [
@@ -142,6 +111,9 @@ describe("Buttons keep an outline in forced colours (BOS-3800)", () => {
         expect(border, `${button.label} is on ${button.route}`).not.toBeNull();
         expect(border!.style, button.label).toBe("solid");
         expect(parseFloat(border!.width), `${button.label} border width (${border!.width})`).toBeGreaterThanOrEqual(2);
+        expect(border!.drawn, `${button.label} border is drawn`).toBe(true);
+        expect(border!.box.width, `${button.label} draws a box`).toBeGreaterThan(0);
+        expect(border!.box.height, `${button.label} draws a box`).toBeGreaterThan(0);
       }
     } finally {
       await page.close();
@@ -150,14 +122,16 @@ describe("Buttons keep an outline in forced colours (BOS-3800)", () => {
 
   // Without forced colours the amber fill is the button's shape, so the border stays off: this is a forced-colours
   // fix, not a change to the normal design. (The rule is inside the media query, so this proves it did not leak.)
-  needsBrowser("with forced colours off the amber button is unchanged, its border still 0", async () => {
-    const page = await browser!.newPage({ viewport: { width: 1667, height: 1100 } });
+  browserTest("with forced colours off the amber button is unchanged, its border still 0", async (browser) => {
+    const page = await browser.newPage({ viewport: { width: 1667, height: 1100 } });
     try {
       await page.emulateMedia({ forcedColors: "none" });
       const border = await probe(page, "/", ".install .actions .btn");
       expect(border).not.toBeNull();
       const width = parseFloat(border!.width) || 0;
       expect(width, `border ${border!.width}`).toBe(0);
+      // Its shape is the amber fill, so it still draws a real box without a border.
+      expect(border!.box.width, "the button still draws a box").toBeGreaterThan(0);
     } finally {
       await page.close();
     }

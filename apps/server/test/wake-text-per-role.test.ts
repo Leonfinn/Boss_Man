@@ -9,6 +9,7 @@ import { wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { BLOCKED_REFUSAL } from "../src/mcp-tickets.js";
 import { WAIT_LINK_REFUSAL } from "../src/services/owner-todo.js";
+import { TEST_SHAPES_REVIEW_LINE } from "../src/services/hand-offs.js";
 import { REVIEW_REASON, REVIEWER_REPORT_BACK, WORKER_REPORT_BACK } from "../src/services/scheduler.js";
 
 // BOS-3713 (findings C6 and C7 of the BOS-3696 review): "how to wait" and "how to run your check" are each one text that the
@@ -107,5 +108,7 @@ describe("the tools, the starter rules and the wake prompt use one text each (BO
     expect(start!.prompt).not.toContain("create_ticket for follow-up work");
     expect(start!.prompt).toContain(REVIEWER_REPORT_BACK);
     expect(start!.prompt).not.toContain(WORKER_REPORT_BACK);
+    // BOS-3954: every review wake carries the three test shapes that passed the gate and failed on GitHub.
+    expect(start!.prompt).toContain(TEST_SHAPES_REVIEW_LINE);
   });
 });

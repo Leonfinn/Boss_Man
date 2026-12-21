@@ -1,0 +1,1 @@
+ALTER TABLE "projects" ADD COLUMN "github_ci" text DEFAULT 'every_merge' NOT NULL;

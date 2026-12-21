@@ -5,7 +5,7 @@
 // Boss Man's board tools is refused. Each agent has its own conversation and answers one
 // message batch at a time.
 import path from "node:path";
-import { and, count, desc, eq, gt, inArray, isNull, lt, or } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { agentIdentity, builtInRulesFor } from "@boss-man/shared";
 import { readPurpose, togglesOf } from "./purpose.js";
 import type { Db } from "../db/client.js";
@@ -115,8 +115,35 @@ export class ChatError extends Error {
 
 type Agent = typeof agents.$inferSelect;
 
+/**
+ * Splits a run's closing message into the reply and the progress lines before it (BOS-3651). The runner sends
+ * `blocks` when the run wrote text, called a tool, and wrote more; they used to arrive joined with nothing
+ * between, so "Need exact names." opened the reply as "Need exact names.I've set up both tasks.". The last
+ * block is the reply. An earlier block is shown as its own message, except a working note too short to tell
+ * the owner anything (fewer than 4 words, like "Need exact names." or "Checking."), which is left out.
+ * Without blocks (an older runner) the text is the reply, as before.
+ */
+export function replyBlocks(text: string, blocks?: unknown): { reply: string; progress: string[] } {
+  const parts = Array.isArray(blocks) ? blocks.filter((b): b is string => typeof b === "string" && b.trim() !== "").map((b) => b.trim()) : [];
+  if (parts.length < 2) return { reply: text, progress: [] };
+  return { reply: parts.at(-1)!, progress: parts.slice(0, -1).filter((b) => b.split(/\s+/).length >= 4) };
+}
+
 /** The note on the one chat wake Boss Man adds after a run ended without a reply (BOS-1734): a run started by it isn't asked a third time. */
 export const NO_REPLY_NOTE = "The last chat run ended without a reply; asked again once.";
+
+/** BOS-4404: the note on a chat wake asked again because the last chat run never started. */
+export const START_RETRY_NOTE = "The last chat run never started; asked again.";
+/** BOS-4404: why such a wake is held; a new owner message releases it at once (scheduler notify). */
+export const START_RETRY_WHY = "chat run never started: trying again";
+/** BOS-4404: a chat run the runner never started ("lost: never started", "lost: runner doesn't have it"). */
+const START_FAILED = /^lost: /;
+/** BOS-4404: how long the owner's message is tried for before Boss Man stops and says so. */
+export const CHAT_RETRY_GIVE_UP_MS = 6 * 60 * 60_000;
+/** BOS-4404: the back-off after the Nth start failure in a row for one message: at once, 5 min, 15 min, then every 30 min. */
+export function chatRetryDelayMs(failures: number): number {
+  return failures <= 1 ? 0 : failures === 2 ? 5 * 60_000 : failures === 3 ? 15 * 60_000 : 30 * 60_000;
+}
 
 /** Why a run stopped, in plain words with the recorded outcome kept (BOS-1734). */
 export function stopWords(outcome: string | null): string {
@@ -137,6 +164,8 @@ export function chatService(
   db: Db,
   deps: {
     notify: (agentId: string, input: { reason: string; priority: number; note?: string; causedByRunId?: string }) => Promise<unknown>;
+    /** BOS-4404: a chat wake held until `until` (the start-failure back-off). Without it a retry is asked at once. */
+    later?: (agentId: string, input: { reason: string; priority: number; note?: string; causedByRunId?: string }, until: Date, why: string) => Promise<unknown>;
     workspaceRoot: string;
     trace?: ChatTraceService;
     /** A "flag" in the owner's feed (BOS-1734): a chat run asked again still ended without a reply. */
@@ -153,6 +182,56 @@ export function chatService(
   const saving = new Map<string, Promise<unknown>>();
   // shortcut: how many changes the run had when it last replied, so the run-end line lists only what came after (BOS-758).
   const changesAtReply = new Map<string, number>();
+  /**
+   * BOS-4404: a chat run that never started. The failures in a row for the owner's oldest unanswered message are
+   * counted from the run records (chat runs since that message that ended "lost: ..."), not from wake notes, which
+   * merge. The next try backs off (chatRetryDelayMs); the chat gets one line, updated on each failure; the second
+   * failure flags the owner, naming the step; after CHAT_RETRY_GIVE_UP_MS Boss Man stops and says so.
+   */
+  async function startFailed(r: { runId: string; companyId: string; agentId: string; name: string; startedAt: Date | null; stop: string; did: string }) {
+    const t = now();
+    const mine = and(eq(ownerChatMessages.companyId, r.companyId), eq(ownerChatMessages.agentId, r.agentId));
+    const [answered] = await db
+      .select({ at: ownerChatMessages.createdAt })
+      .from(ownerChatMessages)
+      .where(and(mine, eq(ownerChatMessages.role, "assistant")))
+      .orderBy(desc(ownerChatMessages.createdAt))
+      .limit(1);
+    const [oldest] = await db
+      .select({ at: ownerChatMessages.createdAt })
+      .from(ownerChatMessages)
+      .where(and(mine, eq(ownerChatMessages.role, "owner"), answered ? gt(ownerChatMessages.createdAt, answered.at) : undefined))
+      .orderBy(asc(ownerChatMessages.createdAt))
+      .limit(1);
+    const since = oldest?.at ?? r.startedAt ?? t;
+    const [lost] = await db
+      .select({ n: count() })
+      .from(runs)
+      .where(and(eq(runs.agentId, r.agentId), eq(runs.purpose, "chat"), gte(runs.startedAt, since), sql`${runs.outcome} like 'lost: %'`));
+    const failures = Math.max(1, Number(lost?.n ?? 0));
+    const lineStart = `${r.name} couldn't start`;
+    const giveUp = t.getTime() - since.getTime() >= CHAT_RETRY_GIVE_UP_MS;
+    const when = new Date(t.getTime() + chatRetryDelayMs(failures));
+    const text = giveUp
+      ? `${lineStart} for ${Math.round((t.getTime() - since.getTime()) / 3_600_000)} hours (${r.stop}). Boss Man has stopped trying; your message is kept, and sending another message starts a new run.${r.did}`
+      : `${lineStart} (${r.stop}). Boss Man is trying again ${failures <= 1 ? "now" : `at ${when.toISOString().slice(11, 16)} UTC`}; your message is kept. Tries so far: ${failures}.${r.did}`;
+    const [line] = await db
+      .select({ id: ownerChatMessages.id })
+      .from(ownerChatMessages)
+      .where(and(mine, eq(ownerChatMessages.role, "system"), gte(ownerChatMessages.createdAt, since), sql`${ownerChatMessages.text} like ${`${lineStart} (%`}`))
+      .orderBy(desc(ownerChatMessages.createdAt))
+      .limit(1);
+    if (line) await db.update(ownerChatMessages).set({ text, runId: r.runId }).where(eq(ownerChatMessages.id, line.id));
+    else await db.insert(ownerChatMessages).values({ companyId: r.companyId, agentId: r.agentId, role: "system", text, runId: r.runId });
+    if (failures === 2 || giveUp) {
+      await deps.flag?.({ companyId: r.companyId, agentId: r.agentId, title: `${r.name} couldn't start to answer your chat message`, body: `Its chat run never started ${failures} times in a row (${r.stop}). ${giveUp ? "Boss Man has stopped trying" : "Boss Man keeps trying on its own"}; your message is kept. Settings → Server and runner shows the runner's state.`, link: `#/chat/${r.companyId}/${r.agentId}` });
+    }
+    if (giveUp) return;
+    const input = { reason: CHAT_REASON, priority: 4, note: START_RETRY_NOTE, causedByRunId: r.runId };
+    if (failures <= 1 || !deps.later) await deps.notify(r.agentId, input);
+    else await deps.later(r.agentId, input, when, START_RETRY_WHY);
+  }
+
   async function isCeo(agentId: string): Promise<boolean> {
     const [a] = await db.select({ role: agents.role }).from(agents).where(eq(agents.id, agentId));
     return a?.role === "ceo";
@@ -360,14 +439,21 @@ export function chatService(
         .where(and(eq(ownerChatMessages.companyId, companyId), eq(ownerChatMessages.agentId, agentId), eq(ownerChatMessages.role, "owner"), isNull(ownerChatMessages.runId)));
     },
 
-    /** The answering run's final message becomes the agent's reply. */
-    async onAgentMessage(runId: string, rawText: string) {
-      const text = stripChangeLines(rawText);
+    /**
+     * The answering run's final message becomes the agent's reply. `blocks` (BOS-3651) are the separate pieces of text
+     * the run wrote between tool calls, when there was more than one: the last is the reply, and each earlier one is
+     * saved before it as its own progress message, or left out when it is a working note (see replyBlocks).
+     */
+    async onAgentMessage(runId: string, rawText: string, blocks?: unknown) {
+      const split = replyBlocks(rawText, blocks);
+      const text = stripChangeLines(split.reply);
       // Registered at once, so the run-end check waits for the whole save, however many lookups build the notes first.
       const work = (async () => {
       const [r] = await db.select({ companyId: runs.companyId, agentId: runs.agentId, purpose: runs.purpose, duty: agents.duty }).from(runs).innerJoin(agents, eq(agents.id, runs.agentId)).where(eq(runs.id, runId));
       // The PA speaks only through pa_reply, which is checked; its own closing text never reaches the owner (R87).
       if (r?.purpose !== "chat" || r.duty === "assistant") return;
+      // Earlier text first, each its own message, so it is never joined onto the reply's first sentence.
+      for (const line of split.progress) await db.insert(ownerChatMessages).values({ companyId: r.companyId, agentId: r.agentId, role: "assistant", text: line, runId });
       // A chat reply has no tool result to come back in, so a link to a page that isn't there is
       // named in a line under the saved reply (BOS-359); the agent's words are left as written.
       const links = await missingPageNote(db, r.companyId, text);
@@ -453,8 +539,15 @@ export function chatService(
       // isn't asked again: the owner is told why it stopped and that the message is kept, with a flag in the feed.
       const stop = stopWords(r.outcome);
       await db.update(ownerChatMessages).set({ runId: null }).where(and(eq(ownerChatMessages.runId, runId), eq(ownerChatMessages.role, "owner")));
-      const [woke] = await db.select({ id: wakes.id }).from(wakes).where(and(eq(wakes.runId, runId), eq(wakes.note, NO_REPLY_NOTE)));
       const byHand = !!r.cancelRequestedAt && !r.stopReason;
+      // BOS-4404: a run the runner never started did no work, so it isn't "asked again once" like a run that ran silent:
+      // one chain per message, backing off, with one line in the chat that is updated rather than repeated.
+      if (START_FAILED.test(r.outcome ?? "") && !byHand) {
+        await startFailed({ runId, companyId: r.companyId, agentId, name: r.name, startedAt: r.startedAt, stop, did });
+        return;
+      }
+      // Anywhere in the note: a wake that joined another one carries both notes (BOS-4404).
+      const [woke] = await db.select({ id: wakes.id }).from(wakes).where(and(eq(wakes.runId, runId), sql`position(${NO_REPLY_NOTE} in coalesce(${wakes.note}, '')) > 0`));
       if (!woke && !byHand) {
         await db.insert(ownerChatMessages).values({ companyId: r.companyId, agentId, role: "system", text: `${r.name} finished without a reply (${stop}), so it was asked again.${did}`, runId });
         await deps.notify(agentId, { reason: CHAT_REASON, priority: 4, note: NO_REPLY_NOTE, causedByRunId: runId });
