@@ -299,6 +299,68 @@ describe("merge train landings (BOS-1366)", () => {
     expect(lines.some((s) => /flaky failure/.test(s ?? ""))).toBe(true);
   });
 
+  it("BOS-4356: a tree that already failed a merge check before a server restart gets no second automatic re-run after restart", async () => {
+    const c = await setup();
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 1)).toBe(true);
+    const [job] = await c.db.select().from(checkJobs);
+    // The first failure on this tree and command, from before the restart: the new server process has no train.rerun flag.
+    await c.db.insert(checkJobs).values({
+      companyId: job!.companyId,
+      projectId: job!.projectId,
+      ticketId: a,
+      kind: "merge",
+      scope: "full",
+      commit: job!.commit,
+      tree: job!.tree,
+      command: job!.command,
+      state: "failed",
+      exitCode: 1,
+      reason: "The check failed with exit code 1.",
+      logTail: "1 test failed",
+      queuedAt: new Date(Date.now() - 60_000),
+      startedAt: new Date(Date.now() - 50_000),
+      endedAt: new Date(Date.now() - 10_000),
+    });
+    const stop = c.runJobs(() => true);
+    expect(await c.outcome(a)).toBe("verify_failed");
+    stop();
+    expect(c.runs.get("A")).toBe(1);
+    expect(await c.events(a, "rerun")).toEqual([]);
+    expect((await c.db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, a), eq(checkJobs.tree, job!.tree)))).length).toBe(2);
+  });
+
+  it("BOS-4356: a prior timed-out merge job does not count as a failed attempt, so a real first failure still gets its one re-run", async () => {
+    const c = await setup();
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 1)).toBe(true);
+    const [job] = await c.db.select().from(checkJobs);
+    await c.db.insert(checkJobs).values({
+      companyId: job!.companyId,
+      projectId: job!.projectId,
+      ticketId: a,
+      kind: "merge",
+      scope: "full",
+      commit: job!.commit,
+      tree: job!.tree,
+      command: job!.command,
+      state: "failed",
+      exitCode: null,
+      reason: "The check ran past its time limit and was stopped.",
+      logTail: "",
+      queuedAt: new Date(Date.now() - 60_000),
+      startedAt: new Date(Date.now() - 50_000),
+      endedAt: new Date(Date.now() - 10_000),
+    });
+    const stop = c.runJobs((_has, _who, run) => run === 1);
+    expect(await c.outcome(a)).toBe("merged");
+    stop();
+    expect(c.runs.get("A")).toBe(2);
+    expect(await c.events(a, "rerun")).toEqual([expect.objectContaining({ passed: true })]);
+  });
+
   it("a clash with a ticket ahead doesn't send the one behind back: it waits to land on main alone, which is the real answer", async () => {
     const c = await setup();
     c.git.clashes.push(["A", "B"]);

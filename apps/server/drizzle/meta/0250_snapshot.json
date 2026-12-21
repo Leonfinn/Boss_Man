@@ -1,5 +1,5 @@
 {
-  "id": "05302c7c-a5bd-4d5e-af2b-8f7cc1cf1d4d",
+  "id": "d64537d1-25a7-494d-9b41-bca1f1850b9a",
   "prevId": "d27fe235-8012-42c3-b3ff-a17a442ef9bc",
   "version": "7",
   "dialect": "postgresql",
@@ -2691,7 +2691,7 @@
           "name": "company_id",
           "type": "uuid",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true
         },
         "project_id": {
           "name": "project_id",
@@ -2863,7 +2863,7 @@
           "columnsTo": [
             "id"
           ],
-          "onDelete": "set null",
+          "onDelete": "cascade",
           "onUpdate": "no action"
         },
         "cost_events_project_id_projects_id_fk": {
@@ -8981,6 +8981,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'every_merge'"
+        },
+        "github_writes_per_hour": {
+          "name": "github_writes_per_hour",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
         },
         "created_at": {
           "name": "created_at",
