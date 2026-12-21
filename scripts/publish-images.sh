@@ -43,6 +43,9 @@ set -euo pipefail
 RETRY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/retry-external.sh"
 
 die() { echo "publish-images: $*" >&2; exit 1; }
+# BOS-4448: exit 75 when retries run out on an outside outage, so a caller (release-pick.sh) can tell "unknown because the
+# service kept failing" from a refusal such as "not signed" or "not found".
+outage() { echo "publish-images: $*" >&2; exit 75; }
 
 # Registries this repo knows how to log in to (the workflows have a login step for each).
 host_of() { echo "${1%%/*}"; }
@@ -138,7 +141,7 @@ inspect_retry() {
       rm -f "$err"
       die "$1 cannot be read, and not on a transient fault (HTTP 429/5xx, a timeout, a dropped connection); not retrying"
     fi
-    [ "$try" -lt "$tries" ] || { rm -f "$err"; die "$1 still cannot be read after $tries tries"; }
+    [ "$try" -lt "$tries" ] || { rm -f "$err"; outage "$1 still cannot be read after $tries tries"; }
     echo "publish-images: $1 cannot be read yet (try $try of $tries), trying again in ${step}s" >&2
     sleep "$step"
     try=$((try + 1))
@@ -182,13 +185,16 @@ cmd_copy() {
 }
 
 cmd_verify() {
-  local name="${1:?image name}" digest="${2:?digest}" p re arch what out
+  local name="${1:?image name}" digest="${2:?digest}" p re arch what out rc
   re="${COSIGN_IDENTITY_REGEXP:-^https://github.com/${GITHUB_REPOSITORY:?GITHUB_REPOSITORY or COSIGN_IDENTITY_REGEXP}/\.github/workflows/(publish|release)\.yml@refs/heads/main\$}"
   load_prefixes
   for p in "${prefixes[@]}"; do
     [ "$(digest_of "$p/$name@$digest")" = "$digest" ] || die "$p/$name does not hold $digest"
-    "$RETRY" --label "cosign verify $p/$name" -- cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp "$re" "$p/$name@$digest" >/dev/null \
-      || die "$p/$name@$digest: the signature is missing or not from this repository's workflow"
+    rc=0
+    "$RETRY" --label "cosign verify $p/$name" -- cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp "$re" "$p/$name@$digest" >/dev/null || rc=$?
+    # BOS-4448: an exhausted Sigstore outage is exit 75 (unknown), not a missing signature.
+    [ "$rc" != 75 ] || outage "$p/$name@$digest: Sigstore kept failing, so whether the signature is valid is unknown"
+    [ "$rc" = 0 ] || die "$p/$name@$digest: the signature is missing or not from this repository's workflow"
     for what in SBOM Provenance; do
       out="$(inspect_retry "$p/$name@$digest" "{{json .$what}}")"
       for arch in linux/amd64 linux/arm64; do

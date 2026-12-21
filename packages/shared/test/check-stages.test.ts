@@ -64,4 +64,19 @@ describe("createStageTracker (BOS-1923)", () => {
     expect(t.result().full).toBe(false);
     expect(t.result().stages).toHaveLength(60);
   });
+
+  // BOS-4461: check-all prints single-space "PASS check-all:<name>" after passing steps so older check workers restart
+  // their per-step clock; createStageTracker (two spaces "PASS  ") must ignore it and not duplicate the stage.
+  it("ignores single-space PASS check-all:<name> lines so full-check stages are not duplicated", () => {
+    const t = createStageTracker(0);
+    t.feed("check-all: step test:server took 2147s (exit 0, at 05:16:03 UTC)\nPASS check-all:test:server\n", 2_147_000);
+    t.feed("check-all: step shellcheck took 33s (exit 0, at 05:16:36 UTC)\nPASS check-all:shellcheck\n", 2_180_000);
+    expect(t.result()).toEqual({
+      full: true,
+      stages: [
+        { name: "test:server", seconds: 2147 },
+        { name: "shellcheck", seconds: 33 },
+      ],
+    });
+  });
 });

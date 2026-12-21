@@ -323,6 +323,27 @@ Then sign in with your old owner account. If step 4 says a table already exists,
 
 Pushes to your phone through your own ntfy server come as one more release file, `docker-compose.ntfy.images.yml`. It is a separate Compose project (`boss-man-ntfy`) and is off until you start it; updates and "Start again from nothing" do not touch it. Steps to start, update, restart and stop it are in [docs/31, "Image install"](31-phone-notifications.md). Not yet confirmed on a real host (28 Nov 2026).
 
+### Automatic crash recovery and outage alerts
+
+The built-in `updater` container checks Boss Man every minute (through `proxy` at `/api/ready`, requiring a leader answer). It stands aside during initial boot, updates, colour switches, soaking trials and rollbacks.
+
+If Boss Man stops answering for 3 consecutive minutes (about 3 minutes):
+
+- The updater saves redacted diagnostics (container states, exit codes and the last 40 log lines of the live server) into its `updater-state` volume (`watch-evidence.log`, rotated once to `watch-evidence.prev.log`, capped at 256 KiB per file / 512 KiB total).
+- If the database container is stopped or unhealthy, the updater does **not** restart the server or database — it alerts your phone straight away.
+- Otherwise, it makes up to 2 automatic start or restart attempts per outage (at most 3 in any rolling 24-hour window), promoting a restarted server colour if it boots in standby.
+- If automatic recovery does not restore Boss Man, the updater sends **one** urgent alert to your phone (and **one** notice when Boss Man answers again). Once you configure ntfy in Settings → Notifications, Boss Man automatically shares that publish route with the updater; you can also set `NTFY_ALERT_URL` or `WEBHOOK_URL` in `images.env`.
+
+**Known limit — stuck Docker daemon or dead host:** because the updater runs inside Docker, it cannot see or report a stuck Docker daemon or a dead host. An outside dead-man-switch heartbeat (`HEARTBEAT_URL` in `images.env`, pinged on every healthy minute) is the only cover for a stuck Docker daemon or a dead host on an images install. Settings → Server and runner → Updates shows whether your outside heartbeat is set. The `updater` container joins a dedicated `egress` network so it can reach outside heartbeat and alert addresses (even when `HEARTBEAT_URL` is not set).
+
+To turn on an outside heartbeat (for example from Healthchecks or Uptime Kuma): if your install was made before this release, first download the newer `docker-compose.images.yml` from the [release page](https://github.com/Leonfinn/Boss_Man/releases) into your install folder (an in-app update does not replace your compose file, and older compose files do not pass `HEARTBEAT_URL`, `WATCH_*`, `NTFY_ALERT_*` or `WEBHOOK_URL` or attach the updater's `egress` network). Then open `images.env`, add a line `HEARTBEAT_URL=` followed by the ping address your monitoring service gives you, and re-run the start command:
+
+```
+docker compose --env-file images.env -f docker-compose.images.yml up -d
+```
+
+To turn off the updater's watchman temporarily, add `WATCH_ENABLED=0` to `images.env` (after updating `docker-compose.images.yml` if your install predates this release) and re-run the start command above. Not yet confirmed on a real host (9 Dec 2026).
+
 ### Penpot and the public portal (optional add-ons)
 
 Penpot (a design tool) comes as the release file `penpot.yml`, and the feedback portal on a public address through a Cloudflare tunnel as `docker-compose.cloudflared.images.yml`. Each is its own Compose project (`boss-man-penpot`, `boss-man-portal`), off until you start it, and untouched by updates and "Start again from nothing". Steps to start, update, stop and back up: [docs/15, "Image install"](15-penpot.md) and [docs/33, "Image install"](33-public-portal-cloudflare.md). Not yet confirmed on a real host (28 Nov 2026).
@@ -337,6 +358,10 @@ Add any of these to `images.env`, then run the start command again (section 3, s
 | `BOSSMAN_DOCKER_SOCK` | The Docker socket on this machine. Default `/var/run/docker.sock`. Set it if your Docker's socket is somewhere else (for example Docker Desktop on macOS keeps one in your home folder). |
 | `BOSSMAN_BIND`, `BOSSMAN_HOST_PORT` | Which address and port the web page uses. |
 | `BOSSMAN_RUNNER_MEMORY` and the other `BOSSMAN_RUNNER_*` | Runner limits; see "Memory limits" in [docs/00-first-time-install.md](00-first-time-install.md). |
+| `HEARTBEAT_URL` | Optional dead-man-switch URL pinged by the updater on every healthy minute. Covers a stuck Docker daemon or dead host (the updater itself runs inside Docker and cannot see those). Settings → Server and runner → Updates shows whether this is set. Installs made before this release must download the newer `docker-compose.images.yml` from the release page first. |
+| `WATCH_ENABLED` | `1` (default) keeps the updater's server watchman on; `0` turns it off. |
+| `WATCH_DOWN_TICKS`, `WATCH_RECOVERY_WAIT_SECONDS`, `WATCH_MAX_ATTEMPTS`, `WATCH_MAX_DAILY`, `WATCH_NOTIFY_ON_RECOVERY` | Optional watchman limits: consecutive missed minutes before recovery (`3`, range `1`–`30`), recovery wait (`45`, range `5`–`300`), max restarts per outage (`2`, range `0`–`10`), max restarts per 24 hours (`3`, range `0`–`50`), and whether to send a phone notice even on silent auto-recovery (`0` or `1`). |
+| `NTFY_ALERT_URL`, `NTFY_ALERT_TOPIC`, `NTFY_ALERT_TOKEN`, `WEBHOOK_URL` | Optional explicit phone/webhook outage alert targets for the updater watchman (used instead of or alongside the ntfy route synced automatically from Settings → Notifications). |
 
 ## Claude Code is downloaded from Anthropic on first start
 

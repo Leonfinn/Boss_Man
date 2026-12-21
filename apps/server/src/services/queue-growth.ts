@@ -36,22 +36,23 @@ export function lengthGrowing(readings: QueueReading[]): boolean {
 
 /**
  * Pure: when a servable queued check's non-yielding wait begins, or null if it yields indefinitely (BOS-4116).
- * Ordinary, urgent, fixesMain, and moved-to-front checks count from `queuedAt`.
+ * Ordinary, urgent, fixesMain, and moved-to-front checks count from `enqueuedAt` (BOS-4327: not `queuedAt`, which
+ * a restacked merge keeps from its earlier job for its place in line).
  * A tier-2 background-lane check intentionally yields to newer ordinary work (BOS-1403 / BOS-1803):
  * - pre_review stops yielding at the earlier of `laneAgeMs` (when > 0) and `QUICK_STARVE_MS`;
  * - merge stops yielding at `laneAgeMs` (when > 0), or yields indefinitely when `laneAgeMs <= 0`.
  */
 export function effectiveWaitStart(
-  job: { kind: string; queuedAt: Date; priority: number; fixesMain: boolean; frontAt: Date | null },
+  job: { kind: string; enqueuedAt: Date; priority: number; fixesMain: boolean; frontAt: Date | null },
   laneAgeMs: number,
 ): Date | null {
-  if (job.fixesMain || job.frontAt || job.priority !== 2) return job.queuedAt;
+  if (job.fixesMain || job.frontAt || job.priority !== 2) return job.enqueuedAt;
   if (job.kind === "pre_review") {
     const deferMs = laneAgeMs > 0 ? Math.min(laneAgeMs, QUICK_STARVE_MS) : QUICK_STARVE_MS;
-    return new Date(job.queuedAt.getTime() + deferMs);
+    return new Date(job.enqueuedAt.getTime() + deferMs);
   }
   if (laneAgeMs <= 0) return null;
-  return new Date(job.queuedAt.getTime() + laneAgeMs);
+  return new Date(job.enqueuedAt.getTime() + laneAgeMs);
 }
 
 export async function readings(db: Db, companyId: string): Promise<QueueReading[]> {
@@ -75,7 +76,7 @@ export async function queueNow(db: Db, companyId: string, at?: Date): Promise<{ 
       priority: checkJobs.priority,
       fixesMain: checkJobs.fixesMain,
       frontAt: checkJobs.frontAt,
-      queuedAt: checkJobs.queuedAt,
+      enqueuedAt: checkJobs.enqueuedAt,
       mainState: projects.mainState,
       hasTicket: tickets.id,
       urgent: tickets.urgent,
@@ -100,7 +101,7 @@ export async function queueNow(db: Db, companyId: string, at?: Date): Promise<{ 
     }
   }
 
-  const servable: Array<{ kind: string; queuedAt: Date; priority: number; fixesMain: boolean; frontAt: Date | null }> = [];
+  const servable: Array<{ kind: string; enqueuedAt: Date; priority: number; fixesMain: boolean; frontAt: Date | null }> = [];
   for (const j of queued) {
     if (j.kind === "merge" && !j.fixesMain) {
       if (j.mainState === "red") continue;
@@ -114,9 +115,9 @@ export async function queueNow(db: Db, companyId: string, at?: Date): Promise<{ 
           background: isBackgroundLaneTitle(j.agentTitle),
         })
       : j.priority;
-    const queuedAt = j.queuedAt instanceof Date ? j.queuedAt : new Date(j.queuedAt);
+    const enqueuedAt = j.enqueuedAt instanceof Date ? j.enqueuedAt : new Date(j.enqueuedAt);
     const frontAt = j.frontAt ? (j.frontAt instanceof Date ? j.frontAt : new Date(j.frontAt)) : null;
-    servable.push({ kind: j.kind, queuedAt, priority, fixesMain: j.fixesMain, frontAt });
+    servable.push({ kind: j.kind, enqueuedAt, priority, fixesMain: j.fixesMain, frontAt });
   }
 
   const hasYieldingTier2 = servable.some((j) => !j.fixesMain && !j.frontAt && j.priority === 2);

@@ -3,16 +3,25 @@
 // for the next open slot in the rolling 1-hour window rather than failing or dropping. Seeded at boot
 // from `github_call_counts` (BOS-4245) so restarts do not reset the hourly budget, and the Server health
 // panel reads the last 24 hours per kind and token from `github_call_counts`.
+// BOS-4318: adds a per-repository git push rate limit of at most 4 pushes in any 60 seconds (below
+// GitHub's recommended 6 pushes/minute per repository), counting test-branch pushes, branch deletes
+// and pushes to main across both tokens (GIT_CI_TOKEN and GIT_TOKEN). Over the cap, pushes wait in
+// FIFO order and are then sent, logging when a push waited and for how long.
 import type { MergeResult, RunnerCommand } from "@boss-man/shared";
 import { and, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { githubCallCounts, projects } from "../db/schema.js";
 import { hourBucket } from "./github-calls.js";
+import { normalizeGithubRepoKey } from "./github-rate-limit.js";
 
 /** Default hourly write cap per token (well below GitHub's 500/hour secondary content-generating limit). */
 export const DEFAULT_GITHUB_WRITES_PER_HOUR = 40;
 /** Hard upper bound for the per-project setting, matching GitHub's documented 500/hour secondary limit. */
 export const MAX_GITHUB_WRITES_PER_HOUR = 500;
+/** BOS-4318: max git pushes per 60 seconds to one GitHub repository across all tokens (GitHub recommends <= 6/min). */
+export const DEFAULT_GITHUB_PUSHES_PER_MINUTE = 4;
+/** BOS-4318: rolling window for the per-repository git push cap. */
+export const PUSH_RATE_WINDOW_MS = 60_000;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 
@@ -85,6 +94,8 @@ type QueueItem = {
   token: GithubTokenName;
   companyId?: string;
   projectId?: string;
+  /** BOS-4318: GitHub "owner/repo" for per-repository per-minute push pacing (push & branch_delete). */
+  repo?: string;
   cap?: number;
   onWait?: (wait: GithubWriteWait | null) => void;
   signal?: AbortSignal;
@@ -100,11 +111,39 @@ type QueueItem = {
 type Bucket = {
   token: GithubTokenName;
   used: number[];
+  /** Hourly slots reserved for pushes currently waiting in the per-repository 60-second push queue. */
+  reserved: number;
   queue: QueueItem[];
   draining: boolean;
   timer: unknown | null;
   lastCap: number;
   companyId?: string;
+};
+
+type PushKind = "push" | "branch_delete";
+
+type PushQueueItem = {
+  kind: PushKind;
+  token: GithubTokenName;
+  repo: string;
+  queuedAt: number;
+  waited: boolean;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+  onRelease?: (outcome: "run" | "abort", at: number) => void;
+  fn: () => Promise<unknown>;
+  resolve: (value: unknown) => void;
+  reject: (err: unknown) => void;
+};
+
+type PushBucket = {
+  key: string;
+  repo: string;
+  used: number[];
+  /** BOS-4469: pushes released by the limiter whose `fn()` has not yet settled; counted toward pushCap until completion stamps `used`. */
+  inFlight: number;
+  queue: PushQueueItem[];
+  timer: unknown | null;
 };
 
 type HistoryRow = {
@@ -118,6 +157,12 @@ export type GithubWriteLimiterOptions = {
   windowMs?: number;
   historyMs?: number;
   defaultCap?: number;
+  /** BOS-4318: max git pushes per `pushWindowMs` to one GitHub repository across all tokens (default 4). */
+  pushesPerMinute?: number;
+  /** BOS-4318: rolling window in ms for the per-repository push cap (default 60_000). */
+  pushWindowMs?: number;
+  /** BOS-4318: logger called when a push waits for the per-repository per-minute limit and for how long. */
+  log?: (message: string) => void;
   /** Reads the project's configured hourly cap; null/undefined falls back to defaultCap. */
   capForProject?: (projectId: string) => Promise<number | null | undefined>;
   /**
@@ -129,6 +174,15 @@ export type GithubWriteLimiterOptions = {
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
 };
+
+function isGitPushKind(kind: GithubWriteKind): kind is PushKind {
+  return kind === "push" || kind === "branch_delete";
+}
+
+function formatWaitDuration(ms: number): string {
+  const clamped = Math.max(0, Math.round(ms));
+  return clamped >= 1_000 ? `${(clamped / 1_000).toFixed(1)}s` : `${clamped}ms`;
+}
 
 function emptyCounts(): Record<GithubWriteKind, number> {
   return { push: 0, branch_delete: 0, rerun: 0, cancel: 0 };
@@ -292,6 +346,9 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
   const windowMs = opts.windowMs ?? HOUR_MS;
   const historyMs = opts.historyMs ?? DAY_MS;
   const defaultCap = Math.max(1, Math.floor(opts.defaultCap ?? DEFAULT_GITHUB_WRITES_PER_HOUR));
+  const pushCap = Math.max(1, Math.floor(opts.pushesPerMinute ?? DEFAULT_GITHUB_PUSHES_PER_MINUTE));
+  const pushWindowMs = Math.max(1, Math.floor(opts.pushWindowMs ?? PUSH_RATE_WINDOW_MS));
+  const log = opts.log ?? (() => {});
   const now = opts.now ?? Date.now;
   const setTimer =
     opts.setTimer ??
@@ -305,7 +362,10 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
   // shortcut: single-process wait queue (upgrade to a shared DB queue for active-active servers); lost on restart,
   // harmless because rolling 1-hour usage is seeded at boot from `github_call_counts` (and 24-hour Health reads DB) and callers re-enqueue on restart.
   const buckets = new Map<string, Bucket>();
+  // shortcut: single-process per-repository 60-second git push window (BOS-4318); lost on restart, harmless because a restart takes longer than a burst and callers re-enqueue on restart.
+  const pushBuckets = new Map<string, PushBucket>();
   const history: HistoryRow[] = [];
+  let closed = false;
 
   const bucketKey = (token: GithubTokenName, companyId?: string) => (companyId ? `${companyId}:${token}` : token);
 
@@ -313,10 +373,19 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
     const key = bucketKey(token, companyId);
     let b = buckets.get(key);
     if (!b) {
-      b = { token, used: [], queue: [], draining: false, timer: null, lastCap: defaultCap, ...(companyId ? { companyId } : {}) };
+      b = { token, used: [], reserved: 0, queue: [], draining: false, timer: null, lastCap: defaultCap, ...(companyId ? { companyId } : {}) };
       buckets.set(key, b);
     }
     return b;
+  };
+
+  const getPushBucket = (key: string, repo: string): PushBucket => {
+    let pb = pushBuckets.get(key);
+    if (!pb) {
+      pb = { key, repo, used: [], inFlight: 0, queue: [], timer: null };
+      pushBuckets.set(key, pb);
+    }
+    return pb;
   };
 
   const pruneHistory = (t: number) => {
@@ -327,6 +396,11 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
   const pruneUsed = (b: Bucket, t: number) => {
     const cutoff = t - windowMs;
     while (b.used.length && b.used[0]! <= cutoff) b.used.shift();
+  };
+
+  const prunePushUsed = (pb: PushBucket, t: number) => {
+    const cutoff = t - pushWindowMs;
+    while (pb.used.length && pb.used[0]! <= cutoff) pb.used.shift();
   };
 
   const validCap = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 1 ? Math.floor(v) : null);
@@ -351,18 +425,22 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
     return resolveBucketCap(item.companyId, item.projectId);
   };
 
-  const computeSlotTimes = (used: number[], cap: number, count: number): number[] => {
+  const computeWindowSlotTimes = (used: number[], cap: number, winMs: number, count: number, reserved = 0): number[] => {
+    const t = now();
     const virtual = [...used];
+    for (let r = 0; r < reserved; r++) virtual.push(t);
     const times: number[] = [];
+    let cursor = t;
     for (let i = 0; i < count; i++) {
       let slotAt: number;
       if (virtual.length >= cap) {
         const expireIdx = virtual.length - cap;
-        slotAt = virtual[expireIdx]! + windowMs;
-        while (virtual.length && virtual[0]! <= slotAt - windowMs) virtual.shift();
+        slotAt = Math.max(cursor, virtual[expireIdx]! + winMs);
+        while (virtual.length && virtual[0]! <= slotAt - winMs) virtual.shift();
       } else {
-        slotAt = now();
+        slotAt = cursor;
       }
+      cursor = slotAt;
       virtual.push(slotAt);
       times.push(slotAt);
     }
@@ -381,9 +459,21 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
     }, delay);
   };
 
+  const schedulePushWake = (pb: PushBucket, targetAt: number) => {
+    if (pb.timer !== null) {
+      clearTimer(pb.timer);
+      pb.timer = null;
+    }
+    const delay = Math.max(1, targetAt - now());
+    pb.timer = setTimer(() => {
+      pb.timer = null;
+      drainPush(pb);
+    }, delay);
+  };
+
   const notifyQueue = (b: Bucket, cap: number) => {
     if (!b.queue.length) return;
-    const times = computeSlotTimes(b.used, cap, b.queue.length);
+    const times = computeWindowSlotTimes(b.used, cap, windowMs, b.queue.length, b.reserved);
     for (let i = 0; i < b.queue.length; i++) {
       const item = b.queue[i]!;
       const nextSlotAt = times[i]!;
@@ -397,6 +487,118 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
     scheduleWake(b, times[0]!);
   };
 
+  function finishPush(pb: PushBucket): void {
+    pb.inFlight = Math.max(0, pb.inFlight - 1);
+    const doneAt = now();
+    pb.used.push(doneAt);
+    prunePushUsed(pb, doneAt);
+    if (!closed && pb.queue.length > 0) drainPush(pb);
+  }
+
+  function drainPush(pb: PushBucket): void {
+    while (pb.queue.length > 0) {
+      const t = now();
+      prunePushUsed(pb, t);
+      if (pb.used.length + pb.inFlight < pushCap) {
+        const head = pb.queue.shift()!;
+        if (head.signal && head.onAbort) head.signal.removeEventListener("abort", head.onAbort);
+        pb.inFlight++;
+        if (head.waited) {
+          const waitedMs = Math.max(0, t - head.queuedAt);
+          log(
+            `github push limit: ${head.kind} to ${head.repo} (${head.token}) waited ${formatWaitDuration(waitedMs)} (${waitedMs} ms) for the ${pushCap}/min per-repository limit before sending`,
+          );
+        }
+        head.onRelease?.("run", t);
+        Promise.resolve()
+          .then(() => head.fn())
+          .then(
+            (val) => {
+              finishPush(pb);
+              head.resolve(val);
+            },
+            (err) => {
+              finishPush(pb);
+              head.reject(err);
+            },
+          );
+        continue;
+      }
+      const times = computeWindowSlotTimes(pb.used, pushCap, pushWindowMs, pb.queue.length, pb.inFlight);
+      for (let i = 0; i < pb.queue.length; i++) {
+        const item = pb.queue[i]!;
+        if (!item.waited) {
+          item.waited = true;
+          const estWaitMs = Math.max(0, times[i]! - t);
+          log(
+            `github push limit: delaying ${item.kind} to ${item.repo} (${item.token}) for ${formatWaitDuration(estWaitMs)} (${estWaitMs} ms) to stay within ${pushCap} pushes/min (position ${i + 1})`,
+          );
+        }
+      }
+      schedulePushWake(pb, times[0]!);
+      break;
+    }
+    if (!pb.queue.length && pb.timer !== null) {
+      clearTimer(pb.timer);
+      pb.timer = null;
+    }
+  }
+
+  function enqueuePush<T>(input: {
+    key: string;
+    repo: string;
+    kind: PushKind;
+    token: GithubTokenName;
+    signal?: AbortSignal;
+    onRelease?: (outcome: "run" | "abort", at: number) => void;
+    fn: () => Promise<T>;
+  }): Promise<T> {
+    if (input.signal?.aborted) {
+      input.onRelease?.("abort", now());
+      return Promise.reject(new Error("Cancelled while waiting for GitHub push rate limit."));
+    }
+    const pb = getPushBucket(input.key, input.repo);
+    return new Promise<T>((resolve, reject) => {
+      const item: PushQueueItem = {
+        kind: input.kind,
+        token: input.token,
+        repo: input.repo,
+        queuedAt: now(),
+        waited: false,
+        signal: input.signal,
+        onRelease: input.onRelease,
+        fn: input.fn as () => Promise<unknown>,
+        resolve: resolve as (v: unknown) => void,
+        reject,
+      };
+      if (input.signal) {
+        const onAbort = () => {
+          const idx = pb.queue.indexOf(item);
+          if (idx === -1) return;
+          pb.queue.splice(idx, 1);
+          const t = now();
+          if (item.waited) {
+            const waitedMs = Math.max(0, t - item.queuedAt);
+            log(
+              `github push limit: ${item.kind} to ${item.repo} (${item.token}) waited ${formatWaitDuration(waitedMs)} (${waitedMs} ms) for the ${pushCap}/min per-repository limit before being cancelled`,
+            );
+          }
+          item.onRelease?.("abort", t);
+          if (pb.queue.length) drainPush(pb);
+          else if (pb.timer !== null) {
+            clearTimer(pb.timer);
+            pb.timer = null;
+          }
+          reject(new Error("Cancelled while waiting for GitHub push rate limit."));
+        };
+        item.onAbort = onAbort;
+        input.signal.addEventListener("abort", onAbort, { once: true });
+      }
+      pb.queue.push(item);
+      drainPush(pb);
+    });
+  }
+
   async function drain(b: Bucket): Promise<void> {
     if (b.draining) return;
     b.draining = true;
@@ -409,17 +611,40 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
         if (b.queue[0] !== head) continue;
         const t = now();
         pruneUsed(b, t);
-        if (b.used.length < cap) {
+        if (b.used.length + b.reserved < cap) {
           b.queue.shift();
           if (head.signal && head.onAbort) head.signal.removeEventListener("abort", head.onAbort);
-          b.used.push(t);
-          history.push({ at: t, kind: head.kind, token: head.token, ...(head.companyId ? { companyId: head.companyId } : {}) });
-          pruneHistory(t);
           head.nextSlotAt = null;
           if (head.waited) head.onWait?.(null);
-          Promise.resolve()
-            .then(() => head.fn())
-            .then(head.resolve, head.reject);
+          const repoKey = isGitPushKind(head.kind) ? normalizeGithubRepoKey(head.repo) : null;
+          if (repoKey && isGitPushKind(head.kind)) {
+            b.reserved++;
+            enqueuePush({
+              key: repoKey,
+              repo: head.repo!.trim(),
+              kind: head.kind,
+              token: head.token,
+              signal: head.signal,
+              onRelease: (outcome, at) => {
+                b.reserved = Math.max(0, b.reserved - 1);
+                if (outcome === "run") {
+                  b.used.push(at);
+                  history.push({ at, kind: head.kind, token: head.token, ...(head.companyId ? { companyId: head.companyId } : {}) });
+                  pruneHistory(at);
+                } else if (b.queue.length > 0) {
+                  void drain(b);
+                }
+              },
+              fn: head.fn,
+            }).then(head.resolve, head.reject);
+          } else {
+            b.used.push(t);
+            history.push({ at: t, kind: head.kind, token: head.token, ...(head.companyId ? { companyId: head.companyId } : {}) });
+            pruneHistory(t);
+            Promise.resolve()
+              .then(() => head.fn())
+              .then(head.resolve, head.reject);
+          }
           continue;
         }
         notifyQueue(b, cap);
@@ -484,10 +709,11 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
     },
 
     /**
-     * Runs `fn` once a slot is available in the token's rolling 1-hour budget.
-     * Over the cap, waits in FIFO order and runs in the next open slot (never dropped or failed).
+     * Runs `fn` once a slot is available in the token's rolling 1-hour budget (and, for push/branch_delete
+     * with a GitHub `repo`, also in the repository's rolling 60-second 4-push cap across all tokens).
+     * Over either cap, waits in FIFO order and runs in the next open slot (never dropped or failed).
      */
-    run<T>(input: { kind: GithubWriteKind; token: GithubTokenName; companyId?: string; projectId?: string; cap?: number; onWait?: (wait: GithubWriteWait | null) => void; signal?: AbortSignal }, fn: () => Promise<T>): Promise<T> {
+    run<T>(input: { kind: GithubWriteKind; token: GithubTokenName; companyId?: string; projectId?: string; repo?: string; cap?: number; onWait?: (wait: GithubWriteWait | null) => void; signal?: AbortSignal }, fn: () => Promise<T>): Promise<T> {
       if (input.signal?.aborted) {
         return Promise.reject(new Error("Cancelled while waiting for GitHub write budget."));
       }
@@ -498,6 +724,7 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
           token: input.token,
           companyId: input.companyId,
           projectId: input.projectId,
+          repo: input.repo,
           cap: input.cap,
           onWait: input.onWait,
           signal: input.signal,
@@ -545,6 +772,24 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
       );
     },
 
+    /**
+     * BOS-4318: runs a git push to a GitHub repository (such as a push to main, a PR branch push,
+     * a renumbered-branch push or a deploy tag push) through the per-repository 4-pushes-per-minute cap
+     * shared across all tokens. Over the cap, waits in FIFO order and logs how long it waited.
+     */
+    runPush<T>(input: { repo: string; token?: GithubTokenName; kind?: PushKind; signal?: AbortSignal }, fn: () => Promise<T>): Promise<T> {
+      const key = normalizeGithubRepoKey(input.repo);
+      if (!key) return fn();
+      return enqueuePush({
+        key,
+        repo: input.repo.trim(),
+        kind: input.kind ?? "push",
+        token: input.token ?? "GIT_TOKEN",
+        signal: input.signal,
+        fn,
+      });
+    },
+
     /** Last 24 hours' write counts per kind and token, plus any writes waiting for budget right now. */
     stats24h(at = now()): GithubWriteHealth {
       pruneHistory(at);
@@ -564,9 +809,9 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
       }
       for (const b of buckets.values()) {
         pruneUsed(b, at);
-        if (b.used.length > 0 || b.queue.length > 0 || tokenMap.has(b.token)) {
+        if (b.used.length > 0 || b.reserved > 0 || b.queue.length > 0 || tokenMap.has(b.token)) {
           const entry = ensure(b.token);
-          entry.lastHour += b.used.length;
+          entry.lastHour += b.used.length + b.reserved;
           // BOS-4424: companies share a token name here; the card shows the strictest cap any of them is held to.
           entry.cap = entry.capSet ? Math.min(entry.cap, b.lastCap) : b.lastCap;
           entry.capSet = true;
@@ -613,10 +858,17 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
 
     /** Clears all pending timers (on server shutdown or test teardown). */
     close() {
+      closed = true;
       for (const b of buckets.values()) {
         if (b.timer !== null) {
           clearTimer(b.timer);
           b.timer = null;
+        }
+      }
+      for (const pb of pushBuckets.values()) {
+        if (pb.timer !== null) {
+          clearTimer(pb.timer);
+          pb.timer = null;
         }
       }
     },
@@ -628,12 +880,13 @@ export type GithubWriteLimiter = ReturnType<typeof githubWriteLimiter>;
 export type CiMergeRequest = Extract<RunnerCommand, { type: "workspace.merge" }>;
 
 /**
- * BOS-4241: the one place in the server that builds a runner `workspace.merge` publish request
- * (push of a `bossman-ci/<ticket>` branch), so every push goes through the hourly limiter.
+ * BOS-4241 / BOS-4318: the one place in the server that builds a runner `workspace.merge` publish request
+ * (push of a `bossman-ci/<ticket>` branch), so every push goes through both the hourly limiter and the
+ * per-repository 4-pushes-per-minute cap.
  */
 export function publishCiBranch(
   limiter: GithubWriteLimiter | undefined,
-  meta: { token: GithubTokenName; companyId?: string; projectId?: string; onWait?: (wait: GithubWriteWait | null) => void; signal?: AbortSignal },
+  meta: { token: GithubTokenName; companyId?: string; projectId?: string; repo?: string; onWait?: (wait: GithubWriteWait | null) => void; signal?: AbortSignal },
   send: (build: (requestId: string) => CiMergeRequest) => Promise<MergeResult>,
   args: { projectId: string; ticketId: string; target: string; commit: string; scanList?: string; mainWorkflows?: boolean },
 ): Promise<MergeResult> {
@@ -651,16 +904,17 @@ export function publishCiBranch(
       ...(args.mainWorkflows ? { mainWorkflows: true } : {}),
     }));
   if (!limiter) return exec();
-  return limiter.run({ kind: "push", token: meta.token, companyId: meta.companyId, projectId: meta.projectId ?? args.projectId, onWait: meta.onWait, signal: meta.signal }, exec);
+  return limiter.run({ kind: "push", token: meta.token, companyId: meta.companyId, projectId: meta.projectId ?? args.projectId, repo: meta.repo, onWait: meta.onWait, signal: meta.signal }, exec);
 }
 
 /**
- * BOS-4241: the one place in the server that builds a runner `workspace.merge` unpublish request
- * (delete of a `bossman-ci/<ticket>` branch), so every runner branch delete goes through the hourly limiter.
+ * BOS-4241 / BOS-4318: the one place in the server that builds a runner `workspace.merge` unpublish request
+ * (delete of a `bossman-ci/<ticket>` branch), so every runner branch delete goes through both the hourly
+ * limiter and the per-repository 4-pushes-per-minute cap.
  */
 export function unpublishCiBranch(
   limiter: GithubWriteLimiter | undefined,
-  meta: { token: GithubTokenName; companyId?: string; projectId?: string; onWait?: (wait: GithubWriteWait | null) => void; signal?: AbortSignal },
+  meta: { token: GithubTokenName; companyId?: string; projectId?: string; repo?: string; onWait?: (wait: GithubWriteWait | null) => void; signal?: AbortSignal },
   send: (build: (requestId: string) => CiMergeRequest) => Promise<MergeResult>,
   args: { projectId: string; ticketId: string; target: string },
 ): Promise<MergeResult> {
@@ -675,5 +929,5 @@ export function unpublishCiBranch(
       phase: "unpublish",
     }));
   if (!limiter) return exec();
-  return limiter.run({ kind: "branch_delete", token: meta.token, companyId: meta.companyId, projectId: meta.projectId ?? args.projectId, onWait: meta.onWait, signal: meta.signal }, exec);
+  return limiter.run({ kind: "branch_delete", token: meta.token, companyId: meta.companyId, projectId: meta.projectId ?? args.projectId, repo: meta.repo, onWait: meta.onWait, signal: meta.signal }, exec);
 }

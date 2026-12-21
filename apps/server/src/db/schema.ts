@@ -1059,6 +1059,11 @@ export const costEvents = pgTable(
   ],
 );
 
+/**
+ * Subscription quota readings per (funding source, window). Pruned daily after 30 days (BOS-4164),
+ * keeping the newest row per (funding_source_id, window) for quiet accounts; long-term weekly peaks
+ * live in `funding_window_summaries`.
+ */
 export const quotaSamples = pgTable(
   "quota_samples",
   {
@@ -1514,7 +1519,10 @@ export const checkJobs = pgTable(
     ranFull: boolean("ran_full"),
     /** BOS-2218: the machine an out-of-memory retry must not start on while another machine is up: "runner" or a check worker's id. Null for every other job. */
     avoidMachine: text("avoid_machine"),
+    /** The job's place in the check queue: BOS-1328 may carry an earlier merge job's time so a re-queued merge keeps its place. */
     queuedAt: timestamp("queued_at", { withTimezone: true }).notNull().defaultNow(),
+    /** BOS-4327: when this row was actually enqueued (fresh on every new job), so queue-growth does not count earlier runs kept in queuedAt. */
+    enqueuedAt: timestamp("enqueued_at", { withTimezone: true }).notNull().defaultNow(),
     startedAt: timestamp("started_at", { withTimezone: true }),
     lastOutputAt: timestamp("last_output_at", { withTimezone: true }),
     endedAt: timestamp("ended_at", { withTimezone: true }),

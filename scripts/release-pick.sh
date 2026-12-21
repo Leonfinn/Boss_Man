@@ -77,7 +77,11 @@ images_ready() {
     printf '%s' "$raw" \
       | jq -e '[.manifests[] | select(.platform.os == "linux") | .platform.architecture] | (index("amd64") != null) and (index("arm64") != null)' >/dev/null 2>&1 \
       || { say "${sha:0:12}: $name is not published for both amd64 and arm64"; return 1; }
-    "$PUBLISH" verify "$name" "$d" >/dev/null 2>&1 || { say "${sha:0:12}: $name is not signed or lacks its SBOM or provenance"; return 1; }
+    rc=0
+    "$PUBLISH" verify "$name" "$d" >/dev/null 2>&1 || rc=$?
+    # BOS-4448: verify exits 75 when a registry or Sigstore outage outlasts its retries; stop the run, never skip the commit.
+    [ "$rc" != 75 ] || die "${sha:0:12}: the signing or registry check kept failing while verifying $name, so whether it is signed is unknown"
+    [ "$rc" = 0 ] || { say "${sha:0:12}: $name is not signed or lacks its SBOM or provenance"; return 1; }
   done
 }
 

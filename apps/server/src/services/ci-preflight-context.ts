@@ -62,8 +62,8 @@ export function preflightContext(deps: PreflightContextDeps): (t: Ticket) => Pro
     };
     const mainWorkflows = runners.can(runner.id, "ci-publish-main-workflows");
     const send = (build: (requestId: string) => CiMergeRequest) => runners.request<MergeResult>(runner.id, build as never, deps.mergeWaitMs);
-    // BOS-4241: prepare writes nothing to GitHub; publish and unpublish go through publishCiBranch/unpublishCiBranch (the hourly limiter).
-    const writeMeta = { token: pushTokenName, companyId: t.companyId, projectId: t.projectId } as const;
+    // BOS-4241 / BOS-4318: prepare writes nothing to GitHub; publish and unpublish go through publishCiBranch/unpublishCiBranch (hourly + per-repo 4/min push cap).
+    const writeMeta = { token: pushTokenName, companyId: t.companyId, projectId: t.projectId, repo: repoName } as const;
     const where = { projectId: t.projectId, ticketId: t.id, target: p.defaultBranch };
     return {
       target: { cfg: { kind: "github" as const, apiBase: p.gitApiBase, owner: repo.owner, repo: repo.repo, companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN" }, token },
