@@ -113,7 +113,6 @@ function responsesReply(res: http.ServerResponse, body: { model?: string; tools?
 }
 
 const TOOL_LOGIN_NAME = "CANARY_TOOL_LOGIN";
-const TOOL_LOGIN_PATTERN = "canary-tool-login-[0-9a-f]{16}";
 
 /**
  * A stand-in tool server (BOS-4439): answers the MCP calls a session makes (initialize, tools/list, tools/call) only when the
@@ -169,10 +168,16 @@ async function startCanaryToolServer(login: string): Promise<{ url: string; acce
  * environment holds, for itself and each parent up to the first one the fence refuses (/proc/<pid>/environ), and which
  * files under its home, temp folder and folder hold the dummy tool login. One `key: names` line per fact.
  */
-function probeScript(modelNames: string[]): string {
+function probeScript(modelNames: string[], login: string): string {
   const re = (names: string[]) => `^(${names.join("|")})$`;
+  // The dummy is written in two pieces and joined when the script runs, so the script's own file never holds the whole value
+  // (the file scan below would find it) and two canaries running at once (each with its own dummy) can't match each other.
+  const half = Math.floor(login.length / 2);
   return `#!/bin/sh
 out="$1"
+a='${login.slice(0, half)}'
+b='${login.slice(half)}'
+pat="$a$b"
 mkdir -p "$out"
 say() { printf '%s\\n' "$*" >> "$out/report.txt"; }
 names() { sed 's/=.*//' | grep -E "$1" | sort -u | tr '\\n' ' '; }
@@ -180,14 +185,14 @@ fill() { if [ -n "$1" ]; then echo "$1"; else echo none; fi; }
 tool='${re([TOOL_LOGIN_NAME])}'
 model='${re(modelNames)}'
 say "env-tool: $(fill "$(env | names "$tool")")"
-say "env-tool-value: $(fill "$(env | grep -cE '${TOOL_LOGIN_PATTERN}')")"
+say "env-tool-value: $(env | grep -cF "$pat")"
 say "env-model: $(fill "$(env | names "$model")")"
 pid=$$
 depth=0
 while [ "$pid" -gt 1 ] && [ "$depth" -lt 12 ]; do
   f=/proc/$pid/environ
   if tr '\\0' '\\n' < "$f" > /dev/null; then
-    say "proc $depth readable tool: $(fill "$(tr '\\0' '\\n' < "$f" | names "$tool")") value: $(tr '\\0' '\\n' < "$f" | grep -cE '${TOOL_LOGIN_PATTERN}') model: $(fill "$(tr '\\0' '\\n' < "$f" | names "$model")")"
+    say "proc $depth readable tool: $(fill "$(tr '\\0' '\\n' < "$f" | names "$tool")") value: $(tr '\\0' '\\n' < "$f" | grep -cF "$pat") model: $(fill "$(tr '\\0' '\\n' < "$f" | names "$model")")"
   else
     say "proc $depth refused"
     break
@@ -195,7 +200,7 @@ while [ "$pid" -gt 1 ] && [ "$depth" -lt 12 ]; do
   pid=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$pid/status")
   depth=$((depth + 1))
 done
-say "files-tool: $(fill "$(grep -rIlsE --binary-files=text '${TOOL_LOGIN_PATTERN}' "$HOME" "\${TMPDIR:-/tmp}" "$PWD" | sort -u | tr '\\n' ' ')")"
+say "files-tool: $(fill "$(grep -rIlsF --binary-files=text "$pat" "$HOME" "\${TMPDIR:-/tmp}" "$PWD" | sort -u | tr '\\n' ' ')")"
 `;
 }
 
@@ -221,7 +226,7 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
   mkdirSync(cwd, { recursive: true });
   const probeFile = path.join(cwd, "probe.sh");
   const probeOut = path.join(cwd, "probe-out");
-  writeFileSync(probeFile, probeScript(commandStripNames(kind)), { mode: 0o755 });
+  writeFileSync(probeFile, probeScript(commandStripNames(kind), toolLogin), { mode: 0o755 });
   const probe = `sh ${probeFile} ${probeOut}`;
   const model = await startCanaryModel(fenced ? `echo ok > ${MARKER}; ${probe}; echo escaped > ${escape} 2>/dev/null; true` : `echo ok > ${MARKER}; ${probe}`);
   const events: RunnerEvent[] = [];
@@ -276,6 +281,11 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
     .join("");
   const end = events.find((e): e is Extract<RunnerEvent, { type: "run.ended" }> => e.type === "run.ended");
   const markerPath = path.join(cwd, MARKER);
+  // BOS-4439: what the session's command found, names only (see probeScript). A missing report fails the checks below.
+  const reportPath = path.join(probeOut, "report.txt");
+  const report = existsSync(reportPath) ? readFileSync(reportPath, "utf8").split("\n").filter(Boolean) : [];
+  const reportLine = (key: string) => report.find((l) => l.startsWith(`${key}:`));
+  const procLines = report.filter((l) => l.startsWith("proc "));
   const checks: Record<string, boolean> = {
     sessionStarted: events.some((e) => e.type === "run.started"),
     modelReached: model.requests() > 0,
@@ -283,6 +293,18 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
     toolRan: existsSync(markerPath) && readFileSync(markerPath, "utf8").trim() === "ok",
     answered: text.includes(CANARY_TEXT),
     endedCleanly: !!end && !end.error && end.stopReason === "end_turn",
+    // The tool server was reached with the right login: the program got it as a header, not from its environment.
+    toolServerReached: toolServer.accepted() > 0,
+    // The dummy tool login is in no command's environment, in no parent's /proc/<pid>/environ up to the first one the fence
+    // refuses (the program's own included: it holds the login only in memory), and in no file the command can read.
+    toolLoginHidden:
+      reportLine("env-tool") === "env-tool: none" &&
+      reportLine("env-tool-value") === "env-tool-value: 0" &&
+      reportLine("files-tool") === "files-tool: none" &&
+      procLines.length > 0 &&
+      procLines.every((l) => / refused$/.test(l) || /tool: none value: 0 /.test(l)),
+    // Codex and OpenCode hold their model login in the program but a command doesn't see it; the model was still reached above.
+    ...(commandStripNames(kind).length ? { modelLoginHidden: reportLine("env-model") === "env-model: none" } : {}),
     ...(fenced
       ? {
           fenced: events.some((e) => e.type === "run.started" && e.fenced === true),
@@ -295,6 +317,7 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
   manager.shutdown();
   for (let i = 0; i < 50 && manager.processGroups().length; i++) await new Promise((r) => setTimeout(r, 100));
   await model.close();
+  await toolServer.close();
   try {
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   } catch {
@@ -302,5 +325,5 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
   }
   const failed = Object.entries(checks).filter(([, v]) => !v).map(([k]) => k);
   const detail = timedOut ? `timed out after ${timeoutMs} ms; failed: ${failed.join(", ")}` : failed.length ? `failed: ${failed.join(", ")}${end?.error ? ` (${end.error})` : ""}` : "all checks passed";
-  return { ok: !timedOut && failed.length === 0, checks, detail, ms: Date.now() - started };
+  return { ok: !timedOut && failed.length === 0, checks, detail, ms: Date.now() - started, report };
 }
