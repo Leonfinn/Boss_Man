@@ -392,6 +392,7 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/merge-stall.ts": NEVER_DROPPED + " (merge line stalled is a waiting reason; deps.notify is the owner's notification, not a wake)",
     "services/milestone-risk.ts": CHECKS_OUTCOME + " (milestone at risk is a waiting reason, sent through tellOnce: a dropped, failed or no-CEO wake is logged and tried again next pass)",
     "services/release-watch.ts": NEVER_DROPPED + " (deps.notify is the owner's notification, not a wake)",
+    "services/github-ci-setting.ts": NEVER_DROPPED + " (deps.notify is the owner's note about a changed GitHub CI setting, not a wake)",
     "services/priority-watch.ts": NEVER_DROPPED + " (priority watch is a waiting reason; deps.notify is the owner's notification, not a wake)",
     "services/check-idle.ts": NEVER_DROPPED + " (idle check slot is a waiting reason; deps.notify is the owner's notification, not a wake)",
     "services/watchdog.ts": CHECKS_OUTCOME + " (a dropped wake is reported, not counted as sent)",
@@ -473,7 +474,7 @@ describe("wake classes: what the CEO gets at once and what waits in its batch (B
   it("batches colleagues' notes and state changes, and nothing someone is waiting on or a clock", () => {
     const batched = Object.keys(CEO_WAKE_TREATMENT).filter((r) => ceoBatchable({ ...facts, reason: r }));
     expect(batched.sort()).toEqual(
-      ["after-merge check reported", "check ticket assigned", "check_result", "chased", "ci passed", "engagement", "event arrived", "event check ending", "feedback", "note request", "nudge", "setup steps corrected", "skill decided", "watched check failed"].sort(),
+      ["after-merge check reported", "check ticket assigned", "check_result", "chased", "ci passed", "engagement", "event arrived", "event check ending", "feedback", "note request", "nudge", "setup steps corrected", "skill decided", "watch needs a reading", "watched check failed"].sort(),
     );
     // The reasons a person, a card or the ladder waits on never wait in the batch.
     for (const r of ["assigned", "unblocked", "owner_chat", "woken by owner", "message", "decision answered", "alert", "ceo reply", "review requested", "failed update", "update alert", "host warning", "fault", "priority watch", "run repeating", "resume", "secret scan", "github security"]) expect(ceoBatchable({ ...facts, reason: r })).toBe(false);
