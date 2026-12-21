@@ -30,6 +30,12 @@ The order matters: the updater and launcher started some containers that Compose
 docker ps -aq --filter label=com.bossman.install=boss-man | xargs -r docker rm -f
 ```
 
+The database's daily backup container carries the install label only in newer releases. One made by an older compose file has no label, and while it exists Docker will not remove the `backups` and `db-secret` volumes. This second command catches it, by the project label Compose puts on every container it starts (it finds only this project's, so another install is left alone):
+
+```sh Run in the folder with images.env
+docker ps -aq --filter label=com.docker.compose.project=boss-man | xargs -r docker rm -f
+```
+
 2. Remove this install's runners, then its network guards, found by the install label:
 
 ```sh Run in the folder with images.env
@@ -58,6 +64,12 @@ For each id whose install label is empty, run `docker rm -f <id>`.
 docker compose -f docker-compose.images.yml --env-file images.env down -v --remove-orphans
 ```
 
+Compose removes its four private networks (`launcher`, `updater`, `egress` and `front`) and its default one with it, but only when this command can read the compose file and `images.env` of the install. If it could not (the files were deleted first, or you used another project name), remove the project's networks by the project label Compose put on them. A command that finds nothing prints nothing:
+
+```sh Run in the folder with images.env
+docker network ls -q --filter label=com.docker.compose.project=boss-man | xargs -r docker network rm
+```
+
 4. Remove the storage that holds Claude Code. The second command catches one an older install made without the label:
 
 ```sh Run in the folder with images.env
@@ -74,16 +86,24 @@ Compose can leave the `config` and `data` storage (volumes) behind, so remove wh
 docker volume ls -q --filter name=^boss-man_ | xargs -r docker volume rm
 ```
 
-5. Check nothing is left. Both commands only list, and both must print nothing:
+5. Check nothing is left. The commands only list, and every one must print nothing:
 
 ```sh Run in the folder with images.env
 docker ps -a --format '{{.Names}}' --filter label=com.bossman.install=boss-man
 ```
 
 ```sh Run in the folder with images.env
+docker ps -a --format '{{.Names}}' --filter label=com.docker.compose.project=boss-man
+```
+
+```sh Run in the folder with images.env
 docker volume ls -q --filter name=boss-man
 ```
 
-If either prints a name, run `docker ps -a` and remove that container with `docker rm -f` and its name, then repeat steps 3 to 5.
+```sh Run in the folder with images.env
+docker network ls -q --filter label=com.docker.compose.project=boss-man
+```
 
-Not yet confirmed on a real host as of 2026-11-27; the release install test runs these same steps after each real install.
+If any command prints a name, run `docker ps -a` and remove that container with `docker rm -f` and its name, then repeat steps 3 to 5.
+
+Not yet confirmed on a real host after this change; the release install test runs these same steps after each real install.
