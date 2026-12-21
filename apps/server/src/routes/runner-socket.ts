@@ -125,6 +125,9 @@ export async function runnerSocketRoutes(
               socket.close(1011, "hello failed");
             });
             return;
+          case "harness.versions":
+            queue = queue.then(() => runners.updateHarnessVersions(runner, msg.harnessVersions)).catch((err) => app.log.warn({ err, runnerId: runner.id }, "updating the runner's harness versions failed"));
+            return;
           case "event":
             ingestWaiting++;
             arrivals.push(Date.now());

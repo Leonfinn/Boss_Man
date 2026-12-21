@@ -7,6 +7,7 @@ import { UpdaterError } from "./config.js";
 import { runMove, type MoveDeps } from "./move.js";
 import { parseInstruction } from "./schema.js";
 import { RUNNING_STAGES } from "./state.js";
+import { parseAlertRoute } from "./watch.js";
 
 export const MAX_BODY_BYTES = 1024;
 
@@ -31,7 +32,16 @@ export function createServer(deps: MoveDeps, key: string, initial: Promise<void>
   };
   const publicState = () => {
     const { stage, version, startedAt, updatedAt, error, report } = deps.state.get();
-    return { stage, version, startedAt, updatedAt, currentVersion: deps.state.get().currentVersion ?? deps.cfg.currentVersion, error, report };
+    return {
+      stage,
+      version,
+      startedAt,
+      updatedAt,
+      currentVersion: deps.state.get().currentVersion ?? deps.cfg.currentVersion,
+      error,
+      report,
+      ...(deps.watch ? { watch: deps.watch.status() } : {}),
+    };
   };
 
   async function readBody(req: http.IncomingMessage): Promise<Buffer> {
@@ -57,8 +67,8 @@ export function createServer(deps: MoveDeps, key: string, initial: Promise<void>
       }
       const url = new URL(req.url ?? "/", "http://updater");
       const route = `${url.pathname}`;
-      if (route !== "/move" && route !== "/status" && route !== "/ack" && route !== "/handover") return send(res, 404, { error: "not_found" });
-      const want = route === "/status" ? "GET" : "POST";
+      if (route !== "/move" && route !== "/status" && route !== "/ack" && route !== "/handover" && route !== "/watch/alert-route") return send(res, 404, { error: "not_found" });
+      const want = route === "/status" ? "GET" : route === "/watch/alert-route" ? "PUT" : "POST";
       if (req.method !== want) return send(res, 405, { error: "method_not_allowed" });
       if (url.search) return send(res, 400, { error: "bad_request", message: "No query string is accepted." });
       if (route === "/status") return send(res, 200, publicState());
@@ -74,6 +84,12 @@ export function createServer(deps: MoveDeps, key: string, initial: Promise<void>
           parsed = JSON.parse(body.toString("utf8"));
         } catch {
           throw new UpdaterError("bad_request", "The request is not JSON.");
+        }
+        if (route === "/watch/alert-route") {
+          if (!deps.watch) return send(res, 404, { error: "not_found" });
+          const alertRoute = parseAlertRoute(parsed);
+          deps.watch.setAlertRoute(alertRoute);
+          return send(res, 200, { ok: true, alertChannel: deps.watch.status().alertChannel });
         }
         if (route === "/handover") {
           // Only the updater this one created, naming the digest this one is waiting for, is accepted (design section 8).

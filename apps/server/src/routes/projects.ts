@@ -5,10 +5,11 @@
 import type { FastifyInstance } from "fastify";
 import { and, count, desc, eq, gte, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
-import { GITHUB_CI_LABELS, GITHUB_CI_MODES, NO_CHECK, fullCheckAtGate, githubCiMode, STANDARD_CHECKS, SYSTEM_STATES, findCredential, parseRepoUrl, repoUrlAllowed, usdToMicros, type DetectResult } from "@boss-man/shared";
+import { GITHUB_CI_LABELS, GITHUB_CI_MODES, NO_CHECK, fullCheckAtGateOn, githubCiMode, STANDARD_CHECKS, SYSTEM_STATES, findCredential, parseRepoUrl, repoUrlAllowed, usdToMicros, type DetectResult } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, costEvents, fundingSources, projects, runners as runnersTable, runs as runsTable, secretGrants, settings, tickets } from "../db/schema.js";
 import type { gitHostService } from "../services/git-hosts.js";
+import { MAX_GITHUB_WRITES_PER_HOUR } from "../services/github-write-limiter.js";
 import { DEFAULT_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES, WATCH_TOKEN_ENV, type githubWatchService } from "../services/github-watch.js";
 import type { launcherService } from "../services/launcher.js";
 import { record } from "../services/activity.js";
@@ -17,7 +18,7 @@ import { parkedByDateSql } from "../services/go-live-note.js";
 import { BRIEF_TITLES, autoBriefNote, briefSlug, briefTicketBody, findBrief, openBriefTicket } from "../services/project-brief.js";
 import { summarizeCostChecks, listFlaggedRuns, pricedCoverage } from "../services/cost-check.js";
 import { servedByKind } from "../services/served-account.js";
-import { approveHeldCostRepair, COST_REPAIR_HELD, REPAIR_MONTHS, repairReadout, repairReadoutExtras, runCostRepairOnce } from "../services/cost-repair.js";
+import { approveHeldCostRepair, COST_REPAIR_HELD, REPAIR_MONTHS, repairReadout, runCostRepairOnce, storedReadoutExtras } from "../services/cost-repair.js";
 import { monthStartUtc, projectMonthlyTrend, projectPlanUse, projectSpendMicros } from "../services/project-spend.js";
 import { validZone } from "../services/spend-report.js";
 import type { checkPolicy as checkPolicyIn } from "../services/review-policy.js";
@@ -223,6 +224,7 @@ export function projectRoutes(
           .max(500)
           .refine((u) => /^https:\/\//.test(u) || (u.startsWith("http://") && repoUrlAllowed(u)), "Give the API's https:// address, or http:// on a LAN address.")
           .nullable(),
+        githubWritesPerHour: z.number().int().min(1, "Give at least 1 write an hour.").max(MAX_GITHUB_WRITES_PER_HOUR, `Give at most ${MAX_GITHUB_WRITES_PER_HOUR} writes an hour (GitHub's secondary limit).`).nullable(),
       })
       .partial()
       .parse(req.body);
@@ -240,14 +242,20 @@ export function projectRoutes(
     }
     // The owner set this git address themselves, so its private address is meant (a LAN git server); the guard keeps it (BOS-708).
     if (fields.repoUrl !== undefined) Object.assign(fields, { allowPrivate: !!fields.repoUrl });
-    const [before] = fields.githubCi !== undefined || fields.deepVerifyCommand !== undefined ? await db.select({ githubCi: projects.githubCi, deepVerifyCommand: projects.deepVerifyCommand }).from(projects).where(eq(projects.id, id)) : [];
+    const [before] = fields.githubCi !== undefined || fields.deepVerifyCommand !== undefined || fields.gitHost !== undefined ? await db.select({ githubCi: projects.githubCi, deepVerifyCommand: projects.deepVerifyCommand, gitHost: projects.gitHost }).from(projects).where(eq(projects.id, id)) : [];
     // BOS-4243: "before a release only" is "the full check runs at the merge gate instead of GitHub". With no full check command
     // there is nothing to run, so the project would merge on its quick check alone with GitHub gone: refused, in plain words, in
     // both directions (choosing it with no command, and clearing the command while it is chosen).
+    // BOS-4389: the setting only has an effect, and Settings only shows it, on a GitHub project. On any other host a stored
+    // "before a release only" is inert, so it must not refuse clearing the command there (the owner cannot see the setting to
+    // change it). A move back to GitHub with that stored value and no command, when the request does not choose a setting, resets it to "every
+    // merge" (the behaviour before the setting) rather than refusing the move or landing on GitHub in a state it refuses.
     if (before) {
-      const nextMode = githubCiMode(fields.githubCi ?? before.githubCi);
+      const nextHost = fields.gitHost !== undefined ? fields.gitHost : before.gitHost;
       const nextDeep = fields.deepVerifyCommand !== undefined ? fields.deepVerifyCommand : before.deepVerifyCommand;
-      if (fullCheckAtGate(nextMode) && !nextDeep) return reply.code(409).send({ error: "no_full_check", message: `"${GITHUB_CI_LABELS.before_release.label}" runs the project's full check at every merge, and this project has none. Fill in "For high-risk work, also" (the full check command) first, or choose "${GITHUB_CI_LABELS.off.label}" or "${GITHUB_CI_LABELS.every_merge.label}".` });
+      if (fields.githubCi === undefined && before.gitHost !== "github" && fullCheckAtGateOn(nextHost, before.githubCi) && !nextDeep) fields.githubCi = "every_merge";
+      const nextMode = githubCiMode(fields.githubCi ?? before.githubCi);
+      if (fullCheckAtGateOn(nextHost, nextMode) && !nextDeep) return reply.code(409).send({ error: "no_full_check", message: `"${GITHUB_CI_LABELS.before_release.label}" runs the project's full check at every merge, and this project has none. Fill in "For high-risk work, also" (the full check command) first, or choose "${GITHUB_CI_LABELS.off.label}" or "${GITHUB_CI_LABELS.every_merge.label}".` });
     }
     const [p] = await db
       .update(projects)
@@ -334,8 +342,11 @@ export function projectRoutes(
     // BOS-3415: this page hung for minutes on the live database because it re-ran the full dry run on every request. The
     // correction has already run, and its dry-run figures never change again, so they are read from the settings row it
     // wrote (cost_repair_3206_figures) instead; a database that has no stored figures yet still does one dry run here.
-    const [figures, extras] = await Promise.all([repairReadout(db, months), repairReadoutExtras(db)]);
-    return { report: figures.report, audit: extras.audit, quota: extras.quota, figuresAt: figures.figuresAt, held: heldOut ? { at: heldOut.at ?? null, novMicros: heldOut.novMicros ?? null } : null };
+    // BOS-4268: the audit/quota scans are never run inside this request. They are computed at server start (off the request
+    // path) and read here; when they are not ready yet, audit is null and the panel says so instead of scanning and timing
+    // out the browser (which is what the owner saw on live, not once but on every open).
+    const [figures, extras] = await Promise.all([repairReadout(db, months), storedReadoutExtras(db)]);
+    return { report: figures.report, audit: extras?.audit ?? null, quota: extras?.quota ?? null, figuresAt: figures.figuresAt, held: heldOut ? { at: heldOut.at ?? null, novMicros: heldOut.novMicros ?? null } : null };
   });
 
   // The owner-only apply route for a held correction (BOS-3206 review, round 5): a held correction cannot be released

@@ -104,7 +104,7 @@ export function ArchiveProject({ p, onChanged }: { p: Project; onChanged: () => 
 export function ProjectRow({ p, only, onChanged, agents }: { p: Project; only?: "repo" | "checks"; onChanged?: () => void; agents?: Agent[] }) {
   const showRepo = only !== "checks";
   const showChecks = only !== "repo";
-  const [form, setForm] = useState({ name: p.name, capUsd: p.ticketCostCapMicros ? String(p.ticketCostCapMicros / 1e6) : "", monthlyUsd: p.monthlyCapMicros ? String(p.monthlyCapMicros / 1e6) : "", repoUrl: p.repoUrl ?? "", defaultBranch: p.defaultBranch, verifyCommand: p.verifyCommand ?? "", deepVerifyCommand: p.deepVerifyCommand ?? "", landing: p.landing, githubCi: githubCiMode(p.githubCi) });
+  const [form, setForm] = useState({ name: p.name, capUsd: p.ticketCostCapMicros ? String(p.ticketCostCapMicros / 1e6) : "", monthlyUsd: p.monthlyCapMicros ? String(p.monthlyCapMicros / 1e6) : "", repoUrl: p.repoUrl ?? "", defaultBranch: p.defaultBranch, verifyCommand: p.verifyCommand ?? "", deepVerifyCommand: p.deepVerifyCommand ?? "", landing: p.landing, githubCi: githubCiMode(p.githubCi), githubWritesPerHour: p.githubWritesPerHour != null ? String(p.githubWritesPerHour) : "" });
   const [host, setHost] = useState(p.gitHost);
   const act = useAction();
   const sv = useSaveState(form);
@@ -117,7 +117,7 @@ export function ProjectRow({ p, only, onChanged, agents }: { p: Project; only?: 
     void act.run(async () => {
       const saved = await api<Project>(`/api/projects/${p.id}`, {
         method: "PATCH",
-        body: { ...(only ? {} : { name: form.name.trim() || p.name, ticketCostCapUsd: form.capUsd ? Number(form.capUsd) : null, monthlyCapUsd: form.monthlyUsd ? Number(form.monthlyUsd) : null }), repoUrl: form.repoUrl || null, defaultBranch: form.defaultBranch, verifyCommand: form.verifyCommand || null, deepVerifyCommand: form.deepVerifyCommand || null, landing: form.landing, ...(showChecks && host === "github" && form.githubCi !== githubCiMode(p.githubCi) ? { githubCi: form.githubCi } : {}) },
+        body: { ...(only ? {} : { name: form.name.trim() || p.name, ticketCostCapUsd: form.capUsd ? Number(form.capUsd) : null, monthlyCapUsd: form.monthlyUsd ? Number(form.monthlyUsd) : null }), repoUrl: form.repoUrl || null, defaultBranch: form.defaultBranch, verifyCommand: form.verifyCommand || null, deepVerifyCommand: form.deepVerifyCommand || null, landing: form.landing, ...(showChecks && host === "github" && form.githubCi !== githubCiMode(p.githubCi) ? { githubCi: form.githubCi } : {}), ...(showChecks ? { githubWritesPerHour: form.githubWritesPerHour.trim() ? Number(form.githubWritesPerHour) : null } : {}) },
       });
       setHost(saved.gitHost);
       sv.markSaved();
@@ -171,6 +171,22 @@ export function ProjectRow({ p, only, onChanged, agents }: { p: Project; only?: 
       {showChecks && (<>
       <CheckPicker id={`verify-${p.id}`} label="Before merging, Boss Man will" value={form.verifyCommand} onChange={(verifyCommand) => setForm({ ...form, verifyCommand })} presets={presets} />
       <CheckPicker id={`deep-${p.id}`} label="For high-risk work, also" value={form.deepVerifyCommand} onChange={(deepVerifyCommand) => setForm({ ...form, deepVerifyCommand })} presets={presets} />
+      <div className="field" style={{ gridColumn: "1 / -1", maxWidth: 420 }}>
+        <label htmlFor={`gh-writes-${p.id}`}>GitHub writes per hour (CI token)</label>
+        <input
+          id={`gh-writes-${p.id}`}
+          type="number"
+          min="1"
+          max="500"
+          step="1"
+          placeholder="40 (default)"
+          value={form.githubWritesPerHour}
+          onChange={(e) => setForm({ ...form, githubWritesPerHour: e.target.value })}
+        />
+        <small className="muted">
+          Hourly cap per token across CI branch pushes, branch deletes, re-runs and cancels. Defaults to 40 (well below GitHub's 500/hour limit). Extra writes wait in a queue until the next slot rather than failing.
+        </small>
+      </div>
       <p className="muted" style={{ gridColumn: "1 / -1", fontSize: 13, margin: 0 }}>
         {presets?.error ?? (presets ? "The runner looked at the repo's default branch for these." : "Looking at the repo…")}{" "}
         {form.repoUrl && (
@@ -431,7 +447,9 @@ type CostMonth = { month: string; recordedMicros: number; correctedMicros: numbe
 type CostRepairReadout = {
   // Both are optional: a server answer without them (an older database still doing its one dry run) must still render.
   report?: { dryRun: boolean; months: CostMonth[]; runsChanged: number; rowsChanged: number };
-  audit?: { duplicateRowCount: number; orphanRowCount: number; mismatchedRowCount: number };
+  // BOS-4268: audit is null when the old cost-row checks have not been computed yet (they run at server start, off the
+  // request); the panel says so rather than scanning inside the request and timing out.
+  audit?: { duplicateRowCount: number; orphanRowCount: number; mismatchedRowCount: number } | null;
   figuresAt: string | null;
   held: { at: string | null; novMicros: number | null } | null;
 };
@@ -523,9 +541,13 @@ export function CostRepairPanel({ r, onRefresh }: { r: CostRepairReadout; onRefr
           Held back: November's token-priced total was {r.held.novMicros != null ? usd(r.held.novMicros) : "outside the expected range"}, so nothing was changed until it is settled.
         </p>
       )}
-      {r.audit && (
+      {r.audit ? (
         <p className="muted" style={{ fontSize: 13, margin: 0 }}>
           Old cost-row check: {r.audit.duplicateRowCount} run{r.audit.duplicateRowCount === 1 ? "" : "s"} with more than one cost row, {r.audit.orphanRowCount} cost row{r.audit.orphanRowCount === 1 ? "" : "s"} with no run, {r.audit.mismatchedRowCount} row{r.audit.mismatchedRowCount === 1 ? "" : "s"} whose company or funding source differs from its run's.
+        </p>
+      ) : (
+        <p className="muted" style={{ fontSize: 13, margin: 0 }}>
+          Old cost-row check: not ready yet. The server works it out shortly after it starts; it will show here then.
         </p>
       )}
     </>
@@ -556,6 +578,9 @@ function ProjectCard({ p, go, agents, onStar, starBusy, onChanged, stats }: { p:
             project. It used to draw on the first active project card only (BOS-3719), which hid it on the card the owner
             was actually looking at. */}
         {open && <CostRepairReadout p={p} />}
+        {/* BOS-4302: archiving used to be findable only at the bottom of the board's Config tab; the same section is
+            here, where the owner looks. The server still refuses while the project has open tasks, inline. */}
+        {open && <ArchiveProject p={p} onChanged={onChanged} />}
         <GithubWatch projectId={p.id} />
       </div>
     </div>

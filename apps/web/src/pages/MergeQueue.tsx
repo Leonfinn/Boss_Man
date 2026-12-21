@@ -20,7 +20,7 @@ type Phase = "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_
 export type CiRestart = { at: string; reason: string };
 /** BOS-3945: a seat's GitHub CI wait. Restarts and the total seat wait are absent when it never restarted. */
 export type CiWaitInfo = { minutes: number; waiting: string[]; /** BOS-4239: it pushed nothing itself; it rides on this ticket's run (BOS-n). */ rides?: string; restarts?: CiRestart[]; seatMinutes?: number | null };
-type RunningNow = { ticketId: string; ref: string | null; title: string; phase: Phase; startedAt: string; startedBy: string; minutes: number; what: "merge_check" | "agent_check"; slot: number; overLimit: boolean; ci?: CiWaitInfo; ranOn?: string | null; statusLine?: StatusLine };
+type RunningNow = { ticketId: string; ref: string | null; title: string; phase: Phase; startedAt: string; startedBy: string; minutes: number; what: "merge_check" | "agent_check"; slot: number; overLimit: boolean; ci?: CiWaitInfo; ciBudget?: { since: string; nextSlotAt: string }; ranOn?: string | null; statusLine?: StatusLine };
 export type WaitingState = "waiting_for_seat" | "waiting_for_slot" | "check_failed_retrying" | "needs_you" | "waiting_for_sign_off" | "waiting_for_check_capacity" | "checking" | "waiting_host" | "waiting_for_decision" | "waiting_for_other_ticket" | "held" | "waiting_for_ci" | "waiting_for_turn";
 /** Approved work held by the carried-work guard (BOS-130, BOS-766): the ticket(s) it waits for. */
 type CarriedHold = { ticketId: string | null; ref: string | null; title: string };
@@ -89,6 +89,11 @@ export function ciWaitText(ci: { minutes: number; waiting: string[]; rides?: str
   // BOS-4239: a ticket stacked ahead in the merge queue pushes no copy of its own; it lands on the pass of the one behind it.
   if (ci.rides) return `Waiting for GitHub CI on ${ci.rides}'s run, which includes this change, ${Math.max(0, ci.minutes)} min so far${seat}. It merges only once that run passes.`;
   return `Waiting for GitHub CI${ci.waiting.length ? `: ${ci.waiting.join(", ")}` : ""}, ${Math.max(0, ci.minutes)} min so far${seat}. It merges only once CI passes.`;
+}
+
+/** BOS-4241: "Waiting for GitHub budget, next slot at 14:30 UTC." */
+export function ciBudgetWaitText(budget: { nextSlotAt: string }): string {
+  return `Waiting for GitHub budget, next slot at ${new Date(budget.nextSlotAt).toISOString().slice(11, 16)} UTC.`;
 }
 
 /** "12:55" today, "9 Nov, 12:55" on another day. */
@@ -307,6 +312,11 @@ export function Running({ rows, slots, paused, serverHost, slotSplit, updateWait
                 </p>
               )}
               <PlaceLine ranOn={r.ranOn} serverHost={serverHost} mark={updateWait?.checks.find((m) => m.kind === "merge" && m.ticketId === r.ticketId)} update={updateWait?.update} />
+              {r.ciBudget && (
+                <p className="mq-line" data-ci-budget-wait>
+                  {ciBudgetWaitText(r.ciBudget)}
+                </p>
+              )}
               {r.ci && (
                 <>
                   <p className="mq-line" data-ci-wait>

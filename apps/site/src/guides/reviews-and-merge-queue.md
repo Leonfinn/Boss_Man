@@ -104,6 +104,17 @@ Each GitHub project can also choose for itself. Open **Projects**, choose **Edit
 
 With the last two, a locked, suspended or rate-limited GitHub account does not hold up your merges, and the ticket page says "GitHub CI was not used for this merge" and why. GitHub still runs its checks on main after each merge, and a release still needs a passing GitHub CI run on its commit.
 
+A merge that has passed Boss Man's own check and only waits for GitHub CI does not take a merge slot, so other approved merges are checked meanwhile.
+
+Sometimes a merge's GitHub CI run has to start again. Its row on the **Merges** tab and the ticket page then show:
+
+- the attempt and how many restarts, for example "Attempt 4 (3 restarts)"
+- when the latest restart happened and why, or "reason not recorded" when Boss Man has no reason for it
+- older restarts folded under a line such as "+2 earlier restarts", which you can open to see each one's time and reason
+- two waiting times: the minutes of the current GitHub CI run, and in brackets the total minutes since the merge took its place in the merge queue
+
+A merge whose run never restarted shows none of these.
+
 ### The merge banner
 
 When the merge line needs your attention, a banner shows at the top of the **Dashboard** and **Decisions**. Choose it to open the page it names. It goes away by itself when the problem does.

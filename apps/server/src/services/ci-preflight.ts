@@ -34,7 +34,10 @@ export type PreflightContext = {
    * edits workflows can have its early run too. Absent: such a branch gets none before review.
    */
   mainWorkflows?: boolean;
-  /** Phase "unpublish", best effort. */
+  /**
+   * Phase "unpublish", best effort. BOS-4242: no longer called at a run's end (the branch stays for the throttled sweep);
+   * kept so a caller that still wants the branch gone at once, and the context's own rate-limit handling, can use it.
+   */
   unpublish: () => Promise<unknown>;
 };
 
@@ -216,8 +219,9 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
 
   /**
    * Starts a run and records that it started (a row that survives a restart, see recover). A run for a newer head waits for
-   * the older head's run on the same ticket, so two runs never share the one bossman-ci/<ticket> branch. The branch is removed
-   * whether the run ended or threw.
+   * the older head's run on the same ticket, so two runs never share the one bossman-ci/<ticket> branch. BOS-4242: the branch
+   * is kept after the run, pass or fail; the next run force-moves it, and only the throttled sweep (BOS-1749) deletes it once
+   * the ticket has merged or gone. Before, it was removed at every run's end, so the next run re-created it.
    */
   function launch(t: { id: string; companyId: string; projectId: string }, agentId: string, head: string, ctx: PreflightContext, needsMain = false): boolean {
     // BOS-2300: a branch that edits workflows is pushed only by a runner that swaps in main's workflow files. Checked again at
@@ -227,18 +231,15 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       return false;
     }
     const before = running.get(t.id)?.done ?? Promise.resolve();
-    let superseded = false;
     const done: Promise<void> = before
       .then(async () => {
         await db.insert(checkResults).values({ companyId: t.companyId, ticketId: t.id, sha: head, kind: PREFLIGHT_STARTED_KIND, passed: false, detail: needsMain ? `${agentId}|${WORKFLOW_MARK}` : agentId });
-        superseded = (await run(t, agentId, head, ctx, needsMain)) === "superseded";
+        await run(t, agentId, head, ctx, needsMain);
       })
       .catch(() => undefined)
       .finally(async () => {
-        // BOS-3873: after a newer push the branch carries that run; removing it would pull it from under its owner.
-        if (!superseded) await ctx.unpublish().catch(() => undefined);
         if (running.get(t.id)?.done === done) running.delete(t.id);
-        // BOS-3118: only now, with the result recorded and the branch removed, may a merge held for this run push its own.
+        // BOS-3118: with the result recorded, a merge held for this run may push its own copy (a newer one if the branch is gone).
         await Promise.resolve(deps.releaseHolds?.(t.id)).catch(() => undefined);
       });
     running.set(t.id, { head, done });

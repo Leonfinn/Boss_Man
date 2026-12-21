@@ -21,6 +21,7 @@ import { goLiveWaitOf } from "./go-live-wait.js";
 import { goLiveWaitWords } from "@boss-man/shared";
 import { landingEtas, lineClearAt, turnOverdue } from "./landing-turn-eta.js";
 import { companyReleaseWindows } from "./release-window.js";
+import { ciBudgetWaitWords } from "./github-write-limiter.js";
 
 /** BOS-1942: the place a check job's record names: a check worker by its name, or the company runner (the server's own machine). */
 const placeOf = (workerId: string | null, worker: string | null) => (workerId ? (worker ?? "a check worker") : "company runner");
@@ -213,6 +214,8 @@ export type RunningNow = {
   overLimit: boolean;
   /** BOS-1070: waiting for GitHub CI on the merge commit (beside the check): minutes so far, and the jobs still running. */
   ci?: CiWaitInfo;
+  /** BOS-4241: waiting for the hourly GitHub write budget before pushing the CI copy. */
+  ciBudget?: { since: string; nextSlotAt: string };
   /** BOS-1942: where the merge check runs, from its check job: the check worker's name, or "company runner" for this server; absent when no job is known. */
   ranOn?: string | null;
   /** BOS-1517: the same facts as one line. */
@@ -560,7 +563,7 @@ export function mergeQueueService(
   db: Db,
   deps: {
     /** This process's running merges, from the review service's own markers. */
-    runningMerges: () => Array<{ ticketId: string; startedAt: string; startedBy: string; phase?: MergePhase; ci?: { since: string; waiting: string[]; rides?: string }; turn?: TurnWait; pushingSince?: string }>;
+    runningMerges: () => Array<{ ticketId: string; startedAt: string; startedBy: string; phase?: MergePhase; ci?: { since: string; waiting: string[]; rides?: string }; ciBudget?: { since: string; nextSlotAt: string }; turn?: TurnWait; pushingSince?: string }>;
     /** The check slot limit: how many merge checks run at once. */
     limit: () => Promise<number>;
     /** The check queue's own slot setting and mode (BOS-316); null when it is not running. */
@@ -754,6 +757,8 @@ export function mergeQueueService(
     // BOS-1871: landings whose check holds no slot (it has ended) but whose wait for GitHub CI is still open. They are
     // not running a check, so they stay out of Running now, but they are not waiting for one either.
     const ciWait = new Map<string, { since: string; waiting: string[]; rides?: string }>();
+    // BOS-4241: landings holding no check slot whose GitHub push waits for the hourly write budget.
+    const ciBudgetWait = new Map<string, { since: string; nextSlotAt: string }>(); // not state: local to this call
     // BOS-2119 (R43): landings waiting for another ticket's landing turn, holding no slot. Like ciWait: under way, not waiting for a check.
     const turnWait = new Map<string, TurnWait>(); // not state: local to this call
     // BOS-1942: where each running merge check runs, from its check job.
@@ -765,6 +770,7 @@ export function mergeQueueService(
       held.forEach((j, i) => { if (j.kind === "merge" && !slotOf.has(j.ticketId)) { slotOf.set(j.ticketId, i + 1); if (j.startedAt) checkStart.set(j.ticketId, j.startedAt); if (j.ranOn) ranOnOf.set(j.ticketId, j.ranOn); } });
       for (const l of live) if (!slotOf.has(l.ticketId) && /restarted/i.test(l.startedBy)) restarted.add(l.ticketId);
       for (const l of live) if (!slotOf.has(l.ticketId) && l.ci) ciWait.set(l.ticketId, l.ci);
+      for (const l of live) if (!slotOf.has(l.ticketId) && l.ciBudget) ciBudgetWait.set(l.ticketId, l.ciBudget);
       for (const l of live) if (!slotOf.has(l.ticketId) && l.turn) turnWait.set(l.ticketId, l.turn);
       // BOS-2479: a push to main under way holds no slot (its check is over) but is what a runner update waits for, so it
       // stays in Running now: whenever the update banner says a merge is being pushed, this tab shows it.
@@ -778,7 +784,7 @@ export function mergeQueueService(
         live.push({ ticketId: j.ticketId, startedAt: (j.startedAt ?? new Date(0)).toISOString(), startedBy: "the merge gate (no landing is waiting on it)" });
       }
     }
-    return { live, slotOf, restarted, checkStart, ciWait, turnWait, ranOnOf };
+    return { live, slotOf, restarted, checkStart, ciWait, ciBudgetWait, turnWait, ranOnOf };
   }
 
   return {
@@ -802,7 +808,7 @@ export function mergeQueueService(
       const [company] = await db.select({ prefix: companies.ticketPrefix, brakeLimit: companies.holdStartsMergesWaiting }).from(companies).where(eq(companies.id, companyId));
       const prefix = company?.prefix ?? null;
 
-      const { live, slotOf, restarted, checkStart, ciWait, turnWait, ranOnOf } = await liveMerges(companyId);
+      const { live, slotOf, restarted, checkStart, ciWait, ciBudgetWait, turnWait, ranOnOf } = await liveMerges(companyId);
       // BOS-3945: each seat's GitHub CI restart history, read from the merge records, so a run that restarted says why.
       const ciSeats = new Map<string, Date>();
       for (const l of live) if (l.ci) ciSeats.set(l.ticketId, new Date(l.ci.since));
@@ -857,6 +863,7 @@ export function mergeQueueService(
           overLimit: over,
           ...(ranOnOf.has(l.ticketId) ? { ranOn: ranOnOf.get(l.ticketId) } : {}),
           ...(l.ci ? { ci: ciInfo(l.ticketId, mins(t.getTime() - new Date(l.ci.since).getTime()), l.ci.waiting, l.ci.rides) } : {}),
+          ...(l.ciBudget ? { ciBudget: l.ciBudget } : {}),
         };
       });
 
@@ -888,9 +895,33 @@ export function mergeQueueService(
       const stepOf = new Map<string, string>();
       const heldWaits = new Map<string, { ids: string[]; since: string }>();
       // BOS-1942: where the finished check of each ticket that waits only for GitHub CI ran.
-      const endedPlaces = deps.endedMergePlaces && ciWait.size ? await deps.endedMergePlaces(companyId, [...ciWait.keys()]).catch(() => new Map<string, string>()) : new Map<string, string>();
+      const endedPlaces = deps.endedMergePlaces && (ciWait.size || ciBudgetWait.size) ? await deps.endedMergePlaces(companyId, [...new Set([...ciWait.keys(), ...ciBudgetWait.keys()])]).catch(() => new Map<string, string>()) : new Map<string, string>();
       for (const r of inReview) {
         if (runningIds.has(r.id)) continue;
+        // BOS-4241: its push to GitHub waits for the hourly write budget; show the exact next slot time.
+        const ciBudget = ciBudgetWait.get(r.id);
+        if (ciBudget) {
+          const since = new Date(ciBudget.since);
+          const words = ciBudgetWaitWords(Date.parse(ciBudget.nextSlotAt));
+          sinceOf.set(r.id, since.toISOString());
+          waiting.push({
+            ticketId: r.id,
+            ref: ticketRef(prefix, r.number),
+            title: r.title,
+            minutes: mins(t.getTime() - since.getTime()),
+            risk: riskOf(r.risk),
+            urgent: r.urgent,
+            failedCheck: false,
+            state: "waiting_for_ci",
+            ...(endedPlaces.has(r.id) ? { ranOn: endedPlaces.get(r.id) } : {}),
+            label: words,
+            stuck: false,
+            next: "It pushes for GitHub CI by itself when the next budget slot opens.",
+            actor: "system",
+            decisionId: null,
+          });
+          continue;
+        }
         // BOS-1871: its landing is under way and waits only for GitHub CI on the merge copy (the check is over, so it holds no
         // slot). Said here, from the landing's own CI marker, before any reason a merge that hasn't started would have.
         const ci = ciWait.get(r.id);

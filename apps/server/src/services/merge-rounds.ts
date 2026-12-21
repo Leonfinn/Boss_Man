@@ -18,14 +18,15 @@ import { classifyGitPushError } from "./github-calls.js";
 import { parseGitPushRateLimitUntil } from "./github-rate-limit.js";
 import { mainGen, setTrainSpare, trainFor, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
-import { fixFirstReason } from "./fix-first.js";
+import { ciRedFix, fixFirstReason } from "./fix-first.js";
+import { mainCiFailures } from "./main-ci.js";
 import { mergeHolds } from "./review-holds.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import type { MergeAttempt } from "./merge-attempt.js";
 import { COVERED_WHY, type CiStepParts, type Early } from "./merge-ci-step.js";
-import type { CiOutcome, CiStop } from "./ci-publish.js";
+import { createCiStop, type CiOutcome, type CiStop } from "./ci-publish.js";
 import { GIT_RETRY_NOTE, isGitTransportFault } from "./git-transport-fault.js";
 import { gitRetryWait } from "./merge-land.js";
 
@@ -125,8 +126,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   const githubRepoName = parsedGithubRepo ? `${parsedGithubRepo.owner}/${parsedGithubRepo.repo}` : null;
   const recordMainPush = async <R extends MergeResult | PushResult>(run: () => Promise<R>): Promise<R> => {
     if (githubRepoName) await deps.githubRateLimit?.wait(githubRepoName);
+    const exec = () => (githubRepoName && deps.githubWrites ? deps.githubWrites.runPush({ repo: githubRepoName, token: "GIT_TOKEN", kind: "push" }, run) : run());
     try {
-      const res = await run();
+      const res = await exec();
       if (gitHost === "github" && (res.status === "merged" || res.status === "pushed")) {
         await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN", kind: "push", result: "ok" })).catch(() => undefined);
       }
@@ -294,7 +296,11 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
    */
   const fixesRedMain = async (): Promise<boolean> => {
     const [r] = await db.select({ fix: tickets.fixesMergeCheck, s: projects.mainState }).from(tickets).innerJoin(projects, eq(projects.id, tickets.projectId)).where(eq(tickets.id, ticketId));
-    return !!r?.fix && r.s === "red";
+    if (!r) return false;
+    if (r.s === "red") return r.fix;
+    // BOS-4326: main red on GitHub only (the gate's check of main passed): the ticket for main's failing GitHub CI, or a marked
+    // one, is its fix too. 16 Dec: BOS-4303 was restacked three times behind tickets failing on the test it fixed.
+    return !!ciRedFix({ id: ticketId, fixesMergeCheck: r.fix }, await mainCiFailures(db, t.projectId));
   };
   /** The ticket's fixesMergeCheck mark as it is now (false when it can't be read). */
   const markedFix = async (): Promise<boolean> => {
@@ -710,7 +716,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
      */
     type TrainCiEnd = { kind: "ok" } | { kind: "restack" } | { kind: "early"; early: Early } | { kind: "stopped" } | { kind: "error"; err: unknown };
     const trainCi = (prep: Prepared, ownStop: CiStop) => {
-      const ciStop: CiStop = { stopped: false };
+      const ciStop = createCiStop();
       const side: { end: TrainCiEnd | null } = { end: null };
       let finished = false;
       let coveredBy: { ticketId: string; commit: string } | null = null;
@@ -1148,7 +1154,16 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
               const stop = notMine() ? await goneOrCi() : null;
               if (stop) return stop;
             }
-            if (infra || !train.rerun(ticketId)) return settle(r);
+            if (infra) return settle(r);
+            // BOS-4356: the in-memory train.rerun flag is lost on a server restart. Read the failed merge jobs already recorded
+            // for this tree and command (non-infra): this failure makes two, so that tree already had its one automatic re-run
+            // (or was checked twice across a restart) and is never run again automatically.
+            const failedRows = await db
+              .select({ exitCode: checkJobs.exitCode, reason: checkJobs.reason, logTail: checkJobs.logTail })
+              .from(checkJobs)
+              .where(and(eq(checkJobs.projectId, t.projectId), eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), eq(checkJobs.tree, ref.prep.tree), eq(checkJobs.command, r.command), eq(checkJobs.state, "failed")));
+            const alreadyRunTwice = failedRows.filter((j) => !/timed out/i.test(j.reason ?? "") && checkNeverFinished({ timedOut: false, exitCode: j.exitCode, output: j.logTail ?? "" }) === null).length >= 2;
+            if (alreadyRunTwice || !train.rerun(ticketId)) return settle(r);
             const failedCheck = named(r.command);
             const failedJob = r.result.keptLog?.jobId;
             r = await round();
