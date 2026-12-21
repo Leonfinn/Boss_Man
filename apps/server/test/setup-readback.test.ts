@@ -17,7 +17,7 @@ const GIB = 1024 ** 3;
 const FACT = "runner memory cap removed";
 const FACTS = { values: {}, serverHost: null, hosts: [] };
 const STEPS = ["Open Settings → Server and runner → Limits and checks and note the memory line.",`[reread ${FACT}] Open Settings → Server and runner → Updates and press Build and update runners.`];
-const reading = (envMemoryCap: number | null | undefined) => ({ requested: 1, slots: 1, memoryBytes: 9 * GIB, reason: null, runners: [], ...(envMemoryCap === undefined ? {} : { envMemoryCap }) }) as LauncherChecks;
+const reading = (envMemoryCap: number | null | undefined) => ({ requested: 1, slots: 1, memoryBytes: 9 * GIB, reason: null, runners: [], budget: { hostBytes: 32 * GIB, needBytes: GIB, runnersBytes: GIB, scaled: false, over: false, ...(envMemoryCap === undefined ? {} : { envMemoryCap }) } }) as unknown as LauncherChecks;
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -123,7 +123,7 @@ describe("the read-back about 15 minutes after Done (criteria 1 and 2)", () => {
 
   it.each([
     ["the launcher does not answer", () => null],
-    ["an older launcher has no envMemoryCap field", () => reading(undefined)],
+    ["an older launcher has no budget.envMemoryCap field", () => reading(undefined)],
   ])("%s: nothing is assumed, it is tried again, and after the give-up time the ticket says it could not be read", async (_name, lc) => {
     ctx = await setup();
     const card = await ctx.answered(await ctx.raise());

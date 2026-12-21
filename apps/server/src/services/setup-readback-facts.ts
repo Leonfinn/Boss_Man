@@ -24,10 +24,12 @@ export const READBACK_FACTS: Record<string, { means: string; read: (src: Readbac
     read: async (src) => {
       const lc = await src.launcherChecks().catch(() => null);
       if (!lc) return { took: null, reading: "the runner launcher did not answer" };
-      // An older launcher has no such field; "not set" is never assumed from its absence.
-      if (lc.envMemoryCap === undefined) return { took: null, reading: "the runner launcher is too old to report this setting" };
-      if (lc.envMemoryCap === null) return { took: true, reading: "the runner launcher reports BOSSMAN_RUNNER_MEMORY as not set" };
-      return { took: false, reading: `the runner launcher still reports BOSSMAN_RUNNER_MEMORY as set, to ${gb(lc.envMemoryCap)}, so it is still reading the old .env line` };
+      // BOS-4429 put the field on the launcher's memory budget (GET /checks budget.envMemoryCap); this reads that one rather than
+      // adding a second. An older launcher has no budget or no such field; "not set" is never assumed from its absence.
+      const cap = lc.budget?.envMemoryCap;
+      if (cap === undefined) return { took: null, reading: "the runner launcher is too old to report this setting" };
+      if (cap === null) return { took: true, reading: "the runner launcher reports BOSSMAN_RUNNER_MEMORY as not set" };
+      return { took: false, reading: `the runner launcher still reports BOSSMAN_RUNNER_MEMORY as set, to ${gb(cap)}, so it is still reading the old .env line` };
     },
   },
 };

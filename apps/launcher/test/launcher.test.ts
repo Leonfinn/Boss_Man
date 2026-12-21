@@ -402,14 +402,6 @@ describe("the runner launcher (R55)", () => {
     expect(api.plannedChecks()).toMatchObject({ requested: 3, slots: 3 });
   });
 
-  describe("BOS-4235: GET /checks reports BOSSMAN_RUNNER_MEMORY as a field", () => {
-    const GIB = 1024 ** 3;
-    it("envMemoryCap is the .env cap in bytes when it is set, and null when it is not", async () => {
-      expect((await launcher({ ...config(), envMemoryCap: 9 * GIB }, fakeDocker().docker).checks()).envMemoryCap).toBe(9 * GIB);
-      expect((await launcher(config(), fakeDocker().docker).checks()).envMemoryCap).toBeNull();
-    });
-  });
-
   describe("BOS-1498: sizing from Agents at once", () => {
     const GIB = 1024 ** 3;
     it("a fresh install (no runners yet) follows the formula and keeps nothing", async () => {
