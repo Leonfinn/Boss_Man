@@ -66,6 +66,8 @@ export type LauncherBudget = {
   peerIdleBytes?: number;
   /** BOS-4106: companies whose runner got less than the least it should have (6 GB with an agent). Absent from an older launcher. */
   short?: string[];
+  /** BOS-4429: BOSSMAN_RUNNER_MEMORY in the host's .env (bytes), null when not set; absent from an older launcher that doesn't report it. */
+  envMemoryCap?: number | null;
   needBytes: number;
   runnersBytes: number;
   scaled: boolean;
