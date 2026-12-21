@@ -49,6 +49,8 @@ const WAKE_TABLE = {
   "line holder stuck": "waiting",
   // BOS-3569: main is red and Boss Man picked a ticket as its fix (its checks now go first); the CEO hears which and why, once per ticket.
   "fix first picked": "waiting",
+  // BOS-4234: a prioritised or fixesLive ticket's next check ended (pass, fail or stuck); the CEO hears at once. Never dropped.
+  "live check result": "waiting",
   // The start brake has no limit and the merge line has grown for an hour (R47): the CEO hears once per stretch. Never dropped.
   "merge start brake off": "waiting",
   // Nothing can start (BOS-1662): free slots and idle agents, but every open ticket waits on another. The CEO must hear it.
@@ -236,6 +238,7 @@ const CEO_TREATMENT = {
   "line holder sent back": "immediate",
   "line holder stuck": "immediate",
   "fix first picked": "immediate",
+  "live check result": "immediate",
   "merge start brake off": "immediate",
   "nothing startable": "immediate",
   "ticket moved off plan": "immediate",
