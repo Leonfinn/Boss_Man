@@ -45,7 +45,6 @@ async function setup() {
   return { ...built, db, close, req, company, ceo, project, emit, starts, mcp };
 }
 
-const flush = () => new Promise((r) => setTimeout(r, 100));
 const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).content[0]?.text ?? "");
 
 /** One tool call as each harness's ACP adapter reports it. The runner passes them through the same run.update shape. */
@@ -68,7 +67,6 @@ describe("a dead run's tool calls (BOS-4522)", () => {
       if (harness !== "codex") await c.emit({ type: "run.update", runId: first.runId, update: { kind: "tool_call_update", toolCallId: call.toolCallId, title: `${call.title} [${harness}]`, status: harness === "claude" ? "completed" : "failed", resultSummary: "SECRET-BODY-TEXT", at: new Date().toISOString() } });
     }
     await c.emit({ type: "run.ended", runId: first.runId, stopReason: null, error: "network lost" });
-    await flush();
 
     await c.scheduler.wake({ agentId: c.ceo.id, reason: "follow-up", ticketId: t.id });
     await c.scheduler.tick();
@@ -96,7 +94,6 @@ describe("a dead run's tool calls (BOS-4522)", () => {
     await c.emit({ type: "run.started", runId: first.runId, agentId: c.ceo.id, acpSessionId: "sess-1", model: "opus" });
     await c.emit({ type: "run.update", runId: first.runId, update: { kind: "tool_call", toolCallId: "a", title: "Read x", toolKind: "read", status: "completed" } });
     await c.emit({ type: "run.ended", runId: first.runId, stopReason: "end_turn", error: null });
-    await flush();
     await c.scheduler.wake({ agentId: c.ceo.id, reason: "follow-up", ticketId: t.id });
     await c.scheduler.tick();
     expect(c.starts().slice(1).every((s) => !s.prompt.includes("ended without finishing"))).toBe(true);
