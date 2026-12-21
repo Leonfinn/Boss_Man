@@ -116,6 +116,12 @@ async function launch(): Promise<any | null> {
   return null;
 }
 
+// BOS-4144 (design BOS-4131 4.2): the hold form now sits inside the "Hold settings" fold, closed by default. A real
+// owner opens that fold first, so the interaction under test starts the same way: click its summary, then reach the box.
+async function openHoldSettings(page: any): Promise<void> {
+  await page.locator("details.funding-roll-up > summary", { hasText: "Hold settings" }).click();
+}
+
 const shots = process.env.BOSSMAN_SCRATCH;
 const saveShot = async (name: string, page: any) => {
   if (!shots) return;
@@ -150,6 +156,7 @@ describe.skipIf(!built || !browser)("BOS-3679 hold % box can be typed on phones 
       try {
         const page = await ctx.newPage();
         await page.goto(`${base}/#/settings/c1/funding`, { waitUntil: "domcontentloaded" });
+        await openHoldSettings(page);
         const box = page.getByLabel("Hold routine work at this percentage");
         await box.waitFor({ timeout: 15_000 });
         await box.scrollIntoViewIfNeeded();
@@ -175,6 +182,7 @@ describe.skipIf(!built || !browser)("BOS-3679 hold % box can be typed on phones 
       try {
         const page = await ctx.newPage();
         await page.goto(`${base}/#/settings/c1/funding`, { waitUntil: "domcontentloaded" });
+        await openHoldSettings(page);
         const box = page.getByLabel("Hold routine work at this percentage");
         await box.waitFor({ timeout: 15_000 });
         await box.scrollIntoViewIfNeeded();
@@ -215,6 +223,7 @@ describe.skipIf(!built || !browser)("BOS-3679 hold % box can be typed on phones 
       try {
         const page = await ctx.newPage();
         await page.goto(`${base}/#/settings/c1/funding`, { waitUntil: "domcontentloaded" });
+        await openHoldSettings(page);
         const box = page.getByLabel("Hold routine work at this percentage");
         await box.waitFor({ timeout: 15_000 });
         await box.scrollIntoViewIfNeeded();
@@ -242,6 +251,7 @@ describe.skipIf(!built || !browser)("BOS-3679 hold % box can be typed on phones 
       try {
         const page = await ctx.newPage();
         await page.goto(`${base}/#/settings/c1/funding`, { waitUntil: "domcontentloaded" });
+        await openHoldSettings(page);
         const box = page.getByLabel("Hold routine work at this percentage");
         await box.waitFor({ timeout: 15_000 });
         await box.scrollIntoViewIfNeeded();
