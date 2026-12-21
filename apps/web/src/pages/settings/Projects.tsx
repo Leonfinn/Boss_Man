@@ -447,7 +447,9 @@ type CostMonth = { month: string; recordedMicros: number; correctedMicros: numbe
 type CostRepairReadout = {
   // Both are optional: a server answer without them (an older database still doing its one dry run) must still render.
   report?: { dryRun: boolean; months: CostMonth[]; runsChanged: number; rowsChanged: number };
-  audit?: { duplicateRowCount: number; orphanRowCount: number; mismatchedRowCount: number };
+  // BOS-4268: audit is null when the old cost-row checks have not been computed yet (they run at server start, off the
+  // request); the panel says so rather than scanning inside the request and timing out.
+  audit?: { duplicateRowCount: number; orphanRowCount: number; mismatchedRowCount: number } | null;
   figuresAt: string | null;
   held: { at: string | null; novMicros: number | null } | null;
 };
@@ -539,9 +541,13 @@ export function CostRepairPanel({ r, onRefresh }: { r: CostRepairReadout; onRefr
           Held back: November's token-priced total was {r.held.novMicros != null ? usd(r.held.novMicros) : "outside the expected range"}, so nothing was changed until it is settled.
         </p>
       )}
-      {r.audit && (
+      {r.audit ? (
         <p className="muted" style={{ fontSize: 13, margin: 0 }}>
           Old cost-row check: {r.audit.duplicateRowCount} run{r.audit.duplicateRowCount === 1 ? "" : "s"} with more than one cost row, {r.audit.orphanRowCount} cost row{r.audit.orphanRowCount === 1 ? "" : "s"} with no run, {r.audit.mismatchedRowCount} row{r.audit.mismatchedRowCount === 1 ? "" : "s"} whose company or funding source differs from its run's.
+        </p>
+      ) : (
+        <p className="muted" style={{ fontSize: 13, margin: 0 }}>
+          Old cost-row check: not ready yet. The server works it out shortly after it starts; it will show here then.
         </p>
       )}
     </>
@@ -572,6 +578,9 @@ function ProjectCard({ p, go, agents, onStar, starBusy, onChanged, stats }: { p:
             project. It used to draw on the first active project card only (BOS-3719), which hid it on the card the owner
             was actually looking at. */}
         {open && <CostRepairReadout p={p} />}
+        {/* BOS-4302: archiving used to be findable only at the bottom of the board's Config tab; the same section is
+            here, where the owner looks. The server still refuses while the project has open tasks, inline. */}
+        {open && <ArchiveProject p={p} onChanged={onChanged} />}
         <GithubWatch projectId={p.id} />
       </div>
     </div>
