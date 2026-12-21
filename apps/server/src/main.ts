@@ -17,6 +17,7 @@ import { backfillEventSubscriptions } from "./services/event-subscriptions.js";
 import { backfillReadoutExtras, runCostRepairOnce } from "./services/cost-repair.js";
 import { repriceRunsOnSourceChange, repriceUnpricedRunsOnce } from "./services/cost-check.js";
 import { repairRunSourcesOnce } from "./services/run-source-repair.js";
+import { repairOverwrittenPlansOnce } from "./services/plan-repair.js";
 import { recordTakeover, takeoverCause } from "./services/merge-line.js";
 import { installRejectionGuard } from "./process-guards.js";
 
@@ -242,6 +243,9 @@ leader.onPromote(async () => {
   // setting so it runs once; a failure leaves the guard unset for the next start. Never delays the loops. A run left
   // with no source that serves it raises one owner card, so it is not silent (BOS-3609 review).
   void repairRunSourcesOnce(db, (m) => app.log.info(m), (input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]).then(() => undefined)).catch((err) => app.log.warn({ err }, "run-source repair failed"));
+  // BOS-4425: once after this ships, put the planner's plan back on approved plan-first tickets whose stored plan an
+  // approver's note replaced. Guarded by a setting so it runs once; a failure leaves the guard unset for the next start.
+  void repairOverwrittenPlansOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "plan repair failed"));
   // BOS-3970: every start, cost any run still marked unpriced whose booked source now prices its model (a run BOS-3609/
   // BOS-3920 moved to the Ollama account), with no once-guard so moved rows keep being priced. Cheap: it reads only runs
   // still marked unpriced. Runs after the one-time source repair so a run it moves is costed on the same start.
