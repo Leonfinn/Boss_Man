@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { expandIncludes } from "../scripts/build.mjs";
+import { badAnglePlaceholders, placeholderIn } from "../scripts/commands.mjs";
 
 // BOS-2272: every command the website's install guide tells a new user to run must also be a command in the repo's
 // install docs on the same commit. A command changed in docs/ but not on the site fails here, naming the guide line,
@@ -36,16 +37,17 @@ const norm = (s: string, repo: RegExp) => s.trim().replace(repo, "REPO_URL").rep
 // Placeholders allowed in an install command: each is a value only the reader knows. The name is what decides, so
 // `<host-ip>`, `<your BOSSMAN_HOST_PORT, 3100 unless you changed it>` and `<your docker hub account>` all pass.
 // `<this machine>` is not a placeholder: it is a URL in prose, and no install command needs it.
+// BOS-4138: this guide convention is NOT the publish gate's rule. The gate (scripts/commands.mjs) refuses every `<...>`,
+// because a sanctioned name still breaks a copyable command: `<host-ip>` was in the 11 Dec one-command install.
 const PLACEHOLDERS: { pattern: RegExp; reason: string }[] = [
   { pattern: /^host-ip$/, reason: "the machine's address on the reader's own network" },
   { pattern: /^your\b/i, reason: "a value the reader picks (port, account) and the text explains" },
   { pattern: /^namespace$/, reason: "the reader's own Docker Hub namespace, only when they move the images there" },
   { pattern: /^repo-https-url$|^repo-ssh-url$/, reason: "the reader's own copy of the repo (private or mirrored)" },
 ];
-const PLACEHOLDER = /<([^<>]+)>/g;
 
 export function badPlaceholders(cmd: string): string[] {
-  return [...cmd.matchAll(PLACEHOLDER)].map((m) => m[1]).filter((name) => !PLACEHOLDERS.some((p) => p.pattern.test(name)));
+  return badAnglePlaceholders(cmd).filter((name) => !PLACEHOLDERS.some((p) => p.pattern.test(name)));
 }
 
 export function guideCommands(text: string): { line: number; cmd: string }[] {
@@ -174,6 +176,58 @@ describe("no known value is left as a placeholder, and no command is changed by 
     // Before BOS-2734 the guide's signature check read `<owner>/<repo>`, so the rule failed on it.
     const before = builtText("install-on-linux.md").replaceAll("Leonfinn/Boss_Man", "<owner>/<repo>");
     expect(badPlaceholders(before).length).toBeGreaterThan(0);
+  });
+
+  // BOS-4210: the publish gate's placeholder rule refuses both the 11 Dec `<host-ip>` and a `<your ...>` blank such as
+  // `<your pool>` in a copyable command (it refuses every `<...>`). The guide's own allowlist still lets a value the text
+  // explains, `<host-ip>` and `<your BOSSMAN_HOST_PORT, ...>`, pass the install-command convention.
+  it("publish gate: <your pool> and <host-ip> are both refused, and the guide allowlist still lets explained values pass", () => {
+    expect(placeholderIn("mkdir -p <your pool>/boss-man && cd <your pool>/boss-man")).toBe("<your pool>");
+    expect(placeholderIn("curl -fsSL https://x | bash -s -- --host <host-ip>")).toBe("<host-ip>");
+    expect(badPlaceholders("BOSSMAN_BIND=<host-ip>")).toEqual([]);
+    expect(badPlaceholders("curl -sS http://<host-ip>:<your BOSSMAN_HOST_PORT, 3100 unless you changed it>/api/health")).toEqual([]);
+  });
+
+  // BOS-4137: `--host <host-ip>` pasted as shown is a shell redirect ("syntax error near unexpected token newline"), and a release
+  // lookup cut off by `grep -m1` printed "curl: (23)". The one-command install line must paste as it stands.
+  const installLines = (text: string) => text.split("\n").filter((l) => l.includes("install-images.sh") && l.includes("| bash"));
+  // Any <...> on the line (after --host, after --dir, anywhere) pastes as a shell redirect; a variable the reader has not set pastes as nothing.
+  const pastesBroken = (l: string) => /<[^<>]*>/.test(l) || /--host\s+\$\{?[A-Za-z_]/.test(l);
+  for (const { file, text } of files) {
+    it(`${file}: the one-command install line has no <placeholder> and asks GitHub for one release`, () => {
+      const bad = installLines(text).flatMap((l) => [
+        ...(pastesBroken(l) ? [`${file}: the install command has a <placeholder> or a variable the reader has not set, so it breaks when pasted: ${l}`] : []),
+        ...(/releases\?per_page=1/.test(l) ? [] : [`${file}: the release lookup does not ask for one release (?per_page=1), so it reads the whole release list: ${l}`]),
+        // BOS-4137: grep -m1 quits on the first match and curl, still writing the 53 KB answer, prints "curl: (23)". Let grep read it all.
+        ...(/grep -m1/.test(l) ? [`${file}: the release lookup uses grep -m1, which cuts curl off and prints "curl: (23)": ${l}`] : []),
+      ]);
+      expect(bad, bad.join("\n")).toEqual([]);
+    });
+  }
+
+  it("install line rule: a pasted placeholder fails, the machine's own address passes", () => {
+    const lookup = 'curl -fsSL "https://x/$(curl -fsS "https://api.github.com/repos/o/r/releases?per_page=1" | grep tag | head -n 1)/install-images.sh" | bash -s --';
+    expect(pastesBroken(`${lookup} --host <host-ip>`)).toBe(true);
+    expect(pastesBroken(`${lookup} --dir /mnt/<your pool>/boss-man`)).toBe(true);
+    expect(pastesBroken(`${lookup} --host $MY_IP`)).toBe(true);
+    expect(pastesBroken(`${lookup} --host "$(hostname -I | cut -d ' ' -f 1)"`)).toBe(false);
+    expect(pastesBroken(`${lookup} --dir "$PWD/boss-man"`)).toBe(false);
+  });
+
+  // BOS-4137 (infra review): the TrueNAS guide's own "Run in the TrueNAS shell" blocks pasted `cd <your pool>` and
+  // `mkdir -p <your pool>/boss-man`, the same syntax error as `--host <host-ip>`. A cd or mkdir the reader pastes names a real folder.
+  const pathCommandsWithPlaceholder = (text: string) => commandLines(text).filter(({ cmd }) => /^(cd|mkdir)\b/.test(cmd) && /<[^<>]*>/.test(cmd));
+  for (const { file, text } of files) {
+    it(`${file}: no cd or mkdir command in a code block has a <placeholder>`, () => {
+      const bad = pathCommandsWithPlaceholder(text).map(({ line, cmd }) => `${file}:${line}: "${cmd}" breaks when pasted: say the pool's name in a sentence instead`);
+      expect(bad, bad.join("\n")).toEqual([]);
+    });
+  }
+
+  it("cd/mkdir rule: a placeholder fails, a real folder name passes", () => {
+    expect(pathCommandsWithPlaceholder("```\ncd <your pool>\n```\n").length).toBe(1);
+    expect(pathCommandsWithPlaceholder("```\nmkdir -p <your pool>/boss-man && cd <your pool>/boss-man\n```\n").length).toBe(1);
+    expect(pathCommandsWithPlaceholder("```\nmkdir -p boss-man && cd boss-man\n```\n")).toEqual([]);
   });
 
   it("repeat rule: 'repeat with' after a Run block fails, a plain sentence passes", () => {

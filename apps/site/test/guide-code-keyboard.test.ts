@@ -1,10 +1,10 @@
 import { createReadStream, existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, expect } from "vitest";
 import { build } from "../scripts/build.mjs";
+import { describeInBrowsers } from "./site-browser.js";
 
 // BOS-3782: on a phone-width screen the install guide's code blocks scroll sideways. This opens the built guide in a
 // real browser at 390 px and checks that a keyboard reaches every code block, and that each is a named region (the
@@ -12,48 +12,9 @@ import { build } from "../scripts/build.mjs";
 // buttons on any page share an accessible name. The static rules in check.mjs cover the same markup without a browser;
 // this test is the rendering proof. Contrast, focus rings and keyboard order need a person or an axe run and are not
 // checked here (see the BOS-3780 page).
-const strict = Boolean(process.env.BOSSMAN_MERGE_CHECK || process.env.BOSSMAN_REQUIRE_BROWSER || process.env.CI);
-
-type Page = {
-  goto: (url: string, opts?: { waitUntil?: "load" }) => Promise<unknown>;
-  evaluate: <T>(fn: () => T) => Promise<T>;
-  close: () => Promise<void>;
-};
-type Browser = {
-  newPage: (opts?: { viewport?: { width: number; height: number } }) => Promise<Page>;
-  close: () => Promise<void>;
-};
-
-const LAUNCH_ARGS = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-crash-reporter", `--crash-dumps-dir=${tmpdir()}`, "--disable-gpu"];
-
-let reason = "";
-async function launch(): Promise<Browser | null> {
-  let chromium: { launch: (opts?: { executablePath?: string; args?: string[] }) => Promise<Browser> };
-  try {
-    chromium = createRequire(import.meta.url)("playwright").chromium;
-  } catch {
-    try {
-      chromium = createRequire(path.join(process.cwd(), "package.json"))("playwright").chromium;
-    } catch {
-      reason = "the playwright module is not installed";
-      return null;
-    }
-  }
-  for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
-    try {
-      return await chromium.launch(executablePath ? { executablePath, args: LAUNCH_ARGS } : { args: LAUNCH_ARGS });
-    } catch (error) {
-      reason = `no Chromium could be started (${error instanceof Error ? error.message.split("\n")[0] : String(error)})`;
-    }
-  }
-  return null;
-}
-
-const browser = await launch();
-afterAll(async () => {
-  await browser?.close();
-});
-const needsBrowser = strict ? it : it.skipIf(!browser);
+// Every case runs in Chromium and in WebKit through the shared harness (BOS-4146), so a code block Safari's engine draws
+// badly fails here too. What it checks is drawn: a block has a real box on screen and its focus ring is drawn, not just
+// that it carries tabindex/role.
 
 let tmp = "";
 let out = "";
@@ -86,15 +47,11 @@ afterAll(() => {
   if (tmp) rmSync(tmp, { recursive: true, force: true });
 });
 
-describe("Guide code blocks and Copy buttons work by keyboard and name (BOS-3782)", () => {
-  needsBrowser("has a browser to open the guide", () => {
-    expect(browser, `rendering needs a browser: ${reason}`).not.toBeNull();
-  });
-
-  needsBrowser(
-    "390px: every code block on install-on-linux is a focusable, named region",
-    async () => {
-      const page = await browser!.newPage({ viewport: { width: 390, height: 844 } });
+describeInBrowsers("Guide code blocks and Copy buttons work by keyboard and name (BOS-3782)", (browserTest) => {
+  browserTest(
+    "390px: every code block on install-on-linux is a focusable, named region that is drawn on screen",
+    async (browser) => {
+      const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
       try {
         await page.goto(`${base}/guides/install-on-linux.html`, { waitUntil: "load" });
         const result = await page.evaluate(() => {
@@ -104,10 +61,18 @@ describe("Guide code blocks and Copy buttons work by keyboard and name (BOS-3782
             pre.focus();
             return document.activeElement === pre;
           });
+          // What is actually drawn: a block with no box (or hidden) is not a control a keyboard user can see, however
+          // its attributes read.
+          const drawn = pres.map((pre) => {
+            const box = pre.getBoundingClientRect();
+            const cs = getComputedStyle(pre);
+            return box.width > 0 && box.height > 0 && cs.visibility !== "hidden" && cs.display !== "none";
+          });
           return {
             blocks,
             pres: pres.map((pre) => ({ label: pre.getAttribute("aria-label"), tab: pre.getAttribute("tabindex"), role: pre.getAttribute("role") })),
             focusable,
+            drawn,
           };
         });
         expect(result.pres.length).toBe(result.blocks);
@@ -117,6 +82,7 @@ describe("Guide code blocks and Copy buttons work by keyboard and name (BOS-3782
           expect(pre.role).toBe("region");
           expect(pre.label).toBeTruthy();
         }
+        expect(result.drawn, "every code block draws a box").toEqual(result.drawn.map(() => true));
         expect(result.focusable.every(Boolean)).toBe(true);
       } finally {
         await page.close();
@@ -125,11 +91,11 @@ describe("Guide code blocks and Copy buttons work by keyboard and name (BOS-3782
     120_000,
   );
 
-  needsBrowser(
+  browserTest(
     "no two Copy buttons on one page share a name, and each says which block it copies",
-    async () => {
+    async (browser) => {
       const pages = (readdirSync(out, { recursive: true }) as string[]).map(String).filter((f) => f.endsWith(".html")).sort();
-      const page = await browser!.newPage({ viewport: { width: 390, height: 844 } });
+      const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
       try {
         for (const file of pages) {
           await page.goto(`${base}/${file.split(path.sep).join("/")}`, { waitUntil: "load" });
