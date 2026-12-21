@@ -288,7 +288,7 @@ export async function refreshBriefs(
       if (last && now().getTime() - new Date(String(last.value)).getTime() < REFRESH_EVERY_MS) continue;
       const token = await deps.gitToken(p.companyId);
       if (!token) throw new Error("the company has no GIT_TOKEN");
-      const head = await deps.gitHosts.branchHead({ kind: p.gitHost, apiBase: p.gitApiBase, owner: a.owner, repo: a.repo }, token, p.defaultBranch);
+      const head = await deps.gitHosts.branchHead({ kind: p.gitHost, apiBase: p.gitApiBase, owner: a.owner, repo: a.repo, companyId: p.companyId, projectId: p.id, tokenName: "GIT_TOKEN" }, token, p.defaultBranch);
       if (head.toLowerCase().startsWith(brief.commit.toLowerCase())) continue;
       const assignee = await briefAssignee(db, p.companyId);
       if (!assignee) throw new Error("the company has no wiki maintainer or CEO");
