@@ -121,6 +121,7 @@ import type { TraceUpdate } from "./services/chat-trace.js";
 import { paService } from "./services/pa.js";
 import { dashboardService } from "./services/dashboard.js";
 import { mergeQueueService, runningCheckJobs, endedMergePlaces } from "./services/merge-queue.js";
+import { seatWaitReasonFor } from "./services/seat-wait-reason.js";
 import { setStartHoldCounts } from "./services/agent-wip.js";
 import { mergeJamService } from "./services/merge-jam.js";
 import { checkHoldService } from "./services/check-hold.js";
@@ -1590,6 +1591,11 @@ export async function buildApp(opts: AppOptions) {
       const out = new Map<string, number>();
       for (const p of await db.select({ id: projects.id }).from(projects).where(eq(projects.companyId, companyId))) (trainFacts(p.id)?.waiting ?? []).forEach((id, i) => out.set(id, i + 1));
       return out;
+    },
+    // BOS-4217: why a ticket waits for a place: its newest merge-line seat hold, or worked out now when it has none yet.
+    seatWaitReason: async (ticketId) => {
+      const a = await seatWaitReasonFor(db, ticketId).catch(() => null);
+      return a ? { reason: a.why, detail: a.detail } : null;
     },
     // BOS-1486: the live reasons a merge waits, so the screen never says "waiting for a slot" for another cause.
     runnerConnected: async (companyId) => {

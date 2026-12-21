@@ -1,0 +1,20 @@
+{
+  "/api/companies": [
+    { "id": "c1", "name": "Boss Man Co", "mission": null, "paused": false, "ticketPrefix": "BOS", "standingRules": "", "agents": [
+      { "id": "a1", "name": "Radagast", "role": "ceo", "status": "idle", "agentKind": "ceo", "companyId": "c1", "model": null, "fundingSourceId": null, "paused": false, "starred": false, "duty": null }
+    ] }
+  ],
+  "/api/companies/c1/merge-queue": {
+    "companyId": "c1", "slots": 3, "serverHost": "example-host",
+    "running": [],
+    "waitingCount": 2, "lineCount": 2,
+    "waiting": [
+      { "ticketId": "t1", "ref": "BOS-7401", "title": "A long ticket title that could easily wrap on a phone", "minutes": 20, "state": "waiting_for_seat", "label": "waiting for a place in the merge line (2 ahead)", "stuck": false, "next": "It gets a place as soon as one frees; its check then starts by itself.", "actor": "system", "decisionId": null, "risk": "low", "urgent": false, "failedCheck": false,
+        "statusLine": { "step": "waiting for a place in the merge line (2 ahead)", "since": "2026-12-13T11:05:00.000Z", "next": "It gets a place as soon as one frees; its check then starts by itself.", "blocker": "Every place in the merge line is taken.", "message": "waiting for a place in the merge line: the server restarted during its merge, and only a few restarted merges go at once after an update" } },
+      { "ticketId": "t2", "ref": "BOS-7402", "title": "Another waiting merge", "minutes": 8, "state": "waiting_for_seat", "label": "waiting for a place in the merge line (next up)", "stuck": false, "next": "It gets a place as soon as one frees; its check then starts by itself.", "actor": "system", "decisionId": null, "risk": "low", "urgent": false, "failedCheck": false,
+        "statusLine": { "step": "waiting for a place in the merge line (next up)", "since": "2026-12-13T11:17:00.000Z", "next": "It gets a place as soon as one frees; its check then starts by itself.", "blocker": "Every place in the merge line is taken.", "message": "waiting for a place in the merge line: a server or runner update is holding new checks, so the line is not starting new merges" } }
+    ],
+    "recent": []
+  },
+  "/api/companies/c1/check-queue": { "slots": 3, "running": 0, "rows": [] }
+}

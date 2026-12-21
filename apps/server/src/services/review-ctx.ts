@@ -29,7 +29,7 @@ import { checkQueue } from "./check-queue.js";
 import { scanListReader, type ScanListWarning } from "./scan-list.js";
 import { record } from "./activity.js";
 import { wakeWatchers, type WatchNotify } from "./watch-triggers.js";
-import { leftLineSince, lineEvent, type HoldReason } from "./merge-line.js";
+import { clearRestarted, leftLineSince, lineEvent, type HoldReason } from "./merge-line.js";
 import { priorityGroup } from "./priority-group.js";
 import { CHECK_WAIT_LABEL, GITHUB_WAIT_LABEL, createHold, ensureFaultHold, ensureSystemHold, mergeHolds, mergeWaits, openHold } from "./review-holds.js";
 import { releaseWindowHold } from "./release-window.js";
@@ -414,6 +414,8 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     // The merge has landed, so a failure here must not undo it: the criterion then stays on the ticket as before.
     if (carry) await openLongWatchChecks(db, deps.work, t.id, { byAgentId: null }).catch(() => undefined);
     await lineEvent(db, t, { event: "merged", commit });
+    // BOS-4217: it landed, so it is not an interrupted merge waiting for a place any more.
+    await clearRestarted(db, t.id).catch(() => undefined);
     if (commit) await tellCeoLiveFix(t, commit).catch(() => undefined);
     if (commit) await pagePriorityMerge(t).catch(() => undefined);
     const left = afterMergeLeft(t);
