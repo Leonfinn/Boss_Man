@@ -7,7 +7,7 @@ import { mergeContext } from "./decision-context.js";
 import { RISK_TIERS, riskOf, ruleFor, type RiskTier } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, projects, reviewHolds, reviewRequests, ticketDependencies, ticketReviews, tickets } from "../db/schema.js";
-import { APPROVE_MERGE, SIGNOFF_SEND_BACK, signoffWords, supersedeSignoffs } from "./decisions.js";
+import { APPROVE_MERGE, APPROVE_WORK, SIGNOFF_SEND_BACK, signoffWords, supersedeSignoffs } from "./decisions.js";
 import { evaluate, latestRows } from "./review-kinds.js";
 import { effectivePolicy } from "./review-policy.js";
 import { addTicketDependency } from "./ticket-links.js";
@@ -51,7 +51,7 @@ export async function openSignoffCard(db: Db, ticketId: string): Promise<string 
 
 /**
  * The owner's last commit sign-off on this ticket, and whether it covers `head` (DR-013). It is reused only when the
- * newest answered sign-off card is an "Approve and merge" for the same commit, nobody sent the ticket back since (the
+ * newest answered sign-off card is an "Approve and merge" (or "Approve" with no code repo) for the same commit, nobody sent the ticket back since (the
  * card's "Send it back" makes a newer answered card; the review page and reviewers leave a changes-requested
  * ticket_reviews row), and the risk is no higher than what the owner saw. `earlier` names the last signed-off commit.
  */
@@ -61,7 +61,7 @@ export async function priorSignoff(db: Db, t: { id: string; risk: RiskTier | nul
     .from(decisions)
     .where(and(eq(decisions.status, "answered"), sql`${decisions.context}->>'type' = 'risk_review'`, sql`${decisions.context}->>'ticketId' = ${t.id}`))
     .orderBy(desc(decisions.answeredAt));
-  const signed = cards.find((c) => c.answer === APPROVE_MERGE && (c.context as { signedOff?: SignedOff }).signedOff);
+  const signed = cards.find((c) => (c.answer === APPROVE_MERGE || c.answer === APPROVE_WORK) && (c.context as { signedOff?: SignedOff }).signedOff);
   const earlier = signed ? (signed.context as { signedOff: SignedOff }).signedOff : null;
   // `current`: the newest sign-off still stands (not sent back, risk not raised), whatever commit it covers.
   let current: SignedOff | null = null;
@@ -112,7 +112,7 @@ export async function derivedSignoff(db: Db, t: Ticket, head?: string | null): P
   const [legacy] = await db
     .select({ at: decisions.answeredAt })
     .from(decisions)
-    .where(and(eq(decisions.status, "answered"), eq(decisions.answer, APPROVE_MERGE), sql`${decisions.context}->>'type' = 'risk_review'`, sql`${decisions.context}->>'ticketId' = ${t.id}`, sql`${decisions.context}->>'head' is null`, gte(decisions.answeredAt, since)))
+    .where(and(eq(decisions.status, "answered"), inArray(decisions.answer, [APPROVE_MERGE, APPROVE_WORK]), sql`${decisions.context}->>'type' = 'risk_review'`, sql`${decisions.context}->>'ticketId' = ${t.id}`, sql`${decisions.context}->>'head' is null`, gte(decisions.answeredAt, since)))
     .orderBy(desc(decisions.answeredAt))
     .limit(1);
   if (legacy?.at) return { state: "signed_off", at: legacy.at, head: null };
