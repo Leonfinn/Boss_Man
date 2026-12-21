@@ -276,12 +276,13 @@ describe("BOS-3327: a held branch whose update number clashed is renumbered on r
     const { a, b } = await held();
     // No renumber on record: today's wording.
     const plain = await unblockedNote(ctx.db, b.id);
-    expect(plain).toContain("Merge main if it clashes");
+    expect(plain).toContain("Merge main only if it clashes");
+    expect(plain).toContain("keep the head as it is");
     // A renumber written by the release makes the note name the move instead.
     await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b.id, kind: "migration_renamed", summary: "x", detail: { renamed: [{ from: "0220_cost", to: "0222_cost" }] } });
     const note = await unblockedNote(ctx.db, b.id);
     expect(note).toContain("0220 to 0222");
-    expect(note).not.toContain("Merge main if it clashes");
+    expect(note).not.toContain("Merge main only if it clashes");
   });
 
   it("the wake reads the marker the release left, even once the renumber row is old; it consumes the marker once", async () => {

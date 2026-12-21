@@ -95,7 +95,7 @@ describe("held before review behind approved work (BOS-2968)", () => {
     expect((await row(b.id)).systemState).toBe("ready");
     const woke = await unblockedWakes(ctx.dev.id, b.id);
     expect(woke).toHaveLength(1);
-    expect(woke[0]!.note).toContain(`${ref(a.number)} is on main. Merge main if it clashes, then move this ticket to review: its reviews open on that head.`);
+    expect(woke[0]!.note).toContain(`${ref(a.number)} is on main. Merge main only if it clashes; if it doesn't, keep the head as it is (an unneeded merge is a new head and costs a new quick check). Then move this ticket to review: its reviews open on that head.`);
 
     // B goes to review on its new head: A is merged, so nothing holds it and the round opens.
     await ctx.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, b.id));
