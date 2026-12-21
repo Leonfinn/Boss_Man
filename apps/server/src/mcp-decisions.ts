@@ -197,6 +197,7 @@ export function registerDecisionTools(
                     lastFailure?: { note: string };
                     lint?: CardLint;
                     conflictsBecause?: string;
+                    hostConfirm?: { host?: string };
                   };
                   const tickets = [...new Set([...(r.about ?? []).map((a) => (a.ref ? `${a.ref} "${a.title}"` : a.title)), ...(r.blocks ?? []).map((b) => b.ref ?? "")].filter((x): x is string => !!x))];
                   const advice = adviceOf(r.context);
@@ -226,6 +227,7 @@ export function registerDecisionTools(
                     ...(ctx.lint?.warn.length ? [`Boss Man flagged its steps: ${untrusted("decision card lint", lintLines(ctx.lint.warn))}`] : []),
                     ...(ctx.lint?.override ? [`Lint overridden by the CEO: ${untrusted("decision card lint", `${ctx.lint.override.reason}\n${lintLines(ctx.lint.override.findings)}`)}`] : []),
                     ...(advice?.state === "asking" ? [`ASKED FOR YOUR ADVICE${advice.note ? `: ${advice.note}` : ""} — use action advise.`] : []),
+                    ...(ctx.hostConfirm?.host ? [`NEW HOST to confirm: "${ctx.hostConfirm.host}" — check it is the owner's machine, then reissue it with newHost (action advise, outcome reissue, newHost) or withdraw it.`] : []),
                   ].join("\n");
                 })))
                 .join("\n\n"),

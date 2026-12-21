@@ -1378,9 +1378,14 @@ function lintHost(blockPieces: Array<Extract<StepPiece, { type: "command" }>>, s
    * new host match case-insensitively. */
   const named = blockPieces.find((p) => p.where !== undefined && !hosts.some((h) => h.name === p.where!.host) && !(ownName !== null && p.where.host.toLowerCase() === ownName.toLowerCase()) && !isSetUp(p.where.host))?.where?.host;
   if (named !== undefined) {
-    if (ownName) return { refuse: [{ step, rule: "R6", problem: `runs on "${named}", but Boss Man runs on "${ownName}" (what the host deployer reports). Use host="${ownName}" in the block` }], warn };
+    if (ownName) {
+      // BOS-4483: don't point a new machine at the server's own host. Say how to mark it as a new host instead.
+      const newHostHint = setUpName ? "" : ` If this is a new machine, pass newHost; the card goes to the CEO to confirm.`;
+      return { refuse: [{ step, rule: "R6", problem: `runs on "${named}", but Boss Man runs on "${ownName}"${setUpName ? "" : ` and has no record of "${named}"`}.${newHostHint} For the server itself, use host="${ownName}" in the block` }], warn };
+    }
     // No report yet (no deployer, or it hasn't ticked): the name can't be confirmed, so the card says so instead.
-    return { refuse, warn: [...warn, { step, rule: "warn" as const, problem: `runs on "${named}", but Boss Man has no host report yet, so it can't confirm that is the server it runs on. Check it is, then go on` }] };
+    const newHostHint = setUpName ? "" : ` If this is a new machine, pass newHost; the card goes to the CEO to confirm.`;
+    return { refuse, warn: [...warn, { step, rule: "warn" as const, problem: `runs on "${named}", but Boss Man has no host report yet, so it can't confirm that is the server it runs on. Check it is, then go on.${newHostHint}` }] };
   }
   // A block on the host this card is setting up (DR-046): said plainly on the card, and the first step must only
   // look, because R6 has no record to check what the owner's login can read there.

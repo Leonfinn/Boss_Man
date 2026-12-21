@@ -3,11 +3,12 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
-import { openPglite } from "../src/db/client.js";
-import { decisions, runs } from "../src/db/schema.js";
+import { openPglite, type Db } from "../src/db/client.js";
+import { decisions, runs, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { checkAsk } from "../src/services/decisions.js";
 import { lintOwnerSteps, sh, step, type CardLint, type SelfDeployFacts } from "../src/services/steps.js";
@@ -309,13 +310,23 @@ describe("R6: the server's name comes from the host report, never a remembered o
     const steps = [step("Look at the new machine: this prints nothing.", sh("df -h", { host: "Proxmox01", as: "root" }))];
     const r = checkAsk({ triedFirst: TRIED, ...OPEN,steps, hosts: HOSTS, serverHost: "Docker01", newHost: "Proxmox01", byCeo: true });
     expect(r.error).toBeNull();
+    expect(r.newHostUnconfirmed).toBeUndefined();
     expect(r.lint?.warn.some((w) => /isn't known to Boss Man yet/.test(w.problem))).toBe(true);
   });
 
-  it("refuses newHost from anyone but the CEO (DR-046)", () => {
+  it("accepts a non-CEO's newHost as unconfirmed for the CEO to confirm and reissue (BOS-4483)", () => {
     const steps = [step("Look at the new machine: this prints nothing.", sh("df -h", { host: "Proxmox01", as: "root" }))];
     const r = checkAsk({ triedFirst: TRIED, ...OPEN,steps, hosts: HOSTS, serverHost: "Docker01", newHost: "Proxmox01", byCeo: false });
-    expect(r.error).toMatch(/Only the CEO can pass newHost/);
+    expect(r.error).toBeNull();
+    expect(r.newHostUnconfirmed).toBe("Proxmox01");
+    expect(r.lint?.warn.some((w) => /isn't known to Boss Man yet/.test(w.problem))).toBe(true);
+  });
+
+  it("R6 tells an agent naming an unrecorded host to pass newHost rather than point it at the server (BOS-4483)", () => {
+    const f = lintOwnerSteps([step("Look at the new machine: this prints nothing.", sh("df -h", { host: "spare-box", as: "root" }))], { hosts: HOSTS, serverHost: "Docker01" }).refuse.filter((x) => x.rule === "R6");
+    expect(f).toHaveLength(1);
+    expect(f[0]!.problem).toMatch(/runs on "spare-box", but Boss Man runs on "Docker01"/);
+    expect(f[0]!.problem).toMatch(/If this is a new machine, pass newHost; the card goes to the CEO to confirm/);
   });
 
   it("refuses a name other than newHost on a new-host card (DR-046)", () => {
@@ -570,8 +581,9 @@ afterEach(async () => {
   ctx = undefined;
 });
 
-async function setup() {
-  const { db, close } = await openPglite();
+async function setup(dbWrap?: (db: Db) => Db) {
+  const { db: rawDb, close } = await openPglite();
+  const db = dbWrap ? dbWrap(rawDb) : rawDb;
   // What the host recorded about itself (BOS-427): host nas01, with a root-only backups folder.
   const dir = await mkdtemp(path.join(tmpdir(), "bm-lint-"));
   await mkdir(path.join(dir, "outbox"), { recursive: true });
@@ -581,21 +593,21 @@ async function setup() {
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
-  const req = (method: "POST", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json() as { id: string };
   const clients: Client[] = [];
   const mcp = async (agentId: string) => {
     const runId = randomUUID();
     // A token works only while its own run is live (BOS-513): give it a live run row.
-    await db.insert(runs).values({ id: runId, companyId: company.id, agentId });
-    const token = await issueRunToken(db, { companyId: company.id, agentId, runId });
+    await rawDb.insert(runs).values({ id: runId, companyId: company.id, agentId });
+    const token = await issueRunToken(rawDb, { companyId: company.id, agentId, runId });
     const c = new Client({ name: "t", version: "0" });
     await c.connect(new StreamableHTTPClientTransport(new URL(`http://${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
     clients.push(c);
     return c;
   };
-  return { ...built, db, close, dir, company, ceo, worker, mcp, clients };
+  return { ...built, db: rawDb, close, dir, company, ceo, worker, mcp, clients, req };
 }
 
 const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).content[0]?.text ?? "");
@@ -694,5 +706,95 @@ describe("raise_decision checks the owner's steps", () => {
       arguments: { ...missingCard, lintOverride: [{ steps: [2], rules: ["R21"], reason: "Step 2 continues on the Board opened in step 1." }] },
     });
     expect(isError(matched)).toBe(false);
+  });
+
+  it("BOS-4483: a non-CEO card naming a new host is kept for the CEO, off the owner's queue, and the CEO reissues it with newHost", async () => {
+    const c = (ctx = await setup());
+    const project = (await c.req("POST", `/api/companies/${c.company.id}/projects`, { name: "Spare box" })).json() as { id: string };
+    const ticket = (await c.req("POST", `/api/projects/${project.id}/tickets`, { title: "Set up the spare box" })).json() as { id: string };
+    const steps = [step("Look at the new machine: this prints nothing.", sh("df -h", { host: "spare-box", as: "root" }))];
+    const w = await c.mcp(c.worker.id);
+    const raised = await w.callTool({
+      name: "raise_decision",
+      arguments: card(steps, { newHost: "spare-box", blocksTicketId: ticket.id, question: "Set up the spare box?" }),
+    });
+    expect(isError(raised)).toBe(false);
+    expect(textOf(raised)).toMatch(/sent to the CEO to confirm the new host "spare-box"/);
+    const rows = await c.db.select().from(decisions);
+    expect(rows).toHaveLength(1);
+    const d = rows[0]!;
+    expect(d).toMatchObject({ status: "open", tier: "ceo" });
+    expect(d.question).toMatch(/^Engineer asks to set up a host Boss Man has no record for: spare-box\. Check it is the owner's machine, then reissue it to the owner\./);
+    const ctx0 = d.context as { hostConfirm?: { host: string }; ladder?: { rung?: string; topRung?: string } };
+    expect(ctx0.hostConfirm).toEqual({ host: "spare-box" });
+    expect(ctx0.ladder).toMatchObject({ rung: "ceo", topRung: "ceo" });
+    // Only the CEO sees it; the owner's view and queue do not list it, and its time running out never hands it over.
+    const ceo = await c.mcp(c.ceo.id);
+    expect(textOf(await ceo.callTool({ name: "decisions", arguments: { action: "list" } }))).toContain(d.id);
+    expect(textOf(await ceo.callTool({ name: "decisions", arguments: { action: "list", view: "owner" } }))).not.toContain(d.id);
+    expect(((await c.req("GET", "/api/decisions")).json() as Array<{ id: string }>).map((x) => x.id)).not.toContain(d.id);
+    expect((await c.alerts.sweep()).moved).toBe(0);
+    // The CEO confirms the host by reissuing it with newHost; the new card reaches the owner's queue.
+    const reissued = await ceo.callTool({
+      name: "decisions",
+      arguments: {
+        action: "advise",
+        id: d.id,
+        outcome: "reissue",
+        newHost: "spare-box",
+        question: "Set up the spare box?",
+        options: ["Done", "It failed"],
+        recommended: "Done",
+        triedFirst: TRIED,
+        openingWhy: "The spare box is set up once these steps are done.",
+        minutes: 10,
+        ownerMustDo: true,
+        steps,
+      },
+    });
+    expect(isError(reissued)).toBe(false);
+    expect(textOf(reissued)).toMatch(/Reissued as decision/);
+    const after = await c.db.select().from(decisions);
+    expect(after.find((x) => x.id === d.id)!.status).toBe("withdrawn");
+    const fresh = after.find((x) => x.id !== d.id)!;
+    expect(fresh).toMatchObject({ status: "open", tier: "owner" });
+    const ownerIds = ((await c.req("GET", "/api/decisions")).json() as Array<{ id: string }>).map((x) => x.id);
+    expect(ownerIds).toContain(fresh.id);
+    expect(ownerIds).not.toContain(d.id);
+  });
+
+  it("BOS-4483: even a dropped CEO wake keeps an unconfirmed new-host card off the owner's queue", async () => {
+    const dropping = (raw: Db) =>
+      new Proxy(raw, {
+        get(t, p) {
+          const v = (t as unknown as Record<PropertyKey, unknown>)[p];
+          if (p !== "insert") return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(t) : v;
+          return (table: unknown) => {
+            const b = (v as (x: unknown) => { values: (x: unknown) => unknown }).call(t, table);
+            if (table !== wakes) return b;
+            return new Proxy(b, {
+              get(bt, bp) {
+                const bv = (bt as unknown as Record<PropertyKey, unknown>)[bp];
+                if (bp !== "values") return typeof bv === "function" ? (bv as (...a: unknown[]) => unknown).bind(bt) : bv;
+                return (vals: unknown) => {
+                  const row = vals as { reason?: string; status?: string };
+                  return (bt as unknown as { values: (x: unknown) => unknown }).values(row.reason === "decision" || row.reason === "ceo reply" ? { ...row, status: "dropped", statusReason: "refused by the scheduler" } : vals);
+                };
+              },
+            });
+          };
+        },
+      });
+    const c = (ctx = await setup(dropping));
+    const steps = [step("Look at the new machine: this prints nothing.", sh("df -h", { host: "spare-box", as: "root" }))];
+    const w = await c.mcp(c.worker.id);
+    const raised = await w.callTool({ name: "raise_decision", arguments: card(steps, { newHost: "spare-box", question: "Set up the spare box?" }) });
+    expect(isError(raised)).toBe(false);
+    const d = (await c.db.select().from(decisions))[0]!;
+    expect(d).toMatchObject({ status: "open", tier: "ceo" });
+    const ladder = (d.context as { ladder?: { rung?: string; topRung?: string; parked?: string } }).ladder;
+    expect(ladder).toMatchObject({ rung: "ceo", topRung: "ceo", parked: expect.stringContaining("wake was dropped") });
+    expect(((await c.req("GET", "/api/decisions")).json() as Array<{ id: string }>).map((x) => x.id)).not.toContain(d.id);
+    expect((await c.db.select().from(wakes).where(eq(wakes.reason, "ceo reply")))[0]).toMatchObject({ status: "dropped" });
   });
 });
