@@ -4,7 +4,7 @@ import { loadConfig, UpdaterError } from "./config.js";
 import { dockerClient, socketTransport } from "./docker.js";
 import { converge, firstStart, installPinned, reconcile, relinkServer } from "./firststart.js";
 import { recover, runMove, type MoveDeps } from "./move.js";
-import { callHandover, ensureSelfNetwork, newGate, OLD_SUFFIX } from "./selfupdate.js";
+import { callHandover, healSelfNetwork, newGate, OLD_SUFFIX } from "./selfupdate.js";
 import { createServer } from "./server.js";
 import { dropToUnprivileged, readKey } from "./startup.js";
 import { stateStore } from "./state.js";
@@ -79,8 +79,9 @@ async function main() {
         if (atStart) {
           for (const n of await firstStart(deps)) log(n);
           firstStartDone = true;
-        } else if ((await ensureSelfNetwork(deps)) === "reattached") {
-          log(`re-attached ${sw.selfName} to ${sw.selfNetwork}`);
+          if (takingOver) await healSelfNetwork(deps, { waitForOld: true });
+        } else {
+          await healSelfNetwork(deps);
         }
         for (const n of await reconcile(deps)) log(n);
         await converge(deps);

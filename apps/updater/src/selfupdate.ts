@@ -10,6 +10,7 @@ import type { MoveDeps } from "./move.js";
 import { imageRef } from "./pull.js";
 import type { Release } from "./schema.js";
 import { updaterSpec, type SwapReady } from "./spec.js";
+import type { Report } from "./state.js";
 import { realClock, type SwapDeps } from "./swap.js";
 
 export const NEXT_SUFFIX = "-next";
@@ -17,6 +18,22 @@ export const OLD_SUFFIX = "-old";
 
 const NETWORK_ATTACH_ATTEMPTS = 3;
 const NETWORK_ATTACH_RETRY_MS = 500;
+const OLD_EXIT_WAIT_MS = 5_000;
+const OLD_EXIT_POLL_MS = 250;
+
+const SELF_NETWORK_PROBLEM_SNIPPET = "Its network name didn't attach straight away; it reconnects by itself within 5 minutes.";
+
+export function selfNetworkProblemText(version: string): string {
+  return `The updater updated to ${version}. ${SELF_NETWORK_PROBLEM_SNIPPET} No action is needed.`;
+}
+
+function isSelfNetworkProblem(report: Report | null): boolean {
+  return report?.level === "problem" && report.text.includes(SELF_NETWORK_PROBLEM_SNIPPET);
+}
+
+function updaterVersion(d: Pick<MoveDeps, "cfg" | "state">): string {
+  return d.cfg.rawEnv["UPDATER_IS_NEXT"] === "1" ? d.cfg.currentVersion : (d.state.get().currentVersion ?? d.cfg.currentVersion);
+}
 
 /**
  * Re-attaches `self` to `selfNetwork` with `[self, selfAlias]` (deduplicated), retrying transient daemon errors.
@@ -60,6 +77,73 @@ export async function ensureSelfNetwork(d: Pick<MoveDeps, "cfg" | "docker" | "cl
   if (net && wanted.every((a) => aliases.includes(a))) return "ok";
   await attachSelfNetwork({ cfg: { ...d.cfg, swap: sw }, docker: d.docker, clock: d.clock }, !!net);
   return "reattached";
+}
+
+/**
+ * Waits briefly for `<self>-old` to finish its post-reply network attach and exit so the new updater does not race it.
+ * Stops early once `<self>-old` is absent or stopped; never throws.
+ */
+async function waitForOldUpdaterExit(d: Pick<MoveDeps, "cfg" | "docker" | "clock">): Promise<void> {
+  const sw = d.cfg.swap;
+  if (!sw) return;
+  const oldName = `${sw.selfName}${OLD_SUFFIX}`;
+  const clock = d.clock ?? realClock;
+  const deadline = clock.now() + OLD_EXIT_WAIT_MS;
+  for (;;) {
+    try {
+      const info = await d.docker.inspectOurs(oldName);
+      if (!info || info.State.Running === false) return;
+    } catch {
+      // Transient inspect error: keep waiting until the deadline before proceeding.
+    }
+    const left = deadline - clock.now();
+    if (left <= 0) return;
+    await clock.sleep(Math.min(OLD_EXIT_POLL_MS, left));
+  }
+}
+
+/**
+ * BOS-4285: verifies/heals this updater's `selfNetwork` membership and keeps the state report in sync.
+ * Always called by the running (new) updater — never the old updater after handover — so `state.json` stays single-writer.
+ * Replaces a self-network problem report with an acknowledged info line once healthy, and records a no-action-needed
+ * problem report on failure (without overwriting an unrelated problem report).
+ */
+export async function healSelfNetwork(
+  d: Pick<MoveDeps, "cfg" | "docker" | "state" | "clock">,
+  opts: { waitForOld?: boolean } = {},
+): Promise<"skipped" | "ok" | "reattached" | "failed"> {
+  const sw = d.cfg.swap;
+  if (!sw) return "skipped";
+  if (opts.waitForOld) await waitForOldUpdaterExit(d);
+  try {
+    const result = await ensureSelfNetwork(d);
+    if (result === "reattached") console.log(`[updater] re-attached ${sw.selfName} to ${sw.selfNetwork}`);
+    if ((result === "reattached" || result === "ok") && isSelfNetworkProblem(d.state.get().report)) {
+      d.state.update({
+        report: {
+          level: "info",
+          text: `The updater itself was updated to ${updaterVersion(d)}.`,
+          at: new Date().toISOString(),
+          acknowledged: true,
+        },
+      });
+    }
+    return result;
+  } catch (e) {
+    console.error(`[updater] ensuring self-network failed: ${e instanceof Error ? e.message : String(e)}`);
+    const existing = d.state.get().report;
+    if (!existing || existing.level !== "problem" || isSelfNetworkProblem(existing)) {
+      d.state.update({
+        report: {
+          level: "problem",
+          text: selfNetworkProblemText(updaterVersion(d)),
+          at: new Date().toISOString(),
+          acknowledged: false,
+        },
+      });
+    }
+    return "failed";
+  }
 }
 
 /** The one place a /handover request is matched with what the old updater is waiting for. */
@@ -133,19 +217,13 @@ export async function selfUpdate(d: SwapDeps, release: Release, pending: { versi
         state.update({ stage: "idle", nextUpdater: null, pending, ...(pending ? {} : { report: { level: "info", text: `The updater itself was updated to ${release.version}.`, at: new Date().toISOString(), acknowledged: false } }) });
         // Send the 200 handover reply BEFORE touching selfNetwork (BOS-4285): POST /handover arrived over selfNetwork,
         // so disconnecting `self` before sending 200 severs the live TCP socket and leaves updater-next retrying until timeout.
+        // After 200 goes out, the new updater is the sole writer of state.json: log only on failure here; the new updater
+        // verifies and heals selfNetwork (and owns any problem report) once this process stops.
         await beforeNetworkSwap?.();
         try {
           await attachSelfNetwork(d, true);
         } catch (e) {
           console.error(`[updater] attaching network alias after handover failed after ${NETWORK_ATTACH_ATTEMPTS} attempts: ${e instanceof Error ? e.message : String(e)}`);
-          state.update({
-            report: {
-              level: "problem",
-              text: `The updater updated to ${release.version}, but attaching its network name failed. Restart the updater container so it reconnects; nothing live is affected.`,
-              at: new Date().toISOString(),
-              acknowledged: false,
-            },
-          });
         }
         resolve("called");
       },
