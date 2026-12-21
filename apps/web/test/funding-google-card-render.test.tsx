@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
+import { GOOGLE_SIGNIN_COPY_READ } from "@boss-man/shared";
 import { GoogleAccount } from "../src/pages/Funding";
 import type { FundingSource } from "../src/api";
 
@@ -106,6 +107,8 @@ describe.skipIf(!browser)("the Google subscription card in a real browser (BOS-3
         // that it reaches the account's Cloud projects, in both states, and the warning fits the card.
         for (const c of [wait, done]) {
           expect(c.text).toContain("Agents on Google models can read this sign-in.");
+          expect(c.text).toContain(GOOGLE_SIGNIN_COPY_READ);
+          expect(c.text).toMatch(/Commands in a Google run can read the run's copy of the Google sign-in/);
           expect(c.text).toMatch(/Google Cloud projects/);
           expect(c.text).toMatch(/Google Account you keep only for this/);
         }

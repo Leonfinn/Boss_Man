@@ -41,3 +41,11 @@ export const ASK_FOR_ADDRESS =
 
 /** The one line added to the built-in rules every agent reads. */
 export const GUARD_REFUSAL_RULE = `- ${NO_ROUTE_TO_HOST} ${ASK_FOR_ADDRESS}`;
+
+/** Said where a tool server has a private address, in Settings → Tools and the tool-server guide (DR-097 section 2.5). */
+export const TOOL_SERVER_PRIVATE_WARNING =
+  "The network guard does not limit what a tool server at a private address reaches: the server fetches from its own place on the network. Boss Man checks only the address text in a tool call, not where a name or a redirect really goes.";
+
+/** Said on Settings → Funding for a Google AI plan and in the agents-and-models guide (DR-098). */
+export const GOOGLE_SIGNIN_COPY_READ =
+  "Commands in a Google run can read the run's copy of the Google sign-in. Each Google run gets its own copy, deleted when the run ends.";

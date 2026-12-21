@@ -8,3 +8,5 @@ export const FENCE_OFF_ISOLATION: string;
 export const NO_ROUTE_TO_HOST: string;
 export const ASK_FOR_ADDRESS: string;
 export const GUARD_REFUSAL_RULE: string;
+export const TOOL_SERVER_PRIVATE_WARNING: string;
+export const GOOGLE_SIGNIN_COPY_READ: string;

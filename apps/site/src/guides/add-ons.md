@@ -58,6 +58,8 @@ Skills that need an add-on are left out of agents' runs until it works. Details:
 
 A tool server (also called an MCP server, MCP being the standard way an AI agent talks to a program that offers it tools) gives agents extra tools, such as reading web pages. Add one under **Settings → Tools and deploys**.
 
+{{toolServerPrivateWarning}}
+
 ## A public feedback portal
 
 Build-from-source install only, because the tunnel is started from a file in the code. To let anyone reach your feedback portal from the internet, publish it through a Cloudflare Tunnel, a Cloudflare service that opens one page to the internet without opening a port on your router. Only the portal is published, never the rest of Boss Man. The steps are in [`docs/33-public-portal-cloudflare.md`](@repo/blob/main/docs/33-public-portal-cloudflare.md).

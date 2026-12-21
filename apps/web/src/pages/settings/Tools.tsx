@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { isLanHost, isPrivateHost, TOOL_SERVER_PRIVATE_WARNING } from "@boss-man/shared";
 import { api, ApiError, type Company, type Project } from "../../api";
 import { useOlder, usePoll } from "../../hooks";
 import { buildCsv, download } from "../../csv";
@@ -12,6 +13,16 @@ const TRANSPORT_LABEL = { http: "Streamable HTTP", sse: "SSE" } as const;
 const KIND_LABEL = { ssh: "SSH host", docker: "Docker endpoint", git: "Git remote" } as const;
 
 type McpServerRow = { id: string; name: string; url: string; transport: "http" | "sse"; secretEnv: string | null; headerName: string; headerValue: string; secretGranted: boolean; secretRefused?: boolean };
+
+/** True when a tool server's address is a private or LAN address, so the form and list warn about its reach. */
+function privateServerUrl(raw: string): boolean {
+  try {
+    const host = new URL(raw).hostname;
+    return isPrivateHost(host) || isLanHost(host);
+  } catch {
+    return false;
+  }
+}
 
 /** Extra MCP tool servers on the owner's network. Tokens stay in the secret store: only the name of a granted secret is entered here. */
 export function ToolServers({ company }: { company: Company }) {
@@ -90,7 +101,14 @@ export function ToolServers({ company }: { company: Company }) {
               {servers.data.map((m) => (
                 <tr key={m.id}>
                   <td className="mono">{m.name}</td>
-                  <td className="mono">{m.url}</td>
+                  <td className="mono">
+                    {m.url}
+                    {privateServerUrl(m.url) && (
+                      <p className="muted" role="note" data-testid={`mcp-private-warning-${m.id}`} style={{ fontSize: 12, margin: "2px 0 0", fontFamily: "inherit" }}>
+                        {TOOL_SERVER_PRIVATE_WARNING}
+                      </p>
+                    )}
+                  </td>
                   <td>{TRANSPORT_LABEL[m.transport] ?? m.transport}</td>
                   <td>
                     <span className="mono">{m.secretEnv ?? "none"}</span>
@@ -120,7 +138,12 @@ export function ToolServers({ company }: { company: Company }) {
         </div>
         <div className="field">
           <label htmlFor="mcp-url">Server URL</label>
-          <input id="mcp-url" type="url" required placeholder="http://192.0.2.10:30301/mcp" value={form.url} onChange={set("url")} />
+          <input id="mcp-url" type="url" required aria-describedby={privateServerUrl(form.url) ? "mcp-url-private-warning" : undefined} placeholder="http://192.0.2.10:30301/mcp" value={form.url} onChange={set("url")} />
+          {privateServerUrl(form.url) && (
+            <span id="mcp-url-private-warning" className="muted" role="note" data-testid="mcp-url-private-warning" style={{ fontSize: 12 }}>
+              {TOOL_SERVER_PRIVATE_WARNING}
+            </span>
+          )}
         </div>
         <div className="field">
           <label htmlFor="mcp-transport">Transport</label>

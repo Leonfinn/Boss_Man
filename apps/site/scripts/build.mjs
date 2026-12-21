@@ -581,6 +581,8 @@ export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, src
     fenceOffIsolation: permissionWords.FENCE_OFF_ISOLATION,
     noRouteToHost: permissionWords.NO_ROUTE_TO_HOST,
     askForAddress: permissionWords.ASK_FOR_ADDRESS,
+    toolServerPrivateWarning: permissionWords.TOOL_SERVER_PRIVATE_WARNING,
+    googleSigninCopyRead: permissionWords.GOOGLE_SIGNIN_COPY_READ,
   };
 
   rmSync(outDir, { recursive: true, force: true });

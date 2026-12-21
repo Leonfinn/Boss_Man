@@ -177,6 +177,13 @@ describe("build", () => {
     }
   });
 
+  it("shows the shared private tool-server warning and Google sign-in copy words in their guides (BOS-4438)", () => {
+    expect(read("guides/add-ons.html")).toContain(permissionWords.TOOL_SERVER_PRIVATE_WARNING);
+    const models = read("guides/agents-and-models.html");
+    expect(models).toContain(permissionWords.GOOGLE_SIGNIN_COPY_READ);
+    expect(models).toMatch(/Commands in a Google run can read the run's copy of the Google sign-in/);
+  });
+
   it("sends the old page addresses to their new homes", () => {
     const redirects = read("_redirects");
     expect(redirects).toContain("/get-started /guides/install-boss-man 301");
