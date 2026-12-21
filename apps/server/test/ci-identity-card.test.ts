@@ -22,12 +22,37 @@ describe("ensureCiIdentityCard", () => {
       expect(open[0]!.tier).toBe("owner");
       expect(open[0]!.dedupeKey).toBe(ciIdentityKey(co!.id));
       const steps = (open[0]!.context as { steps: string[] }).steps.join("\n");
+      // BOS-4244: the owner creates the machine account themselves, under GitHub's Terms, with an email they read and a
+      // profile that says who runs it; Boss Man never creates it, and the GitHub screens are not yet confirmed.
+      expect(steps).toContain("Create that second GitHub account yourself, at a browser. Boss Man never creates it.");
+      expect(steps).toContain("accept GitHub's Terms of Service");
+      expect(steps).toContain("an email address you read");
+      expect(steps).toContain("one machine account in addition to your own free account");
+      expect(steps).toContain("keep for automated tasks only");
+      expect(steps).toContain("Keep it to this one machine account");
+      expect(steps).toContain("machine account for this project and who runs it");
+      // Rex (BOS-4244): the guess about what GitHub "may look at" is gone; the card says what the Terms say instead.
+      expect(steps).toContain("The Terms say you are responsible for that account");
+      expect(steps).not.toContain("one of the things GitHub may look at when it suspends accounts");
+      // The profile step is a checkpoint the owner can match on screen.
+      expect(steps).toContain('you should see the account\'s name at the top and an Edit profile button');
+      expect(steps).toContain("(not seen: https://docs.github.com/en/get-started/start-your-journey/creating-an-account-on-github, 2026-12-12)");
+      expect(steps).toContain("(not seen: https://docs.github.com/en/account-and-profile/how-tos/profile-customization/managing-your-profile, 2026-12-12)");
+      // The card still opens with a checkpoint the owner can match on their screen, before the machine-account step.
+      expect((open[0]!.context as { steps: string[] }).steps[0]).toContain('You should see a "Settings" tab');
       expect(steps).toContain("Settings → Secrets");
       // BOS-2335: a collaborator can't make a fine-grained token for the repo, so the card asks for a classic one.
       expect(steps).toContain("Tokens (classic) → Generate new token → Generate new token (classic)");
       expect(steps).toContain("scopes repo and workflow");
       expect(steps).toContain("Why classic");
       expect(steps).toContain("No expiration");
+      // BOS-4315: the second account is hardened before its token is made, and the token's end date is a choice.
+      expect(steps).toContain("Primary email address");
+      expect(steps).toContain("Enable two-factor authentication");
+      expect(steps).toContain("Save your recovery codes");
+      expect(steps).toContain("add a passkey there");
+      expect(steps).toContain("pick 90 days");
+      expect(steps).toContain("Ends on");
       expect(steps).not.toContain("Fine-grained tokens. Repository access");
       expect(JSON.stringify(open[0])).not.toMatch(/ghp_|github_pat_/);
 
