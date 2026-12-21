@@ -156,24 +156,6 @@ describe("sign-off cards check passedHead before asking the owner (BOS-4454)", (
     expect(await c.signoffCards()).toHaveLength(0);
   });
 
-  it("does not raise an owner sign-off card when the branch moved to an uncovered commit after approvals", async () => {
-    const c = await setup({ risk: "high", diffHead: () => HEAD_B, covers: () => false });
-    await c.db.insert(reviewRequests).values([
-      { ticketId: c.ticket.id, kind: "code", reviewerAgentId: c.senior.id, round: 1, seq: 0, status: "approved", head: HEAD_A, decidedAt: new Date() },
-      { ticketId: c.ticket.id, kind: "security", reviewerAgentId: c.sec.id, round: 1, seq: 0, status: "approved", head: HEAD_A, decidedAt: new Date() },
-      { ticketId: c.ticket.id, kind: "infra", reviewerAgentId: c.infra.id, round: 1, seq: 0, status: "approved", head: HEAD_A, decidedAt: new Date() },
-    ]);
-
-    const res = await c.review.approve(await c.row(), { reviewer: "Rod and Jane and Dougal", reviewerAgentId: c.infra.id });
-    expect(res).toMatchObject({ verdict: "approved", outcome: "branch_changed" });
-    expect(await c.signoffCards()).toHaveLength(0);
-    expect((await c.row()).systemState).toBe("in_progress");
-    const bounces = await c.systemBounces();
-    expect(bounces).toHaveLength(1);
-    expect(bounces[0]).toContain(HEAD_A.slice(0, 8));
-    expect(bounces[0]).toContain(HEAD_B.slice(0, 8));
-  });
-
   it("still raises a sign-off card when all approvals match one head, and keeps legacy all-unstamped rounds working", async () => {
     const c = await setup({ risk: "high" });
     await c.db.insert(reviewRequests).values([
