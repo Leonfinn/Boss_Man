@@ -88,7 +88,8 @@ describe("agents and feedback", () => {
     await c.req("POST", `/api/companies/${c.company.id}/feedback`, { text: "Second" });
     const w = await feedbackWakes();
     expect(w).toHaveLength(1);
-    expect(w[0]!.note).toContain("Use the feedback tool");
+    expect(w[0]!.note).toContain("New feedback note");
+    expect(w[0]!.note).toContain("no Support agent");
   });
 
   it("pages the feature lists past 60, says the total, and takes q and offset", async () => {
