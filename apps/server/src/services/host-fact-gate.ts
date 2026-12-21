@@ -74,8 +74,25 @@ export function pageShotRefusal(criteria: readonly Criterion[], images: Readonly
 }
 
 /** An after-merge criterion that is about what a service outside Boss Man shows (BOS-2076): a search engine, a payment or code host. */
-const OUTSIDE_SERVICE = /\b(google|bing|search console|webmaster tools?|indexnow|sitemap|stripe|paypal|cloudflare|github|npm|docker hub|ghcr|sendgrid|mailgun|twilio|telegram|slack|ntfy)\b/i;
+const OUTSIDE_SERVICE_NAMES = "google|bing|search console|webmaster tools?|indexnow|sitemap|stripe|paypal|cloudflare|github|npm|docker hub|ghcr|sendgrid|mailgun|twilio|telegram|slack|ntfy";
+const OUTSIDE_SERVICE = new RegExp(`\\b(${OUTSIDE_SERVICE_NAMES})\\b`, "i");
 export const namesOutsideService = (text: string): boolean => OUTSIDE_SERVICE.test(text);
+
+/**
+ * BOS-4282: a criterion is about an outside service only when it asks for that service's result or talks about sending
+ * to it. A passing mention (a bracket, or a timed condition such as "during the GitHub suspension") doesn't count.
+ */
+export function asksOutsideServiceResult(text: string): boolean {
+  const bare = text.replace(/\([^()]*\)|\[[^\[\]]*\]/g, " ");
+  const asked = bare.replace(
+    new RegExp(
+      `\\b(?:during|after|before|amid|amidst|despite|because of|due to)\\s+(?:the\\s+|a\\s+|an\\s+|its\\s+|our\\s+)(?:[a-z-]+\\s+){0,3}(?:${OUTSIDE_SERVICE_NAMES})\\b`,
+      "gi",
+    ),
+    " ",
+  );
+  return OUTSIDE_SERVICE.test(asked);
+}
 
 /**
  * BOS-3249 (design 4F): does this text report an outside service's receipt as the result, rather than its outcome? The
@@ -110,7 +127,7 @@ export function outsideServiceEvidenceRefusal(
   for (const [i, c] of criteria.entries()) {
     const text = criterionText(c);
     // BOS-2598 (G2): any criterion that names an outside service, before or after merge.
-    if (verdicts[i]?.verdict !== "pass" || !namesOutsideService(text) || pageClauses(text).length || factClauses(text).length) continue;
+    if (verdicts[i]?.verdict !== "pass" || !asksOutsideServiceResult(text) || pageClauses(text).length || factClauses(text).length) continue;
     const mine = ownLine(note, i + 1, text);
     if (!mine) {
       lines.push(`"${text}" (no line of its own in the note: start one with "${i + 1} pass")`);

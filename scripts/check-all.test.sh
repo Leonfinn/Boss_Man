@@ -695,4 +695,21 @@ fb="$(tail -n 1 "$wt/home-missing" | sed 's/^HOME=\([^ ]*\) .*/\1/')"
 mkdir -p "$wt/good-home"
 home_case good "$wt/good-home"
 tail -n 1 "$wt/home-good" | grep -q "HOME=$wt/good-home XDG=none" || fail "a usable HOME was replaced: $(cat "$wt/home-good")"
+# BOS-4461: passing steps print both "check-all: step <name> took Ns" and single-space "PASS check-all:<name>" so
+# existing check workers restart their per-step clock without duplicating stages in createStageTracker (two spaces).
+# Failing steps print only the timed step line, never PASS.
+awk '/^step_budget\(\) \{/{p=1} p{print} p&&/^\}/{exit}' "$here/check-all.sh" >"$wt/step-fn.sh"
+awk '/^step\(\) \{/{p=1} p{print} p&&/^\}/{exit}' "$here/check-all.sh" >>"$wt/step-fn.sh"
+[ -s "$wt/step-fn.sh" ] || fail "step: function not found in check-all.sh"
+# shellcheck disable=SC1091
+(set -euo pipefail; . "$wt/step-fn.sh"; step test:server true) >"$wt/step-pass.out" 2>&1 || fail "step pass case failed: $(cat "$wt/step-pass.out")"
+grep -q "^check-all: step test:server took [0-9]*s (exit 0," "$wt/step-pass.out" || fail "step pass: missing timed line: $(cat "$wt/step-pass.out")"
+grep -qx "PASS check-all:test:server" "$wt/step-pass.out" || fail "step pass: missing single-space PASS line: $(cat "$wt/step-pass.out")"
+! grep -q "^PASS  " "$wt/step-pass.out" || fail "step pass: two-space PASS line would duplicate stages: $(cat "$wt/step-pass.out")"
+step_fail_rc=0
+# shellcheck disable=SC1091
+(set -euo pipefail; . "$wt/step-fn.sh"; step test:server false) >"$wt/step-fail.out" 2>&1 || step_fail_rc=$?
+[ "$step_fail_rc" -eq 1 ] || fail "step fail: rc $step_fail_rc, want 1"
+grep -q "^check-all: step test:server took [0-9]*s (exit 1," "$wt/step-fail.out" || fail "step fail: missing timed line: $(cat "$wt/step-fail.out")"
+! grep -q "^PASS " "$wt/step-fail.out" || fail "step fail: unexpected PASS line: $(cat "$wt/step-fail.out")"
 echo "check-all.test.sh: ok"
