@@ -62,8 +62,11 @@ describe("hold wording detection", () => {
     expect(matchesHold("The wiki says read only until 18 December.", holds[0]!)).toBe(true);
     expect(matchesHold("The wiki says read-only until December 18th.", holds[0]!)).toBe(true);
     expect(matchesHold("The wiki says read-only until 2026-12-18.", holds[0]!)).toBe(true);
+    expect(matchesHold("The wiki says read-only until 12/18.", holds[0]!)).toBe(true);
     expect(matchesHold("The wiki mentions read-only in another paragraph.", holds[0]!)).toBe(false);
     expect(matchesHold("The wiki says something about 18 December.", holds[0]!)).toBe(false);
+    expect(matchesHold("The wiki says read-only until 18 January.", holds[0]!)).toBe(false);
+    expect(matchesHold("The wiki says read-only until 18 Jan.", holds[0]!)).toBe(false);
   });
 
   it("finds a hold bound to a sign-off without a date", () => {
@@ -71,6 +74,19 @@ describe("hold wording detection", () => {
     expect(holds).toHaveLength(1);
     expect(matchesHold("Still pending the owner's sign-off of the setup phase.", holds[0]!)).toBe(true);
     expect(matchesHold("The owner's sign-off arrived.", holds[0]!)).toBe(false);
+  });
+
+  it("ignores a hold bound only by stop words", () => {
+    expect(findHolds("The server stays blocked until then.")).toHaveLength(0);
+    expect(
+      matchesHold("The server is blocked now.", {
+        key: "blocked|",
+        phrase: "The server stays blocked until then.",
+        date: null,
+        termPatterns: [/\b(?:blocked|blocking)\b/i],
+        boundTokens: [],
+      }),
+    ).toBe(false);
   });
 });
 
@@ -127,6 +143,24 @@ describe("an owner sign-off that ends a named hold (BOS-4290)", () => {
   it("sends no wake when nothing else still names the hold", async () => {
     const c = (ctx = await setup());
     const source = await c.ticket({ body: "Setup is done.", stateNote: "Ready for sign-off." });
+    const card = await c.signoffCard(source.id, 'Approve the setup sign-off? The "read-only until 18 Dec" hold ends on sign-off.');
+    await c.svc.answer(card.id, APPROVE_MERGE, { by: "leon" });
+    expect(staleWakes(c.woken)).toEqual([]);
+  });
+
+  it("sends no wake when the signed-off ticket itself is the only place carrying the hold wording", async () => {
+    const c = (ctx = await setup());
+    const source = await c.ticket({ body: "Setup phase: read-only until 18 Dec.", stateNote: "Read-only until 18 Dec." });
+    const card = await c.signoffCard(source.id, "Approve the setup sign-off?");
+    await c.svc.answer(card.id, APPROVE_MERGE, { by: "leon" });
+    expect(staleWakes(c.woken)).toEqual([]);
+  });
+
+  it("ignores done tickets and retired agents' instructions", async () => {
+    const c = (ctx = await setup());
+    const source = await c.ticket({ body: "Setup is done.", stateNote: "Ready for sign-off." });
+    await c.ticket({ title: "Old setup", body: "Read-only until 18 Dec.", systemState: "done" });
+    await c.db.update(agents).set({ instructions: "Keep the server read-only until 18 Dec.", retiredAt: new Date() }).where(eq(agents.id, c.eng.id));
     const card = await c.signoffCard(source.id, 'Approve the setup sign-off? The "read-only until 18 Dec" hold ends on sign-off.');
     await c.svc.answer(card.id, APPROVE_MERGE, { by: "leon" });
     expect(staleWakes(c.woken)).toEqual([]);

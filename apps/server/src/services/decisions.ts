@@ -3965,7 +3965,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const ownerDecided = !extra.settledBy && !extra.settledByJudge && extra.by !== "ceo";
       const planApproved = (ctx as { plan?: boolean }).plan === true && (answer === APPROVE_PLAN || answer === ALLOW);
       const signoffApproved = ctx.type === "risk_review" && answer === APPROVE_MERGE;
-      const otherApproval = ctx.type === "question" && !(ctx as { plan?: boolean }).plan && /^\s*approve(?:d)?\b/i.test(answer);
+      const otherApproval = ctx.type === "question" && !(ctx as { plan?: boolean }).plan && /^\s*(?:approve(?:d)?|sign(?:ed)?[\s-]?off)\b/i.test(answer);
       const holdAction = ownerDecided ? (signoffApproved ? ("sign-off" as const) : planApproved ? ("plan approval" as const) : otherApproval ? ("approval" as const) : null) : null;
       let holdSource: { ticketId: string | null; texts: string[] } | null = null;
       if (holdAction) {

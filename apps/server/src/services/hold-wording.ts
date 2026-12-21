@@ -1,7 +1,7 @@
 // BOS-4290: when the owner's sign-off or plan approval ends a hold named in a ticket, plan or card, wake the CEO once
 // and list every place the old hold wording still appears (agent instructions, CEO notes, ticket descriptions and
 // state notes, plans, wiki pages). Detection and matching are plain text: the hold's words and its date.
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, ne } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agentNotes, agents, companies, tickets, wikiPages } from "../db/schema.js";
@@ -56,6 +56,20 @@ const MONTHS: Record<string, number> = {
   december: 12,
 };
 const MONTH_ALT = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
+const MONTH_PATTERN: Record<number, string> = {
+  1: "jan(?:uary)?",
+  2: "feb(?:ruary)?",
+  3: "mar(?:ch)?",
+  4: "apr(?:il)?",
+  5: "may",
+  6: "jun(?:e)?",
+  7: "jul(?:y)?",
+  8: "aug(?:ust)?",
+  9: "sep(?:t(?:ember)?)?",
+  10: "oct(?:ober)?",
+  11: "nov(?:ember)?",
+  12: "dec(?:ember)?",
+};
 const STOP_WORDS = new Set([
   "a",
   "an",
@@ -176,11 +190,13 @@ export function parseHoldDate(text: string): HoldDate | null {
 function datePatterns(d: HoldDate): RegExp[] {
   const y = d.year ? String(d.year) : "\\d{4}";
   const ySuffix = d.year ? `(?:\\s*,?\\s*${d.year})?` : `(?:\\s*,?\\s*${y})?`;
+  const month = MONTH_PATTERN[d.month]!;
   return [
     new RegExp(`\\b${y}-0?${d.month}-0?${d.day}\\b`, "i"),
-    new RegExp(`\\b0?${d.day}(?:st|nd|rd|th)?\\s+(?:of\\s+)?${MONTH_ALT}\\b${ySuffix}`, "i"),
-    new RegExp(`\\b${MONTH_ALT}\\s+0?${d.day}(?:st|nd|rd|th)?\\b${ySuffix}`, "i"),
+    new RegExp(`\\b0?${d.day}(?:st|nd|rd|th)?\\s+(?:of\\s+)?${month}\\b${ySuffix}`, "i"),
+    new RegExp(`\\b${month}\\s+0?${d.day}(?:st|nd|rd|th)?\\b${ySuffix}`, "i"),
     new RegExp(`\\b0?${d.day}/0?${d.month}(?:/${y})?\\b`, "i"),
+    new RegExp(`\\b0?${d.month}/0?${d.day}(?:/${y})?\\b`, "i"),
   ];
 }
 
@@ -198,6 +214,7 @@ export function findHolds(text: string): Hold[] {
       if (!date && !bound) continue;
       const boundText = !date && bound ? segment.slice(bound.index + bound[0].length).slice(0, 160) : "";
       const boundTokens = boundText ? tokenize(boundText) : [];
+      if (!date && !boundTokens.length) continue;
       const phrase = segment.length > 220 ? `${segment.slice(0, 217)}...` : segment;
       const key = `${term.key}|${date ? date.key : boundTokens.slice(0, 8).join(" ")}`;
       if (out.has(key)) continue;
@@ -211,7 +228,7 @@ export function matchesHold(text: string, hold: Hold): boolean {
   const hay = flat(text).toLowerCase();
   if (!hold.termPatterns.some((re) => re.test(hay))) return false;
   if (hold.date) return datePatterns(hold.date).some((re) => re.test(hay));
-  if (!hold.boundTokens.length) return true;
+  if (!hold.boundTokens.length) return false;
   const tokens = new Set(tokenize(hay));
   const hits = hold.boundTokens.filter((t) => tokens.has(t)).length;
   return hits >= Math.max(1, Math.ceil(hold.boundTokens.length * 0.6));
@@ -236,16 +253,16 @@ export async function findHoldPlaces(db: Db, companyId: string, holds: Hold[]): 
   if (!holds.length) return holds.map((hold) => ({ hold, places: [] }));
   const [co, agentRows, noteRows, ticketRows, wikiRows] = await Promise.all([
     db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, companyId)),
-    db.select({ id: agents.id, name: agents.name, role: agents.role, instructions: agents.instructions }).from(agents).where(eq(agents.companyId, companyId)),
+    db.select({ id: agents.id, name: agents.name, role: agents.role, retiredAt: agents.retiredAt, instructions: agents.instructions }).from(agents).where(eq(agents.companyId, companyId)),
     db.select({ id: agentNotes.id, agentId: agentNotes.agentId, title: agentNotes.title, text: agentNotes.text, why: agentNotes.why }).from(agentNotes).where(eq(agentNotes.companyId, companyId)),
-    db.select({ id: tickets.id, number: tickets.number, title: tickets.title, body: tickets.body, stateNote: tickets.stateNote, plan: tickets.plan, ceoPlan: tickets.ceoPlan }).from(tickets).where(eq(tickets.companyId, companyId)),
+    db.select({ id: tickets.id, number: tickets.number, title: tickets.title, body: tickets.body, stateNote: tickets.stateNote, plan: tickets.plan, ceoPlan: tickets.ceoPlan }).from(tickets).where(and(eq(tickets.companyId, companyId), ne(tickets.systemState, "done"))),
     db.select({ slug: wikiPages.slug, title: wikiPages.title, body: wikiPages.body }).from(wikiPages).where(and(eq(wikiPages.companyId, companyId), isNull(wikiPages.deletedAt))),
   ]);
   const prefix = co[0]?.prefix ?? null;
   const agentById = new Map(agentRows.map((a) => [a.id, a]));
   type Source = { kind: HoldPlace["kind"]; id: string; label: string; text: string };
   const sources: Source[] = [];
-  for (const a of agentRows) if (a.instructions?.trim()) sources.push({ kind: "instructions", id: a.id, label: `Agent instructions — ${a.name}`, text: a.instructions });
+  for (const a of agentRows) if (!a.retiredAt && a.instructions?.trim()) sources.push({ kind: "instructions", id: a.id, label: `Agent instructions — ${a.name}`, text: a.instructions });
   for (const n of noteRows) {
     const who = agentById.get(n.agentId);
     const label = `${who?.role === "ceo" ? "CEO note" : `${who?.name ?? "Agent"} note`} — "${n.title}"`;
@@ -339,7 +356,14 @@ export async function notifyStaleHoldWording(db: Db, input: StaleHoldInput): Pro
   const done = new Set(prior.map((r) => (r.detail as { key?: unknown } | null)?.key).filter((k): k is string => typeof k === "string"));
   const fresh = holds.filter((h) => !done.has(h.key));
   if (!fresh.length) return { woke: false, holds: [] };
-  const found = (await findHoldPlaces(db, input.companyId, fresh)).filter((f) => f.places.length > 0);
+  const sourceTicketId = input.trigger.action === "sign-off" ? input.trigger.ticketId ?? null : null;
+  const found = (await findHoldPlaces(db, input.companyId, fresh))
+    .map((f) => {
+      if (!sourceTicketId) return f;
+      const outside = f.places.filter((p) => !p.id.startsWith(`${sourceTicketId}:`));
+      return outside.length ? f : { hold: f.hold, places: [] };
+    })
+    .filter((f) => f.places.length > 0);
   if (!found.length) return { woke: false, holds: [] };
   const { who, ticketId } = await triggerText(db, input);
   const note = wakeNote(who, found);
