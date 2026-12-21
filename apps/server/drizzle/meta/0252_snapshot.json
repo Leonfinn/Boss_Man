@@ -1,5 +1,5 @@
 {
-  "id": "8006e97f-e5d2-42f6-9dce-208e847af67d",
+  "id": "f79d19e3-2952-4d4e-8f1b-ef424ce3baa3",
   "prevId": "2dac2bf7-6aa1-4509-848f-022ad40ee522",
   "version": "7",
   "dialect": "postgresql",
@@ -2555,6 +2555,31 @@
         "import_checklist_dismissed_at": {
           "name": "import_checklist_dismissed_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "used_up_until": {
+          "name": "used_up_until",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "used_up_since": {
+          "name": "used_up_since",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "used_up_reset_known": {
+          "name": "used_up_reset_known",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "used_up_window": {
+          "name": "used_up_window",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         },
@@ -10517,18 +10542,6 @@
         },
         "cached_write_tokens": {
           "name": "cached_write_tokens",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "peak_agent_memory_bytes": {
-          "name": "peak_agent_memory_bytes",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "peak_children_memory_bytes": {
-          "name": "peak_children_memory_bytes",
           "type": "bigint",
           "primaryKey": false,
           "notNull": false

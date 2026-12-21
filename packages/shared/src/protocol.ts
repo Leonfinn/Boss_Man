@@ -164,6 +164,21 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     holding: z.boolean().optional(),
     /** Releases that failed since this runner started and haven't worked since, so a failing release can't hide in a log line (BOS-3062). */
     releaseFailures: z.array(z.object({ ticketId: z.string(), reason: z.string() })).optional(),
+    /** BOS-4049: per-database OpenCode session DB size, session count, oldest session age and consecutive prune failures; absent from an older runner. */
+    opencodeDatabases: z
+      .array(
+        z.object({
+          /** Fenced agent folder name (typically the agent UUID), or null for the runner's own OpenCode DB. */
+          agentId: z.string().max(120).nullable(),
+          bytes: z.number().nonnegative(),
+          sessions: z.number().int().nonnegative(),
+          oldestSessionAgeMs: z.number().int().nonnegative().nullable(),
+          consecutiveFailures: z.number().int().nonnegative().optional(),
+          lastFailure: z.string().max(300).optional(),
+        }),
+      )
+      .max(200)
+      .optional(),
     /** Ticket folders git no longer knew about (or scratch folders past their keep), removed in this pass. */
     removed: z.array(z.string()),
   }),
@@ -201,6 +216,9 @@ export const RunnerEvent = z.discriminatedUnion("type", [
 ]);
 export type RunnerEvent = z.infer<typeof RunnerEvent>;
 export type DiskReport = Omit<Extract<RunnerEvent, { type: "runner.disk" }>, "type">;
+export type OpencodeDatabaseReport = NonNullable<DiskReport["opencodeDatabases"]>[number];
+/** BOS-4049: per-database OpenCode session DB ceiling (10 GB). Prune trims oldest idle sessions above this and the server alerts the owner. */
+export const OPENCODE_DB_MAX_BYTES = 10 * 1024 ** 3;
 
 export const JournalEntry = z.object({ seq: z.number().int().positive(), at: z.string(), event: RunnerEvent });
 export type JournalEntry = z.infer<typeof JournalEntry>;
