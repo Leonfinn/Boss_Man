@@ -638,13 +638,21 @@ export class SessionManager {
     agentId: string | null,
     fn: (ctx: { shouldYield: () => boolean }) => Promise<T>,
     maxHoldMs?: number,
+    /**
+     * BOS-4519: a bounded window for a database whose agent never goes idle by itself. The hold goes on at once (new runs
+     * for that database wait), the live run is given up to `waitMs` to end, then fn runs and shouldYield turns true after
+     * `workMs` (not when a run waits, since runs are already waiting by design). Resolves null, with the hold let go, when
+     * the live run did not end in time.
+     */
+    bounded?: { waitMs: number; workMs: number; pollMs?: number },
   ): Promise<T | null> {
     if (this.opencodeHeld) return null;
-    if (agentId !== null) {
-      if (this.opencodeAgentHolds.has(agentId) || [...this.runs.values()].some((r) => r.agentKind === "opencode" && r.fenced && r.agentId === agentId)) return null;
-    } else {
-      if (this.opencodeSharedHold || [...this.runs.values()].some((r) => r.agentKind === "opencode" && !r.fenced)) return null;
-    }
+    const live = () =>
+      agentId !== null
+        ? [...this.runs.values()].some((r) => r.agentKind === "opencode" && r.fenced && r.agentId === agentId)
+        : [...this.runs.values()].some((r) => r.agentKind === "opencode" && !r.fenced);
+    if (agentId !== null ? this.opencodeAgentHolds.has(agentId) : this.opencodeSharedHold) return null;
+    if (!bounded && live()) return null;
     let release = () => {};
     const hold = { promise: new Promise<void>((r) => (release = r)), waiting: false };
     if (agentId !== null) this.opencodeAgentHolds.set(agentId, hold);
@@ -659,6 +667,15 @@ export class SessionManager {
     };
     const backstop = maxHoldMs === undefined ? null : setTimeout(letGo, maxHoldMs);
     try {
+      if (bounded) {
+        const deadline = Date.now() + bounded.waitMs;
+        while (live()) {
+          if (Date.now() >= deadline) return null;
+          await new Promise((r) => setTimeout(r, bounded.pollMs ?? 1000));
+        }
+        const workEnds = Date.now() + bounded.workMs;
+        return await fn({ shouldYield: () => Date.now() >= workEnds });
+      }
       return await fn({ shouldYield: () => hold.waiting });
     } finally {
       if (backstop) clearTimeout(backstop);
@@ -1056,7 +1073,8 @@ export class SessionManager {
         const reply = this.opts.reply ?? (() => {});
         (this.opts.resolveCompanyEnv?.("check") ?? Promise.resolve({} as Record<string, string>))
           .then(async (env) => {
-            while (command.agentKind === "opencode" && this.opencodeHeld) await this.opencodeHeld.promise; // BOS-616
+            // BOS-616, BOS-4519: the probe opens an OpenCode database too (the shared one), so it waits for that hold as well.
+            for (let h = this.opencodeHeld ?? this.opencodeSharedHold; command.agentKind === "opencode" && h; h = this.opencodeHeld ?? this.opencodeSharedHold) await h.promise;
             return env;
           })
           .then((env) => probeModels(command.agentKind, env, { baseEnv: this.opts.baseEnv, adapterBin: this.opts.adapterBins?.[command.agentKind] }))

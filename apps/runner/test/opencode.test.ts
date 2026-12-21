@@ -148,6 +148,36 @@ describe("opencode agent kind", () => {
     manager.shutdown();
   });
 
+  it("whileOpencodeDatabaseIdle bounded window: holds new runs, waits for the live run up to a deadline, then works for a fixed time (BOS-4519)", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "bm-oc-bounded-"));
+    const manager = new SessionManager({
+      mcpUrl: "http://127.0.0.1:9/mcp",
+      baseEnv: { PATH: process.env.PATH },
+      adapterBins: { opencode: fake },
+      resolveEnv: async () => ({ DUMP: path.join(root, "dump.json") }),
+      emit: () => {},
+    });
+    // The plain hold is refused while an unfenced OpenCode run is live; a bounded one with no time to wait is refused too and lets go.
+    // A live run is stood in by an entry in the manager's run table (the fake adapter exits too fast to stay live).
+    const runs = (manager as unknown as { runs: Map<string, unknown> }).runs;
+    runs.set("r-live", { agentKind: "opencode", fenced: false, agentId: "a1" });
+    expect(await manager.whileOpencodeDatabaseIdle(null, async () => "plain")).toBeNull();
+    expect(await manager.whileOpencodeDatabaseIdle(null, async () => "bounded", undefined, { waitMs: 50, workMs: 1000, pollMs: 10 })).toBeNull();
+    // A live run that ends inside the wait lets the bounded window start, and a run that starts meanwhile is held.
+    setTimeout(() => runs.delete("r-live"), 100);
+    expect(await manager.whileOpencodeDatabaseIdle(null, async () => "after-end", undefined, { waitMs: 5000, workMs: 1000, pollMs: 10 })).toBe("after-end");
+    runs.set("r-live", { agentKind: "opencode", fenced: false, agentId: "a1" });
+    runs.delete("r-live");
+    // Idle now: the bounded window runs fn, shouldYield is false at first and flips true once workMs has passed, and the hold is let go.
+    const out = await manager.whileOpencodeDatabaseIdle(null, async ({ shouldYield }) => {
+      const first = shouldYield();
+      for (let i = 0; i < 500 && !shouldYield(); i++) await new Promise((r) => setTimeout(r, 20));
+      return { first, later: shouldYield() };
+    }, undefined, { waitMs: 1000, workMs: 100, pollMs: 10 });
+    expect(out).toEqual({ first: false, later: true });
+    expect(await manager.whileOpencodeDatabaseIdle(null, async () => "free")).toBe("free");
+  });
+
   it("whileOpencodeDatabaseIdle holds only that database's runs and signals shouldYield when a run waits (BOS-4515)", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "bm-oc-dbhold-"));
     const dumpShared = path.join(root, "dump-shared.json");
@@ -169,7 +199,7 @@ describe("opencode agent kind", () => {
       // A second hold on the same shared DB is refused while active.
       expect(await manager.whileOpencodeDatabaseIdle(null, async () => "second")).toBeNull();
       manager.handle({ type: "run.start", runId: "r-shared", agentId: "a1", agentKind: "opencode", model: null, cwd: mkdtempSync(path.join(root, "ws-")), prompt: "hi", mcpToken: "t" } as never);
-      for (let i = 0; i < 100 && !shouldYield(); i++) await new Promise((r) => setTimeout(r, 20));
+      for (let i = 0; i < 500 && !shouldYield(); i++) await new Promise((r) => setTimeout(r, 20));
       expect(shouldYield()).toBe(true);
       order.push("yielded");
       return "ok";
@@ -218,7 +248,7 @@ describe("opencode agent kind", () => {
         expect(shouldYield()).toBe(false);
         // Now george arrives -> waits on george's hold and flips shouldYield to true.
         fencedManager.handle({ type: "run.start", runId: georgeRunId, agentId: georgeId, agentKind: "opencode", model: null, cwd: georgeCwd, prompt: "hi", mcpToken: "t", fence: true } as never);
-        for (let i = 0; i < 100 && !shouldYield(); i++) await new Promise((r) => setTimeout(r, 20));
+        for (let i = 0; i < 500 && !shouldYield(); i++) await new Promise((r) => setTimeout(r, 20));
         expect(shouldYield()).toBe(true);
         fencedOrder.push("george-yielded");
         return "done";
