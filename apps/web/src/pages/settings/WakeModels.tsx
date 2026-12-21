@@ -4,7 +4,7 @@
 // record), so the owner can see which kinds are worth stepping down. Models come from model_options (the same choices
 // the Agents page shows), so a pick is always payable by a funding source the company has.
 import { useEffect, useMemo, useState } from "react";
-import { modelFitProblem } from "@boss-man/shared";
+import { fitsFundingSources, harnessProviderProblem } from "@boss-man/shared";
 import { api, usd, type Company } from "../../api";
 import { LoadError } from "../../components/LoadError";
 import { usePoll } from "../../hooks";
@@ -67,12 +67,14 @@ export function payableModels(view: Pick<WakeModelsView, "harnessesInUse" | "fun
   const out: Array<{ choice: Choice; label: string }> = [];
   const seen = new Set<string>();
   for (const source of view.fundingSources) {
-    // A model fits when at least one of the company's harnesses can run it on this source (a Claude Code agent can't run
-    // an Ollama model, and so on). The server applies the choice only to an agent whose harness fits it.
-    const fits = (model: string) => harnesses.some((h) => modelFitProblem(h, source.provider, model) === null);
+    // A source whose key lists its models is judged by that list (as model_options and the save do); one without a list
+    // is judged by its provider. A model fits when at least one of the company's harnesses can run it on this source.
     const listed = view.models.byFundingSource.find((a) => a.fundingSourceId === source.id)?.models.map((m) => m.value) ?? [];
-    const runner = harnesses.flatMap((h) => (view.models.runner[h] ?? []).map((m) => m.value).filter((v) => v !== "default"));
-    for (const model of [...new Set([...listed, ...runner])].filter(fits)) {
+    const runner = [...new Set(harnesses.flatMap((h) => (view.models.runner[h] ?? []).map((m) => m.value).filter((v) => v !== "default")))];
+    const models = listed.length ? listed : runner;
+    const fit = { id: source.id, name: source.name, kind: source.kind, provider: source.provider, ...(source.kind === "subscription" ? { accountsForModels: true } : {}), ...(listed.length ? { models: listed } : {}) };
+    for (const model of models) {
+      if (!harnesses.some((h) => harnessProviderProblem(h, source.provider) === null && fitsFundingSources(h, model, [fit], source.id).length > 0)) continue;
       const slug = `${source.id}|${model}`;
       if (seen.has(slug)) continue;
       seen.add(slug);
@@ -139,7 +141,7 @@ export function WakeModels({ company }: { company: Company }) {
         Off by default: every wake runs on the agent's own model. Here you can pick a cheaper model for a kind of wake that mostly only looks and routes (reads state, replies, nudges, moves a ticket). If that cheaper run turns out to do real work on a ticket, the next run on that ticket goes back to the agent's own model. The share and cost are the last 7 days' runs. Only models a funding source you have can pay for are offered.
       </p>
       {view ? (
-        <WakeModelsTable company={company} view={view} />
+        <WakeModelsTable company={company} view={view} onSaved={cur.reload} />
       ) : cur.error ? (
         <LoadError what="the cheaper model setting" message={cur.error.message} onRetry={cur.reload} />
       ) : (
@@ -150,7 +152,7 @@ export function WakeModels({ company }: { company: Company }) {
 }
 
 /** The table alone (no data loading), so a render test can measure it at the owner's widths. */
-export function WakeModelsTable({ company, view }: { company: Company; view: WakeModelsView }) {
+export function WakeModelsTable({ company, view, onSaved = () => undefined }: { company: Company; view: WakeModelsView; onSaved?: () => void }) {
   const pairs = useMemo(() => payableModels(view), [view]);
   return (
     <div data-testid="wake-models-scroll" style={{ width: "100%", overflowX: "auto" }}>
@@ -165,7 +167,7 @@ export function WakeModelsTable({ company, view }: { company: Company; view: Wak
       </thead>
       <tbody>
         {view.kinds.map((row) => (
-          <KindRowView key={row.reason} company={company} row={row} pairs={pairs} onSaved={() => undefined} />
+          <KindRowView key={row.reason} company={company} row={row} pairs={pairs} onSaved={onSaved} />
         ))}
       </tbody>
       </table>

@@ -9,7 +9,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Company } from "../src/api";
-import { WakeModelsTable, type WakeModelsView } from "../src/pages/settings/WakeModels";
+import { payableModels, WakeModelsTable, type WakeModelsView } from "../src/pages/settings/WakeModels";
 
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 
@@ -81,6 +81,25 @@ const read = () => {
     pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
   };
 };
+
+describe("the wake model picker offers only payable models (BOS-3726)", () => {
+  it("does not offer a model on a funding source that can't pay for it", () => {
+    const openai = { id: "s2", name: "OpenAI", kind: "api_payg", provider: "openai", providerLabel: "OpenAI" };
+    const got = payableModels({
+      harnessesInUse: ["claude"],
+      fundingSources: [source, openai],
+      models: {
+        runner: { claude: [{ value: "haiku" }, { value: "gpt-5" }] },
+        byFundingSource: [{ fundingSourceId: "s2", models: [{ value: "gpt-5" }] }],
+      },
+    });
+    expect(got.map((p) => `${p.choice.fundingSourceId}|${p.choice.model}`)).toContain("s1|haiku");
+    // Neither source can pay for the other's model, and Claude Code can't run on OpenAI at all.
+    expect(got.some((p) => p.choice.model === "haiku" && p.choice.fundingSourceId === "s2")).toBe(false);
+    expect(got.some((p) => p.choice.model === "gpt-5" && p.choice.fundingSourceId === "s1")).toBe(false);
+    expect(got.some((p) => p.choice.model === "gpt-5" && p.choice.fundingSourceId === "s2")).toBe(false);
+  });
+});
 
 describe.skipIf(!browser)("the look-only wake model table renders at the owner's widths (BOS-3726)", () => {
   for (const w of [

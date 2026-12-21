@@ -11,7 +11,7 @@
 // The setting is stored in the shared settings table under wake_model:<companyId>, the same way agent_approvals is
 // kept (agents.ts). BOS-3538 (a per-kind on/off/step-down for work outside tickets) reads the same per-kind row.
 import { and, desc, eq, isNotNull } from "drizzle-orm";
-import { fitsFundingSources, modelFitProblem, modelProvider, type FundingFit } from "@boss-man/shared";
+import { fitsFundingSources, harnessProviderProblem, modelFitProblem, modelProvider, type FundingFit } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { fundingSources, runs, settings } from "../db/schema.js";
 import { CHECK_MIN_RUNS, CHECK_SHARE, wakeSummary } from "./run-wakes.js";
@@ -71,7 +71,7 @@ export async function checkWakeModel(
   // The model must fit at least one harness the company's agents run on (a Claude Code agent can't run an Ollama model,
   // and so on); the scheduler only applies it to an agent whose harness it fits. A company with no agent yet checks all.
   const kinds = harnesses.length ? [...new Set(harnesses)] : ["claude", "codex", "opencode"];
-  const fits = kinds.filter((h) => modelFitProblem(h, provider, model) === null && fitsFundingSources(h, model, [fit], fundingSourceId).length > 0);
+  const fits = kinds.filter((h) => harnessProviderProblem(h, provider) === null && modelFitProblem(h, provider, model) === null && fitsFundingSources(h, model, [fit], fundingSourceId).length > 0);
   if (!fits.length) {
     const misfit = modelFitProblem(kinds[0]!, provider, model);
     throw new WakeModelError(misfit ?? `No funding source you have can pay for ${model}. Add one in Settings → Funding, or pick another model.`);
@@ -108,29 +108,34 @@ export async function wakeModelFor(
   const chosen = (await readWakeModelSetting(db, agent.companyId))[wake.reason];
   if (!chosen) return null;
   // The agent's harness must be able to run the model (a Claude Code agent can't run an Ollama model, and so on).
-  if (modelFitProblem(agent.agentKind, chosen.provider, chosen.model)) return null;
+  if (harnessProviderProblem(agent.agentKind, chosen.provider) || modelFitProblem(agent.agentKind, chosen.provider, chosen.model)) return null;
   // A model that belongs to another provider than the one chosen would need a source the runner doesn't get: only apply
   // a step-down whose source still exists and pays for the model's provider.
   if (!(await sourceCanPay(db, chosen))) return null;
-  // The last run on this ticket by this agent: if it was stepped down and then did real work, use the agent's own model.
+  // The last run on this ticket by this agent: if that run was stepped down and then did real work, the next run uses
+  // the agent's own model, so a look-only run that turned out to need work never keeps the cheaper model.
   if (wake.ticketId) {
     const [last] = await db
       .select({ steppedDown: runs.steppedDown, changedAnything: runs.changedAnything })
       .from(runs)
-      .where(and(eq(runs.agentId, agent.id), eq(runs.ticketId, wake.ticketId), eq(runs.steppedDown, true), isNotNull(runs.endedAt)))
+      .where(and(eq(runs.agentId, agent.id), eq(runs.ticketId, wake.ticketId), isNotNull(runs.endedAt)))
       .orderBy(desc(runs.endedAt))
       .limit(1);
-    if (last && last.changedAnything === true) return null;
+    if (last?.steppedDown && last.changedAnything === true) return null;
   }
   return { model: chosen.model, fundingSourceId: chosen.fundingSourceId };
 }
 
-/** Whether the chosen funding source still exists and its provider matches the model's provider. */
+/** Whether the chosen funding source still exists, its provider matches the model's, and it is not used up. */
 async function sourceCanPay(db: Db, choice: WakeModelChoice): Promise<boolean> {
   const owner = modelProvider(choice.model);
   if (owner && owner !== choice.provider) return false;
-  const [source] = await db.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, choice.fundingSourceId));
-  return !!source && source.provider === choice.provider;
+  const [source] = await db
+    .select({ provider: fundingSources.provider, usedUpUntil: fundingSources.usedUpUntil })
+    .from(fundingSources)
+    .where(eq(fundingSources.id, choice.fundingSourceId));
+  if (!source || source.provider !== choice.provider) return false;
+  return !source.usedUpUntil || source.usedUpUntil.getTime() <= Date.now();
 }
 
 /** One wake kind's row in the setting: what the owner sees, and what the look-only record (BOS-3705/BOS-3441) says. */
