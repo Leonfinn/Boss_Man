@@ -16,6 +16,7 @@ import { issueRunToken } from "../src/mcp.js";
 import { decisions, milestones, tickets as ticketsTable, wakes } from "../src/db/schema.js";
 import { planRefs } from "../src/services/plan-refs.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
+import { todayUtc } from "./helpers/today.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -69,7 +70,7 @@ async function openCard() {
 const setPlan = (c: Client, plan: string | null) => c.callTool({ name: "roadmap", arguments: { action: "set_plan", milestoneId: ctx.milestone.id, plan, reason: "Planning the milestone." } });
 const planTicket = (c: Client, ceoPlan: string | null) =>
   c.callTool({ name: "update_ticket", arguments: { ticketId: ctx.ticket.id, ceoPlan, ...(ceoPlan ? { ceoPlanDeadline: new Date(Date.now() + 86_400_000).toISOString() } : {}), reason: "Planning the ticket." } });
-const milestonePlan = async () => ((await ctx.req("GET", "/api/roadmap?today=2026-12-07")).json()[0].objectives[0].milestones[0] as { ceoPlan: string | null }).ceoPlan;
+const milestonePlan = async () => ((await ctx.req("GET", `/api/roadmap?today=${todayUtc()}`)).json()[0].objectives[0].milestones[0] as { ceoPlan: string | null }).ceoPlan;
 const ticketPlan = async () => ((await ctx.req("GET", `/api/tickets/${ctx.ticket.id}`)).json() as { ceoPlan: string | null }).ceoPlan;
 
 describe("planRefs reads the cards and tickets a plan names", () => {
