@@ -22,6 +22,17 @@ describe("harness versions (BOS-305)", () => {
     expect(await harnessVersions({ run, packageJson, claudePath: "claude" })).toEqual({ "claude-code": "2.1.316", "codex-acp": "0.9.0", "claude-agent-acp": "0.8.1" });
   });
 
+  it("BOS-3995: reports agy at its pinned version when it is installed, and leaves it out when it is not", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-hv-"));
+    const packageJson = path.join(dir, "package.json");
+    writeFileSync(packageJson, JSON.stringify({ dependencies: { "@agentclientprotocol/codex-acp": "0.9.0" } }));
+    const run = async () => {
+      throw new Error("not installed");
+    };
+    expect(await harnessVersions({ run, packageJson, agyVersion: "1.5.23" })).toEqual({ "codex-acp": "0.9.0", agy: "1.5.23" });
+    expect(await harnessVersions({ run, packageJson, agyVersion: null })).toEqual({ "codex-acp": "0.9.0" });
+  });
+
   it("DR-050: with no ready pack, Claude Code and its adapter are both absent (not crashing), and the adapter version comes from the pack", async () => {
     // The runner package.json no longer carries the Claude adapter (it lives in the pack).
     const dir = mkdtempSync(path.join(tmpdir(), "bm-hv-"));

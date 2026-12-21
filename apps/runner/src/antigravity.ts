@@ -41,6 +41,11 @@ export type AntigravityOpts = {
   emit: (reading: AgyReading) => void;
   /** The models agy offers the signed-in account, read from its own ACP session (no prompt, no allowance spent). */
   emitModels?: (models: Array<{ value: string; name: string; description?: string | null }>) => void;
+  /**
+   * BOS-3995: agy is installed after hello, on the first sign-in. Called once the pinned binary is in place, so the
+   * runner can send its tool-version report again without waiting for a restart.
+   */
+  onInstalled?: (version: string) => void;
   log?: (message: string) => void;
   pin?: AgyPin;
   platform?: AgyPlatform | null;
@@ -156,6 +161,7 @@ export class Antigravity {
       rmSync(staging, { recursive: true, force: true });
     }
     this.opts.log?.(`agy ${this.pin.version} installed from Google's release, checksum matched`);
+    this.opts.onInstalled?.(this.pin.version);
     return this.binPath();
   }
 

@@ -2,7 +2,7 @@
 // (no model): what the owner is being asked to allow, and the worst thing it could do.
 
 import { BUILTIN_GUARDS, commandOf, DESTRUCTIVE, looksLikeBossmanTool, PUSHING, type PermissionInfo, type PolicyMatch } from "./policy.js";
-import { commandRisks } from "./destructive.js";
+import { commandRisks, isUncheckedInlineRisk } from "./destructive.js";
 
 export type Effect = "reads" | "changes" | "deletes" | "network" | "pushes" | "unknown";
 
@@ -39,7 +39,7 @@ export function ownerWhy(command: string | null, rule: string): string {
   const lead = "Sent to you, not the CEO, because";
   if (command) {
     const risks = commandRisks(command);
-    const risk = risks.find((r) => r.kind === "destroys") ?? risks.find((r) => r.kind === "pushes");
+    const risk = risks.find((r) => r.kind === "destroys" && !isUncheckedInlineRisk(r)) ?? risks.find((r) => r.kind === "pushes") ?? risks.find((r) => r.kind === "destroys");
     if (risk) return `${lead} the destructive-command guard caught part of it (${risk.why})${risk.text ? `: ${clip(risk.text, 100)}` : ""}.`;
     if (new RegExp(DESTRUCTIVE, "i").test(command)) return `${lead} the destructive-command guard matched it.`;
     if (new RegExp(PUSHING, "i").test(command)) return `${lead} it pushes or publishes.`;

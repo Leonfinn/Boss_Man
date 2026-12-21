@@ -41,7 +41,6 @@ sections:
   - Approve your starter team
   - Being checked
   - Cap
-  - Costliest tasks
   - Filter tasks
   - Month by month
   - On your subscriptions
@@ -50,7 +49,6 @@ sections:
   - Pay-as-you-go spend
   - Pick what this company is for
   - Project brief
-  - Tokens
   - Watching
   - Your review
   - Your starter team
@@ -265,12 +263,10 @@ sections:
   - Cap
   - Caps for companies
   - Caps per project
-  - Costliest tasks
   - Funding sources
   - Month by month
   - On your subscriptions
   - Pay-as-you-go spend
-  - Tokens
 reads: 
   - /api/budgets
   - /api/companies/:id/projects

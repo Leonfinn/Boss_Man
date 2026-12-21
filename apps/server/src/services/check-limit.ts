@@ -3,6 +3,7 @@
 // BOS-993 pushed the setting to the launcher only when the owner changed it or a runner was recreated. A launcher that lost its copy
 // (a rebuilt or replaced launcher with no saved file) fell back to 1 slot, the server never sent the setting again, and the panel
 // showed "1 at once" with no reason because the launcher's number was not the setting it had been sent. This service closes that gap.
+import { CHECK_PEAK_GB } from "@boss-man/shared";
 import { and, count, eq, isNotNull, like } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { agents, decisions, projects, settings } from "../db/schema.js";
@@ -35,8 +36,9 @@ export type CompanyNeeds = Record<string, { agents: number; checks: boolean }>;
  * plus the background slots (agentsAtOnce), but never more than the company's unpaused agents (one run each at a time).
  * Checks: checksRunHere for that company. Only companies that have a runner slug are listed. Before this every runner was sized
  * from the one instance-wide number, so a company with 3 agents was given Boss Man Co's 25 GB (8 Dec 2026 outage).
+ * BOS-4348: a check worker no longer clears `checks` (see checksRunHere): the runner takes checks beside it.
  */
-export async function readCompanyNeeds(db: Db, defaults: RunLimits, workers: { companies: { id: string }[]; enabled: boolean; takes: string }[]): Promise<CompanyNeeds> {
+export async function readCompanyNeeds(db: Db, defaults: RunLimits): Promise<CompanyNeeds> {
   const l = await readRunLimits(db, defaults);
   const cap = Math.min(l.company, l.instance);
   const slugRows = await db.select({ key: settings.key, value: settings.value }).from(settings).where(like(settings.key, `${RUNNER_SLUG_KEY}%`));
@@ -47,7 +49,7 @@ export async function readCompanyNeeds(db: Db, defaults: RunLimits, workers: { c
     const companyId = r.key.slice(RUNNER_SLUG_KEY.length);
     // Infra review: a stale or odd slug setting is skipped, so the launcher never refuses the whole list (400) for one row.
     if (typeof r.value !== "string" || !LAUNCHER_SLUG.test(r.value)) continue;
-    const checks = withRepo.has(companyId) && !workers.some((w) => w.enabled && w.takes === "both" && w.companies.some((c) => c.id === companyId));
+    const checks = withRepo.has(companyId);
     // Each agent has at most one run going, background ones included, so the unpaused agents bound the whole number.
     out[r.value] = { agents: Math.min(cap + l.background, counts.get(companyId) ?? 0, MAX_LAUNCHER_AGENTS), checks };
   }
@@ -156,16 +158,19 @@ function ceilingLine(b: LauncherBudget, runners: RunnerRow[]): string {
   return `${base} ${who}${under}${over}${fix}`;
 }
 
-/** BOS-1498 sizing, the same as the launcher's: 2 GB for the runner, 1 GB per agent, 5 GB per check (BOS-4106: was 3 GB). */
+/**
+ * BOS-1498 sizing, the same as the launcher's: 2 GB for the runner, 1 GB per agent, and the shared per-check figure
+ * (BOS-4104: CHECK_PEAK_MB, 5 GB; BOS-4106: was 3 GB).
+ */
 const BASE_GB = 2;
 const AGENT_GB = 1;
-const CHECK_GB = 5;
+const CHECK_GB = CHECK_PEAK_GB;
 const agentsWord = (k: number) => `${k} ${k === 1 ? "agent" : "agents"}`;
 
 /**
  * BOS-2802: leads with what the machine can run ("This machine can run 4 agents at once"), explains a check once, and says what to
  * change when the saved settings don't fit. `checksHere` is false when this company has no check to run on its runner (no code
- * project, or a check worker takes them all): then checks are not counted at all. Null when the launcher didn't send the
+ * project; BOS-4348: a check worker no longer counts, see checksRunHere): then checks are not counted at all. Null when the launcher didn't send the
  * machine's limit (an older one, or before it has the agents number): the caller falls back to the launcher's own line.
  */
 function capacityLine(lc: LauncherChecks, checksHere: boolean): string | null {
@@ -185,12 +190,16 @@ function capacityLine(lc: LauncherChecks, checksHere: boolean): string | null {
 
 /**
  * BOS-2802: whether checks run on this machine's runner: some project (of this company, or of any when `companyId` is left out)
- * has a git repo, and no check worker is set up to take all of that company's checks (enabled, takes merges and quick checks).
- * A knowledge-work company has no repo, so it never has a check to run.
+ * has a git repo. A knowledge-work company has no repo, so it never has a check to run.
+ *
+ * BOS-4348: a check worker does not take a company's checks away from its runner. The dispatcher (check-dispatcher.ts pump)
+ * offers queued jobs to the company runner whenever it is connected, beside every worker, so the runner needs its check memory
+ * either way. Counting a worker that takes both kinds as "checks don't run here" sized Boss Man Co's runner at 2 GB + 1 GB an agent
+ * (13 GB) while it ran three full checks at once, and about 10 runs were stopped for memory on 16 Dec 2026.
  */
-export async function checksRunHere(db: Db, workers: { companies: { id: string }[]; enabled: boolean; takes: string }[], companyId?: string): Promise<boolean> {
+export async function checksRunHere(db: Db, companyId?: string): Promise<boolean> {
   const rows = await db.selectDistinct({ companyId: projects.companyId }).from(projects).where(and(isNotNull(projects.repoUrl), companyId ? eq(projects.companyId, companyId) : undefined));
-  return rows.some((r) => !workers.some((w) => w.enabled && w.takes === "both" && w.companies.some((c) => c.id === r.companyId)));
+  return rows.length > 0;
 }
 
 /** BOS-4032: where the leader keeps the launcher's last memory budget, for the alert's closer and server status. */
@@ -198,6 +207,16 @@ export const RUNNER_BUDGET_KEY = "runner_memory_budget";
 export const RUNNER_MEMORY_ALERT_KEY = "alert:runner-memory-over";
 /** BOS-4106: `peerIdleBytes` and `fixedBytes` (other containers that aren't runners) are kept from a launcher whose limits are ceilings. */
 type SavedBudget = { over: boolean; runnersBytes: number; otherLimitedBytes: number; hostBytes: number; reserveBytes: number; at: string; peerIdleBytes?: number; fixedBytes?: number };
+
+/**
+ * BOS-4429: what the card says about BOSSMAN_RUNNER_MEMORY from what the launcher reported: the size when it is set, nothing
+ * when it is not, and that Boss Man can't tell (and why) from a launcher too old to report it. Never "if it is set".
+ */
+function envMemoryAction(b: LauncherBudget, then: string): string {
+  if (typeof b.envMemoryCap === "number") return `BOSSMAN_RUNNER_MEMORY is set to ${gb(b.envMemoryCap)} in the host's .env: remove it (Boss Man then ${then}), `;
+  if (b.envMemoryCap === null) return "";
+  return `Boss Man can't tell whether BOSSMAN_RUNNER_MEMORY is set in the host's .env: the launcher on this host is older than this version and doesn't report it. Check the host's .env for a BOSSMAN_RUNNER_MEMORY line and remove it if there is one (Boss Man then ${then}), `;
+}
 
 /** The card's text: what is promised, to whom, and what to do. Names every container with no limit, which only the reserve covers. */
 export function runnerMemoryOverText(b: LauncherBudget): string {
@@ -211,7 +230,7 @@ export function runnerMemoryOverText(b: LauncherBudget): string {
     return (
       `A Boss Man runner on this ${gb(b.hostBytes)} machine has a memory limit that doesn't fit beside everything else: ${gb(b.reserveBytes)} is kept for the server, database and Docker` +
       `${bytes ? `, other containers are allowed ${gb(bytes)} (${names})` : ""}, and each other runner is counted at ${gb(b.peerIdleBytes)} while idle.${short}${stale}${unlimited}\n\n` +
-      `What to do: remove BOSSMAN_RUNNER_MEMORY from the host's .env if it is set (Boss Man then sizes the runners itself), lower Settings → Server and runner → Limits and checks → Agents at once` +
+      `What to do: ${envMemoryAction(b, "sizes the runners itself")}lower Settings → Server and runner → Limits and checks → Agents at once` +
       `${biggest ? `, give ${biggest} a smaller memory limit` : ""}, or add memory. This card closes itself once the limits fit.`
     );
   }
@@ -223,7 +242,7 @@ export function runnerMemoryOverText(b: LauncherBudget): string {
     `The memory limits on this ${gb(b.hostBytes)} machine add up to more than it has: Boss Man's runners ${gb(runners)}${stale} plus other containers ${gb(b.otherLimitedBytes + (b.guardBytes ?? 0))}, ` +
     `against ${gb(b.hostBytes - b.reserveBytes)} once ${gb(b.reserveBytes)} is kept for the server, database and Docker.${others}${unlimited} ` +
     `If they all fill up at once the machine runs out of memory and the server and database stall.\n\n` +
-    `What to do: remove BOSSMAN_RUNNER_MEMORY from the host's .env if it is set (Boss Man then shares the memory out itself), lower Settings → Server and runner → Limits and checks → Agents at once, give the other containers smaller limits, or add memory. ` +
+    `What to do: ${envMemoryAction(b, "shares the memory out itself")}lower Settings → Server and runner → Limits and checks → Agents at once, give the other containers smaller limits, or add memory. ` +
     `This card closes itself once the limits fit.`
   );
 }
@@ -301,7 +320,20 @@ type Deps = {
   cooldownMs?: number;
   /** Passes in a row a runner must be off its share before a drain, while the machine isn't over-promised (default SETTLE_PASSES). */
   settlePasses?: number;
+  /** BOS-4484: true while an on-demand staging deploy is actively running, so transient staging containers don't churn runners or raise a false memory alert. */
+  stagingRunning?: () => Promise<boolean>;
 };
+
+/** BOS-4484: max age of a staging-status.json "running" entry that defers runner drains/alerts (past STAGING_TIMEOUT_SECONDS = 1800s). */
+export const STAGING_TRANSIENT_CAP_MS = 35 * 60_000;
+/** BOS-4484: true while an on-demand staging deploy is actively running and fresh; fails open (false) if stale, far-future or unreadable. */
+export function isTransientStagingRun(st: { result?: string; started?: string; at?: string } | null | undefined, nowMs = Date.now()): boolean {
+  if (st?.result !== "running") return false;
+  const started = Date.parse(st.started || st.at || "");
+  if (!Number.isFinite(started)) return false;
+  const age = nowMs - started;
+  return age >= -60_000 && age < STAGING_TRANSIENT_CAP_MS;
+}
 
 /** BOS-4032 (infra review): the reconciler runs once a minute, so 3 passes is about 3 minutes of the same drift. */
 export const SETTLE_PASSES = 3;
@@ -330,6 +362,12 @@ export function checkLimitReconciler(deps: Deps) {
         await deps.launch.setChecks(setting, agents, companies);
         lc = (await deps.launch.checks()) ?? lc;
         did = "pushed";
+      }
+      // BOS-4484: during an active on-demand staging deploy, skip budget alerts and drains so a 2-4 minute smoke run
+      // doesn't bounce production's runner down from 2 check slots to 1 and back; resets offPasses so normal settling resumes once staging stops.
+      if (await deps.stagingRunning?.()) {
+        offPasses = 0;
+        return "waiting";
       }
       await deps.onBudget?.(lc.budget);
       // Each runner against its own planned size when the launcher gives one (BOS-4032), else against the one plan.
