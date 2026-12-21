@@ -3,8 +3,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkJobs, checkResults, companies, decisions, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets } from "../src/db/schema.js";
+import { activity, agents, checkJobs, checkResults, companies, decisions, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets } from "../src/db/schema.js";
 import { failingLine, failingStep, mergeQueueService } from "../src/services/merge-queue.js";
+import { MERGE_LINE_KIND } from "../src/services/merge-line.js";
 import { CHECK_QUEUE_MODE_KEY, CHECK_SLOTS_KEY } from "../src/services/check-queue.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -804,5 +805,52 @@ describe("merge queue screen in server mode (BOS-597)", () => {
     // R43: the badge and Merges tab figure is everything on the tab, waiting and running; the start hold's stays waiting only.
     expect(data.lineCount).toBe(data.waiting.length + data.running.length);
     expect(data.waitingCount).toBe(data.waiting.length);
+  });
+
+  // BOS-3945: the whole path from the stored merge records to the owner's screen. The unit test covers the restart
+  // reader alone; this seeds real merge_line rows and checks the database read and the merge queue wiring carry them
+  // into both a running seat's card and a seat waiting only for GitHub CI (its row and status line).
+  it("reads a seat's GitHub CI restarts from the stored merge records into the queue view (BOS-3945)", async () => {
+    const c = (ctx = await setup());
+    const mk = async (title: string) => {
+      const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title })).json() as { id: string };
+      await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, t.id));
+      await approve(c, t.id);
+      return t.id;
+    };
+    const runningId = await mk("Running seat");
+    const waitingId = await mk("Waiting seat");
+    // A fixed clock: the seat took its place at 12:00, run 2 began at 12:20, now is 12:35.
+    const T = (min: number) => new Date(Date.UTC(2026, 11, 8, 12, 0) + min * 60_000);
+    const mergeRow = (ticketId: string, min: number, detail: Record<string, unknown>) =>
+      c.db.insert(activity).values({ companyId: c.company.id, ticketId, kind: MERGE_LINE_KIND, summary: String(detail.event), detail, at: T(min) });
+    // Each seat: approved, a first GitHub CI run, the ticket ahead changed (restack), then the current run.
+    for (const id of [runningId, waitingId]) {
+      await mergeRow(id, 0, { event: "approved", by: "Kit" });
+      await mergeRow(id, 5, { event: "ci_wait_started", commit: "a".repeat(40) });
+      await mergeRow(id, 15, { event: "restacked", why: "ahead_changed", restacks: 1 });
+      await mergeRow(id, 20, { event: "ci_wait_started", commit: "b".repeat(40) });
+    }
+    const ci = { since: T(20).toISOString(), waiting: ["check"] };
+    const service = mergeQueueService(c.db, {
+      now: () => T(35),
+      runningMerges: () => [
+        { ticketId: runningId, startedAt: T(20).toISOString(), startedBy: "the merge gate", phase: "checking" as const, ci },
+        { ticketId: waitingId, startedAt: T(20).toISOString(), startedBy: "the merge gate", ci },
+      ],
+      // The running seat holds its merge check slot; the waiting seat's check is over, so it only waits for GitHub CI.
+      runningChecks: async () => [{ ticketId: runningId, kind: "merge", startedAt: T(20) }],
+      queueStatus: async () => ({ mode: "server", slots: 2, running: 1, waiting: 0 }),
+      limit: async () => 2,
+    });
+    const view = await service.get(c.company.id);
+    const expected = { minutes: 15, seatMinutes: 35, restarts: [{ at: T(20).toISOString(), reason: "the ticket ahead changed" }] };
+    // The running card carries the same figures.
+    expect(view.running.find((r) => r.ticketId === runningId)!.ci).toMatchObject(expected);
+    // A seat waiting only for GitHub CI carries them on its row and on the ticket page's status line.
+    const waiting = view.waiting.find((w) => w.ticketId === waitingId)!;
+    expect(waiting.ci).toMatchObject(expected);
+    expect(waiting.statusLine?.ci).toMatchObject(expected);
+    expect(waiting.label).toContain("35 min since it took its place in the merge line");
   });
 });

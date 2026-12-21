@@ -25,6 +25,9 @@ import { ledgerStatus } from "./stuck-ledger.js";
 import type { StallSummary } from "./stall-monitor.js";
 import type { SlowOwnerRoutesSummary } from "./owner-route-timing.js";
 import type { WatchStatus } from "./self-deploy.js";
+import type { UpdaterWatchStatus } from "./release-watch.js";
+
+type WatchOverview = WatchStatus | UpdaterWatchStatus;
 
 export type ServerStatusDeps = {
   /** "leader", "standby" or "single" (leader.ts). */
@@ -37,6 +40,8 @@ export type ServerStatusDeps = {
   connectedSince?: (runnerId: string) => Date | null;
   /** What the host deployer last reported (selfDeployService.overview). */
   deploy: () => Promise<{ enabled: boolean; status: unknown; available: unknown; pending: boolean; runnerUpdate?: unknown; watch?: WatchStatus | null }>;
+  /** BOS-4040: what the images-install updater watchman last reported, used when deploy.watch is null. */
+  updaterWatch?: () => Promise<UpdaterWatchStatus | null>;
   /** Both colours' /api/health, the same probe as GET /api/bluegreen (DR-020 E). Absent: treated as a single server. */
   colours?: () => Promise<BlueGreen>;
   /** The runner-update hold, if one is on (maintenance). */
@@ -310,7 +315,7 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
       const deploy = await deps.deploy().catch(() => null);
       const status = (deploy?.status as DeployStatus) ?? null;
       const available = (deploy?.available as Available) ?? null;
-      const rawWatch = (deploy as { watch?: WatchStatus | null } | null)?.watch ?? null;
+      const rawWatch: WatchOverview | null = (deploy as { watch?: WatchStatus | null } | null)?.watch ?? (deps.updaterWatch ? await deps.updaterWatch().catch(() => null) : null);
       const watchAlertFailed = rawWatch?.lastIncident?.alertUndelivered === true || rawWatch?.lastIncident?.outcome === "alert_failed";
       const watch = rawWatch
         ? {
