@@ -96,6 +96,7 @@ export const upstreamAttentionChanged = (prev: UpstreamResult | undefined, next:
 export function skillAttentionService(db: Db, deps: SkillAttentionDeps) {
   const now = deps.now ?? (() => new Date());
   const log = deps.log ?? (() => undefined);
+  // shortcut: in-process lock chain; lost on restart, harmless because every refresh recomputes the ticket from the database and is idempotent.
   const tails = new Map<string, Promise<unknown>>();
   function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const prev = tails.get(key) ?? Promise.resolve();
