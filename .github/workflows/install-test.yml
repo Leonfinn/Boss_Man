@@ -3,8 +3,9 @@ name: Install test
 # BOS-974: installs Boss Man the way the guide says (docs/35-install-from-images.md) on a real x86 runner and a real arm64 runner:
 # pull by digest, setup twice, start, answer /api/health, start a runner from the published image.
 # It starts by itself when the Release workflow finishes successfully (nobody has to remember), and tests that release.
-# A red run means the release can't be installed: it is reported like any failed workflow. The one skip (green, with a notice)
-# is a release whose release.json lists no runner image, which by design has no install files. It can also be started by hand:
+# A red run means the release can't be installed: it is reported like any failed workflow. The two skips (green, with a notice)
+# are a release whose release.json lists no runner image, which by design has no install files, and a Release run that made no
+# release (a weekly run inside the 120-hour wait, BOS-4006: the gate job). It can also be started by hand:
 # Actions > Install test > Run workflow, type the version (like 0.1.0-beta.1).
 # It only reads a published release; it changes nothing in the repository or the registries.
 on:
@@ -24,7 +25,53 @@ permissions:
   packages: read
 
 jobs:
+  # BOS-4006: the Release workflow now has four schedule lines a week, and the lines after the week's release end green with
+  # its `release` job skipped and no new release (a weekly run waits 120 hours after the newest beta). That is a run with
+  # nothing to test, not a failure: this job reads the Release run's `release` job and, when it was skipped, says so in a
+  # notice and lets the jobs below skip, so a skipped weekly run never boots two machines or turns main's CI red. A Release run
+  # whose `release` job succeeded but made no release still fails red below (the "Find the version" step). If the jobs list
+  # cannot be read, it falls through to the test (the old behaviour) rather than hiding a failure.
+  gate:
+    name: gate (did the Release run make a release?)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    permissions:
+      contents: read
+      actions: read # reads the Release run's job list; needed on a private fork too
+    outputs:
+      release_skipped: ${{ steps.gate.outputs.release_skipped }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Read whether the Release run's release job was skipped
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          skipped=false
+          if [ "$EVENT_NAME" = workflow_run ]; then
+            state=""
+            for attempt in 1 2 3; do
+              if state="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RELEASE_RUN_ID/jobs?per_page=100" \
+                --jq '[.jobs[] | select(.name == "release") | .conclusion] | first // "none"')"; then break; fi
+              state=""
+              sleep "${GATE_RETRY_SLEEP:-5}"
+            done
+            case "$state" in
+              skipped)
+                skipped=true
+                echo "::notice::The Release run $RELEASE_RUN_ID made no release (its release job was skipped, for example a weekly run inside the 120-hour wait), so there is nothing to install. Skipping." ;;
+              "") echo "::warning::Could not read the Release run's jobs; testing the newest release as usual." ;;
+              *) echo "The Release run's release job ended: $state." ;;
+            esac
+          fi
+          echo "release_skipped=$skipped" >> "$GITHUB_OUTPUT"
+
   install:
+    needs: gate
     strategy:
       fail-fast: false
       matrix:
@@ -36,8 +83,8 @@ jobs:
     name: install (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    # After a Release run, only a successful one has a release to test.
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    # After a Release run, only a successful one that made a release has one to test (BOS-4006: see the gate job).
+    if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && needs.gate.outputs.release_skipped != 'true' }}
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ inputs.version }}
@@ -77,9 +124,19 @@ jobs:
       - if: ${{ env.INSTALLABLE == 'yes' }}
         uses: actions/checkout@v7
       - if: ${{ env.INSTALLABLE == 'yes' }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - if: ${{ env.INSTALLABLE == 'yes' }}
         uses: sigstore/cosign-installer@v3
         with:
           cosign-release: v2.4.1
+      # BOS-4350: the install pulls pgvector and caddy from Docker Hub, which refused GitHub's runners for over an hour on
+      # 16 Dec 2026 (BOS-4344). Pull them through mirror.gcr.io, as ci.yml and release.yml do; the daemon falls back to Docker Hub.
+      # Before anything is started: the script restarts the daemon.
+      - name: Pull Docker Hub images through mirror.gcr.io (BOS-4350)
+        if: ${{ env.INSTALLABLE == 'yes' }}
+        run: scripts/use-docker-mirror.sh
       # Through the shared retry script, as in publish.yml: one EOF from the registry's token service fails a bare login (BOS-3366, BOS-3412).
       - name: Log in to ghcr.io
         if: ${{ env.INSTALLABLE == 'yes' }}
@@ -96,27 +153,57 @@ jobs:
           mkdir -p "$RUNNER_TEMP/release"
           gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/release" \
             --pattern 'release.json*' --pattern 'images.env*' --pattern 'docker-compose.images.yml*' --pattern 'install-images.sh*'
+          # BOS-4145: from 0.1.0-beta.5 on (and every automatic workflow_run), the release MUST carry install-images.sh
+          # and its signature. Manual runs (workflow_dispatch) for 0.1.0-beta.4 and older keep the old path without it.
+          script_status="$(scripts/release-install-script.sh check-release-assets "$GITHUB_EVENT_NAME" "$VERSION" "$RUNNER_TEMP/release")"
           cd "$RUNNER_TEMP/release"
-          # BOS-3669: the one-command install script is a release file from the release that added it; an older release has none.
           files=(release.json images.env docker-compose.images.yml)
-          [ ! -e install-images.sh ] || files+=(install-images.sh)
+          if [ "$script_status" = has-script ]; then
+            files+=(install-images.sh)
+            echo "LEGACY_PRE_SCRIPT=no" >> "$GITHUB_ENV"
+          else
+            echo "LEGACY_PRE_SCRIPT=yes" >> "$GITHUB_ENV"
+          fi
           for f in "${files[@]}"; do
             cosign verify-blob --bundle "$f.sigstore.json" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
               --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main" \
               "$f"
           done
+      # BOS-4145: build the website from this checkout, extract the exact one-command install text from the built Linux
+      # guide page (the same text BOS-4138 checks), and run that exact command instead of calling scripts/install-images.sh
+      # directly. Manual runs (workflow_dispatch) for 0.1.0-beta.4 and older keep the old path and skip this step.
+      - name: Install with the guide's pasted command (built guide page, ${{ matrix.arch }})
+        if: ${{ env.INSTALLABLE == 'yes' && env.LEGACY_PRE_SCRIPT != 'yes' }}
+        run: |
+          set -euo pipefail
+          SITE_OUT="$RUNNER_TEMP/site" node apps/site/scripts/build.mjs
+          expect_version=""
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ]; then expect_version="$VERSION"; fi
+          EXPECT_VERSION="$expect_version" \
+            INSTALL_SECONDS_FILE="$RUNNER_TEMP/install-seconds" \
+            scripts/release-install-script.sh run-guide-command "$RUNNER_TEMP/site/guides/install-on-linux.html"
       - name: Install from the images (real Docker, ${{ matrix.arch }})
         if: ${{ env.INSTALLABLE == 'yes' }}
         run: |
           set -euo pipefail
           # The test reads the signed compose file from the release, not the one in this checkout, so it tests what people download.
           cp "$RUNNER_TEMP/release/docker-compose.images.yml" docker-compose.images.yml
-          # BOS-3669: the install itself is the release's own signed install-images.sh, the one the guide's pasted command runs (a
-          # release made before it existed has none, and the test then uses the checkout's copy of the script).
-          if [ -e "$RUNNER_TEMP/release/install-images.sh" ]; then cp "$RUNNER_TEMP/release/install-images.sh" scripts/install-images.sh; fi
-          # The script writes the seconds from its first command to /api/health answering into this file (BOS-1488).
-          INSTALL_SECONDS_FILE="$RUNNER_TEMP/install-seconds" INSTALL_RELEASE_JSON="$RUNNER_TEMP/release/release.json" scripts/install-images.test.sh
+          # BOS-4145: use the release's own verified install-images.sh. Only manual runs (workflow_dispatch) for 0.1.0-beta.4
+          # and older (LEGACY_PRE_SCRIPT=yes) keep the old path of falling back to the checkout's copy when the release has none.
+          if [ "${LEGACY_PRE_SCRIPT:-no}" = yes ]; then
+            if [ -e "$RUNNER_TEMP/release/install-images.sh" ]; then cp "$RUNNER_TEMP/release/install-images.sh" scripts/install-images.sh; fi
+          else
+            [ -s "$RUNNER_TEMP/release/install-images.sh" ] || { echo "::error::Missing verified install-images.sh from release v$VERSION."; exit 1; }
+            cp "$RUNNER_TEMP/release/install-images.sh" scripts/install-images.sh
+          fi
+          # Keep the cold-start seconds measured by the built guide command above; on the legacy path (beta.4 and older)
+          # install-images.test.sh writes INSTALL_SECONDS_FILE itself (BOS-1488).
+          if [ -s "$RUNNER_TEMP/install-seconds" ]; then
+            INSTALL_RELEASE_JSON="$RUNNER_TEMP/release/release.json" scripts/install-images.test.sh
+          else
+            INSTALL_SECONDS_FILE="$RUNNER_TEMP/install-seconds" INSTALL_RELEASE_JSON="$RUNNER_TEMP/release/release.json" scripts/install-images.test.sh
+          fi
       - name: Write this machine's result (runs even when the install failed, and a failure never reads as a pass)
         if: ${{ always() }}
         env:
@@ -138,7 +225,7 @@ jobs:
           cat "$RUNNER_TEMP/out/result-$ARCH.json"
       - name: Keep the result for the record job
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: install-result-${{ matrix.arch }}
           path: ${{ runner.temp }}/out/result-${{ matrix.arch }}.json
@@ -149,8 +236,8 @@ jobs:
   # the release, and marks the release in its title and notes when the test failed. The install guide on the website reads
   # that file at its next build (apps/site/scripts/build.mjs). Only a pass shows a "last tested" line.
   record:
-    needs: install
-    if: ${{ always() && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') }}
+    needs: [gate, install]
+    if: ${{ always() && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && needs.gate.result == 'success' && needs.gate.outputs.release_skipped != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -161,7 +248,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: install-result-*
           path: results
@@ -216,7 +303,7 @@ jobs:
           gh release edit "v$version" --repo "$GITHUB_REPOSITORY" --notes "$body"$'\n\n'"Website: publishes from this release's commit once its install test finishes (Boss Man), not from GitHub."
       - name: Keep the joined result for the site job
         if: ${{ always() && steps.join.outputs.result != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: install-result-joined
           path: install-result.json
@@ -299,7 +386,7 @@ jobs:
           # and a tag moved since the check would be taken (BOS-2801 security review).
           ref: ${{ steps.source.outputs.commit }}
           fetch-depth: 0 # the sitemap dates need the history
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: install-result-joined
           path: ${{ runner.temp }}/joined

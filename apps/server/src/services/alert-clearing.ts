@@ -10,6 +10,7 @@ import type { Db } from "../db/client.js";
 import { decisions, features, fundingSources, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { COST_REPAIR_HELD } from "./cost-repair.js";
 import { record } from "./activity.js";
+import { dropSettledCardWakes } from "./settled-card-wakes.js";
 import { signoffClearedReason } from "./signoff.js";
 import { allMergeOrder, commitIsLive } from "./go-live-wait.js";
 import { runnerImageCommit } from "./runner-image.js";
@@ -21,10 +22,12 @@ import { idleSlotsGoneReason } from "./idle-slots-alert.js";
 import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
+import { runnerMemoryFitsReason } from "./check-limit.js";
 import { ceoCardAnsweredReason } from "./owner-follow-up.js";
 import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
 import { lineClearReason } from "./stuck-line-rules.js";
 import { fundingFigureVerdict } from "./stuck-ledger-funding.js";
+import { folderFlag } from "./folder-ceilings.js";
 import type { ActiveWait } from "./update-waits.js";
 
 /** One machine-checkable reason a card can go: a fixed shape, never free text. */
@@ -76,6 +79,8 @@ export type ClearWhen =
   | { kind: "companyRanOk"; companyId: string }
   /** A server-health card (BOS-640): its rule (memory or freezes) has stayed under its level for 30 minutes. */
   | { kind: "serverCalm"; rule: "memory" | "freezes" }
+  /** BOS-4032: the runner-memory-over card: the launcher's last budget fits the machine. */
+  | { kind: "runnerMemoryFits" }
   /**
    * The owner's held-off-portal card (BOS-1358): the feature's portal place is settled some other way —
    * someone ticked it on, or marked it keep-off by hand — so asking is no longer needed.
@@ -125,8 +130,12 @@ export type ClearWhen =
   | { kind: "mainGreen"; projectId: string }
   /** the check queue is no longer growing (queue-growing). */
   | { kind: "queueGrowthOver"; companyId: string }
+  /** BOS-4085: no queued pre-review check for the company has waited past QUICK_CEILING_MIN (quick-check-overdue). */
+  | { kind: "quickChecksWithinCeiling"; companyId: string }
   /** DR-085 (BOS-3392): a Claude account's booked use and its own quota reading agree again on the last complete day (funding-figure-mismatch's fault). */
   | { kind: "fundingFiguresAgree"; sourceId: string }
+  /** BOS-3548: a Boss Man folder is back under its ceiling, or has stopped growing, or is no longer measured (folder-over-ceiling's fault). */
+  | { kind: "folderUnderCeiling"; key: string }
   /**
    * BOS-3383: a model with no list price on a dollar-measured funding source. Closes when Boss Man has a price for the
    * model, or the source is gone or no longer of the kind (`sourceKind`) the card was raised for (cost-check.ts).
@@ -194,6 +203,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "backupFresh":
         out.push({ kind: "backupFresh" });
+        break;
+      case "runnerMemoryFits":
+        out.push({ kind: "runnerMemoryFits" });
         break;
       case "featurePortalSettled":
         if (typeof c.featureId === "string") out.push({ kind: "featurePortalSettled", featureId: c.featureId });
@@ -264,8 +276,14 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "queueGrowthOver":
         if (typeof c.companyId === "string") out.push({ kind: "queueGrowthOver", companyId: c.companyId });
         break;
+      case "quickChecksWithinCeiling":
+        if (typeof c.companyId === "string") out.push({ kind: "quickChecksWithinCeiling", companyId: c.companyId });
+        break;
       case "fundingFiguresAgree":
         if (typeof c.sourceId === "string") out.push({ kind: "fundingFiguresAgree", sourceId: c.sourceId });
+        break;
+      case "folderUnderCeiling":
+        if (typeof c.key === "string") out.push({ kind: "folderUnderCeiling", key: c.key });
         break;
       default:
         break;
@@ -440,6 +458,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return deps.serverCalm?.(c.rule) ?? null;
       case "backupFresh":
         return backupFreshReason(db, (deps.now ?? (() => new Date()))());
+      case "runnerMemoryFits":
+        return runnerMemoryFitsReason(db, (deps.now ?? (() => new Date()))());
       case "costBackInBand":
         return backInBandReason(db, c.companyId, card.createdAt);
       case "unpricedModelGone":
@@ -489,6 +509,7 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "checkJobTaken":
       case "mainGreen":
       case "queueGrowthOver":
+      case "quickChecksWithinCeiling":
         return lineClearReason(db, c, now(), deps);
       case "landingTurnEnded":
         if (!deps.landingTurnHeld) return null;
@@ -513,6 +534,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         if (!v) return "the account is no longer on record";
         return v.verdict === "agree" ? `the account's booked use and its own quota reading agree for ${v.day}` : null;
       }
+      case "folderUnderCeiling":
+        return (await folderFlag(db, c.key, now())) ? null : "the folder is back under its ceiling, or has stopped growing";
       case "featurePortalSettled": {
         // The card asks whether a held-off feature should go on the portal. It is settled once someone
         // ticks it on (a publish by hand or by the CEO/PM), or the feature goes from record. The keep-off
@@ -567,6 +590,9 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       // A sign-off card holds its ticket: the hold goes with it, or the ticket would stay blocked on a closed card.
       if ((row.context as { type?: string } | null)?.type === "risk_review") await db.delete(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, row.id));
       closed++;
+      // BOS-4124: a wake still waiting only for this card (a fault wake held behind a busy fixer or an update) would start a run for nothing.
+      // A failed drop is not lost: the scheduler checks the same thing before it launches the wake.
+      await dropSettledCardWakes(db, row.companyId, row.id, now).catch(() => 0);
       // A ticket that waited on the card (a setup card raised with blocksTicketId) waits no longer, the
       // same as when its raiser withdraws it; its assignee is woken with the news.
       const freed = await db.delete(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, row.id)).returning({ ticketId: ticketDependencies.blockedTicketId });

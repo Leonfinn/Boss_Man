@@ -7,7 +7,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, asc, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, reviewRequests, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { activity, decisions, reviewRequests, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { record } from "../src/services/activity.js";
+import { sweepNoReviewerCards } from "../src/services/signoff.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { recordDiffFiles } from "../src/services/branch-overlaps.js";
 import { OVERLAP_HOLD_KIND, overlapHold, overlapLeftNote, releaseLeftOverlapHolds } from "../src/services/overlap-hold.js";
@@ -192,6 +194,31 @@ describe("held before review behind approved work (BOS-2968)", () => {
     expect((await notes(b.id)).filter((n) => n.includes("No longer held"))).toHaveLength(1);
   });
 
+  it("B already waits on A through its author's own link: no hold, its reviews open, and A leaving the line strands nothing (BOS-4384)", async () => {
+    // BOS-3671 added a waits-on link to BOS-3246 by hand (its plan ordered the two), then moved to review while BOS-3246 was
+    // approved. The hold found the link already there, wrote no overlap_hold row, and still moved it to Blocked with a
+    // "same files" note; BOS-3246 left the line the next day and the sweep, which only reads overlap_hold rows, never let
+    // BOS-3671 go: 12 days Blocked with no review.
+    const a = await mk("Stuck-work ledger", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Known-failures record", { diffFiles: DEPLOYER });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b.id, blockerTicketId: a.id, until: "merged" });
+
+    await ctx.scheduler.onTicketReview(b.id, null);
+
+    expect((await row(b.id)).systemState).toBe("review");
+    expect((await reviews(b.id)).length).toBeGreaterThan(0);
+    expect((await row(b.id)).stateNote ?? "").not.toContain("Held before review");
+    expect((await notes(b.id)).filter((n) => n.startsWith("Held before review"))).toEqual([]);
+
+    // A leaves the line: the author's link stays (it was theirs to keep) and B is still in review, never stranded in Blocked.
+    await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "left", to: "in_progress" });
+    expect(await releaseLeftOverlapHolds(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id))).toBe(0);
+    expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
+    expect((await row(b.id)).systemState).toBe("review");
+  });
+
   it("one hold lifts while others stand: the note names what still holds it and never says 'no longer held' (BOS-3663)", async () => {
     const a = await mk("Host reporting", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
     const c = await mk("Deployer log line", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
@@ -317,5 +344,41 @@ describe("urgent work is never held behind non-urgent work (BOS-2968)", () => {
     expect((await row(b.id)).systemState).toBe("blocked");
     expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
     expect(await deps(a.id)).toEqual([]);
+  });
+});
+
+// BOS-3893: a ticket whose quick check passed has sat in review longer than the 10-minute grace, so the "no agent can review"
+// sweep used to raise its owner card in the same second the same-files hold parked the ticket (and withdrew it again).
+describe('no "no agent can review" card for a ticket the same-files hold is about to park (BOS-3893)', () => {
+  const longAgo = () => new Date(Date.now() - 25 * 60_000);
+  const openCards = async () => (await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.co.company.id), eq(decisions.status, "open")))).filter((d) => d.question.includes("No agent can review it"));
+
+  it("ticket past the grace, no review open, sharing files with approved work: parked in Blocked, no owner card", async () => {
+    const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Image clean-up", { diffFiles: DEPLOYER, stateChangedAt: longAgo() });
+
+    expect(await sweepNoReviewerCards(ctx.db)).toBe(0);
+
+    expect(await openCards()).toEqual([]);
+    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
+  });
+
+  it("the same ticket with nothing ahead of it still gets its card (the hold is not a way to skip one)", async () => {
+    const b = await mk("Lonely", { diffFiles: DEPLOYER, stateChangedAt: longAgo() });
+    expect(await sweepNoReviewerCards(ctx.db)).toBe(1);
+    expect(await openCards()).toHaveLength(1);
+    expect((await row(b.id)).systemState).toBe("review");
+  });
+
+  it("a ticket whose quick check passed a minute ago (the reviews are opening now) gets no card; one that passed 20 minutes ago does", async () => {
+    const fresh = await mk("Just passed", { stateChangedAt: longAgo() });
+    await record(ctx.db, { companyId: ctx.co.company.id, ticketId: fresh.id, kind: "check_passed_review_opened", summary: "The quick check of aaaaaaaa passed, so the reviews opened.", at: new Date(Date.now() - 60_000) });
+    expect(await sweepNoReviewerCards(ctx.db)).toBe(0);
+    expect(await openCards()).toEqual([]);
+    await ctx.db.update(activity).set({ at: new Date(Date.now() - 20 * 60_000) }).where(eq(activity.ticketId, fresh.id));
+    expect(await sweepNoReviewerCards(ctx.db)).toBe(1);
+    expect(await openCards()).toHaveLength(1);
   });
 });

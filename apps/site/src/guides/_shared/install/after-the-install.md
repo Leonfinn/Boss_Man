@@ -1,18 +1,28 @@
 ### Claude Code downloads on first start
 
-The runner image does not contain Claude Code. The first time a runner starts, Boss Man downloads Claude Code from Anthropic (through the npm registry) and keeps it in a volume. Until that has finished, agents that use Claude Code wait. OpenCode and Codex agents work as normal. You still sign in with your own Claude plan or API key.
+The runner image does not contain Claude Code. The first time a runner starts, Boss Man downloads Claude Code from Anthropic and keeps it in storage that survives updates. Until that has finished, agents that use Claude Code wait. OpenCode and Codex agents work as normal. You still sign in with your own Claude plan or API key.
 
 ### Updating to a new release
 
-Nothing updates by itself. Take a release from Boss Man's own update screen: the updater checks the signed release, downloads every image of it by digest, backs up the database, switches the server over, watches it for 15 minutes (going back by itself if it fails), and then moves the rest of the release. Your data and keys stay, because they are in volumes. The steps on the update screen are in [How updates work](/guides/how-updates-work#on-an-image-install).
+Nothing updates by itself. Take a release from Boss Man's own update screen: the updater checks the signed release, downloads every part of it and checks each against the signed list, backs up the database, switches the server over, watches it for 15 minutes (going back by itself if it fails), and then moves the rest of the release. Your data and keys stay, because they are kept in Docker's own storage. The steps on the update screen are in [How updates work](/guides/how-updates-work#on-an-image-install).
 
 You do not run `docker compose pull` or `up -d` for a release any more. Do not run `setup` again: it is only for the first install. The **Build and update runners** button in Settings builds images from source, so it does not apply to this install.
 
+### Automatic crash recovery and outage alerts
+
+The built-in updater checks every minute that Boss Man is answering, stands aside during updates, and automatically restarts the server once (within safe limits) if it stops answering. If it cannot recover — or if the database is unhealthy — it sends one urgent alert to your phone (using your saved ntfy setup from Settings → Notifications, or `NTFY_ALERT_URL` / `WEBHOOK_URL` in `images.env`) and one more notice when Boss Man is back.
+
+**Known limit:** the updater runs inside Docker, so a stuck Docker daemon or a dead host is not covered without an outside heartbeat. Settings → Server and runner → Updates shows whether your outside heartbeat is set. To turn one on: if your install was made before this release, first download the newer `docker-compose.images.yml` from the [releases page](@repo/releases) into your install folder (in-app updates do not replace your compose file, and older ones do not pass `HEARTBEAT_URL`, `NTFY_ALERT_URL` or `WEBHOOK_URL` or attach the updater's `egress` network). Then open `images.env`, add a line `HEARTBEAT_URL=` followed by the ping address your monitoring service gives you, and re-run the start command (not yet confirmed on a real host as of 2026-12-09):
+
+```sh Run in the folder with images.env
+docker compose --env-file images.env -f docker-compose.images.yml up -d
+```
+
 ### Start again from nothing
 
-This deletes everything this install made, including your company data, your keys and the database. Back up first if you want to keep anything. Every step finds this install's own containers and volumes by its install label, so another install on the same machine is left alone. `boss-man` below is the project name unless you set another with `-p` or `COMPOSE_PROJECT_NAME`; use your own name in its place. Run each command in the folder with `images.env`. A command that finds nothing to remove prints nothing, and that is fine.
+This deletes everything this install made, including your company data, your keys and the database. Back up first if you want to keep anything. Docker keeps your data in named storage areas it calls volumes; the commands below use that word. Every step finds this install's own containers and volumes by its install label, so another install on the same machine is left alone. `boss-man` below is the project name unless you set another with `-p` or `COMPOSE_PROJECT_NAME`; use your own name in its place. Run each command in the folder with `images.env`. A command that finds nothing to remove prints nothing, and that is fine.
 
-The order matters: the updater and launcher started some containers that Compose does not know, and they hold your volumes, so they go first.
+The order matters: the updater and launcher started some containers that Compose does not know, and they hold your volumes (your stored data), so they go first.
 
 1. Remove every container this install owns:
 
@@ -42,13 +52,13 @@ docker ps -aq --filter label=boss-man.netguard=1 | xargs -r docker inspect -f '{
 
 For each id whose install label is empty, run `docker rm -f <id>`.
 
-3. Remove what Compose knows, with its volumes:
+3. Remove what Compose knows, with its stored data (volumes):
 
 ```sh Run in the folder with images.env
 docker compose -f docker-compose.images.yml --env-file images.env down -v --remove-orphans
 ```
 
-4. Remove the Claude pack volume. The second command catches one an older install made without the label:
+4. Remove the storage that holds Claude Code. The second command catches one an older install made without the label:
 
 ```sh Run in the folder with images.env
 docker volume ls -q --filter label=com.bossman.install=boss-man | xargs -r docker volume rm
@@ -58,7 +68,7 @@ docker volume ls -q --filter label=com.bossman.install=boss-man | xargs -r docke
 docker volume ls -q --filter name=boss-man-claude-pack | xargs -r docker volume rm
 ```
 
-Compose can leave the `config` and `data` volumes behind, so remove whatever is still named for the project (`boss-man_`, or your own project name):
+Compose can leave the `config` and `data` storage (volumes) behind, so remove whatever is still named for the project (`boss-man_`, or your own project name):
 
 ```sh Run in the folder with images.env
 docker volume ls -q --filter name=^boss-man_ | xargs -r docker volume rm

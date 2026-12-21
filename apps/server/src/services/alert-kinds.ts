@@ -29,6 +29,8 @@ export type ClearWhen =
   | { kind: "featureHasTicket"; featureId: string }
   /** Server-health cards (BOS-640): the rule has stayed under its level for 30 minutes. */
   | { kind: "serverCalm"; rule: "memory" | "freezes" }
+  /** BOS-4032: the runners' and other containers' memory limits fit the machine again (the launcher's last budget). */
+  | { kind: "runnerMemoryFits" }
   /** The cost sanity check's card (BOS-1866): the company's latest checked runs are all in band. */
   | { kind: "costBackInBand"; companyId: string }
   /** The idle-slots alert (BOS-1881): free slots no longer outnumber the startable Ready tickets, or nobody is idle. */
@@ -148,6 +150,18 @@ export const ALERT_KINDS = {
   github_watch: {
     topRung: "owner",
   },
+  // github-calls.ts (BOS-4245): more than 5 GitHub calls refused in one UTC hour. CEO checks token access/suspension.
+  github_calls_refused: {
+    topRung: "ceo",
+  },
+  // github-calls.ts (BOS-4245): github_call_counts passed its 20 MB ceiling after the daily 90-day prune.
+  github_calls_table_size: {
+    topRung: "ceo",
+  },
+  // github-rate-limit.ts (BOS-4319): GitHub answered a call with a rate-limit refusal; Boss Man holds calls to that repo until the named time.
+  github_rate_limited: {
+    topRung: "ceo",
+  },
   // sweeps.ts missedWork (BOS-1015): a ticket woken again and again with nothing running on it. The Scrum Master
   // settles it first, then the CEO; it reaches the owner only if the CEO escalates it.
   looks_stuck: {
@@ -183,6 +197,12 @@ export const ALERT_KINDS = {
   // has started (DR-017 E).
   could_not_start: {
     topRung: "ceo",
+  },
+  // scheduler.ts flagNoServingSource(): an agent's model fits none of the company's funding sources, so no run
+  // can be booked to the right account (BOS-3609). Closes once the agent runs OK again on a source that fits.
+  no_serving_source: {
+    topRung: "ceo",
+    clearWhen: (c) => (c.agents?.[0] ? [{ kind: "agentRanOk", agentId: c.agents[0] }] : []),
   },
   // loop-guards.ts failure(): the same failure has come back three times.
   repeated_failure: {
@@ -298,6 +318,13 @@ export const ALERT_KINDS = {
   server_freezes: {
     topRung: "owner",
     clearWhen: () => [{ kind: "serverCalm", rule: "freezes" }],
+  },
+  // check-limit.ts runnerBudgetWatch (BOS-4032): the runners' and other containers' memory limits add up to more than the
+  // machine less its reserve. Starts with the CEO; only the owner can change the host's .env, so the CEO may hand it on.
+  // Closes once the launcher's budget fits again (runnerMemoryFits).
+  runner_memory_over: {
+    topRung: "owner",
+    clearWhen: () => [{ kind: "runnerMemoryFits" }],
   },
   // merge-failures.ts (BOS-1461): three failed merge attempts with the same reason in 30 minutes. Stops at the CEO;
   // closes by itself (mergeFailuresCalm) after 30 minutes without another of that reason.

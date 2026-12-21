@@ -1,11 +1,15 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, projects, settings, ticketMessages, tickets } from "../src/db/schema.js";
-import { areaOf, errorLines, knownRedOnly, mainCiFailures, mainCiService, namedFiles, NEVER_WEAKEN, redScope, type OpenFailure } from "../src/services/main-ci.js";
-import { GitHostError, type CompareDetail, type WorkflowJob, type WorkflowRun } from "../src/services/git-hosts.js";
+import { activity, agents, decisions, projects, settings, ticketMessages, tickets } from "../src/db/schema.js";
+import { issueRunToken } from "../src/mcp.js";
+import { areaOf, errorLines, knownRedOnly, latestPublishFailure, mainCiFailures, mainCiService, namedFiles, NEVER_WEAKEN, redScope, type OpenFailure } from "../src/services/main-ci.js";
+import { GitHostError, stepLogSlice, type CompareDetail, type WorkflowJob, type WorkflowRun } from "../src/services/git-hosts.js";
+import { daysFromToday } from "./helpers/today.js";
 
 const sha = (c: string) => c.repeat(40);
 const run = (id: number, conclusion: string | null, head: string, extra: Partial<WorkflowRun> = {}): WorkflowRun => ({
@@ -38,7 +42,7 @@ afterEach(async () => {
   ctx = undefined;
 });
 
-async function setup(opts: { token?: string | undefined; github?: boolean } = {}) {
+async function setup(opts: { token?: string | undefined; ciToken?: string | undefined; github?: boolean } = {}) {
   const { db, close } = await openPglite();
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
@@ -55,7 +59,21 @@ async function setup(opts: { token?: string | undefined; github?: boolean } = {}
   const [ceo] = await db.select().from(agents).where(and(eq(agents.companyId, company.id), eq(agents.role, "ceo")));
 
   // A fake GitHub: the runs, jobs and logs the test sets.
-  const gh = { runs: [] as WorkflowRun[], jobs: {} as Record<number, WorkflowJob[]>, log: "", logError: null as Error | null, runsError: null as Error | null, quiet: [] as WorkflowRun[], calls: 0, compare: {} as Record<string, CompareDetail>, tree: null as string[] | null };
+  const gh = {
+    runs: [] as WorkflowRun[],
+    jobs: {} as Record<number, WorkflowJob[]>,
+    log: "",
+    logError: null as Error | null,
+    runsError: null as Error | null,
+    quiet: [] as WorkflowRun[],
+    calls: 0,
+    compare: {} as Record<string, CompareDetail>,
+    tree: null as string[] | null,
+    reruns: [] as Array<{ id: number; token: string }>,
+    rerunOk: true as boolean | ((id: number, token: string) => boolean),
+    answer: null as null | ((id: number, token: string) => { ok: true } | { ok: false; status?: number; said?: string; why: string } | null),
+    jobAnnotations: {} as Record<number, unknown[]>,
+  };
   const gitHosts = {
     // Keyed "from...to"; an unset pair answers like a token without Contents read.
     compareDetail: async (_c: unknown, _t: unknown, from: string, to: string) => {
@@ -77,6 +95,19 @@ async function setup(opts: { token?: string | undefined; github?: boolean } = {}
       return gh.log;
     },
     commitAnnotations: async () => [],
+    jobAnnotations: async (_c: unknown, _t: unknown, jobId: number) => gh.jobAnnotations[jobId] ?? [],
+    rerunRun: async (_c: unknown, token: string, id: number) => {
+      gh.reruns.push({ id, token });
+      return typeof gh.rerunOk === "function" ? gh.rerunOk(id, token) : gh.rerunOk;
+    },
+    // BOS-4238: GitHub's status and words kept; a test sets `gh.answer` to give them, else it answers as the boolean does (no status).
+    rerunRunAnswer: async (_c: unknown, token: string, id: number) => {
+      gh.reruns.push({ id, token });
+      const said = gh.answer?.(id, token);
+      if (said) return said;
+      const ok = typeof gh.rerunOk === "function" ? gh.rerunOk(id, token) : gh.rerunOk;
+      return ok ? { ok: true as const } : { ok: false as const, why: "GitHub refused the re-run" };
+    },
     // R40: main's file list; null answers like a failed read.
     treePaths: async () => {
       if (!gh.tree) throw new GitHostError(404, "Not Found");
@@ -87,6 +118,7 @@ async function setup(opts: { token?: string | undefined; github?: boolean } = {}
   const service = mainCiService(db, {
     gitHosts: gitHosts as never,
     gitToken: async () => ("token" in opts ? opts.token : "tok"),
+    ...(opts.ciToken !== undefined ? { gitCiToken: async () => opts.ciToken } : {}),
     createTicket: (projectId, input) => built.work.createTicket(projectId, input),
     notify: async (agentId, input) => void woken.push({ agentId, ticketId: input.ticketId }),
   });
@@ -659,5 +691,555 @@ describe("the main-CI watcher", () => {
     expect((await ctx.service.statuses())[0]!.status.state).toBe("off");
     const r = await ctx.req("PUT", "/api/settings/main-ci", { on: true });
     expect(r.json()).toMatchObject({ on: true });
+  });
+
+  describe("BOS-3969: GitHub hiccups (startup_failure / cancelled with no failing job) are re-run, not reported as code faults", () => {
+    it("does not open a failure ticket for a startup_failure run with no jobs; re-runs it once (capped) and records the hiccup", async () => {
+      ctx = await setup({ ciToken: "ci-tok" });
+      const c = ctx;
+      c.gh.runs = [run(701, "startup_failure", sha("a"))];
+      c.gh.jobs[701] = [];
+      await c.service.run();
+      expect(await c.failingTickets()).toHaveLength(0);
+      expect(c.gh.reruns).toEqual([{ id: 701, token: "ci-tok" }]);
+      const hiccups1 = (await c.db.select().from(activity).where(eq(activity.companyId, c.company.id))).filter((a) => a.kind === "main_ci_hiccup");
+      expect(hiccups1).toHaveLength(1);
+      expect(hiccups1[0]!.summary).toContain("requested a re-run");
+      const [status] = await c.service.statuses();
+      expect(status!.status.state).toBe("green");
+      expect("detail" in status!.status ? status!.status.detail : "").toContain("GitHub hiccup");
+
+      // Polling again while attempt 1 is still shown does not re-run again.
+      await c.service.run();
+      expect(c.gh.reruns).toHaveLength(1);
+
+      // Attempt 2 also hits startup_failure: capped at 1 re-run, still no "fix the code" ticket,
+      // but opens a plain-English hiccup/workflow ticket so broken YAML is never a silent blind spot.
+      c.gh.runs = [run(701, "startup_failure", sha("a"), { attempt: 2, path: ".github/workflows/ci.yml", updatedAt: "2026-11-11T03:25:00Z" })];
+      await c.service.run();
+      expect(await c.failingTickets()).toHaveLength(0);
+      expect(c.gh.reruns).toHaveLength(1);
+      const hiccups2 = (await c.db.select().from(activity).where(eq(activity.companyId, c.company.id))).filter((a) => a.kind === "main_ci_hiccup");
+      expect(hiccups2).toHaveLength(2);
+      expect(hiccups2[1]!.summary).toContain("already re-run once");
+      const hiccupTickets = (await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).filter((t) => t.title.startsWith("Main's CI couldn't start"));
+      expect(hiccupTickets).toHaveLength(1);
+      expect(hiccupTickets[0]!.assigneeAgentId).toBe(c.ceo.id);
+      expect(hiccupTickets[0]!.body).toContain(".github/workflows/ci.yml");
+      expect(hiccupTickets[0]!.body).not.toContain(NEVER_WEAKEN);
+      expect(await mainCiFailures(c.db, c.project.id)).toHaveLength(0);
+
+      // A later green run clears the hiccup ticket.
+      c.gh.runs.unshift(run(702, "success", sha("b"), { updatedAt: "2026-11-11T03:30:00Z" }));
+      await c.service.run();
+      expect((await c.notesOn(hiccupTickets[0]!.id)).join("\n")).toContain("green again");
+    });
+
+    it("does not open a failure ticket or clear an open failure for a cancelled run with no failing jobs; re-runs it once", async () => {
+      ctx = await setup();
+      const c = ctx;
+      // An existing genuine failure is open on CI.
+      failedRun(c, 710, sha("a"));
+      await c.service.run();
+      const openBefore = await c.failingTickets();
+      expect(openBefore).toHaveLength(1);
+
+      // Next run is cancelled with web-browser/host-steps green and check cancelled (BOS-3968 shape).
+      c.gh.runs.unshift(run(711, "cancelled", sha("b")));
+      c.gh.jobs[711] = [
+        job("web-browser", [["Run", "success"]]),
+        job("host-steps", [["Run", "success"]]),
+        { ...job("check", [["Run", "cancelled"]]), conclusion: "cancelled" },
+      ];
+      await c.service.run();
+      // Still only the one original ticket, and it was NOT marked "green again".
+      expect(await c.failingTickets()).toHaveLength(1);
+      expect(await c.notesOn(openBefore[0]!.id)).toEqual([]);
+      expect(c.gh.reruns).toEqual([{ id: 711, token: "tok" }]);
+      const hiccups = (await c.db.select().from(activity).where(eq(activity.companyId, c.company.id))).filter((a) => a.kind === "main_ci_hiccup");
+      expect(hiccups).toHaveLength(1);
+      expect(hiccups[0]!.summary).toContain("cancelled");
+      const [status] = await c.service.statuses();
+      expect("detail" in status!.status ? status!.status.detail : "").toContain("GitHub hiccup");
+    });
+
+    it("records a refused re-run plainly and opens a non-code hiccup ticket instead of a code-fault ticket", async () => {
+      ctx = await setup({ ciToken: "ci-tok" });
+      const c = ctx;
+      c.gh.rerunOk = false;
+      c.gh.runs = [run(720, "startup_failure", sha("c"), { path: ".github/workflows/ci.yml" })];
+      c.gh.jobs[720] = [];
+      await c.service.run();
+      expect(await c.failingTickets()).toHaveLength(0);
+      // Tried GIT_CI_TOKEN first, then fell back to GIT_TOKEN.
+      expect(c.gh.reruns).toEqual([
+        { id: 720, token: "ci-tok" },
+        { id: 720, token: "tok" },
+      ]);
+      const hiccups = (await c.db.select().from(activity).where(eq(activity.companyId, c.company.id))).filter((a) => a.kind === "main_ci_hiccup");
+      expect(hiccups).toHaveLength(1);
+      expect(hiccups[0]!.summary).toContain("refused the re-run");
+      const made = (await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).filter((t) => t.title.startsWith("Main's CI couldn't start"));
+      expect(made).toHaveLength(1);
+      expect(made[0]!.assigneeAgentId).toBe(c.ceo.id);
+      expect(made[0]!.body).toContain("refused the automatic re-run");
+      expect(made[0]!.body).not.toContain(NEVER_WEAKEN);
+    });
+
+    // BOS-4238: GitHub refused the second account's token as suspended (made-up wording): the owner's token (GIT_TOKEN, "tok")
+    // is never asked to re-run, one card goes to the owner, and while the pause is on no re-run is asked of anyone.
+    it("BOS-4238: a re-run refused for a suspended second account is never tried with GIT_TOKEN; one owner card; no hiccup ticket", async () => {
+      ctx = await setup({ ciToken: "ci-tok" });
+      const c = ctx;
+      c.gh.answer = (_id, token) => (token === "ci-tok" ? { ok: false, status: 403, said: "Sorry. Your account was suspended. (made up)", why: "the git token can't re-run GitHub jobs; GitHub answered 403: Sorry. Your account was suspended. (made up)" } : { ok: true });
+      c.gh.runs = [run(730, "startup_failure", sha("c"), { path: ".github/workflows/ci.yml" })];
+      c.gh.jobs[730] = [];
+      await c.service.run();
+      expect(c.gh.reruns).toEqual([{ id: 730, token: "ci-tok" }]);
+      const hiccups = (await c.db.select().from(activity).where(eq(activity.companyId, c.company.id))).filter((a) => a.kind === "main_ci_hiccup");
+      expect(hiccups).toHaveLength(1);
+      expect(hiccups[0]!.summary).toContain("GitHub CI is paused");
+      expect(hiccups[0]!.summary).toContain("Sorry. Your account was suspended. (made up)");
+      expect((hiccups[0]!.detail as { action: string }).action).toBe("rerun_paused");
+      expect((await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).filter((t) => t.title.startsWith("Main's CI couldn't start"))).toHaveLength(0);
+      const cards = () => c.db.select({ q: decisions.question, tier: decisions.tier, status: decisions.status }).from(decisions).where(eq(decisions.companyId, c.company.id));
+      expect(await cards()).toEqual([expect.objectContaining({ tier: "owner", status: "open", q: expect.stringContaining("Sorry. Your account was suspended. (made up)") })]);
+      // Another hiccup while the pause is on: no call with either token, and still one card.
+      c.gh.runs = [run(731, "startup_failure", sha("d"), { path: ".github/workflows/ci.yml" }), ...c.gh.runs];
+      c.gh.jobs[731] = [];
+      await c.service.run();
+      expect(c.gh.reruns).toEqual([{ id: 730, token: "ci-tok" }]);
+      expect(await cards()).toHaveLength(1);
+    });
+
+    it("BOS-4238: a re-run refused for missing permission (403 'not accessible') still falls back to GIT_TOKEN, with no pause and no card", async () => {
+      ctx = await setup({ ciToken: "ci-tok" });
+      const c = ctx;
+      c.gh.answer = (_id, token) => (token === "ci-tok" ? { ok: false, status: 403, said: "Resource not accessible by personal access token", why: "the git token can't re-run GitHub jobs" } : { ok: true });
+      c.gh.runs = [run(735, "startup_failure", sha("c"), { path: ".github/workflows/ci.yml" })];
+      c.gh.jobs[735] = [];
+      await c.service.run();
+      expect(c.gh.reruns).toEqual([
+        { id: 735, token: "ci-tok" },
+        { id: 735, token: "tok" },
+      ]);
+      expect(await c.db.select().from(decisions).where(eq(decisions.companyId, c.company.id))).toEqual([]);
+      const hiccups = (await c.db.select().from(activity).where(eq(activity.companyId, c.company.id))).filter((a) => a.kind === "main_ci_hiccup");
+      expect(hiccups[0]!.summary).toContain("requested a re-run");
+    });
+
+    it("never auto-re-runs a cancelled workflow_dispatch run", async () => {
+      ctx = await setup();
+      const c = ctx;
+      c.gh.runs = [run(725, "cancelled", sha("e"), { name: "Manual deploy", event: "workflow_dispatch", path: ".github/workflows/manual.yml" })];
+      c.gh.jobs[725] = [{ ...job("resolve", [["Check", "cancelled"]]), conclusion: "cancelled" }];
+      await c.service.run();
+      expect(c.gh.reruns).toHaveLength(0);
+      expect(await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).toHaveLength(0);
+      const hiccups = (await c.db.select().from(activity).where(eq(activity.companyId, c.company.id))).filter((a) => a.kind === "main_ci_hiccup");
+      expect(hiccups).toHaveLength(1);
+      expect(hiccups[0]!.summary).toContain("non-push");
+    });
+
+    it("opens a plain-English startup_failure ticket without auto-re-running for non-push workflows like Release", async () => {
+      ctx = await setup();
+      const c = ctx;
+      c.gh.runs = [run(726, "startup_failure", sha("f"), { name: "Release", event: "schedule", path: ".github/workflows/release.yml" })];
+      c.gh.jobs[726] = [];
+      await c.service.run();
+      expect(c.gh.reruns).toHaveLength(0);
+      expect(await c.failingTickets()).toHaveLength(0);
+      const made = (await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).filter((t) => t.title.startsWith("Main's CI couldn't start"));
+      expect(made).toHaveLength(1);
+      expect(made[0]!.title).toBe("Main's CI couldn't start: Release (startup_failure)");
+      expect(made[0]!.assigneeAgentId).toBe(c.ceo.id);
+      expect(made[0]!.body).toContain(".github/workflows/release.yml");
+      expect(made[0]!.body).not.toContain(NEVER_WEAKEN);
+      expect(await mainCiFailures(c.db, c.project.id)).toHaveLength(0);
+    });
+
+    it("treats a cancelled job cut off by timeout-minutes as a genuine failure, not a hiccup", async () => {
+      ctx = await setup();
+      const c = ctx;
+      const timedJob: WorkflowJob = { ...job("check", [["Run tests", "cancelled"]]), id: 977, conclusion: "cancelled", runner: "GitHub Actions 4" };
+      c.gh.runs = [run(728, "cancelled", sha("g"))];
+      c.gh.jobs[728] = [timedJob];
+      c.gh.jobAnnotations[977] = [{ message: "The job running on runner GitHub Actions 4 has exceeded the maximum execution time of 70 minutes." }];
+      await c.service.run();
+      expect(c.gh.reruns).toHaveLength(0);
+      const made = await c.failingTickets();
+      expect(made).toHaveLength(1);
+      expect(made[0]!.title).toBe("Main's CI is failing: CI / check / (timed out)");
+      expect(made[0]!.body).toContain("70-minute timeout-minutes");
+      const [status] = await c.service.statuses();
+      expect(status!.status.state).toBe("failing");
+      // Next pass keeps the failing status.
+      await c.service.run();
+      const [statusAfter] = await c.service.statuses();
+      expect(statusAfter!.status.state).toBe("failing");
+    });
+
+    it("still opens a failure ticket when a cancelled run actually has a failing job/step, or when a re-run fails genuinely", async () => {
+      ctx = await setup();
+      const c = ctx;
+      c.gh.runs = [run(730, "cancelled", sha("d"))];
+      c.gh.jobs[730] = [
+        job("test", [["Run tests", "failure"]]),
+        { ...job("web-browser", [["Run", "cancelled"]]), conclusion: "cancelled" },
+      ];
+      await c.service.run();
+      const made = await c.failingTickets();
+      expect(made).toHaveLength(1);
+      expect(made[0]!.title).toBe("Main's CI is failing: CI / test / Run tests");
+      expect(c.gh.reruns).toHaveLength(0);
+      const [status] = await c.service.statuses();
+      expect(status!.status.state).toBe("failing");
+      // Next pass keeps the failing status rather than misclassifying the already-judged run as a hiccup.
+      await c.service.run();
+      const [statusAfter] = await c.service.statuses();
+      expect(statusAfter!.status.state).toBe("failing");
+    });
+  });
+
+  describe("BOS-4159: Release and Publish images routing, waiting-ticket alerts, step-only logs, cancelled Release record, and Publish preflight", () => {
+    const day = daysFromToday(0);
+    const earlierDay = daysFromToday(-15);
+    const run12Log = [
+      `${day}T10:15:01.1000000Z ##[group]Run check-workflows`,
+      `${day}T10:15:01.1010000Z echo "::error title=Main's workflow files changed during this run::$(tr '\\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-600) Nothing was tagged."`,
+      `${day}T10:15:01.1020000Z shell: /usr/bin/bash -e {0}`,
+      `${day}T10:15:01.1030000Z ##[endgroup]`,
+      `${day}T10:15:02.0000000Z workflows match`,
+      `${day}T10:25:10.0500000Z ##[group]Run cosign sign-blob`,
+      `${day}T10:25:10.0510000Z cosign sign-blob --yes release.json`,
+      `${day}T10:25:10.0520000Z shell: /usr/bin/bash -e {0}`,
+      `${day}T10:25:10.0530000Z ##[endgroup]`,
+      `${day}T10:25:11.1234567Z Generating ephemeral keys...`,
+      `${day}T10:29:00.5000000Z Error: signing release.json: Post "https://rekor.sigstore.dev/api/v1/log/entries": POST https://rekor.sigstore.dev/api/v1/log/entries giving up after 4 attempt(s)`,
+      `${day}T10:29:00.5010000Z main.go:74: error during command execution: signing release.json: Post "https://rekor.sigstore.dev/api/v1/log/entries": POST https://rekor.sigstore.dev/api/v1/log/entries giving up after 4 attempt(s)`,
+      `${day}T10:29:00.5050000Z ##[error]Process completed with exit code 1.`,
+      `${day}T10:29:01.1000000Z Post job cleanup.`,
+      `${day}T10:29:01.2000000Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git.path`,
+      `${day}T10:29:02.0000000Z Cleaning up orphan processes`,
+      `${day}T10:29:02.1000000Z warning: Node.js 20 is deprecated.`,
+    ].join("\n");
+
+    it("routes a failed Release or Publish images run (run #12 shape) to the Release Manager (or CEO when none), not main's newest merger", async () => {
+      ctx = await setup();
+      const c = ctx;
+      const head = sha("4");
+      // Unrelated developer merged main's head commit (Penfold on BOS-4143).
+      await c.db.insert(tickets).values({
+        companyId: c.company.id,
+        projectId: c.project.id,
+        title: "Runner-update wait banner",
+        systemState: "done",
+        assigneeAgentId: c.dev.id,
+        mergeCommit: head,
+      });
+      const [rm] = await c.db.insert(agents).values({
+        companyId: c.company.id,
+        name: "Brian - Release Manager",
+        role: "worker",
+        agentKind: "claude",
+        template: "release-manager",
+      }).returning();
+
+      c.gh.runs = [
+        run(48761067105, "failure", head, {
+          runNumber: 12,
+          name: "Release",
+          event: "workflow_dispatch",
+          path: ".github/workflows/release.yml",
+          createdAt: `${day}T10:10:15Z`,
+          updatedAt: `${day}T10:29:05Z`,
+        }),
+        run(48750000001, "failure", head, {
+          runNumber: 88,
+          name: "Publish images",
+          event: "workflow_run",
+          path: ".github/workflows/publish.yml",
+          createdAt: `${day}T07:58:00Z`,
+          updatedAt: `${day}T08:05:00Z`,
+        }),
+      ];
+      c.gh.jobs[48761067105] = [{
+        id: 149905521957,
+        name: "release",
+        status: "completed",
+        conclusion: "failure",
+        url: "https://github.com/leon/site/actions/runs/48761067105/job/149905521957",
+        steps: [
+          { number: 1, name: "Check workflow files", status: "completed", conclusion: "success", startedAt: `${day}T10:15:01Z`, completedAt: `${day}T10:15:02Z` },
+          { number: 13, name: "Write release.json from what the registries now hold, and sign it", status: "completed", conclusion: "failure", startedAt: `${day}T10:25:10Z`, completedAt: `${day}T10:29:00Z` },
+        ],
+      }];
+      c.gh.jobs[48750000001] = [job("build-and-push", [["Sign image", "failure"]])];
+      c.gh.log = run12Log;
+
+      await c.service.run();
+      const made = await c.failingTickets();
+      expect(made).toHaveLength(2);
+      const releaseTicket = made.find((t) => t.title.includes("Release"))!;
+      const publishTicket = made.find((t) => t.title.includes("Publish images"))!;
+      expect(releaseTicket.assigneeAgentId).toBe(rm!.id);
+      expect(releaseTicket.assigneeAgentId).not.toBe(c.dev.id);
+      expect(publishTicket.assigneeAgentId).toBe(rm!.id);
+      expect(publishTicket.assigneeAgentId).not.toBe(c.dev.id);
+
+      // Criterion 3: error lines are the failing step's own lines, not earlier steps or post-job cleanup tail.
+      expect(releaseTicket.body).toContain("giving up after 4 attempt(s)");
+      expect(releaseTicket.body).not.toContain("Main's workflow files changed");
+      expect(releaseTicket.body).not.toContain("git config --local --unset");
+      expect(releaseTicket.body).not.toContain("Cleaning up orphan processes");
+      expect(releaseTicket.body).not.toContain("… end of the log:");
+    });
+
+    it("falls back to the CEO (never main's newest merger) for Release failures when the company has no Release Manager", async () => {
+      ctx = await setup();
+      const c = ctx;
+      const head = sha("5");
+      await c.db.insert(tickets).values({
+        companyId: c.company.id,
+        projectId: c.project.id,
+        title: "Unrelated merge",
+        systemState: "done",
+        assigneeAgentId: c.dev.id,
+        mergeCommit: head,
+      });
+      c.gh.runs = [run(901, "failure", head, { runNumber: 12, name: "Release", event: "workflow_dispatch", path: ".github/workflows/release.yml" })];
+      c.gh.jobs[901] = [job("release", [["Write release.json from what the registries now hold, and sign it", "failure"]])];
+      c.gh.log = run12Log;
+
+      await c.service.run();
+      const made = await c.failingTickets();
+      expect(made).toHaveLength(1);
+      expect(made[0]!.assigneeAgentId).toBe(c.ceo.id);
+      expect(made[0]!.assigneeAgentId).not.toBe(c.dev.id);
+      // Boundary fallback (no startedAt/completedAt on step) still isolates the failing step's own lines.
+      expect(made[0]!.body).toContain("giving up after 4 attempt(s)");
+      expect(made[0]!.body).not.toContain("Main's workflow files changed");
+      expect(made[0]!.body).not.toContain("Cleaning up orphan processes");
+    });
+
+    it("replays BOS-4137 and run #12: posts failing step, error lines and run link onto the ticket blocked on the Release card and wakes its assignee", async () => {
+      ctx = await setup();
+      const c = ctx;
+      const [zebedee] = await c.db.insert(agents).values({
+        companyId: c.company.id,
+        name: "Zebedee - Infrastructure Engineer",
+        role: "worker",
+        agentKind: "claude",
+      }).returning();
+      const [rm] = await c.db.insert(agents).values({
+        companyId: c.company.id,
+        name: "Brian - Release Manager",
+        role: "worker",
+        agentKind: "claude",
+        template: "release-manager",
+      }).returning();
+      const [bos4137] = await c.db.insert(tickets).values({
+        companyId: c.company.id,
+        projectId: c.project.id,
+        title: "Urgent: website one-command install fails (404)",
+        systemState: "in_progress",
+        assigneeAgentId: zebedee!.id,
+      }).returning();
+      await c.decisions.raise({
+        companyId: c.company.id,
+        agentId: zebedee!.id,
+        question: "Start Release for 0.1.0-beta.5 on GitHub so install-images.sh is published?",
+        options: ["Done, Release started", "Not now"],
+        recommended: "Done, Release started",
+        blocksTicketId: bos4137!.id,
+        steps: ["Open https://github.com/leon/site/actions/workflows/release.yml → Run workflow, branch main, version 0.1.0-beta.5"],
+        ownerMustDo: true,
+      });
+
+      c.gh.runs = [
+        run(48761067105, "failure", sha("4"), {
+          runNumber: 12,
+          name: "Release",
+          event: "workflow_dispatch",
+          path: ".github/workflows/release.yml",
+          createdAt: `${day}T10:10:15Z`,
+          updatedAt: `${day}T10:29:05Z`,
+        }),
+      ];
+      c.gh.jobs[48761067105] = [{
+        id: 149905521957,
+        name: "release",
+        status: "completed",
+        conclusion: "failure",
+        url: "https://github.com/leon/site/actions/runs/48761067105/job/149905521957",
+        steps: [
+          { number: 13, name: "Write release.json from what the registries now hold, and sign it", status: "completed", conclusion: "failure", startedAt: `${day}T10:25:10Z`, completedAt: `${day}T10:29:00Z` },
+        ],
+      }];
+      c.gh.log = run12Log;
+
+      await c.service.run();
+      const notes = await c.notesOn(bos4137!.id);
+      expect(notes.some((n) => n.includes("Write release.json from what the registries now hold, and sign it") && n.includes("giving up after 4 attempt(s)") && n.includes("actions/runs/48761067105"))).toBe(true);
+      expect(c.woken.some((w) => w.agentId === zebedee!.id && w.ticketId === bos4137!.id)).toBe(true);
+      // And the main-CI ticket itself went to the Release Manager.
+      const made = await c.failingTickets();
+      expect(made).toHaveLength(1);
+      expect(made[0]!.assigneeAgentId).toBe(rm!.id);
+    });
+
+    it("records one line (run number, time, version, commit) for a cancelled Release run (#5 shape) on the waiting ticket or release owner's queue", async () => {
+      ctx = await setup();
+      const c = ctx;
+      const [rm] = await c.db.insert(agents).values({
+        companyId: c.company.id,
+        name: "Brian - Release Manager",
+        role: "worker",
+        agentKind: "claude",
+        template: "release-manager",
+      }).returning();
+
+      // Case 1: no press ticket open -> lands on the Release Manager's queue (even if superseded by a newer run).
+      const commit5 = sha("a");
+      c.gh.runs = [
+        run(506, "success", sha("b"), { runNumber: 6, name: "Release", event: "workflow_dispatch", path: ".github/workflows/release.yml", createdAt: `${earlierDay}T12:00:00Z`, updatedAt: `${earlierDay}T12:10:00Z` }),
+        run(505, "cancelled", commit5, { runNumber: 5, displayTitle: "Release 0.1.0-beta.3", name: "Release", event: "workflow_dispatch", path: ".github/workflows/release.yml", createdAt: `${earlierDay}T11:00:00Z`, updatedAt: `${earlierDay}T11:05:00Z` }),
+      ];
+      c.gh.jobs[505] = [{ ...job("release", [["Prepare", "cancelled"]]), conclusion: "cancelled" }];
+      c.gh.jobs[506] = [job("release", [["Publish", "success"]])];
+      // Seed low mark below 505 so both runs are judged on this poll.
+      await c.db.insert(settings).values({ key: `main_ci:${c.project.id}`, value: { status: { state: "green", detail: "", at: "" }, open: {}, low: 500, judged: {} } });
+
+      await c.service.run();
+      const cancelTickets = (await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).filter((t) => t.title === "Cancelled Release runs");
+      expect(cancelTickets).toHaveLength(1);
+      expect(cancelTickets[0]!.assigneeAgentId).toBe(rm!.id);
+      expect(cancelTickets[0]!.body).toContain("run #5");
+      expect(cancelTickets[0]!.body).toContain(`${earlierDay}T11:00:00Z`);
+      expect(cancelTickets[0]!.body).toContain("version 0.1.0-beta.3");
+      expect(cancelTickets[0]!.body).toContain(`commit ${commit5.slice(0, 8)}`);
+
+      // Case 2: open ticket blocked on a Release press card -> one line posted directly on that ticket.
+      const [pressTicket] = await c.db.insert(tickets).values({
+        companyId: c.company.id,
+        projectId: c.project.id,
+        title: "Ship beta.5",
+        systemState: "in_progress",
+        assigneeAgentId: c.dev.id,
+      }).returning();
+      await c.decisions.raise({
+        companyId: c.company.id,
+        agentId: c.dev.id,
+        question: "Press Release for 0.1.0-beta.5?",
+        options: ["Pressed", "Wait"],
+        recommended: "Pressed",
+        blocksTicketId: pressTicket!.id,
+        steps: ["Open https://github.com/leon/site/actions/workflows/release.yml → Run workflow, version 0.1.0-beta.5"],
+        ownerMustDo: true,
+      });
+      const commit7 = sha("c");
+      c.gh.runs.unshift(run(507, "cancelled", commit7, { runNumber: 7, name: "Release", event: "workflow_dispatch", path: ".github/workflows/release.yml", createdAt: `${day}T09:00:00Z`, updatedAt: `${day}T09:02:00Z` }));
+      c.gh.jobs[507] = [{ ...job("release", [["Prepare", "cancelled"]]), conclusion: "cancelled" }];
+
+      await c.service.run();
+      const notes = await c.notesOn(pressTicket!.id);
+      expect(notes.some((n) => n.includes("run #7") && n.includes(`${day}T09:00:00Z`) && n.includes("version 0.1.0-beta.5") && n.includes(`commit ${commit7.slice(0, 8)}`))).toBe(true);
+    });
+
+    it("shows the 11 Dec 07:58 Publish images failure and its failing step before a Release card is raised via raise_decision", async () => {
+      ctx = await setup();
+      const c = ctx;
+      const [pressTicket] = await c.db.insert(tickets).values({
+        companyId: c.company.id,
+        projectId: c.project.id,
+        title: "Release beta.5",
+        systemState: "in_progress",
+        assigneeAgentId: c.dev.id,
+      }).returning();
+      // 11 Dec 07:58 Publish images failure on main.
+      c.gh.runs = [
+        run(48750000001, "failure", sha("7"), {
+          runNumber: 88,
+          name: "Publish images",
+          event: "workflow_run",
+          path: ".github/workflows/publish.yml",
+          createdAt: `${day}T07:58:00Z`,
+          updatedAt: `${day}T08:05:00Z`,
+        }),
+      ];
+      c.gh.jobs[48750000001] = [job("build-and-push", [["Sign image", "failure"]])];
+      c.gh.log = 'Error: signing image: POST https://rekor.sigstore.dev/api/v1/log/entries giving up after 4 attempt(s)';
+
+      await c.service.run();
+      const pubFail = await latestPublishFailure(c.db, c.company.id, c.project.id);
+      expect(pubFail).not.toBeNull();
+      expect(pubFail!.createdAt).toBe(`${day}T07:58:00Z`);
+      expect(pubFail!.failedSteps).toEqual([{ job: "build-and-push", step: "Sign image" }]);
+
+      const base = `127.0.0.1:${(c.app.server.address() as { port: number }).port}`;
+      const token = await issueRunToken(c.db, { companyId: c.company.id, agentId: c.dev.id, runId: randomUUID() });
+      const client = new Client({ name: "t", version: "0" });
+      await client.connect(new StreamableHTTPClientTransport(new URL(`http://${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+      try {
+        const args = {
+          question: "Please start Release on GitHub for 0.1.0-beta.5",
+          options: ["Done, Release started", "My screen looks different (I'll attach a screenshot)", "Not now"],
+          recommended: "Done, Release started",
+          needsAttachment: ["My screen looks different (I'll attach a screenshot)"],
+          blocksTicketId: pressTicket!.id,
+          triedFirst: "Checked main is green and images exist; agents cannot trigger GitHub workflow_dispatch.",
+          why: "Publishes 0.1.0-beta.5 with install-images.sh so the website command works.",
+          minutes: 2,
+          ownerMustDo: true,
+          steps: [
+            `Open https://github.com/leon/site/actions/workflows/release.yml — you should see "leon/site" listed; start the workflow on branch main with version 0.1.0-beta.5 (not yet confirmed; not seen: https://docs.github.com/en/actions/managing-workflow-runs/manually-running-a-workflow, ${daysFromToday(0)})`,
+          ],
+        };
+        // First call without stillNeeded is refused and shows the 07:58 Publish images failure and its failing step.
+        const refused = await client.callTool({ name: "raise_decision", arguments: args });
+        const refusedText = ((refused as { content: Array<{ text: string }> }).content[0]?.text ?? "");
+        expect((refused as { isError?: boolean }).isError).toBe(true);
+        expect(refusedText).toContain("Publish images");
+        expect(refusedText).toContain(`${day}T07:58:00Z`);
+        expect(refusedText).toContain("build-and-push → Sign image");
+        expect(await c.db.select().from(decisions).where(eq(decisions.companyId, c.company.id))).toHaveLength(0);
+
+        // Calling again with stillNeeded lets the card through while keeping the Publish images warning in the reply.
+        const overridden = await client.callTool({ name: "raise_decision", arguments: { ...args, stillNeeded: "Confirmed Rekor is back up; need 0.1.0-beta.5 now." } });
+        const overriddenText = ((overridden as { content: Array<{ text: string }> }).content[0]?.text ?? "");
+        expect(overriddenText, overriddenText).toContain("Decision ");
+        expect(overriddenText).toContain("Publish images warning:");
+        expect(overriddenText).toContain("build-and-push → Sign image");
+        expect(await c.db.select().from(decisions).where(eq(decisions.companyId, c.company.id))).toHaveLength(1);
+
+        // Once a newer Publish images run succeeds on main, raising a Release card goes through cleanly without stillNeeded.
+        c.gh.runs.unshift(run(48750000002, "success", sha("8"), {
+          runNumber: 89,
+          name: "Publish images",
+          event: "workflow_run",
+          path: ".github/workflows/publish.yml",
+          createdAt: `${day}T09:15:00Z`,
+          updatedAt: `${day}T09:20:00Z`,
+        }));
+        await c.service.run();
+        expect(await latestPublishFailure(c.db, c.company.id, c.project.id)).toBeNull();
+        const allowed = await client.callTool({ name: "raise_decision", arguments: { ...args, question: "Please start Release on GitHub for 0.1.0-beta.6", alsoOpen: "Second release after Publish images turned green" } });
+        const allowedText = ((allowed as { content: Array<{ text: string }> }).content[0]?.text ?? "");
+        expect(allowedText, allowedText).toContain("Decision ");
+        expect(allowedText).not.toContain("Publish images warning:");
+        expect(await c.db.select().from(decisions).where(eq(decisions.companyId, c.company.id))).toHaveLength(2);
+      } finally {
+        await client.close();
+      }
+    });
+
+    it("stepLogSlice strips earlier step script echoes and post-job cleanup lines", () => {
+      const sliced = stepLogSlice(run12Log, { name: "Write release.json from what the registries now hold, and sign it", startedAt: `${day}T10:25:10Z`, completedAt: `${day}T10:29:00Z` });
+      expect(sliced.isolated).toBe(true);
+      expect(sliced.text).toContain("giving up after 4 attempt(s)");
+      expect(sliced.text).not.toContain("Main's workflow files changed");
+      expect(sliced.text).not.toContain("Post job cleanup.");
+      expect(sliced.text).not.toContain("Cleaning up orphan processes");
+    });
   });
 });

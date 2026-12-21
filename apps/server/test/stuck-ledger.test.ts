@@ -285,10 +285,15 @@ describe("receipts and climbs (criterion 4)", () => {
 });
 
 describe("update-wait-overdue (the adapter)", () => {
-  it("a wait past its expected end raises once, to the CEO when there is no infra engineer, and closes when the wait ends", async () => {
+  // BOS-3714 (criterion 3): judged at the wait's own end (60 minutes for a wrap-up, plus 5 for the sweep that ends it), not at
+  // its expected time (30): between the two it is doing what it was built to do, and raised on 25 waits of 25 on 2-5 Dec.
+  it("a wait still on past its own end raises once, to the CEO when there is no infra engineer, and closes when the wait ends", async () => {
     const since = clock.toISOString();
     await ctx.db.insert(settings).values({ key: "maintenance", value: { kind: "wrapup", since, forUpdate: "none" } });
-    ctx.advance(29);
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    ctx.advance(34);
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards()).toHaveLength(0);
     ctx.advance(1);
@@ -298,6 +303,7 @@ describe("update-wait-overdue (the adapter)", () => {
     expect(cards).toHaveLength(1);
     expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("ceo");
     expect(cards[0]!.question).toContain("agents to wrap up their work");
+    expect(cards[0]!.question).toContain("should have gone ahead or ended by itself by 15:00 UTC");
     // BOS-3363: a fault about the update itself wakes under "update fault", the one fault reason an update hold passes.
     expect((await ctx.db.select().from(wakes).where(eq(wakes.agentId, ctx.ceo.id))).map((w) => w.reason)).toEqual(["update fault"]);
     expect(await ctx.faultWakes()).toHaveLength(0);
@@ -438,6 +444,102 @@ describe("trend-up (BOS-3249 criterion 2)", () => {
     for (let i = 0; i < 20; i++) await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: `New ${i}`, systemState: "blocked", assigneeAgentId: ctx.dev.id });
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards()).toHaveLength(0);
+  });
+
+  it("BOS-4232: an open trend-up fault that stays up over many passes across days is raised once and folds at most once a day", async () => {
+    // Baseline 7 days before Day 1 (2026-12-01): 10 blocked. Today: 15 blocked (+50%).
+    await ctx.db.insert(stuckCounts).values({ companyId: ctx.companyId, kind: "blocked", day: "2026-11-24", value: 10 });
+    for (let i = 0; i < 14; i++) await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: `Blocked ${i}`, systemState: "blocked", assigneeAgentId: ctx.dev.id });
+
+    // Day 1: first pass raises 1 fault card; 5 more passes in the same hour do nothing.
+    const r1 = await ctx.built.ledger.pass();
+    expect(r1.raised).toBe(1);
+    const wakesAfterDay1 = (await ctx.db.select().from(wakes)).length;
+    for (let i = 0; i < 5; i++) {
+      ctx.advance(1);
+      expect((await ctx.built.ledger.pass()).raised).toBe(0);
+    }
+
+    // Day 2 (card still open across midnight UTC): 25 minute-by-minute passes in one hour fold ONCE into the open card.
+    ctx.advance(60 * 24);
+    for (let i = 0; i < 25; i++) {
+      const res = await ctx.built.ledger.pass();
+      expect(res.raised).toBe(0);
+      ctx.advance(1);
+    }
+    const cardsDay2 = await ctx.faultCards();
+    expect(cardsDay2).toHaveLength(1);
+    expect((cardsDay2[0]!.context as { items: unknown[] }).items).toHaveLength(2);
+    expect(cardsDay2[0]!.question).toContain("found 2 times");
+    expect((await ctx.db.select().from(wakes)).length).toBe(wakesAfterDay1);
+
+    // Day 3 (still open): 5 more passes fold ONCE more (count 3).
+    ctx.advance(60 * 24);
+    for (let i = 0; i < 5; i++) {
+      expect((await ctx.built.ledger.pass()).raised).toBe(0);
+      ctx.advance(1);
+    }
+    const cardsDay3 = await ctx.faultCards();
+    expect(cardsDay3).toHaveLength(1);
+    expect((cardsDay3[0]!.context as { items: unknown[] }).items).toHaveLength(3);
+
+    const tallies = await ctx.db.select().from(detectorTallies).where(and(eq(detectorTallies.companyId, ctx.companyId), eq(detectorTallies.kind, "trend-up")));
+    const byDay = Object.fromEntries(tallies.map((t) => [t.day, { checked: t.checked, found: t.found, raised: t.raised }]));
+    expect(byDay["2026-12-01"]).toEqual({ checked: 1, found: 1, raised: 1 });
+    expect(byDay["2026-12-02"]).toEqual({ checked: 1, found: 1, raised: 0 });
+    expect(byDay["2026-12-03"]).toEqual({ checked: 1, found: 1, raised: 0 });
+  });
+
+  it("BOS-4232: repeat passes on an already-open fault do not count towards or trip the 20-an-hour limit", async () => {
+    const capCards = () =>
+      ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), sql`${decisions.dedupeKey} like 'fault-cap:%'`));
+
+    await ctx.db.insert(stuckCounts).values({ companyId: ctx.companyId, kind: "blocked", day: "2026-11-24", value: 10 });
+    for (let i = 0; i < 14; i++) await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: `Blocked ${i}`, systemState: "blocked", assigneeAgentId: ctx.dev.id });
+    await ctx.built.ledger.pass();
+
+    // Day 2: 25 passes within one hour on the open trend-up card must not trip the 20/h cap or block a new fault of another kind.
+    ctx.advance(60 * 24);
+    for (let i = 0; i < 25; i++) {
+      await ctx.built.ledger.pass();
+      ctx.advance(1);
+    }
+    expect(await capCards()).toHaveLength(0);
+    await ctx.merge();
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await capCards()).toHaveLength(0);
+    expect((await ctx.faultCards()).some((c) => (c.context as { fault?: { kind?: string } }).fault?.kind === "blocker-done-not-moved")).toBe(true);
+
+    // Even when 20 other faults have already filled the hourly cap, folding into an already-open trend-up fault on Day 3
+    // (or folding an expectation into an already-open card in dueRows) must not trigger a fault-cap alert and must still fold.
+    ctx.advance(60 * 24);
+    for (let i = 0; i < 20; i++) {
+      await ctx.db.insert(decisions).values({
+        companyId: ctx.companyId,
+        kind: "question",
+        question: `Other fault ${i}`,
+        options: ["Got it"],
+        recommendedOption: "Got it",
+        tier: "ceo",
+        context: { decisionsKind: "alert:fault", fault: { kind: "blocker-done-not-moved", key: `other-${i}` }, ladder: { rung: "ceo", since: clock.toISOString(), ticketId: null, about: [], hops: [] } },
+        createdAt: clock,
+      });
+    }
+    await ctx.db.insert(expectations).values({
+      companyId: ctx.companyId,
+      kind: "blocker-done-not-moved",
+      subject: ctx.waiting.id,
+      subjectRef: { blockerTicketId: ctx.blocker.id, event: "merged" },
+      startedAt: new Date(clock.getTime() - 60 * 60_000),
+      dueAt: new Date(clock.getTime() - 30 * 60_000),
+    });
+    await ctx.built.ledger.pass();
+    expect(await capCards()).toHaveLength(0);
+    const trendCard = (await ctx.faultCards()).find((c) => (c.context as { fault?: { key?: string } }).fault?.key === "trend-up:blocked");
+    expect((trendCard!.context as { items: unknown[] }).items).toHaveLength(3);
+    const blockerCard = (await ctx.faultCards()).find((c) => (c.context as { fault?: { kind?: string } }).fault?.kind === "blocker-done-not-moved");
+    expect((blockerCard!.context as { items: unknown[] }).items).toHaveLength(2);
   });
 });
 

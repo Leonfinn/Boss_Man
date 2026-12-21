@@ -11,6 +11,7 @@ import { issueRunToken } from "../src/mcp.js";
 import { READ_ONLY_TOOLS, TRACED_TOOLS } from "../src/mcp-trace.js";
 import { expectEveryWriterGuarded } from "./secret-guard-walk.js";
 import { signedInOwner } from "./helpers/owner-session.js";
+import { seedTeam } from "./helpers.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -54,6 +55,18 @@ async function setup() {
 }
 
 describe("owner chat", () => {
+  // BOS-4055: the owner's chat list is an agent list, so a retired agent (which retire leaves paused) must not
+  // appear in it; a paused-but-not-retired agent still does.
+  it("leaves retired agents out of the chat thread list, and keeps a paused one", async () => {
+    const c = await setup();
+    const team = await seedTeam(c.db, c.company.id);
+    const rows = (await c.req("GET", `/api/companies/${c.company.id}/chat/threads`)).json() as Array<{ id: string }>;
+    const ids = rows.map((r) => r.id);
+    expect(ids).not.toContain(team.retired);
+    expect(ids).toContain(team.active);
+    expect(ids).toContain(team.paused);
+  });
+
   it("says why a message is held, such as the agent being paused", async () => {
     const c = await setup();
     await c.req("PATCH", `/api/agents/${c.ceo.id}`, { paused: true });
@@ -549,6 +562,35 @@ describe("owner chat", () => {
     await c.emit({ type: "run.ended", runId: second.runId, stopReason: "end_turn", error: null });
     await c.settle();
     expect((await c.req("GET", `/api/companies/${c.company.id}/chat`)).json().items.at(-1)).toMatchObject({ role: "system", text: 'CEO finished without a reply (it ended its turn without writing one; stop reason "end_turn"), so it was asked again.' });
+  });
+
+  it("BOS-3651: text written before a tool call is its own earlier message, or left out when a short working note; never glued onto the reply", async () => {
+    const c = await setup();
+    await c.db.delete(wakes);
+    await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Set up the two tasks." });
+    await c.scheduler.tick();
+    const start = c.sent.find((x): x is Start => x.type === "run.start")!;
+    const blocks = ["Need exact names.", "Same pattern as BOS-3605: move to Development, give to Bungle.", "I've set up both tasks."];
+    await c.emit({ type: "run.update", runId: start.runId, update: { kind: "agent_message", text: blocks.join("\n\n"), blocks } });
+    await c.emit({ type: "run.ended", runId: start.runId, stopReason: "end_turn", error: null });
+    await c.settle();
+    const items = (await c.req("GET", `/api/companies/${c.company.id}/chat`)).json().items as Array<{ role: string; text: string }>;
+    const said = items.filter((m) => m.role === "assistant").map((m) => m.text);
+    expect(said).toHaveLength(2);
+    expect(said[0]).toBe("Same pattern as BOS-3605: move to Development, give to Bungle.");
+    expect(said[1]!.startsWith("I've set up both tasks.")).toBe(true);
+    expect(said.join(" ")).not.toContain("Need exact names");
+
+    // An older runner sends the text alone: it is the reply, unchanged.
+    await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "And the third?" });
+    c.sent.length = 0;
+    await c.scheduler.tick();
+    const second = c.sent.find((x): x is Start => x.type === "run.start")!;
+    await c.emit({ type: "run.update", runId: second.runId, update: { kind: "agent_message", text: "The third is done too." } });
+    await c.emit({ type: "run.ended", runId: second.runId, stopReason: "end_turn", error: null });
+    await c.settle();
+    const last = (await c.req("GET", `/api/companies/${c.company.id}/chat`)).json().items.filter((m: { role: string }) => m.role === "assistant").at(-1);
+    expect(last.text.startsWith("The third is done too.")).toBe(true);
   });
 
   it("asks a run that ended without a reply again once, then tells the owner why and flags it (BOS-1734)", async () => {

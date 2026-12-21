@@ -10,7 +10,7 @@ import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
 import type { AlertInput } from "./alert-ladder.js";
-import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
+import { PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 /** A GitHub CI pre-flight "started" row with no result after this long is treated as lost, not as a wait. */
 const PREFLIGHT_MAX_WAIT_MS = 3 * 60 * 60_000;
 import { activity, agents, checkJobs, checkResults, companies, decisions, engagements, fundingSources, quotaSamples, notifications, reviewHolds, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../db/schema.js";
@@ -22,10 +22,11 @@ import { recentOwnerAnswer } from "./stale-requests.js";
 import { checkOwnerAsk } from "./owner-answers.js";
 import type { Embedder } from "./wiki-semantic.js";
 import { getHold, holdBlocksStarts } from "./maintenance.js";
-import { busyAgentIds, queuedBehindByTicket, readWipLimits } from "./agent-wip.js";
+import { agentWipHold, busyAgentIds, queuedBehindByTicket, readWipLimits } from "./agent-wip.js";
 import { heldTicketIds, pendingQuickCheck } from "./review-holds.js";
 import { overlapHoldBlockers } from "./overlap-hold.js";
 import { activeRows, evaluate as evaluateReviews, latestRows, REVIEW_REASON } from "./review-kinds.js";
+import { endedWaitsByTicket } from "./park-waits.js";
 import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { backtest } from "./watchdog-backtest.js";
 import { buildSummary } from "./watchdog-summary.js";
@@ -122,6 +123,7 @@ const SUGGEST: Record<WatchdogRule, string> = {
   stale_review: "chase_review",
   stale_blocked: "nudge the assignee to unblock it or say what it waits on",
   blocked_until_passed: "nudge the assignee: the time it was waiting for has passed",
+  wait_already_ended: "wake the assignee: what it was parked for has already ended",
   review_loop: "escalate to the CEO, or raise_decision if only the owner can settle it",
   check_line_backed_up: "nothing to do on the ticket: tell the CEO the check line is backed up, once",
   owner_decision_waiting: "nothing: Boss Man reminds the owner",
@@ -143,6 +145,8 @@ function fixedStepNote(rule: WatchdogRule, d: Trip["detail"]) {
       return `Boss Man's watchdog: this ticket has been blocked with no movement for ${idle}. Unblock it, or say what it waits on (a waits-on link, or a date).`;
     case "blocked_until_passed":
       return `Boss Man's watchdog: the time this ticket was blocked until${d.blockedUntil ? ` (${d.blockedUntil.slice(0, 16).replace("T", " ")} UTC)` : ""} has passed. Pick it up, or set its state saying what it still waits on.`;
+    case "wait_already_ended":
+      return `Boss Man's watchdog: this ticket is parked${d.blockedUntil ? ` until ${d.blockedUntil.slice(0, 16).replace("T", " ")} UTC` : ""}, but what its note names has already ended: ${d.ended ?? "a ticket or card it names"}. The date is only a deadline, so pick it up now, or set its state saying what it still waits on (link it with update_ticket waitsOn, so you are woken when it ends).`;
     default:
       return `Boss Man's watchdog: ${WATCHDOG_RULE_LABEL[rule]} (${idle}).`;
   }
@@ -382,6 +386,16 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       else withOwner.add(id!);
     }
     if (stalls.length) for (const r of await db.select({ ticketId: reviewRequests.ticketId }).from(reviewRequests).where(inArray(reviewRequests.id, stalls))) withOwner.add(r.ticketId);
+    // BOS-4005: a plan-first ticket waits on its approver only while an open plan card exists; one with no plan yet
+    // (or sent back with "Keep planning") waits on its assignee and must still be checked by the in-progress rules.
+    const openPlanCards = new Set(
+      (await db
+        .select({ ticketId: sql<string | null>`${decisions.context}->>'ticketId'` })
+        .from(decisions)
+        .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), sql`${decisions.context}->>'plan' = 'true'`, sql`${decisions.context}->>'type' in ('permission', 'question')`)))
+        .map((d) => d.ticketId)
+        .filter((id): id is string => !!id),
+    );
     // Send-backs count only from when the ticket's last review hold ended (BOS-1167): a hold is a deliberate stop.
     const holdEnds = new Map<string, number>();
     for (const h of await db.select({ ticketId: reviewHolds.ticketId, closedAt: reviewHolds.closedAt }).from(reviewHolds).where(and(inArray(reviewHolds.ticketId, ids), isNotNull(reviewHolds.closedAt))))
@@ -498,7 +512,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         .select({ ticketId: checkResults.ticketId, sha: checkResults.sha, kind: checkResults.kind, at: checkResults.at })
         .from(checkResults)
         .innerJoin(tickets, eq(tickets.id, checkResults.ticketId))
-        .where(and(inArray(checkResults.ticketId, inProgress), inArray(checkResults.kind, [PREFLIGHT_STARTED_KIND, PREFLIGHT_KIND]), gte(checkResults.at, tickets.stateChangedAt)))
+        .where(and(inArray(checkResults.ticketId, inProgress), inArray(checkResults.kind, [PREFLIGHT_STARTED_KIND, PREFLIGHT_KIND, PREFLIGHT_NA_KIND]), gte(checkResults.at, tickets.stateChangedAt)))
         .orderBy(asc(checkResults.at));
       const started = new Map<string, { sha: string | null; at: Date }>();
       for (const r of pre) {
@@ -517,7 +531,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     }
     // BOS-2875: a ready ticket whose assignee is at their in-progress limit is queued behind the tickets that fill it (the WIP
     // counting rule: in progress and able to move). Computed only for the ready tickets the "unstarted" rule can look at.
-    const queuedBehind = await queuedBehindByTicket(db, rows.filter((r) => r.systemState === "ready" && r.assigneeAgentId && releasedAt(r)), c?.prefix, (await readWipLimits(db)).agent);
+    const readyCandidates = rows.filter((r) => r.systemState === "ready" && r.assigneeAgentId && releasedAt(r));
+    const queuedBehind = await queuedBehindByTicket(db, readyCandidates, c?.prefix, (await readWipLimits(db)).agent);
     // BOS-3143: a ticket held before review by the same-file hold is held for the tickets whose merge it waits on, not stalled.
     const heldBehind = new Map<string, string[]>();
     for (const r of rows) {
@@ -530,9 +545,32 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       const nums = await db.select({ number: tickets.number }).from(tickets).where(inArray(tickets.id, ids));
       heldBehind.set(r.id, nums.map((n) => ticketRef(c?.prefix, n.number) ?? `#${n.number}`));
     }
+    // BOS-4003: a ready ticket held by a non-agent start hold (merge/check/owner queue, company WIP limit, or Next up behind
+    // its assignee's live run) cannot start yet, so `unstarted` skips it instead of waking a refused run. Agent-limit holds
+    // keep BOS-2875's 24h `queuedBehind` behavior.
+    const startHeld = new Set<string>();
+    const hasRun = new Set(runRows.map((r) => r.ticketId));
+    const openHeld = new Set(holds.filter((h) => !h.resolved).map((h) => h.blockedTicketId));
+    for (const r of readyCandidates) {
+      if (hasRun.has(r.id) || openHeld.has(r.id) || withOwner.has(r.id) || r.assignedToOwner || heldBehind.has(r.id)) continue;
+      const { hold } = await agentWipHold(db, r);
+      if (hold && hold.scope !== "agent") startHeld.add(r.id);
+    }
+    // BOS-4304: tickets parked until a date still ahead whose words name a ticket or card that has since ended and that nothing links.
+    // One that something still holds (an open link or card) is that hold's to judge, so it is left out.
+    const parkedAt = (r: (typeof rows)[number]) => Math.max(r.stateChangedAt.getTime(), r.stateNoteAt?.getTime() ?? 0);
+    const waitEnded = await endedWaitsByTicket(
+      db,
+      companyId,
+      rows
+        .filter((r) => (r.systemState === "blocked" || r.systemState === "backlog") && r.blockedUntil && r.blockedUntil.getTime() > now().getTime() && !openHeld.has(r.id))
+        .map((r) => ({ id: r.id, parkedAt: new Date(parkedAt(r)), text: `${r.blockedUntilReason ?? ""}\n${r.stateNote ?? ""}` })),
+    );
     const snapTickets: SnapTicket[] = rows.map((r) => ({
+      waitEnded: waitEnded.get(r.id),
       queuedBehind: queuedBehind.get(r.id),
       heldBehind: heldBehind.get(r.id),
+      startHeld: startHeld.has(r.id),
       id: r.id,
       state: r.systemState,
       assigneeAgentId: r.assigneeAgentId,
@@ -542,7 +580,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       // Waiting for go-live (BOS-1021) is a plan, not a stall; after GO_LIVE_WAIT_MAX_MS nobody may have deployed, so it counts again.
       // DR-080 step B: a watching ticket is skipped by state in watchdog-rules; no derived "watching" flag is sent.
       scheduled: !!r.monitorAt || (!!r.goLiveWait && !!r.goLiveWaitSince && Date.now() - r.goLiveWaitSince.getTime() < GO_LIVE_WAIT_MAX_MS) || (!!r.assigneeAgentId && waiting.has(`${r.assigneeAgentId}:${r.id}`)),
-      awaitingPlan: r.planFirst && !r.planApprovedAt,
+      awaitingPlan: r.planFirst && !r.planApprovedAt && openPlanCards.has(r.id),
       withOwner: withOwner.has(r.id),
       mergeWaiting: mergeWaiting.has(r.id),
       held: heldIds.has(r.id),
@@ -711,7 +749,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     }
     // Nobody reached (the wake was dropped): the Scrum Master gets it now. Nothing reached anyone, so nothing is logged against the cap.
     if (!wakeIds.length) return "hand_off";
-    await log({ ...base, kind, targetAgentId: to, after: { wakeIds, auto: true }, undoable: true, summary: `Boss Man ${did} itself: ${WATCHDOG_RULE_LABEL[rule]}` });
+    await log({ ...base, kind, targetAgentId: to, after: { wakeIds, auto: true }, undoable: true, summary: `Boss Man ${did} itself: ${WATCHDOG_RULE_LABEL[rule]}${rule === "wait_already_ended" && d.ended ? ` (${d.ended})` : ""}` });
     return "stepped";
   }
 
