@@ -427,7 +427,7 @@ describe("where the used space goes (BOS-3455)", () => {
     const b = (await svc.read()).breakdown!;
     const data = part(b, "runnerData")!;
     expect(data.value).toBe(90 * GB);
-    expect(data.ceiling).toBe(40 * GB);
+    expect(data.ceiling).toBe(50 * GB);
     expect(data.note).toMatch(/Inside: OpenCode history inside 20 agent homes 60\.0 GB, opencode-prune 22\.0 GB/);
     expect(data.note).toMatch(/21 OpenCode databases take 61\.0 GB \(largest 9\.0 GB\), 40\.0 GB of that empty pages; 18 not yet switched to incremental vacuum, so deleted sessions do not shrink them; 3010 sessions, the oldest 40 days old/);
     // The OpenCode line says it is the runner's own folder and that fenced agents' databases are counted under working data, not here.

@@ -3,13 +3,17 @@
 // opencode-prune.test.ts; these pin the fixed keep-for and the vacuum hold cap (BOS-616, BOS-622).
 // Test file only: no source change.
 import { describe, expect, it } from "vitest";
-import { DEFAULT_KEEP_DAYS, DEFAULT_VACUUM_TIMEOUT_MS } from "../src/opencode-prune.js";
+import { DEFAULT_KEEP_DAYS, DEFAULT_MAX_DB_BYTES, DEFAULT_VACUUM_TIMEOUT_MS } from "../src/opencode-prune.js";
 
 describe("OpenCode prune defaults", () => {
-  it("keeps sessions for three days by default (BOS-3475, cut from 14)", () => {
+  it("keeps sessions for three days by default (BOS-3475, BOS-4049)", () => {
     expect(DEFAULT_KEEP_DAYS).toBe(3);
     expect(Number.isInteger(DEFAULT_KEEP_DAYS)).toBe(true);
     expect(DEFAULT_KEEP_DAYS).toBeGreaterThan(0);
+  });
+
+  it("caps each OpenCode database at 10 GB by default (BOS-4049)", () => {
+    expect(DEFAULT_MAX_DB_BYTES).toBe(10 * 1024 ** 3);
   });
 
   it("caps a VACUUM's hold at 30 minutes", () => {

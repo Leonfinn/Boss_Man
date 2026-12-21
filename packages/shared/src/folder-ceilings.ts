@@ -31,13 +31,13 @@ export const FOLDER_CEILINGS: Record<FolderCeilingKey, FolderCeiling> = {
   // The runner's hourly clean-up releases workspaces of tickets done for a while (apps/server/src/services/disk.ts, apps/runner/src/workspace.ts,
   // SCRATCH_KEEP_MS in protocol.ts). Its own limit is per company (the workspace disk cap), not for the whole folder, so no folder ceiling yet.
   workspaces: { cleanUp: "apps/runner/src/workspace.ts (the hourly clean-up)", ceilingBytes: null, note: "the clean-up works by age and a per-company cap, not by the size of the whole folder; no ceiling set yet" },
-  // BOS-3475: fenced agent homes (Claude transcripts pruned after 14 days by agent-history.ts; each agent's OpenCode database
-  // pruned after 3 days with per-agent VACUUM by opencode-prune.ts), plus OpenCode clean-up backups (expired after 7 days),
-  // journal and run-tmp. ~15-20 agent homes (~1.5 GB baseline caches + recent transcripts + 3-day OpenCode DBs) fit under 40 GB.
-  runnerData: { cleanUp: "apps/runner/src/agent-history.ts and apps/runner/src/opencode-prune.ts", ceilingBytes: gigabytes(40), note: "fenced agent homes (Claude transcripts 14d, OpenCode DBs 3d) and 7d clean-up backups; expected under 40 GB (BOS-3475)" },
-  // BOS-3475: runner's own OpenCode folder (opencode.db, WAL, snapshots, logs, tool-output). At 3 days keep-for (~1.2 GB/day
-  // measured in BOS-616 -> ~4 GB steady state) plus WAL, snapshots, logs and burst-day headroom, the whole folder stays under 15 GB.
-  opencode: { cleanUp: "apps/runner/src/opencode-prune.ts", ceilingBytes: gigabytes(15), note: "3-day keep-for with hourly incremental vacuum (up to 4 GB/h) and per-agent one-off VACUUM; whole folder under 15 GB (BOS-3475)" },
+  // BOS-3475 + BOS-4049: fenced agent homes (Claude transcripts pruned after 14 days by agent-history.ts; each agent's OpenCode
+  // database pruned after 3 days and capped at 10 GB / 35 GB across 9 agents with per-agent VACUUM by opencode-prune.ts), plus
+  // OpenCode clean-up backups (expired after 7 days), journal and run-tmp. 35 GB OpenCode budget + ~15 GB caches/transcripts = 50 GB.
+  runnerData: { cleanUp: "apps/runner/src/agent-history.ts and apps/runner/src/opencode-prune.ts", ceilingBytes: gigabytes(50), note: "fenced agent homes (Claude transcripts 14d, OpenCode DBs 3d / 10 GB each) and 7d clean-up backups; expected under 50 GB (BOS-3475)" },
+  // BOS-3475 + BOS-4049: runner's own OpenCode folder (opencode.db capped at 10 GB + WAL, snapshots, logs, tool-output).
+  // At 3 days keep-for and 10 GB DB cap plus non-DB headroom, the whole folder stays under 15 GB.
+  opencode: { cleanUp: "apps/runner/src/opencode-prune.ts", ceilingBytes: gigabytes(15), note: "3-day keep-for and 10 GB DB cap with hourly incremental vacuum and per-agent one-off VACUUM; whole folder under 15 GB (BOS-3475)" },
   // Transcripts of Claude runs: nothing removes them.
   claude: { cleanUp: null, ceilingBytes: null, note: "nothing cleans up Claude's run history yet, so no ceiling" },
 };

@@ -70,8 +70,10 @@ x-runner: &runner
     BOSSMAN_CLAUDE_PACK: /opt/bossman-claude
     # Full checks at once (BOS-542): the compose runner never received this, only the launcher passed it on.
     BOSSMAN_CHECK_SLOTS: ${BOSSMAN_CHECK_SLOTS:-}
-    # Days the runner keeps OpenCode sessions before deleting them (BOS-616): empty = 3 (BOS-3475), 0 = never.
+    # Days the runner keeps OpenCode sessions before deleting them (BOS-616, BOS-4049): empty = 3, 0 = turn age-based clean-up off.
     BOSSMAN_OPENCODE_SESSION_DAYS: ${BOSSMAN_OPENCODE_SESSION_DAYS:-}
+    # Per-database size cap in GB for each OpenCode session database (BOS-4049): empty = 10, 0 = turn size cap off.
+    BOSSMAN_OPENCODE_MAX_DB_GB: ${BOSSMAN_OPENCODE_MAX_DB_GB:-}
     # Days the runner keeps Claude's transcripts in the agents' homes (BOS-3475): empty = 14, 0 = never.
     BOSSMAN_AGENT_HISTORY_DAYS: ${BOSSMAN_AGENT_HISTORY_DAYS:-}
     # Each queued check on its own CPUs (BOS-3871): empty or off = as before; on = lanes (docs/34-check-workers.md).
@@ -284,6 +286,7 @@ services:
       BOSSMAN_RESERVED_THREADS: ${BOSSMAN_RESERVED_THREADS:-off}
       BOSSMAN_CHECK_SLOTS: ${BOSSMAN_CHECK_SLOTS:-}
       BOSSMAN_OPENCODE_SESSION_DAYS: ${BOSSMAN_OPENCODE_SESSION_DAYS:-}
+      BOSSMAN_OPENCODE_MAX_DB_GB: ${BOSSMAN_OPENCODE_MAX_DB_GB:-}
       BOSSMAN_AGENT_HISTORY_DAYS: ${BOSSMAN_AGENT_HISTORY_DAYS:-}
       BOSSMAN_CHECK_CPU_LANES: ${BOSSMAN_CHECK_CPU_LANES:-}
       # The shared pnpm store (BOS-568). Launcher runners have one writable volume, so this must be a folder under

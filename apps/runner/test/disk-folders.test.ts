@@ -136,10 +136,11 @@ describe("measureFolder (BOS-3475)", () => {
     expect(m.bytes).toBe(1_020_000);
     // The parts still add up to the folder, with the file named once, under whichever part the walk met first.
     expect(m.inside.reduce((a, p) => a + p.bytes, 0)).toBe(m.bytes);
-    // Default walk (allocated blocks): deduped walk is strictly smaller than the plain walk that counts the file four times.
+    // Default walk (allocated blocks): matches workspace.ts's deduplicated diskUsage (BOS-4189) and is far below counting all 4 links.
     const real = await measureFolder("workspaces", dir);
-    const plain = await diskUsage(dir);
-    expect(real.bytes).toBeLessThan(plain);
+    const deduped = await diskUsage(dir);
+    expect(real.bytes).toBe(deduped);
+    expect(real.bytes).toBeLessThan(2 * 1_000_000);
     rmSync(dir, { recursive: true });
   });
 

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { DockerError } from "../src/docker.js";
 import type { ContainerInfo, ContainerSummary, Docker } from "../src/docker.js";
 import { launcher, launcherServer } from "../src/launcher.js";
-import { containerSpec, netguardSpec, parseAgentHistoryDays, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeSessionDays, parsePids, parsePnpmStoreDir, parseStack, parseTrusted, serverAddress, stackFromInstall, type LauncherConfig } from "../src/spec.js";
+import { containerSpec, netguardSpec, parseAgentHistoryDays, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeMaxDbGb, parseOpencodeSessionDays, parsePids, parsePnpmStoreDir, parseStack, parseTrusted, serverAddress, stackFromInstall, type LauncherConfig } from "../src/spec.js";
 
 const KEY = "k".repeat(43);
 const TOKEN = `bmr_${"t".repeat(43)}`;
@@ -208,7 +208,7 @@ describe("the runner launcher (R55)", () => {
     expect([parseCheckSlots(undefined), parseCheckSlots(""), parseCheckSlots("2")]).toEqual([1, 1, 2]);
     expect(() => parseCheckSlots("0")).toThrow();
     expect(() => parseCheckSlots("lots")).toThrow();
-    // BOS-616: the OpenCode session retention reaches the runner only when set; 0 (never delete) is passed on too.
+    // BOS-616: the OpenCode session retention reaches the runner only when set; 0 (age-based clean-up off) is passed on too.
     expect(containerSpec(config(), "app-co").Env.join()).not.toContain("BOSSMAN_OPENCODE_SESSION_DAYS");
     expect(containerSpec({ ...config(), opencodeSessionDays: 0 }, "app-co").Env).toContain("BOSSMAN_OPENCODE_SESSION_DAYS=0");
     expect([parseOpencodeSessionDays(undefined), parseOpencodeSessionDays(" "), parseOpencodeSessionDays("0"), parseOpencodeSessionDays("30")]).toEqual([undefined, undefined, 0, 30]);
@@ -219,6 +219,14 @@ describe("the runner launcher (R55)", () => {
     expect(() => parseAgentHistoryDays("soon")).toThrow(/BOSSMAN_AGENT_HISTORY_DAYS/);
     expect(() => parseOpencodeSessionDays("-1")).toThrow();
     expect(() => parseOpencodeSessionDays("two weeks")).toThrow();
+    // BOS-4049: the OpenCode per-database size cap reaches the runner only when set; 0 (size cap off) is passed on too.
+    expect(containerSpec(config(), "app-co").Env.join()).not.toContain("BOSSMAN_OPENCODE_MAX_DB_GB");
+    expect(containerSpec({ ...config(), opencodeMaxDbGb: 0 }, "app-co").Env).toContain("BOSSMAN_OPENCODE_MAX_DB_GB=0");
+    expect(containerSpec({ ...config(), opencodeMaxDbGb: 15 }, "app-co").Env).toContain("BOSSMAN_OPENCODE_MAX_DB_GB=15");
+    expect([parseOpencodeMaxDbGb(undefined), parseOpencodeMaxDbGb(" "), parseOpencodeMaxDbGb("0"), parseOpencodeMaxDbGb("15")]).toEqual([undefined, undefined, 0, 15]);
+    expect(() => parseOpencodeMaxDbGb("-1")).toThrow();
+    expect(() => parseOpencodeMaxDbGb("2.5")).toThrow();
+    expect(() => parseOpencodeMaxDbGb("1025")).toThrow();
     // BOS-3871: CPU lanes for queued checks reach the company runner only when switched on; a typo is refused, not read as off.
     expect(containerSpec(config(), "app-co").Env.join()).not.toContain("BOSSMAN_CHECK_CPU_LANES");
     expect(containerSpec({ ...config(), cpuLanes: "on" }, "app-co").Env).toContain("BOSSMAN_CHECK_CPU_LANES=on");

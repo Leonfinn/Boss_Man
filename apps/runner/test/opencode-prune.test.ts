@@ -6,7 +6,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { keepDaysFrom, opencodeDataHomes, pruneOpencodeSessions, summariseDatabases } from "../src/opencode-prune.js";
+import { summariseOpencodeDatabases } from "@boss-man/shared";
+import { inspectOpencodeDatabases, keepDaysFrom, maxDbBytesFrom, opencodeDataHomes, pruneOpencodeSessions, type OpencodePruneFailureState } from "../src/opencode-prune.js";
 
 const fake = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-opencode-db.mjs");
 const DAY = 86_400_000;
@@ -33,7 +34,7 @@ function dataHome(root: string, name: string, ages: Record<string, number>, opts
 const left = (dir: string) => (JSON.parse(readFileSync(path.join(dir, "opencode", "sessions.json"), "utf8")) as Array<{ id: string }>).map((s) => s.id).sort();
 const calls = (dir: string) => readFileSync(path.join(dir, "opencode", "calls.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as string[]);
 const runs = (dir: string) => readFileSync(path.join(dir, "opencode", "runs.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as { cwd: string; env: string[] });
-const fakeControl = (dir: string, c: { fail?: string; listFail?: boolean }) => writeFileSync(path.join(dir, "opencode", "fake.json"), JSON.stringify(c));
+const fakeControl = (dir: string, c: { fail?: string; listFail?: boolean; deleteFromSqlite?: boolean }) => writeFileSync(path.join(dir, "opencode", "fake.json"), JSON.stringify(c));
 const one = (file: string, sql: string) => {
   const db = new DatabaseSync(file, { readOnly: true });
   try {
@@ -86,27 +87,46 @@ describe("OpenCode session prune (BOS-616)", () => {
       return fn();
     };
     const r = await pruneOpencodeSessions({ keepDays: 14, dataHomes: [main, agentHome], agentsRoot: agents, stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, whileOpencodeIdle: idle, freeBytes: () => 1024 ** 4, log: (m) => logs.push(m) });
+    expect(r).toMatchObject({ databases: 2, converted: 2, failed: 0 });
     // The runner's own database waits for the whole runner to be idle; the agent's only for that agent.
     expect(scopes).toEqual([null, agentId]);
-    expect(r.stats).toHaveLength(2);
-    expect(r.stats[0]).toMatchObject({ agentHome: false, incremental: true, sessions: 2, oldestDays: 20 });
-    expect(r.stats[1]).toMatchObject({ agentHome: true, incremental: true, sessions: 3, oldestDays: 9 });
-    expect(summariseDatabases(r.stats)).toMatchObject({ databases: 2, notIncremental: 0, sessions: 5, oldestDays: 20 });
-    expect(logs.find((l) => l.startsWith("OpenCode databases:"))).toMatch(/^OpenCode databases: 2 \(.* GB on disk, largest .* GB; .* GB of it empty pages; 0 not yet switched to incremental vacuum; 5 sessions, oldest 20 days old; keeping 14 days\)$/);
+    const snap = await inspectOpencodeDatabases({ dataHomes: [main, agentHome], agentsRoot: agents, now: NOW });
+    expect(snap).toHaveLength(2);
+    expect(snap[0]).toMatchObject({ agentId: null, incremental: true, sessions: 2, oldestSessionAgeMs: 20 * DAY, freeBytes: expect.any(Number) });
+    expect(snap[1]).toMatchObject({ agentId, incremental: true, sessions: 3, oldestSessionAgeMs: 9 * DAY, freeBytes: expect.any(Number) });
+    expect(summariseOpencodeDatabases(snap)).toMatchObject({ databases: 2, notIncremental: 0, sessions: 5, oldestDays: 20 });
 
     // A database that never finds a quiet moment says so, once per pass, and counts as not switched.
     const quiet = setup();
     const lonely = dataHome(quiet.root, "main", { ses_a: 20 });
     const waiting: string[] = [];
     const r2 = await pruneOpencodeSessions({ keepDays: 14, dataHomes: [lonely], stateDir: quiet.stateDir, bin: quiet.bin, now: NOW, env: { PATH: process.env.PATH }, whileOpencodeIdle: async () => null, freeBytes: () => 1024 ** 4, log: (m) => waiting.push(m) });
-    expect(r2.stats[0]).toMatchObject({ incremental: false });
-    expect(summariseDatabases(r2.stats).notIncremental).toBe(1);
-    expect(waiting.join("\n")).toMatch(/still needs its one-off VACUUM; OpenCode has a run live right now/);
+    expect(r2).toMatchObject({ vacuumBlocked: 1, converted: 0 });
+    const snap2 = await inspectOpencodeDatabases({ dataHomes: [lonely], now: NOW });
+    expect(snap2[0]).toMatchObject({ incremental: false });
+    expect(summariseOpencodeDatabases(snap2).notIncremental).toBe(1);
+    expect(waiting.join("\n")).toMatch(/deferred because an OpenCode run is live/);
   });
 
-  it("adds databases up without a session table or an age, and says nothing for none", () => {
-    expect(summariseDatabases([])).toEqual({ databases: 0, bytes: 0, freeBytes: 0, notIncremental: 0, sessions: 0, oldestDays: null, largestBytes: 0 });
-    expect(summariseDatabases([{ agentHome: true, bytes: 10, freeBytes: 4, incremental: false, sessions: null, oldestDays: null }])).toMatchObject({ databases: 1, sessions: 0, oldestDays: null, notIncremental: 1, largestBytes: 10 });
+  it("summarises databases cleanly when empty, missing incremental flag, or missing session age (BOS-3475)", () => {
+    expect(summariseOpencodeDatabases([])).toEqual({ databases: 0, bytes: 0, freeBytes: 0, notIncremental: 0, sessions: 0, oldestDays: null, largestBytes: 0 });
+    expect(summariseOpencodeDatabases([{ agentId: "a", bytes: 10, freeBytes: 4, incremental: false, sessions: 0, oldestSessionAgeMs: null }])).toMatchObject({
+      databases: 1,
+      freeBytes: 4,
+      sessions: 0,
+      oldestDays: null,
+      notIncremental: 1,
+      largestBytes: 10,
+    });
+    // Older runners omit incremental/freeBytes: must not falsely flag as notIncremental.
+    expect(summariseOpencodeDatabases([{ agentId: null, bytes: 20, sessions: 3, oldestSessionAgeMs: 2 * DAY }])).toMatchObject({
+      databases: 1,
+      freeBytes: 0,
+      notIncremental: 0,
+      sessions: 3,
+      oldestDays: 2,
+      largestBytes: 20,
+    });
   });
 
   it("backs each database up once before its first delete, checks the copy, and removes it after 7 days", async () => {
@@ -234,7 +254,7 @@ describe("OpenCode session prune (BOS-616)", () => {
     const { root, bin, stateDir } = setup();
     const main = dataHome(root, "main", { ses_a: 30 });
     const logs: string[] = [];
-    expect(await pruneOpencodeSessions({ keepDays: 0, dataHomes: [main], stateDir, bin, now: NOW })).toMatchObject({ databases: 0, deleted: 0, failed: 0 });
+    expect(await pruneOpencodeSessions({ keepDays: 0, maxDbBytes: 0, dataHomes: [main], stateDir, bin, now: NOW })).toMatchObject({ databases: 0, deleted: 0, failed: 0 });
     expect(await pruneOpencodeSessions({ keepDays: 14, dataHomes: [main], stateDir, bin: path.join(root, "no-such-opencode"), now: NOW, log: (m) => logs.push(m) })).toMatchObject({ databases: 1, deleted: 0, failed: 0 });
     expect(logs).toEqual([]);
     fakeControl(main, { listFail: true });
@@ -415,11 +435,333 @@ describe("OpenCode session prune (BOS-616)", () => {
     done.close();
   });
 
-  it("reads the retention setting, falling back to 3 days", () => {
+  it("reads the retention and size-cap settings, falling back to 3 days and 10 GB (BOS-4049)", () => {
     const warned: string[] = [];
     const warn = (m: string) => warned.push(m);
     expect([keepDaysFrom(undefined, warn), keepDaysFrom("", warn), keepDaysFrom("0", warn), keepDaysFrom("30", warn), keepDaysFrom("-3", warn), keepDaysFrom("2w", warn)]).toEqual([3, 3, 0, 30, 3, 3]);
+    expect([maxDbBytesFrom(undefined, warn), maxDbBytesFrom("", warn), maxDbBytesFrom("0", warn), maxDbBytesFrom("15", warn), maxDbBytesFrom("-1", warn), maxDbBytesFrom("2.5", warn)]).toEqual([
+      10 * 1024 ** 3,
+      10 * 1024 ** 3,
+      0,
+      15 * 1024 ** 3,
+      10 * 1024 ** 3,
+      10 * 1024 ** 3,
+    ]);
     // Junk is said out loud, not quietly replaced.
-    expect(warned).toEqual(['BOSSMAN_OPENCODE_SESSION_DAYS="-3" isn\'t a whole number of days: using 3', 'BOSSMAN_OPENCODE_SESSION_DAYS="2w" isn\'t a whole number of days: using 3']);
+    expect(warned).toEqual([
+      'BOSSMAN_OPENCODE_SESSION_DAYS="-3" isn\'t a whole number of days: using 3',
+      'BOSSMAN_OPENCODE_SESSION_DAYS="2w" isn\'t a whole number of days: using 3',
+      'BOSSMAN_OPENCODE_MAX_DB_GB="-1" isn\'t a whole number of GB: using 10',
+      'BOSSMAN_OPENCODE_MAX_DB_GB="2.5" isn\'t a whole number of GB: using 10',
+    ]);
+  });
+
+  it("brings an over-cap database under maxDbBytes across multiple batches and reports the smaller size (BOS-4049)", async () => {
+    const { root, bin, stateDir } = setup();
+    // All sessions are younger than keepDays (3 days), so age-based pruning deletes nothing.
+    const main = dataHome(root, "main", { ses_live: 2.5, ses_old1: 2.0, ses_old2: 1.5, ses_new: 0.5 });
+    const file = path.join(main, "opencode", "opencode.db");
+    // Seed ~120 KB of real SQLite payload per session (~480 KB total) so deleting sessions frees real pages.
+    const db = new DatabaseSync(file);
+    db.exec("create table payload (session_id text, body text)");
+    const ins = db.prepare("insert into payload (session_id, body) values (?, ?)");
+    const chunk = "x".repeat(120_000);
+    for (const id of ["ses_live", "ses_old1", "ses_old2", "ses_new"]) ins.run(id, chunk);
+    db.close();
+    fakeControl(main, { deleteFromSqlite: true });
+
+    const beforeSnap = await inspectOpencodeDatabases({ dataHomes: [main], now: NOW });
+    const beforeBytes = beforeSnap[0]!.bytes;
+    expect(beforeBytes).toBeGreaterThan(400_000);
+    // Cap at 300 KB: deleting 2 sessions (~240 KB) brings live data and compacted file under 300 KB.
+    // Use batch: 1 to prove multi-batch recovery in one pass.
+    const capBytes = 300_000;
+    const logs: string[] = [];
+    const r = await pruneOpencodeSessions({
+      keepDays: 3,
+      batch: 1,
+      maxCapBatches: 5,
+      maxDbBytes: capBytes,
+      dataHomes: [main],
+      stateDir,
+      activeSessionIds: () => ["ses_live"],
+      whileOpencodeIdle: (fn) => fn(),
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+      log: (m: string) => logs.push(m),
+    });
+    expect(r).toMatchObject({ databases: 1, deleted: 2, failed: 0, backedUp: 1, converted: 1, vacuumBlocked: 0 });
+    expect(left(main)).toEqual(["ses_live", "ses_new"]);
+    expect(logs.join("\n")).toMatch(/exceeded .* cap; deleted 2 oldest session\(s\)/);
+
+    const afterSnap = await inspectOpencodeDatabases({ dataHomes: [main], now: NOW });
+    expect(afterSnap[0]!.bytes).toBeLessThan(capBytes);
+    expect(afterSnap[0]!.sessions).toBe(2);
+    expect(statSync(file).size).toBeLessThan(capBytes);
+
+    // Next pass under the cap deletes nothing.
+    const r2 = await pruneOpencodeSessions({
+      keepDays: 3,
+      batch: 1,
+      maxDbBytes: capBytes,
+      dataHomes: [main],
+      stateDir,
+      activeSessionIds: () => ["ses_live"],
+      whileOpencodeIdle: (fn) => fn(),
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+    });
+    expect(r2).toMatchObject({ databases: 1, deleted: 0, failed: 0 });
+    expect(left(main)).toEqual(["ses_live", "ses_new"]);
+  });
+
+  it("logs and schedules a bounded retry when a live run blocks VACUUM, and does not loop deleting sessions without freeing disk (BOS-4049)", async () => {
+    const { root, bin, stateDir } = setup();
+    const main = dataHome(root, "main", { ses_old1: 2.0, ses_old2: 1.5, ses_recent1: 0.5, ses_recent2: 0.2 });
+    const file = path.join(main, "opencode", "opencode.db");
+    const db = new DatabaseSync(file);
+    db.exec("create table payload (session_id text, body text)");
+    const ins = db.prepare("insert into payload (session_id, body) values (?, ?)");
+    const chunk = "y".repeat(120_000);
+    for (const id of ["ses_old1", "ses_old2", "ses_recent1", "ses_recent2"]) ins.run(id, chunk);
+    db.close();
+    fakeControl(main, { deleteFromSqlite: true });
+
+    const capBytes = 300_000;
+    const logs: string[] = [];
+    const retryDelays: number[] = [];
+    // Pass 1: live OpenCode run blocks VACUUM (whileOpencodeIdle returns null).
+    // Live data is ~480 KB (> 300 KB), so 2 oldest sessions are deleted until liveBytes <= 300 KB.
+    // File on disk stays > 480 KB because auto_vacuum is still 0 (freelist pages not yet reclaimed).
+    const r1 = await pruneOpencodeSessions({
+      keepDays: 3,
+      batch: 2,
+      maxDbBytes: capBytes,
+      dataHomes: [main],
+      stateDir,
+      whileOpencodeIdle: async () => null,
+      vacuumRetryDelayMs: 60_000,
+      scheduleVacuumRetry: (ms) => retryDelays.push(ms),
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+      log: (m: string) => logs.push(m),
+    });
+    expect(r1).toMatchObject({ databases: 1, deleted: 2, failed: 0, converted: 0, vacuumBlocked: 1 });
+    expect(left(main)).toEqual(["ses_recent1", "ses_recent2"]);
+    expect(retryDelays).toEqual([60_000]);
+    expect(logs.join("\n")).toMatch(/deferred because an OpenCode run is live; retrying in 1 min/);
+    expect(statSync(file).size).toBeGreaterThan(capBytes);
+
+    // Pass 2: VACUUM is STILL blocked, file is STILL over capBytes on disk, but liveBytes <= capBytes.
+    // Must NOT delete ses_recent1 or ses_recent2!
+    const logs2: string[] = [];
+    const r2 = await pruneOpencodeSessions({
+      keepDays: 3,
+      batch: 2,
+      maxDbBytes: capBytes,
+      dataHomes: [main],
+      stateDir,
+      whileOpencodeIdle: async () => null,
+      vacuumRetryDelayMs: 60_000,
+      scheduleVacuumRetry: (ms) => retryDelays.push(ms),
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+      log: (m: string) => logs2.push(m),
+    });
+    expect(r2).toMatchObject({ databases: 1, deleted: 0, failed: 0, converted: 0, vacuumBlocked: 1 });
+    expect(left(main)).toEqual(["ses_recent1", "ses_recent2"]);
+    expect(retryDelays).toEqual([60_000, 60_000]);
+    expect(logs2.join("\n")).toMatch(/skipping cap deletes until VACUUM reclaims free space/);
+
+    // Pass 3: OpenCode goes idle -> VACUUM converts the DB and shrinks the file under capBytes without deleting more sessions.
+    const r3 = await pruneOpencodeSessions({
+      keepDays: 3,
+      batch: 2,
+      maxDbBytes: capBytes,
+      dataHomes: [main],
+      stateDir,
+      whileOpencodeIdle: (fn) => fn(),
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+    });
+    expect(r3).toMatchObject({ databases: 1, deleted: 0, failed: 0, converted: 1, vacuumBlocked: 0 });
+    expect(left(main)).toEqual(["ses_recent1", "ses_recent2"]);
+    expect(statSync(file).size).toBeLessThan(capBytes);
+  });
+
+  it("enforces maxDbBytes even when keepDays is 0, and records a failure when free disk is too low for VACUUM (BOS-4049)", async () => {
+    const { root, bin, stateDir } = setup();
+    const main = dataHome(root, "main", { ses_old: 30, ses_new: 0.5 });
+    const file = path.join(main, "opencode", "opencode.db");
+    const db = new DatabaseSync(file);
+    db.exec("create table payload (session_id text, body text)");
+    const ins = db.prepare("insert into payload (session_id, body) values (?, ?)");
+    for (const id of ["ses_old", "ses_new"]) ins.run(id, "z".repeat(120_000));
+    db.close();
+    fakeControl(main, { deleteFromSqlite: true });
+
+    // keepDays: 0 turns age-based pruning off, but maxDbBytes still runs and shrinks the DB.
+    const r = await pruneOpencodeSessions({
+      keepDays: 0,
+      batch: 1,
+      maxDbBytes: 180_000,
+      dataHomes: [main],
+      stateDir,
+      whileOpencodeIdle: (fn) => fn(),
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+    });
+    expect(r).toMatchObject({ databases: 1, deleted: 1, failed: 0, converted: 1 });
+    expect(left(main)).toEqual(["ses_new"]);
+    expect(statSync(file).size).toBeLessThan(180_000);
+
+    // Low free disk for VACUUM on an unconverted DB records a path-free failure so consecutiveFailures alerts the owner.
+    const lowDiskHome = dataHome(root, "lowdisk", { ses_a: 1 });
+    const failures: OpencodePruneFailureState = new Map();
+    await pruneOpencodeSessions({
+      keepDays: 3,
+      dataHomes: [lowDiskHome],
+      stateDir,
+      whileOpencodeIdle: (fn) => fn(),
+      freeBytes: () => 512 * 1024 ** 2, // 0.5 GB < 1 GB + 2 * size
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+      failureCounts: failures,
+    });
+    const snap = await inspectOpencodeDatabases({ dataHomes: [lowDiskHome], now: NOW, failureCounts: failures });
+    expect(snap[0]).toMatchObject({ consecutiveFailures: 1 });
+    expect(snap[0]!.lastFailure).toMatch(/not enough free disk for VACUUM/);
+    expect(snap[0]!.lastFailure).not.toContain(root);
+  });
+
+  it("inspects each database's size, session count, oldest age, and tracks consecutive prune failures (BOS-4049)", async () => {
+    const { root, bin, stateDir } = setup();
+    const main = dataHome(root, "main", { ses_a: 1, ses_b: 5 });
+    const agents = path.join(root, "agents");
+    const agentId = "11111111-1111-4111-8111-111111111111";
+    const agentHome = dataHome(path.join(agents, agentId, ".local"), "share", { ses_x: 10 });
+    const homes = opencodeDataHomes({ XDG_DATA_HOME: main }, agents);
+    const failures: OpencodePruneFailureState = new Map();
+
+    // Fail listing twice in a row on the agent database -> consecutiveFailures reaches 2.
+    fakeControl(agentHome, { listFail: true });
+    await pruneOpencodeSessions({ keepDays: 3, dataHomes: homes, agentsRoot: agents, stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, failureCounts: failures });
+    let snap = await inspectOpencodeDatabases({ dataHomes: homes, agentsRoot: agents, now: NOW, failureCounts: failures });
+    expect(snap).toHaveLength(2);
+    expect(snap[0]).toMatchObject({ agentId: null, sessions: 2, oldestSessionAgeMs: 5 * DAY, consecutiveFailures: 0 });
+    expect(snap[0]!.bytes).toBeGreaterThan(0);
+    expect(snap[1]).toMatchObject({ agentId, sessions: 1, oldestSessionAgeMs: 10 * DAY, consecutiveFailures: 1, lastFailure: "database is locked" });
+
+    await pruneOpencodeSessions({ keepDays: 3, dataHomes: homes, agentsRoot: agents, stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, failureCounts: failures });
+    snap = await inspectOpencodeDatabases({ dataHomes: homes, agentsRoot: agents, now: NOW, failureCounts: failures });
+    expect(snap[1]).toMatchObject({ agentId, consecutiveFailures: 2, lastFailure: "database is locked" });
+
+    // Clear the fault -> next clean pass resets consecutiveFailures back to 0.
+    fakeControl(agentHome, {});
+    await pruneOpencodeSessions({ keepDays: 3, dataHomes: homes, agentsRoot: agents, stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, failureCounts: failures });
+    snap = await inspectOpencodeDatabases({ dataHomes: homes, agentsRoot: agents, now: NOW, failureCounts: failures });
+    expect(snap[1]).toMatchObject({ agentId, consecutiveFailures: 0 });
+    expect(snap[1]!.lastFailure).toBeUndefined();
+  });
+
+  it("keeps vacuumBlocked sticky across multi-batch cap deletes so whileOpencodeIdle is not retried every odd batch (BOS-4049)", async () => {
+    const { root, bin, stateDir } = setup();
+    const main = dataHome(root, "main", { ses_1: 2.5, ses_2: 2.0, ses_3: 1.5, ses_4: 1.0, ses_5: 0.5 });
+    const file = path.join(main, "opencode", "opencode.db");
+    const db = new DatabaseSync(file);
+    db.exec("create table payload (session_id text, body text)");
+    const ins = db.prepare("insert into payload (session_id, body) values (?, ?)");
+    for (const id of ["ses_1", "ses_2", "ses_3", "ses_4", "ses_5"]) ins.run(id, "q".repeat(120_000));
+    db.close();
+    fakeControl(main, { deleteFromSqlite: true });
+
+    let idleCalls = 0;
+    const logs: string[] = [];
+    // batch: 1 forces 3 cap-delete batches (~600 KB -> ~240 KB live under 300 KB cap).
+    // VACUUM is blocked on the initial reclaim; subsequent batches must not retry whileOpencodeIdle.
+    const r = await pruneOpencodeSessions({
+      keepDays: 3,
+      batch: 1,
+      maxCapBatches: 5,
+      maxDbBytes: 300_000,
+      dataHomes: [main],
+      stateDir,
+      whileOpencodeIdle: async () => {
+        idleCalls++;
+        return null;
+      },
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+      log: (m: string) => logs.push(m),
+    });
+    expect(r).toMatchObject({ databases: 1, deleted: 3, failed: 0, converted: 0, vacuumBlocked: 1 });
+    expect(idleCalls).toBe(1);
+    expect(logs.filter((l) => l.includes("deferred because an OpenCode run is live"))).toHaveLength(1);
+    expect(left(main)).toEqual(["ses_4", "ses_5"]);
+  });
+
+  it("vacuumRetryOnly retries blocked VACUUM without running OpenCode deletes or incrementing failureCounts (BOS-4049)", async () => {
+    const { root, bin, stateDir } = setup();
+    const main = dataHome(root, "main", { ses_old: 10 });
+    const failingHome = dataHome(root, "failing", { ses_f: 10 });
+    fakeControl(failingHome, { listFail: true });
+    const failures: OpencodePruneFailureState = new Map();
+
+    // Regular hourly pass: failingHome records 1 failure; main's VACUUM is blocked.
+    const r1 = await pruneOpencodeSessions({
+      keepDays: 3,
+      dataHomes: [main, failingHome],
+      stateDir,
+      whileOpencodeIdle: async () => null,
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+      failureCounts: failures,
+    });
+    expect(r1).toMatchObject({ databases: 2, deleted: 1, failed: 1, converted: 0, vacuumBlocked: 1 });
+    expect(failures.size).toBe(1);
+    expect([...failures.values()][0]!.count).toBe(1);
+
+    // 5-minute VACUUM retry pass while still blocked: must NOT delete sessions or increment failureCounts.
+    const retryDelays: number[] = [];
+    const r2 = await pruneOpencodeSessions({
+      keepDays: 3,
+      dataHomes: [main, failingHome],
+      stateDir,
+      whileOpencodeIdle: async () => null,
+      scheduleVacuumRetry: (ms) => retryDelays.push(ms),
+      vacuumRetryOnly: true,
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+      failureCounts: failures,
+    });
+    expect(r2).toMatchObject({ databases: 2, deleted: 0, failed: 0, converted: 0, vacuumBlocked: 2 });
+    expect(retryDelays).toHaveLength(1);
+    expect([...failures.values()][0]!.count).toBe(1);
+    expect(left(failingHome)).toEqual(["ses_f"]);
+
+    // 5-minute VACUUM retry pass once idle: converts databases without touching failureCounts or running deletes.
+    const r3 = await pruneOpencodeSessions({
+      keepDays: 3,
+      dataHomes: [main, failingHome],
+      stateDir,
+      whileOpencodeIdle: (fn) => fn(),
+      vacuumRetryOnly: true,
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+      failureCounts: failures,
+    });
+    expect(r3).toMatchObject({ databases: 2, deleted: 0, failed: 0, converted: 2, vacuumBlocked: 0 });
+    expect([...failures.values()][0]!.count).toBe(1);
   });
 });

@@ -289,6 +289,9 @@ export const runnerEvents = pgTable(
     uniqueIndex("runner_events_runner_seq").on(t.runnerId, t.seq),
     // A run's transcript is read by the run id inside the event (R43).
     index("runner_events_run").on(sql`(${t.payload}->>'runId')`, t.seq),
+    // BOS-4258: the cost-repair quota check reads the resumed-session events only before the quota cutoff (20 Nov); without
+    // this the readout scanned every runner event of the last 60 days on each open of the owner's panel.
+    index("runner_events_type_time").on(t.type, t.occurredAt),
   ],
 );
 
@@ -377,6 +380,10 @@ export const projects = pgTable("projects", {
   archivedAt: timestamp("archived_at", { withTimezone: true }),
   /** True for a project made after BOS-3467: the brief upkeep loop opens its first brief ticket itself. Projects that existed before it are false and keep the owner's button. */
   briefAuto: boolean("brief_auto").notNull().default(true),
+  /** BOS-4243: whether Boss Man sends this project's work to GitHub for CI: "every_merge" (the default, as before), "before_release" (never at a merge or before review; the gate runs the full check instead) or "off". */
+  githubCi: text("github_ci").notNull().default("every_merge"),
+  /** BOS-4241: hourly cap on GitHub writes (push, branch delete, re-run, cancel) per token; null uses the default (40). */
+  githubWritesPerHour: integer("github_writes_per_hour"),
   createdAt: createdAt(),
 });
 
@@ -940,6 +947,13 @@ export const runs = pgTable("runs", {
   endedAt: timestamp("ended_at", { withTimezone: true }),
   /** When the runner last reported anything for this run; a long silence is a stall (R32). */
   lastEventAt: timestamp("last_event_at", { withTimezone: true }),
+  /**
+   * BOS-4404: the setup step the runner last said this run was on before it started (run.setup: secrets, workspace, agent
+   * start, tools check, session open, options) and when it said so. The never-started sweep leaves a run alone while these
+   * stay fresh, and names the step when it ends one. Null for a run whose runner sends no setup reports (an older runner).
+   */
+  setupStep: text("setup_step"),
+  setupAt: timestamp("setup_at", { withTimezone: true }),
   outcome: text("outcome"),
   /** When the owner asked to stop the run; the sweep ends it if the runner never confirms. */
   cancelRequestedAt: timestamp("cancel_requested_at", { withTimezone: true }),
@@ -1050,6 +1064,11 @@ export const costEvents = pgTable(
   ],
 );
 
+/**
+ * Subscription quota readings per (funding source, window). Pruned daily after 30 days (BOS-4164),
+ * keeping the newest row per (funding_source_id, window) for quiet accounts; long-term weekly peaks
+ * live in `funding_window_summaries`.
+ */
 export const quotaSamples = pgTable(
   "quota_samples",
   {
@@ -1505,7 +1524,10 @@ export const checkJobs = pgTable(
     ranFull: boolean("ran_full"),
     /** BOS-2218: the machine an out-of-memory retry must not start on while another machine is up: "runner" or a check worker's id. Null for every other job. */
     avoidMachine: text("avoid_machine"),
+    /** The job's place in the check queue: BOS-1328 may carry an earlier merge job's time so a re-queued merge keeps its place. */
     queuedAt: timestamp("queued_at", { withTimezone: true }).notNull().defaultNow(),
+    /** BOS-4327: when this row was actually enqueued (fresh on every new job), so queue-growth does not count earlier runs kept in queuedAt. */
+    enqueuedAt: timestamp("enqueued_at", { withTimezone: true }).notNull().defaultNow(),
     startedAt: timestamp("started_at", { withTimezone: true }),
     lastOutputAt: timestamp("last_output_at", { withTimezone: true }),
     endedAt: timestamp("ended_at", { withTimezone: true }),
@@ -2900,4 +2922,33 @@ export const stuckCounts = pgTable(
     value: integer("value").notNull(),
   },
   (t) => [primaryKey({ columns: [t.companyId, t.kind, t.day] })],
+);
+
+/**
+ * BOS-4245: hourly counts of GitHub calls the server makes, per company, project, token secret name (never the value),
+ * kind (push, branch_delete, rerun, cancel, read) and result (ok, refused, rate_limited). Kept 90 days by a daily prune
+ * job. Size ceiling: at most ~24 x 5 x 3 rows a day per project, under 20 MB in total after 90 days; the daily prune
+ * raises a CEO alert card if the table passes 20 MB.
+ */
+export const githubCallCounts = pgTable(
+  "github_call_counts",
+  {
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    /** Project UUID, or empty string when a GitHub call has no project (keeps the composite primary key non-null). */
+    projectId: text("project_id").notNull().default(""),
+    /** UTC hour start, truncated to the hour (e.g. 2026-12-12T10:00:00.000Z). */
+    hour: timestamp("hour", { withTimezone: true }).notNull(),
+    /** Secret name (e.g. GIT_TOKEN, GIT_CI_TOKEN, GITHUB_WATCH_TOKEN, anonymous). Never a token value. */
+    tokenName: text("token_name").notNull(),
+    /** push | branch_delete | rerun | cancel | read. */
+    kind: text("kind").notNull(),
+    /** ok | refused | rate_limited. */
+    result: text("result").notNull(),
+    count: integer("count").notNull().default(0),
+  },
+  (t) => [
+    primaryKey({ columns: [t.companyId, t.projectId, t.hour, t.tokenName, t.kind, t.result] }),
+    index("github_call_counts_hour_idx").on(t.hour),
+    index("github_call_counts_company_hour_idx").on(t.companyId, t.hour),
+  ],
 );

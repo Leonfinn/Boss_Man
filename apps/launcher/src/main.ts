@@ -8,8 +8,9 @@
 //   BOSSMAN_RUNNER_PIDS    process and thread limit per runner (default 4096)
 //   BOSSMAN_RUNNER_CPU_SHARES  CPU weight per runner against 1024 for the server and database (default 512)
 //   BOSSMAN_CHECK_SLOTS         optional upper bound on the full checks a runner may run at once. Normally unset: "Checks at once" in Settings decides (BOS-993)
-//   BOSSMAN_OPENCODE_SESSION_DAYS  days a runner keeps OpenCode sessions (default 3, 0 = never delete)
-//   BOSSMAN_AGENT_HISTORY_DAYS  days a runner keeps Claude transcripts in agents' homes (default 14, 0 = never delete)
+//   BOSSMAN_OPENCODE_SESSION_DAYS  days a runner keeps OpenCode sessions (default 3, 0 = age-based clean-up off)
+//   BOSSMAN_OPENCODE_MAX_DB_GB     per-database size cap in GB for OpenCode session databases (default 10, 0 = size cap off)
+//   BOSSMAN_AGENT_HISTORY_DAYS     days a runner keeps Claude transcripts in agents' homes (default 14, 0 = never delete)
 //   BOSSMAN_CHECK_CPU_LANES  on = each queued check on the runner gets its own CPUs (BOS-3871); unset or off = as before
 //   PNPM_STORE_DIR         shared pnpm store for every agent install, a folder under the workspaces volume (default: its .pnpm-store)
 //   BOSSMAN_RUNNER_CPUS    optional hard CPU cap per runner, e.g. 4 (default none)
@@ -32,7 +33,7 @@ import { watchGuardEvents } from "./guard-events.js";
 import { CHECKS_FILE, launcher, launcherServer, parseCompanies } from "./launcher.js";
 import { releaseReader } from "./release-current.js";
 import { checkSetup, explainError } from "./selfcheck.js";
-import { listLabel, MAX_AGENTS, type KeptMemory, parseAgentHistoryDays, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseImageRef, parseInstallLabel, parseMemory, parseOpencodeSessionDays, parseOptionalMemory, parsePackVolume, type CompanyNeed, parsePids, parsePnpmStoreDir, parseStack, runnerImageOf, stackFromInstall, type LauncherConfig } from "./spec.js";
+import { listLabel, MAX_AGENTS, type KeptMemory, parseAgentHistoryDays, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseImageRef, parseInstallLabel, parseMemory, parseOpencodeMaxDbGb, parseOpencodeSessionDays, parseOptionalMemory, parsePackVolume, type CompanyNeed, parsePids, parsePnpmStoreDir, parseStack, runnerImageOf, stackFromInstall, type LauncherConfig } from "./spec.js";
 
 const env = process.env;
 // The image install (BOS-974) starts as root with SETUID/SETGID only; this joins the Docker socket's group and drops to uid 1000 before anything else.
@@ -113,6 +114,7 @@ const cfg: LauncherConfig = {
   ...(parseOptionalMemory(env.BOSSMAN_HOST_RESERVE, "BOSSMAN_HOST_RESERVE") !== undefined ? { hostReserveBytes: parseOptionalMemory(env.BOSSMAN_HOST_RESERVE, "BOSSMAN_HOST_RESERVE") } : {}),
   ...(parseOptionalMemory(env.BOSSMAN_AGENT_MEMORY, "BOSSMAN_AGENT_MEMORY") !== undefined ? { agentMemoryBytes: parseOptionalMemory(env.BOSSMAN_AGENT_MEMORY, "BOSSMAN_AGENT_MEMORY") } : {}),
   opencodeSessionDays: parseOpencodeSessionDays(env.BOSSMAN_OPENCODE_SESSION_DAYS),
+  opencodeMaxDbGb: parseOpencodeMaxDbGb(env.BOSSMAN_OPENCODE_MAX_DB_GB),
   agentHistoryDays: parseAgentHistoryDays(env.BOSSMAN_AGENT_HISTORY_DAYS),
   cpuLanes: parseCpuLanes(env.BOSSMAN_CHECK_CPU_LANES),
   pnpmStoreDir: parsePnpmStoreDir(env.PNPM_STORE_DIR),
