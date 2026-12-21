@@ -40,7 +40,6 @@ reads:
 sections: 
   - Being checked
   - Cap
-  - Costliest tasks
   - Filter tasks
   - Month by month
   - On your subscriptions
@@ -48,7 +47,6 @@ sections:
   - Passed, held
   - Pay-as-you-go spend
   - Project brief
-  - Tokens
   - Watching
   - Your review
 reads: 
@@ -262,12 +260,10 @@ sections:
   - Caps for companies
   - Caps per project
   - Checks and chasers on tickets, last 14 days
-  - Costliest tasks
   - Funding sources
   - Month by month
   - On your subscriptions
   - Pay-as-you-go spend
-  - Tokens
   - Work outside tickets, last 14 days
 reads: 
   - /api/budgets

@@ -120,6 +120,8 @@ export const WAKE_REASON_KIND: Readonly<Record<string, WorkKind>> = {
   // BOS-4355: the ticket went live; its agent is woken to run the after-merge checks it left open.
   "after merge": "booked_checks",
   "event check ending": "booked_checks",
+  // BOS-4269: a watch ended but a criterion still needs a reading, so its agent is woken to take one.
+  "watch needs a reading": "booked_checks",
   "event arrived": "booked_checks",
   "status check": "booked_checks",
   "backlog re-check": "booked_checks",

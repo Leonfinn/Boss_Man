@@ -14,7 +14,7 @@ import { hostReserveBytes, PEER_IDLE_BYTES, RUNNER_FLOOR_BYTES, type LauncherCon
 const GIB = 1024 ** 3;
 const TOKEN = `bmr_${"t".repeat(43)}`;
 
-type Box = { id: string; name: string; labels: Record<string, string>; memory: number; running: boolean };
+type Box = { id: string; name: string; labels: Record<string, string>; env: string[]; memory: number; running: boolean };
 
 /** A stand-in Docker: containers in memory, found by name or id, with the limit each was made with. */
 function host() {
@@ -32,12 +32,12 @@ function host() {
     },
     async inspect(ref: string) {
       const b = find(ref);
-      return b ? ({ Id: b.id, Name: `/${b.name}`, Config: { Labels: b.labels, Env: [] }, HostConfig: { Memory: b.memory }, Mounts: [], State: { Status: b.running ? "running" : "exited", ExitCode: 0 }, NetworkSettings: { Networks: {} } } as ContainerInfo) : null;
+      return b ? ({ Id: b.id, Name: `/${b.name}`, Config: { Labels: b.labels, Env: b.env }, HostConfig: { Memory: b.memory }, Mounts: [], State: { Status: b.running ? "running" : "exited", ExitCode: 0 }, NetworkSettings: { Networks: {} } } as ContainerInfo) : null;
     },
-    async create(name: string, spec: { Labels: Record<string, string>; HostConfig: { Memory?: number } }) {
+    async create(name: string, spec: { Labels: Record<string, string>; Env?: string[]; HostConfig: { Memory?: number } }) {
       if (boxes.has(name)) throw new Error(`409 name conflict: ${name}`);
       const id = `id${++n}`;
-      boxes.set(name, { id, name, labels: spec.Labels, memory: spec.HostConfig.Memory ?? 0, running: false });
+      boxes.set(name, { id, name, labels: spec.Labels, env: spec.Env ?? [], memory: spec.HostConfig.Memory ?? 0, running: false });
       return id;
     },
     async start(id: string) {
@@ -59,7 +59,7 @@ function host() {
     async createVolume() {},
   } as unknown as Docker;
   /** A container Boss Man's compose files made: a server or database, with the limit compose gives it (0 = none). */
-  const addFixed = (name: string, memory: number) => boxes.set(name, { id: `id${++n}`, name, labels: {}, memory, running: true });
+  const addFixed = (name: string, memory: number) => boxes.set(name, { id: `id${++n}`, name, labels: {}, env: [], memory, running: true });
   return { docker, boxes, addFixed };
 }
 
@@ -204,5 +204,57 @@ describe("two installs on one host plan their runners in turn (BOS-4038, from BO
     expect(budget.over).toBe(true);
     // Production's own runner is cut to what is left, not to nothing.
     expect(budget.runnersBytes).toBeGreaterThanOrEqual(GIB);
+  });
+
+  it("BOS-4484: on a realistic busy 39.1 GB host, stopping idle staging frees 6.25 GB and unlocks a 2nd server check slot", async () => {
+    // Realistic busy-host shape (BOS-4203): 39.1 GiB host (41,995,321,344 bytes), 3 production companies (main company with
+    // 11 agents and Checks at once = 3, plus 2 smaller companies), fixed-limit third-party containers (Penpot ~4.6 GiB +
+    // tools ~1.6 GiB), and the staging stack (server 3 GiB, db 1 GiB, launcher 128 MiB, 2 staging runners + 2 staging netguards).
+    const h = host();
+    const MIB = 1024 ** 2;
+    const hostBytes = 41_995_321_344; // 39.11 GiB
+    h.addFixed("boss-man-server-1", 0);
+    h.addFixed("boss-man-db-1", 0);
+    h.addFixed("penpot-backend-1", Math.round(4.6 * GIB));
+    h.addFixed("tools-stack-1", Math.round(1.6 * GIB));
+    // Staging stack running: 3 GiB server + 1 GiB db + 128 MiB launcher + 2 × 1 GiB idle runners + 2 × 64 MiB netguards = 6.25 GiB.
+    h.addFixed("boss-man-staging-server-1", 3 * GIB);
+    h.addFixed("boss-man-staging-db-1", 1 * GIB);
+    h.addFixed("boss-man-staging-launcher-1", 128 * MIB);
+    h.addFixed("boss-man-staging-netguard-s1", 64 * MIB);
+    h.addFixed("boss-man-staging-netguard-s2", 64 * MIB);
+    const stagingCompanies = { s1: { agents: 2, checks: true }, s2: { agents: 1, checks: false } };
+    const prodCompanies = { main: { agents: 11, checks: true }, peer1: { agents: 2, checks: false }, peer2: { agents: 2, checks: false } };
+    const prodCfg: LauncherConfig = { ...config(undefined, 39, prodCompanies), hostMemoryBytes: hostBytes, requestedSlots: 3, requestedAgents: 11 };
+    const stgCfg: LauncherConfig = { ...config("staging", 39, stagingCompanies, 2 * GIB), hostMemoryBytes: hostBytes, requestedSlots: 1, requestedAgents: 2, guardMode: "off" };
+    const prod = launcher(prodCfg, h.docker);
+    const staging = launcher(stgCfg, h.docker);
+    for (const slug of Object.keys(stagingCompanies)) await staging.put(slug, TOKEN);
+    for (const slug of Object.keys(prodCompanies)) await prod.put(slug, TOKEN);
+
+    // With staging UP: main runner is clamped to 18.75 GiB and 1 check slot (cannot fit 2 × 5 GiB checks beside 11 agents).
+    const up = await prod.checks();
+    const mainUp = up.runners.find((r) => r.slug === "main")!;
+    expect(mainUp.plannedSlots).toBe(1);
+    expect(mainUp.plannedBytes).toBe(18.75 * GIB);
+    const upBudget = up.budget!.budgetBytes;
+
+    // Stop staging (all staging compose containers, runners and netguards removed): production containers are untouched.
+    for (const name of [...h.boxes.keys()]) if (name.startsWith("boss-man-staging-")) h.boxes.delete(name);
+
+    // With staging DOWN: 6.25 GiB is freed to production's budget, lifting main's cap from 18.75 GiB to 25 GiB
+    // and unlocking 2 check slots (requested 3 needs 28 GiB, so main takes the full 25 GiB ceiling — leaving
+    // ~10.6 GiB before RunMemGuard even if 2 full checks peak together at 2 × 5.7 GB + 2 GB base).
+    const down = await prod.checks();
+    const mainDown = down.runners.find((r) => r.slug === "main")!;
+    expect(down.budget!.budgetBytes - upBudget).toBe(6.25 * GIB);
+    expect(mainDown.plannedSlots).toBe(2);
+    expect(mainDown.plannedBytes).toBe(25 * GIB);
+    expect(down.budget!.over).toBe(false);
+    // Recreating main applies the 2-slot / 25 GiB budget with no OOM-risk shortfall.
+    await prod.recreate("main");
+    const after = (await prod.checks()).runners.find((r) => r.slug === "main")!;
+    expect(after.slots).toBe(2);
+    expect(after.memoryBytes).toBe(25 * GIB);
   });
 });

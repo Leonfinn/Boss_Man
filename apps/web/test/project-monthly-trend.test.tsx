@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { ProjectMonthlyTrend, type ProjectMonth } from "../src/components/ProjectMonthlyTrend";
+import { ProjectMonthlyTrend, ProjectMonthTable, type ProjectMonth } from "../src/components/ProjectMonthlyTrend";
 
 // BOS-2369: the month-by-month chart and its table on a project's Budget page.
 afterEach(cleanup);
@@ -15,11 +15,17 @@ const months: ProjectMonth[] = ["2026-06", "2026-07", "2026-08", "2026-09", "202
 
 describe("ProjectMonthlyTrend", () => {
   it("shows a table row per month with both kinds of spend and the runs", () => {
-    render(<ProjectMonthlyTrend months={months} capMicros={null} />);
+    // BOS-4144: the table lives in ProjectMonthTable now (folded under "Month by month as a table"); the chart stays in
+    // ProjectMonthlyTrend.
+    render(<ProjectMonthTable months={months} />);
     const rows = within(screen.getByRole("table")).getAllByRole("row");
     expect(rows).toHaveLength(7);
     const last = within(rows[6]!).getAllByRole("cell").map((c) => c.textContent);
     expect(last).toEqual(["$5.00", "$2.50", "5"]);
+  });
+
+  it("draws the chart for the same months", () => {
+    render(<ProjectMonthlyTrend months={months} capMicros={null} />);
     expect(screen.getByRole("img").getAttribute("aria-label")).toMatch(/last 6 months/);
     expect(screen.queryByText(/Monthly cap/)).toBeNull();
   });
