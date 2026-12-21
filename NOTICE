@@ -1,8 +1,11 @@
 Boss Man
-Copyright the Boss Man contributors.
+Required Notice: Copyright Leon Finnerty (https://bossman.website)
+Licensor Line of Business: Boss Man, the AI agent team board (https://bossman.website)
 
-Boss Man is licensed under the Apache License, Version 2.0 (see the LICENSE file in the source
-repository, and https://www.apache.org/licenses/LICENSE-2.0).
+Boss Man is source-available under the PolyForm Shield License 1.0.0 (see the LICENSE file in the
+source repository, and https://polyformproject.org/licenses/shield/1.0.0). Releases made
+before this change, including v0.1.0-beta.1 to v0.1.0-beta.4, were published under the Apache
+License, Version 2.0, and stay under it.
 
 This image also contains third-party software under its own licenses:
 - the Debian base system and the Node.js runtime (licenses are in /usr/share/doc/*/copyright),

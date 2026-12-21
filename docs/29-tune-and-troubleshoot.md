@@ -152,13 +152,13 @@ If you set `BOSSMAN_BACKUP_DIR`, they go there instead. Backups made by current 
 Only for an install that made backups with older scripts. Those backups may be readable by every user on the host and hold password hashes and sessions. To list the ones that are not owner-only, run:
 
 ```sh
-find $B -maxdepth 1 -type f \( -name 'bossman-*.sql.gz' -o -name 'rebuild-*.sql.gz' -o -name 'restore-test-*.sql.gz' -o -name 'penpot-*.tar' \) -perm /077 -print
+find $B -maxdepth 1 -type f \( -name 'bossman-*.sql.gz' -o -name 'rebuild-*.sql.gz' -o -name 'restore-test-*.sql.gz' -o -name 'before-*.sql.gz' -o -name 'db-backup-before-*.sql.gz' -o -name 'opencode-data-backup-*.tar.gz' -o -name 'penpot-*.tar' \) -perm /077 -print
 ```
 
 To lock them all down, run this once. It is safe to run again, and it only changes files in that folder (not folders below it). If you set `BOSSMAN_BACKUP_DIR`, put that folder in place of `$B`:
 
 ```sh
-find $B -maxdepth 1 -type f \( -name 'bossman-*.sql.gz' -o -name 'rebuild-*.sql.gz' -o -name 'restore-test-*.sql.gz' -o -name 'penpot-*.tar' \) -exec chmod 600 {} +
+find $B -maxdepth 1 -type f \( -name 'bossman-*.sql.gz' -o -name 'rebuild-*.sql.gz' -o -name 'restore-test-*.sql.gz' -o -name 'before-*.sql.gz' -o -name 'db-backup-before-*.sql.gz' -o -name 'opencode-data-backup-*.tar.gz' -o -name 'penpot-*.tar' \) -exec chmod 600 {} +
 ```
 
 Run the first command again: it should print nothing.

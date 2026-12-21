@@ -212,7 +212,10 @@ async function setup(opts: { slots?: number; train?: boolean; holdJobs?: (who: s
       }
       return true;
     },
-    ["carried-check", "check-jobs", "merge-base", "merge-pin", "ci-publish"],
+    // Deliberately omit "check-jobs": this harness drives `checkJobs` directly via `jobLoop` (honouring `parkJobs`/`holdJobs`)
+    // and ignores `check.run`. Advertising "check-jobs" lets the real `checkDispatcher.pump()` (e.g. from `cancelCheck` when a
+    // ticket leaves review) claim parked jobs and set `startedAt`, tripping `train.checkStarted` before `parkJobs` releases them.
+    ["carried-check", "merge-base", "merge-pin", "ci-publish"],
   );
   connect(built);
   /** BOS-4239: the copy now in charge after a hand-over, on the same database and runner, with a fresh train. */
@@ -537,8 +540,8 @@ describe("merge train: one GitHub push per stack (BOS-4239)", () => {
     await approveInOrder(c, [a, b]);
     await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, b));
     expect(await c.outcome(b)).not.toBe("merged");
-    // Still nothing pushed: A's own check has not started.
-    expect(c.gh.pushed.size).toBe(0);
+    // Still nothing pushed: A's own check has not started (wait a beat so a stray check-start or push would be caught).
+    expect(await c.waitFor(() => c.gh.pushed.size > 0, 200)).toBe(false);
     release = true;
     expect(await c.outcome(a)).toBe("merged");
     expect([...c.gh.pushed.values()].map((p) => p.who)).toEqual(["A"]);
@@ -1038,6 +1041,24 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     expect(c.git.seen.filter((s) => s.phase === "publish" && s.ticket === "B")).toHaveLength(1);
     expect(await c.events(b, "ci_wait_started")).toHaveLength(1);
     expect(c.git.pushes.map((p) => p.ticket)).toEqual(["B"]);
+    expect(c.gh.state.cancels).toEqual([]);
+    expect(c.git.seen.filter((s) => s.phase === "unpublish")).toEqual([]);
+  }, 60_000);
+
+  // BOS-4471: when a slot leaves review right after untick (before its CI watch poll sees wait_for_ci = false and sets
+  // stop.disabled), halt() stops the wait first; cancelAbandoned must still re-read ciWantedNow() and send zero cancel calls.
+  it("a slot leaving review right after untick sends zero GitHub cancel calls even if halt beats the CI watch poll (BOS-4471)", async () => {
+    const c = await setup({ slots: 2, holdJobs: (who) => who === "A" });
+    c.gh.state.ci = () => "running";
+    const a = await c.ticket("A");
+    await approveOneByOne(c, [a]);
+    expect(await c.waitFor(async () => (await c.events(a, "ci_wait_started")).length === 1)).toBe(true);
+
+    // Untick and immediately move A out of review without waiting for A's watch poll to notice wait_for_ci = false.
+    expect((await c.req("PUT", "/api/settings/wait-for-ci", { on: false })).json()).toEqual({ on: false });
+    await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a));
+    expect(await c.outcome(a)).not.toBe("merged");
+
     expect(c.gh.state.cancels).toEqual([]);
     expect(c.git.seen.filter((s) => s.phase === "unpublish")).toEqual([]);
   }, 60_000);

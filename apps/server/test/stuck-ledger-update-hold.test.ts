@@ -43,7 +43,7 @@ async function setup() {
   const ticket = async (title: string, set: Partial<typeof tickets.$inferInsert> = {}) =>
     (await db.insert(tickets).values({ companyId, projectId: project.id, title, systemState: "review", assigneeAgentId: dev.id, ...set }).returning())[0]!;
   const quickJob = async (ticketId: string, queuedAt = clock) =>
-    (await db.insert(checkJobs).values({ companyId, projectId: project.id, ticketId, kind: "pre_review", scope: "quick", commit: "a".repeat(40), tree: "b".repeat(40), state: "queued", queuedAt }).returning())[0]!;
+    (await db.insert(checkJobs).values({ companyId, projectId: project.id, ticketId, kind: "pre_review", scope: "quick", commit: "a".repeat(40), tree: "b".repeat(40), state: "queued", queuedAt, enqueuedAt: queuedAt }).returning())[0]!;
   const heldWake = async (extra: Partial<typeof wakes.$inferInsert> = {}) =>
     (await db.insert(wakes).values({ companyId, agentId: dev.id, reason: "missed work", status: "queued", statusReason: HOLD_REASON, createdAt: clock, ...extra }).returning())[0]!;
   const faultCards = (kind?: string) =>

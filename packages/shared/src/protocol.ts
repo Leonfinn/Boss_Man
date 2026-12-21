@@ -509,6 +509,12 @@ export const RunnerMessage = z.discriminatedUnion("type", [
   }),
 
   z.object({ type: z.literal("event"), entry: JournalEntry }),
+  /**
+   * BOS-3995: a harness installed after hello (Google's agy, at the first sign-in). The whole tool-version list is
+   * sent again so the server's label is current without waiting for a runner restart. Not journalled: the next hello
+   * carries it anyway, and a reconnect replaces it.
+   */
+  z.object({ type: z.literal("harness.versions"), harnessVersions: HarnessVersions }),
   z.object({ type: z.literal("ping") }),
   z.object({ type: z.literal("pong") }),
   CheckProgressMessage,

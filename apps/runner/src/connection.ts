@@ -67,11 +67,14 @@ export class RunnerConnection {
   private heartbeat: NodeJS.Timeout | null = null;
   private retry: NodeJS.Timeout | null = null;
   private readonly heartbeatMs: number;
+  /** Sent in every hello; updated when a tool is installed after startup (BOS-3995). */
+  private harnessVersions?: HarnessVersions;
   /** New for each process start; sent in every hello so the server can tell a restart from a reconnect (BOS-352). */
   private readonly bootId = randomUUID();
 
   constructor(private readonly opts: ConnectionOptions) {
     this.heartbeatMs = opts.heartbeatMs ?? HEARTBEAT_MS;
+    this.harnessVersions = opts.harnessVersions;
   }
 
   get isLive() {
@@ -113,6 +116,12 @@ export class RunnerConnection {
     this.send(m);
   }
 
+  /** BOS-3995: a later-installed tool (agy) changed the versions; send them now and keep them for the next hello. */
+  updateHarnessVersions(v: HarnessVersions) {
+    this.harnessVersions = v;
+    this.sendDirect({ type: "harness.versions", harnessVersions: v });
+  }
+
   private send(m: RunnerMessage | WorkerMessage) {
     if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(m));
   }
@@ -146,7 +155,7 @@ export class RunnerConnection {
   private helloAsRunner() {
     const pending = this.opts.pendingPermissions?.().slice(0, 500) ?? [];
     const liveRuns = this.opts.liveRuns?.();
-    this.send({ type: "hello", protocol: PROTOCOL_VERSION, runnerVersion: this.opts.runnerVersion, imageVersion: this.opts.imageVersion ?? null, ...(this.opts.imageCommit ? { imageCommit: this.opts.imageCommit } : {}), ...(this.opts.toolchain ? { toolchain: this.opts.toolchain } : {}), ...(this.opts.harnessVersions ? { harnessVersions: this.opts.harnessVersions } : {}),features: [...RUNNER_FEATURES], bootId: this.bootId, ...(this.opts.restart?.previousExit ? { previousExit: this.opts.restart.previousExit } : {}), ...(this.opts.restart?.hostBootAt ? { hostBootAt: this.opts.restart.hostBootAt } : {}), ...(this.opts.runningChecks ? { checkJobs: this.opts.runningChecks() } : {}), ...(this.opts.checkSlots ? { checkSlots: this.opts.checkSlots } : {}),...(pending.length ? { pending } : {}), ...(liveRuns ? { liveRuns } : {}) });
+    this.send({ type: "hello", protocol: PROTOCOL_VERSION, runnerVersion: this.opts.runnerVersion, imageVersion: this.opts.imageVersion ?? null, ...(this.opts.imageCommit ? { imageCommit: this.opts.imageCommit } : {}), ...(this.opts.toolchain ? { toolchain: this.opts.toolchain } : {}), ...(this.harnessVersions ? { harnessVersions: this.harnessVersions } : {}),features: [...RUNNER_FEATURES], bootId: this.bootId, ...(this.opts.restart?.previousExit ? { previousExit: this.opts.restart.previousExit } : {}), ...(this.opts.restart?.hostBootAt ? { hostBootAt: this.opts.restart.hostBootAt } : {}), ...(this.opts.runningChecks ? { checkJobs: this.opts.runningChecks() } : {}), ...(this.opts.checkSlots ? { checkSlots: this.opts.checkSlots } : {}),...(pending.length ? { pending } : {}), ...(liveRuns ? { liveRuns } : {}) });
   }
 
   private listen(ws: WebSocket) {

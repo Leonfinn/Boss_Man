@@ -335,22 +335,77 @@ describe("free run slots offer idle agents their next ticket (BOS-615)", () => {
     expect(note.indexOf("Write up the research")).toBeLessThan(note.indexOf("Important code work"));
     expect(note).toMatch(/assign_ticket/);
 
-    // BOS-3248: once per stretch of "nothing can start", not again after the half hour, and not when the list changes.
+    // BOS-4206: the same idle, held and unassigned lists are not asked again, not even after the half hour, and not when
+    // only the free-slot count moves. The floor is two hours.
     expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
     await c.db.update(wakes).set({ status: "launched", createdAt: new Date(Date.now() - 31 * MIN) }).where(eq(wakes.reason, IDLE_AGENTS_REASON));
     expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
-    // Rex's review is done and he is idle too: the list changed, but it is the same stretch.
+    // Rex's review is done and he is idle too: the idle set changed, so a fresh prompt goes out at once, naming Rex.
     await c.db.update(reviewRequests).set({ status: "approved", decidedAt: new Date() }).where(eq(reviewRequests.reviewerAgentId, rex.id));
-    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
-    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toHaveLength(1);
-    // The stretch ends when no slot is free; the next stretch of nothing startable asks again, naming Rex too.
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 1 });
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toHaveLength(2);
+    const [withRex] = (await c.wakesOf(IDLE_AGENTS_REASON)).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    expect(withRex!.note).toContain("- Rex (worker)");
+    // No slot free for a pass, then a slot again: neither changes the lists, so the same prompt is not repeated.
     await c.db.insert(settings).values({ key: "paused", value: true });
     expect(await c.scheduler.freeSlots(c.company.id)).toBe(0);
     expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
     await c.db.delete(settings).where(eq(settings.key, "paused"));
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toHaveLength(2);
+    // The safety net: more than two hours after the last prompt and the same lists, the CEO is asked again.
+    await c.db.update(wakes).set({ status: "launched" }).where(eq(wakes.reason, IDLE_AGENTS_REASON));
+    const [lastAsk] = await c.db.select().from(settings).where(eq(settings.key, `idle_agents_last:${c.company.id}`));
+    const stored = lastAsk!.value as { fingerprint: string };
+    await c.db.update(settings).set({ value: { fingerprint: stored.fingerprint, at: new Date(Date.now() - 121 * MIN).toISOString() } }).where(eq(settings.key, `idle_agents_last:${c.company.id}`));
     expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 1 });
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toHaveLength(3);
+  });
+
+  it("the CEO's own run taking the free slot does not repeat the same prompt when it ends (BOS-4206)", async () => {
+    // One run slot: the prompt's own CEO run fills it, which used to end the stretch and repeat the prompt every few minutes.
+    const c = (ctx = await setup(undefined, { company: 1 }));
+    const ann = await c.hire("Ann");
+    const [gandalf] = await c.db.select().from(agents).where(and(eq(agents.companyId, c.company.id), eq(agents.role, "ceo")));
+    const inReview = await c.working("Ann's finished work", ann.id, 40 * MIN, { systemState: "review" });
+    await c.run(ann.id, inReview, { endedAgoMs: 40 * MIN, lastEventAgoMs: 40 * MIN, outcome: "end_turn" });
+    await c.working("Unassigned", ann.id, 0, { systemState: "backlog", assigneeAgentId: null });
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 1 });
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toHaveLength(1);
+    // The prompt's wake was launched: the CEO's run holds the company's only run slot.
+    await c.db.update(wakes).set({ status: "launched" }).where(eq(wakes.reason, IDLE_AGENTS_REASON));
+    const [ceoRun] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: gandalf!.id, purpose: "work", startedAt: new Date() }).returning();
+    expect(await c.scheduler.freeSlots(c.company.id)).toBe(0);
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
+    // The CEO's run ends and the slot is free again: the lists never changed, so there is nothing new to ask.
+    await c.db.update(runs).set({ endedAt: new Date(), outcome: "end_turn" }).where(eq(runs.id, ceoRun!.id));
+    expect(await c.scheduler.freeSlots(c.company.id)).toBe(1);
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toHaveLength(1);
+  });
+
+  it("a change in the unassigned list or the held list asks at once, without waiting for the floor (BOS-4206)", async () => {
+    const c = (ctx = await setup());
+    const ann = await c.hire("Ann");
+    const inReview = await c.working("Ann's finished work", ann.id, 40 * MIN, { systemState: "review" });
+    await c.run(ann.id, inReview, { endedAgoMs: 40 * MIN, lastEventAgoMs: 40 * MIN, outcome: "end_turn" });
+    await c.working("Unassigned one", ann.id, 0, { systemState: "backlog", assigneeAgentId: null });
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 1 });
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toHaveLength(1);
+    await c.db.update(wakes).set({ status: "launched" }).where(eq(wakes.reason, IDLE_AGENTS_REASON));
+    // A second unassigned ticket appears: the unassigned list changed, so a fresh prompt goes out at once.
+    await c.working("Unassigned two", ann.id, 0, { systemState: "backlog", assigneeAgentId: null });
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 1 });
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toHaveLength(2);
+    await c.db.update(wakes).set({ status: "launched" }).where(eq(wakes.reason, IDLE_AGENTS_REASON));
+    // Work held behind a full agent appears: the held list changed, so a fresh prompt goes out at once too.
+    const zippy = await c.hire("Zippy");
+    await c.working("Zippy's long job", zippy.id, 0);
+    await c.working("Held behind Zippy", zippy.id, 0, { systemState: "ready", wipHeldAt: new Date(Date.now() - 31 * MIN) });
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 1 });
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toHaveLength(3);
     const [latest] = (await c.wakesOf(IDLE_AGENTS_REASON)).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-    expect(latest!.note).toContain("- Rex (worker)");
+    expect(latest!.note).toContain("Held behind Zippy");
   });
 
   it("is not asked when no unassigned work waits, even with an idle agent and a free slot (BOS-3248)", async () => {

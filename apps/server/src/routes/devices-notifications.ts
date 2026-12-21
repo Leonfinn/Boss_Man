@@ -176,8 +176,13 @@ const TOPIC_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456
  * access token", rotated in place if one is saved) and its id into the settings; the topic and server address are kept if
  * the owner already chose them. Nothing here returns or logs the token. A repeat with the same token changes nothing.
  */
-export function ntfySetupSaver(deps: { notes: ReturnType<typeof notificationsService>; secretsSvc: ReturnType<typeof secretsService> }) {
-  const { notes, secretsSvc } = deps;
+export function ntfySetupSaver(deps: {
+  notes: ReturnType<typeof notificationsService>;
+  secretsSvc: ReturnType<typeof secretsService>;
+  /** BOS-4040: syncs the saved ntfy publish route to the updater watchman on an images install. */
+  onNtfySaved?: (route: { url: string; topic: string; token: string | null } | null) => Promise<unknown>;
+}) {
+  const { notes, secretsSvc, onNtfySaved } = deps;
   return async ({ token, topic }: { token: string; topic: string }) => {
     const current = await notes.getSettings();
     let tokenSecretId = current.ntfy?.tokenSecretId ?? null;
@@ -190,6 +195,7 @@ export function ntfySetupSaver(deps: { notes: ReturnType<typeof notificationsSer
     const keptTopic = current.ntfy?.topic ?? topic;
     if (current.ntfy?.url === url && current.ntfy.topic === keptTopic && current.ntfy.tokenSecretId === tokenSecretId) return;
     await notes.setSettings({ ...current, ntfy: { url, topic: keptTopic, tokenSecretId } });
+    await onNtfySaved?.({ url, topic: keptTopic, token }).catch(() => undefined);
   };
 }
 
@@ -202,9 +208,11 @@ export function notificationSettingsRoutes(
     secretsSvc: ReturnType<typeof secretsService>;
     hostFacts: ReturnType<typeof hostFactsService>;
     phoneLogin: ReturnType<typeof phoneLoginService>;
+    /** BOS-4040: syncs the saved ntfy publish route to the updater watchman on an images install. */
+    onNtfySaved?: (route: { url: string; topic: string; token: string | null } | null) => Promise<unknown>;
   },
 ) {
-  const { notes, phoneApprove, secretsSvc, hostFacts, phoneLogin } = deps;
+  const { notes, phoneApprove, secretsSvc, hostFacts, phoneLogin, onNtfySaved } = deps;
   const phoneLoginStatus = async () => {
     const a = await phoneLogin.availability();
     return a.ok ? { available: true } : { available: false, why: a.why };
@@ -238,6 +246,18 @@ export function notificationSettingsRoutes(
         : (await secretsSvc.create({ name: "ntfy access token", kind: "generic", value: b.ntfy.token })).secret.id;
     }
     const saved = await notes.setSettings({ ...b, ntfy: b.ntfy ? { url: b.ntfy.url, topic: b.ntfy.topic, tokenSecretId } : null });
+    if (onNtfySaved) {
+      const revealedToken = !saved.ntfy
+        ? null
+        : b.ntfy?.token === null
+          ? null
+          : b.ntfy?.token
+            ? b.ntfy.token
+            : tokenSecretId
+              ? await secretsSvc.reveal(tokenSecretId).catch(() => null)
+              : null;
+      await onNtfySaved(saved.ntfy ? { url: saved.ntfy.url, topic: saved.ntfy.topic, token: revealedToken } : null).catch(() => undefined);
+    }
     return { ...saved, ntfy: saved.ntfy ? { url: saved.ntfy.url, topic: saved.ntfy.topic, hasToken: !!saved.ntfy.tokenSecretId } : null, approve: await approveStatus(saved), phoneAddress: await phoneNtfyAddress(), phoneContainer: await phoneNtfyContainer(), phoneTest: await notes.testStatus(), phoneLogin: await phoneLoginStatus() };
   });
   // "Create phone login" (BOS-1004): ask the host to make the phone's read-only ntfy user, then poll for the answer. The

@@ -283,6 +283,11 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   const cancelAbandoned = async (commit: string, why: string | undefined) => {
     if (!ciPushed || !deps.gitHosts?.cancelRuns || !resolvedCi) return;
     if (deps.isLeader && !deps.isLeader()) return;
+    // BOS-4471 / BOS-4325: re-read whether GitHub CI is still wanted right before cancelling. Another stop (e.g. the
+    // ticket leaving review, a restack, or its own check failing) can set stop.stopped before the CI watch loop polls
+    // ciWantedNow() and sets stop.disabled; once GitHub CI is turned off (company switch or project setting), stopping
+    // an in-flight wait must still make zero GitHub writes.
+    if (!(await ciWantedNow(false))) return;
     const because = why ? ` (${why})` : "";
     const target = resolvedCi;
     const cancel = (token: string, tokenName: "GIT_CI_TOKEN" | "GIT_TOKEN"): Promise<CancelAnswer> =>

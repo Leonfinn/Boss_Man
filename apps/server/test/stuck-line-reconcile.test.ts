@@ -60,9 +60,10 @@ async function setup() {
     return t!;
   };
   const job = async (ticketId: string, set: Partial<typeof checkJobs.$inferInsert> = {}) => {
+    const queuedAt = set.queuedAt ?? clock;
     const [j] = await db
       .insert(checkJobs)
-      .values({ companyId, projectId, ticketId, kind: "merge", scope: "full", commit: "a".repeat(40), tree: "b".repeat(40), state: "queued", queuedAt: clock, ...set })
+      .values({ companyId, projectId, ticketId, kind: "merge", scope: "full", commit: "a".repeat(40), tree: "b".repeat(40), state: "queued", queuedAt, enqueuedAt: queuedAt, ...set })
       .returning();
     return j!;
   };
