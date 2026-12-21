@@ -22,6 +22,7 @@ import { DEPLOY_WAIT_KEY } from "../src/services/deploy-wait-hold.js";
 import { UPDATE_HOLD_FLOOR_KEY } from "../src/services/update-waits.js";
 import { QUEUE_READINGS_KEY } from "../src/services/queue-growth.js";
 import { checkQueue } from "../src/services/check-queue.js";
+import { BACKGROUND_LANE_AGE_KEY } from "../src/services/check-gate.js";
 import { CI_WAIT_OVER_MIN } from "../src/services/stuck-line-rules.js";
 import { DEC8_MERGE_LINE_ROWS } from "./fixtures/merge-line-8-dec.js";
 
@@ -1398,6 +1399,58 @@ describe("quick-check-overdue: a quick check waits past the line's promised ceil
     await ctx.job((await ctx.ticket("Old merge")).id, { queuedAt: new Date(clock.getTime() - 120 * MIN) });
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards("quick-check-overdue")).toHaveLength(0);
+  });
+
+  // BOS-4463: a tier-2 background-lane quick check intentionally yields to ordinary checks for background_lane_age_minutes
+  // (default 120), so its ceiling starts when that deferral window ends, not at its raw queue time.
+  it("does not fire on a background-lane quick check inside its 120-minute lane-age deferral, and fires once deferral plus 90 minutes has passed", async () => {
+    const bg = (await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: "Bg Dev", title: "Background Developer", role: "worker", agentKind: "claude" }).returning())[0]!;
+    const t = await ctx.ticket("Background quick change", { assigneeAgentId: bg.id });
+    const ordinary = await ctx.ticket("Newer ordinary quick change");
+    await ctx.job(t.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 150 * MIN), priority: 2 });
+    const ordJob = await ctx.job(ordinary.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 20 * MIN) });
+
+    // 150 minutes raw is past 90, but 120 minutes of it is lane-age deferral: 30 minutes of non-yielding wait. The newer
+    // ordinary check (20m) is the work it intentionally yields behind.
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("quick-check-overdue")).toHaveLength(0);
+
+    // 61 more minutes with the ordinary check gone: 211 raw - 120 deferral = 91 past the deferral, past the 90-minute ceiling.
+    await ctx.db.update(checkJobs).set({ state: "running", startedAt: clock }).where(eq(checkJobs.id, ordJob.id));
+    ctx.advance(61);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards("quick-check-overdue");
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain(`"Background quick change" has waited 91 minutes since its background-lane deferral ended, past the 90 minutes`);
+    expect((cards[0]!.context as { fault: { key: string } }).fault.key).toBe(`quick-check-overdue:${ctx.companyId}`);
+  });
+
+  it("respects a custom background lane age and does not hold a card open for a background-lane check still inside its deferral", async () => {
+    const bg = (await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: "Bg Dev", title: "Background Developer", role: "worker", agentKind: "claude" }).returning())[0]!;
+    const bgTicket = await ctx.ticket("Background quick change", { assigneeAgentId: bg.id });
+    const ordinary = await ctx.ticket("Ordinary quick change");
+    await ctx.job(bgTicket.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 150 * MIN), priority: 2 });
+    const ordJob = await ctx.job(ordinary.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 95 * MIN) });
+
+    // The ordinary check is overdue (95m); the 150m background check is not (150 - 120 = 30m).
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards("quick-check-overdue");
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain('"Ordinary quick change" has waited 95 minutes');
+
+    // Once the ordinary check starts, the background check still inside its deferral does not hold the card open.
+    await ctx.db.update(checkJobs).set({ state: "running", startedAt: clock }).where(eq(checkJobs.id, ordJob.id));
+    expect(await alertClearing(ctx.db, { isConnected: () => false, hasRoom: async () => true, now: () => clock }).check()).toBe(1);
+    expect((await ctx.faultCards("quick-check-overdue")).filter((c) => c.status === "open")).toHaveLength(0);
+
+    // With a shorter lane age (30m), the 150m background check has 120m past its deferral and is overdue.
+    await ctx.db.delete(checkJobs);
+    await ctx.db.insert(settings).values({ key: BACKGROUND_LANE_AGE_KEY, value: 30 }).onConflictDoUpdate({ target: settings.key, set: { value: 30 } });
+    await ctx.job(bgTicket.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 150 * MIN), priority: 2 });
+    await ctx.built.ledger.pass();
+    const again = (await ctx.faultCards("quick-check-overdue")).filter((c) => c.status === "open");
+    expect(again).toHaveLength(1);
+    expect(again[0]!.question).toContain(`"Background quick change" has waited 120 minutes since its background-lane deferral ended`);
   });
 });
 
