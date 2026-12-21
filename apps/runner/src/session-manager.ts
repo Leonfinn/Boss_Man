@@ -216,9 +216,27 @@ const agentProgram = (kind: string) => (kind === "claude" ? "Claude Code" : kind
 /** Update steps for a runner that lacks or has an old copy of a program. */
 const UPDATE_RUNNER = "Update the runner: Settings → Server and runner → Updates → Build and update runners.";
 
-/** The agent's program couldn't be started (missing, or not allowed to run): name it and say how to get it back. */
+/**
+ * The agent's program couldn't be started: name it. Only a missing program ("not found") or one not allowed to run is
+ * fixed by updating the runner; any other start failure (EAGAIN, EMFILE, ENOMEM on a busy runner) passes, so the run
+ * can just be tried again, and rebuilding the runners would interrupt other work for nothing.
+ */
 export const couldNotStartAgent = (kind: string, why: string) =>
-  withDetails(`The agent's program (${agentProgram(kind)}) couldn't be started on this runner, so the run didn't start. ${UPDATE_RUNNER}`, `${kind === "claude" ? "claude-code-acp" : kind}: ${why}.`);
+  withDetails(
+    `The agent's program (${agentProgram(kind)}) couldn't be started on this runner, so the run didn't start. ${
+      why === "not found" || why === "not allowed to run" ? UPDATE_RUNNER : "The runner may have been busy or short of memory just then: run it again."
+    }`,
+    `${kind === "claude" ? "claude-code-acp" : kind}: ${why}.`,
+  );
+
+/** An agent-settings fault whose message is already a plain sentence that says what to fix (opencodeEnv). */
+export class PlainSettingsError extends Error {}
+
+/** Why a run's launch settings couldn't be built, as the run's reason: a plain sentence first, any raw error after Details. */
+export function agentSettingsError(err: unknown): string {
+  if (err instanceof PlainSettingsError) return err.message;
+  return withDetails("This run didn't start because the agent's settings couldn't be read.", String((err as Error)?.message ?? err));
+}
 
 /**
  * A session's error as the run's reason. Only the bare connection loss is reworded: any other error (a provider's refusal,
@@ -343,7 +361,7 @@ export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny"
     existing = granted ? (JSON.parse(granted) as Record<string, unknown>) : {};
   } catch {
     // JSON.parse quotes the input in its message; this is a secret, so say only which one.
-    throw new Error("The OpenCode settings text isn't valid, so OpenCode couldn't start. Fix the OPENCODE_CONFIG_CONTENT entry in Settings → Secrets (it must be JSON) and run again.");
+    throw new PlainSettingsError("The OpenCode settings text isn't valid, so OpenCode couldn't start. Fix the OPENCODE_CONFIG_CONTENT entry in Settings → Secrets (it must be JSON) and run again.");
   }
   const permission = { ...(existing.permission as object | undefined), edit: verdict, bash: verdict, webfetch: verdict, external_directory: verdict };
   // OpenCode's own hosted "opencode" provider needs no key and would send work to opencode.ai, so it's off.
@@ -1407,8 +1425,9 @@ export class SessionManager {
       if (cmd.agentKind === "opencode" && secrets.SYNTHETIC_API_KEY) await refreshSyntheticModels();
       env = this.launchEnv(cmd, secrets);
     } catch (err) {
-      // The keys arrived; what failed is the agent's own settings (the OpenCode settings text), which says what to fix.
-      emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: String((err as Error)?.message ?? err) });
+      // The keys arrived; what failed is the agent's own settings: the OpenCode settings text says what to fix, and any
+      // other fault (a bad CODEX_CONFIG in the runner's environment) gets a plain sentence before its raw message.
+      emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: agentSettingsError(err) });
       return;
     }
 

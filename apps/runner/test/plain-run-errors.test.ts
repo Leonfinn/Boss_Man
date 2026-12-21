@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { PlainGitError } from "../src/git-config-guard.js";
-import { couldNotStartAgent, defaultBin, opencodeEnv, secretsLoadError, sessionError, SessionManager, skillsSetupError, withDetails, writeSkills } from "../src/session-manager.js";
+import { agentSettingsError, couldNotStartAgent, defaultBin, opencodeEnv, secretsLoadError, sessionError, SessionManager, skillsSetupError, withDetails, writeSkills } from "../src/session-manager.js";
 import { Workspaces } from "../src/workspace.js";
 
 /** Words the sweep found in owner-facing runner reasons; none may come before a plain sentence (criterion 2). */
@@ -20,6 +20,14 @@ const thrown = (fn: () => unknown) => {
     fn();
   } catch (err) {
     return (err as Error).message;
+  }
+  throw new Error("expected a throw");
+};
+const thrownError = (fn: () => unknown): unknown => {
+  try {
+    fn();
+  } catch (err) {
+    return err;
   }
   throw new Error("expected a throw");
 };
@@ -61,6 +69,14 @@ describe("R6: the agent's program couldn't start", () => {
 
   it("keeps the error code where the check retry looks for it (EAGAIN)", () => {
     expect(couldNotStartAgent("opencode", "spawn failed (EAGAIN)")).toMatch(/Details: opencode: spawn failed \(EAGAIN\)\.$/);
+  });
+
+  it("a passing start failure (EAGAIN on a busy runner) says run it again, not rebuild the runners", () => {
+    const text = couldNotStartAgent("opencode", "spawn failed (EAGAIN)");
+    expect(plainPart(text)).toBe("The agent's program (OpenCode) couldn't be started on this runner, so the run didn't start. The runner may have been busy or short of memory just then: run it again.");
+    expect(text).not.toContain("Build and update runners");
+    // Not allowed to run is fixed by an update, like not found.
+    expect(couldNotStartAgent("codex", "not allowed to run")).toContain("Build and update runners");
   });
 });
 
@@ -126,6 +142,13 @@ describe("R10: the OpenCode settings text", () => {
     expect(text).toBe("The OpenCode settings text isn't valid, so OpenCode couldn't start. Fix the OPENCODE_CONFIG_CONTENT entry in Settings → Secrets (it must be JSON) and run again.");
     expect(text).not.toBe("OPENCODE_CONFIG_CONTENT isn't valid JSON.");
     expect(text).not.toContain("sk-secret");
+    expect(agentSettingsError(thrownError(() => opencodeEnv("{", "ask")))).toBe(text);
+  });
+
+  it("any other launch-settings fault (a bad CODEX_CONFIG on the runner) gets a plain sentence before the raw error", () => {
+    const text = agentSettingsError(thrownError(() => JSON.parse("{")));
+    expect(plainPart(text)).toBe("This run didn't start because the agent's settings couldn't be read.");
+    expect(text).toMatch(/ Details: .*JSON/);
   });
 });
 
