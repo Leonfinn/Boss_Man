@@ -63,6 +63,8 @@ case "$*" in
   "ps -a --filter label=boss-man.launcher=1 --format "*) ;;
   "ps -aq --filter label=com.docker.compose.project") printf 'abc123def456\nabc123def457\n' ;;
   "ps --filter label=com.docker.compose.service=ntfy --format {{.Names}}") echo bm-ntfy-1 ;;
+  # BOS-4512: two running launchers: the staging stack's (labelled) built from one commit, this install's from another.
+  "ps --filter label=com.docker.compose.service=launcher --format "*) printf 'staging %s\n- %s\n' "$(printf 'a%.0s' {1..40})" "$(printf 'b%.0s' {1..40})" ;;
   "ps --filter label=com.docker.compose.service=server --format {{.ID}}") echo abc123def456 ;;
   "ps --filter label=com.docker.compose.service=server-"*) ;;
   "ps -a --filter label=com.docker.compose.service=tailscale --format {{.ID}} {{.State}}") echo 'fedcba987654 running' ;;
@@ -154,6 +156,12 @@ for part in '"container_status": {' '"restart_counts": {' '"addons": {' '"ntfy":
   [[ $a == "$b" ]] || fail "handed root's reads, the $part section differs: by hand '$a', handed '$b'"
 done
 grep -qF '"unhealthy": 1' "$K/handed.json" || fail "the fake docker's unhealthy database was not counted"
+# BOS-4512: the launcher image's source commit (its image label) is in the report, by hand and handed root's read; the staging
+# stack's launcher (carrying boss-man.stack) is never taken for this install's.
+LAUNCHER_B="$(printf 'b%.0s' {1..40})"
+has "$K/by-hand.json" "\"launcher\": {\"imageCommit\": \"$LAUNCHER_B\"}"
+has "$K/handed.json" "\"launcher\": {\"imageCommit\": \"$LAUNCHER_B\"}"
+! grep -qF -- "$(printf 'a%.0s' {1..40})" "$K/by-hand.json" || fail "the staging stack's launcher commit was reported as this install's"
 # 2c. BOS-2919: Docker's disk use from `docker system df`. The fake reports all four types with sizes and reclaimable; the
 # section names each with its size and reclaimable in bytes (40.5GB -> 40500000000, 12GB (29%) -> 12000000000). By hand
 # (docker itself) and handed root's read, the section is the same, so it is part of the parity above.

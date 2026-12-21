@@ -5,7 +5,7 @@ import { liveNotice, newerNotice } from "../src/services/closed-notice.js";
 // BOS-2783 / BOS-4512: what a by-hand update still needs outside the server, from the host's own evidence.
 const ALL: HandLeft = { deployer: true, launcher: true, runner: true };
 const NONE: HandLeft = { deployer: false, launcher: false, runner: false };
-const ev = (over: Partial<HandEvidence> = {}): HandEvidence => ({ deployer: "current", deployerCard: false, launcher: "current", runner: "not_needed", runnerCovered: false, ...over });
+const ev = (over: Partial<HandEvidence> = {}): HandEvidence => ({ deployer: "current", deployerCard: false, launcher: "current", runner: "not_needed", runnerCovered: false, runnerRebuilt: false, ...over });
 
 describe("handStepsLeft (BOS-2783, BOS-4512)", () => {
   it("keeps a step until its own evidence shows it done, whatever the live commit", () => {
@@ -26,6 +26,14 @@ describe("handStepsLeft (BOS-2783, BOS-4512)", () => {
     const e = ev({ deployer: "behind", deployerCard: true, launcher: "behind", runner: "needed", runnerCovered: true });
     expect(handStepsLeft(e, ALL)).toEqual(ALL);
     expect(handProgress(e, ALL)).toEqual({ deployer: "underway", launcher: "underway", runner: "underway" });
+  });
+
+  it("a launcher that can't say what it was built from is done once a runner update finished after the server reached the commit (it rebuilds the launcher too)", () => {
+    const only: HandLeft = { ...NONE, launcher: true };
+    expect(handStepsLeft(ev({ launcher: "unknown", runnerRebuilt: false }), only)).toEqual(only);
+    expect(handStepsLeft(ev({ launcher: "unknown", runnerRebuilt: true }), only)).toEqual(NONE);
+    // A launcher that says it is older is not closed by that: it reported, and it is behind.
+    expect(handStepsLeft(ev({ launcher: "behind", runnerRebuilt: true }), only)).toEqual(only);
   });
 
   it("no runner or no launcher on this install: nothing to rebuild", () => {

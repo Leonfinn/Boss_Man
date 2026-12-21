@@ -1171,29 +1171,6 @@ describe("the runner launcher (R55)", () => {
     expect(launcher(config(), fakeDocker().docker).netguard()).toEqual({ mode: "auto", allow: [] });
   });
 
-  // BOS-4512: the commit the image was built from, so a by-hand update's launcher step closes on the host's own evidence.
-  it("answers GET /version with the commit the image was built from, or null when the build recorded none", async () => {
-    const sha = "ab".repeat(20);
-    const serve = async (imageCommit?: string) => {
-      const server = launcherServer(launcher({ ...config(), ...(imageCommit !== undefined ? { imageCommit } : {}) }, fakeDocker().docker), Buffer.from(KEY), () => undefined);
-      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-      close = () => new Promise((r) => server.close(() => r()));
-      return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    };
-    let base = await serve(sha.toUpperCase());
-    const auth = { headers: { authorization: `Bearer ${KEY}` } };
-    expect(await (await fetch(`${base}/version`, auth)).json()).toEqual({ commit: sha });
-    expect((await fetch(`${base}/version`, {})).status).toBe(401);
-    expect((await fetch(`${base}/version`, { method: "POST", ...auth })).status).toBe(405);
-    await close?.();
-    // An image built without a commit (the build arg is empty) or with something that is not a sha says nothing.
-    base = await serve("");
-    expect(await (await fetch(`${base}/version`, auth)).json()).toEqual({ commit: null });
-    await close?.();
-    base = await serve("dev");
-    expect(await (await fetch(`${base}/version`, auth)).json()).toEqual({ commit: null });
-  });
-
   it("reports on GET /busy that a runner is being made, so the updater can wait (BOS-1227)", async () => {
     const fake = fakeDocker();
     let release!: () => void;

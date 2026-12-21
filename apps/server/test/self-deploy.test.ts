@@ -28,7 +28,7 @@ const C = "c".repeat(40);
 // What the host reports about itself (BOS-269): a deliberately non-default install, blue/green with green live.
 const LAYOUT = { srcDir: "/srv/bm/src", deployerDir: "/srv/bm/deployer", bluegreen: true, liveColour: "green" };
 
-async function setup(opts: { deployer?: boolean; launcherCommit?: () => Promise<string | null | undefined> } = {}) {
+async function setup(opts: { deployer?: boolean; launcher?: boolean } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "bm-deployer-"));
   await mkdir(path.join(dir, "inbox"));
   await mkdir(path.join(dir, "outbox"));
@@ -39,7 +39,7 @@ async function setup(opts: { deployer?: boolean; launcherCommit?: () => Promise<
   const made: string[] = [];
   const logQuery = { logQuery: (sql: string) => made.push(sql) };
   const { db, close } = await openPglite(undefined, logQuery);
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, deployerDir: opts.deployer === false ? undefined : dir, ...(opts.launcherCommit ? { launcherCommit: opts.launcherCommit } : {}) });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, deployerDir: opts.deployer === false ? undefined : dir, ...(opts.launcher ? { launcher: { url: "http://launcher.test:3105", keyFile: "/nonexistent/launcher-key" } } : {}) });
   const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   await req("POST", "/api/companies", { name: "App Co" });
@@ -3023,9 +3023,11 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
   const HAND = { infraPaths: ["docker-compose.yml", "scripts/host-deployer.sh"], paths: ["docker-compose.yml", "scripts/host-deployer.sh", "apps/runner/x.ts"], runnerChanged: true, ...LAYOUT };
   // The host's own report of its deployer script; the offer file is rewritten too, so the poller runs its pass (BOS-414).
   const deployer = async (c: Awaited<ReturnType<typeof setup>>, scriptSha: string, over: Record<string, unknown> = {}) => {
-    await writeFile(path.join(c.dir, "outbox", "host.json"), JSON.stringify({ version: 1, name: "nas01", writtenAt: "2026-10-20T12:00:00Z", ownership: [], paths: PATHS, deployer: { scriptSha, repoSha: NEW } }));
+    await writeFile(path.join(c.dir, "outbox", "host.json"), JSON.stringify({ version: 1, name: "nas01", writtenAt: "2026-10-20T12:00:00Z", ownership: [], paths: PATHS, deployer: { scriptSha, repoSha: NEW }, launcher: { imageCommit: launcherReport.commit } }));
     await c.available(over);
   };
+  // BOS-4512: the launcher image's source commit as the host reports it ("" = no launcher running, or an image without the label).
+  const launcherReport = { commit: "" };
   // BOS-4512: the card the owner follows stays open; there is no second "hand-left" card any more.
   const separateCard = async (c: Awaited<ReturnType<typeof setup>>) => (await c.todos()).filter((d) => d.dedupeKey === "self-deploy:hand-left");
   /** The by-hand to-dos still open whose server part is live: the owner's own card, rewritten in place. */
@@ -3079,11 +3081,12 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
   // launcher and the runners. The server came up and a newer card was raised two minutes later; the owner's card was gone.
   describe("the launcher step (BOS-4512)", () => {
     const LAUNCHER_HAND = { infraPaths: ["docker-compose.yml", "apps/launcher/src/main.ts"], paths: ["docker-compose.yml", "apps/launcher/src/main.ts"], runnerChanged: false, ...LAYOUT };
-    /** The launcher's own answer to GET /version, as app.ts wires it: a sha, null (can't say) or undefined (no launcher). */
-    const launcherSays = { value: undefined as string | null | undefined };
-    const launcherCard = async () => {
-      launcherSays.value = undefined;
-      const c = (ctx = await setup({ launcherCommit: async () => launcherSays.value }));
+    // This install runs a launcher (BOSSMAN_LAUNCHER=1); what it was built from comes from the host's report (launcherReport).
+    const launcherCard = async (withLauncher = true) => {
+      launcherReport.commit = "";
+      const c = (ctx = await setup({ launcher: withLauncher }));
+      const [co] = await c.db.select().from(companies).limit(1);
+      await c.db.insert(runners).values({ companyId: co!.id, tokenHash: "x", imageCommit: A });
       await deployer(c, NEW, LAUNCHER_HAND);
       await c.selfDeploy.sync();
       const [card] = await c.open();
@@ -3092,13 +3095,13 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       expect((card!.context as { handSteps: string[] }).handSteps.join("\n")).toContain(`BOSSMAN_COMMIT=${B} docker compose build launcher`);
       await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Approve" });
       const [todo] = (await c.todos()).filter((d) => (d.context as { target?: string }).target === "server");
-      return { c, todo: todo! };
+      return { c, co: co!, todo: todo! };
     };
 
     it("stays open after the server is live and a newer card is raised, until the launcher reports it was built from the commit", async () => {
       const { c, todo } = await launcherCard();
       // The server runs B and main moved on to C at once (the owner's 12:42 → 12:44 case). The launcher still runs its old build.
-      launcherSays.value = null;
+      launcherReport.commit = "";
       await deployer(c, NEW, { ...LAUNCHER_HAND, deployed: B, tip: C, commits: [{ sha: C, subject: "Add a button" }], paths: ["apps/server/src/x.ts"], infraPaths: [], runnerChanged: false });
       await c.selfDeploy.sync();
       const open = await byId(c, todo.id);
@@ -3112,30 +3115,82 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       const [newer] = (await c.open()).filter((d) => (d.context as { target: string }).target === "server");
       expect(newer!.question).toContain('The launcher still needs rebuilding, which this deploy doesn\'t do: see the card "Finish the by-hand update".');
       // The launcher answers an older commit: still open. Then the commit it was built from: closes, naming what the host confirmed.
-      launcherSays.value = A;
-      await c.available({ ...LAUNCHER_HAND, deployed: B, tip: C });
+      launcherReport.commit = A;
+      await deployer(c, NEW, { ...LAUNCHER_HAND, deployed: B, tip: C });
       await c.selfDeploy.sync();
       expect((await byId(c, todo.id)).status).toBe("open");
-      launcherSays.value = B;
-      await c.available({ ...LAUNCHER_HAND, deployed: B, tip: C });
+      launcherReport.commit = B;
+      await deployer(c, NEW, { ...LAUNCHER_HAND, deployed: B, tip: C });
       await c.selfDeploy.sync();
       const done = await byId(c, todo.id);
       expect(done.status).toBe("answered");
       expect(done.answer).toContain("Nothing else is left to do: the launcher is built from this update.");
     });
 
-    it("a launcher that can't say which commit it was built from keeps the step for the owner; one that is not there needs none", async () => {
-      const { c, todo } = await launcherCard();
-      launcherSays.value = null;
-      await c.available({ ...LAUNCHER_HAND, deployed: B, tip: B });
+    it("a launcher that reports no commit keeps the step for the owner, until a runner update finished after the server reached the commit (it rebuilds the launcher too)", async () => {
+      const { c, co, todo } = await launcherCard();
+      await deployer(c, NEW, { ...LAUNCHER_HAND, deployed: B, tip: B });
       await c.selfDeploy.sync();
-      expect((await byId(c, todo.id)).status).toBe("open");
-      expect((await byId(c, todo.id)).context).toMatchObject({ handLeft: { launcher: true }, handProgress: { launcher: "todo" } });
-      // This install has no launcher: nothing to rebuild, so the card closes.
-      launcherSays.value = undefined;
-      await c.available({ ...LAUNCHER_HAND, deployed: B, tip: B });
+      const waiting = await byId(c, todo.id);
+      expect(waiting.status).toBe("open");
+      expect(waiting.context).toMatchObject({ handLeft: { launcher: true }, handProgress: { launcher: "todo" } });
+      // The runners are rebuilt from B (Build and update runners ran after the server reached it): the launcher was rebuilt with them.
+      await c.db.update(runners).set({ imageCommit: B }).where(eq(runners.companyId, co.id));
+      await deployer(c, NEW, { ...LAUNCHER_HAND, deployed: B, tip: B });
+      await c.selfDeploy.sync();
+      const done = await byId(c, todo.id);
+      expect(done.status).toBe("answered");
+      expect(done.answer).toContain("the runner update rebuilt the launcher too");
+    });
+
+    it("an install with no launcher has no step to wait for", async () => {
+      const { c, todo } = await launcherCard(false);
+      await deployer(c, NEW, { ...LAUNCHER_HAND, deployed: B, tip: B });
       await c.selfDeploy.sync();
       expect((await byId(c, todo.id)).status).toBe("answered");
+    });
+
+    // The ticket's own case: a hand card with deployer, launcher and runner steps, the server reaches the commit, a newer one-click card is raised.
+    it("with the deployer, launcher and runner steps all unconfirmed, the same card lists exactly those after the server is live and after a newer card is raised", async () => {
+      launcherReport.commit = "";
+      const c = (ctx = await setup({ launcher: true }));
+      const [co] = await c.db.select().from(companies).limit(1);
+      await c.db.insert(runners).values({ companyId: co!.id, tokenHash: "x", imageCommit: A });
+      const ALL = { infraPaths: ["docker-compose.yml", "scripts/host-deployer.sh", "apps/launcher/src/main.ts"], paths: ["docker-compose.yml", "scripts/host-deployer.sh", "apps/launcher/src/main.ts", "apps/runner/x.ts"], runnerChanged: true, ...LAYOUT };
+      await deployer(c, NEW, ALL);
+      await c.selfDeploy.sync();
+      const [card] = await c.open();
+      await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Approve" });
+      const [todo] = (await c.todos()).filter((d) => (d.context as { target?: string }).target === "server");
+      const stepsOf = async () => ((await byId(c, todo!.id)).context as { steps: string[] }).steps.join("\n");
+      // The server runs B; the host still runs the old deployer script, the old launcher and the old runners.
+      await deployer(c, OLD, { ...ALL, deployed: B, tip: B });
+      await c.selfDeploy.sync();
+      expect((await byId(c, todo!.id)).status).toBe("open");
+      let steps = await stepsOf();
+      expect(steps).toContain("install-deployer.sh");
+      expect(steps).toContain("docker compose build launcher");
+      expect(steps).toContain("Build and update runners");
+      expect(steps).not.toContain("rebuild-live.sh");
+      // A newer one-click card is raised for C: the owner's card is still there, with the same three steps, and says so on the newer card.
+      await deployer(c, OLD, { deployed: B, tip: C, commits: [{ sha: C, subject: "Add a button" }], paths: ["apps/server/src/x.ts"], infraPaths: [], runnerChanged: false });
+      await c.selfDeploy.sync();
+      const same = await byId(c, todo!.id);
+      expect(same.status).toBe("open");
+      steps = await stepsOf();
+      expect(steps).toContain("install-deployer.sh");
+      expect(steps).toContain("docker compose build launcher");
+      expect(steps).toContain("Build and update runners");
+      const [newer] = (await c.open()).filter((d) => (d.context as { target: string }).target === "server");
+      expect(newer!.question).toContain("The launcher and the runners still need rebuilding");
+      // The host confirms the deployer copy: exactly the launcher and the runners are left on the same card.
+      await deployer(c, NEW, { deployed: B, tip: C, commits: [{ sha: C, subject: "Add a button" }], paths: ["apps/server/src/x.ts"], infraPaths: [], runnerChanged: false });
+      await c.selfDeploy.sync();
+      steps = await stepsOf();
+      expect(steps).not.toContain("install-deployer.sh");
+      expect(steps).toContain("docker compose build launcher");
+      expect(steps).toContain("Build and update runners");
+      expect((await byId(c, todo!.id)).question).toContain("Still to do: rebuild the launcher; and rebuild the runners");
     });
   });
 

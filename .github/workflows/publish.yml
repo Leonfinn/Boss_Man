@@ -197,7 +197,6 @@ jobs:
           args=()
           case "$NAME" in
             boss-man-server) args+=(--build-arg "BOSSMAN_COMMIT=$SHA") ;;
-            boss-man-launcher) args+=(--build-arg "BOSSMAN_IMAGE_COMMIT=$SHA") ;;
             boss-man-runner) args+=(--build-arg "BOSSMAN_IMAGE_VERSION=$TAG" --build-arg "BOSSMAN_IMAGE_COMMIT=$SHA") ;;
             boss-man-runner-addons) args+=(--build-arg "BOSSMAN_IMAGE_VERSION=$TAG" --build-arg "BOSSMAN_IMAGE_COMMIT=$SHA" --build-arg "RUNNER_ADDONS=agent-browser,webkit") ;;
           esac

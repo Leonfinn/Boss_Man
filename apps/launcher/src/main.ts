@@ -87,7 +87,6 @@ const cpuPlan = planReserve(parseReservedThreads(env.BOSSMAN_RESERVED_THREADS), 
 console.log(JSON.stringify({ at: new Date().toISOString(), msg: "cpu reserve", on: cpuPlan.on, reason: cpuPlan.reason }));
 const cfg: LauncherConfig = {
   cpuPlan,
-  ...(env.BOSSMAN_IMAGE_COMMIT ? { imageCommit: env.BOSSMAN_IMAGE_COMMIT } : {}),
   ...(cpuPlan.on ? { cpuset: formatCpuList(cpuPlan.runnerThreads) } : {}),
   dataRoot,
   stack: parseStack(env.BOSSMAN_STACK) ?? stackFromInstall(parseInstallLabel(env.BOSSMAN_INSTALL_LABEL)),

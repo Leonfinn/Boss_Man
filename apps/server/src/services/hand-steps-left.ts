@@ -22,6 +22,8 @@ export type HandEvidence = {
   runner: RunnerEvidence;
   /** A runner card is open, or a runner update is queued, waiting for the host or running: the rebuild is in hand (it rebuilds the launcher too, BOS-335). */
   runnerCovered: boolean;
+  /** The runner image was built from the very commit the server runs: a runner update ran after the server reached it, and update-runner.sh rebuilds the launcher too (BOS-335). */
+  runnerRebuilt: boolean;
 };
 
 /** The steps a by-hand update asked for outside the server, or the ones the host has not confirmed yet. */
@@ -50,7 +52,9 @@ const ORDER: Array<keyof HandLeft> = ["deployer", "launcher", "runner"];
 export function handProgress(e: HandEvidence, needs: HandLeft): HandProgress {
   const out: HandProgress = {};
   if (needs.deployer) out.deployer = e.deployer === "current" ? "done" : e.deployerCard ? "underway" : "todo";
-  if (needs.launcher) out.launcher = e.launcher === null || e.launcher === "current" ? "done" : e.runnerCovered ? "underway" : "todo";
+  // The launcher is done when its image comes from this update, when this install has none, or (for a launcher that can't say, built
+  // before it carried the label) when a runner update finished after the server reached the commit: that rebuilds the launcher too.
+  if (needs.launcher) out.launcher = e.launcher === null || e.launcher === "current" || (e.launcher === "unknown" && e.runnerRebuilt) ? "done" : e.runnerCovered ? "underway" : "todo";
   if (needs.runner) out.runner = e.runner === null || e.runner === "not_needed" ? "done" : e.runnerCovered ? "underway" : "todo";
   return out;
 }
@@ -76,6 +80,7 @@ export function confirmedWords(e: HandEvidence, needs: HandLeft): string[] {
   const out: string[] = [];
   if (needs.deployer && e.deployer === "current") out.push("the host runs the current deployer script");
   if (needs.launcher && (e.launcher === "current" || e.launcher === null)) out.push(e.launcher === null ? "this install has no launcher to rebuild" : "the launcher is built from this update");
+  else if (needs.launcher && e.launcher === "unknown" && e.runnerRebuilt) out.push("the runner update rebuilt the launcher too");
   if (needs.runner && (e.runner === "not_needed" || e.runner === null)) out.push(e.runner === null ? "this install has no runner to rebuild" : "the runners are built from the version the server runs");
   return out;
 }

@@ -74,8 +74,6 @@ export type LauncherConfig = {
   cpuset?: string;
   /** What the CPU reserve decided, for the status call (cpu-layout.ts planReserve). */
   cpuPlan?: import("./cpu-layout.js").CpuPlan;
-  /** BOS-4512: the commit this launcher image was built from (BOSSMAN_IMAGE_COMMIT, a 40-character sha), so the server can tell a by-hand update's launcher step is done. Unset = the build didn't say. */
-  imageCommit?: string;
   /** BOSSMAN_NETGUARD: "auto" (default) guards every runner, and lets a host that can't run the guard go without; "enforce" refuses runners there; "off" never guards. */
   guardMode?: GuardMode;
   /** BOSSMAN_NETGUARD_ALLOW: extra host:port entries every runner may reach on the private networks. */

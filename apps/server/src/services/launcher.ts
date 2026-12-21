@@ -426,21 +426,6 @@ export function launcherService(
   return {
     enabled: !!opts,
 
-    /**
-     * BOS-4512: the commit the running launcher image was built from. `undefined`: this install has no launcher (nothing to
-     * rebuild). `null`: it has one but can't say (not running, an image from before the stamp, or built without a commit):
-     * a by-hand update's launcher step then stays open for the owner.
-     */
-    async imageCommit(): Promise<string | null | undefined> {
-      if (!opts) return undefined;
-      try {
-        const v = await call<{ commit?: string | null }>("GET", "/version");
-        return typeof v?.commit === "string" && /^[0-9a-f]{40}$/i.test(v.commit) ? v.commit.toLowerCase() : null;
-      } catch {
-        return null;
-      }
-    },
-
     /** Whether runners keep a core back for the server, database and proxy, and which threads. Null when the launcher is off or can't be reached. */
     async cpuReserve(): Promise<unknown> {
       if (!opts) return null;

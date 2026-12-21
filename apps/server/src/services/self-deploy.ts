@@ -2006,7 +2006,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const st = await status();
     const runnerCovered =
       (await openFor("runner")).length > 0 || (await pendingRunnerRequest()) || (st?.result === "running" && st.target === "runner") || !!(await getSetting<RunnerDue>(RUNNER_DUE))?.pressed;
-    return { deployer, deployerCard: !!card, launcher, runner, runnerCovered };
+    return { deployer, deployerCard: !!card, launcher, runner, runnerCovered, runnerRebuilt: !!need?.image && need.image === live };
   }
 
   /** What a by-hand card asked for outside the server: a deployer copy, a launcher rebuild, a runner rebuild. */

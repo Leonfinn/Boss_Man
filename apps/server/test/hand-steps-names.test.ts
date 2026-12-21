@@ -3,7 +3,7 @@ import { confirmedWords, DEPLOYER_LEFT, LAUNCHER_LEFT, leftNames, RUNNER_LEFT, t
 
 // BOS-2783 / BOS-4512: the owner's words on a by-hand update card — which steps are still to do, and what the
 // host confirmed when nothing is left.
-const ev = (over: Partial<HandEvidence> = {}): HandEvidence => ({ deployer: "current", deployerCard: false, launcher: "current", runner: "not_needed", runnerCovered: false, ...over });
+const ev = (over: Partial<HandEvidence> = {}): HandEvidence => ({ deployer: "current", deployerCard: false, launcher: "current", runner: "not_needed", runnerCovered: false, runnerRebuilt: false, ...over });
 const left = (over: Partial<HandLeft>): HandLeft => ({ deployer: false, launcher: false, runner: false, ...over });
 const ALL = left({ deployer: true, launcher: true, runner: true });
 
@@ -35,6 +35,11 @@ describe("confirmedWords", () => {
 
   it("confirms the launcher when it was built from the update, the runners when built from the server's version", () => {
     expect(confirmedWords(ev(), left({ launcher: true, runner: true }))).toEqual(["the launcher is built from this update", "the runners are built from the version the server runs"]);
+  });
+
+  it("names the runner update as what rebuilt a launcher that could not say", () => {
+    expect(confirmedWords(ev({ launcher: "unknown", runnerRebuilt: true }), left({ launcher: true }))).toEqual(["the runner update rebuilt the launcher too"]);
+    expect(confirmedWords(ev({ launcher: "unknown", runnerRebuilt: false }), left({ launcher: true }))).toEqual([]);
   });
 
   it("says nothing about a step the card never asked for", () => {

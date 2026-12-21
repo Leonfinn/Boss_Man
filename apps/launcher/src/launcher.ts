@@ -350,8 +350,6 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     /** What the CPU reserve decided at start (cpu-layout.ts): on or off, which threads, and why. */
     /** BOS-1227: true while a runner is being made, restarted or guarded. The updater defers recreating the launcher while this is true. */
     busy: () => ({ busy: inFlight > 0, jobs: inFlight }),
-    /** BOS-4512: the commit this launcher was built from, or null when the build didn't record one (an older or hand-built image). */
-    version: () => ({ commit: cfg.imageCommit && /^[0-9a-f]{40}$/i.test(cfg.imageCommit) ? cfg.imageCommit.toLowerCase() : null }),
     cpu: () => cfg.cpuPlan ?? { on: false, reserved: [] as number[], runnerThreads: [] as number[], hostThreads: 0, reason: "Not worked out." },
     /** The guard mode and the BOSSMAN_NETGUARD_ALLOW entries this launcher started with (host:port only), so the owner can see them (BOS-770). */
     netguard: () => ({ mode, allow: [...(cfg.guardAllow ?? [])] }),
@@ -723,10 +721,6 @@ export function launcherServer(api: Api, key: Buffer, log: Log = (e) => console.
       if (url.pathname === "/cpu") {
         if (req.method !== "GET") throw new LauncherError(405, "Only GET here.");
         return send(200, api.cpu());
-      }
-      if (url.pathname === "/version") {
-        if (req.method !== "GET") throw new LauncherError(405, "Only GET here.");
-        return send(200, api.version());
       }
       if (url.pathname === "/busy") {
         if (req.method !== "GET") throw new LauncherError(405, "Only GET here.");
