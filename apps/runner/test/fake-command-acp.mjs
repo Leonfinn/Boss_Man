@@ -23,7 +23,7 @@ function runCommand() {
   const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(here, "command-probe.mjs"))} ${JSON.stringify(process.env.SPEC)}`;
   writeFileSync(process.env.SPEC, JSON.stringify({ ...spec, adapterPid: process.pid }));
   let r;
-  if (process.env.FAKE_KIND === "opencode") r = spawnSync(process.env.SHELL, ["-c", command], { env: process.env });
+  if (process.env.FAKE_KIND === "opencode") r = spawnSync(process.env.SHELL ?? "/bin/sh", ["-c", command], { env: process.env });
   else if (process.env.FAKE_KIND === "codex") {
     const exclude = JSON.parse(process.env.CODEX_CONFIG ?? "{}").shell_environment_policy?.exclude ?? [];
     r = spawnSync("/bin/sh", ["-c", command], { env: without(process.env, exclude) });
