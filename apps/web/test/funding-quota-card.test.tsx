@@ -51,8 +51,10 @@ describe("quota card wording", () => {
   it("labels the Fable limit and shows the raw key only in the hold switches", async () => {
     stubApi({ runsOutAt: soon, beforeReset: true });
     render(<FundingCards />);
-    expect(await screen.findByText("Fable (this week)")).toBeTruthy();
-    expect(screen.getByText(/Fable can use up to 50% of your weekly limit/)).toBeTruthy();
+    // BOS-4144: the limit row names it, and the hold switches (inside the closed fold) name it again.
+    expect((await screen.findAllByText(/Fable \(this week\)/)).length).toBeGreaterThan(0);
+    // BOS-4144: the limit note is shortened and joined to the reset line (design BOS-4131 4.2).
+    expect(screen.getByText(/Up to 50% of the weekly limit · resets /)).toBeTruthy();
     // The owner sees the adapter's own name in the switches, so it is never a guess (BOS-227).
     expect(screen.getByText("(seven_day_overage_included)")).toBeTruthy();
     const day = new Date(soon).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
@@ -72,7 +74,7 @@ describe("quota card wording", () => {
   it("shows no run-out line at all for a past time when below the hold level", async () => {
     stubApi({ runsOutAt: new Date(Date.now() - 6 * 3_600_000).toISOString(), beforeReset: true });
     render(<FundingCards />);
-    expect(await screen.findByText("Fable (this week)")).toBeTruthy();
+    expect((await screen.findAllByText(/Fable \(this week\)/)).length).toBeGreaterThan(0);
     expect(screen.queryByText(/Runs out about|Held since/)).toBeNull();
   });
 
@@ -86,13 +88,16 @@ describe("quota card wording", () => {
   it("says it won't run out when the projection is after the reset", async () => {
     stubApi({ runsOutAt: later, beforeReset: false });
     render(<FundingCards />);
-    expect(await screen.findByText(/Won't run out before it resets/)).toBeTruthy();
+    // BOS-4144: the calm forecast is joined to the reset line as "won't run out before then" (design BOS-4131 4.2).
+    expect(await screen.findByText(/won't run out before then/)).toBeTruthy();
     expect(screen.queryByText(/Runs out/)).toBeNull();
   });
 
   // BOS-1012: the rate beside the date is the one the date was worked out from, one decimal under 10%.
+  // BOS-4144: the rate is shown on the amber forecast's own line (a calm forecast joins the reset line without a rate),
+  // so this uses a forecast that runs out before the reset.
   it("shows the rate the date was made from, with a decimal so 0.3% doesn't read as 0%", async () => {
-    stubApi({ perHour: 0.0031, runsOutPerHour: 0.0045, runsOutAt: later, beforeReset: false });
+    stubApi({ perHour: 0.0031, runsOutPerHour: 0.0045, runsOutAt: soon, beforeReset: true });
     render(<FundingCards />);
     expect(await screen.findByText(/about 0\.4% an hour/)).toBeTruthy();
     expect(screen.queryByText(/about 0\.3% an hour/)).toBeNull();
@@ -121,7 +126,7 @@ describe("quota card wording", () => {
     const reset = new Date(Date.now() - 3_600_000).toISOString();
     stubApi({ perHour: null }, false, { resetsAt: reset, observedAt: new Date(Date.now() - 3 * 86_400_000).toISOString() });
     render(<FundingCards />);
-    expect(await screen.findByText("Fable (this week)")).toBeTruthy();
+    expect((await screen.findAllByText(/Fable \(this week\)/)).length).toBeGreaterThan(0);
     expect(screen.getAllByText("0%").length).toBeGreaterThan(0);
     expect(screen.queryByText("33%")).toBeNull();
     expect(screen.getByText(/No reading since its reset; updates on the next run/)).toBeTruthy();

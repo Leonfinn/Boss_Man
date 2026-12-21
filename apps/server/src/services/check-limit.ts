@@ -320,7 +320,20 @@ type Deps = {
   cooldownMs?: number;
   /** Passes in a row a runner must be off its share before a drain, while the machine isn't over-promised (default SETTLE_PASSES). */
   settlePasses?: number;
+  /** BOS-4484: true while an on-demand staging deploy is actively running, so transient staging containers don't churn runners or raise a false memory alert. */
+  stagingRunning?: () => Promise<boolean>;
 };
+
+/** BOS-4484: max age of a staging-status.json "running" entry that defers runner drains/alerts (past STAGING_TIMEOUT_SECONDS = 1800s). */
+export const STAGING_TRANSIENT_CAP_MS = 35 * 60_000;
+/** BOS-4484: true while an on-demand staging deploy is actively running and fresh; fails open (false) if stale, far-future or unreadable. */
+export function isTransientStagingRun(st: { result?: string; started?: string; at?: string } | null | undefined, nowMs = Date.now()): boolean {
+  if (st?.result !== "running") return false;
+  const started = Date.parse(st.started || st.at || "");
+  if (!Number.isFinite(started)) return false;
+  const age = nowMs - started;
+  return age >= -60_000 && age < STAGING_TRANSIENT_CAP_MS;
+}
 
 /** BOS-4032 (infra review): the reconciler runs once a minute, so 3 passes is about 3 minutes of the same drift. */
 export const SETTLE_PASSES = 3;
@@ -349,6 +362,12 @@ export function checkLimitReconciler(deps: Deps) {
         await deps.launch.setChecks(setting, agents, companies);
         lc = (await deps.launch.checks()) ?? lc;
         did = "pushed";
+      }
+      // BOS-4484: during an active on-demand staging deploy, skip budget alerts and drains so a 2-4 minute smoke run
+      // doesn't bounce production's runner down from 2 check slots to 1 and back; resets offPasses so normal settling resumes once staging stops.
+      if (await deps.stagingRunning?.()) {
+        offPasses = 0;
+        return "waiting";
       }
       await deps.onBudget?.(lc.budget);
       // Each runner against its own planned size when the launcher gives one (BOS-4032), else against the one plan.

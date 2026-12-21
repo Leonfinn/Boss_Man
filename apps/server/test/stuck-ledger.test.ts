@@ -311,6 +311,37 @@ describe("update-wait-overdue (the adapter)", () => {
     await ctx.built.alerts.sweep();
     expect((await ctx.db.select().from(decisions).where(eq(decisions.id, cards[0]!.id)))[0]!.status).toBe("withdrawn");
   });
+
+  // BOS-4476: a held wrap-up tied to an update must not raise the false update-wait-overdue fault 60 minutes after the
+  // owner pressed while the update chain (here the server's trial and the runner update queued behind it) is still going.
+  it("a wrap-up tied to a live trial with a runner update queued raises no fault at 60 minutes after the owner's press", async () => {
+    const press = clock; // 14:00 UTC
+    const trialEnd = new Date(press.getTime() + 71 * 60_000).toISOString(); // live 14:56, trial to 15:11
+    await ctx.db.insert(settings).values({ key: "deploy_wait", value: { phase: "window", approvedAt: press.toISOString(), windowUntil: trialEnd } });
+    await ctx.db.insert(settings).values({
+      key: "maintenance",
+      value: {
+        kind: "wrapup",
+        since: press.toISOString(),
+        wrapSince: press.toISOString(),
+        forUpdate: "runner",
+        handedOverAt: new Date(press.getTime() + 56 * 60_000).toISOString(),
+        auto: { queuedAt: press.toISOString(), startsAt: trialEnd, tellAt: new Date(Date.parse(trialEnd) - 10 * 60_000).toISOString() },
+        tie: {
+          server: { decisionId: null, approvedAt: press.toISOString(), stage: "live-trial", trialEndsAt: trialEnd, joinedAt: press.toISOString(), joinedLive: false, liveAt: new Date(press.getTime() + 56 * 60_000).toISOString() },
+          runner: { queuedAt: press.toISOString(), stage: "queued", startsAt: trialEnd, why: null, joinedAt: press.toISOString() },
+        },
+      },
+    });
+    ctx.advance(65);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    // The next occurrence's shape: the runner drain has taken the wrap-up over (wrapSince kept 18:12, drain from 19:17).
+    await ctx.db.delete(settings).where(eq(settings.key, "deploy_wait"));
+    await ctx.db.update(settings).set({ value: { kind: "update", since: new Date(clock.getTime() - 5 * 60_000).toISOString(), deadline: new Date(clock.getTime() + 25 * 60_000).toISOString(), wrapSince: press.toISOString(), forUpdate: "runner" } }).where(eq(settings.key, "maintenance"));
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+  });
 });
 
 describe("tallies and server_status (criterion 5)", () => {

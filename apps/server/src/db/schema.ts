@@ -157,6 +157,15 @@ export const companies = pgTable("companies", {
    * on the dashboard (review asked for a way to finish or dismiss it).
    */
   importChecklistDismissedAt: timestamp("import_checklist_dismissed_at", { withTimezone: true }),
+  /**
+   * BOS-3730: the used-up hold of the company's default Claude login, for its Claude agents with no "Paid from" account.
+   * The same four fields and meaning as funding_sources' (BOS-3701, services/account-used-up.ts): such runs record no
+   * funding source, so the hold lives on the company whose login they use.
+   */
+  usedUpUntil: timestamp("used_up_until", { withTimezone: true }),
+  usedUpSince: timestamp("used_up_since", { withTimezone: true }),
+  usedUpResetKnown: boolean("used_up_reset_known").notNull().default(false),
+  usedUpWindow: text("used_up_window"),
   createdAt: createdAt(),
 });
 
