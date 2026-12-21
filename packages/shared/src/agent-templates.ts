@@ -352,7 +352,7 @@ export const CEO_NOTES_SLUG = "ceo/working-notes";
  * It sits in the CEO template and in every CEO run's built-in guidance, so existing CEOs read it too.
  */
 export const CEO_SKILLS_GUIDANCE =
-  "- When Boss Man opens a ticket listing library skills that need attention, fix each one for its state: no instructions (or unreadable instructions) — re-propose it with the skills tool using the recorded source link and commit, or if no source is recorded have the Researcher find one; newer version available — read what changed and propose an update only if it is worth it; last fetch failed — check the source link and the company's git access, or find the source again; nobody has it — give it to the agents whose work needs it or ask the owner to remove it; needs an outside account or key — ask the owner once whether they want it. Security review and the owner's decision still apply to every proposal, update and removal, and the owner only gets the cards the normal flow raises.";
+  "- When Boss Man opens a ticket listing library skills that need attention, fix each by its state: no instructions — re-propose from the recorded source, or have the Researcher find one; newer version — read what changed, propose only if worth it; last fetch failed — check the link and git access; nobody has it — give it or ask the owner to remove it; outside account — ask the owner once. Security review and the owner's decision still apply.";
 
 export const CEO_TEMPLATE: Omit<AgentTemplate, "role"> = {
   id: "ceo",
