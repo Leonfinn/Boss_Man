@@ -14,7 +14,8 @@ import type { Db } from "../db/client.js";
 import { companies, decisions, deploys, runs, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { RECHECK_AUTHOR_MS, RECHECK_CEO_MS } from "./card-validity.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE } from "./git-transport-fault.js";
-import { overlapHoldBlockers } from "./overlap-hold.js";
+import { isHeldBeforeReview, overlapLinkBlockers } from "./overlap-hold.js";
+import { ticketBlockerFinished } from "./ticket-links.js";
 
 type DecisionRow = typeof decisions.$inferSelect;
 
@@ -49,18 +50,73 @@ export async function decisionTicketIds(db: Db, d: Pick<DecisionRow, "id" | "con
   }
 }
 
+export type DependentsOpts = {
+  /** BOS-4177: do not traverse same-files overlap links (hold-before-review or urgent yieldTo); those only order merges. */
+  skipOverlapLinks?: boolean;
+  /** What just happened on the root ticket: "merged" keeps root until="merged" links; "done" skips already-merged until="merged" links; "other" skips any already-resolved link. */
+  rootEvent?: "merged" | "done" | "other";
+};
+
 /** Every ticket that (transitively) waits on this one, nearest first. */
-export async function dependentsOf(db: Db, ticketId: string): Promise<string[]> {
+export async function dependentsOf(db: Db, ticketId: string, opts: DependentsOpts = {}): Promise<string[]> {
   // not state: built per call and thrown away.
   const seen = new Set<string>();
+  // not state: per-call cache of each dependent's overlap-link blockers.
+  const overlapCache = new Map<string, Set<string>>();
+  const isOverlapEdge = async (blockedId: string, blockerId: string) => {
+    let set = overlapCache.get(blockedId);
+    if (!set) {
+      set = await overlapLinkBlockers(db, blockedId);
+      overlapCache.set(blockedId, set);
+    }
+    return set.has(blockerId);
+  };
+  const rootEvent = opts.rootEvent ?? "other";
   let frontier = [ticketId];
   for (let depth = 0; frontier.length && depth < 10; depth++) {
-    const rows = await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(inArray(ticketDependencies.blockerTicketId, frontier));
-    const next = rows.map((r) => r.id).filter((id) => !seen.has(id));
-    for (const id of next) seen.add(id);
+    const blockerRows = await db
+      .select({ id: tickets.id, systemState: tickets.systemState, mergeCommit: tickets.mergeCommit })
+      .from(tickets)
+      .where(inArray(tickets.id, frontier));
+    // not state: per-iteration lookup of the frontier blockers' state and merge commit.
+    const blockerById = new Map(blockerRows.map((b) => [b.id, b]));
+    const rows = await db
+      .select({
+        blockedId: ticketDependencies.blockedTicketId,
+        blockerId: ticketDependencies.blockerTicketId,
+        until: ticketDependencies.until,
+      })
+      .from(ticketDependencies)
+      .where(inArray(ticketDependencies.blockerTicketId, frontier));
+    const next: string[] = [];
+    for (const r of rows) {
+      if (!r.blockerId || seen.has(r.blockedId)) continue;
+      const blocker = blockerById.get(r.blockerId);
+      if (!blocker) continue;
+      // BOS-4177: never traverse an already-resolved dependency edge. At depth 0, a merge event still walks its
+      // own until="merged" links (that is what just resolved), and a done event skips until="merged" links whose
+      // blocker already merged earlier (they were resolved at merge, not by closing an after-merge watch).
+      if (depth === 0) {
+        if (rootEvent === "done" && r.until === "merged" && blocker.mergeCommit) continue;
+        if (rootEvent === "other" && ticketBlockerFinished({ ticketState: blocker.systemState, mergeCommit: blocker.mergeCommit, until: r.until })) continue;
+      } else if (ticketBlockerFinished({ ticketState: blocker.systemState, mergeCommit: blocker.mergeCommit, until: r.until })) {
+        continue;
+      }
+      if (opts.skipOverlapLinks && (await isOverlapEdge(r.blockedId, r.blockerId))) continue;
+      seen.add(r.blockedId);
+      next.push(r.blockedId);
+    }
     frontier = next;
   }
   return [...seen];
+}
+
+/** BOS-3752 / BOS-4177: non-root tickets currently parked in Blocked behind an active same-files overlap hold. */
+async function currentlyHeldBeforeReview(db: Db, ids: string[]): Promise<Set<string>> {
+  // not state: a local filled and returned within this call.
+  const out = new Set<string>();
+  for (const id of ids) if (await isHeldBeforeReview(db, id)) out.add(id);
+  return out;
 }
 
 /**
@@ -68,22 +124,11 @@ export async function dependentsOf(db: Db, ticketId: string): Promise<string[]> 
  * waits on them, are marked "after this was written, <reason>". A note already marked is left alone. Nobody is woken and no
  * card is touched (BOS-3682): the next run on the ticket reads the mark, and cards keep their own route and deadline.
  */
-/** BOS-3752: the tickets among `ids` that an overlap hold (overlap-hold.ts) made wait on one of `blockers`. Read from the hold's own rows. */
-async function overlapHeldBehind(db: Db, ids: string[], blockers: string[]): Promise<Set<string>> {
-  // not state: a local filled and returned within this call.
-  const out = new Set<string>();
-  for (const id of ids) {
-    const held = await overlapHoldBlockers(db, id);
-    if (blockers.some((b) => held.has(b))) out.add(id);
-  }
-  return out;
-}
-
-export async function ownerActed(db: Db, input: { companyId: string; ticketIds: string[]; reason: string; now?: Date; /** BOS-3752: leave out a ticket held before review behind one of these tickets (the merge of a blocker is the hold's own business). */ skipOverlapHeld?: boolean }): Promise<{ flaggedTickets: string[] }> {
+export async function ownerActed(db: Db, input: { companyId: string; ticketIds: string[]; reason: string; now?: Date; /** BOS-3752: kept for callers; BOS-4177 skips overlap links and held-before-review dependents on every ownerActed call. */ skipOverlapHeld?: boolean; /** BOS-4177: what happened on the root tickets, so resolved until="merged" links don't mark dependents on later events. */ rootEvent?: "merged" | "done" | "other" }): Promise<{ flaggedTickets: string[] }> {
   const now = input.now ?? new Date();
   const roots = [...new Set(input.ticketIds.filter((id): id is string => !!id))];
   if (!roots.length) return { flaggedTickets: [] };
-  const dependents = (await Promise.all(roots.map((id) => dependentsOf(db, id)))).flat();
+  const dependents = (await Promise.all(roots.map((id) => dependentsOf(db, id, { skipOverlapLinks: true, rootEvent: input.rootEvent ?? "other" })))).flat();
   const scope = [...new Set([...roots, ...dependents])];
 
   // A finished ticket's own note no longer matters; the ones that wait on it do.
@@ -92,10 +137,10 @@ export async function ownerActed(db: Db, input: { companyId: string; ticketIds: 
     .from(tickets)
     // BOS-1860: the merge gate's own "retrying after a push/fetch failure" flag gives way to a real event like this one.
     .where(and(eq(tickets.companyId, input.companyId), inArray(tickets.id, scope), or(isNull(tickets.stateNoteStaleAt), inArray(tickets.stateNoteStaleReason, [GIT_RETRY_NOTE, GIT_RETRY_CARD_NOTE])), sql`${tickets.stateNote} is not null`, ne(tickets.systemState, "done")));
-  // BOS-3752: a ticket held before review behind this ticket's merge (overlap-hold.ts) is not asked to re-check its note: the hold
-  // posts its own "Still held" / "No longer held" line and the lift returns it to review or sends one "unblocked" wake. Without
-  // this, BOS-3583 and BOS-3600 were woken once per blocker that merged, and each run could only say "still held".
-  const heldBehind = input.skipOverlapHeld ? await overlapHeldBehind(db, notedRows.map((n) => n.id).filter((id) => !roots.includes(id)), roots) : new Set<string>();
+  // BOS-3752 / BOS-4177: a ticket currently held before review (overlap-hold.ts) is not asked to re-check its note
+  // because of an upstream ticket's action: its hold posts its own "Still held" / "No longer held" line and the lift
+  // returns it to review or sends one "unblocked" wake. Direct actions on the held ticket itself (in `roots`) still apply.
+  const heldBehind = await currentlyHeldBeforeReview(db, notedRows.map((n) => n.id).filter((id) => !roots.includes(id)));
   const noted = notedRows.filter((n) => !heldBehind.has(n.id));
   const flaggedTickets = noted.map((n) => n.id);
   if (flaggedTickets.length) await db.update(tickets).set({ stateNoteStaleAt: now, stateNoteStaleReason: input.reason }).where(inArray(tickets.id, flaggedTickets));
