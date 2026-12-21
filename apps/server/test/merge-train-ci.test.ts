@@ -93,6 +93,8 @@ type RunState = "running" | "passed" | "failed";
  */
 function fakeGitHub(git: ReturnType<typeof fakeGit>) {
   const pushed = new Map<string, { who: string; id: number }>();
+  /** The bossman-ci branches that exist on the fake host: name -> the commit it holds. */
+  const branches = new Map<string, string>();
   const reads = new Map<string, number>();
   const state = {
     ci: (_has: string[], _who: string, _nth: number): RunState => "passed",
@@ -103,6 +105,8 @@ function fakeGitHub(git: ReturnType<typeof fakeGit>) {
     cancels: [] as string[],
     /** BOS-4388: how many times the throttled bossman-ci delete pass (BOS-4242) listed the repo's bossman-ci branches. */
     ciBranchLists: 0,
+    /** BOS-4388: the bossman-ci branches the delete pass removed, in order. */
+    deletedBranches: [] as string[],
     /** Every read result, in order: who pushed the commit and what it showed. */
     seen: [] as Array<{ who: string; state: RunState }>,
   };
@@ -121,7 +125,15 @@ function fakeGitHub(git: ReturnType<typeof fakeGit>) {
     const url = String(input);
     if (/\/git\/matching-refs\/heads\/bossman-ci/.test(url)) {
       state.ciBranchLists++;
-      return json(200, []);
+      return json(200, [...branches.entries()].map(([branch, sha]) => ({ ref: `refs/heads/${branch}`, object: { sha } })));
+    }
+    // BOS-4388: the throttled delete pass removes a pushed branch: DELETE /git/refs/heads/bossman-ci/<ticket id>.
+    const del = /\/git\/refs\/heads\/(bossman-ci\/[^/?]+)$/.exec(url);
+    if (del && init?.method === "DELETE") {
+      const branch = decodeURIComponent(del[1]!);
+      branches.delete(branch);
+      state.deletedBranches.push(branch);
+      return json(204);
     }
     const cancel = /\/actions\/runs\/(\d+)\/cancel$/.exec(url);
     if (cancel) {
@@ -155,10 +167,11 @@ function fakeGitHub(git: ReturnType<typeof fakeGit>) {
     if (/\/actions\/runs\?branch=/.test(url)) return json(200, { total_count: 0, workflow_runs: [] });
     return json(404, { message: `no fake for ${url}` });
   }) as typeof globalThis.fetch;
-  const publish = (sha: string, who: string) => {
+  const publish = (sha: string, who: string, branch?: string) => {
     if (!pushed.has(sha)) pushed.set(sha, { who, id: nextId++ });
+    if (branch) branches.set(branch, sha);
   };
-  return { fetch, state, publish, pushed };
+  return { fetch, state, publish, pushed, branches };
 }
 
 /**
@@ -211,7 +224,7 @@ async function setup(opts: { slots?: number; train?: boolean; holdJobs?: (who: s
           const { error } = faults.splice(f, 1)[0]!;
           queueMicrotask(() => b.runners.resolveReply({ requestId, ok: false, error }));
         } else if (x.phase === "publish") {
-          gh.publish(x.commit!, who);
+          gh.publish(x.commit!, who, `bossman-ci/${x.ticketId}`);
           reply({ status: "published", branch: `bossman-ci/${x.ticketId}`, commit: x.commit, hasWorkflows: true });
         } else if (x.phase === "unpublish") reply({ status: "unpublished", branch: `bossman-ci/${x.ticketId}` });
         else reply(x.phase === "prepare" ? git.prepare(who, x.base) : git.finish(who, x.commit!, x.tree!, x.expectBase));
@@ -1120,7 +1133,7 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
   // BOS-4243 (round 2, adversarial and infra reviews): the same rule for the project's own "GitHub CI" setting. The company
   // switch stays ON throughout, so only the project's setting can end these waits; a wait that began under "Every merge" must
   // stop at once, not run to its 90-minute limit and raise a give-up card.
-  it("a merge-queue head waiting on GitHub CI lands at once when its project's GitHub CI setting is changed to Off, with zero GitHub writes", async () => {
+  it("a merge-queue head waiting on GitHub CI lands at once when its project's GitHub CI setting is changed to Off, with no GitHub run write and its pushed branch deleted once", async () => {
     const c = await setup({ slots: 2 });
     c.gh.state.ci = () => "running";
     const a = await c.ticket("A");
@@ -1137,6 +1150,8 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     expect(c.gh.state.cancels).toEqual([]);
     // BOS-4388: A's bossman-ci branch was pushed before the setting changed, so landing asks for the delete pass (BOS-4242), whatever the setting says now.
     expect(await c.waitFor(() => c.gh.state.ciBranchLists === 1)).toBe(true);
+    expect(await c.waitFor(() => c.gh.state.deletedBranches.length === 1)).toBe(true);
+    expect(c.gh.state.deletedBranches).toEqual([`bossman-ci/${a}`]);
     expect(await c.events(a, "ci_wait_ended")).toEqual([expect.objectContaining({ outcome: "stopped" })]);
     const said = await c.summaries(a);
     expect(said.some((s) => /this project's GitHub CI setting was changed away from "Every merge"/.test(s))).toBe(true);
@@ -1168,6 +1183,8 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     expect(c.gh.state.cancels).toEqual([]);
     // BOS-4388: A pushed a branch (before the change) and asks for the delete pass; B never pushed one and asks for nothing more.
     expect(await c.waitFor(() => c.gh.state.ciBranchLists === 1)).toBe(true);
+    expect(await c.waitFor(() => c.gh.state.deletedBranches.length === 1)).toBe(true);
+    expect(c.gh.state.deletedBranches).toEqual([`bossman-ci/${a}`]);
   }, 60_000);
 
   it("in single-merge (alongsideCi) mode, changing the project's setting stops only the GitHub CI wait while Boss Man's own check lands", async () => {
@@ -1188,6 +1205,8 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     expect(c.gh.state.cancels).toEqual([]);
     // BOS-4388: the branch pushed before the change is asked for in the delete pass at landing; the company switch is still on.
     expect(await c.waitFor(() => c.gh.state.ciBranchLists === 1)).toBe(true);
+    expect(await c.waitFor(() => c.gh.state.deletedBranches.length === 1)).toBe(true);
+    expect(c.gh.state.deletedBranches).toEqual([`bossman-ci/${a}`]);
     expect(await c.events(a, "ci_wait_ended")).toEqual([expect.objectContaining({ outcome: "stopped" })]);
   }, 60_000);
 
@@ -1217,8 +1236,60 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     expect((await c.summaries(a)).some((s) => /changed to "Before a release only" while this merge was waiting/.test(s))).toBe(true);
     expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A"]);
     expect(c.gh.state.cancels).toEqual([]);
-    // The branch pushed under "Every merge" is asked for in the delete pass at landing, once.
+    // The branch pushed under "Every merge" is asked for in the delete pass at landing, once, and is deleted.
     expect(await c.waitFor(() => c.gh.state.ciBranchLists === 1)).toBe(true);
+    expect(await c.waitFor(() => c.gh.state.deletedBranches.length === 1)).toBe(true);
+    expect(c.gh.state.deletedBranches).toEqual([`bossman-ci/${a}`]);
+  }, 60_000);
+
+  // BOS-4388 (round 1 reviews): the usual case is a quick check that has already PASSED while the merge waits on GitHub (11 min
+  // against 25 to 40). The setting changes then; the full check still runs on the same merge before it lands.
+  it.each([
+    { name: "the merge queue", train: true },
+    { name: "single-merge mode", train: false },
+  ])("$name: changing the project to Before a release only after the quick check passed, while waiting on GitHub, runs the full check before landing", async ({ train }) => {
+    const c = await setup({ train });
+    c.gh.state.ci = () => "running";
+    expect((await c.req("PATCH", `/api/projects/${c.projectId}`, { deepVerifyCommand: "pnpm test:full" })).statusCode).toBe(200);
+    const a = await c.ticket("A");
+    await c.approve(a);
+    const jobs = async () => (await c.db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, a), eq(checkJobs.kind, "merge"))).orderBy(asc(checkJobs.queuedAt)));
+    // The quick check passed and the merge is still waiting on GitHub's run: nothing has landed.
+    expect(await c.waitFor(async () => (await c.events(a, "check_ended")).some((e) => e.passed === true) && (await c.events(a, "ci_wait_started")).length === 1)).toBe(true);
+    expect(c.git.pushes).toEqual([]);
+    expect((await jobs()).map((j) => [j.command, j.state])).toEqual([["pnpm test", "passed"]]);
+
+    expect((await c.req("PATCH", `/api/projects/${c.projectId}`, { githubCi: "before_release" })).statusCode).toBe(200);
+
+    expect(await c.outcome(a)).toBe("merged");
+    // The full check ran after the wait stopped, and the merge landed only after it passed.
+    expect((await jobs()).map((j) => [j.command, j.state])).toEqual([["pnpm test", "passed"], ["pnpm test:full", "passed"]]);
+    const rows = await c.db.select().from(checkResults).where(eq(checkResults.ticketId, a));
+    expect(rows.filter((r) => r.kind === "deep_verify" && r.passed).length).toBeGreaterThan(0);
+    expect((await c.summaries(a)).some((s) => /changed to "Before a release only" while this merge was waiting/.test(s))).toBe(true);
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A"]);
+    expect(c.gh.state.cancels).toEqual([]);
+    expect(await c.waitFor(() => c.gh.state.deletedBranches.length === 1)).toBe(true);
+    expect(c.gh.state.deletedBranches).toEqual([`bossman-ci/${a}`]);
+  }, 60_000);
+
+  // BOS-4388 (infra review): a merge that began with no check at all (the project names no check command) and waits on GitHub
+  // must not land on nothing when the project then changes to "Before a release only" with a full check set.
+  it("a merge that began with no check and waited on GitHub runs the full check when the project changes to Before a release only", async () => {
+    const c = await setup({ train: false });
+    c.gh.state.ci = () => "running";
+    expect((await c.req("PATCH", `/api/projects/${c.projectId}`, { verifyCommand: null, deepVerifyCommand: "pnpm test:full" })).statusCode).toBe(200);
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await c.events(a, "ci_wait_started")).length === 1)).toBe(true);
+    const jobs = async () => (await c.db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, a), eq(checkJobs.kind, "merge"))).orderBy(asc(checkJobs.queuedAt))).map((j) => [j.command, j.state]);
+    expect(await jobs()).toEqual([]);
+
+    expect((await c.req("PATCH", `/api/projects/${c.projectId}`, { githubCi: "before_release" })).statusCode).toBe(200);
+
+    expect(await c.outcome(a)).toBe("merged");
+    expect(await jobs()).toEqual([["pnpm test:full", "passed"]]);
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A"]);
   }, 60_000);
 
   // BOS-3955 (restart rule): a server restart partway through a merge-queue / GitHub CI wait after wait_for_ci is unticked
