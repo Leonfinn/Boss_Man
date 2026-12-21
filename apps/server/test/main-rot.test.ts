@@ -5,6 +5,7 @@
 // that file is main's fault: not sent back, and checked again at its old place once main is green (C). Real database throughout.
 import { afterAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
+import type { MainLogResult, RunnerCommand } from "@boss-man/shared";
 import { openPglite } from "../src/db/client.js";
 import { activity, checkJobs, companies, projects, tickets } from "../src/db/schema.js";
 import { checkHoldService } from "../src/services/check-hold.js";
@@ -12,7 +13,7 @@ import { checkQueue } from "../src/services/check-queue.js";
 import { failureRecorded, logFailureKey, noteCheckFailure } from "../src/services/check-failure-key.js";
 import { CANT_RERUN_EXIT } from "../src/services/ci-flake.js";
 import { failingTestFiles, isMainRerun, MAIN_RED_KIND, MAIN_RERUN_RESULT_KIND, mainRerunFiles } from "../src/services/main-rerun.js";
-import { mainFaultFor, redCovers } from "../src/services/main-rot.js";
+import { mainFaultFor, mainGainedFilesSince, redCovers } from "../src/services/main-rot.js";
 
 const shared = openPglite();
 afterAll(async () => (await shared).close());
@@ -75,6 +76,39 @@ describe("the failing test files a check log names (repo paths)", () => {
     // No package named: the path is kept as printed (it still matches by suffix).
     expect(failingTestFiles(pnpm)).toEqual(["test/a.test.ts"]);
     expect(failingTestFiles("FAIL  typecheck (exit 2)\nsrc/a.ts(3,1): error TS2304")).toEqual([]);
+  });
+});
+
+describe("BOS-4520: main's new commits since a merge check started", () => {
+  it("reads the files main gained after the check started, ignores older commits, and says unknown when it cannot tell", async () => {
+    const since = new Date("2026-12-21T17:58:00.000Z");
+    const old = "1".repeat(40);
+    const fresh = "2".repeat(40);
+    const commits: MainLogResult["commits"] = [
+      { sha: fresh, at: "2026-12-21T18:10:00.000Z", subject: "new", message: "new", files: [TEST] },
+      { sha: old, at: "2026-12-21T17:00:00.000Z", subject: "old", message: "old" },
+    ];
+    const asks: Array<string[] | undefined> = [];
+    const runs = (features: string[], reply?: () => Promise<MainLogResult>) => ({
+      can: (_id: string, f: string) => features.includes(f),
+      request: async <T,>(_id: string, build: (id: string) => RunnerCommand): Promise<T> => {
+        const cmd = build("r1") as Extract<RunnerCommand, { type: "workspace.mainLog" }>;
+        asks.push(cmd.filesFor);
+        if (reply) return (await reply()) as T;
+        const want = new Set(cmd.filesFor ?? []);
+        return { commits: commits.map((c) => ({ ...c, ...(want.has(c.sha) ? { files: c.files ?? [] } : { files: undefined }) })) } as T;
+      },
+    });
+    expect(await mainGainedFilesSince(runs([]), "runner", "project", "main", since)).toBeNull();
+    expect(asks).toEqual([]);
+    expect(await mainGainedFilesSince(runs(["main-log"]), "runner", "project", "main", since)).toEqual([TEST]);
+    expect(asks).toEqual([undefined, [fresh]]);
+    // No commit newer than the check start: a known empty list.
+    expect(await mainGainedFilesSince(runs(["main-log"], async () => ({ commits: [commits[1]!] })), "runner", "project", "main", since)).toEqual([]);
+    // A failed read, or more than 20 new commits, is unknown rather than "main touched nothing".
+    expect(await mainGainedFilesSince(runs(["main-log"], async () => Promise.reject(new Error("gone"))), "runner", "project", "main", since)).toBeNull();
+    const many = Array.from({ length: 21 }, (_, i) => ({ sha: String(i).padStart(40, "a"), at: "2026-12-21T18:00:00.000Z", subject: "n", message: "n" }));
+    expect(await mainGainedFilesSince(runs(["main-log"], async () => ({ commits: many })), "runner", "project", "main", since)).toBeNull();
   });
 });
 

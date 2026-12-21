@@ -20,6 +20,8 @@ import { mainGen, setTrainSpare, trainFor, type MergeTrain, type RestackWhy, typ
 import { landingTurns } from "./landing-turn.js";
 import { ciRedFix, fixFirstReason } from "./fix-first.js";
 import { mainCiFailures } from "./main-ci.js";
+import { mainGainedFilesSince } from "./main-rot.js";
+import { failingTestFiles, mainTouchesTests } from "./main-rerun.js";
 import { mergeHolds } from "./review-holds.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
@@ -105,7 +107,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   phases.set(ticketId, "merging");
   type Stuck = { status: "job_stuck"; command: string; reason: string; output: string };
   type Prepared = Extract<MergeResult, { status: "prepared" }>;
-  type CheckFailed = Extract<MergeResult, { status: "check_failed" }>;
+  type CheckFailed = Extract<MergeResult, { status: "check_failed" }> & { startedAt?: Date | null };
   // "stopped": GitHub CI failed while the round's job ran (BOS-1070); CI's verdict is the attempt's answer.
   // "refreshed" (BOS-1820): with CI gating, the queued job took a new merge (`prep`) the old one's pass couldn't be carried onto.
   type RoundEnd = { status: "passed" } | { status: "stopped" } | { status: "branch_moved"; head: string; pinned: string } | { status: "restack"; why: RestackWhy } | Stuck | { status: "job_superseded" } | { status: "left_review" } | { status: "handed_over" } | CheckFailed | { status: "refreshed"; prep: Prepared };
@@ -469,7 +471,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         }
         if (cur.state === "failed") {
           const chars = await queue.logChars(cur.id).catch(() => null);
-          return { status: "check_failed", command, result: { ok: false, exitCode: cur.exitCode, timedOut: /timed out/i.test(cur.reason ?? ""), output: cur.logTail ?? "", ms: cur.startedAt && cur.endedAt ? cur.endedAt.getTime() - cur.startedAt.getTime() : 0, ...(chars ? { keptLog: { jobId: cur.id, chars, ticketId } } : {}) } };
+          return { status: "check_failed", command, result: { ok: false, exitCode: cur.exitCode, timedOut: /timed out/i.test(cur.reason ?? ""), output: cur.logTail ?? "", ms: cur.startedAt && cur.endedAt ? cur.endedAt.getTime() - cur.startedAt.getTime() : 0, ...(chars ? { keptLog: { jobId: cur.id, chars, ticketId } } : {}) }, startedAt: cur.startedAt ?? cur.queuedAt };
         }
       }
     }
@@ -1131,6 +1133,22 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             if (stop) return stop;
           }
           if (r.status === "check_failed") {
+            // Killed, timed out or unanswered keep today's handling; anything else may be a real test failure.
+            const infra = r.result.timedOut || (r.result as { noAnswer?: boolean }).noAnswer || checkNeverFinished(r.result) !== null;
+            // BOS-4520: a failure on a test that none of main's new commits since this check started touched cannot be fixed by
+            // re-running it on the newer main. Send it back at once instead of waiting on the members ahead or re-running it,
+            // so the tickets stacked behind restack and check again straight away. Stale members keep today's restack, and an
+            // unknown answer (no "main-log", a failed read, no failed test file named) keeps today's wait/re-run.
+            if (!infra && !train.stale(ticketId)) {
+              const kept = r.result.keptLog;
+              const whole = kept ? ((await queue.readLog(t.companyId, ticketId, kept.jobId).catch(() => null))?.log ?? null) : null;
+              const tests = failingTestFiles(whole ?? r.result.output, kept?.jobId);
+              if (tests.length) {
+                const startedAt = r.startedAt ?? null;
+                const mainFiles = startedAt ? await mainGainedFilesSince(deps.runners, runner.id, t.projectId, defaultBranch, startedAt) : null;
+                if (mainFiles !== null && !mainTouchesTests(mainFiles, tests)) return settle(r);
+              }
+            }
             train.failed(ticketId);
             let verdict = train.failure(ticketId);
             while (verdict === "wait") {
@@ -1149,7 +1167,6 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
               continue;
             }
             // The failure stands. Killed, timed out or unanswered keep today's handling; anything else runs once more.
-            const infra = r.result.timedOut || (r.result as { noAnswer?: boolean }).noAnswer || checkNeverFinished(r.result) !== null;
             {
               const stop = notMine() ? await goneOrCi() : null;
               if (stop) return stop;

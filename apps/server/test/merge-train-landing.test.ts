@@ -107,11 +107,19 @@ async function setup(opts: { train?: boolean; features?: string[]; slots?: numbe
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const git = fakeGit();
   const names = new Map<string, string>(); // ticket id -> A, B, C
+  /** BOS-4520: main's first-parent log the fake runner answers with, newest first. */
+  const mainLog = { commits: [] as Array<{ sha: string; at: string; subject?: string; message?: string; files?: string[] }>, asks: [] as Array<string[] | undefined> };
   built.runners.connect(reg.runnerId, (c: RunnerCommand) => {
     const reply = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: true, data }));
     if (c.type === "workspace.diff") reply(DIFF);
     if (c.type === "workspace.carried") reply({ carried: [] });
     if (c.type === "workspace.migrations") reply({ needed: false, reason: "Nothing taken." });
+    if (c.type === "workspace.mainLog") {
+      const cmd = c as Extract<RunnerCommand, { type: "workspace.mainLog" }>;
+      mainLog.asks.push(cmd.filesFor);
+      const want = new Set(cmd.filesFor ?? []);
+      reply({ commits: mainLog.commits.map((m) => ({ sha: m.sha, at: m.at, subject: m.subject ?? "main", message: m.message ?? "main", ...(want.has(m.sha) ? { files: m.files ?? [] } : {}) })) });
+    }
     // BOS-1515: the read-only trial merge on main (clash-check). `clashUnknown` plays a runner that can't tell (an error).
     if (c.type === "workspace.clash") {
       const who = names.get((c as unknown as { ticketId: string }).ticketId)!;
@@ -166,7 +174,7 @@ async function setup(opts: { train?: boolean; features?: string[]; slots?: numbe
   let stop = false;
   const runs = new Map<string, number>();
   /** `fails` may also return null: leave that job running for now (a slow check). */
-  const runJobs = (fails: (has: string[], who: string, run: number) => boolean | null) => {
+  const runJobs = (fails: (has: string[], who: string, run: number) => boolean | null, opts: { log?: (has: string[], who: string, run: number) => string } = {}) => {
     void (async () => {
       while (!stop) {
         // Running too: a dispatcher pump (after a cancel, BOS-1504) may have sent a job to the fake runner, which ignores it.
@@ -178,7 +186,7 @@ async function setup(opts: { train?: boolean; features?: string[]; slots?: numbe
           const bad = fails(has, who, run);
           if (bad === null) continue;
           runs.set(who, run);
-          await db.update(checkJobs).set({ state: bad ? "failed" : "passed", exitCode: bad ? 1 : 0, logTail: bad ? "1 test failed" : "ok", startedAt: new Date(), endedAt: new Date() }).where(and(eq(checkJobs.id, j.id), inArray(checkJobs.state, ["queued", "running"])));
+          await db.update(checkJobs).set({ state: bad ? "failed" : "passed", exitCode: bad ? 1 : 0, logTail: bad ? (opts.log?.(has, who, run) ?? "1 test failed") : "ok", startedAt: new Date(), endedAt: new Date() }).where(and(eq(checkJobs.id, j.id), inArray(checkJobs.state, ["queued", "running"])));
         }
         await new Promise((r) => setTimeout(r, 30));
       }
@@ -194,7 +202,7 @@ async function setup(opts: { train?: boolean; features?: string[]; slots?: numbe
   const eventAt = async (id: string, event: string) => (await db.select({ at: activity.at, detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, id), eq(activity.kind, "merge_line"))).orderBy(asc(activity.at))).find((r) => (r.detail as { event: string }).event === event)?.at;
   /** The real server_status service (the wiring in app.ts). */
   const status = async () => (await built.serverStatus.status(company.id)) as { mergeTrain: Array<Record<string, unknown>> | null };
-  return { db, git, ticket, approve, outcome, waitFor, runJobs, runs, names, events, eventAt, status, review: built.review, companyId: company.id, workerId: worker.id };
+  return { db, git, mainLog, ticket, approve, outcome, waitFor, runJobs, runs, names, events, eventAt, status, review: built.review, companyId: company.id, workerId: worker.id };
 }
 
 /** Approve in this order, each one once the one before has prepared, so the train's order is the approval order. */
@@ -595,6 +603,63 @@ describe("merge train landings (BOS-1366)", () => {
       expect(await c.events(a, "restacked")).toEqual([]);
     }
   });
+});
+
+// BOS-4520 (21 Dec 18:02): BOS-4209 failed its merge check on the site test while a ticket ahead was still checking; the three
+// tickets stacked behind it failed the same test, then ALL waited for its one re-run (queued 18:41 after the ticket ahead
+// merged) before they restarted at 18:44. A failing test that nothing main gained since the check started touches cannot be
+// fixed by re-running on the newer main: send the ticket back at the first failure, and the stack behind restacks at once.
+describe("merge train: a failed test main's new commits don't touch is sent back at once (BOS-4520)", () => {
+  const SITE_TEST = "apps/site/test/site.test.ts";
+  const SITE_LOG = [
+    "FAIL  whole-repo tests (apps/site, 4 files) (exit 1)",
+    "       FAIL  test/site.test.ts > carries no owner address",
+    "      AssertionError: expected '172.17.0.1' not to match /owner address/",
+    "check-quick: FAILED",
+  ].join("\n");
+  const features = ["carried-check", "check-jobs", "merge-base", "merge-pin", "main-log"];
+
+  it("replay of 21 Dec 18:02: B is sent back at once and the three checks stacked behind it restart without waiting for a re-run", async () => {
+    const c = await setup({ slots: 5, features });
+    c.mainLog.commits.push({ sha: "1".repeat(40), at: new Date(Date.now() - 3_600_000).toISOString(), files: [] });
+    const [a, b, x, y, z] = [await c.ticket("A"), await c.ticket("B"), await c.ticket("C"), await c.ticket("D"), await c.ticket("E")];
+    await approveInOrder(c, [a, b, x, y, z]);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 5)).toBe(true);
+    // A (the slot ahead) is still checking. B fails on the site test; C, D and E are still checking on B's tree.
+    const stop = c.runJobs((has, who) => {
+      if (who === "A") return null;
+      if (who === "B") return true;
+      return has.includes("B") ? null : false;
+    }, { log: (_has, who) => (who === "B" ? SITE_LOG : "1 test failed") });
+    expect(await c.outcome(b)).toBe("verify_failed");
+    // No automatic re-run: B is sent back on its first failure, before A has finished.
+    expect(c.runs.get("B")).toBe(1);
+    expect(await c.events(b, "rerun")).toEqual([]);
+    expect((await c.db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, b)))[0]!.state).toBe("in_progress");
+    // The three stacked behind B restack without it and queue fresh checks straight away.
+    for (const [id, who] of [[x, "C"], [y, "D"], [z, "E"]] as const) {
+      expect(await c.waitFor(async () => (await c.events(id, "restacked")).length > 0 && (await c.events(id, "check_queued")).length >= 2 && c.git.seen.filter((s) => s.phase === "prepare" && s.ticket === who).length >= 2)).toBe(true);
+    }
+    expect(c.mainLog.asks.length).toBeGreaterThanOrEqual(1);
+    stop();
+  }, 60_000);
+
+  it("a failure on a test main's new commits do touch still re-runs as today", async () => {
+    const c = await setup({ features });
+    const touched = "2".repeat(40);
+    c.mainLog.commits.push(
+      { sha: touched, at: new Date(Date.now() + 60_000).toISOString(), files: [SITE_TEST] },
+      { sha: "1".repeat(40), at: new Date(Date.now() - 3_600_000).toISOString(), files: [] },
+    );
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 1)).toBe(true);
+    const stop = c.runJobs((_has, who, run) => who === "A" && run === 1, { log: () => SITE_LOG });
+    expect(await c.outcome(a)).toBe("merged");
+    stop();
+    expect(c.runs.get("A")).toBe(2);
+    expect(await c.events(a, "rerun")).toEqual([expect.objectContaining({ passed: true })]);
+  }, 60_000);
 });
 
 // BOS-4336 (16 Dec 17:31 to 18:08): a retry_merge 11 to 16 s after a cancel_merge joined while the stopped landing still ran;
