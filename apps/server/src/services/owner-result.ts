@@ -27,6 +27,7 @@ import type { Db } from "../db/client.js";
 import { agents, companies, decisions, ownerChatMessages, tickets } from "../db/schema.js";
 import type { NotifyInput } from "./notifications.js";
 import { ATTACHMENT_LINK } from "./ticket-images.js";
+import { currentAgents } from "./agents.js";
 
 /** How long the raiser has to report back before the CEO is asked to (BOS-2555, the ticket's "e.g. 30 minutes"). */
 export const INFO_ASK_MINUTES = 30;
@@ -172,8 +173,7 @@ async function refOf(db: Db, companyId: string, ticketId: string | null): Promis
 }
 
 async function ceoOf(db: Db, companyId: string): Promise<{ id: string; name: string } | null> {
-  const team = await db.select({ id: agents.id, name: agents.name, role: agents.role, retiredAt: agents.retiredAt }).from(agents).where(eq(agents.companyId, companyId));
-  const ceo = team.find((a) => a.role === "ceo" && !a.retiredAt);
+  const ceo = (await currentAgents(db, companyId)).find((a) => a.role === "ceo");
   return ceo ? { id: ceo.id, name: ceo.name } : null;
 }
 

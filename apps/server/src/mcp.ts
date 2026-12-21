@@ -62,7 +62,7 @@ import { findSection, HISTORY_PAGE_MAX, missingPageNote, splitSections, WikiErro
 import { conversationLines } from "./services/ticket-chat.js";
 import type { skillsService } from "./services/skills.js";
 import { reviewTicketWriteRefusal, type skillProposalsService } from "./services/skill-proposals.js";
-import { AgentError, type agentsService } from "./services/agents.js";
+import { AgentError, currentAgents, type agentsService } from "./services/agents.js";
 import { restoreSignoffCard, signoffHistory, signoffLine, signoffState } from "./services/signoff.js";
 import type { paService } from "./services/pa.js";
 import { SCRUM_MASTER_DUTY, type watchdogService } from "./services/watchdog.js";
@@ -1916,8 +1916,8 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
       if (!p) return fail(ps.length ? `Name the project: one of ${ps.map((x) => x.name).join(", ")}.` : "The company has no projects yet; the owner creates them on the Board.");
       let assigneeAgentId: string | undefined;
       if (input.assignee) {
-        const [a] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, scope.companyId), sql`lower(${agents.name}) = lower(${input.assignee})`));
-        if (!a) return fail(`No agent called ${input.assignee}. Use board to see who there is.`);
+        const a = (await currentAgents(db, scope.companyId)).find((x) => x.name.toLowerCase() === input.assignee!.toLowerCase());
+        if (!a) return fail(`No active agent called ${input.assignee}. Use board to see who there is.`);
         assigneeAgentId = a.id;
       }
       for (const id of input.waitsOn ?? []) if (!(await ownTicket(id))) return fail(`No ticket ${id} in this company.`);

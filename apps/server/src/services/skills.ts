@@ -16,6 +16,7 @@ import { classifyGithubHttpResult, type GithubCallEvent } from "./github-calls.j
 import { githubRepoFromUrl, parseGithubRateLimitUntil, type GithubRateLimitGate } from "./github-rate-limit.js";
 import { BUILTIN_SKILLS, builtinSkill, skillAllowed, skillTemplates, type BuiltinSkill } from "./builtin-skills.js";
 import { readPurpose, togglesOf } from "./purpose.js";
+import { currentAgents, notRetired } from "./agents.js";
 
 // Per skill, and per agent: a run carries its agent's skills in one message to the runner.
 // Skills may ship many example assets (e.g. cathrynlavery/diagram-design has 200+), so the caps are generous.
@@ -290,7 +291,7 @@ async function giveBuiltinsToTemplates(db: Db, companyId: string, names: string[
     const [row] = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.name, name)));
     if (!row) continue;
     // The CEO is created with no template (its role is "ceo"), so the "ceo" template means the agent in that role.
-    const holders = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt), or(inArray(agents.template, templates), templates.includes("ceo") ? eq(agents.role, "ceo") : undefined)));
+    const holders = (await currentAgents(db, companyId)).filter((a) => templates.includes(a.template ?? "") || (templates.includes("ceo") && a.role === "ceo"));
     for (const a of holders) await db.insert(agentSkills).values({ agentId: a.id, skillId: row.id, assignedByAgentId: null }).onConflictDoNothing();
   }
 }
@@ -679,6 +680,7 @@ export function skillsService(
         .from(skills)
         .where(eq(skills.companyId, companyId))
         .orderBy(asc(skills.name));
+      const current = new Set((await currentAgents(db, companyId)).map((a) => a.id));
       const held = rows.length
         ? await db
             .select({ skillId: agentSkills.skillId, agentId: agents.id, agent: agents.name })
@@ -686,6 +688,7 @@ export function skillsService(
             .innerJoin(agents, eq(agents.id, agentSkills.agentId))
             .where(inArray(agentSkills.skillId, rows.map((r) => r.id)))
         : [];
+      const liveHeld = held.filter((h) => current.has(h.agentId));
       // A skill that came through a proposal was reviewed as the owner's rule requires, but only while
       // its bytes are still the exact bytes that review covered: an edit makes the reviewed mark stale.
       const installed = rows.length
@@ -697,7 +700,7 @@ export function skillsService(
       const reviewed = new Set(installed.filter((p) => p.skillId).map((p) => `${p.skillId}\0${p.bundleHash}`));
       return rows.map(({ files, ...r }) => {
         const instructions = skillInstructions(files);
-        return { ...r, fileCount: files.length, hasInstructions: !instructions.empty, instructionsPath: instructions.path, instructionsUnreadable: instructions.unreadable, hasScripts: scriptFilesOf(files).length > 0, addedByOwner: !reviewed.has(`${r.id}\0${hashFiles(files).bundleHash}`), agents: held.filter((h) => h.skillId === r.id).map((h) => ({ id: h.agentId, name: h.agent })) };
+        return { ...r, fileCount: files.length, hasInstructions: !instructions.empty, instructionsPath: instructions.path, instructionsUnreadable: instructions.unreadable, hasScripts: scriptFilesOf(files).length > 0, addedByOwner: !reviewed.has(`${r.id}\0${hashFiles(files).bundleHash}`), agents: liveHeld.filter((h) => h.skillId === r.id).map((h) => ({ id: h.agentId, name: h.agent })) };
       });
     },
 
@@ -738,7 +741,8 @@ export function skillsService(
     async get(companyId: string, id: string) {
       const [s] = await db.select().from(skills).where(and(eq(skills.id, id), eq(skills.companyId, companyId)));
       if (!s) throw new SkillError(404, "No such skill.");
-      const held = await db.select({ id: agents.id, name: agents.name }).from(agentSkills).innerJoin(agents, eq(agents.id, agentSkills.agentId)).where(eq(agentSkills.skillId, id));
+      const current = new Set((await currentAgents(db, companyId)).map((a) => a.id));
+      const held = (await db.select({ id: agents.id, name: agents.name }).from(agentSkills).innerJoin(agents, eq(agents.id, agentSkills.agentId)).where(eq(agentSkills.skillId, id))).filter((a) => current.has(a.id));
       return {
         ...s,
         agents: held,
@@ -816,10 +820,11 @@ export function skillsService(
       if (s.source === "builtin") throw new SkillError(400, "This skill is built in to Boss Man, so it has to stay in the library. To stop an agent using it, take it from that agent instead.");
       const gone = await db
         .delete(skills)
-        .where(and(eq(skills.id, id), eq(skills.companyId, companyId), sql`not exists (select 1 from ${agentSkills} join ${agents} on ${agents.id} = ${agentSkills.agentId} where ${agentSkills.skillId} = ${skills.id} and ${agents.retiredAt} is null)`))
+        .where(and(eq(skills.id, id), eq(skills.companyId, companyId), sql`not exists (select 1 from ${agentSkills} join ${agents} on ${agents.id} = ${agentSkills.agentId} where ${agentSkills.skillId} = ${skills.id} and ${notRetired()})`))
         .returning({ id: skills.id });
       if (!gone.length) {
-        const held = await db.select({ name: agents.name }).from(agentSkills).innerJoin(agents, eq(agents.id, agentSkills.agentId)).where(and(eq(agentSkills.skillId, id), isNull(agents.retiredAt))).orderBy(asc(agents.name));
+        const current = new Set((await currentAgents(db, companyId)).map((a) => a.id));
+        const held = (await db.select({ id: agents.id, name: agents.name }).from(agentSkills).innerJoin(agents, eq(agents.id, agentSkills.agentId)).where(eq(agentSkills.skillId, id)).orderBy(asc(agents.name))).filter((a) => current.has(a.id));
         // Deleted by someone else between the two reads: nothing is left to remove.
         if (!held.length) throw new SkillError(404, "No such skill.");
         const names = held.length > 3 ? `${held.slice(0, 3).map((a) => a.name).join(", ")} and ${held.length - 3} more` : held.map((a) => a.name).join(held.length === 2 ? " and " : ", ");

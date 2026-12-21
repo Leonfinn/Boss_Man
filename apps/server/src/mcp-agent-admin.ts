@@ -11,7 +11,7 @@ import { agents, tickets, type SkillFinding } from "./db/schema.js";
 import { policyRulesService, RuleError } from "./services/policy-rules.js";
 import { SKILL_SOURCE_LABEL, SkillError } from "./services/skills.js";
 import { numbered, PROPOSAL_FILE_PAGE } from "./services/skill-proposals.js";
-import { AgentError } from "./services/agents.js";
+import { AgentError, currentAgents } from "./services/agents.js";
 import { securityReviewers } from "./services/review-policy.js";
 import { CAP, cut, fail, text, type Scope } from "./mcp-common.js";
 import type { Services } from "./mcp.js";
@@ -81,7 +81,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
           }
           if (action === "propose") {
             const names = input.agents ?? [];
-            const team_ = names.length ? await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, scope.companyId), sql`lower(${agents.name}) in (${sql.join(names.map((n) => sql`${n.toLowerCase()}`), sql`, `)})`)) : [];
+            const team_ = names.length ? (await currentAgents(db, scope.companyId)).filter((a) => names.some((n) => a.name.toLowerCase() === n.toLowerCase())).map((a) => ({ id: a.id, name: a.name })) : [];
             const missing = names.filter((n) => !team_.some((t) => t.name.toLowerCase() === n.toLowerCase()));
             if (missing.length) return fail(`No agent called ${missing.join(", ")}. Use board to see who there is.`);
             const base = { companyId: scope.companyId, byAgentId: scope.agentId, runId: scope.runId, why: input.why ?? "", agentIds: team_.map((t) => t.id) };
@@ -124,7 +124,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
       if (!isCeo) return fail("Only your company's CEO can give or take skills.");
       if (!skill) return fail("Give the skill's name: pass it as `skill`.");
       if (!agent) return fail("Give the agent's name: pass it as `agent`.");
-      const [who] = await db.select({ id: agents.id, name: agents.name, agentKind: agents.agentKind }).from(agents).where(and(eq(agents.companyId, scope.companyId), sql`lower(${agents.name}) = lower(${agent})`));
+      const who = (await currentAgents(db, scope.companyId)).find((a) => a.name.toLowerCase() === agent.toLowerCase());
       if (!who) return fail(`No agent called ${agent}. Use board to see who there is.`);
       try {
         if (action === "give") await skills.give(scope.companyId, skill, who.id, scope.agentId);

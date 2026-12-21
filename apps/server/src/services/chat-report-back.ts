@@ -13,6 +13,7 @@ import { ASK_A_QUESTION, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, ownerChatMessages, runs, tickets, wikiPages } from "../db/schema.js";
 import { liveWikiPage } from "./wiki.js";
+import { currentAgents } from "./agents.js";
 
 const clock = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
 const REPORTS_MAX = 5;
@@ -49,9 +50,9 @@ export async function dueChatReport(db: Db, ticketId: string, now: Date = new Da
     const [by] = await db.select({ purpose: runs.purpose, agentId: runs.agentId }).from(runs).where(eq(runs.id, byRunId));
     if (by?.purpose === "chat" && by.agentId === t.agentId) return null;
   }
-  const team = await db.select({ id: agents.id, role: agents.role, retiredAt: agents.retiredAt }).from(agents).where(eq(agents.companyId, t.companyId));
+  const team = await currentAgents(db, t.companyId);
   const mine = team.find((a) => a.id === t.agentId);
-  const target = mine && !mine.retiredAt ? mine.id : team.find((a) => a.role === "ceo" && !a.retiredAt)?.id;
+  const target = mine?.id ?? team.find((a) => a.role === "ceo")?.id;
   if (!target) return null;
   await db.update(tickets).set({ reportInChatAgentId: target, chatReportDueAt: t.due ?? now }).where(eq(tickets.id, ticketId));
   return { agentId: target };

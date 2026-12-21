@@ -259,9 +259,9 @@ export function chatService(
 
   /** Who answers a message: the agent named, else the company's PA, else its CEO. A PA that is paused or retired is skipped, so the CEO answers (R87). */
   async function who(companyId: string, agentId?: string | null): Promise<Agent> {
-    const team = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    const team = await currentAgents(db, companyId);
     const ceo = team.find((a) => a.role === "ceo");
-    const pa = team.find((a) => a.duty === "assistant" && !a.paused && !a.retiredAt);
+    const pa = team.find((a) => a.duty === "assistant" && !a.paused);
     const named = agentId ? team.find((a) => a.id === agentId) : undefined;
     if (agentId && !named) throw new ChatError(404, "No such agent in this company.");
     const a = named ? (named.duty === "assistant" && !pa ? ceo : named) : (pa ?? ceo);
@@ -298,7 +298,7 @@ export function chatService(
 
     /** The owner's draft task or feature goes to the CEO, with how to question them about it before creating it. */
     async grill(companyId: string, draft: { kind: "task" | "feature"; title: string; description?: string | null; projectId?: string }) {
-      const ceo = (await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"))))[0];
+      const ceo = (await currentAgents(db, companyId)).find((a) => a.role === "ceo");
       if (!ceo) throw new ChatError(409, "This company has no CEO to answer.");
       const [project] = draft.projectId ? await db.select({ name: projects.name }).from(projects).where(and(eq(projects.id, draft.projectId), eq(projects.companyId, companyId))) : [];
       if (draft.projectId && !project) throw new ChatError(404, "No such project in this company.");

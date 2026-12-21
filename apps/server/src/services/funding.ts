@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gte, isNotNull, isNull, lt, lte, notInArray, sql, type SQL } from "drizzle-orm";
+import { and, count, desc, eq, gte, isNotNull, isNull, lt, lte, ne, notInArray, sql, type SQL } from "drizzle-orm";
 import {
   billingCycle,
   bossCallerLabel,
@@ -33,6 +33,7 @@ import { notRecorded, servedBy } from "./served-account.js";
 import { majorAt, opencodeTransitions, type OpencodeTransition } from "./opencode-version.js";
 import { endUsedUpOnReading } from "./account-used-up.js";
 import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runners, runs, secretGrants, settings, tickets } from "../db/schema.js";
+import { currentAgents, notRetired } from "./agents.js";
 
 type FundingRow = typeof fundingSources.$inferSelect;
 /** One row of provider_usage_readings. */
@@ -542,7 +543,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     // The stored time is the next regeneration for weekly credits (it names the week), the renewal otherwise.
     const period = providerQuotaPeriod(view.history[0]?.renewsAt ?? view.renewsAt, weekly);
     const percent = (view.used / view.limit) * 100;
-    const paid = await db.select({ name: agents.name, company: companies.name }).from(agents).innerJoin(companies, eq(companies.id, agents.companyId)).where(and(eq(agents.fundingSourceId, source.id), sql`${agents.retiredAt} is null`)).orderBy(agents.name);
+    const paid = await db.select({ name: agents.name, company: companies.name }).from(agents).innerJoin(companies, eq(companies.id, agents.companyId)).where(and(eq(agents.fundingSourceId, source.id), notRetired())).orderBy(agents.name);
     const when = (iso: string | null) =>
       iso
         ? `${formatDate("en-GB", new Date(iso), { weekday: "short", day: "numeric", month: "short", timeZone })} at ${formatDate("en-GB", new Date(iso), { hour: "2-digit", minute: "2-digit", timeZone })}`
@@ -1184,23 +1185,22 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      */
     async syntheticUsage(companyId: string) {
       const sources = await db.select().from(fundingSources).where(eq(fundingSources.provider, "synthetic")).orderBy(fundingSources.name);
+      const current = await currentAgents(db, companyId);
       const out = [];
       for (const source of sources) {
         const reading = await providerQuota(source);
-        const paid = await db
-          .select({ name: agents.name, company: companies.name, companyId: agents.companyId, model: agents.model })
+        const others = await db
+          .select({ id: agents.id })
           .from(agents)
-          .innerJoin(companies, eq(companies.id, agents.companyId))
-          .where(and(eq(agents.fundingSourceId, source.id), sql`${agents.retiredAt} is null`))
-          .orderBy(agents.name);
-        const mine = paid.filter((a) => a.companyId === companyId);
+          .where(and(eq(agents.fundingSourceId, source.id), ne(agents.companyId, companyId), notRetired()));
+        const mine = current.filter((a) => a.fundingSourceId === source.id);
         out.push({
           fundingSourceId: source.id,
           name: source.name,
           reading,
           agents: mine.map((a) => ({ name: a.name, model: a.model })),
           // Agents outside this company on the same plan: counted, never named.
-          otherCompaniesAgents: paid.length - mine.length,
+          otherCompaniesAgents: others.length,
         });
       }
       return out;
