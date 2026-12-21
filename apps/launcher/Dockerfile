@@ -21,6 +21,10 @@ FROM node:22-bookworm-slim
 WORKDIR /app
 COPY --from=build /app/apps/launcher/dist ./dist
 COPY apps/launcher/package.json ./
+# BOS-4512: the commit this image is built from, answered at GET /version, so a by-hand update's launcher step closes on the
+# host's own evidence. Build with BOSSMAN_COMMIT=$(git rev-parse HEAD) docker compose build launcher (compose passes it on); empty = not recorded.
+ARG BOSSMAN_IMAGE_COMMIT=
+ENV BOSSMAN_IMAGE_COMMIT=${BOSSMAN_IMAGE_COMMIT}
 # The notice every published image carries (BOS-973).
 COPY NOTICE /NOTICE
 # The key folder is a volume shared with the server; owned by uid 1000 so a new volume is too.

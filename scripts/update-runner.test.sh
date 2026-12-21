@@ -9,6 +9,8 @@ mkdir "$T/bin" "$T/repo" "$T/deployer" "$T/deployer/inbox"
 cat >"$T/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
 echo "docker $*" >>"$FAKE_LOG"
+# BOS-4512: the commit the launcher build is stamped with (what compose passes on as the image's build arg).
+[[ $* == "compose build launcher" ]] && echo "launcher build BOSSMAN_COMMIT=${BOSSMAN_COMMIT-unset}" >>"$FAKE_LOG"
 case "$*" in
   "run --rm"*) exit "${CANARY_RC:-0}" ;;
   "builder prune"*) echo "Total: 1GB"; exit "${PRUNE_RC:-0}" ;;
@@ -154,6 +156,8 @@ run
 logged "--build-arg BOSSMAN_IMAGE_COMMIT=$head " || fail "the build did not stamp the checkout's commit: $(grep 'docker build --pull' "$FAKE_LOG")"
 # ...and the stamp is the 40-character sha the runner and the server both require.
 [[ $head =~ ^[0-9a-f]{40}$ ]] || fail "the checkout commit is not a full sha: $head"
+# BOS-4512: the launcher is stamped with the same commit, so a by-hand update's launcher step closes on its own answer (GET /version).
+logged "launcher build BOSSMAN_COMMIT=$head" || fail "the launcher build was not stamped with the checkout's commit: $(grep 'launcher build' "$FAKE_LOG")"
 
 # BOS-1583: runner add-ons. Hand-set RUNNER_ADDONS in .env keeps working until the owner saves the tick boxes; the saved
 # file (inbox/runner-addons, written by the server) then wins; what was built is recorded in outbox/runner-addons.built.

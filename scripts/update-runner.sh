@@ -87,7 +87,8 @@ rebuild_launcher() {
   echo "Rebuilding the launcher, the part that starts the company runners..."
   local lp="${profiles:-runners}"
   case ",$lp," in *,launcher,*) ;; *) lp="$lp,launcher" ;; esac
-  COMPOSE_PROFILES="$lp" docker compose build launcher
+  # BOS-4512: stamped with the checkout's commit, so Boss Man can tell a by-hand update's launcher step is done (GET /version).
+  BOSSMAN_COMMIT="${commit:-}" COMPOSE_PROFILES="$lp" docker compose build launcher
   COMPOSE_PROFILES="$lp" docker compose up -d --no-deps launcher
 }
 

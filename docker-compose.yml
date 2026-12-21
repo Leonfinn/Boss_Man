@@ -262,6 +262,10 @@ services:
     build:
       context: .
       dockerfile: apps/launcher/Dockerfile
+      args:
+        # BOS-4512: the commit this image is built from (the same BOSSMAN_COMMIT the server's build takes); the launcher
+        # answers it at GET /version. Unset = not recorded.
+        BOSSMAN_IMAGE_COMMIT: ${BOSSMAN_COMMIT:-}
     image: boss-man-launcher:current
     restart: unless-stopped
     profiles: ["launcher"]
