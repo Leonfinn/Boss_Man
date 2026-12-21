@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
+import { ADDRESS_OPEN_ALLOWS, ADDRESS_SSH_ALLOWS, ADDRESS_WHILE_GUARD_OPEN } from "@boss-man/shared";
 import { NetguardExtrasPanel, type ExtrasView } from "../src/pages/settings/ThisHost";
 
 // A rendering check of Settings → This server → Network guard → Extra addresses for a company (BOS-3267). The real panel is
@@ -53,7 +54,7 @@ const d: ExtrasView = {
   ],
   limits: { perCompany: 20, noteLength: 80 },
 };
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><section class="card" style="display:flex;flex-direction:column;gap:14px">${renderToStaticMarkup(<NetguardExtrasPanel d={d} reload={() => undefined} />)}</section></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><section class="card" style="display:flex;flex-direction:column;gap:14px">${renderToStaticMarkup(<NetguardExtrasPanel d={d} reload={() => undefined} guardOpen />)}</section></main></body></html>`;
 
 const read = () => {
   const root = document.querySelector('[data-testid="netguard-extras"]') as HTMLElement;
@@ -90,6 +91,9 @@ describe.skipIf(!browser)("Extra addresses for a company in a real browser (BOS-
         expect(got.text).toContain("Extra addresses for a company");
         expect(got.text).toContain("192.168.1.50:8443");
         expect(got.text).toContain("Not allowed. Boss Man allows this name");
+        expect(got.text).toContain(ADDRESS_OPEN_ALLOWS);
+        expect(got.text).toContain(ADDRESS_SSH_ALLOWS);
+        expect(got.text).toContain(ADDRESS_WHILE_GUARD_OPEN);
         expect(got.fieldsSized).toBe(true);
         expect(got.addSized).toBe(true);
         expect(got.fieldsInside).toBe(true);

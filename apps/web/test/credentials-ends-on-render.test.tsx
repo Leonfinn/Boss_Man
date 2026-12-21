@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createRequire } from "node:module";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { KEY_ACCESS_LINE } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { Credentials } from "../src/pages/settings/Credentials";
 
@@ -146,6 +147,9 @@ describe.skipIf(!browser)("Credentials end date renders on the real page (BOS-28
     expect(html).toContain("27 Nov 2027");
     expect(html).toContain("No date");
     expect(html).toContain("cred-ends");
+    // BOS-4438: every key row shows the shared line about what the key lets its agents do.
+    expect(html).toContain(KEY_ACCESS_LINE);
+    expect(html.match(/grant-access-line-/g)?.length).toBe(3);
   });
 
   for (const d of devices) {
