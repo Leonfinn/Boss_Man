@@ -10,6 +10,7 @@ import type { Db } from "../db/client.js";
 import { decisions, features, fundingSources, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { COST_REPAIR_HELD } from "./cost-repair.js";
 import { record } from "./activity.js";
+import { dropSettledCardWakes } from "./settled-card-wakes.js";
 import { signoffClearedReason } from "./signoff.js";
 import { allMergeOrder, commitIsLive } from "./go-live-wait.js";
 import { runnerImageCommit } from "./runner-image.js";
@@ -129,6 +130,8 @@ export type ClearWhen =
   | { kind: "mainGreen"; projectId: string }
   /** the check queue is no longer growing (queue-growing). */
   | { kind: "queueGrowthOver"; companyId: string }
+  /** BOS-4085: no queued pre-review check for the company has waited past QUICK_CEILING_MIN (quick-check-overdue). */
+  | { kind: "quickChecksWithinCeiling"; companyId: string }
   /** DR-085 (BOS-3392): a Claude account's booked use and its own quota reading agree again on the last complete day (funding-figure-mismatch's fault). */
   | { kind: "fundingFiguresAgree"; sourceId: string }
   /** BOS-3548: a Boss Man folder is back under its ceiling, or has stopped growing, or is no longer measured (folder-over-ceiling's fault). */
@@ -272,6 +275,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "queueGrowthOver":
         if (typeof c.companyId === "string") out.push({ kind: "queueGrowthOver", companyId: c.companyId });
+        break;
+      case "quickChecksWithinCeiling":
+        if (typeof c.companyId === "string") out.push({ kind: "quickChecksWithinCeiling", companyId: c.companyId });
         break;
       case "fundingFiguresAgree":
         if (typeof c.sourceId === "string") out.push({ kind: "fundingFiguresAgree", sourceId: c.sourceId });
@@ -503,6 +509,7 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "checkJobTaken":
       case "mainGreen":
       case "queueGrowthOver":
+      case "quickChecksWithinCeiling":
         return lineClearReason(db, c, now(), deps);
       case "landingTurnEnded":
         if (!deps.landingTurnHeld) return null;
@@ -583,6 +590,9 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       // A sign-off card holds its ticket: the hold goes with it, or the ticket would stay blocked on a closed card.
       if ((row.context as { type?: string } | null)?.type === "risk_review") await db.delete(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, row.id));
       closed++;
+      // BOS-4124: a wake still waiting only for this card (a fault wake held behind a busy fixer or an update) would start a run for nothing.
+      // A failed drop is not lost: the scheduler checks the same thing before it launches the wake.
+      await dropSettledCardWakes(db, row.companyId, row.id, now).catch(() => 0);
       // A ticket that waited on the card (a setup card raised with blocksTicketId) waits no longer, the
       // same as when its raiser withdraws it; its assignee is woken with the news.
       const freed = await db.delete(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, row.id)).returning({ ticketId: ticketDependencies.blockedTicketId });

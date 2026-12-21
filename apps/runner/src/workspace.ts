@@ -28,7 +28,7 @@ import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
-import { finishesStep, stepLimitMs } from "./check-clock.js";
+import { createStepWatch, stepLimitMs } from "./check-clock.js";
 import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
 import type { SecretScanResult } from "@boss-man/shared";
@@ -188,36 +188,39 @@ function copyProject(dir: string): string | null {
 }
 
 /**
- * Bytes on disk under a path, without following symlinks, and without counting a hard-linked file more than once (BOS-3938).
- * pnpm hard-links every installed package file from the shared store into each checkout, so one file used by 170 checkouts
- * is 170 names for one block run. Adding up every name (what this did before) reported ~1 GB per ticket and 152 GB in all.
+ * Bytes on disk under a path, without following symlinks, and without counting a hard-linked file more than once
+ * (BOS-3938, BOS-4189). pnpm hard-links every installed package file from the shared store into each checkout, so
+ * one file used by 170 checkouts is 170 names for one block run. Adding up every name reported ~1 GB per ticket
+ * and 152 GB in all. The ids are bigint, so a large inode number is never rounded into another file's.
  *
- *  - Default ("unique", like `du`): each file counts once however many of its names are under `target`. Right for a whole
- *    folder, whose figure then agrees with the host's `df`. Pass `seen` to share one count across several calls (two stores).
- *  - `freed: true`: only what deleting `target` would give back: a file counts only when every one of its names is under
- *    `target`. A package file the store (or another ticket) still links to is not the ticket's cost. Right for a ticket's folder.
+ *  - Default ("unique", like `du`): each file counts once however many of its names are under `target`. Pass a
+ *    `Set<string>` (or `{ seen }`) to share one count across several calls: a shared file is counted in the first
+ *    call that meets it (the store or first copy) and not again in the others, so the calls add up to the real use.
+ *  - `{ freed: true }`: only what deleting `target` would give back: a file counts only when every one of its names
+ *    is under `target`. A package file the store (or another ticket) still links to is not the ticket's cost.
  */
-export async function diskUsage(target: string, opts: { freed?: boolean; seen?: Set<string> } = {}): Promise<number> {
+export async function diskUsage(target: string, seenOrOpts?: Set<string> | { freed?: boolean; seen?: Set<string> }): Promise<number> {
+  const opts = seenOrOpts instanceof Set ? { seen: seenOrOpts } : (seenOrOpts ?? {});
   let total = 0;
   const seen = opts.seen ?? new Set<string>();
   // freed: a file with several names, how many of them were found under the target against how many exist.
-  const names = new Map<string, { bytes: number; found: number; links: number }>();
+  const names = new Map<string, { bytes: number; found: bigint; links: bigint }>();
   const walk = async (p: string): Promise<void> => {
-    const st = await lstat(p).catch(() => null);
+    const st = await lstat(p, { bigint: true }).catch(() => null);
     if (!st) return;
     // Allocated blocks where the platform reports them, so sparse files aren't overcounted.
-    const bytes = typeof st.blocks === "number" ? st.blocks * 512 : st.size;
+    const bytes = typeof st.blocks === "bigint" ? Number(st.blocks) * 512 : Number(st.size);
     if (st.isDirectory()) {
       total += bytes;
       const entries = await readdir(p).catch(() => [] as string[]);
       for (const n of entries) await walk(path.join(p, n));
       return;
     }
-    if (st.nlink > 1 && st.ino > 0) {
+    if (st.nlink > 1n && st.ino > 0n) {
       const key = `${st.dev}:${st.ino}`;
       if (opts.freed) {
-        const e = names.get(key) ?? { bytes, found: 0, links: st.nlink };
-        e.found++;
+        const e = names.get(key) ?? { bytes, found: 0n, links: st.nlink };
+        e.found += 1n;
         names.set(key, e);
         return;
       }
@@ -1907,7 +1910,9 @@ export class Workspaces {
         }
       };
       const stageTracker = createStageTracker(started);
+      const stepWatch = createStepWatch();
       const onData = (chunk: string) => {
+        const stepFinished = job ? stepWatch.feed(chunk) : false;
         if (job) {
           keepLog(chunk);
           stageTracker.feed(chunk, Date.now());
@@ -1918,8 +1923,8 @@ export class Workspaces {
           slotTaken = true;
           slotTakenAt = Date.now();
           arm(timeoutMs);
-        } else if (job && (slotTaken || !queued) && finishesStep(chunk)) {
-          // BOS-2877: a finished step restarts the clock (up to the hard cap), so a slow host is not mistaken for a stuck check.
+        } else if (job && (slotTaken || !queued) && stepFinished) {
+          // BOS-2877 / BOS-4461: a finished step restarts the clock (up to the hard cap), so a slow host is not mistaken for a stuck check.
           const left = stepLimitMs({ now: Date.now(), slotTakenAt, limitMs: timeoutMs });
           arm(Math.max(left, 1));
         } else if (!slotTaken && tail.includes(CHECK_QUEUED_MARKER)) {
@@ -2200,6 +2205,10 @@ export class Workspaces {
       }
       const r = await this.gitCode(["push", "--quiet", "--force", url, `${commit}:refs/heads/${branch}`], { cwd: repo, env: auth });
       if (r.code !== 0) throw new Error(`Couldn't push the merge commit to ${branch} for the git host's CI: ${r.stderr.slice(0, 500)}`);
+      // BOS-4242: a fetch since the last push copied a tracking ref of a branch that may since have been deleted (the
+      // throttled sweep) or moved; it is dropped so a clone made from this repo (initClone copies every refs/remotes/origin)
+      // shows the branch at the commit just pushed, or not at all, rather than a stale commit that would read as missing.
+      await this.git(["update-ref", "-d", `refs/remotes/origin/${branch}`], { cwd: repo }).catch(() => undefined);
       return { status: "published", branch, commit, hasWorkflows: true };
     });
   }
@@ -2794,6 +2803,15 @@ export class Workspaces {
     const ticketsDir = path.join(this.root, "tickets");
     const list = (dir: string) => (existsSync(dir) ? readdirSync(dir) : []);
 
+    // BOS-3938 / BOS-4189: one set for the whole report, starting with the shared pnpm stores so every hard-linked
+    // package file is counted once inside `storeBytes` and never billed to any ticket's copy (not even the first
+    // ticket visited). Any non-store file hard-linked between folders is still counted once in the first folder
+    // that meets it, so the parts always add up to the real disk use.
+    const seen = new Set<string>();
+    let storeBytes = 0;
+    for (const store of new Set([this.jobFence?.pnpmStore, this.pnpmStore, this.checkFence?.pnpmStore].filter((s): s is string => !!s))) {
+      if (existsSync(store)) storeBytes += await diskUsage(store, seen);
+    }
     const tickets: DiskReport["tickets"] = [];
     for (const ticketId of list(ticketsDir)) {
       const dir = path.join(ticketsDir, ticketId);
@@ -2810,7 +2828,7 @@ export class Workspaces {
         }
         continue;
       }
-      if (UUID.test(ticketId) && UUID.test(projectId)) tickets.push({ ticketId, projectId, bytes: await diskUsage(dir, { freed: true }) });
+      if (UUID.test(ticketId) && UUID.test(projectId)) tickets.push({ ticketId, projectId, bytes: await diskUsage(dir, seen) });
     }
 
     // Scratch (BOSSMAN_SCRATCH, BOS-592) lives on the kept disk and is never the clutter the tmp sweep
@@ -2833,7 +2851,7 @@ export class Workspaces {
         removed.push(ticketId);
         continue;
       }
-      scratch.push({ ticketId, bytes: await diskUsage(dir, { freed: true }) });
+      scratch.push({ ticketId, bytes: await diskUsage(dir, seen) });
     }
 
     // A keep marker whose scratch is gone has nothing left to keep.
@@ -2873,17 +2891,9 @@ export class Workspaces {
       if (now - (statSync(p, { throwIfNoEntry: false })?.mtimeMs ?? now) > 3_600_000) rmSync(p, { recursive: true, force: true });
     }
 
-    const repos = await Promise.all(list(reposDir).filter((n) => n.endsWith(".git")).map(async (n) => ({ projectId: n.slice(0, -4), bytes: await diskUsage(path.join(reposDir, n)) })));
-    const patchesBytes = await diskUsage(path.join(this.root, "patches"));
+    const repos = await Promise.all(list(reposDir).filter((n) => n.endsWith(".git")).map(async (n) => ({ projectId: n.slice(0, -4), bytes: await diskUsage(path.join(reposDir, n), seen) })));
+    const patchesBytes = await diskUsage(path.join(this.root, "patches"), seen);
     const scratchBytes = scratch.reduce((a, s) => a + s.bytes, 0);
-    // BOS-3938: the shared pnpm stores (agents' and the merge gate's) are real files that every ticket's installed packages are
-    // hard-linked from. Each ticket's figure leaves them out (freeing a ticket does not give them back), so they are counted
-    // here once, whole, and a ticket's cost is never reported as the store's size times the number of open tickets.
-    const seenInStores = new Set<string>();
-    let storeBytes = 0;
-    for (const store of new Set([this.jobFence?.pnpmStore, this.pnpmStore].filter((s): s is string => !!s))) {
-      if (existsSync(store)) storeBytes += await diskUsage(store, { seen: seenInStores });
-    }
     const usedBytes = tickets.reduce((a, t) => a + t.bytes, 0) + repos.reduce((a, r) => a + r.bytes, 0) + patchesBytes + scratchBytes + storeBytes;
     const releaseFailures = [...this.releaseFailures].map(([ticketId, reason]) => ({ ticketId, reason }));
     // pnpm hard-links only within one disk: a store on another disk means every copy holds its own full set of packages (about 1 GB each).

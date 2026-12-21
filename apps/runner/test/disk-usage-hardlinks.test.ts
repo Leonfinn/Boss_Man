@@ -1,34 +1,139 @@
-// BOS-3938: pnpm hard-links each installed package file from the shared store into every ticket's checkout. The runner's
-// size walk added up every name of such a file, so one file used by 170 checkouts was counted 170 times (the 152 GB
-// "workspaces use" figure, about 1 GB per ticket). These tests use made-up files and folders only.
+// BOS-3938 & BOS-4189: pnpm hard-links each installed package file from the shared store into every ticket's checkout.
+// The runner's size walk used to add up every name of such a file, so one file used by 170 checkouts was counted 170
+// times (the 152 GB "workspaces use" figure, about 1 GB per ticket). These tests use made-up files and folders only.
 import { execFileSync } from "node:child_process";
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS } from "@boss-man/shared";
-import { diskUsage, Workspaces } from "../src/workspace.js";
+
+// The check machines' filesystem reports almost no allocated blocks for a file just written (delayed allocation or
+// compression), so what `blocks` says there is not the file's size. These tests are about which names are counted, not
+// about the host's block accounting: lstat reports blocks as the size rounded up to 4 KB, as a plain filesystem does.
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs/promises")>();
+  const lstat = (async (p: Parameters<typeof real.lstat>[0], o?: { bigint: true }) => {
+    const st = await real.lstat(p, o as never);
+    const size = BigInt(st.size);
+    return Object.create(st, { blocks: { value: ((size + 4095n) / 4096n) * 8n } });
+  }) as typeof real.lstat;
+  return { ...real, lstat };
+});
+
+const { diskUsage, Workspaces } = await import("../src/workspace.js");
 
 const ENV = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: ENV }).trim();
 
-// Many small distinct files instead of one large blob: on ZFS (as on the check machines), a freshly written file reports
-// st.blocks = 1 (512 B) until the next TXG flush even for incompressible random bytes, whereas 64+ small files (<= 112 B,
-// inline under ZFS embedded_data) always dwarf directory metadata at both 512 B/file (ZFS) and 4 KB/file (ext4).
+const ids = { a: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", b: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", c: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" };
+const SHARED = 256 * 1024;
 const SHARED_FILES = 64;
-const allocBytes = (p: string) => {
-  const st = lstatSync(p);
-  return typeof st.blocks === "number" ? st.blocks * 512 : st.size;
-};
+const noise = (n: number) => randomBytes(n);
+// Matches the mocked lstat block rounding above so expectations are exact on both ext4 and ZFS.
+const allocBytes = (p: string) => Number(((BigInt(lstatSync(p).size) + 4095n) / 4096n) * 4096n);
 const sumAlloc = (paths: string[]) => paths.reduce((a, p) => a + allocBytes(p), 0);
+
 const made: string[] = [];
-const tmp = (prefix: string) => {
+const tmp = (prefix = "bm-du-") => {
   const d = mkdtempSync(path.join(tmpdir(), prefix));
   made.push(d);
   return d;
 };
 afterEach(() => {
   for (const d of made.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+/** Two folders that hold the same 256 KB file under different names, plus a file of their own each. */
+function twoCopies(root: string) {
+  const store = path.join(root, "store");
+  mkdirSync(store);
+  writeFileSync(path.join(store, "pkg.bin"), noise(SHARED));
+  const dirs = ["one", "two"].map((n) => {
+    const d = path.join(root, n);
+    mkdirSync(path.join(d, "node_modules"), { recursive: true });
+    linkSync(path.join(store, "pkg.bin"), path.join(d, "node_modules", `pkg-${n}.bin`));
+    writeFileSync(path.join(d, "own.bin"), noise(64 * 1024));
+    return d;
+  });
+  return { store, one: dirs[0]!, two: dirs[1]! };
+}
+
+describe("diskUsage counts a hard-linked file once (BOS-4189)", () => {
+  it("counts a file linked twice inside one folder once", async () => {
+    const root = tmp();
+    const bytes = noise(SHARED);
+    writeFileSync(path.join(root, "a.bin"), bytes);
+    linkSync(path.join(root, "a.bin"), path.join(root, "b.bin"));
+    const alone = tmp();
+    writeFileSync(path.join(alone, "a.bin"), bytes);
+    // One name or two, the same blocks: the folder with the extra link must not read a second 256 KB bigger.
+    expect(await diskUsage(root)).toBe(await diskUsage(alone));
+  });
+
+  it("with one shared set, two copies add up to the real use, and the first copy carries the shared file", async () => {
+    const root = tmp();
+    const { one, two } = twoCopies(root);
+    const separate = (await diskUsage(one)) + (await diskUsage(two));
+    const seen = new Set<string>();
+    const first = await diskUsage(one, seen);
+    const second = await diskUsage(two, seen);
+    expect(first).toBe(await diskUsage(one));
+    // The second copy no longer holds the shared file: it is smaller by about the file's size.
+    expect(first - second).toBeGreaterThanOrEqual(SHARED);
+    expect(separate - (first + second)).toBeGreaterThanOrEqual(SHARED);
+    // Counting the store and both copies together reads the file once.
+    const all = await diskUsage(root);
+    expect(all).toBeLessThan(separate + (await diskUsage(path.join(root, "store"))));
+  });
+
+  it("without a shared set each call counts on its own, as before", async () => {
+    const root = tmp();
+    const { one, two } = twoCopies(root);
+    expect(await diskUsage(one)).toBe(await diskUsage(two));
+  });
+
+  it("counts files with one link, directories and symlinks as before", async () => {
+    const root = tmp();
+    writeFileSync(path.join(root, "x.bin"), noise(64 * 1024));
+    writeFileSync(path.join(root, "y.bin"), noise(64 * 1024));
+    mkdirSync(path.join(root, "sub"));
+    symlinkSync(path.join(root, "x.bin"), path.join(root, "sub", "link"));
+    const total = await diskUsage(root);
+    // Two separate 64 KB files, never merged into one.
+    expect(total).toBeGreaterThanOrEqual(128 * 1024);
+  });
+
+  it("a path that does not exist counts 0", async () => {
+    expect(await diskUsage(path.join(tmp(), "missing"))).toBe(0);
+  });
+});
+
+describe("the disk report counts a shared file once (BOS-4189)", () => {
+  it("usedBytes reads the shared file once and each scratch folder shows only its own bytes", async () => {
+    const root = tmp();
+    const ws = new Workspaces(root);
+    const a = ws.scratchDir(ids.a);
+    const b = ws.scratchDir(ids.b);
+    const c = ws.scratchDir(ids.c);
+    for (const d of [a, b, c]) mkdirSync(d, { recursive: true });
+    // The same 256 KB file under three names, one in each ticket's scratch.
+    writeFileSync(path.join(a, "pkg.bin"), noise(SHARED));
+    linkSync(path.join(a, "pkg.bin"), path.join(b, "pkg.bin"));
+    linkSync(path.join(a, "pkg.bin"), path.join(c, "pkg.bin"));
+
+    const report = await ws.housekeeping();
+    const sum = report.scratch!.reduce((n, s) => n + s.bytes, 0);
+    expect(report.usedBytes).toBe(sum);
+    // Counting every name would read the file three times; once is all the disk holds.
+    // The two copies that only link it hold just their folder; the one that carries it holds the folder and the file.
+    const sorted = report.scratch!.map((s) => s.bytes).sort((x, y) => x - y);
+    const [smallest, middle, largest] = sorted as [number, number, number];
+    expect(middle).toBe(smallest);
+    expect(largest - smallest).toBeGreaterThanOrEqual(SHARED);
+    expect(sum).toBe(largest + 2 * smallest);
+  });
 });
 
 describe("diskUsage counts a hard-linked file once (BOS-3938)", () => {
@@ -54,37 +159,34 @@ describe("diskUsage counts a hard-linked file once (BOS-3938)", () => {
 
   it("a whole folder counts a shared file once, like du", async () => {
     const { root, storeFiles } = layout();
-    const sharedBefore = sumAlloc(storeFiles);
+    const shared = sumAlloc(storeFiles);
     const whole = await diskUsage(root);
-    const sharedAfter = sumAlloc(storeFiles);
     // The old walk counted the shared files four times (store plus three tickets): over 4x for what is one set.
-    expect(sharedBefore).toBeGreaterThan(0);
-    expect(whole).toBeGreaterThan(sharedBefore);
-    expect(whole).toBeLessThan(2 * sharedAfter);
+    expect(shared).toBeGreaterThan(0);
+    expect(whole).toBeGreaterThan(shared);
+    expect(whole).toBeLessThan(2 * shared);
   });
 
   it("a figure shared across calls counts a file once across two folders", async () => {
     const { store, storeFiles, ticketDirs } = layout();
     const seen = new Set<string>();
-    const sharedBefore = sumAlloc(storeFiles);
+    const shared = sumAlloc(storeFiles);
     const a = await diskUsage(store, { seen });
     const b = await diskUsage(ticketDirs[0]!, { seen });
-    const sharedAfter = sumAlloc(storeFiles);
-    expect(a).toBeGreaterThanOrEqual(sharedBefore);
-    expect(b).toBeLessThan(sharedAfter); // the package files were already counted with the store
+    expect(a).toBeGreaterThanOrEqual(shared);
+    expect(b).toBeLessThan(shared); // the package files were already counted with the store
   });
 
   it("a ticket's freed figure leaves out a file another folder still links to", async () => {
     const { storeFiles, ticketDirs } = layout();
-    const ownBefore = allocBytes(path.join(ticketDirs[0]!, "own.txt"));
-    const sharedBefore = sumAlloc(storeFiles);
+    const own = allocBytes(path.join(ticketDirs[0]!, "own.txt"));
+    const shared = sumAlloc(storeFiles);
     const freed = await diskUsage(ticketDirs[0]!, { freed: true });
     const plain = await diskUsage(ticketDirs[0]!);
-    const sharedAfter = sumAlloc(storeFiles);
-    expect(freed).toBeGreaterThanOrEqual(ownBefore);
-    expect(freed).toBeLessThan(sharedAfter); // its own file and directory entries only
+    expect(freed).toBeGreaterThanOrEqual(own);
+    expect(freed).toBeLessThan(shared); // its own file and directory entries only
     // The plain walk of the same folder still shows the shared files once: what the folder holds, not what deleting it returns.
-    expect(plain).toBeGreaterThanOrEqual(sharedBefore);
+    expect(plain).toBeGreaterThanOrEqual(shared);
     expect(freed).toBeLessThan(plain / 2);
   });
 
@@ -96,11 +198,10 @@ describe("diskUsage counts a hard-linked file once (BOS-3938)", () => {
       linkSync(one, path.join(dir, `two-${i}`));
       return one;
     });
-    const before = sumAlloc(files);
+    const expected = sumAlloc(files);
     const freed = await diskUsage(dir, { freed: true });
-    const after = sumAlloc(files);
-    expect(freed).toBeGreaterThanOrEqual(before);
-    expect(freed).toBeLessThan(2 * after); // once, not twice
+    expect(freed).toBeGreaterThanOrEqual(expected);
+    expect(freed).toBeLessThan(2 * expected); // once, not twice
   });
 
   it("a folder with no hard links is counted as before", async () => {
@@ -113,20 +214,19 @@ describe("diskUsage counts a hard-linked file once (BOS-3938)", () => {
         files.push(f);
       }
     }
-    const before = sumAlloc(files);
+    const expected = sumAlloc(files);
     const plain = await diskUsage(dir);
     const freed = await diskUsage(dir, { freed: true });
-    const after = sumAlloc(files);
-    expect(plain).toBeGreaterThanOrEqual(before);
-    expect(freed).toBeGreaterThanOrEqual(before);
-    expect(plain).toBeLessThan(2 * after);
-    expect(freed).toBeLessThan(2 * after);
+    expect(plain).toBeGreaterThanOrEqual(expected);
+    expect(freed).toBeGreaterThanOrEqual(expected);
+    expect(plain).toBeLessThan(2 * expected);
+    expect(freed).toBeLessThan(2 * expected);
   });
 });
 
 describe("housekeeping's report with a shared store (BOS-3938)", () => {
   const project = "11111111-1111-4111-8111-111111111111";
-  const ids = ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "cccccccc-cccc-4ccc-8ccc-cccccccccccc"];
+  const ticketIds = [ids.a, ids.b, ids.c];
 
   it("reports each ticket without the store's files, and the store once, so the total is not tickets times store", async () => {
     const remote = tmp("bm-usage-remote-");
@@ -144,18 +244,17 @@ describe("housekeeping's report with a shared store (BOS-3938)", () => {
       return f;
     });
     const ws = new Workspaces(root, process.env, undefined, undefined, { level: "unavailable", pnpmStore: store });
-    for (const ticketId of ids) {
+    for (const ticketId of ticketIds) {
       const copy = await ws.ensure({ projectId: project, ticketId, repoUrl: remote, baseRef: "main" });
       mkdirSync(path.join(copy.path, "node_modules"), { recursive: true });
       for (const [i, src] of storeFiles.entries()) linkSync(src, path.join(copy.path, "node_modules", `pkg-${i}`));
     }
 
-    const storeBefore = sumAlloc(storeFiles);
+    const expectedStore = sumAlloc(storeFiles);
     const report = await ws.housekeeping();
-    const storeAfter = sumAlloc(storeFiles);
     expect(report.tickets).toHaveLength(3);
-    expect(report.storeBytes).toBeGreaterThanOrEqual(storeBefore);
-    expect(report.storeBytes).toBeLessThan(2 * storeAfter);
+    expect(report.storeBytes).toBeGreaterThanOrEqual(expectedStore);
+    expect(report.storeBytes).toBeLessThan(2 * expectedStore);
     // Before the fix each ticket's figure held every linked package file, so each ticket exceeded the store alone.
     for (const t of report.tickets) expect(t.bytes).toBeLessThan(report.storeBytes!);
     const ticketsTotal = report.tickets.reduce((a, t) => a + t.bytes, 0);
@@ -167,7 +266,7 @@ describe("housekeeping's report with a shared store (BOS-3938)", () => {
 });
 
 describe("releasing a merged ticket's copy keeps its scratch (BOS-3938)", () => {
-  const spec = (url: string) => ({ projectId: "11111111-1111-4111-8111-111111111111", ticketId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", repoUrl: url, baseRef: "main" });
+  const spec = (url: string) => ({ projectId: "11111111-1111-4111-8111-111111111111", ticketId: ids.a, repoUrl: url, baseRef: "main" });
 
   async function releasedWith(opts: { keepScratch: boolean }) {
     const remote = tmp("bm-keep-remote-");
@@ -233,7 +332,7 @@ describe("two checkouts share installed packages via pnpm's store (BOS-3938)", (
     );
     writeFileSync(path.join(pkgSrc, "index.js"), "export function double(n) { return n * 2; }\n");
     writeFileSync(path.join(pkgSrc, "index.d.ts"), "export declare function double(n: number): number;\n");
-    // 200 distinct small files so pnpm stores 200 separate entries that outweigh checkout metadata even on ZFS pre-flush.
+    // 200 distinct small files so pnpm stores 200 separate entries that outweigh checkout metadata.
     for (let i = 0; i < 200; i++) writeFileSync(path.join(pkgSrc, "data", `f${i}.txt`), `shared-pkg-${i}\n`);
     execFileSync("pnpm", ["pack", "--pack-destination", stage], { cwd: pkgSrc, encoding: "utf8" });
     const tarball = path.join(stage, "shared-pkg-1.0.0.tgz");
@@ -275,7 +374,6 @@ describe("two checkouts share installed packages via pnpm's store (BOS-3938)", (
     expect(binA.ino).toBe(binB.ino);
     expect(binA.nlink).toBeGreaterThanOrEqual(3);
 
-    // Measure unique/freed figures before full figures so even a mid-test ZFS TXG flush only widens the margin.
     const freedFirst = await diskUsage(first, { freed: true });
     const freedSecond = await diskUsage(second, { freed: true });
     const seen = new Set<string>();
