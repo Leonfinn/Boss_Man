@@ -1,5 +1,5 @@
 {
-  "id": "e0f7f77b-94d5-4a14-be01-3ae28114732e",
+  "id": "f79d19e3-2952-4d4e-8f1b-ef424ce3baa3",
   "prevId": "2dac2bf7-6aa1-4509-848f-022ad40ee522",
   "version": "7",
   "dialect": "postgresql",
@@ -2558,6 +2558,31 @@
           "primaryKey": false,
           "notNull": false
         },
+        "used_up_until": {
+          "name": "used_up_until",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "used_up_since": {
+          "name": "used_up_since",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "used_up_reset_known": {
+          "name": "used_up_reset_known",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "used_up_window": {
+          "name": "used_up_window",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -2698,7 +2723,7 @@
           "name": "company_id",
           "type": "uuid",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true
         },
         "project_id": {
           "name": "project_id",
@@ -2870,7 +2895,7 @@
           "columnsTo": [
             "id"
           ],
-          "onDelete": "set null",
+          "onDelete": "cascade",
           "onUpdate": "no action"
         },
         "cost_events_project_id_projects_id_fk": {

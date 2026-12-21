@@ -1636,8 +1636,15 @@
     {
       "idx": 252,
       "version": "7",
-      "when": 1797816702525,
-      "tag": "0252_cost_events_keep_deleted_company",
+      "when": 1797802903463,
+      "tag": "0252_company_default_used_up",
+      "breakpoints": true
+    },
+    {
+      "idx": 253,
+      "version": "7",
+      "when": 1797866122949,
+      "tag": "0253_cost_events_keep_deleted_company",
       "breakpoints": true
     }
   ]
