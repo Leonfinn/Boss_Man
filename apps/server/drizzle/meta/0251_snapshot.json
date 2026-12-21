@@ -1,5 +1,5 @@
 {
-  "id": "6a55d4dc-858e-4e26-afc9-4517774d9d40",
+  "id": "2dac2bf7-6aa1-4509-848f-022ad40ee522",
   "prevId": "d64537d1-25a7-494d-9b41-bca1f1850b9a",
   "version": "7",
   "dialect": "postgresql",
@@ -1671,12 +1671,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "squeeze": {
-          "name": "squeeze",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "ran_full": {
           "name": "ran_full",
           "type": "boolean",
@@ -1691,6 +1685,13 @@
         },
         "queued_at": {
           "name": "queued_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "enqueued_at": {
+          "name": "enqueued_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true,
