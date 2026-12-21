@@ -394,7 +394,15 @@ export function checkQueue(db: Db) {
     // rank above the merges: every merge goes first, in its usual order, then they do. So a pre-review backlog more than an hour
     // deep can't keep every merge out of every slot for hours (7 Dec, 02:12-04:50), and it ends as soon as the merges have gone.
     // `mergeLateCompanies` is set below, once the train's held-back merges are known.
-    const lift = (j: CheckJob) => (starved(j) && !mergeLateCompanies.has(j.companyId) ? 2 : trainFirst && seatOf.has(j.id) ? 1 : 0);
+    // BOS-4518: an urgent (tier 0) pre-review check (urgent or fixesMergeCheck) takes the same lift as a starved one, so
+    // when a pre-review backlog is over an hour deep `tier` still puts it ahead of the starved ordinary and lane checks.
+    // Without this, every >= QUICK_STARVE_MS pre-review check sorted ahead of a newly queued urgent one for its first hour.
+    const lift = (j: CheckJob) =>
+      ((starved(j) || (j.kind === "pre_review" && ranked(j) === 0)) && !mergeLateCompanies.has(j.companyId)
+        ? 2
+        : trainFirst && seatOf.has(j.id)
+          ? 1
+          : 0);
     const views = new Map<string, ReturnType<typeof trainView>>();
     if (queued.some((j) => j.kind === "merge" && !j.fixesMain) && (await train())) for (const j of queued) if (j.kind === "merge" && !views.has(j.projectId)) views.set(j.projectId, trainView(j.projectId));
     const marks = await tiers([...new Set([...queued.map((j) => j.ticketId), ...[...views.values()].flatMap((v) => v?.seated ?? [])])]);

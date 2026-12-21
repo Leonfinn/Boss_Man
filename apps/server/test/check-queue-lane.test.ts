@@ -70,6 +70,17 @@ describe("merge line: background lane goes last (BOS-1403)", () => {
   });
 });
 
+// BOS-4518: an urgent pre-review check goes ahead of starved ordinary and background-lane pre-review checks.
+describe("merge line: urgent pre-review check ahead of starved checks (BOS-4518)", () => {
+  it("an urgent quick check goes before a background-lane and an ordinary quick check that waited over an hour", async () => {
+    const s = await setup();
+    const laneStarved = await s.merge({ lane: true, kind: "pre_review", scope: "quick", minutesAgo: 90 });
+    const ordinaryStarved = await s.merge({ kind: "pre_review", scope: "quick", minutesAgo: 75 });
+    const urgent = await s.merge({ urgent: true, kind: "pre_review", scope: "quick", minutesAgo: 0 });
+    expect(await s.order()).toEqual([urgent, ordinaryStarved, laneStarved]);
+  });
+});
+
 // BOS-1803: on 18 Nov a lane merge queued at 04:45 still waited at 12:55 behind ordinary merges queued hours later.
 describe("merge line: a background-lane merge ages up (BOS-1803)", () => {
   it("after the default 2 h it ranks as ordinary by its queue time; urgent work still goes first", async () => {
