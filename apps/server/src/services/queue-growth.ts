@@ -5,11 +5,11 @@
  * shows net growth at or above MIN_GROWING_LEN (BOS-4116), and the oldest non-yielding waiting check has waited over 60
  * minutes. Whatever the slots are doing: on 17 Nov every slot was busy and the queue still reached 50.
  */
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { agents, checkJobs, projects, settings, tickets } from "../db/schema.js";
 import { checkPriority, isBackgroundLaneTitle, laneAgeMinutes } from "./check-gate.js";
-import { QUICK_STARVE_MS, checkQueue } from "./check-queue.js";
+import { QUICK_CEILING_MIN, QUICK_STARVE_MS, checkQueue } from "./check-queue.js";
 import { trainView } from "./merge-train.js";
 
 export const QUEUE_READINGS_KEY = (companyId: string) => `queue_readings:${companyId}`;
@@ -39,7 +39,8 @@ export function lengthGrowing(readings: QueueReading[]): boolean {
  * Ordinary, urgent, fixesMain, and moved-to-front checks count from `enqueuedAt` (BOS-4327: not `queuedAt`, which
  * a restacked merge keeps from its earlier job for its place in line).
  * A tier-2 background-lane check intentionally yields to newer ordinary work (BOS-1403 / BOS-1803):
- * - pre_review stops yielding at the earlier of `laneAgeMs` (when > 0) and `QUICK_STARVE_MS`;
+ * - pre_review stops yielding at `laneAgeMs` (when > 0), because check-queue ranks a starved tier-1 quick check ahead
+ *   of a tier-2 one until the lane age ends (BOS-4463); when ageing is off (0) it counts from `QUICK_STARVE_MS`;
  * - merge stops yielding at `laneAgeMs` (when > 0), or yields indefinitely when `laneAgeMs <= 0`.
  */
 export function effectiveWaitStart(
@@ -48,11 +49,59 @@ export function effectiveWaitStart(
 ): Date | null {
   if (job.fixesMain || job.frontAt || job.priority !== 2) return job.enqueuedAt;
   if (job.kind === "pre_review") {
-    const deferMs = laneAgeMs > 0 ? Math.min(laneAgeMs, QUICK_STARVE_MS) : QUICK_STARVE_MS;
+    const deferMs = laneAgeMs > 0 ? laneAgeMs : QUICK_STARVE_MS;
     return new Date(job.enqueuedAt.getTime() + deferMs);
   }
   if (laneAgeMs <= 0) return null;
   return new Date(job.enqueuedAt.getTime() + laneAgeMs);
+}
+
+export type OverdueQuickCheck = { id: string; ticketId: string; title: string | null; minutes: number; deferred: boolean };
+
+/**
+ * BOS-4463: queued pre-review checks whose wait past the line's ceiling is overdue, ordered oldest first. A tier-2
+ * background-lane check is measured only after its deferral window ends (the lane age, or QUICK_STARVE_MS when ageing is
+ * off), matching check-queue's ranking, so intentional yielding does not raise quick-check-overdue. `floor` (an update
+ * hold's end) is applied after the deferral, as in queue-growth's readings.
+ */
+export async function overdueQuickChecks(db: Db, companyId: string, at: Date, floor: Date | null = null): Promise<OverdueQuickCheck[]> {
+  const queued = await db
+    .select({
+      id: checkJobs.id,
+      ticketId: checkJobs.ticketId,
+      queuedAt: checkJobs.queuedAt,
+      priority: checkJobs.priority,
+      fixesMain: checkJobs.fixesMain,
+      frontAt: checkJobs.frontAt,
+      hasTicket: tickets.id,
+      urgent: tickets.urgent,
+      fixesMergeCheck: tickets.fixesMergeCheck,
+      ticketTitle: tickets.title,
+      agentTitle: agents.title,
+    })
+    .from(checkJobs)
+    .leftJoin(tickets, eq(tickets.id, checkJobs.ticketId))
+    .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
+    .where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "pre_review")))
+    .orderBy(asc(checkJobs.queuedAt));
+  let laneAgeMs: number | null = null;
+  const out: OverdueQuickCheck[] = [];
+  for (const j of queued) {
+    const priority = j.hasTicket
+      ? checkPriority({ urgent: j.urgent, fixesMergeCheck: j.fixesMergeCheck, title: j.ticketTitle, background: isBackgroundLaneTitle(j.agentTitle) })
+      : j.priority;
+    const deferred = priority === 2 && !j.fixesMain && !j.frontAt;
+    let start = j.queuedAt;
+    if (deferred) {
+      laneAgeMs ??= (await laneAgeMinutes(db)) * 60_000;
+      start = effectiveWaitStart({ kind: "pre_review", enqueuedAt: j.queuedAt, priority, fixesMain: j.fixesMain, frontAt: j.frontAt }, laneAgeMs) ?? j.queuedAt;
+    }
+    if (floor && floor.getTime() > start.getTime()) start = floor;
+    const elapsed = at.getTime() - start.getTime();
+    if (elapsed <= QUICK_CEILING_MIN * 60_000) continue;
+    out.push({ id: j.id, ticketId: j.ticketId, title: j.ticketTitle ?? null, minutes: Math.floor(elapsed / 60_000), deferred });
+  }
+  return out;
 }
 
 export async function readings(db: Db, companyId: string): Promise<QueueReading[]> {

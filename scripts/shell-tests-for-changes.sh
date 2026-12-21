@@ -24,8 +24,15 @@ git ls-files '*.test.sh' | while IFS= read -r t; do
   # The path and name rules read code lines only (BOS-3012): caddy-edge.test.sh named scripts/host-deployer.sh in a comment,
   # so the gate bounced its port flake on a branch that changed host-deployer.sh instead of re-running it.
   code="$(grep -vE '^[[:space:]]*#' "$t" || true)"
+  # A test that builds temp-repo fixtures naming real repo paths it never reads (check-quick.test.sh, ~100 fixtures naming
+  # apps/server/src/mcp.ts, db/schema.ts, styles.css, ...) says so with a marker comment line, and the repo-path rule skips
+  # it (BOS-4516: it took 5 minutes on 18 of 28 pre-review checks, for branches that changed no script). The marker is read
+  # from the raw file, since the code lines drop comments. The file-name rule for its own folder and the test changing
+  # itself still count, so it runs when check-quick.sh, a scripts/ helper it names, or the test changes.
+  path_rule=1
+  if grep -qE '^# shell-tests-for-changes: fixture-paths-only[[:space:]]*$' "$t"; then path_rule=0; fi
   if grep -qxF -- "$t" <<<"$changed" || { grep -E "^[^'#]*git( -C \"[^\"]*\")? ls-files" "$t" | grep -qv 'cd '; } \
-    || grep -qF -f <(printf '%s\n' "$changed") <<<"$code"; then
+    || { [ "$path_rule" = 1 ] && grep -qF -f <(printf '%s\n' "$changed") <<<"$code"; }; then
     echo "$t"
     continue
   fi

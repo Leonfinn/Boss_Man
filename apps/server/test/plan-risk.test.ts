@@ -9,8 +9,9 @@ import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 vi.hoisted(() => { process.env.BOSSMAN_CHECK_JOB_POLL_MS = "20"; });
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, decisions, deploys, deployTargets, runners, runs, tickets, wakes } from "../src/db/schema.js";
+import { activity, decisions, deploys, deployTargets, runners, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
+import { PLAN_REPAIR_DONE, repairOverwrittenPlansOnce } from "../src/services/plan-repair.js";
 import { CHECK_JOBS, playQueue, QUEUE_PREPARED, type CheckAnswer } from "./helpers/queue-runner.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
@@ -69,6 +70,7 @@ const SUMMARY = "For the owner: Limit checks now hold up under a burst. You will
 const DESIGNS = "Design A (chosen): sliding window in memory.\nDesign B (rejected): fixed bucket with burst spikes.";
 const PLAN = `${SUMMARY}\n\nOutcome: When this works, the owner sees fewer slow moments under a burst.\n\n${DESIGNS}\n\n1. Read the limiter.\n2. Add the window test.`;
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
+const isError = (r: unknown) => (r as { isError?: boolean }).isError === true;
 
 describe("the plan door needs a plain-words summary (BOS-3339, DR-086)", () => {
   const present = async (c: Awaited<ReturnType<typeof setup>>, ticketId: string, detail: string, requestId: string) => {
@@ -277,6 +279,88 @@ describe("plan-first tickets (R40)", () => {
     // Once work has started, a new risk level leaves plan mode as it is.
     await c.req("PATCH", `/api/tickets/${t.id}`, { state: "in_progress" });
     expect((await c.req("PATCH", `/api/tickets/${t.id}`, { risk: "low" })).json()).toMatchObject({ planFirst: true });
+  });
+
+  it.each(["Approve plan", "Keep planning"] as const)("BOS-4425: the approver answers the plan card without plan mode and the planner's plan stays (%s)", async (answer) => {
+    const c = await setup();
+    const t = await c.ticket({ planFirst: true, state: "ready" });
+    await c.db.delete(wakes);
+    await c.scheduler.wake({ agentId: c.worker.id, ticketId: t.id, reason: "assigned" });
+    await c.scheduler.tick();
+    const planRun = c.sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start")!;
+    expect(planRun.mode).toBe("plan");
+    await c.emit({ type: "run.permission_request", runId: planRun.runId, requestId: "p1", title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once"], detail: PLAN });
+    const [card] = await c.db.select().from(decisions).where(eq(decisions.kind, "approval"));
+    expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.plan).toBe(PLAN);
+
+    // The approver (the CEO) is woken in the reply lane on this ticket: not in plan mode, and not told to write a plan.
+    expect((await c.db.select().from(wakes)).some((w) => w.agentId === c.ceo.id && w.ticketId === t.id)).toBe(true);
+    c.sent.length = 0;
+    await c.scheduler.tick();
+    const ceoRun = c.sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start" && x.agentId === c.ceo.id)!;
+    expect(ceoRun).toBeDefined();
+    expect(ceoRun.mode).toBeUndefined();
+    expect(ceoRun.prompt).not.toContain("This ticket is plan-first");
+    expect(ceoRun.prompt).not.toContain("ExitPlanMode");
+
+    // Even if the approver's run reaches the plan door, its note is kept beside the plan, denied, and replaces neither the plan nor the card.
+    c.sent.length = 0;
+    const approverNote = `${SUMMARY}\n\nOutcome: no visible change (this run only answers a plan card).`;
+    await c.emit({ type: "run.permission_request", runId: ceoRun.runId, requestId: "approver-note", title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once"], detail: approverNote });
+    expect(c.sent.map((x) => x.type)).toEqual(["run.message", "permission.decide"]);
+    expect(c.sent[1]).toMatchObject({ requestId: "approver-note", verdict: "deny" });
+    expect(await c.db.select().from(decisions).where(eq(decisions.kind, "approval"))).toHaveLength(1);
+    expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.plan).toBe(PLAN);
+    const held = await c.db.select().from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, "plan_not_assignee")));
+    expect(held).toHaveLength(1);
+    expect((held[0]!.detail as { note: string }).note).toBe(approverNote);
+
+    // Answering the plan card with either choice leaves the stored plan as the planner sent it.
+    c.sent.length = 0;
+    await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer });
+    const after = (await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!;
+    expect(after.plan).toBe(PLAN);
+    expect(after.planApprovedAt === null).toBe(answer === "Keep planning");
+  });
+
+  it("BOS-4425: only the ticket's assignee can submit its plan, and approving a planner's card records that plan", async () => {
+    const c = await setup({ listen: true });
+    const t = await c.ticket({ planFirst: true });
+    const ceo = await c.mcp(c.ceo.id);
+    const refused = await ceo.callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: PLAN } });
+    expect(isError(refused)).toBe(true);
+    expect(textOf(refused)).toMatch(/Only the ticket's assignee/);
+    expect(await c.db.select().from(decisions).where(eq(decisions.kind, "approval"))).toHaveLength(0);
+    await ceo.close();
+
+    // The planner's card still records the plan it was approved with even if the stored plan was replaced meanwhile.
+    const runId = randomUUID();
+    await c.db.insert(runs).values({ id: runId, companyId: c.company.id, agentId: c.worker.id, ticketId: t.id });
+    await c.emit({ type: "run.permission_request", runId, requestId: "p1", title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once"], detail: PLAN });
+    const [card] = await c.db.select().from(decisions).where(eq(decisions.kind, "approval"));
+    await c.db.update(tickets).set({ plan: `${SUMMARY}\n\nOutcome: no visible change (an approver's note).` }).where(eq(tickets.id, t.id));
+    await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Approve plan" });
+    const after = (await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!;
+    expect(after.plan).toBe(PLAN);
+    expect(after.planApprovedAt).not.toBeNull();
+  });
+
+  it("BOS-4425: the one-time repair restores the planner's plan on tickets an approver's note replaced and names those it cannot", async () => {
+    const c = await setup();
+    const approvedAt = new Date("2026-12-17T10:00:00Z");
+    const t1 = await c.ticket({ planFirst: true });
+    await c.db.update(tickets).set({ plan: "Approver note", planApprovedAt: approvedAt }).where(eq(tickets.id, t1.id));
+    await c.db.insert(decisions).values({ companyId: c.company.id, kind: "approval", question: "planner plan", options: ["Approve plan", "Keep planning"], recommendedOption: "Approve plan", raisedByAgentId: c.worker.id, status: "answered", answer: "Approve plan", createdAt: new Date("2026-12-17T09:00:00Z"), context: { type: "permission", plan: true, planText: PLAN, ticketId: t1.id } });
+    await c.db.insert(decisions).values({ companyId: c.company.id, kind: "approval", question: "approver note", options: ["Approve plan", "Keep planning"], recommendedOption: "Approve plan", raisedByAgentId: c.ceo.id, status: "answered", answer: "Approve plan", createdAt: new Date("2026-12-17T09:30:00Z"), context: { type: "permission", plan: true, planText: "Approver note", ticketId: t1.id } });
+    const t2 = await c.ticket({ planFirst: true });
+    await c.db.update(tickets).set({ plan: "CEO note", planApprovedAt: approvedAt }).where(eq(tickets.id, t2.id));
+    await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: "plan?", options: ["Approve plan", "Keep planning"], recommendedOption: "Approve plan", raisedByAgentId: c.worker.id, status: "answered", answer: "Approve plan", createdAt: new Date("2026-12-17T09:00:00Z"), context: { type: "question", plan: true, ticketId: t2.id } });
+    await c.db.insert(decisions).values({ companyId: c.company.id, kind: "approval", question: "approver note", options: ["Approve plan", "Keep planning"], recommendedOption: "Approve plan", raisedByAgentId: c.ceo.id, status: "answered", answer: "Approve plan", createdAt: new Date("2026-12-17T09:30:00Z"), context: { type: "permission", plan: true, planText: "CEO note", ticketId: t2.id } });
+    expect(await repairOverwrittenPlansOnce(c.db, () => {})).toEqual({ applied: true, restored: 1, unresolved: 1 });
+    expect((await c.db.select().from(tickets).where(eq(tickets.id, t1.id)))[0]!.plan).toBe(PLAN);
+    expect((await c.db.select().from(tickets).where(eq(tickets.id, t2.id)))[0]!.plan).toBe("CEO note");
+    expect(await repairOverwrittenPlansOnce(c.db, () => {})).toEqual({ applied: false, restored: 0, unresolved: 0 });
+    expect(await c.db.select().from(settings).where(eq(settings.key, PLAN_REPAIR_DONE))).toHaveLength(1);
   });
 
   it("puts high-risk plans, and the CEO's own, to the owner", async () => {
