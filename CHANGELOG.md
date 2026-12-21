@@ -106,11 +106,84 @@ Release step: adding to this file is part of every release (Release Manager, on 
    main, which is where the label gate reads it (since BOS-4112). You still do nothing by hand after the release: this is
    the one place the label is remembered.
 
+9. Re-check the public known issues page, apps/site/src/guides/known-issues.md, on every Monday docs-vs-code check (step 7)
+   and before any release. Compare each entry with today's code and the internal list, rewrite or drop any that changed, and
+   update the "checked: YYYY-MM-DD" line in its front matter to the day you checked, keeping the "Checked against Boss Man's
+   code on <date>" sentence in the page in step with it. The release docs gate (scripts/release-docs-gate.sh, rule 4)
+   refuses a release when the page is missing, has no valid checked date, or was last checked before the previous release's
+   commit date, so a stale list stops the weekly run instead of reaching the website. Publishing it is step 5, as with the
+   rest of the site.
+
 Check before committing: pnpm --filter @boss-man/site build (it stops on a heading that is not a date, or one out of order).
 Remember to put an empty line after any line you add outside this comment, so the comment's own closing marker still closes it.
 -->
 
-<!-- Docs checked up to 723e98ad777a5840a5b047dbfa46dfd5aab7bc59 -->
+<!-- Docs checked up to 3cff2aa76d31a124fc43a0f6b9e93f3bcc2bdf35 -->
+
+## 20 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Website: a new **Known issues** page lists the known problems in the beta and what to do about each. It is linked from the footer of every page and from the install guide, and it is checked again at each release.
+- Permission cards: you no longer get a card when an agent runs a short script typed straight into a command, such as a reviewer's browser check. Boss Man refuses it at once and tells the agent to save the script in its scratch folder and run it from there, which needs no card. A typed-in script that deletes files, pushes code or reads secrets still comes to you as before. The **Rules** page lists this rule.
+- Settings → Money and access → Funding: the Ollama card now prices cached tokens the way Ollama bills them. When runs in the week shown came through an OpenCode version that counts only the last model call of each run, the card says its tokens and cost for those runs read low.
+- GitHub: Boss Man now limits how many changes it makes on GitHub with the merge gate token each hour (pushes, branch deletes, re-runs and cancels). The limit is 40 an hour per token, and you can change it per project under **Projects** → **Edit settings** → **GitHub writes per hour (CI token)**. A change over the limit waits for the next hour instead of failing, and the **Merges** tab says when a merge is waiting for it. Settings → Server and runner → **Updates** → **Server health** shows the last 24 hours' GitHub writes for each token.
+- Second GitHub account: the install guide, the setup card and the help for **Merge gate token (second account)** on Settings → Secrets now also cover an email address you read, two-factor sign-in, a passkey, saving the recovery codes, and choosing how long the token lasts (90 days, or no expiry). The steps on GitHub's own screens are marked "not yet confirmed".
+- Sign-off cards: a card asking you to approve changes to protected files now lists only files the ticket itself changed. Files that came in from the main branch no longer appear on it or raise the ticket's risk.
+
+## 19 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Chat: a reply to your chat message no longer gets lost when the agent's run is slow to start. Boss Man now waits for a slow start instead of giving up. If the run still cannot start, one line in the chat says which step it stopped at and that your message is kept, and Boss Man tries again by itself: at once, then after 5 and 15 minutes, then every 30 minutes, for up to 6 hours. If it fails twice in a row, you get one card about it. This takes full effect after you update the runners.
+- Merge queue: when a merge's GitHub CI run had to start again, its row now says so, for example "Attempt 4 (3 restarts)", with the time and reason of the latest restart. Earlier restarts are folded under "+2 earlier restarts", which you can open. The wait line also gives the total time since the merge took its place in the merge queue, beside the minutes of the current GitHub CI run. A merge whose run never restarted looks as before.
+- Merge queue: a merge that has passed Boss Man's own check and only waits for GitHub CI no longer takes a merge slot, so other approved merges can be checked meanwhile.
+- Runner memory: the card about the runners' memory now says whether `BOSSMAN_RUNNER_MEMORY` is set in your server's `.env`, and gives the step to remove it only when it is. If your launcher is too old to report it, the card says Boss Man cannot tell and why.
+
+## 18 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Settings: pages that hold part of the same subject now link to each other in a "See also" line near the top. The subjects are reviews, stalled runs and alerts, money, capacity, and updates. For example, **Reviews** links to the CEO's approvals on **Team and CEO**, the toggles on **Company** and the **Projects** page.
+
+## 17 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- GitHub CI: each GitHub project now has its own **GitHub CI** choice (**Projects** → **Edit settings**): **Every merge** (the default), **Before a release only** or **Off**. With the last two, merges and reviews never wait on GitHub, so a locked, suspended or rate-limited GitHub account no longer holds up your work. The ticket page says "GitHub CI was not used for this merge" and why. With **Before a release only**, every merge runs the project's full check instead, so it needs the full check command filled in. A release still needs a passing GitHub CI run on its commit.
+- GitHub: when GitHub refuses a call because Boss Man went over its rate limit, Boss Man now waits until the time GitHub names before it calls that repository again, with either token. It never re-sends a refused call with the other account's token. The CEO is told at the first refusal, and Settings → Server and runner → **Updates** → **Server health** shows "Waiting on GitHub" and until when. Calls that waited are sent once the time has passed.
+- Models: DeepSeek-V4.1-Flash-1214 is now in the model list for OpenCode on Synthetic, and new Synthetic models now reach the list without waiting for a Boss Man update. This takes effect after you update the runners and press **Agents → Refresh models**.
+- Claude subscriptions: an agent paid from a second Claude subscription now goes back to it once that subscription's weekly limit has reset, even if no new usage report has arrived. Before, it could stay on the other account.
+- Wiki: the page list widens while you search, so the best match's title shows whole on one line.
+- Ready-made images install: the one-command install no longer prints a stray "Permission denied" line about `/proc/1/environ` when you run it as a normal user. The install itself works as before.
+- Runner memory: if a check worker is set up to take your checks, your runner is now still given memory for checks. Before, Boss Man left that memory out, but the runner still takes checks beside the worker, so it could be sized too small and agent runs were stopped when it ran out of memory. This takes effect after you update the runners.
+- Merge queue: when several approved tickets wait for GitHub CI together, Boss Man now sends one copy to GitHub for the whole batch instead of one for each ticket, and none for a copy it is about to replace, so GitHub runs fewer checks. On the **Merges** tab, a ticket in the batch says it is waiting for GitHub CI on another ticket's run, "which includes this change".
+- Merge queue: unticking **Wait for GitHub CI before merging** (Settings → Server and runner → Limits and checks) now takes effect straight away, with no restart. Merges already in the merge queue stop sending copies to GitHub and stop waiting for GitHub CI, and land on Boss Man's own check. Before, merges that had already started kept waiting for GitHub.
+- Second GitHub account: the setup card and the help for **Merge gate token (second account)** on Settings → Secrets now say what GitHub's Terms ask of a machine account. You create it yourself, give it an email address you read, use it only for automated tasks and keep to one. The card also asks you to say in the account's profile what it is for and who runs it.
+- TrueNAS install guide: the commands that give the feedback portal its own port now work as pasted. You set the NAS's address once, as `NAS_IP`, instead of replacing `<nas-ip>` in each line.
+
+## 16 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Board: scrolling no longer stutters on a phone. The sideways scroll bar and the marks for work that is running no longer redraw the whole page at every step of a scroll.
+- Settings → Projects: the **Cost correction** panel opens straight away. Before, it could stop with "Boss Man took too long to answer".
+- Settings → Server and runner: the **Workspace disk** figure now counts a file that several ticket copies share only once, so it shows the space really used. Before, it could read about three times too high, and the warning about the workspace cap could come too early. This takes effect after you update the runners.
+- GitHub: if GitHub refuses the second account's token as suspended, blocked or revoked, Boss Man stops using that token for six hours and does not use your own GitHub token in its place, so your own account is not put at the same risk. You get one card that says what GitHub said. Merges that wait for GitHub's checks are held and say "GitHub CI is paused", and Boss Man's own checks carry on. Granting a new token ends the pause at once.
+- Safari: the **Go to date** box in Chat and a Roadmap milestone's target date now show a focus ring when you reach them with the keyboard, as they do in Chrome and Firefox.
+- Staging: a staging copy now has its own memory limits, 3 GB for its server and 1 GB for its database. If the machine runs short of memory, staging is stopped before your main server and database. An existing staging copy takes the new limits the next time you deploy to it.
+- Website: in Safari, the silent video on the home page shows one scene filling its frame again, and the line under it says "full video" once.
+
+## 12 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Website: the one-command install in the Linux and Proxmox guides can be pasted as it is. It picks the newest release and fills in this machine's address by itself. Before, it could stop with a "not found" error, and the version with `<host-ip>` in it broke when pasted.
+- Settings → Projects: the **Cost correction** panel now shows on any project card you open with **Edit settings**, not only on the first one.
+- Server updates: when a runner update waits until after the trial, agents start work again as soon as the new server is live. Before, they waited through the whole 15-minute trial.
+- Merge queue: while the checks on main are failing, the ticket that fixes them goes first and merges on its own. Work already in the queue steps back and keeps its place.
+- Board: when an approved ticket is sent back for a failed check and its agent already has two tickets in progress, the ticket now goes to Ready with the failing step noted. Before, it went to In progress with no run going.
+- Fewer false alarms: the "check queue is growing" warning no longer fires when one more check joins for a moment, or while a background check is letting ordinary work go first on purpose.
 
 ## 11 December 2026
 

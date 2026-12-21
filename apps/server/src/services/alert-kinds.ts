@@ -162,6 +162,10 @@ export const ALERT_KINDS = {
   github_account_hidden: {
     topRung: "ceo",
   },
+  // github-rate-limit.ts (BOS-4319): GitHub answered a call with a rate-limit refusal; Boss Man holds calls to that repo until the named time.
+  github_rate_limited: {
+    topRung: "ceo",
+  },
   // sweeps.ts missedWork (BOS-1015): a ticket woken again and again with nothing running on it. The Scrum Master
   // settles it first, then the CEO; it reaches the owner only if the CEO escalates it.
   looks_stuck: {

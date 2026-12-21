@@ -196,6 +196,23 @@ describe("runner memory over the machine", () => {
     expect(runnerMemoryOverText(ceiling)).not.toContain("still have the larger limits");
   });
 
+  it("BOS-4429: says whether BOSSMAN_RUNNER_MEMORY is set on the host, never 'if it is set'", () => {
+    for (const shape of [over, ceiling]) {
+      const set = runnerMemoryOverText({ ...shape, envMemoryCap: 9 * GB });
+      expect(set).toContain("BOSSMAN_RUNNER_MEMORY is set to 9 GB in the host's .env: remove it (Boss Man then ");
+      expect(set).not.toContain("if it is set");
+
+      const unset = runnerMemoryOverText({ ...shape, envMemoryCap: null });
+      expect(unset).not.toContain("BOSSMAN_RUNNER_MEMORY");
+      expect(unset).not.toContain("remove");
+      expect(unset).not.toContain("if it is set");
+
+      const unknown = runnerMemoryOverText(shape);
+      expect(unknown).toContain("Boss Man can't tell whether BOSSMAN_RUNNER_MEMORY is set in the host's .env: the launcher on this host is older than this version and doesn't report it.");
+      expect(unknown).not.toContain("if it is set");
+    }
+  });
+
   it("the ceiling card's close reason doesn't add up the runners' limits or count the other stack's runners at their limit", async () => {
     const watch = runnerBudgetWatch(db, { now: () => T0, homeCompany: async () => "co-1", raise: async () => undefined, isOpen: async () => false });
     expect(await watch({ ...ceiling, over: false })).toBe("fits");

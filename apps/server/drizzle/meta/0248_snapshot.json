@@ -1,5 +1,5 @@
 {
-  "id": "528a04a0-274f-419d-b536-8322b530582a",
+  "id": "6a7aed75-4e91-454b-be1d-143e92ab29a7",
   "prevId": "c1085ed3-5081-40d1-a0ae-3fc18e9d211a",
   "version": "7",
   "dialect": "postgresql",
@@ -5650,84 +5650,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.github_account_checks": {
-      "name": "github_account_checks",
-      "schema": "",
-      "columns": {
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "day": {
-          "name": "day",
-          "type": "date",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "login": {
-          "name": "login",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "answer": {
-          "name": "answer",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "status": {
-          "name": "status",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "checked_at": {
-          "name": "checked_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "alerted": {
-          "name": "alerted",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "github_account_checks_company_id_companies_id_fk": {
-          "name": "github_account_checks_company_id_companies_id_fk",
-          "tableFrom": "github_account_checks",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "github_account_checks_company_id_day_pk": {
-          "name": "github_account_checks_company_id_day_pk",
-          "columns": [
-            "company_id",
-            "day"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.github_alert_tickets": {
       "name": "github_alert_tickets",
       "schema": "",
@@ -9052,6 +8974,13 @@
           "primaryKey": false,
           "notNull": true,
           "default": true
+        },
+        "github_ci": {
+          "name": "github_ci",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'every_merge'"
         },
         "created_at": {
           "name": "created_at",

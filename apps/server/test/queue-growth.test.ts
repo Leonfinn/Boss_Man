@@ -65,6 +65,7 @@ async function setup(opts: { train?: boolean } = {}) {
         tree: "b".repeat(40),
         state: "queued",
         queuedAt: at,
+        enqueuedAt: at,
         ...over,
       })
       .returning();
@@ -464,11 +465,11 @@ describe("background-lane deferral in queueNow and queueGrowing (BOS-4116)", () 
     expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 1, oldestQueuedAt: null });
 
     // 130m total (10m past 120m laneAge): wait measured from 120m mark (10m <= 60m).
-    await s.db.update(checkJobs).set({ queuedAt: new Date(now.getTime() - 130 * MIN) }).where(eq(checkJobs.id, j.id));
+    await s.db.update(checkJobs).set({ queuedAt: new Date(now.getTime() - 130 * MIN), enqueuedAt: new Date(now.getTime() - 130 * MIN) }).where(eq(checkJobs.id, j.id));
     expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 1, oldestQueuedAt: new Date(now.getTime() - 10 * MIN) });
 
     // 185m total (65m past 120m laneAge): oldestMin = 65 > 60 -> triggers once queue grows.
-    await s.db.update(checkJobs).set({ queuedAt: new Date(now.getTime() - 185 * MIN) }).where(eq(checkJobs.id, j.id));
+    await s.db.update(checkJobs).set({ queuedAt: new Date(now.getTime() - 185 * MIN), enqueuedAt: new Date(now.getTime() - 185 * MIN) }).where(eq(checkJobs.id, j.id));
     expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 1, oldestQueuedAt: new Date(now.getTime() - 65 * MIN) });
 
     // With laneAge = 0 (ageing turned off): tier-2 merge yields indefinitely (len=1, oldestQueuedAt=null),
@@ -514,5 +515,49 @@ describe("background-lane deferral in queueNow and queueGrowing (BOS-4116)", () 
     const fixMainAt = new Date(now.getTime() - 72 * MIN);
     await s.addJob(bgTicket, fixMainAt, { kind: "merge", priority: 2, fixesMain: true });
     expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 1, oldestQueuedAt: fixMainAt });
+  });
+});
+
+describe("restacked merge checks measure wait from fresh enqueue (BOS-4327)", () => {
+  it("uses enqueuedAt, not the earlier job's kept queuedAt, while keeping the restacked job's place in line", async () => {
+    const s = await setup({ train: false });
+    const a = await s.addTicket();
+    const b = await s.addTicket();
+
+    const old = await s.q.enqueue({ companyId: s.companyId, projectId: s.projectId, ticketId: a, kind: "merge", scope: "full", commit: "1".repeat(40), tree: "old-tree" });
+    const earlier = new Date(Date.now() - 101 * MIN);
+    await s.db.update(checkJobs).set({ queuedAt: earlier, enqueuedAt: earlier, state: "passed", endedAt: new Date() }).where(eq(checkJobs.id, old.job.id));
+
+    const newer = await s.q.enqueue({ companyId: s.companyId, projectId: s.projectId, ticketId: b, kind: "merge", scope: "full", commit: "2".repeat(40), tree: "newer-tree" });
+    const restacked = await s.q.enqueue({ companyId: s.companyId, projectId: s.projectId, ticketId: a, kind: "merge", scope: "full", commit: "3".repeat(40), tree: "restacked-tree" });
+    expect(restacked.reused).toBeNull();
+
+    // BOS-1328 place keeping is untouched: the restacked merge still goes ahead of the newer ticket's job.
+    expect(restacked.job.queuedAt.getTime()).toBe(earlier.getTime());
+    expect(restacked.job.queuedAt.getTime()).toBeLessThan(newer.job.queuedAt.getTime());
+    // Its wait starts at this job's own enqueue, not the earlier run's kept place.
+    expect(restacked.job.enqueuedAt.getTime()).toBeGreaterThan(earlier.getTime() + 60 * MIN);
+
+    await s.db.update(checkJobs).set({ state: "cancelled", endedAt: new Date() }).where(eq(checkJobs.id, newer.job.id));
+    const at = new Date(restacked.job.enqueuedAt.getTime() + 2 * MIN);
+    const snap = await queueNow(s.db, s.companyId, at);
+    expect(snap.len).toBe(1);
+    expect(snap.oldestQueuedAt?.toISOString()).toBe(restacked.job.enqueuedAt.toISOString());
+
+    // Same growth shape as the 16 Dec incident: 1, 1, 1, 2, 3, 4 waiting, drained within minutes.
+    let t = at;
+    let lastRec: Awaited<ReturnType<typeof recordQueueReading>> | null = null;
+    for (const add of [0, 0, 0, 1, 1, 1]) {
+      for (let i = 0; i < add; i++) await s.addJob(await s.addTicket(), t, { kind: "pre_review", scope: "quick" });
+      lastRec = await recordQueueReading(s.db, s.companyId, t);
+      t = new Date(t.getTime() + MIN);
+    }
+    expect(lastRec!.readings.map((r) => r.len)).toEqual([1, 1, 1, 2, 3, 4]);
+    expect(lengthGrowing(lastRec!.readings)).toBe(true);
+    expect(lastRec!.oldestMin).toBe(7);
+    const g = await queueGrowing(s.db, s.companyId, t);
+    expect(g.oldestMin).toBe(8);
+    expect(g.growing).toBe(false);
+    expect(await queueGrowthOverReason(s.db, s.companyId, t)).toMatch(/not over 60/);
   });
 });

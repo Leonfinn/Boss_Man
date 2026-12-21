@@ -55,7 +55,7 @@ jobs:
           WEEKLY: "47 4 * * 0"
         run: |
           # images_paths: Docker builds and container tests, which the runner can't do (it has no Docker socket).
-          images_paths='(^|/)Dockerfile|^docker-compose|^deploy/|^scripts/|^skills/|^pnpm-lock\.yaml|^\.github/workflows/|^apps/runner/|^apps/updater/|check-worker|^packages/shared/src/protocol'
+          images_paths='(^|/)Dockerfile|^docker-compose|^deploy/|^scripts/|^skills/|^pnpm-lock\.yaml|^\.github/workflows/|^apps/runner/|^apps/updater/|^apps/server/src/(services/check-workers|routes/check-worker-socket)\.|^apps/web/src/pages/settings/[Cc]heck[Ww]orkers|^apps/web/src/pages/settings/check-worker-compose|^deploy/check-worker/|^packages/shared/src/protocol'
           # The nightly run builds no images; the weekly run and a run by hand build everything.
           if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$SCHEDULE" != "$WEEKLY" ]; then
             printf 'check=true\nimages=false\nhoststeps=true\nweb=true\n' >>"$GITHUB_OUTPUT"; exit 0
@@ -232,6 +232,31 @@ jobs:
           node scripts/check-in-memory-state.mjs
           node scripts/check-test-lines.mjs
       - run: pnpm -r --no-bail typecheck
+      # BOS-4146: the site browser tests (apps/site) run every case in Chromium and WebKit, and site-browser.ts fails
+      # when a browser is missing once this job opts them in (BOSSMAN_REQUIRE_SITE_BROWSER below). This job runs all
+      # workspace tests, so it must supply both engines, as web-browser does. Same Playwright pin as the runner image's
+      # webkit add-on; the tests resolve the global install through NODE_PATH. Browsers land under the pin, so the
+      # install and the launch never disagree (BOS-3843).
+      # CI is NOT the flag itself: site-browser.ts ignores CI alone (its pre-review job on main installs no WebKit, and
+      # has not yet run this step). BOSSMAN_REQUIRE_SITE_BROWSER is site-specific: apps/web's tests also read
+      # BOSSMAN_REQUIRE_BROWSER, before its build, and would fail on a missing apps/web/dist in the same unit-tests step.
+      - name: Playwright, a Chromium and WebKit (site browser tests, BOS-4146)
+        env:
+          PLAYWRIGHT_VERSION: 1.64.1
+        run: |
+          npm install -g --no-audit --no-fund "playwright@${PLAYWRIGHT_VERSION}"
+          echo "NODE_PATH=$(npm root -g)" >>"$GITHUB_ENV"
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/ms-playwright"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >>"$GITHUB_ENV"
+          echo "BOSSMAN_REQUIRE_SITE_BROWSER=1" >>"$GITHUB_ENV"
+          if [ -x /usr/bin/google-chrome ]; then /usr/bin/google-chrome --version; else playwright install --with-deps chromium; fi
+          playwright install --with-deps webkit
+          # Probe each engine exactly as site-browser.ts launches it. On ubuntu-latest /usr/bin/google-chrome exists,
+          # so Chromium is NOT installed under $RUNNER_TEMP/ms-playwright, and Playwright's chromium.launch() does not
+          # find the system build on its own; pass its path, as the harness does. WebKit has no system build, so probe
+          # Playwright's own.
+          CHROME="$( [ -x /usr/bin/google-chrome ] && echo /usr/bin/google-chrome )" NODE_PATH="$(npm root -g)" node -e 'const p = require("playwright"); const chromium = process.env.CHROME ? p.chromium.launch({ executablePath: process.env.CHROME }) : p.chromium.launch(); Promise.all([chromium, p.webkit.launch()]).then((bs) => Promise.all(bs.map((b) => b.close()))).then(() => console.log("Chromium and WebKit launch:", require("playwright/package.json").version)).catch((e) => { console.error(e); process.exit(1); });' \
+            || { echo "::error title=WebKit or Chromium did not launch::the installs did not leave a launchable browser for the site browser tests"; exit 1; }
       # Runs even when typecheck failed, so one run reports every fault (BOS-1661).
       # --reporter-hide-prefix: vitest prints "::error file=…,title=<test>" for each failure, but GitHub only turns a
       # line into an annotation when it starts with "::", and pnpm -r puts "apps/<pkg> test: " in front. Without the
@@ -472,7 +497,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/img"
           docker save boss-man-server:ci boss-man-launcher:current boss-man-netguard:current | gzip -1 > "$RUNNER_TEMP/img/images-${{ matrix.arch }}.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: images-${{ matrix.arch }}
           path: ${{ runner.temp }}/img/images-${{ matrix.arch }}.tar.gz
@@ -543,6 +568,12 @@ jobs:
             # test that failed by chance. The job still fails on its exit code; these stay readable on the run's page.
             echo "::warning title=check worker image: first errors::$(grep -E -m4 -A6 'FAIL|Error|error TS' "$clean" | tr '\n' '|' | cut -c1-3000 | sed -e 's/%/%25/g' -e 's/\r/%0D/g')"
             echo "::warning title=check worker image: failed tests::$(grep -E '✗|×' "$clean" | head -40 | tr '\n' '|' | cut -c1-3000 | sed -e 's/%/%25/g' -e 's/\r/%0D/g')"
+            # BOS-4358: vitest fails a package with every test passing when it caught an unhandled error, and prints that error
+            # at the very end of a long log, after the first-errors note above has used its 4 matches on passing test names. Runs
+            # 49880245781 and 49959318822 both failed that way and the error's text was lost. This note keeps the block: the
+            # header, the error's name and message, its stack, and the line that names the test file and the latest test.
+            unhandled="$(grep -m1 -A40 'Unhandled Errors' "$clean" | grep -v 'node_modules' | tr '\n' '|' | cut -c1-3000 | sed -e 's/%/%25/g' -e 's/\r/%0D/g')"
+            if [ -n "$unhandled" ]; then echo "::warning title=check worker image: unhandled errors::$unhandled"; fi
           fi
           exit "$rc"
 
@@ -559,7 +590,7 @@ jobs:
         ports:
           - 5000:5000
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/in
       - name: Join each image's two architectures and check both are in it

@@ -36,22 +36,23 @@ export function lengthGrowing(readings: QueueReading[]): boolean {
 
 /**
  * Pure: when a servable queued check's non-yielding wait begins, or null if it yields indefinitely (BOS-4116).
- * Ordinary, urgent, fixesMain, and moved-to-front checks count from `queuedAt`.
+ * Ordinary, urgent, fixesMain, and moved-to-front checks count from `enqueuedAt` (BOS-4327: not `queuedAt`, which
+ * a restacked merge keeps from its earlier job for its place in line).
  * A tier-2 background-lane check intentionally yields to newer ordinary work (BOS-1403 / BOS-1803):
  * - pre_review stops yielding at the earlier of `laneAgeMs` (when > 0) and `QUICK_STARVE_MS`;
  * - merge stops yielding at `laneAgeMs` (when > 0), or yields indefinitely when `laneAgeMs <= 0`.
  */
 export function effectiveWaitStart(
-  job: { kind: string; queuedAt: Date; priority: number; fixesMain: boolean; frontAt: Date | null },
+  job: { kind: string; enqueuedAt: Date; priority: number; fixesMain: boolean; frontAt: Date | null },
   laneAgeMs: number,
 ): Date | null {
-  if (job.fixesMain || job.frontAt || job.priority !== 2) return job.queuedAt;
+  if (job.fixesMain || job.frontAt || job.priority !== 2) return job.enqueuedAt;
   if (job.kind === "pre_review") {
     const deferMs = laneAgeMs > 0 ? Math.min(laneAgeMs, QUICK_STARVE_MS) : QUICK_STARVE_MS;
-    return new Date(job.queuedAt.getTime() + deferMs);
+    return new Date(job.enqueuedAt.getTime() + deferMs);
   }
   if (laneAgeMs <= 0) return null;
-  return new Date(job.queuedAt.getTime() + laneAgeMs);
+  return new Date(job.enqueuedAt.getTime() + laneAgeMs);
 }
 
 export async function readings(db: Db, companyId: string): Promise<QueueReading[]> {
@@ -75,7 +76,7 @@ export async function queueNow(db: Db, companyId: string, at?: Date): Promise<{ 
       priority: checkJobs.priority,
       fixesMain: checkJobs.fixesMain,
       frontAt: checkJobs.frontAt,
-      queuedAt: checkJobs.queuedAt,
+      enqueuedAt: checkJobs.enqueuedAt,
       mainState: projects.mainState,
       hasTicket: tickets.id,
       urgent: tickets.urgent,
@@ -100,7 +101,7 @@ export async function queueNow(db: Db, companyId: string, at?: Date): Promise<{ 
     }
   }
 
-  const servable: Array<{ kind: string; queuedAt: Date; priority: number; fixesMain: boolean; frontAt: Date | null }> = [];
+  const servable: Array<{ kind: string; enqueuedAt: Date; priority: number; fixesMain: boolean; frontAt: Date | null }> = [];
   for (const j of queued) {
     if (j.kind === "merge" && !j.fixesMain) {
       if (j.mainState === "red") continue;
@@ -114,9 +115,9 @@ export async function queueNow(db: Db, companyId: string, at?: Date): Promise<{ 
           background: isBackgroundLaneTitle(j.agentTitle),
         })
       : j.priority;
-    const queuedAt = j.queuedAt instanceof Date ? j.queuedAt : new Date(j.queuedAt);
+    const enqueuedAt = j.enqueuedAt instanceof Date ? j.enqueuedAt : new Date(j.enqueuedAt);
     const frontAt = j.frontAt ? (j.frontAt instanceof Date ? j.frontAt : new Date(j.frontAt)) : null;
-    servable.push({ kind: j.kind, queuedAt, priority, fixesMain: j.fixesMain, frontAt });
+    servable.push({ kind: j.kind, enqueuedAt, priority, fixesMain: j.fixesMain, frontAt });
   }
 
   const hasYieldingTier2 = servable.some((j) => !j.fixesMain && !j.frontAt && j.priority === 2);
@@ -132,19 +133,29 @@ export async function queueNow(db: Db, companyId: string, at?: Date): Promise<{ 
   return { len: servable.length, oldestQueuedAt };
 }
 
+/**
+ * BOS-3992: the oldest queued check's wait in minutes, measured from `floor` (an update hold's end) when that is later than
+ * the check queued, so held time never counts.
+ */
+export function oldestMinFrom(oldestQueuedAt: Date | null, at: Date, floor: Date | null = null): number {
+  if (!oldestQueuedAt) return 0;
+  const start = floor && floor.getTime() > oldestQueuedAt.getTime() ? floor : oldestQueuedAt;
+  return Math.floor((at.getTime() - start.getTime()) / 60_000);
+}
+
 /** One ledger pass's reading: appended and kept (last 6). Returns the readings now stored and the live facts. */
-export async function recordQueueReading(db: Db, companyId: string, at: Date): Promise<{ readings: QueueReading[]; len: number; oldestMin: number }> {
+export async function recordQueueReading(db: Db, companyId: string, at: Date, floor: Date | null = null): Promise<{ readings: QueueReading[]; len: number; oldestMin: number }> {
   const now = await queueNow(db, companyId, at);
   const next = [...(await readings(db, companyId)), { at: at.toISOString(), len: now.len }].slice(-QUEUE_READINGS_KEPT);
   await db.insert(settings).values({ key: QUEUE_READINGS_KEY(companyId), value: next }).onConflictDoUpdate({ target: settings.key, set: { value: next } });
-  return { readings: next, len: now.len, oldestMin: now.oldestQueuedAt ? Math.max(0, Math.floor((at.getTime() - now.oldestQueuedAt.getTime()) / 60_000)) : 0 };
+  return { readings: next, len: now.len, oldestMin: oldestMinFrom(now.oldestQueuedAt, at, floor) };
 }
 
 /** The condition the kind fires on, from the stored readings and the live queue. */
-export async function queueGrowing(db: Db, companyId: string, at: Date): Promise<{ growing: boolean; len: number; oldestMin: number; before: number | null }> {
+export async function queueGrowing(db: Db, companyId: string, at: Date, floor: Date | null = null): Promise<{ growing: boolean; len: number; oldestMin: number; before: number | null }> {
   const stored = await readings(db, companyId);
   const now = await queueNow(db, companyId, at);
-  const oldestMin = now.oldestQueuedAt ? Math.max(0, Math.floor((at.getTime() - now.oldestQueuedAt.getTime()) / 60_000)) : 0;
+  const oldestMin = oldestMinFrom(now.oldestQueuedAt, at, floor);
   return { growing: lengthGrowing(stored) && oldestMin > OLDEST_WAIT_MIN, len: now.len, oldestMin, before: stored.length >= QUEUE_READINGS_KEPT ? stored[stored.length - 1 - QUEUE_PASSES]!.len : null };
 }
 
@@ -152,9 +163,10 @@ export async function queueGrowing(db: Db, companyId: string, at: Date): Promise
  * The closer and the rule's `met`: why an open `queue-growing` fault is over, or null while the overdue backlog stands (BOS-4122).
  * Keeps `queueGrowing` as the opening trigger while refusing to close on a 3-pass plateau while servable checks still wait over
  * `OLDEST_WAIT_MIN`; closes only once the servable queue empties or its oldest wait drops to `OLDEST_WAIT_MIN` or below.
+ * BOS-3992: `floor` (an update hold's end) keeps held time from counting, so the deadline re-anchors after a hold.
  */
-export async function queueGrowthOverReason(db: Db, companyId: string, at: Date): Promise<string | null> {
-  const g = await queueGrowing(db, companyId, at);
+export async function queueGrowthOverReason(db: Db, companyId: string, at: Date, floor: Date | null = null): Promise<string | null> {
+  const g = await queueGrowing(db, companyId, at, floor);
   if (g.len === 0) return "no servable checks wait in the queue";
   const oldestMin = Math.max(0, g.oldestMin);
   if (oldestMin <= OLDEST_WAIT_MIN) {

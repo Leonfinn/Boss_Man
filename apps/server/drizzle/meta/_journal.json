@@ -1608,8 +1608,36 @@
     {
       "idx": 248,
       "version": "7",
-      "when": 1797491926910,
-      "tag": "0248_github_account_checks",
+      "when": 1797488620031,
+      "tag": "0248_github_ci_setting",
+      "breakpoints": true
+    },
+    {
+      "idx": 249,
+      "version": "7",
+      "when": 1797621188226,
+      "tag": "0249_run_setup_step",
+      "breakpoints": true
+    },
+    {
+      "idx": 250,
+      "version": "7",
+      "when": 1797700884260,
+      "tag": "0250_github_writes_per_hour",
+      "breakpoints": true
+    },
+    {
+      "idx": 251,
+      "version": "7",
+      "when": 1797700884261,
+      "tag": "0251_check_jobs_enqueued_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 252,
+      "version": "7",
+      "when": 1797820499600,
+      "tag": "0252_github_account_checks",
       "breakpoints": true
     }
   ]

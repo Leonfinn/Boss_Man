@@ -58,6 +58,24 @@ export function faultCardsOfNote(note: string | null | undefined): string[] | nu
   return [...ids];
 }
 
+/**
+ * BOS-4184: a fault wake's note as paragraphs, each with the fault cards it opens with. The card's own <untrusted> text may
+ * hold blank lines, so each block is set aside before the split and put back after it; a header inside card text never
+ * counts. `ids` is empty for a paragraph that does not open with a fault header (the owner's words, a command): such a
+ * paragraph is never taken out. A block that never closes is not set aside, so its pieces have no header and stay.
+ */
+function faultParagraphs(note: string | null | undefined): { text: string; ids: string[] }[] {
+  const blocks: string[] = [];
+  const masked = (note ?? "").replace(/<untrusted\b[^>]*>[\s\S]*?<\/untrusted>/gi, (b) => `\u0000${blocks.push(b) - 1}\u0000`);
+  return masked
+    .split(/\n\s*\n/)
+    .filter((p) => p.trim())
+    .map((p) => ({
+      text: p.replace(/\u0000(\d+)\u0000/g, (_m, i: string) => blocks[Number(i)]!),
+      ids: new RegExp(FAULT_HEADER.source, "i").test(p.trim().split("\n")[0]!) ? [...new Set([...p.matchAll(FAULT_HEADER)].map((m) => m[1]!.toLowerCase()))] : [],
+    }));
+}
+
 /** The activity line for a dropped card wake: a card wake is the CEO's, a fault wake is its fixer's or the CEO's. */
 export const droppedCardWakeSummary = (reason: string, why: string): string => `Dropped a "${reason}" wake${FAULT_WAKE_REASONS.includes(reason) ? "" : " for the CEO"}: ${why}`;
 
@@ -130,6 +148,21 @@ export async function settledCardWake(db: Db, w: { companyId: string; agentId: s
  */
 export async function settledCardView(db: Db, w: { companyId: string; reason: string; note: string | null }): Promise<{ lines: string[]; note: string | null }> {
   const same = { lines: [], note: w.note };
+  // BOS-4184: a joined fault wake that starts because one fault is still open must not carry the closed faults' paragraphs.
+  if (FAULT_WAKE_REASONS.includes(w.reason)) {
+    const paras = faultParagraphs(w.note);
+    const named = [...new Set(paras.flatMap((p) => p.ids))];
+    if (!named.length) return same;
+    const { settled } = await settledCards(db, w.companyId, named);
+    if (!settled.length) return same;
+    const done = new Set(settled.map((c) => c.id));
+    const kept = paras.filter((p) => !(p.ids.length && p.ids.every((id) => done.has(id))));
+    if (kept.length === paras.length) return same;
+    return {
+      lines: settled.map((c) => `Already closed (fault ${c.id}): ${c.answer ?? "its cause is gone"}. Do not work on it; read it with the decisions tool only if you need to.`),
+      note: kept.length ? kept.map((p) => p.text).join("\n\n") : null,
+    };
+  }
   if (!CARD_WAKE_REASONS.includes(w.reason)) return same;
   const ids = cardsNamedBy(w.note);
   if (!ids.length) return same;
