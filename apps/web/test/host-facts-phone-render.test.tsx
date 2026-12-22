@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { DeviceReport } from "@boss-man/shared";
 import { ThisHost } from "../src/pages/Settings";
 import { contentEdgeProblems } from "./content-edge";
+import { stubFetchByUrl } from "./stub-fetch";
 
 // BOS-4563: Settings → This host reported facts on a phone. The real ThisHost component and the real
 // styles.css are rendered with seeded facts (a long fact name, short values like "running", long values
@@ -15,7 +16,7 @@ import { contentEdgeProblems } from "./content-edge";
 
 const css = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
 
-const at = "2026-12-22T09:00:00Z";
+const at = new Date(Date.now() - 60_000).toISOString();
 const view = {
   hostName: "host-a",
   reportedAt: at,
@@ -37,7 +38,7 @@ const view = {
 let html = "";
 beforeAll(async () => {
   localStorage.setItem("bossman.hostFacts.open", "1");
-  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(view), { status: 200 })));
+  stubFetchByUrl({ "/api/host-facts": view });
   const { container, findByTestId } = (await import("@testing-library/react")).render(<ThisHost />);
   await findByTestId("host-facts");
   html = container.innerHTML;
