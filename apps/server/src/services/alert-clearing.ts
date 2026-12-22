@@ -7,7 +7,8 @@
 import { and, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { mergeContext } from "./decision-context.js";
 import type { Db } from "../db/client.js";
-import { decisions, features, fundingSources, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
+import { DEFAULT_LOGIN_ID } from "./account-used-up.js";
+import { agents, decisions, features, fundingSources, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { COST_REPAIR_HELD } from "./cost-repair.js";
 import { record } from "./activity.js";
 import { dropSettledCardWakes } from "./settled-card-wakes.js";
@@ -418,10 +419,15 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "accountRanOk": {
         // A run on this account that finished without an error, since the card was raised. Only that proves
         // a revoked key, a logged-out session or an empty credit balance is fixed (BOS-469, security review).
+        // "company" is the card's company's default Claude login (BOS-3730): a Claude agent's run there records no source.
+        const onAccount =
+          c.fundingSourceId === DEFAULT_LOGIN_ID
+            ? and(eq(runs.companyId, card.companyId), isNull(runs.fundingSourceId), sql`exists (select 1 from ${agents} where ${agents.id} = ${runs.agentId} and ${agents.agentKind} = 'claude')`)
+            : eq(runs.fundingSourceId, c.fundingSourceId);
         const [clean] = await db
           .select({ endedAt: runs.endedAt })
           .from(runs)
-          .where(and(eq(runs.fundingSourceId, c.fundingSourceId), gt(runs.startedAt, card.createdAt), sql`${runs.endedAt} is not null`, sql`coalesce(${runs.outcome}, '') not like 'error:%'`, sql`coalesce(${runs.outcome}, '') not like 'lost:%'`, sql`coalesce(${runs.outcome}, '') not like 'interrupted'`))
+          .where(and(onAccount, gt(runs.startedAt, card.createdAt), sql`${runs.endedAt} is not null`, sql`coalesce(${runs.outcome}, '') not like 'error:%'`, sql`coalesce(${runs.outcome}, '') not like 'lost:%'`, sql`coalesce(${runs.outcome}, '') not like 'interrupted'`))
           .orderBy(runs.endedAt)
           .limit(1);
         return clean?.endedAt ? `a run on the account succeeded at ${hhmm(clean.endedAt)}` : null;

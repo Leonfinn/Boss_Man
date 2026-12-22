@@ -47,7 +47,7 @@ beforeAll(async () => {
   }));
   const { render, cleanup } = await import("@testing-library/react");
   const { container, findByText: find } = render(<FundingCards />);
-  await find("Who used it, last 7 days");
+  await find("Who used it"); // BOS-4144: a fold now, so wait for its label alone.
   html = container.innerHTML;
   cleanup();
   vi.unstubAllGlobals();
@@ -98,10 +98,11 @@ const read = () => {
   if (!card) return null;
   const main = (card.closest("main") as HTMLElement).getBoundingClientRect();
   const box = card.getBoundingClientRect();
-  const who = card.querySelector("details.weeks") as HTMLElement | null;
+  // BOS-4144: the boss calls and the footnotes are folds now, so open every fold and read the whole card.
+  for (const d of card.querySelectorAll("details")) (d as HTMLDetailsElement).open = true;
   return {
     text: card.innerText,
-    whoText: who?.innerText ?? "",
+    whoText: card.innerText,
     overflow: card.scrollWidth - card.clientWidth,
     left: box.left,
     right: box.right,

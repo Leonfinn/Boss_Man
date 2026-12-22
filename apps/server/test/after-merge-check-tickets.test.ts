@@ -12,7 +12,8 @@ import { openPglite } from "../src/db/client.js";
 import { activity, checkTicketLinks, decisions, features, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { workflowService } from "../src/services/workflow.js";
 import { issueRunToken } from "../src/mcp.js";
-import { appendLine, CHECK_REPORTED_REASON, checkTicketDoneRefusal, checkTicketVerdict, FOLD_FROM, LONG_WATCH_FROM, openLongWatchChecks, parkWaitingChecks, splitStuckWatches, SPLIT_LATER_FROM } from "../src/services/after-merge-check-tickets.js";
+import { appendLine, CHECK_REPORTED_REASON, checkTicketDoneRefusal, checkTicketVerdict, FOLD_FROM, LONG_WATCH_FROM, longWatchNote, openLongWatchChecks, parkWaitingChecks, splitStuckWatches, SPLIT_LATER_FROM } from "../src/services/after-merge-check-tickets.js";
+import { reviewContext, type ReviewDeps } from "../src/services/review-ctx.js";
 import { EVENT_CHECK_END_FROM, eventCheckEndSweep, watchEndSweeps } from "../src/services/event-check-end.js";
 import { openBlockers } from "../src/services/ticket-links.js";
 import { wakeClass } from "../src/services/wake-classes.js";
@@ -385,34 +386,44 @@ describe("check tickets: split out, then report back", () => {
 // BOS-2643: BOS-2302 and BOS-2298 merged within hours, then sat open 3 days on a "(checked after merge)" watch: the
 // watchdog flagged them and the CEO cleared urgent marks. Boss Man now opens such a watch as its own check ticket when
 // the build ticket is opened (or its criteria are set), so the build closes at go-live (BOS-2417) and the check reports.
-describe("BOS-2643: a watch of a day or more is opened as its own check ticket", () => {
+describe("BOS-2643 / BOS-4460: a watch of a day or more is opened as its own check ticket at merge", () => {
   const WATCH = { text: "Over 3 days live, no main CI run is cancelled for a higher priority waiting request", after: "merge" as const };
   const ONCE = { text: "One go-live reading shows the new comment", after: "merge" as const };
   const checksOf = async (c: Awaited<ReturnType<typeof setup>>, id: string) => c.db.select().from(tickets).where(eq(tickets.checksTicketId, id));
+  const mergeBuild = async (c: Awaited<ReturnType<typeof setup>>, id: string, commit = "b".repeat(40), at = new Date()) => {
+    await c.db.update(tickets).set({ mergeCommit: commit, mergedAt: at, goLiveWait: "server" }).where(eq(tickets.id, id));
+    return openLongWatchChecks(c.db, c.work, id, { byAgentId: null, onMerge: true });
+  };
 
-  it("create_ticket opens the check with the build's assignee; the build closes at go-live and the check's pass lands on it", async () => {
+  it("create_ticket keeps the watch on the build; merging opens the check in Watching, the build closes at go-live and the check's pass lands on it", async () => {
     const c = await setup();
     const made = await c.create(c.co.ceo.id, { title: "Give each main commit its own CI group", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, WATCH, ONCE] });
     expect(made.isError, made.text).toBe(false);
-    expect(made.text).toContain('Criterion 2 needs a watch ("Over 3 days live")');
+    // BOS-4460: no check ticket while the build has not merged; the criterion stays on the build ticket.
+    expect(made.text).not.toContain("needs a watch");
+    expect(await checksOf(c, made.id!)).toEqual([]);
+    expect((await c.row(made.id!)).acceptanceCriteria).toEqual([BEFORE, WATCH, ONCE]);
+    expect(await openBlockers(c.db, made.id!)).toEqual([]);
+    // The build merges: the check ticket is opened now, in Watching, with the build's assignee.
+    const opened = await mergeBuild(c, made.id!);
+    expect(opened).toHaveLength(1);
     const [check, ...more] = await checksOf(c, made.id!);
     expect(more).toEqual([]);
-    expect([check!.checksCriterion, check!.assigneeAgentId, check!.systemState, check!.noCode]).toEqual([2, c.dev.id, "backlog", true]); // BOS-3886: waits in Backlog with its link, not Blocked
+    expect([check!.checksCriterion, check!.assigneeAgentId, check!.systemState, check!.noCode]).toEqual([2, c.dev.id, "watching", true]);
     expect(check!.acceptanceCriteria).toEqual([WATCH.text]);
     expect(check!.title).toMatch(/^Watch for [A-Z]+-\d+ criterion 2: Over 3 days live/);
-    // One way only: the check waits on the build's merge, and the build waits on nothing, so it can start and merge.
+    expect(check!.body).toMatch(/when [A-Z]+-\d+ merged/);
+    // One way only: the check waits on the build's close, and the build waits on nothing.
     const deps = await c.db.select().from(ticketDependencies);
-    expect(deps.filter((d) => d.blockedTicketId === check!.id).map((d) => [d.blockerTicketId, d.until])).toEqual([[made.id, "merged"]]);
+    expect(deps.filter((d) => d.blockedTicketId === check!.id).map((d) => [d.blockerTicketId, d.until])).toEqual([[made.id, "done"]]);
     expect(deps.filter((d) => d.blockedTicketId === made.id)).toEqual([]);
-    expect(await openBlockers(c.db, made.id!)).toEqual([]);
     expect((await openBlockers(c.db, check!.id)).map((b) => b.kind)).toEqual(["ticket"]);
-    // The build merges: the check is free to start.
-    await c.db.update(tickets).set({ mergeCommit: "b".repeat(40), systemState: "blocked", liveAt: new Date(), stateNote: "1 pass; 3 pass: the comment reads as merged" }).where(eq(tickets.id, made.id!));
-    expect(await openBlockers(c.db, check!.id)).toEqual([]);
     // Once live, the build closes with only the tied watch left (BOS-2417), instead of sitting open for 3 days.
+    await c.db.update(tickets).set({ systemState: "watching", goLiveWait: null, liveAt: new Date(), stateNote: "1 pass; 3 pass: the comment reads as merged" }).where(eq(tickets.id, made.id!));
     const closed = await c.setState(c.dev.id, { ticketId: made.id!, state: "done", summary: "1 pass; 3 pass: the comment reads as merged" });
     expect(closed.isError, closed.text).toBe(false);
     expect((await c.row(made.id!)).systemState).toBe("done");
+    expect(await openBlockers(c.db, check!.id)).toEqual([]);
     // The watch ends: the check's pass is written on the build's criterion 2.
     await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, check!.id));
     const reported = await c.setState(c.dev.id, { ticketId: check!.id, state: "done", summary: "1 pass: no main run cancelled in 3 days" });
@@ -420,16 +431,24 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
     expect((await c.row(made.id!)).stateNote).toMatch(/reported: 2 pass/);
   });
 
-  it("update_ticket setting the criteria opens it too, once; a short after-merge check stays on the build", async () => {
+  it("update_ticket on an unmerged build opens no check (even after a cancelled check); merging opens it once and a short after-merge check stays on the build", async () => {
     const c = await setup();
     const made = await c.create(c.co.ceo.id, { title: "Make the workflow comment honest", noCode: false, assignee: "Dev" });
     expect(await checksOf(c, made.id!)).toEqual([]);
-    const set = await c.call(c.co.ceo.id, "update_ticket", { ticketId: made.id, acceptanceCriteria: [BEFORE, ONCE, { text: "A week on, every skipped publish is followed by a published one", after: "merge" }], reason: "criteria at assignment" });
+    const week = { text: "A week on, every skipped publish is followed by a published one", after: "merge" as const };
+    const set = await c.call(c.co.ceo.id, "update_ticket", { ticketId: made.id, acceptanceCriteria: [BEFORE, ONCE, week], reason: "criteria at assignment" });
     expect(set.isError, set.text).toBe(false);
-    expect(set.text).toContain('Criterion 3 needs a watch ("A week on")');
-    // Setting them again doesn't open a second check for the same criterion.
-    await c.call(c.co.ceo.id, "update_ticket", { ticketId: made.id, acceptanceCriteria: [BEFORE, ONCE, { text: "A week on, every skipped publish is followed by a published one", after: "merge" }], reason: "same again" });
-    const checks = await checksOf(c, made.id!);
+    expect(set.text).not.toContain("needs a watch");
+    expect(await checksOf(c, made.id!)).toEqual([]);
+    // BOS-4460 regression (BOS-4456 / BOS-4457): editing an unmerged build whose earlier check was cancelled does not re-open one.
+    await c.db.insert(tickets).values({ companyId: c.co.company.id, projectId: c.project.id, title: "Old cancelled check", systemState: "done", outcome: "cancelled", checksTicketId: made.id!, checksCriterion: 3, acceptanceCriteria: [week.text] });
+    const edited = await c.call(c.co.ceo.id, "update_ticket", { ticketId: made.id, acceptanceCriteria: [BEFORE, ONCE, week], reason: "tidy before merge" });
+    expect(edited.isError, edited.text).toBe(false);
+    expect((await checksOf(c, made.id!)).filter((x) => x.systemState !== "done")).toEqual([]);
+    // Once the build merges, the check opens once; setting the criteria again opens no second check.
+    await mergeBuild(c, made.id!);
+    await c.call(c.co.ceo.id, "update_ticket", { ticketId: made.id, acceptanceCriteria: [BEFORE, ONCE, week], reason: "same again" });
+    const checks = (await checksOf(c, made.id!)).filter((x) => x.systemState !== "done");
     expect(checks.map((x) => [x.checksCriterion, x.assigneeAgentId])).toEqual([[3, c.dev.id]]);
   });
 
@@ -450,17 +469,18 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
     expect((await c.row(old!.id)).acceptanceCriteria).toEqual([BEFORE, WATCH]);
   });
 
-  it("nothing is opened for a no-code ticket, a done one, a check ticket, or a watch checked before merge", async () => {
+  it("nothing is opened for an unmerged ticket, a no-code ticket, a done one, a check ticket, or a watch checked before merge", async () => {
     const c = await setup();
     const base = { companyId: c.co.company.id, projectId: c.project.id, systemState: "ready" as const, assigneeAgentId: c.dev.id };
+    const [unmerged] = await c.db.insert(tickets).values({ ...base, title: "Unmerged build", acceptanceCriteria: [WATCH] }).returning();
     const [noCode] = await c.db.insert(tickets).values({ ...base, title: "Research", noCode: true, acceptanceCriteria: [WATCH] }).returning();
     const [closed] = await c.db.insert(tickets).values({ ...base, title: "Merged and closed", systemState: "done", mergeCommit: "c".repeat(40), acceptanceCriteria: [WATCH] }).returning();
     const [aCheck] = await c.db.insert(tickets).values({ ...base, title: "A check", checksTicketId: c.parent.id, checksCriterion: 2, acceptanceCriteria: [WATCH] }).returning();
-    const [inReview] = await c.db.insert(tickets).values({ ...base, title: "Review-time", acceptanceCriteria: [WATCH.text] }).returning();
-    for (const t of [noCode!, closed!, aCheck!, inReview!]) expect(await openLongWatchChecks(c.db, c.work, t.id, { byAgentId: null })).toEqual([]);
-    // The same call on a code ticket opens one, and a second call opens nothing more.
+    const [inReview] = await c.db.insert(tickets).values({ ...base, title: "Review-time", mergeCommit: "d".repeat(40), acceptanceCriteria: [WATCH.text] }).returning();
+    for (const t of [unmerged!, noCode!, closed!, aCheck!, inReview!]) expect(await openLongWatchChecks(c.db, c.work, t.id, { byAgentId: null })).toEqual([]);
+    // Once a code ticket merges, the same call opens one, and a second call opens nothing more.
     const [feat] = await c.db.insert(features).values({ companyId: c.co.company.id, title: "Banner waits for merges", status: "in_progress" }).returning();
-    const [build] = await c.db.insert(tickets).values({ ...base, title: "Build", featureId: feat!.id, acceptanceCriteria: [WATCH] }).returning();
+    const [build] = await c.db.insert(tickets).values({ ...base, title: "Build", featureId: feat!.id, mergeCommit: "e".repeat(40), acceptanceCriteria: [WATCH] }).returning();
     expect(await openLongWatchChecks(c.db, c.work, build!.id, { byAgentId: null })).toHaveLength(1);
     expect(await openLongWatchChecks(c.db, c.work, build!.id, { byAgentId: null })).toEqual([]);
     const [check] = await checksOf(c, build!.id);
@@ -468,31 +488,34 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
     expect(check!.featureId).toBeNull();
   });
 
-  // BOS-2797: BOS-2663 ("after the next beta release") and BOS-974 ("one real install") sat open or bounced until split
-  // by hand. A criterion that waits on a future event is split exactly like a duration watch.
-  it("an after-merge criterion that waits on a future event opens its own check, tied back to the build", async () => {
+  // BOS-2797 / BOS-4460: a criterion that waits on a future event opens its check at merge, tied back to the build.
+  it("an after-merge criterion that waits on a future event opens its own check at merge, tied back to the build", async () => {
     const c = await setup();
     const EVENT = { text: "After the next beta release, a real image install shows the new-release note", after: "merge" as const };
     const made = await c.create(c.co.ceo.id, { title: "Show the new-release note", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, ONCE, EVENT] });
     expect(made.isError, made.text).toBe(false);
-    expect(made.text).toContain('Criterion 3 needs a watch ("the next beta release")');
+    expect(await checksOf(c, made.id!)).toEqual([]);
+    const opened = await mergeBuild(c, made.id!);
+    expect(longWatchNote(opened)).toContain('Criterion 3 needs a watch ("the next beta release")');
     const [check, ...more] = await checksOf(c, made.id!);
     expect(more).toEqual([]);
-    expect([check!.checksCriterion, check!.assigneeAgentId, check!.systemState]).toEqual([3, c.dev.id, "backlog"]);
+    expect([check!.checksCriterion, check!.assigneeAgentId, check!.systemState]).toEqual([3, c.dev.id, "watching"]);
     expect(check!.body).toContain("waits on a future event");
     const deps = await c.db.select().from(ticketDependencies);
-    expect(deps.filter((d) => d.blockedTicketId === check!.id).map((d) => [d.blockerTicketId, d.until])).toEqual([[made.id, "merged"]]);
+    expect(deps.filter((d) => d.blockedTicketId === check!.id).map((d) => [d.blockerTicketId, d.until])).toEqual([[made.id, "done"]]);
   });
 
   it.each([
     ["on the next real server update", "On the next real server update, the update card closes by itself", "the next real server update"],
     ["one real install on x86 and ARM", "One real install on an x86 machine and an ARM machine starts from the published images", "One real install"],
-  ])("%s opens its own check; a one-time go-live reading stays on the build", async (_, text, phrase) => {
+  ])("%s opens its own check at merge; a one-time go-live reading stays on the build", async (_, text, phrase) => {
     const c = await setup();
     const READING = { text: "The live What's new page shows the entry", after: "merge" as const };
     const made = await c.create(c.co.ceo.id, { title: "Event build", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, READING, { text, after: "merge" }] });
     expect(made.isError, made.text).toBe(false);
-    expect(made.text).toContain(`Criterion 3 needs a watch ("${phrase}")`);
+    expect(await checksOf(c, made.id!)).toEqual([]);
+    const opened = await mergeBuild(c, made.id!);
+    expect(longWatchNote(opened)).toContain(`Criterion 3 needs a watch ("${phrase}")`);
     expect((await checksOf(c, made.id!)).map((x) => [x.checksCriterion, x.acceptanceCriteria])).toEqual([[3, [text]]]);
   });
 
@@ -513,33 +536,34 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
   const UPDATE_A = { text: "On the next real server update, the update card closes by itself", after: "merge" as const };
   const UPDATE_B = { text: "After the next real update, the wrap-up note names the commit", after: "merge" as const };
 
-  it("a second build waiting on the same event joins the open check: one ticket, each build gets its own result", async () => {
+  it("a second build waiting on the same event joins the open check at merge: one ticket, each build gets its own result", async () => {
     const c = await setup();
     const a = await c.create(c.co.ceo.id, { title: "Update card closes", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, UPDATE_A] });
+    await mergeBuild(c, a.id!);
     const [check, ...none] = await checksOf(c, a.id!);
     expect(none).toEqual([]);
     const b = await c.create(c.co.ceo.id, { title: "Wrap-up names the commit", noCode: false, assignee: "Other", acceptanceCriteria: [BEFORE, ONCE, UPDATE_B] });
     expect(b.isError, b.text).toBe(false);
-    expect(b.text).toContain(`already waits on that event, so Boss Man added it there`);
-    expect(b.text).toContain(check!.id);
+    const bOpened = await mergeBuild(c, b.id!);
+    expect(longWatchNote(bOpened)).toContain(`already waits on that event, so Boss Man added it there`);
+    expect(longWatchNote(bOpened)).toContain(check!.id);
     // No second check ticket: B's criterion 3 is criterion 2 of A's check, tied back to B.
     expect(await checksOf(c, b.id!)).toEqual([]);
     expect((await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).filter((x) => x.checksTicketId)).toHaveLength(1);
     const folded = await c.row(check!.id);
     expect(folded.acceptanceCriteria).toEqual([UPDATE_A.text, expect.stringMatching(/^For [A-Z]+-\d+ criterion 3, once [A-Z]+-\d+ is live: After the next real update/)]);
     expect((await c.db.select().from(checkTicketLinks).where(eq(checkTicketLinks.checkTicketId, check!.id))).map((l) => [l.ownCriterion, l.ticketId, l.criterion, l.appended])).toEqual([[2, b.id, 3, true]]);
-    // The check waits on both merges, since its reading only counts once both are live.
+    // The check holds links to both builds and stays in Watching, never Blocked.
     const deps = await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, check!.id));
-    expect(deps.map((d) => [d.blockerTicketId, d.until]).sort()).toEqual([[a.id, "merged"], [b.id, "merged"]].sort());
-    // BOS-3886: the extra wait is a link only; the check stays in Backlog, never Blocked.
-    expect(folded.systemState).toBe("backlog");
+    expect(deps.map((d) => [d.blockerTicketId, d.until]).sort()).toEqual([[a.id, "done"], [b.id, "merged"]].sort());
+    expect(folded.systemState).toBe("watching");
     // Setting B's criteria again doesn't fold it twice or open a check.
     await c.call(c.co.ceo.id, "update_ticket", { ticketId: b.id, acceptanceCriteria: [BEFORE, ONCE, UPDATE_B], reason: "same again" });
     expect((await c.row(check!.id)).acceptanceCriteria).toHaveLength(2);
     expect(await checksOf(c, b.id!)).toEqual([]);
-    // Both merge and close at go-live: B's folded criterion is tied like the check's own.
+    // Both close at go-live: B's folded criterion is tied like the check's own.
     for (const [id, note] of [[a.id!, "1 pass"], [b.id!, "1 pass; 2 pass: the note reads as merged"]] as const) {
-      await c.db.update(tickets).set({ mergeCommit: "b".repeat(40), systemState: "blocked", liveAt: new Date(), stateNote: note }).where(eq(tickets.id, id));
+      await c.db.update(tickets).set({ systemState: "watching", goLiveWait: null, liveAt: new Date(), stateNote: note }).where(eq(tickets.id, id));
       const closed = await c.setState(c.co.ceo.id, { ticketId: id, state: "done", summary: note });
       expect(closed.isError, closed.text).toBe(false);
     }
@@ -562,12 +586,15 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
     const WEEK = { text: "A week after the next release, no install has failed", after: "merge" as const };
     const a = await c.create(c.co.ceo.id, { title: "Build A", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, WEEK, UPDATE_A] });
     const b = await c.create(c.co.ceo.id, { title: "Build B", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, WEEK, { text: "After the next beta release, the note shows", after: "merge" }] });
+    await mergeBuild(c, a.id!);
+    await mergeBuild(c, b.id!);
     expect((await checksOf(c, a.id!)).map((x) => x.checksCriterion).sort()).toEqual([2, 3]);
     expect((await checksOf(c, b.id!)).map((x) => x.checksCriterion).sort()).toEqual([2, 3]);
     const other = await server.built.app.inject({ method: "POST", url: `/api/companies/${c.co.company.id}/projects`, headers: { cookie: server.cookie }, payload: { name: "Website" } });
     expect(other.statusCode, other.body).toBeLessThan(300);
     const w = await c.create(c.co.ceo.id, { title: "Build W", project: "Website", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, UPDATE_B] });
     expect(w.isError, w.text).toBe(false);
+    await mergeBuild(c, w.id!);
     expect((await checksOf(c, w.id!)).map((x) => x.checksCriterion)).toEqual([2]);
     expect(await c.db.select().from(checkTicketLinks).where(inArray(checkTicketLinks.ticketId, [a.id!, b.id!, w.id!]))).toEqual([]);
   });
@@ -575,6 +602,7 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
   it("a follow-up whose criterion an open check already carries is not opened, and is tied to that check", async () => {
     const c = await setup();
     const a = await c.create(c.co.ceo.id, { title: "Update card closes", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, UPDATE_A] });
+    await mergeBuild(c, a.id!);
     const [check] = await checksOf(c, a.id!);
     // Another merged ticket left the same live check unreported and hands it on.
     const [t] = await c.db.insert(tickets).values({ companyId: c.co.company.id, projectId: c.project.id, title: "Earlier card fix", systemState: "blocked", assigneeAgentId: c.dev.id, mergeCommit: "d".repeat(40), liveAt: new Date(), acceptanceCriteria: [BEFORE, UPDATE_A], stateNote: "1 pass" }).returning();
@@ -587,7 +615,7 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
     expect((await c.db.select().from(checkTicketLinks).where(eq(checkTicketLinks.checkTicketId, check!.id))).map((l) => [l.ownCriterion, l.ticketId, l.criterion, l.appended])).toEqual([[1, t!.id, 2, false]]);
     // The check's own criteria are unchanged, and its pass reaches both tickets.
     expect((await c.row(check!.id)).acceptanceCriteria).toEqual([UPDATE_A.text]);
-    await c.db.update(tickets).set({ mergeCommit: "b".repeat(40), systemState: "blocked", liveAt: new Date() }).where(eq(tickets.id, a.id!));
+    await c.db.update(tickets).set({ systemState: "blocked", liveAt: new Date() }).where(eq(tickets.id, a.id!));
     await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, check!.id));
     const reported = await c.setState(c.dev.id, { ticketId: check!.id, state: "done", summary: "1 pass: the card closed" });
     expect(reported.isError, reported.text).toBe(false);
@@ -610,14 +638,15 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
     expect((await c.row(old!.id)).acceptanceCriteria).toEqual([BEFORE, EVENT]);
   });
 
-  it("a check ticket stored before the change is left as it is: a build on the same event opens its own check", async () => {
+  it("a check ticket stored before the change is left as it is: a build on the same event opens its own check at merge", async () => {
     const c = await setup();
     const before = new Date(FOLD_FROM.getTime() - 3_600_000);
     const [build] = await c.db.insert(tickets).values({ companyId: c.co.company.id, projectId: c.project.id, title: "Older build", systemState: "blocked", assigneeAgentId: c.dev.id, acceptanceCriteria: [BEFORE, UPDATE_A], createdAt: before }).returning();
     const [old] = await c.db.insert(tickets).values({ companyId: c.co.company.id, projectId: c.project.id, title: "Older check", systemState: "blocked", assigneeAgentId: c.dev.id, acceptanceCriteria: [UPDATE_A.text], checksTicketId: build!.id, checksCriterion: 2, createdAt: before }).returning();
     const b = await c.create(c.co.ceo.id, { title: "New build on the same update", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, UPDATE_B] });
     expect(b.isError, b.text).toBe(false);
-    expect(b.text).not.toContain(old!.id);
+    const opened = await mergeBuild(c, b.id!);
+    expect(longWatchNote(opened)).not.toContain(old!.id);
     expect((await checksOf(c, b.id!)).map((x) => x.checksCriterion)).toEqual([2]);
     expect((await c.row(old!.id)).acceptanceCriteria).toEqual([UPDATE_A.text]);
     expect(await c.db.select().from(checkTicketLinks).where(eq(checkTicketLinks.checkTicketId, old!.id))).toEqual([]);
@@ -634,7 +663,9 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
       const made = await c.create(c.co.ceo.id, { title: "Event build", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, ...criteria] });
       expect(made.isError, made.text).toBe(false);
       const liveAt = new Date(Date.now() - 6.5 * DAY);
-      await c.db.update(tickets).set({ mergeCommit: "d".repeat(40), mergedAt: liveAt, liveAt, systemState: "done" }).where(eq(tickets.id, made.id!));
+      await c.db.update(tickets).set({ mergeCommit: "d".repeat(40), mergedAt: liveAt, liveAt }).where(eq(tickets.id, made.id!));
+      await openLongWatchChecks(c.db, c.work, made.id!, { byAgentId: null, onMerge: true });
+      await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, made.id!));
       // Checks opened before the change keep today's behaviour; these are "new", whatever day the suite runs.
       await c.db.update(tickets).set({ createdAt: new Date(EVENT_CHECK_END_FROM.getTime() + 3_600_000) }).where(eq(tickets.checksTicketId, made.id!));
       return { made, liveAt };
@@ -642,11 +673,13 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
     const sweep = (c: Awaited<ReturnType<typeof setup>>, at: Date, woken: Array<{ agentId: string; reason: string; ticketId: string }>) =>
       eventCheckEndSweep(c.db, { now: () => at, notify: async (agentId, i) => void woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }), close: (id) => c.work.updateTicket(id, { state: "done", outcome: "completed", overLimit: true }) });
 
-    it("the create reply says the check ends 7 days after go-live", async () => {
+    it("the watch note says the check ends 7 days after go-live", async () => {
       const c = await setup();
       const made = await c.create(c.co.ceo.id, { title: "Event build", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, EVENT] });
-      expect(made.text).toContain("ends 7 days after go-live");
-      expect(made.text).toContain("not observed in 7 days; covered by the merged tests");
+      const opened = await mergeBuild(c, made.id!);
+      const note = longWatchNote(opened);
+      expect(note).toContain("ends 7 days after go-live");
+      expect(note).toContain("not observed in 7 days; covered by the merged tests");
     });
 
     it("warns the assignee once a day before the end, then closes it as not observed and writes the line on the build", async () => {
@@ -725,7 +758,9 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
       expect((await c.row(check!.id)).watchUntil?.toISOString()).toBe(new Date(seen.getTime() + DAY).toISOString());
       expect(await sweep(c, new Date(seen.getTime() + DAY + 60_000), [])).toEqual({ warned: 0, closed: 1 });
       const c2 = await setup();
-      const made2 = await c2.create(c2.co.ceo.id, { title: "Not merged", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, EVENT] });
+      const made2 = await c2.create(c2.co.ceo.id, { title: "Not live yet", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, EVENT] });
+      await c2.db.update(tickets).set({ mergeCommit: "f".repeat(40), mergedAt: liveAt, goLiveWait: "server" }).where(eq(tickets.id, made2.id!));
+      await openLongWatchChecks(c2.db, c2.work, made2.id!, { byAgentId: null, onMerge: true });
       const farFuture = new Date(liveAt.getTime() + 30 * DAY);
       expect(await sweep(c2, farFuture, [])).toEqual({ warned: 0, closed: 0 });
       expect(made2.isError).toBe(false);
@@ -738,13 +773,16 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
       const [check] = await checksOf(c, made.id!);
       await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, check!.id));
       const second = await c.create(c.co.ceo.id, { title: "Second build on the same update", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, { text: "On the next update, the card shows the new wording", after: "merge" }] });
-      expect(second.text).toContain(check!.id);
-      expect(second.text).toContain("of the last build it holds");
-      // Past the first build's end, the second not merged yet: no end.
+      // Merged and waiting for go-live: folds into the open check, and the check has no end until the second build goes live.
+      await c.db.update(tickets).set({ mergeCommit: "e".repeat(40), mergedAt: liveAt, goLiveWait: "server" }).where(eq(tickets.id, second.id!));
+      const secondOpened = await openLongWatchChecks(c.db, c.work, second.id!, { byAgentId: null, onMerge: true });
+      expect(longWatchNote(secondOpened)).toContain(check!.id);
+      expect(longWatchNote(secondOpened)).toContain("of the last build it holds");
+      // Past the first build's end, the second not live yet: no end.
       const firstEnd = new Date(liveAt.getTime() + 7 * DAY + 60_000);
       expect(await sweep(c, firstEnd, [])).toEqual({ warned: 0, closed: 0 });
       const liveB = new Date(liveAt.getTime() + 3 * DAY);
-      await c.db.update(tickets).set({ mergeCommit: "e".repeat(40), mergedAt: liveB, liveAt: liveB, systemState: "done" }).where(eq(tickets.id, second.id!));
+      await c.db.update(tickets).set({ goLiveWait: null, liveAt: liveB, systemState: "done" }).where(eq(tickets.id, second.id!));
       expect(await sweep(c, firstEnd, [])).toEqual({ warned: 0, closed: 0 });
       // BOS-2962: nothing closes unwarned: warned a day before (a full day's notice, so the end stays put), then closed.
       expect(await sweep(c, new Date(liveB.getTime() + 6 * DAY), [])).toEqual({ warned: 1, closed: 0 });
@@ -851,6 +889,8 @@ describe("BOS-3036: replacing a build's criteria keeps its checks, matched by th
     const c = await setup();
     const made = await c.create(c.co.ceo.id, { title: "Publish every skipped release", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, WATCH, WEEK] });
     expect(made.isError, made.text).toBe(false);
+    await c.db.update(tickets).set({ mergeCommit: "b".repeat(40), mergedAt: new Date() }).where(eq(tickets.id, made.id!));
+    await openLongWatchChecks(c.db, c.work, made.id!, { byAgentId: null, onMerge: true });
     const first = await checksOf(c, made.id!);
     const idOf = (n: number) => first.find((x) => x.checksCriterion === n)!.id;
     const [watchCheck, weekCheck] = [idOf(2), idOf(3)];
@@ -861,7 +901,7 @@ describe("BOS-3036: replacing a build's criteria keeps its checks, matched by th
     expect(re.text).not.toContain("needs a watch");
     expect(re.text).toContain(`(${watchCheck}) has the same words at criterion 3, so it now reports there (was 2)`);
     const after = await checksOf(c, made.id!);
-    expect(after.map((x) => [x.id, x.checksCriterion, x.systemState]).sort()).toEqual([[watchCheck, 3, "backlog"], [weekCheck, 1, "backlog"]].sort());
+    expect(after.map((x) => [x.id, x.checksCriterion, x.systemState]).sort()).toEqual([[watchCheck, 3, "watching"], [weekCheck, 1, "watching"]].sort());
     const w = await c.row(watchCheck);
     expect(w.title).toMatch(/^Watch for [A-Z]+-\d+ criterion 3: Over 3 days live/);
     expect(w.body).toMatch(/Boss Man writes it on criterion 3 of [A-Z]+-\d+/);
@@ -896,9 +936,13 @@ describe("BOS-3036: replacing a build's criteria keeps its checks, matched by th
     const UPDATE_B = { text: "After the next real update, the wrap-up note names the commit", after: "merge" as const };
     const UPDATE_C = { text: "After the next update, the old banner is gone", after: "merge" as const };
     const a = await c.create(c.co.ceo.id, { title: "Update card closes", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, UPDATE_A] });
+    await c.db.update(tickets).set({ mergeCommit: "a".repeat(40), mergedAt: new Date() }).where(eq(tickets.id, a.id!));
+    await openLongWatchChecks(c.db, c.work, a.id!, { byAgentId: null, onMerge: true });
     const [check] = await checksOf(c, a.id!);
     const b = await c.create(c.co.ceo.id, { title: "Wrap-up names the commit", noCode: false, assignee: "Other", acceptanceCriteria: [BEFORE, UPDATE_B, UPDATE_C] });
     expect(b.isError, b.text).toBe(false);
+    await c.db.update(tickets).set({ mergeCommit: "b".repeat(40), mergedAt: new Date() }).where(eq(tickets.id, b.id!));
+    await openLongWatchChecks(c.db, c.work, b.id!, { byAgentId: null, onMerge: true });
     const links = async () => (await c.db.select().from(checkTicketLinks).where(eq(checkTicketLinks.ticketId, b.id!))).map((l) => [l.ownCriterion, l.criterion]).sort();
     expect(await links()).toEqual([[2, 2], [3, 3]]);
     // Swapped: (check, build, criterion) is unique, so a plain one-by-one update would clash here.
@@ -912,12 +956,12 @@ describe("BOS-3036: replacing a build's criteria keeps its checks, matched by th
     expect(cut.isError, cut.text).toBe(false);
     expect(cut.text).toContain(`no longer reports to this ticket`);
     expect(await links()).toEqual([[3, 2]]);
-    expect((await c.row(check!.id)).systemState).toBe("backlog");
+    expect((await c.row(check!.id)).systemState).toBe("watching");
     // A's own criterion removed: its check also holds B's, so it stays open on its old number for the CEO to decide.
     const keep = await c.call(c.co.ceo.id, "update_ticket", { ticketId: a.id, acceptanceCriteria: [BEFORE], reason: "update card dropped" });
     expect(keep.isError, keep.text).toBe(false);
     expect(keep.text).toContain("was left open: ask the CEO whether to cancel it");
-    expect([(await c.row(check!.id)).systemState, (await c.row(check!.id)).checksCriterion]).toEqual(["backlog", 2]);
+    expect([(await c.row(check!.id)).systemState, (await c.row(check!.id)).checksCriterion]).toEqual(["watching", 2]);
   });
 });
 
@@ -1035,15 +1079,20 @@ describe("BOS-3886: a check ticket that waits on another ticket waits in Backlog
     const A = { text: "On the next real server update, the update card closes by itself", after: "merge" as const };
     const B = { text: "After the next real update, the wrap-up note names the commit", after: "merge" as const };
     const a = await c.create(c.co.ceo.id, { title: "Update card closes", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, A] });
-    const [check] = await c.db.select().from(tickets).where(eq(tickets.checksTicketId, a.id!));
+    // An existing check waiting in Backlog (e.g. from before BOS-4460 or created with waitsOn).
+    const [check] = await c.db.insert(tickets).values({ companyId: c.co.company.id, projectId: c.project.id, title: "Watch for update card", systemState: "backlog", assigneeAgentId: c.dev.id, noCode: true, checksTicketId: a.id!, checksCriterion: 2, acceptanceCriteria: [A.text] }).returning();
     expect(check!.systemState).toBe("backlog");
     const b = await c.create(c.co.ceo.id, { title: "Wrap-up names the commit", noCode: false, assignee: "Other", acceptanceCriteria: [BEFORE, B] });
-    expect(b.text).toContain("Boss Man added it there");
+    await c.db.update(tickets).set({ mergeCommit: "b".repeat(40), mergedAt: new Date() }).where(eq(tickets.id, b.id!));
+    const bOpened = await openLongWatchChecks(c.db, c.work, b.id!, { byAgentId: null, onMerge: true });
+    expect(longWatchNote(bOpened)).toContain("Boss Man added it there");
     expect((await c.row(check!.id)).systemState).toBe("backlog");
     // A check already Watching (its first build is live) takes a third build's wait the same way.
     await c.db.update(tickets).set({ systemState: "watching" }).where(eq(tickets.id, check!.id));
     const d = await c.create(c.co.ceo.id, { title: "Banner shows the commit", noCode: false, assignee: "Other", acceptanceCriteria: [BEFORE, { text: "After the next real update, the banner shows the commit", after: "merge" as const }] });
-    expect(d.text).toContain("Boss Man added it there");
+    await c.db.update(tickets).set({ mergeCommit: "d".repeat(40), mergedAt: new Date() }).where(eq(tickets.id, d.id!));
+    const dOpened = await openLongWatchChecks(c.db, c.work, d.id!, { byAgentId: null, onMerge: true });
+    expect(longWatchNote(dOpened)).toContain("Boss Man added it there");
     expect((await c.row(check!.id)).systemState).toBe("watching");
   });
 
@@ -1056,5 +1105,74 @@ describe("BOS-3886: a check ticket that waits on another ticket waits in Backlog
     await c.db.update(tickets).set({ systemState: "done", mergeCommit: "c".repeat(40), mergedAt: new Date() }).where(eq(tickets.id, build!.id));
     await c.scheduler.releaseIfUnblocked(made.id!);
     expect((await c.row(made.id!)).systemState).toBe("watching");
+  });
+});
+
+describe("BOS-4460: finishMerged opens long-watch check tickets on merge (not at creation)", () => {
+  const WATCH = { text: "Over 3 days live, no main CI run is cancelled for a higher priority waiting request", after: "merge" as const };
+  const ONCE = { text: "One go-live reading shows the new comment", after: "merge" as const };
+
+  it("finishMerged opens a Watching check ticket on a normal merge with no carry, skips duplicates, and ignores null commits", async () => {
+    const c = await setup();
+    const ctx = reviewContext(c.db, { work: c.work } as unknown as ReviewDeps);
+    const made = await c.create(c.co.ceo.id, { title: "Merge-time watch", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, WATCH, ONCE] });
+    expect(made.isError, made.text).toBe(false);
+    expect(await c.db.select().from(tickets).where(eq(tickets.checksTicketId, made.id!))).toEqual([]);
+
+    // Null commit (no-code empty-diff path): opens nothing.
+    const row0 = await c.row(made.id!);
+    await ctx.finishMerged(row0, null);
+    expect(await c.db.select().from(tickets).where(eq(tickets.checksTicketId, made.id!))).toEqual([]);
+
+    // Real merge (with criterion 1 passed, no carried failures): opens one check ticket for criterion 2 only.
+    await c.db.update(tickets).set({ stateNote: "1 pass" }).where(eq(tickets.id, made.id!));
+    const row1 = await c.row(made.id!);
+    await ctx.finishMerged(row1, "a".repeat(40), ["apps/server/src/app.ts"]);
+    const checks = await c.db.select().from(tickets).where(eq(tickets.checksTicketId, made.id!));
+    expect(checks).toHaveLength(1);
+    expect([checks[0]!.checksCriterion, checks[0]!.assigneeAgentId, checks[0]!.systemState]).toEqual([2, c.dev.id, "watching"]);
+    expect(checks[0]!.body).toMatch(/when [A-Z]+-\d+ merged/);
+    expect((await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, checks[0]!.id))).map((d) => [d.blockerTicketId, d.until])).toEqual([[made.id, "done"]]);
+
+    // Re-running finishMerged when a check already exists (e.g. a legacy pre-BOS-4460 check) opens no duplicate.
+    await ctx.finishMerged(await c.row(made.id!), "b".repeat(40), ["apps/server/src/app.ts"]);
+    expect(await c.db.select().from(tickets).where(eq(tickets.checksTicketId, made.id!))).toHaveLength(1);
+  });
+
+  it("a build ticket cancelled before merge never opens a check ticket", async () => {
+    const c = await setup();
+    const made = await c.create(c.co.ceo.id, { title: "Cancelled before merge", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, WATCH] });
+    expect(made.isError, made.text).toBe(false);
+    expect(await c.db.select().from(tickets).where(eq(tickets.checksTicketId, made.id!))).toEqual([]);
+    const cancelled = await c.setState(c.co.ceo.id, { ticketId: made.id!, state: "done", outcome: "cancelled", summary: "Superseded before build" });
+    expect(cancelled.isError, cancelled.text).toBe(false);
+    expect(await c.db.select().from(tickets).where(eq(tickets.checksTicketId, made.id!))).toEqual([]);
+    expect(await openLongWatchChecks(c.db, c.work, made.id!, { byAgentId: null, onMerge: true })).toEqual([]);
+  });
+
+  it("an existing open check ticket for an unmerged build is left as it is, opens no duplicate at merge, and still writes its result back", async () => {
+    const c = await setup();
+    const ctx = reviewContext(c.db, { work: c.work } as unknown as ReviewDeps);
+    const made = await c.create(c.co.ceo.id, { title: "Pre-existing check build", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, WATCH] });
+    expect(made.isError, made.text).toBe(false);
+    // Simulate an existing check ticket opened before BOS-4460 for an unmerged build.
+    const [legacy] = await c.db
+      .insert(tickets)
+      .values({ companyId: c.co.company.id, projectId: c.project.id, title: "Watch for legacy criterion 2", systemState: "backlog", assigneeAgentId: c.dev.id, noCode: true, checksTicketId: made.id!, checksCriterion: 2, acceptanceCriteria: [WATCH.text] })
+      .returning();
+    // Editing unrelated fields on the unmerged build leaves the existing check open and untouched.
+    const edited = await c.call(c.co.ceo.id, "update_ticket", { ticketId: made.id, body: "More context", reason: "tidy" });
+    expect(edited.isError, edited.text).toBe(false);
+    expect((await c.row(legacy!.id)).systemState).toBe("backlog");
+    // Merging opens no duplicate check ticket.
+    await c.db.update(tickets).set({ stateNote: "1 pass" }).where(eq(tickets.id, made.id!));
+    await ctx.finishMerged(await c.row(made.id!), "c".repeat(40), ["apps/server/src/app.ts"]);
+    const checks = await c.db.select().from(tickets).where(eq(tickets.checksTicketId, made.id!));
+    expect(checks.map((x) => x.id)).toEqual([legacy!.id]);
+    // Closing the existing check still writes its pass back on the build ticket's criterion 2.
+    await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, legacy!.id));
+    const reported = await c.setState(c.dev.id, { ticketId: legacy!.id, state: "done", summary: "1 pass: no main run cancelled in 3 days" });
+    expect(reported.isError, reported.text).toBe(false);
+    expect((await c.row(made.id!)).stateNote).toMatch(/reported: 2 pass/);
   });
 });
