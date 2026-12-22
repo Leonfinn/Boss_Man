@@ -17,6 +17,7 @@ import { eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
 import { DEPLOY_WAIT_KEY } from "./deploy-wait-hold.js";
+import type { AutoWrap, WrapTie } from "./update-chain.js";
 
 /** What can be started while an update waits. The same list names what a wait counts and what its hold stops. */
 export type WorkClass = "agent-run" | "chat" | "update-alert" | "quick-check-runner" | "quick-check-worker" | "merge-check" | "full-check" | "merge-landing";
@@ -81,8 +82,8 @@ export const WAIT_RULES: Record<WaitKind, WaitRule> = {
   "runner-launcher": { forUpdate: "runner", waitsFor: [], blocks: ["agent-run"], expectedMin: 5, endMin: 15, atEnd: "give-up", words: "the runner launcher to answer" },
   "runner-reconnect": { forUpdate: "runner", waitsFor: [], blocks: ["agent-run"], expectedMin: 3, endMin: 5, atEnd: "go-ahead", words: "the new runner to connect" },
   "owner-force": { forUpdate: "runner", waitsFor: ["agent-run", "chat"], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 15, endMin: 30, atEnd: "go-ahead", words: "the runs you chose to stop to end" },
-  // A wrap-up with no update waiting lifts after an hour; one for an update ends with that update (forUpdate "none" here:
-  // the kind a wrap-up has is read from `forUpdate` on the hold, see wrapUpEnds).
+  // A wrap-up with no update waiting lifts after an hour; one tied to an update ends with that update (activeWaits reads
+  // `forUpdate` and the tie on the hold for its end).
   wrapup: { forUpdate: "none", waitsFor: ["agent-run"], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 30, endMin: 60, atEnd: "give-up", words: "agents to wrap up their work" },
 };
 
@@ -179,12 +180,12 @@ export type ActiveWait = {
 const plus = (since: string, min: number) => new Date(Date.parse(since) + min * 60_000).toISOString();
 const hhmm = (iso: string) => `${iso.slice(11, 16)} UTC`;
 
-export function describeWait(kind: WaitKind, since: string, detail?: string, endsAtOverride?: string): ActiveWait {
+export function describeWait(kind: WaitKind, since: string, detail?: string, endsAtOverride?: string, forUpdateOverride?: ActiveWait["forUpdate"]): ActiveWait {
   const r = WAIT_RULES[kind];
   const endsAt = endsAtOverride ?? plus(since, r.endMin);
   return {
     kind,
-    forUpdate: r.forUpdate,
+    forUpdate: forUpdateOverride ?? r.forUpdate,
     since,
     waitingOn: `${r.words}${detail ? ` (${detail})` : ""}`,
     expectedAt: plus(since, r.expectedMin),
@@ -196,7 +197,42 @@ export function describeWait(kind: WaitKind, since: string, detail?: string, end
 
 /** The shape of the two settings rows this reads; only the fields it needs. */
 type DeployWaitRow = { phase?: string; approvedAt?: string; sentAt?: string; windowUntil?: string; handoverSince?: string; quiet?: { why?: string[] } };
-type HoldRow = { kind?: string; since?: string; deadline?: string; swapWhenDoneAt?: string; force?: boolean; ignoreChecks?: boolean; swapWhenDone?: boolean; wrapSince?: string; forUpdate?: string; settleSince?: string; launcherDownSince?: string };
+type HoldRow = { kind?: string; since?: string; deadline?: string; swapWhenDoneAt?: string; force?: boolean; ignoreChecks?: boolean; swapWhenDone?: boolean; wrapSince?: string; forUpdate?: string; settleSince?: string; launcherDownSince?: string; tie?: WrapTie; auto?: AutoWrap };
+
+/**
+ * BOS-4476: the end of a wrap-up tied to an update is the tied update chain's own end, never the standalone 60 minutes.
+ * Candidates are the active server wait's end, the tied server/runner step's own limit (a queued runner update past the
+ * trial's end plus the grace, a build past its build limit, a queued press past the runner-queued end) and the latest of
+ * them is when the chain can still be running.
+ */
+function tiedWrapupEndsAt(hold: HoldRow, wrapSince: string, serverEndsAt?: string): string {
+  const ends: number[] = [];
+  const add = (iso: string | null | undefined, minutes = 0) => {
+    if (!iso) return;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms)) ends.push(ms + minutes * 60_000);
+  };
+  add(serverEndsAt);
+  const s = hold.tie?.server;
+  if (s) {
+    if (s.doneAt) add(s.doneAt);
+    else {
+      add(s.trialEndsAt);
+      add(s.liveAt);
+      if (!s.liveAt && !s.trialEndsAt) add(s.approvedAt, WAIT_RULES["server-quiet"].endMin);
+    }
+    if (!ends.length) add(s.joinedAt, WAIT_RULES["server-quiet"].endMin);
+  }
+  const r = hold.tie?.runner;
+  if (r) {
+    if (r.buildingSince) add(r.buildingSince, WAIT_RULES["runner-building"].endMin);
+    else if (hold.auto?.startsAt) add(hold.auto.startsAt, AUTO_WRAPUP_QUEUED_GRACE_MIN);
+    else add(r.joinedAt, WAIT_RULES["runner-queued"].endMin);
+  } else if (hold.auto?.startsAt) add(hold.auto.startsAt, AUTO_WRAPUP_QUEUED_GRACE_MIN);
+  // A tied wrap-up with no readable wait or tie still gets a bound from the tied update's own wait, never the standalone hour.
+  if (!ends.length) return plus(wrapSince, hold.forUpdate === "server" ? WAIT_RULES["server-quiet"].endMin : WAIT_RULES["runner-queued"].endMin);
+  return new Date(Math.max(...ends)).toISOString();
+}
 
 /** A running check as the drain's words name it: its ticket reference and what kind of check it is. */
 export type NamedCheck = { ticket: string | null; kind: string; scope: string };
@@ -250,18 +286,28 @@ export async function activeWaits(db: Db, opts: { landingSince?: string | null; 
   const deploy = rows.find((r) => r.key === DEPLOY_WAIT_KEY)?.value as DeployWaitRow | undefined;
   const hold = rows.find((r) => r.key === "maintenance")?.value as HoldRow | undefined;
   const out: ActiveWait[] = [];
+  let serverEndsAt: string | undefined;
   if (deploy?.approvedAt) {
     const why = deploy.quiet?.why?.join("; ");
     const kind: WaitKind = deploy.phase === "sent" ? "server-build" : deploy.phase === "window" ? "server-window" : deploy.phase === "handover" ? "server-handover" : "server-quiet";
     const since = kind === "server-build" ? (deploy.sentAt ?? deploy.approvedAt) : kind === "server-window" ? (deploy.windowUntil ? plus(deploy.windowUntil, -WAIT_RULES["server-window"].endMin) : deploy.approvedAt) : kind === "server-handover" ? (deploy.handoverSince ?? deploy.approvedAt) : deploy.approvedAt;
-    out.push(describeWait(kind, since, kind === "server-quiet" ? why : undefined));
+    const wait = describeWait(kind, since, kind === "server-quiet" ? why : undefined);
+    serverEndsAt = wait.endsAt;
+    out.push(wait);
   }
   if (hold?.since) {
-    if (hold.kind === "wrapup" || hold.wrapSince) out.push(describeWait("wrapup", hold.wrapSince ?? hold.since, hold.forUpdate === "none" || !hold.forUpdate ? "no update is waiting, so it lifts by itself" : `for the ${hold.forUpdate} update`));
-    if (hold.kind !== "wrapup") {
-      // The drain goes ahead at drainEndsAt (maintenance.ts step), with checks ignored or not; once forced, only a merge
-      // being pushed is left, on its own end.
-      const goAt = drainEndsAt({ ...hold, since: hold.since }).toISOString();
+    const isWrap = hold.kind === "wrapup";
+    // The drain goes ahead at drainEndsAt (maintenance.ts step), with checks ignored or not; once forced, only a merge
+    // being pushed is left, on its own end. A wrap-up carried by the drain ends with it (BOS-4476).
+    const goAt = isWrap ? undefined : drainEndsAt({ ...hold, since: hold.since }).toISOString();
+    if (isWrap || hold.wrapSince) {
+      const wrapSince = hold.wrapSince ?? hold.since;
+      const forUpdate: ActiveWait["forUpdate"] = isWrap ? (hold.forUpdate === "server" || hold.forUpdate === "runner" ? hold.forUpdate : "none") : hold.forUpdate === "server" ? "server" : "runner";
+      const detail = forUpdate === "none" ? "no update is waiting, so it lifts by itself" : `for the ${forUpdate} update`;
+      const endsAt = isWrap ? (forUpdate === "none" ? new Date(Date.parse(wrapSince) + STANDALONE_WRAPUP_MS).toISOString() : tiedWrapupEndsAt(hold, wrapSince, serverEndsAt)) : goAt;
+      out.push(describeWait("wrapup", wrapSince, detail, endsAt, forUpdate));
+    }
+    if (!isWrap) {
       const kind = runnerHoldWait(hold);
       // BOS-2479: the plain drain says what it still waits on; "other waits" are the rows pushed after it.
       const others = !!opts.landingSince || !!hold.settleSince || !!hold.launcherDownSince;

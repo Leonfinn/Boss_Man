@@ -171,6 +171,33 @@ export function durationWatchEndsAt(t: { watchUntil?: Date | string | null; live
 /** DR-080: the result Boss Man writes on a duration watch that ended with nothing reported. Not a fail. No . ; or , (one verdict). */
 export const DURATION_WATCH_NOT_OBSERVED = "nothing reported by the end of the watch and covered by the merged tests";
 /**
+ * BOS-4269: "not observed" is a pass only for a criterion whose reading an agent can take from the runner or a live page.
+ * A criterion that needs the OWNER to show a reading (the owner's paste of a readout, a screenshot they send, a figure
+ * they measure and quote on the ticket) never counts as passed just because the watch ran out: it stays "not reported"
+ * and its assignee or the CEO is woken to get the reading. So a watch end asks this first.
+ *
+ * Narrow on purpose: it names the owner's own reading (a paste, a screenshot, a figure they measured, words "quoted on
+ * the ticket"), not every positive check. An operational event check ("the update card closes by itself", "the note names
+ * the commit") an agent can see for itself, so it still ends as not observed. Worded from the ticket's own repro on
+ * BOS-3415, where "the owner's paste of the readout is quoted on the ticket" was written "3 pass: not observed in 7 days"
+ * over a card whose only answer timed out.
+ */
+const OWNER_READING = /\b(?:owner(?:'s|s')?\s+(?:own\s+)?(?:paste|screenshot|screen\s?shot|photo|figures?|numbers?|readout|reading|measurements?)|paste[sd]?\b|screenshot|screen\s?shot|quoted on the ticket)\b/i;
+export function needsOwnerReading(text: string): boolean {
+  return OWNER_READING.test(text);
+}
+
+/**
+ * BOS-4269: owner card answers that say the check did not work, so the criterion can never be written as a pass at watch
+ * end even if the card has closed. A timeout ("took too long", "timed out"), "same result", "still wrong" and the like all
+ * mean no reading was taken. Narrow on purpose: ordinary phrases like "no change", "still shows" or "not working" do not
+ * fail a criterion, and event-check-end applies this only to the criteria the answered card itself covers.
+ */
+const FAIL_SHAPED_ANSWER = /\b(?:timed?\s*out|timeout|took too long|same (?:result|thing|error)|still (?:wrong|broken|failing|fails|the same)|not fixed|didn'?t work|doesn'?t work|remains broken)\b/i;
+export function failShapedOwnerAnswer(text: string): boolean {
+  return FAIL_SHAPED_ANSWER.test(text);
+}
+/**
  * BOS-3119: the Merged lane's two counts, from the lane's own cards and the Board's rule (watchGroup), so a reported count
  * matches the lane the owner reads. One watch is one entry: a check ticket whose build is itself in the lane counts with the
  * build. `passes` is the Board's filter (search, feature), so the figure follows what is shown; omitted, every card counts.

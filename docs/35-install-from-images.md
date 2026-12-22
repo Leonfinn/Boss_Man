@@ -22,11 +22,7 @@ You need:
 
 Every command here runs in a terminal on the machine that will run Boss Man.
 
-- From a laptop: open Terminal (macOS) or PowerShell (Windows) and connect over SSH with the user name and address you gave the machine (for example `ssh alex@192.168.1.20`). The first time, type `yes` to trust the machine, then its password.
-
-  ```
-  ssh <your user name>@<host-ip>
-  ```
+- From a laptop: open Terminal (macOS) or PowerShell (Windows) and connect over SSH. Type `ssh`, a space, the user name you gave the machine, `@` and the machine's address, then press Enter. For example, with the user name `alex` and the address `192.168.1.20`, type `ssh alex@192.168.1.20`. The first time, type `yes` to trust the machine, then its password.
 
 - TrueNAS SCALE: **System → Shell** in its web page (a root shell).
 - Proxmox: the virtual machine's **Console** in the Proxmox web page, or SSH as above.
@@ -149,11 +145,7 @@ Each prints `Verified OK` when the file is the one the release signed.
 The images are the same bytes in every registry, so this only decides where Docker downloads them from.
 
 - **GitHub's registry (`ghcr.io`) is the default** and the only one published today. It has no download limit for public images.
-- **Docker Hub** is supported by the setting but is **not published yet**, so it is untested. When it is, you change one line in `images.env`:
-
-  ```
-  BOSSMAN_REGISTRY=docker.io/<namespace>
-  ```
+- **Docker Hub** is supported by the setting but is **not published yet**, so it is untested. When it is, you change one line in `images.env`: `BOSSMAN_REGISTRY=` followed by `docker.io/` and the Docker Hub account the images are published under (not named yet, because nothing is published there yet).
 
   Docker Hub limits anonymous downloads per IP address. If a pull fails with "toomanyrequests", run `docker login` with a free Docker Hub account and try again, or go back to `ghcr.io`: the digests are identical, so nothing else changes.
 
@@ -265,11 +257,13 @@ Boss Man builds this image only for a release (not for every change), on both am
 
 ### Daily database backup, copy-off and restore (BOS-2817)
 
+**Backups sit on the same disk as your data. Copying them off the machine is a step you do yourself for now.** If the disk fails, the backups go with it.
+
 Compose runs a small `backup` service (the database's own image). Every 15 minutes it checks the newest `daily-*.sql.gz` file in the `backups` volume and, when that is over 24 hours old, makes a new one. It keeps the newest 14 (`BOSSMAN_BACKUP_KEEP` in `images.env` changes that), writes the time to Settings → Server, and so the "backup overdue" card closes by itself once the first backup exists (within about 15 minutes of the first start). The updater's own pre-update dumps (`bossman-*.sql.gz`, the last 3) live in the same volume and are never deleted by it. The files stay on this machine, so a disk that fails takes them too: copy them off.
 
 An install made before this service existed gets it by downloading the new `docker-compose.images.yml` from the release page and running the start command again (section 3, step 2). Nothing else changes.
 
-These commands use the default project name `boss-man`, so the volumes are `boss-man_config`, `boss-man_db-secret` and `boss-man_backups`. If you set `COMPOSE_PROJECT_NAME`, use that name instead. Run them in the folder with the two files. Not yet confirmed on a real host.
+These commands use the default project name `boss-man`, so the volumes are `boss-man_config`, `boss-man_db-secret` and `boss-man_backups`. If you set `COMPOSE_PROJECT_NAME`, use that name instead. Run them in the folder with the two files. The key copy, the backup copy and all five restore steps below were confirmed on a real host: a Debian 12 machine with Docker 29.1.2 (x86), on 20 December 2026. A backup the install made by itself, from release 0.1.0-beta.5 with a company, two tickets and a wiki page in it, was restored into a clean install on release 0.1.0-beta.6. The server came up healthy and the company, both tickets and the wiki page were in the database afterwards. Signing in through the browser with the old owner account was not tried in that test.
 
 **Copy the two key volumes to a file** (the one-off tool image is the database image, which is already on this machine; if you changed `BOSSMAN_DB_IMAGE`, use that name). The `tar` inside the container writes the archive to its output, and your own shell saves it under `umask 077`, so `boss-man-keys.tgz` is readable only by you and belongs to you. A `umask` set on your shell alone would have no effect on a file the container writes itself, which is why `tar` writes to the screen here:
 
@@ -323,6 +317,27 @@ Then sign in with your old owner account. If step 4 says a table already exists,
 
 Pushes to your phone through your own ntfy server come as one more release file, `docker-compose.ntfy.images.yml`. It is a separate Compose project (`boss-man-ntfy`) and is off until you start it; updates and "Start again from nothing" do not touch it. Steps to start, update, restart and stop it are in [docs/31, "Image install"](31-phone-notifications.md). Not yet confirmed on a real host (28 Nov 2026).
 
+### Automatic crash recovery and outage alerts
+
+The built-in `updater` container checks Boss Man every minute (through `proxy` at `/api/ready`, requiring a leader answer). It stands aside during initial boot, updates, colour switches, soaking trials and rollbacks.
+
+If Boss Man stops answering for 3 consecutive minutes (about 3 minutes):
+
+- The updater saves redacted diagnostics (container states, exit codes and the last 40 log lines of the live server) into its `updater-state` volume (`watch-evidence.log`, rotated once to `watch-evidence.prev.log`, capped at 256 KiB per file / 512 KiB total).
+- If the database container is stopped or unhealthy, the updater does **not** restart the server or database — it alerts your phone straight away.
+- Otherwise, it makes up to 2 automatic start or restart attempts per outage (at most 3 in any rolling 24-hour window), promoting a restarted server colour if it boots in standby.
+- If automatic recovery does not restore Boss Man, the updater sends **one** urgent alert to your phone (and **one** notice when Boss Man answers again). Once you configure ntfy in Settings → Notifications, Boss Man automatically shares that publish route with the updater; you can also set `NTFY_ALERT_URL` or `WEBHOOK_URL` in `images.env`.
+
+**Known limit — stuck Docker daemon or dead host:** because the updater runs inside Docker, it cannot see or report a stuck Docker daemon or a dead host. An outside dead-man-switch heartbeat (`HEARTBEAT_URL` in `images.env`, pinged on every healthy minute) is the only cover for a stuck Docker daemon or a dead host on an images install. Settings → Server and runner → Updates shows whether your outside heartbeat is set. The `updater` container joins a dedicated `egress` network so it can reach outside heartbeat and alert addresses (even when `HEARTBEAT_URL` is not set).
+
+To turn on an outside heartbeat (for example from Healthchecks or Uptime Kuma): if your install was made before this release, first download the newer `docker-compose.images.yml` from the [release page](https://github.com/Leonfinn/Boss_Man/releases) into your install folder (an in-app update does not replace your compose file, and older compose files do not pass `HEARTBEAT_URL`, `WATCH_*`, `NTFY_ALERT_*` or `WEBHOOK_URL` or attach the updater's `egress` network). Then open `images.env`, add a line `HEARTBEAT_URL=` followed by the ping address your monitoring service gives you, and re-run the start command:
+
+```
+docker compose --env-file images.env -f docker-compose.images.yml up -d
+```
+
+To turn off the updater's watchman temporarily, add `WATCH_ENABLED=0` to `images.env` (after updating `docker-compose.images.yml` if your install predates this release) and re-run the start command above. Not yet confirmed on a real host (9 Dec 2026).
+
 ### Penpot and the public portal (optional add-ons)
 
 Penpot (a design tool) comes as the release file `penpot.yml`, and the feedback portal on a public address through a Cloudflare tunnel as `docker-compose.cloudflared.images.yml`. Each is its own Compose project (`boss-man-penpot`, `boss-man-portal`), off until you start it, and untouched by updates and "Start again from nothing". Steps to start, update, stop and back up: [docs/15, "Image install"](15-penpot.md) and [docs/33, "Image install"](33-public-portal-cloudflare.md). Not yet confirmed on a real host (28 Nov 2026).
@@ -337,6 +352,10 @@ Add any of these to `images.env`, then run the start command again (section 3, s
 | `BOSSMAN_DOCKER_SOCK` | The Docker socket on this machine. Default `/var/run/docker.sock`. Set it if your Docker's socket is somewhere else (for example Docker Desktop on macOS keeps one in your home folder). |
 | `BOSSMAN_BIND`, `BOSSMAN_HOST_PORT` | Which address and port the web page uses. |
 | `BOSSMAN_RUNNER_MEMORY` and the other `BOSSMAN_RUNNER_*` | Runner limits; see "Memory limits" in [docs/00-first-time-install.md](00-first-time-install.md). |
+| `HEARTBEAT_URL` | Optional dead-man-switch URL pinged by the updater on every healthy minute. Covers a stuck Docker daemon or dead host (the updater itself runs inside Docker and cannot see those). Settings → Server and runner → Updates shows whether this is set. Installs made before this release must download the newer `docker-compose.images.yml` from the release page first. |
+| `WATCH_ENABLED` | `1` (default) keeps the updater's server watchman on; `0` turns it off. |
+| `WATCH_DOWN_TICKS`, `WATCH_RECOVERY_WAIT_SECONDS`, `WATCH_MAX_ATTEMPTS`, `WATCH_MAX_DAILY`, `WATCH_NOTIFY_ON_RECOVERY` | Optional watchman limits: consecutive missed minutes before recovery (`3`, range `1`–`30`), recovery wait (`45`, range `5`–`300`), max restarts per outage (`2`, range `0`–`10`), max restarts per 24 hours (`3`, range `0`–`50`), and whether to send a phone notice even on silent auto-recovery (`0` or `1`). |
+| `NTFY_ALERT_URL`, `NTFY_ALERT_TOPIC`, `NTFY_ALERT_TOKEN`, `WEBHOOK_URL` | Optional explicit phone/webhook outage alert targets for the updater watchman (used instead of or alongside the ntfy route synced automatically from Settings → Notifications). |
 
 ## Claude Code is downloaded from Anthropic on first start
 

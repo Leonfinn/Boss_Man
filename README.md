@@ -139,4 +139,11 @@ Without `DATABASE_URL` the server keeps its data in an embedded Postgres (PGlite
 
 ## Licence
 
-Apache-2.0. See [LICENSE](LICENSE).
+Boss Man is source-available under the [PolyForm Shield License 1.0.0](https://polyformproject.org/licenses/shield/1.0.0). The full text, with the copyright notice, is in [LICENSE](LICENSE).
+
+In plain words (our reading, not legal advice):
+
+- **You can** run Boss Man for free for yourself, at work, in a charity or school, and to do paid work for your own clients. You can read and change the code.
+- **You can't** offer anything that competes with Boss Man, paid or free. That includes selling copies or forks, and hosting it for other people to use.
+
+Releases made before the switch, including v0.1.0-beta.1 to v0.1.0-beta.4, were published under Apache 2.0 and stay under it. Each release's LICENSE file shows which licence it carries.

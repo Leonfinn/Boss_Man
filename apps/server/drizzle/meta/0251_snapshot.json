@@ -1,5 +1,5 @@
 {
-  "id": "954e6555-75ef-4114-b6cb-3921e6990a61",
+  "id": "2dac2bf7-6aa1-4509-848f-022ad40ee522",
   "prevId": "d64537d1-25a7-494d-9b41-bca1f1850b9a",
   "version": "7",
   "dialect": "postgresql",
@@ -1685,6 +1685,13 @@
         },
         "queued_at": {
           "name": "queued_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "enqueued_at": {
+          "name": "enqueued_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true,
@@ -13383,24 +13390,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "first_started_at": {
-          "name": "first_started_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "kept_mark_by": {
-          "name": "kept_mark_by",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "kept_mark_at": {
-          "name": "kept_mark_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
         "wip_held_at": {
           "name": "wip_held_at",
           "type": "timestamp with time zone",
@@ -13566,28 +13555,6 @@
           ],
           "isUnique": false,
           "where": "\"tickets\".\"monitor_at\" is not null",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "tickets_in_hand": {
-          "name": "tickets_in_hand",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "assignee_agent_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"tickets\".\"first_started_at\" is not null and \"tickets\".\"merged_at\" is null and \"tickets\".\"system_state\" <> 'done'",
           "concurrently": false,
           "method": "btree",
           "with": {}

@@ -145,8 +145,9 @@ export const OWNER_CONTROLS = {
   Config: ["Re-detect", "Refresh brief", "Write brief", "Archive", "Unarchive"],
   // Each project is a collapsed row; "Edit settings" opens its form and "Hide settings" folds it away (BOS-1876).
   // "Download CSV" saves the active projects' figures in the chosen sort (BOS-2502).
-  // "Refresh" reloads the one-time cost correction's read-only figures (BOS-3415).
-  Projects: ["Open …", "Unarchive", "Saving", "Re-detect", "Check now", "Edit settings", "Hide settings", "Download CSV", "Refresh"],
+  // "Refresh" reloads the one-time cost correction's read-only figures (BOS-3415); it says "Refreshing" while it does (BOS-4489).
+  // "Archive" is the same section the Config tab shows, now inside the open row (BOS-4302).
+  Projects: ["Open …", "Archive", "Unarchive", "Saving", "Re-detect", "Check now", "Edit settings", "Hide settings", "Download CSV", "Refresh", "Refreshing"],
   // "Copy link" in the header says "Copied" for a moment after a copy (BOS-2233).
   Run: ["Send after this turn", "Interrupt and send", "Stop run", "Copy link", "Copied", "Download", "Preparing", "Previous", "Next"],
   // The Runs page's emergency stop: every run going now, in every company (BOS-837).
@@ -488,7 +489,8 @@ export const OWNER_FIELDS = {
   ],
   Funding: [
     // "I have top-up credit" is the same setting on a Synthetic plan's card (BOS-934).
-    "Hold routine work at (80–100)", "I have extra usage", "I have top-up credit", "Can trigger the hold",
+    // BOS-4144 (design BOS-4131 4.2): the "Can trigger the hold:" prefix on each checkbox goes, since its legend says it.
+    "Hold routine work at (80–100)", "I have extra usage", "I have top-up credit",
     "Order (1 is used first; leave empty to keep this account out of the list)", "Login for this account",
     // Adding or editing a funding source (BOS-1019: it lives here, not on a separate tab).
     "Editing …", "New funding source", "Kind", "Provider", "Monthly grant (USD)", "Cycle starts on",

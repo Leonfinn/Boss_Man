@@ -531,13 +531,29 @@ select.fill { width: 100%; min-width: 0; min-height: 40px; padding: 6px 8px; bor
 .by-company li > span.mono { flex: none; }
 /* The four-way token split under a figure (BOS-3593): its own line, wrapping inside the card rather than widening it. */
 /* "Who used it" rows: the name, then the figures at the right, the split on its own line (the name and figure ran together). */
-details.weeks ul:has(> li > .tk-split) { list-style: none; padding: 0; margin: 4px 0 8px; display: flex; flex-direction: column; gap: 4px; }
-details.weeks ul:has(> li > .tk-split) > li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; }
+ul.who-rows { list-style: none; padding: 0; margin: 4px 0 8px; display: flex; flex-direction: column; gap: 4px; }
+ul.who-rows > li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; }
 .day-split { list-style: none; margin: 0; padding: 0; font-size: 12px; display: flex; flex-direction: column; gap: 4px; }
 .tk-split { display: block; flex: 1 0 100%; min-width: 0; font-size: 12px; overflow-wrap: anywhere; }
 .nowrap { white-space: nowrap; }
 .big { font-family: var(--display); font-weight: 700; font-size: 32px; line-height: 1.15; }
 .big small { font-family: var(--sans); font-size: 15px; font-weight: 500; color: var(--muted); }
+/* The Funding cards' named roll-ups (BOS-4144, design BOS-4131): the app's own fold-out with the key value after the
+   label in muted text. The muted part wraps to its own line under the label when it can't fit, and is never cut. Scoped
+   to .funding-roll-up so the Ticket page's own .fold keeps its larger summary. The ▸ / ▾ arrow comes from .fold. */
+details.funding-roll-up { border-top: 1px solid var(--line); padding-top: 6px; }
+details.funding-roll-up > summary { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 6px; min-height: 32px; padding: 4px 0; }
+details.funding-roll-up > summary .what { color: var(--muted); font-size: 13px; }
+details.funding-roll-up > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+details.funding-roll-up > .body { display: flex; flex-direction: column; gap: 8px; padding: 4px 0 6px 1.1em; }
+/* On a phone each fold line is a full 44 px tap row (design BOS-4131 5/7); the shared phone rule is out-specified by the
+   line above, so set it here, keeping the muted value wrapping under the label rather than centred beside it. */
+@media (pointer: coarse), (max-width: 640px) {
+  details.funding-roll-up > summary { min-height: 44px; align-items: center; }
+}
+/* The standing one-line warning at the top of a card (the Google sign-in): a "!" mark and bold words, never colour alone. */
+.card-warning { display: flex; gap: 6px; font-size: 12px; }
+.card-warning::before { content: "!"; flex: none; font-weight: 700; color: var(--amber-ink); }
 @media (max-width: 640px) {
   .card.source-card { padding: 14px 14px; }
   /* A checkbox and its text on the first row, the percentage under it rather than squeezed beside it. */
@@ -1417,12 +1433,13 @@ button.link { background: none; border: 0; padding: 0; color: var(--link); text-
 .dash-head-narrow { display: none; }
 .dash-pill { display: none; }
 p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0; }
-.dash-needs-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "tag title btn" ". small btn"; gap: 2px 10px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.dash-needs-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "tag title btn" ". small btn"; gap: 2px 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
 .dash-needs-item:last-child { border-bottom: 0; }
 .dash-needs-item .tag { grid-area: tag; }
-/* BOS-3960: the full question shows at any zoom, text spacing or line-height: the row grows instead of
-   cutting the title after two lines. A minimum height keeps a short title's row the same as before. */
-.dash-needs-title { grid-area: title; color: var(--ink); font-weight: 500; min-height: calc(2 * 1.5em); display: flex; align-items: center; overflow-wrap: anywhere; }
+/* BOS-4479: each row is one short title line with an ellipsis (the full question is in the title attribute and on
+   Decisions). BOS-3960's accessibility fix stays: at 400% zoom / wider text spacing the row wraps the short title
+   in full instead of cutting it off, and the page never scrolls sideways. */
+.dash-needs-title { grid-area: title; color: var(--ink); font-weight: 500; min-width: 0; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; overflow-wrap: anywhere; }
 .dash-needs-item small { grid-area: small; min-width: 0; overflow-wrap: anywhere; }
 .dash-needs-btn { grid-area: btn; text-decoration: none; display: inline-flex; align-items: center; white-space: nowrap; }
 .dash-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--amber-ink); display: inline-block; }
@@ -1443,9 +1460,16 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
   .dash-refresh { display: none; }
   .dash-head-wide { display: none; }
   .dash-head-narrow { display: inline; }
-  .dash-needs-item { grid-template-columns: minmax(0, 1fr); grid-template-areas: "tag" "title" "small" "btn"; gap: 4px; justify-items: start; }
-  .dash-needs-btn { min-height: 44px; }
+  /* BOS-4479: the Answer button stays on the card's row beside the title, not stacked under it. */
+  .dash-needs-item { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "tag title btn" "small small btn"; gap: 4px 8px; padding: 8px 0; }
+  .dash-needs-btn { min-height: 44px; padding: 8px 12px; }
 }
+/* BOS-3960 / BOS-4479: at 400% zoom (a narrow CSS viewport, or a zoomed high-DPI screen) and wider text spacing,
+   the short title wraps fully rather than losing text to the ellipsis. */
+@media (max-width: 360px), (max-width: 640px) and (min-resolution: 3.5dppx) {
+  .dash-needs-title { white-space: normal; overflow: visible; text-overflow: clip; }
+}
+.dash-needs-wide .dash-needs-title { white-space: normal; overflow: visible; text-overflow: clip; }
 .dash-list { list-style: none; margin: 0; padding: 6px 16px; display: flex; flex-direction: column; }
 .dash-list li { display: flex; gap: 10px; align-items: center; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: 14px; min-width: 0; }
 .dash-list li:last-child { border-bottom: 0; }
