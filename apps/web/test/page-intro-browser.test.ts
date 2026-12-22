@@ -80,6 +80,8 @@ const api = urlStub({
   // Team.
   "/api/companies/c1/standing-rules": { text: "", by: null, at: null, max: 4000 },
   "/api/companies/c1/agent-approvals": { approvals: "hires" },
+  // Settings → Team and CEO → "A cheaper model for look-only wakes" (BOS-3726): every kind on the agent's own model.
+  "/api/companies/c1/wake-models": { harnessesInUse: ["claude"], kinds: [], fundingSources: [], models: { runner: { claude: [] }, byFundingSource: [] } },
   "/api/companies/c1/retro-settings": { agentId: null, runner: null, last: null, doneSince: 0, history: [] },
   // Notifications.
   "/api/notification-settings": { quietHours: null, agentHourlyCap: 10, ntfy: null, publicUrl: null },
