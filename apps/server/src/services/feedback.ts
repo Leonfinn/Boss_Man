@@ -757,10 +757,12 @@ export function feedbackService(
         return live.get(t.id)!;
       };
       // Rule 2: every delivery ticket is done (or has already delivered) and live (a feature with no delivery ticket is
-      // never released this way).
-      let allDelivered = delivery.length > 0;
-      for (const t of delivery) {
-        if (t.outcome === "cancelled" || !(t.systemState === "done" || (await this.hasMergedDelivery(t, f, delivery))) || !(await isLive(t))) {
+      // never released this way). BOS-4193: a cancelled delivery ticket is finished, so it never blocks the release; but
+      // a feature whose every delivery ticket was cancelled delivered nothing, so it is not released.
+      const activeDelivery = delivery.filter((t) => t.outcome !== "cancelled");
+      let allDelivered = activeDelivery.length > 0;
+      for (const t of activeDelivery) {
+        if (!(t.systemState === "done" || (await this.hasMergedDelivery(t, f, delivery))) || !(await isLive(t))) {
           allDelivered = false;
           break;
         }
@@ -780,6 +782,7 @@ export function feedbackService(
       let open = false;
       let started = false;
       for (const t of delivery) {
+        if (t.outcome === "cancelled") continue; // BOS-4193: a cancelled ticket is finished, never open work.
         if (t.systemState === "done" || (await this.hasMergedDelivery(t, f, delivery))) continue;
         open = true;
         if (t.systemState === "in_progress" || t.systemState === "review" || t.systemState === "blocked") started = true;
@@ -820,6 +823,17 @@ export function feedbackService(
       if (!ids.length) return;
       const rows = await db.select({ featureId: tickets.featureId }).from(tickets).where(inArray(tickets.id, ids));
       for (const featureId of new Set(rows.map((r) => r.featureId).filter((id): id is string => !!id))) await this.syncFeature(featureId);
+    },
+
+    /**
+     * BOS-4193: re-runs the release rule for every feature in this company that isn't released yet. Called when a
+     * server update (or a runner rebuild) puts a ticket's merge live: a ticket with no after-merge checks closed as
+     * done at merge, before its code ran, so the move that would have released its feature happened too early and
+     * nothing re-checked it when the update went live.
+     */
+    async syncLiveFeatures(companyId: string) {
+      const rows = await db.select({ id: features.id }).from(features).where(and(eq(features.companyId, companyId), ne(features.status, "released"), ne(features.status, "declined")));
+      for (const f of rows) await this.syncFeature(f.id);
     },
 
     /** A ticket's description from a feature: what it is and what people asked for, strongest first. */
