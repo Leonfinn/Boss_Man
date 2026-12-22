@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { commandRisks } from "../src/destructive.js";
-import { evaluatePermission, recommendedVerdict } from "../src/policy.js";
+import { commandRisks, isUncheckedInlineRisk } from "../src/destructive.js";
+import { evaluatePermission, INLINE_CODE_RULE, recommendedVerdict } from "../src/policy.js";
 
 const exec = (command: string | string[]) => ({ title: typeof command === "string" ? command : command.join(" "), kind: "execute", rawInput: { command } });
 const destroys = (c: string | string[]) => commandRisks(c).some((r) => r.kind === "destroys");
@@ -1281,12 +1281,14 @@ describe("node -e that only prints Playwright's executablePath (BOS-3899)", () =
     // a function picked in a ternary and then called: the colon is not a label
     `node -e 'r=require("child"+"_process");(1?r.exec: 0)("id")'`,
     `node -e 'console.log("exec:");r=require("child"+"_process");(1?r.exec: 0)("id")'`,
-    // row 9: executablePath() beside code hidden from the reader
+    // row 9: executablePath() beside code hidden from the reader (tagged backtick and Perl/Ruby backticks stay owner-only; untagged JS template literal moved to CEO-first in BOS-4329)
     `node -e 'chromium.executablePath();eval("1")'`,
     `node -e 'chromium.executablePath();Function("1")()'`,
     `node -e 'chromium.executablePath();atob("YQ==")'`,
     `node -e 'chromium.executablePath();String.fromCharCode(1)'`,
-    "node -e 'chromium.executablePath();`x`'",
+    "node -e 'chromium.executablePath();tag`x`'",
+    "perl -e '`id`'",
+    "ruby -e '`id`'",
     // row 10: executablePath() beside a delete
     `node -e 'chromium.executablePath();require("fs").rmSync("x")'`,
     `node -e 'chromium.executablePath();require("fs").unlinkSync("x")'`,
@@ -1320,6 +1322,13 @@ describe("node -e that only prints Playwright's executablePath (BOS-3899)", () =
 
   it("recommends Allow for the live command", () => {
     expect(recommendedVerdict(exec(LIVE))).toBe("allow"); // row 14
+  });
+
+  it("routes untagged JS template literal beside executablePath() to CEO first, recommended Deny (BOS-4329)", () => {
+    const c = "node -e 'chromium.executablePath();`x`'";
+    expect(destroys(c)).toBe(true);
+    expect(evaluatePermission(exec(c), [])).toEqual({ outcome: "ceo", rule: INLINE_CODE_RULE, position: 3 });
+    expect(recommendedVerdict(exec(c))).toBe("deny");
   });
 });
 
@@ -1577,5 +1586,284 @@ describe("$BOSSMAN_SCRATCH as program word and as tar -C value (BOS-4027)", () =
   ])("still sends %j to the owner", (c) => {
     expect(destroys(c), c).toBe(true);
     expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+});
+
+describe("inline interpreter probes route to CEO / $BOSSMAN_SCRATCH refusal while real owner-tier actions stay with owner (BOS-4329)", () => {
+  const HOL_826 = `node --input-type=module -e 'import { chromium } from "@playwright/test"; import http from "node:http"; import fs from "node:fs"; const dir = "/home/node/workspaces/reviews/abc123"; const srv = http.createServer((req, res) => res.end(fs.readFileSync(dir + "/index.html"))); srv.listen(0, "127.0.0.1", async () => { const { port } = srv.address(); const b = await chromium.launch(); const page = await b.newPage(); await page.goto(\`http://127.0.0.1:\${port}/\`); console.log(await page.$eval("h1", e => e.textContent), await page.$$eval("li", els => els.length)); await b.close(); srv.close(); });'`;
+
+  it.each<string | string[]>([
+    // Row 1: HOL-826 shape (Playwright + node:http + template literal + $eval/$$eval)
+    HOL_826,
+    `cd /home/node/workspaces/reviews/abc123 && ${HOL_826}`,
+    // Row 2: benign DOM/CSS constructs inside inline node probe
+    `node --input-type=module -e 'el.classList.remove("hidden"); el.removeEventListener("click", fn); el.removeAttribute("disabled"); el.removeChild(c); el.style.removeProperty("color"); localStorage.removeItem("k"); const s = "system-ui text-truncate"; console.log(\`ok: \${s}\`);'`,
+    `node -e 'function f(p) { return \`http://127.0.0.1:\${p}/\`; } console.log(f(8080));'`,
+    // Row 3: Python inline with re.compile and backticks in raw/normal strings
+    `python3 -c 'import re; p = re.compile(r"\`x\`"); print(p.findall(open("a.md").read()))'`,
+    // Row 4: Python literal quoted heredoc with re.compile and backticks in string
+    "python3 - <<'EOF'\nimport re\np = re.compile(r\"x\")\nprint(\"`ok`\")\nEOF",
+    // Row 5: Codex argv shape and other JS runtimes / --eval / -p / --print spellings
+    ["bash", "-lc", "node --input-type=module -e 'console.log(`ok`)'"],
+    "node --eval 'console.log(`ok`)'",
+    "node --eval='console.log(`ok`)'",
+    "node -p '`hello ${1+1}`'",
+    "node -e '`ok`'",
+    "node --input-type=module -e '`ok`'",
+    "node --print '`ok`'",
+    "node --print='`ok`'",
+    "node -pe '`ok`'",
+    "node -ep '`ok`'",
+    `python3 -c'import re; re.compile(r"\`x\`")'`,
+    "bun -e 'console.log(`ok`)'",
+    "bun -p '`ok`'",
+    "deno eval 'console.log(`ok`)'",
+    "deno eval --ext=ts '`ok`'",
+    // Regex literals and division beside untagged template literals (Freddy adversarial review)
+    `node -e 'const r = /"/g; console.log(\`ok\`)'`,
+    `node -e 'const x = a / b; console.log(\`ok\`)'`,
+    `node -e 'const r = /https?:\\/\\//; console.log(\`ok\`)'`,
+    "node -e '// ok\r\nconsole.log(`ok`)'",
+  ])("flags %j as unchecked inline (CEO-first, recommended Deny, never owner)", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, JSON.stringify(c)).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), JSON.stringify(c)).toBe(true);
+    expect(evaluatePermission(exec(c), []), JSON.stringify(c)).toEqual({ outcome: "ceo", rule: INLINE_CODE_RULE, position: 3 });
+    expect(recommendedVerdict(exec(c)), JSON.stringify(c)).toBe("deny");
+  });
+
+  it("handles OpenCode kind 'other' carrying a benign inline command (row 5)", () => {
+    const req = { title: "bash", kind: "other", rawInput: { command: HOL_826 } };
+    expect(evaluatePermission(req, [])).toEqual({ outcome: "ceo", rule: INLINE_CODE_RULE, position: 3 });
+    expect(recommendedVerdict(req)).toBe("deny");
+  });
+
+  it.each([
+    // Row 6: post-refusal script execution under $BOSSMAN_SCRATCH
+    "node $BOSSMAN_SCRATCH/probe.mjs",
+    "python3 $BOSSMAN_SCRATCH/probe.py",
+    // Row 13: plain safe one-liners with no risky words stay allowed
+    "node -e 'console.log(process.version)'",
+    "python3 -c 'print(1)'",
+    `node -e 'const s = "git branch -a"; const t = "ls -d /tmp"'`,
+  ])("allows %j without a card", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  it.each<string | string[]>([
+    // Row 7: inline file deletes
+    `node -e 'require("fs").rmSync("/etc/passwd")'`,
+    `python3 -c 'import shutil; shutil.rmtree("/home/node/other")'`,
+    `node -e 'fs.unlinkSync("/etc/hosts")'`,
+    `node -e 'fs.truncateSync("/etc/hosts")'`,
+    `deno eval 'Deno.removeSync("/etc/hosts")'`,
+    `node -e 'el.classList.remove("x"); require("fs").rmSync("/etc/passwd")'`,
+    // Row 8: inline push to main / force push / publish / branch delete
+    `node -e 'require("child_process").execSync("git push origin main")'`,
+    `python3 -c 'import subprocess; subprocess.run(["git","push","--force","origin","main"])'`,
+    `node -e 'const c = "git push origin main"'`,
+    `node -e 'const c = "npm publish"'`,
+    `node -e 'const c = "docker push repo/img"'`,
+    `node -e 'const c = "gh pr merge 42"'`,
+    `node -e 'const c = "git branch -D main"'`,
+    `node -e 'const c = "git -C /repo --git-dir=.git --work-tree=. branch -f main --delete"'`,
+    `node -e 'const c = "git -C /repo push origin main"'`,
+    `node -e 'const c = "git -C /repo; git branch -d feat"'`,
+    `python3 -c 'cmd = ["git", "branch", "-D", "main"]'`,
+    `python3 -c 'cmd = ["git", "push", "origin", "main"]'`,
+    // Row 9: inline secrets and environment reads
+    `node -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `node -e 'console.log(process["env"])'`,
+    `python3 -c 'import os; print(os.environ["API_KEY"])'`,
+    `python3 -c 'import os; print(os.getenv("DB_PASSWORD"))'`,
+    `deno eval 'console.log(Deno.env.get("X"))'`,
+    `bun -e 'console.log(Bun.env.X)'`,
+    `ruby -e 'puts ENV["X"]'`,
+    `php -r 'var_dump($_ENV["X"]);'`,
+    `node -e 'fs.readFileSync("/run/secrets/db")'`,
+    `node -e 'fs.readFileSync(".env")'`,
+    `node -e 'fs.readFileSync("/app/.env.local")'`,
+    `python3 -c 'open("/home/node/.ssh/id_rsa").read()'`,
+    `python3 -c 'open("/proc/self/environ").read()'`,
+    `node -e 'fetch("http://127.0.0.1/api/secrets")'`,
+    `node -e 'console.log(DATABASE_URL)'`,
+    // Row 10: benign backtick combined with secret / delete / push
+    "node -e 'console.log(`x`, process.env.SECRET)'",
+    "node -e 'fs.rmSync(`/etc/${\"passwd\"}`)'",
+    "node -e 'console.log(`x`, \"git push origin main\")'",
+    // Row 11: obfuscated / subprocess / tagged template literal / dynamic require/import / dynamic code / non-JS backticks / preload flags
+    "node -e 'zx.$`rm -rf /`'",
+    "node -e 'zx.$\n`id`'",
+    "node -e 'tag/* */`id`'",
+    "node -e 'zx.$ // !\n`id`'",
+    "node -e 'fn()`id`'",
+    "node -e 'fn()\n`id`'",
+    "node -e 'fn()/* */`id`'",
+    "node -e 'tag `id`'",
+    "node -e 'obj.return`id`'",
+    "node -e 'const of = fn; of`id`'",
+    "node -e 'const r = /\\//; zx.$`id`'",
+    "node -e 'if (x) /\\//.test(y); zx.$`id`'",
+    "node -e 'const r = /[//]/; zx.$`id`'",
+    // Line terminators ending `//` comments and `/` after `}` (Freddy adversarial review)
+    "node -e '// x\rzx.$`id`'",
+    "node -e '// x\u2028zx.$`id`'",
+    "node -e '// x\u2029zx.$`id`'",
+    "node -e '{} / 1 + tag`id` / 2'",
+    "node -e 'console.log(1)' -e 'fs.rmSync(\"/etc/passwd\")'",
+    "node -p 'eval(1)'",
+    "node --print 'eval(1)'",
+    "node -e 'import(`child_${\"process\"}`)'",
+    `node -e 'require("child" + "_process")'`,
+    `node -e 'require(mod)'`,
+    `node -e 'eval(atob("YQ=="))'`,
+    `node --eval 'eval("1")'`,
+    `deno eval 'eval("1")'`,
+    `node -e 'Function("1")()'`,
+    `node -e "$CODE"`,
+    `node --eval="$CODE"`,
+    `python3 -c "$CODE"`,
+    "perl -e '`id`'",
+    "ruby -e '`id`'",
+    "python3 -c 'print(`1`)'",
+    "node -e 'console.log(`unclosed)'",
+    `node --import 'data:text/javascript,console.log(\`x\`)' app.js`,
+    `node -e 'el.style.fontFamily = "system-ui"; system("id")'`,
+    `node -e 'page.$eval("h1", () => eval("1"))'`,
+    `python3 -c 'import re; re.compile("x"); compile("y", "z", "exec")'`,
+    // Row 12: container / remote / piped / unquoted heredoc / chained destructive or push
+    "docker exec c node -e 'console.log(`ok`)'",
+    "ssh host \"node -e 'console.log(\\`ok\\`)'\"",
+    `echo 'import re; re.compile("x")' | python3`,
+    "python3 - <<EOF\nprint(\"`id`\")\nEOF",
+    "node -e 'console.log(`ok`)' && rm -rf /etc",
+    "node -e 'console.log(`ok`)' && git push origin main",
+    ["bash", "-lc", "node -e 'console.log(process.env.GITHUB_TOKEN)'"],
+  ])("keeps owner-tier command %j on the owner", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, JSON.stringify(c)).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), JSON.stringify(c)).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, JSON.stringify(c)).toBe("owner");
+  });
+
+  it("reports specific owner-tier reasons for inline pushes, branch deletes and secrets", () => {
+    expect(commandRisks(`node -e 'const c = "git push origin main"'`)).toEqual([
+      expect.objectContaining({ kind: "pushes", why: "runs node code that pushes or publishes" }),
+    ]);
+    expect(commandRisks(`node -e 'const c = "git branch -D main"'`)).toEqual([
+      expect.objectContaining({ kind: "destroys", why: "runs node code that deletes a git branch" }),
+    ]);
+    expect(commandRisks(`node -e 'console.log(process.env.GITHUB_TOKEN)'`)).toEqual([
+      expect.objectContaining({ kind: "destroys", why: "runs node code that reads secrets or environment values" }),
+    ]);
+  });
+
+  // Jane security review & Dougal infra review (BOS-4329): CODE_BRANCH_DELETE previously backtracked
+  // cubically on spaces after `git branch` (2,000 spaces took >10 s; 20,000 spaces hangs).
+  // No wall-clock timing ratios here: if superlinear backtracking returns, the 20,000-char cases blow
+  // past vitest's test timeout instead of flaking on busy runners.
+  it.each([
+    [`node -e 'const s = "git branch ${" ".repeat(20_000)}x"'`, "allow", []],
+    [`node -e 'const s = "${"git branch ".repeat(2_000)}x"'`, "allow", []],
+    [`node -e 'const s = "git ${"-C git ".repeat(3_000)}x"'`, "allow", []],
+    [`node -e 'const s = "git branch ${" ".repeat(20_000)}-D main"'`, "owner", ["runs node code that deletes a git branch"]],
+    [`node -e 'const s = "${"TOKEN".repeat(4_000)}a"'`, "allow", []],
+    [`node -e '${'require("a");'.repeat(1_600)}'`, "allow", []],
+  ] as const)("classifies 20k-char inline pattern cleanly (%#)", (cmd, expectedOutcome, expectedWhys) => {
+    expect(cmd.length).toBeGreaterThanOrEqual(20_000);
+    expect(commandRisks(cmd).map((r) => r.why)).toEqual(expectedWhys);
+    expect(evaluatePermission(exec(cmd), []).outcome).toBe(expectedOutcome);
+  });
+
+  it("fails closed to owner on deeply nested JS template literals without overflowing the call stack", () => {
+    for (const depth of [80, 10_000]) {
+      const nested = `${"`${".repeat(depth)}1${"}`".repeat(depth)}`;
+      const cmd = `node -e 'console.log(${nested})'`;
+      const risks = commandRisks(cmd);
+      expect(risks).toEqual([expect.objectContaining({ kind: "destroys", why: "runs node code that deletes files or hides what it runs" })]);
+      expect(evaluatePermission(exec(cmd), []).outcome).toBe("owner");
+    }
+  });
+});
+
+describe("inline code hidden execution, secret reads and outside writes go to the owner (BOS-4419)", () => {
+  it.each([
+    // Kind A: eval / delete / subprocess through computed names or dynamic property access.
+    `node -e 'globalThis["ev"+"al"]("id")'`,
+    `node -e 'require("fs")["r"+"m"+"Sync"]("/etc/x")'`,
+    `node -e 'new (Object.getPrototypeOf(async()=>{}).constructor)("console.log(1)")()'`,
+    // Kind B: vm and module built-ins.
+    `node -e 'require("vm").runInNewContext("1")'`,
+    `node -e 'require("node:vm").runInThisContext("1")'`,
+    `node -e 'require("module")._load("child_"+"process")'`,
+    `node --input-type=module -e 'import { runInNewContext } from "node:vm"; runInNewContext("1")'`,
+    // Kind C: Python computed name without getattr.
+    `python3 -c 'import os; os.__dict__["sys"+"tem"]("id")'`,
+    // Kind D: environment reads without process.env.
+    `node -e 'const {env}=process; console.log(env.GH)'`,
+    `node -e 'console.log(process["e"+"nv"])'`,
+    `node -e 'console.log(Object.entries(process).find(([k])=>k==="env"))'`,
+    // BOS-4526: process as a value, Reflect and descriptors.
+    `node -e 'const p=process; console.log(p.env)'`,
+    `node -e 'console.log(Reflect.get(process, "en"+"v"))'`,
+    `node -e 'console.log(Reflect.get(globalThis.process, "e"+"nv"))'`,
+    `node -e 'console.log(Object.getOwnPropertyDescriptor(globalThis.process, "e"+"nv").value)'`,
+    `node -e 'console.log({...process}.env)'`,
+    `node -e 'console.log(Object.keys(globalThis.process))'`,
+    `python3 -c 'import os as o; print(o.environ)'`,
+    `python3 -c 'from os import environ as e; print(e)'`,
+    `python3 -c 'import os; print(getattr(os, "envi"+"ron"))'`,
+    // BOS-4535 A: process as a property of the global object, under any name for it.
+    `node -e 'const p=this.process; console.log(p.env)'`,
+    `node -e 'const g=globalThis; const p=g.process; console.log(p.env)'`,
+    `node -e 'const p=global.global.process; console.log(p.env)'`,
+    `node -e 'const {env:e}=this.process; console.log(e)'`,
+    `node -e 'const g=globalThis; console.log(g?.process["e"+"nv"])'`,
+    `node -e 'const g=globalThis; console.log(g["pro"+"cess"]["e"+"nv"])'`,
+    // BOS-4535 B: names spelled with escapes, in an identifier or in a string index.
+    `node -e 'console.log(proc\\u0065ss.env)'`,
+    `node -e 'const p=proc\\u0065ss; console.log(p.env)'`,
+    `node -e 'const p=proc\\u{65}ss; console.log(p.env)'`,
+    `node -e 'const p=globalThis["\\x70rocess"]; console.log(p.env)'`,
+    `node -e '\\u0065val("1")'`,
+    `node - <<'EOF'\nconst p=proc\\u0065ss; console.log(p.env)\nEOF`,
+    `node - <<EOF\nconst p=proc\\\\u0065ss; console.log(p.env, "$X")\nEOF`,
+    // BOS-4535 C: a module's names through vars().
+    `python3 -c 'import os; print(vars(os)["envi"+"ron"])'`,
+    `python3 -c 'import os as o; print(vars(o)["envi"+"ron"])'`,
+    `python3 -c 'import os; vars(os)["sys"+"tem"]("id")'`,
+    // Kind E: writes, renames, copies and moves to a literal path outside checkout, scratch or /tmp.
+    `node -e 'require("fs").writeFileSync("/etc/x", "y")'`,
+    `node -e 'require("fs").renameSync("/home/node/other", "/tmp/x")'`,
+    `node -e 'require("fs").copyFileSync("/tmp/a", "/etc/b")'`,
+    `python3 -c 'open("/etc/hosts", "w").write("x")'`,
+    `python3 -c 'import pathlib; pathlib.Path("/etc/x").write_text("y")'`,
+  ])("routes %j to the owner", (c) => {
+    expect(destroys(c), c).toBe(true);
+    expect(commandRisks(c).some(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  it.each([
+    "node -e 'console.log(process.version)'",
+    "node -e 'console.log(process.platform, process.argv.length, process.cwd())'",
+    "node -e 'process.stdout.write(String(globalThis.process.pid)); process.exit(0)'",
+    "node -e 'console.log(1)'",
+    // BOS-4535: the same safe fields through the global object, a library's own process() method, escapes that spell no name.
+    "node -e 'console.log(this.process.version, global.process.platform, globalThis.process.argv.length)'",
+    `node -e 'require("postcss")([]).process("a{}").then((r) => console.log(r.css))'`,
+    `node -e 'console.log("\\u2713 done \\x1b[0m", /[\\u00a0-\\u00ff]/.test("x"))'`,
+    `node -e 'const m = {ab: 1}; console.log(m["ab"], ["a", "b"])'`,
+    `python3 -c 'import types; print(vars(types.SimpleNamespace(a=1))["a"])'`,
+    `node -e 'const {chromium}=require("playwright");console.log("exec:",chromium.executablePath())'`,
+    `node -e 'const s = "git branch -a"; const t = "ls -d /tmp"'`,
+    `python3 -c 'print(1)'`,
+    `python3 -c 'import pathlib; pathlib.Path("notes.txt").write_text("y")'`,
+    `python3 -c 'open("/tmp/out", "w").write("x")'`,
+  ])("still allows existing probes and safe paths: %j", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
   });
 });

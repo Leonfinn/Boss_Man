@@ -4,7 +4,6 @@
     "apps/launcher/test/launcher.test.ts": 2,
     "apps/runner/test/check-jobs.test.ts": 1,
     "apps/runner/test/claude-check.test.ts": 1,
-    "apps/runner/test/merge-check.test.ts": 1,
     "apps/runner/test/opencode.test.ts": 1,
     "apps/runner/test/review-concurrent.test.ts": 1,
     "apps/runner/test/session-manager.test.ts": 2,
@@ -83,7 +82,7 @@
     "apps/server/test/stand-in-runner.test.ts": 1,
     "apps/server/test/usage-forecast.test.ts": 2,
     "apps/server/test/wiki.test.ts": 1,
-    "packages/shared/test/permission-judge.test.ts": 4
+    "packages/shared/test/permission-judge.test.ts": 3
   },
   "fresh-date-sum": {
     "apps/runner/test/check-job-slot.test.ts": 1,
@@ -128,7 +127,6 @@
     "scripts/publish-site.test.sh": 1,
     "scripts/rebuild-live.test.sh": 6,
     "scripts/release-docs-gate.test.sh": 4,
-    "scripts/release-pick.test.sh": 1,
     "scripts/render-image-env.test.sh": 4,
     "scripts/setup-host-deployer.test.sh": 3,
     "scripts/smoke-staging.test.sh": 3,

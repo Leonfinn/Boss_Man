@@ -157,6 +157,21 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     holding: z.boolean().optional(),
     /** Releases that failed since this runner started and haven't worked since, so a failing release can't hide in a log line (BOS-3062). */
     releaseFailures: z.array(z.object({ ticketId: z.string(), reason: z.string() })).optional(),
+    /** BOS-4049: per-database OpenCode session DB size, session count, oldest session age and consecutive prune failures; absent from an older runner. */
+    opencodeDatabases: z
+      .array(
+        z.object({
+          /** Fenced agent folder name (typically the agent UUID), or null for the runner's own OpenCode DB. */
+          agentId: z.string().max(120).nullable(),
+          bytes: z.number().nonnegative(),
+          sessions: z.number().int().nonnegative(),
+          oldestSessionAgeMs: z.number().int().nonnegative().nullable(),
+          consecutiveFailures: z.number().int().nonnegative().optional(),
+          lastFailure: z.string().max(300).optional(),
+        }),
+      )
+      .max(200)
+      .optional(),
     /** Ticket folders git no longer knew about (or scratch folders past their keep), removed in this pass. */
     removed: z.array(z.string()),
   }),
@@ -172,6 +187,9 @@ export const RunnerEvent = z.discriminatedUnion("type", [
 ]);
 export type RunnerEvent = z.infer<typeof RunnerEvent>;
 export type DiskReport = Omit<Extract<RunnerEvent, { type: "runner.disk" }>, "type">;
+export type OpencodeDatabaseReport = NonNullable<DiskReport["opencodeDatabases"]>[number];
+/** BOS-4049: per-database OpenCode session DB ceiling (10 GB). Prune trims oldest idle sessions above this and the server alerts the owner. */
+export const OPENCODE_DB_MAX_BYTES = 10 * 1024 ** 3;
 
 export const JournalEntry = z.object({ seq: z.number().int().positive(), at: z.string(), event: RunnerEvent });
 export type JournalEntry = z.infer<typeof JournalEntry>;
@@ -219,7 +237,7 @@ export const CheckAckCommand = z.object({ type: z.literal("check.ack"), jobId: U
 /** A running check job printed something: the log tail so far (BOS-316). */
 export const CheckProgressMessage = z.object({ type: z.literal("check.progress"), jobId: Uuid, tail: z.string().max(20_000) });
 /** A check job ended (BOS-316). commit is the commit that was checked; the server ignores an answer for any other. */
-export const CheckDoneMessage = z.object({ type: z.literal("check.done"), jobId: Uuid, commit: z.string().max(64), exitCode: z.number().int().nullable(), timedOut: z.boolean(), tail: z.string().max(20_000), fullLog: z.string().max(2_000_000).optional(), /** BOS-1923: each step's seconds and whether the full check ran, read from the output on the machine (a passing check sends no log). */ stages: z.array(z.object({ name: z.string().max(60), seconds: z.number().int().min(0) })).max(60).optional(), ranFull: z.boolean().optional() });
+export const CheckDoneMessage = z.object({ type: z.literal("check.done"), jobId: Uuid, commit: z.string().max(64), exitCode: z.number().int().nullable(), timedOut: z.boolean(), tail: z.string().max(20_000), fullLog: z.string().max(2_000_000).optional(), /** BOS-1923: each step's seconds and whether the full check ran, read from the output on the machine (a passing check sends no log). */ stages: z.array(z.object({ name: z.string().max(60), seconds: z.number().int().min(0), /** BOS-4296: the test files a test step ran, and true for a related-test step that was skipped as too broad. */ files: z.number().int().min(0).max(100_000).optional(), skipped: z.boolean().optional() })).max(60).optional(), ranFull: z.boolean().optional() });
 
 export const RunnerCommand = z.discriminatedUnion("type", [
   z.object({
@@ -252,6 +270,12 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     mode: z.enum(["plan"]).optional(),
     /** Git workspace (R38): the run works in the ticket's worktree instead of cwd. */
     workspace: z.object({ projectId: Uuid, ticketId: Uuid, repoUrl: z.string(), baseRef: z.string(), review: z.boolean().optional() }).optional(),
+    /**
+     * BOS-4472: the name of the kept scratch folder (BOSSMAN_SCRATCH) for a run that has no `workspace`: the ticket's id
+     * for a ticket in a project with no repo, the agent's id for a run with no ticket (CEO batch). A run with a
+     * workspace uses its ticket's id and ignores this; an older runner ignores it and sets no scratch, as before.
+     */
+    scratchId: Uuid.optional(),
     /** The company's extra MCP servers. Only the name of the secret travels, never its value; an older runner ignores this. */
     mcpServers: z
       .array(z.object({ name: z.string(), url: z.string(), transport: z.enum(["http", "sse"]), headerName: z.string(), headerValue: z.string(), secretEnv: z.string().nullable() }))
@@ -314,7 +338,7 @@ export const RunnerCommand = z.discriminatedUnion("type", [
   /** Whether the owner's sign-off on commit `signed` still covers the branch head: only clean automatic merges of the target came in since (BOS-734, DR-038). */
   z.object({ type: z.literal("workspace.covers"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, target: z.string().min(1), signed: z.string().regex(/^[0-9a-f]{7,64}$/), head: z.string().regex(/^[0-9a-f]{7,64}$/).optional() }),
   /** Merges the ticket's branch into a named target (R46). */
-  z.object({ type: z.literal("workspace.merge"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, target: z.string().min(1), message: z.string().min(1), checks: z.array(z.string().min(1)).max(5).optional(), phase: z.enum(["prepare", "finish", "publish", "unpublish"]).optional(), commit: z.string().min(7).optional(), tree: z.string().min(7).optional(), expectTree: z.string().min(7).optional(),
+  z.object({ type: z.literal("workspace.merge"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, target: z.string().min(1), message: z.string().min(1), phase: z.enum(["prepare", "finish", "publish", "unpublish"]).optional(), commit: z.string().min(7).optional(), tree: z.string().min(7).optional(), expectTree: z.string().min(7).optional(),
     /** BOS-1413: the branch head the reviews and sign-off covered; a branch at any other commit is not merged (branch_moved). */
     pin: z.string().min(7).optional(),
     /** Merge train (BOS-1366, runner feature "merge-base"): prepare on this commit (main's tip or a train member ahead) instead of main's tip. */
@@ -509,14 +533,29 @@ export const RunnerMessage = z.discriminatedUnion("type", [
   }),
 
   z.object({ type: z.literal("event"), entry: JournalEntry }),
+  /**
+   * BOS-3995: a harness installed after hello (Google's agy, at the first sign-in). The whole tool-version list is
+   * sent again so the server's label is current without waiting for a runner restart. Not journalled: the next hello
+   * carries it anyway, and a reconnect replaces it.
+   */
+  z.object({ type: z.literal("harness.versions"), harnessVersions: HarnessVersions }),
   z.object({ type: z.literal("ping") }),
   z.object({ type: z.literal("pong") }),
   CheckProgressMessage,
   CheckDoneMessage,
   /** An answer to a request command. Not journalled: it can always be asked for again. */
   z.object({ type: z.literal("reply"), requestId: z.string(), ok: z.boolean(), data: z.unknown().optional(), error: z.string().optional() }),
+  /**
+   * BOS-4404: a run still setting up says which step it is on, at each step and every RUN_SETUP_REPEAT_MS while one lasts, so
+   * the server can tell a slow start from a runner that has gone quiet. Not journalled and not behind the event queue: it is a
+   * sign of life, and a lost one is replaced 30 s later. An older server answers "Malformed message" and nothing else.
+   */
+  z.object({ type: z.literal("run.setup"), runId: Uuid, step: z.enum(["secrets", "workspace", "agent start", "tools check", "session open", "options"]) }),
 ]);
 export type RunnerMessage = z.infer<typeof RunnerMessage>;
+export type RunSetupStep = Extract<RunnerMessage, { type: "run.setup" }>["step"];
+/** BOS-4404: how often a run still setting up repeats its step. */
+export const RUN_SETUP_REPEAT_MS = 30_000;
 
 /** Runner features (hello.features). "review-copy": run.start's workspace.review gives a reviewer its own copy. "addons": answers addons.check (docs/12). "carried-check": answers workspace.carried (BOS-130). "fence": honours run.start's fence and sends runner.sandbox (BOS-321). "check-jobs": runs server-queued checks (DR-003). "clash-check": answers workspace.clash (BOS-426). "signoff-covers": answers the sign-off covers check. "deploy-tag": answers workspace.resolve and workspace.tag (DR-033). "ci-publish": workspace.merge's "publish" and "unpublish" phases and its expectTree (BOS-1070); an older runner would read an unknown phase as a plain merge, so the server only sends them to a runner that says this. "merge-base": honours workspace.merge's base and expectBase (BOS-1366; an older runner's zod would silently drop them). "merge-conflicts": answers workspace.mergeLine (BOS-1411). "merge-pin": honours workspace.merge's and workspace.push's pin and names the branch commit (branchSha) in its prepared answer (BOS-1413); the server sends no pin to a runner without it. A check worker (BOS-1435) announces WORKER_FEATURES instead. "check-bundle" (BOS-1436): on a runner, answers check.bundle (packs a job's code for a worker); on a worker, fetches it. A worker gets jobs only when both have it. "ci-publish-scan" (BOS-1664): runs the secrets scan, with the owner's private-details list from workspace.merge's scanList, before a "publish" push; the early GitHub run (pre-flight) is offered only to a runner that says this. "main-log": answers workspace.mainLog (BOS-1645). "merge-carry" (BOS-1762): honours workspace.merge's carry on finish; the server sends it only to a runner that says this. "merge-refresh" (BOS-1820): honours prepare's carryFrom and answers prepared.carry; without it the gate never refreshes a queued merge while GitHub CI gates. "secret-scan" (BOS-1932): answers workspace.secretScan. "branch-head" (BOS-3150): answers workspace.head; without it the server reads a head from the full workspace.diff. "migration-adopt" (BOS-3327): answers workspace.adoptMerge, renumbering a held branch's clashing update before review; without it the release leaves the branch for the author to fix, as before. */
 export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "migration-adopt", "antigravity"] as const;
@@ -613,7 +652,7 @@ export type WorkspaceDiff = {
 
 /** The outcome of a ticket's check (R47). */
 /** fenced: set only when the check was asked to run fenced, saying whether it was. */
-export type VerifyResult = { ok: boolean; exitCode: number | null; timedOut: boolean; output: string; ms: number; fenced?: boolean; /** BOS-1228: the whole log of a server-queued job, cut and redacted by the runner (see prepareFullLog). */ fullLog?: string; /** BOS-1923: per-step seconds and whether the full check ran, for a queued job. */ stages?: Array<{ name: string; seconds: number }>; ranFull?: boolean; /** BOS-1228: set by the server when the failed job's whole log is kept (read with the check_log tool). */ keptLog?: { jobId: string; chars: number; ticketId: string } };
+export type VerifyResult = { ok: boolean; exitCode: number | null; timedOut: boolean; output: string; ms: number; fenced?: boolean; /** BOS-1228: the whole log of a server-queued job, cut and redacted by the runner (see prepareFullLog). */ fullLog?: string; /** BOS-1923: per-step seconds and whether the full check ran, for a queued job. */ stages?: Array<{ name: string; seconds: number; files?: number; skipped?: boolean }>; ranFull?: boolean; /** BOS-1228: set by the server when the failed job's whole log is kept (read with the check_log tool). */ keptLog?: { jobId: string; chars: number; ticketId: string } };
 /**
  * A ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592): one folder per ticket on the workspaces disk, so a proof
  * or a check log outlives the runner and the temp sweep. Kept a week, or a few hours once the ticket's work is gone.

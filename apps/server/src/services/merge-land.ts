@@ -4,8 +4,9 @@
 // service as `this` (so calls to other methods go through the assembled object, where tests spy on them) and the shared
 // context as `ctx`. review.ts keeps one delegate line per method.
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
-import { deepChecks, type WorkspaceDiff } from "@boss-man/shared";
-import { agents, checkJobs, runners, tickets } from "../db/schema.js";
+import { deepChecks, fullCheckAtGateOn, githubCiNotUsedLine, usesGithubCi, type WorkspaceDiff } from "@boss-man/shared";
+import { agents, checkJobs, projects, runners, tickets } from "../db/schema.js";
+import { MERGE_CANCELLED_CHECK_TEXT } from "./check-queue.js";
 import { RunnerGone } from "./runners.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE, isGitTransportFault } from "./git-transport-fault.js";
 import { evaluate, latestRows } from "./review-kinds.js";
@@ -36,7 +37,8 @@ export async function retryMerge(this: ReviewSelf, ctx: ReviewCtx, ticketId: str
   if (landings.get(ticketId)?.state === "running" && !(await landingStale(ticketId))) throw new ReviewError(409, "This ticket is already being checked and merged. If it waits too long, cancel_merge stops that attempt, then retry_merge starts a fresh one.");
   if (await ownerSignoffOpen(ticketId)) throw new ReviewError(409, "The owner's sign-off is open on this ticket; nothing can merge until it is answered.");
   if (await openHold(db, ticketId)) throw new ReviewHeldError();
-  await record(db, { companyId: t.companyId, agentId: input.byAgentId, ticketId, kind: "merge_retried", summary: "The CEO started the merge again." });
+  // BOS-4336: the run id lets another CEO run's retry_merge or cancel_merge list this action as someone else's (merge-control-log.ts).
+  await record(db, { companyId: t.companyId, agentId: input.byAgentId, ticketId, kind: "merge_retried", summary: "The CEO started the merge again.", detail: { runId: input.causedByRunId ?? null } });
   // An older merge card no longer describes the state of the ticket: this attempt will raise its own if it fails.
   await clearMergeCards(db, ticketId, { by: "system", note: "Replaced by a new merge attempt the CEO started.", at: new Date().toISOString() });
   return this.startLanding(ticketId, "the CEO (retrying the merge)", input.causedByRunId);
@@ -72,30 +74,45 @@ export async function cancelMerge(
   this: ReviewSelf,
   ctx: ReviewCtx,
   ticketId: string,
-  input: { by: string; byAgentId?: string | null; companyId: string },
+  input: { by: string; byAgentId?: string | null; companyId: string; runId?: string | null },
 ): Promise<{ stopped: true; stoppedChecks: StoppedMergeCheck[] }> {
-  const { db, deps, landings, queue, ticketWithRepo } = ctx;
+  const { db, landings, ticketWithRepo } = ctx;
   const { t } = await ticketWithRepo(ticketId, input.companyId);
   if (t.systemState !== "review") throw new ReviewError(409, "That ticket isn't in review, so it has no merge attempt to stop.");
   if (landings.get(ticketId)?.state !== "running") throw new ReviewError(409, "No merge attempt is running on that ticket, so there is nothing to stop.");
   await recordCancelled(db, t, input.by);
-  // BOS-4110: a merge check job lives only while a landing owns it. Cancel any queued or running merge jobs right after
-  // recording "left" so the runner stops the check immediately, its slot frees, and a runner drain stops waiting for it.
-  const liveChecks = await db
-    .select({ id: checkJobs.id, state: checkJobs.state })
-    .from(checkJobs)
-    .where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])));
-  const reason = `${input.by} stopped the merge attempt, so its merge check was stopped.`;
-  const stoppedChecks: StoppedMergeCheck[] = [];
-  for (const j of liveChecks) {
-    const cancelled = deps.cancelCheck
-      ? await deps.cancelCheck(j.id, reason).catch(() => null)
-      : await queue.cancel(j.id, reason).catch(() => null);
-    if (cancelled !== null) stoppedChecks.push({ id: j.id, was: j.state === "running" ? "running" : "queued" });
-  }
+  const stoppedChecks = await stopMergeChecks(ctx, ticketId);
   const checkSuffix = stoppedChecks.length ? ` ${stoppedChecksNote(stoppedChecks)}` : "";
-  await record(db, { companyId: t.companyId, ...(input.byAgentId ? { agentId: input.byAgentId } : {}), ticketId, kind: "merge_cancelled", summary: `${input.by} stopped the merge attempt, so it gave up its place in the merge queue.${checkSuffix} The ticket is still approved and in review; the merge can be started again.` });
+  await record(db, { companyId: t.companyId, ...(input.byAgentId ? { agentId: input.byAgentId } : {}), ticketId, kind: "merge_cancelled", summary: `${input.by} stopped the merge attempt, so it gave up its place in the merge queue.${checkSuffix} The ticket is still approved and in review; the merge can be started again.`, detail: { runId: input.runId ?? null } });
   return { stopped: true, stoppedChecks };
+}
+
+/**
+ * BOS-4110 / BOS-4223: a stopped merge attempt gives up its merge check too, queued or running. The ticket stays in review,
+ * so the landing's own left-review cancel (merge-rounds.ts) leaves the job alone: it only cancels a job of a ticket that is
+ * out of review, since one back in review gets a new landing that reuses the job. Nothing starts a new landing after a stop,
+ * so the job ran on with nobody waiting for it, holding a runner slot and blocking runner updates waiting for checks to drain.
+ * A later retry_merge reuses a pass on the same tree as before; only the half-run check is lost.
+ */
+async function stopMergeChecks(ctx: ReviewCtx, ticketId: string): Promise<StoppedMergeCheck[]> {
+  const { db, deps, queue } = ctx;
+  const cancel = deps.cancelCheck
+    ? (id: string, reason: string) => deps.cancelCheck!(id, reason)
+    : queue
+      ? (id: string, reason: string) => queue.cancel(id, reason)
+      : null;
+  if (!cancel) return [];
+  const stoppedChecks: StoppedMergeCheck[] = [];
+  try {
+    const live = await db.select({ id: checkJobs.id, state: checkJobs.state }).from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])));
+    for (const j of live) {
+      const cancelled = await cancel(j.id, MERGE_CANCELLED_CHECK_TEXT).catch(() => null);
+      if (cancelled !== null) stoppedChecks.push({ id: j.id, was: j.state === "running" ? "running" : "queued" });
+    }
+  } catch {
+    // Best effort: a job left running still ends by itself or on the orphan sweep.
+  }
+  return stoppedChecks;
 }
 
 /** Claims the ticket's merge marker, so the page shows the merge from its first moment. */
@@ -125,13 +142,18 @@ export async function claimLanding(this: ReviewSelf, ctx: ReviewCtx, ticketId: s
 export async function landVisible(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewer: string, causedByRunId?: string | null, opts?: LandOptions) {
   const { landings } = ctx;
   const startedAt = await this.claimLanding(ticketId, reviewer);
+  let ciBranchPass = false;
   try {
-    return await this.land(ticketId, reviewer, causedByRunId, opts);
+    const r = await this.land(ticketId, reviewer, causedByRunId, opts);
+    ciBranchPass = !!r.ciBranchPass;
+    return r;
   } finally {
     // The ticket page reloads when a running marker goes away; a finished banner comes from startLanding.
     // Only our own marker (BOS-1769): a landing that outlived its pass through the line must not clear the one that replaced it.
     const m = landings.get(ticketId);
     if (m?.state === "running" && m.startedAt === startedAt) landings.delete(ticketId);
+    // BOS-4242: ask for the CI branch delete pass only after the landing is no longer "running" and its merged riders are closed.
+    if (ciBranchPass) void this.ciBranchPass()?.catch(() => undefined);
     void this.afterLandingSweep(ticketId);
   }
 }
@@ -168,20 +190,30 @@ export async function startLanding(this: ReviewSelf, rctx: ReviewCtx, ticketId: 
     }
     throw err;
   }
-  const { t, defaultBranch, verifyCommand, deepVerifyCommand, repoUrl } = ctx;
-  const command = repoUrl ? ([verifyCommand, deepChecks(t.risk) ? deepVerifyCommand : null].filter(Boolean) as string[]).join(" && ") || null : null;
+  const { t, defaultBranch, verifyCommand, deepVerifyCommand, repoUrl, githubCi, gitHost } = ctx;
+  const command = repoUrl ? ([verifyCommand, deepChecks(t.risk) || fullCheckAtGateOn(gitHost, githubCi) ? deepVerifyCommand : null].filter(Boolean) as string[]).join(" && ") || null : null;
   const running: LandingStatus = { state: "running", startedAt, command, startedBy: reviewer };
   landings.set(ticketId, running);
   void (async () => {
     let text: string;
     let outcome = "failed";
     let url: string | null = null;
+    let ciBranchPass = false;
     try {
       const r = await this.land(ticketId, reviewer, causedByRunId, opts);
+      ciBranchPass = !!r.ciBranchPass;
       const [a] = t.assigneeAgentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, t.assigneeAgentId)) : [];
       outcome = r.outcome;
       url = (r.detail as { url?: string | null } | undefined)?.url ?? null;
       text = landingText(r, { branch: defaultBranch, assignee: a?.name ?? null });
+      // BOS-4243: a merge that went ahead without GitHub's run because of the project's setting says so, and why.
+      // The setting is read again here: the owner may have changed it while this merge waited, and the line names the mode in force at the end.
+      if (r.outcome === "merged" && ctx.landing !== "pull_request" && ctx.gitHost === "github") {
+        const [live] = await db.select({ value: projects.githubCi }).from(projects).where(eq(projects.id, t.projectId)).catch(() => []);
+        const finalMode = live ? live.value : githubCi;
+        if (!usesGithubCi(finalMode)) text = `${text} ${githubCiNotUsedLine(finalMode)}`;
+        else if (!usesGithubCi(githubCi)) text = `${text} ${githubCiNotUsedLine(githubCi)}`;
+      }
     } catch (err) {
       // A hold found mid-merge (a merge-check fix, waits-on link, holding card, reviewer hold, pending check, or open
       // owner sign-off card added while the check or CI ran, BOS-1173/1643/3888/3925) is a wait, not a failure: say "held"
@@ -193,6 +225,8 @@ export async function startLanding(this: ReviewSelf, rctx: ReviewCtx, ticketId: 
     }
     // Only over our own marker (BOS-1769): a newer landing that replaced this one keeps showing as running.
     if (landings.get(ticketId) === running) landings.set(ticketId, { state: "finished", outcome, text, url, finishedAt: new Date().toISOString() });
+    // BOS-4242: ask for the CI branch delete pass only after the landing is no longer "running" and its merged riders are closed.
+    if (ciBranchPass) void this.ciBranchPass()?.catch(() => undefined);
     await this.afterLandingSweep(ticketId);
   })();
   return running;
@@ -204,7 +238,7 @@ export async function startLanding(this: ReviewSelf, rctx: ReviewCtx, ticketId: 
  * default branch, and the merge closes the ticket. A failed check, a conflict or
  * uncommitted work sends the ticket back to the agent with what to do.
  */
-export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewer: string, causedByRunId?: string | null, opts?: LandOptions): Promise<{ outcome: "done" | "merged" | "pull_request" | "empty" | "verify_failed" | "check_stuck" | "lock_wait" | "conflicts" | "uncommitted" | "carried" | "migration_journal" | "branch_changed"; delivered: string | null; detail?: unknown }> {
+export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewer: string, causedByRunId?: string | null, opts?: LandOptions): Promise<{ outcome: "done" | "merged" | "pull_request" | "empty" | "verify_failed" | "check_stuck" | "lock_wait" | "conflicts" | "uncommitted" | "carried" | "migration_journal" | "branch_changed"; delivered: string | null; detail?: unknown; ciBranchPass?: boolean }> {
   const { db, deps, phases, beatNow, ticketWithRepo, tellCeo, mergeStuck, checkStuck, setGitNote } = ctx;
   // BOS-1769: this landing's pass through the line began now; once the ticket leaves review after this, the landing is over.
   const begun = new Date();
@@ -302,7 +336,11 @@ export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, r
       }
       if (r.outcome === "verify_failed") await failed("check_failed", r.detail);
       else if (r.outcome === "conflicts") await failed("conflict");
-      else if (r.outcome === "uncommitted" || r.outcome === "migration_journal") await failed("landing_refused", r.detail, r.outcome);
+      else if (r.outcome === "uncommitted" || r.outcome === "migration_journal" || r.outcome === "branch_changed" || r.outcome === "empty") {
+        const d = r.detail as { why?: unknown; pinned?: unknown } | undefined;
+        const note = r.outcome === "branch_changed" && (d?.why === "approved_heads_differ" || d?.pinned === "") ? "approved_heads_differ" : r.outcome;
+        await failed("landing_refused", r.detail, note);
+      }
       // A stuck check is a gate fault; the quiet stops (left review, handed over) carry a `note` and are not failures.
       else if (r.outcome === "check_stuck" && !(r.detail as { note?: unknown } | undefined)?.note) await failed("gate_fault", r.detail);
       // A lock wait is retried by itself and is no failure until it gives up; a main that moved is one each time.
@@ -462,7 +500,7 @@ export async function retryHeldBy(this: ReviewSelf, ctx: ReviewCtx, mergedId: st
     const ok = await this.startLanding(h.id, `Boss Man (the ticket it waited for, "${m.title}", has merged)`).then(() => true, () => false);
     if (!ok) continue;
     started.push(h.id);
-    await record(db, { companyId: h.companyId, ticketId: h.id, kind: "merge_retried", summary: `"${m.title}" merged, so the merge this ticket was waiting for was started again. Nothing to do.` });
+    await record(db, { companyId: h.companyId, ticketId: h.id, kind: "merge_retried", summary: `"${m.title}" merged, so the merge this ticket was waiting for was started again. Nothing to do.`, detail: { by: "system" } });
   }
   return started;
 }

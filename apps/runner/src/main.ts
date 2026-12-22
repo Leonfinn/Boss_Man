@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { machineMemoryMb, startupMemoryWarning } from "./machine-memory.js";
 import { CpuSampler, appendCpuLogLine, checkGroups } from "./cpu-sampler.js";
-import { agentCeilingFrom, overMessage, RunMemGuard, runnerLimitBytes } from "./run-mem-guard.js";
+import { agentCeilingFrom, fullMessage, oomKillCount, overMessage, RunMemGuard, runnerAnonBytes, runnerLimitBytes } from "./run-mem-guard.js";
 import { checkClaude } from "./claude-check.js";
 import { adapterBin, claudeBin, lockHash, PACK_SOURCE, readPack } from "./claude-pack.js";
 import { GUARD_REASONS, probeGuardWhenReady } from "./guard-probe.js";
@@ -15,8 +15,9 @@ import { readToolchain } from "./toolchain.js";
 import { CheckJobs } from "./check-jobs.js";
 import { DiskGuard, levelsFromEnv } from "./disk-guard.js";
 import { folderMeter, folderPaths } from "./disk-folders.js";
-import { Journal } from "./journal.js";
-import { DEFAULT_VACUUM_TIMEOUT_MS, keepDaysFrom, opencodeDataHomes, pruneOpencodeSessions } from "./opencode-prune.js";
+import { JOURNAL_MAX_BYTES, Journal } from "./journal.js";
+import type { OpencodeDatabaseReport } from "@boss-man/shared";
+import { DEFAULT_VACUUM_TIMEOUT_MS, inspectOpencodeDatabases, keepDaysFrom, maxDbBytesFrom, opencodeDataHomes, pruneOpencodeSessions, type OpencodePruneFailureState } from "./opencode-prune.js";
 import { RunnerConnection } from "./connection.js";
 import { hostBootAt, markStopped, previousExit } from "./restart-info.js";
 import { SessionManager } from "./session-manager.js";
@@ -47,8 +48,10 @@ const token = safeRunnerToken(env);
 
 const dataDir = env.BOSSMAN_RUNNER_DATA ?? "/home/node/runner-data";
 mkdirSync(dataDir, { recursive: true });
-const journal = new Journal(path.join(dataDir, "journal.jsonl"));
 const log = (m: string) => console.log(`[runner] ${m}`);
+// BOS-4101: the journal holds at most 5 MB of unsent events; what the server hasn't taken by then is dropped, oldest first.
+const journal = new Journal(path.join(dataDir, "journal.jsonl"), undefined, undefined, (dropped, kept) =>
+  log(`journal over its ${JOURNAL_MAX_BYTES / 1048576} MB limit while the server hasn't taken the events: dropped the ${dropped} oldest, ${Math.round(kept / 1024)} KB kept`));
 // How the last process ended, read before anything else can fail (BOS-594).
 const restart = { previousExit: previousExit(dataDir), hostBootAt: hostBootAt() };
 if (restart.previousExit) log(`previous runner process: ${restart.previousExit === "stopped" ? "stopped from outside" : "ended without being stopped (crash or out of memory)"}`);
@@ -138,6 +141,13 @@ const antigravity = new Antigravity({
   root: path.join(dataDir, "antigravity"),
   emit: (reading) => connection.emit(reading),
   emitModels: (models) => connection.emit({ type: "runner.models", agentKind: "antigravity", models }),
+  // BOS-3995: agy is installed by the first Google sign-in, after hello. Send the tool-version list again so the
+  // server's label shows it without waiting for a runner restart.
+  onInstalled: (version) => {
+    void harnessVersions({ claudeAdapterVersion: claudePackAdapterVersion(), agyVersion: version })
+      .then((v) => connection.updateHarnessVersions(v))
+      .catch((err) => log(`couldn't re-send the tool versions after installing agy: ${String((err as Error)?.message ?? err).slice(0, 200)}`));
+  },
   log,
 });
 antigravity.clearRunDirs();
@@ -145,7 +155,10 @@ const sessions = new SessionManager({
   antigravity,
   mcpUrl: env.BOSSMAN_MCP_URL ?? `${httpBase}/mcp`,
   mcpPreflightMs: Number(env.BOSSMAN_MCP_PREFLIGHT_MS ?? 20_000),
+  oomKills: () => oomKillCount(),
   emit: (event) => connection.emit(event),
+  // BOS-4404: not journalled; a lost report is replaced by the next one 30 s later.
+  setup: (runId, step) => connection.sendDirect({ type: "run.setup", runId, step }),
   resolveEnv: async (runId) => {
     const res = await fetch(`${httpBase}/api/runner/env?runId=${encodeURIComponent(runId)}`, { headers: { authorization: `Bearer ${token}` } });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -178,7 +191,7 @@ connection = new RunnerConnection({
   imageVersion: env.BOSSMAN_IMAGE_VERSION ?? null,
   imageCommit: /^[0-9a-f]{40}$/i.test(env.BOSSMAN_IMAGE_COMMIT ?? "") ? env.BOSSMAN_IMAGE_COMMIT : undefined,
   toolchain: await readToolchain(),
-  harnessVersions: await harnessVersions({ claudeAdapterVersion: claudePackAdapterVersion() }),
+  harnessVersions: await harnessVersions({ claudeAdapterVersion: claudePackAdapterVersion(), agyVersion: antigravity.version() }),
   log,
   onCommand: (command) => sessions.handle(command),
   pendingPermissions: () => sessions.pendingPermissions(),
@@ -224,10 +237,18 @@ let lastDiskReport: Awaited<ReturnType<typeof workspaces.housekeeping>> | null =
 /** The report with the volume's free space, measured now. */
 // BOS-3455: the whole size of the folders this runner keeps on the host's disk, measured every few hours in the background.
 const folderSizes = folderMeter({ paths: folderPaths(env, workspacesRoot, dataDir) });
+// BOS-4049: per-database OpenCode sizes, session counts, oldest session ages and consecutive prune failures.
+let lastOpencodeDatabases: OpencodeDatabaseReport[] | undefined;
 const withFreeSpace = (report: NonNullable<typeof lastDiskReport>) => {
   const space = diskGuard.read();
   const folders = folderSizes.peek();
-  return { ...report, ...(space ? { freeBytes: space.freeBytes, totalBytes: space.totalBytes } : {}), ...(folders ? { folders } : {}), holding: diskGuard.hold() !== null };
+  return {
+    ...report,
+    ...(space ? { freeBytes: space.freeBytes, totalBytes: space.totalBytes } : {}),
+    ...(folders ? { folders } : {}),
+    ...(lastOpencodeDatabases ? { opencodeDatabases: lastOpencodeDatabases } : {}),
+    holding: diskGuard.hold() !== null,
+  };
 };
 const housekeeping = async () => {
   try {
@@ -246,30 +267,71 @@ setInterval(() => {
   if (lastDiskReport && diskGuard.state() !== "ok") connection.emit({ type: "runner.disk", ...withFreeSpace(lastDiskReport) });
 }, 5 * 60_000).unref();
 
-// OpenCode never deletes its old sessions (BOS-616): drop ones untouched for
-// BOSSMAN_OPENCODE_SESSION_DAYS (default 14, 0 = off), 50 per database per pass, then give the
+// OpenCode never deletes its old sessions (BOS-616, BOS-4049): drop ones untouched for
+// BOSSMAN_OPENCODE_SESSION_DAYS (default 3, 0 = off) and cap each database at
+// BOSSMAN_OPENCODE_MAX_DB_GB (default 10 GB, 0 = off), 50 per database per pass, then give the
 // space back (one VACUUM per database while no OpenCode run is live, small steps after that).
 // Each database is backed up and checked into runner-data/opencode-prune before its first delete.
 const opencodeKeepDays = keepDaysFrom(env.BOSSMAN_OPENCODE_SESSION_DAYS, log);
+const opencodeMaxDbBytes = maxDbBytesFrom(env.BOSSMAN_OPENCODE_MAX_DB_GB, log);
+const opencodeFailures: OpencodePruneFailureState = new Map();
+const opencodeDeferrals = new Map<string, number>(); // BOS-4519: consecutive deferrals per database
 let pruning = false;
-const pruneOpencode = async () => {
-  if (pruning || opencodeKeepDays <= 0) return;
+let deferredOpencodeHomes = new Set<string>();
+let vacuumRetryTimer: ReturnType<typeof setTimeout> | null = null;
+const scheduleOpencodeVacuumRetry = (delayMs: number) => {
+  if (vacuumRetryTimer) return;
+  vacuumRetryTimer = setTimeout(() => {
+    vacuumRetryTimer = null;
+    void pruneOpencode(true);
+  }, delayMs);
+  vacuumRetryTimer.unref();
+};
+const pruneOpencode = async (deferredRetry = false) => {
+  if (pruning) return;
+  if (deferredRetry && deferredOpencodeHomes.size === 0) return;
   pruning = true;
+  if (vacuumRetryTimer) {
+    clearTimeout(vacuumRetryTimer);
+    vacuumRetryTimer = null;
+  }
   try {
     const agentsRoot = path.join(dataDir, "agents");
-    const r = await pruneOpencodeSessions({
-      keepDays: opencodeKeepDays,
-      dataHomes: opencodeDataHomes(env, agentsRoot),
-      agentsRoot,
-      stateDir: path.join(dataDir, "opencode-prune"),
-      activeSessionIds: () => sessions.activeSessionIds(),
-      // The prune kills its VACUUM at 30 minutes (BOS-622); the hold lets go 5 minutes later whatever happens.
-      whileOpencodeIdle: (fn) => sessions.whileOpencodeIdle(fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000),
-      onVacuumCut: (cut) => connection.emit({ type: "runner.opencode_vacuum_cut", heldSeconds: Math.round(cut.heldMs / 1000), bytes: cut.bytes, agentHome: cut.agentHome }),
-      log,
-    });
-    if (r.deleted || r.failed || r.reclaimedBytes > 0)
-      log(`OpenCode sessions older than ${opencodeKeepDays} days: ${r.deleted} deleted, ${r.failed} failed, ${Math.round(r.reclaimedBytes / 1024 ** 2)} MB given back`);
+    const dataHomes = opencodeDataHomes(env, agentsRoot);
+    const onlyDataHomes = deferredRetry ? new Set(deferredOpencodeHomes) : undefined;
+    if (!deferredRetry) deferredOpencodeHomes.clear();
+    let changed = false;
+    if (opencodeKeepDays > 0 || opencodeMaxDbBytes > 0) {
+      const r = await pruneOpencodeSessions({
+        keepDays: opencodeKeepDays,
+        maxDbBytes: opencodeMaxDbBytes,
+        dataHomes,
+        onlyDataHomes,
+        agentsRoot,
+        stateDir: path.join(dataDir, "opencode-prune"),
+        activeSessionIds: () => sessions.activeSessionIds(),
+        // BOS-4515: per-database idle hold so deletes and incremental_vacuum never contend with a live
+        // OpenCode run on the same opencode.db (OpenCode's busy_timeout is 5 s). Yields immediately
+        // when a new run for that agent arrives, without holding other OpenCode agents.
+        whileDatabaseIdle: (agentId, fn, bounded) => sessions.whileOpencodeDatabaseIdle(agentId, fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000, bounded),
+        deferralCounts: opencodeDeferrals,
+        // The prune kills its VACUUM at 30 minutes (BOS-622); the hold lets go 5 minutes later whatever happens.
+        whileOpencodeIdle: (fn) => sessions.whileOpencodeIdle(fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000),
+        onVacuumCut: (cut) => connection.emit({ type: "runner.opencode_vacuum_cut", heldSeconds: Math.round(cut.heldMs / 1000), bytes: cut.bytes, agentHome: cut.agentHome }),
+        failureCounts: opencodeFailures,
+        scheduleVacuumRetry: scheduleOpencodeVacuumRetry,
+        log,
+      });
+      if (deferredRetry) deferredOpencodeHomes = new Set(r.deferredDataHomes);
+      else for (const d of r.deferredDataHomes) deferredOpencodeHomes.add(d);
+      changed = r.deleted > 0 || r.converted > 0 || r.reclaimedBytes > 0;
+      if (r.deleted || r.failed || r.reclaimedBytes > 0 || r.converted > 0)
+        log(`OpenCode session prune${deferredRetry ? " (deferred retry)" : ""} (keep ${opencodeKeepDays}d, cap ${Math.round(opencodeMaxDbBytes / 1024 ** 3)} GB): ${r.deleted} deleted, ${r.failed} failed, ${Math.round(r.reclaimedBytes / 1024 ** 2)} MB given back`);
+    }
+    if (!deferredRetry || changed) {
+      lastOpencodeDatabases = await inspectOpencodeDatabases({ dataHomes, agentsRoot, failureCounts: opencodeFailures });
+      if (lastDiskReport) connection.emit({ type: "runner.disk", ...withFreeSpace(lastDiskReport) });
+    }
   } catch (err) {
     log(`OpenCode session prune failed: ${(err as Error).message}`);
   } finally {
@@ -311,15 +373,26 @@ cpuBeat.unref();
 
 // BOS-4032: one agent run may use at most this much memory before it is stopped, so a runaway agent ends inside its own run
 // and never fills the runner (or, with the runner's limit, the machine). The launcher passes BOSSMAN_AGENT_MEMORY.
-const { bytes: agentCeiling, invalid: agentCeilingFault } = agentCeilingFrom(process.env.BOSSMAN_AGENT_MEMORY, runnerLimitBytes());
+const runnerLimit = runnerLimitBytes();
+const { bytes: agentCeiling, invalid: agentCeilingFault } = agentCeilingFrom(process.env.BOSSMAN_AGENT_MEMORY, runnerLimit);
 if (agentCeilingFault) log(agentCeilingFault);
+const mb = (b: number) => Math.round(b / 1024 ** 2);
 const memGuard = new RunMemGuard({
   runGroups: () => sessions.runGroups(),
   runRoots: () => sessions.runRoots(),
   ceilingBytes: agentCeiling,
   onOver: (runId, used, ceiling) => {
     const message = overMessage(used, ceiling);
-    log(`run ${runId} stopped for memory: ${Math.round(used / 1024 ** 2)} MB over ${Math.round(ceiling / 1024 ** 2)} MB`);
+    log(`run ${runId} stopped for memory: ${mb(used)} MB over ${mb(ceiling)} MB`);
+    connection.emit({ type: "runner.log", level: "warn", message: `Run ${runId}: ${message}` });
+    sessions.stopForMemory(runId, message);
+  },
+  // BOS-4089: the whole runner nearly full; the run using the most (above an even share) is stopped with a reason.
+  runnerLimit,
+  runnerAnon: () => runnerAnonBytes(),
+  onFull: (runId, used, share, runnerUsed, limit) => {
+    const message = fullMessage(used, share, runnerUsed, limit);
+    log(`run ${runId} stopped for memory: runner at ${mb(runnerUsed)} of ${mb(limit)} MB, run at ${mb(used)} MB over a share of ${mb(share)} MB`);
     connection.emit({ type: "runner.log", level: "warn", message: `Run ${runId}: ${message}` });
     sessions.stopForMemory(runId, message);
   },

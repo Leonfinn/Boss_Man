@@ -1,6 +1,6 @@
 # Installing Boss Man on TrueNAS SCALE
 
-**To install from the ready-made images,** follow [docs/35](35-install-from-images.md) by hand in System → Shell, with the folder on a dataset (sections 1 to 3). A one-command route is there too, as a preview: [docs/35, "TrueNAS SCALE"](35-install-from-images.md#truenas-scale), with `--dir /mnt/<your pool>/boss-man` (BOS-3691; not yet confirmed on a real TrueNAS machine, so it is not the lead). The rest of this page is for the build-from-source install and for what is different on TrueNAS afterwards (snapshots, blue/green, the host deployer).
+**To install from the ready-made images,** follow [docs/35, "TrueNAS SCALE"](35-install-from-images.md#truenas-scale): Boss Man goes in as an app from the Apps screen (Apps → Discover Apps → Custom App's menu → Install via YAML), the way TrueNAS's own guidelines put a self-made app (owner decision, 13 Dec 2026, BOS-3735). The shell is used once, to download the release files, make the keys and print the one file the Apps screen takes. Not yet confirmed on a real TrueNAS machine: the screen steps come from TrueNAS's documentation and source code. The one command, run from a pool's folder, is only a preview there (BOS-3691). The rest of this page is for the build-from-source install and for what is different on TrueNAS afterwards (snapshots, blue/green, the host deployer).
 
 The install itself is the same as on any Linux host: follow [docs/00-first-time-install.md](00-first-time-install.md). This page holds only what is different on TrueNAS SCALE: the dataset, the extra settings, backups and restore, and the optional extras (host deployer, blue/green, phone notifications, HTTPS and the feedback portal).
 
@@ -8,14 +8,29 @@ The section numbers (9, 9a, 9d, 10, 10b, 11) are kept from older versions of thi
 
 Checked against TrueNAS SCALE 25.10 "Goldeye" on 16 Oct 2026. Where TrueNAS doesn't document something, the guide says so.
 
-## How it runs, and why not "Install via YAML"
+## The ready-made images install: an app on the Apps screen
 
-TrueNAS has run apps on Docker since 24.10 "Electric Eel". Its own apps are Compose projects named `ix-<app>`. The supported way to add your own is Apps > Discover > Install via YAML ([docs](https://www.truenas.com/docs/scale/25.10/scaleuireference/apps/installcustomappscreens/)). That route doesn't suit the Boss Man server:
-- **It turns on no profiles.** It runs `docker compose up` without `--profile`, so the launcher, which starts the runners, never starts.
+TrueNAS has run apps on Docker since 24.10 "Electric Eel". Its own apps are Compose projects named `ix-<app>`. The supported way to add your own is Apps > Discover > Install via YAML ([docs](https://www.truenas.com/docs/scale/25.10/scaleuireference/apps/installcustomappscreens/)). The ready-made images install ([docs/35](35-install-from-images.md#truenas-scale)) uses it. What was checked, on 13 Dec 2026, from TrueNAS's documentation and its source code (stable branches 24.10, 25.04 and 25.10), with the release's compose file resolved by `docker compose config` here (Compose 5.7); nothing was started on a real TrueNAS machine or any Docker daemon, so all of it is **not yet confirmed**:
+
+- **The file must be resolved first.** Before it runs an app, TrueNAS 25.10 checks the pasted file with `docker compose config` and no settings file (the 24.10 and 25.04 sources have no such check, but run the file the same way, with no settings file). The release's `docker-compose.images.yml` fails that check ("required variable BOSSMAN_REGISTRY is missing a value"). The file `docker compose --env-file images.env -f docker-compose.images.yml config` prints passes it (and still names the project `ix-boss-man`).
+- **The project name is `ix-` plus the app's name.** TrueNAS always runs `docker compose -p ix-<name>`, which beats the file's own `name:`. Boss Man builds every volume, network and container name, and the label the updater finds its containers by, from `COMPOSE_PROJECT_NAME`. So the guide sets `COMPOSE_PROJECT_NAME=ix-boss-man` in `images.env` and tells you to name the app `boss-man`: a different name would leave the updater looking for volumes and networks that do not exist.
+- **No profiles, no relative paths.** The file runs `db`, `proxy`, `backup` and `updater` with no profile (the one-off `setup` is the only profile service, and the guide runs it by hand), and has no relative paths: its data is in named Docker volumes, and the Docker socket is the only host path. TrueNAS's checks of host paths look only at paths under `/mnt`, so the socket is not touched.
+- **Updates.** Settings → Server and runner → Updates → Install works through the Docker API and the install label, not Compose, so it is the same as on any host. Its server, launcher, runners and guards carry no Compose project label, so TrueNAS's "remove orphans" leaves them alone.
+- **The app's own buttons do not work with it (BOS-4279).** TrueNAS's Start, Redeploy and Edit run `down` and then `up --force-recreate --remove-orphans`; Stop and Delete run `down --remove-orphans`. After the updater has replaced itself once, it is a container Compose does not own, so `up` would try to make `ix-boss-man-updater` again and Docker would refuse the name; Stop would leave the server, launcher and updater running without their database. Until BOS-4279 is fixed, update Boss Man only from Settings, and remove an install with "Start again from nothing" in docs/35 (project `ix-boss-man`), then delete the app card.
+- **If port 3100 is in use** (the `ss` check in docs/35 printed a line), add a free port to `images.env` before making the file (for example 3102), then use that port in the browser and in the `curl` check:
+
+  ```sh
+  printf '\nBOSSMAN_HOST_PORT=3102\n' >> images.env
+  ```
+
+## How the build-from-source install runs, and why not "Install via YAML"
+
+The source-built install (the rest of this page) does not use Install via YAML, because the source compose file doesn't suit it:
+- **It turns on no profiles.** The route runs `docker compose up` without `--profile`, so the launcher, which starts the runners, never starts.
 - **Relative paths break.** It rewrites the file into `/mnt/.ix-apps/app_configs/...`, so relative paths such as `./secrets/master.key` stop pointing at your files.
-- **Its Update button fails.** The button pulls images, and Boss Man's images are built locally, so there's nothing to pull.
+- **Its Update button fails.** The button pulls images, and that install's images are built locally, so there's nothing to pull.
 
-Instead, this guide runs Boss Man with the `docker compose` command over SSH, as its own project, `boss-man`.
+So the source-built install runs Boss Man with the `docker compose` command over SSH, as its own project, `boss-man`.
 - **What TrueNAS documents.** The `docker` and `docker compose` commands are on the host; the TrueNAS middleware itself calls them. TrueNAS doesn't document running your own stack from the shell, so it is neither supported nor forbidden.
 - **Why it doesn't clash.** The project name is different from TrueNAS's `ix-*` apps, so TrueNAS's app actions (which remove orphans only within their own project) leave it alone.
 - **Where Docker keeps its data.** Docker's data lives on the apps pool (`/mnt/.ix-apps/docker`), so OS updates don't remove images or containers.
@@ -27,7 +42,7 @@ Instead, this guide runs Boss Man with the `docker compose` command over SSH, as
 - A root shell on the NAS: TrueNAS UI > System > Shell, or `su -` over SSH. Every command in this guide is typed there, so none has `sudo` in front.
 - Everything in [docs/00, "What you need first"](00-first-time-install.md#what-you-need-first): an AI provider, a git token and read access to the Boss Man repo.
 
-The commands below are a worked example. They put Boss Man in `/mnt/tank/apps/boss-man`, where `tank` is the pool and `apps` is a dataset you already keep container apps in. Use your own pool and dataset names, and change that path everywhere it appears. The examples use `192.168.1.50` as the NAS's LAN address; replace it, and `<nas-ip>`, with yours. You can find it in the TrueNAS UI under Network.
+The commands below are a worked example. They put Boss Man in `/mnt/tank/apps/boss-man`, where `tank` is the pool and `apps` is a dataset you already keep container apps in. Use your own pool and dataset names, and change that path everywhere it appears. The examples use `192.168.1.50` as the NAS's LAN address; replace it with yours everywhere it appears (the portal step sets it once as `NAS_IP`). You can find it in the TrueNAS UI under Network.
 
 ## 1. Create a dataset
 
@@ -66,7 +81,7 @@ Follow [docs/00-first-time-install.md](00-first-time-install.md) from step 1 to 
 
   If it prints a line, set `BOSSMAN_HOST_PORT` in `.env` to a free port, such as 3101, and use that port in the browser. The TrueNAS web page keeps ports 80 and 443. The examples on this page use 3101.
 
-You end up as docs/00 describes: Boss Man on `http://<nas-ip>:<port>`, a company with a CEO, a project and a first ticket. Moving this install to another host later: see [docs/21](21-move-to-new-host.md).
+You end up as docs/00 describes: Boss Man on `http://192.168.1.50:<port>`, a company with a CEO, a project and a first ticket. Moving this install to another host later: see [docs/21](21-move-to-new-host.md).
 
 The rest of this page is for after the install.
 
@@ -143,7 +158,7 @@ ls deploy/truenas-bluegreen.yml deploy/caddy/Caddyfile
 
 ```sh
 cp -p .env .env.before-bluegreen
-docker compose exec -T db pg_dump -U bossman bossman | gzip > /mnt/tank/apps/boss-man/before-bluegreen.sql.gz
+(umask 077; docker compose exec -T db pg_dump -U bossman bossman | gzip > /mnt/tank/apps/boss-man/before-bluegreen.sql.gz)
 ls -l .env.before-bluegreen /mnt/tank/apps/boss-man/before-bluegreen.sql.gz
 ```
 
@@ -238,7 +253,7 @@ curl -s http://192.168.1.50:3101/api/health; echo     # "role":"leader"; the com
 
 1. Back up the database:
 ```sh
-docker compose exec -T db pg_dump -U bossman bossman | gzip > /mnt/tank/apps/boss-man/before-rebuild.sql.gz && ls -l /mnt/tank/apps/boss-man/before-rebuild.sql.gz
+(umask 077; docker compose exec -T db pg_dump -U bossman bossman | gzip > /mnt/tank/apps/boss-man/before-rebuild.sql.gz) && ls -l /mnt/tank/apps/boss-man/before-rebuild.sql.gz
 ```
 2. Build blue at the checkout's commit, then migrate:
 ```sh
@@ -347,11 +362,12 @@ Each company can have a public feedback portal (see `docs/07-feature-requests.md
 The server also has a port that serves only the portal. Inside the container it is 3101; on the NAS it is `BOSSMAN_PORTAL_HOST_PORT`. By default it's bound to the NAS itself (`127.0.0.1`), so nobody else can reach it. To give the portal its own port on your LAN, 3111 here, back up `.env` and set these (check the result with the `grep`):
 
 ```sh
+NAS_IP=192.168.1.50   # put this NAS's LAN address here
 cp -p .env .env.before-portal
 setenv() { if grep -q "^$1=" .env; then sed -i "s#^$1=.*#$1=$2#" .env; else echo "$1=$2" >> .env; fi; }
 setenv BOSSMAN_PORTAL_HOST_PORT 3111
-setenv BOSSMAN_PORTAL_BIND <nas-ip>
-setenv BOSSMAN_PORTAL_URL http://<nas-ip>:3111
+setenv BOSSMAN_PORTAL_BIND "$NAS_IP"
+setenv BOSSMAN_PORTAL_URL "http://$NAS_IP:3111"
 grep -E '^BOSSMAN_PORTAL_' .env
 ```
 
@@ -363,7 +379,7 @@ Then recreate the server so it picks up the new port (single-server install), an
 
 ```sh
 docker compose up -d server
-curl -s -o /dev/null -w '%{http_code}\n' http://<nas-ip>:3111/portal.html
+curl -s -o /dev/null -w '%{http_code}\n' "http://${NAS_IP:-192.168.1.50}:3111/portal.html"
 ```
 
 The second line should print `200`. With blue/green (9d), step 4 there sets the same lines and the proxy serves the portal on 3111.

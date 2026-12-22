@@ -9,8 +9,9 @@ import { openPglite, type Db } from "../src/db/client.js";
 import { activity, agents, checkJobs, companies, projects, reviewHolds, reviewRequests, runners, settings, tickets } from "../src/db/schema.js";
 import { registerDecisionTools } from "../src/mcp-decisions.js";
 import { checkDispatcher } from "../src/services/check-dispatcher.js";
-import { CHECK_QUEUE_MODE_KEY, checkQueue } from "../src/services/check-queue.js";
-import { cancelMerge, claimLanding, land, retryMerge, startLanding } from "../src/services/merge-land.js";
+import { CHECK_QUEUE_MODE_KEY, checkQueue, MERGE_CANCELLED_CHECK_TEXT, SUPERSEDED_TEXT } from "../src/services/check-queue.js";
+import { cancelMerge, claimLanding, land, retryHeldBy, retryMerge, startLanding } from "../src/services/merge-land.js";
+import { otherMergeControls } from "../src/services/merge-control-log.js";
 import { runnerBusy, runnerChecks } from "../src/services/runner-busy.js";
 import { LOCK_RETRY_ATTEMPTS, ReviewError, ReviewHeldError, setLockRetryBase } from "../src/services/review-common.js";
 import type { ReviewCtx } from "../src/services/review-ctx.js";
@@ -232,7 +233,7 @@ describe("cancelMerge: the owner or CEO stops an attempt in place (BOS-3542)", (
 
     // j1 is cancelled in DB, check.cancel was sent to the runner, and j2 immediately took the freed slot.
     const [j1After] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, j1.id));
-    expect(j1After).toMatchObject({ state: "cancelled", reason: "the CEO (Ada) stopped the merge attempt, so its merge check was stopped." });
+    expect(j1After).toMatchObject({ state: "cancelled", reason: MERGE_CANCELLED_CHECK_TEXT });
     expect(sent.some((m) => m.command.type === "check.cancel" && m.command.jobId === j1.id)).toBe(true);
     expect(sent.some((m) => m.command.type === "check.run" && m.command.jobId === j2.id)).toBe(true);
     // Runner drain no longer waits for j1 (only j2, which is now running in the freed slot).
@@ -295,6 +296,71 @@ describe("cancelMerge: the owner or CEO stops an attempt in place (BOS-3542)", (
     expect(rReply.content[0]!.text).toContain(`Stopped running merge check ${running.id} and freed its slot.`);
   });
 
+  // BOS-4223: 11 Dec 11:30:09, the CEO stopped BOS-4128's merge while its merge check ran; the ticket stayed in review, so
+  // the landing's left-review cancel left the job running to 11:47:58, holding a runner slot (and the runner update that
+  // waits for the runner's checks). With one slot, the next queued check starts only once the stopped one gives its slot back.
+  // The real check queue on the test's own database; cancelCheck ends the job the way the dispatcher's cancel does.
+  async function withQueue() {
+    const cancelled: Array<{ id: string; why: string }> = [];
+    const box: { q?: ReturnType<typeof checkQueue> } = {};
+    const s = await setup({ deps: { isLeader: () => true, runners: { isSettling: () => false }, cancelCheck: (id: string, why: string) => (cancelled.push({ id, why }), box.q!.cancel(id, why)) } });
+    const q = (box.q = checkQueue(s.db));
+    const enqueue = (ticketId: string, kind: "merge" | "pre_review", tree: string) => q.enqueue({ companyId: s.co.id, projectId: s.project.id, ticketId, kind, scope: "quick", commit: `c-${tree}`, tree });
+    return { s, q, cancelled, enqueue };
+  }
+
+  it.each([1, 3, 5])("frees the stopped attempt's check slot at once with %i slot(s), so the next check starts (BOS-4223)", async (slots) => {
+    const { s, q, cancelled, enqueue } = await withQueue();
+    await q.setSlots(slots);
+    const stopped = await s.ticket("review");
+    const other = await s.ticket("review");
+    const { job: running } = await enqueue(stopped.id, "merge", "a");
+    // The other slots are busy with other tickets' merge checks that keep running.
+    const fillers: string[] = [];
+    for (let i = 1; i < slots; i++) fillers.push((await enqueue((await s.ticket("review")).id, "merge", `f${i}`)).job.id);
+    expect((await q.claimNext(null, new Date(), s.co.id)).map((j) => j.id).sort()).toEqual([running.id, ...fillers].sort());
+    const { job: waiting } = await enqueue(other.id, "pre_review", "b");
+    // Every slot is busy: the other ticket's check waits.
+    expect(await q.claimNext(null, new Date(), s.co.id)).toEqual([]);
+    s.landings.set(stopped.id, { state: "running", startedAt: "now" });
+    await cancelMerge.call(s.self, s.ctx, stopped.id, { by: "the CEO (Ada)", byAgentId: s.worker.id, companyId: s.co.id });
+    expect(cancelled).toEqual([{ id: running.id, why: MERGE_CANCELLED_CHECK_TEXT }]);
+    const [after] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, running.id));
+    expect(after!.state).toBe("cancelled");
+    expect((await q.claimNext(null, new Date(), s.co.id)).map((j) => j.id)).toEqual([waiting.id]);
+  });
+
+  it("stops a queued merge check too, and leaves the ticket's pre-review check and other tickets' checks alone (BOS-4223)", async () => {
+    const { s, cancelled, enqueue } = await withQueue();
+    const stopped = await s.ticket("review");
+    const other = await s.ticket("review");
+    const { job: mine } = await enqueue(stopped.id, "merge", "a");
+    await enqueue(stopped.id, "pre_review", "a2");
+    await enqueue(other.id, "merge", "b");
+    s.landings.set(stopped.id, { state: "running", startedAt: "now" });
+    await cancelMerge.call(s.self, s.ctx, stopped.id, { by: "the owner (Cy)", companyId: s.co.id });
+    expect(cancelled.map((c) => c.id)).toEqual([mine.id]);
+  });
+
+  // BOS-1328/BOS-3983 boundary: a stop is deliberate, so the stopped job lends no place in the merge queue to a later
+  // retry_merge, unlike SUPERSEDED_TEXT (main moved), which keeps it. The control half shows the place is lent there.
+  it.each([
+    ["a stop (cancel_merge)", MERGE_CANCELLED_CHECK_TEXT, false],
+    ["a newer commit (control)", SUPERSEDED_TEXT, true],
+  ] as const)("after %s, a retry's merge check borrows the stopped job's place only when it may (BOS-4223)",async (_label, reason, keeps) => {
+    const { s, q, enqueue } = await withQueue();
+    const stopped = await s.ticket("review");
+    const later = await s.ticket("review");
+    const { job: first } = await enqueue(stopped.id, "merge", "a");
+    await s.db.update(checkJobs).set({ queuedAt: new Date(Date.now() - 60_000) }).where(eq(checkJobs.id, first.id));
+    await q.cancel(first.id, reason);
+    const { job: behind } = await enqueue(later.id, "merge", "b");
+    const { job: retry } = await enqueue(stopped.id, "merge", "c");
+    const [old] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, first.id));
+    if (keeps) expect(retry.queuedAt.getTime()).toBe(old!.queuedAt.getTime());
+    else expect(retry.queuedAt.getTime()).toBeGreaterThanOrEqual(behind.queuedAt.getTime());
+  });
+
   it("refuses a stop by a manager, at the tool that exposes cancel_merge", async () => {
     const s = await setup();
     const t = await s.ticket("review");
@@ -330,6 +396,58 @@ describe("cancelMerge: the owner or CEO stops an attempt in place (BOS-3542)", (
     const t = await s.ticket("review");
     s.landings.set(t.id, { state: "running", startedAt: "now" });
     await expect(cancelMerge.call(s.self, s.ctx, t.id, { by: "someone", companyId: "00000000-0000-4000-8000-000000000000" })).rejects.toThrow(/No such ticket/);
+  });
+});
+
+// BOS-4336: on 16 Dec one CEO run retried merges at 17:31, another stopped 13 at 17:34, a third put them back at 17:42, none
+// knowing of the others. Each retry_merge and cancel_merge now records its run, and the answer lists the other runs' actions.
+describe("otherMergeControls: a CEO run sees the merge-queue actions of its other runs (BOS-4336)", () => {
+  it("lists another run's retry and the owner's stop, not this run's own, nor anything older than the window", async () => {
+    const s = await setup();
+    const [ceo] = await s.db.insert(agents).values({ companyId: s.co.id, name: "Boss", role: "ceo", agentKind: "claude" }).returning();
+    const a = await s.ticket("review");
+    const b = await s.ticket("review");
+    await s.approve(a.id);
+    await s.approve(b.id);
+    s.self.startLanding = async () => ({ state: "running", startedAt: "now", command: null, startedBy: "the CEO" });
+    const runOne = randomUUID();
+    const runTwo = randomUUID();
+    await retryMerge.call(s.self, s.ctx, a.id, { byAgentId: ceo!.id, companyId: s.co.id, causedByRunId: runOne });
+    s.landings.set(b.id, { state: "running", startedAt: "now" });
+    await cancelMerge.call(s.self, s.ctx, b.id, { by: "the CEO (Boss)", byAgentId: ceo!.id, companyId: s.co.id, runId: runTwo });
+    await cancelMerge.call(s.self, s.ctx, b.id, { by: "the owner", byAgentId: null, companyId: s.co.id });
+    // An action from an hour ago is no longer current.
+    await s.db.insert(activity).values({ companyId: s.co.id, agentId: ceo!.id, ticketId: a.id, kind: "merge_cancelled", summary: "old", detail: { runId: runOne }, at: new Date(Date.now() - 60 * 60_000) });
+
+    const forTwo = await otherMergeControls(s.db, s.co.id, runTwo);
+    expect(forTwo).toMatch(/^Merge-queue actions by other runs or the owner in the last 30 minutes/);
+    const lines = forTwo.split("\n").slice(1);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/^- \d\d:\d\d UTC T-1: another CEO run started the merge again$/);
+    expect(lines[1]).toMatch(/^- \d\d:\d\d UTC T-2: the owner stopped the merge attempt$/);
+
+    // Run one sees run two's stop and the owner's, not its own retry.
+    const forOne = (await otherMergeControls(s.db, s.co.id, runOne)).split("\n").slice(1);
+    expect(forOne.map((l) => l.replace(/^- \d\d:\d\d UTC /, ""))).toEqual(["T-2: another CEO run stopped the merge attempt", "T-2: the owner stopped the merge attempt"]);
+
+    // Another company's actions are never listed: nothing there, so an empty answer and the tool adds nothing.
+    const [otherCo] = await s.db.insert(companies).values({ name: `Co ${randomBytes(4).toString("hex")}` }).returning();
+    expect(await otherMergeControls(s.db, otherCo!.id, runOne)).toBe("");
+  });
+
+  // Dougal's round-1 point 3: retryHeldBy's own restart wrote a row with no agent, which read as "the owner started the merge
+  // again". It is Boss Man's, and says why, so the CEO never thinks the owner pressed anything.
+  it("Boss Man's own restart once a waited-for ticket merged is named as Boss Man's, not the owner's", async () => {
+    const s = await setup({ approvedAndWaiting: async () => true });
+    const merged = await s.ticket("review");
+    const held = await s.ticket("review");
+    await s.db.update(tickets).set({ pullRequestNote: `Waiting: its branch also carries "${merged.title}", which has not merged yet.\n${JSON.stringify([merged.title])}` }).where(eq(tickets.id, held.id));
+    s.self.startLanding = async () => ({ state: "running", startedAt: "now", command: null, startedBy: "Boss Man" });
+    expect(await retryHeldBy.call(s.self, s.ctx, merged.id)).toEqual([held.id]);
+    const lines = (await otherMergeControls(s.db, s.co.id, randomUUID())).split("\n").slice(1);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^- \d\d:\d\d UTC T-2: Boss Man started the merge again by itself \(the ticket it waited for merged\)$/);
+    expect(lines[0]).not.toMatch(/owner/);
   });
 });
 

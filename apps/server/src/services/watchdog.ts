@@ -10,12 +10,13 @@ import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
 import type { AlertInput } from "./alert-ladder.js";
-import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
+import { PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 /** A GitHub CI pre-flight "started" row with no result after this long is treated as lost, not as a wait. */
 const PREFLIGHT_MAX_WAIT_MS = 3 * 60 * 60_000;
 import { activity, agents, checkJobs, checkResults, companies, decisions, engagements, fundingSources, quotaSamples, notifications, reviewHolds, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../db/schema.js";
 import { record } from "./activity.js";
 import { type CardOpening, checkAsk, markDecisionNotificationRead } from "./decisions.js";
+import { openWorkflowReds } from "./ci-red-cards.js";
 import type { AddonFacts } from "./addons.js";
 import type { CardLint, HostFacts } from "./steps.js";
 import { recentOwnerAnswer } from "./stale-requests.js";
@@ -26,6 +27,7 @@ import { agentWipHold, busyAgentIds, queuedBehindByTicket, readWipLimits } from 
 import { heldTicketIds, pendingQuickCheck } from "./review-holds.js";
 import { overlapHoldBlockers } from "./overlap-hold.js";
 import { activeRows, evaluate as evaluateReviews, latestRows, REVIEW_REASON } from "./review-kinds.js";
+import { endedWaitsByTicket } from "./park-waits.js";
 import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { backtest } from "./watchdog-backtest.js";
 import { buildSummary } from "./watchdog-summary.js";
@@ -122,6 +124,7 @@ const SUGGEST: Record<WatchdogRule, string> = {
   stale_review: "chase_review",
   stale_blocked: "nudge the assignee to unblock it or say what it waits on",
   blocked_until_passed: "nudge the assignee: the time it was waiting for has passed",
+  wait_already_ended: "wake the assignee: what it was parked for has already ended",
   review_loop: "escalate to the CEO, or raise_decision if only the owner can settle it",
   check_line_backed_up: "nothing to do on the ticket: tell the CEO the check line is backed up, once",
   owner_decision_waiting: "nothing: Boss Man reminds the owner",
@@ -143,6 +146,8 @@ function fixedStepNote(rule: WatchdogRule, d: Trip["detail"]) {
       return `Boss Man's watchdog: this ticket has been blocked with no movement for ${idle}. Unblock it, or say what it waits on (a waits-on link, or a date).`;
     case "blocked_until_passed":
       return `Boss Man's watchdog: the time this ticket was blocked until${d.blockedUntil ? ` (${d.blockedUntil.slice(0, 16).replace("T", " ")} UTC)` : ""} has passed. Pick it up, or set its state saying what it still waits on.`;
+    case "wait_already_ended":
+      return `Boss Man's watchdog: this ticket is parked${d.blockedUntil ? ` until ${d.blockedUntil.slice(0, 16).replace("T", " ")} UTC` : ""}, but what its note names has already ended: ${d.ended ?? "a ticket or card it names"}. The date is only a deadline, so pick it up now, or set its state saying what it still waits on (link it with update_ticket waitsOn, so you are woken when it ends).`;
     default:
       return `Boss Man's watchdog: ${WATCHDOG_RULE_LABEL[rule]} (${idle}).`;
   }
@@ -508,7 +513,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         .select({ ticketId: checkResults.ticketId, sha: checkResults.sha, kind: checkResults.kind, at: checkResults.at })
         .from(checkResults)
         .innerJoin(tickets, eq(tickets.id, checkResults.ticketId))
-        .where(and(inArray(checkResults.ticketId, inProgress), inArray(checkResults.kind, [PREFLIGHT_STARTED_KIND, PREFLIGHT_KIND]), gte(checkResults.at, tickets.stateChangedAt)))
+        .where(and(inArray(checkResults.ticketId, inProgress), inArray(checkResults.kind, [PREFLIGHT_STARTED_KIND, PREFLIGHT_KIND, PREFLIGHT_NA_KIND]), gte(checkResults.at, tickets.stateChangedAt)))
         .orderBy(asc(checkResults.at));
       const started = new Map<string, { sha: string | null; at: Date }>();
       for (const r of pre) {
@@ -532,7 +537,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     // BOS-3143: a ticket held before review by the same-file hold is held for the tickets whose merge it waits on, not stalled.
     const heldBehind = new Map<string, string[]>();
     for (const r of rows) {
-      if (r.systemState !== "ready" && r.systemState !== "blocked") continue;
+      // BOS-3884: held finished work waits in Review (reviewHeldAt), so no review is open and "no movement in review" is false news too.
+      if (r.systemState !== "ready" && r.systemState !== "blocked" && !(r.systemState === "review" && r.reviewHeldAt)) continue;
       const mine = depRows.filter((d) => d.dep.blockedTicketId === r.id && d.dep.blockerTicketId && !ticketBlockerFinished({ ticketState: d.holderState, mergeCommit: d.holderMergeCommit, until: d.dep.until }));
       if (!mine.length) continue;
       const overlap = await overlapHoldBlockers(db, r.id);
@@ -552,7 +558,18 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       const { hold } = await agentWipHold(db, r);
       if (hold && hold.scope !== "agent") startHeld.add(r.id);
     }
+    // BOS-4304: tickets parked until a date still ahead whose words name a ticket or card that has since ended and that nothing links.
+    // One that something still holds (an open link or card) is that hold's to judge, so it is left out.
+    const parkedAt = (r: (typeof rows)[number]) => Math.max(r.stateChangedAt.getTime(), r.stateNoteAt?.getTime() ?? 0);
+    const waitEnded = await endedWaitsByTicket(
+      db,
+      companyId,
+      rows
+        .filter((r) => (r.systemState === "blocked" || r.systemState === "backlog") && r.blockedUntil && r.blockedUntil.getTime() > now().getTime() && !openHeld.has(r.id))
+        .map((r) => ({ id: r.id, parkedAt: new Date(parkedAt(r)), text: `${r.blockedUntilReason ?? ""}\n${r.stateNote ?? ""}` })),
+    );
     const snapTickets: SnapTicket[] = rows.map((r) => ({
+      waitEnded: waitEnded.get(r.id),
       queuedBehind: queuedBehind.get(r.id),
       heldBehind: heldBehind.get(r.id),
       startHeld: startHeld.has(r.id),
@@ -734,7 +751,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     }
     // Nobody reached (the wake was dropped): the Scrum Master gets it now. Nothing reached anyone, so nothing is logged against the cap.
     if (!wakeIds.length) return "hand_off";
-    await log({ ...base, kind, targetAgentId: to, after: { wakeIds, auto: true }, undoable: true, summary: `Boss Man ${did} itself: ${WATCHDOG_RULE_LABEL[rule]}` });
+    await log({ ...base, kind, targetAgentId: to, after: { wakeIds, auto: true }, undoable: true, summary: `Boss Man ${did} itself: ${WATCHDOG_RULE_LABEL[rule]}${rule === "wait_already_ended" && d.ended ? ` (${d.ended})` : ""}` });
     return "stepped";
   }
 
@@ -1704,7 +1721,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       // DR-078 (BOS-2798): this path takes no needsNote / needsAttachment, so an option promising a hand-over is reworded.
       const handOver = handOverRefusal(input.options, undefined);
       if (handOver) throw new WatchdogError(422, handOver.replace(/flag this option .*?, or reword it/, "reword it (this tool can't flag it; raise_decision can)"));
-      const ask = checkAsk({ triedFirst: input.triedFirst, question: input.question, why: input.why, minutes: input.minutes, ownerMustDo: input.ownerMustDo, steps: input.steps, options: input.options, proof: input.proof, hosts: deps.hosts ? await deps.hosts() : undefined, ...(deps.serverHost ? { serverHost: await deps.serverHost() } : {}), addons: input.steps?.length ? await deps.addons?.() : undefined });
+      const ask = checkAsk({ triedFirst: input.triedFirst, question: input.question, why: input.why, minutes: input.minutes, ownerMustDo: input.ownerMustDo, steps: input.steps, options: input.options, proof: input.proof, hosts: deps.hosts ? await deps.hosts() : undefined, ...(deps.serverHost ? { serverHost: await deps.serverHost() } : {}), addons: input.steps?.length ? await deps.addons?.() : undefined, ...(await openWorkflowReds(db, companyId, input.steps).then((workflowReds) => (workflowReds ? { workflowReds } : {}))) });
       if (ask.error) throw new WatchdogError(422, ask.error);
       // Don't ask again what the owner has already answered (BOS-123).
       if (!input.stillNeeded?.trim()) {

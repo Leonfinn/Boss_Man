@@ -12,6 +12,8 @@ import { addonById, isPrivateAddress, missingAddons, type AddonReport } from "@b
 import type { Db } from "../db/client.js";
 import { hashFiles, scriptFilesOf, sha256 } from "./skill-files.js";
 import { agentSkills, agents, companies, skillProposals, skills } from "../db/schema.js";
+import { classifyGithubHttpResult, type GithubCallEvent } from "./github-calls.js";
+import { githubRepoFromUrl, parseGithubRateLimitUntil, type GithubRateLimitGate } from "./github-rate-limit.js";
 import { BUILTIN_SKILLS, builtinSkill, skillAllowed, skillTemplates, type BuiltinSkill } from "./builtin-skills.js";
 import { readPurpose, togglesOf } from "./purpose.js";
 
@@ -126,6 +128,101 @@ export function skillInstructions(files: SkillFile[]): SkillInstructions {
   return { path: main.path, body, empty: !body, unreadable: false };
 }
 
+/**
+ * Where a SKILL.md says its text really lives, read from `metadata.sources` (the Agent Companies format): Paperclip's
+ * export writes a third-party or bundled skill as a "referenced" stub, frontmatter and that pointer with an empty body
+ * (BOS-3613). Only a pinned-or-branch GitHub folder or file, or an https link, is returned; anything else is null.
+ */
+export type SkillPointer = { kind: "github"; repo: string; dir: string; commit: string | null; branch: string | null } | { kind: "url"; url: string };
+export function skillPointer(text: string): SkillPointer | null {
+  const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text.replace(/^﻿/, ""));
+  if (!m) return null;
+  let meta: unknown;
+  try {
+    meta = parseYaml(m[1]!, { maxAliasCount: 10, logLevel: "silent" });
+  } catch {
+    return null;
+  }
+  const sources = (meta as { metadata?: { sources?: unknown } } | null)?.metadata?.sources;
+  const s = Array.isArray(sources) ? (sources.find((x) => x && typeof x === "object") as Record<string, unknown> | undefined) : undefined;
+  if (!s) return null;
+  const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
+  if (s.kind === "github-dir" || s.kind === "github-file") {
+    const repo = str(s.repo);
+    let path = str(s.path) ?? "";
+    if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return null;
+    if (s.kind === "github-file") path = path.replace(/(^|\/)SKILL\.md$/, "");
+    const dir = path ? cleanPath(path) : "";
+    if (dir === null) return null;
+    const commit = str(s.commit);
+    const branch = str(s.trackingRef);
+    return { kind: "github", repo, dir, commit: commit && /^[0-9a-f]{40}$/.test(commit) ? commit : null, branch: branch && /^[\w./-]+$/.test(branch) ? branch : null };
+  }
+  const url = str(s.url);
+  return s.kind === "url" && url && /^https:\/\//.test(url) ? { kind: "url", url } : null;
+}
+
+/** The link a pointer reads from: a GitHub folder at its pinned commit (else its branch), or the plain link. */
+export function pointerUrl(p: SkillPointer, at: "pin" | "branch" = "pin") {
+  if (p.kind === "url") return p.url;
+  const ref = at === "pin" ? (p.commit ?? p.branch ?? "HEAD") : (p.branch ?? p.commit ?? "HEAD");
+  return `https://github.com/${p.repo}/tree/${ref}${p.dir ? `/${p.dir}` : ""}`;
+}
+
+/**
+ * Why a skill would do nothing when loaded (BOS-3613), or null when its SKILL.md has instructions. `where` names the
+ * file for the owner (a folder in a multi-skill import). A stub that points at its source says where the text is.
+ */
+export function noInstructionsReason(files: SkillFile[], where = "SKILL.md"): string | null {
+  const ins = skillInstructions(files);
+  if (!ins.empty || ins.unreadable) return null;
+  if (!ins.path) return `${where} is missing, so the skill would do nothing when loaded.`;
+  const pointer = skillPointer(unb64(files.find((f) => f.path === ins.path)!.content).toString("utf8"));
+  if (pointer)
+    return `${where} has only a name, a description and a pointer to ${pointerUrl(pointer)}: the export left the skill's text out. Add the skill from that link instead.`;
+  return `${where} has a name and description but no instructions after them, so the skill would do nothing when loaded.`;
+}
+
+/** Refuses a skill whose SKILL.md has no instructions, naming the file. */
+export function requireInstructions(files: SkillFile[], where = "SKILL.md") {
+  const why = noInstructionsReason(files, where);
+  if (why) throw new SkillError(400, why);
+}
+
+// What a skill's text leans on outside its own folder (BOS-3613), shown to the owner when it is added so a skill whose
+// steps can't work here, or that needs an account, isn't a surprise later. Heuristics, worded as "check", never a verdict.
+const OUTSIDE_FILE = /(?:^|[\s`'"(=])((?:\.\.\/)+[\w./-]+|\$\{?CLAUDE_PLUGIN_ROOT\}?\/[\w./-]+)/g;
+const LOCAL_FILE = /(?:^|[\s`'"(=])((?:scripts|references|assets|templates|bin|lib)\/[\w./-]*\.[A-Za-z0-9]{1,5})\b/g;
+const KEY_NAME = /\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:API_KEY|TOKEN|SECRET|KEY|PASSWORD|CREDENTIALS))\b/g;
+const ACCOUNT_WORDS = /\b(MCP server|mcp__[\w-]+|API key|OAuth|service account|access token)\b/i;
+
+export function skillNeeds(files: SkillFile[]): { outsideFiles: string[]; accounts: string[] } {
+  const ins = skillInstructions(files);
+  if (!ins.body) return { outsideFiles: [], accounts: [] };
+  const text = ins.body;
+  const have = new Set(files.map((f) => f.path));
+  const trim = (s: string) => s.replace(/[.,;:)]+$/, "");
+  const outside = new Set([
+    ...[...text.matchAll(OUTSIDE_FILE)].map((m) => trim(m[1]!)),
+    ...[...text.matchAll(LOCAL_FILE)].map((m) => trim(m[1]!)).filter((p) => !have.has(p)),
+  ]);
+  const accounts = new Set([...text.matchAll(KEY_NAME)].map((m) => m[1]!));
+  const word = ACCOUNT_WORDS.exec(text)?.[1]?.toLowerCase();
+  if (word && !accounts.size) accounts.add(word.startsWith("mcp") ? "an MCP server" : word === "oauth" ? "an OAuth sign-in" : word === "api key" ? "an API key" : `${/^[aeiou]/.test(word) ? "an" : "a"} ${word}`);
+  return { outsideFiles: [...outside].sort(), accounts: [...accounts].sort() };
+}
+
+/** One plain line for the owner about what a skill leans on, or null. Each list names four, then counts the rest. */
+export function needsLine(name: string, files: SkillFile[]): string | null {
+  const n = skillNeeds(files);
+  const few = (xs: string[]) => `${xs.slice(0, 4).join(", ")}${xs.length > 4 ? ` and ${xs.length - 4} more` : ""}`;
+  const parts = [
+    ...(n.outsideFiles.length ? [`its steps use files that aren't in its folder (${few(n.outsideFiles)}), so those steps will fail`] : []),
+    ...(n.accounts.length ? [`it needs an outside account or key (${few(n.accounts)})`] : []),
+  ];
+  return parts.length ? `Check ${name} before agents use it: ${parts.join("; ")}.` : null;
+}
+
 /** A safe relative path inside the skill folder, or null. */
 export function cleanPath(p: string) {
   // Only printable ASCII: no control characters (a newline in a name would write lines into the review task),
@@ -223,7 +320,7 @@ export type FetchScope = { companyId?: string; runId?: string };
  * Secrets counts on the next import). `refused` is set when GitHub answers 401: the token is dropped for the rest of
  * the import so public links still work, and a later 404 can say the token was the problem.
  */
-type Auth = { token: string | null; had: boolean; refused: boolean };
+type Auth = { companyId?: string; token: string | null; had: boolean; refused: boolean };
 
 /** How long a source's answer is kept before GitHub is asked again (BOS-2410). */
 export const UPSTREAM_TTL_MS = 6 * 60 * 60 * 1000;
@@ -315,12 +412,23 @@ export async function giveBuiltinsToAgent(db: Db, companyId: string, agentId: st
   }
 }
 
-export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (host: string) => Promise<string[]>; gitToken?: (companyId: string, runId?: string) => Promise<string | undefined> } = {}) {
+export function skillsService(
+  db: Db,
+  deps: {
+    fetch?: typeof fetch;
+    lookup?: (host: string) => Promise<string[]>;
+    gitToken?: (companyId: string, runId?: string) => Promise<string | undefined>;
+    onCall?: (event: GithubCallEvent) => Promise<void> | void;
+    rateLimit?: Pick<GithubRateLimitGate, "active" | "record">;
+    now?: () => Date;
+  } = {},
+) {
+  const now = deps.now ?? (() => new Date());
   /** `url`: a link to another host doesn't read the secret at all (each read is an entry in the secrets' access log). */
   async function authFor(scope: FetchScope | undefined, url?: string): Promise<Auth> {
     const forGitHub = url === undefined || TOKEN_HOSTS.has(URL.canParse(url) ? new URL(url).hostname : "");
     const token = forGitHub && scope?.companyId && deps.gitToken ? ((await deps.gitToken(scope.companyId, scope.runId)) ?? null) : null;
-    return { token, had: !!token, refused: false };
+    return { companyId: scope?.companyId, token, had: !!token, refused: false };
   }
   // A test that injects its own fetch never touches the network, so it needs no real DNS; production resolves every host.
   const lookup = deps.lookup ?? (deps.fetch ? undefined : realLookup);
@@ -391,21 +499,22 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
   }
 
   /** Fetches an https address: no private hosts (also after each redirect), redirects followed by hand, and the body read with a cap. */
-  async function fetchOk(url: string, as: "json" | "bytes", maxBytes = LIMITS.bytes, auth?: Auth) {
+  async function fetchOk(url: string, as: "json" | "bytes", maxBytes = LIMITS.bytes, auth?: Auth, signal?: AbortSignal) {
     // Without an injected fetch, downloads go through undici so the connection is pinned to the checked address.
     const doFetch = deps.fetch ?? (undiciFetch as unknown as typeof fetch);
     const agents: Agent[] = [];
     try {
-      return await fetchHops(url, as, maxBytes, auth, doFetch, agents);
+      return await fetchHops(url, as, maxBytes, auth, doFetch, agents, signal);
     } finally {
       for (const a of agents) await a.close().catch(() => {});
     }
   }
 
-  async function fetchHops(url: string, as: "json" | "bytes", maxBytes: number, auth: Auth | undefined, doFetch: typeof fetch, agents: Agent[]): Promise<unknown> {
+  async function fetchHops(url: string, as: "json" | "bytes", maxBytes: number, auth: Auth | undefined, doFetch: typeof fetch, agents: Agent[], outerSignal?: AbortSignal): Promise<unknown> {
     let res: Response | undefined;
     let at = url;
     for (let hop = 0; hop <= 5; hop++) {
+      if (outerSignal?.aborted) throw new SkillError(504, "The request timed out.");
       const u = new URL(at);
       if (u.protocol !== "https:") throw new SkillError(400, "Only https links are supported.");
       const verdict = await checkHost(u.hostname);
@@ -415,7 +524,16 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
       }
       if (!verdict.ok) throw new SkillError(502, NO_RETRY.has(verdict.code) ? `${u.host} has no address (${verdict.code}); check the link.` : `Couldn't look up ${u.host} (${verdict.code}), so it wasn't fetched. That is a DNS problem on this server, not the link; try again in a minute.`);
       // Checked on every hop: a redirect to any other host (codeload, a CDN, anyone's server) goes without the token.
-      const token = auth?.token && TOKEN_HOSTS.has(u.hostname) && !u.port ? auth.token : null;
+      const isGithubHost = TOKEN_HOSTS.has(u.hostname);
+      const token = auth?.token && isGithubHost && !u.port ? auth.token : null;
+      const ghRepo = isGithubHost ? githubRepoFromUrl(at) : null;
+      if (ghRepo && deps.rateLimit) {
+        const held = await deps.rateLimit.active(ghRepo).catch(() => null);
+        if (held) {
+          const untilText = `${held.until.slice(0, 16).replace("T", " ")} UTC`;
+          throw new SkillError(429, `GitHub is rate-limiting requests to ${held.repo} until ${untilText}. Try again after that.`);
+        }
+      }
       const headers: Record<string, string> = { "user-agent": "Boss-Man", accept: as === "json" ? "application/vnd.github+json" : "*/*", ...(token ? { authorization: `Bearer ${token}` } : {}) };
       // The connection may only use the addresses checked above, even if DNS answers again.
       let dispatcher: Agent | undefined;
@@ -423,12 +541,17 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
         dispatcher = guardDispatcher(u.hostname);
         agents.push(dispatcher);
       }
+      const reqSignal = outerSignal ? AbortSignal.any([AbortSignal.timeout(20_000), outerSignal]) : AbortSignal.timeout(20_000);
       try {
-        res = await doFetch(at, { headers, signal: AbortSignal.timeout(20_000), redirect: "manual", ...(dispatcher ? { dispatcher } : {}) } as RequestInit);
+        res = await doFetch(at, { headers, signal: reqSignal, redirect: "manual", ...(dispatcher ? { dispatcher } : {}) } as RequestInit);
       } catch {
+        if (outerSignal?.aborted) throw new SkillError(504, "The request timed out.");
         throw new SkillError(502, `Couldn't reach ${u.host}.`);
       }
       if (token && res.status === 401) {
+        if (deps.onCall && auth?.companyId && TOKEN_HOSTS.has(u.hostname)) {
+          await Promise.resolve(deps.onCall({ companyId: auth.companyId, projectId: null, tokenName: "GIT_TOKEN", kind: "read", result: "refused" })).catch(() => undefined);
+        }
         // Expired or revoked: carry on without it (public links keep working); a later 404 says why.
         auth!.token = null;
         auth!.refused = true;
@@ -443,6 +566,44 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
         res = undefined;
         continue;
       }
+      let errMsg = "";
+      if (isGithubHost && (res.status === 429 || res.status === 403)) {
+        const raw = await res.text().catch(() => "");
+        try {
+          const parsed = raw ? (JSON.parse(raw) as { message?: unknown }) : null;
+          errMsg = typeof parsed?.message === "string" ? parsed.message : raw.slice(0, 200);
+        } catch {
+          errMsg = raw.slice(0, 200);
+        }
+      }
+      const ghResult = isGithubHost
+        ? classifyGithubHttpResult(res.status, { headers: res.headers, message: errMsg, okStatuses: [404] })
+        : null;
+      if (deps.onCall && auth?.companyId && isGithubHost && ghResult) {
+        await Promise.resolve(deps.onCall({
+          companyId: auth.companyId,
+          projectId: null,
+          tokenName: token ? "GIT_TOKEN" : "anonymous",
+          kind: "read",
+          result: ghResult,
+        })).catch(() => undefined);
+      }
+      if (isGithubHost && ghResult === "rate_limited") {
+        const until = parseGithubRateLimitUntil(res.headers, now());
+        if (deps.rateLimit && ghRepo) {
+          await deps.rateLimit.record({
+            repo: ghRepo,
+            companyId: auth?.companyId ?? null,
+            projectId: null,
+            tokenName: token ? "GIT_TOKEN" : "anonymous",
+            until,
+            status: res.status,
+            said: errMsg,
+          }).catch(() => undefined);
+        }
+        const untilText = `${until.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+        throw new SkillError(429, `GitHub is rate-limiting requests from this server until ${untilText}. Try again after that.${auth?.token ? "" : " A git token in Settings → Secrets (GIT_TOKEN) raises GitHub's limit."}`);
+      }
       break;
     }
     if (!res) throw new SkillError(502, "Too many redirects.");
@@ -453,7 +614,7 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
       if (auth?.token) throw new SkillError(404, "Nothing found at that link, or the company's git token can't read that repository: give the token Contents: Read-only on it (GitHub → Settings → Developer settings → Personal access tokens), or check the link.");
       throw new SkillError(404, `Nothing found at that link. If it's a private repository, ${ADD_TOKEN}.`);
     }
-    // GitHub's primary limit is a 403 with x-ratelimit-remaining 0; its secondary limit a 403 or 429 with retry-after.
+    // Non-GitHub host rate limit fallback (GitHub hosts are handled and recorded above).
     if (res.status === 429 || (res.status === 403 && (res.headers.get("x-ratelimit-remaining") === "0" || res.headers.has("retry-after")))) {
       await res.body?.cancel().catch(() => {});
       throw new SkillError(429, `GitHub is rate-limiting requests from this server. Try again in an hour.${auth?.token ? "" : " A git token in Settings → Secrets (GIT_TOKEN) raises GitHub's limit."}`);
@@ -478,11 +639,21 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
       }
     }
     const body = Buffer.concat(chunks);
-    return as === "json" ? (JSON.parse(body.toString("utf8")) as unknown) : body;
+    if (as !== "json") return body;
+    try {
+      return JSON.parse(body.toString("utf8")) as unknown;
+    } catch {
+      throw new SkillError(502, `${host} sent a reply Boss Man couldn't read.`);
+    }
   }
 
-  async function save(companyId: string, input: { files: SkillFile[]; source: "written" | "link" | "upload" | "retro"; sourceUrl?: string | null; sourceRef?: string | null; name?: string | null; replaceId?: string | null; pack?: string | null; packUrl?: string | null }) {
+  /**
+   * `emptyOk`: only the Write form (whose empty-body save the owner confirms) and a proposal's install (checked when it
+   * was proposed, and the owner has decided) may store a SKILL.md with no instructions; every import is refused (BOS-3613).
+   */
+  async function save(companyId: string, input: { files: SkillFile[]; source: "written" | "link" | "upload" | "retro"; sourceUrl?: string | null; sourceRef?: string | null; name?: string | null; replaceId?: string | null; pack?: string | null; packUrl?: string | null; emptyOk?: boolean }) {
     const n = normalise(input.files);
+    if (!input.emptyOk) requireInstructions(n.files, n.folder ? `${n.folder}/SKILL.md` : "SKILL.md");
     const md = parseSkillMd(unb64(n.files[0]!.content).toString("utf8"));
     const name = skillName(input.name ?? md.name ?? n.folder ?? "");
     if (!NAME.test(name)) throw new SkillError(400, "A skill's name can only have lower-case letters, digits and hyphens.");
@@ -504,18 +675,30 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
   }
 
   /** Reads every skill under a GitHub link, pinned to the commit the link points at now. */
-  async function readGitHub(url: string, at?: string, scope?: FetchScope) {
+  /**
+   * `cache`: one import that reads many skills of the same repository (a company package's pointers, BOS-3613) passes a
+   * map so each repository's commit and tree are asked for once: GitHub allows 60 API calls an hour without a token.
+   * `opts.exactDir`: read only the skill sitting directly at `gh.path` (including `""` for a repo-root SKILL.md), never
+   * discovering or downloading nested skills in the rest of the repository.
+   */
+  async function readGitHub(url: string, at?: string, scope?: FetchScope, cache?: Map<string, Promise<unknown>>, opts?: { exactDir?: boolean; signal?: AbortSignal }) {
     const gh = parseGitHub(url);
     if (!gh) return null;
     const auth = await authFor(scope);
+    const signal = opts?.signal;
     const api = `https://api.github.com/repos/${gh.owner}/${gh.repo}`;
-    const ref = gh.ref ?? ((await fetchOk(api, "json", LIMITS.bytes, auth)) as { default_branch: string }).default_branch;
-    const commit = at ?? ((await fetchOk(`${api}/commits/${encodeURIComponent(ref)}`, "json", LIMITS.bytes, auth)) as { sha: string }).sha;
-    const tree = (await fetchOk(`${api}/git/trees/${commit}?recursive=1`, "json", LIMITS.bytes, auth)) as { tree: Array<{ path: string; type: string; size?: number }>; truncated?: boolean };
+    const once = <T,>(key: string, load: () => Promise<T>): Promise<T> => {
+      if (!cache) return load();
+      if (!cache.has(key)) cache.set(key, load());
+      return cache.get(key) as Promise<T>;
+    };
+    const ref = gh.ref ?? (await once(`${api}#default`, async () => ((await fetchOk(api, "json", LIMITS.bytes, auth, signal)) as { default_branch: string }).default_branch));
+    const commit = at ?? (await once(`${api}@${ref}`, async () => ((await fetchOk(`${api}/commits/${encodeURIComponent(ref)}`, "json", LIMITS.bytes, auth, signal)) as { sha: string }).sha));
+    const tree = await once(`${api}^${commit}`, async () => (await fetchOk(`${api}/git/trees/${commit}?recursive=1`, "json", LIMITS.bytes, auth, signal)) as { tree: Array<{ path: string; type: string; size?: number }>; truncated?: boolean });
     const under = (p: string) => !gh.path || p === gh.path || p.startsWith(`${gh.path}/`);
     const all = tree.tree.filter((e) => e.type === "blob" && (e.path === "SKILL.md" || e.path.endsWith("/SKILL.md"))).map((e) => e.path.slice(0, -"SKILL.md".length).replace(/\/$/, ""));
     const isClaude = (d: string) => /(^|\/)\.claude\/skills\/[^/]+$/.test(d);
-    let dirs = all.filter((d) => under(`${d ? `${d}/` : ""}SKILL.md`));
+    let dirs = opts?.exactDir ? all.filter((d) => d === gh.path) : all.filter((d) => under(`${d ? `${d}/` : ""}SKILL.md`));
     if (!dirs.length) {
       // Point at where the repository's skills really are, Claude Code's copies first.
       const elsewhere = [...all.filter(isClaude), ...all.filter((d) => !isClaude(d))].slice(0, 5);
@@ -546,7 +729,7 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
       const files: SkillFile[] = [];
       // Eight downloads at a time: big skills have hundreds of files.
       for (let i = 0; i < blobs.length; i += 8) {
-        const batch = await Promise.all(blobs.slice(i, i + 8).map((b) => fetchOk(`https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${commit}/${b.path.split("/").map(encodeURIComponent).join("/")}`, "bytes", LIMITS.bytes, auth) as Promise<Buffer>));
+        const batch = await Promise.all(blobs.slice(i, i + 8).map((b) => fetchOk(`https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${commit}/${b.path.split("/").map(encodeURIComponent).join("/")}`, "bytes", LIMITS.bytes, auth, signal) as Promise<Buffer>));
         batch.forEach((bytes, j) => files.push({ path: dir ? blobs[i + j]!.path.slice(dir.length + 1) : blobs[i + j]!.path, content: bytes.toString("base64") }));
       }
       found.push({ folder: dir.split("/").at(-1) || gh.repo, files, url: `https://github.com/${gh.owner}/${gh.repo}/tree/${ref}${dir ? `/${dir}` : ""}` });
@@ -606,7 +789,7 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
     /** For the proposals flow: read a link, optionally at an exact commit (never re-resolving a branch). */
     readGitHub,
     /** For the proposals flow: the bytes at a non-GitHub link. */
-    fetchBytes: async (url: string, scope?: FetchScope) => fetchOk(url, "bytes", 1_000_000, await authFor(scope, url)) as Promise<Buffer>,
+    fetchBytes: async (url: string, scope?: FetchScope, signal?: AbortSignal) => fetchOk(url, "bytes", 1_000_000, await authFor(scope, url), signal) as Promise<Buffer>,
     save,
 
     async list(companyId: string) {
@@ -665,10 +848,13 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
       if (src.companyId === companyId) throw new SkillError(400, "That skill is already in this company.");
       const [clash] = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.name, src.name)));
       if (clash) throw new SkillError(409, `There's already a skill called ${src.name}.`);
+      // BOS-3613: never copy a body-less skill (such as a legacy frontmatter-only row) into another company.
+      requireInstructions(src.files, `${src.name}/SKILL.md`);
       // Not the pack: the copy is one skill, so a pack's update and give-all don't reach it.
       const { id: _id, companyId: _company, pack: _pack, packUrl: _packUrl, createdAt: _created, ...values } = src;
       const [s] = await db.insert(skills).values({ ...values, companyId, updatedAt: new Date() }).returning({ id: skills.id, name: skills.name });
-      return s!;
+      const note = needsLine(s!.name, src.files);
+      return { ...s!, ...(note ? { notes: [note] } : {}) };
     },
 
     /** One skill with its files; text files are decoded for reading. */
@@ -710,34 +896,45 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
         if (before?.body || before?.unreadable) throw new SkillError(409, "This skill has instructions. Saving an empty Instructions box would delete them; confirm the change to remove them.");
       }
       const md = skillMarkdown(input);
-      return save(companyId, { files: [{ path: "SKILL.md", content: b64(md) }], source: input.source ?? "written", name, replaceId: input.replaceId });
+      return save(companyId, { files: [{ path: "SKILL.md", content: b64(md) }], source: input.source ?? "written", name, replaceId: input.replaceId, emptyOk: true });
     },
 
     async upload(companyId: string, files: SkillFile[], name?: string | null) {
       return save(companyId, { files, source: "upload", name });
     },
 
-    /** Adds every skill under a GitHub link (or a link straight to one SKILL.md file). */
+    /**
+     * Adds every skill under a GitHub link (or a link straight to one SKILL.md file). In a link with several skills, one
+     * whose SKILL.md has no instructions is left out and named in `skipped` (BOS-3613); a link whose every skill is
+     * empty is refused, naming the files.
+     */
     async fromLink(companyId: string, url: string) {
       if (!/^https:\/\//.test(url)) throw new SkillError(400, "Give an https link to a GitHub repository, folder or SKILL.md.");
       const gh = await readGitHub(url, undefined, { companyId });
       if (gh) {
+        const skipped: string[] = [];
+        const found = gh.found.filter((f) => {
+          const why = noInstructionsReason(f.files, `${f.folder}/SKILL.md`);
+          if (why) skipped.push(why);
+          return !why;
+        });
+        if (!found.length) throw new SkillError(400, skipped.join(" "));
         // Several skills from one link are a pack, given and updated together (e.g. obra/superpowers).
         const p = parseGitHub(url)!;
-        const pack = gh.found.length > 1 ? `${p.owner}/${p.repo}` : null;
+        const pack = found.length > 1 ? `${p.owner}/${p.repo}` : null;
         const [taken] = pack ? await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.pack, pack))) : [];
         if (taken) throw new SkillError(409, `The ${pack} pack is already in the library; check it for updates instead.`);
-        const names = gh.found.map((f) => skillNameOf(f));
+        const names = found.map((f) => skillNameOf(f));
         const clashes = names.length ? await db.select({ name: skills.name }).from(skills).where(and(eq(skills.companyId, companyId), inArray(skills.name, names))) : [];
         if (clashes.length) throw new SkillError(409, `There's already a skill called ${clashes.map((c) => c.name).join(", ")}.`);
         const added = [];
-        for (const f of gh.found) added.push(await save(companyId, { files: f.files, source: "link", sourceUrl: f.url, sourceRef: gh.commit, name: skillNameOf(f), pack, packUrl: pack ? url : null }));
-        return added;
+        for (const f of found) added.push(await save(companyId, { files: f.files, source: "link", sourceUrl: f.url, sourceRef: gh.commit, name: skillNameOf(f), pack, packUrl: pack ? url : null }));
+        return { added, skipped };
       }
       // Anything else must be a single SKILL.md file.
       const bytes = (await fetchOk(url, "bytes", LIMITS.bytes, await authFor({ companyId }, url))) as Buffer;
       // Nothing versions a plain link, so it is pinned by its content: a later check can tell if it changed.
-      return [await save(companyId, { files: [{ path: "SKILL.md", content: bytes.toString("base64") }], source: "link", sourceUrl: url, sourceRef: `sha256:${sha256(bytes)}` })];
+      return { added: [await save(companyId, { files: [{ path: "SKILL.md", content: bytes.toString("base64") }], source: "link", sourceUrl: url, sourceRef: `sha256:${sha256(bytes)}` })], skipped: [] as string[] };
     },
 
     // No refresh here: a new version of a skill goes through a proposal (services/skill-proposals.ts), so it is reviewed and the owner decides.

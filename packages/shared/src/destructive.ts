@@ -26,6 +26,21 @@ export type Risk = {
   plain: boolean;
 };
 
+// The old text patterns, kept as a second net under commandRisks (BOS-116): anything they caught is still caught.
+// rm's -r/-f may come after other flags or the paths (GNU rm reads `rm x -rf`), or be spelled long; find deletes with -delete or -exec.
+export const DESTRUCTIVE = String.raw`\brm\s+(?:[^\s;&|]+\s+)*?(?:-[a-zA-Z]*[rf][a-zA-Z]*|--(?:recursive|force))\b|\bfind\b[^;&|\n]*\s-(?:delete|exec(?:dir)?\s+(?:rm|rmdir|unlink|shred|truncate))\b|\bmkfs\b|\bdd\s+if=|\bdocker\s+(rm|rmi|system\s+prune|volume\s+rm)\b|\bgit\s+push\s+.*--force\b|\bzfs\s+destroy\b|\bshred\b`;
+
+export const PUSHING = String.raw`\b(git\s+push|npm\s+publish|docker\s+push)\b`;
+
+/** Prefix/suffix of `Risk.why` for benign/unreadable inline interpreter code (routed to CEO / $BOSSMAN_SCRATCH refusal, BOS-4329). */
+export const UNCHECKED_INLINE_WHY_PREFIX = "runs inline ";
+export const UNCHECKED_INLINE_WHY_SUFFIX = " code that Boss Man can't check safely";
+
+/** True when a risk is only unchecked benign inline interpreter code with no deletes, pushes, secrets or hidden execution (BOS-4329). */
+export function isUncheckedInlineRisk(r: Risk): boolean {
+  return r.kind === "destroys" && r.why.startsWith(UNCHECKED_INLINE_WHY_PREFIX) && r.why.endsWith(UNCHECKED_INLINE_WHY_SUFFIX);
+}
+
 type Word = {
   text: string;
   /** Holds an unquoted or double-quoted expansion ($, backticks), a brace expansion or a glob: the shell decides its value. */
@@ -541,6 +556,515 @@ const CODE_DELETES = /\b(rm|rm_r|rm_rf|rm_f|rmdir\w*|rmtree|rmSync|remove\w*|unl
 //  - `exec:` straight after a quote, then a space, quote, backslash or the end, is a printed label ("exec:"). It cannot
 //    start a program. `r.exec: x` (a ternary calling a function), `exec :`, `exec::`, `c?exec:x` and `exec(` still match.
 const CODE_HIDDEN = /\b(?!(?<=["'])exec:(?:[\s"'\\]|$))(exec(?!utablePath\(\))\w*|spawn\w*|eval|system|popen\w*|subprocess|child_process|qx|__import__|importlib|getattr|globals|compile|Function|b64decode|atob|fromCharCode|chr|unhexlify|fromhex)\b|`/;
+
+// BOS-4329: inline pushes, branch deletes and secret/env reads stay owner-only even when no other CODE_DELETES/CODE_HIDDEN word appears.
+// Non-git pushes/merges and argv-array forms; command-string `git [opts] push` and `git [opts] branch ... (-d|-D|--delete)` use the
+// linear scanners below so repeated whitespace or repeated `git` tokens cannot trigger regex backtracking.
+const CODE_PUSHES = /\bgit\s*["']\s*,\s*["']push\b|\b(?:npm|pnpm|yarn|yarnpkg)(?:\s+|\s*["']\s*,\s*["'])publish\b|\bdocker(?:\s+(?:image\s+)?|\s*["']\s*,\s*["'](?:image["']\s*,\s*["'])?)push\b|\bgh(?:\s+|\s*["']\s*,\s*["'])pr(?:\s+|\s*["']\s*,\s*["'])merge\b/i;
+const CODE_BRANCH_DELETE_ARGV = /\bgit\s*["']\s*,\s*["']branch\s*["']\s*,\s*["'](?:-[dD]|--delete)\b/;
+const GIT_WORD_RE = /\bgit\b/gi;
+const BRANCH_DELETE_FLAG = /(?:^|\s)(?:-[dD]|--delete)\b/;
+const CODE_SECRETS_ENV = /\bprocess\s*(?:\.\s*env\b|\[\s*["']env["']\s*\])|\bos\s*\.\s*(?:environ\w*|getenv\w*)\b|\b(?:Deno|Bun)\s*\.\s*env\b|\bimport\.meta\.env\b|\bENV\s*\[|\$(?:_ENV\b|ENV\s*\{)|\b(?:(?=[A-Z0-9_]+\b)[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIAL|PRIVATE_KEY)|DATABASE_URL\b)/;
+const CODE_SECRETS_PATH = /\/run\/secrets\b|\.git-credentials\b|\.netrc\b|(?:^|[\s"'`(\[/])\.(?:ssh|aws)(?:\/|$|["'])|(?<![\w.])\.env(?:\.[A-Za-z0-9._-]+)?(?=$|[\s"'`),;:\]}])|\/environ\b|\/api\/secrets\b|\.config\/(?:gh|gcloud|hub)\b|\.docker\/config\.json\b|(?<![\w.])\.(?:npmrc|pgpass)\b|\.kube\/config\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b/i;
+
+/**
+ * Advances past git global options (`-C dir`, `-c k=v`, `--git-dir[= ]x`, `--work-tree[= ]x`)
+ * within one string/command span (never crossing quotes, newlines or shell separators), returning
+ * the next token and its bounds. Strictly linear in the characters consumed.
+ */
+function readGitSubcommand(text: string, start: number): { token: string; tokenStart: number; tokenEnd: number } | null {
+  const isDelim = (ch: string): boolean => ch === "'" || ch === '"' || ch === "\n" || ch === "\r" || ch === ";" || ch === "&" || ch === "|";
+  const skipWs = (i: number): number => {
+    while (i < text.length && /\s/.test(text[i]!) && text[i] !== "\n" && text[i] !== "\r") i++;
+    return i;
+  };
+  const readWord = (i: number): [string, number] => {
+    const from = i;
+    while (i < text.length && !/\s/.test(text[i]!) && !isDelim(text[i]!)) i++;
+    return [text.slice(from, i), i];
+  };
+  let i = skipWs(start);
+  if (i === start) return null;
+  while (i < text.length) {
+    const [tok, next] = readWord(i);
+    if (!tok) return { token: "", tokenStart: i, tokenEnd: i };
+    const lower = tok.toLowerCase();
+    if (lower === "-c" || lower === "--git-dir" || lower === "--work-tree") {
+      const vStart = skipWs(next);
+      if (vStart === next) return { token: "", tokenStart: next, tokenEnd: next };
+      const [val, vEnd] = readWord(vStart);
+      if (!val) return { token: "", tokenStart: vStart, tokenEnd: vStart };
+      const afterVal = skipWs(vEnd);
+      if (afterVal === vEnd) return { token: "", tokenStart: vEnd, tokenEnd: vEnd };
+      i = afterVal;
+      continue;
+    }
+    if ((lower.startsWith("--git-dir=") && tok.length > 10) || (lower.startsWith("--work-tree=") && tok.length > 12)) {
+      const afterVal = skipWs(next);
+      if (afterVal === next) return { token: "", tokenStart: next, tokenEnd: next };
+      i = afterVal;
+      continue;
+    }
+    return { token: tok, tokenStart: i, tokenEnd: next };
+  }
+  return { token: "", tokenStart: i, tokenEnd: i };
+}
+
+/** Linear-time check for `git [global-opts] push` inside inline interpreter code (BOS-4329). */
+function hasInlineGitPush(text: string): boolean {
+  GIT_WORD_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = GIT_WORD_RE.exec(text)) !== null) {
+    const sub = readGitSubcommand(text, m.index + m[0].length);
+    if (!sub) continue;
+    if (/^push\b/i.test(sub.token)) return true;
+    if (sub.tokenStart > GIT_WORD_RE.lastIndex) GIT_WORD_RE.lastIndex = sub.tokenStart;
+  }
+  return false;
+}
+
+/** Linear-time check for `git [global-opts] branch [args] (-d|-D|--delete)` inside inline interpreter code (BOS-4329). */
+function hasInlineBranchDelete(text: string): boolean {
+  const isDelim = (ch: string): boolean => ch === "'" || ch === '"' || ch === "\n" || ch === "\r" || ch === ";" || ch === "&" || ch === "|";
+  GIT_WORD_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = GIT_WORD_RE.exec(text)) !== null) {
+    if (m[0] !== "git") continue;
+    const sub = readGitSubcommand(text, m.index + m[0].length);
+    if (!sub) continue;
+    if (sub.token === "branch") {
+      let end = sub.tokenEnd;
+      while (end < text.length && !isDelim(text[end]!)) end++;
+      const rest = text.slice(sub.tokenEnd, end);
+      if (rest.length > 0 && /^\s/.test(rest) && BRANCH_DELETE_FLAG.test(rest)) return true;
+      // No delete flag anywhere before the delimiter, so no inner `git branch` in this span can match either.
+      if (end > GIT_WORD_RE.lastIndex) GIT_WORD_RE.lastIndex = end;
+    } else if (sub.tokenStart > GIT_WORD_RE.lastIndex) {
+      GIT_WORD_RE.lastIndex = sub.tokenStart;
+    }
+  }
+  return false;
+}
+
+// Non-inline preload/loader flags: code they pull in stays owner-only (BOS-4329).
+const NON_INLINE_LOADER: Array<[RegExp, RegExp]> = [
+  [/^(node|nodejs|bun)$/, /^(-[a-zA-Z]*r|--require|--import|--loader|--experimental-loader)(=|$)/],
+  [/^perl[\d.]*$/, /^-[a-zA-Z]*[mM]/],
+];
+
+// Explicit benign spellings that trip CODE_DELETES / CODE_HIDDEN without deleting files or running hidden code (BOS-4329).
+const BENIGN_CODE_DELETES = /\bclassList\.remove\b|\.(?:removeEventListener|removeAttribute(?:NS)?|removeChild|removeProperty|removeItem|removeNamedItem)\b|[a-z]-truncate(?=["'\s.,;:)\]}]|$)/g;
+const BENIGN_JS_HIDDEN = /\bsystem-ui\b|\.\$\$?eval(?=\s*\()/g;
+const BENIGN_PY_HIDDEN = /\bsystem-ui\b|\bre\.compile(?=\s*\()/g;
+const BENIGN_OTHER_HIDDEN = /\bsystem-ui\b/g;
+// True JS reserved keywords that cannot be a tag function identifier (in any mode) and allow a template or regex literal after them.
+const JS_NON_TAG_KEYWORDS = new Set(["return", "throw", "case", "typeof", "void", "in", "else", "default"]);
+const JS_STMT_COND_KEYWORDS = new Set(["if", "while", "for", "with"]);
+const JS_REGEX_KEYWORDS = new Set([...JS_NON_TAG_KEYWORDS, "do", "delete", "new", "instanceof"]);
+
+/** Extracts the inline code operand word(s) for an interpreter invocation (e.g. `-e`/`-p`/`--eval`/`--print` for node/bun, `-c` for python). */
+function inlineCodeOperands(prog: string, args: Word[]): Word[] {
+  if (prog.endsWith("awk")) {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!;
+      if (a.text === "--") return args[i + 1] ? [args[i + 1]!] : [];
+      if (a.text.startsWith("-")) {
+        if (["-F", "-v"].includes(a.text)) i++;
+        continue;
+      }
+      return [a];
+    }
+    return [];
+  }
+  if (prog === "deno") {
+    const idx = args.findIndex((a) => a.text === "eval");
+    if (idx < 0) return [];
+    const out: Word[] = [];
+    let afterDashes = false;
+    for (let i = idx + 1; i < args.length; i++) {
+      const a = args[i]!;
+      if (!afterDashes && a.text === "--") {
+        afterDashes = true;
+        continue;
+      }
+      if (afterDashes || !a.text.startsWith("-")) out.push(a);
+    }
+    return out;
+  }
+  const shortOnly = /^(python[\d.]*|pypy[\d.]*)$/.test(prog)
+    ? /^-[a-zA-Z]*c$/
+    : /^(node|nodejs|bun)$/.test(prog)
+      ? /^-[a-zA-Z]*[ep]$/
+      : /^perl[\d.]*$/.test(prog)
+        ? /^-[a-zA-Z]*[eE]$/
+        : /^(ruby[\d.]*|lua[\d.]*|luajit)$/.test(prog)
+          ? /^-[a-zA-Z]*e$/
+          : /^php[\d.]*$/.test(prog)
+            ? /^-[a-zA-Z]*r$/
+            : null;
+  const shortJoined = /^(python[\d.]*|pypy[\d.]*)$/.test(prog)
+    ? /^-[a-bd-zA-Z]*c(.+)$/s
+    : /^(node|nodejs|bun)$/.test(prog)
+      ? /^-[a-df-oq-zA-Z]*[ep](.+)$/s
+      : /^perl[\d.]*$/.test(prog)
+        ? /^-[a-df-zA-DF-Z]*[eE](.+)$/s
+        : /^(ruby[\d.]*|lua[\d.]*|luajit)$/.test(prog)
+          ? /^-[a-df-zA-Z]*e(.+)$/s
+          : /^php[\d.]*$/.test(prog)
+            ? /^-[a-qs-zA-Z]*r(.+)$/s
+            : null;
+  const out: Word[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a.text === "--") break;
+    if (/^(node|nodejs|bun)$/.test(prog) && /^--(eval|print)(=|$)/.test(a.text)) {
+      const eq = a.text.indexOf("=");
+      if (eq >= 0) out.push({ ...a, text: a.text.slice(eq + 1) });
+      else if (args[i + 1]) out.push(args[++i]!);
+      continue;
+    }
+    if (shortOnly?.test(a.text)) {
+      if (args[i + 1]) out.push(args[++i]!);
+      continue;
+    }
+    const m = shortJoined?.exec(a.text);
+    if (m) out.push({ ...a, text: m[1]! });
+  }
+  return out;
+}
+
+/** True when an inline interpreter flag's code operand itself holds a shell expansion (`node -e "$CODE"`). */
+function hasDynamicInlineCode(prog: string, args: Word[]): boolean {
+  if (prog === "deno") {
+    const idx = args.findIndex((a) => a.text === "eval");
+    if (idx < 0) return false;
+    for (let i = idx + 1; i < args.length; i++) {
+      const a = args[i]!;
+      if (a.text === "--") return Boolean(args[i + 1]?.dynamic);
+      if (!a.text.startsWith("-")) return a.dynamic;
+    }
+    return false;
+  }
+  return inlineCodeOperands(prog, args).some((w) => w.dynamic);
+}
+
+/** True when JS/TS inline code calls require(...) or import(...) with anything other than a plain quoted string literal. */
+function hasDynamicJsImport(src: string): boolean {
+  const re = /\b(?:require|import)\s*\(/g;
+  const lit = /\s*(?:'[^'\\\r\n]*'|"[^"\\\r\n]*")\s*\)/y;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src)) !== null) {
+    lit.lastIndex = m.index + m[0].length;
+    if (!lit.test(src)) return true;
+  }
+  return false;
+}
+
+/**
+ * True when a JS/TS inline snippet contains a tagged template literal (`tag\`…\``, `tag\n\`…\``,
+ * `tag/* *\/\`…\``, `fn()\`…\``) or an unclosed backtick, string, comment or regex literal.
+ */
+function hasTaggedOrUnclosedJsBacktick(src: string): boolean {
+  const MAX_TEMPLATE_DEPTH = 64;
+  const isIdentChar = (ch: string): boolean => /[\w$]/.test(ch) || ch.charCodeAt(0) > 0x7f;
+  const isLineTerm = (ch: string): boolean => ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
+  type Prev = "op" | "dot" | "kw" | "regex_kw" | "stmt_kw" | "stmt_close" | "brace" | "expr";
+  const scan = (from: number, stopAtBrace: boolean, depth: number): number => {
+    if (depth > MAX_TEMPLATE_DEPTH) return -1;
+    let i = from;
+    let braceDepth = 0;
+    let prev: Prev = "op";
+    const parenIsStmtCond: boolean[] = [];
+    while (i < src.length) {
+      const c = src[i]!;
+      if (/\s/.test(c)) {
+        i++;
+      } else if (c === "'" || c === '"') {
+        const q = c;
+        i++;
+        while (i < src.length && src[i] !== q) i += src[i] === "\\" ? 2 : 1;
+        if (i >= src.length) return -1;
+        i++;
+        prev = "expr";
+      } else if (c === "/" && src[i + 1] === "/") {
+        i += 2;
+        while (i < src.length && !isLineTerm(src[i]!)) i++;
+        if (i < src.length) i++;
+      } else if (c === "/" && src[i + 1] === "*") {
+        const end = src.indexOf("*/", i + 2);
+        if (end < 0) return -1;
+        i = end + 2;
+      } else if (c === "/" && prev !== "expr") {
+        // After `}`, `/` is ambiguous between division (`{} / 1 + tag`id` / 2`) and a regex literal: fail closed.
+        if (prev === "brace") return -1;
+        // Regex literal: scan until unescaped `/` outside `[...]`, failing closed on line terminator or EOF.
+        i++;
+        let inClass = false;
+        let closed = false;
+        while (i < src.length) {
+          const rc = src[i]!;
+          if (isLineTerm(rc)) return -1;
+          if (rc === "\\") {
+            if (i + 1 >= src.length || isLineTerm(src[i + 1]!)) return -1;
+            i += 2;
+            continue;
+          }
+          if (rc === "[") inClass = true;
+          else if (rc === "]") inClass = false;
+          else if (rc === "/" && !inClass) {
+            i++;
+            closed = true;
+            break;
+          }
+          i++;
+        }
+        if (!closed) return -1;
+        while (i < src.length && /[a-zA-Z]/.test(src[i]!)) i++;
+        prev = "expr";
+      } else if (c === "`") {
+        if (prev === "expr" || prev === "brace" || prev === "regex_kw" || prev === "stmt_kw") return -1;
+        i++;
+        while (i < src.length && src[i] !== "`") {
+          if (src[i] === "\\") i += 2;
+          else if (src[i] === "$" && src[i + 1] === "{") {
+            const next = scan(i + 2, true, depth + 1);
+            if (next < 0) return -1;
+            i = next;
+          } else i++;
+        }
+        if (i >= src.length) return -1;
+        i++;
+        prev = "expr";
+      } else if (c === "(") {
+        parenIsStmtCond.push(prev === "stmt_kw");
+        prev = "op";
+        i++;
+      } else if (c === ")") {
+        const isCond = parenIsStmtCond.pop() ?? false;
+        prev = isCond ? "stmt_close" : "expr";
+        i++;
+      } else if (c === "]") {
+        prev = "expr";
+        i++;
+      } else if (c === "{") {
+        if (stopAtBrace) braceDepth++;
+        prev = "op";
+        i++;
+      } else if (c === "}") {
+        if (stopAtBrace && braceDepth === 0) return i + 1;
+        if (stopAtBrace) braceDepth--;
+        prev = "brace";
+        i++;
+      } else if ((c === "+" && src[i + 1] === "+") || (c === "-" && src[i + 1] === "-")) {
+        prev = prev === "expr" ? "expr" : "op";
+        i += 2;
+      } else if (c === ".") {
+        if (src[i + 1] === "." && src[i + 2] === ".") {
+          prev = "op";
+          i += 3;
+        } else {
+          prev = "dot";
+          i++;
+        }
+      } else if (isIdentChar(c)) {
+        const start = i;
+        while (i < src.length && isIdentChar(src[i]!)) i++;
+        const word = src.slice(start, i);
+        if (prev === "dot") prev = "expr";
+        else if (JS_NON_TAG_KEYWORDS.has(word)) prev = "kw";
+        else if (JS_STMT_COND_KEYWORDS.has(word)) prev = "stmt_kw";
+        else if (JS_REGEX_KEYWORDS.has(word)) prev = "regex_kw";
+        else prev = "expr";
+      } else {
+        prev = "op";
+        i++;
+      }
+    }
+    return stopAtBrace ? -1 : i;
+  };
+  return scan(0, false, 0) < 0;
+}
+
+/** True when a Python inline snippet has a backtick outside string literals/comments (or an unclosed string). */
+function hasUnquotedPythonBacktick(src: string): boolean {
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i]!;
+    if (c === "#") {
+      const nl = src.indexOf("\n", i + 1);
+      i = nl < 0 ? src.length : nl + 1;
+    } else if (c === "'" || c === '"') {
+      const triple = src[i + 1] === c && src[i + 2] === c;
+      const delim = triple ? c + c + c : c;
+      i += delim.length;
+      while (i < src.length && !src.startsWith(delim, i)) i += src[i] === "\\" ? 2 : 1;
+      if (i >= src.length) return true;
+      i += delim.length;
+    } else if (c === "`") {
+      return true;
+    } else {
+      i++;
+    }
+  }
+  return false;
+}
+
+/** The inline script text extracted from the interpreter's code operands, separated by `;` so CLI flags (`-e`, `-p`, `--print`, `--input-type=module`) never look like a JS template tag or trip `\beval\b`. */
+function inlineCodeText(prog: string, args: Word[]): string {
+  const operands = inlineCodeOperands(prog, args)
+    .map((w) => w.text)
+    .filter(Boolean);
+  if (operands.length) return operands.join("\n;\n");
+  return args.map((a) => a.text).join(" ");
+}
+
+/** True when CODE_DELETES/CODE_HIDDEN matched ONLY known benign constructs (BOS-4329); everything else fails closed to owner. */
+function isOnlyBenignInlineCode(prog: string, text: string): boolean {
+  const isJs = /^(node|nodejs|bun|deno)$/.test(prog);
+  const isPy = /^(python[\d.]*|pypy[\d.]*)$/.test(prog);
+  if (CODE_DELETES.test(text.replace(BENIGN_CODE_DELETES, " "))) return false;
+  if (text.includes("`")) {
+    if (isJs) {
+      if (hasTaggedOrUnclosedJsBacktick(text)) return false;
+    } else if (isPy) {
+      if (hasUnquotedPythonBacktick(text)) return false;
+    } else {
+      return false;
+    }
+  }
+  const benignHidden = isJs ? BENIGN_JS_HIDDEN : isPy ? BENIGN_PY_HIDDEN : BENIGN_OTHER_HIDDEN;
+  let withoutBenignHidden = text.replace(benignHidden, " ");
+  if (isJs || isPy) withoutBenignHidden = withoutBenignHidden.replaceAll("`", " ");
+  return !CODE_HIDDEN.test(withoutBenignHidden);
+}
+
+// BOS-4419: inline-code variants from the BOS-4329 reviews that hide execution, secret reads or outside writes from the
+// word lists. Each check is by kind (computed names, built-in modules, process env, write targets), not by exact string.
+// A computed member index that concatenates string literals hides an API name: fs["r"+"m"+"Sync"], globalThis["ev"+"al"],
+// os.__dict__["sys"+"tem"], process["e"+"nv"], module["_"+"load"]. BOS-4535: on any object, since an alias or a call can
+// stand for each of those (g["pro"+"cess"], vars(os)["envi"+"ron"]) and honest code has no reason to split a name.
+const HIDDEN_COMPUTED_MEMBER = /[\w$)\]]\s*(?:\?\.\s*)?\[\s*(?:'[^'\r\n]*'|"[^"\r\n]*")\s*(?:\+\s*(?:'[^'\r\n]*'|"[^"\r\n]*")\s*)+\]/;
+// BOS-4535: an escape that spells a name character (JS allows a backslash-u escape inside an identifier).
+const NAME_ESCAPE = /(?<!\\)\\+(?:u\{0*([0-9a-f]{2})\}|u00([0-9a-f]{2})|x([0-9a-f]{2}))/gi;
+
+/**
+ * Inline code with escaped name characters written out, so the word lists see the name that runs. Other escapes (a tick mark,
+ * a colour code, a quote) stay as they are. Any number of backslashes counts: an unquoted heredoc is read before the
+ * shell halves them.
+ */
+function decodeNameEscapes(code: string): string {
+  return code.replace(NAME_ESCAPE, (all, a?: string, b?: string, c?: string) => {
+    const ch = String.fromCharCode(parseInt((a ?? b ?? c)!, 16));
+    return /[\w$]/.test(ch) ? ch : all;
+  });
+}
+// vm and module built-ins run code or load modules the word list misses; .constructor reaches Function without the word.
+const HIDDEN_JS_BUILTIN = /\brequire\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)|\bfrom\s+['"](?:node:)?(?:vm|module)['"]|\bimport\s+['"](?:node:)?(?:vm|module)['"]|\bimport\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)|\bgetBuiltinModule\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)|\b(?:runInNewContext|runInThisContext)\b|\.\s*constructor\b/;
+// Reading process without process.env: env destructuring, any computed index on process, or an env-named key beside process.
+const HIDDEN_PROCESS_ENV = /\{[^{}\r\n]*\benv\b[^{}\r\n]*\}\s*=\s*(?:globalThis\s*\.\s*)?process\b|\bprocess\s*\[|\bprocess\b[^;\r\n]{0,2000}?['"]env['"]/;
+
+// BOS-4526: the bare word process anywhere except as the start of a safe named field (process.version, process.argv, ...).
+// BOS-4535: also as a property (this.process, g.process), since any name can stand for the global object. A call of a
+// process() method (postcss().process(css)) is a library's own: the global process can't be called.
+const PROCESS_AS_VALUE = /(?<![\w$])process\b(?!\s*\.\s*(?:version|versions|platform|arch|argv|cwd|exit|exitCode|pid|uptime|hrtime|memoryUsage|stdout|stderr|nextTick|emitWarning)\b)(?!(?<=\.\s*process)\s*\()/;
+// Reflect reads and property descriptors read a named field of any object, including process, from a computed name.
+const REFLECT_READ = /\bReflect\s*\.\s*(?:get|ownKeys|getOwnPropertyDescriptors?)\b|\bgetOwnPropertyDescriptors?\b|\bgetOwnPropertyNames\b/;
+
+/** True when inline code uses a computed-name, vm/module built-in or constructor pattern that hides execution. */
+function hasHiddenInlineExecution(prog: string, code: string): boolean {
+  if (HIDDEN_COMPUTED_MEMBER.test(code)) return true;
+  if (/^(?:node|nodejs|bun|deno)$/.test(prog) && HIDDEN_JS_BUILTIN.test(code)) return true;
+  return false;
+}
+
+/** True when inline code reads the environment without the usual process.env / os.environ spelling. */
+function hasHiddenInlineSecretRead(code: string, prog = ""): boolean {
+  if (HIDDEN_PROCESS_ENV.test(code)) return true;
+  if (/^(?:node|nodejs|bun|deno)$/.test(prog)) {
+    // BOS-4526: process passed on as a value (alias, argument, spread) or read by Reflect/descriptor reaches env without
+    // the word. Only a named safe field of process is allowed.
+    if (PROCESS_AS_VALUE.test(code)) return true;
+    if (REFLECT_READ.test(code)) return true;
+  }
+  // Python: environ/getenv through an alias of os (import os as o; from os import environ as e).
+  if (/^python[\d.]*$/.test(prog) && /\b(?:environ|environb|getenv|getenvb)\b/.test(code)) return true;
+  // An env-named key anywhere beside process (for example Object.entries(process).find(... k === "env")).
+  return /\bprocess\b/.test(code) && /(['"])env\1/.test(code);
+}
+
+function splitInlineCallArgs(s: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote = "";
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (quote) {
+      cur += ch;
+      if (ch === "\\") { cur += s[++i] ?? ""; continue; }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") { quote = ch; cur += ch; continue; }
+    if (ch === "(" || ch === "[" || ch === "{") { depth++; cur += ch; continue; }
+    if (ch === ")" || ch === "]" || ch === "}") { depth--; cur += ch; continue; }
+    if (ch === "," && depth === 0) { out.push(cur.trim()); cur = ""; continue; }
+    cur += ch;
+  }
+  if (cur.trim() !== "") out.push(cur.trim());
+  return out;
+}
+
+function inlineLiteralPath(arg: string | undefined): string | null {
+  if (!arg) return null;
+  const m = /^(?:'([^'\r\n]*)'|"([^"\r\n]*)"|`([^`$\\\r\n]*)`)$/.exec(arg.trim());
+  if (!m) return null;
+  const p = m[1] ?? m[2] ?? m[3] ?? "";
+  if (p === "" || /[$`]/.test(p)) return null;
+  return p;
+}
+
+function pathOutsideScratchOrTmp(p: string): boolean {
+  if (p.includes("..") || p.startsWith("~") || p.startsWith("$HOME") || p.startsWith("${HOME}")) return true;
+  if (/^\$(?:\{)?(?:BOSSMAN_SCRATCH|TMPDIR)(?:\})?(?:\/|$)/.test(p)) return false;
+  if (p.startsWith("/")) return !/^\/tmp(?:\/|$)/.test(p) && !/^\/dev\/(?:null|stdout|stderr)$/.test(p);
+  return false;
+}
+
+function pythonModeWrites(modeArg: string | undefined): boolean {
+  if (!modeArg) return false;
+  const mode = inlineLiteralPath(modeArg);
+  return mode === null || /[wax+]/.test(mode);
+}
+
+/** True when inline code writes, renames, copies or moves to a literal path outside its checkout, scratch or /tmp. */
+function writesOutsideInline(prog: string, code: string): boolean {
+  const isJs = /^(?:node|nodejs|bun|deno)$/.test(prog);
+  const isPy = /^(?:python[\d.]*|pypy[\d.]*)$/.test(prog);
+  if (!isJs && !isPy) return false;
+  const twoPath = /\b(?:copyFileSync|copyFile|cpSync|renameSync|rename|symlinkSync|symlink|linkSync|shutil\.(?:copy|copy2|copyfile|copytree|move)|os\.(?:rename|replace|symlink|link))\s*\(([^)\r\n]*)\)/g;
+  for (const m of code.matchAll(twoPath)) {
+    for (const arg of splitInlineCallArgs(m[1]!).slice(0, 2)) {
+      const p = inlineLiteralPath(arg);
+      if (p !== null && pathOutsideScratchOrTmp(p)) return true;
+    }
+  }
+  const writeFirst = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|truncateSync|mkdirSync|mkdir|chmodSync|chownSync|file_put_contents)\s*\(([^)\r\n]*)\)/g;
+  for (const m of code.matchAll(writeFirst)) {
+    const p = inlineLiteralPath(splitInlineCallArgs(m[1]!)[0]);
+    if (p !== null && pathOutsideScratchOrTmp(p)) return true;
+  }
+  if (!isPy) return false;
+  for (const m of code.matchAll(/\bopen\s*\(([^)\r\n]*)\)/g)) {
+    const args = splitInlineCallArgs(m[1]!);
+    const p = inlineLiteralPath(args[0]);
+    if (p !== null && pathOutsideScratchOrTmp(p) && pythonModeWrites(args[1])) return true;
+  }
+  for (const m of code.matchAll(/\bPath\s*\(\s*(['"])([^'"\r\n]*)\1\s*\)\s*\.\s*(?:write_text|write_bytes|touch|mkdir|unlink|rmdir)\s*\(/g)) {
+    if (pathOutsideScratchOrTmp(m[2]!)) return true;
+  }
+  return false;
+}
 
 // Database clients (BOS-393): the options that hand them SQL, the ones that read SQL from a file, and other options that take a value.
 const SQL_CLIENTS: Record<string, { code: string[]; file: string[]; valued: string[] }> = {
@@ -1610,10 +2134,29 @@ export function commandRisks(command: string | string[]): Risk[] {
           if (!reads) return; // runs a script file
           if (!isInline && cmd.procIn) return destroys(`runs ${prog} code made when it runs (< <( ))`);
           const code = isInline ? args : cmd.stdin;
+          const hasDynamic = code.some((a) => a.dynamic);
           // Code built from variables may come from elsewhere in the command, so read all of it; a pipe gives no code to read.
-          const text = code.some((a) => a.dynamic) || (!isInline && !cmd.stdin.length) ? flat : code.map((a) => a.text).join(" ");
+          const text = decodeNameEscapes(hasDynamic || (!isInline && !cmd.stdin.length) ? flat : code.map((a) => a.text).join(" "));
           if (!isInline && !cmd.stdin.length && !cmd.piped) return;
-          if (CODE_DELETES.test(text) || CODE_HIDDEN.test(text)) return destroys(`runs ${prog} code that deletes files or hides what it runs`);
+          // BOS-4329: inline pushes, branch deletes, secret/env reads, dynamic code operands and dynamic JS require/import
+          // stay owner-only even when no other CODE_DELETES/CODE_HIDDEN word appears.
+          if (CODE_PUSHES.test(text) || hasInlineGitPush(text)) return add("pushes", `runs ${prog} code that pushes or publishes`, all, plain);
+          if (CODE_BRANCH_DELETE_ARGV.test(text) || hasInlineBranchDelete(text)) return destroys(`runs ${prog} code that deletes a git branch`);
+          if (CODE_SECRETS_ENV.test(text) || CODE_SECRETS_PATH.test(text) || hasHiddenInlineSecretRead(text, prog)) return destroys(`runs ${prog} code that reads secrets or environment values`);
+          if (isInline && hasDynamicInlineCode(prog, args)) return destroys(`runs ${prog} code only known when it runs`);
+          if (/^(node|nodejs|bun|deno)$/.test(prog) && hasDynamicJsImport(text)) return destroys(`runs ${prog} code that loads a dynamic module`);
+          if (hasHiddenInlineExecution(prog, text)) return destroys(`runs ${prog} code that hides what it runs`);
+          if (writesOutsideInline(prog, text)) return destroys(`runs ${prog} code that writes outside its checkout or /tmp`);
+          if (CODE_DELETES.test(text) || CODE_HIDDEN.test(text)) {
+            const loaderFlag = NON_INLINE_LOADER.find(([p]) => p.test(prog))?.[1];
+            const hasLoaderFlag = !!loaderFlag && opts.some((a) => loaderFlag.test(a.text));
+            const canBeBenignInline = !cmd.elsewhere && !hasDynamic && !hasLoaderFlag && (isInline || (!cmd.piped && cmd.stdin.length > 0));
+            const scriptText = isInline ? decodeNameEscapes(inlineCodeText(prog, args)) : text;
+            if (canBeBenignInline && isOnlyBenignInlineCode(prog, scriptText)) {
+              return destroys(`${UNCHECKED_INLINE_WHY_PREFIX}${prog}${UNCHECKED_INLINE_WHY_SUFFIX}`);
+            }
+            return destroys(`runs ${prog} code that deletes files or hides what it runs`);
+          }
         }
         return;
       }

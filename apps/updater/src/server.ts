@@ -7,6 +7,7 @@ import { UpdaterError } from "./config.js";
 import { runMove, type MoveDeps } from "./move.js";
 import { parseInstruction } from "./schema.js";
 import { RUNNING_STAGES } from "./state.js";
+import { parseAlertRoute } from "./watch.js";
 
 export const MAX_BODY_BYTES = 1024;
 
@@ -31,7 +32,16 @@ export function createServer(deps: MoveDeps, key: string, initial: Promise<void>
   };
   const publicState = () => {
     const { stage, version, startedAt, updatedAt, error, report } = deps.state.get();
-    return { stage, version, startedAt, updatedAt, currentVersion: deps.state.get().currentVersion ?? deps.cfg.currentVersion, error, report };
+    return {
+      stage,
+      version,
+      startedAt,
+      updatedAt,
+      currentVersion: deps.state.get().currentVersion ?? deps.cfg.currentVersion,
+      error,
+      report,
+      ...(deps.watch ? { watch: deps.watch.status() } : {}),
+    };
   };
 
   async function readBody(req: http.IncomingMessage): Promise<Buffer> {
@@ -57,8 +67,8 @@ export function createServer(deps: MoveDeps, key: string, initial: Promise<void>
       }
       const url = new URL(req.url ?? "/", "http://updater");
       const route = `${url.pathname}`;
-      if (route !== "/move" && route !== "/status" && route !== "/ack" && route !== "/handover") return send(res, 404, { error: "not_found" });
-      const want = route === "/status" ? "GET" : "POST";
+      if (route !== "/move" && route !== "/status" && route !== "/ack" && route !== "/handover" && route !== "/watch/alert-route") return send(res, 404, { error: "not_found" });
+      const want = route === "/status" ? "GET" : route === "/watch/alert-route" ? "PUT" : "POST";
       if (req.method !== want) return send(res, 405, { error: "method_not_allowed" });
       if (url.search) return send(res, 400, { error: "bad_request", message: "No query string is accepted." });
       if (route === "/status") return send(res, 200, publicState());
@@ -75,19 +85,46 @@ export function createServer(deps: MoveDeps, key: string, initial: Promise<void>
         } catch {
           throw new UpdaterError("bad_request", "The request is not JSON.");
         }
+        if (route === "/watch/alert-route") {
+          if (!deps.watch) return send(res, 404, { error: "not_found" });
+          const alertRoute = parseAlertRoute(parsed);
+          deps.watch.setAlertRoute(alertRoute);
+          return send(res, 200, { ok: true, alertChannel: deps.watch.status().alertChannel });
+        }
         if (route === "/handover") {
           // Only the updater this one created, naming the digest this one is waiting for, is accepted (design section 8).
           const e = deps.gate?.expecting;
           const dg = parsed && typeof parsed === "object" ? (parsed as { digest?: unknown }).digest : undefined;
           if (!e || dg !== e.digest) return send(res, 409, { error: "not_expected" });
           deps.gate!.expecting = null;
+          let replied = false;
+          const sendOk = () =>
+            new Promise<void>((resolve) => {
+              replied = true;
+              const text = JSON.stringify({ handedOver: true });
+              const sock = res.req.socket;
+              let settled = false;
+              const finish = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(fallback);
+                sock?.destroy();
+                resolve();
+              };
+              // Wait for the client to finish reading 200 and close its end (or 250 ms fallback) before disconnecting selfNetwork.
+              const fallback = setTimeout(finish, 250);
+              if (sock && !sock.destroyed) sock.once("end", finish);
+              res.shouldKeepAlive = true;
+              res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(text) });
+              res.end(text);
+            });
           try {
-            await e.run();
+            await e.run(sendOk);
           } catch {
-            return send(res, 500, { error: "handover_failed" });
+            if (!replied) return send(res, 500, { error: "handover_failed" });
           }
-          send(res, 200, { handedOver: true });
-          // The answer is out: this updater's job is done. Its restart policy is "no", so Docker leaves it stopped.
+          if (!replied) send(res, 200, { handedOver: true });
+          // The answer is out and the new updater holds its alias: this updater's job is done. Its restart policy is "no", so Docker leaves it stopped.
           setTimeout(() => exit(0), 200);
           return;
         }

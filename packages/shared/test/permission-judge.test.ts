@@ -20,17 +20,25 @@ const want = (c: Case): string => (BOS377_DENY.has(c.id.slice(0, 8)) || BOS706_D
 // each), instead of a fixed number of ms: a fixed limit tuned on a dev machine failed at the merge gate (111 ms against 100) and
 // on GitHub's slower runners. A loaded machine slows both sides together, so the ratio holds; a scan that went quadratic costs
 // 40x or more on these inputs (see "stays fast on a 10,000-char line"), well past the limit. Only the quick tests read it.
+// BOS-4364: time CPU, not wall clock, like BOS-2212. On a crowded check-worker-image run the wall-clock ratio hit 43 against a
+// limit of 40 because the long run lost a time slice the short one fitted between; CPU time leaves out time spent waiting for a CPU.
 const SLOWDOWN_LIMIT = 30;
 function slowdown(run: (cmd: string) => unknown, cmd: string): number {
   const plain = "echo ".repeat(Math.ceil(cmd.length / 5));
   const time = (c: string) => {
-    const t = performance.now();
+    const t = process.cpuUsage();
     run(c);
-    return performance.now() - t;
+    const d = process.cpuUsage(t);
+    return (d.user + d.system) / 1000;
   };
+  // Warm up first (JIT), then alternate the two runs and keep the best of each.
+  for (let i = 0; i < 3; i++) {
+    time(cmd);
+    time(plain);
+  }
   let hostile = Infinity;
   let base = Infinity;
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 15; i++) {
     hostile = Math.min(hostile, time(cmd));
     base = Math.min(base, time(plain));
   }
@@ -1214,17 +1222,17 @@ describe("rules judge: quoted targets, obfuscated -c strings, more shells, shred
     }
   });
 
-  it("stays fast on nested -c shells: the work is capped across every level (Dougal's three shapes)", () => {
-    const shapes = [
-      ('bash -c "' + "sh -c ".repeat(1600) + '"').slice(0, 10000),
-      ("bash -c '" + "sh -c ls; ".repeat(900) + "'").slice(0, 10000),
-      ('bash -c "'.repeat(9) + "sh -c sh -c ".repeat(500) + "ls" + '"'.repeat(9)).slice(0, 10000),
-    ];
-    for (const cmd of shapes) {
-      const r = judge(cmd);
-      expect(slowdown(judge, cmd)).toBeLessThan(SLOWDOWN_LIMIT);
-      expect(r.verdict).not.toBe("allow"); // out of budget or unplaceable: never Allow
-    }
+  // BOS-4373: one test per shape. All three in one test took 7.6 s on a crowded GitHub run and hit vitest's 5 s per-test timeout
+  // (0.6 s here); the ratio is CPU time and was fine. Each shape now has its own timeout, with the same assertions and limit.
+  const nestedShapes: [string, string][] = [
+    ["sh -c repeated inside one bash -c", ('bash -c "' + "sh -c ".repeat(1600) + '"').slice(0, 10000)],
+    ["sh -c ls; repeated inside one bash -c", ("bash -c '" + "sh -c ls; ".repeat(900) + "'").slice(0, 10000)],
+    ["nine bash -c levels around sh -c sh -c", ('bash -c "'.repeat(9) + "sh -c sh -c ".repeat(500) + "ls" + '"'.repeat(9)).slice(0, 10000)],
+  ];
+  it.each(nestedShapes)("stays fast on nested -c shells: the work is capped across every level (Dougal's shape: %s)", (_name, cmd) => {
+    const r = judge(cmd);
+    expect(slowdown(judge, cmd)).toBeLessThan(SLOWDOWN_LIMIT);
+    expect(r.verdict).not.toBe("allow"); // out of budget or unplaceable: never Allow
   });
 });
 
@@ -2024,21 +2032,19 @@ describe("rules judge: rules-judge rolling follow-ups (BOS-744)", () => {
     "echo / | parallel --halt echo perl -e 'unlink @ARGV'",
     "echo / | parallel --timeout echo perl -e 'unlink @ARGV'",
   ])("deny: xargs/parallel option value is not the program: %s", (cmd) => expect(judge(cmd).verdict).toBe("deny"));
-  it("reads long hostile input in linear time", () => {
-    const t = Date.now();
-    const inputs = [
-      "cat `bash <<'E'` " + "x ".repeat(2000) + "\nrm -rf /etc\nE",
-      "cat <<'A' " + "((".repeat(1500) + "\n" + "> >(".repeat(800) + "A",
-      "cat x " + "`".repeat(3000) + " <<'A'\n" + "| tee ".repeat(500) + "\nA",
-      // The xargs/parallel option scan (BOS-744) reads each option word once: a long chain of unknown options stays linear.
-      "echo / | xargs " + "--unknown ".repeat(600) + "echo perl",
-      "echo / | parallel " + "-" + "z".repeat(3000) + " echo",
-    ];
-    for (const cmd of inputs) {
-      expect(cmd.length).toBeLessThan(10_000);
-      judge(cmd);
-    }
-    expect(Date.now() - t).toBeLessThan(3000);
+  // One test per input (as BOS-4373 did for the nested -c shapes): the five slowdown reads together can pass the 5 s
+  // per-test timeout on a crowded GitHub run (BOS-4540). The limit and the ratio are unchanged.
+  it.each([
+    "cat `bash <<'E'` " + "x ".repeat(2000) + "\nrm -rf /etc\nE",
+    "cat x " + "`".repeat(3000) + " <<'A'\n" + "| tee ".repeat(500) + "\nA",
+    // The xargs/parallel option scan (BOS-744) reads each option word once: a long chain of unknown options stays linear.
+    "echo / | xargs " + "--unknown ".repeat(600) + "echo perl",
+    "echo / | parallel " + "-" + "z".repeat(3000) + " echo",
+    // An unclosed `((` run (BOS-4347 / BOS-4419): the arithmetic skip reads to the end once, not from every `((`.
+    "cat <<'A' " + "((".repeat(1500) + "\n" + "> >(".repeat(800) + "A",
+  ])("reads long hostile input in linear time: %s", (cmd) => {
+    expect(cmd.length).toBeLessThan(10_000);
+    expect(slowdown(judge, cmd), `${cmd.slice(0, 30)}…`).toBeLessThan(SLOWDOWN_LIMIT);
   });
 });
 

@@ -242,6 +242,45 @@ describe("receipts and climbs (criterion 4)", () => {
     expect((await ctx.ladderOf(c2!.id)).rung).toBe("ceo");
   });
 
+  const raiseQueuedFault = async (key: string) => {
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: key, systemState: "ready", assigneeAgentId: ctx.dev.id }).returning();
+    return ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "blocker-done-not-moved", key, ticketId: t!.id, evidence: "Stuck.", fixerAgentId: ctx.dev.id, blocksOwner: false, clearWhen: { kind: "expectationMet", expectationId: "00000000-0000-0000-0000-000000000000" } });
+  };
+
+  it("BOS-4536: a queued wake behind its agent's live run does not climb at 60 minutes; it climbs once that run has ended", async () => {
+    const c2 = await raiseQueuedFault("k-behind-run");
+    const [live] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock }).returning();
+    ctx.advance(60);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(c2!.id)).rung).toBe("fixer");
+    await ctx.db.update(runs).set({ endedAt: clock, outcome: "done" }).where(eq(runs.id, live!.id));
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(c2!.id)).rung).toBe("ceo");
+  });
+
+  it("BOS-4536: a queued wake still climbs once it has waited past 120 minutes, even with the run still live", async () => {
+    const c2 = await raiseQueuedFault("k-behind-long-run");
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock });
+    ctx.advance(119);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(c2!.id)).rung).toBe("fixer");
+    ctx.advance(2);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(c2!.id)).rung).toBe("ceo");
+  });
+
+  it("BOS-4536: five wakes freed for one busy agent raise nothing inside the window, and all climb after 120 minutes", async () => {
+    const cards = [];
+    for (let i = 0; i < 5; i++) cards.push(await raiseQueuedFault(`k-five-${i}`));
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock });
+    ctx.advance(90);
+    await ctx.built.ledger.pass();
+    for (const c of cards) expect((await ctx.ladderOf(c!.id)).rung).toBe("fixer");
+    ctx.advance(31);
+    await ctx.built.ledger.pass();
+    for (const c of cards) expect((await ctx.ladderOf(c!.id)).rung).toBe("ceo");
+  });
+
   it("not acted on by actBy: climbs once to the CEO, parks there, and never reaches the owner", async () => {
     const card = await raised();
     ctx.advance(31);
@@ -310,6 +349,37 @@ describe("update-wait-overdue (the adapter)", () => {
     await ctx.db.delete(settings).where(eq(settings.key, "maintenance"));
     await ctx.built.alerts.sweep();
     expect((await ctx.db.select().from(decisions).where(eq(decisions.id, cards[0]!.id)))[0]!.status).toBe("withdrawn");
+  });
+
+  // BOS-4476: a held wrap-up tied to an update must not raise the false update-wait-overdue fault 60 minutes after the
+  // owner pressed while the update chain (here the server's trial and the runner update queued behind it) is still going.
+  it("a wrap-up tied to a live trial with a runner update queued raises no fault at 60 minutes after the owner's press", async () => {
+    const press = clock; // 14:00 UTC
+    const trialEnd = new Date(press.getTime() + 71 * 60_000).toISOString(); // live 14:56, trial to 15:11
+    await ctx.db.insert(settings).values({ key: "deploy_wait", value: { phase: "window", approvedAt: press.toISOString(), windowUntil: trialEnd } });
+    await ctx.db.insert(settings).values({
+      key: "maintenance",
+      value: {
+        kind: "wrapup",
+        since: press.toISOString(),
+        wrapSince: press.toISOString(),
+        forUpdate: "runner",
+        handedOverAt: new Date(press.getTime() + 56 * 60_000).toISOString(),
+        auto: { queuedAt: press.toISOString(), startsAt: trialEnd, tellAt: new Date(Date.parse(trialEnd) - 10 * 60_000).toISOString() },
+        tie: {
+          server: { decisionId: null, approvedAt: press.toISOString(), stage: "live-trial", trialEndsAt: trialEnd, joinedAt: press.toISOString(), joinedLive: false, liveAt: new Date(press.getTime() + 56 * 60_000).toISOString() },
+          runner: { queuedAt: press.toISOString(), stage: "queued", startsAt: trialEnd, why: null, joinedAt: press.toISOString() },
+        },
+      },
+    });
+    ctx.advance(65);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    // The next occurrence's shape: the runner drain has taken the wrap-up over (wrapSince kept 18:12, drain from 19:17).
+    await ctx.db.delete(settings).where(eq(settings.key, "deploy_wait"));
+    await ctx.db.update(settings).set({ value: { kind: "update", since: new Date(clock.getTime() - 5 * 60_000).toISOString(), deadline: new Date(clock.getTime() + 25 * 60_000).toISOString(), wrapSince: press.toISOString(), forUpdate: "runner" } }).where(eq(settings.key, "maintenance"));
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
   });
 });
 
@@ -444,6 +514,102 @@ describe("trend-up (BOS-3249 criterion 2)", () => {
     for (let i = 0; i < 20; i++) await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: `New ${i}`, systemState: "blocked", assigneeAgentId: ctx.dev.id });
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards()).toHaveLength(0);
+  });
+
+  it("BOS-4232: an open trend-up fault that stays up over many passes across days is raised once and folds at most once a day", async () => {
+    // Baseline 7 days before Day 1 (2026-12-01): 10 blocked. Today: 15 blocked (+50%).
+    await ctx.db.insert(stuckCounts).values({ companyId: ctx.companyId, kind: "blocked", day: "2026-11-24", value: 10 });
+    for (let i = 0; i < 14; i++) await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: `Blocked ${i}`, systemState: "blocked", assigneeAgentId: ctx.dev.id });
+
+    // Day 1: first pass raises 1 fault card; 5 more passes in the same hour do nothing.
+    const r1 = await ctx.built.ledger.pass();
+    expect(r1.raised).toBe(1);
+    const wakesAfterDay1 = (await ctx.db.select().from(wakes)).length;
+    for (let i = 0; i < 5; i++) {
+      ctx.advance(1);
+      expect((await ctx.built.ledger.pass()).raised).toBe(0);
+    }
+
+    // Day 2 (card still open across midnight UTC): 25 minute-by-minute passes in one hour fold ONCE into the open card.
+    ctx.advance(60 * 24);
+    for (let i = 0; i < 25; i++) {
+      const res = await ctx.built.ledger.pass();
+      expect(res.raised).toBe(0);
+      ctx.advance(1);
+    }
+    const cardsDay2 = await ctx.faultCards();
+    expect(cardsDay2).toHaveLength(1);
+    expect((cardsDay2[0]!.context as { items: unknown[] }).items).toHaveLength(2);
+    expect(cardsDay2[0]!.question).toContain("found 2 times");
+    expect((await ctx.db.select().from(wakes)).length).toBe(wakesAfterDay1);
+
+    // Day 3 (still open): 5 more passes fold ONCE more (count 3).
+    ctx.advance(60 * 24);
+    for (let i = 0; i < 5; i++) {
+      expect((await ctx.built.ledger.pass()).raised).toBe(0);
+      ctx.advance(1);
+    }
+    const cardsDay3 = await ctx.faultCards();
+    expect(cardsDay3).toHaveLength(1);
+    expect((cardsDay3[0]!.context as { items: unknown[] }).items).toHaveLength(3);
+
+    const tallies = await ctx.db.select().from(detectorTallies).where(and(eq(detectorTallies.companyId, ctx.companyId), eq(detectorTallies.kind, "trend-up")));
+    const byDay = Object.fromEntries(tallies.map((t) => [t.day, { checked: t.checked, found: t.found, raised: t.raised }]));
+    expect(byDay["2026-12-01"]).toEqual({ checked: 1, found: 1, raised: 1 });
+    expect(byDay["2026-12-02"]).toEqual({ checked: 1, found: 1, raised: 0 });
+    expect(byDay["2026-12-03"]).toEqual({ checked: 1, found: 1, raised: 0 });
+  });
+
+  it("BOS-4232: repeat passes on an already-open fault do not count towards or trip the 20-an-hour limit", async () => {
+    const capCards = () =>
+      ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), sql`${decisions.dedupeKey} like 'fault-cap:%'`));
+
+    await ctx.db.insert(stuckCounts).values({ companyId: ctx.companyId, kind: "blocked", day: "2026-11-24", value: 10 });
+    for (let i = 0; i < 14; i++) await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: `Blocked ${i}`, systemState: "blocked", assigneeAgentId: ctx.dev.id });
+    await ctx.built.ledger.pass();
+
+    // Day 2: 25 passes within one hour on the open trend-up card must not trip the 20/h cap or block a new fault of another kind.
+    ctx.advance(60 * 24);
+    for (let i = 0; i < 25; i++) {
+      await ctx.built.ledger.pass();
+      ctx.advance(1);
+    }
+    expect(await capCards()).toHaveLength(0);
+    await ctx.merge();
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await capCards()).toHaveLength(0);
+    expect((await ctx.faultCards()).some((c) => (c.context as { fault?: { kind?: string } }).fault?.kind === "blocker-done-not-moved")).toBe(true);
+
+    // Even when 20 other faults have already filled the hourly cap, folding into an already-open trend-up fault on Day 3
+    // (or folding an expectation into an already-open card in dueRows) must not trigger a fault-cap alert and must still fold.
+    ctx.advance(60 * 24);
+    for (let i = 0; i < 20; i++) {
+      await ctx.db.insert(decisions).values({
+        companyId: ctx.companyId,
+        kind: "question",
+        question: `Other fault ${i}`,
+        options: ["Got it"],
+        recommendedOption: "Got it",
+        tier: "ceo",
+        context: { decisionsKind: "alert:fault", fault: { kind: "blocker-done-not-moved", key: `other-${i}` }, ladder: { rung: "ceo", since: clock.toISOString(), ticketId: null, about: [], hops: [] } },
+        createdAt: clock,
+      });
+    }
+    await ctx.db.insert(expectations).values({
+      companyId: ctx.companyId,
+      kind: "blocker-done-not-moved",
+      subject: ctx.waiting.id,
+      subjectRef: { blockerTicketId: ctx.blocker.id, event: "merged" },
+      startedAt: new Date(clock.getTime() - 60 * 60_000),
+      dueAt: new Date(clock.getTime() - 30 * 60_000),
+    });
+    await ctx.built.ledger.pass();
+    expect(await capCards()).toHaveLength(0);
+    const trendCard = (await ctx.faultCards()).find((c) => (c.context as { fault?: { key?: string } }).fault?.key === "trend-up:blocked");
+    expect((trendCard!.context as { items: unknown[] }).items).toHaveLength(3);
+    const blockerCard = (await ctx.faultCards()).find((c) => (c.context as { fault?: { kind?: string } }).fault?.kind === "blocker-done-not-moved");
+    expect((blockerCard!.context as { items: unknown[] }).items).toHaveLength(2);
   });
 });
 

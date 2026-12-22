@@ -58,7 +58,7 @@ describe("held before review behind approved work (BOS-2968)", () => {
 
     await ctx.scheduler.onTicketReview(b.id, null);
 
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
     expect((await deps(b.id)).map((d) => [d.blockerTicketId, d.until])).toEqual([[a.id, "merged"]]);
     expect(await reviews(b.id)).toEqual([]);
     const [note] = await notes(b.id);
@@ -73,7 +73,7 @@ describe("held before review behind approved work (BOS-2968)", () => {
     // Moved back to review while A is still ahead: held again, with no second link and no second note.
     await ctx.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, b.id));
     await ctx.scheduler.onTicketReview(b.id, null);
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
     expect(await deps(b.id)).toHaveLength(1);
     expect((await notes(b.id)).filter((n) => n.startsWith("Held before review"))).toHaveLength(1);
     expect(await reviews(b.id)).toEqual([]);
@@ -84,7 +84,7 @@ describe("held before review behind approved work (BOS-2968)", () => {
     await approve(a.id);
     const b = await mk("Shortcut file", { diffFiles: ["scripts/host-deployer.sh"] });
     await ctx.scheduler.onTicketReview(b.id, null);
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
 
     await ctx.db.update(tickets).set({ mergeCommit: "abc1234", mergedAt: new Date() }).where(eq(tickets.id, a.id));
     await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "merged", commit: "abc1234" });
@@ -111,7 +111,7 @@ describe("held before review behind approved work (BOS-2968)", () => {
     await approve(c.id);
     const b = await mk("Image clean-up", { diffFiles: DEPLOYER });
     await ctx.scheduler.onTicketReview(b.id, null);
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
     const merge = async (id: string, commit: string) => {
       await ctx.db.update(tickets).set({ mergeCommit: commit, mergedAt: new Date() }).where(eq(tickets.id, id));
       await lineEvent(ctx.db, { id, companyId: ctx.co.company.id }, { event: "merged", commit });
@@ -120,7 +120,7 @@ describe("held before review behind approved work (BOS-2968)", () => {
     const released = async () => (await notes(b.id)).filter((n) => n.includes("No longer held"));
 
     await merge(a.id, "aaa1111");
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
     expect(await released()).toEqual([]);
     expect((await notes(b.id)).at(-1)).toBe(`Still held: ${ref(a.number)} is on main, but this ticket still waits on ${ref(c.number)}. Leave it where it is: it is released when that clears.`);
     expect(await unblockedWakes(ctx.dev.id, b.id)).toEqual([]);
@@ -131,7 +131,7 @@ describe("held before review behind approved work (BOS-2968)", () => {
 
     await merge(c.id, "ccc3333");
     await ctx.scheduler.onTicketMerged(c.id);
-    expect((await row(b.id)).systemState).not.toBe("blocked");
+    expect((await row(b.id)).reviewHeldAt).toBeNull();
     expect(await released()).toEqual([`No longer held before review: ${ref(c.number)} is on main, so nothing holds this ticket any more.`]);
     expect(await unblockedWakes(ctx.dev.id, b.id)).toHaveLength(1);
   });
@@ -145,7 +145,8 @@ describe("held before review behind approved work (BOS-2968)", () => {
     await approve(c.id);
     const b = await mk("Image clean-up", { diffFiles: DEPLOYER });
     await ctx.scheduler.onTicketReview(b.id, null);
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
     expect((await row(b.id)).stateNote).toContain("Held before review");
     // A plain waiter: an ordinary waits-on link to A and a note of its own, held for no same-files reason.
     const w = await mk("Docs for reporting", { systemState: "blocked", stateNote: "Waits for the reporting ticket to merge." });
@@ -157,7 +158,8 @@ describe("held before review behind approved work (BOS-2968)", () => {
     await ctx.scheduler.onTicketMerged(a.id);
 
     // B is still held behind C: no re-check wake and its note is not marked out of date. (Its "Still held" line is posted.)
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
     expect(await staleWakes(b.id)).toEqual([]);
     expect((await row(b.id)).stateNoteStaleAt).toBeNull();
     expect((await notes(b.id)).at(-1)).toContain("Still held:");
@@ -177,7 +179,7 @@ describe("held before review behind approved work (BOS-2968)", () => {
     await approve(a.id);
     const b = await mk("Image clean-up", { diffFiles: DEPLOYER });
     await ctx.scheduler.onTicketReview(b.id, null);
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
 
     // Still in the line: the step leaves it alone.
     expect(await releaseLeftOverlapHolds(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id))).toBe(0);
@@ -192,6 +194,31 @@ describe("held before review behind approved work (BOS-2968)", () => {
     expect((await notes(b.id)).filter((n) => n.includes("No longer held"))).toHaveLength(1);
   });
 
+  it("B already waits on A through its author's own link: no hold, its reviews open, and A leaving the line strands nothing (BOS-4384)", async () => {
+    // BOS-3671 added a waits-on link to BOS-3246 by hand (its plan ordered the two), then moved to review while BOS-3246 was
+    // approved. The hold found the link already there, wrote no overlap_hold row, and still moved it to Blocked with a
+    // "same files" note; BOS-3246 left the line the next day and the sweep, which only reads overlap_hold rows, never let
+    // BOS-3671 go: 12 days Blocked with no review.
+    const a = await mk("Stuck-work ledger", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Known-failures record", { diffFiles: DEPLOYER });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b.id, blockerTicketId: a.id, until: "merged" });
+
+    await ctx.scheduler.onTicketReview(b.id, null);
+
+    expect((await row(b.id)).systemState).toBe("review");
+    expect((await reviews(b.id)).length).toBeGreaterThan(0);
+    expect((await row(b.id)).stateNote ?? "").not.toContain("Held before review");
+    expect((await notes(b.id)).filter((n) => n.startsWith("Held before review"))).toEqual([]);
+
+    // A leaves the line: the author's link stays (it was theirs to keep) and B is still in review, never stranded in Blocked.
+    await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "left", to: "in_progress" });
+    expect(await releaseLeftOverlapHolds(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id))).toBe(0);
+    expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
+    expect((await row(b.id)).systemState).toBe("review");
+  });
+
   it("one hold lifts while others stand: the note names what still holds it and never says 'no longer held' (BOS-3663)", async () => {
     const a = await mk("Host reporting", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
     const c = await mk("Deployer log line", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
@@ -199,7 +226,7 @@ describe("held before review behind approved work (BOS-2968)", () => {
     await approve(c.id);
     const b = await mk("Image clean-up", { diffFiles: DEPLOYER });
     await ctx.scheduler.onTicketReview(b.id, null);
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
     expect(await deps(b.id)).toHaveLength(2);
     // And a waits-on link of its own, to work still in progress.
     const d = await mk("Deployer config", { systemState: "in_progress", assigneeAgentId: ctx.other.id });
@@ -209,13 +236,15 @@ describe("held before review behind approved work (BOS-2968)", () => {
     await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "left", to: "in_progress" });
     expect(await releaseLeftOverlapHolds(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id))).toBe(1);
 
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
     const last = (await notes(b.id)).at(-1)!;
     expect(last).not.toContain("No longer held");
     expect(last).not.toContain("Move this ticket to review");
     expect(last).toContain(`Still held: ${ref(a.number)} left the merge line without merging`);
     expect(last).toContain(ref(c.number));
-    expect(last).toContain(ref(d.number));
+    // BOS-3884: held in Review, only the same-files hold keeps the reviews shut; D's link holds the merge ("Passed, held").
+    expect(last).not.toContain(ref(d.number));
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
     expect(await unblockedWakes(ctx.dev.id, b.id)).toEqual([]);
   });
 });
@@ -241,7 +270,7 @@ describe("the hold reads the branch's own files, never main's (BOS-2984)", () =>
     const b = await mk("Deployer log line");
     const held = await overlapHold(ctx.db, b.id, answering({ files: files("scripts/host-deployer.sh", "apps/server/src/y.ts") }));
     expect(held.behind).toEqual([a.id]);
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
     expect((await deps(b.id)).map((d) => [d.blockerTicketId, d.until])).toEqual([[a.id, "merged"]]);
     expect((await sameFilesNotes(b.id))[0]).toContain("scripts/host-deployer.sh");
     expect(await sameFilesNotes(a.id)).toHaveLength(1);
@@ -314,7 +343,7 @@ describe("urgent work is never held behind non-urgent work (BOS-2968)", () => {
     await approve(a.id);
     const b = await mk("Urgent B", { diffFiles: DEPLOYER, urgent: true });
     await ctx.scheduler.onTicketReview(b.id, null);
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
     expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
     expect(await deps(a.id)).toEqual([]);
   });
@@ -326,7 +355,7 @@ describe('no "no agent can review" card for a ticket the same-files hold is abou
   const longAgo = () => new Date(Date.now() - 25 * 60_000);
   const openCards = async () => (await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.co.company.id), eq(decisions.status, "open")))).filter((d) => d.question.includes("No agent can review it"));
 
-  it("ticket past the grace, no review open, sharing files with approved work: parked in Blocked, no owner card", async () => {
+  it("ticket past the grace, no review open, sharing files with approved work: held in Review, no owner card", async () => {
     const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
     await approve(a.id);
     const b = await mk("Image clean-up", { diffFiles: DEPLOYER, stateChangedAt: longAgo() });
@@ -334,8 +363,13 @@ describe('no "no agent can review" card for a ticket the same-files hold is abou
     expect(await sweepNoReviewerCards(ctx.db)).toBe(0);
 
     expect(await openCards()).toEqual([]);
-    expect((await row(b.id)).systemState).toBe("blocked");
+    const after = await row(b.id);
+    expect(after.systemState).toBe("review"); // BOS-3884: held finished work stays in Review
+    expect(after.reviewHeldAt).not.toBeNull();
     expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
+    // A second sweep still raises no card while the hold is active.
+    expect(await sweepNoReviewerCards(ctx.db)).toBe(0);
+    expect(await openCards()).toEqual([]);
   });
 
   it("the same ticket with nothing ahead of it still gets its card (the hold is not a way to skip one)", async () => {
