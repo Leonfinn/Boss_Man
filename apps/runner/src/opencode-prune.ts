@@ -884,7 +884,6 @@ async function reclaim(
   file: string,
   cutPath: string,
   agentHome: boolean,
-  agentId: string | undefined,
   opts: OpencodePruneOptions,
   now: number,
   result: OpencodePruneResult,
@@ -962,7 +961,7 @@ async function reclaim(
       result.vacuumBlocked++;
       state.vacuumBlocked = true;
       const retryLabel = retryDelayMs >= 60_000 ? `${Math.round(retryDelayMs / 60_000)} min` : `${Math.round(retryDelayMs / 1000)} s`;
-      log(`OpenCode session prune: VACUUM of ${file} (${gib(size)}) deferred because ${agentId ? "that agent has an OpenCode run live" : "an OpenCode run is live"}; retrying in ${retryLabel}`);
+      log(`OpenCode session prune: VACUUM of ${file} (${gib(size)}) deferred because ${agentHome ? "that agent has an OpenCode run live" : "an OpenCode run is live"}; retrying in ${retryLabel}`);
       return state;
     }
     rmSync(cutPath, { force: true });

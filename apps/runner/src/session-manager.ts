@@ -738,6 +738,11 @@ export class SessionManager {
     }
   }
 
+  /** The agents that have a run live now (the agent history clean-up skips their homes, BOS-3475). */
+  liveAgentIds(): string[] {
+    return [...new Set([...this.runs.values()].map((r) => r.agentId))];
+  }
+
   /** The agent session ids live runs are using (the OpenCode prune leaves these alone). */
   activeSessionIds(): string[] {
     return [...this.runs.values()].flatMap((r) => (r.sessionId ? [r.sessionId] : []));

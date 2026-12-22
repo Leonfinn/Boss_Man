@@ -327,7 +327,7 @@ const pruneOpencode = async (deferredRetry = false) => {
         // when a new run for that agent arrives, without holding other OpenCode agents.
         whileDatabaseIdle: (agentId, fn) => sessions.whileOpencodeDatabaseIdle(agentId, fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000),
         // The prune kills its VACUUM at 30 minutes (BOS-622); the hold lets go 5 minutes later whatever happens.
-        whileOpencodeIdle: (fn, scope) => sessions.whileOpencodeIdle(fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000, scope),
+        whileOpencodeIdle: (fn) => sessions.whileOpencodeIdle(fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000),
         onVacuumCut: (cut) => connection.emit({ type: "runner.opencode_vacuum_cut", heldSeconds: Math.round(cut.heldMs / 1000), bytes: cut.bytes, agentHome: cut.agentHome }),
         failureCounts: opencodeFailures,
         scheduleVacuumRetry: scheduleOpencodeVacuumRetry,

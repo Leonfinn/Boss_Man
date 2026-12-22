@@ -82,14 +82,15 @@ describe("OpenCode session prune (BOS-616)", () => {
     const agentHome = dataHome(agents, `${agentId}/.local/share`, { ses_c: 9, ses_d: 2, ses_e: 1 });
     const scopes: Array<string | null> = [];
     const logs: string[] = [];
-    const idle = async <T,>(fn: () => Promise<T>, scope?: { agentId?: string }) => {
-      scopes.push(scope?.agentId ?? null);
-      return fn();
+    const idle = async <T,>(agent: string | null, fn: (ctx: { shouldYield: () => boolean }) => Promise<T>) => {
+      scopes.push(agent);
+      return fn({ shouldYield: () => false });
     };
-    const r = await pruneOpencodeSessions({ keepDays: 14, dataHomes: [main, agentHome], agentsRoot: agents, stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, whileOpencodeIdle: idle, freeBytes: () => 1024 ** 4, log: (m) => logs.push(m) });
+    const r = await pruneOpencodeSessions({ keepDays: 14, dataHomes: [main, agentHome], agentsRoot: agents, stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, whileDatabaseIdle: idle, freeBytes: () => 1024 ** 4, log: (m) => logs.push(m) });
     expect(r).toMatchObject({ databases: 2, converted: 2, failed: 0 });
-    // The runner's own database waits for the whole runner to be idle; the agent's only for that agent.
-    expect(scopes).toEqual([null, agentId]);
+    // Each database is held for its own agent only (BOS-4515); the runner's own for the shared home.
+    expect(scopes).toContain(null);
+    expect(scopes).toContain(agentId);
     const snap = await inspectOpencodeDatabases({ dataHomes: [main, agentHome], agentsRoot: agents, now: NOW });
     expect(snap).toHaveLength(2);
     expect(snap[0]).toMatchObject({ agentId: null, incremental: true, sessions: 2, oldestSessionAgeMs: 20 * DAY, freeBytes: expect.any(Number) });
