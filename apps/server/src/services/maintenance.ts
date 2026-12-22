@@ -366,6 +366,7 @@ export type MaintenanceDeps = {
    * BOS-1645: merges past their check, being pushed and recorded, per company. A swap waits for them even when the owner
    * chose "update now" (that stops checks, not a push): on 16 Nov a swap cut the gate off between BOS-1635's push and
    * its record, so main had the merge and the ticket said "not merged". The phase ends when the runner answers the push.
+   * BOS-4360: a merge whose check has just passed counts too, for at most PASS_TO_PUSH_MS (merge-status.ts countedLandings).
    */
   landingMerges?: () => Promise<Map<string, number>>;
   /** BOS-1951: the same merges as ticket ids, so the banner can name them. */
@@ -952,7 +953,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       // BOS-4473: one tied to a server update not live yet names the checks its quiet wait counts (holdWaitChecks).
       const waitChecks = await holdWaitChecks(db, h, now(), gateRunning());
       const checksList = waitChecks.list;
-      // BOS-1951: merges being pushed to main hold the swap too (BOS-1645), so the banner names them.
+      // BOS-1951: merges going into main (being pushed, or just passed: countedLandings) hold the swap too, so the banner names them.
       // Not for a wrap-up hold: it swaps nothing. The same count the drain waits on, so text and swap never disagree.
       const mergeIds = h.kind === "wrapup" || h.kind === "building" || !deps.landingMergeIds ? [] : await deps.landingMergeIds().catch(() => [] as string[]);
       const mergesList = mergeIds.length
@@ -1285,7 +1286,8 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       const total = h.ignoreChecks ? first.runsTotal : first.runsTotal + first.checksTotal;
       // BOS-2058 (rule b): the drain's own end passed with work still going: go ahead through the existing stop options,
       // never "lift and wait for luck". Every work run still going is stopped with the per-run Stop, then the swap stops
-      // waiting for runs and checks (force); a merge being pushed is still waited for below, on its own 20-minute end.
+      // waiting for runs and checks (force); a merge going into main is still waited for below, on its own end (a push 20
+      // minutes, a check that has just passed 5).
       if (!h.force && t >= drainGoAheadAt(h) && (total > 0 || [...active.values()].some((n) => n > 0))) {
         const going = await liveWorkRuns(db, h.since, { ...h.startTold, ...wrapAsked(h), ...startTold });
         const checksNow = h.ignoreChecks ? [] : await runnerChecks(db, t);
@@ -1334,7 +1336,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
           const add = (companyId: string, line: string) => byCompany.set(companyId, [...(byCompany.get(companyId) ?? []), line]);
           for (const r of live) add(r.companyId, `- ${r.agent ?? "an agent"} (${r.ticket ?? "no ticket"}): running ${r.runningForMinutes} min${r.gotMessage ? "" : ", has not received the wrap-up message yet (the runner cancels an agent that can't be steered, such as OpenCode, at its next step, within 2 minutes, so it reads it)"}${r.step ? `, inside a tool step for ${r.step.sinceMinutes} min: ${untrusted("tool step", r.step.title)}` : ""}`);
           for (const c of checksNow) add(c.companyId, `- ${c.kind} check${c.ticket ? ` for ${c.ticket}` : ""} (${c.scope}): running ${c.runningForMinutes} min${c.usuallyMinutes === null ? "" : `, usually ${c.usuallyMinutes} min`}`);
-          for (const [companyId, n] of landings) if (n > 0) add(companyId, `- ${n} merge${n === 1 ? "" : "s"} being pushed to main`);
+          for (const [companyId, n] of landings) if (n > 0) add(companyId, `- ${n} merge${n === 1 ? "" : "s"} going into main`);
           if (byCompany.size) {
             h = { ...h, ceoWokenAt: t.toISOString() };
             await save(h);
@@ -1354,7 +1356,8 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         if (swapped[r.slug] && t.getTime() - new Date(swapped[r.slug]!).getTime() < 60_000) continue;
         if (tries[r.slug] && t < new Date(tries[r.slug]!.next)) continue; // a failed swap, waiting for its next try
         if (!h.force && r.companyId && (active.get(r.companyId) ?? 0) > 0) continue;
-        // BOS-1645: a merge being pushed holds the swap even under force; the record is written as soon as the push answers.
+        // BOS-1645: a merge being pushed holds the swap even under force, and so (BOS-4360) does one whose check has just
+        // passed, for at most PASS_TO_PUSH_MS from its pass; the record is written as soon as the push answers.
         if (r.companyId && ((await landing()).get(r.companyId) ?? 0) > 0) continue;
         // A pass that began before the hold may still be launching; wait for it, then look again.
         // BOS-1954: a scheduling pass that never ends must not freeze the drain (a loop never starts a second pass while one

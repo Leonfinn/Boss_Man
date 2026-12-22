@@ -14,9 +14,6 @@ import { CEO_REPLY_REASON, MISSED_REASON, UPDATE_ALERT_REASON } from "../src/ser
 import { FAILED_UPDATE_REASON } from "../src/services/owner-holds.js";
 import { activeWaits, AUTO_WRAPUP_TELL_LEAD_MIN, WAIT_RULES } from "../src/services/update-waits.js";
 import { signedInOwner } from "./helpers/owner-session.js";
-import { justPassedMergeIds } from "../src/services/merge-status.js";
-import { PASS_TO_PUSH_MS } from "../src/services/update-waits.js";
-import type { LandingStatus } from "../src/services/review-common.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -268,9 +265,8 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
     expect(c.fake.runnersBySlug.get("app-co")!.current).toBe(true);
   });
 
-  it("BOS-4360: a setting-change recreate waits while a merge check runs, and after it passes until the push starts, for at most PASS_TO_PUSH_MS", async () => {
-    // 17 Dec 04:49 UTC: the drain waited for BOS-4331's 40-minute merge check, then recreated the runner 3 s after it passed,
-    // before the gate's next read of the job started the push. The landing marker is the gate's (in memory); the job row is real.
+  it("BOS-4360: a setting-change recreate waits while a merge check runs, and its record keeps why it was asked for", async () => {
+    // The wait from the pass to the push is in missed-merges.test.ts, through a real landing.
     const c = (ctx = await setup());
     const a = await c.company("App Co", "app-co");
     await c.db.insert(settings).values({ key: "check_queue_mode", value: "server" }).onConflictDoNothing();
@@ -280,24 +276,11 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
       .insert(checkJobs)
       .values({ companyId: a.id, projectId: proj!.id, ticketId: t!.id, kind: "merge", scope: "full", commit: "c1", tree: "t1", state: "running", startedAt: c.now(), lastOutputAt: c.now() })
       .returning();
-    const landings = new Map<string, LandingStatus>([[t!.id, { state: "running", startedAt: c.now().toISOString(), command: null, startedBy: "Sam" }]]);
-    vi.spyOn(c.review, "landingMergesByCompany").mockImplementation(async () => {
-      const ids = await justPassedMergeIds({ db: c.db, landings, landingStale: async () => false }, c.now().getTime());
-      return new Map(ids.length ? [[a.id, ids.length]] : []);
-    });
     await c.maintenance.start({ kind: "settings", why: "a test said so" });
     await c.maintenance.step();
     const recreated = () => c.fake.calls.filter((x) => x.endsWith("/recreate")).length;
     expect(recreated()).toBe(0);
-    // The check passes. The gate has not started the push yet: the swap still waits.
     await c.db.update(checkJobs).set({ state: "passed", endedAt: c.now() }).where(eq(checkJobs.id, job!.id));
-    await c.maintenance.step();
-    expect(recreated()).toBe(0);
-    c.advance(PASS_TO_PUSH_MS - MIN);
-    await c.maintenance.step();
-    expect(recreated()).toBe(0);
-    // No push came within the limit (a member waiting for its turn, or for GitHub CI): the swap goes ahead.
-    c.advance(2 * MIN);
     await c.maintenance.step();
     expect(recreated()).toBe(1);
     // The update's record says why the setting change was asked for.
