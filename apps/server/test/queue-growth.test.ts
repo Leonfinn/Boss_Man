@@ -9,6 +9,7 @@ import { checkQueue } from "../src/services/check-queue.js";
 import { resetTrains, trainFor } from "../src/services/merge-train.js";
 import {
   OLDEST_WAIT_MIN,
+  effectiveWaitStart,
   lengthGrowing,
   queueGrowing,
   queueGrowthOverReason,
@@ -386,12 +387,13 @@ describe("background-lane deferral in queueNow and queueGrowing (BOS-4116)", () 
     const at = new Date("2026-12-10T19:38:00Z");
     expect(lastRec!.readings.map((r) => r.len)).toEqual([1, 1, 1, 2, 2, 2]);
     expect(lengthGrowing(lastRec!.readings)).toBe(false);
-    // Background check still counts in len, but its wait starts at 19:33Z (60m QUICK_STARVE_MS), so oldestMin is 5, not 65.
+    // Background check still counts in len, but its deferral is the 120m lane age (BOS-4463), so only the ordinary check's wait
+    // counts: queued at 19:36Z, oldestMin is 2 at 19:38Z.
     expect(lastRec!.len).toBe(2);
-    expect(lastRec!.oldestMin).toBe(5);
+    expect(lastRec!.oldestMin).toBe(2);
 
     const g = await queueGrowing(s.db, s.companyId, at);
-    expect(g).toEqual({ growing: false, len: 2, oldestMin: 5, before: 1 });
+    expect(g).toEqual({ growing: false, len: 2, oldestMin: 2, before: 1 });
   });
 
   it("does not let a still-yielding or recently-starved background-lane pre_review check trigger queueGrowing even during genuine growth", async () => {
@@ -400,7 +402,7 @@ describe("background-lane deferral in queueNow and queueGrowing (BOS-4116)", () 
     const bgTicket = await s.addTicket(s.projectId, s.companyId, { assigneeAgentId: bgDev });
 
     let t = new Date("2026-12-10T19:30:00Z");
-    // Background pre_review queued 70 min ago -> 10 min past QUICK_STARVE_MS (60m), not > 60m post-deferral.
+    // Background pre_review queued 70 min ago -> still inside the 120m lane-age deferral (BOS-4463), so excluded from oldest.
     await s.addJob(bgTicket, new Date(t.getTime() - 70 * MIN), { kind: "pre_review", scope: "quick", priority: 2 });
 
     // Genuine sustained growth: [1, 1, 1, 2, 3, 4].
@@ -414,7 +416,7 @@ describe("background-lane deferral in queueNow and queueGrowing (BOS-4116)", () 
 
     const g = await queueGrowing(s.db, s.companyId, t);
     expect(g.len).toBe(4);
-    expect(g.oldestMin).toBe(16); // 76 total - 60 deferral
+    expect(g.oldestMin).toBe(3); // earliest ordinary check queued at 19:33Z; background check still deferring (120m lane age)
     expect(g.growing).toBe(false);
   });
 
@@ -424,9 +426,9 @@ describe("background-lane deferral in queueNow and queueGrowing (BOS-4116)", () 
     const bgTicket = await s.addTicket(s.projectId, s.companyId, { assigneeAgentId: bgDev });
 
     let t = new Date("2026-12-10T20:00:00Z");
-    // Default laneAge = 120m -> pre_review deferral = 60m (QUICK_STARVE_MS).
-    // Queued 125 min ago -> 65 min past deferral -> triggers!
-    await s.addJob(bgTicket, new Date(t.getTime() - 125 * MIN), { kind: "pre_review", scope: "quick", priority: 2 });
+    // Default laneAge = 120m -> pre_review deferral = 120m (BOS-4463).
+    // Queued 185 min ago -> 65 min past deferral at 20:00, 71 min past it by the last reading -> triggers!
+    await s.addJob(bgTicket, new Date(t.getTime() - 185 * MIN), { kind: "pre_review", scope: "quick", priority: 2 });
 
     for (const add of [0, 0, 0, 1, 1, 1]) {
       for (let i = 0; i < add; i++) {
@@ -438,7 +440,7 @@ describe("background-lane deferral in queueNow and queueGrowing (BOS-4116)", () 
 
     const gDefault = await queueGrowing(s.db, s.companyId, t);
     expect(gDefault.len).toBe(4);
-    expect(gDefault.oldestMin).toBe(71); // 131 total - 60 deferral
+    expect(gDefault.oldestMin).toBe(71); // 191 total - 120 deferral
     expect(gDefault.growing).toBe(true);
 
     // Custom shorter laneAge = 30m -> pre_review stops yielding at 30m, so 95m total wait = 65m post-deferral -> triggers.
@@ -515,6 +517,31 @@ describe("background-lane deferral in queueNow and queueGrowing (BOS-4116)", () 
     const fixMainAt = new Date(now.getTime() - 72 * MIN);
     await s.addJob(bgTicket, fixMainAt, { kind: "merge", priority: 2, fixesMain: true });
     expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 1, oldestQueuedAt: fixMainAt });
+  });
+
+  // BOS-4463: when a starved tier-1 and a starved tier-2 pre_review check are both queued, check-queue ranks the ordinary
+  // one ahead (lift ties at 2, then tier) until the tier-2 check reaches background_lane_age_minutes.
+  it("keeps a starved tier-2 pre_review check deferring behind a starved tier-1 one until the lane age", async () => {
+    const s = await setup({ train: false });
+    const bgDev = await s.addAgent("Background Developer");
+    const ordDev = await s.addAgent("Developer");
+    const bgTicket = await s.addTicket(s.projectId, s.companyId, { assigneeAgentId: bgDev });
+    const ordTicket = await s.addTicket(s.projectId, s.companyId, { assigneeAgentId: ordDev });
+    const now = new Date("2026-12-10T21:00:00Z");
+    const bgAt = new Date(now.getTime() - 110 * MIN);
+    const ordAt = new Date(now.getTime() - 70 * MIN);
+    await s.addJob(bgTicket, bgAt, { kind: "pre_review", scope: "quick", priority: 2 });
+    await s.addJob(ordTicket, ordAt, { kind: "pre_review", scope: "quick", priority: 1 });
+
+    expect(effectiveWaitStart({ kind: "pre_review", enqueuedAt: bgAt, priority: 2, fixesMain: false, frontAt: null }, 120 * MIN)?.toISOString()).toBe(
+      new Date(bgAt.getTime() + 120 * MIN).toISOString(),
+    );
+    // Default 120m lane age: the 110m background check is still deferring, so the 70m ordinary check pins the wait.
+    expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 2, oldestQueuedAt: ordAt });
+
+    // Lane age 30m: the background check aged 80m ago (after its 30m deferral), so it is no longer yielding and is oldest.
+    await s.db.insert(settings).values({ key: BACKGROUND_LANE_AGE_KEY, value: 30 }).onConflictDoUpdate({ target: settings.key, set: { value: 30 } });
+    expect(await queueNow(s.db, s.companyId, now)).toEqual({ len: 2, oldestQueuedAt: new Date(bgAt.getTime() + 30 * MIN) });
   });
 });
 
