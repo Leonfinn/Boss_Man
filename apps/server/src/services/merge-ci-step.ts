@@ -27,6 +27,7 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import type { MergeAttempt } from "./merge-attempt.js";
 import { ciFailureKey } from "./check-failure-key.js";
+import { matchKnownFailure, seenBeforeLine } from "./known-failures.js";
 
 export type Early = { status: "early"; result: LandOnceResult };
 
@@ -708,23 +709,22 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         // infra engineer; this ticket is held on it instead of going back. The first failed job names it; a main-CI failure with
         // the same workflow, job and step joins the fault (main-ci.ts).
         const firstFailed = listed[0];
-        if (firstFailed) {
-          const shared = await holdForSharedFailure(
-            ticketId,
-            {
-              ...ciFailureKey({
-                workflow: firstFailed.run.workflow,
-                job: firstFailed.run.name,
-                step: firstFailed.run.step,
-                test: firstFailed.lines.find((l) => !/^failed at step/i.test(l)) ?? null,
-                paths: "paths" in firstFailed ? (firstFailed.paths as string[] | null) : null,
-                lines: [...firstFailed.lines, ...(logs.get(firstFailed.run.id) ?? [])],
-              }),
-              source: "github_ci",
-            },
-          );
+        const ciKey = firstFailed
+          ? ciFailureKey({
+              workflow: firstFailed.run.workflow,
+              job: firstFailed.run.name,
+              step: firstFailed.run.step,
+              test: firstFailed.lines.find((l) => !/^failed at step/i.test(l)) ?? null,
+              paths: "paths" in firstFailed ? (firstFailed.paths as string[] | null) : null,
+              lines: [...firstFailed.lines, ...(logs.get(firstFailed.run.id) ?? [])],
+            })
+          : null;
+        if (ciKey) {
+          const shared = await holdForSharedFailure(ticketId, { ...ciKey, source: "github_ci" });
           if (shared) throw shared;
         }
+        // BOS-3671: a failure whose cause was found before says so in one line; with no record the message is as before.
+        const known = await matchKnownFailure(db, t.companyId, ciKey?.key);
         await db.insert(checkResults).values({ companyId: t.companyId, ticketId, sha: prep.commit, kind: "ci", passed: false, detail: (jobs.join(", ") || "workflow failed").slice(0, 500) });
         await keepBounce(ciBounceRecord({ commit: prep.commit, target: defaultBranch, body }));
         const loop = await deps.loops.failure({ companyId: t.companyId, ticketId, agentId: t.assigneeAgentId, text: body, what: "GitHub CI" });
@@ -735,7 +735,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
             ? `\n\nBoss Man didn't ask GitHub for a retry: ${o.why}.${o.gateOutput ? `\n\nBoss Man's re-run on the merge commit, last output:\n${o.gateOutput}` : ""}`
             : "";
         const delivered = await sendBack(
-          `The review was approved, but GitHub CI failed on the merge of your branch with ${defaultBranch} (commit ${prep.commit.slice(0, 12)}), so it can't be merged yet. Failed:\n${body}${tried}\n\nFix it on your branch (merge origin/${defaultBranch} in if the failure comes from the two together), run the checks${verifyCommand ? ` (\`${verifyCommand}\`)` : ""}, commit, then move the ticket back to review.${loop.circular ? DIFFERENT_APPROACH(loop.count) : ""}`,
+          `The review was approved, but GitHub CI failed on the merge of your branch with ${defaultBranch} (commit ${prep.commit.slice(0, 12)}), so it can't be merged yet. Failed:\n${body}${tried}${known ? `\n\n${seenBeforeLine(known)}` : ""}\n\nFix it on your branch (merge origin/${defaultBranch} in if the failure comes from the two together), run the checks${verifyCommand ? ` (\`${verifyCommand}\`)` : ""}, commit, then move the ticket back to review.${loop.circular ? DIFFERENT_APPROACH(loop.count) : ""}`,
           "ci failed",
           `GitHub CI failed on commit ${prep.commit.slice(0, 12)} (${jobs.join(", ") || "workflow failed before any job ran"})`,
           `GitHub CI failed on commit ${prep.commit.slice(0, 12)} (${jobs.join(", ") || "workflow failed before any job ran"})`,
