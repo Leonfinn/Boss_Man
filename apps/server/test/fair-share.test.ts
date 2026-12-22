@@ -9,6 +9,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, runs, settings, wakes } from "../src/db/schema.js";
 import { fairOrder, HELD_ALL_COMPANIES, HELD_COMPANY } from "../src/services/fair-share.js";
+import { serverWaitOf } from "../src/services/update-waits.js";
 
 const MIN = 60_000;
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -90,9 +91,10 @@ describe("a server update waiting for a quiet machine caps runs (BOS-420)", () =
     expect((await dashboard()).health.runLimit).toEqual({ saved: 16, inForce: 16, ...none });
 
     // Hold on: 3 in force, the saved 16 kept, with the reason, since when and the latest end, from the same function everywhere.
-    const approvedAt = new Date();
-    await c.db.insert(settings).values({ key: "deploy_wait", value: { phase: "waiting", approvedAt: approvedAt.toISOString() } });
-    const held = { because: "a server update is waiting for a quiet machine", since: approvedAt.toISOString(), until: new Date(approvedAt.getTime() + 3 * 60 * MIN).toISOString() };
+    // BOS-4330: the latest end is the wait's own (serverWaitOf, what updateWaits shows), not the soft hold's 3-hour backstop.
+    const deployWait = { phase: "waiting", approvedAt: new Date().toISOString() };
+    await c.db.insert(settings).values({ key: "deploy_wait", value: deployWait });
+    const held = { because: "a server update is waiting for a quiet machine", since: deployWait.approvedAt, until: serverWaitOf(deployWait)!.endsAt };
     expect((await c.serverStatus.status(c.A)).runLimits).toEqual({
       allCompanies: { limit: 3, running: 0, saved: 16, ...held },
       company: { limit: 12, running: 0 },
