@@ -1,7 +1,8 @@
 // Anonymised live merge-line and check-jobs window (2026-12-21T17:30:00Z to 2026-12-21T19:55:00Z, BOS-4520 / BOS-3955 replay).
 // Exported with merge_line_records (what: "merge_line" and what: "check_jobs"): 98 merge-line rows and 21 check jobs queued in
 // the window. Captures the 21 Dec incident: the head's merge check failed at 18:02:31 on a test nothing main gained touched,
-// was re-run on the newer main (queued 18:41:27, failed 18:44:30), and only then were the stacked checks restarted (18:44:31-38).
+// while the member ahead of it was still being checked until 18:41:23. The head waited for that member to pass, then was
+// re-run on the newer main (queued 18:41:27, failed 18:44:30), and only then were the stacked checks restarted (18:44:31-38).
 // Ticket ids are replaced by letters in order of first appearance; no names, titles, commits, trees, files, notes or host
 // details are kept. Only generic event fields are kept (hold, passed, and the generic attempt_failed reason).
 
@@ -161,8 +162,16 @@ export const DEC21_INCIDENT = (() => {
   const left = DEC21_LINE.find((r) => r.who === head && r.event === "left")!;
   const rerun = DEC21_LINE.find((r) => r.who === head && r.event === "rerun")!;
   const restacked = stacked.map((who) => DEC21_LINE.find((r) => r.who === who && r.event === "restacked" && r.at > left.at)!);
+  // The members ahead of the head that were still being checked when it failed: their check started before that failure and
+  // only ended (passed) after it.
+  const ahead = [...new Set(DEC21_LINE.filter((r) => r.who !== head && r.event === "check_started" && r.at < firstFailure.at).filter((r) => {
+    const end = DEC21_LINE.find((x) => x.who === r.who && x.event === "check_ended" && x.at > r.at);
+    return !!end && end.at > firstFailure.at && end.passed === true;
+  }).map((r) => r.who))];
   return {
     head,
+    ahead,
+    aheadPassedAt: ahead.map((who) => DEC21_LINE.find((r) => r.who === who && r.event === "check_ended" && r.passed === true && r.at > firstFailure.at)!.at),
     stacked,
     firstFailureAt: firstFailure.at,
     headRerunQueuedAt: DEC21_LINE.find((r) => r.who === head && r.event === "check_queued" && r.at > firstFailure.at)!.at,

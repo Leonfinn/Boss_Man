@@ -19,6 +19,9 @@ describe("21 Dec fixture: the 18:02 incident and its old timings", () => {
     expect(DEC21_LINE.length).toBe(98);
     expect(DEC21_CHECK_JOBS.length).toBe(21);
     expect(DEC21_INCIDENT.stacked).toHaveLength(3);
+    expect(DEC21_INCIDENT.ahead).toHaveLength(1);
+    expect(DEC21_INCIDENT.ahead[0]).not.toBe(DEC21_INCIDENT.head);
+    expect(DEC21_INCIDENT.aheadPassedAt).toEqual(["2026-12-21T18:41:23.146Z"]);
     expect(DEC21_INCIDENT.slots).toBe(5);
     expect(DEC21_INCIDENT.firstFailureAt).toBe("2026-12-21T18:02:31.727Z");
     expect(DEC21_INCIDENT.headRerunQueuedAt).toBe("2026-12-21T18:41:27.572Z");

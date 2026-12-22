@@ -660,12 +660,13 @@ describe("merge train landings (BOS-1366)", () => {
 });
 
 // BOS-4520 (21 Dec 18:02, fixture test/fixtures/merge-line-21-dec.ts): the ticket at the head of the merge queue failed its
-// merge check on a site test that nothing main gained since the check started touched. It was re-run on the newer main
-// (queued 18:41, failed 18:44) and only then were the checks stacked on it restarted (18:44:31-38). A failing test that main's
-// new commits don't touch cannot be fixed by a re-run on the newer main: once the failure stands (every member ahead has
-// passed, or this member is the head) send it back at the first failure without its one flaky re-run, and the stack behind
-// restarts at once. A failure a member ahead could have caused keeps today's wait/restack (DR-059 attribution); a test main
-// touched, an unknown main-log answer and main's own red (BOS-3983) keep today's handling too.
+// merge check on a site test that nothing main gained since the check started touched, while the member ahead of it was still
+// being checked (until 18:41:23). It waited for that member to pass, then was re-run on the newer main (queued 18:41:27,
+// failed 18:44:30) and only then were the checks stacked on it restarted (18:44:31-38). A failing test that main's new
+// commits don't touch cannot be fixed by a re-run on the newer main: once the failure stands (every member ahead has passed,
+// or this member is the head) send it back at the first failure without its one flaky re-run, and the stack behind restarts
+// at once. A failure a member ahead could have caused keeps today's wait/restack (DR-059 attribution); a test main touched,
+// an unknown main-log answer and main's own red (BOS-3983) keep today's handling too.
 describe("merge train: a failed test main's new commits don't touch is sent back at once (BOS-4520)", () => {
   const SITE_TEST = "apps/site/test/site.test.ts";
   const SITE_LOG = [
@@ -678,14 +679,16 @@ describe("merge train: a failed test main's new commits don't touch is sent back
   const oldMain = () => ({ sha: "1".repeat(40), at: new Date(Date.now() - 3_600_000).toISOString(), files: [] });
 
   for (const slots of [1, 3, 5]) {
-    it(`replay of the 21 Dec 18:02 fixture row at ${slots} slot${slots > 1 ? "s" : ""}: the failed head is sent back at once and the checks stacked behind it restart without waiting for a re-run`, async () => {
+    it(`replay of the 21 Dec 18:02 fixture row at ${slots} slot${slots > 1 ? "s" : ""}: the failed head waits for the member ahead, is then sent back at once with no re-run, and the checks stacked behind it restart`, async () => {
       const c = await setup({ slots, features });
       c.mainLog.commits.push(oldMain());
-      const who = [DEC21_INCIDENT.head, ...DEC21_INCIDENT.stacked];
+      expect(DEC21_INCIDENT.ahead).toHaveLength(1);
+      const aheadName = DEC21_INCIDENT.ahead[0]!;
+      const who = [...DEC21_INCIDENT.ahead, DEC21_INCIDENT.head, ...DEC21_INCIDENT.stacked];
       expect(DEC21_INCIDENT.stacked).toHaveLength(3);
       const ids: string[] = [];
       for (const w of who) ids.push(await c.ticket(w));
-      const [head, ...stacked] = ids;
+      const [aheadId, head, ...stacked] = ids;
       // Approve in the recorded order, waiting for each to join the queue (prepared with a seat, or waiting for one) before the next.
       for (const [i, id] of ids.entries()) {
         await c.approve(id);
@@ -694,17 +697,35 @@ describe("merge train: a failed test main's new commits don't touch is sent back
       }
       const seated = who.slice(0, Math.min(slots, who.length));
       expect(await c.waitFor(async () => (await c.db.select().from(checkJobs).where(eq(checkJobs.kind, "merge"))).length === seated.length)).toBe(true);
-      // The head fails on the site test. The checks stacked behind it on its tree are still checking, so they have not failed yet.
+      let releaseAhead = false;
+      let headLeft = false;
+      // The member ahead stays checking until released. The head fails on the site test. The checks stacked behind the head on
+      // its tree stay checking until it has left, then pass on their fresh checks.
       const stop = c.runJobs(
-        (has, ticket) => (ticket === DEC21_INCIDENT.head ? true : has.includes(DEC21_INCIDENT.head) ? null : false),
+        (_has, ticket) => {
+          if (ticket === aheadName) return releaseAhead ? false : null;
+          if (ticket === DEC21_INCIDENT.head) return true;
+          return headLeft ? false : null;
+        },
         { log: (_has, ticket) => (ticket === DEC21_INCIDENT.head ? SITE_LOG : "1 test failed") },
       );
+      // While the member ahead is still checking, the head is held: its failure may be theirs, so it is not sent back yet.
+      if (seated.includes(DEC21_INCIDENT.head)) {
+        expect(await c.waitFor(async () => (await c.db.select({ state: checkJobs.state }).from(checkJobs).where(and(eq(checkJobs.ticketId, head!), eq(checkJobs.kind, "merge"))))[0]?.state === "failed")).toBe(true);
+      }
+      await new Promise((r) => setTimeout(r, 200));
+      expect(await c.events(head!, "attempt_failed")).toEqual([]);
+      expect(await c.events(head!, "rerun")).toEqual([]);
+      expect((await c.db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, head!)))[0]!.state).toBe("review");
+      // The member ahead passes: nothing is left ahead of the head, so it is sent back at once without its automatic re-run.
+      releaseAhead = true;
+      expect(await c.outcome(aheadId!)).toBe("merged");
       expect(await c.outcome(head!)).toBe("verify_failed");
-      // No automatic re-run: the head is sent back on its first failure.
       expect(c.runs.get(DEC21_INCIDENT.head)).toBe(1);
       expect(await c.events(head!, "rerun")).toEqual([]);
       expect((await c.db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, head!)))[0]!.state).toBe("in_progress");
       // The checks stacked behind it restart without it straight away: seated ones restack and requeue, waiting ones take a fresh seat.
+      headLeft = true;
       for (const id of stacked) {
         const ticket = c.names.get(id)!;
         const wasSeated = seated.includes(ticket);

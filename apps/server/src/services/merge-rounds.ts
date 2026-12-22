@@ -107,7 +107,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   phases.set(ticketId, "merging");
   type Stuck = { status: "job_stuck"; command: string; reason: string; output: string };
   type Prepared = Extract<MergeResult, { status: "prepared" }>;
-  type CheckFailed = Extract<MergeResult, { status: "check_failed" }> & { startedAt?: Date | null };
+  type CheckFailed = Extract<MergeResult, { status: "check_failed" }> & { checkSince?: Date | null };
   // "stopped": GitHub CI failed while the round's job ran (BOS-1070); CI's verdict is the attempt's answer.
   // "refreshed" (BOS-1820): with CI gating, the queued job took a new merge (`prep`) the old one's pass couldn't be carried onto.
   type RoundEnd = { status: "passed" } | { status: "stopped" } | { status: "branch_moved"; head: string; pinned: string } | { status: "restack"; why: RestackWhy } | Stuck | { status: "job_superseded" } | { status: "left_review" } | { status: "handed_over" } | CheckFailed | { status: "refreshed"; prep: Prepared };
@@ -498,7 +498,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         }
         if (cur.state === "failed") {
           const chars = await queue.logChars(cur.id).catch(() => null);
-          return { status: "check_failed", command, result: { ok: false, exitCode: cur.exitCode, timedOut: /timed out/i.test(cur.reason ?? ""), output: cur.logTail ?? "", ms: cur.startedAt && cur.endedAt ? cur.endedAt.getTime() - cur.startedAt.getTime() : 0, ...(chars ? { keptLog: { jobId: cur.id, chars, ticketId } } : {}) }, startedAt: cur.startedAt ?? cur.queuedAt };
+          return { status: "check_failed", command, result: { ok: false, exitCode: cur.exitCode, timedOut: /timed out/i.test(cur.reason ?? ""), output: cur.logTail ?? "", ms: cur.startedAt && cur.endedAt ? cur.endedAt.getTime() - cur.startedAt.getTime() : 0, ...(chars ? { keptLog: { jobId: cur.id, chars, ticketId } } : {}) }, checkSince: cur.queuedAt ?? cur.startedAt };
         }
         // BOS-4388: read after each passed check, so the project's full check is queued next when its setting changed meanwhile.
         await addFullCheckIfSwitched();
@@ -1202,7 +1202,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
               continue;
             }
             // The failure stands: every member ahead has passed (or this member is the head), so the failure is its own.
-            // BOS-4520: when no commit main gained since this check started touched a failing test, a re-run on the newer main
+            // BOS-4520: when no commit main gained since this check was queued (its tree was built no later than then) touched
+            // a failing test, a re-run on the newer main
             // cannot fix it. Send it back at once without the one automatic flaky re-run (DR-059 answer 3b, amended on purpose
             // for an untouched test), so the tickets stacked behind restack and check again straight away. A touched test, a
             // stale member, an unknown reading (no "main-log", a failed read, more than 20 new main commits, no failed test file
@@ -1218,8 +1219,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
               const tests = failingTestFiles(whole ?? r.result.output, kept?.jobId);
               let mainFiles: string[] | null = null;
               if (tests.length) {
-                const startedAt = r.startedAt ?? null;
-                mainFiles = startedAt ? await mainGainedFilesSince(deps.runners, runner.id, t.projectId, defaultBranch, startedAt) : null;
+                const since = r.checkSince ?? null;
+                mainFiles = since ? await mainGainedFilesSince(deps.runners, runner.id, t.projectId, defaultBranch, since) : null;
               }
               // BOS-4336: the reads above awaited (the log read and a main-log call, up to 15 s behind the runner's repo lock):
               // a cancel, hand-over, newer attempt or fix-first move meanwhile decides this attempt, before any send-back.
