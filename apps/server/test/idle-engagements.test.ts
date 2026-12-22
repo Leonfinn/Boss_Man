@@ -196,6 +196,12 @@ describe("idle engagements (BOS-4301)", () => {
     const wakes: Wake[] = [];
     await sweepsAt(c.db, t, wakes).run(async () => ({ raised: 0 }));
     expect(wakes.filter((w) => w.reason === "idle engagements")).toHaveLength(0);
+    // Once the agreed date has passed and it is still idle, the next daily pass lists it again.
+    await clearDailyGate(c.db);
+    const after = new Date(t.getTime() + 9 * DAY);
+    const laterWakes: Wake[] = [];
+    await sweepsAt(c.db, after, laterWakes).run(async () => ({ raised: 0 }));
+    expect(laterWakes.filter((w) => w.reason === "idle engagements")).toHaveLength(2);
   });
 
   it("runs at most once a day", async () => {
