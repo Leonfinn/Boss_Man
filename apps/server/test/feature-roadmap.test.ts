@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+import { featureProgressText } from "@boss-man/shared";
+import { reviewHolds, reviewRequests, runs, tickets } from "../src/db/schema.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 
 let t: TestApp | undefined;
@@ -15,7 +18,7 @@ async function setup() {
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Customer app" })).json();
   const feature = async (body: Record<string, unknown>) => (await req("POST", `/api/companies/${company.id}/features`, { title: "A feature", ...body })).json();
   const ticket = async (body: Record<string, unknown>) => (await req("POST", `/api/projects/${project.id}/tickets`, { title: "A ticket", ...body })).json();
-  return { req, company, project, feature, ticket };
+  return { req, company, project, feature, ticket, db: t!.db };
 }
 
 describe("feature roadmap", () => {
@@ -111,5 +114,48 @@ describe("feature roadmap", () => {
     expect(shape.statusCode).toBe(400);
     expect(shape.json().message).toContain("Use YYYY-MM-DD");
     expect(shape.json().message).not.toContain("doesn't exist");
+  });
+
+  it("BOS-4379: counts tickets by stage and names what holds approved work, on the feature card and its milestone list", async () => {
+    const c = await setup();
+    const objective = (await c.req("POST", `/api/companies/${c.company.id}/objectives`, { title: "Coherence", priority: 1 })).json();
+    const milestone = (await c.req("POST", `/api/objectives/${objective.id}/milestones`, { title: "Week 1", targetDate: "2026-12-31" })).json();
+    const feature = await c.feature({ title: "Efficiency", status: "in_progress", milestoneId: milestone.id });
+    const held = await c.ticket({ title: "Approved and held", featureId: feature.id, milestoneId: milestone.id });
+    const building = await c.ticket({ title: "Being built", featureId: feature.id });
+    const fix = await c.ticket({ title: "Fix the merge check" });
+    await c.db.update(tickets).set({ fixesMergeCheck: true, systemState: "in_progress" }).where(eq(tickets.id, fix.id));
+    await c.db.update(tickets).set({ systemState: "review", branch: "bossman/held" }).where(eq(tickets.id, held.id));
+    await c.db.insert(reviewRequests).values({ ticketId: held.id, kind: "code", round: 1, seq: 0, status: "approved" });
+    await c.db.insert(reviewHolds).values({ ticketId: held.id, reason: "held behind the merge-check fixes", status: "open" });
+    await c.db.update(tickets).set({ systemState: "in_progress", branch: "bossman/building" }).where(eq(tickets.id, building.id));
+
+    const board = (await c.req("GET", "/api/roadmap/features")).json();
+    const got = board.find((x: { id: string }) => x.id === c.company.id).features.find((f: { id: string }) => f.id === feature.id);
+    expect(got.progress).toMatchObject({ total: 2, done: 0, approved: 1, building: 1, held: "held behind the merge-check fixes" });
+    expect(featureProgressText(got.progress)).toBe("1 approved, waiting to merge · held behind the merge-check fixes · 1 being built · 0 of 2 done");
+    expect(got.milestones[0].progress).toMatchObject({ total: 2, done: 0, approved: 1, building: 1, held: "held behind the merge-check fixes" });
+    expect(featureProgressText(got.milestones[0].progress)).toBe("1 approved, waiting to merge · held behind the merge-check fixes · 1 being built · 0 of 2 done");
+  });
+
+  it("BOS-4379: says Not started only when no ticket has a branch or a run", async () => {
+    const c = await setup();
+    const feature = await c.feature({ title: "Not begun", status: "planned" });
+    const a = await c.ticket({ title: "Backlog one", featureId: feature.id });
+    const b = await c.ticket({ title: "Backlog two", featureId: feature.id });
+    const read = async () => {
+      const board = (await c.req("GET", "/api/roadmap/features")).json();
+      return board.find((x: { id: string }) => x.id === c.company.id).features.find((f: { id: string }) => f.id === feature.id);
+    };
+    let got = await read();
+    expect(got.progress).toMatchObject({ total: 2, done: 0, notStarted: 2, building: 0 });
+    expect(featureProgressText(got.progress)).toBe("Not started");
+
+    // A branch on one ticket and a run on the other mean the work has started.
+    await c.db.update(tickets).set({ branch: "bossman/one" }).where(eq(tickets.id, a.id));
+    await c.db.insert(runs).values({ companyId: c.company.id, ticketId: b.id });
+    got = await read();
+    expect(got.progress).toMatchObject({ total: 2, done: 0, building: 2, notStarted: 0 });
+    expect(featureProgressText(got.progress)).toBe("2 being built · 0 of 2 done");
   });
 });

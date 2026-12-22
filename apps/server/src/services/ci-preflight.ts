@@ -8,9 +8,32 @@ import type { Db } from "../db/client.js";
 import { checkJobs, checkResults, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { serverIsGoLive } from "./go-live-wait.js";
-import { CI_TIMING, CiPublishError, needsEarlyGithubRun, publishAndWait, timedOutJobs, touchesGithubOnlyJobs, touchesWorkflows, type CiOutcome, type CiTarget, type CiTiming } from "./ci-publish.js";
+import { CI_TIMING, CiPublishError, needsEarlyGithubRun, publishAndWait, timedOutJobs, touchesGithubOnlyJobs, touchesWorkflows, type CiOutcome, type CiPauseGate, type CiTarget, type CiTiming } from "./ci-publish.js";
 import { SAFE_TEST_PATH, repoRelative } from "./ci-flake.js";
-import type { CiRun, gitHostService } from "./git-hosts.js";
+import type { CiRun, GitHostConfig, gitHostService } from "./git-hosts.js";
+
+/**
+ * BOS-4255: the target of the pre-review GitHub run. Its Actions writes (re-running a cancelled or timed-out run) use the second
+ * account's token (GIT_CI_TOKEN) alone, obey the same pause as the merge's (BOS-4238), and never use GIT_TOKEN, the owner's own
+ * token: with no second token, a paused one or a refusal the re-run is skipped and the ticket says so (`ownerTokenNeverWrites`).
+ * Built here, in one place, so a new caller can't forget the second token. `pause` is ciPauseGate(db, companyId) (passed in, as
+ * ci-token-pause.ts reaches this file through review-holds.ts). GIT_TOKEN still reads runs and logs.
+ */
+export const preflightTarget = (cfg: GitHostConfig, tokens: { token: string; ciToken?: string }, pause: CiPauseGate): CiTarget => ({
+  cfg,
+  token: tokens.token,
+  ...(tokens.ciToken ? { actionsToken: tokens.ciToken } : {}),
+  pause,
+  ownerTokenNeverWrites: true,
+});
+
+/** BOS-4255: what the ticket reads when GitHub CI before review is skipped for a pause. Nothing failed and nothing is asked of the author. */
+const skippedText = (said: string) =>
+  `GitHub CI before review is skipped: GitHub CI is paused because GitHub refused the second account's token (${said}). No test failed, and the owner's own token is not used in its place. The merge waits for GitHub CI after the reviews; nothing to do.`;
+
+/** BOS-4255: GitHub CI is paused (GitHub refused the second account's token), so no pre-review run starts; null when it is not. */
+const pausedNow = async (ctx: { target: CiTarget }) =>
+  ctx.target.actionsToken && ctx.target.actionsToken !== ctx.target.token ? ((await ctx.target.pause?.active().catch(() => null)) ?? null) : null;
 
 export const PREFLIGHT_KIND = "ci_preflight";
 export const PREFLIGHT_NA_KIND = "ci_preflight_na";
@@ -119,8 +142,8 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       case "not_found":
         return { passed: false, text: `GitHub could not find the pushed branch to read its CI runs (${o.message}). Ask again with request_check; if it keeps happening, tell the CEO.` };
       case "paused":
-        // The pre-review target has no second account (its re-runs use GIT_TOKEN alone), so this isn't reached from run(); kept so the switch stays complete (BOS-4238).
-        return { passed: false, text: `GitHub CI is paused: GitHub refused the second account's token (${o.said}). That is the account, not your code. Ask again with request_check later; if it keeps happening, tell the CEO.` };
+        // BOS-4255: run() answers a paused run with a "skipped" mark, not a result; kept so the switch stays complete (BOS-4238).
+        return { passed: false, text: skippedText(o.said) };
       case "refused":
         return { passed: false, text: `Boss Man can't read GitHub's CI runs for this project (${o.message}). That is the git token's access, not your code: tell the CEO, or mark the job not applicable with a reason if it truly doesn't apply.` };
       case "error":
@@ -129,9 +152,9 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         // Not reached from run() (BOS-3873 ends a superseded run there without a result); kept so the switch stays complete.
         return { passed: false, text: `${SUPERSEDED_DETAIL} on the same branch (${short(o.newerSha)}), so no test failed. Ask again with request_check.` };
       case "cancelled":
-        return { passed: false, text: `GitHub cancelled the CI run${o.runs.length ? ` (${o.runs.join(", ")})` : ""}${o.rerunTried ? " again after one re-run" : ""}, so no test failed. Ask again with request_check; if it keeps happening, tell the CEO.` };
+        return { passed: false, text: `GitHub cancelled the CI run${o.runs.length ? ` (${o.runs.join(", ")})` : ""}${o.rerunTried ? " again after one re-run" : ""}${o.skippedWhy ? `, and ${o.skippedWhy}` : ""}, so no test failed. Ask again with request_check; if it keeps happening, tell the CEO.` };
       case "timed_out":
-        return { passed: false, text: `GitHub CI ran out of time: ${timedOutJobs(o.jobs)} was reached on GitHub's machine${o.rerunTried ? ", on the first run and again on its one re-run" : ", and Boss Man's token couldn't re-run it"}. No test failed. Ask again with request_check; if it keeps happening, tell the CEO (the job's timeout-minutes in the GitHub workflow file may be too short).` };
+        return { passed: false, text: `GitHub CI ran out of time: ${timedOutJobs(o.jobs)} was reached on GitHub's machine${o.rerunTried ? ", on the first run and again on its one re-run" : o.skippedWhy ? `, and ${o.skippedWhy}` : ", and Boss Man's token couldn't re-run it"}. No test failed. Ask again with request_check; if it keeps happening, tell the CEO (the job's timeout-minutes in the GitHub workflow file may be too short).` };
       case "failed": {
         const found = await deps.hosts.failures(ctx.target.cfg, ctx.target.token, o.status.failed).catch(() => []);
         const listed = found.length ? found : o.status.failed.map((run) => ({ run, lines: [] as string[] }));
@@ -171,6 +194,9 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
   async function run(t: { id: string; companyId: string; projectId: string }, agentId: string, head: string, ctx: PreflightContext, needsMain = false): Promise<"superseded" | void> {
     let passed = false;
     let text: string;
+    // BOS-4255: the second account's token was refused as suspended while the run went (or the pause was already on): the run is
+    // skipped, not failed, so the ticket goes on to review. Kept as a not-applicable row, which the hold reads as passed.
+    let skipped: string | null = null;
     try {
       const prep = await ctx.prepare();
       if (prep.status === "conflicts") {
@@ -194,9 +220,16 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
           deps.log?.(`GitHub CI pre-check: run for ticket ${short(t.id)} (${short(head)}) replaced by a newer push (${short(outcome.newerSha)}); waiting on that run`);
           return "superseded";
         }
+        if (outcome.kind === "paused") {
+          skipped = skippedText(outcome.said);
+          deps.log?.(`GitHub CI pre-check: run for ticket ${short(t.id)} (${short(head)}) skipped, the second account's token is paused`);
+        }
         // BOS-2438: the early run held main's workflow files, so tests that read them can't judge the branch's workflow edit.
         const set = needsMain && outcome.kind === "failed" && pushedBranch ? await setAside(ctx, outcome.status.failed, pushedBranch) : null;
-        if (set && !set.counted) {
+        if (skipped) {
+          passed = true;
+          text = skipped;
+        } else if (set && !set.counted) {
           passed = true;
           text = `${asideNote(set.tests)} Nothing else failed, so GitHub's CI jobs count as passed on your branch merged with main (${short(prep.commit)}). The merge gate runs your own workflow files after the reviews, and those tests must pass there.`;
         } else {
@@ -208,13 +241,13 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
     } catch (err) {
       text = err instanceof CiPublishError ? err.message : `GitHub's CI run could not be started: ${(err as Error).message}`;
     }
-    await db.insert(checkResults).values({ companyId: t.companyId, ticketId: t.id, sha: head, kind: PREFLIGHT_KIND, passed, detail: text.slice(0, 1000) });
-    await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `GitHub CI before review: ${passed ? "passed" : "failed"} for commit ${short(head)}. ${text.slice(0, 600)}` }).catch(() => undefined);
+    await db.insert(checkResults).values({ companyId: t.companyId, ticketId: t.id, sha: head, kind: skipped ? PREFLIGHT_NA_KIND : PREFLIGHT_KIND, passed, detail: text.slice(0, skipped ? 500 : 1000) });
+    await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `GitHub CI before review: ${skipped ? "skipped" : passed ? "passed" : "failed"} for commit ${short(head)}. ${text.slice(0, 600)}` }).catch(() => undefined);
     // BOS-2880: a ticket held as "Being checked" is settled by its hold (a pass opens the reviews with no agent run; a failure
     // sends it back to In progress and wakes the agent once, with this text). Only a ticket not held wakes its agent here.
     const settled = await Promise.resolve(deps.settleHold?.(t.id)).catch(() => "none" as const);
     if (settled === "released" || settled === "bounced") return;
-    await Promise.resolve(deps.wake?.(agentId, { ticketId: t.id, reason: "check_result", note: `GitHub CI before review (commit ${short(head)}): ${passed ? "passed" : "FAILED"}.\n${text}`, priority: 2 })).catch(() => undefined);
+    await Promise.resolve(deps.wake?.(agentId, { ticketId: t.id, reason: "check_result", note: `GitHub CI before review (commit ${short(head)}): ${skipped ? "skipped" : passed ? "passed" : "FAILED"}.\n${text}`, priority: 2 })).catch(() => undefined);
   }
 
   /**
@@ -331,7 +364,9 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       const ctx = await deps.context(t);
       if (!ctx || !needsEarlyGithubRun(d.files.map((f) => f.path), !!ctx.mainWorkflows)) return false;
       if (await latest(t.id, PREFLIGHT_NA_KIND, d.head)) return false;
-      return !(await latest(t.id, PREFLIGHT_KIND, d.head))?.passed;
+      if ((await latest(t.id, PREFLIGHT_KIND, d.head))?.passed) return false;
+      // BOS-4255: a paused second account's token skips the run, so there is nothing to hold the ticket for.
+      return !(await pausedNow(ctx));
     },
 
     /**
@@ -475,6 +510,12 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       if (running.get(t.id)?.head === d.head) return "GitHub's CI jobs for this commit are already running; you will be woken with the result.";
       const done = await latest(t.id, PREFLIGHT_KIND, d.head);
       if (done?.passed) return `GitHub's CI jobs already passed on this commit, so none were started.`;
+      // BOS-4255: GitHub refused the second account's token and nothing else is used in its place: nothing is started, held or sent back.
+      const held = await pausedNow(ctx);
+      if (held) {
+        deps.log?.(`GitHub CI pre-check: not started for ticket ${short(t.id)}: the second account's token is paused`);
+        return `${skippedText(held.said)} Move the ticket to review as usual.`;
+      }
       // BOS-2284: GitHub's run starts only once the local quick check has passed on this exact commit.
       const tree = d.tree;
       if (!(await quickJobs(t, d.head, tree)).some((j) => j.state === "passed")) {
@@ -507,6 +548,7 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       if (await latest(t.id, PREFLIGHT_NA_KIND, d.head)) return null;
       const r = await latest(t.id, PREFLIGHT_KIND, d.head);
       if (r?.passed) return null;
+      if (running.get(t.id)?.head !== d.head && (await pausedNow(ctx))) return null; // BOS-4255: skipped for a pause, never a reason to refuse
       if (running.get(t.id)?.head === d.head) return "GitHub's CI jobs are still running on this branch. Wait for the result (you are woken), then move it to review.";
       const w = await latest(t.id, PREFLIGHT_WAITING_KIND, d.head);
       if (w && !r) {

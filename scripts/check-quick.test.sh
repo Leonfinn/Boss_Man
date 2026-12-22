@@ -53,6 +53,8 @@ if [[ "${1:-}" == *web-browser-tests.mjs ]]; then exec "$REAL_NODE" "$@"; fi
 echo "node $*" >>"$LOG"
 # REAL_TEST_LINES=1 (BOS-3007): the ratchet runs for real, so its verdict on the merged tree is the script's own.
 if [ -n "${REAL_TEST_LINES:-}" ] && [[ "$1" == *check-test-lines.mjs ]]; then exec "$REAL_NODE" "$@"; fi
+# REAL_TEST_CLOCK=1 (BOS-4539): the test-clock scan runs for real, so a planted literal date is found by the script itself.
+if [ -n "${REAL_TEST_CLOCK:-}" ] && [[ "$1" == *check-test-clock.mjs ]]; then exec "$REAL_NODE" "$@"; fi
 # scripts/rebase-migrations.mjs: REBASE_OUT is what it prints, REBASE_RC its exit code (BOS-1048).
 if [[ "$1" == *rebase-migrations.mjs ]]; then printf '%s\n' "${REBASE_OUT:-none: nothing to renumber.}"; exit "${REBASE_RC:-0}"; fi
 if [ -n "${FAIL_ON:-}" ] && [[ "$*" == *"$FAIL_ON"* ]]; then echo "boom"; exit 1; fi
@@ -563,6 +565,10 @@ st scripts/whole.test.sh 'git -C "$here/.." ls-files >/dev/null'
 # shellcheck disable=SC2016
 st scripts/own-temp.test.sh 'T="$(mktemp -d)"; (cd "$T" && git ls-files >/dev/null 2>&1) || true'
 st scripts/check-x.test.sh 'test -n "check-x.sh"'
+# BOS-4539: a test that reads files by a glob (deploy-image-pins.test.sh loops deploy/*.yml) is picked by a changed file the glob matches,
+# not only by a file it names; a glob only in a comment does not count.
+st scripts/reads-glob.test.sh 'for f in deploy/*.yml; do :; done'
+st scripts/comment-glob.test.sh '# for f in deploy/*.yml; do :; done'
 # Only a code line counts as reading the repo: one in a quoted string (a fixture) or a comment does not.
 st scripts/quoted.test.sh "echo 'git ls-files' # git ls-files"
 # A changed file named only on a comment line does not pick the test (BOS-3012), by repo path (sh2) or by file name (sh3).
@@ -590,7 +596,7 @@ grep -qF "test-shell: FAILED scripts/subject.test.sh" "$t/out" || fail "planted:
 # A changed compose file runs the shell test that names it by path, and a server change only the whole-repo one.
 g checkout -q -B sh2 origin/main; commit deploy/ntfy.yml
 rm -f "$t/marks"/*; run 0 "a queued check runs the shell test naming a changed compose file" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
-[ "$(marks)" = "reads-ntfy.test.sh whole.test.sh " ] || fail "shell tests for a compose change: ran $(marks)"
+[ "$(marks)" = "reads-glob.test.sh reads-ntfy.test.sh whole.test.sh " ] || fail "shell tests for a compose change: ran $(marks)"
 g checkout -q -B sh3 origin/main; commit apps/server/src/s.ts scripts/x.sh
 rm -f "$t/marks"/*; run 0 "x.sh does not pick check-x.test.sh" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
 [ "$(marks)" = "fixture-only.test.sh whole.test.sh " ] || fail "shell tests for a server change and x.sh: ran $(marks)"
@@ -979,6 +985,53 @@ printf '%s\n' "a $hs" "b $hs" "c $hs" "" "" zz >"$repo/scripts/x.test.sh"; g com
 run 1 "ratchet, merge conflict" env REAL_TEST_LINES=1
 grep -q "^FAIL  merge with origin/main is clean" "$t/out" || fail "conflict: merge step not FAIL: $(cat "$t/out")"
 ! grep -q "ratchet (on your branch merged" "$t/out" || fail "conflict: merged ratchet ran: $(cat "$t/out")"
+
+# BOS-4539: the test-clock guard runs when a test file changes, and fails only for a literal date in a file THIS branch changed:
+# a date already on main (that has just come into the 60-day window) is main's, not the branch's. Dates come from the clock now.
+cp "$here/check-test-clock.mjs" "$repo/scripts/"
+tc_main="$(g rev-parse origin/main)"
+tc_soon="$(date -u -d '+10 days' +%F)"
+g checkout -q -B tcbad origin/main
+mkdir -p "$repo/apps/server/test"
+printf 'const at = Date.now();\nconst until = "%sT09:00:00Z";\n' "$tc_soon" >"$repo/apps/server/test/clock-bomb.test.ts"
+g add -A; g commit -q -m "a new test with a literal date 10 days ahead"
+run 1 "test clock: a new test with a near date" env REAL_TEST_CLOCK=1
+grep -q "^FAIL  guard: test clock" "$t/out" || fail "test clock: no FAIL line: $(cat "$t/out")"
+grep -qF "apps/server/test/clock-bomb.test.ts:2" "$t/out" || fail "test clock: file and line not named: $(cat "$t/out")"
+grep -qF "daysFromToday" "$t/out" || fail "test clock: no fix named: $(cat "$t/out")"
+# The same file with the marker passes.
+printf 'const at = Date.now();\n// test-clock-ok: rendered text only\nconst until = "%sT09:00:00Z";\n' "$tc_soon" >"$repo/apps/server/test/clock-bomb.test.ts"
+g commit -q -am "marked"
+run 0 "test clock: a marked date" env REAL_TEST_CLOCK=1
+grep -q "^PASS  guard: test clock" "$t/out" || fail "test clock: marked date not a PASS: $(cat "$t/out")"
+# A near date in a file main already has is not this branch's: another test file changed, the step passes.
+g checkout -q -B tcmain origin/main
+cp "$here/check-test-clock.mjs" "$repo/scripts/" # main has the guard (the branch above carried it)
+printf 'const at = Date.now();\nconst until = "%sT09:00:00Z";\n' "$tc_soon" >"$repo/apps/server/test/clock-bomb.test.ts"
+g add -A; g commit -q -m "main: a near date"; g update-ref refs/remotes/origin/main HEAD
+commit apps/server/test/other.test.ts
+run 0 "test clock: main's own near date" env REAL_TEST_CLOCK=1
+grep -q "^PASS  guard: test clock" "$t/out" || fail "test clock: main's date blamed on the branch: $(cat "$t/out")"
+# A branch that changes no test file does not run the scan at all.
+g checkout -q -B tcnone origin/main; commit apps/server/src/s.ts
+run 0 "test clock: no test file changed" env REAL_TEST_CLOCK=1
+! grep -q "guard: test clock" "$t/out" || fail "test clock ran with no test file changed: $(cat "$t/out")"
+g update-ref refs/remotes/origin/main "$tc_main"
+
+# BOS-4539: the owner-controls guard runs for a .tsx outside pages/ and components/ (the test walks all of apps/web/src), and the
+# commands gate for a changed README or install guide.
+g checkout -q -B ocapp origin/main; commit apps/web/src/App.tsx
+run 0 "owner controls: a .tsx outside pages and components" env
+logged "pnpm --filter @boss-man/server exec vitest run test/owner-control-list.test.ts" "guard: owner controls for App.tsx"
+g checkout -q -B cgdoc origin/main; commit docs/35-install-from-images.md
+run 0 "commands gate: an install guide changed" env
+logged "pnpm --filter @boss-man/site exec vitest run test/commands-gate.test.ts" "guard: commands gate for an install guide"
+run 1 "commands gate guard fails" env FAIL_ON=commands-gate.test
+grep -q "^FAIL  guard: commands gate" "$t/out" || fail "commands gate FAIL line: $(cat "$t/out")"
+grep -qF "RECORDED_PLACEHOLDERS" "$t/out" || fail "commands gate hint names the list: $(cat "$t/out")"
+g checkout -q -B cgnone origin/main; commit apps/server/src/s.ts
+run 0 "commands gate: not for a server-only change" env
+notlogged "commands-gate.test.ts" "guard: commands gate not for a server-only change"
 
 # BOS-2484: the report-only squeeze. A fresh repo with a stub scripts/squeeze-test.sh that logs its file and answers by name.
 repo="$t/sq"; mkdir -p "$repo/scripts"
