@@ -587,3 +587,63 @@ describe("a review no agent can take has a card too (BOS-2582, DR-021)", () => {
     expect((await c.cards(t.id, "open"))[0]!.question).toContain("Why: No listed code reviewer can take it (Rod is paused; Rex worked on it)");
   });
 });
+
+describe('no "no agent can review" card while a review asks for changes (BOS-4575)', () => {
+  const old = () => new Date(Date.now() - 20 * 60_000);
+  const mkReviewTicket = async (c: Awaited<ReturnType<typeof setup>>, title: string) => {
+    const seed = await c.approvedHighRisk();
+    const projectId = (await c.row(seed.id)).projectId;
+    const t = (await c.req("POST", `/api/projects/${projectId}/tickets`, { title, assigneeAgentId: c.worker.id, risk: "medium" })).json() as { id: string };
+    await c.db.update(tickets).set({ branch: `bossman/${t.id}`, systemState: "review", stateChangedAt: old() }).where(eq(tickets.id, t.id));
+    return t;
+  };
+
+  it("raises no card for a ticket still in review whose latest review of the current head asked for changes", async () => {
+    const c = await setup();
+    const t = await mkReviewTicket(c, "Jane sent it back");
+    await c.db.insert(reviewRequests).values({ ticketId: t.id, kind: "security", reviewerAgentId: c.senior.id, round: 1, seq: 0, status: "changes_requested", head: "b".repeat(40), decidedAt: new Date() });
+    const { sweepNoReviewerCards } = await import("../src/services/signoff.js");
+    expect(await sweepNoReviewerCards(c.db)).toBe(0);
+    expect(await c.cards(t.id, "open")).toHaveLength(0);
+  });
+
+  it("checks again just before writing the card: a changes-requested verdict that lands during the sweep raises nothing", async () => {
+    const c = await setup();
+    const t = await mkReviewTicket(c, "Verdict lands during the sweep");
+    const { sweepNoReviewerCards } = await import("../src/services/signoff.js");
+    expect(
+      await sweepNoReviewerCards(c.db, undefined, async () => {
+        await c.db.insert(reviewRequests).values({ ticketId: t.id, kind: "security", reviewerAgentId: c.senior.id, round: 1, seq: 0, status: "changes_requested", head: "b".repeat(40), decidedAt: new Date() });
+        return "b".repeat(40);
+      }),
+    ).toBe(0);
+    expect(await c.cards(t.id, "open")).toHaveLength(0);
+  });
+
+  it("still raises the card when a review truly has no agent to take it", async () => {
+    const c = await setup();
+    const t = await mkReviewTicket(c, "Nobody can take it");
+    await c.db.insert(reviewRequests).values({ ticketId: t.id, kind: "code", reviewerAgentId: null, round: 1, seq: 0, status: "pending" });
+    const { sweepNoReviewerCards } = await import("../src/services/signoff.js");
+    expect(await sweepNoReviewerCards(c.db)).toBe(1);
+    expect(await c.cards(t.id, "open")).toHaveLength(1);
+  });
+
+  it("does not tell the CEO about a card that was withdrawn before the note was sent", async () => {
+    const c = await setup();
+    const t = await mkReviewTicket(c, "Gone before the note");
+    const { restoreNoReviewerCard, tellCeoOfRaisedCard } = await import("../src/services/signoff.js");
+    const id = await restoreNoReviewerCard(c.db, await c.row(t.id));
+    expect(id).not.toBeNull();
+    const told: string[] = [];
+    const tell = async (_companyId: string, note: string) => void told.push(note);
+    // Still open: the CEO hears about it.
+    expect(await tellCeoOfRaisedCard(c.db, id!, c.company.id, "it is in the owner's Decisions", tell)).toBe(true);
+    expect(told).toHaveLength(1);
+    // Withdrawn (the ticket left review first): the CEO hears nothing.
+    await c.db.update(decisions).set({ status: "withdrawn", answeredAt: new Date() }).where(eq(decisions.id, id!));
+    told.length = 0;
+    expect(await tellCeoOfRaisedCard(c.db, id!, c.company.id, "it is in the owner's Decisions", tell)).toBe(false);
+    expect(told).toEqual([]);
+  });
+});
