@@ -55,6 +55,7 @@ export async function retestOverlapHolds(db: Db, deps: RetestDeps): Promise<Rete
     .from(tickets)
     .where(and(eq(tickets.systemState, "review"), isNotNull(tickets.reviewHeldAt), isNull(tickets.mergedAt), isNull(tickets.checkHoldAt)))
     .orderBy(asc(tickets.reviewHeldAt));
+  // not state: this pass's held tickets grouped by project, built and dropped inside one call.
   const byProject = new Map<string, typeof held>();
   for (const h of held) byProject.set(h.projectId, [...(byProject.get(h.projectId) ?? []), h]);
   let releasedThisPass = 0;
