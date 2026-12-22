@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ownerApprovedFiles, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS } from "@boss-man/shared";
 import { branchFor, gitAuthEnv, isClone, safeGitEnv, Workspaces } from "../src/workspace.js";
 
@@ -606,9 +606,14 @@ describe("kept scratch per ticket (BOS-592)", () => {
     writeFileSync(path.join(scratch, "old-proof.log"), "x");
     await again.release(spec);
     expect(existsSync(scratch)).toBe(true);
+    // BOS-4051: the sweep names the folder it removes and why, so the runner's log proves a released ticket's scratch went.
+    const logged: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((line: unknown) => void logged.push(String(line)));
     const released = await again.housekeeping(Date.now() + RELEASED_SCRATCH_KEEP_MS + 1000);
+    logSpy.mockRestore();
     expect(released.removed).toContain(ids.a);
     expect(existsSync(scratch)).toBe(false);
+    expect(logged.some((l) => l.includes(`removed kept scratch of ticket ${ids.a}`) && l.includes("its work is released"))).toBe(true);
   });
 
   it("only ever touches per-ticket folders of its own scratch, and counts them as used disk", async () => {

@@ -2743,6 +2743,10 @@ export class Workspaces {
       const released = !existsSync(this.ticketDir(ticketId)) && !existsSync(path.join(this.root, "reviews", ticketId));
       const age = now - (statSync(dir, { throwIfNoEntry: false })?.mtimeMs ?? now);
       if ((released && age > RELEASED_SCRATCH_KEEP_MS) || age > SCRATCH_KEEP_MS) {
+        // BOS-4051: the sweep says which folder it removed, how big it was and why, so a read of the runner's log shows a
+        // released ticket's scratch going (the count line in main.ts alone can't tell scratch from a worktree).
+        const size = formatDiskSize(await diskUsage(dir));
+        console.log(`[runner] removed kept scratch of ticket ${ticketId} (${size}): ${released && age > RELEASED_SCRATCH_KEEP_MS ? "its work is released and the folder has been quiet" : "no write for a week"}`);
         rmSync(dir, { recursive: true, force: true });
         removed.push(ticketId);
         continue;
