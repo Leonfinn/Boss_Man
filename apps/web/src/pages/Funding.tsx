@@ -1061,7 +1061,7 @@ export function WorkOutsideTickets({ company }: { company: Company }) {
             </p>
           )}
           <KindTable id="work-kinds-outside" v={outside!} base={base} firstHead="Kind of work" totalLabel="Work outside tickets" showNotItemised />
-          {zeroLine(outside!)}
+          {zeroLine(outside!, view(w.checksOnTickets, sel))}
           {w.checksOnTickets.kinds.length > 0 && (
             <>
               <h3 style={{ fontSize: 16, fontWeight: 600, margin: "8px 0 0" }}>Checks and chasers on tickets, last 14 days</h3>
@@ -1090,8 +1090,6 @@ type KindView = {
   totalRuns: number;
   /** Runs (and calls) "Not itemised": the total less every kind's count. */
   notItemisedRuns: number;
-  /** Kinds with nothing spent for this view, by label, for the one muted line under the table. */
-  zero: string[];
 };
 
 /** One group's figures for all funding sources ("") or one: the kinds, then the shared breakdown, so kinds + Not itemised = total. */
@@ -1103,15 +1101,11 @@ function view(group: WorkKindSpend["outsideTickets"], sel: string): KindView {
     .sort((a, b) => b.costMicros - a.costMicros || b.runs - a.runs);
   const total = fig(group.total);
   const calls = sel ? (group.calls.bySource[sel] ?? 0) : group.calls.total;
-  const shown = new Set(rows.map((r) => r.kind));
-  // Ticket work and restarts are never outside-ticket kinds worth naming; requests between companies only show once they happen.
-  const zero = WORK_KIND_ORDER.filter((k) => !shown.has(k) && k !== "ticket_work" && k !== "restart" && k !== "engagements").map((k) => WORK_KINDS[k].label);
   return {
     rows,
     money: breakdown(total.costMicros, rows.map((r) => ({ key: r.kind, label: r.label, value: r.costMicros }))),
     totalRuns: total.runs - calls,
     notItemisedRuns: total.runs - rows.reduce((a, r) => a + r.runs, 0),
-    zero,
   };
 }
 
@@ -1126,16 +1120,25 @@ function isWorkKindSpend(x: unknown): x is WorkKindSpend {
   return Array.isArray(o.sources) && !!o.allSpend && typeof o.allSpend.costMicros === "number" && group(o.outsideTickets) && group(o.checksOnTickets);
 }
 
-function zeroLine(v: KindView) {
-  return v.zero.length ? (
+/**
+ * The kinds with nothing spent outside tickets, for the same funding source. A kind that spent on tickets is left out: its
+ * figure is in the table just below, and naming it here would read as "it cost nothing". Ticket work and restarts are never
+ * outside-ticket kinds worth naming; requests between companies only show once they happen.
+ */
+function zeroLine(outside: KindView, checks: KindView) {
+  const names = WORK_KIND_ORDER.filter(
+    (k) => k !== "ticket_work" && k !== "restart" && k !== "engagements" && ![...outside.rows, ...checks.rows].some((r) => r.kind === k),
+  ).map((k) => WORK_KINDS[k].label);
+  return names.length ? (
     <p className="muted" style={{ fontSize: 13, margin: 0 }} data-testid="work-kinds-zero">
-      Nothing spent in these 14 days: {v.zero.join("; ")}.
+      Nothing spent outside tickets in these 14 days: {names.join("; ")}.
     </p>
   ) : null;
 }
 
 function KindTable({ id, v, base, firstHead, totalLabel, showNotItemised }: { id: string; v: KindView; base: number; firstHead: string; totalLabel: string; showNotItemised: boolean }) {
-  const num = { textAlign: "right" as const, whiteSpace: "nowrap" as const };
+  // The side padding is the table's own; a stacked table drops it on a phone, which put the figures against the border.
+  const num = { textAlign: "right" as const, whiteSpace: "nowrap" as const, paddingLeft: 16, paddingRight: 16 };
   const max = Math.max(1, ...v.rows.map((r) => r.costMicros));
   const share = (micros: number) => (base > 0 ? shareText(micros, base) : "–");
   const cells = (runs: string, micros: number) => (

@@ -35,7 +35,9 @@ const rows: WorkSpendRow[] = [
 const outside = rows.filter((r) => !r.onTicket);
 // All spend in the window: the two groups here (a real company has ticket work on top).
 const allSpend = rows.map((r) => ({ source: r.source, costMicros: r.costMicros }));
-const data = workKindSpend({ from: "2026-11-20T12:00:00.000Z", to: "2026-12-04T12:00:00.000Z", rows, totals: { outsideTickets: outside }, allSpend, sourceNames: { max: "Claude Max", synthetic: "Synthetic", router: "OpenRouter" } });
+const to = new Date();
+const from = new Date(to.getTime() - 14 * 24 * 60 * 60 * 1000);
+const data = workKindSpend({ from: from.toISOString(), to: to.toISOString(), rows, totals: { outsideTickets: outside }, allSpend, sourceNames: { max: "Claude Max", synthetic: "Synthetic", router: "OpenRouter" } });
 
 let html = "";
 beforeAll(async () => {
@@ -65,6 +67,23 @@ describe("Funding: the funding-source picker (BOS-3536)", () => {
     expect(table.getByTestId("work-kinds-outside-not-itemised").textContent).toContain("$0.00");
     expect(table.queryByTestId("work-kinds-outside-kind-chat")).toBeNull();
     expect(table.getByTestId("work-kinds-outside-kind-stuck_watch").textContent).toContain("220");
+  });
+
+  // Rod's review of b81c79b5: the line said "Nothing spent" for re-checks and old cards, right above the table with their cost.
+  it("the nothing-spent line leaves out a kind that spent on tickets, for the picked source only", async () => {
+    stubFetchByUrl({ "/api/companies/c1/work-kinds?*": data });
+    const { render, fireEvent } = await import("@testing-library/react");
+    const r = render(<WorkOutsideTickets company={company} />);
+    const select = await r.findByLabelText("Funding source");
+    const line = () => r.getByTestId("work-kinds-zero").textContent ?? "";
+    expect(line()).toMatch(/^Nothing spent outside tickets in these 14 days: /);
+    expect(line()).toContain("Merge queue alerts");
+    expect(line()).not.toContain("Re-checks and watches");
+    expect(line()).not.toContain("Old cards re-read");
+    // On Synthetic only the old cards were re-read: the booked re-checks ran on Claude Max.
+    fireEvent.change(select, { target: { value: "synthetic" } });
+    expect(line()).toContain("Re-checks and watches");
+    expect(line()).not.toContain("Old cards re-read");
   });
 
   it("shows the day-1 words and no table when nothing was spent", async () => {
@@ -141,6 +160,14 @@ const read = () => {
         bar: (tr.querySelector("[data-bar] > div") as HTMLElement | null)?.getBoundingClientRect().width ?? 0,
         // Every cell inside its row's box, so nothing runs off at any width.
         inside: [...tr.querySelectorAll("td, th")].every((c) => c.getBoundingClientRect().right <= wrap.right + 0.5),
+        // The gap between the figures' text and the table's right border (they sat flush against it on a phone).
+        gap: Math.min(
+          ...[...tr.querySelectorAll("td")].map((td) => {
+            const text = document.createRange();
+            text.selectNodeContents(td);
+            return wrap.right - text.getBoundingClientRect().right;
+          }),
+        ),
       })),
       inside: wrap.left >= main.left - 0.5 && wrap.right <= main.right + 0.5,
     };
@@ -196,12 +223,15 @@ describe.skipIf(!browser)("Funding: work outside tickets, by kind (BOS-3536)", (
         const sum = o.rows.slice(0, -1).reduce((a, r) => a + dollars(r.cells[1]!), 0);
         expect(Math.round(sum * 100)).toBe(Math.round(dollars(o.rows.at(-1)!.cells[1]!) * 100));
         expect(got.zero).toContain("Cards and your answers");
+        // Never "nothing spent" for a kind whose cost is in the table below.
+        expect(got.zero).not.toMatch(/Re-checks and watches|Old cards re-read/);
         // The checks on tickets are their own table, not in the total above.
         expect(got.checks.rows.map((r) => r.head)).toEqual(["Re-checks an agent booked, and watches on a ticket", "Old cards re-read", "Checks on tickets"]);
         expect(got.checks.rows.at(-1)!.cells).toEqual(["2,615", "$869.86", "55%"]);
         for (const t of [o, got.checks]) {
           expect(t.inside).toBe(true);
           expect(t.rows.every((r) => r.inside)).toBe(true);
+          expect(Math.min(...t.rows.map((r) => r.gap))).toBeGreaterThanOrEqual(12);
         }
         expect(got.pageOverflow).toBeLessThanOrEqual(1);
         expect(got.left).toBeGreaterThanOrEqual(got.mainLeft - 0.5);

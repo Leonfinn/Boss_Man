@@ -57,7 +57,7 @@ export const WORK_KINDS: Record<WorkKind, WorkKindInfo> = {
   stuck_watch: { label: "Stuck-work watch", ticketLabel: "Stuck-work and deadline wakes", note: "The Scrum Master's sweeps, stuck-work alerts and chasers.", checkOnTicket: true, bossOwn: false },
   booked_checks: { label: "Re-checks and watches", ticketLabel: "Re-checks an agent booked, and watches on a ticket", note: "A re-check an agent booked for a set time, or a watch on a ticket firing.", checkOnTicket: true, bossOwn: false },
   old_cards: { label: "Old cards re-read", ticketLabel: "Old cards re-read", note: "An agent checks a card is still right after something it depends on changed.", checkOnTicket: true, bossOwn: false },
-  merge_line: { label: "Merge line alerts", ticketLabel: "Merge line alerts", note: "The CEO is told the merge line or a check slot has stalled.", checkOnTicket: true, bossOwn: false },
+  merge_line: { label: "Merge queue alerts", ticketLabel: "Merge queue alerts", note: "The CEO is told the merge queue or a check slot has stalled.", checkOnTicket: true, bossOwn: false },
   update_alerts: { label: "Update and host alerts", note: "A late or failed update, or a host warning, goes to the CEO first.", checkOnTicket: false, bossOwn: false },
   security: { label: "Security alerts", note: "Secret scans and GitHub security alerts go to the CEO first.", checkOnTicket: false, bossOwn: false },
   plan_at_risk: { label: "Plan-at-risk alert", note: "The CEO re-plans a milestone that slipped.", checkOnTicket: false, bossOwn: false },
