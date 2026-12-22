@@ -39,7 +39,7 @@ describe("server_status workspaceDisk section", () => {
       workspacesGb: 47.3,
       readAt: "2026-12-21T08:35:00.000Z",
       ageSeconds: 25 * 60,
-      folders: { volumeTotalBytes: 491 * GIB, list: [{ key: "workspaces", gb: 60 }, { key: "opencode", gb: 5.5, insideKey: "runnerData" }] },
+      folders: { note: expect.stringContaining("may be older than readAt"), volumeTotalBytes: 491 * GIB, list:[{ key: "workspaces", gb: 60 }, { key: "opencode", gb: 5.5, insideKey: "runnerData" }] },
     });
   });
 
