@@ -6,7 +6,7 @@
 # What it fills in: the registry and every image digest (scripts/render-image-env.sh), the project name ix-boss-man (TrueNAS names an
 # app's Compose project "ix-<app name>", and every volume, network and container name of Boss Man comes from it, so the app must be
 # called boss-man), BOSSMAN_BIND=0.0.0.0 (the page opens from another computer) and BOSSMAN_INSECURE_COOKIES=1 (sign-in works on a
-# page that is not HTTPS; the guide says to remove it once HTTPS is set up). deploy/truenas-apps.yml adds the one-off key step.
+# page that is not HTTPS). deploy/truenas-apps.yml adds the one-off key step.
 # Needs jq and the Docker CLI with the Compose plugin (a daemon is not needed: `config` only reads). Run from anywhere.
 # GITHUB_REPOSITORY (the repository whose workflow signed the release) must be set, as for render-image-env.sh, and
 # BOSSMAN_DB_IMAGE (name:tag@sha256:...). No other setting of the caller's reaches the file: it is published.
