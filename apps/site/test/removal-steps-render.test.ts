@@ -6,9 +6,10 @@ import { afterAll, beforeAll, expect } from "vitest";
 import { build } from "../scripts/build.mjs";
 import { describeInBrowsers } from "./site-browser.js";
 
-// BOS-4533: the "Start again from nothing" removal steps on every install host page must render as one ordered list
-// numbered 1 to 5, with each step's command blocks inside its own item (not five one-item lists restarting at 1), in
-// Chromium and WebKit at laptop and phone size, with no sideways scroll and every code box inside the window.
+// BOS-4533: the "Start again from nothing" removal steps on the Linux and Proxmox install host pages (the ones that
+// include the shared install guide; TrueNAS points to docs/35 instead) must render as one ordered list numbered 1 to 5,
+// with each step's command blocks inside its own item (not five one-item lists restarting at 1), in Chromium and WebKit
+// at laptop and phone size, with no sideways scroll and every code box inside the window.
 let tmp = "";
 let out = "";
 let server: Server | undefined;
@@ -46,7 +47,7 @@ afterAll(() => {
   if (tmp) rmSync(tmp, { recursive: true, force: true });
 });
 
-const pages = ["/guides/install-on-linux.html", "/guides/install-on-proxmox.html", "/guides/install-on-truenas.html"];
+const pages = ["/guides/install-on-linux.html", "/guides/install-on-proxmox.html"];
 const expectedCodes = [1, 4, 1, 3, 2];
 const expectedStarts = [
   "Remove every container this install owns",
@@ -56,7 +57,7 @@ const expectedStarts = [
   "Check nothing is left",
 ];
 
-describeInBrowsers("Install removal steps render as one numbered list 1 to 5 (BOS-4533)", (browserTest) => {
+describeInBrowsers("Linux and Proxmox install removal steps render as one numbered list 1 to 5 (BOS-4533)", (browserTest) => {
   for (const [size, width, height] of [
     ["laptop", 1440, 900],
     ["phone", 390, 844],
