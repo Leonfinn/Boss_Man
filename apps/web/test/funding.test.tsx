@@ -147,8 +147,9 @@ describe("unpriced provider on the funding card", () => {
     expect(screen.getByText(/spent through Boss Man on Ollama Cloud/)).toBeTruthy();
     // Cite the live price source from the shared table, not a hand-copied date, so updating the table can't slip past this test.
     expect(screen.getByText(new RegExp(OLLAMA_PRICE_SOURCE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))).toBeTruthy();
-    // "Who used it" names Freddy, the agent on the plan.
-    fireEvent.click(screen.getByText("Who used it, last 7 days"));
+    // "Who used it" names Freddy, the agent on the plan. BOS-4144: it is a fold now, so open it by its summary first.
+    const whoUsedIt = screen.getByText("Who used it").closest("summary")!;
+    fireEvent.click(whoUsedIt);
     expect(await screen.findByText("Freddy")).toBeTruthy();
     // Nothing unpriced, so no "cost not counted" line.
     expect(screen.queryByText(/cost not counted/)).toBeNull();

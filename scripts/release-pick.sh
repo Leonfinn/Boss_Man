@@ -21,7 +21,8 @@
 # (signature, SBOM and provenance in every registry). origin/main's first-parent commits are looked at, newest first, back to
 # the one that holds the docs-checked commit (`release-docs-gate.sh candidates`; the newest RELEASE_PICK_DEPTH, default 30,
 # when there is no usable record), and the first that qualifies wins; a red or half-published commit is never chosen.
-# A chosen commit that is the last beta's own commit, or older than it, is "nothing new": skipped, no release.
+# A chosen commit that is the last beta's own commit, or older than it, is "nothing new": skipped, no release (not in a
+# rehearsal, REHEARSAL=1: see above).
 #
 # Needs: git with origin/main, gh (GH_TOKEN), docker buildx, cosign, jq; the same settings as publish-images.sh.
 # GITHUB_REPOSITORY comes from GitHub's context, so a fork works with no change.
@@ -40,6 +41,10 @@ RETRY="$HERE/retry-external.sh"
 # BOS-4006: hours a weekly run waits after the newest beta (5 days: a Tuesday release, then Wed to Fri lines skip, and the
 # next week's first line is 7 days on). 0 switches the wait off.
 MIN_AGE_HOURS="${RELEASE_MIN_AGE_HOURS:-120}"
+# BOS-4148: 1 in a Release rehearsal (release.yml sets it for a run that releases nothing): the pick then ignores the two
+# "nothing to do this week" skips above (the wait after the newest beta, and "nothing new since it"), and with no checked
+# commit to take it falls back to the newest green one with images, so there is nearly always something to rehearse.
+REHEARSAL="${REHEARSAL:-0}"
 
 say() { echo "release-pick: $*" >&2; }
 die() { echo "release-pick: $*" >&2; exit 1; }
@@ -99,7 +104,9 @@ cmd_pick() {
     # (an old fixture, a release GitHub lists without one) means no wait.
     local published age_h
     published="$(echo "$latest" | jq -r '.p // ""')"
-    if [ -n "$published" ] && [ "$MIN_AGE_HOURS" -gt 0 ] && published="$(date -u -d "$published" +%s 2>/dev/null)"; then
+    # BOS-4148: a rehearsal (REHEARSAL=1, release.yml) rehearses whatever the next release would be, whenever it runs, so it
+    # never waits after the newest beta.
+    if [ "$REHEARSAL" != 1 ] && [ -n "$published" ] && [ "$MIN_AGE_HOURS" -gt 0 ] && published="$(date -u -d "$published" +%s 2>/dev/null)"; then
       age_h=$(( ( $(date -u +%s) - published ) / 3600 ))
       if [ "$age_h" -lt "$MIN_AGE_HOURS" ]; then
         echo "skip=Weekly release skipped: $tag was released $age_h hours ago, and a weekly run waits $MIN_AGE_HOURS hours (the schedule has several lines in a week in case GitHub drops one)."
@@ -139,6 +146,21 @@ cmd_pick() {
     chosen="$sha"
     break
   done <<< "$list"
+
+  # BOS-4148: code merges after every docs check, so a mid-week rehearsal often has no checked commit to take. It rehearses
+  # the newest one this workflow could release apart from that; release.yml's docs gate then says it is not ready.
+  if [ -z "$chosen" ] && [ "$REHEARSAL" = 1 ]; then
+    while read -r sha; do
+      [ -n "$sha" ] || continue
+      ! "$GATE" covered "$sha" > /dev/null 2>&1 || continue # a checked one was judged above
+      git diff --quiet "$sha" origin/main -- .github/workflows/ || continue
+      ci_passed "$sha" || continue
+      images_ready "$sha" || continue
+      say "${sha:0:12}: rehearsed although its docs are not checked"
+      chosen="$sha"
+      break
+    done <<< "$list"
+  fi
 
   if [ -z "$chosen" ]; then
     # BOS-4158: say the REAL reason each of the newest candidates was turned down (no green CI run, images missing, workflow
@@ -184,7 +206,8 @@ cmd_pick() {
     echo "skip=Weekly release skipped: no commit on main since the docs check is green with every image published and signed."
     return 0
   fi
-  if [ -n "$prev" ] && { [ "$chosen" = "$prev" ] || git merge-base --is-ancestor "$chosen" "$prev" 2>/dev/null; }; then
+  # BOS-4148: a rehearsal of "nothing new" still rehearses the commit (the pressed Release takes it too).
+  if [ "$REHEARSAL" != 1 ] && [ -n "$prev" ] && { [ "$chosen" = "$prev" ] || git merge-base --is-ancestor "$chosen" "$prev" 2>/dev/null; }; then
     echo "skip=Weekly release skipped: nothing new on main since $tag."
     return 0
   fi

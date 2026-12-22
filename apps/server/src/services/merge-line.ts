@@ -249,6 +249,20 @@ export async function leftLineSince(db: Db, ticketId: string, since: Date): Prom
 }
 
 /**
+ * BOS-4223: true when the merge attempt was stopped (cancel_merge: a "left" row with to "cancelled") at or after `since`. A
+ * stopped attempt's merge check has nobody to reuse it (the ticket stays in review, but no new landing starts until a retry), so
+ * the landing cancels it even though the ticket is in review, unlike a ticket that went out of review and straight back.
+ */
+export async function stoppedSince(db: Db, ticketId: string, since: Date): Promise<boolean> {
+  const [row] = await db
+    .select({ at: activity.at })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, since), sql`${activity.detail}->>'event' = 'left'`, sql`${activity.detail}->>'to' = ${CANCELLED}`))
+    .limit(1);
+  return !!row;
+}
+
+/**
  * A wait for GitHub CI that no longer counts as open: the wait's own 90-minute ceiling (ci-publish.ts) ends it with a
  * `ci_wait_ended` row, so a `ci_wait_started` row older than this with no end row was lost to a crash, not still waiting.
  */
@@ -465,6 +479,24 @@ export async function recordCancelled(db: Db, t: { id: string; companyId: string
   await lineEvent(db, t, e, before);
   if (await leftLineSince(db, t.id, before)) return;
   await record(db, { companyId: t.companyId, ticketId: t.id, kind: MERGE_LINE_KIND, summary: summaryOf(e), detail: e as unknown as Record<string, unknown>, at: new Date() });
+}
+
+/**
+ * BOS-4171: true when the ticket's last merge-line "approved", "attempt" or "left" row is a stop by cancel_merge (a "left"
+ * to cancelled) and nothing has started a merge since. Such a merge was stopped on purpose, not interrupted, so the sweep's
+ * automatic retry and its "merge didn't finish" card leave it alone until someone starts a new attempt (retry_merge or the
+ * owner's merge button), which writes a newer "attempt" row. A server restart writes no such row, so an interrupted merge is
+ * still retried as before. An approval after the stop also ends the skip: it is a fresh decision to merge.
+ */
+export async function lastAttemptCancelled(db: Db, ticketId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ detail: activity.detail })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), inArray(sql`${activity.detail}->>'event'`, ["approved", "attempt", "left"])))
+    .orderBy(desc(activity.at))
+    .limit(1);
+  const e = row?.detail as unknown as MergeLineEvent | undefined;
+  return e?.event === "left" && e.to === CANCELLED;
 }
 
 const sameHold =(a:Extract<MergeLineEvent, { event: "hold_started" }>, b: Extract<MergeLineEvent, { event: "hold_started" }>) =>

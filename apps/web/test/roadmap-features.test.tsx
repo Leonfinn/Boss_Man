@@ -42,11 +42,11 @@ const board: FeatureRoadmapCompany[] = [
   },
 ];
 
-function stub() {
+function stub(b: FeatureRoadmapCompany[] = board) {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string) => {
-      if (String(url).includes("/api/roadmap/features")) return json(board);
+      if (String(url).includes("/api/roadmap/features")) return json(b);
       if (String(url).includes("/api/roadmap")) return json([{ id: "c1", name: "App Co", objectives: [] }]);
       return json([]);
     }),
@@ -128,5 +128,52 @@ describe("Roadmap page (BOS-206)", () => {
     expect(within(toggle.closest("li")!).getByText("Beta")).toBeTruthy();
     expect(within(toggle.closest("li")!).getByText(/Dec/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Hide milestones for Dark mode" })).toBeTruthy();
+  });
+
+  it("BOS-4379: shows where a feature's work really is on its card and its milestone list, not Not started", async () => {
+    const empty = { done: 0, checking: 0, inReview: 0, blocked: 0, building: 0, merged: 0, notStarted: 0 };
+    stub([
+      {
+        id: "c1",
+        name: "App Co",
+        features: [
+          feature({
+            id: "f1",
+            title: "Efficiency3",
+            column: "now",
+            progress: { ...empty, total: 2, approved: 1, building: 1, held: "held behind the merge-check fixes" },
+            milestones: [{ id: "m1", title: "Week 1", targetDate: "2026-12-31", pinned: null, progress: { ...empty, total: 2, approved: 1, building: 1, held: "held behind the merge-check fixes" } }],
+          }),
+        ],
+      },
+    ]);
+    render(<Roadmap companies={[company]} tab="features" go={() => {}} />);
+    const card = (await screen.findByRole("link", { name: "Efficiency3" })).closest("li")!;
+    expect(within(card).getByText("1 approved, waiting to merge · held behind the merge-check fixes · 1 being built · 0 of 2 done")).toBeTruthy();
+    expect(within(card).queryByText("Not started")).toBeNull();
+    fireEvent.click(within(card).getByRole("button", { name: "Show milestones for Efficiency3" }));
+    expect(within(card).getAllByText("1 approved, waiting to merge · held behind the merge-check fixes · 1 being built · 0 of 2 done")).toHaveLength(2);
+  });
+
+  it("BOS-4379: still says Not started when its tickets have no branch and no run", async () => {
+    stub([
+      {
+        id: "c1",
+        name: "App Co",
+        features: [
+          feature({
+            id: "f1",
+            title: "Ideas",
+            column: "later",
+            progress: { total: 2, done: 0, approved: 0, checking: 0, inReview: 0, blocked: 0, building: 0, merged: 0, notStarted: 2 },
+          }),
+        ],
+      },
+    ]);
+    render(<Roadmap companies={[company]} tab="features" go={() => {}} />);
+    const card = (await screen.findByRole("link", { name: "Ideas" })).closest("li")!;
+    expect(within(card).getByText("Not started")).toBeTruthy();
+    expect(within(card).queryByText(/being built/)).toBeNull();
+    expect(within(card).queryByText(/waiting to merge/)).toBeNull();
   });
 });

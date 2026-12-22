@@ -201,10 +201,10 @@ describe("the merge gate renumbers a clashing migration (BOS-690)", () => {
     const one = await ticket(ws, o, 1, (d) => addMigration(d, 3, "alpha", 3000, addColumn("alpha")));
     const two = await ticket(ws, o, 2, (d) => addMigration(d, 3, "beta", 3100, addColumn("beta")));
     await ws.merge(one, "main", "m1");
-    const prep = await ws.merge(two, "main", "m2", {}, null, { phase: "prepare" });
+    const prep = await ws.merge(two, "main", "m2", {}, { phase: "prepare" });
     expect(prep).toMatchObject({ status: "prepared", renamed: [{ from: "0003_beta", to: "0004_beta" }] });
     if (prep.status !== "prepared") return;
-    const fin = await ws.merge(two, "main", "m2", {}, null, { phase: "finish", commit: prep.commit, tree: prep.tree });
+    const fin = await ws.merge(two, "main", "m2", {}, { phase: "finish", commit: prep.commit, tree: prep.tree });
     expect(fin).toMatchObject({ status: "merged", commit: prep.commit });
     expect(git(o.url, "rev-parse", "main^{tree}")).toBe(prep.tree);
   });
@@ -308,7 +308,7 @@ describe("a held branch is renumbered on the branch itself before review (BOS-33
     });
     const two = await ticket(ws, o, 2, (d) => addMigration(d, 3, "beta", 3100, addColumn("beta")));
     expect((await ws.merge(one, "main", "m1")).status).toBe("merged");
-    const before = await ws.merge(two, "main", "probe", {}, null, { phase: "prepare" });
+    const before = await ws.merge(two, "main", "probe", {}, { phase: "prepare" });
     expect(before).toMatchObject({ status: "prepared", renamed: [{ from: "0003_beta", to: "0005_beta" }] });
     const betaSql = sqlOf(ws.ticketDir(tid(2)), "0003_beta");
 

@@ -142,14 +142,20 @@ if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then
     step "guard: docs-checked commit can be released" scripts/docs-record-gate.sh check "$base"
   fi
   if has '^apps/server/src/|^scripts/check-in-memory-state'; then step "in-memory-state lint" node scripts/check-in-memory-state.mjs apps/server/src; fi
-  g_wake=0 g_owner=0 g_screen=0
+  g_wake=0 g_owner=0 g_screen=0 g_site=0
   # The full check that runs next (BOSSMAN_FULL_CHECK_NEXT) starts with these guards itself (check-all.sh), after its own install.
   [ -n "${BOSSMAN_FULL_CHECK_NEXT:-}" ] || {
   has '^apps/server/src/|^apps/server/test/wake-classes\.test\.ts$|^scripts/check-guards\.sh$' && g_wake=1
-  has '^apps/web/src/pages/|^apps/web/src/components/|^packages/shared/src/owner-controls\.ts$|^apps/server/test/owner-control-list\.test\.ts$|^scripts/check-guards\.sh$' && g_owner=1
+  # BOS-4539: the owner-controls test walks every .tsx under apps/web/src (App.tsx, hooks, a new folder), not only pages/ and
+  # components/, and reads its scanner from the server's guard-scan.ts; a button added in any of them has to be on the list.
+  has '^apps/web/src/.*\.tsx$|^apps/server/src/services/guard-scan\.ts$|^packages/shared/src/owner-controls\.ts$|^apps/server/test/owner-control-list\.test\.ts$|^scripts/check-guards\.sh$' && g_owner=1
   has '^apps/web/src/|^apps/web/test/screen-(inventory|scan)|^apps/web/test/live-signal-guard\.test\.ts$|^scripts/check-guards\.sh$' && g_screen=1
+  # BOS-4539: the website's publish gate test reads the real README, docs/ install guides and the built site, so a guide fix that
+  # empties a recorded placeholder line fails its ratchet as "stale" (BOS-4209 bounced at the merge check on it). No guide .md runs
+  # a related test, and apps/site is not in the whole-repo package list, so nothing else picked it. About 3 s.
+  has '^README\.md$|^docs/.*install.*\.md$|^apps/site/|^scripts/check-guards\.sh$' && g_site=1
   }
-  if [ $((g_wake + g_owner + g_screen)) -gt 0 ] && [ ! -d node_modules ]; then
+  if [ $((g_wake + g_owner + g_screen + g_site)) -gt 0 ] && [ ! -d node_modules ]; then
     # A fresh tree (the queued check job) has no packages yet; install them here, as the later install step would.
     before=$failed failed=0 irc=0
     iout="$(install_packages 2>&1)" || irc=$?
@@ -160,7 +166,7 @@ if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then
     fi
     install_failed=$failed failed=$((before | failed))
     install_tried=1 install_tried_failed=$install_failed
-    [ "$install_failed" -eq 0 ] || { g_wake=0 g_owner=0 g_screen=0; echo "SKIP  list guards: the install failed"; }
+    [ "$install_failed" -eq 0 ] || { g_wake=0 g_owner=0 g_screen=0 g_site=0; echo "SKIP  list guards: the install failed"; }
   fi
   [ "$g_wake" -eq 0 ] || step "guard: wake classes (every wake reason has a class)" scripts/check-guards.sh wake-classes
   # BOS-2058: same trigger (any server source): every update wait has a rule, and no new file reads an update hold.
@@ -171,6 +177,8 @@ if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then
   [ "$g_screen" -eq 0 ] || step "guard: screen inventory (screen-inventory.txt is current)" scripts/check-guards.sh screen-inventory
   # BOS-3534 (DR-089): same trigger (any web source): pulse and working-now live marks stay inside LiveWorkMark and the CSS allowlist.
   [ "$g_screen" -eq 0 ] || step "guard: live signal (working-now pulse stays in LiveWorkMark)" scripts/check-guards.sh live-signal
+  # BOS-4539: the website's publish gate over the real guides (see g_site above).
+  [ "$g_site" -eq 0 ] || step "guard: commands gate (README, install guides and the built site; no stale recorded placeholder)" scripts/check-guards.sh commands-gate
 fi
 
 # Tests that find their source files by path (readFileSync, readdirSync) instead of importing them: vitest related can't
@@ -464,6 +472,30 @@ fi
       echo "      the merged-tree ratchet took $(( ($(date +%s%N) - t0) / 1000000 )) ms"
     fi
     failed=$((tl_before | failed))
+  fi
+  # BOS-4539: the test-clock guard (scripts/check-test-clock.mjs, BOS-3564) was only in check-guards.sh and the full check, so a
+  # new test with a literal date within 60 days of today passed here and bounced at the merge check (BOS-4342; BOS-4381 the same
+  # on main). It scans every test file in about 0.3 s with plain node. Only a hit in a file THIS branch changed fails the step: a
+  # date already on main that has just come into the window is main's fault (the full check and CI report it), not a branch's.
+  # shellcheck disable=SC2317  # called through step below
+  test_clock_changed() {
+    local hits mine f
+    hits="$(node scripts/check-test-clock.mjs --list)" || return 1
+    [ -n "$hits" ] || return 0
+    mine=""
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      grep -qxF -- "${f%%:*}" <<<"$changed" && mine="$mine$f"$'\n'
+    done <<<"$hits"
+    if [ -n "$mine" ]; then
+      printf '%s' "$mine" | sed 's/^/the literal date is within 60 days of today and the test reads the real clock: /'
+      echo "Make the date relative to now (a server test imports daysFromToday from apps/server/test/helpers/today.ts) or pin the clock (vi.useFakeTimers + vi.setSystemTime); if the date cannot reach the clock, put test-clock-ok: <why> on its line or above it. Run it alone: scripts/check-guards.sh test-clock"
+      return 1
+    fi
+    return 0 # (a step hides the output of a pass, so main's own hits are not printed here; check-guards.sh test-clock lists them)
+  }
+  if has '(^|/)test/|\.(test|spec)\.(ts|tsx|mjs|js)$|^scripts/check-test-clock' && [ -z "${BOSSMAN_FULL_CHECK_NEXT:-}" ] && [ -f scripts/check-test-clock.mjs ]; then
+    step "guard: test clock (no new literal date near today in a test)" test_clock_changed
   fi
 if has '^scripts/.*\.mjs$'; then step "script tests" node --test scripts/*.test.mjs; fi
   # Compose files and CI workflows (BOS-1036): validated by the Docker CLI's compose plugin (no daemon, no socket) and actionlint.
@@ -964,12 +996,17 @@ if [ "$web_build" -eq 1 ] && [ "$web_built_early" -eq 0 ]; then step "build web"
 
 # BOS-2484: the squeeze step. Each new or changed vitest file (web, server, shared, launcher, updater; not the runner, and
 # not scripts/squeeze-skip.txt) runs on one slow, busy CPU (scripts/squeeze-test.sh). In BOS-1754 that showed 4 of 6 new tests
-# that later failed only on GitHub and none of 23 good files. It runs here, after the check slot was released, only when every
-# step above passed, for at most 3 files (the rest are counted). A finding is a SQUEEZE line and a closing note: it never
-# changes the exit code (so a good test the squeeze wrongly fails can't hold up the line; the step is still counted, BOS-2506).
+# that later failed only on GitHub and none of 23 good files. It runs here (after the local check-all slot was released on a
+# hand run; on the server-owned check queue the whole check-quick run holds a runner/worker slot), only when every step above
+# passed, for at most 3 files (the rest are counted). A finding is a SQUEEZE line and a closing note: it never changes the
+# exit code (so a good test the squeeze wrongly fails can't hold up the line; the step is still counted, BOS-2506).
 # BOS-3954: on a pre-review check a FAILED line is a must-fix before approval. The server reads the line off the passed job
 # (check-hold writes it on the ticket, and the review tool shows it to each reviewer), so the wording of that line must stay
 # one line ending in ": <file>". At the merge gate it stays report only. CHECK_QUICK_SQUEEZE=0 switches it off.
+# BOS-4496: on queued pre-review checks (BOSSMAN_MERGE_CHECK + BOSSMAN_PRE_REVIEW_CHECK) the squeeze step holds a check slot,
+# so it runs 1 pass per file (CHECK_QUICK_SQUEEZE_RUNS, default 1) within a total wall-clock cap across files
+# (CHECK_QUICK_SQUEEZE_MAX_SECONDS, default 180 s), clamping each file's SQUEEZE_STOP_SECONDS and skipping remaining files
+# once fewer than CHECK_QUICK_SQUEEZE_MIN_SECONDS (default 20 s) remain. Hand runs keep squeeze-test.sh's 2-run / 200 s default.
 squeeze_note=""
 squeeze_files() { # prints the added or changed test files to squeeze (added first), one per line
   local f skip="" kind
@@ -992,18 +1029,57 @@ elif [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" 
     sq_total=$(grep -c . <<<"$sq_all"); sq_run=0 sq_bad=0 sq_none=0 sq_err=0
     # BOS-2603: the report must never push a passing check past the job's time limit. The budget is the runner's real limit for
     # this job (BOSSMAN_CHECK_TIME_LIMIT_SECONDS), else CHECK_QUICK_BUDGET_SECONDS, else 1800 (a check job's default limit). It is
-    # counted from the start of this script; a file is squeezed only when its own stop (SQUEEZE_STOP_SECONDS, default 200)
-    # plus CHECK_QUICK_SQUEEZE_MARGIN (default 300) still fits in what is left.
+    # counted from the start of this script; a file is squeezed only when its own stop (SQUEEZE_STOP_SECONDS, default 200,
+    # clamped to the pre-review cap below) plus CHECK_QUICK_SQUEEZE_MARGIN (default 300) still fits in what is left.
     sq_budget="${BOSSMAN_CHECK_TIME_LIMIT_SECONDS:-${CHECK_QUICK_BUDGET_SECONDS:-1800}}"; [[ "$sq_budget" =~ ^[0-9]+$ ]] || sq_budget=1800
     sq_margin="${CHECK_QUICK_SQUEEZE_MARGIN:-300}"; [[ "$sq_margin" =~ ^[0-9]+$ ]] || sq_margin=300
     sq_stop="${SQUEEZE_STOP_SECONDS:-200}"; [[ "$sq_stop" =~ ^[0-9]+$ ]] || sq_stop=200
-    sq_skip=0
+    sq_pre_review=0
+    [ -z "${BOSSMAN_MERGE_CHECK:-}" ] || [ -z "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] || sq_pre_review=1
+    sq_runs="${CHECK_QUICK_SQUEEZE_RUNS:-}"
+    if [ -z "$sq_runs" ] && [ "$sq_pre_review" -eq 1 ]; then sq_runs=1; fi
+    if [ -n "$sq_runs" ] && ! [[ "$sq_runs" =~ ^[1-9][0-9]*$ ]]; then
+      if [ "$sq_pre_review" -eq 1 ]; then sq_runs=1; else sq_runs=""; fi
+    fi
+    sq_max="${CHECK_QUICK_SQUEEZE_MAX_SECONDS:-}"
+    if [ -z "$sq_max" ] && [ "$sq_pre_review" -eq 1 ]; then sq_max=180; fi
+    if [ -n "$sq_max" ] && ! [[ "$sq_max" =~ ^[0-9]+$ ]]; then
+      if [ "$sq_pre_review" -eq 1 ]; then sq_max=180; else sq_max=""; fi
+    fi
+    sq_min="${CHECK_QUICK_SQUEEZE_MIN_SECONDS:-20}"; [[ "$sq_min" =~ ^[0-9]+$ ]] || sq_min=20
+    if [ -n "$sq_max" ] && [ "$sq_max" -gt 0 ] && [ -z "${CHECK_QUICK_SQUEEZE_MIN_SECONDS:-}" ] && [ "$sq_min" -gt "$sq_max" ]; then
+      sq_min=1
+    fi
+    sq_started=$SECONDS
+    sq_skip=0 sq_skip_reason=""
     while IFS= read -r sq_f; do
       [ "$sq_run" -lt 3 ] || break
+      sq_file_stop=$sq_stop
+      if [ -n "$sq_max" ]; then
+        sq_cap_left=$((sq_max - (SECONDS - sq_started)))
+        if [ "$sq_cap_left" -le 0 ] || [ "$sq_cap_left" -lt "$sq_min" ]; then
+          [ "$sq_cap_left" -ge 0 ] || sq_cap_left=0
+          sq_skip=$(( (sq_total < 3 ? sq_total : 3) - sq_run ))
+          sq_skip_reason="${sq_cap_left}s left of ${sq_max}s squeeze cap"
+          break
+        fi
+        sq_eff_runs="${sq_runs:-2}"
+        sq_run_cap=$((sq_cap_left / sq_eff_runs))
+        [ "$sq_run_cap" -ge 1 ] || sq_run_cap=1
+        if [ "$sq_file_stop" -gt "$sq_run_cap" ]; then sq_file_stop=$sq_run_cap; fi
+      fi
       sq_left_s=$((sq_budget - SECONDS))
-      if [ "$sq_left_s" -lt $((sq_stop + sq_margin)) ]; then sq_skip=$(( (sq_total < 3 ? sq_total : 3) - sq_run )); break; fi
+      if [ "$sq_left_s" -lt $((sq_file_stop + sq_margin)) ]; then
+        sq_skip=$(( (sq_total < 3 ? sq_total : 3) - sq_run ))
+        sq_skip_reason="${sq_left_s}s"
+        break
+      fi
       sq_run=$((sq_run + 1)); sq_rc=0
-      sq_out="$(scripts/squeeze-test.sh "$sq_f" 2>&1 </dev/null)" || sq_rc=$?
+      if [ -n "$sq_runs" ]; then
+        sq_out="$(SQUEEZE_STOP_SECONDS="$sq_file_stop" scripts/squeeze-test.sh "$sq_f" "" "$sq_runs" 2>&1 </dev/null)" || sq_rc=$?
+      else
+        sq_out="$(SQUEEZE_STOP_SECONDS="$sq_file_stop" scripts/squeeze-test.sh "$sq_f" 2>&1 </dev/null)" || sq_rc=$?
+      fi
       case "$sq_rc" in
         0) echo "SQUEEZE  pass: $sq_f" ;;
         1) sq_bad=$((sq_bad + 1)); echo "SQUEEZE  FAILED on a slow, busy CPU (a must-fix before approval; at the merge gate it is report only): $sq_f"
@@ -1016,7 +1092,7 @@ elif [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" 
       esac
     done <<<"$sq_all"
     if [ "$sq_skip" -gt 0 ]; then
-      echo "SQUEEZE  skipped: $sq_skip files, not enough time left ($((sq_budget - SECONDS))s)"
+      echo "SQUEEZE  skipped: $sq_skip files, not enough time left ($sq_skip_reason)"
     fi
     sq_left=$((sq_total - sq_run - sq_skip)); [ "$sq_left" -ge 0 ] || sq_left=0
     [ "$sq_left" -le 0 ] || [ "$sq_skip" -gt 0 ] || echo "SQUEEZE  $sq_left more changed test file(s) were not squeezed (at most 3 a check)"

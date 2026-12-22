@@ -9,7 +9,7 @@ import { CAP } from "../mcp-common.js";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { migrationsFolder } from "../db/client.js";
-import { agents, runners, runs as runsTable, tickets, wakes } from "../db/schema.js";
+import { agents, runners, runs as runsTable, settings, tickets, wakes } from "../db/schema.js";
 import type { AddonFacts } from "./addons.js";
 import type { HostFactsRecord } from "./host-facts.js";
 import type { BlueGreen } from "./bluegreen.js";
@@ -449,6 +449,13 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
               lastSeenAt: runner.lastSeenAt?.toISOString() ?? null, imageVersion: runner.imageVersion, imageCommit: runner.imageCommit, harnessVersions: runner.harnessVersions ?? null,
               // When and why the runner last restarted (BOS-594): update, setting change, owner restart, host, crash or out of memory.
               lastRestart: await lastRestart(db, runner.id),
+              // BOS-4049: newest per-database OpenCode readings from runner.disk (size, sessions, oldest age, failures).
+              opencodeDatabases: await db
+                .select({ value: settings.value })
+                .from(settings)
+                .where(eq(settings.key, `opencode_dbs:${runner.id}`))
+                .then((rows) => rows[0]?.value ?? null)
+                .catch(() => null),
             }
           : null,
         // BOS-4498: the runner's last stored workspace disk report, the same stored figure Settings → Runner "Workspaces" reads. Nothing is measured here.
@@ -473,8 +480,8 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         syntheticUsage: deps.syntheticUsage ? await deps.syntheticUsage(companyId).catch(() => []) : [],
         // The newest stored reports per Claude account (BOS-2676): which windows each real report carried, to tell "Anthropic stopped reporting a limit" from "one report carries only some".
         claudeQuota: deps.claudeQuota ? await deps.claudeQuota().catch(() => []) : [],
-        // ntfy, Tailscale and Penpot: state (not_set_up, stopped, needs_login, running, unknown), since and source (DR-023).
-        // Only "running" means the add-on is up; never tell the owner otherwise.
+        // ntfy, Tailscale and Penpot: state (not_set_up, taken_down, stopped, needs_login, running, unknown), since and source (DR-023).
+        // Only "running" means the add-on is up; "taken_down" is set up before and stopped on purpose; never tell the owner otherwise.
         addons: deps.addons ? await deps.addons() : null,
         hostFacts: deps.hostFacts ? await deps.hostFacts().catch(() => null) : null,
         // What the owner has set up, from the record (BOS-1596): check workers added / ever connected / online. A worker is installed only once it has connected; never say otherwise.

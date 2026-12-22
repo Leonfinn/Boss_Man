@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Checks check-quick.sh in a scratch repo with stub pnpm/node/shellcheck commands that log what they were asked to run.
+# It builds fixtures that name real repo paths it never reads (apps/server/src/mcp.ts, styles.css, ...): the marker below keeps
+# scripts/shell-tests-for-changes.sh from running this 5-minute test for a change to one of them (BOS-4516). It still runs when
+# this file, check-quick.sh or a scripts/ helper named here changes.
+# shell-tests-for-changes: fixture-paths-only
 set -euo pipefail
 # The merge gate runs this with BOSSMAN_MERGE_CHECK set; the cases below set it themselves where they need it.
-unset BOSSMAN_MERGE_CHECK CHECK_QUICK_FORCE_RELATED
+unset BOSSMAN_MERGE_CHECK BOSSMAN_PRE_REVIEW_CHECK CHECK_QUICK_FORCE_RELATED CHECK_QUICK_SQUEEZE_MAX_SECONDS CHECK_QUICK_SQUEEZE_RUNS CHECK_QUICK_SQUEEZE_MIN_SECONDS
 # Test this branch's slot wait, not the runner's shared check-slot.sh (BOS-614).
 unset BOSSMAN_CHECK_SLOT BOSSMAN_CHECK_SLOT_HELD CHECK_ALL_PRE_DONE
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -49,6 +53,8 @@ if [[ "${1:-}" == *web-browser-tests.mjs ]]; then exec "$REAL_NODE" "$@"; fi
 echo "node $*" >>"$LOG"
 # REAL_TEST_LINES=1 (BOS-3007): the ratchet runs for real, so its verdict on the merged tree is the script's own.
 if [ -n "${REAL_TEST_LINES:-}" ] && [[ "$1" == *check-test-lines.mjs ]]; then exec "$REAL_NODE" "$@"; fi
+# REAL_TEST_CLOCK=1 (BOS-4539): the test-clock scan runs for real, so a planted literal date is found by the script itself.
+if [ -n "${REAL_TEST_CLOCK:-}" ] && [[ "$1" == *check-test-clock.mjs ]]; then exec "$REAL_NODE" "$@"; fi
 # scripts/rebase-migrations.mjs: REBASE_OUT is what it prints, REBASE_RC its exit code (BOS-1048).
 if [[ "$1" == *rebase-migrations.mjs ]]; then printf '%s\n' "${REBASE_OUT:-none: nothing to renumber.}"; exit "${REBASE_RC:-0}"; fi
 if [ -n "${FAIL_ON:-}" ] && [[ "$*" == *"$FAIL_ON"* ]]; then echo "boom"; exit 1; fi
@@ -559,11 +565,20 @@ st scripts/whole.test.sh 'git -C "$here/.." ls-files >/dev/null'
 # shellcheck disable=SC2016
 st scripts/own-temp.test.sh 'T="$(mktemp -d)"; (cd "$T" && git ls-files >/dev/null 2>&1) || true'
 st scripts/check-x.test.sh 'test -n "check-x.sh"'
+# BOS-4539: a test that reads files by a glob (deploy-image-pins.test.sh loops deploy/*.yml) is picked by a changed file the glob matches,
+# not only by a file it names; a glob only in a comment does not count.
+st scripts/reads-glob.test.sh 'for f in deploy/*.yml; do :; done'
+st scripts/comment-glob.test.sh '# for f in deploy/*.yml; do :; done'
 # Only a code line counts as reading the repo: one in a quoted string (a fixture) or a comment does not.
 st scripts/quoted.test.sh "echo 'git ls-files' # git ls-files"
 # A changed file named only on a comment line does not pick the test (BOS-3012), by repo path (sh2) or by file name (sh3).
 st scripts/comment-ntfy.test.sh '  # reads deploy/ntfy.yml'
 st scripts/comment-x.test.sh '# runs x.sh'
+# A test marked fixture-paths-only (BOS-4516) names real repo paths in fixtures it never reads: the repo-path rule skips it (sh2),
+# but the file-name rule for its own folder still picks it when a script it names changes (sh3).
+# shellcheck disable=SC2016
+st scripts/fixture-only.test.sh '# shell-tests-for-changes: fixture-paths-only
+: "deploy/ntfy.yml" "$here/x.sh"'
 g add -A; g commit -q -m "shell tests"; g update-ref refs/remotes/origin/main HEAD
 marks() { find "$t/marks" -maxdepth 1 -name 'ran-*' -printf '%f\n' | sed 's/^ran-//' | sort | tr '\n' ' '; }
 g checkout -q -B sh1 origin/main; commit scripts/subject.sh
@@ -581,10 +596,10 @@ grep -qF "test-shell: FAILED scripts/subject.test.sh" "$t/out" || fail "planted:
 # A changed compose file runs the shell test that names it by path, and a server change only the whole-repo one.
 g checkout -q -B sh2 origin/main; commit deploy/ntfy.yml
 rm -f "$t/marks"/*; run 0 "a queued check runs the shell test naming a changed compose file" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
-[ "$(marks)" = "reads-ntfy.test.sh whole.test.sh " ] || fail "shell tests for a compose change: ran $(marks)"
+[ "$(marks)" = "reads-glob.test.sh reads-ntfy.test.sh whole.test.sh " ] || fail "shell tests for a compose change: ran $(marks)"
 g checkout -q -B sh3 origin/main; commit apps/server/src/s.ts scripts/x.sh
 rm -f "$t/marks"/*; run 0 "x.sh does not pick check-x.test.sh" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
-[ "$(marks)" = "whole.test.sh " ] || fail "shell tests for a server change: ran $(marks)"
+[ "$(marks)" = "fixture-only.test.sh whole.test.sh " ] || fail "shell tests for a server change and x.sh: ran $(marks)"
 # The full check that runs next runs every shell test itself: none here.
 g checkout -q sh1
 rm -f "$t/marks"/*; run 0 "full check next runs no shell tests" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_FULL_CHECK_NEXT=1 TMPDIR="$t/marks"
@@ -971,6 +986,53 @@ run 1 "ratchet, merge conflict" env REAL_TEST_LINES=1
 grep -q "^FAIL  merge with origin/main is clean" "$t/out" || fail "conflict: merge step not FAIL: $(cat "$t/out")"
 ! grep -q "ratchet (on your branch merged" "$t/out" || fail "conflict: merged ratchet ran: $(cat "$t/out")"
 
+# BOS-4539: the test-clock guard runs when a test file changes, and fails only for a literal date in a file THIS branch changed:
+# a date already on main (that has just come into the 60-day window) is main's, not the branch's. Dates come from the clock now.
+cp "$here/check-test-clock.mjs" "$repo/scripts/"
+tc_main="$(g rev-parse origin/main)"
+tc_soon="$(date -u -d '+10 days' +%F)"
+g checkout -q -B tcbad origin/main
+mkdir -p "$repo/apps/server/test"
+printf 'const at = Date.now();\nconst until = "%sT09:00:00Z";\n' "$tc_soon" >"$repo/apps/server/test/clock-bomb.test.ts"
+g add -A; g commit -q -m "a new test with a literal date 10 days ahead"
+run 1 "test clock: a new test with a near date" env REAL_TEST_CLOCK=1
+grep -q "^FAIL  guard: test clock" "$t/out" || fail "test clock: no FAIL line: $(cat "$t/out")"
+grep -qF "apps/server/test/clock-bomb.test.ts:2" "$t/out" || fail "test clock: file and line not named: $(cat "$t/out")"
+grep -qF "daysFromToday" "$t/out" || fail "test clock: no fix named: $(cat "$t/out")"
+# The same file with the marker passes.
+printf 'const at = Date.now();\n// test-clock-ok: rendered text only\nconst until = "%sT09:00:00Z";\n' "$tc_soon" >"$repo/apps/server/test/clock-bomb.test.ts"
+g commit -q -am "marked"
+run 0 "test clock: a marked date" env REAL_TEST_CLOCK=1
+grep -q "^PASS  guard: test clock" "$t/out" || fail "test clock: marked date not a PASS: $(cat "$t/out")"
+# A near date in a file main already has is not this branch's: another test file changed, the step passes.
+g checkout -q -B tcmain origin/main
+cp "$here/check-test-clock.mjs" "$repo/scripts/" # main has the guard (the branch above carried it)
+printf 'const at = Date.now();\nconst until = "%sT09:00:00Z";\n' "$tc_soon" >"$repo/apps/server/test/clock-bomb.test.ts"
+g add -A; g commit -q -m "main: a near date"; g update-ref refs/remotes/origin/main HEAD
+commit apps/server/test/other.test.ts
+run 0 "test clock: main's own near date" env REAL_TEST_CLOCK=1
+grep -q "^PASS  guard: test clock" "$t/out" || fail "test clock: main's date blamed on the branch: $(cat "$t/out")"
+# A branch that changes no test file does not run the scan at all.
+g checkout -q -B tcnone origin/main; commit apps/server/src/s.ts
+run 0 "test clock: no test file changed" env REAL_TEST_CLOCK=1
+! grep -q "guard: test clock" "$t/out" || fail "test clock ran with no test file changed: $(cat "$t/out")"
+g update-ref refs/remotes/origin/main "$tc_main"
+
+# BOS-4539: the owner-controls guard runs for a .tsx outside pages/ and components/ (the test walks all of apps/web/src), and the
+# commands gate for a changed README or install guide.
+g checkout -q -B ocapp origin/main; commit apps/web/src/App.tsx
+run 0 "owner controls: a .tsx outside pages and components" env
+logged "pnpm --filter @boss-man/server exec vitest run test/owner-control-list.test.ts" "guard: owner controls for App.tsx"
+g checkout -q -B cgdoc origin/main; commit docs/35-install-from-images.md
+run 0 "commands gate: an install guide changed" env
+logged "pnpm --filter @boss-man/site exec vitest run test/commands-gate.test.ts" "guard: commands gate for an install guide"
+run 1 "commands gate guard fails" env FAIL_ON=commands-gate.test
+grep -q "^FAIL  guard: commands gate" "$t/out" || fail "commands gate FAIL line: $(cat "$t/out")"
+grep -qF "RECORDED_PLACEHOLDERS" "$t/out" || fail "commands gate hint names the list: $(cat "$t/out")"
+g checkout -q -B cgnone origin/main; commit apps/server/src/s.ts
+run 0 "commands gate: not for a server-only change" env
+notlogged "commands-gate.test.ts" "guard: commands gate not for a server-only change"
+
 # BOS-2484: the report-only squeeze. A fresh repo with a stub scripts/squeeze-test.sh that logs its file and answers by name.
 repo="$t/sq"; mkdir -p "$repo/scripts"
 cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/check-awk.sh" "$here/shell-tests-for-changes.sh" "$here/squeeze-skip.txt" "$repo/scripts/"
@@ -978,6 +1040,8 @@ cp "$t/repo/scripts/check-shell.sh" "$repo/scripts/"
 cat >"$repo/scripts/squeeze-test.sh" <<'S'
 #!/usr/bin/env bash
 echo "squeeze $1" >>"$LOG"
+echo "squeeze-args argc=$# loops=${2-} runs=${3-} stop=${SQUEEZE_STOP_SECONDS:-} file=$1" >>"$LOG"
+[ -z "${SQ_SLEEP:-}" ] || sleep "$SQ_SLEEP"
 case "$1" in
   *fails*) echo "run 1/2: FAIL (exit 1, 3 s)"; echo "AssertionError: too slow"; exit 1 ;;
   *hangs*) echo "run 1/2: no answer (over 200 s)"; exit 3 ;;
@@ -1030,12 +1094,40 @@ grep -q "^SKIP  squeeze (report only): not run at the merge gate" "$t/out" || fa
 ! grep -q "^SQUEEZE " "$t/out" || fail "squeeze lines shown at the merge gate"
 ! grep -q "^check-quick: squeeze (report only)" "$t/out" || fail "squeeze summary shown at the merge gate"
 grep -q "^check-quick: all steps passed" "$t/out" || fail "squeeze merge-gate skip changed the verdict"
-# Queued pre-review checks also set BOSSMAN_MERGE_CHECK=1 plus BOSSMAN_PRE_REVIEW_CHECK=1: they must still squeeze.
+# Queued pre-review checks also set BOSSMAN_MERGE_CHECK=1 plus BOSSMAN_PRE_REVIEW_CHECK=1: they must still squeeze,
+# bounded to 1 run per file and CHECK_QUICK_SQUEEZE_MAX_SECONDS (default 180 s) total across files (BOS-4496).
 run 0 "squeeze: pre-review check" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
 [ "$(grep -c '^squeeze ' "$LOG")" -eq 3 ] || fail "squeeze in pre-review check: $(cat "$LOG")"
+[ "$(grep -c '^squeeze-args argc=3 loops= runs=1 ' "$LOG")" -eq 3 ] || fail "pre-review squeeze should default to 1 run: $(cat "$LOG")"
+! grep -q '^squeeze-args .* stop=200 ' "$LOG" || fail "pre-review squeeze should clamp 200s stop to 180s cap: $(cat "$LOG")"
+while IFS= read -r s; do
+  if [ "$s" -lt 1 ] || [ "$s" -gt 180 ]; then fail "pre-review squeeze stop out of 1..180 range ('$s'): $(cat "$LOG")"; fi
+done < <(sed -n 's/^squeeze-args .* stop=\([0-9]*\) .*/\1/p' "$LOG")
 ! grep -q "^SKIP  squeeze (report only)" "$t/out" || fail "squeeze skipped in pre-review check: $(cat "$t/out")"
 grep -q "^SQUEEZE " "$t/out" || fail "squeeze lines missing in pre-review check: $(cat "$t/out")"
 grep -q "^check-quick: squeeze (report only):" "$t/out" || fail "squeeze summary missing in pre-review check: $(cat "$t/out")"
+# Hand runs keep squeeze-test.sh's own default (no runs override, 200 s stop).
+run 0 "squeeze: hand run defaults" env
+[ "$(grep -c '^squeeze-args argc=1 loops= runs= stop=200 ' "$LOG")" -eq 3 ] || fail "hand run squeeze should keep default args and 200s stop: $(cat "$LOG")"
+# BOS-4496: spending the pre-review squeeze cap skips remaining files cleanly with a pass verdict and accurate summary.
+run 0 "squeeze: pre-review cap exhausted" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_SQUEEZE_MAX_SECONDS=3 CHECK_QUICK_SQUEEZE_MIN_SECONDS=2 SQ_SLEEP=2
+[ "$(grep -c '^squeeze ' "$LOG")" -eq 1 ] || fail "squeeze cap should stop after 1 slow file: $(cat "$LOG")"
+grep -Eq "^squeeze-args argc=3 loops= runs=1 stop=[23] " "$LOG" || fail "first file should clamp stop to <=3s cap: $(cat "$LOG")"
+grep -Eq "^SQUEEZE  skipped: 2 files, not enough time left \([0-9]+s left of 3s squeeze cap\)$" "$t/out" || fail "squeeze cap skip line: $(cat "$t/out")"
+grep -q "^check-quick: all steps passed" "$t/out" || fail "squeeze cap skip changed the verdict"
+grep -q "1 of 5 test files run on a slow CPU, .* 2 skipped for lack of time, 2 left out" "$t/out" || fail "squeeze cap summary: $(cat "$t/out")"
+# BOS-4496: CHECK_QUICK_SQUEEZE_MAX_SECONDS=0 skips all files without running squeeze-test.sh.
+run 0 "squeeze: pre-review cap zero" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_SQUEEZE_MAX_SECONDS=0
+notlogged "squeeze " "squeeze with zero cap"
+grep -q "^SQUEEZE  skipped: 3 files, not enough time left (0s left of 0s squeeze cap)$" "$t/out" || fail "squeeze zero-cap skip line: $(cat "$t/out")"
+grep -q "^check-quick: all steps passed" "$t/out" || fail "squeeze zero-cap changed the verdict"
+# BOS-4496: remaining squeeze cap clamps SQUEEZE_STOP_SECONDS downward for subsequent files.
+run 0 "squeeze: pre-review remaining cap clamp" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_SQUEEZE_MAX_SECONDS=50 CHECK_QUICK_SQUEEZE_MIN_SECONDS=10 SQUEEZE_STOP_SECONDS=200 SQ_SLEEP=2
+[ "$(grep -c '^squeeze ' "$LOG")" -eq 3 ] || fail "squeeze clamp should run all 3 files: $(cat "$LOG")"
+sq_stop1="$(sed -n 's/^squeeze-args .* stop=\([0-9]*\) .*/\1/p' "$LOG" | sed -n '1p')"
+sq_stop2="$(sed -n 's/^squeeze-args .* stop=\([0-9]*\) .*/\1/p' "$LOG" | sed -n '2p')"
+[ "$sq_stop1" -le 50 ] || fail "first file stop should clamp to <=50, got '$sq_stop1': $(cat "$LOG")"
+[ "$sq_stop2" -lt "$sq_stop1" ] || fail "second file stop should clamp below first ('$sq_stop1'), got '$sq_stop2': $(cat "$LOG")"
 # BOS-2603: with too little of the time budget left the squeeze is skipped, said so, and the verdict stays a pass.
 run 0 "squeeze: no time left" env CHECK_QUICK_BUDGET_SECONDS=10
 notlogged "squeeze " "squeeze with no time left"
