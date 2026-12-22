@@ -217,7 +217,9 @@ describe("the real server offers each caller its own list (a ticket run)", () =>
     // The loop reached the tools this ticket added to the table, and a good share of the rest.
     for (const name of ["runs", "assign_ticket", "github_reply", "security_alert"]) expect(checked.has(name), `${name} was offered to some role and called`).toBe(true);
     expect(checked.size).toBeGreaterThan(40);
-  });
+    // It makes about 400 real tool calls over nine roles: 16 s on a quiet machine, so the 30 s default is too tight for a busy one.
+    // The 300 s limit only stops a hang; it is not a speed check.
+  }, 300_000);
 
   it("words a refusal of runs and security_alert by the action asked for", async () => {
     const c = await setup();
