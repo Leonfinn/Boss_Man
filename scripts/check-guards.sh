@@ -11,11 +11,13 @@
 # today and fails on the day the date passes (scripts/check-test-clock.mjs).
 # BOS-3472 adds totals-cards: a page showing a total and its parts draws them through <Breakdown> or is in TOTALS_CARDS.
 # BOS-3534 (DR-089) adds live-signal: every pulsing or green "working now" mark in apps/web renders through LiveWorkMark, and every CSS pulse/.working selector is listed with its live record.
-# Usage: scripts/check-guards.sh <all|wake-classes|owner-controls|screen-inventory|update-waits|served-account|test-lines|owner-figures|claim-wording|settled-facts|test-clock|totals-cards|live-signal>
+# Usage: scripts/check-guards.sh <all|wake-classes|owner-controls|screen-inventory|update-waits|served-account|test-lines|owner-figures|claim-wording|settled-facts|test-clock|totals-cards|live-signal|commands-gate>
 # On failure it prints the file to edit and what to add, after the test's own output (whose "add to ..." lines are the exact edits).
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
-guards="wake-classes owner-controls screen-inventory update-waits served-account test-lines owner-figures claim-wording settled-facts test-clock totals-cards live-signal"
+# BOS-4539 adds commands-gate: the website's publish gate over the real README, install guides and built pages, whose ratchet fails
+# "stale" the day a guide fixes a recorded placeholder (BOS-4209 bounced at the merge check on it). About 3 s.
+guards="wake-classes owner-controls screen-inventory update-waits served-account test-lines owner-figures claim-wording settled-facts test-clock totals-cards live-signal commands-gate"
 guard="${1:-}"
 if [ "$guard" = all ]; then
   # Every guard runs even after one fails, so one pass shows every list to fix; the exit is 1 if any failed.
@@ -43,6 +45,7 @@ case "$guard" in
   test-clock) pkg="" file="" ;;
   totals-cards) pkg=@boss-man/web file=test/totals-cards-guard.test.ts ;;
   live-signal) pkg=@boss-man/web file=test/live-signal-guard.test.ts ;;
+  commands-gate) pkg=@boss-man/site file=test/commands-gate.test.ts ;;
   *) echo "usage: scripts/check-guards.sh all|${guards// /|}" >&2; exit 2 ;;
 esac
 rc=0
@@ -117,5 +120,9 @@ case "$guard" in
     echo "guard: a web file uses pulse or working-now live styling outside apps/web/src/components/LiveWorkMark.tsx, or adds an unlisted" >&2
     echo "       CSS pulse/.working selector (BOS-3534, DR-089). Use <LiveWorkMark /> fed by the server's live-run figure; for a new" >&2
     echo "       CSS selector backed by a live record, add it to ALLOWED_CSS_SELECTORS in apps/web/test/live-signal-guard.test.ts." >&2 ;;
+  commands-gate)
+    echo "guard: a copyable command in README.md, a docs/ install guide or a site guide fails the publish gate (BOS-4138), or a recorded" >&2
+    echo "       pending placeholder is stale. A stale entry: delete its line from RECORDED_PLACEHOLDERS in apps/site/scripts/commands.mjs." >&2
+    echo "       A placeholder or dead address in a command: write the command so it works exactly as pasted (docs/35-install-from-images.md)." >&2 ;;
 esac
 exit "$rc"

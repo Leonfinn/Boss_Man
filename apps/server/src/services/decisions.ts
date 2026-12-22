@@ -49,6 +49,7 @@ import {
   ownerWhy,
   formatDate,
   cardAnswerLine,
+  saysStillWrong,
   optionVerdictsRefusal,
   type OptionVerdicts,
   type AlwaysChoice,
@@ -1450,9 +1451,15 @@ async function postAnswerOnTickets(
  * which the done gate reads however the criterion is worded; the owner's words are quoted too.
  * Returns the tickets it wrote to.
  */
-async function recordOwnerHostChecks(db: Db, d: { question: string; answer: string | null; options?: string[] | null; recommended?: string | null; criterionIndexes?: number[] | null; optionVerdicts?: Record<string, string> | null }, ticketIds: string[], by: string, now: () => Date): Promise<string[]> {
+async function recordOwnerHostChecks(db: Db, d: { question: string; answer: string | null; note?: string | null; options?: string[] | null; recommended?: string | null; criterionIndexes?: number[] | null; optionVerdicts?: Record<string, string> | null }, ticketIds: string[], by: string, now: () => Date): Promise<string[]> {
   const answer = (d.answer ?? "").trim();
   if (!ticketIds.length || !answer) return [];
+  // BOS-4264: the owner's own words overrule a pass. On BOS-3970 they answered a pass-mapped option with "it's changed
+  // but still wrong, the account is $0 at the moment", the criterion was recorded as passed and the ticket closed while
+  // the problem remained. Whatever option or optionVerdicts said, wording that the problem remains records a fail.
+  const stillWrong = saysStillWrong(`${answer}\n${d.note ?? ""}`);
+  const wrote: string[] = [];
+  // ticketIds are the tickets this card released (freed), which already include those it also held (BOS-1591).
   const rows = await db.select({ id: tickets.id, criteria: tickets.acceptanceCriteria, note: tickets.stateNote, merged: tickets.mergeCommit }).from(tickets).where(inArray(tickets.id, ticketIds));
   // Only a choice the owner made on purpose is a verdict (BOS-1091). A chosen option counts as the raiser
   // said when raising the card (BOS-1155): optionVerdicts maps each option to pass, fail or none. No guessing
@@ -1467,16 +1474,22 @@ async function recordOwnerHostChecks(db: Db, d: { question: string; answer: stri
   const norm = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
   const chosen = (d.options ?? []).find((o) => norm(o) === norm(answer));
   let verdict: "pass" | "fail" | null;
+  let freeText = false;
   if (chosen !== undefined) {
     const mapped = Object.entries(d.optionVerdicts ?? {}).find(([o]) => norm(o) === norm(chosen))?.[1];
-    if (mapped !== "pass" && mapped !== "fail") return [];
-    verdict = mapped;
+    // BOS-4264: a "none" option records nothing, unless the owner's words say the problem remains, which records a fail.
+    if (mapped !== "pass" && mapped !== "fail" && !stillWrong) return [];
+    verdict = mapped === "fail" || mapped === "pass" ? mapped : null;
   } else {
     const bare = /^(pass|passed|fail|failed|yes|no)[.!]?$/i.exec(answer)?.[1]?.toLowerCase();
     verdict = !bare ? null : bare.startsWith("fail") || bare === "no" ? "fail" : "pass";
+    freeText = !bare;
   }
+  // BOS-4264: the owner's words say the problem remains, so the answer records a fail whatever the option meant.
+  // Typed free text on a card not tied to criteria by index keeps the "records no verdict" path below, so a guess
+  // never turns a passing note into a recorded fail (BOS-4264 review).
+  if (stillWrong && (!freeText || (d.criterionIndexes?.length ?? 0) > 0)) verdict = "fail";
   const said = answer.replace(/\s+/g, " ").slice(0, 200);
-  const wrote: string[] = [];
   for (const r of rows) {
     const criteria = readCriteria(r.criteria);
     // Only a merged ticket has after-merge checks to settle; before that its own assignee reports them.
@@ -1501,7 +1514,9 @@ async function recordOwnerHostChecks(db: Db, d: { question: string; answer: stri
     // are quoted after it so a reader sees what was checked.
     // cardAnswerLine keeps it one segment that readVerdicts reads by number and a later author verdict replaces.
     const line = cardAnswerLine(d.question.split("\n")[0]!, by, settle.map((i) => ({ n: i + 1, verdict: verdict!, text: criterionText(criteria[i]!) })), said);
-    await db.update(tickets).set({ stateNote: `${(r.note ?? "").trim()}${r.note ? ". " : ""}${line}`.slice(0, 4000), stateNoteAt: now() }).where(eq(tickets.id, r.id));
+    // BOS-4264: say why a pass-mapped option recorded a fail, so nobody reads it as a mistake.
+    const why = stillWrong && verdict === "fail" ? ` The owner's own words say the problem is still there, so Boss Man recorded this as a fail whatever the option meant.` : "";
+    await db.update(tickets).set({ stateNote: `${(r.note ?? "").trim()}${r.note ? ". " : ""}${line}${why}`.slice(0, 4000), stateNoteAt: now() }).where(eq(tickets.id, r.id));
     wrote.push(r.id);
   }
   return wrote;
@@ -4475,7 +4490,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // BOS-3922: the CEO's handled route (extra.by) is no owner reading either, so it records no verdict, as settledBy doesn't.
       if (!extra.settledBy && extra.by !== "ceo" && ctx.type === "question") {
         try {
-          await recordOwnerHostChecks(db, { question: d.question, answer, options: d.options as string[] | null, recommended: d.recommendedOption, criterionIndexes: (ctx as { criterionIndexes?: number[] }).criterionIndexes ?? null, optionVerdicts: (ctx as { optionVerdicts?: Record<string, string> }).optionVerdicts ?? null }, [...new Set(freed.map((f) => f.ticketId))], "the owner", now);
+          await recordOwnerHostChecks(db, { question: d.question, answer, note: extra.note ?? null, options: d.options as string[] | null, recommended: d.recommendedOption, criterionIndexes: (ctx as { criterionIndexes?: number[] }).criterionIndexes ?? null, optionVerdicts: (ctx as { optionVerdicts?: Record<string, string> }).optionVerdicts ?? null }, [...new Set(freed.map((f) => f.ticketId))], "the owner", now);
         } catch (err) {
           // The answer is saved; a failed write here must not stop it reaching the asker.
           log(`answering decision ${id} was saved, but recording the owner's host check on its ticket failed: ${(err as Error).message}`);
