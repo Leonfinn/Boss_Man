@@ -230,6 +230,26 @@ describe("no known value is left as a placeholder, and no command is changed by 
     expect(pathCommandsWithPlaceholder("```\nmkdir -p boss-man && cd boss-man\n```\n")).toEqual([]);
   });
 
+  // BOS-4209: the allowlist above lets `<host-ip>` through, but on the website every "Run ..." block is pasted as it stands,
+  // and `ssh <your user name>@<host-ip>` or `BOSSMAN_BIND=<host-ip>` pasted is the same shell redirect error as BOS-4137.
+  // A Run block on a built page holds no <placeholder> at all: say the value in prose with an example, or read it from the
+  // machine (`hostname -I`) or from `.env`. A heredoc (`<<EOF`) and a plain redirect have no closing `>`, so they pass.
+  const runBlockPlaceholders = (text: string) => guideCommands(text).filter(({ cmd }) => /<[^<>\s][^<>]*>/.test(cmd));
+  for (const p of builtPaths) {
+    it(`${guidesRel}/${p} (built): no Run block holds a <placeholder>`, () => {
+      const bad = runBlockPlaceholders(builtText(p)).map(({ line, cmd }) => `${guidesRel}/${p} (built, line ${line}): "${cmd}" breaks when pasted: give the value in prose with an example, or read it from the machine or .env`);
+      expect(bad, bad.join("\n")).toEqual([]);
+    });
+  }
+
+  it("Run block rule: a placeholder fails, a heredoc and a value read from the machine pass", () => {
+    expect(runBlockPlaceholders("```sh Run on your laptop\nssh <your user name>@<host-ip>\n```\n").length).toBe(1);
+    expect(runBlockPlaceholders("```sh Run here\ncat > .env <<EOF\nBOSSMAN_BIND=<host-ip>\nEOF\n```\n").map((r) => r.line)).toEqual([3]);
+    expect(runBlockPlaceholders("```sh Run here\ncat > .env <<EOF\nBOSSMAN_BIND=$(hostname -I | cut -d ' ' -f 1)\nEOF\n```\n")).toEqual([]);
+    // A placeholder in prose or in a block that is not a Run block is not pasted from the page's Copy button.
+    expect(runBlockPlaceholders("For example, `ssh <user>@<address>`.\n\n```\nBOSSMAN_REGISTRY=docker.io/<namespace>\n```\n")).toEqual([]);
+  });
+
   it("repeat rule: 'repeat with' after a Run block fails, a plain sentence passes", () => {
     const fails = "```sh Run on the host\ncurl -sS http://x/api/health\n```\n\nRepeat with `curl -sS http://y/api/health` when the port is 3100.\n";
     expect(repeatProse(fails).map((r) => r.line)).toEqual([5]);
