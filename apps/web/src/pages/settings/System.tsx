@@ -946,11 +946,12 @@ function RecentUpdates({ rows, liveRows, older, progress, wait, maint, queued }:
   );
 }
 
-/** BOS-2408: what each runner-update wait did, kept in the database so a restart doesn't erase it. */
-export type PastWait = { id: string; startedAt: string; kind: string; endedAt: string | null; endOk: boolean | null; endTitle: string | null; swapTries: { slug: string; n: number; at: string; outcome: string; error?: string }[]; events: { at: string; text: string }[] };
-/** BOS-3437: what each kind of hold is called on screen (the server's kinds are update, settings, wrapup and building). */
+/** BOS-2408: what each update wait did (a runner's, and since BOS-4330 the server's), kept in the database so a restart doesn't erase it. */
+export type PastWait = { id: string; startedAt: string; kind: string; reason: string; endedAt: string | null; endOk: boolean | null; endTitle: string | null; swapTries: { slug: string; n: number; at: string; outcome: string; error?: string }[]; events: { at: string; text: string }[] };
+/** BOS-3437: what each kind of hold is called on screen (the kinds are update, settings, wrapup, building and server). */
 export function pastWaitKindLabel(kind: string): string {
   switch (kind) {
+    case "server": return "Server update";
     case "update": return "Runner update";
     case "settings": return "Setting change";
     case "wrapup": return "Wrap-up";
@@ -960,8 +961,16 @@ export function pastWaitKindLabel(kind: string): string {
 }
 export function pastWaitLine(w: PastWait): string {
   const failed = w.swapTries.filter((t) => t.outcome === "failed").length;
-  const how = w.endedAt ? (w.endTitle ?? "finished") : "still waiting";
+  const how = w.endedAt ? (w.endTitle ?? "finished") : w.kind === "server" ? "still on" : "still waiting";
   return `${how}${failed ? `, ${failed} ${failed === 1 ? "attempt" : "attempts"} to switch a runner failed` : ""}${w.events.length ? `, ${w.events.length} ${w.events.length === 1 ? "note" : "notes"}` : ""}`;
+}
+/**
+ * BOS-4330: who or what started a wait and why, as its own line, or null where the record says no more than the row's label
+ * ("runner update", "setting change").
+ */
+export function pastWaitReason(w: PastWait): string | null {
+  if ((w.kind !== "server" && w.kind !== "settings") || !w.reason || w.reason === "setting change") return null;
+  return w.reason[0]!.toUpperCase() + w.reason.slice(1);
 }
 /** One attempt to switch a company's runner to the new image, in words (BOS-3437). */
 export function swapTryLine(t: { slug: string; n: number; outcome: string; error?: string }): string {
@@ -1013,12 +1022,13 @@ function PastWaits() {
     <details data-testid="past-waits" style={{ fontSize: 13, margin: "6px 0" }}>
       <summary>Earlier waits for work to finish before an update ({holds.length})</summary>
       <p className="muted" style={{ margin: "6px 0 0" }}>
-        Before Boss Man updates a company's runner, it holds back new runs and waits for the work already going to finish. Each line is one of those waits, with what happened during it.
+        Before Boss Man updates itself or a company's runner, it holds back new work and waits for the work already going to finish. Each line is one of those waits, with what happened during it.
       </p>
       <ul style={{ margin: 0, padding: 0 }}>
         {holds.map((w) => (
           <li key={w.id} style={{ listStyle: "none", marginTop: 6 }}>
             <strong>{when(w.startedAt)}</strong> {pastWaitKindLabel(w.kind)}: {pastWaitLine(w)}
+            {pastWaitReason(w) && <div data-testid="past-wait-reason" style={{ overflowWrap: "anywhere" }}>{pastWaitReason(w)}</div>}
             {[...w.swapTries.map((t) => ({ at: t.at, text: swapTryLine(t) })), ...w.events]
               .sort((a, b) => a.at.localeCompare(b.at))
               .map((e, i) => (

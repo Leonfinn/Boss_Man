@@ -15,7 +15,7 @@ import type { Db } from "../db/client.js";
 import { decisions, settings } from "../db/schema.js";
 import { AnswerError, CANCEL_UPDATE, KEEP_WAITING_MORE, UPDATE_NOW_ANYWAY, markDecisionNotificationRead } from "./decisions.js";
 import type { NotifyInput } from "./notifications.js";
-import type { Available, DeployStatus, Headroom } from "./self-deploy.js";
+import { DIAGNOSIS_RESULT_WORDS, type Available, type DeployStatus, type Headroom } from "./self-deploy.js";
 import { DEPLOY_WAIT_KEY, quietRuns as envQuietRuns, softHold } from "./deploy-wait-hold.js";
 import { WAIT_RULES, serverWaitOf } from "./update-waits.js";
 import { SERVER_HOLD_KIND, updateHoldHistory } from "./update-hold-history.js";
@@ -175,10 +175,12 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
   }
 
   /** Ends the wait: the row goes, any open card goes, and what was parked starts again. `note` is only for ends self-deploy doesn't report itself. */
-  async function end(why: string, note?: Omit<NotifyInput, "companyId" | "link">) {
+  // `why` is read by the owner (Settings → Server and runner → Updates, "Earlier waits for work to finish"): plain words, a
+  // capital first, never a wait's or a result's internal name.
+  async function end(why: string, note?: Omit<NotifyInput, "companyId" | "link">, ok = note?.level !== "page") {
     const was = await get();
     await db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
-    if (was?.approvedAt) await history.close(was.approvedAt, { ok: note?.level !== "page", title: `Server update hold ended: ${why}`, body: note ? `${note.title}. ${note.body}` : "", kind: SERVER_HOLD_KIND, reason: holdReason(was) });
+    if (was?.approvedAt) await history.close(was.approvedAt, { ok, title: why, body: note ? `${note.title}. ${note.body}` : "", kind: SERVER_HOLD_KIND, reason: holdReason(was) });
     await withdrawCards();
     deps.log?.(`deploy wait ended: ${why}`);
     if (note) await deps.notify({ companyId: null, link: "#/settings", ...note });
@@ -300,7 +302,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
     if (until && Date.parse(until) > now().getTime()) {
       await save({ ...w, phase: "window", windowUntil: until });
       await markSeen(await deps.status());
-    } else await end("deployed; no trial");
+    } else await end("The update went live, with no trial");
   }
 
   /**
@@ -373,7 +375,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
           return await sendNow({ ...w, quiet: q }, false);
         } catch (err) {
           await db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
-          await history.close(w.approvedAt, { ok: false, title: "Server update hold ended: the request could not be written for the host", body: (err as Error).message, kind: SERVER_HOLD_KIND, reason: holdReason(w) });
+          await history.close(w.approvedAt, { ok: false, title: "Not sent: the request could not be written for the host", body: (err as Error).message, kind: SERVER_HOLD_KIND, reason: holdReason(w) });
           throw err;
         }
       }
@@ -431,7 +433,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
           // later on a busy machine, with no hold and no warning. One the host has already taken goes ahead as reported.
           const unsent = w.origin === "approve" && (w.phase === "waiting" || (w.phase === "sent" && (await deps.takeBack(w.decisionId))));
           if (unsent) await stampCardEnd(db, w.decisionId, { result: "not_sent", message: `Not sent: the machine was short of memory after ${rule.endMin} minutes of waiting` }, t);
-          await end(`${stage.kind} ended after ${rule.endMin} min`, {
+          await end(unsent ? `Not sent: the machine was still short of memory after ${rule.endMin} minutes` : `Stopped holding work back after ${rule.endMin} minutes of waiting for ${rule.words}`, {
             level: "page",
             title: `Update wait stopped after ${rule.endMin} minutes`,
             body: unsent
@@ -475,7 +477,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
           return get();
         }
         if (ours && s.result !== "running") {
-          await end(`the host reported ${s.result}`); // self-deploy tells the owner how it ended
+          await end(`The update ${DIAGNOSIS_RESULT_WORDS[s.result]}`, undefined, s.result === "nothing_new"); // self-deploy tells the owner how it ended
           return null;
         }
         if (!ours && w.origin === "approve" && t.getTime() - Date.parse(w.sentAt ?? w.approvedAt) > LOST_SEND_MS && !(await deps.requestWaiting(w.decisionId))) {
@@ -503,7 +505,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
         // An adopted window may carry a made-up id (the host's status had none): its own commit identifies it then.
         const mine = ours || (!!w.adopted && s?.target === "server" && s.to_commit === w.commit);
         if (mine && s && (s.result === "rolled_back" || s.result === "failed")) {
-          await end(`switched back in the window (${s.result})`);
+          await end(`The update ${DIAGNOSIS_RESULT_WORDS[s.result]} during its trial`, undefined, false);
           return null;
         }
         if (w.windowUntil && t < new Date(w.windowUntil)) return w;
@@ -512,14 +514,14 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
           await save(next);
           return next;
         }
-        await end("trial over");
+        await end("The update went live and its trial ended");
         return null;
       }
 
       // handover: the runner update's drain takes over with its full hold, or the owner put it off, or it never starts.
-      if (await deps.drainOn()) await end("the runner update's drain took over");
-      else if (!(await deps.runnerCardOpen())) await end("no runner update to hand over to");
-      else if (t.getTime() - Date.parse(w.handoverSince ?? w.approvedAt) > HANDOVER_MS) await end("the runner update didn't start within 30 minutes; it waits on its own card");
+      if (await deps.drainOn()) await end("The update went live and its trial ended; the runner update started next");
+      else if (!(await deps.runnerCardOpen())) await end("The update went live and its trial ended; no runner update was waiting any more");
+      else if (t.getTime() - Date.parse(w.handoverSince ?? w.approvedAt) > HANDOVER_MS) await end("The update went live and its trial ended; the runner update didn't start within 30 minutes, so it waits on its own card");
       else return w;
       return null;
     },
@@ -544,17 +546,17 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
       if (!w) return { cancelled: false };
       if (w.phase === "window" || w.phase === "handover") {
         // The update is already live: cancelling only lifts the hold early.
-        await end("cancelled by the owner after it went live", { level: "note", title: "Update hold lifted", body: `The update to ${short(w.commit)} is already live. Merge checks and runs are back to normal; the trial carries on as usual.` });
+        await end("Hold lifted early by the owner, after the update went live",{ level: "note", title: "Update hold lifted", body: `The update to ${short(w.commit)} is already live. Merge checks and runs are back to normal; the trial carries on as usual.` });
         return { cancelled: true };
       }
       // Sent and not in the inbox any more: the host has it, so it goes ahead and the hold stays until it ends.
       if (w.phase === "sent" && !(await deps.takeBack(w.decisionId))) return { cancelled: false, tooLate: true };
       if (w.origin === "hand") {
-        await end("hand wait stopped by the owner", { level: "note", title: "Stopped making room for the update", body: `Merge checks and runs are back to normal. The to-do to apply the update to ${short(w.commit)} by hand is still on your queue.` });
+        await end("The owner stopped making room for the update",{ level: "note", title: "Stopped making room for the update", body: `Merge checks and runs are back to normal. The to-do to apply the update to ${short(w.commit)} by hand is still on your queue.` });
         return { cancelled: true };
       }
       await stampCardEnd(db, w.decisionId, { result: "cancelled", message: "Cancelled by the owner before it was sent" }, now());
-      await end("cancelled by the owner", { level: "note", title: `Update to ${short(w.commit)} cancelled`, body: "Nothing was sent to the machine. Merge checks and runs are back to normal. The update is offered again in Settings → Server and runner → Updates." });
+      await end("Cancelled by the owner",{ level: "note", title: `Update to ${short(w.commit)} cancelled`, body: "Nothing was sent to the machine. Merge checks and runs are back to normal. The update is offered again in Settings → Server and runner → Updates." });
       return { cancelled: true };
     },
 

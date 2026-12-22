@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { cancelWrapLine, pastWaitKindLabel, pastWaitLine, swapTryLine, type PastWait } from "../src/pages/settings/System";
+import { cancelWrapLine, pastWaitKindLabel, pastWaitLine, pastWaitReason, swapTryLine, type PastWait } from "../src/pages/settings/System";
 
-const base: PastWait = { id: "a", startedAt: "2026-11-23T20:26:00Z", kind: "update", endedAt: null, endOk: null, endTitle: null, swapTries: [], events: [] };
+const base: PastWait = { id: "a", startedAt: "2026-11-23T20:26:00Z", kind: "update", reason: "runner update", endedAt: null, endOk: null, endTitle: null, swapTries: [], events: [] };
 
 describe("pastWaitLine (BOS-2408, BOS-3437)", () => {
   it("says a hold with no end is still waiting", () => {
@@ -24,7 +24,20 @@ describe("pastWaitKindLabel (BOS-3437)", () => {
     expect(pastWaitKindLabel("settings")).toBe("Setting change");
     expect(pastWaitKindLabel("wrapup")).toBe("Wrap-up");
     expect(pastWaitKindLabel("building")).toBe("Runner image build");
+    expect(pastWaitKindLabel("server")).toBe("Server update");
     expect(pastWaitKindLabel("something-new")).toBe("Update");
+  });
+});
+
+describe("pastWaitReason (BOS-4330)", () => {
+  it("says who started a server update and why Boss Man applied a setting, and nothing where the label already says it", () => {
+    expect(pastWaitReason({ ...base, kind: "server", reason: "server update to 996d01a4, started by the owner (alex), Deploy on the update card for 996d01a4" })).toBe("Server update to 996d01a4, started by the owner (alex), Deploy on the update card for 996d01a4");
+    expect(pastWaitReason({ ...base, kind: "settings", reason: "runner settings applied by Boss Man: x" })).toBe("Runner settings applied by Boss Man: x");
+    expect(pastWaitReason({ ...base, kind: "settings", reason: "setting change" })).toBeNull();
+    expect(pastWaitReason(base)).toBeNull();
+  });
+  it("a server hold with no end is still on (it may be live, in its trial)", () => {
+    expect(pastWaitLine({ ...base, kind: "server" })).toBe("still on");
   });
 });
 

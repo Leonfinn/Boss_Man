@@ -92,7 +92,29 @@ describe("a server update wait keeps a hold record that says who started it (BOS
     await svc.cancel();
     const [row] = await rows();
     expect(row?.endedAt).not.toBeNull();
-    expect(row?.endTitle).toBe("Server update hold ended: cancelled by the owner");
+    expect(row?.endTitle).toBe("Cancelled by the owner");
+  });
+
+  // The end title is shown to the owner in Settings, "Earlier waits for work to finish before an update".
+  it("words a give-up for memory and a host's failure plainly, with no internal name, and records them as not ok", async () => {
+    const d = deps();
+    const short: DeployWaitDeps = { ...d, headroom: async () => ({ version: 1, writtenAt: clock().toISOString(), availableMb: 100, needMb: 4096 }) };
+    const svc = deployWaitService(db, short);
+    await svc.begin({ decisionId: ID, commit: B, fromCommit: A, by: "alex" });
+    offset = 61 * MIN;
+    await svc.step();
+    const [gaveUp] = await rows();
+    expect(gaveUp).toMatchObject({ endTitle: "Not sent: the machine was still short of memory after 60 minutes", endOk: false });
+
+    const host = { result: null as "rolled_back" | null };
+    const other = deployWaitService(db, { ...d, status: async () => (host.result ? { id: ID, target: "server", mode: "deploy", result: host.result, message: "", from_commit: A, to_commit: B, started: "", ended: "" } as never : null) });
+    await other.begin({ decisionId: ID, commit: B, fromCommit: A, by: "alex" });
+    offset = 122 * MIN;
+    await other.step(); // goes ahead: sent
+    host.result = "rolled_back";
+    await other.step();
+    const failed = (await rows()).find((r) => r.startedAt.getTime() === t0 + 61 * MIN);
+    expect(failed).toMatchObject({ endTitle: "The update was switched back", endOk: false });
   });
 
   it("the runner drain's orphan sweep leaves a live server hold's row open, and the server's own sweep closes a lost one", async () => {
@@ -141,14 +163,15 @@ describe("one end time for the banner and updateWaits (BOS-4330)", () => {
   });
 });
 
-describe("a settings hold started by the runner-size reconciler names what drifted (BOS-4330)", () => {
+describe("a settings hold started by the runner-size reconciler says what drifted (BOS-4330)", () => {
   const GB = 1024 ** 3;
-  it("names the runner and its memory against the plan", () => {
-    const words = driftWords({ slots: 2, memoryBytes: 10 * GB, budget: null, runners: [{ slug: "boss-man-co", slots: 2, memoryBytes: 12 * GB, plannedBytes: 9.5 * GB }, { slug: "other", slots: 2, memoryBytes: 10 * GB }] });
-    expect(words).toBe("runner settings applied by Boss Man (the runner sizes it plans): boss-man-co memory 12 GB, planned 9.5 GB");
+  it("gives the memory against the plan, and whose runner only for the log (every company reads the reason)", () => {
+    const lc = { slots: 2, memoryBytes: 10 * GB, budget: null, runners: [{ slug: "boss-man-co", slots: 2, memoryBytes: 12 * GB, plannedBytes: 9.5 * GB }, { slug: "other", slots: 2, memoryBytes: 10 * GB }] };
+    expect(driftWords(lc)).toBe("runner settings applied by Boss Man (the runner sizes it plans): a runner's memory 12 GB, planned 9.5 GB");
+    expect(driftWords(lc, true)).toBe("runner settings applied by Boss Man (the runner sizes it plans): boss-man-co's memory 12 GB, planned 9.5 GB");
   });
 
-  it("names check slots too", () => {
-    expect(driftWords({ slots: 3, memoryBytes: 10 * GB, budget: null, runners: [{ slug: "acme", slots: 2, memoryBytes: 10 * GB }] })).toBe("runner settings applied by Boss Man (the runner sizes it plans): acme check slots 2, planned 3");
+  it("gives check slots too", () => {
+    expect(driftWords({ slots: 3, memoryBytes: 10 * GB, budget: null, runners: [{ slug: "acme", slots: 2, memoryBytes: 10 * GB }] })).toBe("runner settings applied by Boss Man (the runner sizes it plans): a runner's check slots 2, planned 3");
   });
 });

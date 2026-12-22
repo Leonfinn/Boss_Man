@@ -95,8 +95,11 @@ const checkLimit = checkLimitReconciler({
   }),
   launch: launcher,
   holdActive: async () => !!(await getHold(db)),
-  // BOS-4330: the hold's reason says which runner was off its plan and by how much.
-  startDrain: (why) => maintenance.start({ kind: "settings", reason: why }),
+  // BOS-4330: the hold's reason says by how much a runner was off its plan; every company can read it, so whose goes to the log only.
+  startDrain: (why, named) => {
+    app.log.info(named);
+    return maintenance.start({ kind: "settings", reason: why });
+  },
   // BOS-4484: defer runner drains/alerts during an active on-demand staging deploy (capped at 35 min failsafe).
   stagingRunning: async () => isTransientStagingRun(await selfDeploy.stagingStatus().catch(() => null)),
 });

@@ -118,22 +118,23 @@ export function memoryOff(r: RunnerRow, lc: Pick<LauncherChecks, "memoryBytes" |
 /**
  * BOS-4330: why the reconciler restarts the runners, in plain words, for the settings hold's reason (server_status holdRecords).
  * On 16 Dec a settings hold began at 18:47 and nothing said what had changed: "setting change" was the whole record.
- * Example: "runner settings applied by Boss Man (the runner sizes it plans): boss-man-co memory 12 GB, planned 9.5 GB".
- * Up to 3 runners are named. The plan moves when the run limits, check slots, unpaused agents or the other containers'
- * memory on the host change.
+ * Example: "runner settings applied by Boss Man (the runner sizes it plans): a runner's memory 12 GB, planned 9.5 GB".
+ * Up to 3 runners are listed. The plan moves when the run limits, check slots, unpaused agents or the other containers'
+ * memory on the host change. The hold's reason is read by every company's CEO and agents (server_status, the brief's
+ * UPDATE PENDING line), so it never says whose runner it is; `named` adds each runner's name, for the server log only.
  */
-export function driftWords(lc: Pick<LauncherChecks, "slots" | "memoryBytes" | "budget" | "runners">): string {
+export function driftWords(lc: Pick<LauncherChecks, "slots" | "memoryBytes" | "budget" | "runners">, named = false): string {
   const off = lc.runners.filter((r) => runnerOff(r, lc));
   const one = (r: RunnerRow) => {
     const parts: string[] = [];
     const slots = r.plannedSlots ?? lc.slots;
     if (r.slots !== slots) parts.push(`check slots ${r.slots}, planned ${slots}`);
     if (memoryOff(r, lc)) parts.push(`memory ${gb(r.memoryBytes)}, planned ${gb(r.plannedBytes ?? lc.memoryBytes)}`);
-    return `${r.slug} ${parts.join(" and ")}`;
+    return `${named ? r.slug : "a runner"}'s ${parts.join(" and ")}`;
   };
-  const named = off.slice(0, 3).map(one).join("; ");
+  const listed = off.slice(0, 3).map(one).join("; ");
   const more = off.length > 3 ? `; and ${off.length - 3} more` : "";
-  return `runner settings applied by Boss Man (the runner sizes it plans): ${named || "no runner named"}${more}`;
+  return `runner settings applied by Boss Man (the runner sizes it plans): ${listed || "no runner is off its plan now"}${more}`;
 }
 
 /** Whether this runner would be recreated: its check slots or memory are off its plan. One rule for the reconciler and Settings. */
@@ -335,8 +336,8 @@ type Deps = {
   launch: { enabled: boolean; setChecks: (n: number, agents?: number, companies?: CompanyNeeds) => Promise<void>; checks: () => Promise<LauncherChecks | null> };
   /** Whether a drain or hold is already going (a second start would only join it). */
   holdActive: () => Promise<boolean>;
-  /** BOS-4330: `why` names each runner that is off its plan and by how much (driftWords), kept as the hold's reason. */
-  startDrain: (why: string) => Promise<unknown>;
+  /** BOS-4330: `why` says how far the runners are off their plan (driftWords), kept as the hold's reason; `named` says whose, for the log. */
+  startDrain: (why: string, named: string) => Promise<unknown>;
   now?: () => number;
   /** Least time between two drains this service starts, so a recreate that cannot reach the plan does not hold the runners over and over. */
   cooldownMs?: number;
@@ -406,7 +407,7 @@ export function checkLimitReconciler(deps: Deps) {
       if (await deps.holdActive()) return "waiting";
       if (now() - lastStart < cooldown) return "waiting";
       lastStart = now();
-      await deps.startDrain(driftWords(lc));
+      await deps.startDrain(driftWords(lc), driftWords(lc, true));
       return "draining";
     },
   };
