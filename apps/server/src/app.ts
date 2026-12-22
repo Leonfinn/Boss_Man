@@ -112,7 +112,7 @@ import { refreshBriefs } from "./services/project-brief.js";
 import { planningService } from "./services/planning.js";
 import { chaptersService } from "./services/chapters.js";
 import { FeedbackError, feedbackService } from "./services/feedback.js";
-import { ceoAgentFor, FEEDBACK_NOTE_REASON, feedbackNoteWakeText, supportAgentFor } from "./services/feedback-wake.js";
+import { ceoAgentFor, FEEDBACK_NOTE_REASON, feedbackNoteWakeText, hasPausedSupport, supportAgentFor } from "./services/feedback-wake.js";
 import { portalRoutes, sendLogo, type PortalLimits } from "./portal.js";
 import { TicketImageError, ticketImagesService } from "./services/ticket-images.js";
 import { NOTE_KEEP_MAX, NOTE_PASTE_MAX, shrinkNote } from "./services/long-note.js";
@@ -600,7 +600,8 @@ export async function buildApp(opts: AppOptions) {
       if (!(await feedback.settings(n.companyId)).ceoTriage) return;
       const ceo = await ceoAgentFor(db, n.companyId);
       if (!ceo || n.createdByAgentId === ceo.id) return;
-      await scheduler.notify(ceo.id, { reason: "feedback", priority: 1, note: feedbackNoteWakeText(n, { forCeo: true }) });
+      const pausedSupport = await hasPausedSupport(db, n.companyId);
+      await scheduler.notify(ceo.id, { reason: "feedback", priority: 1, note: feedbackNoteWakeText(n, { forCeo: true, pausedSupport }) });
     },
     onReleased: (f) => notes.notify({ companyId: f.companyId, level: "note", title: `Released: ${f.title}`, body: "Every ticket delivering it is done.", link: `#/features/${f.companyId}/${f.id}` }),
     // BOS-2686: a merge is live once the server runs it; a fresh server has nothing recorded yet, so it is its own commit.

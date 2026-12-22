@@ -92,6 +92,42 @@ describe("agents and feedback", () => {
     expect(w[0]!.note).toContain("no Support agent");
   });
 
+  it("lets Support triage its own company's notes by linking, marking and archiving, but never create features", async () => {
+    const c = await setup();
+    const supportAgent = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Support Desk" })).json() as { id: string };
+    const f = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "CSV export" })).json();
+    const linkNote = (await c.req("POST", `/api/companies/${c.company.id}/feedback`, { text: "Customer asked for CSV export." })).json();
+    const archiveNote = (await c.req("POST", `/api/companies/${c.company.id}/feedback`, { text: "BOS-1 status: still checking." })).json();
+    const support = await c.mcp(supportAgent.id);
+    const call = async (args: Record<string, unknown>) => textOf(await support.callTool({ name: "feedback", arguments: args }));
+    // A reason is required and logged, as for a product manager.
+    expect(await call({ action: "link", noteId: linkNote.id, featureId: f.id })).toMatch(/Say why/);
+    expect(await call({ action: "link", noteId: linkNote.id, featureId: f.id, importance: "critical", reason: "Customer asked on the call." })).toBe("Linked.");
+    expect(await call({ action: "mark", noteId: linkNote.id, state: "processed", reason: "Linked to CSV export." })).toBe("Marked processed.");
+    expect(await call({ action: "mark", noteId: archiveNote.id, state: "archived", reason: "Misfiled agent status." })).toBe("Marked archived.");
+    const detail = (await c.req("GET", `/api/feedback/${linkNote.id}`)).json();
+    expect(detail.note.state).toBe("processed");
+    expect(detail.insights[0]).toMatchObject({ featureId: f.id, importance: "critical", createdBy: "Support Desk" });
+    const archived = (await c.req("GET", `/api/feedback/${archiveNote.id}`)).json() as { note: { state: string } };
+    expect(archived.note.state).toBe("archived");
+    const logged = await c.db.select().from(activity).where(and(eq(activity.companyId, c.company.id), eq(activity.kind, "feedback_triaged")));
+    expect(logged.map((l) => l.summary).join("\n")).toContain("Support Desk linked a feedback note");
+    expect(logged.map((l) => l.summary).join("\n")).toContain("Customer asked on the call.");
+    // Support cannot create features: it hands the note to a product manager or the CEO.
+    const refused = await support.callTool({ name: "feedback", arguments: { action: "create_feature", title: "Dark mode", reason: "Asked for it." } });
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).toMatch(/can't create features.*product manager/);
+    // An agent in another role is still refused.
+    const worker = await c.mcp(c.worker.id);
+    expect(textOf(await worker.callTool({ name: "feedback", arguments: { action: "mark", noteId: archiveNote.id, state: "archived", reason: "x" } }))).toMatch(/Only your company's CEO, a product manager or a Support agent/);
+    await worker.close();
+    // Support can only triage its own company's notes.
+    const other = (await c.req("POST", "/api/companies", { name: "Other" })).json() as { company: { id: string } };
+    const foreign = (await c.req("POST", `/api/companies/${other.company.id}/feedback`, { text: "Theirs." })).json() as { id: string };
+    expect(await call({ action: "mark", noteId: foreign.id, state: "archived", reason: "Should not work." })).toMatch(/No such note/);
+    await support.close();
+  });
+
   it("pages the feature lists past 60, says the total, and takes q and offset", async () => {
     const c = await setup();
     await c.db.insert(features).values(Array.from({ length: 62 }, (_, i) => ({ companyId: c.company.id, title: `Feature ${i + 1}`, description: i === 61 ? "Needle inside" : "plain" })));
@@ -483,7 +519,7 @@ describe("a product manager runs features, roadmap and portal (BOS-1359)", () =>
 
     // A plain worker still can't.
     const worker = await c.mcp(c.worker.id);
-    expect(textOf(await worker.callTool({ name: "feedback", arguments: { action: "create_feature", title: "Nope", reason: "x" } }))).toMatch(/Only your company's CEO or a product manager/);
+    expect(textOf(await worker.callTool({ name: "feedback", arguments: { action: "create_feature", title: "Nope", reason: "x" } }))).toMatch(/Only your company's CEO, a product manager or a Support agent/);
     expect(textOf(await worker.callTool({ name: "roadmap", arguments: { action: "list" } }))).toMatch(/Only your company's CEO, a manager or a product manager/);
     await worker.close();
   });

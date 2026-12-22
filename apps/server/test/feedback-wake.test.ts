@@ -5,7 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { wakes } from "../src/db/schema.js";
+import { agents, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -18,7 +18,7 @@ const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).conte
 
 async function setup(opts: { ceoTriage?: boolean; support?: boolean } = {}) {
   const { db, close } = await openPglite();
-  let clock = new Date("2026-12-17T12:00:00.000Z");
+  let clock = new Date();
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 10_000 }, workspaceRoot: "/ws", now: () => clock });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
@@ -110,6 +110,18 @@ describe("feedback note wakes (BOS-4261)", () => {
     const f = await c.feedback.createFeature(c.company.id, { title: "Exports", status: "planned", portalVisible: true, publicSummary: "Download your data." });
     await c.feedback.portalVote(c.company.id, "visitor-2", { featureId: f.id, importance: "important" });
     expect(await c.wakeRows(c.support!.id)).toHaveLength(1);
+  });
+
+  it("words the CEO fallback as paused Support when the Support agent is paused", async () => {
+    ctx = await setup({ ceoTriage: true });
+    const c = ctx;
+    await c.db.update(agents).set({ paused: true }).where(eq(agents.id, c.support!.id));
+    const note = (await c.req("POST", `/api/companies/${c.company.id}/feedback`, { text: "After pause." })).json() as { id: string };
+    const ceoWakes = await c.wakeRows(c.ceo.id);
+    expect(ceoWakes).toHaveLength(1);
+    expect(ceoWakes[0]!.note).toContain("Support agent is paused");
+    expect(ceoWakes[0]!.note).toContain(`noteId ${note.id}`);
+    expect(ceoWakes[0]!.note).not.toContain("has no Support agent");
   });
 
   it("does not wake Support for a note Support logged itself", async () => {
