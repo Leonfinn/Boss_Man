@@ -549,8 +549,8 @@ export function chatService(
       const done = await doneInThisReply(db, runId, text, changesAtReply.get(runId));
       // BOS-2741 (R2): a chat reply is the run's closing message, so it can't be held; the receipt check's rewrite is named under it.
       const receipt = ownerTextReceiptRefusal(text)?.replace(/^Not sent\. /, "Boss Man check: ") ?? null;
-      // BOS-3550: a CEO's promise of later work, with no ticket made in this run or named in the reply, is noted under it (not held, same reason).
-      const unbacked = r.agentId ? await unbackedPromise(db, { companyId: r.companyId, agentId: r.agentId, runId }, text) : null;
+      // BOS-3550: a CEO's promise of later work, with no ticket made in this run or named in the reply, is noted under it (not held, same reason). BOS-4524 keeps this note for the CEO's chat only.
+      const unbacked = r.agentId && (await isCeo(r.agentId)) ? await unbackedPromise(db, { companyId: r.companyId, agentId: r.agentId, runId }, text) : null;
       // BOS-3565: and the CEO is woken, once per run, with the promise sentence, so the ticket gets filed. The note says so only when the wake was made.
       const woken = unbacked && r.agentId ? await wakeForUnbackedPromise(r.agentId, runId, unbacked) : false;
       const notes = [links, done, receipt, unbacked ? (woken ? UNBACKED_PROMISE_CHAT_NOTE_WOKEN : UNBACKED_PROMISE_CHAT_NOTE) : null].filter(Boolean);

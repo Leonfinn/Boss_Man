@@ -22,11 +22,7 @@ You need:
 
 Every command here runs in a terminal on the machine that will run Boss Man.
 
-- From a laptop: open Terminal (macOS) or PowerShell (Windows) and connect over SSH with the user name and address you gave the machine (for example `ssh alex@192.168.1.20`). The first time, type `yes` to trust the machine, then its password.
-
-  ```
-  ssh <your user name>@<host-ip>
-  ```
+- From a laptop: open Terminal (macOS) or PowerShell (Windows) and connect over SSH. Type `ssh`, a space, the user name you gave the machine, `@` and the machine's address, then press Enter. For example, with the user name `alex` and the address `192.168.1.20`, type `ssh alex@192.168.1.20`. The first time, type `yes` to trust the machine, then its password.
 
 - TrueNAS SCALE: **System → Shell** in its web page (a root shell).
 - Proxmox: the virtual machine's **Console** in the Proxmox web page, or SSH as above.
@@ -149,11 +145,7 @@ Each prints `Verified OK` when the file is the one the release signed.
 The images are the same bytes in every registry, so this only decides where Docker downloads them from.
 
 - **GitHub's registry (`ghcr.io`) is the default** and the only one published today. It has no download limit for public images.
-- **Docker Hub** is supported by the setting but is **not published yet**, so it is untested. When it is, you change one line in `images.env`:
-
-  ```
-  BOSSMAN_REGISTRY=docker.io/<namespace>
-  ```
+- **Docker Hub** is supported by the setting but is **not published yet**, so it is untested. When it is, you change one line in `images.env`: `BOSSMAN_REGISTRY=` followed by `docker.io/` and the Docker Hub account the images are published under (not named yet, because nothing is published there yet).
 
   Docker Hub limits anonymous downloads per IP address. If a pull fails with "toomanyrequests", run `docker login` with a free Docker Hub account and try again, or go back to `ghcr.io`: the digests are identical, so nothing else changes.
 
