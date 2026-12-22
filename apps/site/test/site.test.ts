@@ -50,7 +50,9 @@ describe("build", () => {
     expect(html).toContain('<nav class="g-toc" aria-label="On this page">');
     expect(html).toContain('<a href="/guides/install-boss-man" aria-current="page">Install Boss Man</a>');
     expect(html).toContain('data-copy aria-label="Copy: ');
-    expect(html).toContain("&lt;host-ip&gt;"); // placeholders in commands are shown, not swallowed as HTML
+    // BOS-4209: commands carry no <host-ip> placeholder any more, escaped or raw (it pastes as a shell error)
+    expect(html).not.toContain("&lt;host-ip&gt;");
+    expect(html).not.toContain("<host-ip>");
     expect(html).toContain('<div class="check">');
   });
 
