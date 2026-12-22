@@ -20,7 +20,7 @@ import { record } from "../src/services/activity.js";
 import { lineEvent, passedCheckWaitingToLand } from "../src/services/merge-line.js";
 import { DEPLOY_WAIT_KEY } from "../src/services/deploy-wait-hold.js";
 import { UPDATE_HOLD_FLOOR_KEY } from "../src/services/update-waits.js";
-import { QUEUE_READINGS_KEY } from "../src/services/queue-growth.js";
+import { QUEUE_READINGS_KEY, QUEUE_SAMPLE_MIN } from "../src/services/queue-growth.js";
 import { checkQueue } from "../src/services/check-queue.js";
 import { BACKGROUND_LANE_AGE_KEY } from "../src/services/check-gate.js";
 import { CI_WAIT_OVER_MIN } from "../src/services/stuck-line-rules.js";
@@ -1212,7 +1212,7 @@ describe("check-over-limit: a check running past twice its scope's limit (the ru
 });
 
 describe("queue-growing: up on 3 passes in a row and the oldest check waited over 60 minutes, whatever the slots do", () => {
-  /** One pass a minute, adding `add` queued checks first; the oldest one queued `oldestAgo` minutes ago. */
+  /** One sample every QUEUE_SAMPLE_MIN minutes, adding `add` queued checks first; the oldest one queued `oldestAgo` minutes ago. */
   const run = async (adds: number[], oldestAgo: number, busySlots = true) => {
     const a = await ctx.ticket("Waiting change");
     if (busySlots) await ctx.job(a.id, { state: "running", startedAt: clock });
@@ -1220,7 +1220,7 @@ describe("queue-growing: up on 3 passes in a row and the oldest check waited ove
     for (const n of adds) {
       for (let i = 0; i < n; i++) await ctx.job((await ctx.ticket(`Queued ${Math.random()}`)).id, { kind: "pre_review", scope: "quick", state: "queued", queuedAt: first ? new Date(clock.getTime() - oldestAgo * MIN) : clock }), (first = false);
       await ctx.built.ledger.pass();
-      ctx.advance(1);
+      ctx.advance(QUEUE_SAMPLE_MIN);
     }
   };
 
@@ -1250,7 +1250,7 @@ describe("queue-growing: up on 3 passes in a row and the oldest check waited ove
     for (const n of [1, 1, 1]) {
       await ctx.job((await ctx.ticket(`After restart ${n}${Math.random()}`)).id, { kind: "pre_review", scope: "quick", state: "queued", queuedAt: clock });
       await ctx.built.ledger.pass();
-      ctx.advance(1);
+      ctx.advance(QUEUE_SAMPLE_MIN);
     }
     expect(await ctx.faultCards("queue-growing")).toHaveLength(1);
   });
@@ -1267,14 +1267,14 @@ describe("queue-growing: up on 3 passes in a row and the oldest check waited ove
 
   it("stays open with its fault plan on a 3-pass plateau and +1 arrivals while still overdue, and closes once the overdue backlog clears (BOS-4122)", async () => {
     const oldestTicket = await ctx.ticket("Oldest queued check");
-    const oldestJob = await ctx.job(oldestTicket.id, { kind: "pre_review", scope: "quick", state: "queued", queuedAt: new Date(clock.getTime() - 65 * MIN) });
-    // Build a growing queue over 6 passes: 1, 1, 1, 2, 3, 4 servable checks.
+    const oldestJob = await ctx.job(oldestTicket.id, { kind: "pre_review", scope: "quick", state: "queued", queuedAt: new Date(clock.getTime() - 40 * MIN) });
+    // Build a growing queue over 6 samples: 1, 1, 1, 2, 3, 4 servable checks. The oldest wait is 65 minutes by the 6th.
     for (const add of [0, 0, 0, 1, 1, 1]) {
       for (let i = 0; i < add; i++) {
         await ctx.job((await ctx.ticket(`Queued ${Math.random()}`)).id, { kind: "pre_review", scope: "quick", state: "queued", queuedAt: clock });
       }
       await ctx.built.ledger.pass();
-      ctx.advance(1);
+      ctx.advance(QUEUE_SAMPLE_MIN);
     }
 
     const opened = await ctx.faultCards("queue-growing");
@@ -1326,9 +1326,9 @@ describe("queue-growing: up on 3 passes in a row and the oldest check waited ove
     ctx.advance(1);
     await ctx.db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
     await ctx.built.ledger.pass();
-    // The first pass after the hold records the floor; the next readings keep the length history, and the oldest is only 2 minutes on.
+    // The first pass after the hold records the floor; the next readings keep the length history, and the oldest stays within the limit.
     for (let i = 0; i < 6; i++) {
-      ctx.advance(1);
+      ctx.advance(QUEUE_SAMPLE_MIN);
       await ctx.built.ledger.pass();
     }
     expect(await ctx.faultCards("queue-growing")).toHaveLength(0);
