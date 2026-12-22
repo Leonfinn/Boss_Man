@@ -401,7 +401,7 @@ export async function releaseHolds(this: ReviewSelf, ctx: ReviewCtx, ticketId?: 
   if (deps.isLeader && !deps.isLeader()) return [];
   // BOS-4254: merge cards open for a push GitHub refused as the second account being suspended close into the one pause card, and
   // their merges are held on it, before the holds are read. Only the sweep's and a merge's own pass (no ticket named) does this.
-  if (!ticketId) await foldFromOpenCards(db, async (companyId) => !!(await deps.gitCiToken?.(companyId).catch(() => undefined)));
+  if (!ticketId) await foldFromOpenCards(db);
   return releaseReadyHolds(db, (id) => this.startLanding(id, "Boss Man (what this merge waited on is merged and live)"), ticketId);
 }
 

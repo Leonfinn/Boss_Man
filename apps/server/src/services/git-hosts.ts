@@ -127,7 +127,7 @@ export const saidOf = (message: string): string => redactForModel(message).repla
  * Wording GitHub gives for a suspension is not yet confirmed from a real refusal, so a 403 with other words stays "other"
  * (the old fall back); a 401 is always "stopped".
  */
-export const STOPPED_WORDS = /suspend|revoked|bad credentials|\b(?:account|user|token)\b[^.]{0,60}\b(?:blocked|disabled|flagged|locked)\b|\b(?:blocked|disabled|flagged|locked)\b[^.]{0,40}\b(?:account|user|token)\b/i;
+const STOPPED_WORDS = /suspend|revoked|bad credentials|\b(?:account|user|token)\b[^.]{0,60}\b(?:blocked|disabled|flagged|locked)\b|\b(?:blocked|disabled|flagged|locked)\b[^.]{0,40}\b(?:account|user|token)\b/i;
 export function actionsRefusalKind(status: number | undefined, message: string, opts?: { rateLimited?: boolean }): "stopped" | "rate_limited" | "other" {
   if (opts?.rateLimited || status === 429 || (status === 403 && RATE_LIMIT_TEXT.test(message))) return "rate_limited";
   if (status === 401) return "stopped";

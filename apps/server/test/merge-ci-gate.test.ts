@@ -1004,7 +1004,9 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
   describe("BOS-4254: the runner's push is refused as the second account being suspended", () => {
     const PUSH_SUSPENDED = "Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: remote: Your account is suspended. Please visit https://support.github";
     const pausedCards = (c: NonNullable<typeof ctx>) => c.db.select({ dedupeKey: decisions.dedupeKey, status: decisions.status, tier: decisions.tier, question: decisions.question }).from(decisions).where(sql`${decisions.question} like 'GitHub refused the second account''s token for Boss Man%'`);
-    const open = (c: NonNullable<typeof ctx>) => c.db.select({ dedupeKey: decisions.dedupeKey }).from(decisions).where(eq(decisions.status, "open"));
+    // Only the two kinds this is about: another open card the setup may gain is not this test's business.
+    const open = async (c: NonNullable<typeof ctx>) =>
+      (await c.db.select({ dedupeKey: decisions.dedupeKey }).from(decisions).where(eq(decisions.status, "open"))).filter((d) => d.dedupeKey?.startsWith("merge-stuck:") || d.dedupeKey?.startsWith("owner-todo:ci-token-paused:"));
 
     it("starts the pause and the one owner card, holds the merge, sends nothing back, and calls GitHub with no token", async () => {
       const c = (ctx = await setup({ publishError: PUSH_SUSPENDED }));

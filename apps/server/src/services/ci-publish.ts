@@ -4,7 +4,7 @@
 import type { MergeResult } from "@boss-man/shared";
 import type { SlowJob } from "./ci-flake.js";
 import type { GithubTokenName } from "./github-write-limiter.js";
-import { actionsRefusalKind, GitHostError, saidOf, STOPPED_WORDS, type CiRun, type CiStatus, type GitHostConfig, type gitHostService, type RerunAnswer } from "./git-hosts.js";
+import { actionsRefusalKind, GitHostError, saidOf, type CiRun, type CiStatus, type GitHostConfig, type gitHostService, type RerunAnswer } from "./git-hosts.js";
 
 /** BOS-1070: how the gate waits for CI. Tests pass shorter ones through deps.ciTiming. */
 export const CI_TIMING = {
@@ -160,23 +160,25 @@ export const pausedWhy = (said: string) => `${CI_PAUSED}: GitHub refused the sec
  * something..." (which can quote branch content) never matches.
  */
 const PUSH_FAILED = /^Couldn't push the merge commit to \S+ for the git host's CI:\s*([\s\S]*)$/;
+/** GitHub answering about what was pushed (a large file, secret scanning, workflow scope), never about the login. */
+const PUSH_CONTENT_REFUSED = /\[remote rejected\]|refusing to allow|\bGH0\d\d\b|exceeds GitHub's file size limit/i;
+// Branch content (file, repo and branch names) is quoted in git's words, so the account or token must be the subject of its line.
+const ACCOUNT_REFUSED = /^remote:\s*(?:error:\s*)?(?:sorry[.,]\s*)?(?:(?:your|this|the)\s+)?(?:(?:github|user|personal access|access)\s+)?(?:account|user|token)\s+(?:(?:is|was|has)\s+)?(?:been\s+)?(?:temporarily\s+|permanently\s+)?(?:suspended|blocked|disabled|revoked|flagged|locked)\b/i;
+const LOGIN_REFUSED = /^(?:fatal:\s*Authentication failed|remote:\s*(?:Invalid username or (?:password|token)|Bad credentials))|\breturned error:\s*401\b/i;
 /**
- * BOS-4254: GitHub's refusal of the account behind a failed push, read from the runner's error text, or null when the text is not
- * a failed push or says nothing about a refused login. The status is git's own `returned error: NNN` line when there is one; our
- * records cut the text before that line (Brains, 12 Dec: "remote: Your account is suspended. Please visit https://support.github...")
- * so without one, "Authentication failed" / "Invalid username or password" read as 401 and git's own `remote:` words about a
- * suspended, blocked, disabled or revoked account or token as 403 (the same words actionsRefusalKind reads). The caller still asks
- * actionsRefusalKind: a plain "Permission to ... denied" 403 stays "other".
+ * BOS-4254: GitHub's refusal of the account behind a failed push, read line by line from the runner's error text, or null when the
+ * text is not a failed push, is about the pushed content, or says nothing about a refused login. An account line reads as git's own
+ * `returned error: NNN` status, or 403 when our records cut the text before it (Brains, 12 Dec); a refused login reads as 401. A
+ * plain "Permission to ... denied" 403 is neither.
  */
 export function pushRefusalOf(message: string): ActionsRefusal | null {
   const m = PUSH_FAILED.exec(message.trimStart());
-  if (!m) return null;
-  const git = m[1]!;
-  const status = /returned error:\s*(\d{3})\b/.exec(git)?.[1];
-  if (status) return { status: Number(status), said: saidOf(git) };
-  if (/Authentication failed|Invalid username or password|Bad credentials/i.test(git)) return { status: 401, said: saidOf(git) };
-  if (STOPPED_WORDS.test(git)) return { status: 403, said: saidOf(git) };
-  return null;
+  if (!m || PUSH_CONTENT_REFUSED.test(m[1]!)) return null;
+  const lines = m[1]!.split(/[\r\n]+/).map((l) => l.trim());
+  const about = lines.findIndex((l) => ACCOUNT_REFUSED.test(l));
+  if (about >= 0) return { status: Number(/returned error:\s*(\d{3})\b/.exec(m[1]!)?.[1] ?? 403), said: saidOf(lines.slice(about).join("\n")) };
+  const login = lines.findIndex((l) => LOGIN_REFUSED.test(l));
+  return login >= 0 ? { status: 401, said: saidOf(lines.slice(login).join("\n")) } : null;
 }
 /** BOS-4254: the refusal behind a failed push when GitHub turned the second account away as suspended, blocked or revoked ("stopped"); null for any other failure. */
 export const stoppedPushRefusal = (target: CiTarget, err: unknown): ActionsRefusal | null => {

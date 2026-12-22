@@ -3,14 +3,16 @@
 // owner's own token, which owns the repo and could be locked the same way. Now such a refusal pauses the second account's token
 // for CI_TOKEN_PAUSE_MS, makes no call with either token meanwhile, and raises one card to the owner. The pause is a row in
 // `settings` (kept across restarts and the blue/green swap), never memory. ci-publish.ts reads it through CiPauseGate.
-import { and, eq, sql } from "drizzle-orm";
+import { usesGithubCi } from "@boss-man/shared";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { decisions, settings, tickets } from "../db/schema.js";
+import { decisions, projects, secretGrants, secrets, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { pushRefusalOf, CI_PAUSED, type ActionsRefusal, type CiPauseGate, type CiPauseState } from "./ci-publish.js";
 import { clearMergeCards, clearOwnerTodo, raiseOwnerTodo } from "./decisions.js";
 import { actionsRefusalKind, saidOf } from "./git-hosts.js";
 import { lineEvent } from "./merge-line.js";
+import { WAIT_FOR_CI_KEY } from "./review-common.js";
 import { clearPauseDates, ensurePauseHold } from "./review-holds.js";
 import { SCREEN_DIFFERENT_OPTION } from "./steps.js";
 
@@ -91,16 +93,31 @@ export async function pauseCiToken(db: Db, companyId: string, refusal: ActionsRe
 /** BOS-4254: an open merge card whose own text is a push GitHub refused as the second account being suspended, blocked or revoked. */
 type PushRefusalCard = { companyId: string; ticketId: string; refusal: ActionsRefusal; at: Date };
 
+/** When the company's present GIT_CI_TOKEN began here (its grant, or its last rotation); null with none granted. */
+async function ciTokenSince(db: Db, companyId: string): Promise<Date | null> {
+  const [row] = await db
+    .select({ granted: secretGrants.createdAt, rotated: secrets.updatedAt })
+    .from(secretGrants)
+    .innerJoin(secrets, eq(secrets.id, secretGrants.secretId))
+    .where(and(eq(secretGrants.companyId, companyId), eq(secretGrants.envName, "GIT_CI_TOKEN"), isNull(secretGrants.deployTargetId)));
+  return row ? (row.granted > row.rotated ? row.granted : row.rotated) : null;
+}
+
 /**
  * The open `check_stuck` cards (the merge cards of tickets still in review) whose output is a refused push that
  * actionsRefusalKind calls "stopped": the same reading the push itself gets. Any other cause (a failed check, a runner gone, a 5xx,
- * a plain "Permission denied", the workflow-scope card) is not read as one. One company, or every company.
+ * a plain "Permission denied", the workflow-scope card) is not read as one. Also left out: a card raised before the present second
+ * account's token began (the owner's own token, or a replaced one, pushed), and every card while merges don't wait for GitHub CI
+ * (the company switch, or the project's setting, BOS-4243). One company, or every company.
  */
 async function openPushRefusalCards(db: Db, companyId?: string): Promise<PushRefusalCard[]> {
+  const [wait] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, WAIT_FOR_CI_KEY));
+  if (wait?.value !== true) return [];
   const rows = await db
-    .select({ companyId: decisions.companyId, context: decisions.context, at: decisions.createdAt })
+    .select({ companyId: decisions.companyId, context: decisions.context, at: decisions.createdAt, githubCi: projects.githubCi })
     .from(decisions)
     .innerJoin(tickets, sql`${tickets.id}::text = ${decisions.context}->>'ticketId'`)
+    .innerJoin(projects, eq(projects.id, tickets.projectId))
     .where(
       and(
         eq(decisions.status, "open"),
@@ -111,9 +128,13 @@ async function openPushRefusalCards(db: Db, companyId?: string): Promise<PushRef
       ),
     );
   const out: PushRefusalCard[] = [];
+  const tokens = new Map<string, Date | null>();
   for (const r of rows) {
     const c = r.context as { ticketId?: unknown; output?: unknown };
-    if (typeof c.ticketId !== "string" || typeof c.output !== "string") continue;
+    if (typeof c.ticketId !== "string" || typeof c.output !== "string" || !usesGithubCi(r.githubCi)) continue;
+    if (!tokens.has(r.companyId)) tokens.set(r.companyId, await ciTokenSince(db, r.companyId));
+    const since = tokens.get(r.companyId);
+    if (!since || r.at < since) continue;
     const refusal = pushRefusalOf(c.output);
     if (refusal && actionsRefusalKind(refusal.status, refusal.said) === "stopped") out.push({ companyId: r.companyId, ticketId: c.ticketId, refusal, at: r.at });
   }
@@ -149,12 +170,12 @@ export async function foldPushRefusalCards(db: Db, companyId: string, pause: { u
 export const PUSH_CARD_PAUSE_START_MS = 48 * 60 * 60_000;
 
 /**
- * BOS-4254: for the sweep. Merge cards for a refused push may be open from before this existed (11 Dec: 13 of them) and nothing
- * retries those tickets, so the pause would never be set. For each company with such a card: while a pause is on, fold them into it;
- * with none on, and the company has a second account's token, start one from the newest card's own words, but only when that card is
- * under PUSH_CARD_PAUSE_START_MS old (an old failure must not start a pause), which folds them too. Never throws.
+ * BOS-4254: for the sweep. Merge cards for a refused push may be open from before this existed and nothing retries those tickets,
+ * so the pause would never be set. For each company with such a card (openPushRefusalCards): while a pause is on, fold them into it;
+ * with none on, start one from the newest card's own words, but only when that card is under PUSH_CARD_PAUSE_START_MS old (an old
+ * failure must not start a pause), which folds them too. Never throws.
  */
-export async function foldFromOpenCards(db: Db, hasSecondAccount: (companyId: string) => Promise<boolean>, now: Date = new Date()): Promise<number> {
+export async function foldFromOpenCards(db: Db, now: Date = new Date()): Promise<number> {
   try {
     const cards = await openPushRefusalCards(db);
     const byCompany = new Map<string, PushRefusalCard[]>();
@@ -168,7 +189,6 @@ export async function foldFromOpenCards(db: Db, hasSecondAccount: (companyId: st
       }
       const newest = list.reduce((a, b) => (b.at.getTime() > a.at.getTime() ? b : a));
       if (now.getTime() - newest.at.getTime() > PUSH_CARD_PAUSE_START_MS) continue;
-      if (!(await hasSecondAccount(companyId).catch(() => false))) continue;
       await pauseCiToken(db, companyId, newest.refusal, now);
       folded += list.length;
     }

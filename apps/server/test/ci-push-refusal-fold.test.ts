@@ -3,15 +3,16 @@
 // shape (raiseMergeStuck's own output, as 15 refused pushes recorded it on 11 Dec: git's words after the runner's prefix, no status
 // line); the other causes' texts are made up. Each test fails on the code before this ticket (nothing folds, nothing is held).
 import { randomBytes } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { SENIOR_DEV_TEMPLATE, type RunnerCommand, type WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, decisions, reviewHolds, reviewRequests, settings, tickets } from "../src/db/schema.js";
+import { activity, agents, decisions, reviewHolds, reviewRequests, secretGrants, secrets, settings, tickets } from "../src/db/schema.js";
 import { raiseMergeStuck } from "../src/services/decisions.js";
 import { activeCiPause, clearCiPause, foldFromOpenCards, foldPushRefusalCards, pauseCiToken, PUSH_CARD_PAUSE_START_MS } from "../src/services/ci-token-pause.js";
 import { holdView } from "../src/services/review-holds.js";
+import { DEC11_CARD_TEXT, DEC11_QUEUE_ROWS } from "./fixtures/merge-line-11-dec.js";
 
 const HOUR = 3_600_000;
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -30,28 +31,39 @@ const BAD_GATEWAY = "Couldn't push the merge commit to bossman-ci/6d1f for the g
 const NO_WORKFLOW_SCOPE = "Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: remote: refusing to allow a Personal Access Token to create or update workflow `.github/workflows/ci.yml` without `workflow` scope";
 const PERMISSION = "Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: remote: Permission to acme/app.git denied to ci-user.\nfatal: unable to access 'https://example.com/acme/app.git/': The requested URL returned error: 403";
 
-async function setup(opts: { secondAccount?: boolean } = {}) {
+async function setup(opts: { secondAccount?: boolean; waitForCi?: boolean } = {}) {
   const { db, close } = await openPglite();
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
+  const master = { version: 1, key: randomBytes(32) };
+  const boot = () => buildApp({ db, master, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
+  let built = await boot();
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  await db.insert(settings).values({ key: "wait_for_ci", value: opts.waitForCi ?? true });
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
-  await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/site.git" });
+  await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/leon/site.git" });
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const sent: RunnerCommand[] = [];
-  built.runners.connect(reg.runnerId, (c) => {
-    sent.push(c);
-    if (c.type === "workspace.diff") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: DIFF }));
-    if (c.type === "workspace.merge") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { status: "merged", commit: "c".repeat(40) } }));
-    if (c.type === "workspace.migrations") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { needed: false, reason: "none" } }));
-    return true;
-  }, ["carried-check"]);
-  if (opts.secondAccount) {
+  const connect = () =>
+    built.runners.connect(reg.runnerId, (c) => {
+      sent.push(c);
+      if (c.type === "workspace.diff") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: DIFF }));
+      if (c.type === "workspace.merge") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { status: "merged", commit: "c".repeat(40) } }));
+      if (c.type === "workspace.migrations") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { needed: false, reason: "none" } }));
+      return true;
+    }, ["carried-check"]);
+  connect();
+  /** Grants the second account's token, dated `ago` back, so cards a test ages still come after it. */
+  const grantSecond = async (ago = 30 * 24 * HOUR) => {
     const made = await built.secrets.create({ name: "Merge gate token (second account)", kind: "generic", value: "made-up-token" } as never);
-    await built.secrets.grant(made.secret.id, company.id, "GIT_CI_TOKEN");
-  }
+    const grant = await built.secrets.grant(made.secret.id, company.id, "GIT_CI_TOKEN");
+    const at = new Date(Date.now() - ago);
+    await db.update(secrets).set({ updatedAt: at }).where(eq(secrets.id, made.secret.id));
+    await db.update(secretGrants).set({ createdAt: at }).where(eq(secretGrants.id, grant.id));
+    return made.secret.id;
+  };
+  const secretId = opts.secondAccount === false ? null : await grantSecond();
   const hire = async (name: string, set: Partial<typeof agents.$inferInsert> = {}) => {
     const a = (await req("POST", `/api/companies/${company.id}/agents`, { name })).json() as { id: string };
     if (Object.keys(set).length) await db.update(agents).set(set).where(eq(agents.id, a.id));
@@ -74,7 +86,17 @@ async function setup(opts: { secondAccount?: boolean } = {}) {
   const started = async (ticketId: string) => (await db.select({ k: activity.kind, s: activity.summary }).from(activity).where(eq(activity.ticketId, ticketId))).filter((a) => a.k === "merge_line" && a.s.includes("merge attempt started")).length;
   const note = async (ticketId: string) => (await db.select({ k: activity.kind, s: activity.summary }).from(activity).where(eq(activity.ticketId, ticketId))).filter((a) => a.k === "merge_ci").map((a) => a.s);
   const age = (ticketId: string, ms: number) => db.update(decisions).set({ createdAt: new Date(Date.now() - ms) }).where(and(eq(decisions.companyId, company.id), eq(decisions.dedupeKey, `merge-stuck:${ticketId}`)));
-  return { ...built, db, close, req, company, project, worker, reviewer, stuck, cardOf, cards, pauseCards, started, note, age };
+  const ret = {
+    ...built, db, close, req, company, project, worker, reviewer, stuck, cardOf, cards, pauseCards, started, note, age, grantSecond, secretId,
+    /** The server stops and another starts on the same database; the runner connects again. */
+    restart: async () => {
+      await built.app.close();
+      built = await boot();
+      connect();
+      Object.assign(ret, built);
+    },
+  };
+  return ret;
 }
 
 const REFUSAL = { status: 403, said: "remote: Your account is suspended. Please visit https://support.github" };
@@ -173,7 +195,7 @@ describe("BOS-4254: the open merge cards for a refused push close into the one p
 
 describe("BOS-4254: the sweep folds cards that were open before any push was refused again", () => {
   it("no pause, a 2-hour-old card and a second account's token: the pause starts from the card's own words, one card, the fold", async () => {
-    ctx = await setup({ secondAccount: true });
+    ctx = await setup();
     const a = await ctx.stuck("Alpha", SUSPENDED);
     const b = await ctx.stuck("Bravo", SUSPENDED);
     await ctx.age(a, 2 * HOUR);
@@ -194,7 +216,7 @@ describe("BOS-4254: the sweep folds cards that were open before any push was ref
   });
 
   it("no pause and a card older than 48 hours: nothing starts and the card is untouched", async () => {
-    ctx = await setup({ secondAccount: true });
+    ctx = await setup();
     const a = await ctx.stuck("Alpha", SUSPENDED);
     await ctx.age(a, PUSH_CARD_PAUSE_START_MS + HOUR);
     await ctx.sweeps.run();
@@ -205,12 +227,94 @@ describe("BOS-4254: the sweep folds cards that were open before any push was ref
   });
 
   it("no pause and no second account's token (the owner's own token pushed): nothing starts, the card stays", async () => {
-    ctx = await setup();
+    ctx = await setup({ secondAccount: false });
     const a = await ctx.stuck("Alpha", SUSPENDED);
     await ctx.sweeps.run();
     expect(await activeCiPause(ctx.db, ctx.company.id)).toBeNull();
     expect((await ctx.cardOf(a))?.status).toBe("open");
     expect(await ctx.pauseCards()).toEqual([]);
+  });
+
+  it("a card the owner's own token raised starts no pause once a second account is granted, and no pause folds it", async () => {
+    ctx = await setup({ secondAccount: false });
+    const a = await ctx.stuck("Alpha", "Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: fatal: Authentication failed for 'https://example.com/acme/app.git/'");
+    await ctx.age(a, 2 * HOUR);
+    await ctx.grantSecond(HOUR);
+    await ctx.sweeps.run();
+    expect(await activeCiPause(ctx.db, ctx.company.id)).toBeNull();
+    await pauseCiToken(ctx.db, ctx.company.id, REFUSAL);
+    expect((await ctx.cardOf(a))?.status).toBe("open");
+    expect(await holdView(ctx.db, a)).toBeNull();
+  });
+
+  it("a card raised before the second account's token was rotated is the old token's: no pause, card stays", async () => {
+    ctx = await setup();
+    const a = await ctx.stuck("Alpha", SUSPENDED);
+    await ctx.age(a, 2 * HOUR);
+    await ctx.db.update(secrets).set({ updatedAt: new Date(Date.now() - HOUR) }).where(eq(secrets.id, ctx.secretId!));
+    await ctx.sweeps.run();
+    expect(await activeCiPause(ctx.db, ctx.company.id)).toBeNull();
+    expect((await ctx.cardOf(a))?.status).toBe("open");
+  });
+
+  it("a workflow-scope card naming a file 'suspend-stale.yml' starts no pause and stays open through a fold", async () => {
+    ctx = await setup();
+    const a = await ctx.stuck("Alpha", "Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: remote: error: refusing to allow a Personal Access Token to create or update workflow `.github/workflows/suspend-stale.yml` without `workflow` scope\nfatal: unable to access 'https://example.com/acme/app.git/': The requested URL returned error: 403");
+    await ctx.sweeps.run();
+    expect(await activeCiPause(ctx.db, ctx.company.id)).toBeNull();
+    await pauseCiToken(ctx.db, ctx.company.id, REFUSAL);
+    expect((await ctx.cardOf(a))?.status).toBe("open");
+    expect(await holdView(ctx.db, a)).toBeNull();
+  });
+
+  it("with 'Wait for GitHub CI' off (BOS-4243), nothing starts and no card is folded or held", async () => {
+    ctx = await setup({ waitForCi: false });
+    const a = await ctx.stuck("Alpha", SUSPENDED);
+    await ctx.sweeps.run();
+    expect(await activeCiPause(ctx.db, ctx.company.id)).toBeNull();
+    await pauseCiToken(ctx.db, ctx.company.id, REFUSAL);
+    expect((await ctx.cardOf(a))?.status).toBe("open");
+    expect(await holdView(ctx.db, a)).toBeNull();
+  });
+
+  it("a project set to 'Off' (BOS-4243) is left out: nothing starts and its card is neither folded nor held", async () => {
+    ctx = await setup();
+    await ctx.req("PATCH", `/api/projects/${ctx.project.id}`, { githubCi: "off" });
+    const a = await ctx.stuck("Alpha", SUSPENDED);
+    await ctx.sweeps.run();
+    expect(await activeCiPause(ctx.db, ctx.company.id)).toBeNull();
+    await pauseCiToken(ctx.db, ctx.company.id, REFUSAL);
+    expect((await ctx.cardOf(a))?.status).toBe("open");
+    expect(await holdView(ctx.db, a)).toBeNull();
+  });
+
+  it("a folded, held merge starts once when its project is set to 'Off' (BOS-4243), and the sweep does not hold it again", async () => {
+    ctx = await setup();
+    const a = await ctx.stuck("Alpha", SUSPENDED);
+    await ctx.sweeps.run();
+    expect(await holdView(ctx.db, a)).not.toBeNull();
+    expect((await ctx.req("PATCH", `/api/projects/${ctx.project.id}`, { githubCi: "off" })).statusCode).toBe(200);
+    await vi.waitFor(async () => expect(await ctx.started(a)).toBe(1), { timeout: 20_000 });
+    await ctx.sweeps.run();
+    expect(await holdView(ctx.db, a)).toBeNull();
+    expect(await ctx.started(a)).toBe(1);
+  });
+
+  it("a server restart partway through the pause hold keeps the hold and the pause, and the merge then starts once", async () => {
+    ctx = await setup();
+    const a = await ctx.stuck("Alpha", SUSPENDED);
+    await ctx.sweeps.run();
+    await ctx.restart();
+    await ctx.sweeps.run();
+    expect(await holdView(ctx.db, a)).not.toBeNull();
+    expect(await ctx.started(a)).toBe(0);
+    expect(await ctx.pauseCards()).toHaveLength(1);
+    await clearCiPause(ctx.db, ctx.company.id);
+    await ctx.sweeps.run();
+    await vi.waitFor(async () => expect(await ctx.started(a)).toBe(1), { timeout: 20_000 });
+    await ctx.restart();
+    await ctx.sweeps.run();
+    expect(await ctx.started(a)).toBe(1);
   });
 
   it("a pause already on: a card raised after it is folded by the next sweep", async () => {
@@ -224,15 +328,51 @@ describe("BOS-4254: the sweep folds cards that were open before any push was ref
     expect(await ctx.pauseCards()).toHaveLength(1);
   });
 
+  // BOS-3955: the live 24 h with the refusals in it, shifted so the day ends now. 13 held merges queue for the one slot, so the
+  // limits are wide for a slow machine; they still catch a merge that never starts.
+  it("replay of the live 11 Dec queue rows: one pause card, only the 13 refused tickets are held, and each held merge starts exactly once", async () => {
+    ctx = await setup();
+    const ids = new Map<string, string>();
+    for (const [, who] of DEC11_QUEUE_ROWS) if (!ids.has(who)) ids.set(who, await ctx.stuck(who, null, { systemState: "ready", branch: null }));
+    const approved = new Set<string>();
+    const dayStart = Date.now() - 24 * HOUR;
+    for (const [i, [minute, who, kind]] of DEC11_QUEUE_ROWS.entries()) {
+      const id = ids.get(who)!;
+      if (kind === "merged") await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, id));
+      if (kind === "check_failed" || kind === "conflict") await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, id));
+      if (kind !== "card") continue;
+      if (!approved.has(id)) {
+        approved.add(id);
+        await ctx.db.update(tickets).set({ systemState: "review", branch: `bossman/${id}` }).where(eq(tickets.id, id));
+      }
+      await raiseMergeStuck(ctx.db, { id, title: who, companyId: ctx.company.id }, DEC11_CARD_TEXT.replace("<who>", who));
+      await ctx.age(id, Date.now() - dayStart - minute * 60_000);
+      if (DEC11_QUEUE_ROWS[i + 1]?.[0] !== minute) await ctx.sweeps.run();
+    }
+    expect(approved.size).toBe(13);
+    expect(await ctx.pauseCards()).toHaveLength(1);
+    expect((await ctx.db.select({ id: reviewHolds.ticketId }).from(reviewHolds)).map((h) => h.id).sort()).toEqual([...approved].sort());
+    for (const id of approved) {
+      expect(await ctx.cardOf(id)).toBeNull();
+      expect(await ctx.started(id)).toBe(0);
+    }
+
+    await clearCiPause(ctx.db, ctx.company.id);
+    await ctx.sweeps.run();
+    await vi.waitFor(async () => { for (const id of approved) expect(await ctx.started(id)).toBe(1); }, { timeout: 120_000, interval: 250 });
+    await ctx.sweeps.run();
+    for (const id of approved) expect(await ctx.started(id)).toBe(1);
+  }, 240_000);
+
   it("with no card for a refused push open, it makes no change and reads once", async () => {
-    ctx = await setup({ secondAccount: true });
+    ctx = await setup();
     await ctx.stuck("Delta", FAILED_CHECK);
-    expect(await foldFromOpenCards(ctx.db, async () => true)).toBe(0);
+    expect(await foldFromOpenCards(ctx.db)).toBe(0);
     expect(await activeCiPause(ctx.db, ctx.company.id)).toBeNull();
   });
 
   it("a token grant made after the card (the owner fixed it) is not undone: after the pause ends, the folded tickets are not folded again", async () => {
-    ctx = await setup({ secondAccount: true });
+    ctx = await setup();
     const a = await ctx.stuck("Alpha", SUSPENDED);
     await pauseCiToken(ctx.db, ctx.company.id, REFUSAL);
     await clearCiPause(ctx.db, ctx.company.id);
