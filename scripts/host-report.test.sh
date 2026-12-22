@@ -552,9 +552,8 @@ hasnt "$PD/crashed.json" '"penpot": "taken_down"'
 # The deployer's own docker read records the volume read the reporter asks for, and handed over it gives the same state.
 RR="$PD/rootreads"; rm -rf "$RR"; mkdir -p "$RR"
 (
-  export PATH="$PD/bin:$PATH" STATE="$PD/state" FAKE_PENPOT_VOLUMES=1 FAKE_PENPOT_CRASHED=0
   eval "$(sed -n '/^ADDON_SERVICES=/p;/^have_docker()/p;/^dk_key()/p;/^report_docker_facts() {/,/^}/p' "$here/host-deployer.sh")"
-  report_docker_facts "$RR"
+  PATH="$PD/bin:$PATH" STATE="$PD/state" FAKE_PENPOT_VOLUMES=1 FAKE_PENPOT_CRASHED=0 report_docker_facts "$RR"
 )
 (cd "$PD/src" && env -u PENPOT_SECRET_KEY -u PENPOT_DB_PASSWORD -u PENPOT_BIND -u PENPOT_PUBLIC_URI \
   BOSSMAN_DEPLOYER="$PD/deployer" BOSSMAN_REPORT_OUT=- BOSSMAN_REPORT_DOCKER_DIR="$RR" bash scripts/host-report.sh) >"$PD/handed-docker.json" || fail "the reporter failed on root's handed-over reads"
