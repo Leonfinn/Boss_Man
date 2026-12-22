@@ -1745,11 +1745,12 @@ describe("no-landing: only when the merge queue is really stuck (BOS-4499)", () 
     await ctx.ticket("Developer's work", { systemState: "in_progress", assigneeAgentId: ctx.dev.id });
     await ctx.ticket("Infra's work", { systemState: "in_progress", assigneeAgentId: ctx.infra.id });
   };
-  /** Seed three passed merge checks of `minutes` each, so usualMergeCheck gives that as the expected check time. */
-  const seedUsual = async (minutes: number) => {
-    for (let i = 0; i < 3; i++) {
-      const t = await ctx.ticket(`Past check ${i}`);
+  /** Seed passed merge checks of `minutes` each and the given scope, so usualMergeCheck gives that as the expected check time. */
+  const seedUsual = async (minutes: number, scope: "quick" | "full" = "full", count = 3) => {
+    for (let i = 0; i < count; i++) {
+      const t = await ctx.ticket(`Past ${scope} check ${minutes}-${i}`);
       await ctx.job(t.id, {
+        scope,
         state: "passed",
         queuedAt: new Date(clock.getTime() - (minutes + 30) * MIN),
         startedAt: new Date(clock.getTime() - (minutes + 20 + i) * MIN),
@@ -1795,7 +1796,7 @@ describe("no-landing: only when the merge queue is really stuck (BOS-4499)", () 
     expect(cards).toHaveLength(1);
     expect((cards[0]!.context as { fault: { kind: string; key: string } }).fault).toMatchObject({ kind: "merge-slot-stalled", key: `merge-slot-stalled:${t.id}` });
     expect(cards[0]!.question).toContain('"Stuck merge check"');
-    expect(cards[0]!.question).toContain('phase "running its full merge check"');
+    expect(cards[0]!.question).toContain('phase "merge check"');
     expect(cards[0]!.question).toContain("usually takes about 50 minutes");
     // One card, not one per pass.
     ctx.advance(10);
@@ -1817,7 +1818,9 @@ describe("no-landing: only when the merge queue is really stuck (BOS-4499)", () 
 
   it("the expected time comes from recorded check durations: a slow worker's 50-minute check is not flagged at 45", async () => {
     await keepBuildersBusy();
-    await seedUsual(50);
+    await seedUsual(50, "full");
+    // Many short quick merge jobs (a gate's re-runs) beside the slow full ones must not drag the expected time down.
+    await seedUsual(2, "quick", 15);
     const t = await ctx.ticket("Slow worker change");
     await ctx.job(t.id, {
       state: "running",
@@ -1832,6 +1835,74 @@ describe("no-landing: only when the merge queue is really stuck (BOS-4499)", () 
     const cards = await ctx.faultCards();
     expect(cards).toHaveLength(1);
     expect(cards[0]!.question).toContain("usually takes about 50 minutes");
+  });
+
+  // Rod's probe (BOS-4499 review): met returning for a running slot closed the no-landing row for good, so a queue left
+  // with an empty slot after the check went away raised nothing at all.
+  it("a running check requeued at the 45-minute mark and never dispatched still raises one no-landing fault", async () => {
+    await keepBuildersBusy();
+    const t = await ctx.ticket("Requeued merge check");
+    const j = await ctx.job(t.id, {
+      state: "running",
+      queuedAt: new Date(clock.getTime() - 46 * MIN),
+      startedAt: new Date(clock.getTime() - 46 * MIN),
+      lastOutputAt: new Date(clock.getTime() - 20 * MIN),
+    });
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("no-landing")).toHaveLength(0); // a working check holds the slot
+    // Runner or worker lost: requeued (queuedAt kept, startedAt cleared) and never dispatched.
+    await ctx.db.update(checkJobs).set({ state: "queued", startedAt: null, runnerId: null, workerId: null, reason: "runner went away" }).where(eq(checkJobs.id, j.id));
+    ctx.advance(180);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+  });
+
+  it("a running check that fails at the 45-minute mark while an older check stays queued raises one no-landing fault after the slot has stood empty", async () => {
+    await keepBuildersBusy();
+    const older = await ctx.ticket("Older queued check");
+    await ctx.job(older.id, { state: "queued", queuedAt: new Date(clock.getTime() - 50 * MIN) });
+    const newer = await ctx.ticket("Newer running check");
+    const j = await ctx.job(newer.id, {
+      state: "running",
+      queuedAt: new Date(clock.getTime() - 40 * MIN),
+      startedAt: new Date(clock.getTime() - 40 * MIN),
+      lastOutputAt: new Date(clock.getTime() - 10 * MIN),
+    });
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("no-landing")).toHaveLength(0); // the newer check holds a slot
+    // It fails after the 45-minute mark; the older one stays queued.
+    await ctx.db.update(checkJobs).set({ state: "failed", endedAt: clock }).where(eq(checkJobs.id, j.id));
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("no-landing")).toHaveLength(0); // the slot has only just emptied
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+    ctx.advance(6); // over 10 minutes with the slot empty and a ticket waiting
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+  });
+
+  it("an empty merge slot with tickets waiting for over 10 minutes raises one fault, timed from when the check ended", async () => {
+    await keepBuildersBusy();
+    const ended = await ctx.ticket("Check that just ended");
+    await ctx.job(ended.id, {
+      scope: "full",
+      state: "passed",
+      queuedAt: new Date(clock.getTime() - 60 * MIN),
+      startedAt: new Date(clock.getTime() - 50 * MIN),
+      endedAt: new Date(clock.getTime() - 1 * MIN),
+    });
+    const waiting = await ctx.ticket("Waiting ticket");
+    await ctx.job(waiting.id, { state: "queued", queuedAt: new Date(clock.getTime() - 55 * MIN) });
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0); // the slot emptied a minute ago
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    ctx.advance(6); // 12 minutes after the check ended
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+    expect(await ctx.faultCards()).toHaveLength(1); // one fault, as today
   });
 });
 

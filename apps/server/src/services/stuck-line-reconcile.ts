@@ -189,18 +189,19 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
   // point, written only once overdue; the progress itself clears the row, and a pause's time is not counted.
   const mergePhases = (await deps.mergePhases?.()) ?? new Map<string, string>();
   const runningMerge = await db.select().from(checkJobs).where(and(eq(checkJobs.kind, "merge"), eq(checkJobs.state, "running")));
-  // not state: rebuilt on every pass from the stored passed check durations
-  const expectedByCompany = new Map<string, number>();
+  // not state: rebuilt on every pass from the stored passed check durations, one entry per company and check scope
+  const expectedByCompanyScope = new Map<string, number>();
   for (const j of runningMerge) {
     if (!j.startedAt) continue;
     const [tk] = await db.select({ id: tickets.id, projectId: tickets.projectId, systemState: tickets.systemState, mergedAt: tickets.mergedAt, mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, j.ticketId)).limit(1);
     if (!tk || tk.systemState !== "review" || tk.mergedAt || tk.mergeCommit) continue;
     if (await lineIsPaused(db, tk.projectId, t)) continue;
     const last = await latestMergeSlotProgress(db, j, t);
-    let expectedMs = expectedByCompany.get(j.companyId);
+    const scopeKey = `${j.companyId}:${j.scope}`;
+    let expectedMs = expectedByCompanyScope.get(scopeKey);
     if (expectedMs === undefined) {
-      expectedMs = await expectedMergeCheckMs(db, j.companyId, t);
-      expectedByCompany.set(j.companyId, expectedMs);
+      expectedMs = await expectedMergeCheckMs(db, j.companyId, t, j.scope);
+      expectedByCompanyScope.set(scopeKey, expectedMs);
     }
     const floor = await floorOf(tk.projectId);
     const startedAt = new Date(Math.max(last.getTime(), Number.isFinite(floor) ? floor : 0));
@@ -216,7 +217,8 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
         projectId: tk.projectId,
         slotTicketId: j.ticketId,
         jobId: j.id,
-        phase: mergePhases.get(j.ticketId) ?? "running its full merge check",
+        scope: j.scope,
+        phase: mergePhases.get(j.ticketId) ?? "merge check",
         expectedMin: Math.round(expectedMs / 60_000),
         lastProgress: last.toISOString(),
       },

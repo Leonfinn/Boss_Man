@@ -45,12 +45,16 @@ export async function usualCiWait(db: Db, companyId: string, now: Date): Promise
   return { ms: median(waits)!, samples: waits.length };
 }
 
-/** The usual length of a passed merge check: the median of recent passed merge jobs' run time; null with too few. */
-export async function usualMergeCheck(db: Db, companyId: string, now: Date): Promise<{ ms: number; samples: number } | null> {
+/**
+ * The usual length of a passed merge check: the median of recent passed merge jobs' run time; null with too few.
+ * BOS-4499: when `scope` is given, only passed merge jobs of that scope count, so a quick gate re-run never stands in
+ * for a full check.
+ */
+export async function usualMergeCheck(db: Db, companyId: string, now: Date, scope?: string): Promise<{ ms: number; samples: number } | null> {
   const rows = await db
     .select({ started: checkJobs.startedAt, ended: checkJobs.endedAt })
     .from(checkJobs)
-    .where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "passed"), gte(checkJobs.endedAt, new Date(now.getTime() - CI_WAIT_WINDOW_MS))))
+    .where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "passed"), gte(checkJobs.endedAt, new Date(now.getTime() - CI_WAIT_WINDOW_MS)), scope ? eq(checkJobs.scope, scope) : undefined))
     .orderBy(desc(checkJobs.endedAt))
     .limit(CI_WAIT_SAMPLES);
   const runs = rows.flatMap((r) => (r.started && r.ended ? [r.ended.getTime() - r.started.getTime()] : [])).filter((n) => n > 0);

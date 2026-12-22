@@ -1324,7 +1324,7 @@ export async function buildApp(opts: AppOptions) {
   // The stuck-work ledger (DR-085, BOS-3245): deadlines from stored rows, one fault card per key on the ladder, the
   // delivering wake's receipt. main.ts runs its pass every minute on the leader.
   // BOS-4499: the live merge phases (review.runningMerges, built below); read lazily since review is built after the ledger.
-  let liveMergePhases: () => Map<string, string> = () => new Map();
+  let liveMergePhases: () => Promise<Map<string, string>> = async () => new Map();
   const ledger = stuckLedger(db, {
     alerts,
     updateWaits: () => currentUpdateWaits(),
@@ -1502,21 +1502,10 @@ export async function buildApp(opts: AppOptions) {
     log: (m) => app.log.warn(m),
   });
   review.setWakeHook((agentId, w) => scheduler.notify(agentId, w));
-  // BOS-4499: the merge phase words for a running slot's fault (the same wording server_status and the Merges tab use).
-  liveMergePhases = () =>
+  // BOS-4499: the merge phase words for a running slot's fault (the same holderPhase wording server_status and the Merges tab use).
+  liveMergePhases = async () =>
     new Map(
-      review.runningMerges().map((r) => [
-        r.ticketId,
-        r.phase === "merging"
-          ? "building the merge copy or pushing"
-          : r.phase === "queued"
-            ? "waiting for a check slot"
-            : r.phase === "waiting_to_retry"
-              ? "trying again after the runner restarted"
-              : r.phase === "retrying_git"
-                ? "retrying a push or fetch to the git host"
-                : "running its full merge check",
-      ]),
+      await Promise.all(review.runningMerges().map(async (r) => [r.ticketId, (await review.seatPhase(r.ticketId)).phase] as const)),
     );
   // The main-CI watcher (BOS-1072): a ticket for each distinct failing step of GitHub CI on main.
   const mainCi = mainCiService(db, {
