@@ -56,6 +56,7 @@ import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
 import { FAILED_UPDATE_REASON } from "./owner-holds.js";
+import { recordUndeliveredMessage, undeliveredPromptLines } from "./undelivered-messages.js";
 export { WAKE_CLASS, wakeClass, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 
 export type Limits = {
@@ -1022,6 +1023,9 @@ export function schedulerService(
     const settledView = await settledCardView(db, w);
     if (settledView.lines.length) lines.push("", ...settledView.lines);
     if (settledView.note) lines.push("", settledView.note);
+    // BOS-4289: nudges refused by the hourly cap or wakes dropped by the chain guard ride on the recipient's next run.
+    const undelivered = await undeliveredPromptLines(db, { companyId: agent.companyId, agentId: agent.id, since: agent.briefSeenAt, now: briefAt });
+    if (undelivered.length) lines.push("", ...undelivered);
     lines.push(
       "",
       "Look things up before saying you can't: tickets finds and reads any ticket in your company (what it produced, and files from its branch), and wiki reads the company's pages. If you can resolve something with your tools, do it rather than leaving a follow-up note.",
@@ -1893,7 +1897,33 @@ export function schedulerService(
             rewake: { agentId: agent.id, ticketId: base.ticketId, reason: input.reason },
           });
         if (!keep) {
-          const [row] = await db.insert(wakes).values({ ...base, status: "dropped", statusReason: `chain of ${depth} wake-ups exceeds ${limits.maxDepth}` }).returning();
+          const statusReason = `chain of ${depth} wake-ups exceeds ${limits.maxDepth}`;
+          const [row] = await db.insert(wakes).values({ ...base, status: "dropped", statusReason }).returning();
+          // BOS-4289: keep the dropped wake's text for the recipient's next run and brief, without queuing a new wake (no loop).
+          const [sender] = causedByAgentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, causedByAgentId)) : [];
+          await recordUndeliveredMessage(db, {
+            companyId: agent.companyId,
+            toAgentId: agent.id,
+            toName: agent.name,
+            fromAgentId: causedByAgentId,
+            fromName: sender?.name ?? null,
+            ticketId: base.ticketId,
+            dropKind: "chain_guard",
+            dropReason: statusReason,
+            reason: input.reason,
+            text: input.note ?? "",
+            wakeId: row?.id,
+            at: now(),
+          });
+          // Tell a non-nudge sender at once if their run is still live (nudge() returns the error directly).
+          // Steers into the live run only — never queues a new wake, so it cannot defeat the chain guard.
+          if (causedByAgentId && causedByAgentId !== agent.id && input.reason !== "nudge" && input.reason !== NUDGE_DROPPED_REASON && input.causedByRunId) {
+            const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, agent.companyId));
+            if (runner) {
+              const steerText = `Message from Boss Man (wake dropped): Your "${input.reason}" wake for ${agent.name} did not arrive (${statusReason}). Their message was left for ${agent.name} to read on their next run.`;
+              deps.runners.send(runner.id, { type: "run.message", runId: input.causedByRunId, text: steerText, interrupt: false });
+            }
+          }
           await loopAlert();
           return outcomeOf(row!);
         }
@@ -2180,6 +2210,11 @@ export function schedulerService(
         const refusal = await reviewTicketWriteRefusal(db, tk.companyId, ticketId, from.id);
         if (refusal) return { ok: false, error: `${refusal} Don't nudge the reviewer about the verdict.` };
       }
+      // Check the 10-minute per-pair cooldown before the company hourly cap so a sender who already
+      // hit the pair limit gets the pair-limit error directly and never writes cap-refused records.
+      const since = new Date(now().getTime() - 10 * 60_000);
+      const [sent] = await db.select({ n: sql<number>`count(*)::int` }).from(nudges).where(and(eq(nudges.fromAgentId, from.id), eq(nudges.toAgentId, to.id), eq(nudges.dropped, false), gt(nudges.createdAt, since)));
+      if ((sent?.n ?? 0) >= limits.nudgesPerPairPer10Min) return { ok: false, error: `You've nudged ${to.name} ${limits.nudgesPerPairPer10Min} times in 10 minutes. Wait for them, or put it on the ticket.` };
       // A company-wide hourly cap (BOS-73), counted from the table so it holds across restarts. The Scrum
       // Master's nudges come only from the watchdog, which has its own hourly cap, so they neither count nor are refused:
       // a chatty team can't silence the watchdog.
@@ -2191,11 +2226,25 @@ export function schedulerService(
           .select({ n: sql<number>`count(*)::int` })
           .from(nudges)
           .where(and(eq(nudges.companyId, from.companyId), eq(nudges.dropped, false), gt(nudges.createdAt, sinceHours(now())), sm.length ? notInArray(nudges.fromAgentId, sm) : undefined));
-        if ((hour?.n ?? 0) >= cap) return { ok: false, error: `Your company has sent its limit of ${cap} nudges in the last hour, so this one wasn't sent. ${ticketId ? "Write it on the ticket with ticket_reply" : "Write it on a ticket with ticket_reply (create one if needed)"}; ${to.name} reads it there.` };
+        if ((hour?.n ?? 0) >= cap) {
+          // BOS-4289: leave the nudge text for the recipient's next run and brief (coalesced per sender/recipient/ticket);
+          // no wake is queued so nothing can loop.
+          await recordUndeliveredMessage(db, {
+            companyId: from.companyId,
+            toAgentId: to.id,
+            toName: to.name,
+            fromAgentId: from.id,
+            fromName: from.name,
+            ticketId,
+            dropKind: "nudge_cap",
+            dropReason: `hourly nudge cap (${cap}/h)`,
+            reason: "nudge",
+            text: input.why,
+            at: now(),
+          });
+          return { ok: false, error: `Your company has sent its limit of ${cap} nudges in the last hour, so ${to.name} was not woken now. Your message was still left for ${to.name} to read on their next run. ${ticketId ? "You can also write it on the ticket with ticket_reply." : "You can also write it on a ticket with ticket_reply (create one if needed)."}` };
+        }
       }
-      const since = new Date(now().getTime() - 10 * 60_000);
-      const [sent] = await db.select({ n: sql<number>`count(*)::int` }).from(nudges).where(and(eq(nudges.fromAgentId, from.id), eq(nudges.toAgentId, to.id), eq(nudges.dropped, false), gt(nudges.createdAt, since)));
-      if ((sent?.n ?? 0) >= limits.nudgesPerPairPer10Min) return { ok: false, error: `You've nudged ${to.name} ${limits.nudgesPerPairPer10Min} times in 10 minutes. Wait for them, or put it on the ticket.` };
       const about = ticketId ? eq(nudges.ticketId, ticketId) : isNull(nudges.ticketId);
       const [back] = await db
         .select({ id: nudges.id, why: nudges.why })
@@ -2238,8 +2287,13 @@ export function schedulerService(
       if (from.duty !== SCRUM_MASTER_DUTY) await record(db, { companyId: from.companyId, agentId: from.id, ticketId, kind: "nudge", summary: `${from.name} nudged ${to.name}: ${input.why.trim()}`, at: now() });
       const w = await this.notify(to.id, { ticketId, reason: "nudge", causedByRunId: input.runId, note: `${from.name}, a colleague, nudged you.\n${untrusted(`agent ${from.name}`, `${from.name} says: ${input.why}`)}` });
       // The run this starts can say who nudged and why in plain words (BOS-118).
-      if (sentNudge) await db.update(nudges).set({ wakeId: w.id }).where(eq(nudges.id, sentNudge.id));
-      return w.status === "dropped" ? { ok: false, error: w.statusReason ?? "The nudge was dropped." } : { ok: true, delivered: w.status === "steered" ? "straight into their running work" : "they will be woken with it", wakeId: w.id };
+      if (sentNudge) await db.update(nudges).set({ wakeId: w.id, ...(w.status === "dropped" ? { dropped: true } : {}) }).where(eq(nudges.id, sentNudge.id));
+      if (w.status === "dropped") {
+        const whyDrop = w.statusReason ?? "The nudge was dropped.";
+        const leftNote = w.statusReason?.startsWith("chain of ") ? ` Your message was still left for ${to.name} to read on their next run.` : "";
+        return { ok: false, error: `Your nudge to ${to.name} did not arrive (${whyDrop}).${leftNote}` };
+      }
+      return { ok: true, delivered: w.status === "steered" ? "straight into their running work" : "they will be woken with it", wakeId: w.id };
     },
 
     /**

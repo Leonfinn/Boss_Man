@@ -13,11 +13,12 @@ import { decisions } from "../db/schema.js";
 import type { ClearWhen } from "./alert-clearing.js";
 
 // BOS-3568 adds "blocked-no-blocker" (no-blocker-alert.ts): a ticket the Board shows as "no blocker recorded" past its promise.
-export const DETECTOR_KINDS = ["review-hold-unreleased", "idle-slots", "blocked-no-blocker"] as const;
+// BOS-4289 adds "blocked-undelivered-question" (undelivered-messages.ts): a blocked ticket waiting on a dropped nudge or chain-cut wake.
+export const DETECTOR_KINDS = ["review-hold-unreleased", "idle-slots", "blocked-no-blocker", "blocked-undelivered-question"] as const;
 export type DetectorKind = (typeof DETECTOR_KINDS)[number];
 
 /** Minutes a detector's card gets on its rung. Each stops at the CEO (or starts with the owner), so nothing climbs on it. */
-export const DETECTOR_ACT_BY_MIN: Record<DetectorKind, number> = { "review-hold-unreleased": 30, "idle-slots": 30, "blocked-no-blocker": 30 };
+export const DETECTOR_ACT_BY_MIN: Record<DetectorKind, number> = { "review-hold-unreleased": 30, "idle-slots": 30, "blocked-no-blocker": 30, "blocked-undelivered-question": 30 };
 
 /** What a detector hands the ledger: the card's words and place (its own), and the closer it already had. */
 export type DetectedFault = {
