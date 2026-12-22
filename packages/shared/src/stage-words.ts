@@ -33,7 +33,6 @@ export type TicketStageKind =
   | "being_checked"
   | "approved_waiting_to_merge"
   | "passed_held"
-  | "held_before_review"
   | "waiting_for_you"
   | "done"
   | "cancelled";
@@ -87,7 +86,7 @@ function reviewStageWords(stage: ReviewStage): string {
     case "held":
       return "Passed, held";
     case "held_before_review":
-      return "Held before review";
+      return "In review";
     case "awaiting_review":
       return "In review";
   }
@@ -106,7 +105,7 @@ function reviewStageKind(stage: ReviewStage): TicketStageKind {
     case "held":
       return "passed_held";
     case "held_before_review":
-      return "held_before_review";
+      return "in_review";
     case "awaiting_review":
       return "in_review";
   }
