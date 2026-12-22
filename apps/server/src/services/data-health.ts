@@ -1,12 +1,13 @@
 // BOS-2380: data and database health for the server health box (not server-health.ts, the memory and freeze alerts): free space on the data disk, database size and growth, query limit hits,
 // long-running queries. Read on demand; checkWarnings() runs inside the hourly disk pass (services/disk.ts).
 import { statfsSync } from "node:fs";
-import { and, desc, eq, gte, isNotNull, isNull, sql, type AnyColumn } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, sql, type AnyColumn } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { companies, decisions, runners, serverSizeReadings, settings } from "../db/schema.js";
+import { companies, decisions, runners, serverSizeReadings, settings, tickets } from "../db/schema.js";
 import { limitCounts } from "../db/limit-counts.js";
 import { trackFolders } from "./folder-ceilings.js";
 import { diskBreakdown, foldersOnThisDisk, type DiskBreakdown, type RunnerFolders } from "./disk-breakdown.js";
+import { SCRATCH_TICKET_CEILING_BYTES } from "@boss-man/shared";
 import { DEFAULT_GITHUB_WRITES_PER_HOUR, readGithubWriteHealth, type GithubWriteHealth, type GithubWriteLimiter } from "./github-write-limiter.js";
 import { readActiveGithubRateLimits, type GithubRateLimitEntry } from "./github-rate-limit.js";
 
@@ -57,6 +58,9 @@ export type DataHealth = {
   breakdown: DiskBreakdown | null;
   /** BOS-3455: the database's biggest tables today, so a growing database says what grew. Empty when they could not be read. */
   biggestTables: { name: string; bytes: number; /** BOS-3476: its size 7 days ago; null when no week-old reading names it. */ weekAgoBytes: number | null }[];
+  /** BOS-4051: tickets whose kept scratch is over the per-ticket ceiling, biggest first, with their titles, so the Server health
+   * runner-folder list names them. Empty when every ticket is under the ceiling or nothing was measured. */
+  scratch: { ticketId: string; title: string; bytes: number }[];
   limits: { statementTimeouts: number; poolFull: number; since: "last 24 hours (since the server started if less)" };
   /** BOS-4241: last 24 hours' GitHub writes per kind and token from the hourly write limiter. */
   githubWrites: GithubWriteHealth;
@@ -155,6 +159,26 @@ export function dataHealthService(
          order by 2 desc limit ${TABLES_KEPT}`)) as unknown as { rows?: { name: string; bytes: string | number }[] } | { name: string; bytes: string | number }[];
       const rows = Array.isArray(r) ? r : (r.rows ?? []);
       return rows.map((x) => ({ name: String(x.name), bytes: Number(x.bytes) }));
+    } catch {
+      return [];
+    }
+  }
+
+  /** BOS-4051: tickets whose kept scratch (BOSSMAN_SCRATCH) the runner last measured over the per-ticket ceiling, biggest first,
+   * with their titles, so the Server health runner-folder list names them. Empty when every ticket is under it or nothing was measured. */
+  async function overCeilingScratch(): Promise<{ ticketId: string; title: string; bytes: number }[]> {
+    try {
+      const rows = await db.select({ f: runners.diskScratch }).from(runners).where(and(isNotNull(runners.diskScratch), gte(runners.diskCheckedAt, new Date(now().getTime() - 3 * DAY_MS))));
+      const over = rows
+        .flatMap((r) => r.f ?? [])
+        .filter((s) => s.bytes > SCRATCH_TICKET_CEILING_BYTES)
+        .sort((a, b) => b.bytes - a.bytes);
+      if (!over.length) return [];
+      // One line per ticket: two runners reporting the same ticket keep the bigger figure.
+      const biggest = new Map<string, number>();
+      for (const s of over) biggest.set(s.ticketId, Math.max(biggest.get(s.ticketId) ?? 0, s.bytes));
+      const titles = new Map((await db.select({ id: tickets.id, title: tickets.title }).from(tickets).where(inArray(tickets.id, [...biggest.keys()]))).map((t) => [t.id, t.title]));
+      return [...biggest.entries()].map(([ticketId, bytes]) => ({ ticketId, title: titles.get(ticketId) ?? ticketId, bytes }));
     } catch {
       return [];
     }
@@ -353,6 +377,7 @@ export function dataHealthService(
         workspaces,
         breakdown,
         biggestTables: tables.slice(0, 5).map((t) => ({ ...t, weekAgoBytes: typeof weekAgoTables?.[t.name] === "number" ? Number(weekAgoTables[t.name]) : null })),
+        scratch: await overCeilingScratch(),
         limits: { ...limitCounts(now().getTime()), since: "last 24 hours (since the server started if less)" },
         githubWrites: await readGithubWriteHealth(db, { limiter: deps.githubWrites, atMs: now().getTime() }).catch(() =>
           deps.githubWrites

@@ -11,7 +11,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
+import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, SCRATCH_TICKET_CEILING_BYTES, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
@@ -24,7 +24,7 @@ import { addonList, checkAddons } from "./addons.js";
 import type { AgyMcpServer, Antigravity } from "./antigravity.js";
 import { MessageBlocks } from "./message-blocks.js";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
-import { gitAuthorEnv, isClone, RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
+import { formatDiskSize, gitAuthorEnv, isClone, RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
 import { PlainGitError } from "./git-config-guard.js";
 
 type StartCommand = Extract<RunnerCommand, { type: "run.start" }>;
@@ -1288,6 +1288,13 @@ export class SessionManager {
     // Which ticket this run is for, so a check script that can't write the scratch itself (a fenced run) leaves its log
     // in /tmp under a name the runner moves into the scratch at its next start (BOS-592).
     if (cmd.workspace) env.BOSSMAN_TICKET = cmd.workspace.ticketId;
+    // BOS-4051: a kept scratch over the ticket ceiling is stated plainly on the run, so the agent sees it and can clear what it
+    // no longer needs. The size comes from the server's last disk report; nothing here deletes a live ticket's proofs.
+    if (cmd.scratchBytes !== undefined && cmd.scratchBytes > SCRATCH_TICKET_CEILING_BYTES) {
+      env.BOSSMAN_SCRATCH_SIZE = formatDiskSize(cmd.scratchBytes);
+      env.BOSSMAN_SCRATCH_LIMIT = formatDiskSize(SCRATCH_TICKET_CEILING_BYTES);
+      this.opts.log?.(`ticket ${cmd.workspace?.ticketId ?? "?"}'s kept scratch is ${formatDiskSize(cmd.scratchBytes)}, over the ${formatDiskSize(SCRATCH_TICKET_CEILING_BYTES)} ceiling; the run is told to delete what it no longer needs`);
+    }
     return env;
   }
 
