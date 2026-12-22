@@ -1127,6 +1127,11 @@ const HIDDEN_JS_BUILTIN = /\brequire\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)
 // Reading process without process.env: env destructuring, any computed index on process, or an env-named key beside process.
 const HIDDEN_PROCESS_ENV = /\{[^{}\r\n]*\benv\b[^{}\r\n]*\}\s*=\s*(?:globalThis\s*\.\s*)?process\b|\bprocess\s*\[|\bprocess\b[^;\r\n]{0,2000}?['"]env['"]/;
 
+// BOS-4526: the bare word process anywhere except as the start of a safe named field (process.version, process.argv, ...).
+const PROCESS_AS_VALUE = /(?<![\w$.])process\b(?!\s*\.\s*(?:version|versions|platform|arch|argv|cwd|exit|exitCode|pid|uptime|hrtime|memoryUsage|stdout|stderr|nextTick|emitWarning)\b)/;
+// Reflect reads and property descriptors read a named field of any object, including process, from a computed name.
+const REFLECT_READ = /\bReflect\s*\.\s*(?:get|ownKeys|getOwnPropertyDescriptors?)\b|\bgetOwnPropertyDescriptors?\b|\bgetOwnPropertyNames\b/;
+
 /** True when inline code uses a computed-name, vm/module built-in or constructor pattern that hides execution. */
 function hasHiddenInlineExecution(prog: string, code: string): boolean {
   if (HIDDEN_COMPUTED_MEMBER.test(code)) return true;
@@ -1135,8 +1140,17 @@ function hasHiddenInlineExecution(prog: string, code: string): boolean {
 }
 
 /** True when inline code reads the environment without the usual process.env / os.environ spelling. */
-function hasHiddenInlineSecretRead(code: string): boolean {
+function hasHiddenInlineSecretRead(code: string, prog = ""): boolean {
   if (HIDDEN_PROCESS_ENV.test(code)) return true;
+  if (/^(?:node|nodejs|bun|deno)$/.test(prog)) {
+    // BOS-4526: process passed on as a value (alias, argument, spread) or read by Reflect/descriptor reaches env without
+    // the word. Only a named safe field of process is allowed.
+    const bare = code.replace(/\b(?:globalThis|global)\s*\.\s*(?=process\b)/g, "");
+    if (PROCESS_AS_VALUE.test(bare)) return true;
+    if (REFLECT_READ.test(code)) return true;
+  }
+  // Python: environ/getenv through an alias of os (import os as o; from os import environ as e).
+  if (/^python[\d.]*$/.test(prog) && /\b(?:environ|environb|getenv|getenvb)\b/.test(code)) return true;
   // An env-named key anywhere beside process (for example Object.entries(process).find(... k === "env")).
   return /\bprocess\b/.test(code) && /(['"])env\1/.test(code);
 }
@@ -2291,7 +2305,7 @@ export function commandRisks(command: string | string[]): Risk[] {
           // stay owner-only even when no other CODE_DELETES/CODE_HIDDEN word appears.
           if (CODE_PUSHES.test(text) || hasInlineGitPush(text)) return add("pushes", `runs ${prog} code that pushes or publishes`, all, plain);
           if (CODE_BRANCH_DELETE_ARGV.test(text) || hasInlineBranchDelete(text)) return destroys(`runs ${prog} code that deletes a git branch`);
-          if (CODE_SECRETS_ENV.test(text) || CODE_SECRETS_PATH.test(text) || hasHiddenInlineSecretRead(text)) return destroys(`runs ${prog} code that reads secrets or environment values`);
+          if (CODE_SECRETS_ENV.test(text) || CODE_SECRETS_PATH.test(text) || hasHiddenInlineSecretRead(text, prog)) return destroys(`runs ${prog} code that reads secrets or environment values`);
           if (isInline && hasDynamicInlineCode(prog, args)) return destroys(`runs ${prog} code only known when it runs`);
           if (/^(node|nodejs|bun|deno)$/.test(prog) && hasDynamicJsImport(text)) return destroys(`runs ${prog} code that loads a dynamic module`);
           if (hasHiddenInlineExecution(prog, text) || hasHiddenComputedInlineName(prog, text)) return destroys(`runs ${prog} code that hides what it runs`);
