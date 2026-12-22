@@ -86,7 +86,7 @@ describe("attacks on the skill library (BOS-89)", () => {
   it("A4: every file in a skill is identified by a hash, so the bytes reviewed are the bytes installed", async () => {
     const c = (ctx = await setup());
     const base = `/api/companies/${c.company.id}/skills`;
-    const [skill] = (await c.req("POST", base, { from: "upload", files: [{ path: "bin/SKILL.md", content: b64("---\nname: bin\ndescription: Has a blob.\n---\n") }, { path: "bin/blob.bin", content: Buffer.from([0, 1, 2, 3, 0, 255]).toString("base64") }] })).json();
+    const [skill] = (await c.req("POST", base, { from: "upload", files: [{ path: "bin/SKILL.md", content: b64("---\nname: bin\ndescription: Has a blob.\n---\nRead the blob.\n") }, { path: "bin/blob.bin", content: Buffer.from([0, 1, 2, 3, 0, 255]).toString("base64") }] })).json();
     const one = (await c.req("GET", `${base}/${skill.id}`)).json();
     const blob = one.files.find((f: { path: string }) => f.path === "blob.bin");
     expect(blob?.sha256).toMatch(/^[0-9a-f]{64}$/);

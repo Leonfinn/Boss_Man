@@ -13,7 +13,7 @@ import type { NotifyInput } from "./notifications.js";
 import { expectRestart } from "./runner-restarts.js";
 import { untrusted, wrapUpEndWords, wrapUpWords, type WrapEnd, type WrapTieView } from "@boss-man/shared";
 import { autoWrapDue, autoWrapStuck, EMPTY_CHAIN, forUpdateOf, handsOverAtGoLive, stepTie, tieView, type AutoWrap, type UpdateChain, type WrapTie } from "./update-chain.js";
-import { chatRunsByCompany, runnerBusy, runnerChecks, runsByCompany, updateWaitCountsRun, workerChecks, type RunnerCheck } from "./runner-busy.js";
+import { chatRunsByCompany, runnerBusy, runnerChecks, runsByCompany, serverWaitCheckList, updateWaitCountsRun, workerChecks, type RunnerCheck } from "./runner-busy.js";
 import { TEXT_MAX as HOLD_EVENT_TEXT_MAX, updateHoldHistory } from "./update-hold-history.js";
 import { runnerImageCommit } from "./runner-image.js";
 import { oldestCompany, serverCompany } from "./server-company.js";
@@ -188,6 +188,28 @@ export const HOLD_CAP_MINUTES = 90;
 export const holdCapAt = (hold: Hold): Date => new Date(Math.max(new Date(hold.since).getTime() + HOLD_CAP_MINUTES * 60_000, new Date(hold.deadline).getTime()));
 
 /**
+ * BOS-4473: the checks a hold's banner and status count and name: exactly the ones the step it waits for next waits on.
+ * A wrap-up tied to a server update that has not gone live yet waits for that update's quiet machine, which counts
+ * serverWaitCheckList (every check on the runner, and a merge or full check on a check worker) plus `gateRunning`, the
+ * in-process gate's checks with no job row (a pull-request landing), the same sum as the deploy wait's checksRunning in
+ * app.ts. Otherwise the runner swap's set (runnerChecks): a wrap-up tied to a runner update, or a drain. A wrap-up tied
+ * to nothing, a build, or a hold that forces or ignores checks names none. On 20 Dec 10:50 the banner read only the
+ * runner's set and said "1 check (BOS-3472)" while the quiet wait counted 3; two ran on the check worker.
+ * `extra` is the unnamed count (gate checks); the total is list.length + extra.
+ */
+export async function holdWaitChecks(db: Db, h: Hold, at: Date, gateRunning = 0): Promise<{ list: RunnerCheck[]; extra: number }> {
+  if (h.kind === "building" || h.force || h.ignoreChecks) return { list: [], extra: 0 };
+  const s = h.kind === "wrapup" ? h.tie?.server : undefined;
+  const serverWaiting = !!s && !s.doneAt && (s.stage === "approved" || s.stage === "going-in");
+  const runnerWaiting = h.kind === "wrapup" ? !!h.tie?.runner : true;
+  if (!serverWaiting) return { list: runnerWaiting ? await runnerChecks(db, at) : [], extra: 0 };
+  const [server, runner] = await Promise.all([serverWaitCheckList(db, at), runnerWaiting ? runnerChecks(db, at) : Promise.resolve([] as RunnerCheck[])]);
+  const seen = new Set(server.map((c) => c.id)); // not state: local to this call
+  const list = [...server, ...runner.filter((c) => !seen.has(c.id))].sort((a, b) => (a.startedAt ?? "").localeCompare(b.startedAt ?? ""));
+  return { list, extra: Math.max(0, gateRunning) };
+}
+
+/**
  * BOS-1877: when the checks the swap waits on should be done, and whether the wait has run past what was said.
  * `expectedFinishAt` is the latest "started + usual time" among the checks, and only when no agent run is waited on
  * (a run has no usual time) and every check has a usual time. `overdue`: a check ran longer than usual, or the hold's
@@ -348,6 +370,8 @@ export type MaintenanceDeps = {
   landingMerges?: () => Promise<Map<string, number>>;
   /** BOS-1951: the same merges as ticket ids, so the banner can name them. */
   landingMergeIds?: () => Promise<string[]>;
+  /** BOS-4473: the in-process merge gate's running checks (no job row), which a server update's quiet wait counts too. */
+  gateChecksRunning?: () => number;
   /** BOS-2479: when the last counted push stops holding the swap at the latest (null when none), for the banner's go-ahead time. */
   landingEndsAt?: () => Promise<string | null>;
   /**
@@ -443,12 +467,10 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
     try {
       const view = h.kind === "wrapup" ? tieView(h.tie, since, { liftsAt: new Date(Date.parse(since) + STANDALONE_WRAPUP_MS).toISOString(), auto: h.auto && !h.ownerPressedAt ? h.auto : null }) : tieView(h.tie, since, { swapping: true });
       const runs = (await liveWorkRuns(db, since, wrapAsked(h))).length;
-      // BOS-4091: the checks on the runner that the swap waits for are counted as the live banner counts them (the same
-      // rule as status(): a wrap-up tied to a runner update, or a swap in progress, never one that forces or ignores checks).
-      // On 10 Dec the record read "Waiting for 1 run to finish" from 09:16 to 09:39 while only a merge check ran.
-      const waitsForChecks = (h.kind === "wrapup" ? !!h.tie?.runner : h.kind !== "building") && !h.force && !h.ignoreChecks;
-      const checkList = waitsForChecks ? await runnerChecks(db, now()) : [];
-      const words = wrapUpWords(view, runs, (iso) => fmtTime(new Date(iso)), checkList.length, now().getTime(), checkList.map((c) => c.ticket));
+      // BOS-4091: the checks are counted as the live banner counts them (BOS-4473: holdWaitChecks, the one rule status()
+      // reads too). On 10 Dec the record read "Waiting for 1 run to finish" from 09:16 to 09:39 while only a merge check ran.
+      const checks = await holdWaitChecks(db, h, now(), gateRunning());
+      const words = wrapUpWords(view, runs, (iso) => fmtTime(new Date(iso)), checks.list.length + checks.extra, now().getTime(), checks.list.map((c) => c.ticket));
       // BOS-3139: the record keeps the words the owner reads, linked pieces and all.
       // The record keeps 300 characters a line and the run count is the banner's last sentence, so a long banner is cut in
       // the middle, never at the count (a cut there would make every count read the same and none be kept).
@@ -469,6 +491,14 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
    * What holds a swap (BOS-1471): work runs plus running check jobs, so a recreate never kills a merge check
    * in flight. The shared function is also what a server update's quiet-host wait reads (runner-busy.ts).
    */
+  /** BOS-4473: the in-process gate's running checks; 0 when the reader is missing or throws. */
+  const gateRunning = () => {
+    try {
+      return deps.gateChecksRunning?.() ?? 0;
+    } catch {
+      return 0;
+    }
+  };
   const landing = async () => (deps.landingMerges ? await deps.landingMerges().catch(() => new Map<string, number>()) : new Map<string, number>());
 
   /**
@@ -919,8 +949,9 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       // BOS-1600: the checks on a runner that a swap waits on (not those on a check worker), so the banner can name them.
       // A "stop the checks and update now" answer (force) means nothing is waited for any more.
       // BOS-2786: a wrap-up tied to a runner update names the runner's checks too: the swap after it waits for them.
-      const wrapForRunner = h.kind === "wrapup" && !!h.tie?.runner;
-      const checksList = (h.kind === "wrapup" && !wrapForRunner) || h.kind === "building" || h.force || h.ignoreChecks ? [] : await runnerChecks(db, now());
+      // BOS-4473: one tied to a server update not live yet names the checks its quiet wait counts (holdWaitChecks).
+      const waitChecks = await holdWaitChecks(db, h, now(), gateRunning());
+      const checksList = waitChecks.list;
       // BOS-1951: merges being pushed to main hold the swap too (BOS-1645), so the banner names them.
       // Not for a wrap-up hold: it swaps nothing. The same count the drain waits on, so text and swap never disagree.
       const mergeIds = h.kind === "wrapup" || h.kind === "building" || !deps.landingMergeIds ? [] : await deps.landingMergeIds().catch(() => [] as string[]);
@@ -933,7 +964,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         : [];
       const mergesN = Math.max(mergeIds.length, mergesList.length);
       // Nothing named is going and the swap still has not happened: late and unnamed (see unknownWait).
-      const unknown = h.kind !== "building" && runsTotal === 0 && checksList.length === 0 && mergesN === 0 && unknownWait(h, now(), reconnectMs);
+      const unknown = h.kind !== "building" && runsTotal === 0 && checksList.length + waitChecks.extra === 0 && mergesN === 0 && unknownWait(h, now(), reconnectMs);
       // BOS-1955: a building hold is never "swapping": nothing is built yet.
       const forecast = h.kind === "building" ? { phase: "waiting" as const, expectedFinishAt: null, overdue: false } : drainForecast({ runs: runsTotal, checks: checksList, deadline: h.deadline, now: now(), merges: mergesN, unknownWait: unknown });
       // BOS-2404: the chat is open through every hold; it waits only while a runner is being recreated and not back yet.
@@ -945,7 +976,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       const workerChecksList = swaps ? (await workerChecks(db)).map(({ ticket, kind, scope }) => ({ ticket, kind, scope })) : [];
       const landingEnd = swaps && mergesN > 0 && deps.landingEndsAt ? await deps.landingEndsAt().catch(() => null) : null;
       const goAheadAt = swaps ? new Date(Math.max(drainGoAheadAt(h).getTime(), landingEnd ? Date.parse(landingEnd) : 0)).toISOString() : null;
-      const base = { on: true as const, kind: h.kind ?? "update", reason: h.reason, since: h.since, deadline: h.deadline, ...forecast, runs: runsTotal, companies: active.size, chatOpen: !swapUntil, chatBackBy: swapUntil?.toISOString() ?? null, blocking: holdBlocksStarts(h, now()), checks: checksList.length, checksList, merges: mergesN, mergesList, workerChecksList, goAheadAt, unknownWait: unknown, last };
+      const base = { on: true as const, kind: h.kind ?? "update", reason: h.reason, since: h.since, deadline: h.deadline, ...forecast, runs: runsTotal, companies: active.size, chatOpen: !swapUntil, chatBackBy: swapUntil?.toISOString() ?? null, blocking: holdBlocksStarts(h, now()), checks: checksList.length + waitChecks.extra, checksList, merges: mergesN, mergesList, workerChecksList, goAheadAt, unknownWait: unknown, last };
       // The wrap-up panel's list (BOS-929): each work run still going, with its ticket and a run waiting on an open
       // permission card named as waiting for an answer (Brains's part B), so it is never called "not responding".
       // A wrap-up asked for while an update waits (BOS-988) keeps the update's kind but carries the ask, so it shows

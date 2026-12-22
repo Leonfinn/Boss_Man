@@ -18,6 +18,12 @@ import { promisify } from "node:util";
 
 const run = promisify(execFile);
 
+/**
+ * A git refusal already worded for the owner (BOS-3771): a plain sentence first, the file and keys after "Details:".
+ * A run that ends on one shows its message as it is; any other git failure is wrapped in a plain sentence first.
+ */
+export class PlainGitError extends Error {}
+
 /** Keys with no subsection, normalised (section and name lower case). */
 const PLAIN = new Set([
   "core.repositoryformatversion",
@@ -164,7 +170,10 @@ export class GitConfigGuard {
     // so a write landing mid-check is looked at again next time instead of being cached.
     const h1 = this.hash(file);
     const left = (await listKeys(file, env)).filter((k) => !allowedKey(k));
-    if (left.length) throw new Error(`Refusing to run git: ${file} still holds ${[...new Set(left)].join(", ")}, which the runner couldn't remove (BOS-332).`);
+    if (left.length)
+      throw new PlainGitError(
+        `The runner stopped because a git setting it doesn't allow keeps coming back. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help. Details: ${file} still holds ${[...new Set(left)].join(", ")}, which the runner couldn't remove.`,
+      );
     if (h1 !== null && h1 === this.hash(file)) this.clean.set(file, h1);
   }
 }

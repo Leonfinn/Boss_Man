@@ -115,7 +115,7 @@ export function summaryCovered(message: string, named: string[]): boolean {
   });
 }
 /** BOS-2082: GitHub's answer to a re-run of failed jobs; `why` is said on the ticket when it refused. */
-export type RerunAnswer = { ok: true } | { ok: false; status?: number; why: string; /** BOS-4238: GitHub's own words (redacted, cut), kept so a refused account can be told from a missing permission. */ said?: string; /** BOS-4238: no call was made: the second account's token is paused after GitHub refused it as suspended, blocked or revoked. */ paused?: true; /** BOS-4319: GitHub answered with a rate-limit refusal; never fall back to the other token. */ rateLimited?: true; retryAt?: Date };
+export type RerunAnswer = { ok: true } | { ok: false; status?: number; why: string; /** BOS-4238: GitHub's own words (redacted, cut), kept so a refused account can be told from a missing permission. */ said?: string; /** BOS-4238: no call was made: the second account's token is paused after GitHub refused it as suspended, blocked or revoked. */ paused?: true; /** BOS-4255: no call was made: this target never writes with the owner's token and has no second account's token. */ skipped?: true; /** BOS-4319: GitHub answered with a rate-limit refusal; never fall back to the other token. */ rateLimited?: true; retryAt?: Date };
 /** GitHub's message in one line, redacted and cut (a refusal is quoted on cards and tickets). */
 export const saidOf = (message: string): string => redactForModel(message).replace(/\s+/g, " ").slice(0, 200);
 /**
@@ -175,6 +175,8 @@ export type WorkflowRun = {
   conclusion: string | null;
   headSha: string;
   headMessage: string;
+  /** The head commit's ISO timestamp, when GitHub includes it (BOS-4342). */
+  headTimestamp?: string;
   /** The workflow's file, e.g. .github/workflows/ci.yml (BOS-1688: a commit that changed it is a suspect). */
   path?: string;
   url: string;
@@ -191,7 +193,12 @@ export type MergeAttempt = { merged: true; commit: string | null } | { merged: f
 /** A pull request and the commits that made it: the host lists them in order, oldest first. */
 export type PullRequestCommits = { pull: PullRequest; commits: string[] };
 /** A compare between two commits (BOS-1688): its commits, oldest first, and every file the range changed (old names of renames too). */
-export type CompareDetail = { commits: Array<{ sha: string; message: string; parents: string[] }>; files: string[] };
+export type CompareDetail = {
+  commits: Array<{ sha: string; message: string; parents: string[] }>;
+  files: string[];
+  /** GitHub's compare relation ("ahead" | "behind" | "identical" | "diverged"), when returned (BOS-4342). */
+  status?: string;
+};
 
 /** BOS-1749: every branch the merge gate pushes for CI starts with this (protocol.ts ciBranchFor); the only branches ever deleted. */
 export const CI_BRANCH_PREFIX = "bossman-ci/";
@@ -402,12 +409,24 @@ const toWorkflowRun = (r: Record<string, unknown>): WorkflowRun => {
     conclusion: typeof r.conclusion === "string" ? r.conclusion : null,
     headSha: String(r.head_sha ?? ""),
     headMessage: typeof head.message === "string" ? head.message : "",
+    ...(typeof head.timestamp === "string" && head.timestamp ? { headTimestamp: head.timestamp } : {}),
     ...(typeof r.path === "string" && r.path ? { path: r.path.split("@")[0]! } : {}),
     url: String(r.html_url ?? ""),
     createdAt: String(r.created_at ?? ""),
     updatedAt: String(r.updated_at ?? r.created_at ?? ""),
   };
 };
+
+/** BOS-4154: one commit comment, as the failure reports are read. `author` is the login that wrote it. */
+export type CommitComment = { id: number; sha: string; author: string; body: string; url: string; createdAt: string };
+const toCommitComment = (r: Record<string, unknown>): CommitComment => ({
+  id: Number(r.id),
+  sha: String(r.commit_id ?? ""),
+  author: String((r.user as Record<string, unknown> | null)?.login ?? ""),
+  body: typeof r.body === "string" ? r.body : "",
+  url: String(r.html_url ?? ""),
+  createdAt: String(r.created_at ?? ""),
+});
 
 /** BOS-4372: how long a display poll keeps the host's "no such branch" before asking again. A merge copy (bossman-ci/) is pushed by Boss Man itself, so its answer is kept for less. */
 export const MISSING_BRANCH_MS = 30 * 60_000;
@@ -922,6 +941,42 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
     },
 
     /**
+     * BOS-4154: the commit comments of a repo with an id above `afterId`, oldest first, read from the newest end (GitHub lists
+     * them oldest first, so the last page is found from the Link header; at most `maxPages` pages of 100 are read back). The
+     * release and publish workflows leave their failure report as a comment (scripts/ci-failure-report.mjs), which outlives
+     * a deleted run. GitHub only: [] elsewhere.
+     */
+    async recentCommitComments(cfg: GitHostConfig, token: string, afterId: number, maxPages = 3): Promise<CommitComment[]> {
+      if (cfg.kind !== "github") return [];
+      const base = `${cfg.apiBase}/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/comments?per_page=100`;
+      const get = async (page: number) => {
+        await waitRateLimit(cfg);
+        const res = await http(`${base}&page=${page}`, { headers: authHeaders(cfg, token), signal: AbortSignal.timeout(TIMEOUT_MS) });
+        const text = await res.text();
+        let json: unknown = null;
+        try {
+          json = text ? JSON.parse(text) : null;
+        } catch {
+          json = null;
+        }
+        // optionalProbe: a token without "Contents: Read-only" is refused here every poll; that is not a refused-read alert (BOS-4372).
+        const rl = await recordCall(cfg, token, "read", res, { message: messageOf(json, res.status), optionalProbe: true });
+        if (!res.ok || !Array.isArray(json)) throw new GitHostError(res.status, `Couldn't read the commit comments: ${messageOf(json, res.status)}`, rlErr(rl));
+        const last = /<[^>]*[?&]page=(\d+)[^>]*>;\s*rel="last"/.exec(res.headers.get("link") ?? "");
+        return { rows: json as Array<Record<string, unknown>>, last: last ? Number(last[1]) : 1 };
+      };
+      const first = await get(1);
+      // not state: locals of one call.
+      let out: CommitComment[] = [];
+      for (let page = first.last, n = 0; page >= 1 && n < maxPages; page--, n++) {
+        const { rows } = page === 1 ? first : await get(page);
+        out = [...rows.map(toCommitComment), ...out];
+        if (rows.length && Number(rows[0]!.id) <= afterId) break;
+      }
+      return out.filter((c) => c.id > afterId);
+    },
+
+    /**
      * BOS-3211: the newest runs of one workflow, named by its file (e.g. release.yml, which GitHub accepts in place of the
      * workflow's id), on a branch, newest first. GitHub only: [] elsewhere.
      */
@@ -1120,6 +1175,7 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
       if (!res.ok || !res.json || Array.isArray(res.json)) throw new GitHostError(res.status, `Couldn't compare ${from.slice(0, 8)} with ${to.slice(0, 8)}: ${messageOf(res.json, res.status)}`, rlErr(res));
       const rows = Array.isArray(res.json.commits) ? (res.json.commits as Array<Record<string, unknown>>) : [];
       const files = Array.isArray(res.json.files) ? (res.json.files as Array<Record<string, unknown>>) : [];
+      const status = typeof res.json.status === "string" && res.json.status ? res.json.status : undefined;
       return {
         commits: rows
           .filter((c) => typeof c.sha === "string" && c.sha)
@@ -1133,6 +1189,7 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
             };
           }),
         files: files.flatMap((f) => [f.filename, f.previous_filename]).filter((n): n is string => typeof n === "string" && !!n),
+        ...(status ? { status } : {}),
       };
     },
 

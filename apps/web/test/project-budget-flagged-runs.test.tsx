@@ -35,7 +35,9 @@ it("lists the flagged runs under the warning, with agent, ticket, model and reco
     ),
   );
   render(<ProjectBudget project={project} />);
-  expect(await screen.findByText(/Which runs they are \(1\)/)).toBeTruthy();
+  // BOS-4144: it is a Fold now, closed by default, with the count in its summary ("Which runs they are · 1").
+  const summary = await screen.findByText("Which runs they are");
+  expect(summary.closest("summary")!.textContent).toContain("1");
   const item = await screen.findByText(/Brains · DEV-7 · claude-opus-4-1 · \$24\.00 recorded/);
   expect(item.textContent).toContain("2026-11-20");
 });
@@ -63,5 +65,7 @@ it("says when the list is cut to its newest 200 of a larger count", async () => 
     ),
   );
   render(<ProjectBudget project={project} />);
-  expect(await screen.findByText(/Which runs they are \(newest 1 of 250\)/)).toBeTruthy();
+  // BOS-4144: closed fold, count in the summary: "Which runs they are · newest 1 of 250".
+  const summary = await screen.findByText("Which runs they are");
+  expect(summary.closest("summary")!.textContent).toContain("newest 1 of 250");
 });

@@ -275,7 +275,9 @@ setInterval(() => {
 const opencodeKeepDays = keepDaysFrom(env.BOSSMAN_OPENCODE_SESSION_DAYS, log);
 const opencodeMaxDbBytes = maxDbBytesFrom(env.BOSSMAN_OPENCODE_MAX_DB_GB, log);
 const opencodeFailures: OpencodePruneFailureState = new Map();
+const opencodeDeferrals = new Map<string, number>(); // BOS-4519: consecutive deferrals per database
 let pruning = false;
+let deferredOpencodeHomes = new Set<string>();
 let vacuumRetryTimer: ReturnType<typeof setTimeout> | null = null;
 const scheduleOpencodeVacuumRetry = (delayMs: number) => {
   if (vacuumRetryTimer) return;
@@ -285,8 +287,9 @@ const scheduleOpencodeVacuumRetry = (delayMs: number) => {
   }, delayMs);
   vacuumRetryTimer.unref();
 };
-const pruneOpencode = async (vacuumRetryOnly = false) => {
+const pruneOpencode = async (deferredRetry = false) => {
   if (pruning) return;
+  if (deferredRetry && deferredOpencodeHomes.size === 0) return;
   pruning = true;
   if (vacuumRetryTimer) {
     clearTimeout(vacuumRetryTimer);
@@ -295,28 +298,37 @@ const pruneOpencode = async (vacuumRetryOnly = false) => {
   try {
     const agentsRoot = path.join(dataDir, "agents");
     const dataHomes = opencodeDataHomes(env, agentsRoot);
-    let convertedOrReclaimed = false;
+    const onlyDataHomes = deferredRetry ? new Set(deferredOpencodeHomes) : undefined;
+    if (!deferredRetry) deferredOpencodeHomes.clear();
+    let changed = false;
     if (opencodeKeepDays > 0 || opencodeMaxDbBytes > 0) {
       const r = await pruneOpencodeSessions({
         keepDays: opencodeKeepDays,
         maxDbBytes: opencodeMaxDbBytes,
         dataHomes,
+        onlyDataHomes,
         agentsRoot,
         stateDir: path.join(dataDir, "opencode-prune"),
         activeSessionIds: () => sessions.activeSessionIds(),
+        // BOS-4515: per-database idle hold so deletes and incremental_vacuum never contend with a live
+        // OpenCode run on the same opencode.db (OpenCode's busy_timeout is 5 s). Yields immediately
+        // when a new run for that agent arrives, without holding other OpenCode agents.
+        whileDatabaseIdle: (agentId, fn, bounded) => sessions.whileOpencodeDatabaseIdle(agentId, fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000, bounded),
+        deferralCounts: opencodeDeferrals,
         // The prune kills its VACUUM at 30 minutes (BOS-622); the hold lets go 5 minutes later whatever happens.
         whileOpencodeIdle: (fn) => sessions.whileOpencodeIdle(fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000),
         onVacuumCut: (cut) => connection.emit({ type: "runner.opencode_vacuum_cut", heldSeconds: Math.round(cut.heldMs / 1000), bytes: cut.bytes, agentHome: cut.agentHome }),
         failureCounts: opencodeFailures,
         scheduleVacuumRetry: scheduleOpencodeVacuumRetry,
-        vacuumRetryOnly,
         log,
       });
-      convertedOrReclaimed = r.converted > 0 || r.reclaimedBytes > 0;
+      if (deferredRetry) deferredOpencodeHomes = new Set(r.deferredDataHomes);
+      else for (const d of r.deferredDataHomes) deferredOpencodeHomes.add(d);
+      changed = r.deleted > 0 || r.converted > 0 || r.reclaimedBytes > 0;
       if (r.deleted || r.failed || r.reclaimedBytes > 0 || r.converted > 0)
-        log(`OpenCode session prune${vacuumRetryOnly ? " (VACUUM retry)" : ""} (keep ${opencodeKeepDays}d, cap ${Math.round(opencodeMaxDbBytes / 1024 ** 3)} GB): ${r.deleted} deleted, ${r.failed} failed, ${Math.round(r.reclaimedBytes / 1024 ** 2)} MB given back`);
+        log(`OpenCode session prune${deferredRetry ? " (deferred retry)" : ""} (keep ${opencodeKeepDays}d, cap ${Math.round(opencodeMaxDbBytes / 1024 ** 3)} GB): ${r.deleted} deleted, ${r.failed} failed, ${Math.round(r.reclaimedBytes / 1024 ** 2)} MB given back`);
     }
-    if (!vacuumRetryOnly || convertedOrReclaimed) {
+    if (!deferredRetry || changed) {
       lastOpencodeDatabases = await inspectOpencodeDatabases({ dataHomes, agentsRoot, failureCounts: opencodeFailures });
       if (lastDiskReport) connection.emit({ type: "runner.disk", ...withFreeSpace(lastDiskReport) });
     }

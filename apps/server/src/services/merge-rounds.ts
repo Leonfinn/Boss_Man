@@ -11,7 +11,7 @@ import { parseRepoUrl, type MergeResult, type PushResult, VERIFY_ASK_TIMEOUT_MS 
 import { checkJobs, checkResults, checkWorkers, projects, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { clearMergeCards } from "./decisions.js";
-import { FIX_FIRST_TEXT, MACHINE_RUNNER, SUPERSEDED_TEXT } from "./check-queue.js";
+import { FIX_FIRST_TEXT, MACHINE_RUNNER, MERGE_CANCELLED_CHECK_TEXT, SUPERSEDED_TEXT } from "./check-queue.js";
 import { record } from "./activity.js";
 import { lastLandingAt, lineEvent, TRAIN_CLASH_FILES } from "./merge-line.js";
 import { classifyGitPushError } from "./github-calls.js";
@@ -94,7 +94,7 @@ export async function markPushing<R extends { status: string }>(pushing: Map<str
 
 export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt, c: CiStepParts) {
   const { db, deps, gate, queue, phases, clashOnMain, namedTickets, prTarget, mergeCarry, mergeRetarget, mergeTurnMinutes, holdForWaits, holdForWindow, refuseIfHeld, turnWaits, pushing, gitRetried, setGitNote } = ctx;
-  const { t, ticketId, opts, runner, repoUrl, defaultBranch, landing, gitHost, gitApiBase, touch, inReview, leftReview, whileActive, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkPrio, serverChecks } = a;
+  const { t, ticketId, opts, runner, repoUrl, defaultBranch, landing, gitHost, gitApiBase, touch, inReview, leftReview, stopped, whileActive, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkPrio, serverChecks } = a;
   const { ciNow, ciWantedNow, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy } = c;
   // A pull request: the host must be known and reachable before anything is pushed (R59).
   const pr = landing === "pull_request" ? await prTarget(t.companyId, repoUrl, gitHost, gitApiBase, t.projectId) : null;
@@ -307,9 +307,36 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     const [r] = await db.select({ fix: tickets.fixesMergeCheck }).from(tickets).where(eq(tickets.id, ticketId)).catch(() => []);
     return !!r?.fix;
   };
-  const runRound = async (ref: { prep: Prepared }, o: { refresh: () => Promise<boolean>; ciRefresh?: () => Promise<boolean>; stale?: () => RestackWhy | null; poll?: () => Promise<void>; onRetarget?: (p: Prepared) => void; onStarted?: (commit: string) => void; train?: () => { place: number; ahead: number } | undefined; stop?: CiStop; leftReview?: () => Promise<boolean>; oom?: { avoid: string; placeAt: Date }; notMine?: () => boolean }): Promise<RoundEnd> => {
+  /**
+   * BOS-4388: the check list is fixed from the project's GitHub CI setting when the attempt starts (merge-attempt.ts needsDeep).
+   * A project changed to "Before a release only" while this merge already ran its quick check (or waited on a live GitHub run)
+   * would land on the quick check alone, though the owner's note says every merge now runs the full check. So the full check
+   * joins the list here, once, and the merge lands only after it passed. It stays on the list for later rounds of this attempt
+   * (a restack, a rerun) even if the setting is changed back.
+   */
+  let fullCheckAdded = false;
+  /**
+   * True when the full check was added by this call, so the caller runs it before landing. Three places call it: after each
+   * passed check (runRound), after the GitHub wait ends with the quick check already passed (serverMerge, the train's head
+   * turn) and, with `unqueued`, after the CI wait of a merge that began with no check at all (unqueuedCiMerge).
+   */
+  const addFullCheckIfSwitched = async (unqueued = false): Promise<boolean> => {
+    if (fullCheckAdded || (!serverChecks && !unqueued)) return false;
+    const full = await c.fullCheckNow();
+    if (!full || checks.includes(full)) return false;
+    fullCheckAdded = true;
+    checks.push(full);
+    queuedChecks.push(full);
+    a.deepAdded.add(full);
+    await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `This project's GitHub CI setting was changed to "Before a release only" while this merge was waiting, so Boss Man's own full check now runs before it lands (the merge had started without it). Nothing to do.` }).catch(() => undefined);
+    return true;
+  };
+  const runRound = async (ref: { prep: Prepared }, o: { refresh: () => Promise<boolean>; ciRefresh?: () => Promise<boolean>; stale?: () => RestackWhy | null; poll?: () => Promise<void>; onRetarget?: (p: Prepared) => void; onStarted?: (commit: string) => void; train?: () => { place: number; ahead: number } | undefined; stop?: CiStop; leftReview?: () => Promise<boolean>; oom?: { avoid: string; placeAt: Date }; notMine?: () => boolean; skip?: number }): Promise<RoundEnd> => {
     let lastRefresh = Date.now();
-    for (const command of queuedChecks) {
+    // BOS-4388: the for-of below reads queuedChecks' length at every step, so a command added here is run in this same round.
+    // `skip`: the checks already passed on this very tree (a round that runs only the full check added after the GitHub wait).
+    for (const [index, command] of queuedChecks.entries()) {
+      if (index < (o.skip ?? 0)) continue;
       {
         let prep = ref.prep;
         // BOS-3247: while the project's main is red, the ticket marked as fixing the merge check is the one merge job the queue still
@@ -317,6 +344,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         // would hold the very fix for it. BOS-3569 rule D: a ticket whose branch changes one of main's red files is main's fix too.
         // BOS-3983: read the mark now, not from `t` (read when the landing started): a mark set after it joined lets claimFix seat
         // it alone, and a job queued without the mark would then be held by the red for good.
+        // BOS-4223: a merge stopped while it was being prepared queues no check: cancelMerge found no job to stop then, and
+        // nobody would wait for one queued now.
+        if (await stopped()) return { status: "left_review" };
         const fixesMain = !!(await fixFirstReason(db, { ...t, fixesMergeCheck: await markedFix() }).catch(() => null));
         const { job, reused } = await queue.enqueue({ companyId: t.companyId, projectId: t.projectId, ticketId, kind: "merge", scope: "full", commit: prep.commit, tree: prep.tree, command, priority: checkPrio, ...(fixesMain ? { fixesMain: true } : {}), ...(o.oom ? { avoidMachine: o.oom.avoid, placeAt: o.oom.placeAt } : {}) });
         // BOS-1289: a merge that starts again after a restart has no waiter on the old process's job. It was adopted above when
@@ -379,7 +409,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // review: one already back in review gets a new landing, which reuses this job on the same tree (enqueue's "live")
           // and keeps its place, so cancelling it here would fail that landing with "job stuck".
           if ((cur.state === "queued" || cur.state === "running") && (await (o.leftReview ?? leftReview)())) {
-            if (!(await inReview())) await deps.cancelCheck?.(cur.id, "The ticket left review, so its merge check was stopped.").catch(() => undefined);
+            // BOS-4223: a stopped attempt (cancel_merge) keeps the ticket in review, but no new landing reuses its job, so it is
+            // cancelled too. This covers a stop that came while the landing was still preparing, before the job was queued.
+            if (await stopped()) await deps.cancelCheck?.(cur.id, MERGE_CANCELLED_CHECK_TEXT).catch(() => undefined);
+            else if (!(await inReview())) await deps.cancelCheck?.(cur.id, "The ticket left review, so its merge check was stopped.").catch(() => undefined);
             await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "the ticket left review" });
             return { status: "left_review" };
           }
@@ -457,6 +490,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           await clearMergeCards(db, ticketId, { by: "system", note: "The merge check has now passed, so this retry card is no longer needed.", at: new Date().toISOString() });
         }
         if (cur.state === "cancelled" && cur.reason === SUPERSEDED_TEXT) return { status: "job_superseded" };
+        // BOS-4223: the CEO or the owner stopped this merge attempt and cancelMerge stopped its check with it: the attempt ends
+        // as stopped (the same as the left-review end above), not as a stuck check with a merge card.
+        if (cur.state === "cancelled" && cur.reason === MERGE_CANCELLED_CHECK_TEXT) return { status: "left_review" };
         if (cur.state === "stuck" || cur.state === "cancelled") return { status: "job_stuck", command, reason: cur.reason ?? `The check job was ${cur.state}.`, output: cur.logTail ?? "" };
         // BOS-2218: a test process lost to the kernel's out-of-memory kill is the machine's fault, not the code's. Once, the check
         // runs again keeping its place, off that machine while another is up (the queue falls back to it when none is), before
@@ -471,6 +507,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           const chars = await queue.logChars(cur.id).catch(() => null);
           return { status: "check_failed", command, result: { ok: false, exitCode: cur.exitCode, timedOut: /timed out/i.test(cur.reason ?? ""), output: cur.logTail ?? "", ms: cur.startedAt && cur.endedAt ? cur.endedAt.getTime() - cur.startedAt.getTime() : 0, ...(chars ? { keptLog: { jobId: cur.id, chars, ticketId } } : {}) } };
         }
+        // BOS-4388: read after each passed check, so the project's full check is queued next when its setting changed meanwhile.
+        await addFullCheckIfSwitched();
       }
     }
     return { status: "passed" };
@@ -528,10 +566,16 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       // BOS-4239: GitHub gets this merge copy only once its check has started (alongsideCi), so a refresh while it waits for a
       // slot costs no push.
       const started = { started: false };
-      const r = await alongsideCi(prep, async (stop) => {
+      let r = await alongsideCi(prep, async (stop) => {
         const end = await runRound(ref, { refresh: retargetOn, ...(refreshes < MAX_CI_REFRESHES ? { ciRefresh: ciRefreshOn } : {}), stop, leftReview, onStarted: () => (started.started = true) });
         return end.status === "passed" || end.status === "stopped" ? null : end;
       }, started);
+      // BOS-4388: the quick check passed and the merge waited on GitHub; the project changed to "Before a release only" during
+      // that wait (the GitHub wait ended as no longer needed). The full check runs on this same merge before it lands.
+      if (!r && !(await leftReview()) && (await addFullCheckIfSwitched())) {
+        const end = await runRound(ref, { refresh: retargetOn, leftReview, skip: queuedChecks.length - 1 });
+        r = end.status === "passed" || end.status === "stopped" ? null : end;
+      }
       if (r?.status === "refreshed") {
         refreshes++;
         const why = r.prep.carry?.ok === false ? r.prep.carry : { why: "main changed", files: undefined };
@@ -557,7 +601,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   // CI gating (BOS-1070) on a merge the check queue doesn't take (the project names no checks): the same split merge, with
   // the branch's own checks (none, today) beside the CI wait. They test the branch, not the merge, so a rebuilt merge (main
   // moved) doesn't run them again.
-  const unqueuedCiMerge = async (): Promise<MergeResult | Early | { status: "left_review" } | { status: "handed_over" }> => {
+  const unqueuedCiMerge = async (): Promise<ServerMergeEnd | Early> => {
     for (let round = 0; roundsLeft(round); round++) {
       const w = await beforeRebuild(round);
       if (w) return w;
@@ -569,6 +613,19 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         return own ? { status: "early", result: own } : null;
       });
       if (r) return r;
+      // BOS-4388: this merge began with no check of its own; the project changed to "Before a release only" while it waited on
+      // GitHub, so the full check runs on the merge copy before it lands (the queue takes it as it does any merge check).
+      // A ticket that left review while it waited queues nothing (and writes no note). Once the full check was added it stays on
+      // the list, so a rebuilt merge (main moved after the full check passed) runs it again on the new merge copy.
+      if (await leftReview()) return { status: "left_review" };
+      if ((await addFullCheckIfSwitched(true)) || fullCheckAdded) {
+        const ref = { prep };
+        const end = await runRound(ref, { refresh: async () => false, leftReview });
+        if (end.status !== "passed" && end.status !== "stopped") {
+          if (end.status === "refreshed" || end.status === "restack") throw new Error("A merge check round was refreshed or restacked for a merge that asked for neither.");
+          return end;
+        }
+      }
       // BOS-3542: the CI wait also ends when the merge attempt is stopped (alongsideCi); a stopped wait is never a pass.
       if (await leftReview()) return { status: "left_review" };
       await touch();
@@ -1130,8 +1187,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             return stop ? settle(stop) : null;
           };
           try {
-          const round = () =>
+          const round = (skip?: number) =>
             runRound(ref, {
+              ...(skip ? { skip } : {}),
               // Only the head refreshes on a moved main (BOS-1344): the others are built on the member ahead, not on main.
               // With CI gating retargetOn is off: GitHub runs on this commit.
               refresh: async () => !notMine() && train.isHead(ticketId) && (!side || side.end() === "ok") && (await retargetOn()),
@@ -1240,7 +1298,25 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             const ce = side?.end();
             if (ce === "restack") why ??= train.stale(ticketId) ?? "ahead_changed";
             else if (ce && ce !== "ok") return ce;
-            if (why || (train.isHead(ticketId) && (!side || ce === "ok"))) break;
+            if (why || (train.isHead(ticketId) && (!side || ce === "ok"))) {
+              // BOS-4388: the quick check passed and this member waited on GitHub CI or on its head turn; the project changed to
+              // "Before a release only" meanwhile (the GitHub wait ended as no longer needed). As head, on exactly the tree the
+              // quick check passed, the full check runs now, before the push; a failure stands as the head's own.
+              if (!why && (await addFullCheckIfSwitched())) {
+                const more = await round(queuedChecks.length - 1);
+                if (more.status === "stopped" || more.status === "refreshed") throw new Error("A merge-train full check round was stopped or refreshed, which the train doesn't run it for.");
+                if (more.status === "restack") why = more.why;
+                else if (more.status !== "passed") {
+                  if (more.status === "check_failed") train.failed(ticketId);
+                  return settle(more);
+                } else {
+                  const stop = notMine() ? await goneOrCi() : null;
+                  if (stop) return stop;
+                  why = train.stale(ticketId);
+                }
+              }
+              break;
+            }
             await pause();
             {
               const stop = await goneOrCi();
