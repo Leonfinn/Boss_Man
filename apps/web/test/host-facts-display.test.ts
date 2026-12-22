@@ -1,6 +1,6 @@
 import { actionClaim } from "@boss-man/shared";
 import { describe, expect, it } from "vitest";
-import { NORMALLY_EMPTY_FACTS, STOPPED_CONTAINERS_KEY, UNHEALTHY_CONTAINERS_KEY, failingCheckText, problemText, stagingFaultLine, stoppedAddonLine, stoppedContainerNames, warningAdvice, type HostFactsView } from "../src/host-facts-display";
+import { factDisplayValue, NORMALLY_EMPTY_FACTS, STOPPED_CONTAINERS_KEY, UNHEALTHY_CONTAINERS_KEY, failingCheckText, problemText, stagingFaultLine, stoppedAddonLine, stoppedContainerNames, warningAdvice, type HostFactsView } from "../src/host-facts-display";
 
 // BOS-986: the "This host" panel says in plain words what is missing and what failed, rather than the raw
 // dotted key ("check.container_status.notRunning" told the owner nothing). These tests pin the wording the
@@ -233,6 +233,13 @@ describe("failingCheckText: what a failing check says (BOS-986)", () => {
     expect(t).toContain("isn't a warning");
     expect(t).toContain("To start Penpot again");
     expect(t).toContain("docker compose -p boss-man-penpot --env-file .env -f deploy/penpot.yml --profile penpot up -d");
+  });
+
+  it("shows add-on states in words in the facts list, never the raw taken_down value (BOS-4485 review)", () => {
+    expect(factDisplayValue("addon.penpot", "taken_down")).toBe("stopped on purpose");
+    expect(factDisplayValue("addon.penpot", "stopped")).toBe("stopped");
+    expect(factDisplayValue("addon.ntfy", "running")).toBe("running");
+    expect(factDisplayValue("other.fact", "taken_down")).toBe("taken_down");
   });
 
   it("never leaks a raw dotted key for any check it knows", () => {

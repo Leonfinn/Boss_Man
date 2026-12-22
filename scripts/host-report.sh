@@ -209,6 +209,19 @@ docker_read() { # docker args...
   fi
   timeout 10 docker "$@" 2>/dev/null || true
 }
+# BOS-4485 review: like docker_read, but returns non-zero when the read failed, timed out or was never made. A
+# successful empty read still returns 0 (root's dkr writes an empty file for it), so callers can tell "no containers"
+# from "could not ask Docker". Use this where an empty answer must not be mistaken for a fact.
+docker_read_ok() { # docker args...
+  local key
+  key="docker.$(printf '%s\0' "$@" | sha256sum | cut -c1-24)"
+  if [[ -n ${BOSSMAN_REPORT_DOCKER_DIR:-} ]]; then
+    [[ -f $BOSSMAN_REPORT_DOCKER_DIR/$key.txt ]] || return 1
+    cat "$BOSSMAN_REPORT_DOCKER_DIR/$key.txt" 2>/dev/null || return 1
+    return 0
+  fi
+  timeout 10 docker "$@" 2>/dev/null
+}
 dk_key() { printf 'docker.%s' "$(printf '%s\0' "$@" | sha256sum | cut -c1-24)"; }
 # BOS-2919: docker reports sizes as text ("40.5GB", "512MB", "1.2kB", "12B"; reclaimable also carries "(38%)").
 # Turn one such figure into whole bytes (each unit is 1024 of the one below, docker's own decimal-ish steps), or empty
@@ -468,18 +481,17 @@ host_extra_facts() {
     done
     return 1
   }
-  local pair name svc state ids ts adds="" adsep=""
+  local pair name svc state ids ts ps_ok adds="" adsep=""
   for pair in $ADDON_SERVICES; do
     name="${pair%%:*}" svc="${pair#*:}" state=not_set_up
     if have_docker || [[ -n ${BOSSMAN_REPORT_DOCKER_DIR:-} ]]; then
-      ids="$(docker_read ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}')" || ids=""
+      if ids="$(docker_read_ok ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}')"; then ps_ok=true; else ps_ok=false; ids=""; fi
       if [[ -n $ids ]]; then
         if grep -q ' running$' <<<"$ids"; then state=running; else state=stopped; fi
-      elif [[ $name == penpot ]] && { penpot_configured || penpot_volume_remains; }; then
+      elif [[ $ps_ok == true && $name == penpot ]] && { penpot_configured || penpot_volume_remains; }; then
+        # Only a successful empty read means no containers: a failed read stays not_set_up (a warning), never taken_down.
         state=taken_down
       fi
-    elif [[ $name == penpot ]] && penpot_configured; then
-      state=taken_down
     fi
     if [[ $name == tailscale ]]; then
       ts=""

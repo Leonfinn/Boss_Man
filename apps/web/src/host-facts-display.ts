@@ -88,6 +88,24 @@ export function stoppedAddonLine(d: HostFactsView): string | null {
   return `The ${names.join(", ")} add-on${one ? " is" : "s are"} stopped (set up before and taken down on purpose), so this isn't a warning and Boss Man has raised no alert.${one ? how : " Start the one you need again with its own start command on the host."}`;
 }
 
+/**
+ * BOS-4485 review: how the reported-facts list shows a fact's value. An add-on's state is shown in words the owner
+ * knows, never as its raw host value (so `addon.penpot = taken_down` reads as "stopped on purpose").
+ */
+export function factDisplayValue(key: string, value: string): string {
+  if (!key.startsWith("addon.")) return value;
+  const state = value.trim().toLowerCase();
+  const words: Record<string, string> = {
+    running: "running",
+    taken_down: "stopped on purpose",
+    stopped: "stopped",
+    needs_login: "waiting for a login",
+    not_set_up: "not set up",
+    unknown: "unknown",
+  };
+  return words[state] ?? value;
+}
+
 /** The flattened value of the named stopped containers (the server writes it; see host-facts.ts). */
 export const STOPPED_CONTAINERS_KEY = "check.container_status.stopped.names";
 

@@ -511,6 +511,7 @@ cat >"$PD/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
 case "$*" in
   "ps -a --filter label=com.docker.compose.service=penpot-frontend --format {{.ID}} {{.State}}")
+    [[ ${FAKE_PENPOT_PS_FAIL:-0} == 1 ]] && exit 1
     [[ ${FAKE_PENPOT_CRASHED:-0} == 1 ]] && echo 'abc123def456 exited' ;;
   "volume ls --filter label=com.docker.compose.volume="*)
     [[ ${FAKE_PENPOT_VOLUMES:-0} == 1 ]] && echo myhost_penpot_postgres_v15 ;;
@@ -519,9 +520,9 @@ esac
 exit 0
 FAKE
 chmod +x "$PD/bin/docker"
-pd_run() { # volumes(0|1) [crashed(0|1)]: run the reporter by hand with Penpot's settings in its environment unset
+pd_run() { # volumes(0|1) [crashed(0|1)] [ps-read-failed(0|1)]: run the reporter by hand with Penpot's settings unset
   (cd "$PD/src" && env -u PENPOT_SECRET_KEY -u PENPOT_DB_PASSWORD -u PENPOT_BIND -u PENPOT_PUBLIC_URI \
-    BOSSMAN_DEPLOYER="$PD/deployer" BOSSMAN_REPORT_OUT=- FAKE_PENPOT_VOLUMES="$1" FAKE_PENPOT_CRASHED="${2:-0}" bash scripts/host-report.sh)
+    BOSSMAN_DEPLOYER="$PD/deployer" BOSSMAN_REPORT_OUT=- FAKE_PENPOT_VOLUMES="$1" FAKE_PENPOT_CRASHED="${2:-0}" FAKE_PENPOT_PS_FAIL="${3:-0}" bash scripts/host-report.sh)
 }
 rm -f "$PD/src/.env"
 pd_run 0 >"$PD/never.json" || fail "the reporter failed with Penpot never set up"
@@ -533,6 +534,17 @@ pd_run 0 >"$PD/settings.json" || fail "the reporter failed with Penpot's setting
 has "$PD/settings.json" '"penpot": "taken_down"'
 pd_run 1 >"$PD/both.json" || fail "the reporter failed with Penpot's settings and volumes remaining"
 has "$PD/both.json" '"penpot": "taken_down"'
+# BOS-4485 review: an empty answer from a failed ps read does not mean "no containers". A configured Penpot with
+# Docker failing must not read taken_down (which would silence a real fault); it keeps the warning not_set_up.
+pd_run 1 0 1 >"$PD/ps-failed.json" || fail "the reporter failed with Docker failing on Penpot's ps read"
+has "$PD/ps-failed.json" '"penpot": "not_set_up"'
+hasnt "$PD/ps-failed.json" '"penpot": "taken_down"'
+# A handed-over read that was never made (no file) is the same: not taken_down, even with settings remaining.
+ER="$PD/emptyreads"; mkdir -p "$ER"
+(cd "$PD/src" && env -u PENPOT_SECRET_KEY -u PENPOT_DB_PASSWORD -u PENPOT_BIND -u PENPOT_PUBLIC_URI \
+  BOSSMAN_DEPLOYER="$PD/deployer" BOSSMAN_REPORT_OUT=- BOSSMAN_REPORT_DOCKER_DIR="$ER" bash scripts/host-report.sh) >"$PD/handed-missing.json" || fail "the reporter failed on a missing handed-over read"
+has "$PD/handed-missing.json" '"penpot": "not_set_up"'
+hasnt "$PD/handed-missing.json" '"penpot": "taken_down"'
 # A container that exists but is not running is a crash, not a deliberate stop, even when settings and volumes remain.
 pd_run 1 1 >"$PD/crashed.json" || fail "the reporter failed with Penpot's container exited"
 has "$PD/crashed.json" '"penpot": "stopped"'
@@ -553,6 +565,12 @@ penpot_block="$(printf 'BOSSMAN_REPORT_PENPOT_CONFIGURED=%s\0' yes | base64 -w0)
 (cd "$PD/src" && env -u PENPOT_SECRET_KEY -u PENPOT_DB_PASSWORD -u PENPOT_BIND -u PENPOT_PUBLIC_URI \
   BOSSMAN_DEPLOYER="$PD/deployer" BOSSMAN_REPORT_OUT=- BOSSMAN_REPORT_ENV="$penpot_block" bash scripts/host-report.sh) >"$PD/handed-settings.json" || fail "the reporter failed on the handed-over Penpot settings fact"
 has "$PD/handed-settings.json" '"penpot": "taken_down"'
+# Even a handed-over "configured" fact cannot make a failed ps read look like a deliberate stop: with Docker failing
+# the report still says not_set_up.
+(cd "$PD/src" && env -u PENPOT_SECRET_KEY -u PENPOT_DB_PASSWORD -u PENPOT_BIND -u PENPOT_PUBLIC_URI \
+  BOSSMAN_DEPLOYER="$PD/deployer" BOSSMAN_REPORT_OUT=- BOSSMAN_REPORT_ENV="$penpot_block" FAKE_PENPOT_PS_FAIL=1 bash scripts/host-report.sh) >"$PD/handed-settings-fail.json" || fail "the reporter failed on the handed-over settings fact with Docker failing"
+has "$PD/handed-settings-fail.json" '"penpot": "not_set_up"'
+hasnt "$PD/handed-settings-fail.json" '"penpot": "taken_down"'
 # The one block root builds carries that fact, and the reporter accepts it.
 penpot_env_block_fn="$(sed -n '/^report_env_block() {/,/^}/p' "$here/host-deployer.sh")"
 [[ $penpot_env_block_fn == *BOSSMAN_REPORT_PENPOT_CONFIGURED* ]] || fail "report_env_block does not carry BOSSMAN_REPORT_PENPOT_CONFIGURED"

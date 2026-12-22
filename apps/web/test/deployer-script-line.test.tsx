@@ -99,6 +99,9 @@ describe("Deployer script line in Settings → This host", () => {
     expect(line.textContent).toContain("To start Penpot again");
     expect(line.className).not.toMatch(/amber|warn|red/);
     expect(screen.queryByTestId("host-facts-problems")).toBeNull();
+    const facts = screen.getByTestId("host-facts");
+    expect(facts.textContent).toContain("stopped on purpose");
+    expect(facts.textContent).not.toContain("taken_down");
   });
 
   // BOS-4485 review: `stopped` (containers present, none running) stays a warning: a crashed add-on still shows as a problem.
