@@ -131,9 +131,20 @@ async function launch(): Promise<Browser | null> {
   return null;
 }
 
+async function launchWebkit(): Promise<Browser | null> {
+  try {
+    const webkit = createRequire(import.meta.url)("playwright").webkit;
+    return await webkit.launch();
+  } catch {
+    return null;
+  }
+}
+
 const browser = await launch();
+const webkitBrowser = await launchWebkit();
 afterAll(async () => {
   await browser?.close();
+  await webkitBrowser?.close();
 });
 
 type Measured = {
@@ -270,6 +281,17 @@ describe.skipIf(!browser)("This host facts layout (BOS-924)", () => {
         await pp.close();
       }
     }
+    for (const [label, width, phone] of [["phone-390", 390, true], ["laptop-1280", 1280, false]] as const) {
+      for (const [engineName, engine] of [["chrome", browser!], ["webkit", webkitBrowser!]] as const) {
+        const ep = await engine.newPage({ viewport: { width, height: 844 }, deviceScaleFactor: 2, hasTouch: phone });
+        try {
+          await ep.setContent(HTML(true, phone), { waitUntil: "load" });
+          await ep.screenshot({ path: `${shot}-${label}-${engineName}.png`, fullPage: true });
+        } finally {
+          await ep.close();
+        }
+      }
+    }
     const foldable = profiles.find((p) => p.file.startsWith("owner-")) ?? profiles[0];
     if (foldable) {
       const fp = await browser!.newPage({ viewport: { width: foldable.width, height: foldable.height }, deviceScaleFactor: foldable.deviceScaleFactor, hasTouch: foldable.hasTouch });
@@ -302,6 +324,17 @@ describe.skipIf(!browser)("This host facts layout (BOS-924)", () => {
       }
     });
   }
+
+  it.skipIf(!webkitBrowser)("keeps the phone stack in WebKit at 390px and the two columns at laptop 1280px", async () => {
+    const page = await webkitBrowser!.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true });
+    try {
+      for (const open of [false, true]) checkPhone(`webkit 390 ${open ? "open" : "folded"}`, await measure(page, 390, 844, open, true), open);
+      await page.setViewportSize({ width: 1280, height: 844 });
+      for (const open of [false, true]) check(`webkit 1280 ${open ? "open" : "folded"}`, await measure(page, 1280, 844, open), open);
+    } finally {
+      await page.close();
+    }
+  });
 
   for (const p of profiles) {
     it(`does the same at ${p.file} (${p.width}x${p.height})`, async () => {
