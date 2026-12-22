@@ -180,8 +180,8 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
     started++;
   }
 
-  // queue-growing: one reading per pass per company; the fault when the condition holds. Folded into the update wait that is
-  // holding new checks when there is one (same key, so one cause is one card).
+  // queue-growing: one reading per pass per company, stored at most once every QUEUE_SAMPLE_MIN minutes (BOS-4509); the fault
+  // when the condition holds. Folded into the update wait that is holding new checks when there is one (same key, so one cause is one card).
   // BOS-3992: while an update hold is stopping new checks on purpose, no card is opened (that would open the update-wait key
   // before the wait is overdue) and the oldest check is measured from the hold's end, so held time never counts after it lifts.
   const checkWait = (await api.waits()).find((w) => blocksClass(w.kind, "merge-check") || blocksClass(w.kind, "quick-check-runner") || blocksClass(w.kind, "full-check"));

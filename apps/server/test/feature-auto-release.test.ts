@@ -356,6 +356,47 @@ describe("the merge/ticket events keep the table up to date", () => {
   });
 });
 
+// BOS-4193: a ticket with no after-merge checks closes as done at merge, before its code runs, so the move that would
+// have released its feature happened too early. A later server update must re-run the release rule for the feature.
+describe("BOS-4193: a server update re-checks the features it puts live", () => {
+  it("a last ticket that closed at merge releases its feature when a later server update runs its code", async () => {
+    const f = await ctx.feature({ status: "in_progress" });
+    // Closed at merge: done, merged, no after-merge checks, so it never had a go-live wait.
+    await merged({ featureId: f.id, systemState: "done", goLiveWait: null });
+    // The server still runs OLD when it closed: the feature stays In progress.
+    await ctx.built.releaseLog.note(ctx.co.company.id, OLD);
+    await ctx.built.releaseLog.releaseManagerWakes("deployed");
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+    // A later server update puts the merge live; its go-live pass re-checks the feature.
+    await ctx.built.releaseLog.note(ctx.co.company.id, NEW, OLD);
+    await ctx.built.releaseLog.releaseManagerWakes("deployed");
+    expect((await ctx.feat(f.id)).status).toBe("released");
+  });
+
+  it("a done ticket that is merged but not yet live keeps its feature In progress", async () => {
+    const f = await ctx.feature({ status: "in_progress" });
+    await merged({ featureId: f.id, systemState: "done", goLiveWait: null });
+    await ctx.built.releaseLog.note(ctx.co.company.id, OLD);
+    await ctx.built.releaseLog.releaseManagerWakes("deployed");
+    // The release re-check runs again over the same data and must not release it.
+    await ctx.feedback.syncLiveFeatures(ctx.co.company.id);
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+  });
+
+  it("a cancelled delivery ticket counts as finished, but an all-cancelled feature is not released", async () => {
+    await serverRuns(NEW);
+    const f = await ctx.feature({ status: "in_progress" });
+    await merged({ featureId: f.id, systemState: "done" });
+    await merged({ featureId: f.id, systemState: "done", outcome: "cancelled" });
+    expect((await ctx.feedback.syncFeature(f.id))?.status).toBe("released");
+    // Every delivery ticket cancelled delivered nothing: the feature is not released by it.
+    const g = await ctx.feature({ status: "in_progress" });
+    await merged({ featureId: g.id, systemState: "done", outcome: "cancelled" });
+    expect(await ctx.feedback.syncFeature(g.id)).toBeNull();
+    expect((await ctx.feat(g.id)).status).toBe("in_progress");
+  });
+});
+
 describe("the go-live hook (this company puts its own work live)", () => {
   beforeEach(async () => {
     ctx = await setup({ own: true });

@@ -19,8 +19,8 @@ import { blockGroupKey, type BlockWaitInput } from "./blocked-groups.js";
 export const STAGE_STATES = ["backlog", "ready", "in_progress", "blocked", "watching", "review", "done"] as const;
 export type StageSystemState = (typeof STAGE_STATES)[number];
 
-/** The review sub-stages the server computes (BOS-667, BOS-1906, BOS-808), plus "waiting for the owner". */
-export type ReviewStage = "awaiting_review" | "merging" | "held" | "checking";
+/** The review sub-stages the server computes (BOS-667, BOS-1906, BOS-808, BOS-3884). */
+export type ReviewStage = "awaiting_review" | "merging" | "held" | "checking" | "held_before_review";
 
 /** The honest stage a ticket is in, richer than the stored state: one word for each shape the owner can see. */
 export type TicketStageKind =
@@ -33,6 +33,7 @@ export type TicketStageKind =
   | "being_checked"
   | "approved_waiting_to_merge"
   | "passed_held"
+  | "held_before_review"
   | "waiting_for_you"
   | "done"
   | "cancelled";
@@ -85,6 +86,8 @@ function reviewStageWords(stage: ReviewStage): string {
       return "Approved, merging";
     case "held":
       return "Passed, held";
+    case "held_before_review":
+      return "Held before review";
     case "awaiting_review":
       return "In review";
   }
@@ -102,6 +105,8 @@ function reviewStageKind(stage: ReviewStage): TicketStageKind {
       return "approved_waiting_to_merge";
     case "held":
       return "passed_held";
+    case "held_before_review":
+      return "held_before_review";
     case "awaiting_review":
       return "in_review";
   }
@@ -116,6 +121,8 @@ function reviewWaitWords(stage: ReviewStage): string {
       return "its merge";
     case "held":
       return "a reviewer's hold to be released";
+    case "held_before_review":
+      return "another task's merge";
     case "awaiting_review":
       return "a reviewer";
   }
@@ -172,7 +179,7 @@ export type BoardLaneKey = "your_review" | "checking" | "merging" | "held" | "in
 export type BoardLane = { key: BoardLaneKey; words: string };
 export type BoardLaneInput = {
   systemState: string;
-  /** The Board's review sub-lane: "checking", "merging", "held" or "awaiting_review" (BOS-1906, BOS-667, BOS-808). */
+  /** The Board's review sub-lane: "checking", "merging", "held", "held_before_review" or "awaiting_review" (BOS-1906, BOS-667, BOS-808, BOS-3884). */
   reviewStage?: ReviewStage | null;
   /** Every ticket whose next step is the owner's sits in "Your review", whatever its column. */
   waitingOnOwner?: boolean | null;
@@ -185,6 +192,7 @@ export function boardLane(t: BoardLaneInput): BoardLane {
       // Approved and only waiting to merge reads the same whether it is merging now or held on purpose behind another
       // ticket's merge: to the owner both are approved and waiting to merge.
       if (t.reviewStage === "checking") return { key: "checking", words: laneCasual(reviewStageWords("checking")) };
+      if (t.reviewStage === "held_before_review") return { key: "in_review", words: "held before review" };
       if (t.reviewStage === "merging" || t.reviewStage === "held") return { key: t.reviewStage, words: "approved, waiting to merge" };
       return { key: "in_review", words: laneCasual(reviewStageWords("awaiting_review")) };
     case "watching":

@@ -221,7 +221,8 @@ describe("source and version helpers", () => {
 
 describe("a runner with no pack reports Claude absent, not a missing module", () => {
   it("defaultBin for claude with no adapter says Claude isn't installed, in plain words", () => {
-    expect(() => defaultBin("claude")).toThrow(/Claude Code isn't installed on this runner/);
+    expect(() => defaultBin("claude")).toThrow(/^Claude Code isn't installed on this runner yet, so the run didn't start\. .*Press Reconnect runner in Settings → Server and runner → Runner to try the install again\./);
+    expect(() => defaultBin("claude")).not.toThrow(/npm|air-gapped/);
     // Given the pack's adapter path (as main.ts passes from a ready pack), it is used as is.
     expect(defaultBin("claude", "/opt/bossman-claude/x/node_modules/.bin/claude-agent-acp")).toBe("/opt/bossman-claude/x/node_modules/.bin/claude-agent-acp");
     expect(defaultBin("opencode")).toBe("opencode");

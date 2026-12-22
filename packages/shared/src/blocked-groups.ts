@@ -10,7 +10,7 @@ export type BlockWaitInput = {
   blockedUntil?: string | null;
   /** The event (WATCH_TRIGGERS) the ticket waits for, when it names one. Sent by the board only when set. */
   watchTrigger?: string | null;
-  blockedBy?: Array<{ ticketId: string | null; ticketNumber?: number | null; ticketState?: string | null; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the label names its lane ("approved, waiting to merge"), not its stored state ("in review"). */ ticketReviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null; ticketWaitingOnOwner?: boolean | null; engagementId: string | null; decisionId: string | null }>;
+  blockedBy?: Array<{ ticketId: string | null; ticketNumber?: number | null; ticketState?: string | null; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the label names its lane ("approved, waiting to merge"), not its stored state ("in review"). */ ticketReviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null; ticketWaitingOnOwner?: boolean | null; engagementId: string | null; decisionId: string | null }>;
 };
 
 /** "parked": a recurring job waiting for its date (Parked until). "waiting": really blocked. Merged work is in the Watching state, never here (DR-080). */
