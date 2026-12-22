@@ -153,6 +153,40 @@ const tokenize = (s: string) =>
     .split(/\s+/)
     .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
 
+/** Split prose into passages: paragraphs, list items, headings and sentences. Single wrapped newlines stay joined. */
+function splitSegments(text: string): string[] {
+  const out: string[] = [];
+  let buf: string[] = [];
+  const prefix = /^\s*(?:#{1,6}\s+|[*•\-–—]\s+|\d+[.)]\s+)/;
+  const addBlock = (block: string) => {
+    const one = flat(block);
+    if (one.length < 4) return;
+    for (const raw of one.split(/(?<=[.!?])\s+/)) {
+      const seg = flat(raw.replace(/^[\s>*•\-–—]+/, ""));
+      if (seg.length >= 4) out.push(seg);
+    }
+  };
+  const flush = () => {
+    if (!buf.length) return;
+    addBlock(buf.join(" "));
+    buf = [];
+  };
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) {
+      flush();
+      continue;
+    }
+    if (prefix.test(line)) {
+      flush();
+      addBlock(line.replace(prefix, ""));
+      continue;
+    }
+    buf.push(line);
+  }
+  flush();
+  return out;
+}
+
 function makeDate(day: number, month: number, year: number | undefined, text: string): HoldDate | null {
   if (day < 1 || day > 31 || month < 1 || month > 12) return null;
   return { day, month, year, key: `${year ?? "*"}-${pad(month)}-${pad(day)}`, text: flat(text) };
@@ -200,44 +234,50 @@ function datePatterns(d: HoldDate): RegExp[] {
   ];
 }
 
-/** Hold wording a text names: a hold phrase with a date or a bound ("until …", "pending …"). */
+/** Hold wording a text names: a hold phrase with a date and a bound ("until …", "pending …"). */
 export function findHolds(text: string): Hold[] {
   const out = new Map<string, Hold>(); // not state: local to this call and returned
-  for (const rawLine of text.split(/\r?\n+/)) {
-    for (const raw of rawLine.split(/(?<=[.!?])\s+/)) {
-      const segment = flat(raw.replace(/^[\s>*•\-–—]+/, ""));
-      if (segment.length < 4) continue;
-      const term = HOLD_TERMS.find((t) => t.test.test(segment));
-      if (!term) continue;
-      const date = parseHoldDate(segment);
-      const bound = BOUND_WORD.exec(segment);
-      if (!date && !bound) continue;
-      const boundText = !date && bound ? segment.slice(bound.index + bound[0].length).slice(0, 160) : "";
-      const boundTokens = boundText ? [...new Set(tokenize(boundText))] : [];
-      // Without a date, an ordinary "blocked on X" or "waiting before X" is not a named hold: require at least
-      // three distinct content words after the bound word.
-      if (!date && boundTokens.length < 3) continue;
-      const phrase = segment.length > 220 ? `${segment.slice(0, 217)}...` : segment;
-      const key = `${term.key}|${date ? date.key : boundTokens.slice(0, 8).join(" ")}`;
-      if (out.has(key)) continue;
-      out.set(key, { key, phrase, date, termPatterns: [term.test], boundTokens });
-    }
+  for (const segment of splitSegments(text)) {
+    const term = HOLD_TERMS.find((t) => t.test.test(segment));
+    if (!term) continue;
+    const date = parseHoldDate(segment);
+    const bound = BOUND_WORD.exec(segment);
+    if (!bound) continue;
+    const boundText = !date ? segment.slice(bound.index + bound[0].length).slice(0, 160) : "";
+    const boundTokens = boundText ? [...new Set(tokenize(boundText))] : [];
+    // Without a date, an ordinary "blocked on X" or "waiting before X" is not a named hold: require at least
+    // three distinct content words after the bound word.
+    if (!date && boundTokens.length < 3) continue;
+    const phrase = segment.length > 220 ? `${segment.slice(0, 217)}...` : segment;
+    const key = `${term.key}|${date ? date.key : boundTokens.slice(0, 8).join(" ")}`;
+    if (out.has(key)) continue;
+    out.set(key, { key, phrase, date, termPatterns: [term.test], boundTokens });
   }
   return [...out.values()];
 }
 
-export function matchesHold(text: string, hold: Hold): boolean {
-  const hay = flat(text).toLowerCase();
-  if (!hold.termPatterns.some((re) => re.test(hay))) return false;
-  if (hold.date) return datePatterns(hold.date).some((re) => re.test(hay));
-  if (!hold.boundTokens.length) return false;
-  const tokens = new Set(tokenize(hay));
-  const hits = hold.boundTokens.filter((t) => tokens.has(t)).length;
-  return hits >= Math.max(2, Math.ceil(hold.boundTokens.length * 0.8));
+/** The first passage of text that carries the hold, or null. Term and date/bound words must share one passage. */
+function matchingSegment(text: string, hold: Hold): string | null {
+  for (const raw of splitSegments(text)) {
+    const seg = raw.toLowerCase();
+    if (!hold.termPatterns.some((re) => re.test(seg))) continue;
+    if (hold.date) {
+      if (datePatterns(hold.date).some((re) => re.test(seg))) return raw;
+      continue;
+    }
+    if (!hold.boundTokens.length) continue;
+    const tokens = new Set(tokenize(seg));
+    const hits = hold.boundTokens.filter((t) => tokens.has(t)).length;
+    if (hits >= Math.max(2, Math.ceil(hold.boundTokens.length * 0.8))) return raw;
+  }
+  return null;
 }
 
-function excerpt(text: string, hold: Hold): string {
-  const one = flat(text);
+export function matchesHold(text: string, hold: Hold): boolean {
+  return matchingSegment(text, hold) !== null;
+}
+
+function excerpt(one: string, hold: Hold): string {
   if (one.length <= 180) return one;
   let at = -1;
   for (const re of hold.termPatterns) {
@@ -284,9 +324,10 @@ export async function findHoldPlaces(db: Db, companyId: string, holds: Hold[]): 
     const places: HoldPlace[] = [];
     for (const s of sources) {
       if (seen.has(`${s.kind}:${s.id}`)) continue;
-      if (!matchesHold(s.text, hold)) continue;
+      const seg = matchingSegment(s.text, hold);
+      if (!seg) continue;
       seen.add(`${s.kind}:${s.id}`);
-      places.push({ kind: s.kind, id: s.id, label: s.label, snippet: excerpt(s.text, hold) });
+      places.push({ kind: s.kind, id: s.id, label: s.label, snippet: excerpt(seg, hold) });
     }
     return { hold, places };
   });
@@ -301,24 +342,44 @@ const KIND_HEADING: Record<HoldPlace["kind"], string> = {
 };
 const KIND_ORDER: HoldPlace["kind"][] = ["instructions", "note", "ticket", "plan", "wiki"];
 
+const WAKE_NOTE_MAX = 8000;
+
 function wakeNote(who: string, found: HoldMatches[]): string {
   const total = found.reduce((n, f) => n + f.places.length, 0);
   const lines = [
-    `${who} ended a hold, but the old hold wording still appears in ${total} place${total === 1 ? "" : "s"}. Clear or update them so agents stop treating owner-approved work as on hold.`,
+    `${who} may have ended a hold, but the old hold wording still appears in ${total} place${total === 1 ? "" : "s"}. Check whether the hold is over, then clear or update them so agents stop treating owner-approved work as on hold.`,
     "",
   ];
+  const entries: Array<{ text: string; places: number }> = [];
   for (const f of found) {
-    lines.push(`Hold: "${f.hold.phrase}"${f.hold.date ? ` (date: ${f.hold.date.text})` : ""}`);
+    entries.push({ text: `Hold: "${f.hold.phrase}"${f.hold.date ? ` (date: ${f.hold.date.text})` : ""}`, places: 0 });
     for (const kind of KIND_ORDER) {
       const places = f.places.filter((p) => p.kind === kind);
       if (!places.length) continue;
-      lines.push(`${KIND_HEADING[kind]}:`);
-      for (const p of places) lines.push(`- ${p.label}: "${p.snippet}"`);
+      entries.push({ text: `${KIND_HEADING[kind]}:`, places: 0 });
+      for (const p of places) entries.push({ text: `- ${p.label}: "${p.snippet}"`, places: 1 });
     }
-    lines.push("");
+    entries.push({ text: "", places: 0 });
   }
-  lines.push("This note is sent once for this hold wording.");
-  return lines.join("\n").slice(0, 8000);
+  const footer = "This note is sent once for this hold wording.";
+  const reserve = 400; // room for the footer and the "and N more places" line
+  let used = lines.join("\n").length;
+  let cut = false;
+  let omitted = 0;
+  for (const e of entries) {
+    if (cut || used + 1 + e.text.length > WAKE_NOTE_MAX - reserve) {
+      cut = true;
+      omitted += e.places;
+      continue;
+    }
+    lines.push(e.text);
+    used += 1 + e.text.length;
+  }
+  if (omitted > 0) {
+    lines.push(`and ${omitted} more place${omitted === 1 ? "" : "s"} not listed here: search agent instructions, CEO notes, open ticket descriptions and state notes, plans and wiki pages for the hold's words to find them.`);
+  }
+  lines.push(footer);
+  return lines.join("\n").slice(0, WAKE_NOTE_MAX);
 }
 
 export type StaleHoldAction = "sign-off" | "plan approval" | "approval";
@@ -356,7 +417,16 @@ export async function notifyStaleHoldWording(db: Db, input: StaleHoldInput): Pro
   if (!ceo) return { woke: false, holds: [] };
   const prior = await db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.companyId, input.companyId), eq(activity.kind, HOLD_WAKE_KIND)));
   const done = new Set(prior.map((r) => (r.detail as { key?: unknown } | null)?.key).filter((k): k is string => typeof k === "string"));
-  const fresh = holds.filter((h) => !done.has(h.key));
+  const now = input.now ?? new Date();
+  // The once-only key names the source ticket/card and the hold's own words; a dated hold with no year in its text uses
+  // the current year so the same wording next year is reported again.
+  const sourceKey = input.trigger.ticketId ?? flat(input.trigger.cardTitle ?? "").slice(0, 120);
+  const holdKey = (h: Hold) => {
+    const dateKey = h.date ? (h.date.year ? h.date.key : `${now.getUTCFullYear()}-${pad(h.date.month)}-${pad(h.date.day)}`) : h.boundTokens.slice(0, 8).join(" ");
+    const term = h.key.split("|")[0] ?? h.key;
+    return `${sourceKey}|${term}|${dateKey}|${flat(h.phrase).toLowerCase().slice(0, 160)}`;
+  };
+  const fresh = holds.filter((h) => !done.has(holdKey(h)));
   if (!fresh.length) return { woke: false, holds: [] };
   const sourceTicketId = input.trigger.action === "sign-off" || input.trigger.action === "approval" ? input.trigger.ticketId ?? null : null;
   const found = (await findHoldPlaces(db, input.companyId, fresh))
@@ -376,8 +446,8 @@ export async function notifyStaleHoldWording(db: Db, input: StaleHoldInput): Pro
       ticketId,
       kind: HOLD_WAKE_KIND,
       summary: `Told the CEO that ${f.places.length} place${f.places.length === 1 ? "" : "s"} still carry the old hold wording "${f.hold.phrase}"; ${who.charAt(0).toLowerCase()}${who.slice(1)}.`,
-      detail: { key: f.hold.key, phrase: f.hold.phrase, date: f.hold.date?.text ?? null, places: f.places.length },
-      at: input.now ?? new Date(),
+      detail: { key: holdKey(f.hold), phrase: f.hold.phrase, date: f.hold.date?.text ?? null, places: f.places.length },
+      at: now,
     });
   }
   return { woke: true, holds: found };

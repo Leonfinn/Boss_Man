@@ -7,7 +7,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agentNotes, agents, companies, decisions, projects, tickets, wikiPages } from "../src/db/schema.js";
 import { APPROVE_MERGE, APPROVE_PLAN, decisionsService } from "../src/services/decisions.js";
-import { STALE_HOLD_WAKE_REASON, findHolds, matchesHold } from "../src/services/hold-wording.js";
+import { STALE_HOLD_WAKE_REASON, findHolds, matchesHold, notifyStaleHoldWording } from "../src/services/hold-wording.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -75,6 +75,21 @@ describe("hold wording detection", () => {
     expect(holds).toHaveLength(1);
     expect(matchesHold("Still pending the owner's sign-off of the setup phase.", holds[0]!)).toBe(true);
     expect(matchesHold("The owner's sign-off arrived.", holds[0]!)).toBe(false);
+  });
+
+  it("matches a hold word and date only when they share one passage", () => {
+    const holds = findHolds("Setup phase: the server stays read-only until 18 Dec.");
+    expect(
+      matchesHold("The report page is read-only for viewers.\n\n## 18 December\n\nShipped the new roadmap page.", holds[0]!),
+    ).toBe(false);
+    expect(matchesHold("The report page is read-only for viewers.\n\nAnd 18 December shipped the new page.", holds[0]!)).toBe(false);
+    expect(matchesHold("The server stays read-only until\n18 December.", holds[0]!)).toBe(true);
+    expect(matchesHold("Notes:\n- The server is read-only until 18 Dec.\n- Other work.", holds[0]!)).toBe(true);
+  });
+
+  it("does not treat dated history or status wording as a named hold", () => {
+    expect(findHolds("An update hold started at 17:42 UTC on 16 Dec.")).toHaveLength(0);
+    expect(findHolds("The merge was blocked by a flaky test on 14 December and has since passed.")).toHaveLength(0);
   });
 
   it("ignores a hold bound only by stop words", () => {
@@ -234,6 +249,81 @@ describe("an owner sign-off that ends a named hold (BOS-4290)", () => {
     expect(wakes).toHaveLength(1);
     expect(wakes[0]!.note).toContain("Engineer");
     expect(wakes[0]!.note).toContain("read-only until 18 Dec");
+  });
+
+  it("sends no wake when the hold word and its date appear in separate sections of another page", async () => {
+    const c = (ctx = await setup());
+    const source = await c.ticket({ body: "Setup phase: the server stays read-only until 18 Dec.", stateNote: "Waiting on sign-off." });
+    await c.db.insert(wikiPages).values({
+      companyId: c.company.id,
+      slug: "roadmap-notes",
+      title: "Roadmap notes",
+      body: "The report page is read-only for viewers.\n\n## 18 December\n\nShipped the new roadmap page.",
+    });
+    const card = await c.signoffCard(source.id);
+    await c.svc.answer(card.id, APPROVE_MERGE, { by: "leon" });
+    expect(staleWakes(c.woken)).toEqual([]);
+  });
+
+  it("wakes once for each of two different holds sharing the same word and date", async () => {
+    const c = (ctx = await setup());
+    const first = await c.ticket({ body: "Setup phase A: read-only until 18 Dec." });
+    const second = await c.ticket({ body: "Setup phase B: read-only until 18 Dec." });
+    const cardA = await c.signoffCard(first.id, 'Approve setup A? "read-only until 18 Dec".');
+    await c.svc.answer(cardA.id, APPROVE_MERGE, { by: "leon" });
+    const cardB = await c.signoffCard(second.id, 'Approve setup B? "read-only until 18 Dec".');
+    await c.svc.answer(cardB.id, APPROVE_MERGE, { by: "leon" });
+    expect(staleWakes(c.woken)).toHaveLength(2);
+  });
+
+  it("reports the same dateless-year wording again in a later year", async () => {
+    const c = (ctx = await setup());
+    const source = await c.ticket({ body: "Setup phase: read-only until 18 Dec." });
+    await c.ticket({ title: "Still holds", body: "Remember: the server is read-only until 18 Dec." });
+    const woken: Array<{ agentId: string; reason: string; note?: string | null }> = [];
+    const wake = async (w: { agentId: string; reason: string; note: string; priority?: number }) => {
+      woken.push(w);
+      return { status: "queued" };
+    };
+    await notifyStaleHoldWording(c.db, {
+      companyId: c.company.id,
+      trigger: { action: "sign-off", ticketId: source.id },
+      texts: [source.body!],
+      wake,
+      now: new Date("2026-12-10T10:00:00Z"),
+    });
+    expect(woken).toHaveLength(1);
+    await notifyStaleHoldWording(c.db, {
+      companyId: c.company.id,
+      trigger: { action: "sign-off", ticketId: source.id },
+      texts: [source.body!],
+      wake,
+      now: new Date("2027-12-10T10:00:00Z"),
+    });
+    expect(woken).toHaveLength(2);
+  });
+
+  it("ends a long list with how many places were left out and how to find them", async () => {
+    const c = (ctx = await setup());
+    const source = await c.ticket({ body: "Setup phase: read-only until 18 Dec." });
+    const filler = "Background context about the setup phase and its long description ".repeat(4);
+    await c.db.insert(tickets).values(
+      Array.from({ length: 60 }, (_, i) => ({
+        companyId: c.company.id,
+        projectId: c.project.id,
+        title: `Still holds ${i}`,
+        number: 100 + i,
+        systemState: "review" as const,
+        body: `${filler}The server is read-only until 18 Dec.`,
+      })),
+    );
+    const card = await c.signoffCard(source.id);
+    await c.svc.answer(card.id, APPROVE_MERGE, { by: "leon" });
+    const wakes = staleWakes(c.woken);
+    expect(wakes).toHaveLength(1);
+    const note = wakes[0]!.note ?? "";
+    expect(note.length).toBeLessThanOrEqual(8000);
+    expect(note).toMatch(/and \d+ more places? not listed here: search/);
   });
 });
 

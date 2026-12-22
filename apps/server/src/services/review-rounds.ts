@@ -402,7 +402,7 @@ export async function approve(this: ReviewSelf, ctx: ReviewCtx, t: typeof ticket
       texts: [t.title, t.body, t.stateNote, t.plan, t.ceoPlan],
       wake: reviewState.wake ? (w) => reviewState.wake!(w.agentId, { reason: w.reason, note: w.note, priority: w.priority }) : undefined,
       now: new Date(),
-    }).catch(() => undefined);
+    }).catch((err) => console.warn(`checking stale hold wording after the owner's approval failed: ${(err as Error).message}`));
   }
   return this.landApproved(ticketId, o);
 }
