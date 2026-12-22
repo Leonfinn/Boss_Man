@@ -502,7 +502,7 @@ export async function buildApp(opts: AppOptions) {
   await runnerSocketRoutes(app, runners, secretsSvc, { heartbeatMs: opts.heartbeatMs, isLeader: () => leader.isLeader(), checks, onImage: (companyId) => releaseGoLive?.(companyId) ?? Promise.resolve(),
     // BOS-1161: a finished runner rebuild closes the cards that named it in clearsWhen. The rest are no longer flagged or
     // their authors woken (BOS-3682): a card keeps its own route and deadline.
-    onRebuilt: async () => {
+    onRebuilt: async (companyId) => {
       const closed = await clearing.check();
       if (closed) await notes.syncDecisions();
       // BOS-4193: runner code that just reached the runners can finish a feature whose last ticket closed at merge.
