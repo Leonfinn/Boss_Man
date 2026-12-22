@@ -8,7 +8,7 @@ import { branchCommitFor, imagesJobLines as imagesJobLines_ } from "./images-job
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { isGateMergeOf, MAIN_LOG_MAX, mergeMessageTicket, wakeCeoIfLiveUnplaced } from "./missed-merges.js";
 import { mergeFacts, recordedMergeKeys, recordTicketMerge } from "./ticket-merges.js";
-import { ciBranchFor, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, usesGithubCi, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
+import { ciBranchFor, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, gatesMerges, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
 import { agents, checkResults, companies, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
 import { actionsRefusalKind, CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
 import { activeCiPause, pauseCiToken } from "./ci-token-pause.js";
@@ -16,8 +16,7 @@ import { ciBudgetWaitWords } from "./github-write-limiter.js";
 import { clearMergeCards } from "./decisions.js";
 import { record } from "./activity.js";
 import { mergeLineApproved } from "./merge-line-conflicts.js";
-import { clearPauseDates } from "./review-holds.js";
-import { MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, ReviewError, WAIT_FOR_CI_KEY, type GitTemplates, type LandingView } from "./review-common.js";
+import { MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, ReviewError, type GitTemplates, type LandingView } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { LANDING_END_MS, landingsThatCount } from "./update-waits.js";
@@ -180,7 +179,7 @@ export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketI
     // BOS-4243: a project set to "before a release only" or "off" never pushes a merge copy, so the "no CI copy yet" line below
     // would promise one. Say what is true instead; the ticket itself carries the "GitHub CI was not used" line at its merge.
     const own = await ctx.ticketWithRepo(ticketId, companyId);
-    if (own.gitHost === "github" && !usesGithubCi(own.githubCi) && !own.t.mergeCommit && own.t.systemState !== "done") {
+    if (own.gitHost === "github" && !gatesMerges(own.githubCi) && !own.t.mergeCommit && own.t.systemState !== "done") {
       return `GitHub CI is not used for this project (set to "${GITHUB_CI_LABELS[githubCiMode(own.githubCi)].label}"): Boss Man pushes no merge copy, so there is no CI run on this ticket.`;
     }
     const r = await this.branchChecksOrThrow(ticketId, companyId, true);
@@ -784,18 +783,6 @@ export function ciBranchBatcher(o: { everyMs?: number; now?: () => number } = {}
     /** The idle BOS-1749 sweep: run if the window is open, never queue. */
     idle: (sweep: () => Promise<{ deleted: string[]; failed: number }>): Promise<CiBranchPassResult> | null => start(sweep),
   };
-}
-
-export async function setWaitForCi(this: ReviewSelf, ctx: ReviewCtx, on: boolean) {
-  const { db } = ctx;
-  await db.insert(settings).values({ key: WAIT_FOR_CI_KEY, value: on }).onConflictDoUpdate({ target: settings.key, set: { value: on } });
-  // BOS-4238: the "GitHub CI is paused" card offers this as a way out. A merge it already holds keeps the pause's date, so the date
-  // goes now and those merges start again on Boss Man's own check (the gate skips GitHub's run while this is off).
-  if (!on) {
-    await clearPauseDates(db).catch(() => 0);
-    void this.releaseHolds().catch(() => undefined);
-  }
-  return on;
 }
 
 export async function setMergeCarry(this: ReviewSelf, ctx: ReviewCtx, on: boolean) {

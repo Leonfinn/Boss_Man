@@ -39,7 +39,7 @@ import type { notificationsService } from "./notifications.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { mergeFacts, recordTicketMerge } from "./ticket-merges.js";
 import { landingTurns } from "./landing-turn.js";
-import { cardHeld, highestRisk, MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_DEFAULT_MIN, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, MERGE_WAIT_MS, raiseCheckStuck, ReviewError, ReviewHeldError, SignoffPendingError, WAIT_FOR_CI_KEY, type CarriedInfo, type GitTemplates, type HoldInput, type LandingStatus, type NotifyHook } from "./review-common.js";
+import { cardHeld, highestRisk, MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_DEFAULT_MIN, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, MERGE_WAIT_MS, raiseCheckStuck, ReviewError, ReviewHeldError, SignoffPendingError, type CarriedInfo, type GitTemplates, type HoldInput, type LandingStatus, type NotifyHook } from "./review-common.js";
 
 export type ReviewDeps = {
     runners: ReturnType<typeof runnersService>;
@@ -610,12 +610,6 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     return deliveredWords((await state.wake(ticket.assigneeAgentId, { ticketId: ticket.id, reason, priority: 3, note: text, causedByRunId })) as { status: string; statusReason?: string | null });
   }
 
-  /** BOS-1070: whether the merge gate waits for the git host's CI on the merge commit. Off until the owner turns it on; off keeps today's path. */
-  async function waitForCi(): Promise<boolean> {
-    const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, WAIT_FOR_CI_KEY));
-    return row?.value === true;
-  }
-
   /** BOS-1762: whether finish may carry a passed merge across a file-disjoint main move. On unless the owner turned it off. */
   async function mergeCarry(): Promise<boolean> {
     const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, MERGE_CARRY_KEY));
@@ -904,7 +898,6 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     setGitNote,
     wait,
     tellAgent,
-    waitForCi,
     mergeCarry,
     mergeRetarget,
     mergeTurnMinutes,

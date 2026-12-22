@@ -776,7 +776,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         const [n] = await namedTickets([id]).catch(() => []);
         return n?.ref ?? (n ? `"${n.title}"` : "a ticket behind it");
       };
-      // Stops this member's own wait as soon as a pass behind covers it, or when GitHub CI is turned off for it: the company switch "Wait for GitHub CI before merging" or the project's GitHub CI setting (BOS-4325, BOS-4243).
+      // Stops this member's own wait as soon as a pass behind covers it, or when the project's GitHub CI setting moves away from "Every merge" (BOS-4325, BOS-4243, BOS-4370).
       const watch = (async () => {
         while (!finished && !ciStop.stopped) {
           // BOS-4336: this attempt no longer holds the place (a newer attempt does, or it is gone): its GitHub wait ends now,
@@ -886,7 +886,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         if (notMine()) return { kind: "stopped" };
         const covering = ciStop.why?.startsWith(COVERED_WHY) ? (behind() ?? coveredBy) : null;
         if (covering) return covered(covering, null);
-        // BOS-4325: "Wait for GitHub CI before merging" was turned off while waiting: mark accepted so unproven counts and
+        // BOS-4325: the project's GitHub CI setting was changed away from "Every merge" while waiting: mark accepted so unproven counts and
         // any member behind in ciFailure unblock, and let this member land on Boss Man's own check.
         if (ciStop.disabled) {
           train.ciState(ticketId, prep.commit, "accepted");
@@ -1121,7 +1121,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           const ref = { prep };
           // BOS-2360: with CI gating, GitHub runs on this member's commit beside its own check; `halt` in `finally` stops
           // the wait whenever this member restacks or its attempt ends without landing.
-          // BOS-4325: re-read wait_for_ci live on every merge slot and restack so unticking the switch never pushes a new CI branch.
+          // BOS-4325: re-read the project's GitHub CI setting live on every merge slot and restack so changing it never pushes a new CI branch.
           const ownStop: CiStop = { stopped: false };
           const activeCi = await ciNow();
           const side = activeCi ? trainCi(prep, ownStop) : null;

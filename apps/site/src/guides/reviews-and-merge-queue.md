@@ -94,11 +94,12 @@ Two settings in the **Checks** box under **Settings → Server and runner → Li
 
 ### Wait for GitHub CI
 
-In the same place, tick **Wait for GitHub CI before merging** to merge only once GitHub CI passes as well as Boss Man's own check. It is off by default and works for projects on GitHub only. Each merge then uses GitHub Actions minutes, which a private repository pays for. If CI fails, the ticket goes back to the agent with the failing jobs and tests.
+Whether a merge waits on GitHub CI is chosen for each project, on the **Projects** page: press **Edit settings** next to a GitHub project and set **GitHub CI** to **Every merge** to merge only once GitHub CI passes as well as Boss Man's own check. A new project starts on **Off**. It works for projects on GitHub only. Each merge then uses GitHub Actions minutes, which a private repository pays for. If CI fails, the ticket goes back to the agent with the failing jobs and tests.
 
 Each GitHub project can also choose for itself. Open **Projects**, choose **Edit settings** next to the project, set **GitHub CI** and choose **Save**:
 
-- **Every merge** (the default): merges wait for GitHub CI when **Wait for GitHub CI before merging** is ticked.
+- **Every merge**: each merge waits for GitHub CI as well as Boss Man's own check.
+- **Only before review of CI and image changes**: merges never wait on GitHub, and GitHub runs only on a branch that changes CI or image files, before review.
 - **Before a release only**: merges and reviews never wait on GitHub. Every merge runs the project's full check instead, which takes 30 to 50 minutes, so fill in the project's full check command first.
 - **Off**: merges and reviews never wait on GitHub. The usual check for the ticket's risk decides.
 

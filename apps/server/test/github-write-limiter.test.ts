@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vitest";
 import { openPglite } from "../src/db/client.js";
 import { companies, githubCallCounts, projects, reviewRequests, tickets } from "../src/db/schema.js";
@@ -551,11 +552,11 @@ describe("GitHub write hourly limiter (BOS-4241)", () => {
     expect(recorded[1]).toEqual({ companyId: "co-1", projectId: "proj-1", tokenName: "GIT_CI_TOKEN", kind: "rerun", result: "ok" });
   });
 
-  it("cooperates with BOS-4325 live wait_for_ci: turning CI off while queued on write budget aborts cleanly with zero GitHub writes", async () => {
+  it("cooperates with BOS-4325 live setting change: turning CI off while queued on write budget aborts cleanly with zero GitHub writes", async () => {
     const { db, close } = await openPglite();
     cleanups.push(close);
     const [co] = await db.insert(companies).values({ name: "Co", ticketPrefix: "BOS" }).returning();
-    const [proj] = await db.insert(projects).values({ companyId: co!.id, name: "App", githubWritesPerHour: 1 }).returning();
+    const [proj] = await db.insert(projects).values({ companyId: co!.id, name: "App", githubWritesPerHour: 1, githubCi: "every_merge" }).returning();
     const [ticket] = await db
       .insert(tickets)
       .values({ companyId: co!.id, projectId: proj!.id, title: "Live CI off during budget wait", number: 4325, systemState: "review", risk: "medium" })
@@ -568,7 +569,6 @@ describe("GitHub write hourly limiter (BOS-4241)", () => {
     // Fill the project's 1/hour GIT_CI_TOKEN write budget so the next publish queues.
     await limiter.run({ kind: "push", token: "GIT_CI_TOKEN", companyId: co!.id, projectId: proj!.id }, async () => "filled");
 
-    let waitForCiOn = true;
     const runnerAsks: unknown[] = [];
     const cancelCalls: unknown[] = [];
     const ctx = reviewContext(db, {
@@ -589,7 +589,6 @@ describe("GitHub write hourly limiter (BOS-4241)", () => {
     });
     const customCtx = {
       ...ctx,
-      waitForCi: async () => waitForCiOn,
       prTarget: async () => ({ cfg: CFG, token: "main-tok" }),
       ciTiming: { pollMs: 5, graceMs: 1_000, ceilingMs: 60_000, retryMs: 5, afterGatePassMs: 30_000 },
     };
@@ -643,9 +642,9 @@ describe("GitHub write hourly limiter (BOS-4241)", () => {
     expect(runnerAsks).toEqual([]);
     expect(parts.hasPushedCi()).toBe(false);
 
-    // Owner unticks "Wait for GitHub CI before merging": stop.disabled + stop.stopped aborts the queued push immediately
-    // with zero runner pushes, zero cancel calls, zero unpublish calls, and cleared budget wait state.
-    waitForCiOn = false;
+    // Owner sets the project's GitHub CI to something other than "Every merge" (BOS-4370): stop.disabled + stop.stopped aborts the
+    // queued push immediately with zero runner pushes, zero cancel calls, zero unpublish calls, and cleared budget wait state.
+    await db.update(projects).set({ githubCi: "off" }).where(eq(projects.id, proj!.id));
     stop.disabled = true;
     stop.stopped = true;
     expect(await waitP).toEqual({ kind: "stopped" });

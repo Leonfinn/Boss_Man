@@ -15,7 +15,7 @@ import { landOnce, mergePullRequest } from "./merge-attempt.js";
 import { approve, diff, head, keptRound, landApproved, migrations, needsChanges, unsyncedReason, noteRead, overrule, passedHead, passedThisHead, readFile, reAskChangesRequested, requireSignoff, reviewStall, sendBack, sendBackRound, sequence, settle, signoffCovers, signoffStale, submit, withdrawRepeatRounds, withdrawStaleSignoff } from "./review-rounds.js";
 import { registerBoardBuilds } from "./board-build.js";
 import { afterLandingSweep, cancelMerge, claimLanding, land, landVisible, recordLanded, releaseHolds, retryHeldBy, retryMerge, startLanding } from "./merge-land.js";
-import { branchChecks, branchChecksLine, branchChecksOrThrow, branchClash, ciBranchBatcher, type CiBranchPassResult, ciWaitCount, imagesJobLines, followUpFailedChecks, gitAction, landing, landingActive, landingMergeIds, landingMergesByCompany, landingTurnStatus, landingWaitFacts, seatPhase, mergeLineClashes, mergeState, notifyChecks, recordMissedMerge, recordMissedMerges, runningMerges, setMergeCarry, setMergeRetarget, setMergeTurnMinutes, setTemplates, setWaitForCi, sweepCiBranches, syncPullRequests } from "./merge-status.js";
+import { branchChecks, branchChecksLine, branchChecksOrThrow, branchClash, ciBranchBatcher, type CiBranchPassResult, ciWaitCount, imagesJobLines, followUpFailedChecks, gitAction, landing, landingActive, landingMergeIds, landingMergesByCompany, landingTurnStatus, landingWaitFacts, seatPhase, mergeLineClashes, mergeState, notifyChecks, recordMissedMerge, recordMissedMerges, runningMerges, setMergeCarry, setMergeRetarget, setMergeTurnMinutes, setTemplates, sweepCiBranches, syncPullRequests } from "./merge-status.js";
 
 /**
  * The assembled review service: the `this` a moved part (review-hold-actions.ts, merge-attempt.ts and later moves) calls other methods on.
@@ -32,7 +32,7 @@ export function reviewService(
 ) {
   const ctx = reviewContext(db, deps);
   // `reviewState`, not `state`: settle and others have a local `state` (the review verdict) that would hide it.
-  const { state: reviewState, gate, waitForCi, mergeCarry, mergeRetarget, mergeTurnMinutes, templates, ownerSignoffOpen } = ctx;
+  const { state: reviewState, gate, mergeCarry, mergeRetarget, mergeTurnMinutes, templates, ownerSignoffOpen } = ctx;
   // BOS-4242: the one throttled delete pass for the gate's CI branches; the merge gate asks for it, the minute sweep runs a
   // queued pass, and the 5/30-minute idle timer runs the BOS-1749 leftover sweep without queueing one.
   const ciBranches = ciBranchBatcher();
@@ -177,8 +177,6 @@ export function reviewService(
       return startCiBranchPass((sweep) => ciBranches.idle(sweep));
     },
 
-    waitForCi,
-    setWaitForCi(...a: Rest<typeof setWaitForCi>) { return setWaitForCi.call(this, ctx, ...a); },
 
     mergeCarry,
     setMergeCarry(...a: Rest<typeof setMergeCarry>) { return setMergeCarry.call(this, ctx, ...a); },

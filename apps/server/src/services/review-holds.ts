@@ -351,7 +351,7 @@ export async function ensurePauseHold(db: Db, ticketId: string, until: Date, rea
 
 /**
  * BOS-4238: ends the date ensurePauseHold gave Boss Man's own open holds (those with no reviewer and no review row), for one
- * company or, with no id, every company: the pause is over, or "Wait for GitHub CI" was turned off. Only the date goes: a hold
+ * company or, with no id, every company: the pause is over, or the project's GitHub CI setting moved away from "Every merge". Only the date goes: a hold
  * that also waits on a ticket keeps that wait, and one with nothing else left is released by releaseReadyHolds. No other
  * system hold sets a date, so every dated one is a pause's (even one that began as a hold for something else). Returns the count.
  */

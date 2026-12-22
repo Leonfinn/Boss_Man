@@ -5,6 +5,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { GITHUB_CI_LABELS, GITHUB_CI_MODES } from "@boss-man/shared";
 import type { Project } from "../src/api";
 import { ProjectRow } from "../src/pages/Settings";
+import { GithubCiPerProjectNote } from "../src/pages/settings/System";
 import { contentEdgeProblems } from "./content-edge";
 
 // A rendering check of the "GitHub CI" choice on a project's settings (BOS-4243). It renders the real ProjectRow to markup
@@ -113,13 +114,62 @@ const read = () =>
     };
   });
 
+// BOS-4370: Settings → Limits and checks no longer has the company-wide tick box; one line says where the choice moved.
+// The same real styles.css, the real component, inside the page's card.
+const noteHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><section class="card">${renderToStaticMarkup(
+  <GithubCiPerProjectNote />,
+)}</section></main></body></html>`;
+
+/** What the owner sees where the tick box used to be: one note, a link to Projects, no control. */
+const readNote = () => {
+  const note = document.querySelector<HTMLElement>('[data-testid="github-ci-per-project"]')!;
+  const card = note.closest(".card") as HTMLElement;
+  const n = note.getBoundingClientRect();
+  const c = card.getBoundingClientRect();
+  const link = note.querySelector("a") as HTMLAnchorElement;
+  const lb = link.getBoundingClientRect();
+  return {
+    text: note.innerText,
+    linkHref: link.getAttribute("href"),
+    linkText: link.innerText,
+    controls: document.querySelectorAll("input, select, button, textarea").length,
+    fontPx: parseFloat(getComputedStyle(note).fontSize),
+    visible: n.width > 0 && n.height > 0 && lb.width > 0 && lb.height > 0,
+    inside: n.left >= c.left - 0.5 && n.right <= c.right + 0.5 && lb.left >= c.left - 0.5 && lb.right <= c.right + 0.5,
+    pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  };
+};
+
 const devices = [
   { name: "safari-1550", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 },
   { name: "brave-foldable-1667x724", viewport: { width: 1667, height: 724 }, deviceScaleFactor: 3, hasTouch: true },
   { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
 ];
 
-describe.skipIf(!browser)("GitHub CI choice on a project in a real browser (BOS-4243)", () => {
+describe.skipIf(!browser)("the note that replaced the company-wide GitHub CI tick box, in a real browser (BOS-4370)", () => {
+  for (const d of devices) {
+    it(`${d.name}: one note with a link to Projects, no control, on screen and inside its card`, async () => {
+      const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await page.setContent(noteHtml, { waitUntil: "load" });
+        const got = await page.evaluate(readNote);
+        expect(got.text).toContain("set for each project");
+        expect(got.text).not.toContain("Wait for GitHub CI before merging");
+        expect(got.linkHref).toBe("#/projects");
+        expect(got.linkText).toBe("Projects page");
+        expect(got.controls).toBe(0);
+        expect(got.fontPx).toBeGreaterThanOrEqual(12);
+        expect(got.visible).toBe(true);
+        expect(got.inside).toBe(true);
+        expect(got.pageOverflow).toBeLessThanOrEqual(1);
+      } finally {
+        await page.close();
+      }
+    });
+  }
+});
+
+describe.skipIf(!browser)("GitHub CI choice on a project in a real browser (BOS-4243, four values since BOS-4370)", () => {
   for (const d of devices) {
     it(`${d.name}: the label, the chosen value and its help are all on screen and inside their box`, async () => {
       const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });

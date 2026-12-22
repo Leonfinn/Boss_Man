@@ -433,8 +433,6 @@ export const OWNER_FIELDS = {
     "Hold new starts when this many need you (leave empty for off)",
     // Settings → Checks: how many checks run at once (BOS-798; the choice of who runs them went with BOS-1503).
     "Checks at once (1 to",
-    // Settings → Checks: hold each merge until GitHub CI passes on it (BOS-1070).
-    "Wait for GitHub CI before merging",
     // Settings → Checks: the merge train switch (BOS-1366).
     "Merge approved work in the order it was approved",
     // Settings → Checks: how long a background-lane merge gives way to ordinary ones (BOS-1803).
