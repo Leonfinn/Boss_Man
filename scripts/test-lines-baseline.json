@@ -4,7 +4,6 @@
     "apps/launcher/test/launcher.test.ts": 2,
     "apps/runner/test/check-jobs.test.ts": 1,
     "apps/runner/test/claude-check.test.ts": 1,
-    "apps/runner/test/merge-check.test.ts": 1,
     "apps/runner/test/opencode.test.ts": 1,
     "apps/runner/test/review-concurrent.test.ts": 1,
     "apps/runner/test/session-manager.test.ts": 2,

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { checkJobs, projects, tickets } from "../src/db/schema.js";
+import { checkJobs, projects, reviewRequests, tickets } from "../src/db/schema.js";
 import { eq } from "drizzle-orm";
 
 const sha = (c: string) => c.repeat(40);
@@ -74,5 +74,22 @@ describe("the branch head for sweeps (BOS-3150)", () => {
     const s = await setup([]);
     expect(await s.review.head(s.ticketId)).toBe(sha("d"));
     expect(s.asked).toEqual(["workspace.diff"]);
+  });
+
+  it("review.submit reads the head with workspace.head on a runner with branch-head (BOS-4503)", async () => {
+    const s = await setup(["branch-head"]);
+    const [t] = await s.db.select().from(tickets).where(eq(tickets.id, s.ticketId));
+    const dev = (await s.req("POST", `/api/companies/${t!.companyId}/agents`, { name: "Engineer" })).json() as { id: string };
+    const rev = (await s.req("POST", `/api/companies/${t!.companyId}/agents`, { name: "Reviewer" })).json() as { id: string };
+    const other = (await s.req("POST", `/api/companies/${t!.companyId}/agents`, { name: "Sec" })).json() as { id: string };
+    await s.db.update(tickets).set({ systemState: "review", assigneeAgentId: dev.id, branch: `bossman/${s.ticketId}` }).where(eq(tickets.id, s.ticketId));
+    await s.db.insert(reviewRequests).values([
+      { ticketId: s.ticketId, kind: "code", reviewerAgentId: rev.id, round: 1, status: "pending" },
+      { ticketId: s.ticketId, kind: "security", reviewerAgentId: other.id, round: 1, status: "pending" },
+    ]);
+    await s.review.submit(s.ticketId, { verdict: "approved", reviewer: "Sec", reviewerAgentId: other.id, kind: "security" });
+    expect(s.asked).toEqual(["workspace.head"]);
+    const [row] = await s.db.select().from(reviewRequests).where(eq(reviewRequests.reviewerAgentId, other.id));
+    expect(row).toMatchObject({ status: "approved", head: sha("e"), readHead: sha("e") });
   });
 });
