@@ -1028,6 +1028,8 @@ export async function buildApp(opts: AppOptions) {
         .then(() => limitRequeues.releaseReady())
         // A passing error resumes the run by itself, twice an hour per ticket at most; any other error is a CEO card now (BOS-2357).
         .then(() => (event.interrupted || !event.error ? null : runErrorRetries.afterRun(event.runId)))
+        // BOS-4583: any wake steered into this run that never reached the model goes back in the queue once, with its full note.
+        .then(() => scheduler.requeueUnreceivedSteeredWakes(event.runId))
         // A run that took the owner's message and ended without an answer wakes its agent again (BOS-425).
         .then(() => ownerReplies.afterRunEnded(event.runId))
         .then(() => (event.interrupted ? null : scheduler.afterTicketRun(event.runId)))
