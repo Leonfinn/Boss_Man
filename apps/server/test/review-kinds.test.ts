@@ -21,7 +21,7 @@ const DIFF = { baseCommit: "a".repeat(40), head: "b".repeat(40), commits: [{ sha
 // BOS-3339: every plan opens with the planner's plain words, or the plan door sends it back.
 const PLAN = "For the owner: Limit checks now hold up under a burst. You will notice fewer slow moments and nothing else.\n\nOutcome: When this works, the owner sees fewer slow moments.\n\nDesign A (chosen): sliding window.\nDesign B (rejected): fixed bucket.\n\n1. Read the limiter.";
 // The branch tip the fake runner reports (BOS-1528): tests move it between two reviewers' approvals.
-const branch: { head: string | null; covers: boolean } = { head: null, covers: false };
+const branch: { head: string | null; covers: boolean; failDiffs: number } = { head: null, covers: false, failDiffs: 0 };
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
 
 async function setup() {
@@ -46,7 +46,15 @@ async function setup() {
   built.runners.connect(reg.runnerId, (c) => {
     sent.push(c);
     const ok = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: true, data }));
-    if (c.type === "workspace.diff") ok({ ...DIFF, tree: "t".repeat(40), head: branch.head ?? DIFF.head });
+    const fail = (error: string) => queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: false, error }));
+    if (c.type === "workspace.diff") {
+      if (branch.failDiffs > 0) {
+        branch.failDiffs -= 1;
+        fail("runner diff timed out");
+      } else {
+        ok({ ...DIFF, tree: "t".repeat(40), head: branch.head ?? DIFF.head });
+      }
+    }
     if (c.type === "workspace.file") ok({ path: c.path, content: "#!/bin/sh\n", truncated: false });
     // BOS-1528: whether main's merges since an older head were clean (signoffCovers).
     if (c.type === "workspace.covers") ok({ covers: branch.covers, reason: "", newCommits: 0, handMerges: 0 });
@@ -274,6 +282,62 @@ describe("review kinds", () => {
       branch.head = NEW_HEAD;
       expect(await c.call(c.senior.id, { action: "diff", offset: 10 })).toContain("The branch moved since your first page");
       expect((await c.rows()).find((r) => r.kind === "code")?.readHead).toBe(NEW_HEAD);
+    });
+  });
+
+  describe("transient head lookup failure during review submit (BOS-4503)", () => {
+    afterEach(() => {
+      branch.head = null;
+      branch.covers = false;
+      branch.failDiffs = 0;
+    });
+
+    it("preserves readHead and merges cleanly on an unchanged branch when submit-time head lookup fails", async () => {
+      const c = await kinds();
+      await c.call(c.senior.id, { action: "diff" });
+      await c.call(c.sec.id, { action: "diff" });
+      await c.call(c.infra.id, { action: "diff" });
+      await c.call(c.senior.id, { action: "submit", verdict: "approved" });
+
+      // Both the initial lookup and retry fail during the security reviewer's submit.
+      branch.failDiffs = 2;
+      expect(await c.call(c.sec.id, { action: "submit", verdict: "approved" })).toContain("waiting");
+      expect((await c.rows()).find((r) => r.kind === "security")).toMatchObject({ status: "approved", head: DIFF.head, readHead: DIFF.head });
+
+      expect(await c.call(c.infra.id, { action: "submit", verdict: "approved" })).toContain("Approved");
+      await vi.waitFor(async () => expect((await c.row(c.t.id)).systemState).toBe("done"));
+      expect(c.sent.some((m) => m.type === "workspace.merge")).toBe(true);
+    });
+
+    it("retries once when readHead is absent and succeeds if the second lookup recovers", async () => {
+      const c = await kinds();
+      branch.failDiffs = 1;
+      expect(await c.call(c.senior.id, { action: "submit", verdict: "approved" })).toContain("waiting");
+      expect((await c.rows()).find((r) => r.kind === "code")).toMatchObject({ status: "approved", head: DIFF.head, readHead: DIFF.head });
+    });
+
+    it("refuses with a retryable error instead of stamping head: null when both lookup attempts fail and readHead is absent", async () => {
+      const c = await kinds();
+      await c.call(c.senior.id, { action: "submit", verdict: "approved" });
+
+      // Reviewer has not called diff (readHead is null), and both submit-time attempts fail.
+      branch.failDiffs = 2;
+      expect(await c.call(c.sec.id, { action: "submit", verdict: "approved" })).toContain("Couldn't read the branch's current commit");
+      expect((await c.rows()).find((r) => r.kind === "security")).toMatchObject({ status: "pending", head: null, readHead: null });
+
+      // Once the runner recovers, retrying submit records the head and the round settles and merges cleanly.
+      expect(await c.call(c.sec.id, { action: "submit", verdict: "approved" })).toContain("waiting");
+      expect(await c.call(c.infra.id, { action: "submit", verdict: "approved" })).toContain("Approved");
+      await vi.waitFor(async () => expect((await c.row(c.t.id)).systemState).toBe("done"));
+      expect(c.sent.some((m) => m.type === "workspace.merge")).toBe(true);
+    });
+
+    it("still lets a no-code ticket approve when the runner cannot read a branch head", async () => {
+      const c = await kinds();
+      await c.db.update(tickets).set({ noCode: true, branch: null }).where(eq(tickets.id, c.t.id));
+      branch.failDiffs = 10;
+      expect(await c.call(c.senior.id, { action: "submit", verdict: "approved" })).toContain("waiting");
+      expect((await c.rows()).find((r) => r.kind === "code")).toMatchObject({ status: "approved", head: null, readHead: null });
     });
   });
 
