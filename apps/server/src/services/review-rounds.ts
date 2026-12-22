@@ -25,6 +25,7 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { recordDiffFiles } from "./branch-overlaps.js";
 import { termsOnBranch } from "./branch-owner-terms.js";
+import { siteReviewCheck } from "./site-shots-move.js";
 
 /** The ticket's changes against its base, from the runner that holds its worktree. A review diff is measured from the merge-base with the project's current default branch (BOS-694); a last-turn diff is that turn only. */
 export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, range: "base" | "last_turn" = "base"): Promise<WorkspaceDiff> {
@@ -219,6 +220,9 @@ export async function submit(
     // BOS-3283: a word the branch itself adds to owner-terms.ts is not in the live list yet: read the branch's copy before refusing.
     if (problem) problem = newWordsProblem(input.summary, await termsOnBranch(this, ticketId));
     if (problem) throw new ReviewError(422, problem);
+    // BOS-4147: an apps/site/ change needs all 4 per-engine screenshots attached and opened by this reviewer before approval.
+    const siteProblem = await siteReviewCheck(db, this, { ticketId, companyId: t.companyId, reviewerAgentId: input.reviewerAgentId! });
+    if (siteProblem) throw new ReviewError(422, siteProblem);
   }
   // Each lesson becomes exactly one CEO decision (BOS-105): nothing reaches the brief without it, and the owner is told the outcome.
   if (lesson) {
