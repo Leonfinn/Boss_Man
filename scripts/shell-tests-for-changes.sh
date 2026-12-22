@@ -40,6 +40,11 @@ git ls-files '*.test.sh' | while IFS= read -r t; do
   while IFS= read -r c; do
     [ "$(dirname "$c")" = "$dir" ] || continue
     base="$(basename "$c")"
+    # A fixture-paths-only test names data files of its own folder in fixtures too (scripts/test-lines-baseline.json, BOS-4564):
+    # for it the name rule counts only scripts (.sh, .mjs, .js) beside it, not data files.
+    if [ "$path_rule" = 0 ]; then
+      case "$base" in *.sh | *.mjs | *.js) ;; *) continue ;; esac
+    fi
     # The file name as a whole word: x.sh must not match check-x.sh.
     if grep -qE "(^|[^A-Za-z0-9_.-])${base//./\\.}([^A-Za-z0-9_.-]|$)" <<<"$code"; then
       echo "$t"
