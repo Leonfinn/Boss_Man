@@ -84,7 +84,7 @@ export function wrapUpWords(v: WrapTieView, runs: number, at: (iso: string) => s
     // BOS-3963: before tellAt only checks are held; agents keep working (they are not "finishing") until then.
     if (v.tellAt && Date.parse(v.tellAt) > now) {
       const lead = `Runner update queued${when}${trial}. Boss Man is holding new checks since ${at(v.since)}; agents keep working until ${at(v.tellAt)}, when it asks them to finish.`;
-      const checksLeft = checks > 0 ? ` ${checksWord(checks)} still running.` : "";
+      const checksLeft = checks > 0 ? ` ${checksNamed} still running.` : "";
       return { banner: `${lead} ${lift}${checksLeft}`, say: `${lead}${checksLeft}`, more: lift };
     }
     return out(`Runner update queued${when}${trial}. Boss Man is holding new work and checks since ${at(v.since)}${v.tellAt ? ` and asked agents to finish at ${at(v.tellAt)}` : ""}.`, lift);
