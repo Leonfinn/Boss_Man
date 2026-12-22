@@ -120,10 +120,28 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 3cff2aa76d31a124fc43a0f6b9e93f3bcc2bdf35 -->
 
+## 21 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Settings → Projects: each project card now has its own **Archive** button when you open it. Before, it was only on the project's **Config** tab. A project with open tasks still can't be archived, and the card says so.
+- Plan cards: a card asking you to approve a plan now says what similar work cost lately, for example "Similar work cost about $4 to $11". The range comes from finished tasks of the same size in the last 30 days. It shows only when at least 3 of them have a recorded cost.
+- Dashboard: **Needs you** shows each card as one short line (the question's first sentence) and lists at most 3. When more are waiting, an "and N more" link takes you to **Decisions**.
+- Task stages: the words "In review", "Being checked", "Approved, merging", "Passed, held" and "Waiting for you" are now explained in plain words where you first meet them: on the Board's Review lanes and on a task's page. The website's glossary has the same meanings.
+- Chat: when the CEO writes a short note, uses a tool and then answers you, the note is no longer stuck onto the start of its reply. A note with something to tell you shows as its own line before the reply, and a few-word working note is left out. This takes effect after you update the runners.
+- Settings → Projects: the **Cost correction** panel opens quickly again. Its "Old cost-row check" line says "not ready yet" until the server has worked the figures out, shortly after it starts.
+- Ready-made images install: the updater now checks every minute that Boss Man is answering. If it stops answering for about 3 minutes, the updater restarts it (at most twice per outage, and 3 times a day). If that does not bring it back, or the database is down, you get one urgent alert on your phone, and one notice when it is back. Settings → Server and runner → **Updates** shows **Server watch**, **Phone alerts** and whether an **Outside heartbeat** is set. The updater can't see a stuck Docker or a dead machine: for that, set `HEARTBEAT_URL` in `images.env` to a monitoring service's ping address. An install made before this release needs the newer `docker-compose.images.yml` from the releases page first.
+- Backups: the backup commands in the guides now write database dumps that only their owner can read. If you installed from source, the host deployer also tightens older dumps and OpenCode data backups that other users on the machine could read, on its next run.
+- Ready-made images install guide: it now says plainly that backups sit on the same disk as your data, so copying them off the machine is up to you for now. Its restore steps have been tried on a real machine.
+- Approving: when the reviewers approved different versions of a task's work, Boss Man no longer raises a sign-off card that could not go through. It sends the task back for a fresh review round and says why on the task.
+
 ## 20 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).
 
+- Licence: Boss Man is now under the PolyForm Shield licence 1.0.0 instead of Apache 2.0. It is still free to self-host: you can read and change the code, and use it for your own business or for paid work for your clients. What you can't do is offer Boss Man, or anything that competes with it, to other people. The website now says "free to self-host" and "source-available", and the FAQ has a new answer, **Can I use Boss Man at work, or for my clients?** Releases v0.1.0-beta.1 to v0.1.0-beta.4 stay under Apache 2.0.
+- Runner memory: Boss Man now plans 5 GB of a runner's memory for each check at once, up from 3 GB, matching what a check really uses. With the defaults (6 agents and 1 check) a runner gets 13 GB; a change reaches each runner the next time it restarts. Settings → Server and runner → **Limits and checks** and the install, runner and checks guides use the same figure. A plan of 16 GB for one company with the default settings still holds, and one runaway check is still stopped at 6.9 GB.
+- Totals: every card that shows a total now adds up. It lists the parts, and anything they don't cover shows as **Not itemised**, so you can see where the rest went. This covers the data disk under **Server health**, each source's token figure, "Last 7 days, by company" and "Who used it" on Settings → Money and access → **Funding**, the table on the **Spend** page, the Dashboard's tokens or spend this month, and the Board's task counts, where the filter panel's "Show N tasks" now also counts done tasks that are not loaded yet.
 - Website: a new **Known issues** page lists the known problems in the beta and what to do about each. It is linked from the footer of every page and from the install guide, and it is checked again at each release.
 - Permission cards: you no longer get a card when an agent runs a short script typed straight into a command, such as a reviewer's browser check. Boss Man refuses it at once and tells the agent to save the script in its scratch folder and run it from there, which needs no card. A typed-in script that deletes files, pushes code or reads secrets still comes to you as before. The **Rules** page lists this rule.
 - Settings → Money and access → Funding: the Ollama card now prices cached tokens the way Ollama bills them. When runs in the week shown came through an OpenCode version that counts only the last model call of each run, the card says its tokens and cost for those runs read low.
