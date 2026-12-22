@@ -161,6 +161,8 @@ describe("Boss Man's own wrap-up (BOS-2786, row J)", () => {
     const before = wrapUpWords({ ...v, tellAt: T("10:08") }, 2, at, 1, Date.parse(T("10:06")));
     expect(before.banner).toBe("Runner update queued for 10:14, when the server update's trial ends. Boss Man is holding new checks since 10:05; agents keep working until 10:08, when it asks them to finish. It lifts by itself when the runners are updated, or if the update is switched back or cancelled. Nothing for you to press. 1 check still running.");
     expect(before.say).toBe("Runner update queued for 10:14, when the server update's trial ends. Boss Man is holding new checks since 10:05; agents keep working until 10:08, when it asks them to finish. 1 check still running.");
+    // BOS-4473: this row names the checks' tickets too, like every other row.
+    expect(wrapUpWords({ ...v, tellAt: T("10:08") }, 0, at, 1, Date.parse(T("10:06")), ["BOS-3472"]).banner).toMatch(/ 1 check \(BOS-3472\) still running\.$/);
     const after = wrapUpWords(v, 0, at, 0, Date.parse(T("10:06")));
     expect(after.say).toBe("Runner update queued for 10:14, when the server update's trial ends. Boss Man is holding new work and checks since 10:05 and asked agents to finish at 10:04. Every agent has finished.");
     expect(after.banner).not.toMatch(/press Cancel|you asked/i);
