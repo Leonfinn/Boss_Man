@@ -42,24 +42,6 @@ export function inline(text, ctx) {
 const isBlank = (l) => l.trim() === "";
 const listMarker = /^(\s*)([-*]|\d+\.)\s+(.*)$/;
 
-function parseList(lines, ctx) {
-  const items = [];
-  for (const line of lines) {
-    const m = listMarker.exec(line);
-    if (m && m[1].length < 2) items.push({ ordered: /\d/.test(m[2]), text: m[3], nested: [], more: [] });
-    else if (m && items.length) items[items.length - 1].nested.push(line.replace(/^\s{2,4}/, ""));
-    else if (items.length) items[items.length - 1].more.push(line.trim());
-    else throw new Error(`${ctx.name}: list line "${line}" has no item to belong to`);
-  }
-  const ordered = items[0].ordered;
-  const li = items.map((it) => {
-    const text = [it.text, ...it.more].join(" ");
-    const nested = it.nested.length ? parseList(it.nested, ctx) : "";
-    return `<li>${inline(text, ctx)}${nested}</li>`;
-  });
-  return ordered ? `<ol class="g-steps">${li.join("")}</ol>` : `<ul class="g-list">${li.join("")}</ul>`;
-}
-
 function parseTable(lines, ctx, regionLabel) {
   const cells = (l) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
   const head = cells(lines[0]);
@@ -97,6 +79,30 @@ export function renderMarkdown(source, ctx) {
   };
   // An aria-label is plain text: drop any inline markup a heading or code label carries.
   const plain = (text) => text.replace(/<[^>]*>/g, "");
+
+  function parseList(lines) {
+    const items = [];
+    for (const line of lines) {
+      const m = listMarker.exec(line);
+      if (m && m[1].length < 2) items.push({ ordered: /\d/.test(m[2]), text: m[3], body: [] });
+      else if (items.length) items[items.length - 1].body.push(line);
+      else throw new Error(`${ctx.name}: list line "${line}" has no item to belong to`);
+    }
+    const ordered = items[0].ordered;
+    const li = items.map((it) => {
+      // An item's indented lines (a code block, a paragraph or a nested list, even after a blank line) all belong
+      // to the item. Strip the item's own indent, then let the normal block parser render them inside the <li>.
+      const first = it.body.find((l) => !isBlank(l));
+      const indent = first ? Math.max(2, Math.min(4, /^\s*/.exec(first)[0].length)) : 2;
+      const dedent = (l) => l.replace(new RegExp(`^ {0,${indent}}`), "");
+      const inner = [it.text, ...it.body.map((l) => (isBlank(l) ? "" : dedent(l)))];
+      while (inner.length && isBlank(inner[inner.length - 1])) inner.pop();
+      const html = blocks(inner);
+      // Simple items stay bare text inside the <li> ("<li>one</li>"), as before; later blocks follow it.
+      return `<li>${html.replace(/^<p>([\s\S]*?)<\/p>\n?/, "$1")}</li>`;
+    });
+    return ordered ? `<ol class="g-steps">${li.join("")}</ol>` : `<ul class="g-list">${li.join("")}</ul>`;
+  }
 
   function blocks(lines) {
     const out = [];
@@ -168,9 +174,28 @@ export function renderMarkdown(source, ctx) {
       }
 
       if (listMarker.test(line)) {
-        const rows = [];
-        while (i < lines.length && !isBlank(lines[i]) && !/^(```|:::|#|\|)/.test(lines[i])) rows.push(lines[i++]);
-        out.push(parseList(rows, ctx));
+        const ordered = /\d/.test(listMarker.exec(line)[2]);
+        const rows = [lines[i++]];
+        const blanks = [];
+        while (i < lines.length) {
+          const next = lines[i];
+          if (isBlank(next)) {
+            blanks.push(next);
+            i++;
+            continue;
+          }
+          const m = listMarker.exec(next);
+          const indented = /^\s{2,}/.test(next);
+          const sameType = m && m[1].length < 2 && /\d/.test(m[2]) === ordered;
+          if (indented || sameType) {
+            rows.push(...blanks, next);
+            blanks.length = 0;
+            i++;
+            continue;
+          }
+          break;
+        }
+        out.push(parseList(rows));
         continue;
       }
 

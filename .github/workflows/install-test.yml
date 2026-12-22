@@ -35,7 +35,9 @@ jobs:
     name: gate (did the Release run make a release?)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    # BOS-4148: a Release rehearsal (release.yml's run name says so) makes no release, so it has nothing to install. This job
+    # skipping skips `install` and `record` (both need it to succeed), so a rehearsal never starts the machines or the republish.
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && !startsWith(github.event.workflow_run.display_title, 'Release rehearsal')) }}
     permissions:
       contents: read
       actions: read # reads the Release run's job list; needed on a private fork too
