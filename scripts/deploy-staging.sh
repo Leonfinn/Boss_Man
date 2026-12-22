@@ -4,7 +4,8 @@
 #
 #   scripts/deploy-staging.sh <commit|branch|tag>   build and start exactly that commit
 #   scripts/deploy-staging.sh --rollback            put the previous commit back (code only, never the database)
-#   scripts/deploy-staging.sh --dry-run <ref>       show the steps without changing anything
+#   scripts/deploy-staging.sh --stop                stop and remove staging containers to free memory (keeps volumes, data and images)
+#   scripts/deploy-staging.sh --dry-run <ref|--stop> show the steps without changing anything
 #   scripts/deploy-staging.sh --check               only run the safety checks on .env and secrets
 #
 # Settings are read from the staging folder's .env:
@@ -128,6 +129,38 @@ rebuild_and_start() { # old-commit new-commit
   fi
 }
 
+# Stops staging's launcher, removes staging's launcher-managed containers (runners, netguards, pack installers),
+# then brings down the staging compose stack without -v so volumes, data and built images stay intact (BOS-4484).
+# Safe to run twice and never touches production containers.
+stop_staging() {
+  local stack lbl cid
+  stack="$(env_get .env BOSSMAN_STACK)"; stack="${stack:-staging}"
+  [[ $stack =~ ^[a-z0-9][a-z0-9]{0,15}$ && $stack != runner && $stack != netguard ]] || die "BOSSMAN_STACK '$stack' is not a valid staging stack name."
+  # Stop staging's launcher first so its 5 s self-heal cannot recreate runners while we stop them.
+  step "Stopping staging launcher"
+  run dc stop launcher || true
+  local -a ids=()
+  if ((DRY)); then
+    say "[dry-run] stop and remove staging containers with label boss-man.stack=$stack (runners, netguards, pack installers)"
+  else
+    for lbl in boss-man.launcher=1 boss-man.netguard=1 boss-man.claude-pack=1; do
+      while IFS= read -r cid; do
+        [[ -n $cid ]] || continue
+        [[ " ${ids[*]:-} " == *" $cid "* ]] || ids+=("$cid")
+      done < <(docker ps -aq --filter "label=boss-man.stack=$stack" --filter "label=$lbl" 2>/dev/null || true)
+    done
+    if ((${#ids[@]} > 0)); then
+      step "Stopping staging runner containers (${#ids[@]})"
+      docker stop "${ids[@]}" >/dev/null 2>&1 || true
+      docker rm -f "${ids[@]}" >/dev/null 2>&1 || true
+    fi
+  fi
+  # Without -v: keeps db-data, launcher-key, claude-pack, $BOSSMAN_DATA and built images.
+  step "Bringing down staging compose stack (volumes and data kept)"
+  run dc down --remove-orphans
+  say "Staging is stopped (volumes, data and images kept)."
+}
+
 finish_note() {
   local port bind
   port="$(env_get .env BOSSMAN_HOST_PORT)"; bind="$(env_get .env BOSSMAN_BIND)"
@@ -137,13 +170,13 @@ finish_note() {
 }
 
 main() {
-  local ref="" rollback=0 check=0
+  local ref="" rollback=0 check=0 stop_mode=0
   while (($#)); do case $1 in
-    --dry-run) DRY=1 ;; --rollback) rollback=1 ;; --check) check=1 ;;
-    -h|--help) sed -n '2,19p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    --dry-run) DRY=1 ;; --rollback) rollback=1 ;; --check) check=1 ;; --stop) stop_mode=1 ;;
+    -h|--help) sed -n '2,20p' "${BASH_SOURCE[0]}"; exit 0 ;;
     -*) die "Unknown option: $1" ;;
     *) [[ -z $ref ]] || die "Give one commit, branch or tag."; ref="$1" ;; esac; shift; done
-  cd "$(dirname "${BASH_SOURCE[0]}")/.."
+  if [[ -n ${BOSSMAN_STAGING_DIR:-} ]]; then cd "$BOSSMAN_STAGING_DIR"; else cd "$(dirname "${BASH_SOURCE[0]}")/.."; fi
   guard_isolated "$PWD"
   ((check)) && exit 0
   command -v docker >/dev/null || die "docker is not installed or not on PATH."
@@ -155,6 +188,11 @@ main() {
   command -v flock >/dev/null || die "flock is not installed (util-linux); it is needed so two deploys can't run at once."
   exec 8>"$gitdir/staging-deploy.lock"
   flock -n 8 || die "Another deploy-staging.sh is already running in this folder. Wait for it to finish, then run this again."
+  if ((stop_mode)); then
+    if [[ -n $ref ]] || ((rollback)); then die "--stop takes no commit or --rollback."; fi
+    stop_staging
+    exit 0
+  fi
   prev_file="$gitdir/staging-previous-commit"; good_file="$gitdir/staging-healthy-commit"
   [[ -z $(git status --porcelain --untracked-files=no) ]] || die "Uncommitted changes in the staging checkout; look at them first."
   cur="$(git rev-parse HEAD)"
