@@ -1916,6 +1916,26 @@ describe("inline computed names, Python vars()/__dict__ and non-literal write ta
     `python3 -c 'import pathlib; pathlib.Path("/et"+"c/x").write_text("y")'`,
     `python3 -c 'import pathlib; pathlib.Path(\n  "/et"+"c/x"\n).write_text("y")'`,
     `python3 -c 'import shutil; shutil.copy("/tmp/a", "/et"+"c/b")'`,
+    `python3 -c 'import os; os.open(p, os.O_WRONLY | os.O_CREAT)'`,
+    `python3 -c 'import os; os.mkdir(d)'`,
+    // Review of 6133ee3d0: text the scanner may misread (a regex with a quote or slash, a comment ended by \r, a 3.12
+    // f-string reusing its quote, code held in a string) must never drop a card main's literal check gives.
+    `node -e 'const r=/"/; require("fs").renameSync("/tmp/a","/etc/x")'`,
+    `node -e 's.replace(/"/g, ""); require("fs").writeFileSync("/etc/x","y")'`,
+    `node -e 's.replace(/\\x27/g, "").split(/[/*]/); require("fs").writeFileSync("/etc/passwd","y")'`,
+    "node -e 'const r=/`/; require(\"fs\").writeFileSync(\"/etc/x\",\"y\")'",
+    `node -e 'const r=/\\//; require("fs").writeFileSync("/etc/x","y")'`,
+    `node -e 'const r=/[//]/; require("fs").writeFileSync("/etc/x","y")'`,
+    `node -e 'const r=/"/; require("fs").writeFileSync("/et"+"c/x","y")'`,
+    `node -e 'const r=/[/*]/; require("fs").writeFileSync(p,"y")'`,
+    `node -e '// note\rrequire("fs").writeFileSync("/etc/x","y")'`,
+    `node -e '// note\rrequire("fs").writeFileSync(p,"y")'`,
+    `python3 -c '# note\ropen("/etc/x","w").write("y")'`,
+    `python3 -c '# note\ropen(p,"w").write("y")'`,
+    `python3 -c 'print(f"{open("/etc/x","w")}")'`,
+    `python3 -c 'import timeit; timeit.timeit("""open("/etc/x","w").write("y")""", number=1)'`,
+    `python3 -c 'import code; code.InteractiveInterpreter().runsource("""open("/etc/x","w")""")'`,
+    "node -e 'setTimeout(`require(\"fs\").writeFileSync(\"/etc/x\",\"y\")`)'",
   ])("routes %j to the owner", (c) => {
     expect(destroys(c), c).toBe(true);
     expect(commandRisks(c).some(isUncheckedInlineRisk), c).toBe(false);
@@ -1952,13 +1972,29 @@ describe("inline computed names, Python vars()/__dict__ and non-literal write ta
     `python3 -c 'print((a.__dict__).__dict__)'`,
     `python3 -c 'print(obj.__dict__["a"])'`,
     `python3 -c 'class A: pass\nprint(A().__dict__)'`,
+    // Review of 6133ee3d0: everyday safe commands that must not raise a card.
+    `python3 -c 'from pathlib import Path; Path("out").mkdir(exist_ok=True)'`,
+    `python3 -c 'from pathlib import Path; Path("/tmp/x").mkdir(parents=True, exist_ok=True)'`,
+    `python3 -c 'import pathlib; pathlib.Path("/tmp/out").mkdir(exist_ok=True)'`,
+    `python3 -c 'd.mkdir(parents=True)'`,
+    `python3 -c 'import pandas as pd; df = pd.DataFrame({"a": [1]}); print(df.rename(columns={"a": "b"}))'`,
+    `python3 -c 'import os; fd = os.open(p, os.O_RDONLY); print(os.read(fd, 10))'`,
+    `python3 -c 'open(r"/tmp/o", "w").write("x")'`,
+    `python3 -c 'open(u"notes.txt", "w").write("x")'`,
+    `node -e 'require("fs").writeFileSync("/tmp/x", String(1).replace(/"/g, ""))'`,
+    `node -e 'const a = 4, b = 2; console.log(a / b / 1); require("fs").writeFileSync("/tmp/x", "y")'`,
+    `node -e 'console.log(["Total: " + "x"])'`,
+    `python3 -c 'print(["a" "b"])'`,
   ])("still allows existing probes and safe literal writes: %j", (c) => {
     expect(commandRisks(c), c).toEqual([]);
     expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
   });
 
+  // The limit is CPU time, not wall clock, so a busy machine does not trip it. A linear scan takes about 150 ms here, so a
+  // GitHub runner 5 times slower still passes; a quadratic scan of 100,000 characters takes many seconds and fails.
   it("keeps BOS-4525 inline scanners linear on 100,000-character inputs", () => {
     const cases: Array<[string, string, "allow" | "owner"]> = [
+      ["unclosed regex f(/[ x20k", `node -e '${"f(/[ ".repeat(20_000)}'`, "allow"],
       ["open( x20k", `python3 -c '${"open(".repeat(20_000)}'`, "owner"],
       ["open(Path( x10k", `python3 -c '${"open(Path(".repeat(10_000)}'`, "owner"],
       ["writeFileSync( x7.1k", `node -e '${"writeFileSync(".repeat(7_143)}'`, "owner"],
