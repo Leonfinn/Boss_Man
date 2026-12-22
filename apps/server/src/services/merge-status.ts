@@ -8,7 +8,7 @@ import { branchCommitFor, imagesJobLines as imagesJobLines_ } from "./images-job
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { isGateMergeOf, MAIN_LOG_MAX, mergeMessageTicket, wakeCeoIfLiveUnplaced } from "./missed-merges.js";
 import { mergeFacts, recordedMergeKeys, recordTicketMerge } from "./ticket-merges.js";
-import { ciBranchFor, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, usesGithubCi, ticketRef, type GitHostKind, type LaterCommits, type MainLogResult, type MergeLineConflictsResult, type WorkspaceDiff } from "@boss-man/shared";
+import { ciBranchFor, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, usesGithubCi, ticketRef, type GitHostKind, type LaterCommits, type MainLogResult, type MergeLineConflictsResult, type WorkspaceBranchState } from "@boss-man/shared";
 import { agents, checkResults, companies, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
 import { actionsRefusalKind, CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
 import { activeCiPause, pauseCiToken } from "./ci-token-pause.js";
@@ -216,11 +216,12 @@ export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketI
 /**
  * BOS-3681: does the ticket's branch have commits past its recorded merge that aren't merged yet? Ask the runner's
  * shared repo, not the git host: Boss Man's server-check merge path pushes only main, so the ticket branch is usually
- * not on the host at all (a 404 there means nothing). The runner's diff against the default branch reports whether the
- * branch head is already inside that branch (`mergedInto`) and the commits since the merge-base; a reopened ticket
- * with new unmerged commits (BOS-3415's shape) has commits and no `mergedInto`, so it reads true. Null whenever it
- * can't be told (no merge, no branch, no repo or runner, a failed fetch/diff, a timeout, an error), never false.
- * Read-only: the runner's workspace.diff, nothing pushed or merged.
+ * not on the host at all (a 404 there means nothing). The runner's branchState against the fetched default branch says
+ * whether the branch head is already inside that branch (`inDefaultBranch`) and otherwise which commits it has that the
+ * default branch doesn't; a reopened ticket with new unmerged commits (BOS-3415's shape) has commits and is not inside
+ * it, so it reads true. Null whenever it can't be told (no merge, no branch, no repo or runner, a runner without the
+ * "branch-state" feature, a failed fetch, a timeout, an error), never false. Read-only: it never reopens, syncs or
+ * diffs a ticket copy, so a finished ticket's released copy stays released and its saved patch file is left alone.
  */
 export async function branchHasLaterCommits(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<LaterCommits | null> {
   const { db, deps, ticketWithRepo } = ctx;
@@ -233,16 +234,16 @@ export async function branchHasLaterCommits(this: ReviewSelf, ctx: ReviewCtx, ti
   const { t, repoUrl, defaultBranch } = row;
   if (!t.mergeCommit || !t.branch || !repoUrl) return null;
   const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
-  if (!runner || !deps.runners.isConnected(runner.id)) return null;
+  if (!runner || !deps.runners.isConnected(runner.id) || !deps.runners.can(runner.id, "branch-state")) return null;
   try {
-    const d = await deps.runners.request<WorkspaceDiff>(runner.id, (requestId) => ({ type: "workspace.diff", requestId, projectId: t.projectId, ticketId, baseRef: defaultBranch }), 60_000);
+    const d = await deps.runners.request<WorkspaceBranchState>(runner.id, (requestId) => ({ type: "workspace.branchState", requestId, projectId: t.projectId, ticketId, baseRef: defaultBranch }), 60_000);
     if (!d || typeof d.head !== "string" || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(d.head)) return null;
     const head = d.head.toLowerCase();
     // The base branch couldn't be fetched/measured, so whether the head is inside it can't be told.
     if (d.staleBase) return null;
     // Head is already inside the default branch (the merge or a later commit brought it in): no later unmerged work.
-    if (d.mergedInto) return { later: false, head };
-    // Head is not inside the default branch: commits past the merge-base mean later unmerged work; none can't be told.
+    if (d.inDefaultBranch) return { later: false, head };
+    // Head is not inside the default branch: commits the default branch doesn't have mean later unmerged work.
     if (Array.isArray(d.commits) && d.commits.length > 0) return { later: true, head };
     return null;
   } catch {

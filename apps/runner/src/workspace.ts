@@ -29,7 +29,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { createStepWatch, stepLimitMs } from "./check-clock.js";
-import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
+import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceBranchState, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
 import type { SecretScanResult } from "@boss-man/shared";
 import { GitConfigGuard, PlainGitError } from "./git-config-guard.js";
@@ -830,6 +830,34 @@ export class Workspaces {
     return this.git(["rev-parse", "--verify", "--quiet", `refs/heads/${branchFor(spec.ticketId)}^{commit}`], { cwd: repo }).catch(() => {
       throw new Error(none);
     });
+  }
+
+  /**
+   * BOS-3681: the ticket's branch head against the freshly fetched default branch. Read without reopening, syncing
+   * or diffing the ticket's copy, so a released copy stays released and its saved patch file is left alone. A fetch
+   * or comparison that fails comes back as `staleBase`, never as "no later commits".
+   */
+  async branchState(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, baseRef: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceBranchState> {
+    const repo = this.repoDir(spec.projectId);
+    const head = await this.head(spec);
+    const dir = this.ticketDir(spec.ticketId);
+    // A clone copy carries commits of its own that the shared repo may not have yet: compare from inside it.
+    const opts = existsSync(path.join(dir, ".git")) ? { cwd: dir, repo } : { cwd: repo };
+    let step = "fetching origin";
+    try {
+      const tip = await this.withRepoLock(spec.projectId, async () => {
+        await this.fetchOrigin(repo, gitAuthEnv(secrets), this.fetchTimeoutMs);
+        step = `reading origin/${baseRef}`;
+        return this.git(["rev-parse", "--verify", `refs/remotes/origin/${baseRef}^{commit}`], { cwd: repo });
+      });
+      step = `comparing head with origin/${baseRef}`;
+      if ((await this.gitCode(["merge-base", "--is-ancestor", head, tip], opts)).code === 0) return { head, inDefaultBranch: true, commits: [] };
+      const log = await this.git(["log", "--format=%H%x09%s", `${tip}..${head}`], opts);
+      const commits = log ? log.split("\n").map((l) => ({ sha: l.slice(0, 40), subject: l.slice(41) })) : [];
+      return { head, inDefaultBranch: false, commits };
+    } catch (err) {
+      return { head, inDefaultBranch: false, commits: [], staleBase: `${step}: ${firstLine(err)}`.slice(0, 300) };
+    }
   }
 
   private async cloneIfMissing(spec: Pick<WorkspaceSpec, "projectId" | "repoUrl">, auth: Record<string, string>) {

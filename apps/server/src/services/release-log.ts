@@ -91,9 +91,10 @@ export const releaseLogService = (
     /** Runs on every pass for each company, after the live commit is noted: lets after-merge checks that waited for go-live start (BOS-1021). */
     afterLive?: (companyId: string) => Promise<unknown>;
     /**
-     * BOS-3681: true when a ticket's branch has commits past its recorded merge that aren't merged yet (a reopened ticket
+     * BOS-3681: whether a ticket's branch has commits past its recorded merge that aren't merged yet (a reopened ticket
      * whose new work hasn't landed). Such a ticket is only partly live, so the owner's setup card is not raised for it.
-     * Absent or null: not asked, keep the old behaviour.
+     * A ticket that isn't done raises a new card only when this answers later === false; absent, null (the runner
+     * couldn't say) and true all hold it. Done tickets are not asked and keep the old behaviour.
      */
     laterCommits?: (ticketId: string) => Promise<LaterCommits | null>;
     /** BOS-4193: the live commit changed on this pass: re-run the feature release rule, so a feature whose last ticket closed at merge releases once its code runs. */
@@ -287,11 +288,17 @@ export const releaseLogService = (
         if (t.ownerSetupDecisionId) withdrawing.add(t.ownerSetupDecisionId);
         continue;
       }
-      // BOS-3681: the recorded merge is live, but the ticket's branch has commits past it that aren't merged (a reopened
-      // ticket whose new work hasn't landed, BOS-3415): it is only partly live, so the owner's steps aren't clear yet.
-      // Leave a card already raised alone (the recorded merge really is running, so it is not withdrawn as "switched
-      // back"); only hold a new one, and only ask when there is no card yet, so long-answered tickets cost no call.
-      if (!t.ownerSetupDecisionId && deps.laterCommits && (await deps.laterCommits(t.id).catch(() => null))?.later === true) continue;
+      // BOS-3681: the recorded merge is live, but the ticket's branch may have commits past it that aren't merged (a
+      // reopened ticket whose new work hasn't landed, BOS-3415): it is only partly live, so the owner's steps aren't
+      // clear yet. Leave a card already raised alone (the recorded merge really is running, so it is not withdrawn as
+      // "switched back"). A ticket that isn't done raises its card only when the runner says there are no later unmerged
+      // commits (later === false): a runner that is offline or too old (null) holds the card rather than raising it for
+      // a possibly partly-live ticket. Done tickets keep the old behaviour and aren't asked, so long-finished ones cost
+      // no runner call.
+      if (!t.ownerSetupDecisionId && t.systemState !== "done") {
+        const later = deps.laterCommits ? await deps.laterCommits(t.id).catch(() => null) : null;
+        if (later?.later !== false) continue;
+      }
       // A ticket whose every step is the runner update comes through with no steps: it is named on the
       // runner-update card instead of getting one of its own (BOS-741).
       const steps = setupStepsOf(t.steps);
@@ -386,12 +393,12 @@ export const releaseLogService = (
    */
   async function ticketsWithSetup(companyId: string) {
     const rows = await db
-      .select({ id: tickets.id, title: tickets.title, ownerSetup: tickets.ownerSetup, ownerSetupOverride: tickets.ownerSetupOverride, why: tickets.ownerSetupWhy, ifSkipped: tickets.ownerSetupIfSkipped, mergeCommit: tickets.mergeCommit, ownerSetupDecisionId: tickets.ownerSetupDecisionId })
+      .select({ id: tickets.id, title: tickets.title, systemState: tickets.systemState, ownerSetup: tickets.ownerSetup, ownerSetupOverride: tickets.ownerSetupOverride, why: tickets.ownerSetupWhy, ifSkipped: tickets.ownerSetupIfSkipped, mergeCommit: tickets.mergeCommit, ownerSetupDecisionId: tickets.ownerSetupDecisionId })
       .from(tickets)
       .where(and(eq(tickets.companyId, companyId), isNotNull(tickets.mergeCommit)));
     return rows
       .filter((t) => !!t.mergeCommit && !!t.ownerSetup?.trim())
-      .map((t) => ({ id: t.id, title: t.title, mergeCommit: t.mergeCommit!, ownerSetupDecisionId: t.ownerSetupDecisionId, steps: splitSteps(t.ownerSetup!), override: t.ownerSetupOverride, why: t.why, ifSkipped: t.ifSkipped }));
+      .map((t) => ({ id: t.id, title: t.title, systemState: t.systemState, mergeCommit: t.mergeCommit!, ownerSetupDecisionId: t.ownerSetupDecisionId, steps: splitSteps(t.ownerSetup!), override: t.ownerSetupOverride, why: t.why, ifSkipped: t.ifSkipped }));
   }
 
   return {

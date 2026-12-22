@@ -453,6 +453,40 @@ describe("owner setup cards (DR-011)", () => {
     expect(cards[0]!.status).toBe("open");
   });
 
+  // BOS-3681: a reopened ticket whose later commits can't be checked (runner offline or too old: null) gets no card,
+  // because it may be only partly live; a done ticket keeps the old behaviour and is never asked.
+  it("does not raise a card for a reopened ticket when laterCommits can't tell (null), and doesn't ask about done tickets", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    const asked: string[] = [];
+    const svc = releaseLogService(c.db, {
+      createTicket: (pid, input) => c.work.createTicket(pid, input),
+      notify: (agentId, input) => c.scheduler.notify(agentId, input),
+      laterCommits: async (ticketId) => {
+        asked.push(ticketId);
+        return null;
+      },
+    });
+    const now = Date.now();
+    const reopened = await doneTicket(c, projectId, { title: "Second account", mergeCommit: B, ownerSetup: "Settings → Funding → Add funding source", at: new Date(now) });
+    await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, reopened.id));
+    await svc.note(companyId, A);
+    await svc.note(companyId, B);
+    await svc.releaseManagerWakes("deployed");
+    expect(asked).toEqual([reopened.id]);
+    expect(await setupCards(c)).toHaveLength(0);
+
+    // A done ticket with no card gets its card, and the pass never asks about it.
+    const done = await doneTicket(c, projectId, { title: "Another account", mergeCommit: C, ownerSetup: "Settings → Funding → Add funding source (see example.com)", at: new Date(now + 60_000) });
+    await svc.note(companyId, C);
+    await svc.releaseManagerWakes("deployed");
+    expect(asked).toEqual([reopened.id, reopened.id]);
+    expect(asked).not.toContain(done.id);
+    const cards = await setupCards(c);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.status).toBe("open");
+  });
+
   // BOS-3681: a card already raised is left alone when later commits appear (the recorded merge is still running, so it
   // is not a switch-back), and a ticket that already has a card costs no later-commits call.
   it("leaves an owner setup card already raised alone when later commits appear, and doesn't ask about ticketed cards", async () => {
