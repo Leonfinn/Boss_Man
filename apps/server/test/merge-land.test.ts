@@ -6,8 +6,9 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { openPglite, type Db } from "../src/db/client.js";
-import { activity, agents, companies, projects, reviewHolds, reviewRequests, tickets } from "../src/db/schema.js";
+import { activity, agents, checkJobs, companies, projects, reviewHolds, reviewRequests, tickets } from "../src/db/schema.js";
 import { registerDecisionTools } from "../src/mcp-decisions.js";
+import { checkQueue, MERGE_CANCELLED_CHECK_TEXT, SUPERSEDED_TEXT } from "../src/services/check-queue.js";
 import { cancelMerge, claimLanding, land, retryHeldBy, retryMerge, startLanding } from "../src/services/merge-land.js";
 import { otherMergeControls } from "../src/services/merge-control-log.js";
 import { LOCK_RETRY_ATTEMPTS, ReviewError, ReviewHeldError, setLockRetryBase } from "../src/services/review-common.js";
@@ -191,6 +192,71 @@ describe("cancelMerge: the owner or CEO stops an attempt in place (BOS-3542)", (
     expect(rows.some((row) => row.kind === "merge_line" && (row.detail as { event?: string; to?: string; by?: string })?.event === "left" && (row.detail as { to?: string }).to === "cancelled" && (row.detail as { by?: string }).by === by)).toBe(true);
     // Stopping writes the "left" row the landing reads; the marker itself is cleared when that landing ends.
     expect(s.landings.get(t.id)?.state).toBe("running");
+  });
+
+  // BOS-4223: 11 Dec 11:30:09, the CEO stopped BOS-4128's merge while its merge check ran; the ticket stayed in review, so
+  // the landing's left-review cancel left the job running to 11:47:58, holding a runner slot (and the runner update that
+  // waits for the runner's checks). With one slot, the next queued check starts only once the stopped one gives its slot back.
+  // The real check queue on the test's own database; cancelCheck ends the job the way the dispatcher's cancel does.
+  async function withQueue() {
+    const cancelled: Array<{ id: string; why: string }> = [];
+    const box: { q?: ReturnType<typeof checkQueue> } = {};
+    const s = await setup({ deps: { isLeader: () => true, runners: { isSettling: () => false }, cancelCheck: (id: string, why: string) => (cancelled.push({ id, why }), box.q!.cancel(id, why)) } });
+    const q = (box.q = checkQueue(s.db));
+    const enqueue = (ticketId: string, kind: "merge" | "pre_review", tree: string) => q.enqueue({ companyId: s.co.id, projectId: s.project.id, ticketId, kind, scope: "quick", commit: `c-${tree}`, tree });
+    return { s, q, cancelled, enqueue };
+  }
+
+  it.each([1, 3, 5])("frees the stopped attempt's check slot at once with %i slot(s), so the next check starts (BOS-4223)", async (slots) => {
+    const { s, q, cancelled, enqueue } = await withQueue();
+    await q.setSlots(slots);
+    const stopped = await s.ticket("review");
+    const other = await s.ticket("review");
+    const { job: running } = await enqueue(stopped.id, "merge", "a");
+    // The other slots are busy with other tickets' merge checks that keep running.
+    const fillers: string[] = [];
+    for (let i = 1; i < slots; i++) fillers.push((await enqueue((await s.ticket("review")).id, "merge", `f${i}`)).job.id);
+    expect((await q.claimNext(null, new Date(), s.co.id)).map((j) => j.id).sort()).toEqual([running.id, ...fillers].sort());
+    const { job: waiting } = await enqueue(other.id, "pre_review", "b");
+    // Every slot is busy: the other ticket's check waits.
+    expect(await q.claimNext(null, new Date(), s.co.id)).toEqual([]);
+    s.landings.set(stopped.id, { state: "running", startedAt: "now" });
+    await cancelMerge.call(s.self, s.ctx, stopped.id, { by: "the CEO (Ada)", byAgentId: s.worker.id, companyId: s.co.id });
+    expect(cancelled).toEqual([{ id: running.id, why: MERGE_CANCELLED_CHECK_TEXT }]);
+    const [after] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, running.id));
+    expect(after!.state).toBe("cancelled");
+    expect((await q.claimNext(null, new Date(), s.co.id)).map((j) => j.id)).toEqual([waiting.id]);
+  });
+
+  it("stops a queued merge check too, and leaves the ticket's pre-review check and other tickets' checks alone (BOS-4223)", async () => {
+    const { s, cancelled, enqueue } = await withQueue();
+    const stopped = await s.ticket("review");
+    const other = await s.ticket("review");
+    const { job: mine } = await enqueue(stopped.id, "merge", "a");
+    await enqueue(stopped.id, "pre_review", "a2");
+    await enqueue(other.id, "merge", "b");
+    s.landings.set(stopped.id, { state: "running", startedAt: "now" });
+    await cancelMerge.call(s.self, s.ctx, stopped.id, { by: "the owner (Cy)", companyId: s.co.id });
+    expect(cancelled.map((c) => c.id)).toEqual([mine.id]);
+  });
+
+  // BOS-1328/BOS-3983 boundary: a stop is deliberate, so the stopped job lends no place in the merge queue to a later
+  // retry_merge, unlike SUPERSEDED_TEXT (main moved), which keeps it. The control half shows the place is lent there.
+  it.each([
+    ["a stop (cancel_merge)", MERGE_CANCELLED_CHECK_TEXT, false],
+    ["a newer commit (control)", SUPERSEDED_TEXT, true],
+  ] as const)("after %s, a retry's merge check borrows the stopped job's place only when it may (BOS-4223)",async (_label, reason, keeps) => {
+    const { s, q, enqueue } = await withQueue();
+    const stopped = await s.ticket("review");
+    const later = await s.ticket("review");
+    const { job: first } = await enqueue(stopped.id, "merge", "a");
+    await s.db.update(checkJobs).set({ queuedAt: new Date(Date.now() - 60_000) }).where(eq(checkJobs.id, first.id));
+    await q.cancel(first.id, reason);
+    const { job: behind } = await enqueue(later.id, "merge", "b");
+    const { job: retry } = await enqueue(stopped.id, "merge", "c");
+    const [old] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, first.id));
+    if (keeps) expect(retry.queuedAt.getTime()).toBe(old!.queuedAt.getTime());
+    else expect(retry.queuedAt.getTime()).toBeGreaterThanOrEqual(behind.queuedAt.getTime());
   });
 
   it("refuses a stop by a manager, at the tool that exposes cancel_merge", async () => {
