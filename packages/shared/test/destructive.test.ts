@@ -1893,6 +1893,9 @@ describe("inline computed names, Python vars()/__dict__ and non-literal write ta
     `python3 -c 'import os; print((os).__dict__)'`,
     `python3 -c 'vars(obj)[name]("id")'`,
     `python3 -c 'obj.__dict__.get(name)("id")'`,
+    `python3 -c 'vars(obj)["foo"]("id")'`,
+    `python3 -c 'obj.__dict__.get("foo")("id")'`,
+    `python3 -c 'import os; print(vars(os)["a"])'`,
     // Kind E: write target that is not one plain literal, or is a literal outside checkout/scratch//tmp.
     `node -e 'require("fs").writeFileSync("/et"+"c/x", "y")'`,
     `node -e 'require("fs").writeFileSync("/et"+"c/x",\n"y")'`,
@@ -1947,6 +1950,7 @@ describe("inline computed names, Python vars()/__dict__ and non-literal write ta
     `python3 -c 'import json; print(json.dumps(obj.__dict__))'`,
     `python3 -c 'print(a.__dict__.__dict__)'`,
     `python3 -c 'print((a.__dict__).__dict__)'`,
+    `python3 -c 'print(obj.__dict__["a"])'`,
     `python3 -c 'class A: pass\nprint(A().__dict__)'`,
   ])("still allows existing probes and safe literal writes: %j", (c) => {
     expect(commandRisks(c), c).toEqual([]);

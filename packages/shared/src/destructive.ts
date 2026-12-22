@@ -1094,12 +1094,42 @@ function pythonModuleNames(code: string): Set<string> {
   return names;
 }
 
-/** True when code[at] (after whitespace) starts a bracket index `[` or `.get(` call. */
-function inlineFollowedByMemberAccess(code: string, at: number): boolean {
+/** End index after one plain single- or double-quoted literal with no escapes or newlines, or -1. */
+function inlinePlainQuoteEnd(s: string, at: number): number {
+  const q = s[at];
+  if (q !== "'" && q !== '"') return -1;
+  for (let i = at + 1; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "\\" || c === "\n" || c === "\r") return -1;
+    if (c === q) return i > at + 1 ? i + 1 : -1;
+  }
+  return -1;
+}
+
+/**
+ * True when code[at] (after whitespace) starts a bracket index `[` or `.get(` call whose key is not one plain string
+ * literal, or whose looked-up value is immediately called (`[...](...)` / `.get(...)(...)`). A plain non-called read of
+ * a literal key on a non-module object (such as `vars(types.SimpleNamespace(a=1))["a"]`) is left alone.
+ */
+function inlineFollowedByUnsafeMemberAccess(code: string, at: number): boolean {
   const next = inlineSpace(code, at);
-  if (code[next] === "[") return true;
+  if (code[next] === "[") {
+    const keyStart = inlineSpace(code, next + 1);
+    const keyEnd = inlinePlainQuoteEnd(code, keyStart);
+    if (keyEnd < 0) return true;
+    const close = inlineSpace(code, keyEnd);
+    if (code[close] !== "]") return true;
+    return code[inlineSpace(code, close + 1)] === "(";
+  }
   if (code[next] === "." && code.startsWith(".get", next) && !/[\w$]/.test(code[next + 4] ?? "")) {
-    return code[inlineSpace(code, next + 4)] === "(";
+    const open = inlineSpace(code, next + 4);
+    if (code[open] !== "(") return false;
+    const keyStart = inlineSpace(code, open + 1);
+    const keyEnd = inlinePlainQuoteEnd(code, keyStart);
+    if (keyEnd < 0) return true;
+    const close = inlineSpace(code, keyEnd);
+    if (code[close] !== ")") return true;
+    return code[inlineSpace(code, close + 1)] === "(";
   }
   return false;
 }
@@ -1177,7 +1207,7 @@ function hasHiddenComputedInlineName(prog: string, code: string): boolean {
     }
     if (!isPy) continue;
     if (c === "." && code.startsWith(".__dict__", i) && !/[\w$]/.test(code[i + 9] ?? "")) {
-      if (inlineFollowedByMemberAccess(code, i + 9) || isPyModule(inlineDottedTargetBefore(code, i, checkedDictEnds))) return true;
+      if (inlineFollowedByUnsafeMemberAccess(code, i + 9) || isPyModule(inlineDottedTargetBefore(code, i, checkedDictEnds))) return true;
       checkedDictEnds.add(i + 9);
       continue;
     }
@@ -1188,7 +1218,7 @@ function hasHiddenComputedInlineName(prog: string, code: string): boolean {
       const close = pyParens.get(open);
       if (close === undefined) continue;
       if (close < 0) return true;
-      if (inlineFollowedByMemberAccess(code, close + 1)) return true;
+      if (inlineFollowedByUnsafeMemberAccess(code, close + 1)) return true;
       let s = open + 1;
       let e = close;
       while (s < e && /\s/.test(code[s]!)) s++;
