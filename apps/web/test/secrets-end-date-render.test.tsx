@@ -16,9 +16,10 @@ import { Credentials } from "../src/pages/settings/Credentials";
 const css = readFileSync(path.resolve(process.cwd(), "src/styles.css"), "utf8");
 
 const company: Company = { id: "c1", name: "App Co", mission: null, paused: false, agents: [] };
+const day = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
 // Made-up secrets for the list: one that ends, one that never does.
 const secretsList = [
-  { id: "s1", name: "App Co Claude token", kind: "claude_oauth_token", hint: "••••1234", version: 1, createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z", expiresAt: "2027-11-27" },
+  { id: "s1", name: "App Co Claude token", kind: "claude_oauth_token", hint: "••••1234", version: 1, createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z", expiresAt: day(40) },
   { id: "s2", name: "App Co git token", kind: "generic", hint: "••••5678", version: 1, createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z", expiresAt: null },
 ];
 
@@ -59,8 +60,8 @@ beforeAll(async () => {
   await rtl.waitFor(() => expect(add.container.querySelector("#cred-ends")).toBeTruthy());
   states.push({ name: "add-ticked", html: checkedIn(add.container.innerHTML, ["cred-expires"]) });
 
-  // 3. Add form, ticked with no date: Save is refused with a plain message.
-  rtl.fireEvent.submit(add.container.querySelector("form")!);
+  // 3. Add form, ticked with no date: Save is refused with a plain message (click the button, so real validation runs).
+  rtl.fireEvent.click(rtl.screen.getByRole("button", { name: "Save" }));
   await rtl.screen.findByRole("alert");
   states.push({ name: "add-refused", html: checkedIn(add.container.innerHTML, ["cred-expires"]) });
   add.unmount();
@@ -141,28 +142,57 @@ body { margin: 0; } main { padding: 16px; }
 </style></head><body><main>${html}</main></body></html>`;
 
 const read = (name: string) => {
-  const box = (id: string) => document.querySelector(id) as HTMLElement | null;
-  const has = (id: string) => {
-    const el = box(id);
+  const box = (sel: string) => document.querySelector(sel) as HTMLElement | null;
+  const shown = (el: Element | null) => {
     const b = el?.getBoundingClientRect();
     return !!b && b.width > 0 && b.height > 0;
   };
-  const overflow = (sel: string) => {
-    const el = box(sel);
-    return el ? el.scrollWidth - el.clientWidth : 0;
+  const rect = (el: Element | null) => {
+    const b = el?.getBoundingClientRect();
+    return b && b.width > 0 && b.height > 0 ? b : null;
   };
+  const inside = (r: DOMRect | null, c: DOMRect | null) =>
+    !!r && !!c && r.left >= c.left - 0.5 && r.right <= c.right + 0.5 && r.top >= c.top - 0.5 && r.bottom <= c.bottom + 0.5;
+  const overlap = (a: DOMRect | null, b: DOMRect | null) =>
+    !!a && !!b && a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+  const measure = (tickSel: string, dateLabelSel: string, dateSel: string, buttonText: string) => {
+    const tick = box(tickSel);
+    if (!tick) return null;
+    const card = tick.closest(".card");
+    const form = tick.closest("form");
+    const tickLabel = tick.closest("label");
+    const dateLabel = box(dateLabelSel);
+    const date = box(dateSel);
+    const button = [...(form?.querySelectorAll("button") ?? [])].find((b) => (b.textContent ?? "").trim() === buttonText) ?? null;
+    const els = [tickLabel, dateLabel, date, button].filter((e): e is HTMLElement => !!e);
+    const pairs: Array<[string, Element, Element]> = [];
+    for (let i = 0; i < els.length; i++) for (let j = i + 1; j < els.length; j++) pairs.push([`${i}-${j}`, els[i]!, els[j]!]);
+    const cardRect = card?.getBoundingClientRect() ?? null;
+    const formRect = form?.getBoundingClientRect() ?? null;
+    return {
+      tickShown: shown(tick),
+      dateShown: shown(date),
+      insideCard: els.every((e) => inside(rect(e), cardRect)),
+      insideForm: els.every((e) => inside(rect(e), formRect)),
+      overlaps: pairs.filter(([, a, b]) => overlap(rect(a), rect(b))).length,
+      cardOverflow: card ? card.scrollWidth - card.clientWidth : 0,
+    };
+  };
+  const editTick = box("#edit-expires-s1, #edit-expires-s2");
+  const editId = editTick?.id.split("-").pop() ?? "";
   return {
     name,
-    tickShown: has("#cred-expires") || has("#edit-expires-s1") || has("#edit-expires-s2"),
-    addDateShown: has("#cred-ends"),
+    tickShown: shown(box("#cred-expires")) || shown(editTick),
+    addDateShown: shown(box("#cred-ends")),
     addTickChecked: (box("#cred-expires") as HTMLInputElement | null)?.checked ?? null,
-    editDateShown: has("#edit-ends-s1"),
+    editDateShown: shown(box("#edit-ends-s1")),
     editTickChecked: (box("#edit-expires-s1") as HTMLInputElement | null)?.checked ?? null,
     editUntickedTickChecked: (box("#edit-expires-s2") as HTMLInputElement | null)?.checked ?? null,
+    add: measure("#cred-expires", 'label[for="cred-ends"]', "#cred-ends", "Save"),
+    edit: editTick ? measure(`#${editTick.id}`, `label[for="edit-ends-${editId}"]`, `#edit-ends-${editId}`, "Save end date") : null,
     refused: /untick 'This secret expires'/.test(document.body.innerText),
     noEndDateInList: /no end date/.test(document.body.innerText),
     pageScroll: document.documentElement.scrollWidth - window.innerWidth,
-    credsOverflow: overflow("#creds-h"),
   };
 };
 
@@ -208,7 +238,14 @@ describe.skipIf(!engines.length)("Secrets end date is opt-in (BOS-4012)", () => 
             if (s.name === "edit-unticked") expect(m.editUntickedTickChecked, "no stored date opens unticked").toBe(false);
             if (s.name === "list") expect(m.noEndDateInList, "the list says 'no end date'").toBe(true);
             expect(m.pageScroll, `${s.name} doesn't scroll the page sideways`).toBeLessThanOrEqual(1);
-            if (s.name.startsWith("add")) expect(m.credsOverflow, `${s.name} stays within the card`).toBeLessThanOrEqual(1);
+            // The new controls stay inside their form and card, never overlap each other, and the card never overflows.
+            for (const [where, g] of [["add", m.add], ["edit", m.edit]] as const) {
+              if (!g) continue;
+              expect(g.insideCard, `${s.name}: ${where} controls stay inside the card`).toBe(true);
+              expect(g.insideForm, `${s.name}: ${where} controls stay inside the form`).toBe(true);
+              expect(g.overlaps, `${s.name}: ${where} controls don't overlap`).toBe(0);
+              expect(g.cardOverflow, `${s.name}: ${where} card doesn't overflow`).toBeLessThanOrEqual(1);
+            }
             const out = shotPath(e.name, `${d.name}-${s.name}`);
             if (out) await page.screenshot({ path: out, fullPage: true });
           }

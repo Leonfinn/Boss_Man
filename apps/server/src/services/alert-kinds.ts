@@ -47,9 +47,10 @@ export type ClearWhen =
   | { kind: "ceoCardAnswered"; decisionId: string }
   /**
    * A token-expiry card (BOS-2825): the secret has a newer version than the one the card named, so a new value
-   * was saved. The date closing it would miss a token replaced early but saved without a new date.
+   * was saved; or its end date no longer matches the one the card named (changed or cleared, BOS-4012). The
+   * version alone would miss a token replaced early but saved without a new date, and a date changed on its own.
    */
-  | { kind: "secretReplaced"; secretId: string; version: number }
+  | { kind: "secretReplaced"; secretId: string; version: number; expiresAt?: string | null }
   /** The cost repair's held card (BOS-3206): the owner applied it anyway, so the held marker is gone. */
   | { kind: "costRepairReleased"; companyId: string }
   /** The Google sign-in card (BOS-3379): agy on the company's runner says it is signed in again. */

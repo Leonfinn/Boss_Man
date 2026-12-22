@@ -2204,12 +2204,13 @@ export async function buildApp(opts: AppOptions) {
     // A project's own review policy: routes/projects.ts, registered with the project routes below.
 
     // Secrets: values go in, never come out over the API.
+    const EndsOn = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Give the end date as YYYY-MM-DD").refine((d) => parseEndsOn(d) !== null, "That isn't a real day");
     const SecretInput = z.object({
       name: z.string().trim().min(1).max(80),
       kind: z.enum(SECRET_KINDS),
       value: z.string().min(1).max(20_000),
       /** The day the token stops working, YYYY-MM-DD (BOS-2825); optional, and only for a token kind. */
-      endsOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Give the end date as YYYY-MM-DD").refine((d) => parseEndsOn(d) !== null, "That isn't a real day").nullish(),
+      endsOn: EndsOn.nullish(),
       acceptUnusualFormat: z.boolean().optional(),
       verify: z.boolean().optional(),
     });
@@ -2240,12 +2241,12 @@ export async function buildApp(opts: AppOptions) {
     });
 
     // Changes only a stored secret's end date, leaving its value alone (BOS-4012): the owner can clear it for a token
-    // that never expires, or add one they left off. An explicit null clears it (stored as null), which is what unticking
-    // the form's "This secret expires" box sends.
+    // that never expires, or add one they left off. endsOn is required and may be null (clear it, stored as null),
+    // which is what unticking the form's "This secret expires" box sends; an empty body is refused, not read as null.
     owner.patch("/api/secrets/:id", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
-      const { endsOn } = SecretInput.pick({ endsOn: true }).parse(req.body);
-      const result = await secretsSvc.setEndsOn(id, endsOn ?? null);
+      const { endsOn } = z.object({ endsOn: EndsOn.nullable() }).parse(req.body);
+      const result = await secretsSvc.setEndsOn(id, endsOn);
       return result ?? reply.code(404).send({ error: "not_found" });
     });
 

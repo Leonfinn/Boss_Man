@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { defaultTokenLifeDays, endsOnDay, type SecretKind } from "@boss-man/shared";
 import { api, type Company } from "../api";
 import { Credentials } from "./settings/Credentials";
@@ -77,6 +77,12 @@ function Detail({ secret, onChanged }: { secret: Secret; onChanged: () => void }
   // owner can change it or untick it to clear it. The value is untouched by this save.
   const [editExpires, setEditExpires] = useState(secret.expiresAt !== null);
   const [editEndsOn, setEditEndsOn] = useState(secret.expiresAt ? secret.expiresAt.slice(0, 10) : "");
+  // Detail stays mounted while the list reloads, so re-sync the edit form when the saved secret changes (e.g. after
+  // Rotate has replaced the value and dropped or replaced its end date, BOS-4012).
+  useEffect(() => {
+    setEditExpires(secret.expiresAt !== null);
+    setEditEndsOn(secret.expiresAt ? secret.expiresAt.slice(0, 10) : "");
+  }, [secret.id, secret.version, secret.expiresAt]);
   const saveEndsOn = (e: FormEvent) => {
     e.preventDefault();
     if (editExpires && !editEndsOn) {
@@ -92,7 +98,7 @@ function Detail({ secret, onChanged }: { secret: Secret; onChanged: () => void }
   const rotate = (e: FormEvent) => {
     e.preventDefault();
     if (canExpire && expires && !endsOn) {
-      setNote({ ok: false, text: "Choose the date this secret expires, or untick 'This secret expires' for one that never expires." });
+      setNote({ ok: false, text: "Choose the date this secret expires, or untick 'The new value expires' for one that never expires." });
       return;
     }
     void run(async () => {
@@ -150,12 +156,12 @@ function Detail({ secret, onChanged }: { secret: Secret; onChanged: () => void }
           <div className="field">
             <label style={{ display: "flex", gap: 8, alignItems: "center", fontWeight: 400 }}>
               <input type="checkbox" id={`rotate-expires-${secret.id}`} aria-describedby={`rotate-ends-hint-${secret.id}`} checked={expires} onChange={(e) => setExpires(e.target.checked)} />
-              This secret expires
+              The new value expires
             </label>
             {expires && (
               <>
                 <label htmlFor={`rotate-ends-${secret.id}`}>Ends on</label>
-                <input id={`rotate-ends-${secret.id}`} type="date" required aria-describedby={`rotate-ends-hint-${secret.id}`} value={endsOn} onChange={(e) => setEndsOn(e.target.value)} />
+                <input id={`rotate-ends-${secret.id}`} type="date" aria-describedby={`rotate-ends-hint-${secret.id}`} value={endsOn} onChange={(e) => setEndsOn(e.target.value)} />
               </>
             )}
           </div>
@@ -181,7 +187,7 @@ function Detail({ secret, onChanged }: { secret: Secret; onChanged: () => void }
       </form>
       {canExpire && (
         <p id={`rotate-ends-hint-${secret.id}`} className="muted" style={{ fontSize: 13 }}>
-          <strong>This secret expires</strong> is optional. Leave it unticked for one that never expires. Tick it to choose the day the new token stops working; a week before it ends, you get one card saying how to replace it.
+          <strong>The new value expires</strong> is optional. Leave it unticked for one that never expires. Tick it to choose the day the new token stops working; a week before it ends, you get one card saying how to replace it.
         </p>
       )}
       {canExpire && (
@@ -194,7 +200,7 @@ function Detail({ secret, onChanged }: { secret: Secret; onChanged: () => void }
             {editExpires && (
               <>
                 <label htmlFor={`edit-ends-${secret.id}`}>Ends on</label>
-                <input id={`edit-ends-${secret.id}`} type="date" required value={editEndsOn} onChange={(e) => setEditEndsOn(e.target.value)} />
+                <input id={`edit-ends-${secret.id}`} type="date" value={editEndsOn} onChange={(e) => setEditEndsOn(e.target.value)} />
               </>
             )}
           </div>

@@ -7,19 +7,24 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createRequire } from "node:module";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { endsOnDay } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { Secrets } from "../src/pages/Secrets";
 
 const css = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
 
 const company: Company = { id: "c1", name: "App Co", mission: null, paused: false, agents: [] };
+/** How many days from today the token ends; worked out from the clock so the test never goes stale. */
+const endsDays = 40;
+const endsAt = new Date(Date.now() + endsDays * 86_400_000).toISOString().slice(0, 10);
+const endsText = `ends ${endsOnDay(endsAt)}`;
 const grants = [
-  { id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude token", hint: "••••1234", deployTargetId: null, agentIds: [], expiresAt: "2027-11-27" },
+  { id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude token", hint: "••••1234", deployTargetId: null, agentIds: [], expiresAt: endsAt },
   { id: "g2", envName: "GIT_TOKEN", secretId: "s2", secretName: "App Co git token", hint: "••••5678", deployTargetId: null, agentIds: [], expiresAt: null },
 ];
 // One token kind (has a Rotate date field) and one that can't expire (must not draw it).
 const secretsList = [
-  { id: "s1", name: "App Co Claude token", kind: "claude_oauth_token", hint: "••••1234", version: 1, createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z", expiresAt: "2027-11-27" },
+  { id: "s1", name: "App Co Claude token", kind: "claude_oauth_token", hint: "••••1234", version: 1, createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z", expiresAt: endsAt },
   { id: "s2", name: "App Co API key", kind: "anthropic_api_key", hint: "••••5678", version: 1, createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z", expiresAt: null },
 ];
 
@@ -136,7 +141,7 @@ const devices = [
 describe.skipIf(!browser)("Secrets rotate end date renders on the real page (BOS-2825)", () => {
   it("drew the Rotate date field and the row's end date", () => {
     expect(html).toContain("rotate-ends-s1");
-    expect(html).toContain("ends 27 Nov 2027");
+    expect(html).toContain(endsText);
     expect(html).toContain("no end date");
   });
 
@@ -152,7 +157,7 @@ describe.skipIf(!browser)("Secrets rotate end date renders on the real page (BOS
         expect(m.rotateInsideForm).toBe(true);
         expect(m.hintShown).toBe(true);
         expect(m.rows).toHaveLength(2);
-        expect(m.rows[0]!.date).toBe("ends 27 Nov 2027");
+        expect(m.rows[0]!.date).toBe(endsText);
         for (const r of m.rows) {
           expect(r.dateInside).toBe(true);
           expect(r.height).toBeGreaterThan(0);

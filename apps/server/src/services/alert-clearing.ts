@@ -108,8 +108,8 @@ export type ClearWhen =
   | { kind: "hostWarningGone"; key: string }
   /** BOS-3397: an owner follow-up notice ("the CEO has not answered"): the CEO's card it follows is no longer open. */
   | { kind: "ceoCardAnswered"; decisionId: string }
-  /** A token-expiry card (BOS-2825): that secret now has a newer version, so a new value was saved. */
-  | { kind: "secretReplaced"; secretId: string; version: number }
+  /** A token-expiry card (BOS-2825): that secret now has a newer version (a new value was saved), or its end date changed (BOS-4012). */
+  | { kind: "secretReplaced"; secretId: string; version: number; expiresAt?: string | null }
   /** BOS-2870: the card about a review hold left unreleased: the hold was released or cancelled. */
   | { kind: "holdClosed"; holdId: string }
   /** DR-085 (BOS-3245): a stuck-work fault from the ledger's table: its rule's `met` is now true (stuck-ledger.ts). */
@@ -236,7 +236,13 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         if (typeof c.decisionId === "string") out.push({ kind: "ceoCardAnswered", decisionId: c.decisionId });
         break;
       case "secretReplaced":
-        if (typeof c.secretId === "string" && typeof c.version === "number") out.push({ kind: "secretReplaced", secretId: c.secretId, version: c.version });
+        if (typeof c.secretId === "string" && typeof c.version === "number")
+          out.push({
+            kind: "secretReplaced",
+            secretId: c.secretId,
+            version: c.version,
+            ...(typeof c.expiresAt === "string" || c.expiresAt === null ? { expiresAt: c.expiresAt } : {}),
+          });
         break;
       case "sweepStepOk":
         if (typeof c.step === "string") out.push({ kind: "sweepStepOk", step: c.step });
@@ -497,9 +503,12 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "ceoCardAnswered":
         return ceoCardAnsweredReason(db, c.decisionId);
       case "secretReplaced": {
-        const [s] = await db.select({ version: secrets.version, name: secrets.name }).from(secrets).where(eq(secrets.id, c.secretId));
+        const [s] = await db.select({ version: secrets.version, name: secrets.name, expiresAt: secrets.expiresAt }).from(secrets).where(eq(secrets.id, c.secretId));
         if (!s) return "the secret is no longer on record";
-        return s.version > c.version ? `a new value was saved for ${s.name}` : null;
+        if (s.version > c.version) return `a new value was saved for ${s.name}`;
+        if (c.expiresAt !== undefined && (s.expiresAt ?? null) !== (c.expiresAt ?? null))
+          return s.expiresAt ? `the end date for ${s.name} was changed` : `the end date was removed from ${s.name}`;
+        return null;
       }
       case "holdClosed": {
         const [h] = await db.select({ status: reviewHolds.status, closedBy: reviewHolds.closedBy }).from(reviewHolds).where(eq(reviewHolds.id, c.holdId));

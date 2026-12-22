@@ -8,23 +8,27 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createRequire } from "node:module";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { endsOnDay } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { Credentials } from "../src/pages/settings/Credentials";
 
 const css = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
 
 const company: Company = { id: "c1", name: "App Co", mission: null, paused: false, agents: [] };
+const day = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
+const endsA = day(40);
+const endsB = day(70);
 
-// A long secret name and two dates, so the cell must fit "27 Nov 2027" and "No end date" without pushing the row around.
+// A long secret name and two dates, so the cell must fit a real date and "No end date" without pushing the row around.
 const grants = [
-  { id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude setup-token for the whole team", hint: "••••1234", deployTargetId: null, agentIds: [], expiresAt: "2027-11-27" },
+  { id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude setup-token for the whole team", hint: "••••1234", deployTargetId: null, agentIds: [], expiresAt: endsA },
   { id: "g2", envName: "GIT_TOKEN", secretId: "s2", secretName: "App Co git token", hint: "••••5678", deployTargetId: null, agentIds: [], expiresAt: null },
-  { id: "g3", envName: "GITHUB_WATCH_TOKEN", secretId: "s3", secretName: "App Co GitHub watcher", hint: "••••9012", deployTargetId: null, agentIds: [], expiresAt: "2027-02-05" },
+  { id: "g3", envName: "GITHUB_WATCH_TOKEN", secretId: "s3", secretName: "App Co GitHub watcher", hint: "••••9012", deployTargetId: null, agentIds: [], expiresAt: endsB },
 ];
 const secretsList = [
-  { id: "s1", name: "App Co Claude setup-token for the whole team", kind: "claude_oauth_token", hint: "••••1234", expiresAt: "2027-11-27" },
+  { id: "s1", name: "App Co Claude setup-token for the whole team", kind: "claude_oauth_token", hint: "••••1234", expiresAt: endsA },
   { id: "s2", name: "App Co git token", kind: "generic", hint: "••••5678", expiresAt: null },
-  { id: "s3", name: "App Co GitHub watcher", kind: "generic", hint: "••••9012", expiresAt: "2027-02-05" },
+  { id: "s3", name: "App Co GitHub watcher", kind: "generic", hint: "••••9012", expiresAt: endsB },
 ];
 
 let html = "";
@@ -147,7 +151,7 @@ const devices = [
 describe.skipIf(!browser)("Credentials end date renders on the real page (BOS-2825)", () => {
   it("built the table with the end-date column and the form's date field", () => {
     expect(html).toContain("Ends in");
-    expect(html).toContain("27 Nov 2027");
+    expect(html).toContain(endsOnDay(endsA));
     expect(html).toContain("No end date");
     expect(html).toContain("cred-ends");
   });

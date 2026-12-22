@@ -266,7 +266,7 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
             {expires && (
               <>
                 <label htmlFor="cred-ends">Ends on</label>
-                <input id="cred-ends" type="date" required aria-describedby="cred-ends-hint" value={endsOn} onChange={(e) => setEndsOn(e.target.value)} />
+                <input id="cred-ends" type="date" aria-describedby="cred-ends-hint" value={endsOn} onChange={(e) => setEndsOn(e.target.value)} />
               </>
             )}
           </div>
