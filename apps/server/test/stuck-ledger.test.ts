@@ -9,7 +9,7 @@ import { buildApp } from "../src/app.js";
 import { issueRunToken } from "../src/mcp.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, decisions, detectorTallies, expectations, features, runs, settings, stuckCounts, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { agents, companies, decisions, detectorTallies, expectations, features, runs, settings, stuckCounts, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
 import { READBACK_MAX_MS, recordFaultPlan, startForFeatures, startReadback } from "../src/services/stuck-ledger.js";
 import { HOLD_REASON, WRAPUP_HOLD_REASON } from "../src/services/maintenance.js";
@@ -338,6 +338,100 @@ describe("BOS-4495: a queued wake is work in hand; one fault per release", () =>
     const cards = await blockerCards();
     expect(cards).toHaveLength(1);
     expect(cards[0]!.question).toContain("No wake for its assignee is on record since");
+  });
+
+  it("one unrelated live run does not fill the slots: with free slots the fault still raises past the ceiling", async () => {
+    await ctx.merge({ wakeStays: true });
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.ceo.id, ticketId: ctx.blocker.id, startedAt: clock });
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(0);
+    ctx.advance(16);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(1);
+  });
+
+  it("three live runs fill a company's slots (one is reserved for cards), so the fault waits until one ends", async () => {
+    await ctx.merge({ wakeStays: true });
+    const [dev] = await ctx.db.select().from(agents).where(eq(agents.id, ctx.dev.id));
+    const live: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const [a] = await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: `Busy ${i}`, role: dev!.role, agentKind: dev!.agentKind }).returning();
+      const [r] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: a!.id, startedAt: clock }).returning();
+      live.push(r!.id);
+    }
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(0);
+    ctx.advance(45);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(0);
+    await ctx.db.update(runs).set({ endedAt: clock }).where(eq(runs.id, live[0]!));
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(1);
+  });
+
+  it("background slots are shared across companies: one live Infinite-mode run elsewhere leaves a slot free", async () => {
+    await ctx.merge({ wakeStays: true });
+    const [dev] = await ctx.db.select().from(agents).where(eq(agents.id, ctx.dev.id));
+    const infinite = "synthetic/infinite:small:vision";
+    await ctx.db.update(agents).set({ model: infinite }).where(eq(agents.id, ctx.dev.id));
+    const [other] = await ctx.db.insert(companies).values({ name: "Other Co" }).returning();
+    const [worker] = await ctx.db.insert(agents).values({ companyId: other!.id, name: "Slow worker", role: dev!.role, agentKind: dev!.agentKind, model: infinite }).returning();
+    await ctx.db.insert(runs).values({ companyId: other!.id, agentId: worker!.id, model: infinite, startedAt: clock });
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(0);
+    ctx.advance(16);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(1);
+  });
+
+  it("two live background runs across companies fill the background slots; the fault waits until one ends", async () => {
+    await ctx.merge({ wakeStays: true });
+    const [dev] = await ctx.db.select().from(agents).where(eq(agents.id, ctx.dev.id));
+    const infinite = "synthetic/infinite:small:vision";
+    await ctx.db.update(agents).set({ model: infinite }).where(eq(agents.id, ctx.dev.id));
+    const [other] = await ctx.db.insert(companies).values({ name: "Other Co" }).returning();
+    const ids: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const [worker] = await ctx.db.insert(agents).values({ companyId: other!.id, name: `Slow worker ${i}`, role: dev!.role, agentKind: dev!.agentKind, model: infinite }).returning();
+      const [r] = await ctx.db.insert(runs).values({ companyId: other!.id, agentId: worker!.id, model: infinite, startedAt: clock }).returning();
+      ids.push(r!.id);
+    }
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(0);
+    ctx.advance(45);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(0);
+    await ctx.db.update(runs).set({ endedAt: clock }).where(eq(runs.id, ids[0]!));
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(1);
+  });
+
+  it("a wake deferred for working hours is not a stall past the ceiling while its notBefore is ahead", async () => {
+    await ctx.merge({ wakeStays: true });
+    const wake = await unblockedWake();
+    await ctx.db.update(wakes).set({ status: "deferred", statusReason: "working hours", notBefore: new Date(clock.getTime() + 3 * 3_600_000) }).where(eq(wakes.id, wake.id));
+    for (let i = 0; i < 4; i++) {
+      ctx.advance(15);
+      await ctx.built.ledger.pass();
+    }
+    expect(await blockerCards()).toHaveLength(0);
+  });
+
+  it("a wake deferred for quiet hours is not a stall past the ceiling while quiet hours last", async () => {
+    await ctx.merge({ wakeStays: true });
+    const wake = await unblockedWake();
+    await ctx.db.update(wakes).set({ status: "deferred", statusReason: "quiet hours", notBefore: new Date(clock.getTime() + 3 * 3_600_000) }).where(eq(wakes.id, wake.id));
+    for (let i = 0; i < 4; i++) {
+      ctx.advance(15);
+      await ctx.built.ledger.pass();
+    }
+    expect(await blockerCards()).toHaveLength(0);
   });
 });
 

@@ -624,6 +624,7 @@ export async function buildApp(opts: AppOptions) {
   });
   // BOS-4495: clean-with-main and migration-adoption tries go one at a time per runner, not across companies: a silent
   // runner only holds its own company's releases. Idle queues are pruned so the map stays bounded.
+  // shortcut: in-process per-runner queues, pruned when idle; lost on restart harmlessly because the sweep re-releases held tickets.
   const cleanTries = new Map<string, ReturnType<typeof oneAtATime>>();
   const withRunnerTries = <T>(runnerId: string, work: () => Promise<T>): Promise<T> => {
     let q = cleanTries.get(runnerId);
@@ -638,6 +639,7 @@ export async function buildApp(opts: AppOptions) {
   };
   // BOS-4495: two overlapping releases of one ticket join the first one's try, instead of the second reading a stale held
   // state and moving the ticket to Ready after the first already returned it to review.
+  // shortcut: in-process in-flight release dedupe; lost on restart harmlessly because a fresh release re-reads the ticket.
   const releaseInFlight = new Map<string, Promise<boolean>>();
   const releaseHeldOnce = (ticketId: string, run: () => Promise<boolean>): Promise<boolean> => {
     const existing = releaseInFlight.get(ticketId);
@@ -1368,6 +1370,7 @@ export async function buildApp(opts: AppOptions) {
     // BOS-3248: the free-capacity kinds count free slots as the scheduler does, and the kinds where Boss Man starts the work
     // itself wake the assignee through the scheduler's own notify (so quiet hours, holds and loop limits apply as to any wake).
     freeSlots: (companyId) => scheduler.freeSlots(companyId),
+    slotsBusy: (companyId, infinite) => scheduler.liveSlotsBusy(companyId, infinite),
     wake: (agentId, input) => scheduler.notify(agentId, input),
     log: (m) => app.log.warn(m),
     now: opts.now,

@@ -14,7 +14,7 @@
  * rows where the event happens (startExpectation) or read an existing table through an adapter as update-wait-overdue does.
  */
 import { and, desc, eq, gte, inArray, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
-import { actsNext, isInfiniteModel, parkedOnPurpose } from "@boss-man/shared";
+import { actsNext, isInfiniteModel, parkedOnPurpose, WORKING_HOURS_REASON } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, detectorTallies, expectations, runs, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { mergeContext } from "./decision-context.js";
@@ -83,6 +83,8 @@ export type RuleCtx = {
   waits: () => Promise<ActiveWait[]>;
   /** BOS-3248: free run slots in a company (the scheduler's own count), for the free-capacity kinds. Absent: no slot is known to be free. */
   freeSlots?: (companyId: string) => Promise<number>;
+  /** BOS-4495: whether live work runs fill the slots an agent of this class needs (background slots for Infinite mode, shared across companies; company and all-companies slots otherwise). Absent: not known to be busy. */
+  slotsBusy?: (companyId: string, infinite: boolean) => Promise<boolean>;
   /** BOS-3248: Boss Man's own wake of an agent (the scheduler's notify), for the kinds where Boss Man starts the work itself. */
   wake?: (agentId: string, input: { reason: string; ticketId: string | null; note: string; priority?: number }) => Promise<{ outcome: string; statusReason: string | null }>;
   /** BOS-3247: for the merge line's kinds, whether owner-signed-off work has been held over 2 hours (app.ts reads the sign-off facts; absent: false). */
@@ -208,16 +210,25 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
         .orderBy(wakes.createdAt)
         .limit(1);
       if (!w) return null;
+      // BOS-4495: a wake held by design (the owner's quiet hours, the agent's working hours) is not a stall while its
+      // notBefore is still ahead; the deadline moves to that end. Without this the ceiling below raised on overnight holds.
+      const byDesign = w.statusReason === WORKING_HOURS_REASON || /quiet hours/i.test(w.statusReason ?? "");
+      if (byDesign && !(w.notBefore && w.notBefore.getTime() <= ctx.now.getTime())) {
+        return {
+          cause: w.statusReason === WORKING_HOURS_REASON ? "its wake waits for its agent's working hours" : "its wake waits out the owner's quiet hours",
+          until: w.notBefore ?? new Date(ctx.now.getTime() + 15 * 60_000),
+        };
+      }
       const explained = await RUN_RULES["wake-held-long"].knownCause?.(db, { id: null, companyId: row.companyId, kind: "wake-held-long", subject: w.id, subjectRef: {}, startedAt: w.createdAt, dueAt: ctx.now }, ctx);
       if (explained) return explained;
       const ceiling = new Date(w.createdAt.getTime() + WAKE_QUEUED_CEILING_MIN * 60_000);
       if (ceiling.getTime() > ctx.now.getTime()) return { cause: "its wake is queued and waiting for a run slot", until: ceiling };
-      // Past the ceiling: a stall unless live runs actually fill the assignee's pool. The scheduler's freeSlots also counts
-      // queued wakes (so a stalled scheduler with many queued wakes looks full); only live work runs are real occupancy.
+      // Past the ceiling: a stall unless live runs actually fill the slot pool the assignee needs. Counted against the
+      // real limits (background slots shared across companies for Infinite mode; company and all-companies slots
+      // otherwise), so one unrelated live run does not look like a full house.
       const [asg] = await db.select({ model: agents.model }).from(agents).where(eq(agents.id, t.assigneeAgentId));
       const infinite = isInfiniteModel(asg?.model);
-      const live = await db.select({ model: runs.model }).from(runs).where(and(eq(runs.companyId, row.companyId), isNull(runs.endedAt), sql`(${runs.purpose} is null or ${runs.purpose} not in ('chat', 'reply'))`));
-      if (live.some((r) => isInfiniteModel(r.model) === infinite)) return { cause: "its wake is queued and every run slot is busy", until: new Date(ctx.now.getTime() + 15 * 60_000) };
+      if (ctx.slotsBusy && (await ctx.slotsBusy(row.companyId, infinite))) return { cause: "its wake is queued and every run slot is busy", until: new Date(ctx.now.getTime() + 15 * 60_000) };
       return null;
     },
     async fixer(db, row) {
@@ -508,6 +519,8 @@ export type LedgerDeps = {
   now?: () => Date;
   /** BOS-3248: the scheduler's free run slots for a company. Absent: the free-capacity kinds see no free slot and raise nothing. */
   freeSlots?: (companyId: string) => Promise<number>;
+  /** BOS-4495: whether live runs fill the slot pool the ticket's assignee model class needs (scheduler.liveSlotsBusy). */
+  slotsBusy?: RuleCtx["slotsBusy"];
   /** BOS-3248: Boss Man's own wake (the scheduler's notify), for the kinds that start the work themselves. Absent: the step is refused. */
   wake?: RuleCtx["wake"];
   /** BOS-3248: a line for the server log (a failed owner-facing step). */
@@ -517,7 +530,7 @@ export type LedgerDeps = {
 export function stuckLedger(db: Db, deps: LedgerDeps) {
   const now = deps.now ?? (() => new Date());
   const waits = deps.updateWaits ?? (() => activeWaits(db));
-  const ruleCtx = (t: Date): RuleCtx => ({ now: t, waits, freeSlots: deps.freeSlots, wake: deps.wake, ownerHeld: deps.ownerHeld });
+  const ruleCtx = (t: Date): RuleCtx => ({ now: t, waits, freeSlots: deps.freeSlots, slotsBusy: deps.slotsBusy, wake: deps.wake, ownerHeld: deps.ownerHeld });
 
   async function newFaultsLastHour(companyId: string, t: Date): Promise<number> {
     const [r] = await db

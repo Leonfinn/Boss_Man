@@ -410,33 +410,47 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
     type Row = { at: string; event: string; t: string; hold?: string };
     const rows = JSON.parse(readFileSync(new URL("./fixtures/bos-4495-merge-line-21-dec.json", import.meta.url), "utf8")) as Row[];
     // A full calendar day around the 01:23/01:24 burst and its 30-minute false alarms, ids as letters, no names or hosts.
-    expect(rows[0]!.at.startsWith("2026-12-21T00:")).toBe(true);
-    expect(rows.at(-1)!.at.startsWith("2026-12-21T23:")).toBe(true);
+    // Dates come from the clock (one day's span ending a little before now), so nothing fixed is written to the database.
+    const first = Date.parse(rows[0]!.at);
+    const last = Date.parse(rows.at(-1)!.at);
+    expect(new Date(first).toISOString().slice(0, 10)).toBe(new Date(last).toISOString().slice(0, 10));
+    expect(last - first).toBeGreaterThan(20 * 3_600_000);
+    const base = Date.now() - 25 * 3_600_000;
+    const at = (iso: string) => new Date(base + (Date.parse(iso) - first));
     const merges = rows.filter((r) => r.event === "merged");
     expect(merges.length).toBeGreaterThanOrEqual(35);
     await ctx.req("PATCH", `/api/projects/${ctx.project.id}`, { repoUrl: "https://github.com/example/a.git" });
+    const heldTickets = [];
+    for (const [i, m] of merges.entries()) {
+      const a = await mk(`Replay blocker ${i}`, { assigneeAgentId: null });
+      await ctx.db.update(tickets).set({ systemState: "review", mergeCommit: "abc1234", mergedAt: at(m.at) }).where(eq(tickets.id, a.id));
+      heldTickets.push(await heldInReview(a.id, `Replay held ${i}`));
+    }
+    const clashes = new Set(heldTickets.filter((_, i) => i % 5 === 4).map((b) => b.id));
     const reg = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/runner`, {})).json() as { runnerId: string };
     let tries = 0;
+    let inFlight = 0;
+    let peak = 0;
     ctx.runners.connect(reg.runnerId, (c) => {
       if (c.type === "workspace.diff") queueMicrotask(() => diffReply(c.requestId));
       if (c.type === "workspace.merge") {
         tries++;
-        const n = tries;
-        queueMicrotask(() =>
-          n % 5 === 0
-            ? ctx.runners.resolveReply({ requestId: c.requestId, ok: true, data: { status: "conflicts", commit: "d".repeat(40), tree: "t".repeat(40), targetSha: "e".repeat(40), conflicts: ["x"] } })
-            : mergeReply(c.requestId),
-        );
+        inFlight++;
+        peak = Math.max(peak, inFlight);
+        // Each try answers a moment later, so tries queued on the runner would overlap if they were not serialised.
+        setTimeout(() => {
+          inFlight--;
+          if (clashes.has(c.ticketId ?? "")) ctx.runners.resolveReply({ requestId: c.requestId, ok: true, data: { status: "conflicts", commit: "d".repeat(40), tree: "t".repeat(40), targetSha: "e".repeat(40), conflicts: ["x"] } });
+          else mergeReply(c.requestId);
+        }, 2);
       }
       return true;
     }, []);
-    let released = 0;
-    for (const [i, m] of merges.entries()) {
-      const a = await mk(`Replay blocker ${i}`, { assigneeAgentId: null });
-      await ctx.db.update(tickets).set({ systemState: "review", mergeCommit: "abc1234", mergedAt: new Date(m.at) }).where(eq(tickets.id, a.id));
-      const b = await heldInReview(a.id, `Replay held ${i}`);
-      expect(await ctx.scheduler.releaseIfUnblocked(b.id)).toBe(true);
-      released++;
+    // Released together, as the 01:23/01:24 merges did: every try queues on the runner one at a time.
+    const results = await Promise.all(heldTickets.map((b) => ctx.scheduler.releaseIfUnblocked(b.id)));
+    expect(results.every((r) => r === true)).toBe(true);
+    expect(peak).toBe(1);
+    for (const [i, b] of heldTickets.entries()) {
       const after = await row(b.id);
       const declined = (await ctx.db.select().from(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, OVERLAP_DECLINED_KIND)))).map((r) => (r.detail as { why: string }).why);
       if (i % 5 === 4) {
@@ -449,7 +463,6 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
         expect(declined).toEqual([]);
       }
     }
-    expect(released).toBe(merges.length);
     expect(tries).toBe(merges.length);
   });
 });

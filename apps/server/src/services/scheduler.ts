@@ -1632,6 +1632,29 @@ export function schedulerService(
     },
 
     /**
+     * BOS-4495: whether live work runs fill the slots a queued wake for this company's agent would need. Infinite-mode
+     * agents use the background slots, shared across all companies; normal agents use the company and all-companies
+     * slots (less the reserved card slot). Only runs inside their company's time limit count, so one unrelated run
+     * cannot look like a full house and hide a stalled wake.
+     */
+    async liveSlotsBusy(companyId: string, infinite: boolean): Promise<boolean> {
+      const t = now();
+      const { maxTotal, maxCompany, maxBackground } = await limitsNow();
+      const live = await db
+        .select({ companyId: runs.companyId, model: runs.model, startedAt: runs.startedAt, limit: companies.maxRunMinutes })
+        .from(runs)
+        .innerJoin(companies, eq(companies.id, runs.companyId))
+        .where(and(isNull(runs.endedAt), sql`(${runs.purpose} is null or ${runs.purpose} not in ('chat', ${REPLY_PURPOSE}))`));
+      const inside = live.filter((r) => !r.limit || r.startedAt.getTime() + r.limit * 60_000 > t.getTime());
+      if (infinite) return inside.filter((r) => isInfiniteModel(r.model)).length >= maxBackground;
+      const normal = inside.filter((r) => !isInfiniteModel(r.model));
+      const mine = normal.filter((r) => r.companyId === companyId).length;
+      const total = normal.length;
+      const reserved = maxCompany > 2 && maxTotal > 2 ? 1 : 0;
+      return mine + reserved >= maxCompany || total + (mine === 0 ? 0 : reserved) >= maxTotal;
+    },
+
+    /**
      * How many more work runs the company could start now (BOS-574): the instance and company limits
      * (the owner's Settings first), less the slot kept for cards, the work runs going and the wakes
      * already waiting. 0 while everything is paused, an update hold is on, or in the owner's quiet
