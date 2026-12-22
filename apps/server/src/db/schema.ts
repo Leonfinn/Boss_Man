@@ -1,7 +1,7 @@
 // Boss Man's v1 data model (docs/02-architecture.md). Every company-owned row carries
 // company_id; cross-company links exist only through engagements.
 import { sql } from "drizzle-orm";
-import { DEFAULT_REVIEW_POLICY, DEFAULT_WATCHDOG, PERMISSION_JUDGE_MODES, FENCE_MODES, type AddonReport, type RetroFinding, type SandboxReport, type ReviewPolicy, type Criterion, type WatchdogSettings, type DeviceMeasures, type TraceBody, PURPOSE_IDS, type PurposeToggles } from "@boss-man/shared";
+import { DEFAULT_REVIEW_POLICY, DEFAULT_WATCHDOG, PERMISSION_JUDGE_MODES, FENCE_MODES, type AddonReport, type RetroFinding, type SandboxReport, type RunFence, type ReviewPolicy, type Criterion, type WatchdogSettings, type DeviceMeasures, type TraceBody, PURPOSE_IDS, type PurposeToggles } from "@boss-man/shared";
 import {
   type AnyPgColumn,
   bigint,
@@ -978,6 +978,12 @@ export const runs = pgTable("runs", {
   lastPostAt: timestamp("last_post_at", { withTimezone: true }),
   /** When Boss Man asked the silent run for a status, so it is asked once (BOS-314). */
   silentSteeredAt: timestamp("silent_steered_at", { withTimezone: true }),
+  /**
+   * BOS-4407 (DR-095 section 6): the fence this run got and its real folders, as its own runner reported them on run.started
+   * and capped at that runner's start-up test (capRunFence). A run from an older runner that sent no level is stored as
+   * level "none". Null until the run has started. Nothing reads it for routing yet.
+   */
+  fence: jsonb("fence").$type<RunFence>(),
 }, (t) => [
     index("runs_ticket_open").on(t.ticketId, t.endedAt),
     // The hot reads (BOS-407): who is working now, a ticket's runs, each agent's latest run and the recent list.
