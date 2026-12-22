@@ -920,9 +920,9 @@ function inlineCodeText(prog: string, args: Word[]): string {
 
 // BOS-4525: inline-code variants that hide an API name behind a computed key or build a write target from pieces.
 // A bracket index or .get() key that concatenates string literals (`f["r"+"mSync"]`, `.get("sys"+"tem")`) hides
-// execution whatever the object's name; Python `vars()`/`__dict__` reach module members by name too. A write API
-// whose path argument is not one plain literal (concatenation, join, variable, template) can point anywhere, so it
-// goes to the owner like an outside path.
+// execution whatever the object's name; Python `vars()`/`__dict__` reach members when indexed/.get()d or called on a
+// module. A write API whose path argument is not one plain literal (concatenation, join, variable, template) can point
+// anywhere, so it goes to the owner like an outside path.
 function inlineLiteralEnd(s: string, at: number): number {
   const q = s[at];
   if (q !== "'" && q !== '"' && q !== "`") return -1;
@@ -967,11 +967,161 @@ function inlineLiteralConcatAt(s: string, at: number): boolean {
   return inlineLiteralEnd(s, j) > 0;
 }
 
-/** True when inline JS/Python code indexes by, or .get()s, a key made by joining string literals, or Python reads vars()/__dict__. */
+/**
+ * Single linear scan mapping every `(` outside string literals and comments to its matching `)` (or -1 if unclosed).
+ * JS template literals (`...${...}...`) are entered inside `${...}` so calls embedded in templates are still matched.
+ */
+function inlineCallParenPairs(code: string, isPy: boolean): Map<number, number> {
+  const pairs = new Map<number, number>();
+  const stack: number[] = [];
+  const tplBraces: number[] = [];
+  let inTemplate = false;
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i]!;
+    if (inTemplate) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === "$" && code[i + 1] === "{") {
+        inTemplate = false;
+        tplBraces.push(0);
+        i++;
+        continue;
+      }
+      if (ch === "`") inTemplate = false;
+      continue;
+    }
+    if (isPy && ch === "#") {
+      while (i < code.length && code[i] !== "\n") i++;
+      continue;
+    }
+    if (!isPy && ch === "/" && code[i + 1] === "/") {
+      while (i < code.length && code[i] !== "\n") i++;
+      continue;
+    }
+    if (!isPy && ch === "/" && code[i + 1] === "*") {
+      const end = code.indexOf("*/", i + 2);
+      if (end < 0) break;
+      i = end + 1;
+      continue;
+    }
+    if (isPy && (code.startsWith('"""', i) || code.startsWith("'''", i))) {
+      const delim = code.slice(i, i + 3);
+      i += 3;
+      while (i < code.length && !code.startsWith(delim, i)) i += code[i] === "\\" ? 2 : 1;
+      if (i >= code.length) break;
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const end = inlineLiteralEnd(code, i);
+      if (end > 0) {
+        i = end - 1;
+        continue;
+      }
+    }
+    if (!isPy && ch === "`") {
+      inTemplate = true;
+      continue;
+    }
+    if (!isPy && tplBraces.length > 0) {
+      if (ch === "{") {
+        tplBraces[tplBraces.length - 1]!++;
+        continue;
+      }
+      if (ch === "}") {
+        if (tplBraces[tplBraces.length - 1] === 0) {
+          tplBraces.pop();
+          inTemplate = true;
+        } else {
+          tplBraces[tplBraces.length - 1]!--;
+        }
+        continue;
+      }
+    }
+    if (ch === "(") {
+      stack.push(i);
+      continue;
+    }
+    if (ch === ")" && stack.length > 0) pairs.set(stack.pop()!, i);
+  }
+  for (const open of stack) pairs.set(open, -1);
+  return pairs;
+}
+
+const PY_BUILTIN_MODULES = new Set([
+  "os", "sys", "builtins", "__builtins__", "subprocess", "shutil", "posix", "nt",
+  "importlib", "pathlib", "ctypes", "socket", "signal", "pty", "marshal", "pickle",
+]);
+
+function pythonModuleNames(code: string): Set<string> {
+  const names = new Set<string>(PY_BUILTIN_MODULES);
+  for (const m of code.matchAll(/(?:\bfrom\s+[\w.]+\s+)?\bimport\s+([^;\r\n#]+)/g)) {
+    const isFrom = m[0].startsWith("from");
+    for (const item of m[1]!.replace(/[()]/g, "").split(",")) {
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      const asMatch = /\bas\s+([A-Za-z_]\w*)$/.exec(trimmed);
+      if (asMatch) {
+        names.add(asMatch[1]!);
+      } else if (isFrom) {
+        if (/^[A-Za-z_]\w*$/.test(trimmed)) names.add(trimmed);
+      } else if (/^[A-Za-z_][\w.]*$/.test(trimmed)) {
+        names.add(trimmed);
+        names.add(trimmed.split(".")[0]!);
+      }
+    }
+  }
+  return names;
+}
+
+/** True when code[at] (after whitespace) starts a bracket index `[` or `.get(` call. */
+function inlineFollowedByMemberAccess(code: string, at: number): boolean {
+  const next = inlineSpace(code, at);
+  if (code[next] === "[") return true;
+  if (code[next] === "." && code.startsWith(".get", next) && !/[\w$]/.test(code[next + 4] ?? "")) {
+    return code[inlineSpace(code, next + 4)] === "(";
+  }
+  return false;
+}
+
+/** Dotted identifier immediately before code[at] (ignoring whitespace and grouping parens), or "" if another expression precedes it. */
+function inlineDottedTargetBefore(code: string, at: number): string {
+  let end = at;
+  while (end > 0 && /\s/.test(code[end - 1]!)) end--;
+  let parens = 0;
+  while (end > 0 && code[end - 1] === ")") {
+    parens++;
+    end--;
+    while (end > 0 && /\s/.test(code[end - 1]!)) end--;
+  }
+  let start = end;
+  while (start > 0 && /[\w.]/.test(code[start - 1]!)) start--;
+  const name = code.slice(start, end);
+  if (!name) return "";
+  let before = start;
+  for (let p = 0; p < parens; p++) {
+    while (before > 0 && /\s/.test(code[before - 1]!)) before--;
+    if (code[before - 1] !== "(") return "";
+    before--;
+  }
+  if (parens > 0 && /[\w$]/.test(code[before - 1] ?? "")) return "";
+  return name;
+}
+
+/** True when inline JS/Python code indexes by, or .get()s, a key made by joining string literals, or Python reaches a member or module via vars()/__dict__. */
 function hasHiddenComputedInlineName(prog: string, code: string): boolean {
   const isPy = /^(?:python[\d.]*|pypy[\d.]*)$/.test(prog);
   const isJs = /^(?:node|nodejs|bun|deno)$/.test(prog);
   if (!isPy && !isJs) return false;
+  let pyModules: Set<string> | undefined;
+  let pyParens: Map<number, number> | undefined;
+  const isPyModule = (name: string): boolean => {
+    if (!name) return false;
+    pyModules ??= pythonModuleNames(code);
+    return pyModules.has(name) || pyModules.has(name.split(".")[0]!);
+  };
   for (let i = 0; i < code.length; i++) {
     const c = code[i]!;
     if (c === "'" || c === '"' || c === "`") {
@@ -991,108 +1141,22 @@ function hasHiddenComputedInlineName(prog: string, code: string): boolean {
       continue;
     }
     if (!isPy) continue;
-    if (c === "." && code.startsWith(".__dict__", i) && !/[\w$]/.test(code[i + 9] ?? "")) return true;
+    if (c === "." && code.startsWith(".__dict__", i) && !/[\w$]/.test(code[i + 9] ?? "")) {
+      if (inlineFollowedByMemberAccess(code, i + 9) || isPyModule(inlineDottedTargetBefore(code, i))) return true;
+      continue;
+    }
     if (c === "v" && code.startsWith("vars", i) && !/[\w$]/.test(code[i - 1] ?? "") && !/[\w$]/.test(code[i + 4] ?? "")) {
-      if (code[inlineSpace(code, i + 4)] === "(") return true;
+      const open = inlineSpace(code, i + 4);
+      if (code[open] !== "(") continue;
+      pyParens ??= inlineCallParenPairs(code, true);
+      const close = pyParens.get(open);
+      if (close === undefined) continue;
+      if (close < 0) return true;
+      if (inlineFollowedByMemberAccess(code, close + 1)) return true;
+      let arg = code.slice(open + 1, close).trim();
+      while (arg.startsWith("(") && arg.endsWith(")")) arg = arg.slice(1, -1).trim();
+      if (isPyModule(arg)) return true;
     }
-  }
-  return false;
-}
-
-function splitInlineArgs(s: string): string[] {
-  const out: string[] = [];
-  let cur = "";
-  let quote = "";
-  let depth = 0;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i]!;
-    if (quote) {
-      cur += ch;
-      if (ch === "\\") {
-        cur += s[++i] ?? "";
-        continue;
-      }
-      if (ch === quote) quote = "";
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === "`") {
-      quote = ch;
-      cur += ch;
-      continue;
-    }
-    if (ch === "(" || ch === "[" || ch === "{") {
-      depth++;
-      cur += ch;
-      continue;
-    }
-    if (ch === ")" || ch === "]" || ch === "}") {
-      depth--;
-      cur += ch;
-      continue;
-    }
-    if (ch === "," && depth === 0) {
-      out.push(cur.trim());
-      cur = "";
-      continue;
-    }
-    cur += ch;
-  }
-  if (cur.trim() !== "") out.push(cur.trim());
-  return out;
-}
-
-/** The path when arg is one plain quoted string literal with no escapes, template expression or newline; else null. */
-function plainInlinePathArg(arg: string | undefined): string | null {
-  if (!arg) return null;
-  const t = arg.trim();
-  const q = t[0];
-  if ((q !== "'" && q !== '"') || t.length < 3 || t[t.length - 1] !== q) return null;
-  const body = t.slice(1, -1);
-  if (body === "" || /[\r\n\\]/.test(body) || body.includes(q)) return null;
-  return body;
-}
-
-/** True when a literal inline write path stays in the checkout, scratch or /tmp (or is /dev/null). */
-function inlineWritePathAllowed(p: string): boolean {
-  if (p.includes("..") || p.startsWith("~")) return false;
-  if (/^\$(?:\{)?(?:BOSSMAN_SCRATCH|TMPDIR)(?:\})?(?:\/|$)/.test(p)) return true;
-  if (p.startsWith("/")) return /^\/tmp(?:\/|$)/.test(p) || /^\/dev\/(?:null|stdout|stderr)$/.test(p);
-  return !p.startsWith("$");
-}
-
-/** True when a Python open() mode argument is missing (read) or is a literal read-only mode. */
-function inlinePythonReadMode(modeArg: string | undefined): boolean {
-  if (modeArg === undefined) return true;
-  const mode = plainInlinePathArg(modeArg);
-  return mode !== null && !/[wax+]/.test(mode);
-}
-
-/** True when inline JS/Python code writes, copies, renames or links to an unknown or outside path. */
-function hasUnknownInlineWrite(prog: string, code: string): boolean {
-  const isJs = /^(?:node|nodejs|bun|deno)$/.test(prog);
-  const isPy = /^(?:python[\d.]*|pypy[\d.]*)$/.test(prog);
-  if (!isJs && !isPy) return false;
-  const checkPaths = (raw: string, count: number): boolean =>
-    splitInlineArgs(raw)
-      .slice(0, count)
-      .some((arg) => {
-        const p = plainInlinePathArg(arg);
-        return p === null || !inlineWritePathAllowed(p);
-      });
-  const twoPath = /\b(?:copyFileSync|copyFile|cpSync|renameSync|rename|symlinkSync|symlink|linkSync|shutil\.(?:copy|copy2|copyfile|copytree|move)|os\.(?:rename|replace|symlink|link))\s*\(([^)\r\n]*)\)/g;
-  for (const m of code.matchAll(twoPath)) if (checkPaths(m[1]!, 2)) return true;
-  const writeFirst = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|truncateSync|mkdirSync|mkdir|chmodSync|chownSync|file_put_contents)\s*\(([^)\r\n]*)\)/g;
-  for (const m of code.matchAll(writeFirst)) if (checkPaths(m[1]!, 1)) return true;
-  if (!isPy) return false;
-  for (const m of code.matchAll(/\bopen\s*\(([^)\r\n]*)\)/g)) {
-    const args = splitInlineArgs(m[1]!);
-    if (inlinePythonReadMode(args[1])) continue;
-    const p = plainInlinePathArg(args[0]);
-    if (p === null || !inlineWritePathAllowed(p)) return true;
-  }
-  for (const m of code.matchAll(/\bPath\s*\(([^)\r\n]*)\)\s*\.\s*(?:write_text|write_bytes|touch|mkdir|unlink|rmdir)\s*\(/g)) {
-    const p = plainInlinePathArg(splitInlineArgs(m[1]!)[0]);
-    if (p === null || !inlineWritePathAllowed(p)) return true;
   }
   return false;
 }
@@ -1136,6 +1200,7 @@ const REFLECT_READ = /\bReflect\s*\.\s*(?:get|ownKeys|getOwnPropertyDescriptors?
 function hasHiddenInlineExecution(prog: string, code: string): boolean {
   if (HIDDEN_COMPUTED_MEMBER.test(code)) return true;
   if (/^(?:node|nodejs|bun|deno)$/.test(prog) && HIDDEN_JS_BUILTIN.test(code)) return true;
+  if (hasHiddenComputedInlineName(prog, code)) return true;
   return false;
 }
 
@@ -1155,76 +1220,131 @@ function hasHiddenInlineSecretRead(code: string, prog = ""): boolean {
   return /\bprocess\b/.test(code) && /(['"])env\1/.test(code);
 }
 
-function splitInlineCallArgs(s: string): string[] {
+function splitInlineCallArgs(code: string, start: number, end: number, pairs: Map<number, number>): string[] {
   const out: string[] = [];
-  let cur = "";
-  let quote = "";
+  let argStart = start;
   let depth = 0;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i]!;
-    if (quote) {
-      cur += ch;
-      if (ch === "\\") { cur += s[++i] ?? ""; continue; }
-      if (ch === quote) quote = "";
+  for (let i = start; i < end; i++) {
+    const ch = code[i]!;
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const litEnd = inlineLiteralEnd(code, i);
+      if (litEnd > 0 && litEnd <= end) {
+        i = litEnd - 1;
+        continue;
+      }
+    }
+    if (ch === "(") {
+      const close = pairs.get(i);
+      if (close !== undefined && close > i && close < end) {
+        i = close;
+        continue;
+      }
+      depth++;
       continue;
     }
-    if (ch === "'" || ch === '"' || ch === "`") { quote = ch; cur += ch; continue; }
-    if (ch === "(" || ch === "[" || ch === "{") { depth++; cur += ch; continue; }
-    if (ch === ")" || ch === "]" || ch === "}") { depth--; cur += ch; continue; }
-    if (ch === "," && depth === 0) { out.push(cur.trim()); cur = ""; continue; }
-    cur += ch;
+    if (ch === "[" || ch === "{") {
+      depth++;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      if (depth > 0) depth--;
+      continue;
+    }
+    if (ch === "," && depth === 0) {
+      out.push(code.slice(argStart, i).trim());
+      argStart = i + 1;
+    }
   }
-  if (cur.trim() !== "") out.push(cur.trim());
+  const tail = code.slice(argStart, end).trim();
+  if (tail !== "") out.push(tail);
   return out;
 }
 
+/** The path when arg is one plain quoted string literal with no escapes, template expression or newline; else null. */
 function inlineLiteralPath(arg: string | undefined): string | null {
   if (!arg) return null;
-  const m = /^(?:'([^'\r\n]*)'|"([^"\r\n]*)"|`([^`$\\\r\n]*)`)$/.exec(arg.trim());
-  if (!m) return null;
-  const p = m[1] ?? m[2] ?? m[3] ?? "";
-  if (p === "" || /[$`]/.test(p)) return null;
-  return p;
+  const t = arg.trim();
+  const q = t[0];
+  if ((q !== "'" && q !== '"') || t.length < 3 || t[t.length - 1] !== q) return null;
+  const body = t.slice(1, -1);
+  if (body === "" || /[\r\n\\]/.test(body) || body.includes(q)) return null;
+  return body;
 }
 
 function pathOutsideScratchOrTmp(p: string): boolean {
-  if (p.includes("..") || p.startsWith("~") || p.startsWith("$HOME") || p.startsWith("${HOME}")) return true;
+  if (p.includes("..") || p.startsWith("~")) return true;
   if (/^\$(?:\{)?(?:BOSSMAN_SCRATCH|TMPDIR)(?:\})?(?:\/|$)/.test(p)) return false;
   if (p.startsWith("/")) return !/^\/tmp(?:\/|$)/.test(p) && !/^\/dev\/(?:null|stdout|stderr)$/.test(p);
-  return false;
+  return p.startsWith("$");
 }
 
-function pythonModeWrites(modeArg: string | undefined): boolean {
-  if (!modeArg) return false;
+function isUnsafeInlineWritePath(arg: string | undefined): boolean {
+  const p = inlineLiteralPath(arg);
+  return p === null || pathOutsideScratchOrTmp(p);
+}
+
+/** Parse Python open() args: take mode from the 2nd positional arg or mode=; other keyword args (encoding=, newline=, errors=) are not modes. */
+function parsePythonOpenCall(args: string[]): { writes: boolean; pathArg: string | undefined } {
+  const pos: string[] = [];
+  let fileKw: string | undefined;
+  let modeKw: string | undefined;
+  let hasUnpack = false;
+  for (const arg of args) {
+    if (arg.startsWith("*")) {
+      hasUnpack = true;
+      continue;
+    }
+    const kw = /^([A-Za-z_]\w*)\s*=(?!=)\s*([\s\S]*)$/.exec(arg);
+    if (kw) {
+      if (kw[1] === "file") fileKw = kw[2]!.trim();
+      else if (kw[1] === "mode") modeKw = kw[2]!.trim();
+      continue;
+    }
+    pos.push(arg);
+  }
+  const pathArg = fileKw ?? pos[0];
+  if (hasUnpack || (modeKw !== undefined && pos[1] !== undefined)) return { writes: true, pathArg };
+  const modeArg = modeKw ?? pos[1];
+  if (modeArg === undefined) return { writes: false, pathArg };
   const mode = inlineLiteralPath(modeArg);
-  return mode === null || /[wax+]/.test(mode);
+  return { writes: mode === null || /[wax+]/.test(mode), pathArg };
 }
 
-/** True when inline code writes, renames, copies or moves to a literal path outside its checkout, scratch or /tmp. */
+/** True when inline JS/Python code writes, renames, copies, moves or links to an unknown or outside path. */
 function writesOutsideInline(prog: string, code: string): boolean {
   const isJs = /^(?:node|nodejs|bun|deno)$/.test(prog);
   const isPy = /^(?:python[\d.]*|pypy[\d.]*)$/.test(prog);
   if (!isJs && !isPy) return false;
-  const twoPath = /\b(?:copyFileSync|copyFile|cpSync|renameSync|rename|symlinkSync|symlink|linkSync|shutil\.(?:copy|copy2|copyfile|copytree|move)|os\.(?:rename|replace|symlink|link))\s*\(([^)\r\n]*)\)/g;
-  for (const m of code.matchAll(twoPath)) {
-    for (const arg of splitInlineCallArgs(m[1]!).slice(0, 2)) {
-      const p = inlineLiteralPath(arg);
-      if (p !== null && pathOutsideScratchOrTmp(p)) return true;
-    }
-  }
-  const writeFirst = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|truncateSync|mkdirSync|mkdir|chmodSync|chownSync|file_put_contents)\s*\(([^)\r\n]*)\)/g;
-  for (const m of code.matchAll(writeFirst)) {
-    const p = inlineLiteralPath(splitInlineCallArgs(m[1]!)[0]);
-    if (p !== null && pathOutsideScratchOrTmp(p)) return true;
-  }
+  let pairs: Map<number, number> | undefined;
+  const parenPairs = (): Map<number, number> => (pairs ??= inlineCallParenPairs(code, isPy));
+  const checkCallPaths = (openIdx: number, count: number): boolean => {
+    const closeIdx = parenPairs().get(openIdx);
+    if (closeIdx === undefined) return false;
+    if (closeIdx < 0) return true;
+    return splitInlineCallArgs(code, openIdx + 1, closeIdx, parenPairs())
+      .slice(0, count)
+      .some(isUnsafeInlineWritePath);
+  };
+  const twoPath = /\b(?:copyFileSync|copyFile|cpSync|renameSync|rename|symlinkSync|symlink|linkSync|shutil\.(?:copy|copy2|copyfile|copytree|move)|os\.(?:rename|replace|symlink|link))\s*\(/g;
+  for (const m of code.matchAll(twoPath)) if (checkCallPaths(m.index! + m[0].length - 1, 2)) return true;
+  const writeFirst = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|truncateSync|mkdirSync|mkdir|chmodSync|chownSync|file_put_contents)\s*\(/g;
+  for (const m of code.matchAll(writeFirst)) if (checkCallPaths(m.index! + m[0].length - 1, 1)) return true;
   if (!isPy) return false;
-  for (const m of code.matchAll(/\bopen\s*\(([^)\r\n]*)\)/g)) {
-    const args = splitInlineCallArgs(m[1]!);
-    const p = inlineLiteralPath(args[0]);
-    if (p !== null && pathOutsideScratchOrTmp(p) && pythonModeWrites(args[1])) return true;
+  for (const m of code.matchAll(/\bopen\s*\(/g)) {
+    const openIdx = m.index! + m[0].length - 1;
+    const closeIdx = parenPairs().get(openIdx);
+    if (closeIdx === undefined) continue;
+    if (closeIdx < 0) return true;
+    const { writes, pathArg } = parsePythonOpenCall(splitInlineCallArgs(code, openIdx + 1, closeIdx, parenPairs()));
+    if (writes && isUnsafeInlineWritePath(pathArg)) return true;
   }
-  for (const m of code.matchAll(/\bPath\s*\(\s*(['"])([^'"\r\n]*)\1\s*\)\s*\.\s*(?:write_text|write_bytes|touch|mkdir|unlink|rmdir)\s*\(/g)) {
-    if (pathOutsideScratchOrTmp(m[2]!)) return true;
+  for (const m of code.matchAll(/\bPath\s*\(/g)) {
+    const openIdx = m.index! + m[0].length - 1;
+    const closeIdx = parenPairs().get(openIdx);
+    if (closeIdx === undefined || closeIdx < 0) continue;
+    if (!/^\s*\.\s*(?:write_text|write_bytes|touch|mkdir|unlink|rmdir)\s*\(/.test(code.slice(closeIdx + 1))) continue;
+    const args = splitInlineCallArgs(code, openIdx + 1, closeIdx, parenPairs());
+    if (args.length !== 1 || isUnsafeInlineWritePath(args[0])) return true;
   }
   return false;
 }
@@ -2308,8 +2428,8 @@ export function commandRisks(command: string | string[]): Risk[] {
           if (CODE_SECRETS_ENV.test(text) || CODE_SECRETS_PATH.test(text) || hasHiddenInlineSecretRead(text, prog)) return destroys(`runs ${prog} code that reads secrets or environment values`);
           if (isInline && hasDynamicInlineCode(prog, args)) return destroys(`runs ${prog} code only known when it runs`);
           if (/^(node|nodejs|bun|deno)$/.test(prog) && hasDynamicJsImport(text)) return destroys(`runs ${prog} code that loads a dynamic module`);
-          if (hasHiddenInlineExecution(prog, text) || hasHiddenComputedInlineName(prog, text)) return destroys(`runs ${prog} code that hides what it runs`);
-          if (writesOutsideInline(prog, text) || hasUnknownInlineWrite(prog, text)) return destroys(`runs ${prog} code that writes outside its checkout or /tmp`);
+          if (hasHiddenInlineExecution(prog, text)) return destroys(`runs ${prog} code that hides what it runs`);
+          if (writesOutsideInline(prog, text)) return destroys(`runs ${prog} code that writes outside its checkout or /tmp`);
           if (CODE_DELETES.test(text) || CODE_HIDDEN.test(text)) {
             const loaderFlag = NON_INLINE_LOADER.find(([p]) => p.test(prog))?.[1];
             const hasLoaderFlag = !!loaderFlag && opts.some((a) => loaderFlag.test(a.text));
