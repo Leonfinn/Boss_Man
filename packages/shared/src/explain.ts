@@ -1,7 +1,7 @@
 // Plain-English explanations of permission requests, worked out from the command itself
 // (no model): what the owner is being asked to allow, and the worst thing it could do.
 
-import { BUILTIN_GUARDS, commandOf, DESTRUCTIVE, looksLikeBossmanTool, PUSHING, type PermissionInfo, type PolicyMatch } from "./policy.js";
+import { BUILTIN_GUARDS, commandOf, DESTRUCTIVE, looksLikeBossmanTool, matchesDestructive, PUSHING, type PermissionInfo, type PolicyMatch } from "./policy.js";
 import { commandRisks, isUncheckedInlineRisk } from "./destructive.js";
 
 export type Effect = "reads" | "changes" | "deletes" | "network" | "pushes" | "unknown";
@@ -41,7 +41,7 @@ export function ownerWhy(command: string | null, rule: string): string {
     const risks = commandRisks(command);
     const risk = risks.find((r) => r.kind === "destroys" && !isUncheckedInlineRisk(r)) ?? risks.find((r) => r.kind === "pushes") ?? risks.find((r) => r.kind === "destroys");
     if (risk) return `${lead} the destructive-command guard caught part of it (${risk.why})${risk.text ? `: ${clip(risk.text, 100)}` : ""}.`;
-    if (new RegExp(DESTRUCTIVE, "i").test(command)) return `${lead} the destructive-command guard matched it.`;
+    if (matchesDestructive(command)) return `${lead} the destructive-command guard matched it.`;
     if (new RegExp(PUSHING, "i").test(command)) return `${lead} it pushes or publishes.`;
   }
   const guard = BUILTIN_GUARDS.find((g) => g.name === rule);
@@ -96,6 +96,8 @@ const FRIENDLY: Array<[RegExp, string]> = [
 ];
 const friendly = (p: string) => FRIENDLY.find(([re]) => re.test(p))?.[1] ?? p;
 
+const HEREDOC_START = /<<-?\s*(['"]?)(\w+)\1/y;
+
 /** Splits on ; && || | and newlines outside quotes, leaving out heredoc bodies (text fed to a program, not commands). shortcut: no escapes or subshells; commands that use $( ) or backticks are flagged unknown instead. */
 function segments(command: string): string[] {
   const out: string[] = [];
@@ -114,7 +116,8 @@ function segments(command: string): string[] {
       if (c === quote) quote = "";
     } else if (c === "'" || c === '"') quote = c;
     else if (c === "<" && command.startsWith("<<", i) && command[i + 2] !== "<") {
-      const m = /^<<-?\s*(['"]?)(\w+)\1/.exec(command.slice(i));
+      HEREDOC_START.lastIndex = i;
+      const m = HEREDOC_START.exec(command);
       if (m) {
         heredocs.push(m[2]!);
         cur += m[0];
@@ -128,9 +131,20 @@ function segments(command: string): string[] {
       // Skip each heredoc's body, up to its closing word on a line of its own.
       if (c === "\n") {
         for (const end of heredocs.splice(0)) {
-          const lines = command.slice(i + 1).split("\n");
-          const stop = lines.findIndex((l) => l.trim() === end);
-          i += stop < 0 ? command.length : lines.slice(0, stop + 1).join("\n").length + 1;
+          let pos = i + 1;
+          let found = false;
+          while (pos <= command.length) {
+            const nl = command.indexOf("\n", pos);
+            const lineEnd = nl < 0 ? command.length : nl;
+            if (command.slice(pos, lineEnd).trim() === end) {
+              i = lineEnd;
+              found = true;
+              break;
+            }
+            if (nl < 0) break;
+            pos = nl + 1;
+          }
+          if (!found) i = command.length;
         }
       }
       continue;
@@ -544,19 +558,29 @@ function mayBeReservedName(name: string): boolean {
 }
 
 /** Words that remove a file: rm, unlink, rmdir (also by path, or after git/command), and an interpreter's own delete call. */
-const REMOVER = /(?<![\w.-])(?:\S*\/)?(?:rm|unlink|rmdir)(?![\w-])|unlinkSync|rmSync|rmtree|os\.(?:remove|unlink)/;
+const REMOVER = /(?<![\w.-])(?:rm|unlink|rmdir)(?![\w-])|unlinkSync|rmSync|rmtree|os\.(?:remove|unlink)/;
 /** A path under /tmp (or $TMPDIR, or a relative ../tmp) with the first component after it captured. */
 const TMP_CHILD = /(?:^|[\s=:(,])(?:\/tmp|\$\{?TMPDIR\}?|(?:\.\.\/)+tmp)\/([^\s/;|&)]*)/g;
 const CD_TMP = /(?:^|[\s;&|])(?:cd|pushd)\s+(?:\/tmp|\$\{?TMPDIR\}?)\/?(?=$|[\s;&|])/;
 
-/** Quotes, escapes, "//", "/./" and "/x/../" removed, so a lookalike spelling reads as the path it is. */
+/** Quotes, escapes, "//", "/./" and "/x/../" removed, so a lookalike spelling reads as the path it is. Linear pass (BOS-4567). */
 function plainPaths(s: string): string {
-  let t = s.replace(/["'\\]/g, "").replace(/\/{2,}/g, "/");
-  for (let prev = ""; prev !== t; ) {
-    prev = t;
-    t = t.replace(/\/\.(?=\/|$)/g, "").replace(/\/[^/\s.][^/\s]*\/\.\.(?=\/|$)/g, "");
-  }
-  return t;
+  const t = s.replace(/["'\\]/g, "").replace(/\/{2,}/g, "/");
+  if (!t.includes("/.")) return t;
+  return t.replace(/\S+/g, (tok) => {
+    if (!tok.includes("/.")) return tok;
+    const parts = tok.split("/");
+    const out: string[] = [];
+    for (const p of parts) {
+      if (p === "." && out.length > 0) continue;
+      if (p === ".." && out.length >= 2 && out[out.length - 1] !== "" && !out[out.length - 1]!.startsWith(".")) {
+        out.pop();
+        continue;
+      }
+      out.push(p);
+    }
+    return out.join("/");
+  });
 }
 
 /**

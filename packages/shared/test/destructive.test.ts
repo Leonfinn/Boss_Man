@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { commandRisks, isUncheckedInlineRisk } from "../src/destructive.js";
+import { commandRisks, isUncheckedInlineRisk, matchesDestructive } from "../src/destructive.js";
 import { evaluatePermission, INLINE_CODE_RULE, recommendedVerdict } from "../src/policy.js";
 
 const exec = (command: string | string[]) => ({ title: typeof command === "string" ? command : command.join(" "), kind: "execute", rawInput: { command } });
@@ -1840,5 +1840,47 @@ describe("inline code hidden execution, secret reads and outside writes go to th
   ])("still allows existing probes and safe paths: %j", (c) => {
     expect(commandRisks(c), c).toEqual([]);
     expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+});
+
+describe("long-command linearity in evaluatePermission and commandRisks (BOS-4567)", () => {
+  // No wall-clock ratio assertions (which flake on busy runners): if any quadratic regex or scan
+  // returns, these 100,000-character commands blow past vitest's timeout.
+  it.each([
+    ["python3 open(", `python3 -c '${"open(".repeat(20_000)}'`, "allow", 0],
+    ["python3 Path(", `python3 -c '${"Path(".repeat(20_000)}'`, "allow", 0],
+    ["python3 Path('", `python3 -c '${"Path('".repeat(16_700)}'`, "allow", 0],
+    ["node rename(", `node -e '${"rename(".repeat(14_300)}'`, "allow", 0],
+    ["node mkdir(", `node -e '${"mkdir(".repeat(16_700)}'`, "allow", 0],
+    ["rm repeated", "rm ".repeat(33_400), "allow", 0],
+    ["find repeated", "find ".repeat(20_000), "allow", 0],
+    ["git push repeated", "git push ".repeat(11_200), "owner", 1],
+    ["glob [ repeated", "echo " + "[".repeat(100_000), "allow", 0],
+    ["env prefix repeated", "a=1 ".repeat(25_000) + "echo hi", "allow", 0],
+    ["node { env repeated", `node -e '{${" env".repeat(25_000)}'`, "allow", 0],
+    ["sed s/ repeated", `sed '${"s/".repeat(50_000)}'`, "allow", 0],
+    ["bwrap many args", "bwrap " + "a ".repeat(10_000), "owner", 1],
+    ["dataText > repeated", "echo " + ">".repeat(100_000), "allow", 0],
+    ["dataText '' repeated", "echo " + "'' ".repeat(33_400), "allow", 0],
+    ["segments << repeated", "echo " + "<<".repeat(50_000), "allow", 0],
+    ["plainPaths /a/../", "echo " + "/a".repeat(25_000) + "/..".repeat(25_000), "allow", 0],
+  ] as const)("stays linear on 100k-char input (%s)", (_label, cmd, expectedOutcome, expectedRisks) => {
+    expect(cmd.length).toBeGreaterThanOrEqual(20_000);
+    expect(commandRisks(cmd).length).toBe(expectedRisks);
+    expect(evaluatePermission(exec(cmd), []).outcome).toBe(expectedOutcome);
+  });
+
+  it("still catches nested Path() and open() outside writes, sed e/w flags, and DESTRUCTIVE forms", () => {
+    expect(evaluatePermission(exec(`python3 -c 'Path("Path("/etc/passwd").write_text("x")'`), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec(`python3 -c 'open("a", "r"); open("/etc/passwd", "w")'`), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec(`sed 's/a/b/e'`), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec(`sed -i 's/a/b/w /etc/x' /dev/null`), []).outcome).toBe("owner");
+    expect(matchesDestructive("rm a -rf")).toBe(true);
+    expect(matchesDestructive("rm -rf /tmp/x")).toBe(true);
+    expect(matchesDestructive("rm a-rf")).toBe(false);
+    expect(matchesDestructive("find . -delete")).toBe(true);
+    expect(matchesDestructive("find-delete")).toBe(false);
+    expect(matchesDestructive("git push origin --force")).toBe(true);
+    expect(matchesDestructive("git push origin main")).toBe(false);
   });
 });
