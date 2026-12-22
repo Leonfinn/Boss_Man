@@ -10,6 +10,7 @@ import { LoadError } from "../components/LoadError";
 import { STATUS_TONE } from "./Features";
 import { short } from "../short-date";
 import { buildCsv, download } from "../csv";
+import { featureProgressText } from "@boss-man/shared";
 
 export { STATUS };
 
@@ -451,6 +452,7 @@ function FeatureMilestone({ m, onChanged }: { m: RoadmapFeature["milestones"][nu
           <option value="later">Pinned to Later</option>
         </select>
       </label>
+      {m.progress && <span className="muted rm-progress">{featureProgressText(m.progress)}</span>}
       {error && <p className="error">{error}</p>}
     </li>
   );
@@ -477,8 +479,8 @@ function FeatureCard({ f, companyId, onChanged }: { f: RoadmapFeature; companyId
         {f.rank !== null && <span className="tag" title="Rank">P{f.rank}</span>}
         <span className="muted">Priority {f.priority.toFixed(1)}</span>
       </div>
-      <span className="muted" style={{ fontSize: 13 }}>
-        {f.tickets.done === 0 ? "Not started" : `${f.tickets.done} of ${f.tickets.total} done`}
+      <span className="muted rm-card-progress" style={{ fontSize: 13 }}>
+        {featureProgressText(f.progress, f.tickets)}
       </span>
       {open && (
         <ul className="rm-milestones">

@@ -1,5 +1,5 @@
 {
-  "id": "d87fbbae-beaf-4590-a8f4-71fc730bd69f",
+  "id": "81bad20c-0295-4899-80af-c311272c0cc7",
   "prevId": "db351d94-fb36-4dad-8980-138e6feaa205",
   "version": "7",
   "dialect": "postgresql",
@@ -3180,6 +3180,28 @@
             }
           ],
           "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "decisions_company_answered_at": {
+          "name": "decisions_company_answered_at",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "answered_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"decisions\".\"status\" = 'answered'",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -6987,19 +7009,6 @@
         },
         "read_at": {
           "name": "read_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "reminded_count": {
-          "name": "reminded_count",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "reminded_at": {
-          "name": "reminded_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
