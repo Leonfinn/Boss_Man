@@ -3,7 +3,7 @@
 // context as `ctx` and the attempt's setup values as `a`. It sets `a.ci` and returns the CI wait's closures, which
 // landOnce and the merge rounds (merge-rounds.ts) use.
 import { and, eq, gt, inArray, ne } from "drizzle-orm";
-import { fullCheckAtGate, githubCiMode, githubCiNotUsedLine, ticketRef, usesGithubCi, type GithubCiMode, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS } from "@boss-man/shared";
+import { fullCheckAtGate, fullCheckAtGateOn, githubCiMode, githubCiNotUsedLine, ticketRef, usesGithubCi, type GithubCiMode, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS } from "@boss-man/shared";
 import { agents, checkJobs, checkResults, companies, projects, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
@@ -83,6 +83,24 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     if (!on) offBecause = "switch";
     return on;
   };
+  /**
+   * BOS-4388: whether the project is on "Before a release only" right now. The attempt's check list was fixed from the setting at
+   * its start; a change to this mode while the merge waits adds the project's full check (merge-rounds.ts).
+   */
+  const fullCheckNow = async (): Promise<string | null> => {
+    // BOS-4389: the setting only counts on a GitHub project; a project on Gitea keeps its stored value but gets no forced full check.
+    if (!fullCheckAtGateOn(gitHost, await projectModeNow())) return null;
+    // The command is read live too: the owner may have set it in the same save as the mode (a transient read error keeps the start's).
+    const [row] = await db.select({ v: projects.deepVerifyCommand }).from(projects).where(eq(projects.id, t.projectId)).catch(() => []);
+    return row?.v?.trim() || deepVerifyCommand || null;
+  };
+  /**
+   * BOS-4388: whether the merge copy this attempt pushed may be deleted after landing. A branch that was pushed is deleted
+   * whatever the project's setting says now (leaving it to the sweep keeps a live branch on GitHub for hours); only the company
+   * switch "Wait for GitHub CI before merging" being off stops it (BOS-4325: zero GitHub writes then). An unreadable switch
+   * counts as off.
+   */
+  const branchCleanupWanted = async (): Promise<boolean> => waitForCi().catch(() => false);
   let projectNoteWritten = false;
   let resolvedCi: CiTarget | null | undefined; // undefined: not yet resolved; null: runner lacks ci-publish
   let lastWaitForCi: boolean | undefined;
@@ -92,7 +110,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
       a.ci = null;
       if (!projectNoteWritten) {
         projectNoteWritten = true;
-        await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `${githubCiNotUsedLine(mode)} ${fullCheckAtGate(mode) ? (deepVerifyCommand ? "Boss Man's own full check runs instead; GitHub still runs on the default branch after the merge and before a release." : "This project has no full check command, so only its usual check ran: set one under the project's settings, or choose \"Off\". GitHub still runs on the default branch after the merge and before a release.") : "Boss Man's own check decides; GitHub still runs on the default branch after the merge and before a release."}` });
+        await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `${githubCiNotUsedLine(mode)} ${fullCheckAtGate(mode) ? ((await fullCheckNow()) ?"Boss Man's own full check runs instead; GitHub still runs on the default branch after the merge and before a release." : "This project has no full check command, so only its usual check ran: set one under the project's settings, or choose \"Off\". GitHub still runs on the default branch after the merge and before a release.") : "Boss Man's own check decides; GitHub still runs on the default branch after the merge and before a release."}` });
       }
       return null;
     }
@@ -283,6 +301,11 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   const cancelAbandoned = async (commit: string, why: string | undefined) => {
     if (!ciPushed || !deps.gitHosts?.cancelRuns || !resolvedCi) return;
     if (deps.isLeader && !deps.isLeader()) return;
+    // BOS-4471 / BOS-4325: re-read whether GitHub CI is still wanted right before cancelling. Another stop (e.g. the
+    // ticket leaving review, a restack, or its own check failing) can set stop.stopped before the CI watch loop polls
+    // ciWantedNow() and sets stop.disabled; once GitHub CI is turned off (company switch or project setting), stopping
+    // an in-flight wait must still make zero GitHub writes.
+    if (!(await ciWantedNow(false))) return;
     const because = why ? ` (${why})` : "";
     const target = resolvedCi;
     const cancel = (token: string, tokenName: "GIT_CI_TOKEN" | "GIT_TOKEN"): Promise<CancelAnswer> =>
@@ -903,7 +926,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   }
   return null;
   };
-  return { ciNow, ciWantedNow, hasPushedCi: () => ciPushed, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy };
+  return { ciNow, ciWantedNow, fullCheckNow, branchCleanupWanted, hasPushedCi: () => ciPushed, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy };
 }
 
 export type CiStepParts = Awaited<ReturnType<typeof ciStep>>;
