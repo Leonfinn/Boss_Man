@@ -19,6 +19,7 @@ import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, detectorTallies, expectations, runs, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { mergeContext } from "./decision-context.js";
 import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
+import { agentWipHold } from "./agent-wip.js";
 import { activeWaits, blocksClass, trackUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
 import { FAULT_REASON, NOT_A_FAULT, UPDATE_FAULT_REASON } from "./alert-kinds.js";
 import { HOLD_REASON, WRAPUP_HOLD_REASON } from "./maintenance.js";
@@ -188,13 +189,22 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
     // update hold) waits out its own end; a wake with no such hold waits WAKE_QUEUED_CEILING_MIN from its creation, and past
     // that raises unless every run slot of the company is busy.
     async knownCause(db, row, ctx) {
-      const [t] = await db.select({ a: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, row.subject));
-      if (!t?.a) return null;
+      const [t] = await db.select().from(tickets).where(eq(tickets.id, row.subject));
+      if (!t?.assigneeAgentId) return null;
+      // BOS-4495: a ticket held in Ready by its agent's own start gate (wipHeldAt set, BOS-4062) can have no queued wake left
+      // because its wake launched and was refused; Boss Man starts it by itself once the hold clears. In hand while the hold
+      // lasts; once it clears and no run follows, the rule raises on the next pass.
+      if (t.systemState === "ready" && t.wipHeldAt) {
+        const { hold } = await agentWipHold(db, t);
+        if (hold && (hold.scope === "agent" || hold.scope === "next_up" || hold.scope === "queue")) {
+          return { cause: `the ticket waits in Ready for its agent to have room (${hold.scope}: ${hold.reason})`, until: new Date(ctx.now.getTime() + 5 * 60_000) };
+        }
+      }
       const [w] = await db
         .select()
         .from(wakes)
         // The ledger's own fault wakes are the alarm, not the work: they never count as the work in hand.
-        .where(and(eq(wakes.ticketId, row.subject), eq(wakes.agentId, t.a), inArray(wakes.status, ["queued", "deferred"]), notInArray(wakes.reason, [FAULT_REASON, UPDATE_FAULT_REASON]), gte(wakes.createdAt, row.startedAt)))
+        .where(and(eq(wakes.ticketId, row.subject), eq(wakes.agentId, t.assigneeAgentId), inArray(wakes.status, ["queued", "deferred"]), notInArray(wakes.reason, [FAULT_REASON, UPDATE_FAULT_REASON]), gte(wakes.createdAt, row.startedAt)))
         .orderBy(wakes.createdAt)
         .limit(1);
       if (!w) return null;

@@ -230,6 +230,27 @@ describe("BOS-4495: a queued wake is work in hand; one fault per release", () =>
     expect(rows).toHaveLength(5);
   });
 
+  it("a Ready ticket held by its agent's own start gate counts as in hand while held, and fires once the hold clears with no run", async () => {
+    await ctx.merge();
+    const [busy] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.project, title: "Other work", systemState: "in_progress", assigneeAgentId: ctx.dev.id }).returning();
+    await ctx.db.update(tickets).set({ wipHeldAt: clock }).where(eq(tickets.id, ctx.waiting.id));
+    await ctx.db.insert(settings).values({ key: "wip_limits", value: { agent: 1, company: null } });
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(0);
+    // Still held past the 30-minute deadline: Boss Man will start it when the agent has room.
+    for (let i = 0; i < 4; i++) {
+      ctx.advance(5);
+      await ctx.built.ledger.pass();
+    }
+    expect(await blockerCards()).toHaveLength(0);
+    // The agent's other work finishes, the hold clears, and no run follows: now it raises.
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, busy!.id));
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(1);
+  });
+
   it("with no wake on record for the assignee since the release, it raises at 30 minutes and says so", async () => {
     await ctx.merge({ wakeStays: true });
     await ctx.db.delete(wakes).where(eq(wakes.ticketId, ctx.waiting.id));
