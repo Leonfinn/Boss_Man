@@ -214,7 +214,9 @@ export function createStageTracker(startMs: number) {
       mark = nowMs;
       return;
     }
-    const quick = /^(PASS|FAIL)  (.{1,80}?)(?: \(exit \d+\))?\s*$/.exec(l);
+    // BOS-4517: no cap on the label. check-quick's "PASS  shell tests (N: file file ...)" is 113 to 600+ characters, and an 80-character
+    // cap dropped it, so the shell tests' minutes were billed to the next stage (squeeze report). add() cuts the stored name to 60.
+    const quick = /^(PASS|FAIL)  (.+?)(?: \(exit \d+\))?\s*$/.exec(l);
     if (quick) {
       add(quick[2]!, Math.max(0, Math.round((nowMs - mark) / 1000)), pendingFiles === null ? {} : { files: pendingFiles });
       pendingFiles = null;
@@ -224,7 +226,9 @@ export function createStageTracker(startMs: number) {
   return {
     feed(chunk: string, nowMs: number) {
       const parts = (partial + chunk).split("\n");
-      partial = (parts.pop() ?? "").slice(-300);
+      // BOS-4517: keep the start of an unfinished line (the "PASS  " marker is there), not its end, so a long shell-tests label split
+      // across two chunks is still read.
+      partial = (parts.pop() ?? "").slice(0, 2000);
       for (const p of parts) line(p.replace(/\r$/, "").replace(/\u001b\[[0-9;]*m/g, ""), nowMs);
     },
     result: () => ({ stages: [...stages], full }),

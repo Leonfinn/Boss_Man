@@ -9,7 +9,7 @@ import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, max
 import { ageWords, describeRecurSchedule, failedAfterMerge, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, readCriteria, unreportedAfterMerge, ticketRef } from "@boss-man/shared";
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
-import { releaseLeftOverlapHolds } from "./overlap-hold.js";
+import { releaseLeftOverlapHolds, settleHeldBeforeReview } from "./overlap-hold.js";
 import { endRemergePending } from "./remerge-pending.js";
 import { alertNoBlocker } from "./no-blocker-alert.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
@@ -50,7 +50,7 @@ import { CARRY_ON_NOTE, IDLE_AGENTS_REASON, IDLE_SLOT_REASON, MISSED_REASON, NOT
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { PLAN_GRACE_MS, planHoldsAlerts } from "./ceo-plan.js";
 import { GIT_RETRY_NOTE } from "./git-transport-fault.js";
-import { checkPassedSince } from "./merge-line.js";
+import { checkPassedSince, lastAttemptCancelled } from "./merge-line.js";
 import { waitingForSeat } from "./merge-train.js";
 import type { LineFound } from "./stuck-line-rules.js";
 import { startForRegularJobs } from "./stuck-ledger.js";
@@ -1040,6 +1040,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       if (!rows.length || evaluate(rows) !== "passed") continue;
       // A merge that is alive holds the sweep back. Chat, chases and note refreshes on the ticket don't count (BOS-362).
       if (opts.landingActive?.(ticket.id)) continue;
+      // BOS-4171: a merge the CEO or the owner stopped with cancel_merge was not interrupted, so neither the retry nor the
+      // "merge didn't finish" card applies until someone starts a new attempt (retry_merge or the owner's merge button). The
+      // stop is a stored merge-line row, so a server restart still tells it apart from a merge cut off with no stop.
+      if (await lastAttemptCancelled(db, ticket.id)) continue;
       // Held at the merge gate (DR-061 Q2b, mergeHolds): the owner's sign-off, a reviewer's hold (BOS-808), a card that
       // holds the merge or a wait on another ticket. Neither a merge retry nor a merge-stuck card for a ticket held on
       // purpose. A plain question linked to the ticket holds nothing, so it no longer stops the sweep.
@@ -2420,6 +2424,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       // the line, or gone for another reason) its pending mark ends here, before the left holds below are let go.
       if (!held) await step("end re-merge pending", () => endRemergePending(db, tellCeo, () => t), 0);
       if (!held && opts.releaseUnblocked) await step("release left overlap holds", () => releaseLeftOverlapHolds(db, opts.releaseUnblocked!, () => t), 0);
+      // BOS-3884: finished work held before review waits in Review, not Blocked: one an older server parked in Blocked moves
+      // there, and one whose hold lifted with no merge signal seen is released.
+      if (!held && opts.releaseUnblocked) await step("held before review", () => settleHeldBeforeReview(db, opts.releaseUnblocked!, () => t), { moved: 0, released: 0 });
       // BOS-3568: after every release pass, a ticket the Board still shows as "no blocker recorded" past its promise is the CEO's card.
       if (!held && opts.detected) await step("no blocker recorded", () => alertNoBlocker(db, t, opts.detected!), 0);
       const missed = held ? { woken: 0, gaveUp: 0 } : await step("missed work", () => missedWork(t), { woken: 0, gaveUp: 0 });

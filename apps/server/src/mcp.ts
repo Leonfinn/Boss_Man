@@ -398,8 +398,8 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
   server.registerTool(
     "ticket_reply",
     {
-      description: "Write on a ticket's conversation, where the owner talks to the agents working it. Use it to answer the owner's messages there, or to tell them something about the ticket. Name a wiki page as [[slug]] so the owner can open it with one click. For anything you need the owner to decide or do (including closing a ticket you can't), use raise_decision with blocksTicketId instead: a reply doesn't reach their queue or the Your review lane on the board. Ask the owner only after you have tried every way to do it yourself. A reply that asks the owner to act is not posted until an open decision on this ticket covers it (or, for steps after go-live, the ticket's ownerSetup is set); a status-only reply that trips this can be sent again with notAnAsk true. CEO only (BOS-3550): a reply that promises later work (\"I'll make sure…\", \"a follow-up will…\", \"I'll file…\") is not posted unless this run created a ticket or the reply names one (BOS-n); a reply that only looks like a promise can be sent again with notAPromise true. The owner is not a developer: start with 1 to 3 plain sentences (what changed for them and whether they need to do anything), then a line \"Details:\" followed by the technical report (files, commits, tests).",
-      inputSchema: { ticketId: z.string().uuid(), text: z.string().min(1).max(8000), notAnAsk: z.boolean().optional().describe("Send a reply that only reports status and asks nothing of the owner, even though its wording looks like an ask. Without it, a reply that asks the owner to act is held (not posted) until an open decision on this ticket covers it."), quotesUrgent: QUOTES_URGENT, notAPromise: z.boolean().optional().describe("CEO only: send a reply that does not promise later work, even though its wording looks like a promise (a description, a quote, something already done). Without it, a CEO reply that promises follow-up work is held until this run has created a ticket or the reply names one."), closesOwnerLoop: z.boolean().optional().describe("After the owner answered a card about this ticket and had its result, your later replies here (and the CEO's) go into their chat for 24 hours, corrections included. Set this on the last word once the matter is settled: it is posted there too, then later replies stay on the ticket.") },
+      description: "Write on a ticket's conversation, where the owner talks to the agents working it. Use it to answer the owner's messages there, or to tell them something about the ticket. Name a wiki page as [[slug]] so the owner can open it with one click. For anything you need the owner to decide or do (including closing a ticket you can't), use raise_decision with blocksTicketId instead: a reply doesn't reach their queue or the Your review lane on the board. Ask the owner only after you have tried every way to do it yourself. A reply that asks the owner to act is not posted until an open decision on this ticket covers it (or, for steps after go-live, the ticket's ownerSetup is set); a status-only reply that trips this can be sent again with notAnAsk true. Promise check (BOS-3550, any agent BOS-4524): a reply that promises later work (\"I'll make sure…\", \"a follow-up will…\", \"I'll file…\") is not posted unless this run created a ticket or the reply names one (BOS-n); a reply that only looks like a promise can be sent again with notAPromise true. The owner is not a developer: start with 1 to 3 plain sentences (what changed for them and whether they need to do anything), then a line \"Details:\" followed by the technical report (files, commits, tests).",
+      inputSchema: { ticketId: z.string().uuid(), text: z.string().min(1).max(8000), notAnAsk: z.boolean().optional().describe("Send a reply that only reports status and asks nothing of the owner, even though its wording looks like an ask. Without it, a reply that asks the owner to act is held (not posted) until an open decision on this ticket covers it."), quotesUrgent: QUOTES_URGENT, notAPromise: z.boolean().optional().describe("Send a reply that does not promise later work, even though its wording looks like a promise (a description, a quote, something already done). Without it, any agent's reply that promises follow-up work is held until this run has created a ticket or the reply names one."), closesOwnerLoop: z.boolean().optional().describe("After the owner answered a card about this ticket and had its result, your later replies here (and the CEO's) go into their chat for 24 hours, corrections included. Set this on the last word once the matter is settled: it is posted there too, then later replies stay on the ticket.") },
     },
     async ({ ticketId, text: body, notAnAsk, quotesUrgent, notAPromise, closesOwnerLoop }) => {
       // BOS-3695: the settled-facts lint over the reply too, before it posts: the next wrong line is often written here.
@@ -407,7 +407,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       if (settledText) return fail(settledText);
       const urgentHold = quotesUrgent === true ? null : await ceoUrgentHold(db, scope, body, ticketId);
       if (urgentHold) return fail(urgentHold);
-      // BOS-3550: a CEO's promise of later work is held until this run created a ticket for it or the reply names one.
+      // BOS-3550/BOS-4524: any agent's promise of later work is held until this run created a ticket for it or the reply names one.
       const promise = notAPromise === true ? null : await unbackedPromise(db, scope, body);
       if (promise) return fail(unbackedPromiseHeld(promise));
       const factHold = await ownerFactHeldLive(db, scope.companyId, gitTokenProbe, [body]); // BOS-1596, R34
@@ -710,11 +710,11 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
   server.registerTool(
     "submit_plan",
     {
-      description: "For a plan-first ticket when you have no plan mode or ExitPlanMode (OpenCode and other non-Claude agents): save your plan on the ticket and raise the plan card for the approver. Open the plan with a paragraph beginning \"For the owner:\" of 1 to 3 plain sentences (what it does for the owner and what they would notice; no file names or code words, not the ticket title): it is refused without it, and the owner reads it first on the card. Straight after it, put the outcome-first-design skill's Outcome check block, starting with a line \"Outcome: When this works, the owner …\" (or \"Outcome: no visible change\" for a change the owner does not see): it is refused without that line too. Approving it releases the ticket (the same as approving a plan from ExitPlanMode); \"Keep planning\" sends you feedback to revise, and you call submit_plan again. Stop and wait after calling it; don't change code until you are woken with the approval.",
+      description: "For a plan-first ticket when you have no plan mode or ExitPlanMode (OpenCode and other non-Claude agents): save your plan on the ticket and raise the plan card for the approver. Open the plan with a paragraph beginning \"For the owner:\" of 1 to 3 plain sentences (what it does for the owner and what they would notice; no file names or code words, not the ticket title): it is refused without it, and the owner reads it first on the card. Straight after it, put the outcome-first-design skill's Outcome check block, starting with a line \"Outcome: When this works, the owner …\" (or \"Outcome: no visible change\" for a change the owner does not see), and compare at least two designs (for a watch ticket or a one-line fix, add \"Single design: watch ticket\" or \"Single design: one-line fix\"): it is refused without those too. Approving it releases the ticket (the same as approving a plan from ExitPlanMode); \"Keep planning\" sends you feedback to revise, and you call submit_plan again. Stop and wait after calling it; don't change code until you are woken with the approval.",
       inputSchema: { ticketId: z.string().uuid(), plan: z.string().min(1).max(40000) },
     },
     async ({ ticketId, plan }) => {
-      const [t] = await db.select({ id: tickets.id, title: tickets.title, planFirst: tickets.planFirst, planApprovedAt: tickets.planApprovedAt, assigneeAgentId: tickets.assigneeAgentId, featureId: tickets.featureId, ownerSetup: tickets.ownerSetup, noCode: tickets.noCode, acceptanceCriteria: tickets.acceptanceCriteria }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
+      const [t] = await db.select({ id: tickets.id, title: tickets.title, planFirst: tickets.planFirst, planApprovedAt: tickets.planApprovedAt, checksTicketId: tickets.checksTicketId, assigneeAgentId: tickets.assigneeAgentId, featureId: tickets.featureId, ownerSetup: tickets.ownerSetup, noCode: tickets.noCode, acceptanceCriteria: tickets.acceptanceCriteria }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
       if (!t) return fail("No ticket with that ID in your company.");
       if (!t.planFirst) return fail("This ticket is not plan-first, so it needs no plan card.");
       // BOS-4425: the ticket's plan belongs to its assignee (the planner). An approver answers the plan card, never writes one.
@@ -722,8 +722,9 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       if (t.planApprovedAt) return fail("This ticket's plan is already approved; go ahead with it.");
       // BOS-1571: the approver sees how the owner lives with it before any code is written.
       if (usabilityGated(t) && !realUseWalkthrough(plan)) return fail(PLAN_REAL_USE_REFUSAL);
-      // BOS-3339 (DR-086): the card opens with the planner's plain words, so a plan without them never becomes a card.
-      const summary = planSummaryCheck(plan, t.title, "call submit_plan again");
+      // BOS-3339 (DR-086), BOS-3491, BOS-4428: the card opens with the planner's plain words, an Outcome line,
+      // and at least two designs compared (watch tickets and one-line fixes have a stated way through).
+      const summary = planSummaryCheck(plan, t.title, "call submit_plan again", { isWatch: Boolean(t.checksTicketId) });
       if (!summary.ok) return fail(summary.refusal);
       const reviewWrite = await reviewTicketWriteRefusal(db, scope.companyId, ticketId, scope.agentId);
       if (reviewWrite) return fail(reviewWrite);
@@ -732,12 +733,14 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         d = await decisions.raise({
           companyId: scope.companyId,
           agentId: scope.agentId,
-          question: `Plan for "${t.title}": approve it?\n\n${plan}`.slice(0, 4000),
+          question: `Plan for "${t.title}": approve it?${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}\n\n${plan}`.slice(0, 4000),
           options: [APPROVE_PLAN, KEEP_PLANNING],
           recommended: APPROVE_PLAN,
           blocksTicketId: ticketId,
           plan,
           ownerSummary: summary.summary,
+          outcomeLine: summary.outcome,
+          ...(summary.outcomeWarning ? { outcomeWarning: summary.outcomeWarning } : {}),
         });
       } catch (err) {
         if (err instanceof WorkError) return fail(err.message);

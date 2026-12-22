@@ -97,6 +97,11 @@ export const OUTCOME_SKILL = "outcome-first-design";
 export const OUTCOME_LABEL = "Outcome:";
 /** The first two lines of the skill's Outcome check block, shown in the refusal so the planner can copy them. */
 export const OUTCOME_BLOCK_FIRST_LINES = ["## Outcome check", "Outcome: When this works, the owner …"] as const;
+/** BOS-4428: stated way through for a watch ticket or a one-line fix that has only one design. */
+export const SINGLE_DESIGN_LABEL = "Single design:";
+/** BOS-4428: reminder shown to whoever approves a plan (CEO, named approver, or owner). */
+export const PLAN_OUTCOME_APPROVER_CHECK =
+  "Check the Outcome line before approving: if it names a card, message, alert or manual button in place of the problem being gone, send the plan back with Keep planning.";
 
 // "Outcome: …", "**Outcome:** …", "- Outcome: …", "### Outcome: …". Not "Outcome check" (the block's heading) and not
 // "Outcomes:", "Outcome-first", or "outcome" in the middle of a sentence. The text after the label is group 1.
@@ -111,12 +116,146 @@ export function outcomeLineOf(plan: string | null | undefined): string | null {
   return null;
 }
 
+// BOS-4428: a plan on a plan-first ticket must compare at least two designs, unless it is a watch ticket,
+// a one-line fix, or an internal refactor ("Outcome: no visible change").
+const NO_VISIBLE_CHANGE = /^no\s+visible\s+change\b/i;
+const SINGLE_DESIGN_LINE = /^[ \t]*(?:#{1,6}[ \t]*|[-*•][ \t]+)?(?:[*_]{1,2})?single\s+design(?:[*_]{1,2})?[ \t]*:[ \t]*(?:[*_]{1,2})?[ \t]*(.+)$/im;
+const SINGLE_DESIGN_ALLOWED_REASON = /\b(?:watch(?:\s+ticket)?|one[- ]line|single[- ]line|no\s+(?:code|repo)\s+change)\b/i;
+const WATCH_TICKET_TEXT = /\bwatch\s+ticket\b/i;
+const ONE_LINE_FIX_TEXT = /\b(?:one|single)[- ]line\s+(?:fix|change|edit|patch)\b/i;
+const ONE_LINE_HEADING = /^#{1,6}\s+.*\b(?:change|fix)\s*\(\s*(?:one|single)[- ]line\b/im;
+
+const DESIGN_TABLE_HEADER = /\b(?:design|option|candidate|alternative|approach)s?\b/i;
+const TABLE_SEP = /^\|?[\t ]*:?-{2,}:?[\t ]*(?:\|[\t ]*:?-{2,}:?[\t ]*)+\|?$/;
+const LABELLED_CANDIDATE = /\b(design|option|candidate|alternative|approach)\s*\(?([A-Z]|[1-9])\)?(?=\s*[:—–(]|\s+\()/gi;
+const COMPARISON_HEADING = /^#{1,6}\s+(?:.*\b(?:designs|options|candidates|alternatives|approaches|trade-?offs)\b|.*\btwo\s+(?:designs|options|candidates|alternatives|approaches)\b)/i;
+const EVALUATION_WORD = /\b(?:chosen|rejected|selected|picked|instead|fail|pass)\b/i;
+const REJECTED_ALT_PHRASE = /\b(?:rejected\s+(?:alternative|design|option|approach)|alternative\s+considered|considered\s+and\s+rejected|why\s+not\s+(?:design|option|approach)\b)\b/i;
+
+function hasDesignComparisonTable(lines: string[]): boolean {
+  for (let i = 0; i + 3 < lines.length; i++) {
+    const header = lines[i]!.trim();
+    const sep = lines[i + 1]!.trim();
+    if (!header.includes("|") || !DESIGN_TABLE_HEADER.test(header) || !TABLE_SEP.test(sep)) continue;
+    let rows = 0;
+    for (let j = i + 2; j < lines.length; j++) {
+      const row = lines[j]!.trim();
+      if (!row.includes("|")) break;
+      const cells = row.replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+      if (cells.some(Boolean)) rows++;
+    }
+    if (rows >= 2) return true;
+  }
+  return false;
+}
+
+function hasTwoLabelledCandidates(plan: string): boolean {
+  const byKind = new Map<string, Set<string>>();
+  for (const m of plan.matchAll(LABELLED_CANDIDATE)) {
+    const kind = m[1]!.toLowerCase();
+    const id = m[2]!.toLowerCase();
+    const set = byKind.get(kind) ?? new Set<string>();
+    set.add(id);
+    byKind.set(kind, set);
+    if (set.size >= 2) return true;
+  }
+  return false;
+}
+
+function hasComparisonHeadingItems(lines: string[]): boolean {
+  for (let i = 0; i < lines.length; i++) {
+    if (!COMPARISON_HEADING.test(lines[i]!.trim())) continue;
+    let items = 0;
+    let evaluated = false;
+    for (let j = i + 1; j < lines.length; j++) {
+      const raw = lines[j]!;
+      if (/^#{1,6}\s/.test(raw.trim())) break;
+      // Top-level numbered or bulleted items directly under the comparison heading.
+      if (/^[ \t]{0,2}(?:\d+[.)]|[-*•])\s+\S/.test(raw)) {
+        items++;
+        if (EVALUATION_WORD.test(raw)) evaluated = true;
+      } else if (EVALUATION_WORD.test(raw)) {
+        evaluated = true;
+      }
+    }
+    if (items >= 2 && evaluated) return true;
+  }
+  return false;
+}
+
+export type PlanDesignResult =
+  | { ok: true; via: "compared" | "watch" | "one_line" | "no_visible_change" }
+  | { ok: false };
+
+/**
+ * BOS-4428: whether a plan compares at least two designs, or uses a stated way through
+ * (watch ticket, one-line fix, or "Outcome: no visible change").
+ */
+export function planDesignCheck(plan: string | null | undefined, opts?: { isWatch?: boolean }): PlanDesignResult {
+  const text = plan ?? "";
+  if (opts?.isWatch) return { ok: true, via: "watch" };
+  const outcome = outcomeLineOf(text);
+  if (outcome && NO_VISIBLE_CHANGE.test(outcome)) return { ok: true, via: "no_visible_change" };
+  const single = SINGLE_DESIGN_LINE.exec(text);
+  if (single && SINGLE_DESIGN_ALLOWED_REASON.test(single[1]!)) {
+    return { ok: true, via: /\bwatch\b/i.test(single[1]!) ? "watch" : "one_line" };
+  }
+  if (WATCH_TICKET_TEXT.test(text)) return { ok: true, via: "watch" };
+  if (ONE_LINE_FIX_TEXT.test(text) || ONE_LINE_HEADING.test(text)) return { ok: true, via: "one_line" };
+  const lines = text.split(/\r?\n/);
+  if (hasDesignComparisonTable(lines) || hasTwoLabelledCandidates(text) || hasComparisonHeadingItems(lines) || REJECTED_ALT_PHRASE.test(text)) {
+    return { ok: true, via: "compared" };
+  }
+  return { ok: false };
+}
+
+// BOS-4428: flag an Outcome sentence that describes a report (a card, alert, warning, error message,
+// or manual button to press) in place of the problem being gone.
+const AUTOMATIC_FALLBACK = /\b(?:either\b[^.!?;]{0,90}\bautomatically\b[^.!?;]{0,40}\bor\b|\bautomatic\b[^.!?;]{0,60}\brecovery\b[^.!?;]{0,50},?\s*or\b)/i;
+const NEGATED_REPORT = /\b(?:no|never|not|without|stops?\s+(?:receiving|getting|seeing|sending)|instead\s+of)\s+(?:a\s+|an\s+|any\s+|more\s+|false[- ]alarm\s+|stray\s+)?(?:["“][^"”]{1,80}["”]\s+)?(?:card|alert|warning|notice|message|email|error|line|banner)\b/i;
+const CARD_AS_OUTCOME = /\b(?:(?:a|an|one)\s+(?:ceo|owner|decision|alert)\s+card|(?:raises?|sends?|gets?|receives?)\s+(?:a|an|one)\s+(?:ceo\s+|owner\s+|decision\s+|alert\s+)?card)\b/i;
+const ALERT_OR_MESSAGE_AS_OUTCOME = /\b(?:sees?|gets?|receives?|shown|raises?|sends?)\b[^.!?;]{0,80}\b(?:(?:ceo|owner|decision|alert)\s+card|alert|warning|notice|error\s+message|banner)\b/i;
+const QUOTED_FAILURE = /\b(?:sees?|shows?|displays?|gets?|reads?)\b[^.!?;]{0,80}["“]([^"”]{4,140})["”]/i;
+const FAILURE_WORDS_IN_QUOTE = /\b(?:isn['’]t|is\s+not|aren['’]t|can['’]t|cannot|not\s+installed|not\s+counted|not\s+measurable|no\s+price|unknown|failed|error|missing|unavailable|broken|pick\s+[a-z0-9]|check\s+manually|add\s+it)\b/i;
+const MANUAL_BUTTON_OUTCOME = /\b(?:button\s+to\s+(?:press|click)|presses?\s+(?:it|the\s+button)|clicks?\s+(?:it|the\s+button)\s+to|asks?\s+(?:the\s+owner|them)\s+to|tells?\s+(?:the\s+owner|them)\s+to)\b/i;
+
+/**
+ * BOS-4428: returns a plain-words warning when the Outcome line looks like a report (a card, alert,
+ * error message, or manual button-press) in place of the problem being gone, or null when clean.
+ */
+export function outcomeReportWarning(outcome: string | null | undefined): string | null {
+  const text = (outcome ?? "").trim();
+  if (!text || NO_VISIBLE_CHANGE.test(text)) return null;
+  const reasons: string[] = [];
+  if (CARD_AS_OUTCOME.test(text)) reasons.push("it names a card as the outcome");
+  const quoted = QUOTED_FAILURE.exec(text);
+  if (quoted && FAILURE_WORDS_IN_QUOTE.test(quoted[1]!)) {
+    const beforeQuote = text.slice(Math.max(0, quoted.index - 20), quoted.index + quoted[0].indexOf(quoted[1]!));
+    if (!/\b(?:no|never|without)\s*["“]?$/i.test(beforeQuote.trim())) {
+      reasons.push(`it has the owner see a failure message ("${quoted[1]!.slice(0, 80)}")`);
+    }
+  }
+  if (MANUAL_BUTTON_OUTCOME.test(text)) {
+    reasons.push("it leaves the owner pressing a button or acting by hand");
+  }
+  if (!reasons.length && ALERT_OR_MESSAGE_AS_OUTCOME.test(text) && !AUTOMATIC_FALLBACK.test(text) && !NEGATED_REPORT.test(text)) {
+    reasons.push("it names a message, warning or alert as the outcome");
+  }
+  if (!reasons.length) return null;
+  return `Check the Outcome line before approving: ${reasons.join(" and ")}. Does this remove the problem, or only report it?`;
+}
+
 /**
  * What both plan-raise paths use: the summary to put on the card, or the refusal the agent reads. `again` says how
  * to present the plan once more ("call submit_plan again", "present the plan again with ExitPlanMode"). `missing`
  * says which part was wanting, so the plan door can record it in plain words.
  */
-export function planSummaryCheck(plan: string | null | undefined, title: string | null | undefined, again: string): { ok: true; summary: string } | { ok: false; refusal: string; missing: "summary" | "outcome" } {
+export function planSummaryCheck(
+  plan: string | null | undefined,
+  title: string | null | undefined,
+  again: string,
+  opts?: { isWatch?: boolean },
+): { ok: true; summary: string; outcome: string; outcomeWarning: string | null } | { ok: false; refusal: string; missing: "summary" | "outcome" | "designs" } {
   const r = ownerSummaryOf(plan, title);
   if (!r.ok) return { ok: false, missing: "summary", refusal: `The plan can't go on a card yet: ${r.problem}. Start the plan with a paragraph that begins "${OWNER_SUMMARY_LABEL}" and says, in 1 to ${OWNER_SUMMARY_MAX_SENTENCES} plain sentences, what this change does for the owner and what they would notice. The owner reads it first, so no file names, code words or ticket jargon, and not the ticket's title. Then ${again}.` };
   const outcome = outcomeLineOf(plan);
@@ -124,5 +263,13 @@ export function planSummaryCheck(plan: string | null | undefined, title: string 
     const problem = outcome === null ? `the plan has no line starting "${OUTCOME_LABEL}"` : `the "${OUTCOME_LABEL}" line is empty`;
     return { ok: false, missing: "outcome", refusal: `The plan can't go on a card yet: ${problem}. Follow the ${OUTCOME_SKILL} skill: straight after the "${OWNER_SUMMARY_LABEL}" paragraph, put its Outcome check block, which starts:\n${OUTCOME_BLOCK_FIRST_LINES.join("\n")}\nFor a change the owner does not see, one line is enough: "${OUTCOME_LABEL} no visible change", and name what gets easier. Then ${again}.` };
   }
-  return { ok: true, summary: r.summary };
+  const designs = planDesignCheck(plan, opts);
+  if (!designs.ok) {
+    return {
+      ok: false,
+      missing: "designs",
+      refusal: `The plan can't go on a card yet: it compares fewer than two designs. Follow the ${OUTCOME_SKILL} skill: compare at least two candidate designs against the Outcome (for example, a table with a Design column and rows A and B, or labelled Design A and Design B). For a watch ticket or a one-line fix, add a line "${SINGLE_DESIGN_LABEL} watch ticket" or "${SINGLE_DESIGN_LABEL} one-line fix" (or use "${OUTCOME_LABEL} no visible change" for an internal refactor). Then ${again}.`,
+    };
+  }
+  return { ok: true, summary: r.summary, outcome, outcomeWarning: outcomeReportWarning(outcome) };
 }
