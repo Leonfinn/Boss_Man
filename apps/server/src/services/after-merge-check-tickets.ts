@@ -97,7 +97,7 @@ export async function retieChecks(db: Db, buildId: string, oldRaw: unknown, opts
     }
     const why = `Cancelled by Boss Man. ${gone} when its criteria were replaced, so there is nothing left for this check to report.`;
     // A check closed between the read above and here (409) is simply not reported as cancelled by this edit.
-    const closed = await moveTicket(db, o.id, "done", { from: ["backlog", "ready", "blocked", "in_progress", "review"], outcome: "cancelled", note: why, overLimit: true, internal: true, now, fields: { checksCriterion: null, stateNote: why, stateNoteAt: now } }).then(
+    const closed = await moveTicket(db, o.id, "done", { from: ["backlog", "ready", "blocked", "watching", "in_progress", "review"], outcome: "cancelled", note: why, overLimit: true, internal: true, now, fields: { checksCriterion: null, stateNote: why, stateNoteAt: now } }).then(
       () => true,
       (e) => {
         if (e instanceof WorkError && (e.status === 409 || e.status === 404)) return false;
@@ -248,29 +248,23 @@ const fitTitle = (s: string) => (s.length > TITLE_MAX ? `${s.slice(0, TITLE_MAX 
  * merged would be over before it began, and the check would start before the build is live. buildWatchSweep closes a
  * live build whose only unreported criteria are tied to checks, which releases the check and wakes its assignee.
  *
- * The link is one way on purpose: the check waits on the build until merged, and the build does NOT wait on the check,
- * unlike create_ticket checksCriterion on a merged ticket. On a build that hasn't started, "build waits on check until
- * done" plus "check waits on build until merged" would hold both forever: openBlockers stops the build starting and
- * holds its merge ("Passed, held"). Nothing needs that link: the report-back reads checksTicketId, the done gate reads
- * closableChecks, and reportCheckTicket wakes the build's assignee.
- *
- * The check is created unassigned and the assignee is written after the waits-on link, so the assignee isn't woken for a
- * ticket that can't start; the waits-on release wakes them when the build merges. BOS-3886: an unmerged build's check
- * waits in Backlog, not Blocked.
+ * BOS-4460: check tickets are now opened only once the build has merged (at merge in finishMerged, or on post-merge
+ * update_ticket), never at build-ticket creation or on pre-merge edits. Until then, the criterion stays on the build
+ * ticket marked checked after merge, avoiding open "Watch for …" tickets piling up for unbuilt work.
  */
-export async function openLongWatchChecks(db: Db, work: Work, buildId: string, opts: { byAgentId: string | null; assigneeAgentId?: string | null; suggested?: string | null; allAfterMerge?: boolean }): Promise<LongWatchCheck[]> {
+export async function openLongWatchChecks(db: Db, work: Work, buildId: string, opts: { byAgentId: string | null; assigneeAgentId?: string | null; suggested?: string | null; allAfterMerge?: boolean; onMerge?: boolean }): Promise<LongWatchCheck[]> {
   const [row] = await db.select({ t: tickets, prefix: companies.ticketPrefix }).from(tickets).innerJoin(companies, eq(companies.id, tickets.companyId)).where(eq(tickets.id, buildId));
   if (!row) return [];
   const { t, prefix } = row;
-  const merged = !!t.mergeCommit;
-  // A merged build is marked no-code when it goes back for its live checks (review-ctx closeAfterMerge), so no-code
-  // only stops a ticket that never merges.
-  if ((t.noCode && !merged) || t.checksTicketId || t.systemState === "done" || t.createdAt < LONG_WATCH_FROM) return [];
+  // BOS-4460: only open check tickets once the build has merged (mergeCommit is set); unmerged builds keep the
+  // criterion on the build ticket until merge. A merged build is marked no-code when it enters Watching, so mergeCommit
+  // alone separates real merged builds from no-code tickets that never merge.
+  if (!t.mergeCommit || t.checksTicketId || t.systemState === "done" || t.createdAt < LONG_WATCH_FROM) return [];
   const criteria = readCriteria(t.acceptanceCriteria);
   // BOS-2927: a follow-up opened from a closing ticket's followUps splits every after-merge criterion it carries, not only watches.
   const all = opts.allAfterMerge ? criteria.flatMap((c, i) => (isAfterMerge(c) ? [i] : [])) : longWatchIndexes(criteria);
   // BOS-3016: a merged build may have reported some already (the merge carry keeps its passes); those need no check.
-  const verdicts = merged ? readVerdicts(criteria, t.stateNote) : [];
+  const verdicts = readVerdicts(criteria, t.stateNote);
   const wanted = all.filter((i) => !verdicts[i]?.verdict);
   if (!wanted.length) return [];
   const have = new Set((await openTies(db, t.id)).map((o) => o.criterion));
@@ -294,27 +288,26 @@ export async function openLongWatchChecks(db: Db, work: Work, buildId: string, o
     }
     const why = longWatchPhrase(text) ? "needs a watch of a day or more" : eventWatchPhrase(text) ? "waits on a future event" : "can only be checked on live work";
     const body = [
-      `**Why:** criterion ${n} of ${ref} ("${t.title}") ${why} ("${phrase}"), so Boss Man opened it as this check ticket when ${merged ? `the criterion was set on ${ref} after its merge` : `${ref} was opened`}. ${ref} can then close once it is live, and this ticket keeps the watch.`,
+      `**Why:** criterion ${n} of ${ref} ("${t.title}") ${why} ("${phrase}"), so Boss Man opened it as this check ticket when ${opts.onMerge ? `${ref} merged` : `the criterion was set on ${ref} after its merge`}. ${ref} can then close once it is live, and this ticket keeps the watch.`,
       "",
       ...(opts.suggested ? [`**Suggested assignee:** ${opts.suggested} (named by the closing agent; the CEO decides).`, ""] : []),
       `**Done when:** ${text}`,
       "",
-      `${merged ? `${ref} has merged, so Boss Man keeps this ticket in Watching` : `This ticket waits on ${ref}'s merge; Boss Man then moves it to Watching by itself`}. The watch starts once ${ref} is live. When the watch is over or the event has happened, close it with a numbered result ("1 pass: <what you saw>" or "1 fail: <why>"): Boss Man writes it on criterion ${n} of ${ref} ([${ref}](#/tickets/${t.id})). With nothing reported, Boss Man closes it at the watch end as not observed, which is not a fail.`,
+      `${ref} has merged, so Boss Man keeps this ticket in Watching. The watch starts once ${ref} is live. When the watch is over or the event has happened, close it with a numbered result ("1 pass: <what you saw>" or "1 fail: <why>"): Boss Man writes it on criterion ${n} of ${ref} ([${ref}](#/tickets/${t.id})). With nothing reported, Boss Man closes it at the watch end as not observed, which is not a fail.`,
     ].join("\n");
     const c = await work.createTicket(t.projectId, { title: fitTitle(`Watch for ${ref} criterion ${n}: ${text}`), body, risk: t.risk ?? "medium", size: 1, state: "backlog", featureId: null, createdByAgentId: opts.byAgentId, noCode: true, acceptanceCriteria: [text] });
     await db.update(tickets).set({ checksTicketId: t.id, checksCriterion: n }).where(eq(tickets.id, c.id));
     // BOS-3016: on a merged build "until merged" is already over, so the check would start before go-live; wait for its close.
-    await work.addDependency(c.id, { ticketId: t.id, until: merged ? "done" : "merged", untilReason: merged ? "A merged build's check starts only when the build closes." : undefined }, opts.byAgentId);
-    // DR-080: a merged build makes this a watch. BOS-3886: a build not merged yet leaves it in Backlog with its waits-on link
-    // (waiting work belongs in Backlog, not Blocked); the release sweep moves it on when the build merges.
-    if (merged) await systemMoveTicket(db, { ticketId: c.id, from: ["backlog"], to: "watching", reason: `Boss Man: ${ref} has merged, so this check is watching`, now: new Date() });
+    await work.addDependency(c.id, { ticketId: t.id, until: "done", untilReason: "A merged build's check starts only when the build closes." }, opts.byAgentId);
+    // DR-080: a merged build makes this a watch.
+    await systemMoveTicket(db, { ticketId: c.id, from: ["backlog"], to: "watching", reason: `Boss Man: ${ref} has merged, so this check is watching`, now: new Date() });
     // BOS-2934: never opened with no assignee: the one named, else the build's own (BOS-2886 and BOS-2888 had nobody).
     const assignee = opts.assigneeAgentId ?? t.assigneeAgentId;
     if (assignee) await db.update(tickets).set({ assigneeAgentId: assignee }).where(eq(tickets.id, c.id));
     const [numbered] = await db.select({ number: tickets.number }).from(tickets).where(eq(tickets.id, c.id));
     const checkRef = ticketRef(prefix, numbered?.number) ?? `"${c.title}"`;
     await record(db, { companyId: t.companyId, ticketId: t.id, agentId: opts.byAgentId, kind: "after_merge_check", summary: `Criterion ${n}'s watch ("${phrase}") is on its own check ticket ${checkRef}, so this ticket can close once it is live.`, detail: { checkTicketId: c.id, criterion: n } });
-    made.push({ id: c.id, ref: checkRef, criterion: n, phrase, ...(merged ? { afterMerge: true } : {}) });
+    made.push({ id: c.id, ref: checkRef, criterion: n, phrase, afterMerge: true });
   }
   return made;
 }

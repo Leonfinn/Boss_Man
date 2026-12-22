@@ -7,7 +7,7 @@ import { AGY_SIGNIN_NEEDED, failureSignature, findingFingerprint, movableFailure
 import type { Db } from "../db/client.js";
 import { decisions, failureSignatures, fundingSources, runs, ticketReviews, tickets } from "../db/schema.js";
 import { servedAccounts } from "./served-account.js";
-import { usedUpView } from "./account-used-up.js";
+import { DEFAULT_LOGIN_ID, defaultLogin, usedUpView } from "./account-used-up.js";
 import { addTicketDependency } from "./ticket-links.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { MOVE_AFTER_MERGE } from "./decisions.js";
@@ -142,8 +142,9 @@ export function loopGuards(
       const outage = named && source ? { fundingSourceId: source.id, name: source.name, ...(named.window ? { window: named.window } : {}), ...(named.auth ? { auth: true } : {}) } : null;
       // BOS-3701: a usage limit on an account that is used up already has its one card for the period (account-used-up.ts),
       // and its runs are held until the reset: a second card per account would only repeat it.
-      if (outage && !named?.auth && source && source.id !== "company") {
-        const [held] = await db.select({ usedUpUntil: fundingSources.usedUpUntil, usedUpSince: fundingSources.usedUpSince, usedUpResetKnown: fundingSources.usedUpResetKnown }).from(fundingSources).where(eq(fundingSources.id, source.id));
+      // A run with no account used the company's default login, which has its own hold and card (BOS-3730).
+      if (outage && !named?.auth && source) {
+        const [held] = source.id === DEFAULT_LOGIN_ID ? [await defaultLogin(db, input.companyId)] : await db.select({ usedUpUntil: fundingSources.usedUpUntil, usedUpSince: fundingSources.usedUpSince, usedUpResetKnown: fundingSources.usedUpResetKnown }).from(fundingSources).where(eq(fundingSources.id, source.id));
         if (held?.usedUpSince && usedUpView(held, now()).state !== "free") return { count: n, circular: false };
       }
       const plain = `${input.what} has hit the same failure ${n} times in ${Math.round(limits.circularWindowMs / 3_600_000)} hours${t ? ` on "${t.title}"` : ""}. It has been told to try a different approach. Last output: ${input.text.slice(-300)}`;
