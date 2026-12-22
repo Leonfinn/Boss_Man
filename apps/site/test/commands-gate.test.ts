@@ -197,13 +197,14 @@ describe("the publish gate over the real site, README and install docs", () => {
   });
 
   it("builds the base from the exact archive check-quick.sh exports, so a missing CHANGELOG.md cannot fail it silently (BOS-4138, Dougal round 2)", async () => {
-    // check-quick.sh archives "apps/site docs README.md CHANGELOG.md" at the merge base and builds it. The build reads
+    // check-quick.sh archives "apps/site docs README.md CHANGELOG.md packages/shared/src" at the merge base and builds it
+    // (BOS-4438: the build imports the shared sentences from packages/shared/src/permission-words.mjs). The build reads
     // CHANGELOG.md from the repo root unconditionally, so without it the base build fails every time and the branch check
     // compares against nothing. This proves the exact archive set builds a branch check cleanly, and that leaving CHANGELOG.md
     // out really does break it (so the archive list is not dead weight and a silent base-build failure is caught).
     const unpack = (dir: string, withChangelog: boolean) => {
       mkdirSync(dir, { recursive: true });
-      const paths = ["apps/site", "docs", "README.md", ...(withChangelog ? ["CHANGELOG.md"] : [])];
+      const paths = ["apps/site", "docs", "README.md", "packages/shared/src", ...(withChangelog ? ["CHANGELOG.md"] : [])];
       const tarFile = path.join(dir, ".archive.tar");
       // Stream the archive to a file (it can exceed execFileSync's buffer), then unpack it.
       execFileSync("sh", ["-c", `git archive HEAD "$@" > "$0"`, tarFile, ...paths], { cwd: root, stdio: ["ignore", "ignore", "ignore"] });

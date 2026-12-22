@@ -443,7 +443,9 @@ fi
         trap "rm -rf '$gatedir'; exit 130" INT
         # shellcheck disable=SC2064
         trap "rm -rf '$gatedir'; exit 143" TERM HUP
-        if ! git archive "$gate_base" apps/site docs README.md CHANGELOG.md 2>/dev/null | tar -x -C "$gatedir" 2>/dev/null; then
+        # BOS-4438: the site build reads the shared sentences (packages/shared/src/permission-words.mjs). The folder, not the
+        # file, is archived: git archive fails on a path the base lacks, and a base from before that file must still build.
+        if ! git archive "$gate_base" apps/site docs README.md CHANGELOG.md packages/shared/src 2>/dev/null | tar -x -C "$gatedir" 2>/dev/null; then
           rm -rf "$gatedir"; gatedir=""; trap - EXIT INT TERM HUP
         fi
       fi
