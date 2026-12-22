@@ -77,7 +77,7 @@ describe("a queued merge check starts before any queued pre-review check (BOS-39
     expect(await s.state(busy[1]!)).toBe("running");
   });
 
-  it("puts a merge ahead of an urgent or older pre-review check, but keeps a moved-to-front check first", async () => {
+  it("puts a merge ahead of an older ordinary pre-review check, while a moved-to-front or urgent pre-review check goes first (BOS-4518)", async () => {
     const s = await setup(3);
     const old = await s.ticket();
     await s.job(old, { kind: "pre_review", minutesAgo: 30 });
@@ -88,7 +88,7 @@ describe("a queued merge check starts before any queued pre-review check (BOS-39
     await s.db.update(checkJobs).set({ frontAt: new Date() }).where(eq(checkJobs.id, frontJob));
     const m = await s.ticket();
     await s.job(m, { kind: "merge", minutesAgo: 5 });
-    expect(await s.waiting()).toEqual([front, m, urgent, old]);
+    expect(await s.waiting()).toEqual([front, urgent, m, old]);
   });
 
   it("changes nothing when no merge check is queued: pre-review checks keep their order", async () => {
@@ -247,6 +247,43 @@ describe("a queued merge check starts before any queued pre-review check (BOS-39
     });
   }
 
+  // BOS-4518: adding urgent pre-review checks to the starved lift bucket must keep every existing merge-starvation protection ahead of them.
+  // BOS-3955: ordering rule checked at 1, 3 and 5 slots.
+  for (const slots of [1, 3, 5]) {
+    it(`keeps fixesMain, main/gate reruns, landing turn, Move to front and late merges ahead of an urgent pre-review check (BOS-4518, ${slots} slots)`, async () => {
+      const s = await setup(slots);
+      // On 1 slot the late merge takes its turn after a pre-review check ran; seed one that has just started.
+      const seen = await s.ticket();
+      const seenId = await s.job(seen, { kind: "pre_review", minutesAgo: 120 });
+      await s.db.update(checkJobs).set({ state: "passed", startedAt: new Date(Date.now() - 5 * 60_000), endedAt: new Date(Date.now() - 60_000) }).where(eq(checkJobs.id, seenId));
+      const urgent = await s.ticket({ urgent: true });
+      await s.job(urgent, { kind: "pre_review", minutesAgo: 1 });
+      const starved = await s.ticket();
+      await s.job(starved, { kind: "pre_review", minutesAgo: 90 });
+      const moved = await s.ticket();
+      await s.job(moved, { kind: "merge", minutesAgo: 5 });
+      await s.q.moveToFront(s.co.id, moved, "CEO", "urgent");
+      const gateRerun = await s.ticket();
+      await s.job(gateRerun, { kind: "merge", minutesAgo: 1, command: `${GATE_RERUN_MARK}\npnpm test` });
+      const turnHolder = await s.ticket();
+      await s.job(turnHolder, { kind: "merge", minutesAgo: 1 });
+      const mainRerun = await s.ticket();
+      await s.job(mainRerun, { kind: "pre_review", minutesAgo: 1, command: `${MAIN_RERUN_MARK}\npnpm test` });
+      const fix = await s.ticket();
+      await s.job(fix, { kind: "merge", minutesAgo: 1, fixesMain: true });
+      const lateMerge = await s.ticket();
+      await s.job(lateMerge, { kind: "merge", minutesAgo: 35 });
+
+      try {
+        landingTurns.rebuilt(s.projectId, turnHolder, 25 * 60_000);
+        landingTurns.rebuilt(s.projectId, turnHolder, 25 * 60_000);
+        expect(await s.waiting()).toEqual([fix, mainRerun, turnHolder, gateRerun, moved, lateMerge, urgent, starved]);
+      } finally {
+        landingTurns.done(s.projectId, turnHolder);
+      }
+    });
+  }
+
   // BOS-4083 / BOS-3955: server restart partway through 1-slot alternation preserves turn order from the database
   // (no in-memory alternation counter is lost) and keeps explicit Move to front ahead of starved pre-review checks.
   it("survives a server restart (fresh checkQueue instance) partway through 1-slot alternation (BOS-4083 / BOS-3955)", async () => {
@@ -313,7 +350,7 @@ describe("a queued merge check starts before any queued pre-review check (BOS-39
         expect(await s.waiting()).toEqual([starved, merge, young]);
       });
 
-      it(`BOS-3932 (${slots} slots): a queued merge starts ahead of older and urgent non-starved pre-review checks`, async () => {
+      it(`BOS-3932 / BOS-4518 (${slots} slots): a queued merge starts ahead of older non-urgent pre-review checks, while an urgent pre-review check goes first`, async () => {
         const s = await setup(slots);
         const oldQuick = await s.ticket();
         await s.job(oldQuick, { kind: "pre_review", minutesAgo: 45 });
@@ -321,7 +358,7 @@ describe("a queued merge check starts before any queued pre-review check (BOS-39
         await s.job(urgentQuick, { kind: "pre_review", minutesAgo: 30 });
         const merge = await s.ticket();
         await s.job(merge, { kind: "merge", minutesAgo: 5 });
-        expect(await s.waiting()).toEqual([merge, urgentQuick, oldQuick]);
+        expect(await s.waiting()).toEqual([urgentQuick, merge, oldQuick]);
       });
 
       it(`BOS-3940 (${slots} slots): >= 30 min merge lifts ahead of >= 60 min starved pre-review checks on multi-slot machines (and alternates on 1 slot)`, async () => {
@@ -499,4 +536,51 @@ describe("a queued merge check starts before any queued pre-review check (BOS-39
     expect(await s.waiting()).toEqual([starved, youngMerge]);
     expect((await s.q.claimNext(null, new Date(), s.co.id)).map((j) => j.ticketId)).toEqual([starved]);
   });
+
+  // BOS-4518 / BOS-3955: on 1 slot an urgent pre-review check must not break a late merge's alternating turn, even when it is
+  // the only pre-review check waiting (it is not starved yet). After the merge runs, the pre-review turn returns to it.
+  it("on a 1-slot machine an urgent pre-review check does not break a late merge's turn (BOS-4518 / BOS-4083)", async () => {
+    const s = await setup(1);
+    const baseMs = Date.now();
+    const at = (deltaMin: number) => new Date(baseMs + deltaMin * 60_000);
+    const doneQuick = await s.ticket();
+    const doneQuickId = await s.job(doneQuick, { kind: "pre_review", minutesAgo: 100 });
+    await s.db.update(checkJobs).set({ state: "passed", startedAt: at(-10), endedAt: at(-2) }).where(eq(checkJobs.id, doneQuickId));
+    const lateMerge = await s.ticket();
+    await s.job(lateMerge, { kind: "merge", minutesAgo: 35 });
+    const urgent = await s.ticket({ urgent: true });
+    await s.job(urgent, { kind: "pre_review", minutesAgo: 1 });
+
+    // A pre-review check has just finished: it is the late merge's turn, so the urgent check waits.
+    expect(await s.waiting()).toEqual([lateMerge, urgent]);
+    const [claim1] = await s.q.claimNext(null, at(1), s.co.id);
+    expect(claim1!.ticketId).toBe(lateMerge);
+    await s.q.complete(claim1!.id, { runnerId: null, commit: claim1!.commit, exitCode: 0, logTail: "ok" }, at(9));
+    // After the merge ran, the pre-review turn comes back and the urgent check starts before its own starvation threshold.
+    const [claim2] = await s.q.claimNext(null, at(10), s.co.id);
+    expect(claim2!.ticketId).toBe(urgent);
+  });
+
+  // BOS-4518 / BOS-3955: a fresh checkQueue instance (server restart) partway through with an urgent pre-review check and a
+  // young merge both queued gives the same order, at 1, 3 and 5 slots: urgent then the starved check, the young merge, and the
+  // ordinary check.
+  for (const slots of [1, 3, 5]) {
+    it(`keeps the urgent pre-review check ahead of a young merge across a server restart (BOS-4518 / BOS-3955, ${slots} slots)`, async () => {
+      const s = await setup(slots);
+      const urgent = await s.ticket({ urgent: true });
+      await s.job(urgent, { kind: "pre_review", minutesAgo: 1 });
+      const merge = await s.ticket();
+      await s.job(merge, { kind: "merge", minutesAgo: 5 });
+      const ordinary = await s.ticket();
+      await s.job(ordinary, { kind: "pre_review", minutesAgo: 3 });
+      const starved = await s.ticket();
+      await s.job(starved, { kind: "pre_review", minutesAgo: 90 });
+      const before = [urgent, starved, merge, ordinary];
+      expect(await s.waiting()).toEqual(before);
+      resetTrains();
+      const fresh = checkQueue(s.db);
+      const after = (await fresh.list(s.co.id)).rows.filter((r) => r.state === "waiting" && r.position !== null).map((r) => r.ticketId);
+      expect(after).toEqual(before);
+    });
+  }
 });
