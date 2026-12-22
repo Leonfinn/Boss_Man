@@ -241,15 +241,16 @@ for p in install-on-linux install-on-proxmox; do
   grep -q '{{> install/one-command}}' "$repo_root/apps/site/src/guides/$p.md" || fail "$p.md does not lead with the one command"
   [ "$(grep -n 'install/one-command' "$repo_root/apps/site/src/guides/$p.md" | cut -d: -f1)" -lt "$(grep -n '^## Do it by hand' "$repo_root/apps/site/src/guides/$p.md" | cut -d: -f1)" ] || fail "$p.md shows the manual steps before the one command"
 done
-# BOS-3691: the one command has never run on a real TrueNAS machine, so the TrueNAS guide leads with the by-hand steps, says why, and shows
-# the command after them as a preview with the folder on a pool (the script has no default folder there). When a real run shows it
-# working, swap the order and change this check (BOS-3735).
+# BOS-3691, BOS-3735: the one command has never run on a real TrueNAS machine, so the TrueNAS site guide leads with installing as an app on
+# the Apps screen (Install via YAML), says why, and does not offer the unproven one command at all. docs/35 keeps the command only as a
+# labelled preview, with the folder on a pool (the script has no default folder there). When a real run shows the command working,
+# change these checks.
 tn="$repo_root/apps/site/src/guides/install-on-truenas.md"
-# shellcheck disable=SC2016 # the text searched for holds a literal $PWD
-grep -qF '/install-images.sh" | bash -s -- --dir "$PWD/boss-man"' "$tn" || fail "the TrueNAS guide does not show the one command with --dir on a pool"
-[ "$(grep -n 'install-images.sh" | bash' "$tn" | head -n 1 | cut -d: -f1)" -gt "$(grep -n '^### 8. Start Boss Man' "$tn" | cut -d: -f1)" ] || fail "the TrueNAS guide shows the unproven one command before the by-hand steps"
-grep -q '^## Preview: the one command' "$tn" || fail "the TrueNAS guide does not label the one command as a preview"
-grep -q 'Why this page leads with the steps' "$tn" || fail "the TrueNAS guide does not say why it leads with the steps"
+grep -qF 'Install via YAML' "$tn" || fail "the TrueNAS guide does not lead with the Apps screen (Install via YAML)"
+grep -q 'Why an app on the Apps screen' "$tn" || fail "the TrueNAS guide does not say why it uses the Apps screen"
+grep -q 'Not yet confirmed on a real TrueNAS' "$tn" || fail "the TrueNAS guide does not say it is not yet confirmed on a real machine"
+if grep -q 'install-images.sh" | bash' "$tn"; then fail "the TrueNAS guide shows the unproven one command"; fi
+grep -q '^#### Preview: the one command' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not label the TrueNAS one command as a preview"
 # shellcheck disable=SC2016 # the text searched for holds a literal $PWD
 grep -qF '/install-images.sh" | bash -s -- --dir "$PWD/boss-man"' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not show the TrueNAS --dir command"
 # BOS-4137: a placeholder in a command line pastes as a shell redirect ("syntax error near unexpected token newline"), so no guide or doc
