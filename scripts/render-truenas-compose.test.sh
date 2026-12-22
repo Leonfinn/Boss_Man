@@ -58,6 +58,12 @@ scripts/render-image-env.sh "$t/all.json" > "$t/images.env"
 docker compose --env-file "$t/images.env" -f docker-compose.images.yml config --format json 2> "$t/err" | jq -e '.services | has("setup")' > /dev/null 2>&1 \
   && bad "the base file starts the key step without its profile" || ok "the base file keeps the key step behind its profile"
 
+# The release workflow gives the database image by digest too (BOSSMAN_DB_IMAGE), so every image in the file is by digest.
+dbd="$(dg 9)"
+BOSSMAN_DB_IMAGE="pgvector/pgvector:0.8.7-pg17-bookworm@$dbd" "$S" "$t/all.json" > "$t/pinned.yml" 2> "$t/err" || bad "render with a pinned database image: $(cat "$t/err")"
+unpinned="$(docker compose -f "$t/pinned.yml" config --format json 2>&1 | jq -r '.services | to_entries[] | select(.value.image | test("@sha256:[0-9a-f]{64}$") | not) | .key')"
+[ -z "$unpinned" ] && ok "with BOSSMAN_DB_IMAGE pinned, every image in the file is given by digest" || bad "not by digest: $unpinned"
+
 # Another listed registry is used for every image.
 "$S" "$t/all.json" docker.io/me > "$t/hub.yml" 2> "$t/err" && grep -q 'image: docker.io/me/boss-man-updater@' "$t/hub.yml" && ok "a chosen registry is used" || bad "registry choice: $(cat "$t/err")"
 if "$S" "$t/all.json" evil.io/x > /dev/null 2>&1; then bad "refused an unlisted registry"; else ok "refuses an unlisted registry"; fi

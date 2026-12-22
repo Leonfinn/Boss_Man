@@ -11,7 +11,7 @@ Not yet confirmed on a real TrueNAS machine. The screen names below come from Tr
 
 **Why an app on the Apps screen.** TrueNAS's own guidelines put an app you bring yourself on the Apps screen (**Install via YAML**, which takes a Docker Compose file), not in a shell. TrueNAS then lists the app, shows its logs and starts it with the machine. Each Boss Man release carries one file made for this screen, `docker-compose.truenas.yml`, with every setting already filled in and the step that makes Boss Man's two keys built in. So the whole install is one copy and one paste.
 
-**Which releases have the file.** Only a release made after 22 December 2026 lists `docker-compose.truenas.yml` under its Assets. If the newest release on the [releases page](@repo/releases) does not, the page you are reading is ahead of the release: wait for the next one, or follow "Older release or no file" in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md#truenas-scale).
+**Which releases have the file.** Only a release made after 22 December 2026 lists `docker-compose.truenas.yml` under its Assets. If the newest release on the [releases page](@repo/releases) does not, the page you are reading is ahead of the release: wait for the next one.
 
 ## Install from ready-made images
 
@@ -51,23 +51,25 @@ In your browser, open the same address you use for the TrueNAS web page, with `:
 
 {{> install/owner-account}}
 
-### 5. Copy the keys off this machine
+That is the whole install: you used no shell.
 
-Boss Man works without this step, but do it before you rely on Boss Man. Without the master key, Boss Man cannot read your stored secrets again, and a copy that stays on this machine is lost with it. The Apps screen has no button for copying Docker's storage areas (not yet confirmed), so this is the one step that uses a shell: open **System → Shell** in the TrueNAS web page. This makes one file, `boss-man-keys.tgz`, readable only by you. Move it to another machine or disk and treat it like a password:
+## After the install: copy the keys off this machine
+
+This is not part of the install, and it is the one part that needs a shell, because the Apps screen has no button for copying Docker's storage areas (not yet confirmed). Boss Man works without it, but do it before you rely on Boss Man: without the master key, Boss Man cannot read your stored secrets again, and a copy that stays on this machine is lost with it. Open **System → Shell** in the TrueNAS web page. This makes one file, `boss-man-keys.tgz`, readable only by you. Move it to another machine or disk and treat it like a password:
 
 ```sh Run in the TrueNAS shell
 (umask 077 && docker run --rm -v ix-boss-man_config:/from/config:ro -v ix-boss-man_db-secret:/from/db-secret:ro pgvector/pgvector:0.8.7-pg17-bookworm tar czf - -C /from . > boss-man-keys.tgz)
 ```
 
-### Updates, and the app's buttons
+## Updates, and the app's buttons
 
 Update Boss Man from its own screen, **Settings → Server and runner → Updates → Install**, as on any other machine: see [How updates work](/guides/how-updates-work#on-an-image-install). That does not use the Apps screen.
 
 **Do not press Stop, Start, Redeploy, Edit or Delete on Boss Man's app card.** After its first update, Boss Man's updater is a container that Compose does not own, so TrueNAS's Start would try to make it again and Docker would refuse, and Stop would stop the database but leave the server running. This comes from reading TrueNAS's code and Boss Man's, not from a run on a real machine, and it is a known gap that the Boss Man team has on its list to fix. To remove Boss Man completely, follow "Start again from nothing" in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md#start-again-from-nothing) with `ix-boss-man` as the project name, then delete the app card.
 
-Boss Man's data lives in Docker's own storage on your apps pool. Copy the keys (step 5) and the daily database backups off the machine: see "Daily database backup, copy-off and restore" in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md). It is not yet confirmed how TrueNAS's own app backups treat that storage.
+Boss Man's data lives in Docker's own storage on your apps pool. Copy the keys (see above) and the daily database backups off the machine: see "Daily database backup, copy-off and restore" in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md). It is not yet confirmed how TrueNAS's own app backups treat that storage.
 
-### If something goes wrong
+## If something goes wrong
 
 - **TrueNAS says the file is invalid, or a required variable is missing.** You pasted the release's `docker-compose.images.yml`, or only part of the file. Copy all of `docker-compose.truenas.yml` again, from its first line to its last.
 - **The release has no `docker-compose.truenas.yml`.** See "Which releases have the file" at the top of this page.

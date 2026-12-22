@@ -527,7 +527,12 @@ jobs:
           # generator that fails fails the release here, loudly, rather than shipping a file TrueNAS would refuse.
           if git cat-file -e "$RELEASE_SHA:scripts/render-truenas-compose.sh" 2> /dev/null && git cat-file -e "$RELEASE_SHA:deploy/truenas-apps.yml" 2> /dev/null; then
             git checkout "$RELEASE_SHA" -- scripts/render-truenas-compose.sh deploy/truenas-apps.yml
-            scripts/render-truenas-compose.sh release.json > docker-compose.truenas.yml
+            # The one image that is not ours (the database, a version tag in docker-compose.images.yml) is given by digest here too,
+            # so the whole file is by digest: the multi-architecture index digest, which pulls on x86 and arm64 alike.
+            db_tag="$(sed -n 's/.*BOSSMAN_DB_IMAGE:-\([^}]*\)}.*/\1/p' docker-compose.images.yml | head -n 1)"
+            [ -n "$db_tag" ] || { echo "::error title=No database image::Could not read the database image from docker-compose.images.yml."; exit 1; }
+            db_digest="$(scripts/publish-images.sh digest "$db_tag")"
+            BOSSMAN_DB_IMAGE="$db_tag@$db_digest" scripts/render-truenas-compose.sh release.json > docker-compose.truenas.yml
             sign_files+=(docker-compose.truenas.yml)
           else
             echo "::notice title=No TrueNAS file::Commit $RELEASE_SHA has no scripts/render-truenas-compose.sh, so this release has no docker-compose.truenas.yml."

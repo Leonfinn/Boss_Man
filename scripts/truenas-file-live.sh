@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# The real install of a release's docker-compose.truenas.yml on a Docker host (BOS-4545), the way TrueNAS runs a pasted file:
+#   scripts/truenas-file-live.sh <docker-compose.truenas.yml>
+# Called by .github/workflows/install-test.yml on an x86 and an arm64 runner, after install-images.test.sh has removed its own
+# install (this one takes the same port 3100 and the project name ix-boss-man). Not a *.test.sh file: it needs a Docker daemon
+# and the published images, so the merge check must not run it.
+# What it proves, each with a line:
+#   1 the file passes `docker compose config -q` alone, in an empty folder, with an empty environment (TrueNAS's own check);
+#   2 `docker compose -p ix-boss-man -f <file> up -d`, with no setup step, no settings file and no shell edits, ends with
+#     /api/health answering and the owner-account page served;
+#   3 `up -d --force-recreate`, and TrueNAS's Redeploy (`down --remove-orphans`, then `up -d --force-recreate --remove-orphans`),
+#     leave the master key and the database password byte for byte as they were (sha256 before and after) and the data intact
+#     (a made-up row put in the database before comes back).
+# At the end it removes what it made, as docs/35 "Start again from nothing" says, and fails if a container or volume remains.
+# Exit 0 = all passed; 1 = a step failed (the line says which, with the logs of what did not start).
+# SC2015: ok and bad only print and set a flag. SC2317: cleanup runs from the EXIT trap.
+# shellcheck disable=SC2015,SC2317
+set -uo pipefail
+src="${1:-}"
+[ -n "$src" ] && [ -s "$src" ] || { echo "usage: truenas-file-live.sh <docker-compose.truenas.yml>"; exit 1; }
+for tool in docker jq curl; do command -v "$tool" >/dev/null 2>&1 || { echo "truenas-file-live: $tool is not installed"; exit 1; }; done
+docker compose version >/dev/null 2>&1 || { echo "truenas-file-live: the Docker Compose plugin is not installed"; exit 1; }
+unset COMPOSE_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES
+
+P=ix-boss-man
+fail=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; fail=1; }
+T="$(mktemp -d)"
+cp "$src" "$T/app.yml"
+cd "$T" || exit 1 # an empty folder: no settings file, no other compose file next to it
+dc() { docker compose -p "$P" -f "$T/app.yml" "$@"; }
+
+cleanup() {
+  cd "$T" || true
+  {
+    docker ps -aq --filter "label=com.bossman.install=$P" | xargs -r docker rm -f
+    dc down -v --remove-orphans
+    docker volume ls -q --filter "label=com.bossman.install=$P" | xargs -r docker volume rm
+    docker volume ls -q --filter name=boss-man-claude-pack | xargs -r docker volume rm
+    docker volume ls -q --filter "name=^${P}_" | xargs -r docker volume rm
+  } > "$T/removal.log" 2>&1
+  left="$(docker ps -aq --filter "label=com.bossman.install=$P"; docker volume ls -q --filter "name=^${P}_")"
+  if [ -n "$left" ]; then bad "the removal left something behind: $(echo "$left" | tr '\n' ' ') (removal log: $(tail -n 5 "$T/removal.log" | tr '\n' ';'))"; fi
+  rm -rf "$T"
+  [ "$fail" = 0 ] || echo "truenas-file-live: FAILED"
+  exit "$fail"
+}
+trap cleanup EXIT
+
+diag() { echo "--- containers: $(docker ps -a --format '{{.Names}} {{.Status}}' | tr '\n' ';')"; for c in "$P-updater" "$P-launcher" "$P-server-blue" "$P-setup-1" "$P-db-1"; do echo "--- $c"; docker logs --tail 15 "$c" 2>&1 | cut -c1-260; done; }
+wait_health() { # wait_health <what>: /api/health with a deadline (a cold start pulls images and the updater makes the server)
+  local deadline=$((SECONDS + ${INSTALL_WAIT_SECONDS:-420}))
+  until curl -fs -o /dev/null http://127.0.0.1:3100/api/health; do
+    if [ "$SECONDS" -ge "$deadline" ]; then diag; bad "$1: /api/health did not answer in time"; exit 1; fi
+    sleep 3
+  done
+}
+keys_sum() { # sha256 of both keys, read from their volumes with the database image (already on this machine)
+  docker run --rm --entrypoint sh -v "${P}_config:/c:ro" -v "${P}_db-secret:/d:ro" "$(jq -r '.services.db.image' <<< "$cfg")" -c 'sha256sum /c/master.key /d/db_password'
+}
+
+# 1. TrueNAS's own check, in an empty folder with an empty environment.
+env -i PATH="$PATH" HOME="$T" docker compose -f "$T/app.yml" config -q 2> "$T/config.err" && ok "docker compose config -q passes alone in an empty folder" || { bad "config -q: $(cat "$T/config.err")"; exit 1; }
+cfg="$(env -i PATH="$PATH" HOME="$T" docker compose -f "$T/app.yml" config --format json)"
+[ "$(jq -r .name <<< "$cfg")" = "$P" ] && ok "the file names the project $P" || bad "project name is $(jq -r .name <<< "$cfg")"
+if grep -qP '(?<!\$)\$\{' "$T/app.yml"; then bad "a \${...} is left in the file"; else ok "no \${...} left in the file"; fi
+unpinned="$(jq -r '.services | to_entries[] | select(.value.image | test("@sha256:[0-9a-f]{64}$") | not) | .key' <<< "$cfg")"
+[ -z "$unpinned" ] && ok "every Boss Man image is given by digest" || bad "not given by digest: $unpinned"
+
+# 2. Start it the way TrueNAS does, with nothing else done first.
+if ! dc up -d > "$T/up.log" 2>&1; then cat "$T/up.log"; diag; bad "up -d failed"; exit 1; fi
+ok "up -d started the app with no setup step before it"
+[ "$(docker inspect -f '{{.State.ExitCode}} {{.State.Status}}' "$P-setup-1" 2>/dev/null)" = "0 exited" ] && ok "the key step ran first and ended with exit code 0" || { diag; bad "the key step did not end exited with code 0"; }
+wait_health "first start"
+ok "the server answers /api/health"
+page="$(curl -fsS http://127.0.0.1:3100/ 2>&1)" && grep -qi '<html' <<< "$page" && ok "the web page is served (the owner-account page, as nobody has signed up yet)" || bad "the web page is not served: ${page:0:200}"
+keys_before="$(keys_sum 2> "$T/keys.err")" && [ -n "$keys_before" ] && ok "both keys exist: $(awk '{print substr($1,1,12)"…"}' <<< "$keys_before" | tr '\n' ' ')" || { bad "could not read the keys: $(cat "$T/keys.err")"; exit 1; }
+dc exec -T db psql -U bossman -d bossman -v ON_ERROR_STOP=1 -q -c "CREATE TABLE truenas_file_marker (x int); INSERT INTO truenas_file_marker VALUES (42)" > "$T/marker.log" 2>&1 && ok "a made-up row is in the database" || { bad "could not write the made-up row: $(cat "$T/marker.log")"; exit 1; }
+
+# 3. A second `up -d --force-recreate`, then TrueNAS's Redeploy. The keys and the row must survive both.
+check_same() { # check_same <what>
+  local now rows
+  now="$(keys_sum 2> "$T/keys.err")"
+  [ "$now" = "$keys_before" ] && ok "$1: the master key and the database password are unchanged (sha256 the same)" || bad "$1: the keys changed. before: $(echo "$keys_before" | tr '\n' ' ') after: $(echo "$now" | tr '\n' ' ')"
+  rows="$(dc exec -T db psql -U bossman -d bossman -At -c "SELECT x FROM truenas_file_marker" 2>&1)"
+  [ "$rows" = 42 ] && ok "$1: the data is intact (the made-up row is back)" || bad "$1: the made-up row is not back: $rows"
+}
+if dc up -d --force-recreate > "$T/up2.log" 2>&1; then ok "up -d --force-recreate worked"; else cat "$T/up2.log"; diag; bad "up -d --force-recreate failed"; exit 1; fi
+wait_health "after up -d --force-recreate"
+ok "the server answers /api/health after up -d --force-recreate"
+check_same "after up -d --force-recreate"
+if dc down --remove-orphans > "$T/down.log" 2>&1 && dc up -d --force-recreate --remove-orphans > "$T/up3.log" 2>&1; then ok "Redeploy (down, then up --force-recreate --remove-orphans) worked"; else cat "$T/down.log" "$T/up3.log"; diag; bad "Redeploy failed"; exit 1; fi
+wait_health "after Redeploy"
+ok "the server answers /api/health after Redeploy"
+check_same "after Redeploy"
+[ "$fail" = 0 ] && echo "truenas-file-live: everything passed"
+exit "$fail"
