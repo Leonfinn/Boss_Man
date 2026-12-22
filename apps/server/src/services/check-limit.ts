@@ -401,7 +401,7 @@ export function checkLimitReconciler(deps: Deps) {
       if (await deps.holdActive()) return "waiting";
       if (now() - lastStart < cooldown) return "waiting";
       lastStart = now();
-      await deps.startDrain(offWhy(lc));
+      await deps.startDrain(`Boss Man's once-a-minute runner sizing check found that ${offWhy(lc)}`);
       return "draining";
     },
   };

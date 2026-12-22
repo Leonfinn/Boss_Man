@@ -177,7 +177,7 @@ describe("checkLimitReconciler", () => {
     expect(await rec.step()).toBe("draining");
     expect(calls).toEqual(["set 3", "drain"]);
     // BOS-4360: the drain says which runner is off its plan and what differs, for the update's record.
-    expect(whys).toEqual(["the runner launcher's plan differs from what this runner was made with (a: check slots 1 → 3; memory 16 GB → 22 GB)."]);
+    expect(whys).toEqual(["Boss Man's once-a-minute runner sizing check found that the runner launcher's plan differs from what this runner was made with (a: check slots 1 → 3; memory 16 GB → 22 GB)."]);
   });
 
   it("BOS-4360: offWhy names only the runners off their plan, each with what differs (its own planned share when given)", () => {

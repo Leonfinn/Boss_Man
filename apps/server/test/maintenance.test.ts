@@ -7,6 +7,7 @@ import { and, eq, isNull } from "drizzle-orm";
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
+import { checkLimitReconciler } from "../src/services/check-limit.js";
 import { updateHoldHistory } from "../src/services/update-hold-history.js";
 import { checkJobs,checkWorkers, companies, decisions, notifications, projects, runners, runs, settings, tickets, updateHolds, wakes } from "../src/db/schema.js";
 import { BUILD_HOLD_MAX_MINUTES, DRAIN_GO_AHEAD_MINUTES, drainForecast, drainGoAheadAt, getHold, HOLD_CAP_MINUTES, HOLD_REASON, holdBlocksStarts, holdCapAt, holdEndsAt, MAINTENANCE_KEY, SWAP_WHEN_DONE_CAP_MINUTES, WRAP_UP, WRAPUP_HOLD_REASON,WRAP_UP_ASKED, WRAP_UP_DURING_UPDATE, WRAP_UP_SETTINGS } from "../src/services/maintenance.js";
@@ -276,16 +277,24 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
       .insert(checkJobs)
       .values({ companyId: a.id, projectId: proj!.id, ticketId: t!.id, kind: "merge", scope: "full", commit: "c1", tree: "t1", state: "running", startedAt: c.now(), lastOutputAt: c.now() })
       .returning();
-    await c.maintenance.start({ kind: "settings", why: "a test said so" });
+    // The real sizing check starts it, wired as main.ts wires it: this runner was made with 1 check slot and the plan is 2.
+    const GB = 1024 ** 3;
+    const sizing = checkLimitReconciler({
+      slots: async () => 2,
+      launch: { enabled: true, setChecks: async () => {}, checks: async () => ({ requested: 2, slots: 2, memoryBytes: 8 * GB, reason: null, runners: [{ slug: "app-co", slots: 1, memoryBytes: 8 * GB }] }) },
+      holdActive: async () => !!(await getHold(c.db)),
+      startDrain: (why) => c.maintenance.start({ kind: "settings", why }),
+    });
+    expect(await sizing.step()).toBe("draining");
     await c.maintenance.step();
     const recreated = () => c.fake.calls.filter((x) => x.endsWith("/recreate")).length;
     expect(recreated()).toBe(0);
     await c.db.update(checkJobs).set({ state: "passed", endedAt: c.now() }).where(eq(checkJobs.id, job!.id));
     await c.maintenance.step();
     expect(recreated()).toBe(1);
-    // The update's record says why the setting change was asked for.
+    // The update's record says who asked and what differed (an owner's own save: settings-limits-routes.test.ts).
     const [hold] = await c.db.select().from(updateHolds);
-    expect(JSON.stringify(hold)).toContain("Why: a test said so");
+    expect(JSON.stringify(hold)).toContain("Why: Boss Man's once-a-minute runner sizing check found that the runner launcher's plan differs from what this runner was made with (app-co: check slots 1 → 2).");
   });
 
   it("at the deadline the owner's ask names the checks still running (BOS-1471)", async () => {
