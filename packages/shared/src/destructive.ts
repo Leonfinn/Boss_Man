@@ -539,10 +539,15 @@ const NODE_LIKE_PROGRAM = /^(?:node|nodejs|bun|tsx|ts-node(?:-(?:cwd|esm|script|
 const isTsRuntimeProgram = (prog: string): boolean => TS_RUNTIME_PROGRAM.test(prog);
 const isNodeLikeProgram = (prog: string): boolean => NODE_LIKE_PROGRAM.test(prog);
 const isJsInlineProgram = (prog: string): boolean => isNodeLikeProgram(prog) || prog === "deno";
+// tsx's long eval spellings: `--eval`/`--print` or the long-written aliases `--e`/`--p`, then `=`, `:`, `.` or the end.
+const TS_EVAL_LONG = /^--(?:eval|print|e|p)(?:[=:.]|$)/;
+// Preload flags, with the value after `=` (node) or `:`/`.` (tsx's flag reader); the match ends after the separator.
+const TS_PRELOAD_LONG = /^--(?:require|import|loader|experimental-loader)(?:[=:.]|$)/;
 
 // pnpm / yarn global options that take a separate next-word value (never list boolean flags here).
 const PNPM_YARN_VALUED = [
-  "-C", "--dir", "-F", "--filter", "--filter-prod", "--reporter", "--loglevel",
+  // pnpm reads `--prefix` as `--dir` (Jane, pnpm 10.28.0): `pnpm --prefix node exec rm -rf x` runs rm, not node.
+  "-C", "--dir", "--prefix", "-F", "--filter", "--filter-prod", "--reporter", "--loglevel",
   "--store-dir", "--virtual-store-dir", "--modules-dir", "--cache-dir", "--state-dir",
   "--workspace-concurrency", "--network-concurrency", "--child-concurrency",
   "--test-pattern", "--changed-files-ignore-pattern",
@@ -567,13 +572,26 @@ const TS_RUNTIME_VALUED_FLAGS = new Set([
   "--test-shard", "--test-concurrency", "--test-timeout", "--watch-path", "--inspect-port",
   "--disable-proto", "--experimental-specifier-resolution", "--experimental-policy",
   "--policy-integrity", "--localstorage-file", "--allow-fs-read", "--allow-fs-write", "--v8-pool-size",
+  "--trace-event-categories", "--trace-event-file-pattern", "--trace-require-module",
+  // tsx watch, and ts-node's camelCase spellings (src/bin.ts lists both forms for every flag).
+  "--exclude", "--transpiler", "--compilerOptions", "--ignoreDiagnostics", "--scopeDir",
+  "--experimentalSpecifierResolution", "--projectSearchDir",
 ]);
 
 const TS_RUNTIME_BOOL_FLAGS = new Set([
-  "--no-cache", "--clear-screen", "--no-clear-screen", "--version", "--help",
-  "--transpile-only", "--compiler-host", "--files", "--prefer-ts-exts", "--log-error",
-  "--esm", "--swc", "--skip-project", "--skip-ignore", "--scope", "--show-config",
+  "--no-cache", "--noCache", "--clear-screen", "--clearScreen", "--no-clear-screen", "--version", "--help",
+  "--transpile-only", "--transpileOnly", "--compiler-host", "--compilerHost", "--files",
+  "--prefer-ts-exts", "--preferTsExts", "--log-error", "--logError",
+  "--esm", "--swc", "--skip-project", "--skipProject", "--skip-ignore", "--skipIgnore", "--scope",
+  "--show-config", "--showConfig", "--type-check", "--typeCheck", "--cwd-mode", "--cwdMode",
+  "--script-mode", "--scriptMode", "--noExperimentalReplAwait",
   "--pretty", "--emit", "--interactive",
+  // Common node switches (each a plain on/off; a V8 flag that takes a value is not listed, so it still fails closed).
+  "--trace-gc", "--trace-exit", "--trace-sigint", "--trace-sync-io", "--trace-tls", "--trace-promises",
+  "--trace-atomics-wait", "--trace-env", "--prof", "--cpu-prof", "--heap-prof", "--jitless",
+  "--abort-on-uncaught-exception", "--report-on-signal", "--report-uncaught-exception", "--report-on-fatalerror",
+  "--report-compact", "--experimental-require-module", "--experimental-sqlite", "--experimental-wasm-modules",
+  "--experimental-import-meta-resolve", "--insecure-http-parser", "--force-fips", "--enable-fips",
   "--no-warnings", "--no-deprecation", "--throw-deprecation", "--trace-deprecation",
   "--trace-warnings", "--trace-uncaught", "--enable-source-maps",
   "--experimental-strip-types", "--experimental-transform-types", "--experimental-vm-modules",
@@ -654,14 +672,16 @@ function parseTsRuntimeArgs(prog: string, args: Word[], roots: boolean): TsRunti
     if (mayBeOption(a)) {
       return { unknownFlag: false, dynamicOption: true, hasEval, preloadValues, hasPreload, scriptIndex: -1 };
     }
-    if (/^-[a-zA-Z]*[ep]/.test(t) || /^--(eval|print)(=|$)/.test(t)) {
+    // tsx reads flags with type-flag: a value may follow `=`, `:` or `.` (`--eval:CODE`, `--eval.CODE`), and a one-letter
+    // alias may be written long (`--e CODE`, `--p CODE`). ts-node rejects these spellings, so matching them is only stricter.
+    if (/^-[a-zA-Z]*[ep]/.test(t) || TS_EVAL_LONG.test(t)) {
       hasEval = true;
       return { unknownFlag: false, dynamicOption: false, hasEval, preloadValues, hasPreload, scriptIndex: -1 };
     }
-    if (/^--(require|import|loader|experimental-loader)(=|$)/.test(t)) {
+    const preload = TS_PRELOAD_LONG.exec(t);
+    if (preload) {
       hasPreload = true;
-      const eq = t.indexOf("=");
-      if (eq >= 0) preloadValues.push({ ...a, text: t.slice(eq + 1) });
+      if (preload[0].length < t.length) preloadValues.push({ ...a, text: t.slice(preload[0].length) });
       else if (args[i + 1] && !args[i + 1]!.text.startsWith("-")) preloadValues.push(args[++i]!);
       continue;
     }
@@ -672,13 +692,15 @@ function parseTsRuntimeArgs(prog: string, args: Word[], roots: boolean): TsRunti
       else if (args[i + 1] && !args[i + 1]!.text.startsWith("-")) preloadValues.push(args[++i]!);
       continue;
     }
-    if (t.startsWith("--") && t.includes("=")) continue;
-    if (TS_RUNTIME_VALUED_FLAGS.has(t) || /^-[THFvhic]*[POCDI]$/.test(t)) {
+    // Only a plain `--name=value`: `--eval:x=1` or `--foo.x=1` is not one, and falls through to the fail-closed branch.
+    if (/^--[\w-]+=/.test(t)) continue;
+    if (TS_RUNTIME_VALUED_FLAGS.has(t) || /^-[THFvhics]*[POCDI]$/.test(t)) {
       if (args[i + 1] && !args[i + 1]!.text.startsWith("-")) i++;
       continue;
     }
-    if (/^-[THFvhic]*[POCDI].+$/.test(t)) continue;
-    if (TS_RUNTIME_BOOL_FLAGS.has(t) || /^-[THFvhic]+$/.test(t)) continue;
+    if (/^-[THFvhics]*[POCDI].+$/.test(t)) continue;
+    // `--no-…` is always a switch in node, V8, tsx and ts-node, never a flag that takes the next word.
+    if (TS_RUNTIME_BOOL_FLAGS.has(t) || /^-[THFvhics]+$/.test(t) || /^--no-[a-zA-Z][\w-]*$/.test(t)) continue;
     return { unknownFlag: true, dynamicOption: false, hasEval, preloadValues, hasPreload, scriptIndex: -1 };
   }
   return { unknownFlag: false, dynamicOption: false, hasEval, preloadValues, hasPreload, scriptIndex: -1 };
@@ -688,6 +710,8 @@ function parseTsRuntimeArgs(prog: string, args: Word[], roots: boolean): TsRunti
 const INLINE: Array<[RegExp, RegExp]> = [
   [/^(python[\d.]*|pypy[\d.]*)$/, /^-[a-zA-Z]*c/],
   // -r/--require and --import (or a loader) load a module first, which may be inline code (data: URLs).
+  // tsx also takes `-e:CODE`, `--eval.CODE` and `--e CODE`, so its fallback (after an unknown flag) reads those too.
+  [TS_RUNTIME_PROGRAM, /^(?:-[a-zA-Z]*[epr]|--(?:eval|print|e|p|require|import|loader|experimental-loader)(?:[=:.]|$))/],
   [NODE_LIKE_PROGRAM, /^(-[a-zA-Z]*[epr]|--eval|--print|--require|--import|--loader|--experimental-loader)(=|$)/],
   [/^deno$/, /^eval$/],
   // -M/-m put their value into a `use` line, so it can carry code: -M'File::Path;rmtree("/x")'.
@@ -866,21 +890,25 @@ function inlineCodeOperands(prog: string, args: Word[]): Word[] {
             : null;
   // ts-node accepts `-p`/`--print` as a boolean modifier before `-e`/`--eval` (`ts-node -p -e '<code>'`), so track
   // the last eval flag before `--` in O(n) to avoid consuming a following flag as `-p`'s code operand (BOS-4568).
+  // tsx also writes the value after `:` or `.` (`--eval:CODE`, `-e.CODE`) and the aliases long (`--e CODE`), BOS-4568.
+  const isTs = isTsRuntimeProgram(prog);
+  const longEval = isTs ? TS_EVAL_LONG : /^--(?:eval|print)(?:=|$)/;
+  const longEvalOnly = isTs ? /^--(?:eval|e)(?:[=:.]|$)/ : /^--eval(?:=|$)/;
   let lastNodeEval = -1;
   if (isNodeLike) {
     for (let i = 0; i < args.length && args[i]!.text !== "--"; i++) {
       const t = args[i]!.text;
-      if (/^-[a-zA-Z]*e/.test(t) || /^--eval(=|$)/.test(t)) lastNodeEval = i;
+      if (/^-[a-zA-Z]*e/.test(t) || longEvalOnly.test(t)) lastNodeEval = i;
     }
   }
   const out: Word[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a.text === "--") break;
-    if (isNodeLike && /^--(eval|print)(=|$)/.test(a.text)) {
-      const eq = a.text.indexOf("=");
-      if (eq >= 0) out.push({ ...a, text: a.text.slice(eq + 1) });
-      else if (a.text === "--print" && args[i + 1]?.text.startsWith("-") && i < lastNodeEval) continue;
+    const long = isNodeLike ? longEval.exec(a.text) : null;
+    if (long) {
+      if (long[0].length < a.text.length || /[=:.]$/.test(long[0])) out.push({ ...a, text: a.text.slice(long[0].length) });
+      else if ((a.text === "--print" || a.text === "--p") && args[i + 1]?.text.startsWith("-") && i < lastNodeEval) continue;
       else if (args[i + 1]) out.push(args[++i]!);
       continue;
     }
@@ -890,7 +918,7 @@ function inlineCodeOperands(prog: string, args: Word[]): Word[] {
       continue;
     }
     const m = shortJoined?.exec(a.text);
-    if (m) out.push({ ...a, text: m[1]! });
+    if (m) out.push({ ...a, text: isTs ? m[1]!.replace(/^[=:.]/, "") : m[1]! });
   }
   return out;
 }

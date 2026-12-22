@@ -2118,4 +2118,70 @@ describe("tsx and ts-node inline code is judged like node while script files sta
     expect(commandRisks(c), c).toEqual([]);
     expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
   });
+
+  // Round 3 B1: tsx's flag reader (type-flag) takes a value after `:` or `.` and the aliases written long (`--e`), and
+  // runs the code (Freddy, tsx 4.23.15). Each row is allow with no risk on 1c9c5dd7d.
+  it.each([
+    `tsx --eval:'require("fs").rmSync("/etc/x",{recursive:true})'`,
+    `tsx --eval.'require("fs").rmSync("/etc/x",{recursive:true})'`,
+    `tsx --e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `tsx --e='console.log(process.env.GITHUB_TOKEN)'`,
+    `tsx --p 'process.env'`,
+    `tsx --print:'process.env'`,
+    `tsx -e:'console.log(process.env.GITHUB_TOKEN)'`,
+    `tsx -e.'require("fs").rmSync("/etc/x")'`,
+    `npx tsx --eval:'const t=process.env.GITHUB_TOKEN; console.log(t)'`,
+    `tsx --eval:'const x=1; require("fs").rmSync("/etc/x")'`,
+    `tsx --tsconfig tsconfig.json --e 'console.log(process.env)'`,
+    `tsx --unknown-flag foo --e 'require("fs").rmSync("/etc/x")'`,
+    `tsx --unknown-flag foo --eval:'require("fs").rmSync("/etc/x")'`,
+    `tsx --unknown-flag foo -e:'console.log(process.env)'`,
+    `tsx --import:'data:text/javascript,console.log(process.env)' app.ts`,
+    `tsx --e "$CODE"`,
+  ])("routes tsx's other eval spelling %j to the owner (round 3 B1)", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  // Round 3 B2a/b: ts-node's camelCase flags, tsx watch --exclude and plain node switches before a script file.
+  // Each row raises a card on 1c9c5dd7d and is allow on main (2af840f25).
+  it.each([
+    `ts-node --transpileOnly -r tsconfig-paths/register src/scripts/remove-orphans.ts`,
+    `ts-node --typeCheck src/scripts/remove-orphans.ts`,
+    `ts-node --cwdMode -r tsconfig-paths/register src/scripts/remove-orphans.ts`,
+    `ts-node --transpileOnly src/cli.ts -p "$PORT"`,
+    `ts-node --transpiler sucrase/ts-node-plugin src/cli.ts -p "$PORT"`,
+    `ts-node --compilerOptions '{"module":"commonjs"}' src/cli.ts -p "$PORT"`,
+    `ts-node -s src/cli.ts -p "$PORT"`,
+    `ts-node --skipProject --preferTsExts src/cli.ts -p "$PORT"`,
+    `tsx watch --exclude dist src/cli.ts -p "$PORT"`,
+    `tsx --trace-gc src/cli.ts -p "$PORT"`,
+    `tsx --no-warnings src/cli.ts -p "$PORT"`,
+    `tsx --noCache src/cli.ts -p "$PORT"`,
+  ])("allows script run %j with no new card (round 3 B2)", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  // B2c is not taken: a word that starts with a variable can start with `-e:`, which tsx runs as code
+  // (`X="-e:require('fs').rmSync('/x')//"` makes `"$X/seed.ts"` one eval flag), so it asks like `node "$PWD/seed.js"`.
+  it.each([
+    `tsx "$PWD/scripts/seed.ts"`,
+    `tsx "$REPO/scripts/seed.ts"`,
+    `node "$PWD/scripts/seed.js"`,
+  ])("still asks for %j, whose first word may become an option", (c) => {
+    expect(evaluatePermission(exec(c), []).outcome, c).not.toBe("allow");
+  });
+
+  // Main cards these; 1c9c5dd7d lost the card because it took `node` as the program (Jane; pnpm reads --prefix as --dir).
+  it.each([
+    `pnpm --prefix node exec rm -rf /etc/x`,
+    `pnpm --prefix tsx exec rm -rf /etc/x`,
+    `pnpm --prefix=node exec rm -rf /etc/x`,
+  ])("keeps main's card on %j", (c) => {
+    expect(commandRisks(c).length, c).toBeGreaterThan(0);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
 });
