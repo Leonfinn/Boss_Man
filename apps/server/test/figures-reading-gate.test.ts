@@ -33,6 +33,7 @@ describe("summaryHasFiguresReading and the refusal", () => {
   it("names the files and the shape to give", () => {
     const r = figuresReadingRefusal(["apps/web/src/pages/Funding.tsx"]);
     expect(r).toContain("apps/web/src/pages/Funding.tsx");
+    expect(r).toContain("figures_reading tool");
     expect(r).toContain('figuresReading: "parts + leftover = total, leftover N%"');
   });
 });

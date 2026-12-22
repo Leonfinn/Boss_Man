@@ -1,0 +1,101 @@
+// BOS-4579: the figures_reading tool is read-only, own company's figures only, and only for the CEO, Data & Analytics,
+// or the assignee of a ticket whose branch changes that card's files.
+import { randomBytes, randomUUID } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { buildApp } from "../src/app.js";
+import { openPglite } from "../src/db/client.js";
+import { agents, fundingSources, projects, runs, tickets } from "../src/db/schema.js";
+import { issueRunToken } from "../src/mcp.js";
+import { figuresReadingProblem } from "../src/services/figures-reading-gate.js";
+
+let ctx: Awaited<ReturnType<typeof setup>>;
+const clients: Client[] = [];
+const NOW = new Date("2026-11-21T12:00:00Z");
+const AT = new Date("2026-11-20T10:00:00Z");
+
+async function setup() {
+  const { db, close } = await openPglite();
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: () => NOW });
+  await built.app.listen({ host: "127.0.0.1", port: 0 });
+  const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
+  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
+  const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+  const req = (method: "GET" | "POST", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const mk = async (name: string) => (await req("POST", "/api/companies", { name })).json() as { company: { id: string }; ceo: { id: string } };
+  const appCo = await mk("App Co");
+  const otherCo = await mk("Other Co");
+  const [analyst] = await db.insert(agents).values({ companyId: appCo.company.id, name: "Moony", role: "worker", agentKind: "claude", template: "data-analytics" }).returning();
+  const [worker] = await db.insert(agents).values({ companyId: appCo.company.id, name: "Dev", role: "worker", agentKind: "claude" }).returning();
+  const [nobody] = await db.insert(agents).values({ companyId: appCo.company.id, name: "Pam", role: "worker", agentKind: "claude" }).returning();
+  const [project] = await db.insert(projects).values({ companyId: appCo.company.id, name: "Site" }).returning();
+  const [fundingTicket] = await db.insert(tickets).values({ companyId: appCo.company.id, projectId: project!.id, title: "Fix Funding card", systemState: "in_progress", assigneeAgentId: worker!.id, branch: "bossman/funding", diffFiles: ["apps/server/src/services/funding.ts"] }).returning();
+  const [plan] = await db.insert(fundingSources).values({ name: "Shared plan", kind: "subscription", provider: "anthropic" }).returning();
+  await db.insert(runs).values({ companyId: appCo.company.id, fundingSourceId: plan!.id, startedAt: AT, inputTokens: 425 });
+  await db.insert(runs).values({ companyId: otherCo.company.id, fundingSourceId: plan!.id, startedAt: AT, inputTokens: 1_000 });
+  const mcp = async (companyId: string, agentId: string) => {
+    const token = await issueRunToken(db, { companyId, agentId, runId: randomUUID() });
+    const c = new Client({ name: "t", version: "0" });
+    await c.connect(new StreamableHTTPClientTransport(new URL(`http://${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+    clients.push(c);
+    return c;
+  };
+  return { ...built, db, close, appCo, otherCo, analyst: analyst!, worker: worker!, nobody: nobody!, fundingTicket: fundingTicket!, plan: plan!, mcp };
+}
+
+beforeEach(async () => {
+  ctx = await setup();
+});
+afterEach(async () => {
+  await Promise.all(clients.splice(0).map((c) => c.close()));
+  await ctx.app.close();
+  await ctx.close();
+});
+
+const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
+
+describe("figures_reading tool", () => {
+  it("lets the CEO and Data & Analytics read the live figures, and keeps to their own company", async () => {
+    const ceo = await ctx.mcp(ctx.appCo.company.id, ctx.appCo.ceo.id);
+    const r = await ceo.callTool({ name: "figures_reading", arguments: { card: "funding-tokens", source: "Shared plan" } });
+    expect(r.isError).not.toBe(true);
+    const line = textOf(r);
+    expect(figuresReadingProblem(line)).toBeNull();
+    expect(line).toContain("live server, not the branch");
+    expect(line).toContain("425 tokens + 0 tokens = 425 tokens, leftover 0%");
+
+    const byCompany = textOf(await ceo.callTool({ name: "figures_reading", arguments: { card: "funding-by-company", source: "Shared plan" } }));
+    expect(byCompany).toContain("1,425 tokens + 0 tokens = 1,425 tokens, leftover 0%");
+    expect(byCompany).not.toContain("Other Co");
+
+    const analyst = await ctx.mcp(ctx.appCo.company.id, ctx.analyst.id);
+    const spend = await analyst.callTool({ name: "figures_reading", arguments: { card: "spend-page", days: 7 } });
+    expect(spend.isError).not.toBe(true);
+    expect(figuresReadingProblem(textOf(spend))).toBeNull();
+
+    const otherCeo = await ctx.mcp(ctx.otherCo.company.id, ctx.otherCo.ceo.id);
+    const otherWho = textOf(await otherCeo.callTool({ name: "figures_reading", arguments: { card: "funding-who-used-it", source: "Shared plan" } }));
+    expect(otherWho).toContain("1,000 tokens + 0 tokens = 1,000 tokens, leftover 0%");
+  });
+
+  it("refuses other agents unless their assigned ticket's branch changes that card", async () => {
+    const pam = await ctx.mcp(ctx.appCo.company.id, ctx.nobody.id);
+    const denied = await pam.callTool({ name: "figures_reading", arguments: { card: "funding-tokens", source: "Shared plan" } });
+    expect(denied.isError).toBe(true);
+    expect(textOf(denied)).toContain("CEO");
+
+    const dev = await ctx.mcp(ctx.appCo.company.id, ctx.worker.id);
+    const fundingOk = await dev.callTool({ name: "figures_reading", arguments: { card: "funding-tokens", source: "Shared plan" } });
+    expect(fundingOk.isError).not.toBe(true);
+    const spendDenied = await dev.callTool({ name: "figures_reading", arguments: { card: "spend-page", days: 7 } });
+    expect(spendDenied.isError).toBe(true);
+
+    await ctx.db.update(tickets).set({ diffFiles: ["apps/web/src/pages/SpendReport.tsx"] }).where(eq(tickets.id, ctx.fundingTicket.id));
+    const spendOk = await dev.callTool({ name: "figures_reading", arguments: { card: "spend-page", days: 7 } });
+    expect(spendOk.isError).not.toBe(true);
+    const fundingDenied = await dev.callTool({ name: "figures_reading", arguments: { card: "funding-tokens", source: "Shared plan" } });
+    expect(fundingDenied.isError).toBe(true);
+  });
+});
