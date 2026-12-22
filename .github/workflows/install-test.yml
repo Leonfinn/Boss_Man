@@ -181,12 +181,18 @@ jobs:
               --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main" \
               docker-compose.truenas.yml
             echo "TRUENAS_FILE=yes" >> "$GITHUB_ENV"
-          elif gh api "repos/$GITHUB_REPOSITORY/contents/scripts/render-truenas-compose.sh?ref=$commit" --silent > "$RUNNER_TEMP/generator.out" 2>&1; then
+          elif "$GITHUB_WORKSPACE/scripts/retry-external.sh" -- gh api "repos/$GITHUB_REPOSITORY/contents/scripts/render-truenas-compose.sh?ref=$commit" --silent \
+            > "$RUNNER_TEMP/generator.out" 2> "$RUNNER_TEMP/generator.err"; then
             echo "::error::Release v$VERSION was made from commit $commit, which has scripts/render-truenas-compose.sh, but carries no docker-compose.truenas.yml: the Release workflow failed to publish it."
             exit 1
-          else
+          # Only "no such file at that commit" means an older release; an outage or a refusal must not skip the test.
+          elif grep -q 'HTTP 404' "$RUNNER_TEMP/generator.err"; then
             echo "::notice::Release v$VERSION was made before docker-compose.truenas.yml existed, so it has none and the TrueNAS install is not tested."
             echo "TRUENAS_FILE=no" >> "$GITHUB_ENV"
+          else
+            cat "$RUNNER_TEMP/generator.err"
+            echo "::error::GitHub could not say whether commit $commit has scripts/render-truenas-compose.sh, so this run cannot tell whether release v$VERSION should carry docker-compose.truenas.yml. Run it again."
+            exit 1
           fi
       # BOS-4145: build the website from this checkout, extract the exact one-command install text from the built Linux
       # guide page (the same text BOS-4138 checks), and run that exact command instead of calling scripts/install-images.sh
