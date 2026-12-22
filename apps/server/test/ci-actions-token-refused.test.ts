@@ -297,6 +297,15 @@ describe("BOS-4265: the fall back puts GitHub's refusal on record", () => {
     expect(used).toEqual(["ci-token", "main-token"]);
     expect(r.got).toBe(true);
   });
+
+  it("a target whose owner token never writes (pre-review) makes no fall back, so records none", async () => {
+    const g = fakeGate();
+    const used: string[] = [];
+    const r = await withActionsToken({ cfg, token: "main-token", actionsToken: "ci-token", pause: g.gate, ownerTokenNeverWrites: true }, async (t) => (used.push(t), false), Boolean, () => ({ status: 404, said: "Not Found" }));
+    expect(used).toEqual(["ci-token"]);
+    expect(r.secondOnly).toBe(true);
+    expect(g.fallbacks).toHaveLength(0);
+  });
 });
 
 describe("BOS-4238: through the real GitHub client (a stubbed network)", () => {
