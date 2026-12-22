@@ -70,6 +70,8 @@ export type MergeAttempt = {
   combinedCommand: string | null;
   named: (command: string) => string;
   kindOf: (command: string) => "deep_verify" | "verify";
+  /** BOS-4388: full-check commands added mid-attempt (merge-rounds.ts addFullCheckIfSwitched), read live; kindOf records them as deep_verify. */
+  deepAdded: Set<string>;
   timedCheck: <T>(check: string, way: CheckWay, slot: (w: () => Promise<T>) => Promise<T>, verdict: (r: T) => boolean | null, work: () => Promise<T>) => Promise<T>;
   checkFailed: (command: string, v: VerifyResult) => Promise<{ outcome: "verify_failed" | "check_stuck" | "lock_wait"; delivered: string | null; detail: unknown }>;
   checkPrio: number;
@@ -361,7 +363,9 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   const combinedName = fullNext ? `${verifyCommand} && ${deepVerifyCommand}` : null;
   const named = (command: string) => (combinedCommand && command === combinedCommand ? combinedName! : command === project && verifyCommand ? verifyCommand : command);
   const checks = opts?.skipChecks ? [] : [project, needsDeep ? deepVerifyCommand : null].filter((c): c is string => !!c);
-  const kindOf = (command: string) => (command === combinedCommand ? "deep_verify" : named(command) === deepVerifyCommand && named(command) !== verifyCommand ? "deep_verify" : "verify");
+  // not state: a local of this one attempt (one entry per full check added mid-merge); it ends with the attempt.
+  const deepAdded = new Set<string>();
+  const kindOf = (command: string) => (deepAdded.has(command) || command === combinedCommand ? "deep_verify" : named(command) === deepVerifyCommand && named(command) !== verifyCommand ? "deep_verify" : "verify");
   // A merge check through a slot, timed for the merge-line record (BOS-769): queued, started when `slot` grants it,
   // ended with `verdict` (or null when it threw, as when the runner went away mid-check).
   const timedCheck = async <T>(check: string, way: CheckWay, slot: (w: () => Promise<T>) => Promise<T>, verdict: (r: T) => boolean | null, work: () => Promise<T>): Promise<T> => {
@@ -437,7 +441,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   const checkPrio = await ticketCheckPriority(db, t); // BOS-1403: urgent/fixesMergeCheck 0, ordinary 1, background lane 2
   const serverChecks = landing !== "pull_request" && checks.length > 0;
 
-  const attempt: MergeAttempt = { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, ask, sendBack, keepBounce, whileActive, readDiff, changed, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks, ci: null, flakyCheck: null };
+  const attempt: MergeAttempt = { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, ask, sendBack, keepBounce, whileActive, readDiff, changed, askMerge, checks, combinedCommand, named, kindOf, deepAdded, timedCheck, checkFailed, checkPrio, serverChecks, ci: null, flakyCheck: null };
   // BOS-1070: the GitHub CI step (merge-ci-step.ts) sets attempt.ci when this merge waits for GitHub CI.
   const ciParts = await ciStep.call(this, ctx, attempt);
   const { ci } = attempt;
@@ -567,8 +571,10 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // (landVisible / startLanding) asks after the riders are updated and the marker is no longer "running"; the pass then runs
   // as soon as its window opens (or is queued for the next minute sweep once the window does). Its deletes go through the
   // hourly write limiter and are recorded by git-hosts.deleteCiBranch (BOS-4241 & BOS-4245) from the project's target config.
-  // BOS-4325: when "Wait for GitHub CI before merging" (or the project's GitHub CI setting) is off, no delete pass is asked for.
-  const askCiBranchPass = m.status === "merged" && ciParts.hasPushedCi() && (await ciParts.ciWantedNow(false));
+  // BOS-4325: when "Wait for GitHub CI before merging" is off, no delete pass is asked for.
+  // BOS-4388: a branch this attempt did push is asked for even when the project's own setting changed away from "Every merge"
+  // meanwhile (leaving it to the sweep keeps a live branch on GitHub for hours); only the company switch stops it.
+  const askCiBranchPass = m.status === "merged" && ciParts.hasPushedCi() && (await ciParts.branchCleanupWanted());
   // BOS-690 (DR-037): the gate renumbered a clashing migration itself. One line, no wake, no card: nothing for anyone to do.
   if (m.status === "merged" && m.renamed?.length) {
     const names = m.renamed.map((r) => `${r.from} landed as ${r.to}`).join("; ");
