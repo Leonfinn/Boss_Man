@@ -24,6 +24,8 @@ if run BOSSMAN_REAL_SHELL=/bin/sh BOSSMAN_STRIP_NAMES="MODEL_LOGIN_A" MODEL_LOGI
 # A shell the command starts, and a child of that, inherit none of them (names only in the output).
 nested="$(env -i PATH="$PATH" BOSSMAN_REAL_SHELL=/bin/sh BOSSMAN_STRIP_NAMES="MODEL_LOGIN_A" MODEL_LOGIN_A=dummy-a "$wrapper" -c 'sh -c "env | sed s/=.*//; nohup env | sed s/=.*//"' 2>"$tmp/nested.err" | sort -u)"
 grep -qx MODEL_LOGIN_A <<<"$nested" && fail "a shell started by the command still had the login"
+# Positive line: the inner shell did run and listed its environment, so the absence above is not vacuous.
+grep -qx PATH <<<"$nested" || fail "the inner shell did not list its environment (the check above proved nothing)"
 
 # The command's own $SHELL is the real shell, not the wrapper (a script that restarts "its shell" is not stripped twice or looped).
 shell_seen="$(env -i PATH="$PATH" BOSSMAN_REAL_SHELL=/bin/sh BOSSMAN_STRIP_NAMES="X" "$wrapper" -c 'printf %s "$SHELL"')"

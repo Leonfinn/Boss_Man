@@ -34,7 +34,8 @@ export function modelLoginNames(agentKind: string): string[] {
 
 /**
  * The names to keep out of the commands the harness runs. Claude passes none of its logins on to its commands (its own
- * documented behaviour, pinned by the canary), and agy has no command shell of its own that the runner can set, so those two have none here.
+ * documented behaviour; the canary checks only the tool login for Claude, so Claude's model login names are not pinned), and agy has
+ * no command shell of its own that the runner can set, so those two have none here.
  */
 export function commandStripNames(agentKind: string): string[] {
   return agentKind === "codex" || agentKind === "opencode" ? modelLoginNames(agentKind) : [];
