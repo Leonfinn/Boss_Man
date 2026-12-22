@@ -17,6 +17,8 @@ For what an update changes, whether work stops and what you press, in plain word
 
 You need no scripts and no source code. Run the commands below in the folder with `images.env`. They assume the project name `boss-man`, which it is unless you set another with `-p` or `COMPOSE_PROJECT_NAME`; if you did, use your name in place of `boss-man`.
 
+**Backups sit on the same disk as your data. Copying them off the machine is a step you do yourself for now.** If the disk fails, the backups go with it.
+
 ### Update
 
 Take a new release from **Settings → Server and runner → Updates**: choose **Install** and the version. The steps, and what you see, are in [How updates work](/guides/how-updates-work#on-an-image-install). The runners update with the release, so there is no separate runner update. **Build and update runners** and `scripts/deploy.sh` do not apply to this install.
@@ -28,23 +30,23 @@ An image install makes two kinds of database backup. Both go into the same Docke
 - **Before every update**, the updater backs up the database. It keeps the newest 3, named `bossman-YYYYMMDD-HHMMSS.sql.gz`.
 - **Every day**, a service called `backup` (it is in `docker-compose.images.yml`, and you set nothing up) makes a new backup when the newest one is more than 24 hours old. It keeps the newest 14, named `daily-YYYY-MM-DD-HHMM.sql.gz`. Settings shows when the last one was made. To stop the service, run `docker compose --env-file images.env -f docker-compose.images.yml stop backup`.
 
-These copies are on the same machine. To keep them somewhere else, this copies the whole volume, both kinds of file, into one file, `boss-man-backups.tgz`, in the folder you are in. Not yet confirmed on a real image install.
+These copies are on the same machine. To keep them somewhere else, this copies the whole volume, both kinds of file, into one file, `boss-man-backups.tgz`, in the folder you are in. The file is readable only by you. Not yet confirmed on a real image install.
 
 ```sh Run in the folder with images.env
-docker run --rm -v boss-man_backups:/from:ro -v "$PWD":/to pgvector/pgvector:0.8.7-pg17-bookworm tar czf /to/boss-man-backups.tgz -C /from .
+(umask 077 && docker run --rm -v boss-man_backups:/from:ro pgvector/pgvector:0.8.7-pg17-bookworm tar czf - -C /from . > boss-man-backups.tgz)
 ```
 
-Move the file off the machine. Tested steps to restore one of these backups on an image install are not written yet. If an update fails, Boss Man goes back to the version you had by itself, and your data stays as it was.
+Move the file off the machine. The steps to restore one of these backups onto a fresh image install are in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md), under "Daily database backup, copy-off and restore"; they were confirmed on a Debian 12 machine with Docker on 20 December 2026. If an update fails, Boss Man goes back to the version you had by itself, and your data stays as it was.
 
 ### Copy the two keys
 
 The master key is in the volume `boss-man_config` and the database password in `boss-man_db-secret`. Without the master key, Boss Man cannot read your stored secrets again. Without the database password, the server cannot reach its database. This copies both into one file, `boss-man-keys.tgz`, in the folder you are in. It is the same command the setup step prints at the end of the "Make the keys" step of the install (pick your machine's page under [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on)).
 
 ```sh Run in the folder with images.env
-docker run --rm -v boss-man_config:/from/config:ro -v boss-man_db-secret:/from/db-secret:ro -v "$PWD":/to pgvector/pgvector:0.8.7-pg17-bookworm tar czf /to/boss-man-keys.tgz -C /from .
+(umask 077 && docker run --rm -v boss-man_config:/from/config:ro -v boss-man_db-secret:/from/db-secret:ro pgvector/pgvector:0.8.7-pg17-bookworm tar czf - -C /from . > boss-man-keys.tgz)
 ```
 
-The file holds your keys. Move it off the machine to somewhere only you can open, then delete it here with `rm boss-man-keys.tgz`.
+The file is readable only by you and holds your keys. Move it off the machine to somewhere only you can open, then delete it here with `rm boss-man-keys.tgz`.
 
 [Export a company](#export-a-company), at the end of this page, works the same on both installs.
 
@@ -131,7 +133,7 @@ Run every command as root from `$B/src`. These steps are for a single-server ins
 
 1. Test the backup you chose on the throwaway database with `scripts/restore-test.sh ../bossman-YYYY-MM-DD-HHMM.sql.gz`. The output must end with a line starting `OK:`. If it does not, choose another file.
 2. Stop the server so nothing writes: `docker compose stop server`.
-3. Keep a copy of the current data, in case the restore was the wrong call: `docker compose exec -T db pg_dump -U bossman bossman | gzip > ../before-restore-$(date +%F-%H%M).sql.gz`.
+3. Keep a copy of the current data, in case the restore was the wrong call: `(umask 077; docker compose exec -T db pg_dump -U bossman bossman | gzip > ../before-restore-$(date +%F-%H%M).sql.gz)`. The file is readable only by you.
 4. Replace the live database. First run `docker compose exec -T db psql -U bossman -d postgres -c 'DROP DATABASE bossman' -c 'CREATE DATABASE bossman OWNER bossman'`. If it says the database is "being accessed by other users", go back to step 2. Then run `gunzip -c ../bossman-YYYY-MM-DD-HHMM.sql.gz | docker compose exec -T db psql -v ON_ERROR_STOP=1 -q -U bossman -d bossman`.
 5. Start Boss Man again: `docker compose up -d`.
 

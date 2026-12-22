@@ -694,6 +694,16 @@ describe("reading a branch's Actions runs (BOS-1072)", () => {
     await expect(host(() => json(403, { message: "Resource not accessible" })).compareDetail(cfg("github"), "t", "a", "b")).rejects.toMatchObject({ status: 403 });
   });
 
+  it("reads head_commit.timestamp on workflow runs and status on compareDetail (BOS-4342)", async () => {
+    const h = host((p) =>
+      p.startsWith("/actions/runs?")
+        ? json(200, { workflow_runs: [{ id: 8, name: "CI", event: "push", status: "completed", conclusion: "failure", head_sha: "a".repeat(40), head_commit: { message: "Merge x", timestamp: "2026-12-16T17:31:48Z" } }] })
+        : json(200, { status: "ahead", commits: [{ sha: "b".repeat(40), commit: { message: "Merge fix" }, parents: [{ sha: "a".repeat(40) }] }], files: [] }),
+    );
+    expect((await h.workflowRuns(cfg("github"), "t", "main"))[0]!.headTimestamp).toBe("2026-12-16T17:31:48Z");
+    expect(await h.compareDetail(cfg("github"), "t", "a".repeat(40), "b".repeat(40))).toMatchObject({ status: "ahead" });
+  });
+
   it("asks for the page it is given (BOS-2468)", async () => {
     const asked: string[] = [];
     const h = host((p) => (asked.push(p), json(200, { workflow_runs: [] })));
@@ -755,20 +765,32 @@ describe("the gate's CI branches (BOS-1749): list and delete only bossman-ci/", 
       if (u.includes("/git/commits/")) return json(404, {});
       return new Response(null, { status: 204 });
     }) as unknown as typeof fetch;
-  it("lists them with the commit time, an unreadable commit counting as old", async () => {
+  it("lists their refs, and reads a commit date only when asked, an unreadable commit counting as old", async () => {
     calls.length = 0;
-    const list = await gitHostService({ fetch: fake() }).ciBranches(cfg("github"), "t");
+    const h = gitHostService({ fetch: fake() });
+    const list = await h.ciBranchRefs(cfg("github"), "t");
     expect(list).toEqual([
-      { branch: "bossman-ci/t1", sha: "a".repeat(40), committedAt: Date.parse("2026-11-17T01:00:00Z") },
-      { branch: "bossman-ci/t2", sha: "b".repeat(40), committedAt: 0 },
+      { branch: "bossman-ci/t1", sha: "a".repeat(40) },
+      { branch: "bossman-ci/t2", sha: "b".repeat(40) },
     ]);
     expect(calls[0]!.url).toContain("/git/matching-refs/heads/bossman-ci/");
+    expect(calls.filter((c) => c.url.includes("/git/commits/"))).toEqual([]);
+    expect(await h.ciBranchCommittedAt(cfg("github"), "t", "a".repeat(40))).toBe(Date.parse("2026-11-17T01:00:00Z"));
+    expect(await h.ciBranchCommittedAt(cfg("github"), "t", "b".repeat(40))).toBe(0);
+  });
+  it("throws on a rate-limited commit-date read instead of counting the branch as old (BOS-4242)", async () => {
+    const h = gitHostService({ fetch: (async () => json(429, { message: "Too Many Requests (made-up)" })) as unknown as typeof fetch });
+    await expect(h.ciBranchCommittedAt(cfg("github"), "t", "a".repeat(40))).rejects.toMatchObject({ status: 429, rateLimited: true });
   });
   it("deletes a bossman-ci branch and refuses every other name", async () => {
     calls.length = 0;
     const h = gitHostService({ fetch: fake() });
-    expect(await h.deleteCiBranch(cfg("github"), "t", "bossman-ci/t1")).toBe(true);
-    for (const bad of ["main", "bossman/t1", "bossman-ci/", "bossman-ci/../main", "x/bossman-ci/t1"]) expect(await h.deleteCiBranch(cfg("github"), "t", bad)).toBe(false);
+    expect(await h.deleteCiBranch(cfg("github"), "t", "bossman-ci/t1")).toEqual({ ok: true });
+    for (const bad of ["main", "bossman/t1", "bossman-ci/", "bossman-ci/../main", "x/bossman-ci/t1"]) expect(await h.deleteCiBranch(cfg("github"), "t", bad)).toEqual({ ok: false });
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual(["DELETE https://host/api/repos/leon/site/git/refs/heads/bossman-ci/t1"]);
+  });
+  it("returns a refused delete's status and own words, so a suspended token can pause (BOS-4238/4242)", async () => {
+    const h = gitHostService({ fetch: (async () => json(401, { message: "Bad credentials (made-up)" })) as unknown as typeof fetch });
+    expect(await h.deleteCiBranch(cfg("github"), "t", "bossman-ci/t1")).toEqual({ ok: false, refusal: { status: 401, said: "Bad credentials (made-up)" } });
   });
 });

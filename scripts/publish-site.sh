@@ -44,11 +44,35 @@ dist="$run_dir/dist"
 previous="$run_dir/previous-sitemap.xml"
 install -d "$dist"
 
-# 0. The install guide's "last tested" line (BOS-1488): save the newest release's install-result.json, which the Install test
+repo_slug="${GITHUB_REPOSITORY:-$(grep -o '"repo": *"https://github.com/[^"]*"' apps/site/src/site.json 2> /dev/null | sed 's|.*github.com/||; s|"$||' || true)}"
+
+# 0. The published releases, so an "In image <version>" badge on What's new may name only a release that exists (BOS-4376).
+# A label is written before its release (the weekly docs check labels the next version), and a refused Release leaves it
+# unbuilt; until that release exists its badge says "Not in a release yet" with no link. Fail-safe: when the list cannot
+# be read, RELEASED_VERSIONS is empty and no release is linked, so a dead release page is never published.
+released_versions=""
+if [ -n "$repo_slug" ] && command -v jq > /dev/null && command -v curl > /dev/null; then
+  releases_url="https://api.github.com/repos/$repo_slug/releases?per_page=100"
+  if [ -n "${GITHUB_TOKEN:-}" ]; then
+    releases_json="$(printf 'header = "authorization: Bearer %s"\n' "$GITHUB_TOKEN" | curl -fsS --max-time 20 -K - "$releases_url" 2> /dev/null || true)"
+  else
+    releases_json="$(curl -fsS --max-time 20 "$releases_url" 2> /dev/null || true)"
+  fi
+  if [ -n "$releases_json" ]; then
+    released_versions="$(printf '%s' "$releases_json" | jq -r '[.[] | select(.draft | not) | .tag_name // empty | ltrimstr("v")] | join(",")' 2> /dev/null || true)"
+  fi
+fi
+export RELEASED_VERSIONS="$released_versions"
+if [ -n "$released_versions" ]; then
+  echo "publish-site: published releases: $released_versions"
+else
+  echo "publish-site: could not read the published releases, so What's new will show no release links"
+fi
+
+# 0b. The install guide's "last tested" line (BOS-1488): save the newest release's install-result.json, which the Install test
 # workflow attaches. Best effort, public GitHub data only: when it cannot be fetched (no jq, no network, no release yet) the
 # guide says the install has not been measured; it never shows a guess. INSTALL_RESULT_FILE set by the caller wins.
 if [ -z "${INSTALL_RESULT_FILE:-}" ]; then
-  repo_slug="${GITHUB_REPOSITORY:-$(grep -o '"repo": *"https://github.com/[^"]*"' apps/site/src/site.json 2> /dev/null | sed 's|.*github.com/||; s|"$||' || true)}"
   if command -v jq > /dev/null && command -v curl > /dev/null && [ -n "$repo_slug" ]; then
     result_url="$(curl -fsS --max-time 20 "https://api.github.com/repos/$repo_slug/releases?per_page=10" 2> /dev/null \
       | jq -r '[.[] | select(.draft | not) | .assets[]? | select(.name == "install-result.json") | .browser_download_url] | first // empty' 2> /dev/null || true)"
