@@ -16,6 +16,7 @@ import { probeModels } from "./models-probe.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
+import { NO_OPENCODE_TOKENS, opencodeDataHomeOf, opencodeRunUsage, opencodeTokenDelta, readOpencodeSessionTokens, type OpencodeTokens } from "./opencode-usage.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
 import { oomKilledMessage as OOM_KILLED_MESSAGE } from "./run-mem-guard.js";
@@ -557,6 +558,13 @@ export class SessionManager {
     this.sessionCosts.set(sessionId, costMicros);
     if (this.sessionCosts.size > 500) this.sessionCosts.delete(this.sessionCosts.keys().next().value as string);
   }
+  /** The last OpenCode token total counted per session id (BOS-4505): a resumed run counts from here. Capped, oldest dropped. */
+  private readonly sessionTokens = new Map<string, OpencodeTokens>();
+  private rememberSessionTokens(sessionId: string, tokens: OpencodeTokens) {
+    this.sessionTokens.delete(sessionId);
+    this.sessionTokens.set(sessionId, tokens);
+    if (this.sessionTokens.size > 500) this.sessionTokens.delete(this.sessionTokens.keys().next().value as string);
+  }
   /** Short names of the temp folders live fenced runs use (BOS-1087), so two runs never share one and the sweep spares them. */
   private readonly liveTmpNames = new Set<string>();
   /** The model list last reported per agent kind, so it's sent only when it changes. */
@@ -710,13 +718,21 @@ export class SessionManager {
     agentId: string | null,
     fn: (ctx: { shouldYield: () => boolean }) => Promise<T>,
     maxHoldMs?: number,
+    /**
+     * BOS-4519: a bounded window for a database whose agent never goes idle by itself. The hold goes on at once (new runs
+     * for that database wait), the live run is given up to `waitMs` to end, then fn runs and shouldYield turns true after
+     * `workMs` (not when a run waits, since runs are already waiting by design). Resolves null, with the hold let go, when
+     * the live run did not end in time.
+     */
+    bounded?: { waitMs: number; workMs: number; pollMs?: number },
   ): Promise<T | null> {
     if (this.opencodeHeld) return null;
-    if (agentId !== null) {
-      if (this.opencodeAgentHolds.has(agentId) || [...this.runs.values()].some((r) => r.agentKind === "opencode" && r.fenced && r.agentId === agentId)) return null;
-    } else {
-      if (this.opencodeSharedHold || [...this.runs.values()].some((r) => r.agentKind === "opencode" && !r.fenced)) return null;
-    }
+    const live = () =>
+      agentId !== null
+        ? [...this.runs.values()].some((r) => r.agentKind === "opencode" && r.fenced && r.agentId === agentId)
+        : [...this.runs.values()].some((r) => r.agentKind === "opencode" && !r.fenced);
+    if (agentId !== null ? this.opencodeAgentHolds.has(agentId) : this.opencodeSharedHold) return null;
+    if (!bounded && live()) return null;
     let release = () => {};
     const hold = { promise: new Promise<void>((r) => (release = r)), waiting: false };
     if (agentId !== null) this.opencodeAgentHolds.set(agentId, hold);
@@ -731,6 +747,15 @@ export class SessionManager {
     };
     const backstop = maxHoldMs === undefined ? null : setTimeout(letGo, maxHoldMs);
     try {
+      if (bounded) {
+        const deadline = Date.now() + bounded.waitMs;
+        while (live()) {
+          if (Date.now() >= deadline) return null;
+          await new Promise((r) => setTimeout(r, bounded.pollMs ?? 1000));
+        }
+        const workEnds = Date.now() + bounded.workMs;
+        return await fn({ shouldYield: () => Date.now() >= workEnds });
+      }
       return await fn({ shouldYield: () => hold.waiting });
     } finally {
       if (backstop) clearTimeout(backstop);
@@ -1128,7 +1153,8 @@ export class SessionManager {
         const reply = this.opts.reply ?? (() => {});
         (this.opts.resolveCompanyEnv?.("check") ?? Promise.resolve({} as Record<string, string>))
           .then(async (env) => {
-            while (command.agentKind === "opencode" && this.opencodeHeld) await this.opencodeHeld.promise; // BOS-616
+            // BOS-616, BOS-4519: the probe opens an OpenCode database too (the shared one), so it waits for that hold as well.
+            for (let h = this.opencodeHeld ?? this.opencodeSharedHold; command.agentKind === "opencode" && h; h = this.opencodeHeld ?? this.opencodeSharedHold) await h.promise;
             return env;
           })
           .then((env) => probeModels(command.agentKind, env, { baseEnv: this.opts.baseEnv, adapterBin: this.opts.adapterBins?.[command.agentKind] }))
@@ -1275,6 +1301,13 @@ export class SessionManager {
         env.BOSSMAN_SCRATCH = dir;
       } catch (err) {
         this.opts.log?.(`couldn't make the kept scratch for ticket ${cmd.workspace.ticketId}: ${String((err as Error)?.message ?? err)}`);
+      }
+    } else if (!cmd.workspace && cmd.scratchId && typeof this.opts.workspaces?.openNoCheckoutScratch === "function") {
+      // BOS-4472: a run with no checkout (a no-repo ticket, or no ticket) had no BOSSMAN_SCRATCH at all, and the fence refuses /tmp.
+      try {
+        env.BOSSMAN_SCRATCH = this.opts.workspaces.openNoCheckoutScratch(cmd.scratchId);
+      } catch (err) {
+        this.opts.log?.(`couldn't make the kept scratch ${cmd.scratchId}: ${String((err as Error)?.message ?? err)}`);
       }
     }
     // Which ticket this run is for, so a check script that can't write the scratch itself (a fenced run) leaves its log
@@ -1856,17 +1889,55 @@ export class SessionManager {
     const agent = connection.agent;
 
     // Token use over the run's turns, from each PromptResponse.usage (ACP marks it unstable) (R67).
-    let usage: { inputTokens: number; outputTokens: number; cachedReadTokens: number; cachedWriteTokens: number } | undefined;
-    const countTokens = (response: unknown) => {
+    type RunUsage = { inputTokens: number; outputTokens: number; cachedReadTokens: number; cachedWriteTokens: number };
+    let usage: RunUsage | undefined;
+    const addUsage = (a: RunUsage | undefined, b: RunUsage) => ({
+      inputTokens: (a?.inputTokens ?? 0) + b.inputTokens,
+      outputTokens: (a?.outputTokens ?? 0) + b.outputTokens,
+      cachedReadTokens: (a?.cachedReadTokens ?? 0) + b.cachedReadTokens,
+      cachedWriteTokens: (a?.cachedWriteTokens ?? 0) + b.cachedWriteTokens,
+    });
+    /** The reply's own figure: what the agent says this turn used (OpenCode 1.x: only its last model call). */
+    const replyUsage = (response: unknown): RunUsage | undefined => {
       const u = (response as { usage?: { inputTokens?: number; outputTokens?: number; cachedReadTokens?: number | null; cachedWriteTokens?: number | null } | null } | null)?.usage;
-      if (!u || typeof u.inputTokens !== "number" || typeof u.outputTokens !== "number") return;
+      if (!u || typeof u.inputTokens !== "number" || typeof u.outputTokens !== "number") return undefined;
       const n = (v: number | null | undefined) => (typeof v === "number" && v > 0 ? Math.round(v) : 0);
-      usage = {
-        inputTokens: (usage?.inputTokens ?? 0) + n(u.inputTokens),
-        outputTokens: (usage?.outputTokens ?? 0) + n(u.outputTokens),
-        cachedReadTokens: (usage?.cachedReadTokens ?? 0) + n(u.cachedReadTokens),
-        cachedWriteTokens: (usage?.cachedWriteTokens ?? 0) + n(u.cachedWriteTokens),
-      };
+      return { inputTokens: n(u.inputTokens), outputTokens: n(u.outputTokens), cachedReadTokens: n(u.cachedReadTokens), cachedWriteTokens: n(u.cachedWriteTokens) };
+    };
+    // OpenCode (BOS-4505): the reply carries only the turn's last call, so the run's tokens are the growth of the session's
+    // running total in OpenCode's own store (opencode-usage.ts). `storeTokens` is the last total counted; null means there is
+    // none yet (a reopened session this runner has no figure for, and the baseline read at open failed): the next reading is
+    // then only a baseline. `unreadUsage` holds the reply figures of turns the store could not be read for; the next good reading
+    // covers those turns, so they count only if the run ends without one.
+    let storeTokens: OpencodeTokens | null = null;
+    let unreadUsage: RunUsage | undefined;
+    const readStore = async () => {
+      if (cmd.agentKind !== "opencode" || !state.sessionId) return null;
+      const dataHome = opencodeDataHomeOf(env);
+      if (!dataHome) return null;
+      const r = await readOpencodeSessionTokens({ dataHome, agentsRoot: this.opts.fence?.agentsRoot ?? null, sessionId: state.sessionId });
+      if ("why" in r) {
+        this.opts.log?.(`run ${cmd.runId}: couldn't read the session's tokens from OpenCode's store (${r.why}); counting the reply's figure`);
+        return null;
+      }
+      return r.tokens;
+    };
+    const countTokens = async (response: unknown) => {
+      const reply = replyUsage(response);
+      if (cmd.agentKind !== "opencode") {
+        if (reply) usage = addUsage(usage, reply);
+        return;
+      }
+      const now = await readStore();
+      if (!now) {
+        if (reply) unreadUsage = addUsage(unreadUsage, reply);
+        return;
+      }
+      unreadUsage = undefined;
+      if (storeTokens) usage = addUsage(usage, opencodeRunUsage(opencodeTokenDelta(now, storeTokens)));
+      else if (reply) usage = addUsage(usage, reply);
+      storeTokens = now;
+      if (state.sessionId) this.rememberSessionTokens(state.sessionId, now);
     };
     const finish = (stopReason: string | null, error: string | null) => {
       if (!this.runs.has(cmd.runId)) return;
@@ -1878,7 +1949,8 @@ export class SessionManager {
       for (const settle of state.pendingPermissions.values()) settle("deny");
       const reply = message.update();
       if (reply) emit({ type: "run.update", runId: cmd.runId, update: reply });
-      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(usage ? { usage } : {}) });
+      const counted = unreadUsage ? addUsage(usage, unreadUsage) : usage;
+      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(counted ? { usage: counted } : {}) });
       connection.close();
       killGroup(child, 5000, mark);
       dropSkills();
@@ -2050,6 +2122,14 @@ export class SessionManager {
         if (earlier === undefined) costBaselineNeeded = true;
         else lastCostMicros = earlier;
       }
+      // BOS-4505: where this session's token total stands before the first prompt, so a turn counts only what it added.
+      // A session the run just made holds nothing yet. A reopened one starts from the figure this runner last counted, or,
+      // after a runner restart, from a reading taken now (before any turn, so no turn is lost, and the history is never
+      // counted again); if that read fails the first reading after a turn is the baseline instead.
+      if (cmd.agentKind === "opencode") {
+        if (!session.resumed) storeTokens = NO_OPENCODE_TOKENS;
+        else storeTokens = this.sessionTokens.get(session.sessionId) ?? (await readStore());
+      }
       state.cancel = () => void agent.notify(methods.agent.session.cancel, { sessionId: session.sessionId });
       // Steering (BOS-1016): claude-agent-acp and codex-acp advertise it; OpenCode doesn't, so its messages wait for the turn to end.
       // promptRequired makes the adapter hand an idle session's message back to us instead of starting a detached turn,
@@ -2131,7 +2211,7 @@ export class SessionManager {
       };
       let result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: first }] });
       turnEnded();
-      countTokens(result);
+      await countTokens(result);
       await checkpoint("after a turn");
       // Messages that arrived during the turn continue the same session (R37).
       while (state.queued.length && this.runs.has(cmd.runId)) {
@@ -2142,7 +2222,7 @@ export class SessionManager {
         message.split();
         result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text }] });
         turnEnded();
-        countTokens(result);
+        await countTokens(result);
         await checkpoint("after a turn");
       }
       finish(result.stopReason, null);
@@ -2158,6 +2238,9 @@ export class SessionManager {
         const code = (err as { code?: unknown })?.code;
         if (code === -32000 || /authentication required/i.test(message)) message = `${AGY_SIGNIN_NEEDED} ${message}`.slice(0, 500);
       }
+      // BOS-4505: a turn that failed (the provider refused a call, the agent died) still ran the calls before it, and
+      // OpenCode's store holds them; the reply that would have carried a figure never came.
+      if (cmd.agentKind === "opencode" && this.runs.has(cmd.runId)) await countTokens(undefined);
       if (this.runs.has(cmd.runId)) finish(null, sessionError(cmd.agentKind, message));
     }
   }

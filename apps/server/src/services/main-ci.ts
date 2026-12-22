@@ -111,7 +111,8 @@ export type Suspect = { sha: string; message: string; reason: string };
  * and the gate can tell main's known failure from a branch's own. `scope`: repo path prefixes (redScope); null or
  * absent means unknown, and an unknown scope holds every merge, as before R40.
  */
-export type OpenFailure = { ticketId: string; workflow: string; runs: string[]; mainAt?: string; lastGreen?: string | null; suspects?: Suspect[]; job?: string; step?: string; named?: string[]; scope?: string[] | null };
+/** path (BOS-4205): the workflow's file (.github/workflows/x.yml), so an owner card linking it is matched; absent on older entries. */
+export type OpenFailure = { ticketId: string; workflow: string; runs: string[]; path?: string; mainAt?: string; lastGreen?: string | null; suspects?: Suspect[]; job?: string; step?: string; named?: string[]; scope?: string[] | null };
 /** Runs between two ids that were never read because they fell off the pages read (BOS-2468): the recorded reason they got no ticket. */
 export type ReadGap = { afterId: number; beforeId: number; at: string };
 /**
@@ -182,7 +183,7 @@ type ProjectState = {
   /** BOS-3969: run id → how many times the watcher asked GitHub to re-run a hiccup, capped at MAX_HICCUP_RERUNS. */
   reruns?: Record<string, number>;
   /** BOS-3969: open non-code hiccup tickets (refused/capped re-runs, or non-push startup_failure), kept apart from R40's `open`. */
-  hiccups?: Record<string, { ticketId: string; workflow: string; runs: string[] }>;
+  hiccups?: Record<string, OpenHiccup>;
   gaps?: ReadGap[];
   /** BOS-4154: the id of the newest commit comment read for failure reports (every comment up to it has been judged). */
   commentMark?: number;
@@ -191,6 +192,8 @@ type ProjectState = {
   /** BOS-4159: open ticket on the release owner's queue collecting cancelled Release runs when no press ticket is open. */
   cancelledReleaseTicketId?: string;
 };
+/** BOS-3969: an open hiccup ticket. `path` (BOS-4205): the workflow's file, on hiccups recorded since. */
+export type OpenHiccup = { ticketId: string; workflow: string; runs: string[]; path?: string };
 
 /** The newest failed Publish images run on main for this company (or one project), or null if green/unknown (BOS-4159). */
 export async function latestPublishFailure(db: Db, companyId: string, projectId?: string | null): Promise<PublishFailureNotice | null> {
@@ -248,6 +251,17 @@ export function formatPublishFailureWarning(pub: PublishFailureNotice): string {
 export async function mainCiFailures(db: Db, projectId: string): Promise<OpenFailure[]> {
   const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, STATE_KEY(projectId)));
   return Object.values((row?.value as ProjectState | undefined)?.open ?? {});
+}
+
+/**
+ * BOS-4205: every failure the watcher still holds open for a project, code failures and hiccups alike. An entry is
+ * dropped by the watcher on the next finished run of that workflow that no longer shows it, so "held" means "no run
+ * has passed since". Whether its ticket is still open is the caller's read.
+ */
+export async function mainCiHeldFailures(db: Db, projectId: string): Promise<{ failures: OpenFailure[]; hiccups: OpenHiccup[] }> {
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, STATE_KEY(projectId)));
+  const s = row?.value as ProjectState | undefined;
+  return { failures: Object.values(s?.open ?? {}), hiccups: Object.values(s?.hiccups ?? {}) };
 }
 
 /** The part of the repo a path belongs to (R40): `apps/<x>/`, `packages/<x>/`, else its top folder; a file at the root is itself. */
@@ -717,7 +731,7 @@ export function mainCiService(
       "Boss Man opens one ticket per workflow hiccup and says here when main is green again.",
     ].join("\n");
     const t = await deps.createTicket(p.id, { title, body, assigneeAgentId: owner.agentId, urgent: isStartup, risk: "medium", state: "ready" });
-    hiccups[hKey] = { ticketId: t.id, workflow, runs: [run.url] };
+    hiccups[hKey] = { ticketId: t.id, workflow, runs: [run.url], ...(run.path ? { path: run.path } : {}) };
     await writeState(p.id, state);
     if (owner.agentId && deps.notify) {
       await tellOnce(`main CI hiccup ticket ${t.id}`, () => deps.notify!(owner.agentId!, { ticketId: t.id, reason: "main CI hiccup", note: `${title}: ${reason}`, priority: isStartup ? 2 : 1 }), deps.log);
@@ -1169,7 +1183,7 @@ export function mainCiService(
           .filter((t) => !(t.body ?? "").includes("Boss Man opens one ticket for each failing step") && t.title.toLowerCase().includes("main's ci is failing") && t.title.toLowerCase().includes(f.job.toLowerCase()) && t.title.toLowerCase().includes(f.step.toLowerCase()));
         if (byHand) {
           if (isFailure && deps.joinFault) await deps.joinFault({ companyId: p.companyId, mainKey: f.key, url: run.url, line: `Main's CI failed at ${f.job} → ${f.step}.` }).catch((err: Error) => deps.log?.(`main CI: joining a check fault failed: ${err.message}`));
-          state.open[f.key] = { ticketId: byHand.id, workflow, runs: [run.url] };
+          state.open[f.key] = { ticketId: byHand.id, workflow, runs: [run.url], job: f.job, step: f.step, ...(run.path ? { path: run.path } : {}) };
           continue;
         }
         // BOS-4342: don't open a new ticket for a run on a commit older than a merged or done fix for the same check;
@@ -1244,7 +1258,7 @@ export function mainCiService(
         const named = namedFiles(f.lines);
         const tree = named.length ? await Promise.resolve().then(() => deps.gitHosts.treePaths(cfg, token, run.headSha)).catch(() => null) : null;
         const scope = redScope(named, run.path ?? null, tree);
-        state.open[f.key] = { ticketId: t.id, workflow, runs: [run.url], mainAt: run.headSha, lastGreen: green?.headSha ?? null, suspects: blame.suspects, job: f.job, step: f.step, named, scope };
+        state.open[f.key] = { ticketId: t.id, workflow, runs: [run.url], mainAt: run.headSha, lastGreen: green?.headSha ?? null, suspects: blame.suspects, job: f.job, step: f.step, named, scope, ...(run.path ? { path: run.path } : {}) };
         // Saved at once: if a later ticket in this pass fails, the next pass must not open this one again.
         await writeState(p.id, state);
         await record(db, { companyId: p.companyId, ticketId: t.id, kind: "main_ci_failure", summary: `Opened for a failing step on ${p.defaultBranch}`, at: now() });
