@@ -32,6 +32,8 @@ export type Early = { status: "early"; result: LandOnceResult };
 
 /** BOS-2360: the start of a CiStop's `why` when a merge-train member stopped waiting because a GitHub pass behind it covers it. */
 export const COVERED_WHY = "is covered by";
+/** A CiStop's `why` when the CEO or the owner stopped the merge attempt (cancel_merge). */
+const STOPPED_WHY = "the merge attempt was stopped";
 
 /**
  * BOS-3542: check_results.kind of the row that records a merge giving up on GitHub (capped wait, or the merge copy not found).
@@ -44,7 +46,7 @@ export const CI_GAVE_UP_WINDOW_MS = 3 * 60 * 60_000;
 
 export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) {
   const { db, deps, gate, queue, scanListWarning, phases, ciWaits, ciBudgetWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, waitForCi, holdForWaits, holdForSharedFailure } = ctx;
-  const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
+  const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, stopped, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
   // BOS-1070: with the owner's switch on, a GitHub project's merge also waits for GitHub CI on the exact merge commit.
   // The gate pushes that commit to bossman-ci/<ticket>, reads its Actions runs (BOS-1630), and merges only on green.
   // BOS-4325: re-read wait_for_ci live via ciNow() on every merge slot, restack and round (never only once at attempt start),
@@ -461,6 +463,18 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
       recent: flakeCounts,
     });
     if (d.act === "bounce") return { retry: false, why: d.why };
+    // BOS-4223: cancel_merge ends the re-run job too (stopMergeChecks), and this can read that before alongsideCi's watcher sees
+    // the stop. A stopped attempt is not a failed re-run: say so on `stop`, so publishAndWait returns "stopped" and the ticket
+    // stays in review. The stop is recorded before the job is cancelled, so the record is always there to read.
+    const attemptStopped = async () => {
+      if (!(await stopped())) return false;
+      stop.why ??= STOPPED_WHY;
+      stop.stopped = true;
+      return true;
+    };
+    const ended: FlakeAnswer = { retry: false, why: STOPPED_WHY };
+    // Before anything is queued or asked of GitHub: a stop that came earlier found no re-run job to cancel.
+    if (await attemptStopped()) return ended;
     // BOS-2082: a slow GitHub machine: nothing to re-run here; GitHub's retry of the failed jobs gets a fresh machine.
     if (d.act === "retry_slow") return { retry: true, files: [], slow: d.jobs };
     const files = d.files;
@@ -484,6 +498,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
       if (!row) return { retry: false, why: "the re-run at Boss Man's gate disappeared from the check queue" };
       cur = row;
     }
+    if (await attemptStopped()) return ended;
     if (cur.state === "passed") return { retry: true, files };
     const tail = cur.logTail ?? "";
     // BOS-2758: the repo's own rule says the branch touches a shell test that failed: the failure is the branch's.
@@ -845,7 +860,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         await new Promise((resolve) => setTimeout(resolve, CHECK_JOB_POLL_MS));
         if (ciEnded || ciStop.stopped) return;
         if (await leftReview().catch(() => false)) {
-          ciStop.why ??= (await inReview().catch(() => true)) ? "the merge attempt was stopped" : "the ticket left review";
+          ciStop.why ??= (await inReview().catch(() => true)) ? STOPPED_WHY : "the ticket left review";
           ciStop.stopped = true;
           return;
         }
