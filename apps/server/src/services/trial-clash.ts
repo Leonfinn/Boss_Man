@@ -46,11 +46,13 @@ export async function trialBatch(db: Db, runnersSvc: TrialRunners, companyId: st
     if (!items.length) return [];
     const runner = await runnerFor(db, runnersSvc, companyId);
     if (!runner) return null;
-    const [p] = await db.select({ repoUrl: projects.repoUrl, defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, projectId));
-    if (!p?.repoUrl) return null;
+    const [p] = await db.select({ defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, projectId));
+    if (!p) return null;
     const ids = [...new Set(items.flatMap((i) => [i.ticketId, ...i.ahead]))];
     const rows = await db.select({ id: tickets.id, branch: tickets.branch }).from(tickets).where(and(eq(tickets.projectId, projectId), inArray(tickets.id, ids)));
-    const branchOf = new Map(rows.filter((r) => r.branch).map((r) => [r.id, r.branch!]));
+    // A ticket with no branch recorded uses the runner's own name for it (workspace.ts branchFor); a branch the runner
+    // doesn't have comes back "unreadable", never clean.
+    const branchOf = new Map(rows.map((r) => [r.id, r.branch || `bossman/${r.id}`]));
     const out: TrialAnswer[] = [];
     if (!runner.trial) {
       for (const item of items) {
