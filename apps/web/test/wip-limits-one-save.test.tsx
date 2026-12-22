@@ -3,28 +3,38 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WipLimits } from "../src/pages/Settings";
 import type { Company } from "../src/api";
+import { stubFetchByUrl } from "./stub-fetch";
 
-// BOS-1944: the in-progress limits and the merge / quick-check holds are one section with one Save, and that Save is
-// muted until something changes.
+// BOS-1944: the in-progress limits and the quick-check / owner-card holds are one section with one Save, and that Save is
+// muted until something changes. BOS-4466: the work-in-hand limits (per agent, whole company) are in the same section and the
+// same Save, the merges-waiting field is gone, and the kept places are told in words.
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
 
-const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200, headers: { "content-type": "application/json" } });
 const company = { id: "c1", holdStartsMergesWaiting: 20, holdStartsQuickChecksQueued: null } as unknown as Company;
+const WIP = { agent: 2, company: null, defaultAgent: 2 };
+const HAND = { agent: 4, company: 40, kept: 3, defaults: { agent: 4, company: 40, kept: 3 } };
 
-describe("Tickets in progress section", () => {
-  it("has one Save, muted until a field changes, and saves both endpoints together", async () => {
-    const calls: { url: string; method?: string; body?: string }[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string, init?: RequestInit) => {
-        calls.push({ url: String(url), method: init?.method, body: init?.body as string | undefined });
-        return json({ agent: 2, company: null, defaultAgent: 2 });
-      }),
-    );
+type Call = { url: string; method?: string; body?: string };
+const routes = (calls: Call[]) => {
+  const seen = (url: string, init: RequestInit | undefined, body: unknown) => {
+    calls.push({ url, method: init?.method, body: init?.body as string | undefined });
+    return body;
+  };
+  return {
+    "/api/wip-limits": (url: string, init?: RequestInit) => seen(url, init, WIP),
+    "/api/work-in-hand-limits": (url: string, init?: RequestInit) => seen(url, init, HAND),
+    "/api/companies/c1": (url: string, init?: RequestInit) => seen(url, init, {}),
+  };
+};
+
+describe("Work in hand and in progress section", () => {
+  it("has one Save, muted until a field changes, and saves all endpoints together", async () => {
+    const calls: Call[] = [];
+    stubFetchByUrl(routes(calls));
     render(<WipLimits company={company} onChanged={() => {}} />);
     await screen.findByLabelText(/Tickets in progress, whole company/);
     const saves = screen.getAllByRole("button", { name: /^Save/ }) as HTMLButtonElement[];
@@ -33,10 +43,10 @@ describe("Tickets in progress section", () => {
     expect(save.disabled).toBe(true);
     expect(save.className).not.toContain("primary");
 
-    fireEvent.change(screen.getByLabelText(/whole company/), { target: { value: "5" } });
+    fireEvent.change(screen.getByLabelText(/whole company \(leave empty/), { target: { value: "5" } });
     expect(screen.getByText("Unsaved changes")).toBeTruthy();
     expect(save.className).toContain("primary");
-    fireEvent.change(screen.getByLabelText(/whole company/), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText(/whole company \(leave empty/), { target: { value: "" } });
     expect(save.disabled).toBe(true);
 
     fireEvent.change(screen.getByLabelText(/quick checks are queued/), { target: { value: "7" } });
@@ -44,18 +54,14 @@ describe("Tickets in progress section", () => {
     await waitFor(() => expect(calls.some((c) => c.url.includes("/api/companies/c1") && c.method === "PATCH")).toBe(true));
     expect(calls.some((c) => c.url.includes("/api/wip-limits") && c.method === "PUT")).toBe(true);
     expect(calls.find((c) => c.method === "PATCH")!.body).toContain('"holdStartsQuickChecksQueued":7');
+    // The merges-waiting hold is no longer sent (nothing reads it).
+    expect(calls.find((c) => c.method === "PATCH")!.body).not.toContain("holdStartsMergesWaiting");
   });
 
   // BOS-2196: the third limit, cards that need the owner, saves with the same one Save and is off (null) when empty.
   it("saves the 'need you' limit with the other two, and an empty box sends null", async () => {
-    const calls: { method?: string; body?: string }[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (_url: string, init?: RequestInit) => {
-        calls.push({ method: init?.method, body: init?.body as string | undefined });
-        return json({ agent: 2, company: null, defaultAgent: 2 });
-      }),
-    );
+    const calls: Call[] = [];
+    stubFetchByUrl(routes(calls));
     render(<WipLimits company={company} onChanged={() => {}} />);
     const box = (await screen.findByLabelText(/Hold new starts when this many need you/)) as HTMLInputElement;
     expect(box.value).toBe("");
@@ -63,6 +69,31 @@ describe("Tickets in progress section", () => {
     fireEvent.click(screen.getAllByRole("button", { name: /^Save/ })[0]!);
     await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
     const body = JSON.parse(calls.find((c) => c.method === "PATCH")!.body!) as Record<string, unknown>;
-    expect(body).toMatchObject({ holdStartsMergesWaiting: 20, holdStartsQuickChecksQueued: null, holdStartsOwnerWaiting: 5 });
+    expect(body).toEqual({ holdStartsQuickChecksQueued: null, holdStartsOwnerWaiting: 5 });
+  });
+
+  it("shows the work-in-hand limits with their defaults and the kept places, and has no merges-waiting field", async () => {
+    stubFetchByUrl(routes([]));
+    render(<WipLimits company={company} onChanged={() => {}} />);
+    expect(((await screen.findByLabelText("Work in hand per agent")) as HTMLInputElement).value).toBe("4");
+    expect((screen.getByLabelText("Work in hand, whole company") as HTMLInputElement).value).toBe("40");
+    expect(screen.getByTestId("kept-places").textContent).toMatch(/The last 3 places are kept/);
+    expect(screen.getByTestId("kept-places").textContent).toMatch(/An agent's own urgent or live-fix mark does not take one/);
+    expect(screen.queryByLabelText(/merges are waiting/)).toBeNull();
+  });
+
+  it("saves the work-in-hand limits to their own endpoint with the kept places unchanged, and there is no way to leave them empty", async () => {
+    const calls: Call[] = [];
+    stubFetchByUrl(routes(calls));
+    render(<WipLimits company={company} onChanged={() => {}} />);
+    const agent = (await screen.findByLabelText("Work in hand per agent")) as HTMLInputElement;
+    const save = screen.getAllByRole("button", { name: /^Save/ })[0] as HTMLButtonElement;
+    fireEvent.change(agent, { target: { value: "" } });
+    expect(save.disabled).toBe(true);
+    fireEvent.change(agent, { target: { value: "6" } });
+    expect(save.disabled).toBe(false);
+    fireEvent.click(save);
+    await waitFor(() => expect(calls.some((c) => c.url.includes("/api/work-in-hand-limits") && c.method === "PUT")).toBe(true));
+    expect(JSON.parse(calls.find((c) => c.url.includes("/api/work-in-hand-limits") && c.method === "PUT")!.body!)).toEqual({ agent: 6, company: 40, kept: 3 });
   });
 });

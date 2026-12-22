@@ -2757,7 +2757,8 @@ export async function buildApp(opts: AppOptions) {
     owner.post("/api/projects/:id/tickets", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
       const body = TicketFields.partial().required({ title: true }).parse(req.body);
-      return reply.code(201).send(await work.createTicket(id, body));
+      // BOS-4466: the owner's own urgent or live-fix mark may take a kept place past the work-in-hand limit.
+      return reply.code(201).send(await work.createTicket(id, { ...body, markedByOwner: true }));
     });
 
     /** One ticket with its project and assignee, for the ticket page. */
@@ -3087,7 +3088,7 @@ export async function buildApp(opts: AppOptions) {
       if (costCapUsd !== undefined) await db.update(tickets).set({ costCapMicros: costCapUsd === null ? null : usdToMicros(costCapUsd) }).where(eq(tickets.id, id));
       // BOS-1516: the owner's urgent switch is "Priority 1": it records that the owner set it, and a ticket already waiting for a
       // merge train seat moves up now (the landing's wait loop would also notice within a poll).
-      const updated = await work.updateTicket(id, fields.urgent === undefined ? fields : { ...fields, urgentByOwner: fields.urgent });
+      const updated = await work.updateTicket(id, { ...(fields.urgent === undefined ? fields : { ...fields, urgentByOwner: fields.urgent }), markedByOwner: true });
       if (fields.urgent) retierWaiting(updated.projectId, id, 0);
       return updated;
     });
@@ -3102,7 +3103,7 @@ export async function buildApp(opts: AppOptions) {
       await db.update(featuresTable).set({ priorityOne: on }).where(eq(featuresTable.id, id));
       const open = and(eq(tickets.featureId, id), ne(tickets.systemState, "done"));
       const changed = on
-        ? await db.update(tickets).set({ urgent: true, urgentByOwner: true, version: sql`${tickets.version} + 1` }).where(and(open, or(eq(tickets.urgent, false), eq(tickets.urgentByOwner, false)))).returning({ id: tickets.id, projectId: tickets.projectId })
+        ? await db.update(tickets).set({ urgent: true, urgentByOwner: true, keptMarkBy: "owner", keptMarkAt: new Date(), version: sql`${tickets.version} + 1` }).where(and(open, or(eq(tickets.urgent, false), eq(tickets.urgentByOwner, false)))).returning({ id: tickets.id, projectId: tickets.projectId })
         : await db.update(tickets).set({ urgent: false, urgentByOwner: false, version: sql`${tickets.version} + 1` }).where(and(open, eq(tickets.urgentByOwner, true))).returning({ id: tickets.id, projectId: tickets.projectId });
       if (on) for (const c of changed) retierWaiting(c.projectId, c.id, 0);
       // BOS-2090: urgent tasks get past the usage hold, so each task the switch changed leaves a line saying when and why.
@@ -3169,7 +3170,7 @@ export async function buildApp(opts: AppOptions) {
           } else if (a.type === "assign") {
             await work.updateTicket(id, { assigneeAgentId: a.assigneeAgentId });
           } else {
-            const updated = await work.updateTicket(id, { urgent: a.on, urgentByOwner: a.on });
+            const updated = await work.updateTicket(id, { urgent: a.on, urgentByOwner: a.on, markedByOwner: true });
             if (a.on) retierWaiting(updated.projectId, id, 0);
           }
           done.push({ id, ref });

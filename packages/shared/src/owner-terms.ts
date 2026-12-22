@@ -247,6 +247,13 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     meaning: "A change's turn to go into the code while the other approved changes wait, so two changes rebuilt after main moved don't keep pushing past each other.",
     pattern: /\blanding turn\b/i,
   },
+  {
+    // BOS-4466: the one count the start limit uses, shown on the limits screen as "Work in hand".
+    id: "work-in-hand",
+    term: "Work in hand",
+    meaning: "A ticket from the first time it starts until it is merged, done or cancelled, whichever column it sits in (in progress, blocked, held or in review). At the limit, no new ticket starts for that agent or company.",
+    pattern: /\bwork in hand\b/i,
+  },
 ];
 
 /**

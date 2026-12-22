@@ -1141,20 +1141,14 @@ export function RunLimits({ updatesHref }: { updatesHref?: string } = {}) {
 }
 
 /**
- * Hold new starts while the merge line or the quick-check queue is long (BOS-1489), per company. Empty = off. Only the
+ * Hold new starts while the quick-check queue is long or cards wait for the owner (BOS-1489), per company. Empty = off. (The
+ * merges-waiting hold was replaced by the work-in-hand limit, BOS-4466.) Only the
  * fields: WipLimits saves them together with the in-progress limits (BOS-1944), one Save for the section.
  */
-function HoldStarts({ v, onChange }: { v: { merges: string; checks: string; owner: string }; onChange: (next: { merges: string; checks: string; owner: string }) => void }) {
+function HoldStarts({ v, onChange }: { v: { checks: string; owner: string }; onChange: (next: { checks: string; owner: string }) => void }) {
   const setEdit = onChange;
   return (
     <>
-      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-        <label htmlFor="hold-merges">Hold new starts while this many merges are waiting (leave empty for off)</label>
-        <input id="hold-merges" type="number" min={1} max={1000} placeholder="Off" value={v.merges} onChange={(e) => setEdit({ ...v, merges: e.target.value })} style={{ width: 100 }} />
-        <p className="muted" style={{ fontSize: 14 }}>
-          Off by default. While at least this many approved tickets wait in the merge line (the figure on the Merge queue page), a Ready ticket is not started: it shows "Held: 31 merges waiting (limit 20)" and starts by itself when the line is shorter. Work already in progress, reviews, sent-back work, merges, after-merge checks, urgent and live-fix tickets, and the CEO's own tickets carry on.
-        </p>
-      </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         <label htmlFor="hold-checks">Hold new starts while this many quick checks are queued (leave empty for off)</label>
         <input id="hold-checks" type="number" min={1} max={1000} placeholder="Off" value={v.checks} onChange={(e) => setEdit({ ...v, checks: e.target.value })} style={{ width: 100 }} />
@@ -1171,35 +1165,55 @@ function HoldStarts({ v, onChange }: { v: { merges: string; checks: string; owne
   );
 }
 
+type InHandView = { agent: number; company: number; kept: number; defaults: { agent: number; company: number; kept: number } };
+
 /**
- * Tickets in progress per agent (BOS-1029): an agent finishes before it starts more. Only in-progress tickets
- * count (review, blocked and done don't). Empty box = No limit.
+ * Work in hand (BOS-4466) and tickets in progress (BOS-1029). A ticket is work in hand from its first start until it is merged,
+ * done or cancelled, whatever column it sits in; at the limit nothing new starts. The in-progress limits stay beside it. Empty box
+ * = No limit for the in-progress ones; the work-in-hand ones always have a number.
  */
 export function WipLimits({ company, onChanged }: { company?: Company; onChanged?: () => void } = {}) {
   const view = usePoll((signal) => api<{ agent: number | null; company: number | null; defaultAgent: number }>("/api/wip-limits", { signal }), 30_000, "wip-limits");
+  const inHand = usePoll((signal) => api<InHandView>("/api/work-in-hand-limits", { signal }), 30_000, "work-in-hand-limits");
   const act = useAction();
-  const [edit, setEdit] = useState<{ agent: string; company: string; merges: string; checks: string; owner: string } | null>(null);
+  const [edit, setEdit] = useState<{ handAgent: string; handCompany: string; agent: string; company: string; checks: string; owner: string } | null>(null);
   const [saved, setSaved] = useState(false);
   // Right after a save, show what was just saved until the refetch brings the same values back (no stale numbers in between).
-  const [last, setLast] = useState<{ agent: string; company: string; merges: string; checks: string; owner: string } | null>(null);
+  const [last, setLast] = useState<{ handAgent: string; handCompany: string; agent: string; company: string; checks: string; owner: string } | null>(null);
   const d = view.data;
-  useEffect(() => setLast(null), [d, company?.holdStartsMergesWaiting, company?.holdStartsQuickChecksQueued, company?.holdStartsOwnerWaiting]);
-  if (!d) return null;
+  const h = inHand.data;
+  useEffect(() => setLast(null), [d, h, company?.holdStartsQuickChecksQueued, company?.holdStartsOwnerWaiting]);
+  if (!d || !h) return null;
   const text = (n: number | null | undefined) => (n == null ? "" : String(n));
-  const base = last ?? { agent: text(d.agent), company: text(d.company), merges: text(company?.holdStartsMergesWaiting), checks: text(company?.holdStartsQuickChecksQueued), owner: text(company?.holdStartsOwnerWaiting) };
+  const base = last ?? { handAgent: text(h.agent), handCompany: text(h.company), agent: text(d.agent), company: text(d.company), checks: text(company?.holdStartsQuickChecksQueued), owner: text(company?.holdStartsOwnerWaiting) };
   const v = edit ?? base;
   const parse = (s: string) => (s.trim() === "" ? null : Number(s));
-  const [a, c, m, q, o] = [parse(v.agent), parse(v.company), parse(v.merges), parse(v.checks), parse(v.owner)];
+  const [ha, hc, a, c, q, o] = [parse(v.handAgent), parse(v.handCompany), parse(v.agent), parse(v.company), parse(v.checks), parse(v.owner)];
   const okHold = (n: number | null) => n === null || (Number.isInteger(n) && n >= 1 && n <= 1000);
-  const valid = (a === null || (Number.isInteger(a) && a >= 1 && a <= 50)) && (c === null || (Number.isInteger(c) && c >= 1 && c <= 1000)) && (!company || (okHold(m) && okHold(q) && okHold(o)));
-  const dirty = !!edit && (v.agent !== base.agent || v.company !== base.company || (!!company && (v.merges !== base.merges || v.checks !== base.checks || v.owner !== base.owner)));
+  const okHand = (n: number | null, max: number) => n !== null && Number.isInteger(n) && n >= 1 && n <= max;
+  const valid = okHand(ha, 50) && okHand(hc, 1000) && hc! >= h.kept && (a === null || (Number.isInteger(a) && a >= 1 && a <= 50)) && (c === null || (Number.isInteger(c) && c >= 1 && c <= 1000)) && (!company || (okHold(q) && okHold(o)));
+  const dirty = !!edit && (v.handAgent !== base.handAgent || v.handCompany !== base.handCompany || v.agent !== base.agent || v.company !== base.company || (!!company && (v.checks !== base.checks || v.owner !== base.owner)));
   return (
-    <Section id="wip-limits-h" title="Tickets in progress">
+    <Section id="wip-limits-h" title="Work in hand and in progress">
+      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+        <label htmlFor="hand-agent">Work in hand per agent</label>
+        <input id="hand-agent" type="number" min={1} max={50} value={v.handAgent} onChange={(e) => setEdit({ ...v, handAgent: e.target.value })} style={{ width: 100 }} />
+        <p className="muted" style={{ fontSize: 14 }}>
+          A ticket is work in hand from the first time it starts until it is merged, done or cancelled, whichever column it sits in (in progress, blocked, held or in review). At this many, a new ticket for that agent waits in Ready with the reason on it, and starts by itself when one of theirs is merged, done or cancelled. Parking a ticket in Blocked or Review does not free a place. Default {h.defaults.agent}. Work already started is never held, and an agent already over the limit is not interrupted.
+        </p>
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+        <label htmlFor="hand-company">Work in hand, whole company</label>
+        <input id="hand-company" type="number" min={1} max={1000} value={v.handCompany} onChange={(e) => setEdit({ ...v, handCompany: e.target.value })} style={{ width: 100 }} />
+        <p className="muted" style={{ fontSize: 14 }} data-testid="kept-places">
+          Default {h.defaults.company}. The last {h.kept} places are kept: only a ticket you or the CEO marked urgent or as fixing a live fault, and the first ticket of a chain that started work is waiting on, may use them; a kept ticket may be its agent's one over the limit. An agent's own urgent or live-fix mark does not take one. Only you can change these limits; each change is written in the company's history.
+        </p>
+      </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         <label htmlFor="wip-agent">Tickets in progress per agent (leave empty for no limit)</label>
         <input id="wip-agent" type="number" min={1} max={50} placeholder="No limit" value={v.agent} onChange={(e) => setEdit({ ...v, agent: e.target.value })} style={{ width: 100 }} />
         <p className="muted" style={{ fontSize: 14 }}>
-          How many tickets one agent may have in progress at once (default {d.defaultAgent}: one being worked, one waiting on its check). At the limit, a new ticket for that agent waits in Ready and starts by itself when one of their tickets goes to review, done or blocked. Only in-progress tickets count. Work already started is never held (changes requested, a failed merge check), and an urgent ticket may start one over. Agents already over the limit are not interrupted; they just start nothing new until they are back under.
+          How many of those an agent may have in progress at once (default {d.defaultAgent}: one being worked, one waiting on its check), inside the work-in-hand limit above. At the limit, a new ticket for that agent waits in Ready and starts by itself when one of their tickets goes to review, done or blocked. Only in-progress tickets count here. Work already started is never held (changes requested, a failed merge check). Agents already over the limit are not interrupted; they just start nothing new until they are back under.
         </p>
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -1217,10 +1231,12 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
           onClick={() =>
             void act.run(async () => {
               await api("/api/wip-limits", { method: "PUT", body: { agent: a, company: c } });
+              await api("/api/work-in-hand-limits", { method: "PUT", body: { agent: ha, company: hc, kept: h.kept } });
               if (company) {
-                await api(`/api/companies/${company.id}`, { method: "PATCH", body: { holdStartsMergesWaiting: m, holdStartsQuickChecksQueued: q, holdStartsOwnerWaiting: o } });
+                await api(`/api/companies/${company.id}`, { method: "PATCH", body: { holdStartsQuickChecksQueued: q, holdStartsOwnerWaiting: o } });
                 onChanged?.();
               }
+              inHand.reload();
               setLast(v);
               setEdit(null);
               setSaved(true);

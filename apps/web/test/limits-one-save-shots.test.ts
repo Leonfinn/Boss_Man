@@ -16,7 +16,7 @@ afterAll(async () => {
 });
 
 const out = process.env.BOSSMAN_SCRATCH;
-const api = { ...API, "/api/settings/check-queue": { mode: "server", slots: 2, maxSlots: 4, defaultSlots: 2, runnersTooOld: [] },"/api/run-limits": { instance: 4, company: 2, background: 1, defaults: { instance: 4, company: 2, background: 1 } },"/api/wip-limits": { agent: 2, company: null, defaultAgent: 2 } };
+const api = { ...API, "/api/settings/check-queue": { mode: "server", slots: 2, maxSlots: 4, defaultSlots: 2, runnersTooOld: [] },"/api/run-limits": { instance: 4, company: 2, background: 1, defaults: { instance: 4, company: 2, background: 1 } },"/api/wip-limits": { agent: 2, company: null, defaultAgent: 2 }, "/api/work-in-hand-limits": { agent: 4, company: 40, kept: 3, defaults: { agent: 4, company: 40, kept: 3 } } };
 
 const PROFILES = [
   { name: "phone-380", width: 380, height: 800, touch: true, ratio: 2 },
