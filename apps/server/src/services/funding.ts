@@ -631,13 +631,12 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
    * whose agent is set to pay from this source: the card says so rather than counting them on the agent's setting.
    * The one place a run query reads the agent's setting, and only to say "these may be yours, nobody recorded it".
    */
-  async function notRecordedRuns(id: string, since: Date, now: Date, companyId?: string) {
+  async function notRecordedRuns(id: string, since: Date, now: Date) {
     const [row] = await db
       .select({ runs: count(), ...runTokensExpr() })
       .from(runs)
       .innerJoin(agents, eq(agents.id, runs.agentId))
-      .leftJoin(engagements, eq(engagements.id, runs.engagementId))
-      .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), notRecorded(), eq(agents.fundingSourceId, id), companyId ? sql`coalesce(${engagements.requesterCompanyId}, ${runs.companyId}) = ${companyId}` : undefined));
+      .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), notRecorded(), eq(agents.fundingSourceId, id)));
     return { runs: Number(row?.runs ?? 0), tokens: tokensFromRow(row) };
   }
 
@@ -804,11 +803,6 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * copy of "which runs are unpriced" that disagrees with the spend page: the source is the account that served the run
      * (`servedBy`), the same rule the daily bars use.
      */
-    /** Runs of the last `days` days with no record of the account that served them whose agents are set to this source, optionally one company's. */
-    async notRecorded(id: string, now = new Date(), days = 7, timeZone = "Europe/London", companyId?: string) {
-      return notRecordedRuns(id, usageWindow(now, timeZone, days).start, now, companyId);
-    },
-
     async unpricedRuns(id: string, now = new Date(), days = 7, timeZone = "Europe/London") {
       const since = usageWindow(now, timeZone, days).start; // the chart's window (BOS-3593)
       const c = await pricedCoverage(db, and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id)));
@@ -859,15 +853,14 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * (a subscription's real measure) and the money its cost events add up to. Days are the
      * owner's local days (e.g. BST in a UK summer), since that's how Claude's limits are shown.
      */
-    async daily(id: string, now = new Date(), timeZone = "Europe/London", days = 7, companyId?: string) {
+    async daily(id: string, now = new Date(), timeZone = "Europe/London", days = 7) {
       // Calendar dates in that zone and the instant the oldest starts: the one window all the card's figures read (BOS-3593).
       const { dates, start: since } = usageWindow(now, timeZone, days);
       const runsHere = await db
         .select({ startedAt: runs.startedAt, input: runs.inputTokens, output: runs.outputTokens, cacheRead: runs.cachedReadTokens, cacheWrite: runs.cachedWriteTokens })
         .from(runs)
-        .leftJoin(engagements, eq(engagements.id, runs.engagementId))
-        .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id), companyId ? sql`coalesce(${engagements.requesterCompanyId}, ${runs.companyId}) = ${companyId}` : undefined));
-      const money = await db.select({ occurredAt: costEvents.occurredAt, costMicros: costEvents.costMicros }).from(costEvents).where(and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lte(costEvents.occurredAt, now), companyId ? sql`coalesce(${costEvents.chargedCompanyId}, ${costEvents.companyId}) = ${companyId}` : undefined));
+        .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id)));
+      const money = await db.select({ occurredAt: costEvents.occurredAt, costMicros: costEvents.costMicros }).from(costEvents).where(and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lte(costEvents.occurredAt, now)));
       // One pass per row, not one per row per day (BOS-643: a week of runs froze the server).
       // `tokens` is all four kinds (BOS-3425); `inputTokens`/`outputTokens` are kept for older readers.
       const byDay = new Map(dates.map((d) => [d, { day: d, runs: 0, tokens: ZERO_TOKENS(), inputTokens: 0, outputTokens: 0, costMicros: 0 }]));
@@ -929,11 +922,11 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * Man's own calls outside an agent run (BOS-3334) are held apart in `bossCalls`, from their cost rows, by what made
      * the call, and kept out of the agent and project splits so no agent looks like it spent them.
      */
-    async whoUsedIt(id: string, now = new Date(), days = 7, top = 5, timeZone = "Europe/London", companyId?: string) {
+    async whoUsedIt(id: string, now = new Date(), days = 7, top = 5, timeZone = "Europe/London") {
       const since = usageWindow(now, timeZone, days).start; // the chart's window (BOS-3593)
       const micros = sql<number>`coalesce(sum(${costEvents.costMicros}), 0)::float8`;
-      const costWhere = and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lte(costEvents.occurredAt, now), companyId ? sql`coalesce(${costEvents.chargedCompanyId}, ${costEvents.companyId}) = ${companyId}` : undefined);
-      const runWhere = and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id), companyId ? sql`coalesce(${engagements.requesterCompanyId}, ${runs.companyId}) = ${companyId}` : undefined);
+      const costWhere = and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lte(costEvents.occurredAt, now));
+      const runWhere = and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id));
       // Spend as before: every cost row on the source, Boss Man's own calls included (they are part of the total).
       const [spend] = await db.select({ micros }).from(costEvents).where(costWhere);
       const totalMicros = Number(spend?.micros ?? 0);
@@ -945,7 +938,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         .groupBy(costEvents.caller);
       // Tokens from the runner's own runs (all four kinds) plus Boss Man's own calls, so the total is everything the
       // source used and the shares add to 100%. The agent and project splits read only the runs.
-      const [runTotals] = await db.select(runTokensExpr()).from(runs).leftJoin(engagements, eq(engagements.id, runs.engagementId)).where(runWhere);
+      const [runTotals] = await db.select(runTokensExpr()).from(runs).where(runWhere);
       const totalTokens = bossRows.reduce((acc, r) => (addTokens(acc, tokensFromRow(r)), acc), tokensFromRow(runTotals));
       if (totalTokens.total <= 0 && totalMicros <= 0) return { days, totalTokens: ZERO_TOKENS(), totalMicros: 0, agents: [], projects: [], bossCalls: [] };
       // Spend per agent and per project, from the agent-run cost rows (a caller row would otherwise land under "No project").
@@ -969,7 +962,6 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         .select({ key: runs.agentId, name: agents.name, ...runTokensExpr(), engaged: sql<boolean>`coalesce(bool_or(${runs.engagementId} is not null), false)` })
         .from(runs)
         .leftJoin(agents, eq(agents.id, runs.agentId))
-        .leftJoin(engagements, eq(engagements.id, runs.engagementId))
         .where(runWhere)
         .groupBy(runs.agentId, agents.name);
       // Tokens per project. Engagement work is charged to the requester's company and project (R26), as its spend is; any
