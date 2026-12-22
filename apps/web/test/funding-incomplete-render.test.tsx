@@ -101,6 +101,15 @@ const complete: FundingStatus = {
   ...base,
   source: { id: "s1", name: "Ollama", kind: "subscription", provider: "ollama" },
   incompleteSince: null,
+  titleCallLowSince: null,
+} as unknown as FundingStatus;
+
+// BOS-4508: a 1.x run counted from OpenCode's own store: every model call is counted, only the title call is missing.
+const titleLow: FundingStatus = {
+  ...base,
+  source: { id: "s1", name: "Ollama", kind: "subscription", provider: "ollama" },
+  incompleteSince: null,
+  titleCallLowSince: "2026-12-04T08:00:00.000Z",
 } as unknown as FundingStatus;
 
 const page = (s: FundingStatus) =>
@@ -150,6 +159,25 @@ for (const { name: engine, browser: b } of engines) {
           expect(got.height).toBeGreaterThan(0);
           expect(got.overflow).toBeLessThanOrEqual(1);
           const path = await shotPath(`${engine}-${d.name}`);
+          if (path) await p.screenshot({ path, fullPage: true });
+        } finally {
+          await p.close();
+        }
+      });
+
+      it(`${d.name}: a store-counted 1.x run says it reads low only by one small title call per session`, async () => {
+        const p = await b!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+        try {
+          await p.setContent(page(titleLow), { waitUntil: "load" });
+          const got = await p.evaluate(read);
+          expect(got.lineText).toContain("title call");
+          expect(got.lineText).toMatch(/read low by one small title call per session/);
+          expect(got.text).not.toContain("counts only the last model call");
+          expect(got.lineVisible).toBe(true);
+          expect(got.inside).toBe(true);
+          expect(got.height).toBeGreaterThan(0);
+          expect(got.overflow).toBeLessThanOrEqual(1);
+          const path = await shotPath(`${engine}-${d.name}-title`);
           if (path) await p.screenshot({ path, fullPage: true });
         } finally {
           await p.close();

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { majorAt, MAX_TRANSITIONS, opencodeMajor, opencodeTransitions, recordOpencodeMajor, type OpencodeTransition } from "../src/services/opencode-version.js";
+import { majorAt, MAX_TRANSITIONS, opencodeMajor, opencodeStoreTransitions, opencodeTransitions, recordOpencodeMajor, recordOpencodeStore, storeCountedAt, type OpencodeTransition } from "../src/services/opencode-version.js";
+import { settings } from "../src/db/schema.js";
 import { makeApp, type TestApp } from "./helpers.js";
 
 let t: TestApp;
@@ -61,5 +62,37 @@ describe("recording a runner's OpenCode history (BOS-3540)", () => {
     for (let i = 1; i <= MAX_TRANSITIONS + 5; i++) await recordOpencodeMajor(t.db, "r2", i % 2 === 0 ? 2 : 1, new Date(2026, 0, i));
     const history = await opencodeTransitions(t.db, "r2");
     expect(history.length).toBe(MAX_TRANSITIONS);
+  });
+});
+
+describe("recording a runner's OpenCode store count (BOS-4508)", () => {
+  it("before any transition a runner is not counting from the store, and an old runner writes no row", async () => {
+    expect(storeCountedAt([], new Date("2026-12-01T00:00:00Z"))).toBe(false);
+    await recordOpencodeStore(t.db, "r1", false, new Date("2026-11-01T00:00:00Z"));
+    expect(await opencodeStoreTransitions(t.db, "r1")).toEqual([]);
+  });
+
+  it("records when a runner starts counting from the store and when a rollback stops it", async () => {
+    await recordOpencodeStore(t.db, "r1", true, new Date("2026-12-03T00:00:00Z"));
+    await recordOpencodeStore(t.db, "r1", true, new Date("2026-12-04T00:00:00Z")); // same value: no new step
+    await recordOpencodeStore(t.db, "r1", false, new Date("2026-12-05T00:00:00Z"));
+    const history = await opencodeStoreTransitions(t.db, "r1");
+    expect(history).toEqual([
+      { store: true, at: "2026-12-03T00:00:00.000Z" },
+      { store: false, at: "2026-12-05T00:00:00.000Z" },
+    ]);
+    expect(storeCountedAt(history, new Date("2026-12-02T23:00:00Z"))).toBe(false);
+    expect(storeCountedAt(history, new Date("2026-12-03T00:00:00Z"))).toBe(true);
+    expect(storeCountedAt(history, new Date("2026-12-05T00:00:00Z"))).toBe(false);
+  });
+
+  it("keeps at most MAX_TRANSITIONS steps", async () => {
+    for (let i = 1; i <= MAX_TRANSITIONS + 5; i++) await recordOpencodeStore(t.db, "r2", i % 2 === 0, new Date(2026, 0, i));
+    expect((await opencodeStoreTransitions(t.db, "r2")).length).toBe(MAX_TRANSITIONS);
+  });
+
+  it("ignores a malformed stored step", async () => {
+    await t.db.insert(settings).values({ key: "opencode-store-log:r3", value: [{ store: true, at: "2026-12-03T00:00:00Z" }, { store: "yes", at: "2026-12-04T00:00:00Z" }] } as never);
+    expect(await opencodeStoreTransitions(t.db, "r3")).toEqual([{ store: true, at: "2026-12-03T00:00:00Z" }]);
   });
 });

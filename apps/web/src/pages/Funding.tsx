@@ -972,6 +972,15 @@ export function SourceCard({ s }: { s: FundingStatus }) {
           the week shown.
         </span>
       )}
+      {s.titleCallLowSince && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          Runs from {when(s.titleCallLowSince)} were counted from OpenCode's own session store, which holds every model
+          call of a run except the one small title call OpenCode makes for each new session, so this card's tokens and
+          cost read low by one small title call per session (that gap can't be corrected after the fact). A runner built
+          with OpenCode 2.x counts every call, title call included; this note stays only while such runs remain in the
+          week shown.
+        </span>
+      )}
     </section>
   );
 }

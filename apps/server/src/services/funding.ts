@@ -30,7 +30,7 @@ import {
 import type { Db } from "../db/client.js";
 import { isUnpricedCheck, NO_LIST_PRICE_CHECK, pricedCoverage } from "./cost-check.js";
 import { notRecorded, servedBy } from "./served-account.js";
-import { majorAt, opencodeTransitions, type OpencodeTransition } from "./opencode-version.js";
+import { majorAt, opencodeStoreTransitions, opencodeTransitions, storeCountedAt, type OpencodeStoreTransition, type OpencodeTransition } from "./opencode-version.js";
 import { endUsedUpOnReading } from "./account-used-up.js";
 import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runners, runs, secretGrants, settings, tickets } from "../db/schema.js";
 
@@ -752,6 +752,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       // the account stopped reporting leaves the list; its saved on/off choice stays in quotaDisabledWindows (BOS-1916).
       // Synthetic keeps every name it has fed in, as before.
       const windowsSeen = source.kind !== "subscription" ? [] : source.provider === "synthetic" ? [...new Set((await db.selectDistinct({ window: quotaSamples.window }).from(quotaSamples).where(eq(quotaSamples.fundingSourceId, id))).map((r) => r.window))].sort() : quota.map((q) => q.window).sort();
+      const low = await this.opencodeLowSince(id, now, 7, timeZone);
       return {
         source,
         credit,
@@ -778,7 +779,9 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
          * null when every OpenCode run in it was served by OpenCode 2.x (every call counted) or none is OpenCode; see
          * `incompleteSince`.
          */
-        incompleteSince: await this.incompleteSince(id, now, 7, timeZone),
+        incompleteSince: low.incompleteSince,
+        /** BOS-4508: the earliest OpenCode 1.x run served by a runner counting from OpenCode's own store; it misses only the one title call per session. */
+        titleCallLowSince: low.titleCallLowSince,
         totalSpentMicros: spend.total,
         // Boss Man only sees its own runs (spike S3: no Admin API on individual accounts).
         coverage: "boss_man_runs_only" as const,
@@ -824,9 +827,20 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * day bars and totals use (BOS-3593). A Claude or Codex run is unaffected (their reply already adds up every step).
      */
     async incompleteSince(id: string, now = new Date(), days = 7, timeZone = "Europe/London"): Promise<Date | null> {
+      return (await this.opencodeLowSince(id, now, days, timeZone)).incompleteSince;
+    },
+
+    /**
+     * BOS-4508: splits the low-reading OpenCode runs in the window into the two reasons they read low:
+     *  - `incompleteSince`: 1.x (or unknown) runs not counted from OpenCode's store, which hold only the last model call;
+     *  - `titleCallLowSince`: 1.x (or unknown) runs counted from the store (BOS-4505), which hold every call except the
+     *    one small title call OpenCode makes for each new session.
+     * 2.x runs count every call and are never flagged. Each run is judged by the runner's histories at its start.
+     */
+    async opencodeLowSince(id: string, now = new Date(), days = 7, timeZone = "Europe/London"): Promise<{ incompleteSince: Date | null; titleCallLowSince: Date | null }> {
       const since = usageWindow(now, timeZone, days).start; // the chart's window (BOS-3593)
       // A funding source is shared across companies and a runner is per company, so each OpenCode run is judged by the
-      // version history of the runner of the company it ran for. `runners.company_id` is unique, so the join is one row.
+      // histories of the runner of the company it ran for. `runners.company_id` is unique, so the join is one row.
       const rows = await db
         .select({ startedAt: runs.startedAt, runnerId: runners.id })
         .from(runs)
@@ -835,17 +849,30 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), eq(agents.agentKind, "opencode"), servedBy(id)))
         .orderBy(runs.startedAt);
       const histories = new Map<string, OpencodeTransition[]>();
+      const storeHistories = new Map<string, OpencodeStoreTransition[]>();
       const historyOf = async (runnerId: string | null) => {
-        if (!runnerId) return []; // no runner row for that company: its version is unknown, so the run reads low
-        let h = histories.get(runnerId);
-        if (!h) {
-          h = await opencodeTransitions(db, runnerId);
-          histories.set(runnerId, h);
+        if (!runnerId) return { versions: [], stores: [] }; // no runner row: version and store count unknown, so it reads low
+        let versions = histories.get(runnerId);
+        if (!versions) {
+          versions = await opencodeTransitions(db, runnerId);
+          histories.set(runnerId, versions);
         }
-        return h;
+        let stores = storeHistories.get(runnerId);
+        if (!stores) {
+          stores = await opencodeStoreTransitions(db, runnerId);
+          storeHistories.set(runnerId, stores);
+        }
+        return { versions, stores };
       };
-      for (const r of rows) if (majorAt(await historyOf(r.runnerId), r.startedAt) < 2) return r.startedAt;
-      return null;
+      let incompleteSince: Date | null = null;
+      let titleCallLowSince: Date | null = null;
+      for (const r of rows) {
+        const h = await historyOf(r.runnerId);
+        if (majorAt(h.versions, r.startedAt) >= 2) continue;
+        if (storeCountedAt(h.stores, r.startedAt)) titleCallLowSince ??= r.startedAt;
+        else incompleteSince ??= r.startedAt;
+      }
+      return { incompleteSince, titleCallLowSince };
     },
 
     /**
