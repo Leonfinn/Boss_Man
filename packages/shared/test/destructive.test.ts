@@ -1814,6 +1814,25 @@ describe("inline code hidden execution, secret reads and outside writes go to th
     `python3 -c 'import os as o; print(o.environ)'`,
     `python3 -c 'from os import environ as e; print(e)'`,
     `python3 -c 'import os; print(getattr(os, "envi"+"ron"))'`,
+    // BOS-4535 A: process as a property of the global object, under any name for it.
+    `node -e 'const p=this.process; console.log(p.env)'`,
+    `node -e 'const g=globalThis; const p=g.process; console.log(p.env)'`,
+    `node -e 'const p=global.global.process; console.log(p.env)'`,
+    `node -e 'const {env:e}=this.process; console.log(e)'`,
+    `node -e 'const g=globalThis; console.log(g?.process["e"+"nv"])'`,
+    `node -e 'const g=globalThis; console.log(g["pro"+"cess"]["e"+"nv"])'`,
+    // BOS-4535 B: names spelled with escapes, in an identifier or in a string index.
+    `node -e 'console.log(proc\\u0065ss.env)'`,
+    `node -e 'const p=proc\\u0065ss; console.log(p.env)'`,
+    `node -e 'const p=proc\\u{65}ss; console.log(p.env)'`,
+    `node -e 'const p=globalThis["\\x70rocess"]; console.log(p.env)'`,
+    `node -e '\\u0065val("1")'`,
+    `node - <<'EOF'\nconst p=proc\\u0065ss; console.log(p.env)\nEOF`,
+    `node - <<EOF\nconst p=proc\\\\u0065ss; console.log(p.env, "$X")\nEOF`,
+    // BOS-4535 C: a module's names through vars().
+    `python3 -c 'import os; print(vars(os)["envi"+"ron"])'`,
+    `python3 -c 'import os as o; print(vars(o)["envi"+"ron"])'`,
+    `python3 -c 'import os; vars(os)["sys"+"tem"]("id")'`,
     // Kind E: writes, renames, copies and moves to a literal path outside checkout, scratch or /tmp.
     `node -e 'require("fs").writeFileSync("/etc/x", "y")'`,
     `node -e 'require("fs").renameSync("/home/node/other", "/tmp/x")'`,
@@ -1832,6 +1851,12 @@ describe("inline code hidden execution, secret reads and outside writes go to th
     "node -e 'console.log(process.platform, process.argv.length, process.cwd())'",
     "node -e 'process.stdout.write(String(globalThis.process.pid)); process.exit(0)'",
     "node -e 'console.log(1)'",
+    // BOS-4535: the same safe fields through the global object, a library's own process() method, escapes that spell no name.
+    "node -e 'console.log(this.process.version, global.process.platform, globalThis.process.argv.length)'",
+    `node -e 'require("postcss")([]).process("a{}").then((r) => console.log(r.css))'`,
+    `node -e 'console.log("\\u2713 done \\x1b[0m", /[\\u00a0-\\u00ff]/.test("x"))'`,
+    `node -e 'const m = {ab: 1}; console.log(m["ab"], ["a", "b"])'`,
+    `python3 -c 'import types; print(vars(types.SimpleNamespace(a=1))["a"])'`,
     `node -e 'const {chromium}=require("playwright");console.log("exec:",chromium.executablePath())'`,
     `node -e 'const s = "git branch -a"; const t = "ls -d /tmp"'`,
     `python3 -c 'print(1)'`,
