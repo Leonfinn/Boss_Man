@@ -7,7 +7,8 @@ import { createBackground } from "./background.js";
 import { buildPortalApp } from "./portal.js";
 import { parseClientHeader, parseTrustedProxies } from "./portal-ip.js";
 import { closeOpenOnStart, pruneConnections } from "./services/runner-connections.js";
-import { failureSignaturesDays, pruneExpiredPolicyRules, pruneFailureSignatures, prunePermissionDecisions, permissionLogDays, pruneQuotaSamples, pruneRunnerEvents, quotaSamplesDays, runnerEventsDays } from "./services/housekeeping.js";
+import { pruneBranchClashes } from "./services/branch-clashes.js";
+import { failureSignaturesDays,pruneExpiredPolicyRules, pruneFailureSignatures, prunePermissionDecisions, permissionLogDays, pruneQuotaSamples, pruneRunnerEvents, quotaSamplesDays, runnerEventsDays } from "./services/housekeeping.js";
 import { providerLiveValidator } from "./services/secrets.js";
 import { checkLimitReconciler, isTransientStagingRun, readCompanyNeeds, readRunnerAgents, runnerBudgetWatch } from "./services/check-limit.js";
 import { serverCompany } from "./services/server-company.js";
@@ -201,6 +202,8 @@ const bg = createBackground(
     // stored row is read and returns). A short first pass so a start-time failure is retried soon, not a day later. // leader-only
     { name: "cost repair readout backfill", everyMs: Number(env.BOSSMAN_COST_REPAIR_FIGURES_MS ?? 6 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_COST_REPAIR_FIGURES_FIRST_MS ?? 60_000), run: () => backfillReadoutExtras(db).then(() => undefined) },
     // GitHub call counts older than 90 days are removed daily, and the table's 20 MB ceiling is checked (BOS-4245). // leader-only
+    // Trial-merge clash records cleared over 90 days ago are removed daily, and the table's 10 MB ceiling is checked (BOS-4470). // leader-only
+    { name: "branch clashes prune", everyMs: Number(env.BOSSMAN_BRANCH_CLASHES_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_BRANCH_CLASHES_PRUNE_FIRST_MS ?? 40 * 60_000), run: () => pruneBranchClashes(db, { alert: (input) => alerts.raise(input) }).then(() => undefined) },
     { name: "github call counts prune", everyMs: Number(env.BOSSMAN_GITHUB_CALLS_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_GITHUB_CALLS_PRUNE_FIRST_MS ?? 35 * 60_000), run: () => githubCalls.prune({ stop: () => leader.role() !== "leader" }) },
   ],
   (err, name) => app.log.error({ err }, `${name} failed`),

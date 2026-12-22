@@ -28,7 +28,7 @@ import { addTicketDependency, doneLinkRefusal, linkFinished, openBlockers, remer
 import { moveTicket, staleVersionMessage } from "./ticket-moves.js";
 import { derivedSignoff } from "./signoff.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
-import { heldBeforeReviewBy, heldBeforeReviewLabel } from "./overlap-hold.js";
+import { heldBeforeReviewLine } from "./overlap-hold.js";
 import { fixesLiveProblem } from "./decisions.js";
 import { hiddenWhileRechecked } from "./card-validity.js";
 import { cantMoveSql, isWorkingRun, queuedBehindByTicket, readWipLimits, wipExemptKind } from "./agent-wip.js";
@@ -438,8 +438,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         ];
         const [co] = marked.length ? await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, p.companyId)) : [];
         for (const t of marked) {
-          const by = await heldBeforeReviewBy(db, t.id);
-          if (by.length) heldBeforeReview.set(t.id, heldBeforeReviewLabel(co?.prefix, by));
+          const line = await heldBeforeReviewLine(db, t.id, co?.prefix);
+          if (line) heldBeforeReview.set(t.id, line);
         }
       }
       // BOS-1910: the watchdog's open flag per ticket is the "Looks stuck" verdict (the same flag that goes to the Scrum Master).

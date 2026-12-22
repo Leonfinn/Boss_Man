@@ -180,6 +180,7 @@ import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
 import { heldBeforeReviewBy, isHeldBeforeReview, noteOverlapBlockerMerged, overlapHold } from "./overlap-hold.js";
+import { clearClashesOf } from "./branch-clashes.js";
 import { serverCompany } from "./server-company.js";
 
 /**
@@ -2940,7 +2941,8 @@ export function schedulerService(
     /** A ticket went to review: every review its tier requires is requested at once (or in the CEO's order); each reviewer is woken, the CEO if theirs is unavailable, including the mover when they hold a (stand-in) review (BOS-3943, reversing R85's mover-skip). The assignee is still skipped (R85). */
     async onTicketReview(ticketId: string, _byAgentId: string | null, causedByRunId?: string | null) {
       // BOS-2968: a branch sharing files with approved work in the merge line waits for it to land before any review opens.
-      if ((await overlapHold(db, ticketId, { recordFiles: deps.recordFiles, now })).held) return;
+      // BOS-4470: it holds only on a real clash, found by a trial merge on the runner.
+      if ((await overlapHold(db, ticketId, { recordFiles: deps.recordFiles, now, trial: deps.runners })).held) return;
       // BOS-3884: nothing holds it now, so an earlier "held before review" mark ends as its reviews open.
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) return;
@@ -3079,6 +3081,8 @@ export function schedulerService(
      * by releaseIfUnblocked, which still sees the blocker unfinished.
      */
     async onTicketMerged(ticketId: string, causedByRunId?: string | null) {
+      // BOS-4470: every open clash record this ticket is part of ends with its merge.
+      await clearClashesOf(db, ticketId, now());
       const dependents = await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(and(eq(ticketDependencies.blockerTicketId, ticketId), eq(ticketDependencies.until, "merged")));
       for (const { id } of dependents) {
         // BOS-3663: a same-files hold that lifts says whether the ticket is free or what still holds it, once.

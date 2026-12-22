@@ -746,7 +746,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
         {t.looksStuck && <span className="tag amber" title="The watchdog has handed this to the Scrum Master.">Looks stuck</span>}
         {t.reviewStage === "checking" && <span className="tag" title={reviewStageWords("checking")}>Being checked</span>}
         {t.reviewStage === "held_before_review" && t.heldBeforeReview && (
-          <span className="tag amber" title="Finished, and held before review: approved work in the merge queue changes the same files. Its reviews open after that merges.">
+          <span className="tag amber" title="Finished, and held before review: a trial merge found its changes clash with approved work in the merge queue. Its reviews open after that merges.">
             Held · {t.heldBeforeReview}
           </span>
         )}

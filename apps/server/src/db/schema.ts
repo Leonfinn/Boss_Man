@@ -1100,6 +1100,28 @@ export const quotaSamples = pgTable(
 );
 
 /**
+ * BOS-4470: real clashes the trial merge found between a held ticket's branch and an approved ticket ahead of it in the
+ * merge queue (trial-clash.ts). One row per open clash of a pair: a repeat test changes nothing, and a clean test or a
+ * merge of either ticket sets cleared_at. Holds paths and ticket ids only, never file contents: at most 20 paths of 240
+ * characters per row (TRIAL_MERGE_FILES_MAX, TRIAL_MERGE_PATH_MAX). Rows cleared over 90 days ago are deleted daily, and
+ * the CEO is alerted once if the table passes 10 MB (branch-clashes.ts).
+ */
+export const branchClashes = pgTable(
+  "branch_clashes",
+  {
+    id: id(),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    projectId: uuid("project_id").notNull().references(() => projects.id, { onDelete: "cascade" }),
+    ticketId: uuid("ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
+    otherTicketId: uuid("other_ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
+    files: text("files").array().notNull(),
+    foundAt: timestamp("found_at", { withTimezone: true }).notNull().defaultNow(),
+    clearedAt: timestamp("cleared_at", { withTimezone: true }),
+  },
+  (t) => [index("branch_clashes_ticket").on(t.ticketId, t.clearedAt), index("branch_clashes_other").on(t.otherTicketId, t.clearedAt), index("branch_clashes_cleared").on(t.clearedAt)],
+);
+
+/**
  * One reading of Synthetic's own quota endpoint (BOS-239), per funding source. The newest row for a
  * source is the current reading; older ones are the trend inside a period and are pruned after 30 days.
  */
