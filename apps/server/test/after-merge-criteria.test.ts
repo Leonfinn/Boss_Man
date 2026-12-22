@@ -952,10 +952,10 @@ describe("after-merge criteria", () => {
       const t = await source();
       const r = await close(t.id, "1 fail: the name doesn't resolve from the owner's phone", { followUps: [{ title: "Make the Tailscale name resolve", assignee: "CEO", why: "The live check failed: the name doesn't resolve.", criterion: 1, size: 2 }] });
       expect(r).toContain("is now done");
-      // The hand-on, plus the check ticket that carries its long watch (BOS-2417); no "Follow-up to" ticket.
+      // The hand-on only (BOS-4460: its check ticket opens when the hand-on merges); no "Follow-up to" ticket.
       const made = (await inProject()).filter((x) => x.id !== t.id);
       const handOn = made.find((x) => x.title === "Make the Tailscale name resolve")!;
-      expect(made.map((x) => x.checksTicketId ?? x.id)).toEqual([handOn.id, handOn.id]);
+      expect(made.map((x) => x.id)).toEqual([handOn.id]);
       expect(made.some((x) => x.title.startsWith("Follow-up to"))).toBe(false);
       expect(r).toContain(`open ticket ${await refOf(handOn.id)} (#/tickets/${handOn.id}) already checks it, a follow-up of this ticket that carries the criterion`);
       expect(r).not.toMatch(/An after-merge check failed/);
