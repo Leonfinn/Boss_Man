@@ -238,6 +238,13 @@ sections:
 reads: 
   - /api/companies/:id/recommended-setup
 
+## #/settings/<company>/delete
+sections: 
+  - Delete a company
+  - Deleting … didn't finish
+reads: 
+  - /api/company-deletes
+
 ## #/settings/<company>/devices
 sections: 
   - Private details to block
