@@ -1,11 +1,13 @@
 // OpenCode runs as `opencode acp`. The fake checks how the runner starts it; the gated test uses the real binary.
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import type { RunnerEvent } from "@boss-man/shared";
+import { levelFor, probeLandlock } from "../src/fence.js";
 import { probeModels } from "../src/models-probe.js";
 import { startMcpServer, type McpCall } from "./mcp-server.js";
 import { adapterArgs, defaultBin, SessionManager } from "../src/session-manager.js";
@@ -80,7 +82,8 @@ describe("opencode agent kind", () => {
     await ended;
     manager.shutdown();
     const end = events.find((e) => e.type === "run.ended") as { error: string };
-    expect(end.error).toContain("OPENCODE_CONFIG_CONTENT isn't valid JSON");
+    // BOS-3771: it says what to fix and where, and no longer reads as a failure to load the company's keys.
+    expect(end.error).toBe("The OpenCode settings text isn't valid, so OpenCode couldn't start. Fix the OPENCODE_CONFIG_CONTENT entry in Settings → Secrets (it must be JSON) and run again.");
     expect(end.error).not.toContain("sk-secret-value");
   });
 
@@ -146,46 +149,86 @@ describe("opencode agent kind", () => {
     manager.shutdown();
   });
 
-  it("holds only the runs of the agent whose database is vacuumed, and lets other agents' runs start (BOS-3475)", async () => {
-    const dump = path.join(mkdtempSync(path.join(tmpdir(), "bm-oc-")), "dump.json");
+  it("whileOpencodeDatabaseIdle holds only that database's runs and signals shouldYield when a run waits (BOS-4515)", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "bm-oc-dbhold-"));
+    const dumpShared = path.join(root, "dump-shared.json");
     const order: string[] = [];
-    const ended = new Set<string>();
-    let done!: () => void;
-    const bothEnded = new Promise<void>((r) => (done = r));
+    let sharedEnded!: () => void;
+    const sharedDone = new Promise<void>((r) => (sharedEnded = r));
     const manager = new SessionManager({
       mcpUrl: "http://127.0.0.1:9/mcp",
       baseEnv: { PATH: process.env.PATH },
       adapterBins: { opencode: fake },
-      resolveEnv: async () => ({ DUMP: dump }),
+      resolveEnv: async () => ({ DUMP: dumpShared }),
       emit: (e) => {
-        if (e.type === "run.started") order.push(`started ${e.runId}`);
-        if (e.type === "runner.log" && e.message.includes("database is compacted")) order.push("waiting");
-        if (e.type === "run.ended") {
-          ended.add(e.runId);
-          if (ended.size === 2) done();
-        }
+        if (e.type === "run.started") order.push("started");
+        if (e.type === "run.ended") sharedEnded();
       },
     });
-    const start = (runId: string, agentId: string) =>
-      manager.handle({ type: "run.start", runId, agentId, agentKind: "opencode", model: null, cwd: mkdtempSync(path.join(tmpdir(), "bm-oc-ws-")), prompt: "hi", mcpToken: "t" } as never);
-    let release!: () => void;
-    const hold = manager.whileOpencodeIdle(() => new Promise<string>((r) => (release = () => r("compacted"))), undefined, { agentId: "agent-one" });
-    // The same agent is already being compacted, and a whole-runner hold can't start beside it; another agent's can.
-    expect(await manager.whileOpencodeIdle(async () => "again", undefined, { agentId: "agent-one" })).toBeNull();
-    expect(await manager.whileOpencodeIdle(async () => "whole runner")).toBeNull();
-    expect(await manager.whileOpencodeIdle(async () => "other agent", undefined, { agentId: "agent-two" })).toBe("other agent");
-    start("run-two", "agent-two");
-    start("run-one", "agent-one");
-    // Wait for the other agent's run to finish while the first agent's run is still held.
-    await vi.waitFor(() => expect(ended.has("run-two")).toBe(true));
-    expect(order).toContain("started run-two");
-    expect(order).toContain("waiting"); // said once, for the held agent only
-    expect(order).not.toContain("started run-one");
-    release();
-    expect(await hold).toBe("compacted");
-    await bothEnded;
+    const sharedHold = manager.whileOpencodeDatabaseIdle(null, async ({ shouldYield }) => {
+      expect(shouldYield()).toBe(false);
+      // A second hold on the same shared DB is refused while active.
+      expect(await manager.whileOpencodeDatabaseIdle(null, async () => "second")).toBeNull();
+      manager.handle({ type: "run.start", runId: "r-shared", agentId: "a1", agentKind: "opencode", model: null, cwd: mkdtempSync(path.join(root, "ws-")), prompt: "hi", mcpToken: "t" } as never);
+      for (let i = 0; i < 100 && !shouldYield(); i++) await new Promise((r) => setTimeout(r, 20));
+      expect(shouldYield()).toBe(true);
+      order.push("yielded");
+      return "ok";
+    });
+    expect(await sharedHold).toBe("ok");
+    await sharedDone;
+    expect(order).toEqual(["yielded", "started"]);
     manager.shutdown();
-    expect(order.indexOf("started run-one")).toBeGreaterThan(order.indexOf("started run-two"));
+
+    // Per-agent isolation on fenced runs: holding george's DB does not block zippy, and signals shouldYield only when george arrives.
+    const { level } = levelFor(probeLandlock().abi);
+    if (level !== "unavailable") {
+      const georgeId = randomUUID();
+      const zippyId = randomUUID();
+      const agentsRoot = path.join(root, "agents");
+      const runTmpRoot = path.join(root, "run-tmp");
+      const georgeCwd = path.join(root, "ws-george");
+      const zippyCwd = path.join(root, "ws-zippy");
+      mkdirSync(georgeCwd, { recursive: true });
+      mkdirSync(zippyCwd, { recursive: true });
+      const fencedOrder: string[] = [];
+      let zippyDone!: () => void;
+      let georgeDone!: () => void;
+      const zippyEnded = new Promise<void>((r) => (zippyDone = r));
+      const georgeEnded = new Promise<void>((r) => (georgeDone = r));
+      const fencedManager = new SessionManager({
+        mcpUrl: "http://127.0.0.1:9/mcp",
+        baseEnv: { PATH: process.env.PATH },
+        adapterBins: { opencode: fake },
+        fence: { level, agentsRoot, runTmpRoot },
+        resolveEnv: async (agentId) => ({ DUMP: path.join(agentId === zippyId ? zippyCwd : georgeCwd, "dump.json") }),
+        emit: (e) => {
+          if (e.type === "run.started") fencedOrder.push(`started:${e.agentId === zippyId ? "zippy" : "george"}`);
+          if (e.type === "run.ended") {
+            if (e.runId === zippyRunId) zippyDone();
+            if (e.runId === georgeRunId) georgeDone();
+          }
+        },
+      });
+      const zippyRunId = randomUUID();
+      const georgeRunId = randomUUID();
+      const georgeHold = fencedManager.whileOpencodeDatabaseIdle(georgeId, async ({ shouldYield }) => {
+        // Zippy runs to completion while george's DB is held, without triggering george's shouldYield.
+        fencedManager.handle({ type: "run.start", runId: zippyRunId, agentId: zippyId, agentKind: "opencode", model: null, cwd: zippyCwd, prompt: "hi", mcpToken: "t", fence: true } as never);
+        await zippyEnded;
+        expect(shouldYield()).toBe(false);
+        // Now george arrives -> waits on george's hold and flips shouldYield to true.
+        fencedManager.handle({ type: "run.start", runId: georgeRunId, agentId: georgeId, agentKind: "opencode", model: null, cwd: georgeCwd, prompt: "hi", mcpToken: "t", fence: true } as never);
+        for (let i = 0; i < 100 && !shouldYield(); i++) await new Promise((r) => setTimeout(r, 20));
+        expect(shouldYield()).toBe(true);
+        fencedOrder.push("george-yielded");
+        return "done";
+      });
+      expect(await georgeHold).toBe("done");
+      await georgeEnded;
+      expect(fencedOrder).toEqual(["started:zippy", "george-yielded", "started:george"]);
+      fencedManager.shutdown();
+    }
   });
 });
 
