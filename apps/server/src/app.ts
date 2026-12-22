@@ -153,7 +153,7 @@ import { wikiService } from "./services/wiki.js";
 import { UPDATE_ALERT_REASON, DEFAULT_LIMITS, OWNER_OVERRIDE_PRIORITY, schedulerService, type Limits } from "./services/scheduler.js";
 import { checksRunHere, memoryLine, readRunnerAgents } from "./services/check-limit.js";
 import { exportCompany } from "./services/company-export.js";
-import { applyPackage, ImportError, previewPackage, readPackage } from "./services/company-import.js";
+import { applyPackage, checkImportPreconditions, fetchPointedSkills, ImportError, previewPackage, readPackage } from "./services/company-import.js";
 import { importChecklist } from "./services/import-checklist.js";
 import { mcpRoutes } from "./mcp.js";
 import { PrivateDetailsRejected, privateDetailsService } from "./services/private-details.js";
@@ -505,6 +505,8 @@ export async function buildApp(opts: AppOptions) {
       const closed = await clearing.check();
       await runnerRebuilt(db, { companyId, wake: (input) => scheduler.notify(input.agentId, input as { ticketId: string; reason: string; note: string; priority?: number }), now: opts.now?.() });
       if (closed) await notes.syncDecisions();
+      // BOS-4193: runner code that just reached the runners can finish a feature whose last ticket closed at merge.
+      await feedback.syncLiveFeatures(companyId).catch(() => undefined);
     } });
   // The live commit each company's server runs (BOS-284): a deploy, a switch-back, a rollback or a
   // restart after a hand-apply wakes the Release Manager. Its deps are filled in further down.
@@ -514,6 +516,8 @@ export async function buildApp(opts: AppOptions) {
     closeTicket: (id) => work.updateTicket(id, { state: "done" }),
     notifyOwner: (n) => notes.notify({ ...n, agentId: null }),
     afterLive: (companyId) => releaseGoLive?.(companyId) ?? Promise.resolve(),
+    // BOS-4193: a new live commit re-runs the feature release rule, so a feature whose last ticket closed at merge releases now its code runs.
+    afterLiveChange: (companyId) => feedback.syncLiveFeatures(companyId),
     // DR-052: go-live setup cards are filled and checked with the host's facts, like every other owner card.
     // hostFacts is created just below; this only runs on a later release pass.
     // BOS-1650: the values behind `[when <fact>]` steps come from the same record server_status shows; null when it can't be read.
@@ -691,6 +695,8 @@ export async function buildApp(opts: AppOptions) {
     // BOS-1645: `review` is built further down; this only runs during a drain pass.
     landingMerges: () => review.landingMergesByCompany(),
     landingMergeIds: () => review.landingMergeIds(),
+    // BOS-4473: the same gate count the deploy wait's checksRunning adds, so the wrap-up banner counts what that wait counts.
+    gateChecksRunning: () => review.gateState().running,
     landingEndsAt: async () => (await review.landingWaitFacts()).endsAt,
     // BOS-2672: the owner's wrap-up is tied to the whole update chain it was pressed for (`deployWait` is built further down; this only runs on a pass).
     updateChain: (tied) => readUpdateChain(db, { wait: () => deployWait.get(), trialUntil: () => selfDeploy.trialUntil(), facts: () => selfDeploy.chainFacts() }, tied),
@@ -2905,9 +2911,41 @@ export async function buildApp(opts: AppOptions) {
       const b = ImportBody.parse(req.body);
       let done;
       try {
-        done = await applyPackage(db, readPackage(new Uint8Array(Buffer.from(b.zip, "base64"))), { name: b.name, fundingSourceId: b.fundingSourceId, allowStackServices: b.allowStackServices, templates: b.templates });
+        const pkg = readPackage(new Uint8Array(Buffer.from(b.zip, "base64")));
+        // BOS-3613: check cheap DB preconditions (duplicate name, bad funding source) before making external GitHub calls.
+        await checkImportPreconditions(db, pkg, { name: b.name, fundingSourceId: b.fundingSourceId });
+        // BOS-3613: skills the package holds only as a pointer to their source are read from it, never stored empty,
+        // and routed through skillProposals after the company is created so no agent gets them before review and approval.
+        await fetchPointedSkills(pkg, skillsSvc);
+        done = await applyPackage(db, pkg, { name: b.name, fundingSourceId: b.fundingSourceId, allowStackServices: b.allowStackServices, templates: b.templates });
       } catch (err) {
         return importErrors(reply)(err);
+      }
+      if (done.fetchedSkills.length) {
+        const inReview: string[] = [];
+        const awaitingOwner: string[] = [];
+        for (const s of done.fetchedSkills) {
+          try {
+            const p = await skillProposals.proposeImported({
+              companyId: done.companyId,
+              name: s.name,
+              sourceUrl: s.sourceUrl,
+              pinnedRef: s.sourceRef,
+              files: s.files,
+              agentIds: s.agentIds,
+              why: `Imported from a pointer in the company package (${s.sourceUrl}).`,
+            });
+            if (p.status === "in_review") inReview.push(s.name);
+            else awaitingOwner.push(s.name);
+          } catch (err) {
+            const why = err instanceof SkillError ? err.message : "proposing it for review failed.";
+            done.checklist.push(`The skill ${s.name} was left out: skills/${s.folder}/SKILL.md pointed to ${s.sourceUrl}, and ${why} Add it from that link on the Skills page.`);
+          }
+        }
+        if (inReview.length)
+          done.checklist.push(`${inReview.length} skill${inReview.length === 1 ? " was" : "s were"} fetched from ${inReview.length === 1 ? "its" : "their"} source pointer${inReview.length === 1 ? "" : "s"} and sent for security review before any agent gets ${inReview.length === 1 ? "it" : "them"}: ${inReview.join(", ")}.`);
+        if (awaitingOwner.length)
+          done.checklist.push(`${awaitingOwner.length} skill${awaitingOwner.length === 1 ? " was" : "s were"} fetched from ${awaitingOwner.length === 1 ? "its" : "their"} source pointer${awaitingOwner.length === 1 ? "" : "s"} and ${awaitingOwner.length === 1 ? "is" : "are"} waiting for your decision before any agent gets ${awaitingOwner.length === 1 ? "it" : "them"}: ${awaitingOwner.join(", ")}.`);
       }
       for (const pageId of done.wikiPageIds) semantic.enqueue(done.companyId, pageId);
       // BOS-3269: the import no longer raises a separate "Left to do" card. The one ordered "Finish moving in" list on
