@@ -159,7 +159,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
                 question:
                   `${company.name} has ${overCap.length === 1 ? "an OpenCode history database" : `${overCap.length} OpenCode history databases`} over the ${gb(OPENCODE_DB_MAX_BYTES)} cap: ${listed.join(", ")}` +
                   ` (${gb(totalBytes)} across ${report.opencodeDatabases.length} database${report.opencodeDatabases.length === 1 ? "" : "s"} in all).` +
-                  ` This is a warning: nothing is stopped by it. The runner's hourly clean-up trims the oldest idle sessions automatically; if a database stays over ${gb(OPENCODE_DB_MAX_BYTES)}, check free disk space under Settings → Server and runner → Updates → Server health and runner status under Settings → Server and runner → Runner.`,
+                  ` This is a warning: nothing is stopped by it. The runner's hourly clean-up trims the oldest sessions on its own: it waits for the agent's run to finish, and if the agent stays busy it briefly holds that agent's new runs for one bounded clean-up (you get a separate warning if that fails). If a database stays over ${gb(OPENCODE_DB_MAX_BYTES)}, check free disk space under Settings → Server and runner → Updates → Server health and runner status under Settings → Server and runner → Runner.`,
                 options: ["Got it"],
                 recommendedOption: "Got it",
                 dedupeKey: `opencode-db-cap:${runner.companyId}:${at.toISOString().slice(0, 10)}`,

@@ -1786,3 +1786,84 @@ describe("inline interpreter probes route to CEO / $BOSSMAN_SCRATCH refusal whil
     }
   });
 });
+
+describe("inline code hidden execution, secret reads and outside writes go to the owner (BOS-4419)", () => {
+  it.each([
+    // Kind A: eval / delete / subprocess through computed names or dynamic property access.
+    `node -e 'globalThis["ev"+"al"]("id")'`,
+    `node -e 'require("fs")["r"+"m"+"Sync"]("/etc/x")'`,
+    `node -e 'new (Object.getPrototypeOf(async()=>{}).constructor)("console.log(1)")()'`,
+    // Kind B: vm and module built-ins.
+    `node -e 'require("vm").runInNewContext("1")'`,
+    `node -e 'require("node:vm").runInThisContext("1")'`,
+    `node -e 'require("module")._load("child_"+"process")'`,
+    `node --input-type=module -e 'import { runInNewContext } from "node:vm"; runInNewContext("1")'`,
+    // Kind C: Python computed name without getattr.
+    `python3 -c 'import os; os.__dict__["sys"+"tem"]("id")'`,
+    // Kind D: environment reads without process.env.
+    `node -e 'const {env}=process; console.log(env.GH)'`,
+    `node -e 'console.log(process["e"+"nv"])'`,
+    `node -e 'console.log(Object.entries(process).find(([k])=>k==="env"))'`,
+    // BOS-4526: process as a value, Reflect and descriptors.
+    `node -e 'const p=process; console.log(p.env)'`,
+    `node -e 'console.log(Reflect.get(process, "en"+"v"))'`,
+    `node -e 'console.log(Reflect.get(globalThis.process, "e"+"nv"))'`,
+    `node -e 'console.log(Object.getOwnPropertyDescriptor(globalThis.process, "e"+"nv").value)'`,
+    `node -e 'console.log({...process}.env)'`,
+    `node -e 'console.log(Object.keys(globalThis.process))'`,
+    `python3 -c 'import os as o; print(o.environ)'`,
+    `python3 -c 'from os import environ as e; print(e)'`,
+    `python3 -c 'import os; print(getattr(os, "envi"+"ron"))'`,
+    // BOS-4535 A: process as a property of the global object, under any name for it.
+    `node -e 'const p=this.process; console.log(p.env)'`,
+    `node -e 'const g=globalThis; const p=g.process; console.log(p.env)'`,
+    `node -e 'const p=global.global.process; console.log(p.env)'`,
+    `node -e 'const {env:e}=this.process; console.log(e)'`,
+    `node -e 'const g=globalThis; console.log(g?.process["e"+"nv"])'`,
+    `node -e 'const g=globalThis; console.log(g["pro"+"cess"]["e"+"nv"])'`,
+    // BOS-4535 B: names spelled with escapes, in an identifier or in a string index.
+    `node -e 'console.log(proc\\u0065ss.env)'`,
+    `node -e 'const p=proc\\u0065ss; console.log(p.env)'`,
+    `node -e 'const p=proc\\u{65}ss; console.log(p.env)'`,
+    `node -e 'const p=globalThis["\\x70rocess"]; console.log(p.env)'`,
+    `node -e '\\u0065val("1")'`,
+    `node - <<'EOF'\nconst p=proc\\u0065ss; console.log(p.env)\nEOF`,
+    `node - <<EOF\nconst p=proc\\\\u0065ss; console.log(p.env, "$X")\nEOF`,
+    // BOS-4535 C: a module's names through vars().
+    `python3 -c 'import os; print(vars(os)["envi"+"ron"])'`,
+    `python3 -c 'import os as o; print(vars(o)["envi"+"ron"])'`,
+    `python3 -c 'import os; vars(os)["sys"+"tem"]("id")'`,
+    // Kind E: writes, renames, copies and moves to a literal path outside checkout, scratch or /tmp.
+    `node -e 'require("fs").writeFileSync("/etc/x", "y")'`,
+    `node -e 'require("fs").renameSync("/home/node/other", "/tmp/x")'`,
+    `node -e 'require("fs").copyFileSync("/tmp/a", "/etc/b")'`,
+    `python3 -c 'open("/etc/hosts", "w").write("x")'`,
+    `python3 -c 'import pathlib; pathlib.Path("/etc/x").write_text("y")'`,
+  ])("routes %j to the owner", (c) => {
+    expect(destroys(c), c).toBe(true);
+    expect(commandRisks(c).some(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  it.each([
+    "node -e 'console.log(process.version)'",
+    "node -e 'console.log(process.platform, process.argv.length, process.cwd())'",
+    "node -e 'process.stdout.write(String(globalThis.process.pid)); process.exit(0)'",
+    "node -e 'console.log(1)'",
+    // BOS-4535: the same safe fields through the global object, a library's own process() method, escapes that spell no name.
+    "node -e 'console.log(this.process.version, global.process.platform, globalThis.process.argv.length)'",
+    `node -e 'require("postcss")([]).process("a{}").then((r) => console.log(r.css))'`,
+    `node -e 'console.log("\\u2713 done \\x1b[0m", /[\\u00a0-\\u00ff]/.test("x"))'`,
+    `node -e 'const m = {ab: 1}; console.log(m["ab"], ["a", "b"])'`,
+    `python3 -c 'import types; print(vars(types.SimpleNamespace(a=1))["a"])'`,
+    `node -e 'const {chromium}=require("playwright");console.log("exec:",chromium.executablePath())'`,
+    `node -e 'const s = "git branch -a"; const t = "ls -d /tmp"'`,
+    `python3 -c 'print(1)'`,
+    `python3 -c 'import pathlib; pathlib.Path("notes.txt").write_text("y")'`,
+    `python3 -c 'open("/tmp/out", "w").write("x")'`,
+  ])("still allows existing probes and safe paths: %j", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+});

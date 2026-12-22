@@ -115,7 +115,7 @@ export function summaryCovered(message: string, named: string[]): boolean {
   });
 }
 /** BOS-2082: GitHub's answer to a re-run of failed jobs; `why` is said on the ticket when it refused. */
-export type RerunAnswer = { ok: true } | { ok: false; status?: number; why: string; /** BOS-4238: GitHub's own words (redacted, cut), kept so a refused account can be told from a missing permission. */ said?: string; /** BOS-4238: no call was made: the second account's token is paused after GitHub refused it as suspended, blocked or revoked. */ paused?: true; /** BOS-4319: GitHub answered with a rate-limit refusal; never fall back to the other token. */ rateLimited?: true; retryAt?: Date };
+export type RerunAnswer = { ok: true } | { ok: false; status?: number; why: string; /** BOS-4238: GitHub's own words (redacted, cut), kept so a refused account can be told from a missing permission. */ said?: string; /** BOS-4238: no call was made: the second account's token is paused after GitHub refused it as suspended, blocked or revoked. */ paused?: true; /** BOS-4255: no call was made: this target never writes with the owner's token and has no second account's token. */ skipped?: true; /** BOS-4319: GitHub answered with a rate-limit refusal; never fall back to the other token. */ rateLimited?: true; retryAt?: Date };
 /** GitHub's message in one line, redacted and cut (a refusal is quoted on cards and tickets). */
 export const saidOf = (message: string): string => redactForModel(message).replace(/\s+/g, " ").slice(0, 200);
 /**
@@ -395,14 +395,22 @@ const MAX_LOG_DOWNLOAD = 32_000_000;
 /** The most workflows read one by one by quietWorkflowRuns (BOS-2664): bounds the request count. */
 const MAX_WORKFLOWS = 30;
 
+/**
+ * BOS-4148: release.yml also holds the Release rehearsal (a run that releases nothing), and names such a run "Release rehearsal"
+ * with its run-name (GitHub's display_title). The main-CI watcher keys everything by the workflow name, so a green rehearsal
+ * must not read as "Release is green again" over a red real press, nor the other way round: a rehearsal is its own workflow here.
+ */
+export const REHEARSAL_RUN_NAME = "Release rehearsal";
+
 const toWorkflowRun = (r: Record<string, unknown>): WorkflowRun => {
   const head = (r.head_commit ?? {}) as Record<string, unknown>;
+  const rehearsal = typeof r.display_title === "string" && r.display_title.startsWith(REHEARSAL_RUN_NAME);
   const runNumber = Number(r.run_number ?? 0);
   return {
     id: Number(r.id),
     ...(runNumber > 0 ? { runNumber } : {}),
     attempt: Number(r.run_attempt ?? 1),
-    name: String(r.name ?? r.workflow_name ?? "CI"),
+    name: rehearsal ? REHEARSAL_RUN_NAME : String(r.name ?? r.workflow_name ?? "CI"),
     ...(typeof r.display_title === "string" && r.display_title ? { displayTitle: r.display_title } : {}),
     event: String(r.event ?? ""),
     status: String(r.status ?? ""),
@@ -416,6 +424,17 @@ const toWorkflowRun = (r: Record<string, unknown>): WorkflowRun => {
     updatedAt: String(r.updated_at ?? r.created_at ?? ""),
   };
 };
+
+/** BOS-4154: one commit comment, as the failure reports are read. `author` is the login that wrote it. */
+export type CommitComment = { id: number; sha: string; author: string; body: string; url: string; createdAt: string };
+const toCommitComment = (r: Record<string, unknown>): CommitComment => ({
+  id: Number(r.id),
+  sha: String(r.commit_id ?? ""),
+  author: String((r.user as Record<string, unknown> | null)?.login ?? ""),
+  body: typeof r.body === "string" ? r.body : "",
+  url: String(r.html_url ?? ""),
+  createdAt: String(r.created_at ?? ""),
+});
 
 /** BOS-4372: how long a display poll keeps the host's "no such branch" before asking again. A merge copy (bossman-ci/) is pushed by Boss Man itself, so its answer is kept for less. */
 export const MISSING_BRANCH_MS = 30 * 60_000;
@@ -927,6 +946,42 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
         out.push(...rows.map(toWorkflowRun));
       }
       return out;
+    },
+
+    /**
+     * BOS-4154: the commit comments of a repo with an id above `afterId`, oldest first, read from the newest end (GitHub lists
+     * them oldest first, so the last page is found from the Link header; at most `maxPages` pages of 100 are read back). The
+     * release and publish workflows leave their failure report as a comment (scripts/ci-failure-report.mjs), which outlives
+     * a deleted run. GitHub only: [] elsewhere.
+     */
+    async recentCommitComments(cfg: GitHostConfig, token: string, afterId: number, maxPages = 3): Promise<CommitComment[]> {
+      if (cfg.kind !== "github") return [];
+      const base = `${cfg.apiBase}/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/comments?per_page=100`;
+      const get = async (page: number) => {
+        await waitRateLimit(cfg);
+        const res = await http(`${base}&page=${page}`, { headers: authHeaders(cfg, token), signal: AbortSignal.timeout(TIMEOUT_MS) });
+        const text = await res.text();
+        let json: unknown = null;
+        try {
+          json = text ? JSON.parse(text) : null;
+        } catch {
+          json = null;
+        }
+        // optionalProbe: a token without "Contents: Read-only" is refused here every poll; that is not a refused-read alert (BOS-4372).
+        const rl = await recordCall(cfg, token, "read", res, { message: messageOf(json, res.status), optionalProbe: true });
+        if (!res.ok || !Array.isArray(json)) throw new GitHostError(res.status, `Couldn't read the commit comments: ${messageOf(json, res.status)}`, rlErr(rl));
+        const last = /<[^>]*[?&]page=(\d+)[^>]*>;\s*rel="last"/.exec(res.headers.get("link") ?? "");
+        return { rows: json as Array<Record<string, unknown>>, last: last ? Number(last[1]) : 1 };
+      };
+      const first = await get(1);
+      // not state: locals of one call.
+      let out: CommitComment[] = [];
+      for (let page = first.last, n = 0; page >= 1 && n < maxPages; page--, n++) {
+        const { rows } = page === 1 ? first : await get(page);
+        out = [...rows.map(toCommitComment), ...out];
+        if (rows.length && Number(rows[0]!.id) <= afterId) break;
+      }
+      return out.filter((c) => c.id > afterId);
     },
 
     /**

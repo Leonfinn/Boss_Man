@@ -42,6 +42,9 @@ import { checkSignoffCovers, type SignoffCover } from "./signoff-covers.js";
 
 const run = promisify(execFile);
 
+/** BOS-4472: the file the runner leaves in a kept scratch that belongs to a run with no checkout (see openNoCheckoutScratch). */
+export const NO_CHECKOUT_SCRATCH_MARK = ".no-checkout";
+
 const VERIFY_KILL_GRACE_MS = 2000;
 /** A review copy's install (BOS-693): seconds from a warm store; a cold one on a slow link can take a few minutes. */
 export const REVIEW_INSTALL_TIMEOUT_MS = 5 * 60_000;
@@ -351,6 +354,22 @@ export class Workspaces {
   ticketDir = (ticketId: string) => path.join(this.root, "tickets", ticketId);
   /** A ticket's kept scratch (BOSSMAN_SCRATCH): proofs and check logs that outlive the runner and /tmp. */
   scratchDir = (ticketId: string) => path.join(this.root, "scratch", ticketId);
+  /**
+   * BOS-4472: makes the kept scratch of a run that has no checkout (a ticket in a project with no repo, or a run with
+   * no ticket, named by its agent's id) and marks it. A repo ticket's scratch goes a few hours after its checkout is
+   * released; this one has no checkout to release, so the mark keeps it to the week after its last write, which this
+   * also resets: a run starting in it keeps it alive. Returns the folder.
+   */
+  openNoCheckoutScratch(id: string): string {
+    if (!UUID.test(id)) throw new Error("the scratch name isn't an id");
+    const dir = this.scratchDir(id);
+    mkdirSync(dir, { recursive: true });
+    const mark = path.join(dir, NO_CHECKOUT_SCRATCH_MARK);
+    if (!existsSync(mark)) writeFileSync(mark, "");
+    const now = new Date();
+    utimesSync(dir, now, now);
+    return dir;
+  }
   reviewDir = (ticketId: string) => path.join(this.root, "reviews", ticketId);
   patchFile = (ticketId: string) => path.join(this.root, "patches", `${ticketId}.patch`);
 
@@ -484,10 +503,11 @@ export class Workspaces {
 
   /**
    * Fetches origin's branches from the recorded address into refs/remotes/origin, as `git fetch origin` did.
+   * Prunes branches deleted upstream (BOS-4458) so the origin view never keeps stale remote branches.
    * Always time-limited (BOS-893), so a stalled network can't hang the step: every caller says how long it may take.
    */
   private async fetchOrigin(repo: string, auth: Record<string, string>, timeoutMs: number, tags = false) {
-    await this.git(["fetch", "--quiet", await this.remoteUrl(repo), "+refs/heads/*:refs/remotes/origin/*", ...(tags ? ["+refs/tags/*:refs/tags/*"] : [])], { cwd: repo, env: auth, timeoutMs });
+    await this.git(["fetch", "--quiet", "--prune", await this.remoteUrl(repo), "+refs/heads/*:refs/remotes/origin/*", ...(tags ? ["+refs/tags/*:refs/tags/*"] : [])], { cwd: repo, env: auth, timeoutMs });
     // Every fetch keeps the agents' view current; a failure there never fails the caller (a merge, a check).
     await this.writeOriginView(repo).catch((err: unknown) => console.warn(`[runner] couldn't update ${repo}'s origin view (BOS-853): ${firstLine(err)}`));
   }
@@ -574,7 +594,7 @@ export class Workspaces {
       // The view may not exist yet (a copy made before BOS-853): it's made from what the shared repo has.
       await this.writeOriginView(repo).catch(() => undefined);
     }
-    const r = await this.git(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", repo, "+refs/remotes/origin/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"], { cwd: dir, repo }).then(
+    const r = await this.git(["fetch", "--quiet", "--prune", "--no-tags", "--no-write-fetch-head", repo, "+refs/remotes/origin/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"], { cwd: dir, repo }).then(
       () => null,
       (err: unknown) => err,
     );
@@ -2765,7 +2785,12 @@ export class Workspaces {
       const dir = path.join(scratchRoot, ticketId);
       // BOS-3938: a merged ticket still being watched had its copy released but keeps its scratch (a week without a write ends it, as for any open ticket).
       const kept = existsSync(this.scratchKeepMarker(ticketId));
-      const released = !kept && !existsSync(this.ticketDir(ticketId)) && !existsSync(path.join(this.root, "reviews", ticketId));
+      // A no-checkout scratch (BOS-4472) is never "released": it has no checkout, so only the week without a write ends it.
+      const released =
+        !kept &&
+        !existsSync(this.ticketDir(ticketId)) &&
+        !existsSync(path.join(this.root, "reviews", ticketId)) &&
+        !existsSync(path.join(dir, NO_CHECKOUT_SCRATCH_MARK));
       const age = now - (statSync(dir, { throwIfNoEntry: false })?.mtimeMs ?? now);
       if ((released && age > RELEASED_SCRATCH_KEEP_MS) || age > SCRATCH_KEEP_MS) {
         rmSync(this.scratchKeepMarker(ticketId), { force: true });
