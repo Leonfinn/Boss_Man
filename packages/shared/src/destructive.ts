@@ -491,7 +491,6 @@ const WRAPPERS: Record<string, string[]> = {
   toybox: [],
   unshare: [],
   nsenter: ["-t", "--target", "-S", "-G", "-r", "-w", "--setuid", "--setgid"],
-  bunx: [],
   strace: ["-o", "-e", "-p", "-s", "-u", "-E", "-a", "-b", "-I", "-P", "-S", "-X", "--output", "--trace", "--attach", "--string-limit", "--user", "--env"],
   ltrace: ["-o", "-e", "-p", "-s", "-u", "-a", "-n", "-l", "-L", "-w", "-x", "--output", "--library"],
   fakeroot: ["-l", "-s", "-i", "-b", "--lib", "--faked", "--fd-base"],
@@ -508,13 +507,12 @@ const WRAPPERS: Record<string, string[]> = {
 };
 // Wrappers whose first word after their options is a value (a CPU mask, a priority), not the program.
 const WRAPPERS_WITH_VALUE = new Set(["taskset", "chrt"]);
-// Programs given a shell command as an option's value (su -c, flock -c, script -qc, npx -c), and what they run without one.
+// Programs given a shell command as an option's value (su -c, flock -c, script -qc), and what they run without one.
 const SCRIPT_OPTION: Record<string, (args: Word[]) => Word[]> = {
   su: () => [],
   runuser: (args) => afterOptions(args, ["-u", "-g", "-G", "--user", "--group"]),
   flock: (args) => afterOptions(args, ["-w", "--timeout", "-E", "--conflict-exit-code"]).slice(1),
   script: () => [],
-  npx: (args) => afterOptions(args, ["-p", "--package"]),
   // sg GROUP cmd runs cmd as the group; with -c the SCRIPT_OPTION check reads its command. Either way the group is dropped.
   sg: (args) => afterOptions(args).slice(1),
 };
@@ -536,9 +534,155 @@ const REDIS_VALUED = ["-h", "-p", "-s", "-a", "-u", "-n", "-r", "-i", "-d", "--u
 
 // Node-like JS/TS runtimes that accept node's inline/preload flags (-e/-p/--eval/--print/-r/--require/--import/--loader).
 // ts-node installs under five bin names: ts-node, ts-node-cwd, ts-node-esm, ts-node-script, ts-node-transpile-only (BOS-4568).
+const TS_RUNTIME_PROGRAM = /^(?:tsx|ts-node(?:-(?:cwd|esm|script|transpile-only))?)$/;
 const NODE_LIKE_PROGRAM = /^(?:node|nodejs|bun|tsx|ts-node(?:-(?:cwd|esm|script|transpile-only))?)$/;
+const isTsRuntimeProgram = (prog: string): boolean => TS_RUNTIME_PROGRAM.test(prog);
 const isNodeLikeProgram = (prog: string): boolean => NODE_LIKE_PROGRAM.test(prog);
 const isJsInlineProgram = (prog: string): boolean => isNodeLikeProgram(prog) || prog === "deno";
+
+// pnpm / yarn global options that take a separate next-word value (never list boolean flags here).
+const PNPM_YARN_VALUED = [
+  "-C", "--dir", "-F", "--filter", "--filter-prod", "--reporter", "--loglevel",
+  "--store-dir", "--virtual-store-dir", "--modules-dir", "--cache-dir", "--state-dir",
+  "--workspace-concurrency", "--network-concurrency", "--child-concurrency",
+  "--test-pattern", "--changed-files-ignore-pattern",
+  "--cwd", "--modules-folder", "--cache-folder", "--global-folder", "--preferred-cache-folder",
+  "--registry", "--proxy", "--https-proxy", "--cafile", "--use-yarnrc", "--mutex", "--network-timeout", "--mode",
+];
+
+// Flags for tsx / ts-node / node whose value is the next word when not given with `=`.
+// Eval (-e/-p/--eval/--print) and preload (-r/--require/--import/--loader/--experimental-loader) are handled separately.
+const TS_RUNTIME_VALUED_FLAGS = new Set([
+  "--tsconfig", "--ignore", "--include",
+  "-P", "--project", "-O", "--compiler-options", "-C", "--compiler", "-D", "--ignore-diagnostics", "-I",
+  "--scope-dir", "--cwd", "--dir", "--module-types",
+  "--conditions", "--env-file", "--env-file-if-exists", "--input-type",
+  "--max-old-space-size", "--max-semi-space-size", "--stack-size", "--title",
+  "--redirect-warnings", "--diagnostic-dir", "--report-dir", "--report-directory",
+  "--report-filename", "--report-signal", "--heapsnapshot-signal", "--heapsnapshot-near-heap-limit",
+  "--cpu-prof-dir", "--cpu-prof-name", "--cpu-prof-interval",
+  "--heap-prof-dir", "--heap-prof-name", "--heap-prof-interval",
+  "--icu-data-dir", "--openssl-config", "--tls-cipher-list", "--tls-keylog",
+  "--dns-result-order", "--test-name-pattern", "--test-reporter", "--test-reporter-destination",
+  "--test-shard", "--test-concurrency", "--test-timeout", "--watch-path", "--inspect-port",
+  "--disable-proto", "--experimental-specifier-resolution", "--experimental-policy",
+  "--policy-integrity", "--localstorage-file", "--allow-fs-read", "--allow-fs-write", "--v8-pool-size",
+]);
+
+const TS_RUNTIME_BOOL_FLAGS = new Set([
+  "--no-cache", "--clear-screen", "--no-clear-screen", "--version", "--help",
+  "--transpile-only", "--compiler-host", "--files", "--prefer-ts-exts", "--log-error",
+  "--esm", "--swc", "--skip-project", "--skip-ignore", "--scope", "--show-config",
+  "--pretty", "--emit", "--interactive",
+  "--no-warnings", "--no-deprecation", "--throw-deprecation", "--trace-deprecation",
+  "--trace-warnings", "--trace-uncaught", "--enable-source-maps",
+  "--experimental-strip-types", "--experimental-transform-types", "--experimental-vm-modules",
+  "--experimental-modules", "--experimental-detect-module", "--no-experimental-detect-module",
+  "--preserve-symlinks", "--preserve-symlinks-main", "--pending-deprecation", "--expose-gc",
+  "--zero-fill-buffers", "--inspect", "--inspect-brk", "--inspect-wait", "--check", "--test",
+  "--watch", "--no-addons", "--disallow-code-generation-from-strings", "--frozen-intrinsics",
+  "--no-experimental-fetch", "--experimental-websocket", "--use-system-ca", "--permission",
+  "--allow-addons", "--allow-child-process", "--allow-wasi", "--allow-worker", "--watch-preserve-output",
+]);
+
+/** Strips a package version/tag pin (`tsx@4` -> `tsx`, `@scope/pkg@1.2.3` -> `@scope/pkg`) when unwrapping a package runner (BOS-4568). */
+function stripPackageVersion(w: Word): Word {
+  const t = w.text;
+  const lastSlash = t.lastIndexOf("/");
+  const at = t.indexOf("@", lastSlash + 1);
+  return at > lastSlash + 1 ? { ...w, text: t.slice(0, at) } : w;
+}
+
+const unwrapPackageRunner = (words: Word[]): Word[] => (words.length ? [stripPackageVersion(words[0]!), ...words.slice(1)] : words);
+
+type TsRuntimeParsed = {
+  /** Saw an unknown flag (without `=`) before the script file: fail closed to scanning all args like node. */
+  unknownFlag: boolean;
+  /** Saw a dynamic word that may turn into an option before the script file. */
+  dynamicOption: boolean;
+  /** Saw -e/-p/--eval/--print before the script file. */
+  hasEval: boolean;
+  /** Values passed to -r/--require/--import/--loader/--experimental-loader before the script file. */
+  preloadValues: Word[];
+  /** True when a preload/loader flag appeared before the script file. */
+  hasPreload: boolean;
+  /** Index of the script file operand (or -1 if none). */
+  scriptIndex: number;
+};
+
+/**
+ * Splits tsx / ts-node CLI options from the script operand and its arguments in O(n) (BOS-4568).
+ * Eval flags after the script operand belong to the script (`tsx src/cli.ts -p "$PORT"`), and preload flags
+ * before a script file expose only their preload values (`ts-node -r tsconfig-paths/register src/scripts/remove-orphans.ts`).
+ * Fails closed (`unknownFlag: true`) on any unknown flag without `=` so an unlisted valued flag can never hide `-e`/`-r`.
+ */
+function parseTsRuntimeArgs(prog: string, args: Word[], roots: boolean): TsRuntimeParsed {
+  let hasEval = false;
+  let hasPreload = false;
+  let sawWatch = false;
+  const preloadValues: Word[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    const t = a.text;
+    // `tsx watch ...` is a subcommand, not a script file.
+    if (prog === "tsx" && !sawWatch && t === "watch" && !a.dynamic) {
+      sawWatch = true;
+      continue;
+    }
+    if (t === "--") {
+      // Conservative if the word right after `--` looks like a flag or dynamic option (`tsx -- -e ...`, `tsx -- $X ...`).
+      if (args[i + 1] && (args[i + 1]!.text.startsWith("-") || mayBeOption(args[i + 1]!))) {
+        return { unknownFlag: true, dynamicOption: false, hasEval, preloadValues, hasPreload, scriptIndex: -1 };
+      }
+      return { unknownFlag: false, dynamicOption: false, hasEval, preloadValues, hasPreload, scriptIndex: i + 1 < args.length ? i + 1 : -1 };
+    }
+    if (t === "-") {
+      return { unknownFlag: false, dynamicOption: false, hasEval, preloadValues, hasPreload, scriptIndex: -1 };
+    }
+    if (PROC_SUB.test(t)) {
+      return { unknownFlag: false, dynamicOption: false, hasEval, preloadValues, hasPreload, scriptIndex: i };
+    }
+    if (!t.startsWith("-")) {
+      if (roots && SAFE_ROOT_PATH.test(t)) {
+        return { unknownFlag: false, dynamicOption: false, hasEval, preloadValues, hasPreload, scriptIndex: i };
+      }
+      if (mayBeOption(a)) {
+        return { unknownFlag: false, dynamicOption: true, hasEval, preloadValues, hasPreload, scriptIndex: -1 };
+      }
+      return { unknownFlag: false, dynamicOption: false, hasEval, preloadValues, hasPreload, scriptIndex: i };
+    }
+    if (mayBeOption(a)) {
+      return { unknownFlag: false, dynamicOption: true, hasEval, preloadValues, hasPreload, scriptIndex: -1 };
+    }
+    if (/^-[a-zA-Z]*[ep]/.test(t) || /^--(eval|print)(=|$)/.test(t)) {
+      hasEval = true;
+      return { unknownFlag: false, dynamicOption: false, hasEval, preloadValues, hasPreload, scriptIndex: -1 };
+    }
+    if (/^--(require|import|loader|experimental-loader)(=|$)/.test(t)) {
+      hasPreload = true;
+      const eq = t.indexOf("=");
+      if (eq >= 0) preloadValues.push({ ...a, text: t.slice(eq + 1) });
+      else if (args[i + 1] && !args[i + 1]!.text.startsWith("-")) preloadValues.push(args[++i]!);
+      continue;
+    }
+    if (/^-[a-zA-Z]*r/.test(t)) {
+      hasPreload = true;
+      const rIdx = t.indexOf("r");
+      if (rIdx + 1 < t.length) preloadValues.push({ ...a, text: t.slice(rIdx + 1) });
+      else if (args[i + 1] && !args[i + 1]!.text.startsWith("-")) preloadValues.push(args[++i]!);
+      continue;
+    }
+    if (t.startsWith("--") && t.includes("=")) continue;
+    if (TS_RUNTIME_VALUED_FLAGS.has(t) || /^-[THFvhic]*[POCDI]$/.test(t)) {
+      if (args[i + 1] && !args[i + 1]!.text.startsWith("-")) i++;
+      continue;
+    }
+    if (/^-[THFvhic]*[POCDI].+$/.test(t)) continue;
+    if (TS_RUNTIME_BOOL_FLAGS.has(t) || /^-[THFvhic]+$/.test(t)) continue;
+    return { unknownFlag: true, dynamicOption: false, hasEval, preloadValues, hasPreload, scriptIndex: -1 };
+  }
+  return { unknownFlag: false, dynamicOption: false, hasEval, preloadValues, hasPreload, scriptIndex: -1 };
+}
 
 // Interpreters, and the options that hand them code in the command itself.
 const INLINE: Array<[RegExp, RegExp]> = [
@@ -1437,17 +1581,41 @@ export function commandRisks(command: string | string[]): Risk[] {
           wrapped = true;
           continue;
         }
-        if (prog === "pnpm" || prog === "yarn") {
-          const subIdx = args.findIndex((a) => a.text === "exec" || a.text === "dlx");
-          if (subIdx >= 0) {
-            w = afterOptions(args.slice(subIdx + 1));
+        if (prog === "pnpm" || prog === "yarn" || prog === "yarnpkg") {
+          const dropRunnerSep = (words: Word[]): Word[] => (words[1]?.text === "--" ? [words[0]!, ...words.slice(2)] : words);
+          const unwrapSub = (sub: string, tail: Word[]): Word[] => {
+            let next = afterOptions(tail, sub === "dlx" ? ["-p", "--package", "--allow-build"] : []);
+            if (sub === "dlx") next = next.filter((a, i) => i === 0 || a.text !== "--");
+            return unwrapPackageRunner(next);
+          };
+          let rest = afterOptions(args, PNPM_YARN_VALUED);
+          if ((prog === "yarn" || prog === "yarnpkg") && rest[0]?.text === "workspace" && rest.length >= 2) {
+            rest = afterOptions(rest.slice(2), PNPM_YARN_VALUED);
+          }
+          if (rest[0]?.text === "exec" || rest[0]?.text === "dlx") {
+            w = unwrapSub(rest[0].text, rest.slice(1));
             wrapped = true;
             continue;
           }
-          // pnpm/yarn also run a local package bin directly (`pnpm tsx -e …`, `pnpm -C apps/server tsx -e …`, BOS-4568).
-          const rest = afterOptions(args, ["-C", "--dir", "--filter", "-F", "--cwd"]);
-          if (rest[0] && isNodeLikeProgram(rest[0].text.split("/").pop()!)) {
-            w = rest;
+          if (rest[0]?.text === "run") {
+            const runRest = afterOptions(rest.slice(1), PNPM_YARN_VALUED);
+            const runProg = runRest[0] ? stripPackageVersion(runRest[0]).text.split("/").pop()! : "";
+            if (runRest[0] && (isNodeLikeProgram(runProg) || runProg === "rimraf")) {
+              w = unwrapPackageRunner(dropRunnerSep(runRest));
+              wrapped = true;
+              continue;
+            }
+          }
+          // pnpm/yarn also run a local package bin directly (`pnpm tsx -e …`, `pnpm --reporter silent tsx -e …`, `yarn workspace x tsx -e …`, BOS-4568).
+          const directProg = rest[0] ? stripPackageVersion(rest[0]).text.split("/").pop()! : "";
+          if (rest[0] && (isNodeLikeProgram(directProg) || directProg === "rimraf")) {
+            w = unwrapPackageRunner(dropRunnerSep(rest));
+            wrapped = true;
+            continue;
+          }
+          const subIdx = args.findIndex((a) => a.text === "exec" || a.text === "dlx");
+          if (subIdx >= 0) {
+            w = unwrapSub(args[subIdx]!.text, args.slice(subIdx + 1));
             wrapped = true;
             continue;
           }
@@ -1456,16 +1624,20 @@ export function commandRisks(command: string | string[]): Risk[] {
         const npmSub = prog === "npm" || prog === "bun" ? args.findIndex((a) => a.text === "exec" || a.text === "x") : -1;
         if (prog === "npx" || prog === "pnpx" || prog === "bunx" || npmSub >= 0) {
           const rest = npmSub >= 0 ? args.slice(npmSub + 1) : args;
-          const call = rest.findIndex((a) => /^(-c|--call)$/.test(a.text) || a.text.startsWith("--call="));
-          if (call >= 0) {
-            const a = rest[call]!;
-            const script = a.text.includes("=") ? { ...a, text: a.text.slice(a.text.indexOf("=") + 1) } : rest[call + 1];
-            if (script?.dynamic) return destroys("runs a script only known when it runs");
-            return script ? readScript(script.text, depth + 1, cmd.elsewhere) : undefined;
+          const isBun = prog === "bunx" || prog === "bun";
+          if (!isBun) {
+            const call = rest.findIndex((a) => /^(-c|--call)$/.test(a.text) || a.text.startsWith("--call="));
+            if (call >= 0) {
+              const a = rest[call]!;
+              const script = a.text.includes("=") ? { ...a, text: a.text.slice(a.text.indexOf("=") + 1) } : rest[call + 1];
+              if (script?.dynamic) return destroys("runs a script only known when it runs");
+              return script ? readScript(script.text, depth + 1, cmd.elsewhere) : undefined;
+            }
           }
-          w = afterOptions(rest, ["-p", "--package", "-w", "--workspace"]);
+          w = afterOptions(rest, ["-p", "--package", "-w", "--workspace", "--prefix", "--registry", "--loglevel", "--cache"]);
           // npm's option parser swallows a later "--", so `npx rm -- -rf x` hands rm "-rf x".
-          if (prog !== "bunx" && prog !== "bun") w = w.filter((a, i) => i === 0 || a.text !== "--");
+          if (!isBun) w = w.filter((a, i) => i === 0 || a.text !== "--");
+          w = unwrapPackageRunner(w);
           wrapped = true;
           continue;
         }
@@ -2149,7 +2321,58 @@ export function commandRisks(command: string | string[]): Risk[] {
         }
         const inline = INLINE.find(([p]) => p.test(prog))?.[1];
         if (inline) {
+          const checkInlineCode = (text: string, hasDynamic: boolean, isEvalInline: boolean, hasLoaderFlag: boolean): boolean => {
+            // BOS-4329: inline pushes, branch deletes, secret/env reads, dynamic code operands and dynamic JS require/import
+            // stay owner-only even when no other CODE_DELETES/CODE_HIDDEN word appears.
+            if (CODE_PUSHES.test(text) || hasInlineGitPush(text)) { add("pushes", `runs ${prog} code that pushes or publishes`, all, plain); return true; }
+            if (CODE_BRANCH_DELETE_ARGV.test(text) || hasInlineBranchDelete(text)) { destroys(`runs ${prog} code that deletes a git branch`); return true; }
+            if (CODE_SECRETS_ENV.test(text) || CODE_SECRETS_PATH.test(text) || hasHiddenInlineSecretRead(text, prog)) { destroys(`runs ${prog} code that reads secrets or environment values`); return true; }
+            if (isEvalInline && hasDynamicInlineCode(prog, args)) { destroys(`runs ${prog} code only known when it runs`); return true; }
+            if (isJsInlineProgram(prog) && hasDynamicJsImport(text)) { destroys(`runs ${prog} code that loads a dynamic module`); return true; }
+            if (hasHiddenInlineExecution(prog, text)) { destroys(`runs ${prog} code that hides what it runs`); return true; }
+            if (writesOutsideInline(prog, text)) { destroys(`runs ${prog} code that writes outside its checkout or /tmp`); return true; }
+            if (CODE_DELETES.test(text) || CODE_HIDDEN.test(text)) {
+              const canBeBenignInline = !cmd.elsewhere && !hasDynamic && !hasLoaderFlag && (isEvalInline || (!cmd.piped && cmd.stdin.length > 0));
+              const scriptText = isEvalInline ? decodeNameEscapes(inlineCodeText(prog, args)) : text;
+              if (canBeBenignInline && isOnlyBenignInlineCode(prog, scriptText)) {
+                destroys(`${UNCHECKED_INLINE_WHY_PREFIX}${prog}${UNCHECKED_INLINE_WHY_SUFFIX}`);
+                return true;
+              }
+              destroys(`runs ${prog} code that deletes files or hides what it runs`);
+              return true;
+            }
+            return false;
+          };
+
           const opts = args.filter((a) => a.text.startsWith("-") || prog === "deno");
+          const tsParsed = isTsRuntimeProgram(prog) ? parseTsRuntimeArgs(prog, args, roots) : null;
+          if (tsParsed && !tsParsed.unknownFlag) {
+            if (tsParsed.hasPreload && !tsParsed.hasEval && tsParsed.preloadValues.length > 0) {
+              const preloadDynamic = tsParsed.preloadValues.some((a) => a.dynamic);
+              const preloadText = decodeNameEscapes(preloadDynamic ? flat : tsParsed.preloadValues.map((a) => a.text).join(" "));
+              if (checkInlineCode(preloadText, preloadDynamic, false, true)) return;
+            }
+            if (tsParsed.hasEval) {
+              const hasDynamic = args.some((a) => a.dynamic);
+              const text = decodeNameEscapes(hasDynamic ? flat : args.map((a) => a.text).join(" "));
+              const loaderFlag = NON_INLINE_LOADER.find(([p]) => p.test(prog))?.[1];
+              const hasLoaderFlag = tsParsed.hasPreload || (!!loaderFlag && opts.some((a) => loaderFlag.test(a.text)));
+              checkInlineCode(text, hasDynamic, true, hasLoaderFlag);
+              return;
+            }
+            if (tsParsed.dynamicOption) return destroys(`runs ${prog} with options only known when they run`);
+            const scriptWord = tsParsed.scriptIndex >= 0 ? args[tsParsed.scriptIndex] : undefined;
+            if (scriptWord && PROC_SUB.test(scriptWord.text)) return destroys(`runs ${prog} code made when it runs (<( ))`);
+            const readsStream = !scriptWord || STREAM_PATH.test(scriptWord.text);
+            if (!readsStream) return; // runs a script file
+            if (cmd.procIn) return destroys(`runs ${prog} code made when it runs (< <( ))`);
+            if (!cmd.stdin.length && !cmd.piped) return;
+            const hasDynamic = cmd.stdin.some((a) => a.dynamic);
+            const text = decodeNameEscapes(hasDynamic || !cmd.stdin.length ? flat : cmd.stdin.map((a) => a.text).join(" "));
+            checkInlineCode(text, hasDynamic, false, tsParsed.hasPreload);
+            return;
+          }
+
           const isInline = prog.endsWith("awk") ? !args.some((a) => /^-[a-zA-Z]*f/.test(a.text)) : opts.some((a) => inline.test(a.text));
           // x=-c; python3 $x '…'
           if (!isInline && unknownMode(args, roots)) return destroys(`runs ${prog} with options only known when they run`);
@@ -2166,25 +2389,9 @@ export function commandRisks(command: string | string[]): Risk[] {
           // Code built from variables may come from elsewhere in the command, so read all of it; a pipe gives no code to read.
           const text = decodeNameEscapes(hasDynamic || (!isInline && !cmd.stdin.length) ? flat : code.map((a) => a.text).join(" "));
           if (!isInline && !cmd.stdin.length && !cmd.piped) return;
-          // BOS-4329: inline pushes, branch deletes, secret/env reads, dynamic code operands and dynamic JS require/import
-          // stay owner-only even when no other CODE_DELETES/CODE_HIDDEN word appears.
-          if (CODE_PUSHES.test(text) || hasInlineGitPush(text)) return add("pushes", `runs ${prog} code that pushes or publishes`, all, plain);
-          if (CODE_BRANCH_DELETE_ARGV.test(text) || hasInlineBranchDelete(text)) return destroys(`runs ${prog} code that deletes a git branch`);
-          if (CODE_SECRETS_ENV.test(text) || CODE_SECRETS_PATH.test(text) || hasHiddenInlineSecretRead(text, prog)) return destroys(`runs ${prog} code that reads secrets or environment values`);
-          if (isInline && hasDynamicInlineCode(prog, args)) return destroys(`runs ${prog} code only known when it runs`);
-          if (isJsInlineProgram(prog) && hasDynamicJsImport(text)) return destroys(`runs ${prog} code that loads a dynamic module`);
-          if (hasHiddenInlineExecution(prog, text)) return destroys(`runs ${prog} code that hides what it runs`);
-          if (writesOutsideInline(prog, text)) return destroys(`runs ${prog} code that writes outside its checkout or /tmp`);
-          if (CODE_DELETES.test(text) || CODE_HIDDEN.test(text)) {
-            const loaderFlag = NON_INLINE_LOADER.find(([p]) => p.test(prog))?.[1];
-            const hasLoaderFlag = !!loaderFlag && opts.some((a) => loaderFlag.test(a.text));
-            const canBeBenignInline = !cmd.elsewhere && !hasDynamic && !hasLoaderFlag && (isInline || (!cmd.piped && cmd.stdin.length > 0));
-            const scriptText = isInline ? decodeNameEscapes(inlineCodeText(prog, args)) : text;
-            if (canBeBenignInline && isOnlyBenignInlineCode(prog, scriptText)) {
-              return destroys(`${UNCHECKED_INLINE_WHY_PREFIX}${prog}${UNCHECKED_INLINE_WHY_SUFFIX}`);
-            }
-            return destroys(`runs ${prog} code that deletes files or hides what it runs`);
-          }
+          const loaderFlag = NON_INLINE_LOADER.find(([p]) => p.test(prog))?.[1];
+          const hasLoaderFlag = !!loaderFlag && opts.some((a) => loaderFlag.test(a.text));
+          checkInlineCode(text, hasDynamic, isInline, hasLoaderFlag);
         }
         return;
       }

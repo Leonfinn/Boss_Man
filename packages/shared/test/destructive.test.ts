@@ -1918,10 +1918,27 @@ describe("tsx and ts-node inline code is judged like node while script files sta
     `tsx -r 'data:text/javascript,eval(1)' app.ts`,
     `ts-node -r 'data:text/javascript,eval(1)' app.ts`,
     `tsx --import 'data:text/javascript,console.log(\`x\`)' app.ts`,
-    // Stdin / pipe / unknown option
+    `tsx --import='data:text/javascript,require("fs").rmSync("/etc/x")' app.ts`,
+    `tsx watch -e 'require("fs").rmSync("/etc/x")'`,
+    `tsx --no-cache watch -e 'console.log(process.env)'`,
+    `tsx watch --import 'data:text/javascript,console.log(process.env)' app.ts`,
+    `tsx --tsconfig tsconfig.json -e 'require("fs").rmSync("/etc/x")'`,
+    `tsx --tsconfig tsconfig.json -e 'console.log(process.env)'`,
+    `tsx --tsconfig -e 'console.log(process.env)'`,
+    `tsx -r -e 'console.log(process.env)'`,
+    `ts-node -r tsconfig-paths/register -e 'require("fs").rmSync("/etc/x")'`,
+    `ts-node -P tsconfig.json -e 'console.log(process.env)'`,
+    `ts-node -TP tsconfig.json -e 'console.log(process.env)'`,
+    `tsx --unknown-flag foo -e 'require("fs").rmSync("/etc/x")'`,
+    `tsx -- -e 'console.log(process.env)'`,
+    // Stdin / pipe / unknown option (including after flags/watch and alongside preload)
     `echo 'require("fs").rmSync("/etc/x")' | tsx`,
+    `echo 'require("fs").rmSync("/etc/x")' | tsx -r tsconfig-paths/register`,
     `ts-node <<< 'console.log(process.env)'`,
+    `tsx -r tsconfig-paths/register <<< 'console.log(process.env)'`,
     `x=-e; tsx $x 'require("fs").rmSync("/etc/x")'`,
+    `x=-e; tsx watch $x 'require("fs").rmSync("/etc/x")'`,
+    `x=-e; tsx --tsconfig tsconfig.json $x 'require("fs").rmSync("/etc/x")'`,
   ])("routes %j to the owner", (c) => {
     const risks = commandRisks(c);
     expect(risks.length, c).toBeGreaterThan(0);
@@ -1942,6 +1959,10 @@ describe("tsx and ts-node inline code is judged like node while script files sta
     `-e 'const p=process; console.log(p.env)'`,
     `-e 'console.log(Reflect.get(process, "en"+"v"))'`,
     `-e 'console.log({...process}.env)'`,
+    `-e 'console.log(this.process.env)'`,
+    `-e 'const g=globalThis; console.log(g.process)'`,
+    `-e 'console.log(globalThis["pro"+"cess"])'`,
+    `-e 'console.log(\\u0070rocess.env)'`,
     `-e "$CODE"`,
     `--eval="$CODE"`,
     `-e 'require("child" + "_process")'`,
@@ -2003,7 +2024,97 @@ describe("tsx and ts-node inline code is judged like node while script files sta
     "tsx $BOSSMAN_SCRATCH/probe.ts",
     "tsx --version",
     "ts-node -r dotenv/config src/index.ts",
+    // Script arguments and preload flags beside script files (Freddy B1 / Criterion 4).
+    `tsx src/cli.ts -p "$PORT"`,
+    `tsx scripts/seed.ts -e "$NODE_ENV"`,
+    `npx tsx scripts/compile.ts -e prod`,
+    `tsx src/tools/exec-report.ts -p weekly`,
+    `ts-node -r tsconfig-paths/register src/scripts/remove-orphans.ts`,
+    `tsx --import ./src/instrument.ts src/workers/spawner.ts`,
+    `tsx --env-file=.env -r tsconfig-paths/register src/main.ts`,
+    `tsx watch src/cli.ts -p "$PORT"`,
+    `tsx --tsconfig tsconfig.json src/cli.ts -p "$PORT"`,
+    `ts-node -T -P tsconfig.json src/scripts/remove-orphans.ts -e prod`,
+    `pnpm --reporter silent tsx src/cli.ts -p "$PORT"`,
+    `yarn workspace server tsx src/cli.ts -p "$PORT"`,
+    `yarn run tsx src/main.ts`,
+    `pnpm run tsx src/main.ts`,
   ])("allows %j with no new card", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  // Criterion 5: version-pinned runners, pnpm/yarn run, yarn workspace, and pnpm --reporter silent (each fails on 396309f0).
+  it.each([
+    `npx tsx@latest -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `npx tsx@latest -e 'console.log(process.env.HOME)'`,
+    `npx -y tsx@4 -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `npx -y tsx@4 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm dlx tsx@4 -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm dlx tsx@4 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm dlx tsx@4.19.0 -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm dlx tsx@4.19.0 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm dlx --package tsx@4 tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `bunx ts-node@10 -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `bunx ts-node@10 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `npm exec tsx@4 -- -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `npm exec tsx@4 -- -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn dlx tsx@4 -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `yarn dlx tsx@4 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm run tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm run tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm run tsx -- -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn run tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `yarn run tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn run tsx -- -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn workspace x tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `yarn workspace x tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn workspace server tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `yarn workspace server tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn workspace x run tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm --reporter silent tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm --reporter silent tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm --reporter=silent tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm --loglevel error tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+  ])("routes version-pinned and pnpm/yarn runner form %j to the owner (Criterion 5)", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  // Criterion 6: version pin stripped once when unwrapping any package runner (works for any program, harmless pinned commands stay allowed).
+  it.each([
+    `npx node@22 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `npx node@22 -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `npx rimraf@5 /etc/x`,
+    `pnpm dlx node@22 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm dlx rimraf@5 /etc/x`,
+    `yarn dlx rimraf@5 /etc/x`,
+    `bunx node@22 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `bunx rimraf@5 /etc/x`,
+    `npm exec rimraf@5 -- /etc/x`,
+    `pnpx rimraf@5 /etc/x`,
+    `npx @scope/rimraf@5 /etc/x`,
+  ])("strips package version pin and routes %j to the owner (Criterion 6)", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  it.each([
+    `npx prettier@3 --check .`,
+    `npx typescript@5 --version`,
+    `pnpm dlx prettier@3 --check .`,
+    `bunx prettier@3 --check .`,
+    `npx tsx@latest src/main.ts`,
+    `npx tsx@4 src/cli.ts -p "$PORT"`,
+    `npx @biomejs/biome@1.9.0 check .`,
+    `npx @scope/tool --help`,
+  ])("strips package version pin and still allows harmless %j (Criterion 6)", (c) => {
     expect(commandRisks(c), c).toEqual([]);
     expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
   });
