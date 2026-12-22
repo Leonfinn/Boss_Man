@@ -89,6 +89,8 @@ export const releaseLogService = (
     notifyOwner?: (n: NotifyInput) => Promise<unknown>;
     /** Runs on every pass for each company, after the live commit is noted: lets after-merge checks that waited for go-live start (BOS-1021). */
     afterLive?: (companyId: string) => Promise<unknown>;
+    /** BOS-4193: the live commit changed on this pass: re-run the feature release rule, so a feature whose last ticket closed at merge releases once its code runs. */
+    afterLiveChange?: (companyId: string, commit: string) => Promise<unknown>;
     /** The host facts a go-live setup card is filled from and checked against (DR-052); without it, every host token
      * becomes its plain label and the lint runs without host facts. */
     ownerSetupFacts?: () => Promise<OwnerSetupFacts>;
@@ -397,6 +399,8 @@ export const releaseLogService = (
           const seen = (row.value as Seen | undefined) ?? {};
           // Checks that waited for go-live start now, whether or not the commit changed on this pass (BOS-1021).
           await deps.afterLive?.(companyId).catch((err: Error) => log(`go-live checks for company ${companyId}: ${err.message}`));
+          // BOS-4193: a new live commit can finish a feature whose last ticket closed at merge; re-run its rule now.
+          if (isSha(seen.old) && isSha(seen.new) && seen.old !== seen.new) await deps.afterLiveChange?.(companyId, seen.new).catch((err: Error) => log(`feature release recheck for company ${companyId}: ${err.message}`));
           // DR-052: while the CEO has a card to fix a live ticket's setup steps, retry the owner's card on every pass
           // (same commit, nothing withdrawn), so fixed steps reach the owner without waiting for the next deploy.
           if (isSha(seen.new) && seen.old === seen.new && (await hasOpenSetupFix(companyId))) {
