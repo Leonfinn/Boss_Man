@@ -19,13 +19,7 @@ lead: This page takes you from a 64-bit Linux machine to the Boss Man web page i
 A terminal is a window where you paste a command and press Enter. To paste, right-click or press Ctrl+Shift+V.
 
 - **A machine with a screen.** Open its Terminal app.
-- **From your laptop.** Open Terminal (macOS) or PowerShell (Windows), and connect with the user name and address you gave the machine:
-
-```sh Run on your laptop
-ssh <your user name>@<host-ip>
-```
-
-For example, `ssh alex@192.168.1.20`. The first time, type `yes` to trust the machine, then type its password.
+- **From your laptop.** Open Terminal (macOS) or PowerShell (Windows). Type `ssh`, a space, the user name you gave the machine, `@` and the machine's address, then press Enter. For example, with the user name `alex` and the address `192.168.1.20`, type `ssh alex@192.168.1.20`. The first time, type `yes` to trust the machine, then type its password.
 
 Check the kernel with `uname -r`. It must print 5.19 or newer. 6.12 or newer gives the full agent fence.
 
