@@ -24,6 +24,7 @@ import { alias } from "drizzle-orm/pg-core";
 import { inWorkingHours, parkedOnPurpose } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, expectations, reviewRequests, runs, tickets } from "../db/schema.js";
+import { currentAgents } from "./agents.js";
 import { nothingToDoFor } from "./agent-wip.js";
 import { openBlockers } from "./ticket-links.js";
 import { productManager } from "./stuck-ledger-readback.js";
@@ -53,13 +54,7 @@ export async function readSupply(db: Db, companyId: string, at: Date): Promise<S
   // Any model, any hour (the owner's ruling, 3 Dec: no difference between day and night): a background builder takes the same Ready
   // pile, so it counts. Only an agent outside the working hours the owner set on it is left out, since Boss Man will not start it;
   // with no hours set it counts at every hour.
-  const builders = (
-    await db
-      .select({ id: agents.id, name: agents.name, workingHours: agents.workingHours })
-      .from(agents)
-      .where(and(eq(agents.companyId, companyId), eq(agents.role, "worker"), eq(agents.paused, false), isNull(agents.retiredAt), inArray(agents.template, [...BUILDER_TEMPLATES])))
-      .orderBy(agents.name)
-  ).filter((a) => inWorkingHours(at, a.workingHours));
+  const builders = (await currentAgents(db, companyId)).filter((a) => a.role === "worker" && !a.paused && !!a.template && BUILDER_TEMPLATES.includes(a.template) && inWorkingHours(at, a.workingHours));
   if (!builders.length) return { demand: [], supply: 0, inReview: 0 };
   const ids = builders.map((b) => b.id);
   const mine = alias(tickets, "mine");
@@ -166,12 +161,11 @@ export const SUPPLY_RULES: Record<SupplyKind, ExpectRule> = {
  * an open row whose gap has closed is met on the spot, so the 10 minutes are a gap that held, not two that added up.
  */
 export async function startSupplyKinds(db: Db, at: Date): Promise<SupplyStart[]> {
-  const companyIds = (
-    await db
-      .selectDistinct({ id: agents.companyId })
-      .from(agents)
-      .where(and(eq(agents.role, "worker"), eq(agents.paused, false), isNull(agents.retiredAt), inArray(agents.template, [...BUILDER_TEMPLATES])))
-  ).map((r) => r.id);
+  const companyIds: string[] = [];
+  for (const c of await db.select({ id: companies.id }).from(companies)) {
+    const hasBuilder = (await currentAgents(db, c.id)).some((a) => a.role === "worker" && !a.paused && !!a.template && BUILDER_TEMPLATES.includes(a.template));
+    if (hasBuilder) companyIds.push(c.id);
+  }
   const out: SupplyStart[] = [];
   for (const companyId of companyIds) {
     const r = await readSupply(db, companyId, at);

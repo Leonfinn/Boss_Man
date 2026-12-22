@@ -19,6 +19,7 @@ import { ageWords, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { ticketBlockerFinished } from "./ticket-links.js";
 import { activity, agents, checkJobs, companies, decisions, notifications, reviewRequests, runs, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
+import { currentAgents } from "./agents.js";
 import { CHECK_SLOTS_KEY, DEFAULT_CHECK_SLOTS } from "./check-queue.js";
 import { MERGE_LINE_KIND } from "./merge-line.js";
 import { trainFacts } from "./merge-train.js";
@@ -307,7 +308,7 @@ export function priorityWatchService(
       const [owner] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, t.assigneeAgentId!));
       const [behindRun] = await db.select({ title: tickets.title, number: tickets.number }).from(runs).leftJoin(tickets, eq(tickets.id, runs.ticketId)).where(and(eq(runs.agentId, t.assigneeAgentId!), isNull(runs.endedAt))).limit(1);
       const [co] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
-      const candidates = await db.select({ id: agents.id, name: agents.name, title: agents.title }).from(agents).where(and(eq(agents.companyId, t.companyId), ne(agents.role, "ceo"), eq(agents.paused, false), isNull(agents.retiredAt), ne(agents.id, t.assigneeAgentId!)));
+      const candidates = (await currentAgents(db, t.companyId)).filter((a) => a.role !== "ceo" && !a.paused && a.id !== t.assigneeAgentId);
       const working = new Set((await db.select({ id: runs.agentId }).from(runs).where(and(eq(runs.companyId, t.companyId), isNull(runs.endedAt)))).map((r) => r.id));
       heldBusy = {
         agent: owner?.name ?? "the assignee",

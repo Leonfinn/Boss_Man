@@ -39,8 +39,8 @@ export async function exportCompany(db: Db, companyId: string, opts: ExportOptio
   // words when it kept it on anyway. Its limits travel too (BOS-3464); an older package without them takes the defaults.
   files["company.json"] = json({ name: c.name, mission: c.mission, reviewPolicy: c.reviewPolicy, goalCheckDays: c.goalCheckDays, ownerApprovesEngagements: c.ownerApprovesEngagements, ticketPrefix: c.ticketPrefix, ...(c.standingRules?.trim() ? { standingRules: c.standingRules } : {}), watchdog: exportWatchdog(c.watchdog) });
 
-  // Agents, by a folder name other files refer to them by.
-  const team = await currentAgents(db, companyId);
+  // Agents, by a folder name other files refer to them by, oldest first so slugs and imported reviewer order stay stable (BOS-4237).
+  const team = (await currentAgents(db, companyId)).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
   // lost on restart, harmless because it lives only for this one export call.
   const agentSlug = new Map<string, string>();
   const nextAgent = slugger();

@@ -800,15 +800,13 @@ export function skillsService(
         .from(skills)
         .where(eq(skills.companyId, companyId))
         .orderBy(asc(skills.name));
-      const current = new Set((await currentAgents(db, companyId)).map((a) => a.id));
       const held = rows.length
         ? await db
             .select({ skillId: agentSkills.skillId, agentId: agents.id, agent: agents.name })
             .from(agentSkills)
             .innerJoin(agents, eq(agents.id, agentSkills.agentId))
-            .where(inArray(agentSkills.skillId, rows.map((r) => r.id)))
+            .where(and(inArray(agentSkills.skillId, rows.map((r) => r.id)), notRetired()))
         : [];
-      const liveHeld = held.filter((h) => current.has(h.agentId));
       // A skill that came through a proposal was reviewed as the owner's rule requires, but only while
       // its bytes are still the exact bytes that review covered: an edit makes the reviewed mark stale.
       const installed = rows.length
@@ -820,7 +818,7 @@ export function skillsService(
       const reviewed = new Set(installed.filter((p) => p.skillId).map((p) => `${p.skillId}\0${p.bundleHash}`));
       return rows.map(({ files, ...r }) => {
         const instructions = skillInstructions(files);
-        return { ...r, fileCount: files.length, hasInstructions: !instructions.empty, instructionsPath: instructions.path, instructionsUnreadable: instructions.unreadable, hasScripts: scriptFilesOf(files).length > 0, addedByOwner: !reviewed.has(`${r.id}\0${hashFiles(files).bundleHash}`), agents: liveHeld.filter((h) => h.skillId === r.id).map((h) => ({ id: h.agentId, name: h.agent })) };
+        return { ...r, fileCount: files.length, hasInstructions: !instructions.empty, instructionsPath: instructions.path, instructionsUnreadable: instructions.unreadable, hasScripts: scriptFilesOf(files).length > 0, addedByOwner: !reviewed.has(`${r.id}\0${hashFiles(files).bundleHash}`), agents: held.filter((h) => h.skillId === r.id).map((h) => ({ id: h.agentId, name: h.agent })) };
       });
     },
 
@@ -864,8 +862,7 @@ export function skillsService(
     async get(companyId: string, id: string) {
       const [s] = await db.select().from(skills).where(and(eq(skills.id, id), eq(skills.companyId, companyId)));
       if (!s) throw new SkillError(404, "No such skill.");
-      const current = new Set((await currentAgents(db, companyId)).map((a) => a.id));
-      const held = (await db.select({ id: agents.id, name: agents.name }).from(agentSkills).innerJoin(agents, eq(agents.id, agentSkills.agentId)).where(eq(agentSkills.skillId, id))).filter((a) => current.has(a.id));
+      const held = await db.select({ id: agents.id, name: agents.name }).from(agentSkills).innerJoin(agents, eq(agents.id, agentSkills.agentId)).where(and(eq(agentSkills.skillId, id), notRetired()));
       return {
         ...s,
         agents: held,
@@ -957,8 +954,7 @@ export function skillsService(
         .where(and(eq(skills.id, id), eq(skills.companyId, companyId), sql`not exists (select 1 from ${agentSkills} join ${agents} on ${agents.id} = ${agentSkills.agentId} where ${agentSkills.skillId} = ${skills.id} and ${notRetired()})`))
         .returning({ id: skills.id });
       if (!gone.length) {
-        const current = new Set((await currentAgents(db, companyId)).map((a) => a.id));
-        const held = (await db.select({ id: agents.id, name: agents.name }).from(agentSkills).innerJoin(agents, eq(agents.id, agentSkills.agentId)).where(eq(agentSkills.skillId, id)).orderBy(asc(agents.name))).filter((a) => current.has(a.id));
+        const held = await db.select({ id: agents.id, name: agents.name }).from(agentSkills).innerJoin(agents, eq(agents.id, agentSkills.agentId)).where(and(eq(agentSkills.skillId, id), notRetired())).orderBy(asc(agents.name));
         // Deleted by someone else between the two reads: nothing is left to remove.
         if (!held.length) throw new SkillError(404, "No such skill.");
         const names = held.length > 3 ? `${held.slice(0, 3).map((a) => a.name).join(", ")} and ${held.length - 3} more` : held.map((a) => a.name).join(held.length === 2 ? " and " : ", ");

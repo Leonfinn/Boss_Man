@@ -263,7 +263,11 @@ export function chatService(
     const ceo = team.find((a) => a.role === "ceo");
     const pa = team.find((a) => a.duty === "assistant" && !a.paused);
     const named = agentId ? team.find((a) => a.id === agentId) : undefined;
-    if (agentId && !named) throw new ChatError(404, "No such agent in this company.");
+    if (agentId && !named) {
+      const [gone] = await db.select({ name: agents.name, retiredAt: agents.retiredAt }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+      if (gone?.retiredAt) throw new ChatError(404, `${gone.name} is retired.`);
+      throw new ChatError(404, "No such agent in this company.");
+    }
     const a = named ? (named.duty === "assistant" && !pa ? ceo : named) : (pa ?? ceo);
     if (!a) throw new ChatError(409, "This company has no CEO to answer.");
     return a;

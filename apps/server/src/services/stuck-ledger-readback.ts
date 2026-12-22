@@ -16,6 +16,7 @@
 import { and, desc, eq, gte, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { agents, companies, features, runs, stuckCounts, ticketMessages, tickets } from "../db/schema.js";
+import { currentAgents } from "./agents.js";
 import type { ClearWhen } from "./alert-clearing.js";
 // A runtime import of the writer: called only at pass/event time, so the module cycle (stuck-ledger.ts imports this file) is safe.
 import { startExpectation } from "./stuck-ledger.js";
@@ -54,13 +55,10 @@ async function ticketTitle(db: Db, id: string): Promise<string> {
  * and infraEngineer do, the role is the template, not a name.
  */
 export async function productManager(db: Db, companyId: string): Promise<{ id: string; name: string } | null> {
-  const [pm] = await db
-    .select({ id: agents.id, name: agents.name })
-    .from(agents)
-    .where(and(eq(agents.companyId, companyId), eq(agents.template, "product-manager"), isNull(agents.retiredAt), eq(agents.paused, false)))
-    .orderBy(agents.createdAt)
-    .limit(1);
-  return pm ?? null;
+  const pm = (await currentAgents(db, companyId))
+    .filter((a) => a.template === "product-manager" && !a.paused)
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())[0];
+  return pm ? { id: pm.id, name: pm.name } : null;
 }
 
 export const READBACK_RULES: Record<ReadbackKind, ExpectRule> = {

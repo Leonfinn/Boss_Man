@@ -5,6 +5,7 @@ import { and, asc, eq, gte, inArray, isNotNull, lte, ne, or, sql } from "drizzle
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, costEvents, decisions, features, reviewRequests, runs, ticketDependencies, ticketReviews, ticketTransitions, tickets, watchdogFlags } from "../db/schema.js";
+import { currentAgents } from "./agents.js";
 import { pricedCoverage } from "./cost-check.js";
 
 const DAY = 86_400_000;
@@ -199,8 +200,9 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
       const since = new Date(t.getTime() - days * DAY);
       const since90 = new Date(t.getTime() - HISTORY_DAYS * DAY);
       const [company] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, companyId));
-      const team = await db.select({ id: agents.id, name: agents.name, title: agents.title, role: agents.role, template: agents.template, retiredAt: agents.retiredAt }).from(agents).where(eq(agents.companyId, companyId));
-      const current = team.filter((a) => a.retiredAt === null);
+      // All agents, retired ones included, so history keeps the names of whoever did the work; only a current head counts in `agents` (BOS-4237).
+      const team = await db.select({ id: agents.id, name: agents.name, title: agents.title, role: agents.role, template: agents.template }).from(agents).where(eq(agents.companyId, companyId));
+      const current = await currentAgents(db, companyId);
       const agentById = new Map(team.map((a) => [a.id, a]));
       const roleOf = (agentId: string | null | undefined) => {
         const a = agentId ? agentById.get(agentId) : undefined;

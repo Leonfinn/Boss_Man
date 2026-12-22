@@ -13,6 +13,7 @@ import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql } from "dr
 import { actionClaim, isInfiniteModel, WORKING_HOURS_REASON } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, checkJobs, companies, decisions, expectations, ownerChatMessages, runs, settings, tickets, wakes } from "../db/schema.js";
+import { currentAgents } from "./agents.js";
 import { softHold } from "./deploy-wait-hold.js";
 import { canStartNow } from "./agent-wip.js";
 import { isUsedUpReason } from "./account-used-up.js";
@@ -72,12 +73,9 @@ async function wakeAssignee(db: Db, ticketId: string, ctx: RuleCtx, input: { rea
 
 /** The company's infrastructure engineer, for a held update (a copy of stuck-ledger.ts infraEngineer, which this file cannot import). */
 async function infraId(db: Db, companyId: string): Promise<string | null> {
-  const [a] = await db
-    .select({ id: agents.id })
-    .from(agents)
-    .where(and(eq(agents.companyId, companyId), eq(agents.template, "senior-infra"), isNull(agents.retiredAt), eq(agents.paused, false)))
-    .orderBy(agents.createdAt)
-    .limit(1);
+  const a = (await currentAgents(db, companyId))
+    .filter((x) => x.template === "senior-infra" && !x.paused)
+    .sort((x, y) => x.createdAt.getTime() - y.createdAt.getTime())[0];
   return a?.id ?? null;
 }
 

@@ -187,9 +187,9 @@ export function retroService(
     return typeof id === "string" ? id : null;
   }
 
-  /** Who runs the retro: the agent Settings names, else the active Product Manager, else the CEO. */
+  /** Who runs the retro: the agent Settings names, else the longest-serving active Product Manager, else the CEO. */
   async function runner(companyId: string) {
-    const team = await currentAgents(db, companyId);
+    const team = (await currentAgents(db, companyId)).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
     const chosen = await configured(companyId);
     const picked = chosen ? team.find((a) => a.id === chosen) : undefined;
     if (picked) return { agent: picked, source: "chosen" as const };

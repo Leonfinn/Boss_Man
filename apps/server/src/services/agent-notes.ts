@@ -13,6 +13,7 @@ import { sinceHours, ticketRef, untrusted } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agentNotes, agents, companies, noteRequests, ownerChatMessages, paAnswers, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { currentAgents } from "./agents.js";
 
 export const NOTE_LIMITS = { count: 20, title: 80, text: 500, why: 300 } as const;
 /** How many note requests one agent may send, and how many may wait for the CEO at once. */
@@ -234,8 +235,7 @@ export function notesService(db: Db, deps: { now?: () => Date } = {}) {
     /** Another agent asks the CEO to keep a note. It's only a proposal until the CEO accepts it. */
     async request(companyId: string, requesterId: string, input: Fields & { ticketId: string }) {
       check(input);
-      const team = await db.select({ id: agents.id, role: agents.role }).from(agents).where(eq(agents.companyId, companyId));
-      const ceo = team.find((a) => a.role === "ceo");
+      const ceo = (await currentAgents(db, companyId)).find((a) => a.role === "ceo");
       if (!ceo) throw new NoteError(409, "This company has no CEO to ask.");
       if (requesterId === ceo.id) throw new NoteError(400, "You're the CEO: notes you keep are saved from the owner chat.");
       const [t] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, input.ticketId), eq(tickets.companyId, companyId)));

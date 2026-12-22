@@ -5,7 +5,8 @@
 // small no-code ticket, so the work is visible and isn't dropped by the ticketless-wake cap (BOS-272).
 import { and, asc, desc, eq, inArray, isNull, like, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, decisions, projects, settings, ticketMessages, tickets, wakes } from "../db/schema.js";
+import { decisions, projects, settings, ticketMessages, tickets, wakes } from "../db/schema.js";
+import { currentAgents } from "./agents.js";
 import { OWNER_SETUP_FIX_PREFIX, raiseOwnerSetup, withdrawOwnerSetup } from "./decisions.js";
 import type { OwnerSetupFacts } from "./owner-setup-check.js";
 import type { NotifyInput } from "./notifications.js";
@@ -68,11 +69,7 @@ const TO_LIVE: Record<string, ReleaseHow> = {
 
 /** The company's live Release Manager: the template it was hired from, else its title, else its name. */
 export async function findReleaseManager(db: Db, companyId: string) {
-  const team = await db
-    .select({ id: agents.id, name: agents.name, title: agents.title, template: agents.template })
-    .from(agents)
-    .where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)))
-    .orderBy(asc(agents.createdAt));
+  const team = (await currentAgents(db, companyId)).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
   return team.find((a) => a.template === "release-manager") ?? team.find((a) => a.title === "Release Manager") ?? team.find((a) => /^release manager$/i.test(a.name.split(" - ")[0]!.trim())) ?? null;
 }
 
