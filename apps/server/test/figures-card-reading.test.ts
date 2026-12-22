@@ -1,11 +1,13 @@
 // BOS-4579: figures_reading runs a TOTALS_CARDS builder on the company's live data through the card's own service
 // builders. Own company's figures only; a shared funding source shows other companies as one "Other companies" part.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { byCompanyBreakdown, fundingTokensBreakdown, spendTableBreakdown, whoUsedItBreakdown, type Breakdown } from "@boss-man/shared";
 import { openPglite } from "../src/db/client.js";
 import { agents, companies, costEvents, fundingSources, projects, runs, tickets } from "../src/db/schema.js";
 import { figuresCardReading, FiguresReadingError } from "../src/services/figures-card-reading.js";
 import { fundingService } from "../src/services/funding.js";
 import { figuresReadingProblem } from "../src/services/figures-reading-gate.js";
+import { spendReport } from "../src/services/spend-report.js";
 
 let ctx: Awaited<ReturnType<typeof openPglite>> | undefined;
 beforeEach(async () => {
@@ -34,6 +36,9 @@ async function setup() {
 }
 
 const fundingOf = () => fundingService(db());
+const tokenText = (n: number) => `${Math.round(n).toLocaleString("en-US")} tokens`;
+const dollar = (n: number) => `${n < 0 ? "-" : ""}$${(Math.abs(n) / 1e6).toFixed(2)}`;
+const readingTail = (b: Breakdown, format: (n: number) => string) => `: ${format(b.sum)} + ${format(b.remainder)} = ${format(b.total)}, leftover ${b.total > 0 ? Math.round((b.remainder / b.total) * 100) : 0}%`;
 
 describe("figuresCardReading", () => {
   it("reads Funding tokens and who-used-it for the caller company only", async () => {
@@ -61,10 +66,13 @@ describe("figuresCardReading", () => {
     const [run] = await db().insert(runs).values({ companyId: s.appCo.id, agentId: s.ada.id, ticketId: s.ticket.id, fundingSourceId: s.api.id, startedAt: AT, inputTokens: 100 }).returning();
     await db().insert(costEvents).values({ runId: run!.id, companyId: s.appCo.id, agentId: s.ada.id, fundingSourceId: s.api.id, costMicros: 500_000, occurredAt: AT });
     await db().insert(costEvents).values({ companyId: s.appCo.id, fundingSourceId: s.api.id, costMicros: 250_000, occurredAt: AT });
-    await db().insert(costEvents).values({ companyId: s.otherCo.id, fundingSourceId: s.api.id, costMicros: 9_000_000, occurredAt: AT });
 
-    const line = await figuresCardReading(db(), fundingOf(), s.appCo.id, { card: "funding-who-used-it", source: "Shared API", by: "agents" }, { now: NOW, timeZone: "UTC" });
+    const f = fundingOf();
+    const b = whoUsedItBreakdown(await f.whoUsedIt(s.api.id, NOW, 7, 5, "UTC"), "agents");
+    expect(b.remainder).toBe(250_000);
+    const line = await figuresCardReading(db(), f, s.appCo.id, { card: "funding-who-used-it", source: "Shared API", by: "agents" }, { now: NOW, timeZone: "UTC" });
     expect(figuresReadingProblem(line)).toBeNull();
+    expect(line.endsWith(readingTail(b, dollar))).toBe(true);
     expect(line).toContain("$0.50 + $0.25 = $0.75, leftover 33%");
   });
 
@@ -72,10 +80,15 @@ describe("figuresCardReading", () => {
     const s = await setup();
     await db().insert(runs).values({ companyId: s.appCo.id, fundingSourceId: s.plan.id, startedAt: AT, inputTokens: 425 });
     await db().insert(runs).values({ companyId: s.otherCo.id, fundingSourceId: s.plan.id, startedAt: AT, inputTokens: 1_000 });
-    const line = await figuresCardReading(db(), fundingOf(), s.appCo.id, { card: "funding-by-company", source: "Shared plan" }, { now: NOW, timeZone: "UTC" });
+    const f = fundingOf();
+    const b = byCompanyBreakdown(await f.byCompany(s.plan.id, NOW, 7, "UTC"), true, await f.whoUsedIt(s.plan.id, NOW, 7, 5, "UTC"));
+    const line = await figuresCardReading(db(), f, s.appCo.id, { card: "funding-by-company", source: "Shared plan" }, { now: NOW, timeZone: "UTC" });
     expect(figuresReadingProblem(line)).toBeNull();
+    expect(line.endsWith(readingTail(b, tokenText))).toBe(true);
     expect(line).toContain("1,425 tokens + 0 tokens = 1,425 tokens, leftover 0%");
     expect(line).not.toContain("Other Co");
+    expect(line).not.toContain("Bella");
+    expect(line).not.toContain("1,000 tokens");
   });
 
   it("reads the Spend page table for the caller company", async () => {
@@ -83,10 +96,30 @@ describe("figuresCardReading", () => {
     await db().insert(costEvents).values({ companyId: s.appCo.id, agentId: s.ada.id, projectId: s.project.id, fundingSourceId: s.api.id, costMicros: 400_000, occurredAt: AT });
     await db().insert(costEvents).values({ companyId: s.appCo.id, agentId: s.ada.id, projectId: s.project.id, fundingSourceId: s.api.id, costMicros: 100_000, occurredAt: AT });
     await db().insert(costEvents).values({ companyId: s.otherCo.id, agentId: s.bella.id, fundingSourceId: s.api.id, costMicros: 9_000_000, occurredAt: AT });
+    const report = await spendReport(db(), s.appCo.id, { days: 7, timeZone: "UTC", now: NOW });
+    const b = spendTableBreakdown([{ key: s.ada.id, name: "Ada", micros: report.totalMicros }], report.totalMicros);
     const line = await figuresCardReading(db(), fundingOf(), s.appCo.id, { card: "spend-page", by: "agent", days: 7 }, { now: NOW, timeZone: "UTC" });
     expect(figuresReadingProblem(line)).toBeNull();
     expect(line).toContain("Spend page by agent, last 7 days");
+    expect(line.endsWith(readingTail(b, dollar))).toBe(true);
     expect(line).toContain("$0.50 + $0.00 = $0.50, leftover 0%");
+    expect(line).not.toContain("Bella");
+    expect(line).not.toContain("$9.00");
+  });
+
+  it("matches each Funding card's own service and builder on the same data", async () => {
+    const s = await setup();
+    await db().insert(runs).values({ companyId: s.appCo.id, agentId: s.ada.id, ticketId: s.ticket.id, fundingSourceId: s.plan.id, startedAt: AT, inputTokens: 100, outputTokens: 20, cachedReadTokens: 300, cachedWriteTokens: 5 });
+    const f = fundingOf();
+    const tokensB = fundingTokensBreakdown(await f.daily(s.plan.id, NOW, "UTC"));
+    const tokensLine = await figuresCardReading(db(), f, s.appCo.id, { card: "funding-tokens", source: "Shared plan" }, { now: NOW, timeZone: "UTC" });
+    expect(tokensLine.endsWith(readingTail(tokensB, tokenText))).toBe(true);
+    const byCompanyB = byCompanyBreakdown(await f.byCompany(s.plan.id, NOW, 7, "UTC"), true, await f.whoUsedIt(s.plan.id, NOW, 7, 5, "UTC"));
+    const byCompanyLine = await figuresCardReading(db(), f, s.appCo.id, { card: "funding-by-company", source: "Shared plan" }, { now: NOW, timeZone: "UTC" });
+    expect(byCompanyLine.endsWith(readingTail(byCompanyB, tokenText))).toBe(true);
+    const whoB = whoUsedItBreakdown(await f.whoUsedIt(s.plan.id, NOW, 7, 5, "UTC"), "agents");
+    const whoLine = await figuresCardReading(db(), f, s.appCo.id, { card: "funding-who-used-it", source: "Shared plan", by: "agents" }, { now: NOW, timeZone: "UTC" });
+    expect(whoLine.endsWith(readingTail(whoB, tokenText))).toBe(true);
   });
 
   it("asks which source when there is more than one, and refuses bad card options", async () => {

@@ -30,11 +30,36 @@ async function setup() {
   const [analyst] = await db.insert(agents).values({ companyId: appCo.company.id, name: "Moony", role: "worker", agentKind: "claude", template: "data-analytics" }).returning();
   const [worker] = await db.insert(agents).values({ companyId: appCo.company.id, name: "Dev", role: "worker", agentKind: "claude" }).returning();
   const [nobody] = await db.insert(agents).values({ companyId: appCo.company.id, name: "Pam", role: "worker", agentKind: "claude" }).returning();
-  const [project] = await db.insert(projects).values({ companyId: appCo.company.id, name: "Site" }).returning();
+  const [project] = await db.insert(projects).values({ companyId: appCo.company.id, name: "Site", repoUrl: "https://github.com/example/site.git" }).returning();
   const [fundingTicket] = await db.insert(tickets).values({ companyId: appCo.company.id, projectId: project!.id, title: "Fix Funding card", systemState: "in_progress", assigneeAgentId: worker!.id, branch: "bossman/funding", diffFiles: ["apps/server/src/services/funding.ts"] }).returning();
   const [plan] = await db.insert(fundingSources).values({ name: "Shared plan", kind: "subscription", provider: "anthropic" }).returning();
   await db.insert(runs).values({ companyId: appCo.company.id, fundingSourceId: plan!.id, startedAt: AT, inputTokens: 425 });
   await db.insert(runs).values({ companyId: otherCo.company.id, fundingSourceId: plan!.id, startedAt: AT, inputTokens: 1_000 });
+  const reg = (await req("POST", `/api/companies/${appCo.company.id}/runner`)).json() as { runnerId: string };
+  const diffFiles = new Map<string, string[]>([[fundingTicket!.id, ["apps/server/src/services/funding.ts"]]]);
+  const setDiff = (ticketId: string, files: string[]) => diffFiles.set(ticketId, files);
+  built.runners.connect(reg.runnerId, (c) => {
+    if (c.type === "workspace.diff") {
+      const files = diffFiles.get(c.ticketId) ?? [];
+      queueMicrotask(() =>
+        built.runners.resolveReply({
+          requestId: c.requestId,
+          ok: true,
+          data: {
+            baseCommit: "a".repeat(40),
+            head: "b".repeat(40),
+            commits: [{ sha: "b".repeat(40), subject: "Fix" }],
+            files: files.map((path) => ({ path, added: 1, removed: 0 })),
+            diff: files.map((p) => `diff --git a/${p} b/${p}\n+const x = 1;`).join("\n"),
+            truncated: false,
+          },
+        }),
+      );
+    }
+    if (c.type === "workspace.migrations") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { needed: false, reason: "none" } }));
+    if (c.type === "workspace.file") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: false, error: "no such file" }));
+    return true;
+  });
   const mcp = async (companyId: string, agentId: string) => {
     const token = await issueRunToken(db, { companyId, agentId, runId: randomUUID() });
     const c = new Client({ name: "t", version: "0" });
@@ -42,7 +67,7 @@ async function setup() {
     clients.push(c);
     return c;
   };
-  return { ...built, db, close, appCo, otherCo, analyst: analyst!, worker: worker!, nobody: nobody!, fundingTicket: fundingTicket!, plan: plan!, mcp };
+  return { ...built, db, close, appCo, otherCo, analyst: analyst!, worker: worker!, nobody: nobody!, fundingTicket: fundingTicket!, plan: plan!, setDiff, mcp };
 }
 
 beforeEach(async () => {
@@ -65,6 +90,8 @@ describe("figures_reading tool", () => {
     expect(figuresReadingProblem(line)).toBeNull();
     expect(line).toContain("live server, not the branch");
     expect(line).toContain("425 tokens + 0 tokens = 425 tokens, leftover 0%");
+    expect(line).not.toContain("1,000 tokens");
+    expect(line).not.toContain("Other Co");
 
     const byCompany = textOf(await ceo.callTool({ name: "figures_reading", arguments: { card: "funding-by-company", source: "Shared plan" } }));
     expect(byCompany).toContain("1,425 tokens + 0 tokens = 1,425 tokens, leftover 0%");
@@ -93,9 +120,25 @@ describe("figures_reading tool", () => {
     expect(spendDenied.isError).toBe(true);
 
     await ctx.db.update(tickets).set({ diffFiles: ["apps/web/src/pages/SpendReport.tsx"] }).where(eq(tickets.id, ctx.fundingTicket.id));
+    ctx.setDiff(ctx.fundingTicket.id, ["apps/web/src/pages/SpendReport.tsx"]);
     const spendOk = await dev.callTool({ name: "figures_reading", arguments: { card: "spend-page", days: 7 } });
     expect(spendOk.isError).not.toBe(true);
     const fundingDenied = await dev.callTool({ name: "figures_reading", arguments: { card: "funding-tokens", source: "Shared plan" } });
     expect(fundingDenied.isError).toBe(true);
+  });
+
+  it("gives a line the move to review accepts, and the refusal names the tool", async () => {
+    const dev = await ctx.mcp(ctx.appCo.company.id, ctx.worker.id);
+    const line = textOf(await dev.callTool({ name: "figures_reading", arguments: { card: "funding-tokens", source: "Shared plan" } }));
+    expect(figuresReadingProblem(line)).toBeNull();
+    const refused = await dev.callTool({ name: "set_ticket_state", arguments: { ticketId: ctx.fundingTicket.id, state: "review", summary: "Built it. New words: none." } });
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).toContain("figures_reading tool");
+    expect(textOf(refused)).toContain("changes a figures card");
+    const moved = await dev.callTool({ name: "set_ticket_state", arguments: { ticketId: ctx.fundingTicket.id, state: "review", summary: "Built it. New words: none.", figuresReading: line } });
+    expect(moved.isError).not.toBe(true);
+    const [row] = await ctx.db.select().from(tickets).where(eq(tickets.id, ctx.fundingTicket.id));
+    expect(row!.systemState).toBe("review");
+    expect(row!.stateNote).toContain(`Figures reading: ${line}`);
   });
 });
