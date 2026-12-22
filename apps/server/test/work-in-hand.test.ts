@@ -549,7 +549,7 @@ describe("the first-start time", () => {
       { companyId: c.company.id, ticketId: withLine.id, kind: "state", summary: "backlog -> in_progress", at: at1 },
     ]);
     // The statement the migration runs, on rows as they were before it (the column empty).
-    const sqlText = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "drizzle", "0253_work_in_hand.sql"), "utf8");
+    const sqlText = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "drizzle", "0254_work_in_hand.sql"), "utf8");
     const backfill = sqlText.slice(sqlText.lastIndexOf("UPDATE \"tickets\" t SET"));
     expect(backfill).toContain("FROM \"tickets\" t2 LEFT JOIN");
     const noLine = await c.parked("review");
