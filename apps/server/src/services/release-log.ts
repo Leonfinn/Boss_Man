@@ -3,8 +3,7 @@
 // woke it and its Releases page fell behind. The server watches the live commit it already knows (the
 // host deployer's status.json, and the commit this process was built from) and queues a wake on a
 // small no-code ticket, so the work is visible and isn't dropped by the ticketless-wake cap (BOS-272).
-import { and, asc, desc, eq, inArray, isNotNull, isNull, like, ne, sql } from "drizzle-orm";
-import type { LaterCommits } from "@boss-man/shared";
+import { and, asc, desc, eq, inArray, isNull, like, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { agents, decisions, projects, settings, ticketMessages, tickets, wakes } from "../db/schema.js";
 import { OWNER_SETUP_FIX_PREFIX, raiseOwnerSetup, withdrawOwnerSetup } from "./decisions.js";
@@ -90,13 +89,6 @@ export const releaseLogService = (
     notifyOwner?: (n: NotifyInput) => Promise<unknown>;
     /** Runs on every pass for each company, after the live commit is noted: lets after-merge checks that waited for go-live start (BOS-1021). */
     afterLive?: (companyId: string) => Promise<unknown>;
-    /**
-     * BOS-3681: whether a ticket's branch has commits past its recorded merge that aren't merged yet (a reopened ticket
-     * whose new work hasn't landed). Such a ticket is only partly live, so the owner's setup card is not raised for it.
-     * A ticket that isn't done raises a new card only when this answers later === false; absent, null (the runner
-     * couldn't say) and true all hold it. Done tickets are not asked and keep the old behaviour.
-     */
-    laterCommits?: (ticketId: string) => Promise<LaterCommits | null>;
     /** BOS-4193: the live commit changed on this pass: re-run the feature release rule, so a feature whose last ticket closed at merge releases once its code runs. */
     afterLiveChange?: (companyId: string, commit: string) => Promise<unknown>;
     /** The host facts a go-live setup card is filled from and checked against (DR-052); without it, every host token
@@ -251,9 +243,8 @@ export const releaseLogService = (
 
   /**
    * The owner's setup cards (DR-011), run on the same live-commit change as the Release Manager's wake:
-   * once the live commit is `to`, every ticket whose merge commit is at or before it and that
-   * has setup steps but no card yet gets one (reopened tickets too, BOS-3681: their partly-live steps wait
-   * while later commits are unmerged). A step-back (a switch-back to an older commit) withdraws
+   * once the live commit is `to`, every finished ticket whose merge commit is at or before it and that
+   * has setup steps but no card yet gets one. A step-back (a switch-back to an older commit) withdraws
    * the cards for tickets merged after it, so they come back on the next go-live. The merge gate merges
    * one ticket at a time and the deployer reports only finished deploys, so merge time is merge order
    * (DR-011 point 4). A human push whose commit is unknown to Boss Man changes nothing here.
@@ -287,17 +278,6 @@ export const releaseLogService = (
       if (steppedBack || (liveAt >= 0 && at > liveAt)) {
         if (t.ownerSetupDecisionId) withdrawing.add(t.ownerSetupDecisionId);
         continue;
-      }
-      // BOS-3681: the recorded merge is live, but the ticket's branch may have commits past it that aren't merged (a
-      // reopened ticket whose new work hasn't landed, BOS-3415): it is only partly live, so the owner's steps aren't
-      // clear yet. Leave a card already raised alone (the recorded merge really is running, so it is not withdrawn as
-      // "switched back"). A ticket that isn't done raises its card only when the runner says there are no later unmerged
-      // commits (later === false): a runner that is offline or too old (null) holds the card rather than raising it for
-      // a possibly partly-live ticket. Done tickets keep the old behaviour and aren't asked, so long-finished ones cost
-      // no runner call.
-      if (!t.ownerSetupDecisionId && t.systemState !== "done") {
-        const later = deps.laterCommits ? await deps.laterCommits(t.id).catch(() => null) : null;
-        if (later?.later !== false) continue;
       }
       // A ticket whose every step is the runner update comes through with no steps: it is named on the
       // runner-update card instead of getting one of its own (BOS-741).
@@ -386,19 +366,15 @@ export const releaseLogService = (
     return !!row;
   }
 
-  /**
-   * Tickets in this company that carry setup steps and a merge commit, with their card if raised. Reopened tickets
-   * count too (BOS-3681: BOS-3415's shape), so a reopened ticket's partly-live steps are held while later commits are
-   * unmerged rather than skipped for not being done.
-   */
+  /** Done tickets in this company that carry setup steps and a merge commit, with their card if raised. */
   async function ticketsWithSetup(companyId: string) {
     const rows = await db
-      .select({ id: tickets.id, title: tickets.title, systemState: tickets.systemState, ownerSetup: tickets.ownerSetup, ownerSetupOverride: tickets.ownerSetupOverride, why: tickets.ownerSetupWhy, ifSkipped: tickets.ownerSetupIfSkipped, mergeCommit: tickets.mergeCommit, ownerSetupDecisionId: tickets.ownerSetupDecisionId })
+      .select({ id: tickets.id, title: tickets.title, ownerSetup: tickets.ownerSetup, ownerSetupOverride: tickets.ownerSetupOverride, why: tickets.ownerSetupWhy, ifSkipped: tickets.ownerSetupIfSkipped, mergeCommit: tickets.mergeCommit, ownerSetupDecisionId: tickets.ownerSetupDecisionId })
       .from(tickets)
-      .where(and(eq(tickets.companyId, companyId), isNotNull(tickets.mergeCommit)));
+      .where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "done")));
     return rows
       .filter((t) => !!t.mergeCommit && !!t.ownerSetup?.trim())
-      .map((t) => ({ id: t.id, title: t.title, systemState: t.systemState, mergeCommit: t.mergeCommit!, ownerSetupDecisionId: t.ownerSetupDecisionId, steps: splitSteps(t.ownerSetup!), override: t.ownerSetupOverride, why: t.why, ifSkipped: t.ifSkipped }));
+      .map((t) => ({ id: t.id, title: t.title, mergeCommit: t.mergeCommit!, ownerSetupDecisionId: t.ownerSetupDecisionId, steps: splitSteps(t.ownerSetup!), override: t.ownerSetupOverride, why: t.why, ifSkipped: t.ifSkipped }));
   }
 
   return {

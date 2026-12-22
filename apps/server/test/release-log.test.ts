@@ -417,108 +417,30 @@ describe("owner setup cards (DR-011)", () => {
     expect(again.filter((d) => d.status === "open")).toHaveLength(1);
   });
 
-  // BOS-3681: BOS-3415's shape: a ticket merged and live once, then reopened for later commits not yet merged. Its
-  // after-go-live owner steps are not clear yet, so no card is raised for it while only partly live; a ticket with no
-  // later commits does get its card, as before.
+  // BOS-3681: BOS-3415's shape: a ticket merged and live once, then reopened for later commits not yet merged. Owner
+  // setup cards are only for finished tickets, so a reopened ticket gets none; a finished ticket still gets its card.
   it("does not raise a card for a reopened ticket that is only partly live (later unmerged commits)", async () => {
     const c = (ctx = await setupApp());
     const { companyId, projectId } = await withReleaseManager(c);
-    const partly = new Set<string>();
-    const asked: string[] = [];
     const svc = releaseLogService(c.db, {
       createTicket: (pid, input) => c.work.createTicket(pid, input),
       notify: (agentId, input) => c.scheduler.notify(agentId, input),
-      laterCommits: async (ticketId) => {
-        asked.push(ticketId);
-        return partly.has(ticketId) ? { later: true, head: "8997d7dea".padEnd(40, "0") } : { later: false, head: "1".repeat(40) };
-      },
     });
     const now = Date.now();
     const t = await doneTicket(c, projectId, { title: "Second account", mergeCommit: B, ownerSetup: "Settings → Funding → Add funding source", at: new Date(now) });
     // Reopened for more work: not done any more, its old merge B is still the live recorded one, new commits unmerged.
     await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, t.id));
-    partly.add(t.id);
     await svc.note(companyId, A);
     await svc.note(companyId, B);
     await svc.releaseManagerWakes("deployed");
-    // The reopened ticket is checked, and its card is held while it is only partly live.
-    expect(asked).toContain(t.id);
     expect(await setupCards(c)).toHaveLength(0);
-    // A second ticket with no later commits, going live on a new commit, does get its card (the old behaviour stands).
+    // A finished ticket going live on a new commit does get its card (the old behaviour stands).
     await doneTicket(c, projectId, { title: "Second account", mergeCommit: C, ownerSetup: "Settings → Funding → Add funding source (details on example.com)", at: new Date(now + 60_000) });
     await svc.note(companyId, C);
     await svc.releaseManagerWakes("deployed");
     const cards = await setupCards(c);
     expect(cards).toHaveLength(1);
     expect(cards[0]!.status).toBe("open");
-  });
-
-  // BOS-3681: a reopened ticket whose later commits can't be checked (runner offline or too old: null) gets no card,
-  // because it may be only partly live; a done ticket keeps the old behaviour and is never asked.
-  it("does not raise a card for a reopened ticket when laterCommits can't tell (null), and doesn't ask about done tickets", async () => {
-    const c = (ctx = await setupApp());
-    const { companyId, projectId } = await withReleaseManager(c);
-    const asked: string[] = [];
-    const svc = releaseLogService(c.db, {
-      createTicket: (pid, input) => c.work.createTicket(pid, input),
-      notify: (agentId, input) => c.scheduler.notify(agentId, input),
-      laterCommits: async (ticketId) => {
-        asked.push(ticketId);
-        return null;
-      },
-    });
-    const now = Date.now();
-    const reopened = await doneTicket(c, projectId, { title: "Second account", mergeCommit: B, ownerSetup: "Settings → Funding → Add funding source", at: new Date(now) });
-    await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, reopened.id));
-    await svc.note(companyId, A);
-    await svc.note(companyId, B);
-    await svc.releaseManagerWakes("deployed");
-    expect(asked).toEqual([reopened.id]);
-    expect(await setupCards(c)).toHaveLength(0);
-
-    // A done ticket with no card gets its card, and the pass never asks about it.
-    const done = await doneTicket(c, projectId, { title: "Another account", mergeCommit: C, ownerSetup: "Settings → Funding → Add funding source (see example.com)", at: new Date(now + 60_000) });
-    await svc.note(companyId, C);
-    await svc.releaseManagerWakes("deployed");
-    expect(asked).toEqual([reopened.id, reopened.id]);
-    expect(asked).not.toContain(done.id);
-    const cards = await setupCards(c);
-    expect(cards).toHaveLength(1);
-    expect(cards[0]!.status).toBe("open");
-  });
-
-  // BOS-3681: a card already raised is left alone when later commits appear (the recorded merge is still running, so it
-  // is not a switch-back), and a ticket that already has a card costs no later-commits call.
-  it("leaves an owner setup card already raised alone when later commits appear, and doesn't ask about ticketed cards", async () => {
-    const c = (ctx = await setupApp());
-    const { companyId, projectId } = await withReleaseManager(c);
-    const partly = new Set<string>();
-    let asked = 0;
-    const svc = releaseLogService(c.db, {
-      createTicket: (pid, input) => c.work.createTicket(pid, input),
-      notify: (agentId, input) => c.scheduler.notify(agentId, input),
-      laterCommits: async (ticketId) => {
-        asked++;
-        return partly.has(ticketId) ? { later: true, head: "8997d7dea".padEnd(40, "0") } : { later: false, head: "1".repeat(40) };
-      },
-    });
-    const now = Date.now();
-    const t = await doneTicket(c, projectId, { title: "Second account", mergeCommit: B, ownerSetup: "Settings → Funding → Add funding source", at: new Date(now) });
-    await svc.note(companyId, A);
-    await svc.note(companyId, B);
-    await svc.releaseManagerWakes("deployed");
-    const [card] = await setupCards(c);
-    expect(card!.status).toBe("open");
-    const askedBefore = asked;
-    partly.add(t.id);
-    await doneTicket(c, projectId, { title: "Another change", mergeCommit: C, at: new Date(now + 60_000) });
-    await svc.note(companyId, C);
-    await svc.releaseManagerWakes("deployed");
-    const cards = await setupCards(c);
-    expect(cards).toHaveLength(1);
-    expect(cards[0]!.status).toBe("open");
-    expect(cards[0]!.id).toBe(card!.id);
-    expect(asked).toBe(askedBefore);
   });
 
   it("leaves a ticket alone when it has no setup steps", async () => {

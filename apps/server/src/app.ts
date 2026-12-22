@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { z, ZodError } from "zod";
 import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES, presetToggles } from "@boss-man/shared";
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
-import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type LaterCommits, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
+import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
 import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, windowLabel, AGY_CODE_MAX, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, type RunnerCommand } from "@boss-man/shared";
 import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret, usesGithubCi } from "@boss-man/shared";
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
@@ -499,8 +499,6 @@ export async function buildApp(opts: AppOptions) {
   await checkBundleRoutes(app, db, { store: bundleStore, runners, workers: checkWorkersSvc, checks });
   // After-merge checks that waited for go-live (BOS-1021) start when the server commit or the runner image catches up; review exists further down.
   let releaseGoLive: ((companyId: string) => Promise<unknown>) | undefined;
-  // BOS-3681: whether a ticket's branch has commits past its merge that aren't merged (later commits); filled in beside releaseGoLive.
-  let laterCommits: ((ticketId: string) => Promise<LaterCommits | null>) | undefined;
   await runnerSocketRoutes(app, runners, secretsSvc, { heartbeatMs: opts.heartbeatMs, isLeader: () => leader.isLeader(), checks, onImage: (companyId) => releaseGoLive?.(companyId) ?? Promise.resolve(),
     // BOS-1161: a finished runner rebuild closes the cards that named it in clearsWhen and flags (and wakes the authors of) the rest that talk about the runners.
     onRebuilt: async (companyId) => {
@@ -518,9 +516,6 @@ export async function buildApp(opts: AppOptions) {
     closeTicket: (id) => work.updateTicket(id, { state: "done" }),
     notifyOwner: (n) => notes.notify({ ...n, agentId: null }),
     afterLive: (companyId) => releaseGoLive?.(companyId) ?? Promise.resolve(),
-    // BOS-3681: whether a ticket's branch has commits past its merge that aren't merged, so a reopened ticket's owner steps
-    // aren't raised while it is only partly live. review exists further down; filled in beside releaseGoLive below.
-    laterCommits: (ticketId) => laterCommits?.(ticketId) ?? Promise.resolve(null),
     // BOS-4193: a new live commit re-runs the feature release rule, so a feature whose last ticket closed at merge releases now its code runs.
     afterLiveChange: (companyId) => feedback.syncLiveFeatures(companyId),
     // DR-052: go-live setup cards are filled and checked with the host's facts, like every other owner card.
@@ -1562,8 +1557,6 @@ export async function buildApp(opts: AppOptions) {
     },
   });
   releaseGoLive = (companyId) => review.releaseGoLiveWaiters(companyId);
-  // BOS-3681: the branch check the owner's setup pass uses, from the same review service.
-  laterCommits = (ticketId) => review.branchHasLaterCommits(ticketId);
   // The owner's read-only merge queue screen (BOS-587): what runs, what waits, how the last ones ended.
   // In server mode (BOS-316, BOS-597) it reports the server-owned check queue's own mode, slots, and
   // running and waiting counts for the company, so the screen can show "waiting for a check slot".

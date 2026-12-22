@@ -70,6 +70,34 @@ describe("workspace.branchState on a released copy (BOS-3681)", () => {
     expect(ws.savedPatch(A)).toBe(patch);
   });
 
+  it("reads a live copy's own unsynced commit without syncing or removing the copy", async () => {
+    const bare = origin();
+    const seed = tmp("bm-seed2-");
+    git(seed, "clone", "-q", bare, ".");
+    const ws = new Workspaces(tmp("bm-ws-root-"));
+    const spec = { projectId: project, ticketId: A, repoUrl: bare, baseRef: "main" };
+    const info = await ws.ensure(spec);
+    writeFileSync(path.join(info.path, "b.txt"), "2\n");
+    git(info.path, "add", ".");
+    git(info.path, "commit", "-qm", "later work");
+    const committed = git(info.path, "rev-parse", "HEAD");
+    // Main moves on separately, and the ticket's live copy has not synced its commit to the shared repo.
+    writeFileSync(path.join(seed, "m.txt"), "main\n");
+    git(seed, "add", ".");
+    git(seed, "commit", "-qm", "main moved on");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    const sharedBefore = git(ws.repoDir(project), "rev-parse", `refs/heads/${branchFor(A)}`);
+
+    expect(await ws.branchState({ projectId: project, ticketId: A }, "main")).toEqual({
+      head: committed,
+      inDefaultBranch: false,
+      commits: [{ sha: committed, subject: "later work" }],
+    });
+    // Read-only: the live copy stays where it is and the shared branch ref was not synced to the copy's commit.
+    expect(existsSync(path.join(info.path, ".git"))).toBe(true);
+    expect(git(ws.repoDir(project), "rev-parse", `refs/heads/${branchFor(A)}`)).toBe(sharedBefore);
+  });
+
   it("reports a stale base instead of claiming no later commits when the fetch or base fails", async () => {
     const bare = origin();
     const ws = new Workspaces(tmp("bm-ws-root-"));
