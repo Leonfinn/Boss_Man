@@ -257,7 +257,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       // clock started, so a restart keeps them. A row written before BOS-3990 carries no `ahead` list; it falls through to the
       // fault exactly as it did before this change, so an in-flight row from the old code is never quietly excused.
       const ahead = (row.subjectRef as { ahead?: unknown } | undefined)?.ahead;
-      if (Array.isArray(ahead) && ahead.length && (await seatAheadStillWorking(db, ahead as string[], now))) return "it waits for a seat ahead that still runs its check or waits on GitHub CI";
+      if (Array.isArray(ahead) && ahead.length && (await seatAheadStillWorking(db, ahead as string[], now))) return "it waits for a merge slot ahead that still runs its check or waits on GitHub CI";
       // Between checks (prepare, a restack) the merge line writes its own rows: a seated member that moved since the seat was
       // seen is not stuck.
       const [moved] = await db
@@ -309,7 +309,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       // when its clock started, so a restart keeps them. A row written before BOS-3990 carries no `ahead` list; it falls through
       // to the fault exactly as it did before this change.
       const ahead = (row.subjectRef as { ahead?: unknown } | undefined)?.ahead;
-      if (Array.isArray(ahead) && ahead.length && (await seatAheadStillWorking(db, ahead as string[], now))) return "it waits for a seat ahead that still runs its check or waits on GitHub CI";
+      if (Array.isArray(ahead) && ahead.length && (await seatAheadStillWorking(db, ahead as string[], now))) return "it waits for a merge slot ahead that still runs its check or waits on GitHub CI";
       // A row the line writes after the pass (a restack, an attempt) means the seat moved on; the pass's own rows do not.
       const [moved] = await db
         .select({ id: activity.id })
