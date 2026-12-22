@@ -72,13 +72,4 @@ describe("go-live note", () => {
     expect(goLiveNote("runner", cards)!.cardId).toBe(cards.runner);
   });
 
-  // BOS-3681: a ticket that is only partly live (recorded merge live, later commits unmerged) is not waiting on an update,
-  // so no update card is named; it says what it is in plain words and that nothing is for an agent to do.
-  it("says a partly-live ticket is partly live, with no update card", async () => {
-    const cards = { server: "s", runner: "r" };
-    const note = goLiveNote("later", cards)!;
-    expect(note.cardId).toBeNull();
-    expect(note.text).toContain("partly live");
-    expect(note.text).toContain("Nothing for an agent to do");
-  });
 });

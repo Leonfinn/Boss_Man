@@ -1,103 +1,115 @@
 // BOS-3681: whether a merged ticket's branch has commits past its recorded merge that aren't merged yet. BOS-3415's shape:
 // the recorded merge (e5b9111) is live on the server, but the branch head (8997d7dea) is not merged, so the ticket is only
-// partly live. The host's compare of the default branch with the ticket's branch is the answer (a branch tip contained in
-// main carries nothing extra). Anything it can't tell reads null, so a reader keeps the old go-live line rather than guess.
+// partly live. The ticket branch lives in the runner's shared repo (the server-check merge path pushes only main), so the
+// runner's workspace.diff against the default branch is the answer: mergedInto means the head is inside main, commits past
+// the merge-base with no mergedInto means later unmerged work. Anything it can't tell reads null, never false.
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
+import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { projects, tickets } from "../src/db/schema.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
-  await ctx?.app.close();
+  await ctx?.built.app.close();
   await ctx?.close();
   ctx = undefined;
 });
 
 const MERGE = "e5b9111".padEnd(40, "0"); // the recorded merge, on main (live)
 const HEAD = "8997d7dea".padEnd(40, "0"); // a later commit on the branch, not merged
-const API = "https://api.example.com";
+const LATER: WorkspaceDiff = { baseCommit: MERGE, head: HEAD, commits: [{ sha: HEAD, subject: "Later work" }], files: [{ path: "apps/web/src/panel.tsx", added: 1, removed: 0 }], diff: "", truncated: false };
+const MERGED: WorkspaceDiff = { baseCommit: HEAD, head: HEAD, commits: [], files: [], diff: "", truncated: false, mergedInto: { commit: MERGE } };
 
-/** A fake GitHub host whose compare of main...branch returns whatever the test queues (or a 404 / an error). */
-function fakeHost() {
-  const state = { ahead: [] as string[], status: 200, calls: 0 };
-  const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-  const fetch = (async (input: string | URL | Request) => {
-    const url = String(input);
-    const repo = `${API}/repos/leon/site`;
-    if (url.startsWith(`${repo}/compare/`)) {
-      state.calls++;
-      if (state.status !== 200) return json(state.status, { message: "Branch not found" });
-      return json(200, { commits: state.ahead.map((sha) => ({ sha })) });
-    }
-    return json(404, { message: `no fake for ${url}` });
-  }) as typeof globalThis.fetch;
-  return { fetch, state };
-}
-
-async function setup(opts: { branch?: string | null; merge?: string | null; token?: boolean } = {}) {
-  const host = fakeHost();
+async function setup(opts: { branch?: string | null; merge?: string | null; runner?: boolean; repo?: boolean } = {}) {
   const { db, close } = await openPglite();
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: host.fetch });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
+  await built.app.listen({ host: "127.0.0.1", port: 0 });
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
-  await db.update(projects).set({ repoUrl: "https://example.com/leon/site.git", gitHost: "github", gitApiBase: API }).where(eq(projects.id, project.id));
-  if (opts.token !== false) {
-    const { secret } = (await req("POST", "/api/secrets", { name: "Git", kind: "generic", value: "example-token-value" })).json();
-    await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
+  if (opts.repo !== false) await db.update(projects).set({ repoUrl: "https://example.com/leon/site.git", defaultBranch: "main" }).where(eq(projects.id, project.id));
+  const state = { diff: LATER as WorkspaceDiff, fail: false, sent: [] as RunnerCommand[] };
+  if (opts.runner !== false) {
+    const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+    built.runners.connect(
+      reg.runnerId,
+      (c) => {
+        state.sent.push(c);
+        if (c.type === "workspace.diff") {
+          const bad = state.fail;
+          queueMicrotask(() => built.runners.resolveReply(bad ? { requestId: c.requestId, ok: false, error: "no workspace on this runner" } : { requestId: c.requestId, ok: true, data: state.diff }));
+        }
+        return true;
+      },
+      [],
+    );
   }
   const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Work" })).json() as { id: string };
   const branch = opts.branch === undefined ? "bossman/ticket" : opts.branch;
   const mergeCommit = opts.merge === undefined ? MERGE : opts.merge;
   await db.update(tickets).set({ systemState: "review", branch, mergeCommit }).where(eq(tickets.id, t.id));
-  return { ...built, db, close, host, req, companyId: company.id, ticketId: t.id };
+  return { built, db, close, state, companyId: company.id, ticketId: t.id };
 }
 
 describe("branchHasLaterCommits (BOS-3681)", () => {
-  it("is true when the branch has commits past its recorded merge (BOS-3415's shape)", async () => {
+  it("is true with the unmerged head when the branch has later commits (BOS-3415's shape)", async () => {
     const x = (ctx = await setup());
-    x.host.state.ahead = [HEAD];
-    expect(await x.review.branchHasLaterCommits(x.ticketId, x.companyId)).toBe(true);
+    expect(await x.built.review.branchHasLaterCommits(x.ticketId, x.companyId)).toEqual({ later: true, head: HEAD });
+    // It asks the runner for the branch diff against the default branch, not the git host.
+    const ask = x.state.sent.find((c) => c.type === "workspace.diff");
+    expect(ask).toMatchObject({ type: "workspace.diff", projectId: expect.any(String), ticketId: x.ticketId, baseRef: "main" });
   });
 
-  it("is false when the branch is contained in main (a normal, fully-merged ticket)", async () => {
+  it("is false when the branch head is already inside main (a normal, fully-merged ticket)", async () => {
     const x = (ctx = await setup());
-    x.host.state.ahead = [];
-    expect(await x.review.branchHasLaterCommits(x.ticketId, x.companyId)).toBe(false);
+    x.state.diff = MERGED;
+    expect(await x.built.review.branchHasLaterCommits(x.ticketId, x.companyId)).toEqual({ later: false, head: HEAD });
   });
 
-  it("is false for a branch the host no longer has (deleted after merge)", async () => {
+  it("is null, never false, when the runner can't be asked: no runner, an error, or a stale diff", async () => {
+    const noRunner = (ctx = await setup({ runner: false }));
+    expect(await noRunner.built.review.branchHasLaterCommits(noRunner.ticketId, noRunner.companyId)).toBeNull();
+    await noRunner.built.app.close();
+    await noRunner.close();
+    ctx = undefined;
+
+    const failed = (ctx = await setup());
+    failed.state.fail = true;
+    expect(await failed.built.review.branchHasLaterCommits(failed.ticketId, failed.companyId)).toBeNull();
+    await failed.built.app.close();
+    await failed.close();
+    ctx = undefined;
+
+    const stale = (ctx = await setup());
+    stale.state.diff = { ...LATER, staleBase: "fetching origin failed" };
+    expect(await stale.built.review.branchHasLaterCommits(stale.ticketId, stale.companyId)).toBeNull();
+  });
+
+  it("is null when the runner can't say whether the head is in main (neither mergedInto nor commits)", async () => {
     const x = (ctx = await setup());
-    x.host.state.status = 404;
-    expect(await x.review.branchHasLaterCommits(x.ticketId, x.companyId)).toBe(false);
+    x.state.diff = { ...LATER, commits: [] };
+    expect(await x.built.review.branchHasLaterCommits(x.ticketId, x.companyId)).toBeNull();
   });
 
-  it("is null when it can't tell: any host error, no token, no branch, no merge", async () => {
-    const x = (ctx = await setup());
-    x.host.state.status = 500;
-    expect(await x.review.branchHasLaterCommits(x.ticketId, x.companyId)).toBeNull();
-  });
+  it("is null when the ticket has no branch, no recorded merge, or no repo", async () => {
+    const noBranch = (ctx = await setup({ branch: null }));
+    expect(await noBranch.built.review.branchHasLaterCommits(noBranch.ticketId, noBranch.companyId)).toBeNull();
+    await noBranch.built.app.close();
+    await noBranch.close();
+    ctx = undefined;
 
-  it("is null without a token (nothing to ask the host with)", async () => {
-    const x = (ctx = await setup({ token: false }));
-    x.host.state.ahead = [HEAD];
-    expect(await x.review.branchHasLaterCommits(x.ticketId, x.companyId)).toBeNull();
-  });
+    const noMerge = (ctx = await setup({ merge: null }));
+    expect(await noMerge.built.review.branchHasLaterCommits(noMerge.ticketId, noMerge.companyId)).toBeNull();
+    await noMerge.built.app.close();
+    await noMerge.close();
+    ctx = undefined;
 
-  it("is null when the ticket has no branch", async () => {
-    const x = (ctx = await setup({ branch: null }));
-    x.host.state.ahead = [HEAD];
-    expect(await x.review.branchHasLaterCommits(x.ticketId, x.companyId)).toBeNull();
-  });
-
-  it("is null when the ticket has no recorded merge", async () => {
-    const x = (ctx = await setup({ merge: null }));
-    x.host.state.ahead = [HEAD];
-    expect(await x.review.branchHasLaterCommits(x.ticketId, x.companyId)).toBeNull();
+    const noRepo = (ctx = await setup({ repo: false }));
+    expect(await noRepo.built.review.branchHasLaterCommits(noRepo.ticketId, noRepo.companyId)).toBeNull();
   });
 });

@@ -67,8 +67,6 @@ export async function openUpdateCards(db: Db, companyId: string): Promise<Update
 export function goLiveNote(wait: GoLiveWait | null | undefined, cards: UpdateCards): GoLiveNote | null {
   if (!wait) return null;
   if (wait === "own") return { text: "Merged. Waiting for the CEO to mark it live (this company puts its own work live). Nothing for an agent to do.", cardId: null };
-  // BOS-3681: the recorded merge is live, but later commits on the branch aren't merged: not a go-live wait, so no card.
-  if (wait === "later") return { text: "Merged. The recorded merge is live, but later commits on the branch aren't merged yet, so it is only partly live. Nothing for an agent to do: the new commits go live when that work merges.", cardId: null };
   const needs = wait === "both" ? "the server update and the runner rebuild (Build and update runners)" : wait === "runner" ? "the runner rebuild (Build and update runners)" : "the server update";
   const cardId = wait === "runner" ? cards.runner : cards.server ?? cards.runner;
   const card = cardId ? " Your update card is open in Decisions." : " No update card is open yet; it shows in Settings → Server and runner → Updates.";

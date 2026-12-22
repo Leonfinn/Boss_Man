@@ -197,7 +197,8 @@ describe("goLiveWaitWords: what the board says a merged ticket waits for (BOS-11
     expect(later).toContain("later commits");
     expect(new Set([goLiveWaitWords("server"), goLiveWaitWords("runner"), goLiveWaitWords("both"), goLiveWaitWords("own"), later]).size).toBe(5);
     const sha = "e5b9111bb98a721ff397bea5fa929c24940947c0";
-    const words = partlyLiveWords(sha);
-    expect(words).toBe("partly live: e5b9111b is live; later commits are not merged");
+    const head = "8997d7dea1234567890abcdef1234567890abcd";
+    const words = partlyLiveWords(sha, head);
+    expect(words).toBe("partly live: e5b9111b is live; later commits (head 8997d7de) are not merged");
   });
 });

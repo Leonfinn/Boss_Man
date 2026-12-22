@@ -117,12 +117,18 @@ export const goLiveWaitWords = (w: GoLiveWait): string =>
           : "waiting for go-live: the server update";
 
 /**
+ * BOS-3681: the runner's answer to "does this ticket's branch have commits past its recorded merge that aren't merged?".
+ * `head` is the branch tip; null when the runner can't tell (no branch, no runner, an error), never assumed false.
+ */
+export type LaterCommits = { later: boolean; head: string };
+
+/**
  * BOS-3681: what the go-live line says when a ticket's recorded merge is live but its branch has commits past it that
  * aren't merged (a reopened ticket whose new work hasn't landed, BOS-3415). "yes" would be wrong: the merge is live,
- * the later commits are not. Names the merged sha, so the CEO can tell which part is live.
+ * the later commits are not. Names both shas, so the CEO can tell which part is live and which branch head is not.
  */
-export const partlyLiveWords = (merged: string): string =>
-  `partly live: ${merged.slice(0, 8)} is live; later commits are not merged`;
+export const partlyLiveWords = (merged: string, head: string): string =>
+  `partly live: ${merged.slice(0, 8)} is live; later commits (head ${head.slice(0, 8)}) are not merged`;
 
 /** How long a ticket may wait before the watchdog looks at it again (nobody may have deployed). */
 export const GO_LIVE_WAIT_MAX_MS = 3 * 24 * 60 * 60 * 1000;

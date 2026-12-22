@@ -8,7 +8,7 @@ import { branchCommitFor, imagesJobLines as imagesJobLines_ } from "./images-job
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { isGateMergeOf, MAIN_LOG_MAX, mergeMessageTicket, wakeCeoIfLiveUnplaced } from "./missed-merges.js";
 import { mergeFacts, recordedMergeKeys, recordTicketMerge } from "./ticket-merges.js";
-import { ciBranchFor, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, usesGithubCi, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
+import { ciBranchFor, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, usesGithubCi, ticketRef, type GitHostKind, type LaterCommits, type MainLogResult, type MergeLineConflictsResult, type WorkspaceDiff } from "@boss-man/shared";
 import { agents, checkResults, companies, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
 import { actionsRefusalKind, CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
 import { activeCiPause, pauseCiToken } from "./ci-token-pause.js";
@@ -214,34 +214,38 @@ export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketI
 }
 
 /**
- * BOS-3681: does the ticket's branch have commits past its recorded merge that aren't merged yet? True when the branch
- * tip is not contained in the default branch (so a reopened ticket whose new work hasn't landed reads true, BOS-3415).
- * Null when it can't be told: no merge recorded, no branch, no git host or token, the branch is gone on the host, a
- * truncated compare (250 commits) or any error. Null reads as "no later commits", so a reader keeps the old line rather
- * than guessing. Read-only: the host's compare of the default branch with the ticket's branch, no merge, nothing pushed.
+ * BOS-3681: does the ticket's branch have commits past its recorded merge that aren't merged yet? Ask the runner's
+ * shared repo, not the git host: Boss Man's server-check merge path pushes only main, so the ticket branch is usually
+ * not on the host at all (a 404 there means nothing). The runner's diff against the default branch reports whether the
+ * branch head is already inside that branch (`mergedInto`) and the commits since the merge-base; a reopened ticket
+ * with new unmerged commits (BOS-3415's shape) has commits and no `mergedInto`, so it reads true. Null whenever it
+ * can't be told (no merge, no branch, no repo or runner, a failed fetch/diff, a timeout, an error), never false.
+ * Read-only: the runner's workspace.diff, nothing pushed or merged.
  */
-export async function branchHasLaterCommits(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<boolean | null> {
-  const { deps, ticketWithRepo } = ctx;
+export async function branchHasLaterCommits(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<LaterCommits | null> {
+  const { db, deps, ticketWithRepo } = ctx;
   let row: Awaited<ReturnType<typeof ticketWithRepo>>;
   try {
     row = await ticketWithRepo(ticketId, companyId);
   } catch {
     return null;
   }
-  const { t, repoUrl, defaultBranch, gitHost, gitApiBase } = row;
-  if (!t.mergeCommit || !t.branch || !deps.gitHosts || (gitHost !== "github" && gitHost !== "gitea") || !gitApiBase) return null;
-  const a = repoUrl ? parseRepoUrl(repoUrl) : null;
-  const token = await deps.gitToken?.(t.companyId).catch(() => undefined);
-  if (!a || !token) return null;
-  const cfg = { kind: gitHost as GitHostKind, apiBase: gitApiBase, owner: a.owner, repo: a.repo };
+  const { t, repoUrl, defaultBranch } = row;
+  if (!t.mergeCommit || !t.branch || !repoUrl) return null;
+  const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
+  if (!runner || !deps.runners.isConnected(runner.id)) return null;
   try {
-    const ahead = await deps.gitHosts.compare(cfg, token, defaultBranch, t.branch);
-    // A compare that hits the host's 250-commit cap can't say the branch is fully merged; treat it as "can't tell".
-    if (ahead.length >= 250) return null;
-    return ahead.length > 0;
-  } catch (err) {
-    // A branch the host no longer has (deleted after merge) carries nothing: fully merged. Any other error: can't tell.
-    if (err instanceof GitHostError && err.status === 404) return false;
+    const d = await deps.runners.request<WorkspaceDiff>(runner.id, (requestId) => ({ type: "workspace.diff", requestId, projectId: t.projectId, ticketId, baseRef: defaultBranch }), 60_000);
+    if (!d || typeof d.head !== "string" || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(d.head)) return null;
+    const head = d.head.toLowerCase();
+    // The base branch couldn't be fetched/measured, so whether the head is inside it can't be told.
+    if (d.staleBase) return null;
+    // Head is already inside the default branch (the merge or a later commit brought it in): no later unmerged work.
+    if (d.mergedInto) return { later: false, head };
+    // Head is not inside the default branch: commits past the merge-base mean later unmerged work; none can't be told.
+    if (Array.isArray(d.commits) && d.commits.length > 0) return { later: true, head };
+    return null;
+  } catch {
     return null;
   }
 }
