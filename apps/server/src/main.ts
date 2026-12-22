@@ -51,7 +51,7 @@ const leader = createLeader({
 
 const trustedProxies = (env.BOSSMAN_TRUSTED_PROXIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
-const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, launcher, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
+const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, launcher, githubWatch, githubCalls, githubAccountWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
   db,
   master,
   liveValidator: providerLiveValidator,
@@ -202,6 +202,8 @@ const bg = createBackground(
     { name: "cost repair readout backfill", everyMs: Number(env.BOSSMAN_COST_REPAIR_FIGURES_MS ?? 6 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_COST_REPAIR_FIGURES_FIRST_MS ?? 60_000), run: () => backfillReadoutExtras(db).then(() => undefined) },
     // GitHub call counts older than 90 days are removed daily, and the table's 20 MB ceiling is checked (BOS-4245). // leader-only
     { name: "github call counts prune", everyMs: Number(env.BOSSMAN_GITHUB_CALLS_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_GITHUB_CALLS_PRUNE_FIRST_MS ?? 35 * 60_000), run: () => githubCalls.prune({ stop: () => leader.role() !== "leader" }) },
+    // One tokenless read a day of the CI account's public GitHub profile; a 404 or a move away raises one CEO alert (BOS-4316). A restart the same day finds today's answer and reads nothing. // leader-only
+    { name: "github account watch", everyMs: Number(env.BOSSMAN_GITHUB_ACCOUNT_WATCH_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_GITHUB_ACCOUNT_WATCH_FIRST_MS ?? 40 * 60_000), run: () => githubAccountWatch.runDue({ stop: () => leader.role() !== "leader" }) },
   ],
   (err, name) => app.log.error({ err }, `${name} failed`),
 );

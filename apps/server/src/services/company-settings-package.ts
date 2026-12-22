@@ -40,6 +40,8 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   merge_jam: "an alert marker",
   priority_watch_ceo_told: "when the priority watch last woke this server's CEO, a throttle marker (BOS-4404)",
   ci_token_pause: "a pause marker for this server's second GitHub account after GitHub refused it (BOS-4238); the new server asks GitHub itself",
+  github_ci_login: "the CI account's name read from this server's own token (BOS-4316); the new server reads it again",
+  "github-account-hidden": "an alert card's group key per company, not a setting (BOS-4316)",
   merge_slow_note: "an alert marker",
   live_unplaced: "a marker about this server's merges",
   "no-progress": "an alert marker",
