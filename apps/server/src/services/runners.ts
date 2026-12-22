@@ -48,6 +48,8 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
   let onPermission: PermissionHook | null = null;
   let onCostAlert: ((alert: { companyId: string; question: string }) => Promise<unknown>) | null = null;
   let onUnpricedAlert: ((finding: UnpricedFinding) => Promise<unknown>) | null = null;
+  // BOS-3485: reads the provider's price for a model with none, before the run's start or end is applied (never inside the transaction).
+  let beforeRunEvent: ((ev: { type: "run.started" | "run.ended"; runId: string; model?: string | null }) => Promise<unknown>) | null = null;
   let onGoogleSignin: ((companyId: string, signedIn: boolean | "unknown", lapsed: boolean) => Promise<unknown>) | null = null;
   const listeners: Array<(runner: Runner, event: RunnerEvent) => void> = [];
   // Runs before listeners and is awaited, for cheap bookkeeping a reader must see straight after the event (BOS-217).
@@ -168,8 +170,8 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     if (isInfiniteModel(run.model)) return;
     // The model is priced by its funding provider: an Ollama Cloud run by ollama.com/pricing (BOS-3377), a Claude run by
     // Anthropic's list price. The provider is read here rather than stored on the run.
-    const [src] = await tx.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, run.fundingSourceId));
-    const delta = await reconcileRunCost(tx, runId, src?.provider ?? null);
+    const [src] = await tx.select({ provider: fundingSources.provider, kind: fundingSources.kind }).from(fundingSources).where(eq(fundingSources.id, run.fundingSourceId));
+    const delta = await reconcileRunCost(tx, runId, src?.provider ?? null, src?.kind ?? null);
     if (delta === null) return;
     const [eng] = run.engagementId ? await tx.select().from(engagements).where(eq(engagements.id, run.engagementId)) : [];
     const ticketId = run.ticketId ?? run.runTicketId;
@@ -532,6 +534,13 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       // be retried for ever. Counting only on failure also means the normal path costs no extra write
       // and a resent event that has already landed leaves nothing behind (BOS-606).
       try {
+        // BOS-3485: a run on a model with no price has its price read from the provider now, before the transaction opens,
+        // so a slow site never holds a lock and the run's cost is saved with the price. Never throws and waits at most
+        // a few seconds; a failed lookup leaves the run unpriced exactly as before and is retried later.
+        if (beforeRunEvent && (entry.event.type === "run.started" || entry.event.type === "run.ended")) {
+          const ev = entry.event;
+          await beforeRunEvent({ type: ev.type, runId: ev.runId, model: ev.type === "run.started" ? ev.model : null }).catch(() => undefined);
+        }
         const { inserted, afterCommit } = await db.transaction(async (tx) => {
           const rows = await tx
             .insert(runnerEvents)
@@ -844,6 +853,9 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       onCostAlert = hook;
     },
     /** Where the unpriced-model fault goes (BOS-3383); app.ts gives it the stuck-work ledger's fault writer. */
+    setPriceLookupHook(hook: (ev: { type: "run.started" | "run.ended"; runId: string; model?: string | null }) => Promise<unknown>) {
+      beforeRunEvent = hook;
+    },
     setUnpricedAlertHook(hook: (finding: UnpricedFinding) => Promise<unknown>) {
       onUnpricedAlert = hook;
     },

@@ -134,10 +134,88 @@ function UnpricedRuns({ s }: { s: FundingStatus }) {
   if (!u || u.runs <= 0) return null;
   const models = u.models.join(", ");
   const tokens = u.tokens > 0 ? ` (${shortTokens(u.tokens)} tokens)` : "";
+  // BOS-3485: Boss Man reads a model's price from the provider's own price list. While a lookup is being retried the card says so
+  // (and that it counts the runs by itself once the price is read); "no price known" is only the last resort after the retries.
+  if (u.models.length > 0 && u.models.every((m) => u.lookingUp?.includes(m))) {
+    return (
+      <span role="status" style={{ fontSize: 13, color: "var(--amber-ink)" }}>
+        {u.runs} run{u.runs === 1 ? "" : "s"}, price being looked up for {models}: cost not counted yet{tokens}. Boss Man reads it from the provider's own price list and counts these runs by itself.
+      </span>
+    );
+  }
   return (
     <span role="status" style={{ fontSize: 13, color: "var(--amber-ink)" }}>
       {u.runs} run{u.runs === 1 ? "" : "s"}, no price known for {models}: cost not counted{tokens}.
     </span>
+  );
+}
+
+const perMillion =(n: number | null) => (n === null ? "none" : `$${Number(n.toFixed(4))}`);
+
+/**
+ * BOS-3485: the prices Boss Man read from this provider's own price list, each with the address it came from and when it
+ * was read, so a figure on the card can be checked against the page. Nothing here is typed in by anyone. A price that
+ * moved by more than 2x is shown as held, with the figure still in use. Not shown when no price was read for the source.
+ */
+function PricesUsed({ s }: { s: FundingStatus }) {
+  const p = s.prices;
+  if (!p || p.prices.length === 0) return null;
+  const when = (iso: string | null) => (iso ? dayAndTime(iso) : "not yet");
+  return (
+    <details className="weeks">
+      <summary>Prices used</summary>
+      <p className="muted" style={{ fontSize: 13, margin: "8px 0" }}>
+        Read from the provider's own price list, in dollars per million tokens{p.refreshedAt ? `; every price was last checked ${when(p.refreshedAt)}` : ""}. Boss Man reads them again once a day.
+      </p>
+      <div className="table-wrap" tabIndex={0} role="region" aria-label="Prices used">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Model</th>
+              <th scope="col">In</th>
+              <th scope="col">Cached in</th>
+              <th scope="col">Out</th>
+              <th scope="col">Read from</th>
+              <th scope="col">Read at</th>
+            </tr>
+          </thead>
+          <tbody>
+            {p.prices.map((m) => {
+              const noPrice = m.status === "pending" || m.status === "failed" || m.input === null;
+              return (
+                <tr key={`${m.provider}/${m.model}`}>
+                  <td>
+                    <span className="mono">{m.model}</span>
+                    {m.held && (
+                      <div className="muted" style={{ fontSize: 12 }}>
+                        A new price is held, not applied: {perMillion(m.held.input)} in / {perMillion(m.held.output)} out
+                      </div>
+                    )}
+                  </td>
+                  {noPrice ? (
+                    <td colSpan={5}>
+                      {m.status === "failed" ? "No price known" : "Price being looked up"}
+                      {m.lastError ? `: ${m.lastError}` : ""}
+                    </td>
+                  ) : (
+                    <>
+                      <td className="mono">{perMillion(m.input)}</td>
+                      <td className="mono">{perMillion(m.cacheRead)}</td>
+                      <td className="mono">{perMillion(m.output)}</td>
+                      <td>
+                        {m.source}
+                        {m.sourceKind === "community catalogue" ? " (community catalogue, not the provider's own page)" : ""}
+                      </td>
+                      <td>{when(m.fetchedAt)}</td>
+                    </>
+                  )}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </details>
   );
 }
 
@@ -915,6 +993,7 @@ export function SourceCard({ s }: { s: FundingStatus }) {
       <Daily s={s} />
       <ByCompany s={s} />
       <WhoUsedIt s={s} />
+      <PricesUsed s={s} />
       <Weeks s={s} />
       {/* BOS-4144 (design BOS-4131 4.2/4.4): the token breakdown, the footnotes and the API-credit same-period note all
           fold under one "How these figures are counted", always last on the card. Only drawn when there is at least one
@@ -952,7 +1031,7 @@ export function SourceCard({ s }: { s: FundingStatus }) {
             )}
             {s.source.provider === "ollama" && (
               <span className="muted" style={{ fontSize: 12 }}>
-                Cost is the runs' tokens at Ollama Cloud's published prices ({OLLAMA_PRICE_SOURCE}), a list-price estimate, not a
+                Cost is the runs' tokens at Ollama Cloud's published prices ({s.prices?.prices.length ? "read from Ollama's own price list, each with its date under Prices used" : OLLAMA_PRICE_SOURCE}), a list-price estimate, not a
                 bill. Ollama bills every token as pay-as-you-go, with cached input at its own per-model price and no separate
                 cache-write price. Spend outside Boss Man, and Ollama's off-peak rates, aren't included; see the usage page at{" "}
                 <a href="https://ollama.com/settings" target="_blank" rel="noreferrer">

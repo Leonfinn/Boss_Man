@@ -3,9 +3,10 @@
 // (`runs.costCheck`), the cost panel warns beside figures that include it, and the CEO (not the owner) gets one
 // alert per company that closes by itself (DR-016, clearWhen costBackInBand) once the recent checked runs are in band.
 import { and, desc, eq, gt, gte, inArray, isNotNull, sql } from "drizzle-orm";
-import { checkRunCost, COST_SKIP_TEXT, DOLLAR_KINDS, hasListPrice, isOllamaPriced, standardCostMicros } from "@boss-man/shared";
+import { checkRunCost, COST_SKIP_TEXT, DOLLAR_KINDS, hasListPrice, isOllamaPriced, priceKey, priceProviderOf, standardCostMicros } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, costEvents, fundingSources, runs, settings, tickets } from "../db/schema.js";
+import { agents, companies, costEvents, fundingSources, modelPrices, runs, settings, tickets } from "../db/schema.js";
+import { fetchedPriceFor, modelPriceRow } from "./model-price-read.js";
 import { bookedAccounts, servedAccount } from "./served-account.js";
 
 /** How many of a company's latest checked runs must all be in band for its alert to close. */
@@ -35,9 +36,11 @@ export async function checkEndedRun(tx: Handle, runId: string): Promise<{ compan
     if (!run) return null;
     // The model is priced by its provider: an Ollama Cloud run by ollama.com/pricing (BOS-3377), a Claude run by
     // Anthropic's list price.
-    const [src] = run.fundingSourceId ? await tx.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, run.fundingSourceId)) : [];
+    const [src] = run.fundingSourceId ? await tx.select({ provider: fundingSources.provider, kind: fundingSources.kind }).from(fundingSources).where(eq(fundingSources.id, run.fundingSourceId)) : [];
     const [spent] = await tx.select({ micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` }).from(costEvents).where(eq(costEvents.runId, runId));
-    const result = checkRunCost(run.model, { input: run.input ?? 0, output: run.output ?? 0, cacheRead: run.cacheRead ?? 0, cacheWrite: run.cacheWrite ?? 0 }, Number(spent?.micros ?? 0), src?.provider ?? null);
+    // BOS-3485: the price fetched from the provider (a dollar-measured source only) is the one the run is judged against.
+    const fetched = src && DOLLAR_KINDS.includes(src.kind) ? await fetchedPriceFor(tx, src.provider, run.model) : null;
+    const result = checkRunCost(run.model, { input: run.input ?? 0, output: run.output ?? 0, cacheRead: run.cacheRead ?? 0, cacheWrite: run.cacheWrite ?? 0 }, Number(spent?.micros ?? 0), src?.provider ?? null, fetched);
     await tx.update(runs).set({ costCheck: result.status === "skipped" ? `skipped:${result.reason}` : result.status }).where(eq(runs.id, runId));
     if (result.status !== "out_of_band") return null;
     const usd = (m: number) => `$${(m / 1e6).toFixed(2)}`;
@@ -68,7 +71,7 @@ export async function checkEndedRun(tx: Handle, runId: string): Promise<{ compan
  * tokens; a Claude run with no recorded cost keeps none (BOS-3208), so the fill-in never adds spend to a plan it did
  * not report.
  */
-export async function reconcileRunCost(tx: Handle, runId: string, provider: string | null = null): Promise<number | null> {
+export async function reconcileRunCost(tx: Handle, runId: string, provider: string | null = null, sourceKind: string | null = null): Promise<number | null> {
   try {
     const [run] = await tx
       .select({ model: runs.model, input: runs.inputTokens, output: runs.outputTokens, cacheRead: runs.cachedReadTokens, cacheWrite: runs.cachedWriteTokens })
@@ -76,7 +79,9 @@ export async function reconcileRunCost(tx: Handle, runId: string, provider: stri
       .where(eq(runs.id, runId));
     if (!run) return null;
     const tokens = { input: run.input ?? 0, output: run.output ?? 0, cacheRead: run.cacheRead ?? 0, cacheWrite: run.cacheWrite ?? 0 };
-    const target = standardCostMicros(run.model, tokens, provider);
+    // BOS-3485: a price fetched from the provider, on a dollar-measured source only (an allowance source is not costed in dollars).
+    const fetched = sourceKind && DOLLAR_KINDS.includes(sourceKind) ? await fetchedPriceFor(tx, provider, run.model) : null;
+    const target = standardCostMicros(run.model, tokens, provider, fetched);
     if (target === null) return null;
     const [spent] = await tx.select({ micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` }).from(costEvents).where(eq(costEvents.runId, runId));
     const recorded = Number(spent?.micros ?? 0);
@@ -86,13 +91,13 @@ export async function reconcileRunCost(tx: Handle, runId: string, provider: stri
     // only), because a figure no counter reported would add spend the plan never showed. Both sides of the token count
     // must be present, so a run OpenCode reported a prompt but no output for is not under-counted.
     if (recorded === 0) {
-      if (!isOllamaPriced(provider, run.model)) return null;
+      if (!isOllamaPriced(provider, run.model, fetched)) return null;
       // Any tokens at all, not both sides (BOS-3377): an OpenCode run on Ollama Cloud records a prompt but sometimes no
       // output for a model it doesn't price, and a cached-read-only turn has no fresh input; either still costs money.
       const used = tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite;
       return used > 0 && target > 0 ? target : null;
     }
-    if (checkRunCost(run.model, tokens, recorded, provider).status !== "out_of_band") return null;
+    if (checkRunCost(run.model, tokens, recorded, provider, fetched).status !== "out_of_band") return null;
     const delta = target - recorded;
     return delta === 0 ? null : delta;
   } catch (err) {
@@ -117,11 +122,17 @@ export type RepricedRun = { runId: string; model: string; fundingSourceId: strin
  * cost row is skipped. `dryRun` counts what it would do without writing. Never throws; a failure just leaves the rows
  * for the next pass (it is cheap and idempotent).
  */
-export async function repriceUnpricedRuns(db: Db, opts: { dryRun?: boolean; since?: Date } = {}): Promise<{ runs: RepricedRun[]; skipped: number }> {
+export async function repriceUnpricedRuns(
+  db: Db,
+  opts: { dryRun?: boolean; since?: Date; /** BOS-3485: only the runs of this price key (after its price was fetched), with no 90-day limit. */ only?: { provider: string; key: string }; limit?: number } = {},
+): Promise<{ runs: RepricedRun[]; skipped: number }> {
   const out: RepricedRun[] = [];
   let skipped = 0;
+  // BOS-3485: the fetched price per (provider, model), read once per pass.
+  // not state: a local of this one call
+  const fetchedCache = new Map<string, Awaited<ReturnType<typeof fetchedPriceFor>>>();
   try {
-    const since = opts.since ?? new Date(Date.now() - 30 * 86_400_000);
+    const since = opts.since ?? (opts.only ? new Date(0) : new Date(Date.now() - 30 * 86_400_000));
     const rows = await db
       .select({
         id: runs.id,
@@ -136,18 +147,28 @@ export async function repriceUnpricedRuns(db: Db, opts: { dryRun?: boolean; sinc
         cacheRead: runs.cachedReadTokens,
         cacheWrite: runs.cachedWriteTokens,
         provider: fundingSources.provider,
+        kind: fundingSources.kind,
         startedAt: runs.startedAt,
       })
       .from(runs)
       .leftJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
-      .where(and(eq(runs.costCheck, NO_LIST_PRICE_CHECK), isNotNull(runs.fundingSourceId), gte(runs.startedAt, since)));
+      .where(and(eq(runs.costCheck, NO_LIST_PRICE_CHECK), isNotNull(runs.fundingSourceId), gte(runs.startedAt, since)))
+      .orderBy(runs.startedAt)
+      .limit(opts.limit ?? 5000);
     for (const r of rows) {
       const tokens = { input: r.input ?? 0, output: r.output ?? 0, cacheRead: r.cacheRead ?? 0, cacheWrite: r.cacheWrite ?? 0 };
       if (tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite <= 0) {
         skipped++;
         continue;
       }
-      const costMicros = standardCostMicros(r.model, tokens, r.provider ?? null);
+      if (opts.only) {
+        const provider = priceProviderOf(r.provider, r.model);
+        if (provider !== opts.only.provider || !r.model || priceKey(provider, r.model) !== opts.only.key) continue;
+      }
+      // BOS-3485: a price fetched from the provider (a dollar-measured source only) wins over the built-in list.
+      const cacheKey = `${r.provider ?? ""}|${r.model ?? ""}`;
+      if (!fetchedCache.has(cacheKey)) fetchedCache.set(cacheKey, r.kind && DOLLAR_KINDS.includes(r.kind) ? await fetchedPriceFor(db, r.provider, r.model) : null);
+      const costMicros = standardCostMicros(r.model, tokens, r.provider ?? null, fetchedCache.get(cacheKey));
       if (costMicros === null || costMicros <= 0) {
         skipped++;
         continue;
@@ -335,6 +356,15 @@ export const unpricedModelKey = (fundingSourceId: string, model: string) => `unp
 export type UnpricedFinding = { companyId: string; fundingSourceId: string; sourceKind: string; model: string; question: string };
 
 /**
+ * The CEO's question for a model whose published price could not be read (BOS-3383, changed by BOS-3485: Boss Man now
+ * tries to read the price itself first, so the card says what it tried and why that failed, and asks for nothing the
+ * product could do itself).
+ */
+export function unpricedQuestion(model: string, sourceName: string, agent: string | null | undefined, reason: string | null | undefined): string {
+  return `Boss Man could not read a price for the model ${model} on the funding source "${sourceName}", so its runs are counted as costing nothing: the Funding card, the spend figures and any spending cap for these agents show $0 for them. Reason: ${reason ?? "the lookup failed"}. Boss Man tried the provider's own published price list ${agent ? `when a run by ${agent} ended and then` : "and then"} again at 1 minute, 10 minutes, 1 hour and 6 hours, and it tries once a day after that. This is the last resort: when the price can be read it is applied to this and every earlier run by itself. If the provider publishes no price list Boss Man can read, show this source by tokens or allowance instead of dollars, or ask for the price to be added to the built-in list with the page it came from and the date. No action is needed from the owner. This closes by itself once Boss Man has a price for the model, or the source changes kind.`;
+}
+
+/**
  * BOS-3383: whether a just-checked run is one whose model has no list price on a funding source, so its cost is
  * counted as nothing. Call after `checkEndedRun` (it reads the run's stored check). All of these must hold: the cost
  * check marked the run `skipped:no_list_price`; the run has a funding source; it used tokens; no cost was recorded
@@ -345,7 +375,7 @@ export type UnpricedFinding = { companyId: string; fundingSourceId: string; sour
 export async function checkUnpricedRun(tx: Handle, runId: string): Promise<UnpricedFinding | null> {
   try {
     const [run] = await tx
-      .select({ companyId: runs.companyId, model: runs.model, check: runs.costCheck, tokens: sql<string>`coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0) + coalesce(${runs.cachedReadTokens}, 0) + coalesce(${runs.cachedWriteTokens}, 0)`, sourceId: runs.fundingSourceId, sourceName: fundingSources.name, sourceKind: fundingSources.kind, agent: agents.name })
+      .select({ companyId: runs.companyId, model: runs.model, check: runs.costCheck, tokens: sql<string>`coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0) + coalesce(${runs.cachedReadTokens}, 0) + coalesce(${runs.cachedWriteTokens}, 0)`, sourceId: runs.fundingSourceId, sourceName: fundingSources.name, sourceKind: fundingSources.kind, sourceProvider: fundingSources.provider, agent: agents.name })
       .from(runs)
       .leftJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
       .leftJoin(agents, eq(agents.id, runs.agentId))
@@ -356,17 +386,50 @@ export async function checkUnpricedRun(tx: Handle, runId: string): Promise<Unpri
     if (Number(run.tokens) <= 0) return null;
     const [spent] = await tx.select({ micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` }).from(costEvents).where(eq(costEvents.runId, runId));
     if (Number(spent?.micros ?? 0) !== 0) return null;
+    // BOS-3485: the CEO is told only once every lookup of the provider's price has failed. While the price is still
+    // being looked up (or the lookup has not started), the run reads "price being looked up" and nobody is asked.
+    const row = await modelPriceRow(tx, run.sourceProvider, run.model);
+    if (row?.status !== "failed") return null;
     return {
       companyId: run.companyId,
       fundingSourceId: run.sourceId,
       sourceKind: run.sourceKind,
       model: run.model,
-      question: `Boss Man has no price for the model ${run.model} on the funding source "${run.sourceName}", so its runs are counted as costing nothing: the Funding card, the spend figures and any spending cap for these agents show $0 for them. The first one was ${run.agent ? `a run by ${run.agent}` : "a run"} that used tokens and recorded no cost. Do one of two things: add a price for the model (ask for a ticket that adds it with the page it came from and the date it was read), or show this source by tokens or allowance instead of dollars, such as a subscription. No action is needed from the owner. This closes by itself once Boss Man has a price for the model, or the source changes kind.`,
+      question: unpricedQuestion(run.model, run.sourceName, run.agent, row.lastError),
     };
   } catch (err) {
     console.warn(`unpriced model check failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`);
     return null;
   }
+}
+
+/**
+ * BOS-3485: the CEO cards for a model whose price lookup has just failed for good: one per funding source (and its
+ * company) that has an unpriced run of that model in the last 90 days, measured in dollars. The card key is the same
+ * per source and model as BOS-3383's, so a repeat folds into the open card.
+ */
+export async function unpricedFindingsFor(db: Db, price: { provider: string; key: string }, reason: string | null): Promise<UnpricedFinding[]> {
+  const rows = await db
+    .select({ companyId: runs.companyId, model: runs.model, sourceId: runs.fundingSourceId, sourceName: fundingSources.name, sourceKind: fundingSources.kind, sourceProvider: fundingSources.provider, agent: agents.name })
+    .from(runs)
+    .innerJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
+    .leftJoin(agents, eq(agents.id, runs.agentId))
+    .where(and(eq(runs.costCheck, NO_LIST_PRICE_CHECK), gte(runs.startedAt, new Date(Date.now() - 90 * 86_400_000))))
+    .orderBy(desc(runs.startedAt))
+    .limit(2000);
+  // not state: a local of this one call
+  const seen = new Set<string>();
+  const out: UnpricedFinding[] = [];
+  for (const r of rows) {
+    if (!r.model || !r.sourceId || !DOLLAR_KINDS.includes(r.sourceKind)) continue;
+    const provider = priceProviderOf(r.sourceProvider, r.model);
+    if (provider !== price.provider || priceKey(provider, r.model) !== price.key) continue;
+    const dedupe = `${r.sourceId}|${r.model}`;
+    if (seen.has(dedupe)) continue;
+    seen.add(dedupe);
+    out.push({ companyId: r.companyId, fundingSourceId: r.sourceId, sourceKind: r.sourceKind, model: r.model, question: unpricedQuestion(r.model, r.sourceName, r.agent, reason) });
+  }
+  return out;
 }
 
 /** Raises the one CEO fault per funding source and model (raises with the same key fold into the open card; it closes itself, DR-016). */
@@ -397,7 +460,7 @@ export async function unpricedGoneReason(db: Db, c: { fundingSourceId: string; m
   const [source] = await db.select({ kind: fundingSources.kind, name: fundingSources.name, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, c.fundingSourceId));
   // The price may be Ollama's own table rather than Anthropic's list (BOS-3377): a bare "kimi-k3.1-pro" on an Ollama
   // source is priced there, so the fault must close for it too, not only for a Claude model's list price.
-  if (hasListPrice(c.model, source?.provider ?? null)) return `Boss Man now has a price for ${c.model}`;
+  if (hasListPrice(c.model, source?.provider ?? null, await fetchedPriceFor(db, source?.provider ?? null, c.model))) return `Boss Man now has a price for ${c.model}`;
   if (!source) return "the funding source was removed";
   if (source.kind !== c.sourceKind) return `"${source.name}" is now a ${source.kind.replace(/_/g, " ")} source`;
   if (!DOLLAR_KINDS.includes(source.kind)) return `"${source.name}" is tracked by allowance, not dollars, so its runs are not counted as $0`;
@@ -453,7 +516,22 @@ export type PricedCoverage = {
   unpricedModels: string[];
   /** The unpriced runs' tokens, so a subscription card can still say how much work they were. */
   unpricedTokens: number;
+  /**
+   * BOS-3485: those of `unpricedModels` whose published price is being looked up now (a lookup failed and will be
+   * retried), so the screens say "price being looked up" and not "no price known". Missing from an older server.
+   */
+  lookingUp?: string[];
 };
+
+/** The prices whose lookup is pending (provider and key), read once per request and handed to `coverageFromRows`. */
+export type PendingPrices = ReadonlyArray<{ provider: string; model: string }>;
+
+export async function pendingPrices(db: Pick<Db, "select">): Promise<PendingPrices> {
+  return db.select({ provider: modelPrices.provider, model: modelPrices.model }).from(modelPrices).where(eq(modelPrices.status, "pending"));
+}
+
+/** Whether a run's model (as the run recorded it) is one of the prices being looked up. */
+export const isLookingUp = (model: string, pending: PendingPrices): boolean => pending.some((p) => priceKey(p.provider, model) === p.model);
 
 /**
  * The coverage of a run-derived money total (BOS-3381): runs, the priced/unpriced split, the unpriced models and their
@@ -468,14 +546,14 @@ export async function pricedCoverage(db: Db, where: ReturnType<typeof and>): Pro
     .from(runs)
     .where(where)
     .groupBy(runs.model, runs.costCheck);
-  return coverageFromRows(rows);
+  return coverageFromRows(rows, rows.some((r) => isUnpricedCheck(r.check)) ? await pendingPrices(db) : []);
 }
 
 /**
  * The same coverage from rows already grouped by `(model, costCheck)` with a count and token sum, so a caller that reads
  * many groups in one query (the Agents page, one row per agent and check) can still use the one rule instead of a copy.
  */
-export function coverageFromRows(rows: ReadonlyArray<{ model: string | null; check: string | null; n: number | string; tokens: number | string }>): PricedCoverage {
+export function coverageFromRows(rows: ReadonlyArray<{ model: string | null; check: string | null; n: number | string; tokens: number | string }>, pending: PendingPrices = []): PricedCoverage {
   const out: PricedCoverage = { runs: 0, pricedRuns: 0, unpricedRuns: 0, unpricedModels: [], unpricedTokens: 0 };
   for (const r of rows) {
     const n = Number(r.n);
@@ -489,6 +567,9 @@ export function coverageFromRows(rows: ReadonlyArray<{ model: string | null; che
     }
   }
   out.unpricedModels.sort();
+  // BOS-3485: only added when a model's price is being looked up, so every other figure keeps its old shape.
+  const looking = out.unpricedModels.filter((m) => isLookingUp(m, pending));
+  if (looking.length) out.lookingUp = looking;
   return out;
 }
 

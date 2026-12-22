@@ -9,6 +9,7 @@ import {
   check,
   customType,
   date,
+  doublePrecision,
   index,
   integer,
   jsonb,
@@ -1039,6 +1040,49 @@ export const fundingSources = pgTable("funding_sources", {
   // BOS-3379: at most one Google source (Antigravity terms 6(c)). Not a partial unique index: the 'google' enum value can't be
   // named in the release that adds it (docs/10-migrations.md rule 5), so saves take funding.saveGoogle's lock instead.
 });
+
+/**
+ * BOS-3485: a model's price as the provider publishes it, read by Boss Man (services/model-prices.ts), one row per
+ * provider and model key (`priceKey` in packages/shared). Prices are US dollars per million tokens. Not company-owned:
+ * a published price is the same for every company. `status`: "applied" (in use), "pending" (a lookup failed and will
+ * be retried at `nextTryAt`), "failed" (every retry failed: the screens read "no price known" and the CEO was told).
+ * `held*` is a newer price that moved by more than 2x and waits for the CEO; the applied price keeps being used.
+ * A pending or failed row has no price yet (null prices).
+ */
+export const modelPrices = pgTable(
+  "model_prices",
+  {
+    id: id(),
+    provider: text("provider").notNull(),
+    model: text("model").notNull(),
+    status: text("status").notNull().default("pending"),
+    inputPerM: doublePrecision("input_per_m"),
+    outputPerM: doublePrecision("output_per_m"),
+    cacheReadPerM: doublePrecision("cache_read_per_m"),
+    cacheWritePerM: doublePrecision("cache_write_per_m"),
+    /** The address the price was read from, and what kind of source it is ("own page", "api" or "community catalogue"). */
+    sourceUrl: text("source_url"),
+    sourceKind: text("source_kind"),
+    /** When this price was first read at its current value, and when it was last read at all (the daily refresh). */
+    fetchedAt: timestamp("fetched_at", { withTimezone: true }),
+    lastCheckedAt: timestamp("last_checked_at", { withTimezone: true }),
+    /** A price that moved by more than 2x, held for the CEO (null when nothing is held). */
+    heldInputPerM: doublePrecision("held_input_per_m"),
+    heldOutputPerM: doublePrecision("held_output_per_m"),
+    heldCacheReadPerM: doublePrecision("held_cache_read_per_m"),
+    heldCacheWritePerM: doublePrecision("held_cache_write_per_m"),
+    heldSourceUrl: text("held_source_url"),
+    heldAt: timestamp("held_at", { withTimezone: true }),
+    /** A held price the CEO chose not to apply: the same figure is not held again by the next daily read. */
+    rejectedInputPerM: doublePrecision("rejected_input_per_m"),
+    rejectedOutputPerM: doublePrecision("rejected_output_per_m"),
+    attempts: integer("attempts").notNull().default(0),
+    nextTryAt: timestamp("next_try_at", { withTimezone: true }),
+    lastError: text("last_error"),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("model_prices_provider_model").on(t.provider, t.model), index("model_prices_status_next_try").on(t.status, t.nextTryAt)],
+);
 
 export const costBasis = pgEnum("cost_basis", ["list_estimate", "billed"]);
 
