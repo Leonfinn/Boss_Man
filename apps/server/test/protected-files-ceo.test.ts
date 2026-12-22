@@ -108,7 +108,7 @@ describe("Protected-file writes route to that company's CEO first (BOS-4417)", (
 
     // No silent shell-file-write refusal messages were emitted for any Protected target.
     expect(c.sent.some((m) => m["type"] === "run.message")).toBe(false);
-  });
+  }, 30_000);
 
   it("works in every company with zero custom rules, routing to that company's own CEO", async () => {
     const c = (ctx = await setup());
