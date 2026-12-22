@@ -196,18 +196,16 @@ export async function urgentHeldMessage(db: Db, companyId: string, body: string,
 const TICKET_LINK_IN_TEXT = /#\/tickets\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
 
 /**
- * BOS-3550: the sentence in a CEO's reply or chat message that promises follow-up work when nothing backs it, else null.
- * Backed means the text names a ticket of this company (BOS-n or #/tickets/<id>) or this run's agent created a ticket
- * since the run began (the same run, so a ticket made hours ago for something else does not count). Only the CEO is
- * checked, in every company. The caller decides what to do with it: a ticket reply is held, a chat reply (the run's
+ * BOS-3550/BOS-4524: the sentence in any agent's reply, chat message or state note that promises follow-up work when
+ * nothing backs it, else null. Backed means the text names a ticket of this company (BOS-n or #/tickets/<id>) or this
+ * run's agent created a ticket since the run began (the same run, so a ticket made hours ago for something else does
+ * not count). The caller decides what to do with it: a ticket reply or state note is held, a CEO chat reply (the run's
  * closing message) gets a note.
  */
 export async function unbackedPromise(db: Db, scope: Scope, body: string): Promise<string | null> {
   if (!scope.agentId) return null;
   const promise = promisesFollowUp(body);
   if (!promise) return null;
-  const [me] = await db.select({ role: agents.role }).from(agents).where(and(eq(agents.id, scope.agentId), eq(agents.companyId, scope.companyId)));
-  if (me?.role !== "ceo") return null;
   const numbers = [...new Set([...body.matchAll(REF_IN_TEXT)].map((m) => Number(m[1])))];
   if (numbers.length) {
     const [named] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.companyId, scope.companyId), inArray(tickets.number, numbers))).limit(1);
@@ -228,9 +226,13 @@ export async function unbackedPromise(db: Db, scope: Scope, body: string): Promi
   return promise;
 }
 
-/** What the CEO is told when a ticket reply promises follow-up work and no ticket backs it (BOS-3550). */
+/** What an agent is told when a ticket reply promises follow-up work and no ticket backs it (BOS-3550, any agent BOS-4524). */
 export const unbackedPromiseHeld = (sentence: string) =>
-  `Not sent. This reply promises later work ("${sentence}"), but this run created no ticket and the reply names none, so the promise would live only in the chat and be lost. Boss Man holds a CEO reply like this until a ticket backs it. Either: create the ticket now with create_ticket (it counts when it was made in this run), or name an existing ticket in the reply (BOS-n). Then send the reply again. If the reply does not promise any work (a description, a quote, something already done), send it again with notAPromise set to true.`;
+  `Not sent. This reply promises later work ("${sentence}"), but this run created no ticket and the reply names none, so the promise would live only in the conversation and be lost. Boss Man holds a reply like this until a ticket backs it. Either: create the ticket now with create_ticket (it counts when it was made in this run), or name an existing ticket in the reply (BOS-n). Then send the reply again. If the reply does not promise any work (a description, a quote, something already done), send it again with notAPromise set to true.`;
+
+/** What an agent is told when a set_ticket_state summary promises follow-up work and nothing backs it (BOS-4524). */
+export const unbackedPromiseStateNoteHeld = (sentence: string) =>
+  `Not moved. This state note promises later work ("${sentence}"), but this run created no ticket, the note names none, and the move carries no followUps, so the promise would live only in the note and be lost. Boss Man holds a state note like this until a ticket backs it. Either: create the ticket now with create_ticket (it counts when it was made in this run), name an existing ticket in the summary (BOS-n), or pass followUps on this move so Boss Man opens the follow-up ticket(s). Then move the ticket again. If the summary does not promise any work, reword it.`;
 
 /** What a CEO's chat reply gets under it when it promises follow-up work with no ticket behind it. The reply is already the run's closing message, so it is not held (BOS-3550). */
 export const UNBACKED_PROMISE_CHAT_NOTE = "Boss Man check: this reply promises later work, but this run created no ticket and the reply names none, so nothing yet makes it happen. Ask for a ticket, or have the CEO create one.";
