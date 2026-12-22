@@ -36,28 +36,59 @@ const DESTRUCTIVE_SIMPLE = /\b(?:mkfs|shred)\b|\bdd\s+if=|\bdocker\s+(?:rm|rmi|s
 const RM_WORD_RE = /\brm\s+/i;
 const RM_FLAG_RE = /(?:^|\s)(?:-[a-zA-Z]*[rf][a-zA-Z]*|--(?:recursive|force))\b/i;
 const FIND_WORD_RE = /\bfind\b/i;
-const FIND_DESTROY_RE = /\s-(?:delete|exec(?:dir)?\s+(?:rm|rmdir|unlink|shred|truncate))\b/i;
-const GIT_PUSH_RE = /\bgit\s+push\s+/i;
+const FIND_DESTROY_RE = /\s-(?:delete|exec(?:dir)?\s+(?:rm|rmdir|unlink|shred|truncate))\b/gi;
+const GIT_PUSH_RE = /\bgit\s+push\s+/gi;
 const FORCE_FLAG_RE = /--force\b/i;
+const LINE_END_RE = /[\r\n\u2028\u2029]/;
+
+function matchesGitForcePush(text: string): boolean {
+  GIT_PUSH_RE.lastIndex = 0;
+  let noForceBefore = -1;
+  while (GIT_PUSH_RE.exec(text) !== null) {
+    const start = GIT_PUSH_RE.lastIndex;
+    if (start <= noForceBefore) continue;
+    let lineEnd = start;
+    while (lineEnd < text.length && !LINE_END_RE.test(text[lineEnd]!)) lineEnd++;
+    if (FORCE_FLAG_RE.test(text.slice(start, lineEnd))) return true;
+    noForceBefore = lineEnd;
+  }
+  return false;
+}
+
+/**
+ * Linear-time check for the non-`rm`/`find` branches of `DESTRUCTIVE` (BOS-4567):
+ * `mkfs`, `shred`, `dd if=`, `docker rm/rmi/system prune/volume rm`, `zfs destroy`, and `git push ... --force`.
+ */
+export function matchesNonDeleteDestructive(text: string): boolean {
+  return DESTRUCTIVE_SIMPLE.test(text) || matchesGitForcePush(text);
+}
 
 /**
  * Linear-time equivalent of `new RegExp(DESTRUCTIVE, "i").test(text)` (BOS-4567).
  * The raw regex backtracks quadratically on repeated `rm `, `find ` or `git push ` without their
- * matching flag; scanning from the first occurrence per segment/line keeps it strictly O(n).
+ * matching flag; scanning linearly preserves exact newline semantics (including `\s` crossing `\n`
+ * in `find ... \n-delete` and `git push\n--force`).
  */
 export function matchesDestructive(text: string): boolean {
-  if (DESTRUCTIVE_SIMPLE.test(text)) return true;
+  if (matchesNonDeleteDestructive(text)) return true;
   for (const seg of text.split(/[;&|]/)) {
     const rm = RM_WORD_RE.exec(seg);
     if (rm && RM_FLAG_RE.test(seg.slice(rm.index + rm[0].length))) return true;
-  }
-  for (const seg of text.split(/[;&|\n]/)) {
-    const f = FIND_WORD_RE.exec(seg);
-    if (f && FIND_DESTROY_RE.test(seg.slice(f.index + f[0].length))) return true;
-  }
-  for (const line of text.split(/[\r\n]/)) {
-    const gp = GIT_PUSH_RE.exec(line);
-    if (gp && FORCE_FLAG_RE.test(line.slice(gp.index + gp[0].length))) return true;
+    // In `DESTRUCTIVE`, `\bfind\b[^;&|\n]*\s-(?:delete|exec...)` allows `\s` right before `-` to be `\n`,
+    // and `\s+` after `-exec` to cross newlines. Scanning each `-delete`/`-exec` match and checking
+    // for `\bfind\b` on its preceding line (without re-scanning any span) stays strictly O(n).
+    FIND_DESTROY_RE.lastIndex = 0;
+    let curLineStart = -1;
+    let curScanFrom = 0;
+    let m: RegExpExecArray | null;
+    while ((m = FIND_DESTROY_RE.exec(seg)) !== null) {
+      if (m.index === 0) continue;
+      const lineStart = seg.lastIndexOf("\n", m.index - 1) + 1;
+      const from = lineStart === curLineStart ? curScanFrom : lineStart;
+      if (FIND_WORD_RE.test(seg.slice(from, m.index))) return true;
+      curLineStart = lineStart;
+      curScanFrom = m.index;
+    }
   }
   return false;
 }
@@ -1069,13 +1100,17 @@ function pythonModeWrites(modeArg: string | undefined): boolean {
 /**
  * Iterates over calls matching `callRe` (which must end with `\(` and have the `g` flag),
  * yielding the raw argument slice between `(` and the next `)` on the same line.
- * Strictly linear (BOS-4567): if no `)` appears before `\r`, `\n` or EOF, no later call on
- * the same line can close before that boundary either, so the scan jumps straight to it.
+ * Strictly linear (BOS-4567): if no `)` appears before `\r`, `\n` or EOF, remember that boundary
+ * (`noCloseBefore`) instead of jumping `lastIndex` past it — a call name before `\n` whose `(`
+ * follows `\n` (matched by `\s*\(`) is still seen, while any later `(` before `noCloseBefore`
+ * skips the inner scan in O(1).
  */
 function* linearCallArgs(code: string, callRe: RegExp): Generator<string> {
   callRe.lastIndex = 0;
+  let noCloseBefore = -1;
   while (callRe.exec(code) !== null) {
     const start = callRe.lastIndex;
+    if (start <= noCloseBefore) continue;
     let end = start;
     while (end < code.length) {
       const ch = code[end]!;
@@ -1086,7 +1121,7 @@ function* linearCallArgs(code: string, callRe: RegExp): Generator<string> {
       yield code.slice(start, end);
       callRe.lastIndex = end + 1;
     } else {
-      callRe.lastIndex = end;
+      noCloseBefore = end;
     }
   }
 }
@@ -1120,9 +1155,11 @@ function writesOutsideInline(prog: string, code: string): boolean {
   }
   PY_PATH_OPEN.lastIndex = 0;
   let m: RegExpExecArray | null;
+  let noQuoteBefore = -1;
   while ((m = PY_PATH_OPEN.exec(code)) !== null) {
     const q = m[1]!;
     const start = PY_PATH_OPEN.lastIndex;
+    if (start <= noQuoteBefore) continue;
     let end = start;
     while (end < code.length) {
       const ch = code[end]!;
@@ -1133,8 +1170,9 @@ function writesOutsideInline(prog: string, code: string): boolean {
       PY_PATH_WRITE_TAIL.lastIndex = end + 1;
       if (PY_PATH_WRITE_TAIL.test(code) && pathOutsideScratchOrTmp(code.slice(start, end))) return true;
     } else if (end === code.length || code[end] === "\r" || code[end] === "\n") {
-      // No closing quote on this line, so no later `Path(` on this line can close either.
-      PY_PATH_OPEN.lastIndex = end;
+      // Remember the line-end boundary without jumping `lastIndex`, so a `Path` before `\n`
+      // whose `(` follows `\n` is still matched.
+      noQuoteBefore = end;
     }
   }
   return false;
@@ -1188,23 +1226,25 @@ function hasSedSubstFlag(script: string, flagTail: RegExp): boolean {
   return false;
 }
 
-const SED_EXEC_CMD = /(^|[;\n{}!\d$/,])\s*e(\s|;|}|$)/m;
+// Use horizontal whitespace only (`[^\S\r\n\u2028\u2029]*`) and rely on `^` with `m` for line breaks so
+// repeated newlines don't backtrack quadratically (BOS-4567).
+const SED_EXEC_CMD = /(^|[;{}!\d$/,])[^\S\r\n\u2028\u2029]*e(?=\s|;|}|$)/m;
 const SED_EXEC_FLAGS = /[gpiImMw\d]*e[gpiImM\d]*(?:\s|;|}|$)/y;
-const SED_WRITES_CMD = /(^|[;\n{}!\d$/,])\s*[wW](\s|\/|$)/m;
+const SED_WRITES_CMD = /(^|[;{}!\d$/,])[^\S\r\n\u2028\u2029]*[wW](?=\s|\/|$)/m;
 const SED_WRITES_FLAGS = /[gpiImMe\d]*[wW]/y;
 
 /**
  * A sed script that runs a shell command: GNU sed's `e` command (`1e rm -rf x`) or the `e` flag of `s`
  * (s/x/rm -rf y/e). Matched on the text, so a lone ` e ` in replacement text asks needlessly.
  */
-const sedExecs = (script: string): boolean => SED_EXEC_CMD.test(script) || hasSedSubstFlag(script, SED_EXEC_FLAGS);
+export const sedExecs = (script: string): boolean => SED_EXEC_CMD.test(script) || hasSedSubstFlag(script, SED_EXEC_FLAGS);
 
 /**
  * A sed script that can write a file: the `w` / `W` command or the `w` flag of `s` (`s/a/b/w FILE` creates FILE even
  * when the input is /dev/null). Matched on the text and on purpose wide (BOS-680): a stray `w` only means the
  * do-nothing `sed -i … /dev/null` is judged as an edit, as before.
  */
-const sedWrites = (script: string): boolean => SED_WRITES_CMD.test(script) || hasSedSubstFlag(script, SED_WRITES_FLAGS);
+export const sedWrites = (script: string): boolean => SED_WRITES_CMD.test(script) || hasSedSubstFlag(script, SED_WRITES_FLAGS);
 
 /**
  * In-place edits (sed -i, perl -i), decided on purpose (BOS-393). Agents edit files in their own

@@ -3,7 +3,7 @@
 // "ceo" and "owner" outcomes become decision-queue rows; the agent waits for the answer.
 
 import { z } from "zod";
-import { commandRisks, DESTRUCTIVE, matchesDestructive, PUSHING, type Risk } from "./destructive.js";
+import { commandRisks, DESTRUCTIVE, matchesDestructive, matchesNonDeleteDestructive, PUSHING, type Risk } from "./destructive.js";
 import { autoTempCleanup, cleanupScope, explainCommand, readPush, removesReservedTmpEntry, TEMP_DELETE, tempCleanup, writesBeyondTmp } from "./explain.js";
 import { isBenignInlineOnly } from "./inline-code.js";
 
@@ -576,16 +576,16 @@ export function recommendedVerdict(info: PermissionInfo): "allow" | "deny" {
   const push = readPush(cmd);
   if (push) return push.dangerous ? "deny" : "allow";
   const run = dataText(cmd);
-  const hits = run.match(new RegExp(DESTRUCTIVE, "gi")) ?? [];
+  const hasNonDeleteHit = matchesNonDeleteDestructive(run);
+  const hasDestructiveHit = hasNonDeleteHit || matchesDestructive(run);
   // Destructive commands that aren't file deletes are Deny even in /tmp (shred /tmp/a); find -delete counts as a delete.
-  if ([...hits, ...found.map((r) => r.text)].some((h) => !/^(rm|find)\b/i.test(h))) return "deny";
+  if (hasNonDeleteHit || found.some((r) => !/^(rm|find)\b/i.test(r.text))) return "deny";
   // A command that only works in /tmp, with nothing in it Boss Man can't check, is safe too.
   const scratch = explainCommand(cmd).scratch;
   if (scratch && !scratch.unchecked.length) return "allow";
-  if (!hits.length && !found.length) return "allow";
+  if (!hasDestructiveHit && !found.length) return "allow";
   // A shell still runs $( ), backticks and <( ) inside double quotes, which `run` blanked out, so the pieces below can't be judged without seeing them (security round 2).
   if (/\$\(|`|[<>]\(/.test(cmd)) return "deny";
-  const destructive = new RegExp(DESTRUCTIVE, "i");
   const pieces = run.split(/&&|\|\||[;|\n]|(?<!>)&(?!>)/).map((s) => s.trim());
   // A throwaway file this same command copied or wrote into the folder may be removed again (BOS-328): those rm pieces are vouched for.
   const made = new Set<string>();
@@ -600,7 +600,7 @@ export function recommendedVerdict(info: PermissionInfo): "allow" | "deny" {
   // FIND_TMP_DELETE accepts: a find inside bash -c, a wrapper or a subshell doesn't make one.
   const vouchedRisk = (r: Risk) => madeDeletes.has(r.text) || (r.plain ? vouched(r.text) : /^find\s/.test(r.text) && FIND_TMP_DELETE.test(r.text) && pieces.some((p) => FIND_TMP_DELETE.test(p)));
   if (!found.every(vouchedRisk)) return "deny";
-  if (hits.some((h) => !/^(?:rm|find)\b/i.test(h)) || /(^|[\s;&|(])cd\s/.test(run)) return "deny";
+  if (/(^|[\s;&|(])cd\s/.test(run)) return "deny";
   // A plain delete of one-level /tmp entries never makes the suggestion Deny, whatever else the
   // command does (BOS-165, from BOS-153 finding 2). TEMP_DELETE accepts no trailing slash, deeper
   // path, glob or redirect to a file, so /tmp/a/, /tmp/a/b and rm > /home/x stay Deny. A piece with

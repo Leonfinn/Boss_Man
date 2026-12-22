@@ -1,8 +1,8 @@
 // Plain-English explanations of permission requests, worked out from the command itself
 // (no model): what the owner is being asked to allow, and the worst thing it could do.
 
-import { BUILTIN_GUARDS, commandOf, DESTRUCTIVE, looksLikeBossmanTool, matchesDestructive, PUSHING, type PermissionInfo, type PolicyMatch } from "./policy.js";
-import { commandRisks, isUncheckedInlineRisk } from "./destructive.js";
+import { BUILTIN_GUARDS, commandOf, looksLikeBossmanTool, matchesDestructive, PUSHING, type PermissionInfo, type PolicyMatch } from "./policy.js";
+import { commandRisks, isUncheckedInlineRisk, sedExecs, sedWrites } from "./destructive.js";
 
 export type Effect = "reads" | "changes" | "deletes" | "network" | "pushes" | "unknown";
 
@@ -266,7 +266,8 @@ function explainSegment(seg: string): Part {
     // Without -e the first operand is the script, not a file.
     const files = flags.some((f) => f === "-e" || f === "-f") ? operands : operands.slice(1);
     // `sed -i <script> /dev/null` (or no file) edits nothing, unless the script writes/runs (w, W, e) or is read from a file (-f) (BOS-680).
-    const nothing = files.every((f) => f === "/dev/null") && !flags.some((f) => f === "-f" || /^--file/.test(f)) && !/(^|[;\n{}!\d$/,])\s*[wWe](\s|\/|$)|\bs([^\w\s\\]).*\2[gpiImM\d]*[weW]/.test(operands.slice(0, 1).join(" ") + " " + flags.join(" "));
+    const sedScript = operands.slice(0, 1).join(" ") + " " + flags.join(" ");
+    const nothing = files.every((f) => f === "/dev/null") && !flags.some((f) => f === "-f" || /^--file/.test(f)) && !sedExecs(sedScript) && !sedWrites(sedScript);
     p = flags.some((f) => /^-\w*i/.test(f)) && nothing ? part("reads", "") : flags.some((f) => /^-\w*i/.test(f)) ? part("changes", "Edits files in place", files) : part("reads", "", files.filter((a) => a.includes("/")));
   }
   else if (program === "git") {
@@ -522,10 +523,12 @@ export function cleanupScope(command: string): CleanupScope | null {
     });
     if (!ok || /[>&]/.test(rest) || !safeBeside(rest.trim().split(/\s+/), cwd, cleared)) return null;
   }
-  const counted = [DESTRUCTIVE, DELETING].every((re) => {
-    const count = (s: string) => s.match(new RegExp(re, "gi"))?.length ?? 0;
-    return count(command) === deletes.reduce((n, s) => n + count(s), 0);
-  });
+  const deletingRe = new RegExp(DELETING, "gi");
+  const countDeleting = (s: string) => s.match(deletingRe)?.length ?? 0;
+  const withoutDestructiveDeletes = pieces
+    .map((p, i) => (i % 2 === 0 && deletePaths(p.trim()) && matchesDestructive(p.trim()) ? "" : p))
+    .join("");
+  const counted = countDeleting(command) === deletes.reduce((n, s) => n + countDeleting(s), 0) && !matchesDestructive(withoutDestructiveDeletes);
   return counted ? { tmp: [...new Set(scope.tmp)], workingCopy: [...new Set(scope.workingCopy)] } : null;
 }
 

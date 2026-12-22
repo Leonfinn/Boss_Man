@@ -1859,6 +1859,9 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     ["env prefix repeated", "a=1 ".repeat(25_000) + "echo hi", "allow", 0],
     ["node { env repeated", `node -e '{${" env".repeat(25_000)}'`, "allow", 0],
     ["sed s/ repeated", `sed '${"s/".repeat(50_000)}'`, "allow", 0],
+    ["sed newlines repeated", `sed '${"\n".repeat(100_000)}'`, "allow", 0],
+    ["sed CR repeated", `sed '${"\r".repeat(100_000)}'`, "allow", 0],
+    ["cleanupScope find repeated", `rm -rf /tmp/a; echo ${"find ".repeat(20_000)}`, "allow", 1],
     ["bwrap many args", "bwrap " + "a ".repeat(10_000), "owner", 1],
     ["dataText > repeated", "echo " + ">".repeat(100_000), "allow", 0],
     ["dataText '' repeated", "echo " + "'' ".repeat(33_400), "allow", 0],
@@ -1868,6 +1871,7 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     expect(cmd.length).toBeGreaterThanOrEqual(20_000);
     expect(commandRisks(cmd).length).toBe(expectedRisks);
     expect(evaluatePermission(exec(cmd), []).outcome).toBe(expectedOutcome);
+    expect(["allow", "deny"]).toContain(recommendedVerdict(exec(cmd)));
   });
 
   it("scales linearly in CPU time between 50,000 and 100,000 chars for repeated open( and Path(", () => {
@@ -1885,8 +1889,9 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
       evaluatePermission(exec(cmd50k), []);
       const cpu50 = cpuMicros(cmd50k);
       const cpu100 = cpuMicros(cmd100k);
-      // Linear growth (~2x) stays well under 3x (with a 250 ms floor against timer noise) and well under 1 s total;
-      // quadratic backtracking (~4x and multi-second) fails both bounds on main before the fix.
+      // Linear 100k takes ~15-30 ms for 3 reps (~75-150 ms on a 5x slower runner), well below the
+      // 250 ms floor and 1 s ceiling; quadratic backtracking takes ~20+ s for 3 reps (~4x growth)
+      // and fails both the 1 s cap and the 3x ratio even on a 2.5-5x slower runner.
       expect(cpu100, `${token}: 50k=${cpu50}us 100k=${cpu100}us`).toBeLessThan(1_000_000);
       expect(cpu100, `${token}: 50k=${cpu50}us 100k=${cpu100}us`).toBeLessThanOrEqual(Math.max(cpu50 * 3, 250_000));
     }
@@ -1895,14 +1900,33 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
   it("still catches nested Path() and open() outside writes, sed e/w flags, and DESTRUCTIVE forms", () => {
     expect(evaluatePermission(exec(`python3 -c 'Path("Path("/etc/passwd").write_text("x")'`), []).outcome).toBe("owner");
     expect(evaluatePermission(exec(`python3 -c 'open("a", "r"); open("/etc/passwd", "w")'`), []).outcome).toBe("owner");
+    // Unclosed outer call before a newline with a second call whose name precedes the newline and `(` follows it (BOS-4567 reviews).
+    for (const cmd of [
+      "python3 -c 'print(open(open\n(\"/etc/passwd\",\"w\")))'",
+      "python3 -c 'x=[open(f, open\n(\"/etc/passwd\",\"w\").write(\"x\"))]'",
+      "node -e 'fs.writeFileSync(a ?? fs.writeFileSync\n(\"/etc/passwd\",\"x\"))'",
+      "node -e 'f(rename(rename\n(\"/etc/a\",\"/etc/b\")))'",
+      "python3 -c 'open(open\n(\"/etc/x\",\"w\"))'",
+      "node -e 'mkdirSync(mkdirSync\n(\"/etc/b\"))'",
+      "python3 -c 'os.rename(os.rename\n(\"/etc/a\",\"/etc/b\"))'",
+      "python3 -c 'Path(\"a\", Path\n(\"/etc/x\").write_text(\"y\"))'",
+    ]) {
+      expect(evaluatePermission(exec(cmd), []).outcome, cmd).toBe("owner");
+    }
     expect(evaluatePermission(exec(`sed 's/a/b/e'`), []).outcome).toBe("owner");
     expect(evaluatePermission(exec(`sed -i 's/a/b/w /etc/x' /dev/null`), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec("sed ';\n  e id'"), []).outcome).toBe("owner");
     expect(matchesDestructive("rm a -rf")).toBe(true);
     expect(matchesDestructive("rm -rf /tmp/x")).toBe(true);
     expect(matchesDestructive("rm a-rf")).toBe(false);
     expect(matchesDestructive("find . -delete")).toBe(true);
+    expect(matchesDestructive("find . \\\n-delete")).toBe(true);
+    expect(matchesDestructive("find . -exec\nrm")).toBe(true);
+    expect(matchesDestructive("find .\n\n-delete")).toBe(false);
     expect(matchesDestructive("find-delete")).toBe(false);
     expect(matchesDestructive("git push origin --force")).toBe(true);
+    expect(matchesDestructive("git push\n--force")).toBe(true);
+    expect(matchesDestructive("git push origin\n--force")).toBe(false);
     expect(matchesDestructive("git push origin main")).toBe(false);
   });
 });
