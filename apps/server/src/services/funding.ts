@@ -323,17 +323,26 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
   /** How long a provider's own usage figure is served before it is read again, the same 5 minutes as Synthetic's. */
   const PROVIDER_USAGE_REFRESH_MS = PROVIDER_QUOTA_REFRESH_MS;
 
+  /** How old a stored account balance may be before it stops being shown as the current balance (BOS-4260). */
+  const PROVIDER_ACCOUNT_MAX_AGE_MS = 24 * 60 * 60_000;
+
   /**
-   * The secret that holds this source's provider key: the one attached to the source, else the company
-   * grant under the provider's env name (Settings → Secrets), the same lookup Synthetic's uses.
+   * The secret that holds this source's provider key: the one attached to the source, else the company-wide
+   * grant under the provider's env name (Settings → Secrets). The company grant is used only when every grant
+   * under that name points to the same secret; with two companies on different keys it would be a guess whose
+   * account to show, so there is no figure until the owner attaches a key to the source (BOS-4260).
    */
   async function providerKey(source: FundingRow): Promise<string | null> {
     if (!deps.reveal) return null;
     if (source.secretId) return deps.reveal(source.secretId);
     const envName = PROVIDER_USAGE_ENV[source.provider];
     if (!envName) return null;
-    const [granted] = await db.select({ secretId: secretGrants.secretId }).from(secretGrants).where(eq(secretGrants.envName, envName));
-    return granted ? deps.reveal(granted.secretId) : null;
+    const grants = await db
+      .select({ secretId: secretGrants.secretId })
+      .from(secretGrants)
+      .where(and(eq(secretGrants.envName, envName), isNull(secretGrants.deployTargetId)));
+    const secretIds = [...new Set(grants.map((g) => g.secretId))];
+    return secretIds.length === 1 ? deps.reveal(secretIds[0]!) : null;
   }
 
   /**
@@ -408,9 +417,15 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     };
   }
 
-  /** The newest stored account reading for a source (BOS-4260), with the two fields the balance doesn't carry. */
+  /** The newest stored account reading for a source (BOS-4260). */
   async function newestAccountReading(fundingSourceId: string): Promise<UsageReadingRow | null> {
-    return newestUsage(fundingSourceId);
+    const [row] = await db
+      .select()
+      .from(providerUsageReadings)
+      .where(and(eq(providerUsageReadings.fundingSourceId, fundingSourceId), eq(providerUsageReadings.scope, "account")))
+      .orderBy(desc(providerUsageReadings.takenAt))
+      .limit(1);
+    return row ?? null;
   }
 
   /**
@@ -457,17 +472,17 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
 
   /**
    * The provider's own figure for this cycle, cached like the others, or null for a provider with no
-   * such endpoint, no readable key, or no reading yet (BOS-4260). The stored row reuses the provider-usage
-   * table: `usedMicros` holds spent this period, `limitMicros` the allowance, and the reading's age is the row's.
-   * The balance's period and the 7-day account spend are recomputed every read from the two calls, so this
-   * keeps them on the view only and never in a second table.
+   * such endpoint, no readable key, or no reading yet (BOS-4260). The stored row keeps the whole reading in
+   * `detail`, so a cached load shows the same period, purchased credit and 7-day usage as the first, and a real
+   * $0 spent is not confused with an unknown one. `usedMicros`/`limitMicros` mirror spent/allowance for older
+   * rows. A reading from a period that has ended, or one too old to trust, is not shown as the current balance.
    */
   async function providerAccount(source: FundingRow): Promise<ProviderAccountView | null> {
     if (!PROVIDER_ACCOUNT_SOURCES.includes(source.provider as (typeof PROVIDER_ACCOUNT_SOURCES)[number])) return null;
     const latest = await newestAccountReading(source.id);
     const stale = !latest || now().getTime() - latest.takenAt.getTime() >= PROVIDER_USAGE_REFRESH_MS;
     const failedAt = lastFailed.get(accountFailedKey(source.id));
-    const backingOff = !!latest && failedAt !== undefined && now().getTime() - failedAt < PROVIDER_QUOTA_FAIL_BACKOFF_MS;
+    const backingOff = failedAt !== undefined && now().getTime() - failedAt < PROVIDER_QUOTA_FAIL_BACKOFF_MS;
     if (stale && !backingOff) {
       const reading = await callProviderAccount(source);
       if (!reading) {
@@ -479,6 +494,16 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
           scope: "account",
           usedMicros: reading.spentMicros ?? 0,
           limitMicros: reading.allowanceMicros,
+          detail: {
+            remainingMicros: reading.remainingMicros,
+            allowanceMicros: reading.allowanceMicros,
+            spentMicros: reading.spentMicros,
+            periodStart: reading.periodStart,
+            periodEnd: reading.periodEnd,
+            purchasedMicros: reading.purchasedMicros,
+            windowSpentMicros: reading.windowSpentMicros,
+            windowRequests: reading.windowRequests,
+          },
           takenAt: reading.takenAt,
         });
         await db.delete(providerUsageReadings).where(and(eq(providerUsageReadings.fundingSourceId, source.id), lt(providerUsageReadings.takenAt, new Date(reading.takenAt.getTime() - PROVIDER_QUOTA_HISTORY_MS))));
@@ -486,24 +511,31 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         return reading;
       }
     }
-    const at = (await newestAccountReading(source.id)) ?? null;
+    const at = await newestAccountReading(source.id);
     if (!at) return null;
-    // The period and the 7-day account spend are only on a fresh call, so a cached row shows the figures it
-    // was stored with, labelled by its age. Spent and allowance live in the row; a period is not stored, so
-    // it reads back from nothing: the card never invents one from an old row.
-    const spent = Number(at.usedMicros || 0) || null;
-    const allowance = at.limitMicros === null ? null : Number(at.limitMicros);
-    if (spent === null && allowance === null) return null;
+    const ageMs = Math.max(0, now().getTime() - at.takenAt.getTime());
+    if (ageMs > PROVIDER_ACCOUNT_MAX_AGE_MS) return null;
+    const d = at.detail;
+    const spent = d ? d.spentMicros : Number(at.usedMicros);
+    const allowance = d ? d.allowanceMicros : at.limitMicros === null ? null : Number(at.limitMicros);
+    const remaining = d
+      ? d.remainingMicros
+      : allowance !== null && spent !== null
+        ? Math.max(0, allowance - spent)
+        : null;
+    const periodEnd = d ? d.periodEnd : null;
+    // An old period's balance is not this cycle's: hide it until a fresh read arrives.
+    if (periodEnd && Number.isFinite(Date.parse(periodEnd)) && Date.parse(periodEnd) <= now().getTime()) return null;
     return {
-      remainingMicros: allowance !== null && spent !== null ? Math.max(0, allowance - spent) : null,
+      remainingMicros: remaining,
       allowanceMicros: allowance,
       spentMicros: spent,
-      periodStart: null,
-      periodEnd: null,
-      purchasedMicros: null,
-      windowSpentMicros: null,
-      windowRequests: null,
-      ageSeconds: Math.max(0, Math.round((now().getTime() - at.takenAt.getTime()) / 1000)),
+      periodStart: d ? d.periodStart : null,
+      periodEnd,
+      purchasedMicros: d ? d.purchasedMicros : null,
+      windowSpentMicros: d ? d.windowSpentMicros : null,
+      windowRequests: d ? d.windowRequests : null,
+      ageSeconds: Math.round(ageMs / 1000),
     };
   }
 

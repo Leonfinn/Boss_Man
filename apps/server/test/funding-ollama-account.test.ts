@@ -3,7 +3,6 @@
 // and /api/cloud-usage.md (read 12 Dec 2026). Each test fails on the old code: there was no providerAccount at all.
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { secretGrants } from "../src/db/schema.js";
@@ -27,7 +26,14 @@ const usage = (usd = 26.99, requests = 540) => ({
   buckets: [],
 });
 
-type Settings = { balance?: unknown | "fail"; usage?: unknown | "fail"; key?: string | null };
+type Answer = unknown | "fail";
+type Settings = {
+  balance?: Answer;
+  usage?: Answer;
+  /** Answers chosen by the bearer key the source sends, for different-account tests. */
+  byKey?: Record<string, { balance?: Answer; usage?: Answer }>;
+  key?: string | null;
+};
 type Ctx = Awaited<ReturnType<typeof setup>>;
 let ctx: Ctx | undefined;
 afterEach(async () => {
@@ -38,30 +44,40 @@ afterEach(async () => {
 
 async function setup(settings: Settings) {
   const calls: Array<{ url: string; authorization: string | null }> = [];
+  const clock = { at: new Date("2026-12-10T10:00:00.000Z") };
+  const now = () => new Date(clock.at);
   const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const authorization = new Headers(init?.headers).get("authorization");
     calls.push({ url, authorization });
-    const answer = url === BALANCE ? settings.balance : url === USAGE ? settings.usage : undefined;
+    const key = authorization?.replace(/^Bearer /, "") ?? "";
+    const per = settings.byKey?.[key];
+    const answer =
+      (per ? (url === BALANCE ? per.balance : url === USAGE ? per.usage : undefined) : undefined) ??
+      (url === BALANCE ? settings.balance : url === USAGE ? settings.usage : undefined);
     if (answer === undefined) return new Response("{}", { status: 404 });
     if (answer === "fail") return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
     return new Response(JSON.stringify(answer), { status: 200 });
   }) as typeof globalThis.fetch;
   const { db, close } = await openPglite();
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, fetch });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, fetch, now });
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json();
   // A secret holding the Ollama key, the same one the runs use, granted to the company as OLLAMA_API_KEY.
+  let secretId: string | null = null;
   if (settings.key !== null) {
-    const { secret } = (await req("POST", "/api/secrets", { name: "Ollama key", kind: "generic", value: "sk-ollama-secret" })).json();
+    const { secret } = (await req("POST", "/api/secrets", { name: "Ollama key", kind: "generic", value: settings.key ?? "sk-ollama-secret" })).json();
     await db.insert(secretGrants).values({ secretId: secret.id, companyId: company.id, envName: "OLLAMA_API_KEY" });
+    secretId = secret.id;
   }
-  return { ...built, db, close, req, calls, company };
+  return { ...built, db, close, req, calls, company, clock, settings, secretId };
 }
 
-const ollama = (t: Awaited<ReturnType<typeof setup>>) => t.req("POST", "/api/funding-sources", { name: "Ollama Cloud", kind: "subscription", provider: "ollama" }).then((r) => r.json() as { id: string });
+const ollama = (t: Ctx, extra: Record<string, unknown> = {}) =>
+  t.req("POST", "/api/funding-sources", { name: "Ollama Cloud", kind: "subscription", provider: "ollama", ...extra }).then((r) => r.json() as { id: string });
+const statusOf = (t: Ctx, id: string) => t.req("GET", `/api/funding-sources/${id}/status`).then((r) => r.json());
 
 describe("Ollama card: ollama.com's own figure (BOS-4260)", () => {
   it("shows the account's own balance and spend, read with the key the runs use, and never the key", async () => {
@@ -83,6 +99,54 @@ describe("Ollama card: ollama.com's own figure (BOS-4260)", () => {
     expect(res.body).not.toContain("sk-ollama-secret");
   });
 
+  it("keeps every figure on a second load inside the 5-minute cache", async () => {
+    ctx = await setup({ balance: balance(), usage: usage() });
+    const s = await ollama(ctx);
+    await statusOf(ctx, s.id);
+    ctx.clock.at = new Date(ctx.clock.at.getTime() + 2 * 60_000);
+    const cached = (await statusOf(ctx, s.id)).providerAccount;
+    // The reset date, purchased credit and 7-day account usage survive the cached load (they used to vanish).
+    expect(cached).toMatchObject({
+      remainingMicros: 56_770_000,
+      allowanceMicros: 60_000_000,
+      spentMicros: 3_230_000,
+      periodStart: "2026-11-15T09:30:00Z",
+      periodEnd: "2026-12-15T09:30:00Z",
+      purchasedMicros: 0,
+      windowSpentMicros: 26_990_000,
+      windowRequests: 540,
+      ageSeconds: 120,
+    });
+    expect(ctx.calls.filter((x) => x.url === BALANCE)).toHaveLength(1);
+    expect(ctx.calls.filter((x) => x.url === USAGE)).toHaveLength(1);
+  });
+
+  it("keeps a real $0 spent and the full headline on a fresh cycle read twice", async () => {
+    ctx = await setup({ balance: balance(60, 60), usage: usage(0, 0) });
+    const s = await ollama(ctx);
+    const first = (await statusOf(ctx, s.id)).providerAccount;
+    expect(first).toMatchObject({
+      remainingMicros: 60_000_000,
+      allowanceMicros: 60_000_000,
+      spentMicros: 0,
+      periodEnd: "2026-12-15T09:30:00Z",
+      purchasedMicros: 0,
+      windowSpentMicros: 0,
+      windowRequests: 0,
+    });
+    ctx.clock.at = new Date(ctx.clock.at.getTime() + 2 * 60_000);
+    const second = (await statusOf(ctx, s.id)).providerAccount;
+    expect(second).toMatchObject({
+      remainingMicros: 60_000_000,
+      allowanceMicros: 60_000_000,
+      spentMicros: 0,
+      periodEnd: "2026-12-15T09:30:00Z",
+      windowSpentMicros: 0,
+      windowRequests: 0,
+      ageSeconds: 120,
+    });
+  });
+
   it("keeps Boss Man's own estimate when Ollama's figure can't be read (no key)", async () => {
     ctx = await setup({ key: null, balance: balance(), usage: usage() });
     const s = await ollama(ctx);
@@ -95,28 +159,81 @@ describe("Ollama card: ollama.com's own figure (BOS-4260)", () => {
   it("keeps the estimate, not a guessed balance, when Ollama answers 503 or a legacy plan", async () => {
     ctx = await setup({ balance: "fail", usage: "fail" });
     const s = await ollama(ctx);
-    expect((await ctx.req("GET", `/api/funding-sources/${s.id}/status`)).json().providerAccount).toBeNull();
+    expect((await statusOf(ctx, s.id)).providerAccount).toBeNull();
 
     // A legacy plan sends percentages, not a dollar balance: nothing to show, so the card keeps the estimate.
     ctx = await setup({ balance: { included: { session: { remaining_percent: 75, resets_at: "2026-12-13T07:00:00Z" }, weekly: { remaining_percent: 40, resets_at: "2026-12-15T00:00:00Z" } }, purchased: { balance_usd: 0 } }, usage: usage() });
     const s2 = await ollama(ctx);
-    expect((await ctx.req("GET", `/api/funding-sources/${s2.id}/status`)).json().providerAccount).toBeNull();
+    expect((await statusOf(ctx, s2.id)).providerAccount).toBeNull();
+    // With nothing stored, the failed attempt is still backed off instead of calling ollama.com on every load.
+    await statusOf(ctx, s2.id);
+    expect(ctx.calls.filter((x) => x.url === BALANCE)).toHaveLength(1);
   });
 
-  it("reads the balance and usage for an api_credit Ollama source too, not only a subscription", async () => {
+  it("reads the balance and usage for an api_credit and an api_payg Ollama source too", async () => {
     ctx = await setup({ balance: balance(), usage: usage() });
     const s = (await ctx.req("POST", "/api/funding-sources", { name: "Ollama credits", kind: "api_credit", provider: "ollama", monthlyGrantUsd: 60, cycleAnchor: new Date("2026-11-15T09:30:00Z").toISOString() })).json();
-    const a = (await ctx.req("GET", `/api/funding-sources/${s.id}/status`)).json().providerAccount;
+    const a = (await statusOf(ctx, s.id)).providerAccount;
     expect(a).toMatchObject({ remainingMicros: 56_770_000, allowanceMicros: 60_000_000, spentMicros: 3_230_000 });
+    const p = (await ctx.req("POST", "/api/funding-sources", { name: "Ollama payg", kind: "api_payg", provider: "ollama" })).json();
+    expect((await statusOf(ctx, p.id)).providerAccount).toMatchObject({ remainingMicros: 56_770_000, allowanceMicros: 60_000_000, spentMicros: 3_230_000 });
+  });
+
+  it("keeps the last good reading on a failed refresh, and hides it once its period has ended", async () => {
+    ctx = await setup({ balance: balance(), usage: usage() });
+    const s = await ollama(ctx);
+    await statusOf(ctx, s.id);
+    ctx.settings.balance = "fail";
+    ctx.settings.usage = "fail";
+    ctx.clock.at = new Date("2026-12-10T10:06:00.000Z");
+    const kept = (await statusOf(ctx, s.id)).providerAccount;
+    expect(kept).toMatchObject({
+      remainingMicros: 56_770_000,
+      allowanceMicros: 60_000_000,
+      spentMicros: 3_230_000,
+      periodEnd: "2026-12-15T09:30:00Z",
+      windowSpentMicros: 26_990_000,
+      windowRequests: 540,
+      ageSeconds: 360,
+    });
+    // After the period's reset the old balance is not the current one; with the refresh still failing, show none.
+    ctx.clock.at = new Date("2026-12-15T09:31:00.000Z");
+    expect((await statusOf(ctx, s.id)).providerAccount).toBeNull();
+  });
+
+  it("uses no company grant when two companies hold different Ollama keys, and reads an attached key", async () => {
+    ctx = await setup({ balance: balance(), usage: usage(), key: "sk-ollama-a" });
+    // A second company with its own OLLAMA_API_KEY grant.
+    const { company } = (await ctx.req("POST", "/api/companies", { name: "Other Co" })).json();
+    const { secret } = (await ctx.req("POST", "/api/secrets", { name: "Other Ollama key", kind: "generic", value: "sk-ollama-b" })).json();
+    await ctx.db.insert(secretGrants).values({ secretId: secret.id, companyId: company.id, envName: "OLLAMA_API_KEY" });
+
+    const source = await ollama(ctx);
+    expect((await statusOf(ctx, source.id)).providerAccount).toBeNull();
+    expect(ctx.calls.find((x) => x.url === BALANCE)).toBeUndefined();
+
+    // Attaching a key to the source makes it clear which account to read.
+    const attached = await ollama(ctx, { name: "Ollama attached", secretId: ctx.secretId });
+    expect((await statusOf(ctx, attached.id)).providerAccount).toMatchObject({ remainingMicros: 56_770_000 });
+    expect(ctx.calls.find((x) => x.url === BALANCE)?.authorization).toBe("Bearer sk-ollama-a");
   });
 
   it("is per source: two Ollama sources on different keys each read their own account", async () => {
-    ctx = await setup({ balance: balance(), usage: usage() });
-    // The company grant is read by both sources (neither has a secret attached), so each gets the same account.
-    const one = await ollama(ctx);
-    const two = (await ctx.req("POST", "/api/funding-sources", { name: "Ollama second", kind: "subscription", provider: "ollama" })).json();
-    const [a, b] = await Promise.all([one, two].map((src) => ctx!.req("GET", `/api/funding-sources/${src.id}/status`).then((r) => r.json().providerAccount)));
-    expect(a).toMatchObject({ remainingMicros: 56_770_000 });
-    expect(b).toMatchObject({ remainingMicros: 56_770_000 });
+    ctx = await setup({
+      key: null,
+      byKey: {
+        "sk-ollama-one": { balance: balance(10, 60), usage: usage(1, 10) },
+        "sk-ollama-two": { balance: balance(20, 60), usage: usage(2, 20) },
+      },
+    });
+    const one = (await ctx.req("POST", "/api/secrets", { name: "Ollama one", kind: "generic", value: "sk-ollama-one" })).json().secret;
+    const two = (await ctx.req("POST", "/api/secrets", { name: "Ollama two", kind: "generic", value: "sk-ollama-two" })).json().secret;
+    const first = await ollama(ctx, { name: "Ollama first", secretId: one.id });
+    const second = await ollama(ctx, { name: "Ollama second", secretId: two.id });
+    const [a, b] = await Promise.all([statusOf(ctx!, first.id), statusOf(ctx!, second.id)]);
+    expect(a.providerAccount).toMatchObject({ remainingMicros: 10_000_000, windowSpentMicros: 1_000_000, windowRequests: 10 });
+    expect(b.providerAccount).toMatchObject({ remainingMicros: 20_000_000, windowSpentMicros: 2_000_000, windowRequests: 20 });
+    const sent = ctx.calls.filter((x) => x.url === BALANCE).map((x) => x.authorization).sort();
+    expect(sent).toEqual(["Bearer sk-ollama-one", "Bearer sk-ollama-two"]);
   });
 });
