@@ -8,7 +8,8 @@ import { closeHold, ensureSystemHold, openHold } from "../src/services/review-ho
 import { HELD_AGENT } from "../src/services/fair-share.js";
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "../src/services/ci-preflight.js";
 import { MERGE_LINE_KIND } from "../src/services/merge-line.js";
-import { CEO_EVERY_MS, CI_RUN_SLOW_MS, judge, OWNER_AFTER_MS, priorityWatchService, QUIET_AFTER_MS, stopped, type Facts } from "../src/services/priority-watch.js";
+import { CEO_EVERY_MS, CI_RUN_SLOW_MS, judge, OWNER_AFTER_MS, PRIORITY_WATCH_REASON, priorityWatchService, QUIET_AFTER_MS, stopped, type Facts } from "../src/services/priority-watch.js";
+import { STARTED_ON_WAKE, systemMoveTicket } from "../src/services/ticket-transition.js";
 import { WAKE_CLASS } from "../src/services/wake-classes.js";
 
 const NOW = new Date("2026-11-14T12:00:00Z");
@@ -346,6 +347,115 @@ describe("priority watch: assignee first, one CEO wake per 30 minutes (BOS-4404)
   });
 });
 
+describe("priority watch: a run that only looked does not make the stop new again (BOS-4587)", () => {
+  type Ctx = NonNullable<typeof ctx>;
+  const PASS = 5 * MIN;
+
+  const setupUrgent = async (state: "ready" | "in_progress", assigned: boolean) => {
+    ctx = await setup({ batched: true });
+    const c = ctx;
+    const [zippy] = await c.db.insert(agents).values({ companyId: c.company.id, name: "Zippy", role: "worker", agentKind: "claude" }).returning();
+    const [ceo] = await c.db.select({ id: agents.id }).from(agents).where(eq(agents.role, "ceo"));
+    const t = await c.ticket("Stopped urgent work");
+    await c.db.update(tickets).set({ urgent: true, systemState: state, assigneeAgentId: assigned ? zippy!.id : null, lastActivityAt: ago(10 * MIN) }).where(eq(tickets.id, t.id));
+    return { c, t, ceo: ceo!.id, zippy: zippy!.id };
+  };
+  const run = (c: Ctx, agentId: string, ticketId: string, over: Partial<typeof runs.$inferInsert> = {}) =>
+    c.db.insert(runs).values({ companyId: c.company.id, agentId, ticketId, origin: PRIORITY_WATCH_REASON, startedAt: c.clock(), ...over }).returning().then((r) => r[0]!);
+  const ended = (c: Ctx, over: Partial<typeof runs.$inferInsert> = {}) => ({ endedAt: c.clock(), outcome: "end_turn", changedAnything: false, ...over });
+  const passes = async (c: Ctx, n: number) => {
+    for (let i = 0; i < n; i++) {
+      c.advance(PASS);
+      await c.watch.run(true);
+    }
+  };
+
+  it("6 hours of passes on one unmoved urgent ticket, every watch run changing nothing: CEO once, assignee once, owner once", async () => {
+    const { c, t, ceo, zippy } = await setupUrgent("ready", true);
+    let queued: string[] = [];
+    let live: string[] = [];
+    let ceoSeen = 0;
+    let assigneeSeen = 0;
+    for (let pass = 0; pass < (6 * 60 * MIN) / PASS; pass++) {
+      // Each wake goes: queued, then the automatic start and a live run, then an end that changed nothing.
+      for (const id of live) await c.db.update(runs).set(ended(c)).where(eq(runs.id, id));
+      live = [];
+      for (const agentId of queued) {
+        await systemMoveTicket(c.db, { ticketId: t.id, from: ["backlog", "ready"], to: "in_progress", reason: STARTED_ON_WAKE, now: c.clock() });
+        await c.db.delete(wakes).where(eq(wakes.agentId, agentId));
+        live.push((await run(c, agentId, t.id)).id);
+      }
+      queued = [];
+      await c.watch.run(true);
+      if (c.told.length > ceoSeen) queued.push(ceo);
+      if (c.assigneeWoken.length > assigneeSeen) queued.push(zippy);
+      ceoSeen = c.told.length;
+      assigneeSeen = c.assigneeWoken.length;
+      for (const agentId of queued) await c.db.insert(wakes).values({ companyId: c.company.id, agentId, ticketId: t.id, reason: PRIORITY_WATCH_REASON, status: "queued", createdAt: c.clock() });
+      c.advance(PASS);
+    }
+    expect({ ceo: c.told.length, assignee: c.assigneeWoken.length, owner: c.sent.length }).toEqual({ ceo: 1, assignee: 1, owner: 1 });
+  });
+
+  it("nothing changed since the CEO's look: the watch raises no CEO wake, so no model run launches", async () => {
+    const { c, t, ceo } = await setupUrgent("in_progress", false);
+    await c.watch.run(true);
+    expect(c.told).toHaveLength(1);
+    const look = await run(c, ceo, t.id);
+    await passes(c, 1);
+    await c.db.update(runs).set(ended(c, { changeKind: "note" })).where(eq(runs.id, look.id));
+    await passes(c, 24);
+    expect(c.told).toHaveLength(1);
+  });
+
+  it("a state change and then a new stop reaches the CEO again", async () => {
+    const { c, t } = await setupUrgent("in_progress", false);
+    await c.watch.run(true);
+    await systemMoveTicket(c.db, { ticketId: t.id, from: ["in_progress"], to: "review", reason: "carried on", now: c.clock() });
+    await passes(c, 8);
+    expect(c.told).toHaveLength(2);
+    expect(c.told[1]!.note).toContain("nothing is under way (review");
+  });
+
+  it("a run that changed something and then a new stop reaches the CEO and the assignee again", async () => {
+    const { c, t, zippy } = await setupUrgent("in_progress", true);
+    // Past the hour in which one agent isn't woken twice.
+    await passes(c, 16);
+    expect({ ceo: c.told.length, assignee: c.assigneeWoken.length }).toEqual({ ceo: 1, assignee: 1 });
+    await run(c, zippy, t.id, ended(c, { changedAnything: true, changeKind: "wiki_write" }));
+    await passes(c, 16);
+    expect({ ceo: c.told.length, assignee: c.assigneeWoken.length }).toEqual({ ceo: 2, assignee: 2 });
+  });
+
+  it("a CEO watch run that changed something elsewhere, or a nudge-only run, does not make this stop new", async () => {
+    const { c, t, ceo, zippy } = await setupUrgent("in_progress", false);
+    await c.watch.run(true);
+    await run(c, ceo, t.id, ended(c, { changedAnything: true, changeKind: "ticket_created" }));
+    await run(c, zippy, t.id, ended(c, { origin: "nudge", changedAnything: true, changeKind: "nudge" }));
+    await passes(c, 24);
+    expect(c.told).toHaveLength(1);
+  });
+
+  it("a CEO watch run that is cut off having changed nothing raises nothing", async () => {
+    const { c, t, ceo } = await setupUrgent("in_progress", false);
+    await c.watch.run(true);
+    for (let i = 0; i < 3; i++) {
+      await run(c, ceo, t.id, ended(c, { outcome: "interrupted" }));
+      await passes(c, 8);
+    }
+    expect(c.told).toHaveLength(1);
+  });
+
+  it("a newly assigned agent is woken, even within an hour of the last wake", async () => {
+    const { c, t, zippy } = await setupUrgent("in_progress", true);
+    await c.watch.run(true);
+    const [ada] = await c.db.insert(agents).values({ companyId: c.company.id, name: "Ada", role: "worker", agentKind: "claude" }).returning();
+    await c.db.update(tickets).set({ assigneeAgentId: ada!.id }).where(eq(tickets.id, t.id));
+    await passes(c, 2);
+    expect(c.assigneeWoken.map((x) => x.agentId)).toEqual([zippy, ada!.id]);
+  });
+});
+
 describe("priority watch: the sweep", () => {
   it("BOS-2632: a CEO wake or owner notification that fails is logged and sent on the next pass, then never again", async () => {
     ctx = await setup();
@@ -484,7 +594,8 @@ describe("priority watch: the sweep", () => {
     expect(ctx.told[0]!.note).toContain("cut off (interrupted");
     ctx.told.length = 0;
     await ctx.db.insert(runs).values({ companyId: ctx.company.id, ticketId: t.id, startedAt: ago(MIN) });
-    expect(await ctx.watch.run(true)).toMatchObject({ told: 0, cleared: 1 });
+    // A live run is not progress, so the episode is kept (BOS-4587).
+    expect(await ctx.watch.run(true)).toMatchObject({ told: 0, cleared: 0 });
   });
 
   it("review -> blocked made by the merge (merged, waiting for go-live) raises nothing; the same move with no merge still alarms (BOS-1774)", async () => {
