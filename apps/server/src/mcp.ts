@@ -715,18 +715,21 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
   server.registerTool(
     "submit_plan",
     {
-      description: "For a plan-first ticket when you have no plan mode or ExitPlanMode (OpenCode and other non-Claude agents): save your plan on the ticket and raise the plan card for the approver. Open the plan with a paragraph beginning \"For the owner:\" of 1 to 3 plain sentences (what it does for the owner and what they would notice; no file names or code words, not the ticket title): it is refused without it, and the owner reads it first on the card. Straight after it, put the outcome-first-design skill's Outcome check block, starting with a line \"Outcome: When this works, the owner …\" (or \"Outcome: no visible change\" for a change the owner does not see): it is refused without that line too. Approving it releases the ticket (the same as approving a plan from ExitPlanMode); \"Keep planning\" sends you feedback to revise, and you call submit_plan again. Stop and wait after calling it; don't change code until you are woken with the approval.",
+      description: "For a plan-first ticket when you have no plan mode or ExitPlanMode (OpenCode and other non-Claude agents): save your plan on the ticket and raise the plan card for the approver. Open the plan with a paragraph beginning \"For the owner:\" of 1 to 3 plain sentences (what it does for the owner and what they would notice; no file names or code words, not the ticket title): it is refused without it, and the owner reads it first on the card. Straight after it, put the outcome-first-design skill's Outcome check block, starting with a line \"Outcome: When this works, the owner …\" (or \"Outcome: no visible change\" for a change the owner does not see), and compare at least two designs (for a watch ticket or a one-line fix, add \"Single design: watch ticket\" or \"Single design: one-line fix\"): it is refused without those too. Approving it releases the ticket (the same as approving a plan from ExitPlanMode); \"Keep planning\" sends you feedback to revise, and you call submit_plan again. Stop and wait after calling it; don't change code until you are woken with the approval.",
       inputSchema: { ticketId: z.string().uuid(), plan: z.string().min(1).max(40000) },
     },
     async ({ ticketId, plan }) => {
-      const [t] = await db.select({ id: tickets.id, title: tickets.title, planFirst: tickets.planFirst, planApprovedAt: tickets.planApprovedAt, featureId: tickets.featureId, ownerSetup: tickets.ownerSetup, noCode: tickets.noCode, acceptanceCriteria: tickets.acceptanceCriteria }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
+      const [t] = await db.select({ id: tickets.id, title: tickets.title, planFirst: tickets.planFirst, planApprovedAt: tickets.planApprovedAt, checksTicketId: tickets.checksTicketId, assigneeAgentId: tickets.assigneeAgentId, featureId: tickets.featureId, ownerSetup: tickets.ownerSetup, noCode: tickets.noCode, acceptanceCriteria: tickets.acceptanceCriteria }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
       if (!t) return fail("No ticket with that ID in your company.");
       if (!t.planFirst) return fail("This ticket is not plan-first, so it needs no plan card.");
+      // BOS-4425: the ticket's plan belongs to its assignee (the planner). An approver answers the plan card, never writes one.
+      if (!scope.agentId || scope.agentId !== t.assigneeAgentId) return fail("Only the ticket's assignee can submit its plan. Use the decisions tool to answer the plan card on this ticket instead.");
       if (t.planApprovedAt) return fail("This ticket's plan is already approved; go ahead with it.");
       // BOS-1571: the approver sees how the owner lives with it before any code is written.
       if (usabilityGated(t) && !realUseWalkthrough(plan)) return fail(PLAN_REAL_USE_REFUSAL);
-      // BOS-3339 (DR-086): the card opens with the planner's plain words, so a plan without them never becomes a card.
-      const summary = planSummaryCheck(plan, t.title, "call submit_plan again");
+      // BOS-3339 (DR-086), BOS-3491, BOS-4428: the card opens with the planner's plain words, an Outcome line,
+      // and at least two designs compared (watch tickets and one-line fixes have a stated way through).
+      const summary = planSummaryCheck(plan, t.title, "call submit_plan again", { isWatch: Boolean(t.checksTicketId) });
       if (!summary.ok) return fail(summary.refusal);
       const reviewWrite = await reviewTicketWriteRefusal(db, scope.companyId, ticketId, scope.agentId);
       if (reviewWrite) return fail(reviewWrite);
@@ -735,12 +738,14 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         d = await decisions.raise({
           companyId: scope.companyId,
           agentId: scope.agentId,
-          question: `Plan for "${t.title}": approve it?\n\n${plan}`.slice(0, 4000),
+          question: `Plan for "${t.title}": approve it?${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}\n\n${plan}`.slice(0, 4000),
           options: [APPROVE_PLAN, KEEP_PLANNING],
           recommended: APPROVE_PLAN,
           blocksTicketId: ticketId,
           plan,
           ownerSummary: summary.summary,
+          outcomeLine: summary.outcome,
+          ...(summary.outcomeWarning ? { outcomeWarning: summary.outcomeWarning } : {}),
         });
       } catch (err) {
         if (err instanceof WorkError) return fail(err.message);

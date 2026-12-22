@@ -100,7 +100,7 @@ describe("a ticket's copy behind its own branch (BOS-1231)", () => {
     expect(git(mine.path, "status", "--porcelain")).toBe(before.status);
     // The same split for a pull request push, and the server-queued prepare.
     expect(await ws.pushForReview(spec, "main")).toEqual(r);
-    expect(await ws.merge(spec, "main", "Merge mine", {}, null, { phase: "prepare" })).toEqual(r);
+    expect(await ws.merge(spec, "main", "Merge mine", {}, { phase: "prepare" })).toEqual(r);
   });
 
   it("an unstaged change listed first keeps its whole path", async () => {
