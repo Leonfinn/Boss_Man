@@ -275,6 +275,7 @@ setInterval(() => {
 const opencodeKeepDays = keepDaysFrom(env.BOSSMAN_OPENCODE_SESSION_DAYS, log);
 const opencodeMaxDbBytes = maxDbBytesFrom(env.BOSSMAN_OPENCODE_MAX_DB_GB, log);
 const opencodeFailures: OpencodePruneFailureState = new Map();
+const opencodeDeferrals = new Map<string, number>(); // BOS-4519: consecutive deferrals per database
 let pruning = false;
 let deferredOpencodeHomes = new Set<string>();
 let vacuumRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -312,7 +313,8 @@ const pruneOpencode = async (deferredRetry = false) => {
         // BOS-4515: per-database idle hold so deletes and incremental_vacuum never contend with a live
         // OpenCode run on the same opencode.db (OpenCode's busy_timeout is 5 s). Yields immediately
         // when a new run for that agent arrives, without holding other OpenCode agents.
-        whileDatabaseIdle: (agentId, fn) => sessions.whileOpencodeDatabaseIdle(agentId, fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000),
+        whileDatabaseIdle: (agentId, fn, bounded) => sessions.whileOpencodeDatabaseIdle(agentId, fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000, bounded),
+        deferralCounts: opencodeDeferrals,
         // The prune kills its VACUUM at 30 minutes (BOS-622); the hold lets go 5 minutes later whatever happens.
         whileOpencodeIdle: (fn) => sessions.whileOpencodeIdle(fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000),
         onVacuumCut: (cut) => connection.emit({ type: "runner.opencode_vacuum_cut", heldSeconds: Math.round(cut.heldMs / 1000), bytes: cut.bytes, agentHome: cut.agentHome }),

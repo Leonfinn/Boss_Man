@@ -17,6 +17,9 @@
 # BOS-2804: after the runner check it starts a second install (project "<project>b", own ports, front subnet and network) beside the
 # first, checks both answer and share no container name or pack volume, removes the second by its install label, and checks the first
 # and its runner are untouched.
+# BOS-4100: before the restore drill it runs the guide's one-off log-limit command for an install made before the limit (read out of
+# the guide's "Container log limit" section) on the first install, after giving db, backup and proxy a different cap to stand in for an
+# older install, and checks they take the 30 MB cap, the updater is not touched and /api/health still answers.
 # BOS-3838: last of all it runs the guide's backup and restore commands as written (the restore drill, read out of the guide's own code
 # blocks): made-up rows, a fresh backup, the keys archive, the copied backups, then steps 1 to 5 on a fresh third install, and checks the
 # rows, the keys and /api/health. Each command prints works or fails with its seconds; the ::notice line at the end has them all.
@@ -208,6 +211,14 @@ c_keys="$(pick 'tar czf -')" && c_cp="$(pick 'docker compose .* cp backup:/backu
   && c_untar="$(pick 'tar xzpf')" && c_dbup="$(pick 'up -d db$')" && c_load="$(pick '^gunzip -c .*exec -T db psql')" && c_up="$(pick 'docker compose .* up -d$')" \
   || { bad "restore drill: could not find all seven backup and restore commands in the guide"; exit 1; }
 [ "$(printf '%s\n' "$drill_cmds" | grep -c .)" = 7 ] && ok "the guide's backup and restore section has the 7 commands the restore drill runs, each found once" || { bad "the guide's backup and restore section has $(printf '%s\n' "$drill_cmds" | grep -c .) commands, not 7 (a new command needs a place in the restore drill)"; exit 1; }
+
+# BOS-4100: the guide's one-off command for an install made before the container log limit, read out of its own code block. It is part of
+# the no-Docker half too, so a guide edit that drops or rewords it fails the merge check and not only the real half below. It must be the
+# one command naming db, backup and proxy (never the updater, which a bare "up -d" could start again from an older image).
+log_cmds="$(awk '/^#### Container log limit/{s=1;next} /^##/{s=0} s&&/^[[:space:]]*```/{f=!f;next} s&&f{sub(/^[[:space:]]+/,"");print}' "$guide")"
+[ "$(printf '%s\n' "$log_cmds" | grep -c .)" = 1 ] && printf '%s\n' "$log_cmds" | grep -qE '^docker compose --env-file images\.env -f docker-compose\.images\.yml up -d db backup proxy$' \
+  && ok "the guide's container log limit section has one command: up -d db backup proxy" \
+  || { bad "the guide's 'Container log limit' section has $(printf '%s\n' "$log_cmds" | grep -c .) commands (want exactly 1: docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy)"; exit 1; }
 
 # ---- The real install ----
 if [ -z "${INSTALL_RELEASE_JSON:-}" ]; then
@@ -539,6 +550,37 @@ fi
 [ "$(docker inspect --format '{{.State.Running}}' "$R1")" = true ] && ok "the first install's runner still runs" || bad "the first install's runner stopped when the second was removed"
 curl -fs -o /dev/null "http://127.0.0.1:${base_port}/api/health" && ok "the first install still answers after the second was removed" || bad "the first install stopped answering after the second was removed"
 [ -n "$(docker volume ls -q --filter "name=^${P}_claude-pack\$")" ] && ok "the first install's pack volume is untouched" || bad "the first install's pack volume is gone"
+
+# BOS-4100: the guide's one-off command for an install made before the container log limit, run as written (read out of the guide, in the
+# install's own folder and project, the way the owner runs it). The first install already has the cap, so the older state is made first:
+# db, backup and proxy are recreated with a different cap (50m x 5, through the environment, which beats images.env), which stands in for
+# an install whose containers were made before the limit existed. Then the guide's command runs unchanged and must give all three
+# json-file 10m x 3, leave the updater's container alone (same id, still running) and leave /api/health answering. The 30 MB ceiling itself
+# is Docker's: this proves the owner's command reaches the three compose services, and that it does not recreate the updater.
+echo "--- container log limit: the guide's command for an install made before it (BOS-4100)"
+log_of() { docker inspect --format '{{.HostConfig.LogConfig.Type}} {{index .HostConfig.LogConfig.Config "max-size"}} {{index .HostConfig.LogConfig.Config "max-file"}}' "$1" 2>&1; }
+logs_of_three() { local s id out=""; for s in db backup proxy; do id="$(dc ps -q "$s")"; out="${out}${s}=$(log_of "${id:-none}"); "; done; echo "$out"; }
+updater_id_before="$(docker inspect --format '{{.Id}}' "${P}-updater")"
+( cd "$T/install" && COMPOSE_PROJECT_NAME="$P" BOSSMAN_LOG_MAX_SIZE=50m BOSSMAN_LOG_MAX_FILE=5 docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy ) > "$T/logcap-old.log" 2>&1 \
+  || { cat "$T/logcap-old.log"; bad "log limit: could not give db, backup and proxy the older cap"; exit 1; }
+older="$(logs_of_three)"
+case "$older" in "db=json-file 50m 5; backup=json-file 50m 5; proxy=json-file 50m 5; ") ok "log limit: db, backup and proxy now stand in for an older install (50m x 5)" ;; *) bad "log limit: the older cap was not applied: $older"; exit 1 ;; esac
+logcap_t0=$SECONDS
+( cd "$T/install" && COMPOSE_PROJECT_NAME="$P" bash -o pipefail -c "$log_cmds" ) > "$T/logcap-run.log" 2>&1; logcap_rc=$?
+logcap_secs=$((SECONDS - logcap_t0))
+cat "$T/logcap-run.log"
+[ "$logcap_rc" = 0 ] && ok "log limit: the guide's command works as written (${logcap_secs}s)" || { bad "log limit: the guide's command failed, exit $logcap_rc: $(tail -n 8 "$T/logcap-run.log" | tr '\n' ' ' | cut -c1-400)"; exit 1; }
+newer="$(logs_of_three)"
+[ "$newer" = "db=json-file 10m 3; backup=json-file 10m 3; proxy=json-file 10m 3; " ] && ok "log limit: db, backup and proxy now keep 3 files of 10 MB (30 MB): $newer" || bad "log limit: after the command: $newer"
+[ "$(docker inspect --format '{{.Id}}' "${P}-updater")" = "$updater_id_before" ] && ok "log limit: the updater's container was not recreated" || bad "log limit: the guide's command recreated the updater"
+[ "$(docker inspect --format '{{.State.Running}}' "${P}-updater")" = true ] && ok "log limit: the updater is still running" || bad "log limit: the updater is not running after the command"
+deadline=$((SECONDS + 120))
+until curl -fs -o /dev/null "http://127.0.0.1:${base_port}/api/health"; do
+  [ "$SECONDS" -lt "$deadline" ] || { dc logs --tail 15 db; bad "log limit: /api/health did not answer within 2 minutes of the command"; exit 1; }
+  sleep 2
+done
+ok "log limit: the server answers /api/health after the command"
+echo "::notice title=container log limit (BOS-4100)::the guide's command, as written, took db, backup and proxy from 50m x 5 to json-file 10m x 3 in ${logcap_secs}s; updater untouched; /api/health answers; $(uname -m)"
 
 # BOS-3838: the restore drill. docs/35-install-from-images.md, "Daily database backup, copy-off and restore", gives copy-and-paste Docker
 # commands; this runs each one AS WRITTEN (read out of the guide's own code blocks, so a change to the guide changes what is run), with

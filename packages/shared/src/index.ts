@@ -25,6 +25,7 @@ export * from "./notify.js";
 export * from "./workingHours.js";
 export * from "./plan.js";
 export * from "./roadmap.js";
+export * from "./feature-progress.js";
 export * from "./dates.js";
 export * from "./feedback.js";
 export * from "./forecast.js";
