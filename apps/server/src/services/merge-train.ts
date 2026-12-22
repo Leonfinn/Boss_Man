@@ -168,6 +168,13 @@ export class MergeTrain {
   /** BOS-3983: the fix for a red main, seated alone as the head; nobody else is seated until it lands or leaves. */
   private fix: string | null = null;
   /**
+   * BOS-4550: seated members whose own check failed while they still waited on a member ahead. Their commit may be sent back
+   * without ever landing, so nobody behind them stacks on it: they stack on the member ahead (or main) instead. Kept when the
+   * automatic re-run starts, so members already moved off it aren't restacked back onto it; cleared when it passes, restacks
+   * fresh, lands or leaves.
+   */
+  private bypassed = new Set<string>();
+  /**
    * BOS-3983: members moved back to waiting for the fix. Each stays stale ("fix_first"), seated again or not, until its own
    * landing has dropped what it held (movedBackSeen) or it leaves: a member re-seated before its next poll still holds a
    * check and a GitHub run on the broken main, and must stop them before it prepares again.
@@ -415,23 +422,19 @@ export class MergeTrain {
     return this.members.filter((m) => !(m.status === "passed" && m.ci !== "pending" && m.ci !== "failed" && !this.deferredOpen(m))).length;
   }
 
-  /**
-   * BOS-4550: a seated member whose check has failed (and, while it waits on the ticket ahead, may be sent back without its
-   * commit ever landing). Its commit is not a base for anything behind it: on 22 Dec three tickets were built on a member whose
-   * check had failed 38 to 46 minutes earlier, and all three failed on its test.
-   */
-  private failedBase(m: TrainMember): boolean {
-    return m.status === "failed";
+  /** BOS-4550: a seated member whose check has failed while it still waits on a member ahead (and may be sent back). */
+  private failedWaiting(m: TrainMember): boolean {
+    return m.status === "failed" && this.bypassed.has(m.ticketId);
   }
 
   /**
-   * BOS-4550: the member a ticket at `i` stacks on: the nearest member ahead whose check has not failed. The head is never
-   * skipped (it prepares on main; a failed head either reruns on its commit or leaves, and the member behind restacks then).
+   * BOS-4550: the member a ticket at `i` stacks on: the nearest member ahead whose commit is not bypassed, or null for main
+   * when every member ahead is skipped (after the head landed, a failed member can be the head and still skipped).
    */
-  private baseMember(i: number): TrainMember {
+  private baseMember(i: number): TrainMember | null {
     let j = i - 1;
-    while (j > 0 && this.failedBase(this.members[j]!)) j--;
-    return this.members[j]!;
+    while (j >= 0 && this.bypassed.has(this.members[j]!.ticketId)) j--;
+    return j < 0 ? null : this.members[j]!;
   }
 
   /**
@@ -439,10 +442,11 @@ export class MergeTrain {
    * empty seat. A merge-line fix (priority 0, not head-only) is never held by the cap.
    */
   private capHolds(): boolean {
-    // BOS-4550: while a seated member's check has failed, nobody new is seated behind it: its base is skipped by baseMember,
-    // so a new ticket would be built on the failed member's commit and repeat its failure. A merge-line fix (priority 0, not
-    // head-only) still goes first, as below, and is prepared on the member ahead of the failed one.
-    if (this.members.some((m) => this.failedBase(m))) return ![...this.waiting.values()].some((w) => w.priority === 0 && !w.headOnly);
+    // BOS-4550: while a seated member's check has failed and it waits on the member ahead, nobody new is seated behind it (a
+    // priority-0 fix still goes first and skips the failed member's commit, as baseMember does). Otherwise the next ticket
+    // would repeat its failure: on 22 Dec three tickets were seated on a member whose check had failed 38 to 46 minutes
+    // earlier. Once its re-run starts it is no longer "failed", so new tickets aren't held; they skip its commit too.
+    if (this.members.some((m) => this.failedWaiting(m))) return ![...this.waiting.values()].some((w) => w.priority === 0 && !w.headOnly);
     // BOS-3940: a free check slot with no queued check to take it is capacity going to waste (7 Dec 10:00: two members waited
     // on GitHub, three tickets waited for a seat, most slots idle). Each such slot lets one more member be unproven; the caller
     // reads it again on every poll.
@@ -499,6 +503,7 @@ export class MergeTrain {
 
   /** A newly seated member, preparing from now. */
   private fresh(ticketId: string, w: { priority: number; place: number; attempt?: string | null }): TrainMember {
+    this.bypassed.delete(ticketId);
     return { ticketId, priority: w.priority, place: w.place, base: null, commit: null, tree: null, status: "preparing", restacks: 0, rerun: false, preparedAt: null, quick: 0, ci: "none", checkStarted: false, preparingAt: this.now(), attempt: w.attempt ?? null };
   }
 
@@ -522,22 +527,25 @@ export class MergeTrain {
     return this.index(ticketId) === 0;
   }
 
-  /** Position (0 = head) and how many are ahead, for the merge-line record; null when not seated. */
+  /** Position (0 = head) and the members whose commits this one is built on, for the merge-line record; null when not seated. */
   place(ticketId: string): { place: number; ahead: string[] } | null {
     const i = this.index(ticketId);
-    return i < 0 ? null : { place: i + 1, ahead: this.members.slice(0, i).map((m) => m.ticketId) };
+    if (i < 0) return null;
+    // BOS-4550: a member whose commit is skipped (a failed check waiting on the member ahead) is not in the base.
+    return { place: i + 1, ahead: this.members.slice(0, i).filter((m) => !this.bypassed.has(m.ticketId)).map((m) => m.ticketId) };
   }
 
   /**
    * Where to prepare: null = on main (the head), otherwise the prepared commit of the member ahead. `wait` while the member
    * ahead hasn't prepared yet. BOS-4550: a failed member is skipped, so the ticket is prepared on the member ahead of the
-   * failed one.
+   * failed one, or on main when the failed member is the head.
    */
   baseFor(ticketId: string): { wait: true } | { wait: false; base: string | null } {
     const i = this.index(ticketId);
     if (i < 0) throw new Error(`Ticket ${ticketId} is not in the merge train.`);
     if (i === 0) return { wait: false, base: null };
     const ahead = this.baseMember(i);
+    if (!ahead) return { wait: false, base: null };
     return ahead.commit ? { wait: false, base: ahead.commit } : { wait: true };
   }
 
@@ -589,8 +597,18 @@ export class MergeTrain {
     if (i < 0) return null;
     const m = this.members[i]!;
     if (!m.base) return null;
-    if (i === 0) return this.lost.has(m.base) ? "ahead_left" : null;
+    if (i === 0) {
+      if (this.lost.has(m.base)) return "ahead_left";
+      // BOS-4550: a member that skipped a failed one is on main when the head lands; if the skipped member then passes and lands
+      // first, this member is still on the old main and must prepare on the new one rather than stay stale-free.
+      if (this.tip !== null && m.base !== this.tip) return "main_moved";
+      return null;
+    }
     const ahead = this.baseMember(i);
+    if (!ahead) {
+      // Every member ahead is skipped: this member is built on main. It stays valid while main hasn't moved past its base.
+      return this.tip !== null && m.base !== this.tip ? "main_moved" : null;
+    }
     if (!ahead.commit) return "ahead_changed";
     if (ahead.commit === m.base) return null;
     return this.lost.has(m.base) && !this.members.some((x) => x.commit === m.base) ? "ahead_left" : "ahead_changed";
@@ -599,6 +617,7 @@ export class MergeTrain {
   /** The member starts again on a new base: it drops what it prepared. False once the cap is reached (fall back to land()'s back-off). */
   restack(ticketId: string): boolean {
     const m = this.member(ticketId);
+    this.bypassed.delete(ticketId);
     if (m.commit) this.lose(m.commit);
     // BOS-1604: a restack sooner than a check could have run counts as quick; a run of them is a loop, not a busy train.
     m.quick = m.preparedAt !== null && this.now() - m.preparedAt < TRAIN_QUICK_RESTACK_MS ? m.quick + 1 : 0;
@@ -626,15 +645,27 @@ export class MergeTrain {
   // tree that won't land, so it is dropped here and stale() sends the landing back to wait for a seat.
   passed(ticketId: string) {
     const m = this.members[this.index(ticketId)];
-    if (m && !this.bumped.has(ticketId)) m.status = "passed";
+    if (m && !this.bumped.has(ticketId)) {
+      m.status = "passed";
+      this.bypassed.delete(ticketId);
+    }
   }
 
   failed(ticketId: string) {
     const m = this.members[this.index(ticketId)];
-    if (m && !this.bumped.has(ticketId)) m.status = "failed";
+    if (!m || this.bumped.has(ticketId)) return;
+    m.status = "failed";
+    // BOS-4550: only a failure still waiting on a member ahead makes this commit a base to skip. A failure whose turn has come
+    // (every member ahead passed) is re-run once (DR-059 3b) or sent back: those behind keep waiting on it and are not restacked.
+    const i = this.index(ticketId);
+    if (this.members.slice(0, i).some((x) => x.status !== "passed") && !this.stale(ticketId)) this.bypassed.add(ticketId);
   }
 
-  /** The one flaky re-run (DR-059 answer 3b) is running: those behind keep waiting on this member. Returns false if it already had it. */
+  /**
+   * The one flaky re-run (DR-059 answer 3b) is running: those behind keep waiting on this member. BOS-4550: a member already
+   * moved off a failed commit stays skipped while the re-run runs, so it isn't restacked back onto it; new tickets are not held
+   * during the re-run and skip it too. Returns false if it already had it.
+   */
   rerun(ticketId: string): boolean {
     const m = this.member(ticketId);
     if (m.rerun) return false;
@@ -686,11 +717,18 @@ export class MergeTrain {
   ciCoveredBy(ticketId: string): { ticketId: string; commit: string } | null {
     const i = this.index(ticketId);
     if (i < 0) return null;
-    for (let j = i; j < this.members.length; j++) {
+    const self = this.members[i]!;
+    if (!self.commit) return null;
+    if (self.ci === "passed") return { ticketId: self.ticketId, commit: self.commit };
+    let ahead = self;
+    for (let j = i + 1; j < this.members.length; j++) {
       const m = this.members[j]!;
+      // BOS-4550: a skipped failed member's commit is not in a stack behind it; the member behind is built on the one ahead.
+      if (this.bypassed.has(m.ticketId)) continue;
       if (!m.commit) return null;
-      if (j > i && m.base !== this.members[j - 1]!.commit) return null;
+      if (m.base !== ahead.commit) return null;
       if (m.ci === "passed") return { ticketId: m.ticketId, commit: m.commit };
+      ahead = m;
     }
     return null;
   }
@@ -741,30 +779,44 @@ export class MergeTrain {
     const m = this.members[i]!;
     if (m.status === "failed") return { kind: "hold" };
     let to: string | null = null;
-    for (let j = i + 1; j < this.members.length; j++) {
-      const b = this.members[j]!;
-      const ahead = this.members[j - 1]!;
-      if (!ahead.commit) break;
-      if (b.status === "preparing" && !b.commit) {
-        if (b.preparingAt !== null && this.now() - b.preparingAt < TRAIN_CI_DEFER_PREP_MS) to = b.ticketId;
-        break;
+    if (!this.bypassed.has(m.ticketId)) {
+      let ahead = m;
+      for (let j = i + 1; j < this.members.length; j++) {
+        const b = this.members[j]!;
+        // BOS-4550: a skipped failed member is not in the stack; the member behind it is built on `ahead` instead.
+        if (this.bypassed.has(b.ticketId)) continue;
+        if (!ahead.commit) break;
+        if (b.status === "preparing" && !b.commit) {
+          if (b.preparingAt !== null && this.now() - b.preparingAt < TRAIN_CI_DEFER_PREP_MS) to = b.ticketId;
+          break;
+        }
+        if (!b.commit) break;
+        if (b.base !== ahead.commit) {
+          // Still on the commit the member ahead had before it was prepared again (main moved, or one further ahead left): the
+          // train restacks it onto `ahead` on its next poll, so it counts as preparing, from when `ahead` got its new commit.
+          // Seen in the main-moved test: the restacks go one member at a time, and D pushed while E still waited to restack.
+          if (b.status !== "failed" && ahead.preparedAt !== null && this.now() - ahead.preparedAt < TRAIN_CI_DEFER_PREP_MS) to = b.ticketId;
+          break;
+        }
+        // "accepted" covers nobody (it lands with no pass of its own), so it never runs for the members ahead.
+        const runs = b.ci === "pending" || b.ci === "passed" || ((b.ci === "none" || b.ci === "deferred") && b.status !== "failed");
+        if (runs) to = b.ticketId;
+        ahead = b;
       }
-      if (!b.commit) break;
-      if (b.base !== ahead.commit) {
-        // Still on the commit the member ahead had before it was prepared again (main moved, or one further ahead left): the
-        // train restacks it onto `ahead` on its next poll, so it counts as preparing, from when `ahead` got its new commit.
-        // Seen in the main-moved test: the restacks go one member at a time, and D pushed while E still waited to restack.
-        if (b.status !== "failed" && ahead.preparedAt !== null && this.now() - ahead.preparedAt < TRAIN_CI_DEFER_PREP_MS) to = b.ticketId;
-        break;
-      }
-      // "accepted" covers nobody (it lands with no pass of its own), so it never runs for the members ahead.
-      const runs = b.ci === "pending" || b.ci === "passed" || ((b.ci === "none" || b.ci === "deferred") && b.status !== "failed");
-      if (runs) to = b.ticketId;
     }
     if (to) return { kind: "defer", to };
+    const stack: TrainMember[] = [m];
     let k = i;
-    while (k > 0 && this.members[k]!.base !== null && this.members[k]!.base === this.members[k - 1]!.commit) k--;
-    const begun = this.members.slice(k, i + 1).some((x) => x.checkStarted || x.status === "passed" || x.status === "failed");
+    while (k > 0) {
+      let p = k - 1;
+      while (p >= 0 && this.bypassed.has(this.members[p]!.ticketId)) p--;
+      if (p < 0) break;
+      const prev = this.members[p]!;
+      if (this.members[k]!.base === null || this.members[k]!.base !== prev.commit) break;
+      stack.unshift(prev);
+      k = p;
+    }
+    const begun = stack.some((x) => x.checkStarted || x.status === "passed" || x.status === "failed");
     return begun ? { kind: "push" } : { kind: "hold" };
   }
 
@@ -773,6 +825,7 @@ export class MergeTrain {
     const i = this.index(ticketId);
     if (i < 0) return;
     const [m] = this.members.splice(i, 1);
+    this.bypassed.delete(ticketId);
     if (m?.commit) this.onMain(m.commit);
     if (this.fix === ticketId) this.fix = null;
     this.lastLanding = this.now();
@@ -795,6 +848,7 @@ export class MergeTrain {
     this.waiting.delete(ticketId);
     this.seenSince.add(ticketId);
     this.bumped.delete(ticketId);
+    this.bypassed.delete(ticketId);
     if (this.fix === ticketId) this.fix = null;
     const i = this.index(ticketId);
     if (i >= 0) {
