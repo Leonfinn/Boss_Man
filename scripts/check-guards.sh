@@ -13,11 +13,13 @@
 # BOS-3534 (DR-089) adds live-signal: every pulsing or green "working now" mark in apps/web renders through LiveWorkMark, and every CSS pulse/.working selector is listed with its live record.
 # BOS-3711 adds stage-words: one shared function turns a ticket's state into the owner's words; a second state-to-words
 # table anywhere else fails (packages/shared/test/stage-words-guard.test.ts).
-# Usage: scripts/check-guards.sh <all|wake-classes|owner-controls|screen-inventory|update-waits|served-account|test-lines|owner-figures|claim-wording|settled-facts|test-clock|totals-cards|live-signal|stage-words>
+# BOS-4539 adds commands-gate: the website's publish gate over the real README, install guides and built pages, whose ratchet fails
+# "stale" the day a guide fixes a recorded placeholder (BOS-4209 bounced at the merge check on it). About 3 s.
+# Usage: scripts/check-guards.sh <all|wake-classes|owner-controls|screen-inventory|update-waits|served-account|test-lines|owner-figures|claim-wording|settled-facts|test-clock|totals-cards|live-signal|commands-gate|stage-words>
 # On failure it prints the file to edit and what to add, after the test's own output (whose "add to ..." lines are the exact edits).
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
-guards="wake-classes owner-controls screen-inventory update-waits served-account test-lines owner-figures claim-wording settled-facts test-clock totals-cards live-signal stage-words"
+guards="wake-classes owner-controls screen-inventory update-waits served-account test-lines owner-figures claim-wording settled-facts test-clock totals-cards live-signal commands-gate stage-words"
 guard="${1:-}"
 if [ "$guard" = all ]; then
   # Every guard runs even after one fails, so one pass shows every list to fix; the exit is 1 if any failed.
@@ -46,6 +48,7 @@ case "$guard" in
   totals-cards) pkg=@boss-man/web file=test/totals-cards-guard.test.ts ;;
   live-signal) pkg=@boss-man/web file=test/live-signal-guard.test.ts ;;
   stage-words) pkg=@boss-man/shared file=test/stage-words-guard.test.ts ;;
+  commands-gate) pkg=@boss-man/site file=test/commands-gate.test.ts ;;
   *) echo "usage: scripts/check-guards.sh all|${guards// /|}" >&2; exit 2 ;;
 esac
 rc=0
@@ -123,5 +126,9 @@ case "$guard" in
   stage-words)
     echo "guard: a state-to-words table outside packages/shared/src/stage-words.ts (BOS-3711). Read stateWords()/ticketStage() there" >&2
     echo "       for the owner's word for a ticket's state instead of adding a table (the file and line above show the table to replace)." >&2 ;;
+  commands-gate)
+    echo "guard: a copyable command in README.md, a docs/ install guide or a site guide fails the publish gate (BOS-4138), or a recorded" >&2
+    echo "       pending placeholder is stale. A stale entry: delete its line from RECORDED_PLACEHOLDERS in apps/site/scripts/commands.mjs." >&2
+    echo "       A placeholder or dead address in a command: write the command so it works exactly as pasted (docs/35-install-from-images.md)." >&2 ;;
 esac
 exit "$rc"

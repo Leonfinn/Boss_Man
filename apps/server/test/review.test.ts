@@ -27,13 +27,15 @@ let app: ReturnType<typeof buildApp> | undefined;
 beforeAll(async () => {
   shared = await sharedDatabase();
 });
-let stopQueue: (() => void) | undefined;
+let stopQueues: Array<() => void> = [];
+let cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
-  stopQueue?.();
-  stopQueue = undefined;
-  // A fake-runner reply still held open would let a landing run on into the next test's emptied tables.
-  ctx?.held.splice(0).forEach((release) => release());
-  if (ctx) await new Promise((resolve) => setTimeout(resolve, 50));
+  // Let every scenario in the test finish before emptying its tables: release held fake-runner replies, then wait for
+  // any background landing's marker to reach finished, so no background work is still writing when the database closes.
+  const todos = cleanups.splice(0);
+  for (const cleanup of todos) await cleanup();
+  for (const stop of stopQueues.splice(0)) stop();
+  if (todos.length) await new Promise((resolve) => setTimeout(resolve, 50));
   ctx = undefined;
 });
 afterAll(async () => {
@@ -64,6 +66,8 @@ let fetchFake: typeof globalThis.fetch = (...a) => globalThis.fetch(...a);
 async function setup(opts: { online?: boolean; answers?: Answers; hold?: boolean; queue?: boolean; pr?: boolean } = {}) {
   const held: Array<() => void> = [];
   const answers: Answers = { merge: { status: "merged", commit: "c".repeat(40) }, migrations: { needed: false, reason: "No other branch uses this ticket's migration numbers." }, ...opts.answers };
+  // A test may call setup twice: stop the earlier scenario's queue timer before emptying the tables under it.
+  for (const stop of stopQueues.splice(0)) stop();
   await shared.reset();
   const { db } = shared;
   fetchFake = opts.pr ? fakeGitea() : (...a) => globalThis.fetch(...a);
@@ -79,7 +83,7 @@ async function setup(opts: { online?: boolean; answers?: Answers; hold?: boolean
   const sent: RunnerCommand[] = [];
   // afterEach stops it.
   const queue = opts.queue ? playQueue(built.checks, reg.runnerId, () => answers.verify as CheckAnswer, opts.hold ? held : undefined) : null;
-  stopQueue = queue?.stop;
+  if (queue) stopQueues.push(queue.stop);
   if (opts.online !== false) {
     // A fake runner that answers diff requests.
     built.runners.connect(reg.runnerId, (c) => {
@@ -110,6 +114,20 @@ async function setup(opts: { online?: boolean; answers?: Answers; hold?: boolean
   const ticket = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Add rate limiting", assigneeAgentId: worker.id, state: "review" })).json() as { id: string };
   await db.update(tickets).set({ branch: `bossman/${ticket.id}` }).where(eq(tickets.id, ticket.id));
   await db.delete(wakes);
+  cleanups.push(async () => {
+    // A fake-runner reply still held open would let a landing run on into the next test's emptied tables.
+    held.splice(0).forEach((release) => release());
+    const rows = await db.select({ id: tickets.id }).from(tickets).where(eq(tickets.companyId, company.id)).catch(() => []);
+    for (const row of rows) {
+      await vi.waitFor(
+        async () => {
+          const { landing } = (await req("GET", `/api/tickets/${row.id}/landing`)).json() as { landing?: { state?: string } | null };
+          expect(landing?.state ?? null).not.toBe("running");
+        },
+        { timeout: 10_000 },
+      );
+    }
+  });
   return { ...built, db, req, company, ceo, worker, project, ticket, sent, answers, held };
 }
 
