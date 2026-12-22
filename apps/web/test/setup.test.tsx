@@ -363,11 +363,11 @@ describe("setup wizard: a new company's run time limit (BOS-3666)", () => {
   it("lets the owner clear it, and the clear goes to the server as no limit", async () => {
     const patches: unknown[] = [];
     stubFetchByUrl({
-      "/api/setup-progress": (url, init) => {
+      "/api/setup-progress": (_url: string, init?: RequestInit) => {
         if (init?.method === "PUT") return {};
         return { dismissed: false, step: 0, companyId: "c1" };
       },
-      "/api/companies/c1": (url, init) => {
+      "/api/companies/c1": (_url: string, init?: RequestInit) => {
         if (init?.method === "PATCH") patches.push(JSON.parse(String(init.body)));
         return withLimit;
       },
