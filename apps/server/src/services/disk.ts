@@ -93,11 +93,11 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
             companyId: runner.companyId,
             kind: "question",
             question:
-              `The kept scratch (proofs and check logs) on the runner is ${gb(scratchTotal)}, over the ${gb(SCRATCH_TOTAL_CEILING_BYTES)} it should stay under.` +
-              (names.length ? ` The biggest are the scratch of ${names.join(" and ")}.` : "") +
-              ` A ticket's scratch over ${gb(SCRATCH_TICKET_CEILING_BYTES)} is shown to that ticket's agent on its next run, asking it to delete what it no longer needs.` +
-              ` Scratch of a closed ticket is removed by itself a few hours after its work is released, and any scratch is removed after a week without a write.` +
-              ` To free space sooner, finish or cancel tickets; the working files and scratch of tickets done more than ${limits.retentionDays} days ago are removed automatically.`,
+              `Kept working files (proofs and check logs) on the runner take ${gb(scratchTotal)}, over the ${gb(SCRATCH_TOTAL_CEILING_BYTES)} they should stay under.` +
+              (names.length ? ` The biggest belong to ${names.join(" and ")}.` : "") +
+              ` When one ticket's kept files are over ${gb(SCRATCH_TICKET_CEILING_BYTES)}, that ticket's agent is asked on its next run to delete what it no longer needs.` +
+              ` A closed ticket's kept files are removed by themselves a few hours after its work is released, and any kept files are removed after a week without a change.` +
+              ` To free space sooner, finish or cancel tickets; the files of tickets done more than ${limits.retentionDays} days ago are removed automatically.`,
             options: ["Got it"],
             recommendedOption: "Got it",
             // Once a day at most.

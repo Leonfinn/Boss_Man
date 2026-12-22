@@ -181,7 +181,7 @@ describe("workspace clean-up and disk caps (R54)", () => {
     expect(c.sent).toEqual([]);
     const cards = await c.db.select().from(decisions).where(eq(decisions.kind, "question"));
     expect(cards).toHaveLength(1);
-    expect(cards[0]!.question).toContain("30.0 GB, over the 30.0 GB it should stay under");
+    expect(cards[0]!.question).toContain("take 30.0 GB, over the 30.0 GB they should stay under");
     expect(cards[0]!.question).toContain('"OpenCode soak" (23.0 GB) and "Long proof run" (7.0 GB)');
     expect(cards[0]!.question).not.toContain("Small job");
     // Once a day at most.
