@@ -40,8 +40,9 @@ describe("Boss Man tools preflight (BOS-552)", () => {
   it("stops an mcpRequired run, visibly, when the tools can't be reached: no blind run", async () => {
     const events = await run({ mcpRequired: true, check: async () => ({ ok: false, reason: "connection refused" }) });
     const ended = events.find((e) => e.type === "run.ended") as { error: string | null };
-    expect(ended.error).toContain("couldn't reach the Boss Man tools");
-    expect(ended.error).toContain("connection refused");
+    expect(ended.error).toMatch(/^This run didn't start because the agent couldn't reach Boss Man's tools on the server, so it would have worked blind\. It runs again when the server is reachable\. Details: /);
+    expect(ended.error).toContain("Details: connection refused");
+    expect(ended.error).not.toContain("This run was stopped because it couldn't reach the Boss Man tools");
     expect(events.find((e) => e.type === "run.started")).toBeUndefined();
   });
 
@@ -54,7 +55,7 @@ describe("Boss Man tools preflight (BOS-552)", () => {
   it("without an injected check, a dead server stops the run loudly (real preflight + tools check)", async () => {
     const events = await run({ mcpRequired: true, mcpUrl: "http://127.0.0.1:9/mcp", fast: true });
     const ended = events.find((e) => e.type === "run.ended") as { error: string | null };
-    expect(ended.error).toContain("couldn't reach the Boss Man tools");
+    expect(ended.error).toMatch(/^This run didn't start because the agent couldn't reach Boss Man's tools on the server, so it would have worked blind\. It runs again when the server is reachable\. Details: /);
     expect(events.find((e) => e.type === "run.started")).toBeUndefined();
   }, 15_000);
 
@@ -97,14 +98,14 @@ describe("Boss Man tools preflight (BOS-552)", () => {
     expect(said).toContain("Boss Man tools didn't load, retrying.");
     const logs = events.filter((e) => e.type === "runner.log").map((e) => e as { level: string; message: string }).filter((l) => l.message.startsWith("mcp-preflight:"));
     expect(logs.map((l) => l.level)).toEqual(["warn", "error"]);
-    expect((events.find((e) => e.type === "run.ended") as { error: string | null }).error).toContain("couldn't reach the Boss Man tools");
+    expect((events.find((e) => e.type === "run.ended") as { error: string | null }).error).toMatch(/^This run didn't start because the agent couldn't reach Boss Man's tools on the server, so it would have worked blind\. It runs again when the server is reachable\. Details: /);
     expect(events.find((e) => e.type === "run.started")).toBeUndefined();
   }, 30_000);
 
   it("stops an mcpRequired run loudly when the agent can't use HTTP MCP at all", async () => {
     const events = await run({ mcpRequired: true, caps: { sse: true }, check: async () => ({ ok: true, tools: ["x"] }) });
     const ended = events.find((e) => e.type === "run.ended") as { error: string | null };
-    expect(ended.error).toContain("doesn't support HTTP MCP");
+    expect(ended.error).toMatch(/^This run didn't start because this runner's \S+ can't connect to Boss Man's tools, so the agent would have worked blind\. Update the runner: Settings → Server and runner → Updates → Build and update runners\. Details: \S+ doesn't support HTTP MCP servers$/);
     expect(events.find((e) => e.type === "run.started")).toBeUndefined();
   });
 

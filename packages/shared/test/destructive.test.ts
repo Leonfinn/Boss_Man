@@ -1787,6 +1787,50 @@ describe("inline interpreter probes route to CEO / $BOSSMAN_SCRATCH refusal whil
   });
 });
 
+describe("inline code hidden execution, secret reads and outside writes go to the owner (BOS-4419)", () => {
+  it.each([
+    // Kind A: eval / delete / subprocess through computed names or dynamic property access.
+    `node -e 'globalThis["ev"+"al"]("id")'`,
+    `node -e 'require("fs")["r"+"m"+"Sync"]("/etc/x")'`,
+    `node -e 'new (Object.getPrototypeOf(async()=>{}).constructor)("console.log(1)")()'`,
+    // Kind B: vm and module built-ins.
+    `node -e 'require("vm").runInNewContext("1")'`,
+    `node -e 'require("node:vm").runInThisContext("1")'`,
+    `node -e 'require("module")._load("child_"+"process")'`,
+    `node --input-type=module -e 'import { runInNewContext } from "node:vm"; runInNewContext("1")'`,
+    // Kind C: Python computed name without getattr.
+    `python3 -c 'import os; os.__dict__["sys"+"tem"]("id")'`,
+    // Kind D: environment reads without process.env.
+    `node -e 'const {env}=process; console.log(env.GH)'`,
+    `node -e 'console.log(process["e"+"nv"])'`,
+    `node -e 'console.log(Object.entries(process).find(([k])=>k==="env"))'`,
+    // Kind E: writes, renames, copies and moves to a literal path outside checkout, scratch or /tmp.
+    `node -e 'require("fs").writeFileSync("/etc/x", "y")'`,
+    `node -e 'require("fs").renameSync("/home/node/other", "/tmp/x")'`,
+    `node -e 'require("fs").copyFileSync("/tmp/a", "/etc/b")'`,
+    `python3 -c 'open("/etc/hosts", "w").write("x")'`,
+    `python3 -c 'import pathlib; pathlib.Path("/etc/x").write_text("y")'`,
+  ])("routes %j to the owner", (c) => {
+    expect(destroys(c), c).toBe(true);
+    expect(commandRisks(c).some(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  it.each([
+    "node -e 'console.log(process.version)'",
+    "node -e 'console.log(1)'",
+    `node -e 'const {chromium}=require("playwright");console.log("exec:",chromium.executablePath())'`,
+    `node -e 'const s = "git branch -a"; const t = "ls -d /tmp"'`,
+    `python3 -c 'print(1)'`,
+    `python3 -c 'import pathlib; pathlib.Path("notes.txt").write_text("y")'`,
+    `python3 -c 'open("/tmp/out", "w").write("x")'`,
+  ])("still allows existing probes and safe paths: %j", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+});
+
 describe("inline computed names, Python vars()/__dict__ and non-literal write targets go to the owner (BOS-4525)", () => {
   it.each([
     // Kind A: computed name reached through a local alias or any other object.

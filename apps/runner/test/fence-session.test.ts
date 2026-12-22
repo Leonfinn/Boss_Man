@@ -298,7 +298,7 @@ describe.skipIf(!live)("the shared memory link", () => {
     });
     manager.handle({ type: "run.start", runId: randomUUID(), agentId, agentKind: "claude", model: null, fundingSourceId: null, cwd: path.join(root, "work"), prompt: "probe", mcpToken: "t", fence: true });
     await ended;
-    expect((events.find((e) => e.type === "run.ended") as { error: string }).error).toMatch(/^Couldn't set up the agent's fence: \.cache /);
+    expect((events.find((e) => e.type === "run.ended") as { error: string }).error).toMatch(/^This run didn't start because the agent's private folder couldn't be prepared\. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help\. Details: \.cache /);
     expect(readdirSync(elsewhere)).toEqual([]);
   });
 
