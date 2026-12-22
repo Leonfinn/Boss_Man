@@ -1071,7 +1071,16 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (reparent) {
         // The old parent no longer waits on it; the new one does while it is open.
         if (t.parentTicketId) await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, t.parentTicketId), eq(ticketDependencies.blockerTicketId, t.id)));
-        if (parent && updated!.systemState !== "done") await this.waitOnSubtask(parent, t.id, actor);
+        if (parent && updated!.systemState !== "done") {
+          // BOS-4565: reparenting a check ticket under its own unmerged build must not block the build before merge;
+          // replace any build -> check wait with check -> build (until merged).
+          if (updated!.checksTicketId === parent.id && !parent.mergeCommit) {
+            await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, parent.id), eq(ticketDependencies.blockerTicketId, t.id)));
+            await this.addDependency(t.id, { ticketId: parent.id, until: "merged" }, actor);
+          } else {
+            await this.waitOnSubtask(parent, t.id, actor);
+          }
+        }
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "parent", summary: parent ? `Now a sub-task of "${parent.title}"` : "No longer a sub-task", at: now() });
       }
       // BOS-2682: the reason for joining a released (baselined) feature is kept on the ticket.

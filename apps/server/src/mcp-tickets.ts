@@ -352,13 +352,18 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
         if (await isManager()) await setLiveFixTrusted(db, t!.id, "manager");
         if (!noCodeSet) await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: t!.id, trigger: "fixesLive" });
       }
+      const isUnmergedOwnCheck = Boolean(checked && !checked.merged && parentTask?.id === checked.id);
       // Held through moveTicket (DR-047 point 5, BOS-922): the column and the history line follow, not a blocked insert.
-      if (parentTask) await work.waitOnSubtask(parentTask, t!.id, scope.agentId);
+      // BOS-4565: a check ticket created as a sub-task of its own unmerged build must not block the build before merge;
+      // the check waits on the build's merge below instead.
+      if (parentTask && !isUnmergedOwnCheck) await work.waitOnSubtask(parentTask, t!.id, scope.agentId);
       // BOS-4565: only a merged build waits on its check until done (a sub-task link already does that). For an unmerged
       // build, the check waits on the build's merge instead, so the check never holds the build's merge or blocks adding waitsOn.
-      if (checked && parentTask?.id !== checked.id) {
+      if (checked) {
         if (checked.merged) {
-          await work.addDependency(checked.id, { ticketId: t!.id, until: "done", untilReason: "The checked ticket closes only when its check reports." }, scope.agentId);
+          if (parentTask?.id !== checked.id) {
+            await work.addDependency(checked.id, { ticketId: t!.id, until: "done", untilReason: "The checked ticket closes only when its check reports." }, scope.agentId);
+          }
         } else if (!waitsOn.includes(checked.id)) {
           await work.addDependency(t!.id, { ticketId: checked.id, until: "merged" }, scope.agentId);
         }
@@ -375,7 +380,7 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
       // A code ticket nobody can pick up cleanly gets a nudge, but it is still created (BOS-595).
       const thin = noCodeSet ? "" : thinTicketWarning(body, assignee);
       const checkNote = checked
-        ? ` It is the check for criterion ${checksCriterion!.criterion} of ticket ${checked.id}${checked.merged || parentTask?.id === checked.id ? ", which now waits on it until done" : " and waits for that ticket to merge"}; when it is done, its pass or fail is recorded on that criterion and that ticket's assignee is woken.${to ? "" : " Ask your CEO to assign it."}`
+        ? ` It is the check for criterion ${checksCriterion!.criterion} of ticket ${checked.id}${checked.merged ? ", which now waits on it until done" : " and waits for that ticket to merge"}; when it is done, its pass or fail is recorded on that criterion and that ticket's assignee is woken.${to ? "" : " Ask your CEO to assign it."}`
         : "";
       return text(`Created ticket ${t!.id} in ${p.name}${assignee ? `, assigned to ${assignee}` : ""}.${checkNote}${gateAdded ? ` ${USABILITY_ADDED_NOTE}` : ""}${await wipQueuedNote(db, t!.id)}${criteriaWarning(acceptanceCriteria)}${await stagingWarning(db, scope.companyId, stagingTexts(acceptanceCriteria, body))}${thin}${unlinkedOrderWarning([title, body], new Set(blockers.flatMap((b) => (b.number === null ? [] : [b.number]))))}`);
     },

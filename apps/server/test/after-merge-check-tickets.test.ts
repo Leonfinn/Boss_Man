@@ -1225,21 +1225,60 @@ describe("BOS-4565: a check ticket made before its build merges does not hold th
     expect(untiedClose.text).toContain(`Not reported: "${LIVE.text}"`);
   });
 
-  it("mergeWaits and mergeHolds ignore a legacy or sub-task waits-on link to the ticket's own check, while keeping normal waits", async () => {
+  it("sub-task check on an unmerged in_progress build (create_ticket or update_ticket parent) keeps the build in_progress and links check -> build", async () => {
     const c = await setup();
     const [build] = await c.db
       .insert(tickets)
-      .values({ companyId: c.co.company.id, projectId: c.project.id, title: "Build with sub-task check", systemState: "review", assigneeAgentId: c.dev.id, acceptanceCriteria: [BEFORE, LIVE], stateNote: "1 pass" })
+      .values({ companyId: c.co.company.id, projectId: c.project.id, title: "Active unmerged build", systemState: "in_progress", assigneeAgentId: c.dev.id, acceptanceCriteria: [BEFORE, LIVE] })
+      .returning();
+
+    // Creating a check as a sub-task of its own unmerged in_progress build must NOT call waitOnSubtask or move build to blocked.
+    const sub = await c.create(c.dev.id, { title: "Sub-task check before merge", parent: build!.id, checksCriterion: { ticket: build!.id, criterion: 2 } });
+    expect(sub.isError, sub.text).toBe(false);
+    expect(sub.text).toContain("waits for that ticket to merge");
+    expect(sub.text).not.toContain("now waits on it until done");
+    expect((await c.row(build!.id)).systemState).toBe("in_progress");
+    expect((await c.row(sub.id!)).systemState).toBe("backlog");
+    expect((await c.row(sub.id!)).parentTicketId).toBe(build!.id);
+    expect(await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, build!.id))).toEqual([]);
+    expect((await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, sub.id!))).map((d) => [d.blockerTicketId, d.until])).toEqual([[build!.id, "merged"]]);
+
+    // Reparenting an existing check ticket (even one with a legacy build -> check link) under its own unmerged build keeps build in_progress.
+    const [legacyCheck] = await c.db
+      .insert(tickets)
+      .values({ companyId: c.co.company.id, projectId: c.project.id, title: "Legacy standalone check", systemState: "backlog", assigneeAgentId: c.dev.id, noCode: true, checksTicketId: build!.id, checksCriterion: 2, acceptanceCriteria: [LIVE.text] })
+      .returning();
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: build!.id, blockerTicketId: legacyCheck!.id, until: "done" });
+    const reparented = await c.call(c.co.ceo.id, "update_ticket", { ticketId: legacyCheck!.id, parentTicketId: build!.id, reason: "group under build" });
+    expect(reparented.isError, reparented.text).toBe(false);
+    expect((await c.row(build!.id)).systemState).toBe("in_progress");
+    expect(await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, build!.id))).toEqual([]);
+    expect((await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, legacyCheck!.id))).map((d) => [d.blockerTicketId, d.until])).toEqual([[build!.id, "merged"]]);
+
+    // Contrast: a sub-task check on an already-merged build still makes the merged build wait on it until done.
+    const mergedSub = await c.create(c.dev.id, { title: "Sub-task check after merge", parent: c.parent.id, checksCriterion: { ticket: c.parent.id, criterion: 2 } });
+    expect(mergedSub.isError, mergedSub.text).toBe(false);
+    expect(mergedSub.text).toContain("now waits on it until done");
+    expect((await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, c.parent.id))).map((d) => [d.blockerTicketId, d.until])).toEqual([[mergedSub.id, "done"]]);
+  });
+
+  it("mergeWaits and mergeHolds ignore a legacy waits-on link to the ticket's own check, while keeping normal waits", async () => {
+    const c = await setup();
+    const [build] = await c.db
+      .insert(tickets)
+      .values({ companyId: c.co.company.id, projectId: c.project.id, title: "Build with legacy check link", systemState: "review", assigneeAgentId: c.dev.id, acceptanceCriteria: [BEFORE, LIVE], stateNote: "1 pass" })
       .returning();
     const [other] = await c.db
       .insert(tickets)
       .values({ companyId: c.co.company.id, projectId: c.project.id, title: "Unrelated prerequisite", systemState: "in_progress", assigneeAgentId: c.other.id })
       .returning();
+    const [ownCheck] = await c.db
+      .insert(tickets)
+      .values({ companyId: c.co.company.id, projectId: c.project.id, title: "Legacy own check", systemState: "backlog", assigneeAgentId: c.dev.id, noCode: true, checksTicketId: build!.id, checksCriterion: 2, acceptanceCriteria: [LIVE.text] })
+      .returning();
 
-    // Sub-task check adds build -> check (until: done) via waitOnSubtask; mergeWaits must still ignore it.
-    const sub = await c.create(c.dev.id, { title: "Sub-task check", parent: build!.id, checksCriterion: { ticket: build!.id, criterion: 2 } });
-    expect(sub.isError, sub.text).toBe(false);
-    expect((await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, build!.id))).map((d) => [d.blockerTicketId, d.until])).toEqual([[sub.id, "done"]]);
+    // Legacy build -> check (until: done) link (BOS-4548 shape); mergeWaits must ignore it.
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: build!.id, blockerTicketId: ownCheck!.id, until: "done" });
     expect(await mergeWaits(c.db, build!)).toEqual([]);
     expect(await mergeHolds(c.db, build!.id)).toEqual([]);
 
