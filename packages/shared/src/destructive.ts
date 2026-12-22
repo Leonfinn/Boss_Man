@@ -80,10 +80,17 @@ export function matchesDestructive(text: string): boolean {
     FIND_DESTROY_RE.lastIndex = 0;
     let curLineStart = -1;
     let curScanFrom = 0;
+    // The line start is carried forward (each newline visited once), never searched back for:
+    // a backward lastIndexOf per match rescans the whole line each time (11.7 s at 800k chars).
+    let lineStart = 0;
+    let nextNl = seg.indexOf("\n");
     let m: RegExpExecArray | null;
     while ((m = FIND_DESTROY_RE.exec(seg)) !== null) {
       if (m.index === 0) continue;
-      const lineStart = seg.lastIndexOf("\n", m.index - 1) + 1;
+      while (nextNl >= 0 && nextNl < m.index) {
+        lineStart = nextNl + 1;
+        nextNl = seg.indexOf("\n", lineStart);
+      }
       const from = lineStart === curLineStart ? curScanFrom : lineStart;
       if (FIND_WORD_RE.test(seg.slice(from, m.index))) return true;
       curLineStart = lineStart;

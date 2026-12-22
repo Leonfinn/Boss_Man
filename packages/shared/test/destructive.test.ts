@@ -1874,6 +1874,16 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     expect(["allow", "deny"]).toContain(recommendedVerdict(exec(cmd)));
   });
 
+  it("stays linear on 800,000 chars of repeated ' -delete' with no newline (BOS-4567 review round 2)", () => {
+    // A backward newline search per `-delete` match took 11.7 s here; a linear scan takes milliseconds,
+    // so a quadratic return blows past vitest's timeout.
+    const cmd = "echo " + " -delete".repeat(100_000);
+    expect(matchesDestructive(cmd)).toBe(false);
+    expect(matchesDestructive("find ." + " -delete".repeat(100_000))).toBe(true);
+    expect(matchesDestructive("echo" + " -delete".repeat(50_000) + "\nfind ." + " -delete".repeat(50_000))).toBe(true);
+    expect(matchesDestructive("find .\necho" + " -delete".repeat(100_000))).toBe(false);
+  });
+
   it("scales linearly in CPU time between 50,000 and 100,000 chars for repeated open( and Path(", () => {
     const build = (token: string, len: number) => `python3 -c '${token.repeat(Math.ceil(len / token.length)).slice(0, len)}'`;
     const cpuMicros = (cmd: string, reps = 3): number => {
