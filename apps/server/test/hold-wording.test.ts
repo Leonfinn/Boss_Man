@@ -87,6 +87,26 @@ describe("hold wording detection", () => {
     expect(matchesHold("Notes:\n- The server is read-only until 18 Dec.\n- Other work.", holds[0]!)).toBe(true);
   });
 
+  it("joins wrapped list item continuation lines and reads 'Dec. 18' as one sentence", () => {
+    const wrapped = "- Keep the server read-only\n  until 18 Dec.\n- Other work.";
+    const detected = findHolds(wrapped);
+    expect(detected).toHaveLength(1);
+    expect(detected[0]!.phrase).toContain("read-only until 18 Dec");
+    expect(matchesHold(wrapped, detected[0]!)).toBe(true);
+    expect(matchesHold("- Keep the server read-only\n  until 18 Dec.", findHolds("Setup: read-only until 18 Dec.")[0]!)).toBe(true);
+
+    const abbreviated = findHolds("Setup: the server stays read-only until Dec. 18.");
+    expect(abbreviated).toHaveLength(1);
+    expect(matchesHold("The server stays read-only until Dec. 18.", abbreviated[0]!)).toBe(true);
+    expect(matchesHold("The server stays read-only until Dec. 18.", findHolds("Setup: read-only until 18 Dec.")[0]!)).toBe(true);
+  });
+
+  it("treats separate table rows as separate passages", () => {
+    const holds = findHolds("Setup: read-only until 18 Dec.");
+    expect(matchesHold("| Page | Note |\n| --- | --- |\n| report | read-only |\n| date | 18 Dec |", holds[0]!)).toBe(false);
+    expect(matchesHold("| Page | Note |\n| --- | --- |\n| setup | read-only until 18 Dec |\n| other | done |", holds[0]!)).toBe(true);
+  });
+
   it("does not treat dated history or status wording as a named hold", () => {
     expect(findHolds("An update hold started at 17:42 UTC on 16 Dec.")).toHaveLength(0);
     expect(findHolds("The merge was blocked by a flaky test on 14 December and has since passed.")).toHaveLength(0);

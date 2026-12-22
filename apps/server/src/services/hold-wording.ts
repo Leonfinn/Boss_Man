@@ -153,15 +153,35 @@ const tokenize = (s: string) =>
     .split(/\s+/)
     .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
 
-/** Split prose into passages: paragraphs, list items, headings and sentences. Single wrapped newlines stay joined. */
+const HEADING_PREFIX = /^\s*#{1,6}\s+/;
+const LIST_PREFIX = /^\s*(?:[*•\-–—]\s+|\d+[.)]\s+)/;
+const MONTH_ABBR_END = /\b(?:jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\.$/i;
+
+/** Split a passage into sentences, but keep a month abbreviation with the day that follows it ("Dec. 18"). */
+function splitSentences(text: string): string[] {
+  const out: string[] = [];
+  const re = /[.!?]\s+/g;
+  let start = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    const before = text.slice(start, m.index + 1);
+    const after = text.slice(m.index + m[0].length);
+    if (MONTH_ABBR_END.test(before) && /^\d/.test(after)) continue;
+    out.push(before);
+    start = m.index + m[0].length;
+  }
+  out.push(text.slice(start));
+  return out;
+}
+
+/** Split prose into passages: paragraphs, list items, headings, table rows and sentences. Wrapped lines stay joined. */
 function splitSegments(text: string): string[] {
   const out: string[] = [];
   let buf: string[] = [];
-  const prefix = /^\s*(?:#{1,6}\s+|[*•\-–—]\s+|\d+[.)]\s+)/;
   const addBlock = (block: string) => {
     const one = flat(block);
     if (one.length < 4) return;
-    for (const raw of one.split(/(?<=[.!?])\s+/)) {
+    for (const raw of splitSentences(one)) {
       const seg = flat(raw.replace(/^[\s>*•\-–—]+/, ""));
       if (seg.length >= 4) out.push(seg);
     }
@@ -176,9 +196,19 @@ function splitSegments(text: string): string[] {
       flush();
       continue;
     }
-    if (prefix.test(line)) {
+    if (HEADING_PREFIX.test(line)) {
       flush();
-      addBlock(line.replace(prefix, ""));
+      addBlock(line.replace(HEADING_PREFIX, ""));
+      continue;
+    }
+    if (/^\s*\|/.test(line)) {
+      flush();
+      addBlock(line);
+      continue;
+    }
+    if (LIST_PREFIX.test(line)) {
+      flush();
+      buf.push(line.replace(LIST_PREFIX, ""));
       continue;
     }
     buf.push(line);
@@ -198,12 +228,12 @@ export function parseHoldDate(text: string): HoldDate | null {
     const d = makeDate(Number(m[3]), Number(m[2]), Number(m[1]), m[0]);
     if (d) return d;
   }
-  m = new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTH_ALT})\\b(?:\\s*[,-]?\\s*(\\d{4}))?`, "i").exec(text);
+  m = new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTH_ALT})\\b\\.?(?:\\s*[,-]?\\s*(\\d{4}))?`, "i").exec(text);
   if (m) {
     const d = makeDate(Number(m[1]), MONTHS[m[2]!.toLowerCase()] ?? 0, m[3] ? Number(m[3]) : undefined, m[0]);
     if (d) return d;
   }
-  m = new RegExp(`\\b(${MONTH_ALT})\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?:\\s*,?\\s*(\\d{4}))?`, "i").exec(text);
+  m = new RegExp(`\\b(${MONTH_ALT})\\b\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?:\\s*,?\\s*(\\d{4}))?`, "i").exec(text);
   if (m) {
     const d = makeDate(Number(m[2]), MONTHS[m[1]!.toLowerCase()] ?? 0, m[3] ? Number(m[3]) : undefined, m[0]);
     if (d) return d;
@@ -227,8 +257,8 @@ function datePatterns(d: HoldDate): RegExp[] {
   const month = MONTH_PATTERN[d.month]!;
   return [
     new RegExp(`\\b${y}-0?${d.month}-0?${d.day}\\b`, "i"),
-    new RegExp(`\\b0?${d.day}(?:st|nd|rd|th)?\\s+(?:of\\s+)?${month}\\b${ySuffix}`, "i"),
-    new RegExp(`\\b${month}\\s+0?${d.day}(?:st|nd|rd|th)?\\b${ySuffix}`, "i"),
+    new RegExp(`\\b0?${d.day}(?:st|nd|rd|th)?\\s+(?:of\\s+)?${month}\\b\\.?${ySuffix}`, "i"),
+    new RegExp(`\\b${month}\\b\\.?\\s+0?${d.day}(?:st|nd|rd|th)?\\b${ySuffix}`, "i"),
     new RegExp(`\\b0?${d.day}/0?${d.month}(?:/${y})?\\b`, "i"),
     new RegExp(`\\b0?${d.month}/0?${d.day}(?:/${y})?\\b`, "i"),
   ];
