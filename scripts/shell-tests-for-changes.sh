@@ -31,8 +31,23 @@ git ls-files '*.test.sh' | while IFS= read -r t; do
   # itself still count, so it runs when check-quick.sh, a scripts/ helper it names, or the test changes.
   path_rule=1
   if grep -qE '^# shell-tests-for-changes: fixture-paths-only[[:space:]]*$' "$t"; then path_rule=0; fi
+  # BOS-4539: a test that reads files by a glob (deploy-image-pins.test.sh loops `deploy/*.yml`) names no changed file by path, so
+  # a new deploy/x.yml image with no digest passed the queued check and failed the merge check (BOS-4445). A glob token on a code
+  # line (a path with a / and a *, nothing else special) counts when a changed file matches it. Read per test from its code
+  # lines only, and only for a test whose repo paths count (not the fixture-paths-only marker); a glob that names no repo
+  # folder (backups/..., a temp-dir name) matches no changed file and costs nothing.
+  glob_hit=0
+  if [ "$path_rule" = 1 ]; then
+    while IFS= read -r g; do
+      [ -n "$g" ] || continue
+      while IFS= read -r c; do
+        # shellcheck disable=SC2053  # the glob is meant as a pattern
+        if [[ $c == $g ]]; then glob_hit=1; break 2; fi
+      done <<<"$changed"
+    done < <(grep -oE '[A-Za-z0-9_.][A-Za-z0-9_./-]*/[A-Za-z0-9_./-]*\*[A-Za-z0-9_./*-]*' <<<"$code" | sort -u || true)
+  fi
   if grep -qxF -- "$t" <<<"$changed" || { grep -E "^[^'#]*git( -C \"[^\"]*\")? ls-files" "$t" | grep -qv 'cd '; } \
-    || { [ "$path_rule" = 1 ] && grep -qF -f <(printf '%s\n' "$changed") <<<"$code"; }; then
+    || { [ "$path_rule" = 1 ] && grep -qF -f <(printf '%s\n' "$changed") <<<"$code"; } || [ "$glob_hit" = 1 ]; then
     echo "$t"
     continue
   fi
