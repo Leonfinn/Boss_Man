@@ -11,7 +11,7 @@ ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
 dg() { printf "sha256:%064d" "$1"; }
 
-if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
+if ! command -v docker > "$t/probe.out" 2>&1 || ! docker compose version >> "$t/probe.out" 2>&1; then
   echo "skip render-truenas-compose (no docker compose)"; exit 0
 fi
 
@@ -35,7 +35,7 @@ grep -qP '(?<!\$)\$\{' "$t/app.yml" && bad "a \${...} is left in the file" || ok
 head -n 1 "$t/app.yml" | grep -q '^# Boss Man 0.1.0-beta.9 for TrueNAS SCALE' && ok "starts with a comment naming the version" || bad "header comment"
 
 cfg="$(docker compose -f "$t/app.yml" config --format json 2>&1)"
-jq_ok() { echo "$cfg" | jq -e "$2" > /dev/null 2>&1 && ok "$1" || bad "$1"; }
+jq_ok() { echo "$cfg" | jq -e "$2" > "$t/jq.out" 2>&1 && ok "$1" || bad "$1: $(cat "$t/jq.out")"; }
 jq_ok "project name is ix-boss-man (TrueNAS's name for an app called boss-man)" '.name == "ix-boss-man"'
 jq_ok "the registry defaults to ghcr.io (listed second)" '.services.updater.image == "ghcr.io/me/boss-man-updater@'"$(dg 7)"'"'
 jq_ok "the key step has no profile, so the app starts it" '.services.setup | has("profiles") | not'
@@ -55,7 +55,7 @@ done
 
 # The base file is untouched: still no key step without the profile (a plain image install runs setup by hand, as the guide says).
 scripts/render-image-env.sh "$t/all.json" > "$t/images.env"
-docker compose --env-file "$t/images.env" -f docker-compose.images.yml config --format json 2> "$t/err" | jq -e '.services | has("setup")' > /dev/null 2>&1 \
+docker compose --env-file "$t/images.env" -f docker-compose.images.yml config --format json 2> "$t/err" | jq -e '.services | has("setup")' > "$t/jq.out" 2>&1 \
   && bad "the base file starts the key step without its profile" || ok "the base file keeps the key step behind its profile"
 
 # The release workflow gives the database image by digest too (BOSSMAN_DB_IMAGE), so every image in the file is by digest.
@@ -66,9 +66,9 @@ unpinned="$(docker compose -f "$t/pinned.yml" config --format json 2>&1 | jq -r 
 
 # Another listed registry is used for every image.
 "$S" "$t/all.json" docker.io/me > "$t/hub.yml" 2> "$t/err" && grep -q 'image: docker.io/me/boss-man-updater@' "$t/hub.yml" && ok "a chosen registry is used" || bad "registry choice: $(cat "$t/err")"
-if "$S" "$t/all.json" evil.io/x > /dev/null 2>&1; then bad "refused an unlisted registry"; else ok "refuses an unlisted registry"; fi
+if "$S" "$t/all.json" evil.io/x > "$t/refuse.out" 2>&1; then bad "refused an unlisted registry"; else ok "refuses an unlisted registry"; fi
 if err="$("$S" "$t/norunner.json" 2>&1)"; then bad "refused a release with no runner image"; else echo "$err" | grep -q 'boss-man-runner' && ok "refuses a release with no runner image, by name" || bad "no-runner message: $err"; fi
-if "$S" "$t/missing.json" > /dev/null 2>&1; then bad "refused a missing file"; else ok "refuses a missing file"; fi
-if env -u GITHUB_REPOSITORY "$S" "$t/all.json" > /dev/null 2>&1; then bad "refused a run with no signing repository"; else ok "refuses a run with no signing repository"; fi
+if "$S" "$t/missing.json" > "$t/refuse.out" 2>&1; then bad "refused a missing file"; else ok "refuses a missing file"; fi
+if env -u GITHUB_REPOSITORY "$S" "$t/all.json" > "$t/refuse.out" 2>&1; then bad "refused a run with no signing repository"; else ok "refuses a run with no signing repository"; fi
 
 exit "$fail"
