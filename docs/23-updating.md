@@ -152,7 +152,7 @@ BOSSMAN_MIGRATE_TAG=blue docker compose run --rm --no-deps migrate
 docker compose up -d --no-deps server-blue
 ```
    If the live colour is green, also run `docker compose kill -s SIGUSR2 server-green`; green starts as a standby and nothing is in charge until it gets that signal.
-7. Check: `curl -s http://<host-ip>:<port>/api/ready` shows `"role":"leader"`; sign in and open Tickets; and compare the counts with the rehearsal output:
+7. Check: `BIND=$(grep -s '^BOSSMAN_BIND=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); PORT=$(grep -s '^BOSSMAN_HOST_PORT=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); curl -s "http://${BIND:-127.0.0.1}:${PORT:-3100}/api/ready"` (run in the folder you run compose from; it reads the address and port from `.env`) shows `"role":"leader"`; sign in and open Tickets; and compare the counts with the rehearsal output:
 ```sh
 docker compose exec -T db psql -U bossman -d bossman -tA -c 'SELECT count(*) FROM tickets' -c 'SELECT count(*) FROM drizzle.__drizzle_migrations'
 ```

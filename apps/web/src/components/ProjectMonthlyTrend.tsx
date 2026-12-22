@@ -51,25 +51,32 @@ export function ProjectMonthlyTrend({ months, capMicros }: { months: ProjectMont
           </p>
         </>
       )}
-      {/* BOS-3630: a sideways-scrolling area must be reachable (and scrollable) by keyboard, not mouse only. */}
-      <div role="region" aria-label="Month-by-month spend table" tabIndex={0} style={{ overflowX: "auto" }}>
-        <table>
-          <caption className="muted" style={{ textAlign: "left" }}>Months in your time zone, oldest first</caption>
-          <thead>
-            <tr><th scope="col">Month</th><th scope="col">Pay-as-you-go</th><th scope="col">Plan use</th><th scope="col">Runs</th></tr>
-          </thead>
-          <tbody>
-            {months.map((m) => (
-              <tr key={m.month}>
-                <th scope="row">{label(m.month)}</th>
-                <td className="mono">{usd(m.paygMicros)}</td>
-                <td className="mono">{usd(m.planMicros)}</td>
-                <td>{m.runs}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      {/* BOS-3630: a sideways-scrolling area must be reachable (and scrollable) by keyboard, not mouse only.
+          BOS-4144: the table now folds under "Month by month as a table" (see ProjectMonthTable). */}
     </section>
+  );
+}
+
+/** The same figures as the chart, as a table (BOS-2369, BOS-3630). BOS-4144: the block folds it under "Month by month as a table". */
+export function ProjectMonthTable({ months }: { months: ProjectMonth[] }) {
+  return (
+    <div role="region" aria-label="Month-by-month spend table" tabIndex={0} style={{ overflowX: "auto" }}>
+      <table>
+        <caption className="muted" style={{ textAlign: "left" }}>Months in your time zone, oldest first</caption>
+        <thead>
+          <tr><th scope="col">Month</th><th scope="col">Pay-as-you-go</th><th scope="col">Plan use</th><th scope="col">Runs</th></tr>
+        </thead>
+        <tbody>
+          {months.map((m) => (
+            <tr key={m.month}>
+              <th scope="row">{label(m.month)}</th>
+              <td className="mono">{usd(m.paygMicros)}</td>
+              <td className="mono">{usd(m.planMicros)}</td>
+              <td>{m.runs}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
