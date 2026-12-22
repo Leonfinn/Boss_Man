@@ -9,9 +9,10 @@ export type CheckLineRow = {
   scope: "quick" | "full";
   queued: string;
   durationSec: number;
-  outcome: "passed" | "failed" | "cancelled" | "running";
+  outcome: "passed" | "failed" | "cancelled" | "running" | "queued";
   tree: string;
   reused?: "passed" | "live";
+  urgent?: boolean;
 };
 
 const r = (

@@ -19,7 +19,7 @@ afterEach(async () => {
 
 const DIFF = { baseCommit: "a".repeat(40), head: "b".repeat(40), commits: [{ sha: "b".repeat(40), subject: "Work" }], files: [{ path: "x", added: 1, removed: 0 }], diff: "diff --git a/x b/x", truncated: false };
 // BOS-3339: every plan opens with the planner's plain words, or the plan door sends it back.
-const PLAN = "For the owner: Limit checks now hold up under a burst. You will notice fewer slow moments and nothing else.\n\nOutcome: When this works, the owner sees fewer slow moments.\n\n1. Read the limiter.";
+const PLAN = "For the owner: Limit checks now hold up under a burst. You will notice fewer slow moments and nothing else.\n\nOutcome: When this works, the owner sees fewer slow moments.\n\nDesign A (chosen): sliding window.\nDesign B (rejected): fixed bucket.\n\n1. Read the limiter.";
 // The branch tip the fake runner reports (BOS-1528): tests move it between two reviewers' approvals.
 const branch: { head: string | null; covers: boolean; failDiffs: number } = { head: null, covers: false, failDiffs: 0 };
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
