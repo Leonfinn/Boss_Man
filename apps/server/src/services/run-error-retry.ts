@@ -4,7 +4,7 @@
 // the CEO gets one card naming the error. Usage-limit and sign-in errors keep their own path (limit-requeue
 // and the account card), and so do owner-chat runs. A deploy's run is never resumed (BOS-2362): one CEO card names the target.
 import { and, eq, gt, sql } from "drizzle-orm";
-import { AGY_SIGNIN_NEEDED } from "@boss-man/shared";
+import { AGY_SIGNIN_NEEDED, isAgentProcessOomError } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, deployTargets, deploys, runs } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -81,6 +81,9 @@ export function runErrorRetry(db: Db, deps: Deps) {
         await record(db, { companyId: run.companyId, agentId: run.agentId, ticketId: run.ticketId, kind: AGY_SIGNIN_RESUME_KIND, summary: `A Google run found agy signed out; put it back to wait for the sign-in: ${error}`, detail: { runId, error }, at });
         return "resumed";
       }
+      // BOS-4036: a cgroup memory kill already raises one runner_oom_kill CEO alert naming every live run and its size;
+      // do not blindly auto-restart it or raise a second generic repeated_failure card for the same kill.
+      if (isAgentProcessOomError(run.outcome)) return "skipped";
       const kind = classifyRunError(run.outcome);
       if (kind === "account") return "skipped";
       // BOS-2362: a deploy's run is never restarted by itself (steps may have half-run; only a new approval restarts it,

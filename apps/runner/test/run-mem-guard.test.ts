@@ -1,7 +1,7 @@
 // BOS-4032: one agent run over its memory ceiling is stopped on its own, before it fills the runner or the machine.
 import { spawn } from "node:child_process";
 import { describe, expect, it } from "vitest";
-import { agentCeilingBytes, anonOf, fullMessage, oomKillCount, oomKilledMessage, overMessage, pgrpOf, readProcMem, RunMemGuard, runnerAnonBytes, runnerLimitBytes, type ProcMem } from "../src/run-mem-guard.js";
+import { agentCeilingBytes, anonOf, fullMessage, oomKillCount, overMessage, pgrpOf, readOomKillCount, readProcMem, RunMemGuard, runnerAnonBytes, runnerLimitBytes, type OomKillReport, type ProcMem } from "../src/run-mem-guard.js";
 
 const GIB = 1024 ** 3;
 
@@ -26,8 +26,8 @@ describe("reading /proc", () => {
     };
     const read = (f: string) => files[f] ?? null;
     expect(readProcMem(new Set([10]), read, () => ["10", "11", "20", "self"])).toEqual([
-      { pgrp: 10, anonBytes: GIB },
-      { pgrp: 10, anonBytes: GIB },
+      { pid: 10, pgrp: 10, anonBytes: GIB },
+      { pid: 11, pgrp: 10, anonBytes: GIB },
     ]);
   });
   it("finds a real process group's memory on this machine", async () => {
@@ -94,37 +94,108 @@ describe("RunMemGuard", () => {
       [100, "run-a"],
       [200, "run-b"],
     ]);
-    const guard = new RunMemGuard({ runGroups: () => groups, ceilingBytes, onOver: (runId, used, ceiling) => stopped.push({ runId, used, ceiling }), readProcs: () => current });
+    const guard = new RunMemGuard({
+      runGroups: () => groups,
+      ceilingBytes,
+      onOver: (runId, used, ceiling) => stopped.push({ runId, used, ceiling }),
+      readProcs: () => current,
+      readOomKill: () => null,
+    });
     return { guard, stopped, groups, set: (p: ProcMem[]) => (current = p) };
   }
 
   it("stops the run whose group goes over the ceiling, once, and leaves the others alone", () => {
     // The 8 Dec case: one OpenCode tree grows to 18 GB; another agent holds 1.4 GB.
     const s = setup(4.5 * GIB, [
-      { pgrp: 100, anonBytes: 17 * GIB },
-      { pgrp: 100, anonBytes: 1 * GIB },
-      { pgrp: 200, anonBytes: 1.4 * GIB },
+      { pid: 100, pgrp: 100, anonBytes: 17 * GIB },
+      { pid: 101, pgrp: 100, anonBytes: 1 * GIB },
+      { pid: 200, pgrp: 200, anonBytes: 1.4 * GIB },
     ]);
     expect(s.guard.sample()).toEqual(["run-a"]);
     expect(s.stopped).toEqual([{ runId: "run-a", used: 18 * GIB, ceiling: 4.5 * GIB }]);
     expect(s.guard.sample()).toEqual([]); // not again while its group dies
     expect(s.guard.peaks.get("run-b")).toBe(1.4 * GIB);
+    expect(s.guard.peekPeak("run-a")).toEqual({ agentPeakBytes: 17 * GIB, childrenPeakBytes: 1 * GIB });
+    expect(s.guard.peekPeak("run-b")).toEqual({ agentPeakBytes: 1.4 * GIB, childrenPeakBytes: 0 });
+  });
+
+  it("tracks peak memory separately for the agent process and the programs it started (BOS-4036)", () => {
+    const s = setup(0, [
+      { pid: 100, pgrp: 100, anonBytes: 0.7 * GIB },
+      { pid: 101, pgrp: 100, anonBytes: 2.0 * GIB },
+      { pid: 102, pgrp: 100, anonBytes: 0.5 * GIB },
+    ]);
+    s.guard.sample();
+    // Agent grows while children finish: each peak keeps its own high-water mark.
+    s.set([{ pid: 100, pgrp: 100, anonBytes: 1.5 * GIB }]);
+    s.guard.sample();
+    expect(s.guard.takePeak("run-a")).toEqual({ agentPeakBytes: 1.5 * GIB, childrenPeakBytes: 2.5 * GIB });
+    expect(s.guard.peekPeak("run-a")).toBeNull();
   });
 
   it("stops nothing under the ceiling, or with the ceiling off, but still keeps each run's peak", () => {
-    const under = setup(4.5 * GIB, [{ pgrp: 100, anonBytes: 4 * GIB }]);
+    const under = setup(4.5 * GIB, [{ pid: 100, pgrp: 100, anonBytes: 4 * GIB }]);
     expect(under.guard.sample()).toEqual([]);
-    const off = setup(0, [{ pgrp: 100, anonBytes: 40 * GIB }]);
+    const off = setup(0, [{ pid: 100, pgrp: 100, anonBytes: 40 * GIB }]);
     expect(off.guard.sample()).toEqual([]);
     expect(off.guard.peaks.get("run-a")).toBe(40 * GIB);
   });
 
   it("forgets a run once its group is gone", () => {
-    const s = setup(4.5 * GIB, [{ pgrp: 100, anonBytes: 1 * GIB }]);
+    const s = setup(4.5 * GIB, [{ pid: 100, pgrp: 100, anonBytes: 1 * GIB }]);
     s.guard.sample();
     s.groups.delete(100);
     s.guard.sample();
     expect(s.guard.peaks.has("run-a")).toBe(false);
+    expect(s.guard.peekPeak("run-a")).toBeNull();
+  });
+
+  it("reads oom_kill from cgroup v2 memory.events (and v1 fallback) and reports rises once with live runs (BOS-4036)", () => {
+    expect(readOomKillCount((f) => (f === "/sys/fs/cgroup/memory.events" ? "low 0\noom 3\noom_kill 2\n" : null))).toBe(2);
+    expect(readOomKillCount((f) => (f === "/sys/fs/cgroup/memory/memory.oom_control" ? "oom_kill 5\n" : null))).toBe(5);
+    expect(readOomKillCount(() => null)).toBeNull();
+
+    let oomCount = 4;
+    let procs: ProcMem[] = [
+      { pid: 100, pgrp: 100, anonBytes: 18 * GIB },
+      { pid: 200, pgrp: 200, anonBytes: 0.6 * GIB },
+    ];
+    const groups = new Map([
+      [100, "run-a"],
+      [200, "run-b"],
+    ]);
+    const reports: OomKillReport[] = [];
+    const guard = new RunMemGuard({
+      runGroups: () => groups,
+      ceilingBytes: 0,
+      onOver: () => {},
+      readProcs: () => procs,
+      readOomKill: () => oomCount,
+      onOomKill: (r) => reports.push(r),
+    });
+    // Baseline at 4: no report until it rises.
+    guard.sample();
+    expect(reports).toEqual([]);
+
+    // Run-a is killed by OOM: its /proc entry disappears and oom_kill rises to 5.
+    // The report still carries run-a's last live size and peak.
+    oomCount = 5;
+    procs = [{ pid: 200, pgrp: 200, anonBytes: 0.6 * GIB }];
+    guard.sample();
+    expect(reports).toEqual([
+      {
+        delta: 1,
+        total: 5,
+        runs: [
+          { runId: "run-a", agentBytes: 18 * GIB, childrenBytes: 0, agentPeakBytes: 18 * GIB, childrenPeakBytes: 0 },
+          { runId: "run-b", agentBytes: 0.6 * GIB, childrenBytes: 0, agentPeakBytes: 0.6 * GIB, childrenPeakBytes: 0 },
+        ],
+      },
+    ]);
+    // Checking again at 5 does not emit a duplicate report.
+    guard.checkOomKill();
+    guard.sample();
+    expect(reports).toHaveLength(1);
   });
 
   it("ends the run with a plain reason that names both figures", () => {
@@ -151,8 +222,8 @@ describe("RunMemGuard: the whole runner nearly full (BOS-4089)", () => {
     return { guard, over, full };
   }
   const two = (a: number, b: number): ProcMem[] => [
-    { pgrp: 100, anonBytes: a },
-    { pgrp: 200, anonBytes: b },
+    { pid: 100, pgrp: 100, anonBytes: a },
+    { pid: 200, pgrp: 200, anonBytes: b },
   ];
 
   it("stops the run using the most, with the figures, before the container's OOM killer acts", () => {
@@ -174,7 +245,7 @@ describe("RunMemGuard: the whole runner nearly full (BOS-4089)", () => {
     const s = setup(two(1 * GIB, 0.8 * GIB), 8.8 * GIB);
     expect(s.guard.sample()).toEqual([]);
     // One run alone gets the whole room as its share: 3 GB of it is not over.
-    const one = setup([{ pgrp: 100, anonBytes: 3 * GIB }], 8.5 * GIB, { groups: [[100, "run-a"]] });
+    const one = setup([{ pid: 100, pgrp: 100, anonBytes: 3 * GIB }], 8.5 * GIB, { groups: [[100, "run-a"]] });
     expect(one.guard.sample()).toEqual([]);
   });
 
@@ -194,7 +265,6 @@ describe("RunMemGuard: the whole runner nearly full (BOS-4089)", () => {
   it("ends the run with a plain reason naming the runner's figures and the run's", () => {
     expect(fullMessage(4.6 * GIB, 4 * GIB, 8.4 * GIB, 9 * GIB)).toMatch(/^Stopped: this runner had used 8\.4 GB of its 9\.0 GB of memory, and this agent's programs were using the most \(4\.6 GB, over an even share of 4\.0 GB\)/);
     expect(fullMessage(4.6 * GIB, 4 * GIB, 8.4 * GIB, 9 * GIB)).not.toMatch(/BOS-|\.ts\b|cgroup/);
-    expect(oomKilledMessage).toMatch(/^Stopped: the runner ran out of memory/);
   });
 });
 

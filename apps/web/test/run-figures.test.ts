@@ -16,4 +16,9 @@ describe("runFigures", () => {
     expect(line).toContain("in not reported");
     expect(line).toContain("0 cache read");
   });
+  it("includes peak memory when recorded, with agent and child program split (BOS-4036)", () => {
+    const GIB = 1024 ** 3;
+    expect(runFigures({ ...base, peakAgentMemoryBytes: 0.7 * GIB, peakChildrenMemoryBytes: 0 } as never)).toContain("· peak 0.7 GB");
+    expect(runFigures({ ...base, peakAgentMemoryBytes: 0.7 * GIB, peakChildrenMemoryBytes: 1.5 * GIB } as never)).toContain("· peak 2.2 GB (0.7 GB agent, 1.5 GB child programs)");
+  });
 });

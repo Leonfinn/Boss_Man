@@ -112,6 +112,13 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     usage: z
       .object({ inputTokens: z.number().int().nonnegative(), outputTokens: z.number().int().nonnegative(), cachedReadTokens: z.number().int().nonnegative(), cachedWriteTokens: z.number().int().nonnegative() })
       .optional(),
+    /** Peak anonymous resident memory over the run, in bytes (BOS-4036): the agent program itself and separately the programs it started. Absent from an older runner or hosts without /proc. */
+    memory: z
+      .object({
+        agentPeakBytes: z.number().int().nonnegative(),
+        childrenPeakBytes: z.number().int().nonnegative(),
+      })
+      .optional(),
   }),
   z.object({ type: z.literal("runner.log"), level: z.enum(["info", "warn", "error"]), message: z.string() }),
   /**
@@ -184,6 +191,28 @@ export const RunnerEvent = z.discriminatedUnion("type", [
   }),
   // The runner's start-up self-test of the agent fence (BOS-321).
   z.object({ type: z.literal("runner.sandbox"), report: SandboxReport }),
+  // BOS-4036: the runner container's cgroup oom_kill counter rose (a process in the container was killed for memory).
+  z.object({
+    type: z.literal("runner.oom_kill"),
+    /** How many new memory kills were counted since the previous reading. */
+    delta: z.number().int().positive(),
+    /** The container's total oom_kill counter now (from /sys/fs/cgroup/memory.events). */
+    total: z.number().int().positive(),
+    /** The runner container's own memory limit in bytes, when set. */
+    limitBytes: z.number().int().positive().nullable().optional(),
+    /** Agent runs live on this runner at that moment, with their last live size and peak size in bytes. */
+    runs: z
+      .array(
+        z.object({
+          runId: Uuid,
+          agentBytes: z.number().int().nonnegative(),
+          childrenBytes: z.number().int().nonnegative(),
+          agentPeakBytes: z.number().int().nonnegative(),
+          childrenPeakBytes: z.number().int().nonnegative(),
+        }),
+      )
+      .max(200),
+  }),
 ]);
 export type RunnerEvent = z.infer<typeof RunnerEvent>;
 export type DiskReport = Omit<Extract<RunnerEvent, { type: "runner.disk" }>, "type">;
@@ -837,16 +866,63 @@ export const FENCE_OFF_CONSEQUENCE = "With the fence Off, agents can read the ru
 export const FENCE_UNAVAILABLE_ERROR =
   "This run was asked to run inside the agent fence, but this runner can't fence agents, so it didn't start: unfenced, an agent could read the runner's key and this company's git login. It runs again once the host can fence, or after the owner chooses Off (Settings → Permissions → Agent fence).";
 /**
- * How the runner's run-end error starts when the agent process died (BOS-3741): `The agent process exited (code N). <stderr tail>`.
- * Everything after it is the process's stderr, text the agent's own session may be able to write, so the server never takes
- * a reset time or a funding-account hold length from it. The server tells this form by this prefix, so the runner and the
- * server share one text (and runners already deployed keep working: the words are the same).
+ * How the runner's run-end error starts when the agent process died (BOS-3741, BOS-4036):
+ * `The agent process exited (code N). <stderr tail>`, `The agent process exited (killed by SIGKILL). <stderr tail>`,
+ * or `The agent process was killed for memory (killed by SIGKILL) at 18.2 GB peak. <stderr tail>`.
+ * Everything after the first sentence is the process's stderr, text the agent's own session may be able to write,
+ * so the server never takes a reset time or a funding-account hold length from it. The server tells this form by
+ * these prefixes, so the runner and the server share one text (and runners already deployed keep working).
  */
 export const AGENT_PROCESS_EXITED_PREFIX = "The agent process exited (code ";
-/** The error a runner reports for a dead agent process: the prefix, the exit code, then the stderr tail. */
-export const agentProcessExitedError = (code: number | null, stderrTail: string) => `${AGENT_PROCESS_EXITED_PREFIX}${code}). ${stderrTail}`.trim();
+const AGENT_PROCESS_SIGNAL_PREFIX = "The agent process exited (killed by ";
+export const AGENT_PROCESS_OOM_PREFIX = "The agent process was killed for memory (";
+
+const GIB_BYTES = 1024 ** 3;
+const MIB_BYTES = 1024 ** 2;
+/** Formats a byte count for plain-English memory messages: GB from 0.1 GiB up, MB below that. */
+export function formatMemoryBytes(bytes: number): string {
+  if (bytes >= GIB_BYTES / 10) return `${(bytes / GIB_BYTES).toFixed(1)} GB`;
+  if (bytes <= 0) return "0 MB";
+  return `${Math.max(1, Math.round(bytes / MIB_BYTES))} MB`;
+}
+
+export type AgentProcessExitDetail = {
+  /** POSIX signal that killed the process (e.g. "SIGKILL", "SIGTERM"), when exited by signal. */
+  signal?: string | null;
+  /** Set when the runner's cgroup oom_kill counter rose during the run and the process died with SIGKILL (or exit 137). */
+  oomKill?: { agentPeakBytes: number; childrenPeakBytes: number } | true;
+};
+
+/** The error a runner reports for a dead agent process: exit code or signal, OOM reason and size if killed for memory, then stderr tail. */
+export const agentProcessExitedError = (code: number | null, stderrTail: string, detail?: AgentProcessExitDetail) => {
+  const how = detail?.signal ? `killed by ${detail.signal}` : `code ${code}`;
+  if (detail?.oomKill) {
+    let size = "";
+    if (typeof detail.oomKill === "object") {
+      const agent = detail.oomKill.agentPeakBytes;
+      const children = detail.oomKill.childrenPeakBytes;
+      const total = agent + children;
+      if (total > 0) {
+        size =
+          children >= MIB_BYTES
+            ? ` at ${formatMemoryBytes(total)} peak (${formatMemoryBytes(agent)} agent, ${formatMemoryBytes(children)} child programs)`
+            : ` at ${formatMemoryBytes(total)} peak`;
+      }
+    }
+    return `${AGENT_PROCESS_OOM_PREFIX}${how})${size}. ${stderrTail}`.trim();
+  }
+  return `The agent process exited (${how}). ${stderrTail}`.trim();
+};
+
 /** True for a run-end error (with or without the server's leading "error: ") that is the dead-process form, whose tail is stderr. */
-export const isAgentProcessExitedError = (text: string | null | undefined) => !!text && text.replace(/^error:\s*/i, "").startsWith(AGENT_PROCESS_EXITED_PREFIX);
+export const isAgentProcessExitedError = (text: string | null | undefined) => {
+  if (!text) return false;
+  const body = text.replace(/^error:\s*/i, "");
+  return body.startsWith(AGENT_PROCESS_EXITED_PREFIX) || body.startsWith(AGENT_PROCESS_SIGNAL_PREFIX) || body.startsWith(AGENT_PROCESS_OOM_PREFIX);
+};
+
+/** True when the run-end error is the runner's cgroup OOM-kill message (BOS-4036). */
+export const isAgentProcessOomError = (text: string | null | undefined) => !!text && text.replace(/^error:\s*/i, "").startsWith(AGENT_PROCESS_OOM_PREFIX);
 /** Flip once BOS-323 is merged and its test shows the git gap closed. */
 export const FENCE_ENFORCE_AVAILABLE = false;
 /** Tool output a fenced agent gets when the kernel refuses it (Landlock gives EACCES or EPERM, nothing else). */

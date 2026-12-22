@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { machineMemoryMb, startupMemoryWarning } from "./machine-memory.js";
 import { CpuSampler, appendCpuLogLine, checkGroups } from "./cpu-sampler.js";
-import { agentCeilingFrom, fullMessage, oomKillCount, overMessage, RunMemGuard, runnerAnonBytes, runnerLimitBytes } from "./run-mem-guard.js";
+import { agentCeilingFrom, fullMessage, overMessage, RunMemGuard, runnerAnonBytes, runnerLimitBytes } from "./run-mem-guard.js";
 import { checkClaude } from "./claude-check.js";
 import { adapterBin, claudeBin, lockHash, PACK_SOURCE, readPack } from "./claude-pack.js";
 import { GUARD_REASONS, probeGuardWhenReady } from "./guard-probe.js";
@@ -155,7 +155,6 @@ const sessions = new SessionManager({
   antigravity,
   mcpUrl: env.BOSSMAN_MCP_URL ?? `${httpBase}/mcp`,
   mcpPreflightMs: Number(env.BOSSMAN_MCP_PREFLIGHT_MS ?? 20_000),
-  oomKills: () => oomKillCount(),
   emit: (event) => connection.emit(event),
   // BOS-4404: not journalled; a lost report is replaced by the next one 30 s later.
   setup: (runId, step) => connection.sendDirect({ type: "run.setup", runId, step }),
@@ -172,6 +171,13 @@ const sessions = new SessionManager({
   coordDir,
   checkJobs,
   diskGuard,
+  // BOS-4036: memGuard is constructed once `sessions` exists below and only read when runs start/end.
+  memory: {
+    peekPeak: (runId) => memGuard.peekPeak(runId),
+    takePeak: (runId, root) => memGuard.takePeak(runId, root),
+    oomKillCount: () => memGuard.readOomKillCount(),
+    checkOomKill: () => memGuard.checkOomKill(),
+  },
   // The Claude adapter comes from the ready pack, not the runner's node_modules (DR-050).
   ...(claudePack.ready && claudePack.dir ? { adapterBins: { claude: adapterBin(claudePack.dir) } } : {}),
   fence: { ...runnerFence(sandbox.level, dataDir, workspacesRoot), pnpmStore: storeDir },
@@ -369,8 +375,9 @@ const cpuSampler = new CpuSampler({
 const cpuBeat = setInterval(() => cpuSampler.sample(), 30_000);
 cpuBeat.unref();
 
-// BOS-4032: one agent run may use at most this much memory before it is stopped, so a runaway agent ends inside its own run
-// and never fills the runner (or, with the runner's limit, the machine). The launcher passes BOSSMAN_AGENT_MEMORY.
+// BOS-4032 & BOS-4036: one agent run may use at most this much memory before it is stopped, so a runaway agent ends inside its
+// own run and never fills the runner (or, with the runner's limit, the machine). The launcher passes BOSSMAN_AGENT_MEMORY.
+// The same sampler also tracks per-run peak memory and watches the container's cgroup oom_kill counter.
 const runnerLimit = runnerLimitBytes();
 const { bytes: agentCeiling, invalid: agentCeilingFault } = agentCeilingFrom(process.env.BOSSMAN_AGENT_MEMORY, runnerLimit);
 if (agentCeilingFault) log(agentCeilingFault);
@@ -393,6 +400,16 @@ const memGuard = new RunMemGuard({
     log(`run ${runId} stopped for memory: runner at ${mb(runnerUsed)} of ${mb(limit)} MB, run at ${mb(used)} MB over a share of ${mb(share)} MB`);
     connection.emit({ type: "runner.log", level: "warn", message: `Run ${runId}: ${message}` });
     sessions.stopForMemory(runId, message);
+  },
+  onOomKill: (report) => {
+    log(`runner cgroup oom_kill rose by ${report.delta} (total ${report.total}), ${report.runs.length} live run(s)`);
+    connection.emit({
+      type: "runner.oom_kill",
+      delta: report.delta,
+      total: report.total,
+      ...(runnerLimit !== null ? { limitBytes: runnerLimit } : {}),
+      runs: report.runs,
+    });
   },
 });
 const memBeat = setInterval(() => memGuard.sample(), 2_000);

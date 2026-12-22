@@ -1,6 +1,6 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Fragment, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { isInfiniteModel } from "@boss-man/shared";
+import { formatMemoryBytes, isInfiniteModel } from "@boss-man/shared";
 import { api, usd, type Company, type RunRow, type Transcript, type TranscriptItem } from "../api";
 import { moneyText, runCoverage } from "../components/MoneyFigure";
 import { ticketSiblings, type Siblings } from "../run-siblings";
@@ -158,11 +158,21 @@ const CUT = 2_000;
  * The run's model, token counts and cost as one line (BOS-2367). A count the agent didn't report reads
  * "not reported", never 0; a plan (subscription) run costs allowance, so it says "plan use" not money.
  */
-export function runFigures(run: Pick<Transcript["run"], "model" | "inputTokens" | "outputTokens" | "cachedReadTokens" | "cachedWriteTokens" | "fundingKind" | "costMicros" | "pricedCoverage">): string {
+export function runFigures(run: Pick<Transcript["run"], "model" | "inputTokens" | "outputTokens" | "cachedReadTokens" | "cachedWriteTokens" | "fundingKind" | "costMicros" | "pricedCoverage" | "peakAgentMemoryBytes" | "peakChildrenMemoryBytes">): string {
   const part = (n: number | null | undefined, what: string) => (n == null ? `${what} not reported` : `${tokens(n)} ${what}`);
   // BOS-3381: a run on a model with no price is stored at $0; say so, never a bare $0.00.
   const c = run.pricedCoverage;
   const cost = run.fundingKind === "subscription" ? "plan use" : c && c.unpricedRuns > 0 ? moneyText(run.costMicros ?? 0, c) : usd(run.costMicros ?? 0);
+  const mem =
+    run.peakAgentMemoryBytes != null || run.peakChildrenMemoryBytes != null
+      ? (() => {
+          const agent = run.peakAgentMemoryBytes ?? 0;
+          const children = run.peakChildrenMemoryBytes ?? 0;
+          return children >= 1024 ** 2
+            ? `peak ${formatMemoryBytes(agent + children)} (${formatMemoryBytes(agent)} agent, ${formatMemoryBytes(children)} child programs)`
+            : `peak ${formatMemoryBytes(agent + children)}`;
+        })()
+      : null;
   return [
     run.model ?? "default model",
     part(run.inputTokens, "in"),
@@ -170,6 +180,7 @@ export function runFigures(run: Pick<Transcript["run"], "model" | "inputTokens" 
     part(run.cachedReadTokens, "cache read"),
     part(run.cachedWriteTokens, "cache write"),
     cost,
+    ...(mem ? [mem] : []),
   ].join(" · ");
 }
 
@@ -184,6 +195,9 @@ export function runMarkdown(run: Transcript["run"], ticketRef: string | null, it
     `- Started: ${utc(run.startedAt)}`,
     `- Ended: ${run.endedAt ? utc(run.endedAt) : "still running"}`,
     `- Outcome: ${run.endedAt ? (run.outcome ?? "end_turn") : "still running"}`,
+    ...(run.peakAgentMemoryBytes != null || run.peakChildrenMemoryBytes != null
+      ? [`- Peak memory: ${formatMemoryBytes(run.peakAgentMemoryBytes ?? 0)} agent, ${formatMemoryBytes(run.peakChildrenMemoryBytes ?? 0)} child programs`]
+      : []),
     "",
   ];
   const lines = items.map((item) => {

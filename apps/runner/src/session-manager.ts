@@ -19,7 +19,6 @@ import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
 import { NO_OPENCODE_TOKENS, opencodeDataHomeOf, opencodeRunUsage, opencodeTokenDelta, readOpencodeSessionTokens, type OpencodeTokens } from "./opencode-usage.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
-import { oomKilledMessage as OOM_KILLED_MESSAGE } from "./run-mem-guard.js";
 import { addonList, checkAddons } from "./addons.js";
 import type { AgyMcpServer, Antigravity } from "./antigravity.js";
 import { MessageBlocks } from "./message-blocks.js";
@@ -122,6 +121,13 @@ export type SessionManagerOptions = {
   checkJobs?: import("./check-jobs.js").CheckJobs;
   /** BOS-2182: holds a new run while the workspace volume is almost full. */
   diskGuard?: import("./disk-guard.js").DiskGuard;
+  /** BOS-4036: reads a run's sampled peak memory and the container's cgroup oom_kill counter (backed by RunMemGuard). */
+  memory?: {
+    peekPeak: (runId: string) => import("./run-mem-guard.js").RunMemPeak | null;
+    takePeak: (runId: string, root?: number | RunRoot) => import("./run-mem-guard.js").RunMemPeak | null;
+    oomKillCount: () => number | null;
+    checkOomKill: () => number | null;
+  };
   log?: (msg: string) => void;
 };
 
@@ -1667,6 +1673,8 @@ export class SessionManager {
     // Its own process group: the adapter runs Claude Code as a child, and if the adapter dies
     // Claude Code carries on headless with every permission denied (spike S4). Ending the run
     // kills the whole group.
+    // BOS-4036 & BOS-4089: snapshot the container's OOM-kill counter before launch so a SIGKILL after it rose says killed for memory.
+    const oomStart = this.opts.memory?.oomKillCount() ?? this.opts.oomKills?.() ?? null;
     // BOS-4084: but a shell command leaves that group (OpenCode and Claude Code start each one in a session of its own), so the
     // run also carries a mark every program it starts inherits; the stop and the memory and CPU figures find the run by both.
     const mark = newRunMark();
@@ -1916,6 +1924,8 @@ export class SessionManager {
     };
     const finish = (stopReason: string | null, error: string | null) => {
       if (!this.runs.has(cmd.runId)) return;
+      // BOS-4036: sample one last time before killGroup so short runs still record their peak memory (including marked children, BOS-4084).
+      const memory = this.opts.memory?.takePeak(cmd.runId, child.pid ? { pid: child.pid, mark } : undefined) ?? null;
       this.runs.delete(cmd.runId);
       this.setupDone(cmd.runId);
       this.saveState();
@@ -1925,7 +1935,7 @@ export class SessionManager {
       const reply = message.update();
       if (reply) emit({ type: "run.update", runId: cmd.runId, update: reply });
       const counted = unreadUsage ? addUsage(usage, unreadUsage) : usage;
-      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(counted ? { usage: counted } : {}) });
+      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(counted ? { usage: counted } : {}), ...(memory ? { memory } : {}) });
       connection.close();
       killGroup(child, 5000, mark);
       dropSkills();
@@ -1936,8 +1946,6 @@ export class SessionManager {
     // BOS-4404: a stop before the session opens ends the run as cancelled and kills the agent's group. Until then the
     // session cancel has nothing to cancel, and the stuck start used to stay on the runner after the server gave up on it.
     state.abort = () => finish("cancelled", null);
-    // BOS-4089: the container's OOM kills so far, so a run whose agent dies by SIGKILL after it rose ends with a plain reason.
-    const oomAtStart = this.opts.oomKills?.() ?? null;
     // A tool that can't be started (missing, not executable) emits "error" and, with no listener, throws and takes the
     // whole runner down. End just this run with the reason; finish() ignores a run already ended, so a following "close"
     // does not end it twice.
@@ -1947,21 +1955,26 @@ export class SessionManager {
     });
     // "close", not "exit": by then stderr is fully read, and it holds the reason the agent died.
     child.on("close", (code, signal) => {
-      // BOS-4089: killed by the container's own OOM killer (the memory guard's backstop): say so, not "exited (code null)".
-      if (code === null && signal === "SIGKILL" && oomAtStart !== null && this.runs.has(cmd.runId)) {
-        const now = this.opts.oomKills?.() ?? null;
-        if (now !== null && now > oomAtStart) {
-          finish(null, OOM_KILLED_MESSAGE);
-          return;
-        }
-      }
       // The no-core-dump shell wrapper (BOS-1059) turns a tool that can't be started into exit 127 / 126, not an "error".
       const noStart = (code === 127 && /exec: .*not found/.test(stderr)) || (code === 126 && /exec: .*(Permission denied|not executable)/i.test(stderr));
       if (noStart && this.runs.has(cmd.runId)) {
         finish(null, couldNotStartAgent(cmd.agentKind, code === 127 ? "not found" : "not allowed to run"));
         return;
       }
-      if (this.runs.has(cmd.runId)) finish(null, agentProcessExitedError(code, stderrTail(stderr)));
+      if (!this.runs.has(cmd.runId)) return;
+      // BOS-4036 & BOS-4089: check the container's cgroup oom_kill counter while this run is still listed as live so any
+      // runner.oom_kill event includes it, and keep the exit signal (and memory-kill reason with peak size) on the run's end.
+      const oomNow = this.opts.memory ? this.opts.memory.checkOomKill() : (this.opts.oomKills?.() ?? null);
+      const oomRose = oomStart !== null && oomNow !== null && oomNow > oomStart;
+      const killedByOom = oomRose && (signal === "SIGKILL" || code === 137);
+      const peak = killedByOom ? (this.opts.memory?.peekPeak(cmd.runId) ?? null) : null;
+      finish(
+        null,
+        agentProcessExitedError(code, stderrTail(stderr), {
+          signal,
+          ...(killedByOom ? { oomKill: peak ?? true } : {}),
+        }),
+      );
     });
 
     try {

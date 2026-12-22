@@ -299,6 +299,13 @@ export const ALERT_KINDS = {
   opencode_vacuum_cut: {
     topRung: "ceo",
   },
+  // runner-oom.ts (BOS-4036): the runner container's cgroup oom_kill counter rose (a process in the runner was killed for memory).
+  // Stops at the CEO; folds repeated kills into the open card for the same runner so the CEO is told once.
+  runner_oom_kill: {
+    topRung: "ceo",
+    groupBy: (c) => (c.runnerId ? `runner-oom:${c.runnerId}` : null),
+    title: (_c, n) => `Runner killed processes for memory (${n} incidents)`,
+  },
   // watchdog.ts spareCapacity (BOS-659): the company is under-used while work waits, and picking the
   // next ticket is a judgement call. Stops at the CEO; one card per company folds the stretches together.
   spare_capacity: {
