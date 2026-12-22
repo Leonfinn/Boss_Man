@@ -23,7 +23,7 @@ Not yet confirmed on a real TrueNAS machine. The screen names below come from Tr
 
 In your browser, open the [releases page](@repo/releases). The newest release is at the top. Under its **Assets**, open `docker-compose.truenas.yml`. If your browser shows the text, select all of it and copy it. If it saves the file instead, open the saved file in any text editor, select all of it and copy it. (Not yet confirmed which of the two GitHub does for this file.)
 
-Copy all of it: it is about 370 lines and starts with comment lines that begin `# Boss Man`. Do not change anything in it unless a step below says so. It holds the exact fingerprints (digests) of the images the release signed.
+Copy all of it: it is about 400 lines and starts with comment lines that begin `# Boss Man`. Do not change anything in it unless a step below says so. It holds the exact fingerprints (digests) of the images the release signed.
 
 **Check the file's signature (optional).** Do this on your own computer, before you paste. It needs a free tool called [cosign](https://docs.sigstore.dev/cosign/installation/). Download `docker-compose.truenas.yml` and `docker-compose.truenas.yml.sigstore.json` from the same release into one folder, run this there, and copy the text to paste from that saved file. It should print `Verified OK`:
 
