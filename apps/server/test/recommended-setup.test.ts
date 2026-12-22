@@ -4,7 +4,7 @@ import { and, eq } from "drizzle-orm";
 import { STARTER_LESSONS, STARTER_RULES_ALL } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, companies, fundingSources, projects, tickets, wikiPages } from "../src/db/schema.js";
+import { activity, agents, companies, fundingSources, projects, settings, tickets, wikiPages } from "../src/db/schema.js";
 import { briefSlug } from "../src/services/project-brief.js";
 import { lessonsFrom } from "../src/services/wiki.js";
 
@@ -214,11 +214,17 @@ describe("recommended setup for existing companies (BOS-3265)", () => {
     expect((await c.list(co.id)).some((i) => i.kind === "rule")).toBe(true);
   });
 
-  it("a company made with a purpose from the create form stores it and its preset (BOS-3864)", async () => {
+  it("a company made with a purpose from the create form stores and records it, with the real merge-train switch (BOS-3864)", async () => {
     const c = (ctx = await setup());
+    await c.db.insert(settings).values({ key: "merge_train", value: true });
     const r = (await c.req("POST", "/api/companies", { name: "Born With Purpose", purpose: "documents" })).json() as { company: { id: string; purpose: string; purposeToggles: Record<string, unknown> } };
     expect(r.company.purpose).toBe("documents");
     expect(r.company.purposeToggles?.documentsCloseWithoutRepo).toBe(true);
+    // BOS-3941: the server-wide merge train switch stays what it really is, not the preset's "off".
+    expect(r.company.purposeToggles?.mergeTrain).toBe(true);
+    // BOS-3864: giving a purpose on create leaves the same activity record as picking it later.
+    const records = await c.db.select({ summary: activity.summary }).from(activity).where(and(eq(activity.companyId, r.company.id), eq(activity.kind, "settings")));
+    expect(records.some((x) => x.summary.includes("Owner picked the purpose Documents and wiki"))).toBe(true);
     // Its recommended setup is the purpose-gated list from the start, not the lone prompt.
     expect((await c.list(r.company.id)).some((i) => i.kind === "team")).toBe(true);
   });

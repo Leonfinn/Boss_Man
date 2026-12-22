@@ -1493,21 +1493,25 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 .switcher-button { width: 100%; display: flex; gap: 10px; align-items: center; background: var(--side-raised); border: 1px solid #33404f; color: #fff; border-radius: 10px; padding: 8px 12px; text-align: left; font-size: 14px; cursor: pointer; }
 .switcher-name { flex: 1; min-width: 0; display: flex; flex-direction: column; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .switcher-name small { font-weight: 400; font-size: 12px; color: var(--side-muted); }
-.switcher-menu { position: absolute; z-index: 20; left: 0; right: 0; top: calc(100% + 6px); background: var(--side-raised); border: 1px solid #33404f; border-radius: 10px; padding: 6px; box-shadow: 0 10px 30px rgb(0 0 0 / 0.35); display: flex; flex-direction: column; gap: 4px; }
+.switcher-menu { position: absolute; z-index: 20; left: 0; right: 0; top: calc(100% + 6px); background: var(--side-raised); border: 1px solid #33404f; border-radius: 10px; padding: 6px; box-shadow: 0 10px 30px rgb(0 0 0 / 0.35); display: flex; flex-direction: column; gap: 4px; max-height: calc(100dvh - 132px); overflow-y: auto; }
 .switcher-menu ul { gap: 2px; }
 .switcher-menu li button, .switcher-add { width: 100%; display: flex; gap: 10px; align-items: center; background: none; border: 0; color: var(--side-text); border-radius: 8px; padding: 8px 10px; text-align: left; font-size: 14px; cursor: pointer; }
 .switcher-menu li button:hover, .switcher-add:hover, .switcher-menu li button[aria-current="true"] { background: var(--side-active); color: #fff; }
 /* BOS-3864: the create-company form is a short two-step panel: a labelled, full-width name field, the four purpose
    cards (optional) and one clear Create button. It used to be a tiny cut-off text box in a row. */
-.switcher-new { display: flex; flex-direction: column; gap: 10px; padding: 8px; }
-.switcher-new .field { display: flex; flex-direction: column; gap: 4px; }
+.switcher-new { display: flex; flex-direction: column; gap: 10px; padding: 8px; min-width: 0; }
+.switcher-new .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .switcher-new .field label { font-size: 13px; font-weight: 600; color: var(--side-text); }
 /* The box spans the panel: on the dark sidebar it keeps the sidebar colours and fills the width. */
 .switcher-new input#new-company { width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 6px; border: 1px solid #33404f; background: var(--side); color: #fff; font: inherit; }
-.switcher-new-purpose legend { font-size: 13px; color: var(--side-text); padding: 0; margin-bottom: 6px; }
+/* The fieldset keeps its default min-content width unless told otherwise, which pushed the purpose cards out of the panel. */
+.switcher-new-purpose { min-width: 0; }
+.switcher-new-purpose legend { font-size: 13px; color: var(--side-text); padding: 0; margin-bottom: 6px; max-width: 100%; }
 .switcher-new-purpose legend .muted { font-weight: 400; }
-.switcher-purpose-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-.switcher-purpose { display: flex; gap: 6px; align-items: flex-start; padding: 6px 8px; border: 1px solid #33404f; border-radius: 6px; cursor: pointer; font-size: 13px; }
+/* One column: the switcher panel is about 200px wide, so two columns clip the second column at the sidebar edge. */
+.switcher-purpose-cards { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.switcher-purpose { display: flex; gap: 6px; align-items: flex-start; padding: 6px 8px; border: 1px solid #33404f; border-radius: 6px; cursor: pointer; font-size: 13px; min-width: 0; }
+.switcher-purpose input { flex: none; margin-top: 3px; }
 .switcher-purpose.picked { border-color: var(--link); }
 .switcher-purpose span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .switcher-purpose small { color: var(--side-muted); line-height: 1.25; }
@@ -1516,7 +1520,7 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 .switcher-new-actions button[type="submit"]:disabled { opacity: 0.6; cursor: default; }
 .switcher-new small { color: var(--side-muted); }
 .switcher-new small[role="alert"] { color: #ffb4b4; }
-@media (max-width: 640px) { .switcher-purpose-cards { grid-template-columns: 1fr; } }
+@media (max-width: 640px) { .side .switcher-menu { max-height: calc(100dvh - 72px); } }
 @media (pointer: coarse) { .switcher-new-actions button { min-height: 44px; } .switcher-purpose { min-height: 44px; } }
 @media (max-width: 640px) {
   /* One header row: the mark, the company picker and a menu button (BOS-245). */

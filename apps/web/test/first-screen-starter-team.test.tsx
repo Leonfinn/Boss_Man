@@ -1,45 +1,59 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { starterRolesFor } from "@boss-man/shared";
+import { starterRolesFor, SECOND_READER_DUTY } from "@boss-man/shared";
 import type { Company } from "../src/api";
-import { FirstScreenSetup, needsFirstScreen } from "../src/pages/Setup";
+import { FirstScreenSetup, dismissFirstScreen, firstScreenDismissed, needsFirstScreen, starterTeamAlreadyHired } from "../src/pages/Setup";
+import { stubFetchByUrl } from "./stub-fetch";
 
-// BOS-3864: a new company created with a purpose must still see its starter team to approve before any project
-// question, and a company that skips the purpose sees the purpose prompt first. Both screens offer a way onward to
-// the project screen so the owner is never trapped.
+// BOS-3864: a new company created with a purpose must see what pays for the CEO and then its starter team to approve
+// before any project question, and a company that skips the purpose sees the purpose prompt first. Both screens offer
+// a way onward, and a completed or skipped screen is remembered rather than returning on every visit.
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  localStorage.clear();
 });
 
-const company: Company = { id: "c-first", name: "Code Co", mission: null, paused: false, purpose: "code", agents: [] };
+const ceo = { id: "ceo-1", companyId: "c-first", name: "CEO", role: "ceo" as const, agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: "f1", paused: false, starred: false, duty: null };
+const company: Company = { id: "c-first", name: "Code Co", mission: null, paused: false, purpose: "code", agents: [ceo] };
+const unfunded: Company = { ...company, agents: [{ ...ceo, fundingSourceId: null }] };
 
 function stub(roles: ReturnType<typeof starterRolesFor>, hired = false) {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (url: string, init?: RequestInit) => {
-      if (url.endsWith("/starter-team") && init?.method === "POST") {
-        return new Response(JSON.stringify({ hired: ["Senior Developer"], skipped: [] }), { status: 200 });
-      }
-      if (url.endsWith("/starter-team")) return new Response(JSON.stringify({ purpose: "code", roles, hired }), { status: 200 });
-      return new Response("{}", { status: 200 });
-    }),
-  );
+  return stubFetchByUrl({
+    "/api/companies/c-first/starter-team": (_url: string, init?: RequestInit) => (init?.method === "POST" ? { hired: ["Senior Developer"], skipped: [] } : { purpose: "code", roles, hired }),
+    "/api/funding-sources": [{ id: "f1", name: "Claude Max", kind: "subscription", provider: "anthropic" }],
+    "/api/agents/ceo-1": { ok: true },
+    "/api/companies/c-first": { ok: true },
+  });
 }
 
 describe("new-company first screen (BOS-3864)", () => {
   it("needs the first screen until the owner moves past it, whether or not a purpose was picked", () => {
     const withPurpose = { ...company, purpose: "code" as const };
     expect(needsFirstScreen([withPurpose], false, null)?.id).toBe("c-first");
-    expect(needsFirstScreen([{ ...company, purpose: null }], false, null)?.id).toBe("c-first");
+    expect(needsFirstScreen([{ ...company, purpose: null, agents: [] }], false, null)?.id).toBe("c-first");
     expect(needsFirstScreen([withPurpose], true, null)).toBeNull();
     expect(needsFirstScreen([withPurpose], false, "c-first")).toBeNull();
     expect(needsFirstScreen([withPurpose, { ...withPurpose, id: "c2" }], false, null)).toBeNull();
   });
 
-  it("shows the starter team to approve when the purpose is already set, then offers the way onward", async () => {
+  it("asks what pays for the CEO before the team when the purpose is set, then shows the team once chosen", async () => {
+    stub(starterRolesFor("code"), false);
+    const onChanged = vi.fn();
+    render(<FirstScreenSetup company={unfunded} onChanged={onChanged} onDone={() => {}} />);
+    expect(screen.getByRole("heading", { name: "What pays for the CEO" })).toBeTruthy();
+    expect(screen.queryByText("Senior Developer")).toBeNull();
+    const select = await screen.findByLabelText("The CEO runs on");
+    await waitFor(() => expect((select as HTMLSelectElement).querySelectorAll("option").length).toBe(2));
+    fireEvent.change(select, { target: { value: "f1" } });
+    expect(await screen.findByRole("heading", { name: "Approve your starter team" })).toBeTruthy();
+    expect(await screen.findByText("Senior Developer")).toBeTruthy();
+    expect(onChanged).toHaveBeenCalled();
+  });
+
+  it("shows the starter team to approve when the purpose is set and the CEO is paid for, then offers the way onward", async () => {
     stub(starterRolesFor("code"));
     const onDone = vi.fn();
     render(<FirstScreenSetup company={company} onChanged={() => {}} onDone={onDone} />);
@@ -48,6 +62,7 @@ describe("new-company first screen (BOS-3864)", () => {
     expect(screen.queryByText(/No projects yet/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Do this later" }));
     expect(onDone).toHaveBeenCalledTimes(1);
+    expect(firstScreenDismissed("c-first")).toBe(true);
   });
 
   it("offers Continue once the starter team is hired", async () => {
@@ -60,12 +75,50 @@ describe("new-company first screen (BOS-3864)", () => {
     await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
   });
 
-  it("shows the purpose prompt first when the purpose was skipped, and Skip moves on", async () => {
+  it("shows the purpose prompt first when the purpose was skipped, and Skip moves on and is remembered", async () => {
     stub([]);
     const onDone = vi.fn();
     render(<FirstScreenSetup company={{ ...company, purpose: null }} onChanged={() => {}} onDone={onDone} />);
     expect(screen.getByRole("heading", { name: "Pick what this company is for" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Skip for now" }));
     expect(onDone).toHaveBeenCalledTimes(1);
+    expect(needsFirstScreen([{ ...company, purpose: null, agents: [] }], false, null)).toBeNull();
+  });
+
+  it("does not show the first screen once the starter team is already hired", () => {
+    const roles = starterRolesFor("code");
+    const hiredAgents: Company["agents"] = [
+      ceo,
+      ...roles.map((r, i) => ({
+        id: `a${i}`,
+        companyId: "c-first",
+        name: r.name,
+        role: "worker" as const,
+        agentKind: "claude",
+        model: "claude-opus-4-5",
+        fundingSourceId: "f1",
+        paused: false,
+        starred: false,
+        duty: r.duty ?? null,
+        template: r.template ?? null,
+      })),
+    ];
+    // The wiki maintainer is only hired once unpaused; the paused one from company creation does not count.
+    const withPausedWiki: Company = {
+      ...company,
+      agents: [...hiredAgents.filter((a) => a.template !== null || a.duty === SECOND_READER_DUTY), { ...hiredAgents[1]!, id: "paused-wiki", name: "Wiki Maintainer", template: null, duty: "wiki", paused: true }],
+    };
+    expect(starterTeamAlreadyHired(withPausedWiki)).toBe(false);
+    const hired: Company = { ...company, agents: hiredAgents };
+    expect(starterTeamAlreadyHired(hired)).toBe(true);
+    expect(needsFirstScreen([hired], false, null)).toBeNull();
+  });
+
+  it("coming back after leaving does not reintroduce a skipped first screen", () => {
+    expect(needsFirstScreen([company], false, null)?.id).toBe("c-first");
+    dismissFirstScreen("c-first");
+    expect(needsFirstScreen([company], false, null)).toBeNull();
+    // A different company still gets its own first screen.
+    expect(needsFirstScreen([{ ...company, id: "c-other" }], false, null)?.id).toBe("c-other");
   });
 });

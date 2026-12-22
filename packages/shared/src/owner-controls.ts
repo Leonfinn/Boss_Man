@@ -108,9 +108,10 @@ export const OWNER_CONTROLS = {
     "Select", "Done selecting", "Backlog", "Ready", "Blocked", "Assign", "Priority 1 on", "Priority 1 off", "Clear",
     // The toolbar's CSV of the tickets shown (BOS-2258).
     "Download CSV",
-    // BOS-3864: a new company's first screen (the board) shows the purpose prompt and the starter-team card, with a
-    // way past each, so the same buttons and busy label Setup lists appear here too.
+    // BOS-3864: a new company's first screen (the board) shows the purpose prompt, what pays for the CEO (the same
+    // funding step and starter-team card Setup uses) and the way past each, so the same buttons and fields appear here too.
     "Hire the starter team", "Hiring", "Skip for now", "Continue to create your first project", "Do this later",
+    "Go back to the connect step", "Edit", "Delete", "Add funding source",
   ],
   Ticket: [
     // BOS-3263: a regular job's schedule panel.
@@ -351,6 +352,8 @@ export const OWNER_FIELDS = {
     "Column name", "Title", "What problem does it solve, and for whom", "Description",
     "Done when (one acceptance criterion per line)", "Objective or milestone", "Ask the CEO to plan it", "Part of feature",
     "Assign to", "Risk", "Project", "Assigned to", "Feature", "Cap per month (USD)", "At the limit",
+    // BOS-3864: the first screen's funding step reuses the setup guide's funding panel.
+    "The CEO", "Editing …", "New funding source", "Kind", "Provider", "Monthly grant (USD)", "Cycle starts on",
   ],
   Ticket: [
     "Filter", "Undone only", "To", "Feature", "Milestone", "Make it wait on", "Acceptance criteria, one per line",

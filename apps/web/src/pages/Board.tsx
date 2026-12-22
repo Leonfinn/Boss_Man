@@ -1338,7 +1338,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   // name first (and rather than burying the purpose in Settings).
   const firstScreen = needsFirstScreen(companies, !!current, setupLeft);
   if (projects.data && firstScreen) {
-    return <FirstScreenSetup company={firstScreen} onChanged={onCompaniesChanged} onDone={() => setSetupLeft(firstScreen.id)} />;
+    return <FirstScreenSetup key={firstScreen.id} company={firstScreen} onChanged={onCompaniesChanged} onDone={() => setSetupLeft(firstScreen.id)} />;
   }
   if (projects.data && !current) {
     return (

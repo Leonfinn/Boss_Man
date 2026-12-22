@@ -1,18 +1,22 @@
+// @vitest-environment jsdom
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createRequire } from "node:module";
-import { renderToStaticMarkup } from "react-dom/server";
-import { afterAll, describe, expect, it } from "vitest";
-import { PURPOSES } from "@boss-man/shared";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
 import type { Company } from "../src/api";
 import { Sidebar } from "../src/components/Sidebar";
+import { contentEdgeProblems } from "./content-edge";
 
 // BOS-3864: the create-company form used to be a tiny text box cut off to "Compa" beside a Create button, with nothing
-// saying it was the new company's name. This renders the real styles.css in a headless browser with the create form
-// (the same markup Sidebar's CompanySwitcher draws, in the same switcher panel) and checks the name field is a labelled,
-// full-width box (its form's own width), with the four purposes shown. Before/after screenshots go to BOSSMAN_SCRATCH.
-// Static markup is enough: widths come from CSS, and the switcher is open on load in this fixture. Skipped with no browser.
+// saying it was the new company's name. This renders the real Sidebar component in jsdom to open its create form,
+// then puts that real markup and the real styles.css in a headless browser. It measures that the name field is a
+// labelled full-width box, the four purpose cards are shown, every card/legend/button stays inside the switcher panel
+// (no overflow or overlap) at desktop, short-window and phone sizes, and the panel scrolls so Create is reachable on a
+// short window. Screenshots go to BOSSMAN_SCRATCH. Runs Chromium, or WebKit when PLAYWRIGHT_WEBKIT=1 (the way the
+// other Safari-engine checks run). Skipped with no browser or no Vite/jsdom setup.
 
-const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+const css = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
 
 type Page = {
   setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;
@@ -21,20 +25,30 @@ type Page = {
   close: () => Promise<void>;
 };
 type Browser = {
-  newPage: (opts?: { viewport?: { width: number; height: number } }) => Promise<Page>;
+  newPage: (opts?: { viewport?: { width: number; height: number }; deviceScaleFactor?: number; hasTouch?: boolean; isMobile?: boolean }) => Promise<Page>;
   close: () => Promise<void>;
 };
 
 async function launch(): Promise<Browser | null> {
-  let chromium: { launch: (opts?: { executablePath?: string }) => Promise<Browser> };
+  let pw: {
+    chromium: { launch: (opts?: { executablePath?: string }) => Promise<Browser> };
+    webkit: { launch: () => Promise<Browser> };
+  };
   try {
-    chromium = createRequire(import.meta.url)("playwright").chromium;
+    pw = createRequire(import.meta.url)("playwright");
   } catch {
     return null;
   }
+  if (process.env.PLAYWRIGHT_WEBKIT === "1") {
+    try {
+      return await pw.webkit.launch();
+    } catch {
+      return null;
+    }
+  }
   for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
     try {
-      return await chromium.launch(executablePath ? { executablePath } : {});
+      return await pw.chromium.launch(executablePath ? { executablePath } : {});
     } catch {
       // try the next one
     }
@@ -51,51 +65,118 @@ const scratch = process.env.BOSSMAN_SCRATCH;
 const company: Company = { id: "c1", name: "Fernleaf Studio", mission: null, paused: false, agents: [], projects: [] };
 const noop = () => {};
 
-// The create form as CompanySwitcher draws it, inside the open switcher panel. Static markup cannot hold React state,
-// so the panel is open on load; the width comes from the real .app > nav.side > .switcher-menu CSS chain.
-const purposeCards = PURPOSES.map(
-  (p) => `<label class="switcher-purpose"><input type="radio" name="new-company-purpose"><span><strong>${p.label}</strong><small class="muted">${p.summary}</small></span></label>`,
-).join("");
-const form = `<div id="company-menu" class="switcher-menu"><ul aria-label="Companies"><li><button type="button" aria-current="true"><span class="switcher-name">${company.name}<small>0 agents</small></span></button></li></ul><form class="switcher-new"><div class="field"><label for="new-company">New company name</label><input id="new-company" maxlength="80" placeholder="e.g. Fernleaf Studio" value=""></div><fieldset class="switcher-new-purpose" style="border:0;padding:0;margin:0"><legend>What is it for? <span class="muted">(optional)</span></legend><div class="switcher-purpose-cards">${purposeCards}</div></fieldset><small class="muted">After you create it, you approve its starter team on the company's first screen.</small><div class="switcher-new-actions"><button type="submit">Create company</button><button type="button" class="linkish">Cancel</button></div></form></div>`;
-const sidebar = renderToStaticMarkup(
-  <Sidebar active="chat" companies={[company]} current={company} decisions={[]} unread={0} feedback={0} mergeWaiting={0} mergeStuck={0} collapsed={false} narrow={false} onToggleCollapsed={noop} onPickCompany={noop} onCreateCompany={async () => {}} onLogout={noop} />,
-);
-// Keep the real Sidebar shell (its nav.side, .switcher and the header button), then append the open panel to the
-// switcher so the CSS width chain is the real one.
-const withMenu = sidebar.replace('<div class="switcher">', `<div class="switcher">${form}`);
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><div class="app">${withMenu}<main><div class="chat-page">chat</div></main></div></body></html>`;
+let sidebarHtml = "";
+beforeAll(() => {
+  // The real Sidebar component, with its company switcher open and the create form showing. No hand-copied markup.
+  const r = render(
+    <Sidebar
+      active="chat"
+      companies={[company]}
+      current={company}
+      decisions={[]}
+      unread={0}
+      feedback={0}
+      mergeWaiting={0}
+      mergeStuck={0}
+      collapsed={false}
+      narrow={false}
+      onToggleCollapsed={noop}
+      onPickCompany={noop}
+      onCreateCompany={async () => {}}
+      onLogout={noop}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: /Switch company/ }));
+  fireEvent.click(screen.getByRole("button", { name: "+ New company" }));
+  sidebarHtml = r.container.innerHTML;
+  r.unmount();
+});
+
+const html = () => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="app">${sidebarHtml}<main><div class="chat-page">chat</div></main></div></body></html>`;
 
 const measure = () => {
-  const form = document.querySelector("form.switcher-new") as HTMLElement;
-  const input = document.querySelector("input#new-company") as HTMLInputElement;
-  const label = document.querySelector("label[for='new-company']") as HTMLElement;
-  const radios = document.querySelectorAll("input[type='radio'][name='new-company-purpose']");
+  const menu = document.querySelector(".switcher-menu") as HTMLElement;
+  const menuBox = menu.getBoundingClientRect();
+  const menuStyle = getComputedStyle(menu);
+  const innerLeft = menuBox.left + parseFloat(menuStyle.borderLeftWidth) + parseFloat(menuStyle.paddingLeft);
+  const innerRight = menuBox.right - parseFloat(menuStyle.borderRightWidth) - parseFloat(menuStyle.paddingRight);
+  const form = menu.querySelector("form.switcher-new") as HTMLElement;
+  const input = menu.querySelector("input#new-company") as HTMLInputElement;
+  const label = menu.querySelector("label[for='new-company']") as HTMLElement;
+  const legend = menu.querySelector(".switcher-new-purpose legend") as HTMLElement;
+  const cards = [...menu.querySelectorAll(".switcher-purpose")] as HTMLElement[];
+  const buttons = [...menu.querySelectorAll("button")] as HTMLElement[];
+  const radios = menu.querySelectorAll("input[type='radio'][name='new-company-purpose']");
   const formBox = form.getBoundingClientRect();
-  const style = getComputedStyle(form);
-  const contentWidth = formBox.width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+  const formStyle = getComputedStyle(form);
+  const contentWidth = formBox.width - parseFloat(formStyle.paddingLeft) - parseFloat(formStyle.paddingRight);
+  const outside = (el: HTMLElement) => {
+    const b = el.getBoundingClientRect();
+    return b.width > 0 && (b.left < innerLeft - 0.5 || b.right > innerRight + 0.5);
+  };
+  const boxes = [legend, ...cards].map((el) => el.getBoundingClientRect());
+  const overlaps = boxes.some((a, i) => boxes.some((b, j) => j > i && !(a.right <= b.left + 0.5 || b.right <= a.left + 0.5 || a.bottom <= b.top + 0.5 || b.bottom <= a.top + 0.5)));
+  const action = menu.querySelector(".switcher-new-actions button[type='submit']") as HTMLElement;
+  menu.scrollTop = menu.scrollHeight;
+  const afterScroll = action.getBoundingClientRect();
+  const createReachable = afterScroll.top >= menuBox.top - 1 && afterScroll.bottom <= menuBox.bottom + 1;
   return {
     inputWidth: input.getBoundingClientRect().width,
     contentWidth,
     labelText: (label.textContent ?? "").trim(),
+    legendText: (legend.textContent ?? "").trim(),
     radioCount: radios.length,
+    cardsInside: cards.every((c) => !outside(c)),
+    legendInside: !outside(legend),
+    buttonsInside: buttons.every((b) => !outside(b)),
+    overlaps,
+    menuOverflow: menu.scrollWidth - menu.clientWidth,
+    pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    menuBottom: menuBox.bottom,
+    viewportHeight: window.innerHeight,
+    overflowY: menuStyle.overflowY,
+    createReachable,
   };
 };
 
-describe.skipIf(!browser)("the create-company form has a labelled, full-width name field (BOS-3864)", () => {
-  for (const width of [1667, 1000]) {
-    it(`${width}px window: the name box spans the form, with the four purposes below it`, async () => {
-      const p = await browser!.newPage({ viewport: { width, height: 900 } });
+// The owner's Safari window, the Brave foldable at its 724px viewport, a short laptop window and a 390px phone.
+const devices = [
+  { name: "safari-1550", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 },
+  { name: "brave-1667x724", viewport: { width: 1667, height: 724 }, deviceScaleFactor: 3, hasTouch: true },
+  { name: "laptop-short-1000x600", viewport: { width: 1000, height: 600 }, deviceScaleFactor: 1 },
+  { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
+];
+
+describe.skipIf(!browser)("the create-company form fits and works in its switcher panel (BOS-3864)", () => {
+  for (const d of devices) {
+    it(`${d.name}: real Sidebar create form fits inside the panel with no overlap and Create is reachable`, async () => {
+      const p = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
-        await p.setContent(html, { waitUntil: "load" });
+        await p.setContent(html(), { waitUntil: "load" });
         const m = await p.evaluate(measure);
-        if (scratch && width === 1667) await p.screenshot({ path: `${scratch}/new-company-form-${width}.png` });
+        if (scratch) await p.screenshot({ path: `${scratch}/new-company-form-${d.name}.png` });
         expect(m.labelText).toBe("New company name");
+        expect(m.legendText).toContain("What is it for?");
+        expect(m.legendText).toContain("(optional");
         expect(m.radioCount).toBe(4);
         // A full-width field: it fills the form's content width (not the old cut-off "Compa").
         expect(m.inputWidth).toBeGreaterThan(0);
         expect(m.inputWidth).toBeGreaterThanOrEqual(m.contentWidth - 1);
-        // It is a real field, not a few characters wide (the sidebar is 240px wide; the form is inside its padding).
         expect(m.inputWidth).toBeGreaterThan(120);
+        // Every card, the long question and every button stay inside the panel, with no horizontal overflow or overlap.
+        expect(m.cardsInside).toBe(true);
+        expect(m.legendInside).toBe(true);
+        expect(m.buttonsInside).toBe(true);
+        expect(m.overlaps).toBe(false);
+        expect(m.menuOverflow).toBeLessThanOrEqual(1);
+        expect(m.pageOverflow).toBeLessThanOrEqual(1);
+        // On a short window the panel stays inside the viewport and scrolls to reach Create.
+        expect(m.menuBottom).toBeLessThanOrEqual(m.viewportHeight + 1);
+        expect(m.overflowY).toBe("auto");
+        expect(m.createReachable).toBe(true);
+        // Text stays inside the panel's and each card's padding, not just their borders.
+        expect(await p.evaluate(contentEdgeProblems, { boxSelector: ".switcher-menu" })).toEqual([]);
+        expect(await p.evaluate(contentEdgeProblems, { boxSelector: ".switcher-purpose" })).toEqual([]);
       } finally {
         await p.close();
       }
