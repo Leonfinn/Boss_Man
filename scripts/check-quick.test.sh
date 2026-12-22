@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # Checks check-quick.sh in a scratch repo with stub pnpm/node/shellcheck commands that log what they were asked to run.
+# It builds fixtures that name real repo paths it never reads (apps/server/src/mcp.ts, styles.css, ...): the marker below keeps
+# scripts/shell-tests-for-changes.sh from running this 5-minute test for a change to one of them (BOS-4516). It still runs when
+# this file, check-quick.sh or a scripts/ helper named here changes.
+# shell-tests-for-changes: fixture-paths-only
 set -euo pipefail
 # The merge gate runs this with BOSSMAN_MERGE_CHECK set; the cases below set it themselves where they need it.
 unset BOSSMAN_MERGE_CHECK BOSSMAN_PRE_REVIEW_CHECK CHECK_QUICK_FORCE_RELATED CHECK_QUICK_SQUEEZE_MAX_SECONDS CHECK_QUICK_SQUEEZE_RUNS CHECK_QUICK_SQUEEZE_MIN_SECONDS
@@ -564,6 +568,11 @@ st scripts/quoted.test.sh "echo 'git ls-files' # git ls-files"
 # A changed file named only on a comment line does not pick the test (BOS-3012), by repo path (sh2) or by file name (sh3).
 st scripts/comment-ntfy.test.sh '  # reads deploy/ntfy.yml'
 st scripts/comment-x.test.sh '# runs x.sh'
+# A test marked fixture-paths-only (BOS-4516) names real repo paths in fixtures it never reads: the repo-path rule skips it (sh2),
+# but the file-name rule for its own folder still picks it when a script it names changes (sh3).
+# shellcheck disable=SC2016
+st scripts/fixture-only.test.sh '# shell-tests-for-changes: fixture-paths-only
+: "deploy/ntfy.yml" "$here/x.sh"'
 g add -A; g commit -q -m "shell tests"; g update-ref refs/remotes/origin/main HEAD
 marks() { find "$t/marks" -maxdepth 1 -name 'ran-*' -printf '%f\n' | sed 's/^ran-//' | sort | tr '\n' ' '; }
 g checkout -q -B sh1 origin/main; commit scripts/subject.sh
@@ -584,7 +593,7 @@ rm -f "$t/marks"/*; run 0 "a queued check runs the shell test naming a changed c
 [ "$(marks)" = "reads-ntfy.test.sh whole.test.sh " ] || fail "shell tests for a compose change: ran $(marks)"
 g checkout -q -B sh3 origin/main; commit apps/server/src/s.ts scripts/x.sh
 rm -f "$t/marks"/*; run 0 "x.sh does not pick check-x.test.sh" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
-[ "$(marks)" = "whole.test.sh " ] || fail "shell tests for a server change: ran $(marks)"
+[ "$(marks)" = "fixture-only.test.sh whole.test.sh " ] || fail "shell tests for a server change and x.sh: ran $(marks)"
 # The full check that runs next runs every shell test itself: none here.
 g checkout -q sh1
 rm -f "$t/marks"/*; run 0 "full check next runs no shell tests" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_FULL_CHECK_NEXT=1 TMPDIR="$t/marks"

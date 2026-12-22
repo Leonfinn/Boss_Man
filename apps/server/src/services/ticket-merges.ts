@@ -6,6 +6,7 @@ import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import { deploysNothing, touchesRunnerCode, touchesRunnerUpdate } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { ticketMerges, tickets } from "../db/schema.js";
+import { clearCeoCheckWatch, clearLiveFixTrusted } from "./ceo-check-watch.js";
 
 /** One merge of one ticket. Null runner facts: the merge's files weren't known. */
 export type TicketMerge = { ticketId: string; commit: string; at: Date; touchesRunner: boolean | null; touchesRunnerUpdate: boolean | null; deploysNothing: boolean | null };
@@ -25,6 +26,10 @@ export async function recordTicketMerge(
     .values({ companyId: m.companyId, ticketId: m.ticketId, commit: m.commit.toLowerCase(), mergedAt: m.at, ...mergeFacts(m.files) })
     .onConflictDoNothing({ target: [ticketMerges.ticketId, ticketMerges.commit] })
     .returning({ id: ticketMerges.id });
+  if (rows.length > 0) {
+    await clearCeoCheckWatch(db, m.ticketId).catch(() => undefined);
+    await clearLiveFixTrusted(db, m.ticketId).catch(() => undefined);
+  }
   return rows.length > 0;
 }
 
