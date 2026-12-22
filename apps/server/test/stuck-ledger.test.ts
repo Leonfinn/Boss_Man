@@ -12,6 +12,8 @@ import { openPglite } from "../src/db/client.js";
 import { agents, decisions, detectorTallies, expectations, features, runs, settings, stuckCounts, ticketDependencies, ticketMessages, tickets, wakes, watchdogActions } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
 import { READBACK_MAX_MS, recordFaultPlan, startForFeatures, startReadback } from "../src/services/stuck-ledger.js";
+import { MAX_GROUPED_QUESTION_CHARS } from "../src/services/fault-match.js";
+import { openLineFaults } from "../src/services/line-faults.js";
 import { HOLD_REASON, WRAPUP_HOLD_REASON } from "../src/services/maintenance.js";
 import { submitReply } from "../src/services/host-fact-gate.js";
 import { readFileSync } from "node:fs";
@@ -348,14 +350,140 @@ describe("receipts and climbs (criterion 4)", () => {
     }
   });
 
-  it("BOS-4538: a second undelivered wake arriving in a later pass joins the first alert, and a clean run closes it", async () => {
-    await raiseQueuedFault("k-stag-1", { title: "First job" });
+  it("BOS-4538: an unrelated clean run does not close a grouped alert; each member drops off only when its own condition holds", async () => {
+    const [w2] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Export the invoices", systemState: "blocked", assigneeAgentId: ctx.dev.id }).returning();
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: w2!.id, blockerTicketId: ctx.blocker.id, until: "merged" });
+    await ctx.merge();
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect((await ctx.faultCards()).filter((c) => c.status === "open")).toHaveLength(2);
+
+    // Unrelated clean run (ticketless) before grouping must NOT close either ticket's fault once grouped.
+    ctx.advance(5);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock, endedAt: clock, outcome: "done" });
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+
+    const grouped = await openCeoFaults();
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0]!.question).toContain('"Export the designs"');
+    expect(grouped[0]!.question).toContain('"Export the invoices"');
+
+    // Sweep after another unrelated clean run (on a third ticket): alert must STILL stay open for both stuck tickets.
+    const [otherTicket] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Unrelated task", systemState: "in_progress", assigneeAgentId: ctx.dev.id }).returning();
+    ctx.advance(2);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: otherTicket!.id, startedAt: clock, endedAt: clock, outcome: "done" });
+    await ctx.built.alerts.sweep();
+    const stillOpen = await openCeoFaults();
+    expect(stillOpen).toHaveLength(1);
+    expect(stillOpen[0]!.id).toBe(grouped[0]!.id);
+    expect(stillOpen[0]!.question).toContain('"Export the designs"');
+    expect(stillOpen[0]!.question).toContain('"Export the invoices"');
+
+    // First ticket gets a run: it drops off the grouped alert, while the second ticket stays open.
+    ctx.advance(2);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: ctx.waiting.id, startedAt: clock });
+    await ctx.built.alerts.sweep();
+    const afterFirstCleared = await openCeoFaults();
+    expect(afterFirstCleared).toHaveLength(1);
+    expect(afterFirstCleared[0]!.id).toBe(grouped[0]!.id);
+    expect(afterFirstCleared[0]!.question).not.toContain('"Export the designs"');
+    expect(afterFirstCleared[0]!.question).toContain('"Export the invoices"');
+    expect(await ctx.built.ledger.openFault(ctx.companyId, `blocker-done-not-moved:${ctx.waiting.id}`)).toBeNull();
+    expect(await ctx.built.ledger.openFault(ctx.companyId, `blocker-done-not-moved:${w2!.id}`)).toEqual({ id: grouped[0]!.id });
+
+    // Second ticket gets a run: no members left, so the grouped alert withdraws by itself.
+    ctx.advance(2);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: w2!.id, startedAt: clock });
+    await ctx.built.alerts.sweep();
+    expect(await openCeoFaults()).toHaveLength(0);
+    expect((await ctx.db.select().from(decisions).where(eq(decisions.id, grouped[0]!.id)))[0]!.status).toBe("withdrawn");
+  });
+
+  it("BOS-4538: re-raising grouped fault keys folds into the open grouped alert (1 card, not 3), and readers still find grouped members", async () => {
+    await raiseQueuedFault("k-dup-1", { title: "Alpha job" });
+    await raiseQueuedFault("k-dup-2", { title: "Beta job" });
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    const grouped = await openCeoFaults();
+    expect(grouped).toHaveLength(1);
+    const wakesBefore = (await ctx.db.select().from(wakes)).length;
+
+    // By-key lookups find both grouped members.
+    expect(await ctx.built.ledger.openFault(ctx.companyId, "k-dup-1")).toEqual({ id: grouped[0]!.id });
+    expect(await ctx.built.ledger.openFault(ctx.companyId, "k-dup-2")).toEqual({ id: grouped[0]!.id });
+
+    // Re-raising both keys folds into the existing grouped card: still 1 open card and 0 new wakes.
+    const r1 = await ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "blocker-done-not-moved", key: "k-dup-1", ticketId: null, evidence: "Alpha still stuck.", fixerAgentId: ctx.dev.id, blocksOwner: false, clearWhen: { kind: "expectationMet", expectationId: "00000000-0000-0000-0000-000000000000" } });
+    const r2 = await ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "blocker-done-not-moved", key: "k-dup-2", ticketId: null, evidence: "Beta still stuck.", fixerAgentId: ctx.dev.id, blocksOwner: false, clearWhen: { kind: "expectationMet", expectationId: "00000000-0000-0000-0000-000000000000" } });
+    expect(r1!.id).toBe(grouped[0]!.id);
+    expect(r2!.id).toBe(grouped[0]!.id);
+    expect((await ctx.faultCards()).filter((c) => c.status === "open")).toHaveLength(1);
+    expect((await ctx.db.select().from(wakes)).length).toBe(wakesBefore);
+
+    // Grouping a merge-queue banner kind with another fault keeps it visible to openLineFaults.
+    await ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "shared-check-failure", key: "ci:build > test", ticketId: null, evidence: "CI failed on 2 tickets.", fixerAgentId: ctx.dev.id, blocksOwner: false, clearWhen: { kind: "checkFailureQuiet", companyId: ctx.companyId, key: "ci:build > test" } });
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    expect((await ctx.faultCards()).filter((c) => c.status === "open")).toHaveLength(1);
+    const banner = await openLineFaults(ctx.db, ctx.companyId, clock);
+    expect(banner).toHaveLength(1);
+    expect(banner[0]!.id).toBe(grouped[0]!.id);
+    expect(banner[0]!.kind).toBe("shared-check-failure");
+  });
+
+  it("BOS-4538: an overdue update-wait lead card grouped with another fault does not repeat on later passes, and drops off when the wait ends", async () => {
+    const [infra] = await ctx.db
+      .insert(agents)
+      .values({ companyId: ctx.companyId, name: "Infra", role: "worker", agentKind: "claude", template: "senior-infra" })
+      .returning();
+    const since = clock.toISOString();
+    await ctx.db.insert(settings).values({ key: "maintenance", value: { kind: "wrapup", since, forUpdate: "none" } });
+    ctx.advance(65);
+    await ctx.built.ledger.pass();
+    // update-wait-overdue raised first (lead card) to the infra engineer.
+    expect((await ctx.faultCards()).filter((c) => c.status === "open")).toHaveLength(1);
+
+    // A second fixer fault for the same infra engineer joins the batch when both wakes sit undelivered.
+    const [t2] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Infra follow-up", systemState: "ready", assigneeAgentId: infra!.id }).returning();
+    await ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "blocker-done-not-moved", key: `blocker-done-not-moved:${t2!.id}`, ticketId: t2!.id, evidence: "Infra ticket stuck.", fixerAgentId: infra!.id, blocksOwner: false, clearWhen: { kind: "ticketDone", ticketId: t2!.id } });
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    const grouped = await openCeoFaults();
+    expect(grouped).toHaveLength(1);
+
+    // Later passes must NOT re-raise update-wait-overdue even though the lead card was re-keyed to the group.
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect((await ctx.faultCards()).filter((c) => c.status === "open")).toHaveLength(1);
+
+    // Ending the maintenance wait drops only the update-wait member; the ticket fault stays open.
+    await ctx.db.delete(settings).where(eq(settings.key, "maintenance"));
+    await ctx.built.alerts.sweep();
+    const afterWaitEnded = await openCeoFaults();
+    expect(afterWaitEnded).toHaveLength(1);
+    expect(afterWaitEnded[0]!.question).toContain('"Infra follow-up"');
+    expect(afterWaitEnded[0]!.question).not.toContain("agents to wrap up");
+
+    // Finishing the ticket closes the grouped alert.
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, t2!.id));
+    await ctx.built.alerts.sweep();
+    expect(await openCeoFaults()).toHaveLength(0);
+  });
+
+  it("BOS-4538: a second undelivered wake arriving after a restart joins the first alert, preserving each member's key and closer", async () => {
+    const [t1] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "First job", systemState: "ready", assigneeAgentId: ctx.dev.id }).returning();
+    const [t2] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Second job", systemState: "ready", assigneeAgentId: ctx.dev.id }).returning();
+    await ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "blocker-done-not-moved", key: "k-stag-1", ticketId: t1!.id, evidence: "First stuck.", fixerAgentId: ctx.dev.id, blocksOwner: false, clearWhen: { kind: "ticketDone", ticketId: t1!.id } });
     ctx.advance(10);
     await ctx.built.ledger.pass();
     const afterFirst = await openCeoFaults();
     expect(afterFirst).toHaveLength(1);
 
-    await raiseQueuedFault("k-stag-2", { title: "Second job" });
+    // Restart between the two passes: all group state lives in the database.
+    await ctx.restart();
+
+    await ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "blocker-done-not-moved", key: "k-stag-2", ticketId: t2!.id, evidence: "Second stuck.", fixerAgentId: ctx.dev.id, blocksOwner: false, clearWhen: { kind: "ticketDone", ticketId: t2!.id } });
     ctx.advance(10);
     await ctx.built.ledger.pass();
     const afterSecond = await openCeoFaults();
@@ -364,12 +492,37 @@ describe("receipts and climbs (criterion 4)", () => {
     expect(afterSecond[0]!.question).toContain('"First job"');
     expect(afterSecond[0]!.question).toContain('"Second job"');
     expect(await ceoAlertHops()).toHaveLength(1);
+    expect(await ctx.built.ledger.openFault(ctx.companyId, "k-stag-1")).toEqual({ id: afterFirst[0]!.id });
+    expect(await ctx.built.ledger.openFault(ctx.companyId, "k-stag-2")).toEqual({ id: afterFirst[0]!.id });
 
-    // Once the agent finishes a clean run, alert-clearing withdraws the grouped alert by itself.
-    ctx.advance(2);
-    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock, endedAt: clock, outcome: "done" });
+    // Restart again, finish only the first ticket: it drops off while the second stays open.
+    await ctx.restart();
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, t1!.id));
+    await ctx.built.alerts.sweep();
+    const afterOneDone = await openCeoFaults();
+    expect(afterOneDone).toHaveLength(1);
+    expect(afterOneDone[0]!.question).not.toContain('"First job"');
+    expect(afterOneDone[0]!.question).toContain('"Second job"');
+
+    // Finish the second ticket: the grouped alert closes by itself.
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, t2!.id));
     await ctx.built.alerts.sweep();
     expect(await openCeoFaults()).toHaveLength(0);
+  });
+
+  it("BOS-4538: a burst of 25 long-titled undelivered wakes stays within the grouped question length cap", async () => {
+    for (let i = 0; i < 25; i++) {
+      await raiseQueuedFault(`k-burst-${i}`, {
+        title: `Very long ticket title number ${i} describing an elaborate workflow change across multiple services and dashboards`,
+      });
+    }
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    const ceoCards = await openCeoFaults();
+    expect(ceoCards).toHaveLength(1);
+    expect(ceoCards[0]!.question).toContain("25 undelivered wakes for Developer");
+    expect(ceoCards[0]!.question.length).toBeLessThanOrEqual(MAX_GROUPED_QUESTION_CHARS);
+    expect(await ceoAlertHops()).toHaveLength(1);
   });
 
   it("not acted on by actBy: climbs once to the CEO, parks there, and never reaches the owner", async () => {

@@ -476,10 +476,13 @@ export const FAULT_REASON = "fault";
 export const UPDATE_FAULT_REASON = "update fault";
 /** The fault kinds whose wakes pass an update hold: they report on the update the hold waits for. */
 const UPDATE_FAULT_KINDS: readonly string[] = ["update-wait-overdue"];
-/** The wake reason for a fault card, from its stored context (stuck-ledger.ts FaultContext). */
+/** The wake reason for a fault card, from its stored context (stuck-ledger.ts FaultContext and grouped members). */
 export const faultWakeReason = (context: unknown): typeof FAULT_REASON | typeof UPDATE_FAULT_REASON => {
-  const kind = (context as { fault?: { kind?: unknown } } | null)?.fault?.kind;
-  return typeof kind === "string" && UPDATE_FAULT_KINDS.includes(kind) ? UPDATE_FAULT_REASON : FAULT_REASON;
+  const ctx = context as { fault?: { kind?: unknown }; undeliveredWakes?: { members?: Array<{ kind?: unknown }> } } | null;
+  const kind = ctx?.fault?.kind;
+  if (typeof kind === "string" && UPDATE_FAULT_KINDS.includes(kind)) return UPDATE_FAULT_REASON;
+  if (ctx?.undeliveredWakes?.members?.some((m) => typeof m.kind === "string" && UPDATE_FAULT_KINDS.includes(m.kind))) return UPDATE_FAULT_REASON;
+  return FAULT_REASON;
 };
 /**
  * BOS-3369: the wake a host-warning card sends the CEO, instead of the shared "decision" wake. A short reply-lane run

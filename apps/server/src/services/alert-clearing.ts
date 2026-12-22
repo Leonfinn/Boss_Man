@@ -29,6 +29,7 @@ import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stu
 import { lineClearReason } from "./stuck-line-rules.js";
 import { fundingFigureVerdict } from "./stuck-ledger-funding.js";
 import { folderFlag } from "./folder-ceilings.js";
+import { groupedUndeliveredQuestion, type UndeliveredGroup, type UndeliveredMember } from "./fault-match.js";
 import type { ActiveWait } from "./update-waits.js";
 
 /** One machine-checkable reason a card can go: a fixed shape, never free text. */
@@ -141,7 +142,9 @@ export type ClearWhen =
    * BOS-3383: a model with no list price on a dollar-measured funding source. Closes when Boss Man has a price for the
    * model, or the source is gone or no longer of the kind (`sourceKind`) the card was raised for (cost-check.ts).
    */
-  | { kind: "unpricedModelGone"; fundingSourceId: string; model: string; sourceKind: string };
+  | { kind: "unpricedModelGone"; fundingSourceId: string; model: string; sourceKind: string }
+  /** BOS-4538: a grouped undelivered-wakes alert holds each member's own clearWhen; each member drops off when met, and the card closes when none are left. */
+  | { kind: "undeliveredGroupCleared" };
 
 type Card = { id: string; companyId: string; status: string; createdAt: Date; question: string; context: unknown };
 
@@ -285,6 +288,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "folderUnderCeiling":
         if (typeof c.key === "string") out.push({ kind: "folderUnderCeiling", key: c.key });
+        break;
+      case "undeliveredGroupCleared":
+        out.push({ kind: "undeliveredGroupCleared" });
         break;
       default:
         break;
@@ -557,6 +563,70 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
   }
 
   /**
+   * BOS-4538: a grouped undelivered-wakes alert holds each member's own clearWhen.
+   * Each member drops off when its own condition holds; the card updates its live member list
+   * and stays open until none are left, then returns the combined reasons so check() withdraws it.
+   */
+  async function evaluateUndeliveredGroup(row: Card, addonFacts: () => Promise<AddonFacts | null>): Promise<string | null> {
+    const ctx = row.context as {
+      undeliveredWakes?: UndeliveredGroup;
+      fault?: { kind?: string; key?: string; expectationId?: string; tallied?: boolean };
+      ladder?: { kind?: string; topRung?: string; rung?: string } & Record<string, unknown>;
+      decisionsKind?: string;
+    } | null;
+    const group = ctx?.undeliveredWakes;
+    if (!group || !Array.isArray(group.members) || !group.members.length) {
+      return "all grouped faults are cleared";
+    }
+    const remaining: UndeliveredMember[] = [];
+    const clearedReasons: string[] = [];
+    for (const member of group.members) {
+      const memberConditions = clearWhenOf({ clearWhen: member.clearWhen }).filter((mc) => mc.kind !== "undeliveredGroupCleared");
+      if (!memberConditions.length) {
+        remaining.push(member);
+        continue;
+      }
+      const memberCard: Card = member.createdAt ? { ...row, createdAt: new Date(member.createdAt) } : row;
+      let memberCleared: string | null = null;
+      for (const mc of memberConditions) {
+        const reason = await reasonIfCleared(mc, memberCard, addonFacts);
+        if (reason) {
+          memberCleared = reason;
+          break;
+        }
+      }
+      if (memberCleared) {
+        clearedReasons.push(memberCleared);
+      } else {
+        remaining.push(member);
+      }
+    }
+    if (!remaining.length) {
+      return clearedReasons.length ? [...new Set(clearedReasons)].join(", and ") : "all grouped faults are cleared";
+    }
+    if (remaining.length < group.members.length) {
+      const nextGroup: UndeliveredGroup = { ...group, grouped: true, members: remaining };
+      const anyOwner = remaining.some((m) => m.ownerLevel);
+      const downgradeOwner = !anyOwner && ctx?.decisionsKind === "alert:fault_owner" && ctx?.ladder?.rung !== "owner";
+      const nextFault = ctx?.fault ? { ...ctx.fault, kind: remaining[0]!.kind } : undefined;
+      await db
+        .update(decisions)
+        .set({
+          question: groupedUndeliveredQuestion(nextGroup),
+          context: mergeContext({
+            undeliveredWakes: nextGroup,
+            ...(nextFault ? { fault: nextFault } : {}),
+            ...(downgradeOwner && ctx?.ladder
+              ? { decisionsKind: "alert:fault", ladder: { ...ctx.ladder, kind: "fault", topRung: "ceo" } }
+              : {}),
+          }),
+        })
+        .where(and(eq(decisions.id, row.id), eq(decisions.status, "open")));
+    }
+    return null;
+  }
+
+  /**
    * Closes every open card whose conditions have all cleared, on any tier, with the reasons in
    * `context.withdrawn`. Pass cards to check a handful, or nothing for every open card that carries
    * a condition. Returns how many it closed.
@@ -582,7 +652,7 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       // run stirred, or whose ticket finished). Every true one is named in the reason.
       const reasons: string[] = [];
       for (const c of clearWhen) {
-        const reason = await reasonIfCleared(c, row, addonFacts);
+        const reason = c.kind === "undeliveredGroupCleared" ? await evaluateUndeliveredGroup(row, addonFacts) : await reasonIfCleared(c, row, addonFacts);
         if (reason) reasons.push(reason);
       }
       if (!reasons.length) continue;

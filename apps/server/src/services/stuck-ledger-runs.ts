@@ -19,6 +19,7 @@ import { isUsedUpReason } from "./account-used-up.js";
 import { HELD_AGENT, runLimitHoldKind } from "./fair-share.js";
 import { infoAskOf, reportedInChat } from "./owner-result.js";
 import { openBlockers } from "./ticket-links.js";
+import { faultHasKind, matchingFaultKey } from "./fault-match.js";
 import { CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./wake-reasons.js";
 import type { ActResult, ExpectRule, RuleCtx } from "./stuck-ledger.js";
 import type { StartInput } from "./stuck-ledger-handover.js";
@@ -393,12 +394,12 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       const reason = await liveStatusReason(db, row);
       if (!reason || (!isUpdateHold(reason) && ref.wakeReason === CHAT_WAKE)) return null;
       const [open] = await db
-        .select({ key: sql<string>`${decisions.context}->'fault'->>'key'` })
+        .select({ context: decisions.context })
         .from(decisions)
-        .where(and(eq(decisions.companyId, row.companyId), eq(decisions.status, "open"), sql`${decisions.context}->'fault'->>'kind' = 'update-wait-overdue'`))
+        .where(and(eq(decisions.companyId, row.companyId), eq(decisions.status, "open"), faultHasKind(decisions.context, "update-wait-overdue")))
         .orderBy(desc(decisions.createdAt))
         .limit(1);
-      return open?.key ?? null;
+      return open ? matchingFaultKey(open.context, "update-wait-overdue") : null;
     },
     async words(db, row) {
       const ref = row.subjectRef as Partial<HeldRef>;
