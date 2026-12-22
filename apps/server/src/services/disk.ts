@@ -10,6 +10,8 @@ import { dataHealthService, type DockerDf } from "./data-health.js";
 
 export type DiskLimits = { defaultCapBytes: number; retentionDays: number; warnPercent: number; warnBytes: number };
 export const DEFAULT_DISK_LIMITS: DiskLimits = { defaultCapBytes: 20 * 1024 ** 3, retentionDays: 7, warnPercent: 0.1, warnBytes: 5 * 1024 ** 3 };
+/** BOS-4561: how many of a company's own ticket copy sizes server_status lists (the biggest ones). */
+export const WORKSPACE_DISK_TICKET_LIMIT = 50;
 
 const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -24,16 +26,21 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
     limits,
 
     async onReport(runner: { id: string; companyId: string }, report: DiskReport, at: Date) {
-      // BOS-3455: the folder sizes ride on only some reports; a report without them keeps the last ones.
-      const diskFolders = report.folders ? { totalBytes: report.totalBytes ?? null, folders: report.folders } : undefined;
-      await db.update(runners).set({ diskUsedBytes: report.usedBytes, diskCheckedAt: at, diskFolders }).where(eq(runners.id, runner.id));
-
       // Release worktrees whose ticket is long done, or gone.
       const ids = report.tickets.map((t) => t.ticketId);
       const known = ids.length
         ? await db.select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, lastActivityAt: tickets.lastActivityAt }).from(tickets).where(inArray(tickets.id, ids))
         : [];
       const byId = new Map(known.map((t) => [t.id, t]));
+
+      // BOS-3455: the folder sizes ride on only some reports; a report without them keeps the last ones.
+      const diskFolders = report.folders ? { totalBytes: report.totalBytes ?? null, folders: report.folders } : undefined;
+      // BOS-4561: keep the company's own ticket copy sizes only; a report doesn't get to choose another company's tickets.
+      const ownTickets = report.tickets
+        .filter((t) => byId.get(t.ticketId)?.companyId === runner.companyId)
+        .sort((a, b) => b.bytes - a.bytes);
+      const diskTickets = { total: ownTickets.length, tickets: ownTickets.slice(0, WORKSPACE_DISK_TICKET_LIMIT).map(({ ticketId, bytes }) => ({ ticketId, bytes })) };
+      await db.update(runners).set({ diskUsedBytes: report.usedBytes, diskCheckedAt: at, diskFolders, diskTickets }).where(eq(runners.id, runner.id));
       const cutoff = now().getTime() - limits.retentionDays * 86_400_000;
       const released: string[] = [];
       for (const w of report.tickets) {
