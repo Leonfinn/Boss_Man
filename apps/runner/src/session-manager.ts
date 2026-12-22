@@ -1872,6 +1872,9 @@ export class SessionManager {
               ...(fenced === true && u.status === "failed" && FENCE_DENIED_PATTERN.test(textOf(u.content as ToolCallContent[] | undefined) || (id ? (toolCalls.get(id)?.text ?? "") : "")) ? { fenceDenied: true } : {}),
             },
           });
+          // BOS-4305: a failed tool call may be the first sign that the working copy went missing mid-turn; end the run
+          // now rather than let it go on with every later call refused.
+          if (u.status === "failed") this.workspaceGone(cmd.runId, state);
           return;
         }
         case "agent_thought_chunk": {
