@@ -120,6 +120,27 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 3cff2aa76d31a124fc43a0f6b9e93f3bcc2bdf35 -->
 
+## 21 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Settings → Projects: each project card now has its own **Archive** button when you open it. Before, it was only on the project's **Config** tab. A project with open tasks still can't be archived, and the card says so.
+- Plan cards: a card asking you to approve a plan now says what similar work cost lately, for example "Similar work cost about $4 to $11". The range comes from finished tasks of the same size in the last 30 days. It shows only when at least 3 of them have a recorded cost.
+- Dashboard: **Needs you** shows each card as one short line (the question's first sentence) and lists at most 3. When more are waiting, an "and N more" link takes you to **Decisions**.
+- Task stages: the words "In review", "Being checked", "Approved, merging", "Passed, held" and "Waiting for you" are now explained in plain words where you first meet them: on the Board's Review lanes and on a task's page. The website's glossary has the same meanings.
+- Chat: when the CEO writes a short note, uses a tool and then answers you, the note is no longer stuck onto the start of its reply. A note with something to tell you shows as its own line before the reply, and a few-word working note is left out. This takes effect after you update the runners.
+- Settings → Projects: the **Cost correction** panel opens quickly again. Its "Old cost-row check" line says "not ready yet" until the server has worked the figures out, shortly after it starts.
+- Ready-made images install: the updater now checks every minute that Boss Man is answering. If it stops answering for about 3 minutes, the updater restarts it (at most twice per outage, and 3 times a day). If that does not bring it back, or the database is down, you get one urgent alert on your phone, and one notice when it is back. Settings → Server and runner → **Updates** shows **Server watch**, **Phone alerts** and whether an **Outside heartbeat** is set. The updater can't see a stuck Docker or a dead machine: for that, set `HEARTBEAT_URL` in `images.env` to a monitoring service's ping address. An install made before this release needs the newer `docker-compose.images.yml` from the releases page first.
+- Backups: the backup commands in the guides now write database dumps that only their owner can read. If you installed from source, the host deployer also tightens older dumps and OpenCode data backups that other users on the machine could read, on its next run.
+- Ready-made images install guide: it now says plainly that backups sit on the same disk as your data, so copying them off the machine is up to you for now. Its restore steps have been tried on a real machine.
+- Approving: when the reviewers approved different versions of a task's work, Boss Man no longer raises a sign-off card that could not go through. It sends the task back for a fresh review round and says why on the task.
+- Updates: while an update waits for running checks to finish, the "Waiting for update" banner and the **Updates** box now count and name the same checks the update is waiting for, including checks on a separate check worker. Before, they could show a lower number than the update was really waiting for.
+- Plans: a task's **Approved plan** is now always the plan its planner wrote. Before, a note written while answering the plan card could replace it. Anyone answering a plan card is no longer asked to write a plan of their own. On update, older tasks where this happened get their planner's plan back where the plan card still holds it.
+- Ready-made images install: after the updater updates itself, it checks its own network connection. If the connection did not come back straight away, it reconnects by itself within 5 minutes. A notice says no action is needed, and it clears once the updater has reconnected.
+- Agents that use OpenCode: their runs no longer fail at the start while old sessions are being cleared out. Each agent's old sessions are now cleared only while that agent is not running. This takes effect after you update the runners.
+- Agents at work are no longer stopped as stuck while their latest messages are still waiting to be processed by Boss Man, so fewer working runs are cut off.
+- Settings → Funding: each card is shorter. Details such as **Who used it**, **By company**, **Last 8 weeks**, **Hold settings** and **How these figures are counted** now fold away under their own heading, with a short summary beside it. Click a heading to open it. Your browser remembers which ones you opened. **Hold settings** stays open while it has unsaved changes, and **About this sign-in** stays open until a Google account is signed in. **Caps per project** folds the same way.
+
 ## 20 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).
