@@ -7,7 +7,7 @@ import { openPglite } from "../src/db/client.js";
 import type { Db } from "../src/db/client.js";
 import { checkJobs, checkWorkers, companies, projects, runs, settings, tickets } from "../src/db/schema.js";
 import { runnerBusy, runsByCompany, serverWaitChecks, updateCheckMarks, workerChecks } from "../src/services/runner-busy.js";
-import { activeWaits, blocksClass, checkCountingWaits, describeWait, drainDetail, drainEndsAt, LANDING_END_MS, landingsThatCount, namedChecksText, ruleProblems, runnerHoldWait, serverQuietCounts, WAIT_RULES, type WaitKind, type WaitRule } from "../src/services/update-waits.js";
+import { activeWaits, AUTO_WRAPUP_QUEUED_GRACE_MIN, blocksClass, checkCountingWaits, describeWait, drainDetail, drainEndsAt, LANDING_END_MS, landingsThatCount, namedChecksText, ruleProblems, runnerHoldWait, serverQuietCounts, STANDALONE_WRAPUP_MS, WAIT_RULES, type WaitKind, type WaitRule } from "../src/services/update-waits.js";
 import { duringUpdate, PASSES_UPDATE_HOLD, WAKE_CLASS } from "../src/services/wake-classes.js";
 
 // BOS-2479 (replacing BOS-2058's exception list): a landing counts only while its push call is going, for at most
@@ -214,8 +214,88 @@ describe("activeWaits: one list for every screen", () => {
   it("a standalone wrap-up says so and that it lifts by itself", async () => {
     await db.insert(settings).values({ key: "maintenance", value: { kind: "wrapup", since: "2026-11-20T10:00:00.000Z", wrapSince: "2026-11-20T10:00:00.000Z", forUpdate: "none" } });
     const [w] = await activeWaits(db);
-    expect(w).toMatchObject({ kind: "wrapup", endsAt: "2026-11-20T11:00:00.000Z" });
+    expect(w).toMatchObject({ kind: "wrapup", forUpdate: "none", endsAt: "2026-11-20T11:00:00.000Z" });
     expect(w!.waitingOn).toContain("no update is waiting, so it lifts by itself");
+  });
+
+  // (BOS-4476: an old hold saved before forUpdate existed is standalone too.)
+  it("a wrap-up with no forUpdate recorded is standalone and lifts after STANDALONE_WRAPUP_MS", async () => {
+    const wrapSince = "2026-11-20T10:00:00.000Z";
+    await db.insert(settings).values({ key: "maintenance", value: { kind: "wrapup", since: wrapSince, wrapSince } });
+    const [w] = await activeWaits(db);
+    expect(w).toMatchObject({ kind: "wrapup", forUpdate: "none", endsAt: new Date(Date.parse(wrapSince) + STANDALONE_WRAPUP_MS).toISOString() });
+  });
+
+  // BOS-4476: before, activeWaits stamped every wrap-up with 60 minutes from wrapSince, even one tied to a server update
+  // whose own end is different; the stuck-work ledger then raised a false update-wait-overdue fault.
+  it("a wrap-up tied to a server update ends with the server wait and names the server update", async () => {
+    await db.insert(settings).values({ key: "deploy_wait", value: { phase: "waiting", approvedAt: "2026-11-20T10:00:00.000Z" } });
+    await db.insert(settings).values({
+      key: "maintenance",
+      value: {
+        kind: "wrapup",
+        since: "2026-11-20T10:05:00.000Z",
+        wrapSince: "2026-11-20T10:05:00.000Z",
+        forUpdate: "server",
+        tie: { server: { decisionId: null, approvedAt: "2026-11-20T10:00:00.000Z", stage: "approved", trialEndsAt: null, joinedAt: "2026-11-20T10:05:00.000Z", joinedLive: false } },
+      },
+    });
+    const waits = await activeWaits(db);
+    expect(waits.map((w) => w.kind)).toEqual(["server-quiet", "wrapup"]);
+    const wrap = waits.find((w) => w.kind === "wrapup")!;
+    expect(wrap).toMatchObject({ forUpdate: "server", endsAt: waits[0]!.endsAt });
+    expect(wrap.endsAt).toBe("2026-11-20T11:00:00.000Z");
+    expect(wrap.endsAt).not.toBe(new Date(Date.parse("2026-11-20T10:05:00.000Z") + STANDALONE_WRAPUP_MS).toISOString());
+    expect(wrap.waitingOn).toContain("for the server update");
+  });
+
+  // BOS-4476: the live shape after BOS-3963's go-live hand-over: the owner's wrap-up (wrapSince 56 min before live, trial
+  // running 15 min) is Boss Man's own for the queued runner update, so it ends at the trial's end plus the queued grace,
+  // not 60 minutes after the owner's press.
+  it("BOS-3963 go-live hand-over: a runner-tied wrap-up ends at the trial's end plus the queued grace, not 60 min after wrapSince", async () => {
+    const trialEnd = "2026-11-20T12:01:00.000Z";
+    await db.insert(settings).values({ key: "deploy_wait", value: { phase: "window", approvedAt: "2026-11-20T10:50:00.000Z", windowUntil: trialEnd } });
+    await db.insert(settings).values({
+      key: "maintenance",
+      value: {
+        kind: "wrapup",
+        since: "2026-11-20T10:51:00.000Z",
+        wrapSince: "2026-11-20T10:51:00.000Z",
+        forUpdate: "runner",
+        handedOverAt: "2026-11-20T11:47:00.000Z",
+        auto: { queuedAt: "2026-11-20T10:51:00.000Z", startsAt: trialEnd, tellAt: "2026-11-20T11:51:00.000Z" },
+        tie: {
+          server: { decisionId: null, approvedAt: "2026-11-20T10:50:00.000Z", stage: "live-trial", trialEndsAt: trialEnd, joinedAt: "2026-11-20T10:51:00.000Z", joinedLive: false, liveAt: "2026-11-20T11:47:00.000Z" },
+          runner: { queuedAt: "2026-11-20T10:51:00.000Z", stage: "queued", startsAt: trialEnd, why: null, joinedAt: "2026-11-20T10:51:00.000Z" },
+        },
+      },
+    });
+    const wrap = (await activeWaits(db)).find((w) => w.kind === "wrapup")!;
+    expect(wrap.forUpdate).toBe("runner");
+    expect(wrap.endsAt).toBe(new Date(Date.parse(trialEnd) + AUTO_WRAPUP_QUEUED_GRACE_MIN * 60_000).toISOString());
+    expect(Date.parse(wrap.endsAt)).toBeGreaterThan(Date.parse("2026-11-20T11:55:00.000Z")); // the false-alarm time
+    expect(wrap.waitingOn).toContain("for the runner update");
+  });
+
+  it("a runner-tied wrap-up while the runner builds ends at the build's own limit; while queued without Boss Man's wrap-up, at the runner-queued end", async () => {
+    const since = "2026-11-20T10:00:00.000Z";
+    const hold = (extra: Record<string, unknown>) =>
+      db.insert(settings).values({ key: "maintenance", value: { kind: "wrapup", since, wrapSince: since, forUpdate: "runner", tie: { runner: { queuedAt: since, stage: "queued", startsAt: null, why: null, joinedAt: since } }, ...extra } }).onConflictDoUpdate({ target: settings.key, set: { value: { kind: "wrapup", since, wrapSince: since, forUpdate: "runner", tie: { runner: { queuedAt: since, stage: "queued", startsAt: null, why: null, joinedAt: since } }, ...extra } } });
+    await hold({ tie: { runner: { queuedAt: since, stage: "building", startsAt: null, why: null, joinedAt: since, buildingSince: "2026-11-20T10:30:00.000Z" } } });
+    expect((await activeWaits(db)).find((w) => w.kind === "wrapup")!.endsAt).toBe("2026-11-20T11:15:00.000Z");
+    await hold({});
+    expect((await activeWaits(db)).find((w) => w.kind === "wrapup")!.endsAt).toBe("2026-11-20T13:00:00.000Z");
+  });
+
+  // BOS-4476: once the runner drain takes the hold over, the carried wrap-up ends with the drain, not 60 minutes after
+  // the owner pressed (the second live false alarm at 19:18 UTC: wrapSince 18:12, drain taken over at 19:17).
+  it("drain takeover: the carried wrap-up ends with the drain's own end", async () => {
+    await db.insert(settings).values({ key: "maintenance", value: { kind: "update", since: "2026-11-20T19:17:00.000Z", deadline: "2026-11-20T19:47:00.000Z", wrapSince: "2026-11-20T18:12:00.000Z", forUpdate: "runner" } });
+    const waits = await activeWaits(db);
+    expect(waits.map((w) => w.kind)).toEqual(["wrapup", "runner-drain"]);
+    expect(waits[0]).toMatchObject({ forUpdate: "runner", endsAt: "2026-11-20T20:17:00.000Z" });
+    expect(waits[0]!.endsAt).toBe(waits[1]!.endsAt);
+    expect(waits[0]!.waitingOn).toContain("for the runner update");
   });
 });
 

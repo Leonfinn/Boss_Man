@@ -44,7 +44,7 @@ Not yet confirmed on a real host (tested with a stand-in Docker only, 23 Nov 202
 
 - The commands are written for a **root shell**. On a normal Linux host, either run them as root, or put `sudo` in front of each command (a redirect such as `> file` then needs `sudo sh -c '...'`), or add your user to the `docker` group. On TrueNAS there is no `sudo`: use the root shell.
 - Each command is in its own box. Copy it whole.
-- Where you see something in `<angle brackets>`, replace it, brackets and all. `<host-ip>` is your host's address on your home network.
+- Where you see something in `<angle brackets>`, replace it, brackets and all. No command in a box has one: those boxes paste as they stand, and read what they need from the machine or from `.env`. A value only you know (your own repo's address) is a step of its own that says what to type.
 
 ## If you're on TrueNAS SCALE
 
@@ -82,12 +82,12 @@ You should see the folder listed.
 
 ## 2. Get the code onto the host
 
-How the host reads the code depends on the repo. Use the case that matches yours. Replace `<repo-https-url>` and `<repo-ssh-url>` with your repo's own addresses (the clone address your git host shows).
+How the host reads the code depends on the repo. Use the case that matches yours.
 
-**Public repo: https, no key.** Clone it into `<install-dir>/src`:
+**Public repo: https, no key.** Clone Boss Man's public repo into `<install-dir>/src`:
 
 ```sh
-git clone <repo-https-url> $B/src
+git clone https://github.com/Leonfinn/Boss_Man.git $B/src
 ```
 
 **Private repo: a read-only deploy key, one per host.** A deploy key is an SSH key that gives read access to one repo. Do not reuse another host's key.
@@ -105,10 +105,11 @@ git clone <repo-https-url> $B/src
    ```
 
 3. In your git host, add it as a deploy key on the repo, with write access **off**. On GitHub: the repo's Settings > Deploy keys > Add deploy key.
-4. Clone with the key. `-c core.sshCommand=...` also saves the setting in the checkout, so later `git pull` and `git ls-remote` use the same key:
+4. Say which repo to clone. Type `REPO=` followed by your repo's SSH clone address (the one your git host shows), with no spaces, and press Enter. For example: `REPO=git@github.com:example/boss-man.git`.
+5. Clone with the key. `-c core.sshCommand=...` also saves the setting in the checkout, so later `git pull` and `git ls-remote` use the same key. If you skipped step 4, it stops with "set REPO to your repo SSH address first" and clones nothing:
 
    ```sh
-   git clone -c core.sshCommand="ssh -i $B/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$B/known_hosts" <repo-ssh-url> $B/src
+   git clone -c core.sshCommand="ssh -i $B/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$B/known_hosts" "${REPO:?set REPO to your repo SSH address first}" $B/src
    ```
 
    The first time, ssh asks whether to trust the git host. Type `yes` only if the fingerprint matches the one your git host publishes (for GitHub, its "SSH key fingerprints" page).
@@ -171,7 +172,7 @@ Boss Man reads a file called `.env` in the repo folder. This one:
 - turns on the **launcher**, which starts each company's runner for you. It is the only container that can reach Docker, and it accepts only "start, stop or restart company X's runner";
 - opens the web page on your host's LAN address only.
 
-Before you run the command, replace `<host-ip>` (the `BOSSMAN_BIND` line) with your host's address on your home network, for example `192.168.1.20`. The command reads the Docker socket's group number for you.
+The command reads the Docker socket's group number and the host's own address (the first one `hostname -I` prints) for you, so you can paste it as it is. You check the address after it.
 
 ```sh
 cat > $B/src/.env <<EOF
@@ -180,7 +181,7 @@ BOSSMAN_LAUNCHER=1
 BOSSMAN_DOCKER_GID=$(stat -c %g /var/run/docker.sock)
 BOSSMAN_DATA=$B/data
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
-BOSSMAN_BIND=<host-ip>
+BOSSMAN_BIND=$(hostname -I | cut -d ' ' -f 1)
 BOSSMAN_HOST_PORT=3100
 BOSSMAN_INSECURE_COOKIES=1
 BOSSMAN_DEPLOYER=$B/deployer
@@ -210,7 +211,13 @@ Check the file:
 cat $B/src/.env
 ```
 
-`BOSSMAN_DOCKER_GID` should be a number (the compose file's default is 999), and `BOSSMAN_BIND` should be your address.
+`BOSSMAN_DOCKER_GID` should be a number (the compose file's default is 999), and `BOSSMAN_BIND` should be your host's address on your home network. To see that line alone:
+
+```sh
+grep '^BOSSMAN_BIND=' $B/src/.env
+```
+
+It prints, for example, `BOSSMAN_BIND=192.168.1.20`. If it shows another address (a host with Docker or a VPN can list one of its own addresses first), open the file with `nano $B/src/.env`, change the address on that line, and save with Ctrl+O, Enter, then Ctrl+X. If it shows nothing after the `=`, the web page is reachable from the host itself only (the compose file then uses `127.0.0.1`).
 
 ## 5. Build the images and start Boss Man
 
@@ -242,13 +249,11 @@ docker compose ps
 
 You should see `db` and `server` as running (the server `healthy` after a short wait) and `launcher` running.
 
-Check the server answers:
+Check the server answers. The command reads the address and port from your `.env`, so run it in `$B/src`:
 
 ```sh
-curl -sS http://<host-ip>:<your BOSSMAN_HOST_PORT, 3100 unless you changed it>/api/health
+BIND=$(grep -s '^BOSSMAN_BIND=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); PORT=$(grep -s '^BOSSMAN_HOST_PORT=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); curl -sS "http://${BIND:-127.0.0.1}:${PORT:-3100}/api/health"
 ```
-
-For example, `curl -sS http://192.168.1.50:3100/api/health`.
 
 A good answer is a short line of JSON. The database tables are created by themselves when the server starts.
 
@@ -264,7 +269,7 @@ On a fresh install, Boss Man requires a **one-time setup code** so nobody else w
 docker compose logs server | grep "One-time setup code"
 ```
 
-On your own computer, open `http://<host-ip>:3100` in a browser. Use the port from your `.env`.
+On your own computer, open `http://`, the `BOSSMAN_BIND` address and `:3100` in a browser, for example `http://192.168.1.20:3100`. Use the port from your `.env`.
 
 You see "Create the owner account. There's only one, and it controls every company on this server."
 1. Type a **Username**, a **Password** (at least 12 characters), and the **Setup code** from your terminal.

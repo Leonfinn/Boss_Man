@@ -129,22 +129,34 @@ touch $B/src/secrets/runner-app-co.token && chown 1000:1000 $B/src/secrets/runne
 
 ### 4. Write the settings file
 
-Replace `<host-ip>` with the machine's address on your home network, for example `192.168.1.20`. Then run:
+The command fills in the machine's own address for you (the first one `hostname -I` prints), so you can paste it as it is:
 
-```sh Run on the Linux machine, as root, with <host-ip> filled in
+```sh Run on the Linux machine, as root
 cat > $B/src/.env <<EOF
 COMPOSE_PROFILES=launcher
 BOSSMAN_LAUNCHER=1
 BOSSMAN_DOCKER_GID=$(stat -c %g /var/run/docker.sock)
 BOSSMAN_DATA=$B/data
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
-BOSSMAN_BIND=<host-ip>
+BOSSMAN_BIND=$(hostname -I | cut -d ' ' -f 1)
 BOSSMAN_HOST_PORT=3100
 BOSSMAN_INSECURE_COOKIES=1
 BOSSMAN_DEPLOYER=$B/deployer
 EOF
 chmod 600 $B/src/.env
 ```
+
+Check the address it chose:
+
+```sh Run on the Linux machine, as root
+grep '^BOSSMAN_BIND=' $B/src/.env
+```
+
+:::worked
+It prints the address you will open in the browser, for example `BOSSMAN_BIND=192.168.1.20`.
+
+If that is not the machine's address on your home network (a machine with Docker or a VPN can list one of its own addresses first), open the file with `nano $B/src/.env`, change the address on that line, and save with Ctrl+O, Enter, then Ctrl+X.
+:::
 
 What the settings do:
 
@@ -165,8 +177,14 @@ scripts/update-runner.sh
 
 `update-runner.sh` builds the runner image, runs a safety check on it with networking off, and then starts everything. On a first install it says no launcher is running. That is expected.
 
+Check the server answers. The command reads the address and port from your `.env`:
+
+```sh Run on the Linux machine, in $B/src
+BIND=$(grep -s '^BOSSMAN_BIND=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); PORT=$(grep -s '^BOSSMAN_HOST_PORT=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); curl -sS "http://${BIND:-127.0.0.1}:${PORT:-3100}/api/health"
+```
+
 :::worked
-`docker compose ps` shows `db`, `server` and `launcher` running, and `curl -sS http://<host-ip>:<your BOSSMAN_HOST_PORT, 3100 unless you changed it>/api/health` prints a short line of JSON. For example, `curl -sS http://192.168.1.20:3100/api/health`.
+`docker compose ps` shows `db`, `server` and `launcher` running, and the check prints a short line of JSON.
 
 If you see `Connection refused`, the server has not started yet or the port is wrong. Wait a minute and run the command again, and check that the port matches `BOSSMAN_HOST_PORT` in your `.env`. If it still fails after a few minutes, run `docker compose ps` and `docker compose logs server` to see why the server is not running.
 :::
@@ -179,7 +197,7 @@ On a fresh install, Boss Man requires a **one-time setup code** so nobody else c
 docker compose logs server | grep "One-time setup code"
 ```
 
-Open `http://<host-ip>:3100` in your browser. Type a username, a password of at least 12 characters, and the **Setup code** from your terminal, then choose **Create owner account**. Once your owner account exists, the setup code stops working.
+In your browser, open `http://`, the address from step 4 and `:3100`, for example `http://192.168.1.20:3100`. Type a username, a password of at least 12 characters, and the **Setup code** from your terminal, then choose **Create owner account**. Once your owner account exists, the setup code stops working.
 
 There is only one owner account, and it controls every company on the server. The setup wizard opens next. Carry on with [Your first company and task](/guides/first-company-and-ticket).
 
