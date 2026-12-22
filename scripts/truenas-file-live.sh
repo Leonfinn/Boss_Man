@@ -12,6 +12,8 @@
 #     leave the master key and the database password byte for byte as they were (sha256 before and after) and the data intact
 #     (a made-up row put in the database before comes back).
 # At the end it removes what it made, as docs/35 "Start again from nothing" says, and fails if a container or volume remains.
+# That removal takes the database and the keys, so run this only on a throw-away Docker host: it refuses, touching nothing,
+# when the machine already has a container, volume or network of the project ix-boss-man, or when Docker cannot say.
 # Exit 0 = all passed; 1 = a step failed (the line says which, with the logs of what did not start).
 # SC2015: ok and bad only print and set a flag. SC2317: cleanup runs from the EXIT trap.
 # shellcheck disable=SC2015,SC2317
@@ -23,6 +25,19 @@ docker compose version >/dev/null 2>&1 || { echo "truenas-file-live: the Docker 
 unset COMPOSE_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES
 
 P=ix-boss-man
+# This must stay above the clean-up trap. A stopped TrueNAS app has no containers or networks left, only its volumes.
+there=""
+for q in "ps -a --filter label=com.docker.compose.project=$P" "ps -a --filter label=com.bossman.install=$P" \
+  "volume ls --filter name=^${P}_" "volume ls --filter label=com.docker.compose.project=$P" "volume ls --filter label=com.bossman.install=$P" \
+  "network ls --filter name=^${P}_" "network ls --filter label=com.bossman.install=$P"; do
+  # shellcheck disable=SC2086
+  found="$(docker $q -q)" || { echo "truenas-file-live: Docker could not say what is already on this machine, so nothing was started or removed."; exit 1; }
+  [ -z "$found" ] || there+="$found "
+done
+if [ -n "$there" ]; then
+  echo "truenas-file-live: refusing to run. This machine already has a $P install or what is left of one, and this test removes everything of that name when it ends, the database and the keys included. Run it only on a throw-away Docker host. Nothing was started or removed."
+  exit 1
+fi
 fail=0
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
@@ -37,7 +52,6 @@ cleanup() {
     docker ps -aq --filter "label=com.bossman.install=$P" | xargs -r docker rm -f
     dc down -v --remove-orphans
     docker volume ls -q --filter "label=com.bossman.install=$P" | xargs -r docker volume rm
-    docker volume ls -q --filter name=boss-man-claude-pack | xargs -r docker volume rm
     docker volume ls -q --filter "name=^${P}_" | xargs -r docker volume rm
   } > "$T/removal.log" 2>&1
   left="$(docker ps -aq --filter "label=com.bossman.install=$P"; docker volume ls -q --filter "name=^${P}_")"
