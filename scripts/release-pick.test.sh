@@ -99,7 +99,7 @@ reset() {
 }
 # A commit that is fully good: CI passed, both images published.
 good() { touch "$S/fake/ci/$1" "$S/fake/img/boss-man-server_$(tagof "$1")" "$S/fake/img/boss-man-launcher_$(tagof "$1")"; }
-pick() { (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+pick() { (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme REHEARSAL="${REHEARSAL:-0}" \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err"); }
 field() { echo "$1" | sed -n "s/^$2=//p"; }
 
@@ -258,7 +258,7 @@ out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/f
 awk '/release-docs-gate.sh newest-covered/{if(!n)n=NR} /publish-images.sh resolve-commit/{if(!r)r=NR} END{exit !(n && r && n < r)}' "$REPO_ROOT/.github/workflows/release.yml" \
   || fail "release.yml's pressed path must take a blank commit box from newest-covered, before resolve-commit"
 # RCA-012 L2: the release job checks the workflow files again (the add-ons build can take an hour), before any version tag.
-awk '/^  [a-z][a-z-]*:$/{job=$1} job=="release:" && /workflows-match "\$SHA"/{if(!w)w=NR} job=="release:" && /imagetools create -t/{if(!c)c=NR} END{exit !(w && c && w < c)}' "$REPO_ROOT/.github/workflows/release.yml" \
+awk '/^  [a-z][a-z-]*:$/{job=$1} job=="release:" && /workflows-match "\$SHA"/{if(!w)w=NR} job=="release:" && /imagetools create .*-t /{if(!c)c=NR} END{exit !(w && c && w < c)}' "$REPO_ROOT/.github/workflows/release.yml" \
   || fail "release.yml's release job must check workflows-match again before it tags anything"
 # RCA-012 L3: every run (not only the weekly one) signs the compose files of the commit it releases, which a blank box now
 # often makes older than main's head.
@@ -283,8 +283,33 @@ out="$(pick)"
 echo '[{"tagName":"v0.1.0-beta.3","publishedAt":"'"$recent"'"},{"tagName":"v0.1.0-beta.10","publishedAt":"'"$old"'"}]' >"$S/fake/releases.json"
 out="$(pick)"
 [ "$(field "$out" version)" = "0.1.0-beta.11" ] || fail "the wait follows the newest beta by number, got: $out"
+# BOS-4148: a rehearsal (REHEARSAL=1) rehearses the next release whenever it runs, so it ignores the wait after the newest beta...
+echo '[{"tagName":"v0.1.0-beta.10","publishedAt":"'"$recent"'"}]' >"$S/fake/releases.json"
+out="$(REHEARSAL=1 pick)"
+{ [ "$(field "$out" version)" = "0.1.0-beta.11" ] && [ "$(field "$out" sha)" = "$C4" ]; } || fail "a rehearsal must not wait after the newest beta, got: $out"
+# ...and "nothing new": the commit is still picked, under the next beta number. A real weekly run still skips there.
+reset; good "$C1"; good "$C2"; echo "$C2" >"$S/fake/target"
+out="$(REHEARSAL=1 pick)"
+{ [ "$(field "$out" sha)" = "$C2" ] && [ "$(field "$out" version)" = "0.1.0-beta.11" ]; } || fail "a rehearsal must rehearse a commit with nothing new, got: $out"
+case "$(pick)" in skip=*"nothing new"*) ;; *) fail "a real weekly run must still skip when nothing is new" ;; esac
+# With no checked commit (code merged since the docs check) a rehearsal still takes the newest green one with images, where a
+# real run refuses; release.yml's docs gate then says it is not ready.
+reset; good "$C3"; good "$C4"; touch "$S/fake/uncovered/$C3" "$S/fake/uncovered/$C4"
+out="$(REHEARSAL=1 pick)"
+[ "$(field "$out" sha)" = "$C4" ] || fail "a rehearsal with no checked commit must rehearse the newest green one, got: $out"
+case "$(pick)" in refuse=*) ;; *) fail "a real run must still refuse with no checked commit" ;; esac
+# A checked commit is still preferred to a newer unchecked one.
+reset; good "$C3"; good "$C4"; touch "$S/fake/uncovered/$C4"
+[ "$(field "$(REHEARSAL=1 pick)" sha)" = "$C3" ] || fail "a rehearsal must prefer the checked commit a press would take"
+# With no green commit that has its images there is nothing to rehearse: a skip or refuse line (release.yml says "not run").
+reset
+out="$(REHEARSAL=1 pick)"
+case "$out" in skip=*|refuse=*) ;; *) fail "a rehearsal with no good commit must still say skip or refuse, got: $out" ;; esac
 # The workflow carries more than one weekly line, each off :00 and :30 (BOS-3198) and in the same Tuesday-to-Friday week.
 crons="$(sed -n 's/^ *- cron: "\(.*\)"$/\1/p' "$REPO_ROOT/.github/workflows/release.yml")"
+# BOS-4148: the one daily line starts a rehearsal, not a release (its minute is off :00 and :30 as well); the rest are weekly.
+echo "$crons" | grep -qx '17 5 \* \* \*' || fail "release.yml must keep the daily rehearsal line, got: $crons"
+crons="$(echo "$crons" | grep -vx '17 5 \* \* \*')"
 [ "$(echo "$crons" | wc -l)" -ge 2 ] || fail "release.yml must have more than one schedule line, got: $crons"
 while read -r min hour dom mon dow; do
   case "$min" in 0|30) fail "a schedule line must not start at :00 or :30, got: $min $hour $dom $mon $dow" ;; esac

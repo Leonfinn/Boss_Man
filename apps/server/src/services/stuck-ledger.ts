@@ -351,6 +351,8 @@ const FAULT_KINDS_SQL =sql`(${decisions.context}->>'decisionsKind') in ('alert:f
 const MAX_NEW_FAULTS_PER_HOUR = 20;
 /** How long a fault wake may sit queued before the receipt counts it as not started. */
 const QUEUED_RECEIPT_MIN = 10;
+/** BOS-4536: a queued wake behind its agent's own live run is given this long (minutes) before it counts as undelivered. */
+const QUEUED_BEHIND_RUN_MAX_MIN = 120;
 /** Outcomes of a run that never really started (sweeps.ts neverStartedRuns, a launch error). */
 const START_FAILED_OUTCOME = /never started|could not start|failed to start|start failed/i;
 const SUPERSEDED = "replaced by a newer wake for the same ticket";
@@ -625,7 +627,15 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       else if (w.status === "deferred") why = `its wake was held (${w.statusReason ?? "no reason given"})`;
       // Counted from the hand-over on the card (the ladder's clock), not the wake row's createdAt: a wake merged into an
       // older queued one would otherwise climb at once.
-      else if (w.status === "queued" && t.getTime() - Date.parse(del.at) >= QUEUED_RECEIPT_MIN * 60_000) why = `its wake did not start within ${QUEUED_RECEIPT_MIN} minutes`;
+      else if (w.status === "queued" && t.getTime() - Date.parse(del.at) >= QUEUED_RECEIPT_MIN * 60_000) {
+        // BOS-4536: a wake that waits only because its agent is in a live run on another ticket is queued, not lost (one
+        // merge can free 25 tickets for one busy agent). Not a delivery fault while that run is alive, until the real limit.
+        const waited = t.getTime() - Date.parse(del.at);
+        const [live] = waited < QUEUED_BEHIND_RUN_MAX_MIN * 60_000
+          ? await db.select({ id: runs.id }).from(runs).where(and(eq(runs.agentId, w.agentId), isNull(runs.endedAt))).limit(1)
+          : [];
+        if (!live) why = `its wake did not start within ${waited >= QUEUED_BEHIND_RUN_MAX_MIN * 60_000 ? QUEUED_BEHIND_RUN_MAX_MIN : QUEUED_RECEIPT_MIN} minutes`;
+      }
       else if (w.status === "launched" && w.runId) {
         const [r] = await db.select({ endedAt: runs.endedAt, outcome: runs.outcome }).from(runs).where(eq(runs.id, w.runId));
         if (r?.endedAt && (START_FAILED_OUTCOME.test(r.outcome ?? "") || USAGE_OR_AUTH_OUTCOME.test(r.outcome ?? ""))) why = `its run did not get going (${r.outcome})`;

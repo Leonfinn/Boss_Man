@@ -443,8 +443,8 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         syntheticUsage: deps.syntheticUsage ? await deps.syntheticUsage(companyId).catch(() => []) : [],
         // The newest stored reports per Claude account (BOS-2676): which windows each real report carried, to tell "Anthropic stopped reporting a limit" from "one report carries only some".
         claudeQuota: deps.claudeQuota ? await deps.claudeQuota().catch(() => []) : [],
-        // ntfy, Tailscale and Penpot: state (not_set_up, stopped, needs_login, running, unknown), since and source (DR-023).
-        // Only "running" means the add-on is up; never tell the owner otherwise.
+        // ntfy, Tailscale and Penpot: state (not_set_up, taken_down, stopped, needs_login, running, unknown), since and source (DR-023).
+        // Only "running" means the add-on is up; "taken_down" is set up before and stopped on purpose; never tell the owner otherwise.
         addons: deps.addons ? await deps.addons() : null,
         hostFacts: deps.hostFacts ? await deps.hostFacts().catch(() => null) : null,
         // What the owner has set up, from the record (BOS-1596): check workers added / ever connected / online. A worker is installed only once it has connected; never say otherwise.

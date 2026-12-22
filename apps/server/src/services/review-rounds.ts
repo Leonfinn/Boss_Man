@@ -169,7 +169,7 @@ export async function submit(
 ) {
   // `reviewState`, not `state`: as in review.ts, the ctx's state keeps the name it had there.
   const { db, state: reviewState, landings, ticketWithRepo, landingStale, checkHoldInput, startHold } = ctx;
-  const { t, projectName } = await ticketWithRepo(ticketId, input.companyId);
+  const { t, repoUrl, projectName } = await ticketWithRepo(ticketId, input.companyId);
   // The owner approving over a reviewer's hold must hear that nothing merged, not get a quiet "approved" (BOS-808).
   if (!input.reviewerAgentId && input.verdict === "approved" && (await openHold(db, ticketId))) throw new ReviewHeldError();
   if (input.hold) {
@@ -280,14 +280,23 @@ export async function submit(
   if (ready.length > 1) throw new ReviewError(422, `You hold more than one review here (${ready.map((r) => r.kind).join(", ")}); say which with kind.`);
   const row = ready[0]!;
   const who = row.kind === "code" ? input.reviewer : `${input.reviewer}, ${row.kind} review`;
+  const needsBranchHead = !!repoUrl && !t.noCode && !!t.branch;
+  // BOS-4503: read the branch head cheaply via head() (one rev-parse on runners with "branch-head", falling back to diff()
+  // on older runners) instead of a full diff, and retry once if a transient runner error returns null on a code branch.
+  const readNowHead = async (): Promise<string | null> => {
+    const first = await this.head(ticketId).catch(() => null);
+    if (first || !needsBranchHead) return first;
+    return await this.head(ticketId).catch(() => null);
+  };
   if (input.verdict === "approved") {
-    // BOS-1528: stamp the head this reviewer approved on their own row, now, not whatever the branch is at when the last
-    // review of the round comes in. A runner that can't say leaves the row unstamped (it never blocks a review).
-    const nowHead = await this.diff(ticketId).then((x) => x.head || null, () => null);
+    // BOS-1528 / BOS-4503: stamp the head this reviewer approved on their own row, now, not whatever the branch is at when
+    // the last review of the round comes in. Prefer head() over diff() and preserve row.readHead when the runner transiently
+    // fails so an unchanged branch is never stamped with head: null and bounced at merge.
+    const nowHead = await readNowHead();
     // BOS-1567: stamp the head the reviewer READ (their last `review diff`). If the branch moved since, only clean merges of
-    // main (signoffCovers) may have come in; any other move refuses the approval, and the reviewer reads again. No diff read
-    // (null), or a runner that can't say now: the submit-time head, as before.
-    let approvedHead = nowHead;
+    // main (signoffCovers) may have come in; any other move refuses the approval, and the reviewer reads again. If the
+    // submit-time lookup transiently failed, fall back to row.readHead (the commit the reviewer actually read) and never wipe it.
+    let approvedHead = nowHead ?? row.readHead;
     if (row.readHead && nowHead && row.readHead !== nowHead) {
       const covered = (await this.signoffCovers(ticketId, row.readHead, nowHead).catch(() => null))?.covers === true;
       if (!covered) {
@@ -298,12 +307,17 @@ export async function submit(
       // "newest" and reopen reviewers already approved on the newer head.
       approvedHead = nowHead;
     }
-    await decide(db, row.id, { status: "approved", notes: input.summary?.trim() || null, head: approvedHead, readHead: approvedHead });
+    if (needsBranchHead && !approvedHead) {
+      // BOS-4503: never record an unstamped approval on a code branch when both submit-time head lookup and readHead are missing;
+      // doing so poisons passedHead() and bounces the entire round back to in_progress at merge.
+      throw new ReviewError(409, "Couldn't read the branch's current commit from the runner, so your approval wasn't recorded. Retry submitting your review (or read the diff again first).");
+    }
+    await decide(db, row.id, { status: "approved", notes: input.summary?.trim() || null, head: approvedHead, readHead: approvedHead ?? row.readHead });
     // "Passed, hold merge": the pass stands, and every path into a merge now waits for the hold to end (BOS-808).
     if (input.hold) await startHold(t, row, input.hold, who);
   } else {
     // BOS-1958: keep the head this verdict was given on, so a later move to review can tell whether the code changed since.
-    const askedHead = await this.diff(ticketId).then((x) => x.head || null, () => null);
+    const askedHead = (await readNowHead()) ?? row.readHead;
     await decide(db, row.id, { status: "changes_requested", notes: formatReviewComments(who, input.comments ?? [], diffText, input.summary), comments: input.comments ?? [], head: askedHead });
   }
   // BOS-3943 (companion to reversing R85's mover-skip): if this reviewer already had a queued review wake for this ticket (e.g. they moved it to review and answered in the same run), drop or trim it now.
