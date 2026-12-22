@@ -359,6 +359,45 @@ describe("receipts and climbs (criterion 4)", () => {
     expect((await ctx.ladderOf(c2!.id)).rung).toBe("ceo");
   });
 
+  const raiseQueuedFault = async (key: string) => {
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: key, systemState: "ready", assigneeAgentId: ctx.dev.id }).returning();
+    return ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "blocker-done-not-moved", key, ticketId: t!.id, evidence: "Stuck.", fixerAgentId: ctx.dev.id, blocksOwner: false, clearWhen: { kind: "expectationMet", expectationId: "00000000-0000-0000-0000-000000000000" } });
+  };
+
+  it("BOS-4536: a queued wake behind its agent's live run does not climb at 60 minutes; it climbs once that run has ended", async () => {
+    const c2 = await raiseQueuedFault("k-behind-run");
+    const [live] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock }).returning();
+    ctx.advance(60);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(c2!.id)).rung).toBe("fixer");
+    await ctx.db.update(runs).set({ endedAt: clock, outcome: "done" }).where(eq(runs.id, live!.id));
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(c2!.id)).rung).toBe("ceo");
+  });
+
+  it("BOS-4536: a queued wake still climbs once it has waited past 120 minutes, even with the run still live", async () => {
+    const c2 = await raiseQueuedFault("k-behind-long-run");
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock });
+    ctx.advance(119);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(c2!.id)).rung).toBe("fixer");
+    ctx.advance(2);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(c2!.id)).rung).toBe("ceo");
+  });
+
+  it("BOS-4536: five wakes freed for one busy agent raise nothing inside the window, and all climb after 120 minutes", async () => {
+    const cards = [];
+    for (let i = 0; i < 5; i++) cards.push(await raiseQueuedFault(`k-five-${i}`));
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock });
+    ctx.advance(90);
+    await ctx.built.ledger.pass();
+    for (const c of cards) expect((await ctx.ladderOf(c!.id)).rung).toBe("fixer");
+    ctx.advance(31);
+    await ctx.built.ledger.pass();
+    for (const c of cards) expect((await ctx.ladderOf(c!.id)).rung).toBe("ceo");
+  });
+
   it("not acted on by actBy: climbs once to the CEO, parks there, and never reaches the owner", async () => {
     const card = await raised();
     ctx.advance(31);
