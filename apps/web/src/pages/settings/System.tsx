@@ -98,7 +98,7 @@ type ServerHealthView = {
   githubRateLimits?: { repo: string; until: string; tokenName?: string; status?: number }[];
   warnings: string[];
   /** BOS-3623: each screen's typical and slowest load time over the last day, route patterns only. Null when unmeasured; absent from an older server. */
-  screenSpeed?: { windowMs: number; since: string; routes: OwnerRouteSpeed[] } | null;
+  screenSpeed?: { windowMs: number; since: string; routes: OwnerRouteSpeed[]; droppedPatterns?: number } | null;
 };
 export type GithubWriteHealthView = {
   windowHours: 24;
@@ -342,6 +342,11 @@ export function ScreenSpeed({ speed }: { speed: ServerHealthView["screenSpeed"] 
           </table>
         </div>
       )}
+      {speed.droppedPatterns ? (
+        <p className="muted" style={{ margin: "4px 0", fontSize: 13 }} data-testid="health-screen-speed-dropped">
+          {speed.droppedPatterns} more screen{speed.droppedPatterns === 1 ? "" : "s"} could not be timed: the server is already keeping times for as many screens as it allows.
+        </p>
+      ) : null}
     </li>
   );
 }

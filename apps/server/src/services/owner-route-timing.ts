@@ -20,17 +20,21 @@ export type SlowOwnerRequest = { at: string; route: string; ms: number; outcome:
 /** BOS-3623: one route pattern's speeds over the last DAY_MS, every owner GET counted (not only the slow ones). */
 export type OwnerRouteSpeed = {
   route: string;
-  /** Requests kept in the last 24 hours (since the server started, if less): at most the 256-sample ring, so a busy route caps at 256. */
+  /** True number of requests in the whole-hour buckets kept in the last 24 hours (not capped by the sample size). */
   count: number;
+  /** Median and 95th percentile of the fixed-size sample kept across those hourly buckets. */
   medianMs: number;
   p95Ms: number;
+  /** True slowest single request in the kept hours, whether or not it fell in the sample. */
   maxMs: number;
 };
 export type OwnerRoutesLastDay = {
   /** 24 hours. */
   windowMs: number;
-  /** This process started at, or 24 hours ago, whichever is later: nothing before that was counted. */
+  /** This process started at, or the oldest whole hour kept (24 hours back, if nothing is kept), whichever is later. */
   since: string;
+  /** Route patterns refused because the fixed set was already full, and still not tracked. */
+  droppedPatterns: number;
   /** Per route pattern, slowest first (by the slowest single request). Route patterns only, never ids or URLs. */
   routes: OwnerRouteSpeed[];
 };
@@ -61,10 +65,16 @@ export type OwnerRouteTimingOptions = {
 
 /** BOS-3623: how long a sample is kept. */
 export const OWNER_ROUTE_DAY_MS = 24 * 60 * 60 * 1000;
-/** BOS-3623: samples kept per route pattern. The median and 95th percentile stay honest to within the sample size; 95th of 256 is the 13th slowest. */
-const SAMPLES_PER_ROUTE = 256;
+const HOUR_MS = 60 * 60 * 1000;
+/** BOS-3623: whole hourly buckets kept per route pattern. Whole buckets age out, so the figures cover 23-24 hours of a rolling day. */
+const BUCKETS_PER_DAY = Math.ceil(OWNER_ROUTE_DAY_MS / HOUR_MS);
+/** BOS-3623: reservoir samples kept per hourly bucket (24 × 32 = at most 768 values per pattern), uniform over that hour. */
+const SAMPLES_PER_BUCKET = 32;
 /** BOS-3623: the most route patterns kept. A server has a fixed set of owner GET routes (about 120), so this is a ceiling, not a target. */
 const ROUTE_MAX = 300;
+
+type DayBucket = { hour: number; count: number; maxMs: number; samples: number[]; seen: number };
+type RouteDay = { buckets: DayBucket[] };
 
 const isGet = (method: RouteOptions["method"]) => (Array.isArray(method) ? method : [method]).some((m) => m === "GET" || m === "HEAD");
 
@@ -92,10 +102,13 @@ export function ownerRouteTiming(opts: OwnerRouteTimingOptions) {
   // lost on restart, harmless because these are "since start" counts for server_status (the `since` field says so) and every slow request is also in the log; bounded by the number of owner GET route patterns.
   const routes = new Map<string, { count: number; maxMs: number }>();
   const recent: SlowOwnerRequest[] = [];
-  // BOS-3623: every owner GET's time, per route pattern, over the last day. Ring of fixed-size arrays per pattern, so memory
-  // stays bounded (ROUTE_MAX patterns × SAMPLES_PER_ROUTE numbers) and it is lost on restart, harmless because `since` says so.
-  // A pattern seen for the first time after ROUTE_MAX already exist is not timed for this table ("other" is not invented).
-  const samples = new Map<string, { at: number[]; ms: number[]; next: number; filled: number }>();
+  // BOS-3623: every owner GET's time, per route pattern, over the last day. Each pattern keeps up to 24 hourly buckets, each
+  // with a true count/max and a fixed reservoir of 32 samples, so memory stays bounded (ROUTE_MAX patterns × 24 × 32 numbers)
+  // and it is lost on restart, harmless because `since` says so. Whole buckets age out, so a busy route still keeps the day's
+  // count and slowest load instead of only its last few hundred requests. A pattern first seen with ROUTE_MAX already live is
+  // not timed for this table ("other" is not invented) and is counted in droppedPatterns.
+  const samples = new Map<string, RouteDay>();
+  const droppedRoutes = new Set<string>(); // lost on restart with lastDay, harmless because `since` says so
 
   function record(route: string, ms: number, outcome: SlowOwnerOutcome, status: number) {
     slow++;
@@ -113,41 +126,77 @@ export function ownerRouteTiming(opts: OwnerRouteTimingOptions) {
 
   /** BOS-3623: keep one request's time for the route's last-day figures. Every GET/HEAD counts, fast ones too. */
   function sample(route: string, ms: number) {
-    let s = samples.get(route);
-    if (!s) {
-      if (samples.size >= ROUTE_MAX) return;
-      s = { at: new Array(SAMPLES_PER_ROUTE).fill(0), ms: new Array(SAMPLES_PER_ROUTE).fill(0), next: 0, filled: 0 };
-      samples.set(route, s);
+    const nowMs = wallNow().getTime();
+    const hour = Math.floor(nowMs / HOUR_MS);
+    // Whole hours leave the window once their start is 24 hours or more before the current hour's start.
+    const oldestKept = hour - BUCKETS_PER_DAY;
+    let day = samples.get(route);
+    if (!day) {
+      if (samples.size >= ROUTE_MAX) {
+        // Free slots held only by patterns whose every bucket has aged out.
+        for (const [r, d] of samples) {
+          if (!d.buckets.some((b) => b.hour > oldestKept)) samples.delete(r);
+        }
+      }
+      if (samples.size >= ROUTE_MAX) {
+        droppedRoutes.add(route);
+        return;
+      }
+      day = { buckets: [] };
+      samples.set(route, day);
+      droppedRoutes.delete(route);
     }
-    s.at[s.next] = wallNow().getTime();
-    s.ms[s.next] = ms;
-    s.next = (s.next + 1) % SAMPLES_PER_ROUTE;
-    s.filled = Math.min(s.filled + 1, SAMPLES_PER_ROUTE);
-  }
-
-  /** BOS-3623: this route's samples from the last day, oldest first as values. */
-  function dayValues(s: { at: number[]; ms: number[]; next: number; filled: number }, cutoff: number): number[] {
-    const out: number[] = [];
-    // The ring's live entries are the `filled` slots before `next`.
-    for (let i = 0; i < s.filled; i++) {
-      const k = (s.next - 1 - i + SAMPLES_PER_ROUTE) % SAMPLES_PER_ROUTE;
-      if (s.at[k]! >= cutoff) out.push(s.ms[k]!);
+    if (day.buckets.length && day.buckets[0]!.hour <= oldestKept) {
+      day.buckets = day.buckets.filter((b) => b.hour > oldestKept);
     }
-    return out;
+    let bucket = day.buckets.find((b) => b.hour === hour);
+    if (!bucket) {
+      bucket = { hour, count: 0, maxMs: 0, samples: [], seen: 0 };
+      day.buckets.push(bucket);
+      day.buckets.sort((a, b) => a.hour - b.hour);
+      if (day.buckets.length > BUCKETS_PER_DAY) day.buckets = day.buckets.slice(-BUCKETS_PER_DAY);
+    }
+    bucket.count++;
+    bucket.maxMs = Math.max(bucket.maxMs, ms);
+    bucket.seen++;
+    if (bucket.samples.length < SAMPLES_PER_BUCKET) bucket.samples.push(ms);
+    else {
+      // Reservoir sampling: every load in the hour has the same chance of being kept.
+      const j = Math.floor(Math.random() * bucket.seen);
+      if (j < SAMPLES_PER_BUCKET) bucket.samples[j] = ms;
+    }
   }
 
   function lastDay(): OwnerRoutesLastDay {
-    const cutoff = wallNow().getTime() - OWNER_ROUTE_DAY_MS;
+    const nowMs = wallNow().getTime();
+    const hour = Math.floor(nowMs / HOUR_MS);
+    const cutoff = nowMs - OWNER_ROUTE_DAY_MS;
+    const oldestKept = hour - BUCKETS_PER_DAY;
     const rows: OwnerRouteSpeed[] = [];
-    for (const [route, s] of samples) {
-      const values = dayValues(s, cutoff);
-      if (!values.length) continue;
+    let earliestBucketStart: number | null = null;
+    for (const [route, day] of samples) {
+      day.buckets = day.buckets.filter((b) => b.hour > oldestKept);
+      if (!day.buckets.length) {
+        samples.delete(route);
+        continue;
+      }
+      let count = 0;
+      let maxMs = 0;
+      const values: number[] = [];
+      for (const b of day.buckets) {
+        count += b.count;
+        if (b.maxMs > maxMs) maxMs = b.maxMs;
+        for (const v of b.samples) values.push(v);
+        const start = b.hour * HOUR_MS;
+        if (earliestBucketStart === null || start < earliestBucketStart) earliestBucketStart = start;
+      }
       values.sort((a, b) => a - b);
       const at = (q: number) => values[Math.min(values.length - 1, Math.max(0, Math.ceil(q * values.length) - 1))]!;
-      rows.push({ route, count: values.length, medianMs: at(0.5), p95Ms: at(0.95), maxMs: values[values.length - 1]! });
+      rows.push({ route, count, medianMs: at(0.5), p95Ms: at(0.95), maxMs });
     }
     rows.sort((a, b) => b.maxMs - a.maxMs || b.p95Ms - a.p95Ms);
-    return { windowMs: OWNER_ROUTE_DAY_MS, since: new Date(Math.max(Date.parse(since), cutoff)).toISOString(), routes: rows };
+    const sinceMs = earliestBucketStart === null ? Math.max(Date.parse(since), cutoff) : Math.max(Date.parse(since), earliestBucketStart);
+    return { windowMs: OWNER_ROUTE_DAY_MS, since: new Date(sinceMs).toISOString(), droppedPatterns: droppedRoutes.size, routes: rows };
   }
 
   /** Call on the owner route group before any route is added: hooks apply to routes declared after them. */

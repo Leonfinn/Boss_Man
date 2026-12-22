@@ -139,6 +139,22 @@ describe("Server health", () => {
     expect(table.querySelectorAll("tbody tr")[0]!.textContent).toContain("unknown-24");
   });
 
+  it("says how many more screens could not be timed when the server's fixed set is full (BOS-3623)", async () => {
+    stubFetchByUrl({
+      "/api/data-health": {
+        disk: null,
+        database: { bytes: 1, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null },
+        limits: { statementTimeouts: 0, poolFull: 0 },
+        slowQueries: [],
+        warnings: [],
+        screenSpeed: { windowMs: 86_400_000, since: "2026-12-03T18:00:00Z", droppedPatterns: 2, routes: [] },
+      },
+    });
+    render(<ServerHealth />);
+    await screen.findByTestId("health-screen-speed-dropped");
+    expect(text("health-screen-speed-dropped")).toContain("2 more screens could not be timed");
+  });
+
   it("says so when no screen has been opened since the server started", async () => {
     stubFetchByUrl({
       "/api/data-health": { disk: null, database: { bytes: 1, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null }, limits: { statementTimeouts: 0, poolFull: 0 }, slowQueries: [], warnings: [], screenSpeed: { windowMs: 86_400_000, since: "2026-12-04T09:00:00Z", routes: [] } },

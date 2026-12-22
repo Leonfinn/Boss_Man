@@ -199,10 +199,10 @@ describe("owner GET timing (BOS-3416)", () => {
     expect(day.routes.every((r) => !r.route.includes(ID))).toBe(true);
   });
 
-  it("uses the requested percentiles: the 13th slowest of 256 for the 95th, and one value for one load (BOS-3623)", async () => {
+  it("takes the median and 95th percentile from the day's sample (BOS-3623)", async () => {
     let clock = 0;
     const timing = ownerRouteTiming({ log: () => undefined, now: () => clock });
-    // Call the hook directly through a tiny app: 256 loads, each 1 ms slower than the one before.
+    // Call the hook directly through a tiny app: 20 loads in one hour, each 1 ms slower than the one before.
     const app = Fastify();
     apps.push(app);
     let i = 0;
@@ -213,36 +213,64 @@ describe("owner GET timing (BOS-3416)", () => {
         return "ok";
       });
     });
-    for (let k = 0; k < 256; k++) await app.inject({ method: "GET", url: `/api/many/${ID}` });
+    for (let k = 0; k < 20; k++) await app.inject({ method: "GET", url: `/api/many/${ID}` });
     const [row] = timing.summary().lastDay.routes;
-    expect(row).toMatchObject({ route: "GET /api/many/:id", count: 256 });
-    // Times are 100..355; sorted, the median is the 128th (227) and the 95th percentile the 244th (343).
-    expect(row!.medianMs).toBe(227);
-    expect(row!.p95Ms).toBe(343);
-    expect(row!.maxMs).toBe(355);
+    expect(row).toMatchObject({ route: "GET /api/many/:id", count: 20 });
+    // Times are 100..119; sorted, the median is the 10th (109) and the 95th percentile the 19th (118).
+    expect(row!.medianMs).toBe(109);
+    expect(row!.p95Ms).toBe(118);
+    expect(row!.maxMs).toBe(119);
   });
 
-  it("keeps a fixed-size sample per route: past 256 loads the count stays 256 and the oldest fall away (BOS-3623)", async () => {
+  it("keeps a true count and slowest over the day across 1,000+ loads, and rolls old hours off (BOS-3623)", async () => {
     let clock = 0;
-    let i = 0;
-    const timing = ownerRouteTiming({ log: () => undefined, now: () => clock });
+    let slowNext = true;
+    const start = Date.parse("2026-12-04T00:00:00Z");
+    const wall = { ms: start };
+    const timing = ownerRouteTiming({ log: () => undefined, now: () => clock, wallNow: () => new Date(wall.ms) });
     const app = Fastify();
     apps.push(app);
     await app.register(async (owner) => {
       timing.register(owner);
-      // The first 10 loads take 1 ms; the 300 after them take 2 ms.
-      owner.get("/api/many/:id", async () => {
-        clock += i++ < 10 ? 1 : 2;
+      owner.get("/api/day/:id", async () => {
+        clock += slowNext ? 9_000 : 100;
+        slowNext = false;
         return "ok";
       });
     });
-    for (let k = 0; k < 310; k++) await app.inject({ method: "GET", url: `/api/many/${ID}` });
-    const [row] = timing.summary().lastDay.routes;
-    // The ring holds 256: the 10 slow-fast ones are gone, so every kept sample is 2 ms.
-    expect(row).toEqual({ route: "GET /api/many/:id", count: 256, medianMs: 2, p95Ms: 2, maxMs: 2 });
+    const HOUR = 60 * 60 * 1000;
+    // One 9 s load at 03:00, then 70 loads of 100 ms in each hour from 05:00 to 20:00 (1,120 fast loads).
+    wall.ms = start + 3 * HOUR;
+    await app.inject({ method: "GET", url: `/api/day/${ID}` });
+    for (let h = 5; h <= 20; h++) {
+      for (let k = 0; k < 70; k++) {
+        wall.ms = start + h * HOUR + k * 60_000;
+        await app.inject({ method: "GET", url: `/api/day/${ID}` });
+      }
+    }
+    // At 26:00 next day (02:00), the 03:00 hour is still inside the last 24 hours.
+    wall.ms = start + 26 * HOUR;
+    const day = timing.summary().lastDay;
+    expect(day.routes).toHaveLength(1);
+    const row = day.routes[0]!;
+    expect(row.route).toBe("GET /api/day/:id");
+    // True count: 1 + 16 × 70 = 1,121, far past any fixed sample size.
+    expect(row.count).toBe(1_121);
+    // The early 9 s load still sets the slowest figure even though 1,120 faster loads followed it.
+    expect(row.maxMs).toBe(9_000);
+    // Median and 95th percentile come from the day's sample: every other load was 100 ms.
+    expect(row.medianMs).toBe(100);
+    expect(row.p95Ms).toBe(100);
+    // At 28:00 next day (04:00), the 03:00 bucket has left the window: its count and its slow load roll off.
+    wall.ms = start + 28 * HOUR;
+    const later = timing.summary().lastDay.routes[0]!;
+    expect(later.count).toBe(1_120);
+    expect(later.maxMs).toBe(100);
+    expect(later.medianMs).toBe(100);
+    expect(later.p95Ms).toBe(100);
   });
 
-  it("keeps a fixed set of route patterns: a 301st pattern is not timed (BOS-3623)", async () => {
+  it("keeps a fixed set of route patterns: a 301st pattern is not timed and is counted as dropped (BOS-3623)", async () => {
     let clock = 0;
     const timing = ownerRouteTiming({ log: () => undefined, now: () => clock });
     const app = Fastify();
@@ -258,8 +286,9 @@ describe("owner GET timing (BOS-3416)", () => {
     });
     for (let k = 0; k < 301; k++) await app.inject({ method: "GET", url: `/api/screen-${k}` });
     const day = timing.summary().lastDay;
-    // 300 patterns are kept; the 301st new pattern adds no entry (the map never grows past ROUTE_MAX).
+    // 300 patterns are kept; the 301st new pattern adds no entry (the map never grows past ROUTE_MAX) and is reported.
     expect(day.routes).toHaveLength(300);
+    expect(day.droppedPatterns).toBe(1);
     expect(day.routes.some((r) => r.route === "GET /api/screen-0")).toBe(true);
     expect(day.routes.some((r) => r.route === "GET /api/screen-300")).toBe(false);
   });
@@ -283,10 +312,10 @@ describe("owner GET timing (BOS-3416)", () => {
     const day = timing.summary().lastDay;
     expect(day.routes).toEqual([]);
     expect(day.since).toBe(new Date(wall.ms - 24 * 60 * 60 * 1000).toISOString());
-    // A load now is in the window again.
+    // A load now is in the window again (at 10:00, an exact hour boundary): the oldest kept hour is this one.
     await app.inject({ method: "GET", url: `/api/one/${ID}` });
     expect(timing.summary().lastDay.routes).toEqual([{ route: "GET /api/one/:id", count: 1, medianMs: 500, p95Ms: 500, maxMs: 500 }]);
-    expect(timing.summary().lastDay.since).toBe(new Date(wall.ms - 24 * 60 * 60 * 1000).toISOString());
+    expect(timing.summary().lastDay.since).toBe(new Date(wall.ms).toISOString());
   });
 
   it("is on the real app's owner group: the last-day figures are served at /api/data-health, patterns only (BOS-3623)", async () => {
