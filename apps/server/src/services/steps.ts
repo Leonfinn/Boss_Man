@@ -62,7 +62,7 @@ export function step(sentence: string, ...rest: Array<string | Command>): string
 }
 
 /** One thing the owner-step lint found (BOS-417, DR-008 Q1). `step` counts from 1. */
-export type LintFinding = { step: number; rule: "R1" | "R2" | "R3" | "R4" | "R6" | "R7" | "R8" | "R9" | "R10" | "R11" | "R12" | "R13" | "R14" | "R15" | "R16" | "R17" | "R18" | "R18b" | "R19" | "R20" | "R21" | "R31" | "R32" | "R33" | "warn"; problem: string };
+export type LintFinding = { step: number; rule: "R1" | "R2" | "R3" | "R4" | "R6" | "R7" | "R8" | "R9" | "R10" | "R11" | "R12" | "R13" | "R14" | "R15" | "R16" | "R17" | "R18" | "R18b" | "R19" | "R19d" | "R20" | "R21" | "R31" | "R32" | "R33" | "warn"; problem: string };
 
 /**
  * The words that mean a step relies on an add-on (R9, DR-023). A fixed table, so what triggers the rule
@@ -79,7 +79,7 @@ const ADDON_STATE_WORDS: Record<AddonState, string> = { not_set_up: "not set up"
  * up and that Boss Man has no record for yet (`newHost`, DR-046), the card's options, and the machine's own update
  * card for R15 (DR-036) with the drain in progress (`selfDeploy.hold`, for R16, DR-046 part 2). Each may be absent,
  * and then that rule only checks what it can without them. */
-export type LintFacts = { /** The host's compose files, blue/green state and live colour, for R31 (compose-steps.ts); absent: R31 stays quiet. */ compose?: ComposeFacts; addons?: AddonFacts; setsUp?: Addon; hosts?: HostFacts[]; serverHost?: string | null; newHost?: string; options?: readonly string[]; selfDeploy?: SelfDeployFacts; /** Ticket image id (lower case) → created-at, for R19's 30-day rule; absent when the caller couldn't look them up. */ images?: Record<string, string>; /** Sites (siteKey) whose docs misled the owner → when (ISO), for R19b; absent when the caller has no record to give. */ mismatchedSites?: Record<string, string>; /** The clock for R19; tests set it. */ now?: Date; /** BOS-3262: another company's own product names (otherProducts); a step naming one skips R7 and R8. Absent for Boss Man Co. */ products?: readonly string[] };
+export type LintFacts = { /** The host's compose files, blue/green state and live colour, for R31 (compose-steps.ts); absent: R31 stays quiet. */ compose?: ComposeFacts; addons?: AddonFacts; setsUp?: Addon; hosts?: HostFacts[]; serverHost?: string | null; newHost?: string; options?: readonly string[]; selfDeploy?: SelfDeployFacts; /** Ticket image id (lower case) → created-at, for R19's 30-day rule; absent when the caller couldn't look them up. */ images?: Record<string, string>; /** Sites (siteKey) whose docs misled the owner → when (ISO), for R19b; absent when the caller has no record to give. */ mismatchedSites?: Record<string, string>; /** The clock for R19; tests set it. */ now?: Date; /** BOS-3262: another company's own product names (otherProducts); a step naming one skips R7 and R8. Absent for Boss Man Co. */ products?: readonly string[]; /** BOS-4557: the card's question text, so R19d can check its first line when nobody on our side can open the page. */ question?: string; /** BOS-4557: what the writer tried first, so R19d catches an unopenable page mentioned only there. */ triedFirst?: string };
 
 /**
  * BOS-3262: whether a step's sentences name one of the company's own products (its name or a project's, as a whole word,
@@ -661,6 +661,152 @@ function outsideSiteFindings(step: number, prose: string, facts: LintFacts, refu
   return false;
 }
 
+// R19d (BOS-4557): a step naming a button, link or field on an outside site, or citing a screenshot, must quote the
+// exact words seen on the page or image with that date. If nobody on our side can open the page (needs a sign-in or
+// the browser fails), the card's first line says so, step 1 asks the owner for a screenshot of the first screen, and
+// steps for later screens are refused until then. The check sees only that a quote and date are present, not that
+// they are true.
+const STOP_OPTION_TEXT = /["“']?my screen looks different(?:\s*\([^)]*\))?["”']?/gi;
+/** Prose stripped of checker tags and the "My screen looks different" stop option, so neither satisfies R19d. */
+function cleanOutsideProse(prose: string): string {
+  return prose
+    .replace(new RegExp(NOT_SEEN_MARK.source, "gi"), " ")
+    .replace(new RegExp(SEEN_MARK.source, "gi"), " ")
+    .replace(STOP_OPTION_TEXT, " ");
+}
+
+/** A phrase asking the owner to send or attach a screenshot (not citing an existing one). */
+const SCREENSHOT_ASK_PHRASE = /\b(?:send|attach|take|share|upload|post|give|provide|reply\s+with|capture|grab|include|add)\s+(?:me\s+|us\s+)?(?:a|the|your|one)\s+(?:screenshots?|screen ?grabs?|pictures?|photos?|snap(?:shot)?s?)(?:\s+of\b[^.;\n]*)?/gi;
+const ASKS_FOR_FIRST_SCREENSHOT = /\b(?:send|attach|take|share|upload|post|give|provide|reply\s+with|capture|grab|include|add)\b[^.;\n]{0,40}\b(?:screenshots?|screen ?grabs?|pictures?|photos?|snap(?:shot)?s?)\b|\b(?:screenshots?|screen ?grabs?|pictures?|photos?|snap(?:shot)?s?)\b[^.;\n]{0,35}\b(?:of\s+(?:the\s+|what\s+|your\s+)?(?:first|starting|opening|initial|landing|sign-?in|log-?in|that|this)?\s*(?:screen|page|window|you see)|first|please|and\s+(?:send|attach|reply|share|upload))\b/i;
+
+function asksForFirstScreenScreenshot(prose: string): boolean {
+  return ASKS_FOR_FIRST_SCREENSHOT.test(cleanOutsideProse(prose));
+}
+
+const CITES_SCREENSHOT_PATTERNS: readonly RegExp[] = [
+  /\b(?:from|in|on|per|according to|shown in|seen in|see)\s+(?:the\s+|your\s+|that\s+|this\s+|earlier\s+|attached\s+|owner'?s\s+)?(?:screenshot|screen ?grab|image)\b/i,
+  /\b(?:the|your|that|this|earlier|attached|owner'?s)\s+(?:screenshot|screen ?grab)\b/i,
+  /\b(?:screenshot|screen ?grab|image)\s+(?:id\s+)?[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\b/i,
+  /\b(?:screenshot|screen ?grab)[^.;\n]{0,40}\b(?:shows?|says?|reads?|has|lists?|mentions?|confirms?|contains?|displays?)\b/i,
+  /\bciting\s+(?:the\s+|a\s+|your\s+)?(?:screenshot|screen ?grab|image)\b/i,
+  /\b(?:attached|ticket)\s+image\b/i,
+];
+
+function citesScreenshot(prose: string): boolean {
+  if (SEEN_MARK.test(prose)) return true;
+  const cleaned = cleanOutsideProse(prose).replace(SCREENSHOT_ASK_PHRASE, " ");
+  return CITES_SCREENSHOT_PATTERNS.some((re) => re.test(cleaned));
+}
+
+/** UI element nouns, action verbs and field-entry phrases on an outside site. */
+const OUTSIDE_UI_NOUN = /(?:"[^"\n]+"|“[^”\n]+”|'[^'\n]+'|\*\*[^*\n]+\*\*|`[^`\n]+`)\s+(?:button|link|field|box|input|tab|drop-?down|menu|checkbox|toggle|text\s*area|picker|option)\b|\b(?:the|a|an)\s+(?:[\w/'-]+\s+){1,4}(?:button|link|field|box|input|tab|drop-?down|menu|checkbox|toggle|text\s*area)\b|\b(?:button|link|field|box|input|tab|option)\s+(?:(?:labelled|labeled|called|named|marked|titled)\s+)?(?:"[^"\n]+"|“[^”\n]+”|\*\*[^*\n]+\*\*|`[^`\n]+`|'[^'\n]+')/i;
+const OUTSIDE_UI_VERB = /\b(?:press|click|tap|hit|select|choose|pick|tick|untick|uncheck)\s+(?:on\s+)?(?:the\s+)?(?:"([^"\n]+)"|“([^”\n]+)”|\*\*([^*\n]+)\*\*|`([^`\n]+)`|'([^'\n]+)'(?!\w)|(\p{Lu}[\p{L}\p{N}_'-]*(?:\s+[\p{L}\p{N}_'-]+){0,3}))/gu;
+const OUTSIDE_UI_ACTION_NOUN = /\b(?:press|click|tap|hit|follow)\s+(?:on\s+)?(?:the\s+)?(?:[\w/'-]+\s+){0,3}(?:button|link|tab|option|menu|checkbox|toggle)\b/i;
+const OUTSIDE_FIELD_ENTRY = /\b(?:fill(?:\s+in|\s+out)?|enter|type|paste|write|put)\b[^.;\n]{0,60}?\b(?:in|into)\s+(?:the\s+)?(?:"[^"\n]+"|“[^”\n]+”|\*\*[^*\n]+\*\*|`[^`\n]+`|'[^'\n]+'|\p{Lu}[\p{L}\p{N}_'-]*|[\w/'-]+\s+(?:field|box|input|text\s*area))|\bfill\s+(?:in|out)\s+(?:the\s+)?(?:"[^"\n]+"|“[^”\n]+”|\*\*[^*\n]+\*\*|`[^`\n]+`|'[^'\n]+'|\p{Lu}[\p{L}\p{N}_'-]*)/iu;
+const OUTSIDE_ARROW_PATH = /\S\s*(?:→|->|⟶|»)\s*\S/;
+
+function namesOutsideUiElement(prose: string, serverHost: string | null | undefined, options: readonly string[] | undefined): boolean {
+  if (!outsideSite(prose, serverHost)) return false;
+  const cleaned = cleanOutsideProse(prose);
+  if (OUTSIDE_UI_NOUN.test(cleaned) || OUTSIDE_UI_ACTION_NOUN.test(cleaned) || OUTSIDE_FIELD_ENTRY.test(cleaned) || OUTSIDE_ARROW_PATH.test(cleaned)) return true;
+  const own = new Set((options ?? []).map(norm));
+  for (const m of cleaned.matchAll(OUTSIDE_UI_VERB)) {
+    const raw = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? m[6] ?? "").trim();
+    const n = norm(raw);
+    if (!n || KEYS.has(n.split(" ")[0]!) || own.has(n)) continue;
+    return true;
+  }
+  return false;
+}
+
+const QUOTED_WORDS = /"([^"\n]{2,})"|“([^”\n]{2,})”|(?:^|[\s(:])'([^'\n]{2,})'(?=[\s.,;:!?)—–-]|$)/g;
+
+function hasOutsideQuote(prose: string, options: readonly string[] | undefined): boolean {
+  const cleaned = cleanOutsideProse(prose);
+  const own = new Set((options ?? []).map(norm));
+  for (const m of cleaned.matchAll(QUOTED_WORDS)) {
+    const text = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+    if (!/\S.*\S/.test(text)) continue;
+    if (own.has(norm(text))) continue;
+    return true;
+  }
+  return false;
+}
+
+function parseReadableDate(raw: string, now: Date): boolean {
+  const iso = /^\d{4}-\d{2}-\d{2}$/.test(raw);
+  const t = Date.parse(`${raw.replace(/(\d)(?:st|nd|rd|th)\b/i, "$1").replace(/\.(?=,|\s)/, "")} UTC`);
+  if (Number.isNaN(t) || t > now.getTime() + 86_400_000) return false;
+  if (iso && new Date(t).toISOString().slice(0, 10) !== raw) return false;
+  return true;
+}
+
+function hasValidDate(prose: string, now: Date): boolean {
+  const cleaned = cleanOutsideProse(prose);
+  for (const m of cleaned.matchAll(new RegExp(DATE_FORMS.source, "g"))) {
+    if (parseReadableDate(m[0], now)) return true;
+  }
+  return false;
+}
+
+/** Card wording saying nobody on our side could open the page (needs a sign-in or the browser fails). */
+const CANNOT_OPEN_PAGE = new RegExp(
+  [
+    String.raw`\b(?:nobody|no one)(?:\s+on\s+our\s+side)?\s+(?:can|could|is able to)\s+(?:open|reach|load|view|see|access)\b`,
+    String.raw`\b(?:we|i|agents?|an agent|boss man)\s+(?:can(?:'t|not)|could(?:'t| not)|(?:are|am|is)\s+unable\s+to|haven'?t\s+been\s+able\s+to)\s+(?:open|reach|load|view|see|access)\b`,
+    String.raw`\b(?:can(?:'t|not)|could(?:'t| not)|unable\s+to)\s+(?:open|reach|load|view|see|access)\s+(?:the|this|that|their|those)?\s*(?:[\w'-]+\s+){0,3}(?:page|site|website|screen|form|url|link|portal|dashboard)\b`,
+    String.raw`\b(?:page|site|website|screen|form|url|portal|dashboard)\s+(?:needs?|requires?)\s+(?:a\s+|your\s+)?(?:sign-?in|log-?in)\b`,
+    String.raw`\bbehind\s+(?:a\s+|your\s+)?(?:sign-?in|log-?in)\b`,
+    String.raw`\b(?:headless\s+)?browser\s+(?:failed|fails|wouldn'?t\s+start|could(?:n'?t|\s+not)\s+(?:start|open|load)|is\s+(?:broken|down|unavailable)|crashed)\b`,
+    String.raw`\bwithout\s+(?:a\s+|signing\s+in|logging\s+in|log-?in)[^.\n]{0,40}\b(?:only\s+shows?\s+["“]?loading|blank|can'?t|cannot|won'?t)\b`,
+    String.raw`\b(?:haven'?t|have\s+not|hasn'?t|has\s+not)\s+(?:opened|seen)\s+(?:the|this|that)\s+(?:[\w'-]+\s+){0,2}(?:page|screen|form|site|website)\b`,
+  ].join("|"),
+  "i",
+);
+
+/** Wording in step 1 of an unopenable-page card that reaches past the first screen. */
+const LATER_SCREEN_HINT = /\b(?:next|second|third|later|following|final|confirmation)\s+(?:screen|page|step)\b|\bafter\s+(?:you\s+)?(?:submit|click|press|fill|enter|choose|select)\b|\bonce\s+(?:you\s+)?(?:submit|click|press|fill|enter)\b/i;
+
+type UnopenableState = { active: boolean; saidFirstLine: boolean; firstAsksShot: boolean; firstHasLaterAction: boolean; firstIsCleanShotAsk: boolean };
+
+function unopenablePageState(steps: readonly string[], facts: LintFacts, now: Date): UnopenableState {
+  const firstProse = steps.length ? pieces(steps[0]!).prose : "";
+  const firstLine = facts.question !== undefined ? (facts.question.split(/\r?\n/).find((l) => l.trim()) ?? "") : firstProse;
+  const stepHasQuotedShot = steps.some((s) => {
+    const p = pieces(s).prose;
+    return citesScreenshot(p) && hasOutsideQuote(p, facts.options) && hasValidDate(p, now);
+  });
+  const active =
+    (facts.question !== undefined && CANNOT_OPEN_PAGE.test(facts.question)) ||
+    steps.some((s) => CANNOT_OPEN_PAGE.test(pieces(s).prose)) ||
+    (!!facts.triedFirst && !stepHasQuotedShot && CANNOT_OPEN_PAGE.test(facts.triedFirst));
+  if (!active) return { active: false, saidFirstLine: false, firstAsksShot: false, firstHasLaterAction: false, firstIsCleanShotAsk: false };
+  const saidFirstLine = CANNOT_OPEN_PAGE.test(firstLine);
+  const firstAsksShot = steps.length > 0 && asksForFirstScreenScreenshot(firstProse);
+  const firstHasLaterAction =
+    steps.length > 0 &&
+    (namesOutsideUiElement(firstProse, facts.serverHost, facts.options) || LATER_SCREEN_HINT.test(cleanOutsideProse(firstProse)));
+  const firstIsCleanShotAsk = firstAsksShot && !firstHasLaterAction && !citesScreenshot(firstProse);
+  return { active: true, saidFirstLine, firstAsksShot, firstHasLaterAction, firstIsCleanShotAsk };
+}
+
+function outsideQuoteFindings(step: number, prose: string, facts: LintFacts, now: Date, refuse: LintFinding[]): void {
+  const site = outsideSite(prose, facts.serverHost);
+  const namesUi = namesOutsideUiElement(prose, facts.serverHost, facts.options);
+  const citesShot = citesScreenshot(prose);
+  if (!namesUi && !citesShot) return;
+  const hasQuote = hasOutsideQuote(prose, facts.options);
+  const hasDate = hasValidDate(prose, now);
+  if (hasQuote && hasDate) return;
+  const why = namesUi && citesShot ? `names a button, link or field on ${site} and cites a screenshot` : namesUi ? `names a button, link or field on ${site}` : "cites a screenshot";
+  const missing = !hasQuote && !hasDate ? "doesn't quote the exact words from the page or screenshot with the date you opened it" : !hasQuote ? "doesn't quote the exact words from the page or screenshot" : "quotes words but gives no date for when you opened the page or screenshot";
+  refuse.push({
+    step,
+    rule: "R19d",
+    problem: `${why}, but ${missing}. Open the page or screenshot yourself and add the exact words you saw in quotes with that date (for example: opened 2026-12-22, shows "Exact label"). If nobody on our side can open the page (it needs a sign-in or the browser fails), say so on the card's first line, make step 1 ask the owner for a screenshot of the first screen, and leave out steps for later screens until then`,
+  });
+}
+
 // R32 (BOS-2730, the standing rule "Owner steps outside our code"): a step on an outside site, vendor image or host
 // tool says whether its claim was confirmed on the real thing: "confirmed on <host kind>, <date>" or "not yet confirmed".
 const NOT_YET_CONFIRMED = /\bnot yet confirmed\b/i;
@@ -999,7 +1145,19 @@ export function lintOwnerSteps(steps: string[], facts?: LintFacts | HostFacts[],
   const seenSites = new Set<string>();
   // not state: scratch for one call over one card; nothing is kept between calls.
   const composeSteps: ComposeStep[] = [];
+  const now = given.now ?? new Date();
+  const unopenable = unopenablePageState(steps, given, now);
   if (steps.length > STEP_LIMIT) warn.push({ step: STEP_LIMIT + 1, rule: "warn", problem: `has ${steps.length} steps, which suggests one card doing several stages' work` });
+  if (unopenable.active) {
+    if (!unopenable.saidFirstLine) {
+      refuse.push({ step: 1, rule: "R19d", problem: "says nobody on our side can open the page, but not on the card's first line. Put it on the card's first line (for example, that it needs a sign-in or the browser failed), make step 1 ask the owner for a screenshot of the first screen, and leave out steps for later screens until then" });
+    }
+    if (!unopenable.firstAsksShot) {
+      refuse.push({ step: 1, rule: "R19d", problem: `is on a card saying nobody on our side can open the page, so step 1 must ask the owner for a screenshot of the first screen (for example: "Open <URL> and send a screenshot of the first screen") before giving any other steps` });
+    } else if (unopenable.firstHasLaterAction) {
+      refuse.push({ step: 1, rule: "R19d", problem: "asks the owner to use a button, link, field or later screen on a page nobody on our side could open. Step 1 should only open the page and ask for a screenshot of the first screen; leave buttons and later steps out until the owner sends that screenshot" });
+    }
+  }
   steps.forEach((text, i) => {
     const step = i + 1;
     const { blocks, blockPieces, inline, prose, stray } = pieces(text);
@@ -1058,12 +1216,20 @@ export function lintOwnerSteps(steps: string[], facts?: LintFacts | HostFacts[],
     runnerUpdateFindings(step, text, code, given, refuse, warn);
     if (given.addons) addonFindings(step, text, given.addons, given.setsUp, refuse, warn);
     vagueHostFindings(step, prose, blocks, refuse);
-    if (outsideSiteFindings(step, prose, given, refuse, seenSites) && !notSeenStep) notSeenStep = step;
-    confirmedMarkFindings(step, prose, given, refuse);
+    const cleanShotAsk = step === 1 && unopenable.firstIsCleanShotAsk;
+    if (!cleanShotAsk) {
+      if (outsideSiteFindings(step, prose, given, refuse, seenSites) && !notSeenStep) notSeenStep = step;
+      confirmedMarkFindings(step, prose, given, refuse);
+    }
+    if (unopenable.active && step > 1) {
+      refuse.push({ step, rule: "R19d", problem: "gives a step for a later screen even though nobody on our side could open the page. Leave out steps after step 1 until the owner sends a screenshot of the first screen" });
+    } else if (!(unopenable.active && step === 1 && unopenable.firstHasLaterAction)) {
+      outsideQuoteFindings(step, prose, given, now, refuse);
+    }
     apiAddressFindings(step, prose, refuse);
     const secret = secretScreenshotFinding(step, prose, i > 0 ? pieces(steps[i - 1]!).prose : undefined, given.serverHost);
     if (secret) refuse.push(secret);
-    if (!anyOutside && outsideSite(prose, given.serverHost)) anyOutside = true;
+    if (!cleanShotAsk && !anyOutside && outsideSite(prose, given.serverHost)) anyOutside = true;
     for (const c of code) {
       const hit = INTERACTIVE.find(([re]) => re.test(c));
       if (hit) refuse.push({ step, rule: "R10", problem: `has a command that ${hit[1]}, which the owner would have to answer by typing: ${c.slice(0, 120)}. Give the value in the command, or for a secret an editor step naming the exact line (TS_AUTHKEY= in .env) or Boss Man's Secrets screen` });
