@@ -2025,6 +2025,30 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
         });
       }
 
+      // BOS-4171: the sweep must not treat a deliberate stop as an interrupted merge, and retry_merge still works.
+      it("BOS-4171: the sweep leaves the stopped merge alone, then retry_merge merges it normally", async () => {
+        const c = (ctx = await setup({ features: ["carried-check", "ci-publish", "check-jobs", "merge-base"] }));
+        await serverMode(c);
+        const waiting = await waitingOnGithub(c);
+        const stop = await c.req("POST", `/api/tickets/${c.ticket.id}/merge/cancel`);
+        expect(stop.statusCode).toBe(200);
+        expect((await waiting.ended).json()).toMatchObject({ outcome: "check_stuck" });
+        // Past the 66-minute mark, where the sweep retries an interrupted merge: this one was stopped on purpose.
+        await c.db.insert(reviewRequests).values({ ticketId: c.ticket.id, kind: "code", round: 1, status: "approved", decidedAt: new Date(Date.now() - 3 * 3_600_000), createdAt: new Date(Date.now() - 4 * 3_600_000) });
+        const attemptRows = async () =>
+          (await c.db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, c.ticket.id), eq(activity.kind, MERGE_LINE_KIND))))
+            .map((r) => r.detail as { event: string })
+            .filter((d) => d.event === "attempt").length;
+        const before = await attemptRows();
+        expect(await c.sweeps.run()).toMatchObject({ unmergedApprovals: 0 });
+        expect(await attemptRows()).toBe(before);
+        expect(await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `merge-stuck:${c.ticket.id}`))).toEqual([]);
+        // retry_merge is the deliberate new start, and it merges normally once GitHub is green.
+        c.gh.state.ci = () => green();
+        await c.review.retryMerge(c.ticket.id, { byAgentId: c.worker.id, companyId: c.company.id });
+        await vi.waitFor(async () => expect(await landing(c)).toMatchObject({ state: "finished", outcome: "merged" }), { timeout: 5_000 });
+      });
+
       it("a press on a ticket with no merge attempt running changes nothing", async () => {
         const c = (ctx = await setup());
         const stop = await c.req("POST", `/api/tickets/${c.ticket.id}/merge/cancel`);
