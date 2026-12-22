@@ -15,6 +15,7 @@ import { PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND } from "./ci-
 const PREFLIGHT_MAX_WAIT_MS = 3 * 60 * 60_000;
 import { activity, agents, checkJobs, checkResults, companies, decisions, engagements, fundingSources, quotaSamples, notifications, reviewHolds, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../db/schema.js";
 import { record } from "./activity.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { type CardOpening, checkAsk, markDecisionNotificationRead } from "./decisions.js";
 import type { AddonFacts } from "./addons.js";
 import type { CardLint, HostFacts } from "./steps.js";
@@ -1402,6 +1403,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         .returning({ id: decisions.id });
       if (!closed.length) continue;
       await log({ companyId, kind: "alert_resolved", ticketId: ladder.ticketId, reason: note, after: { decisionId: d.id }, summary: `Boss Man settled the warning: ${note}` });
+      await notifyCeoPlansCardClosed(db, d.companyId, d.id, { how: "closed by Boss Man", detail: note });
     }
   }
 

@@ -7,12 +7,13 @@
 //     settled-facts lint runs over the text (roadmap set_plan, update_ticket ceoPlan).
 //   - planLiveNote(): when shown, the Roadmap and the ticket page add "Out of date: card <id> closed <date>" and the
 //     live state of each ticket the plan names.
-//   - plansNamingCard(): when a card is answered, the plans that name it, so the CEO is told once to rewrite or clear them.
+//   - plansNamingCard() and notifyCeoPlansCardClosed(): when a card closes (answered, withdrawn or closed by Boss Man),
+//     the plans that name it, so the CEO is told once to rewrite or clear them.
 // planRefs() is written so card questions and owner-visible state notes can call it later; that is not part of this ticket.
-import { and, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { settledFactRefusal } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { companies, decisions, milestones, objectives, tickets } from "../db/schema.js";
+import { agents, companies, decisions, milestones, objectives, tickets } from "../db/schema.js";
 import { CARD_REF } from "./owner-todo.js";
 
 /** The most refs one plan is looked up for: a plan is a few lines, so more than this is not a plan. */
@@ -134,11 +135,55 @@ export async function plansNamingCard(db: Db, companyId: string, cardId: string)
   return out;
 }
 
+/** How a card closed, in words the CEO reads in the wake note. */
+export type PlanCardClose = { how: "answered" | "withdrawn" | "closed by Boss Man"; detail: string };
+
+/** A wake hook with the same shape as the decisions service's and the scheduler's notify. */
+export type PlanWake = (input: { agentId: string; reason: string; priority?: number; note: string }) => Promise<unknown>;
+
+// Wired once by app.ts to scheduler.notify, so every close path can wake the CEO without threading a hook through each service.
+let planWake: PlanWake | null = null;
+
+export function setPlanWakeHook(hook: PlanWake | null) {
+  planWake = hook;
+}
+
 /** The one wake note for the CEO when a card named in plans closes; null when no plan names it. */
-export function planCardClosedNote(cardId: string, answer: string, plans: PlanNamingCard[]): string | null {
+export function planCardClosedNote(cardId: string, close: PlanCardClose, plans: PlanNamingCard[]): string | null {
   if (!plans.length) return null;
   const id = cardId.slice(0, 8);
-  const lines = plans.slice(0, 5).map((p) => `Your plan for ${p.kind === "milestone" ? `the milestone "${p.title}"` : `${p.ref ?? "a ticket"} "${p.title}"`} names card ${id}, which just closed (${answer.slice(0, 200)}).`);
-  const how = plans.some((p) => p.kind === "milestone") ? "roadmap set_plan" : "update_ticket ceoPlan";
-  return `${lines.join("\n")}${plans.length > 5 ? `\n(${plans.length - 5} more plans name it too.)` : ""}\nRewrite or clear ${plans.length === 1 ? "it" : "them"} (${how}, plan null clears): until then the owner is shown the plan marked "Out of date".`;
+  const detail = close.detail.replace(/\s+/g, " ").trim().slice(0, 200) || close.how;
+  const how = `${close.how}: ${detail}`;
+  const lines = plans.slice(0, 5).map((p) => `Your plan for ${p.kind === "milestone" ? `the milestone "${p.title}"` : `${p.ref ?? "a ticket"} "${p.title}"`} names card ${id}, which just closed (${how}).`);
+  const kinds = new Set(plans.map((p) => p.kind));
+  const howTo = kinds.size > 1 ? "roadmap set_plan or update_ticket ceoPlan" : kinds.has("milestone") ? "roadmap set_plan" : "update_ticket ceoPlan";
+  return `${lines.join("\n")}${plans.length > 5 ? `\n(${plans.length - 5} more plans name it too.)` : ""}\nRewrite or clear ${plans.length === 1 ? "it" : "them"} (${howTo}, plan null clears): until then the owner is shown the plan marked "Out of date".`;
+}
+
+/**
+ * Shared close hook: when a card closes, wake the CEO once if any milestone or ticket plan names it. Call it only after
+ * the close has committed (so a retry or a second close path finds nothing to close and cannot wake twice). `wake`
+ * overrides the module hook where a service has its own; without either hook nothing is sent.
+ */
+export async function notifyCeoPlansCardClosed(
+  db: Db,
+  companyId: string,
+  cardId: string,
+  close: PlanCardClose,
+  opts?: { wake?: PlanWake | null; log?: (message: string) => void },
+): Promise<boolean> {
+  const wake = opts?.wake !== undefined ? opts.wake : planWake;
+  if (!wake) return false;
+  try {
+    const plans = await plansNamingCard(db, companyId, cardId);
+    const note = planCardClosedNote(cardId, close, plans);
+    if (!note) return false;
+    const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+    if (!ceo) return false;
+    await wake({ agentId: ceo.id, reason: "decision answered", priority: 3, note });
+    return true;
+  } catch (err) {
+    opts?.log?.(`looking for CEO plans that name card ${cardId} failed: ${(err as Error).message}`);
+    return false;
+  }
 }

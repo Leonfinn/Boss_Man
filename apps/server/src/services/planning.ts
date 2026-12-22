@@ -13,7 +13,7 @@ import { heldTicketIds } from "./review-holds.js";
 import { hiddenWhileRechecked } from "./card-validity.js";
 import { heldReadyTickets } from "./agent-wip.js";
 import { readingsFor } from "./key-result-readings.js";
-import { planShown } from "./plan-refs.js";
+import { planSaveCheck, planShown } from "./plan-refs.js";
 import { ticketsOfMilestones } from "./milestone-tickets.js";
 import { burnupWeeks, paceFromBurnup } from "./roadmap-burnup.js";
 
@@ -321,6 +321,9 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       // stored while it leaves those states is cleared by the sweep (milestone-risk.ts), so the page shows none either way.
       if (patch.ceoPlan) {
         if (!(patch.ceoManagesRisk ?? m.ceoManagesRisk)) throw new WorkError(422, 'Only a milestone the CEO manages at risk can have a plan. Turn on "CEO manages at risk" for it first.');
+        // BOS-3953: the same live-card check as roadmap set_plan and update_ticket ceoPlan, covering the PATCH route too.
+        const planCheck = await planSaveCheck(db, await companyOfObjective(m.objectiveId), patch.ceoPlan);
+        if (planCheck.refusal) throw new WorkError(422, planCheck.refusal);
         const planned = { ...m, ...patch };
         // BOS-2653: the owner's Roadmap works out "today" in their browser's time zone, while this read and the sweep use
         // UTC, so around midnight the two can be a calendar day apart and the screen can say At risk while a UTC read says

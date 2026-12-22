@@ -15,8 +15,9 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { issueRunToken } from "../src/mcp.js";
 import { decisions, milestones, tickets as ticketsTable, wakes } from "../src/db/schema.js";
 import { planRefs } from "../src/services/plan-refs.js";
+import { closeCardBySystem } from "../src/services/card-validity.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
-import { todayUtc } from "./helpers/today.js";
+import { daysFrom, daysFromToday, todayUtc } from "./helpers/today.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -31,7 +32,7 @@ async function setup() {
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Brian" })).json() as { id: string };
   // A milestone that is Late for good: its date has passed with work left. The CEO manages it, so a plan is accepted.
   const objective = (await req("POST", `/api/companies/${company.id}/objectives`, { title: "Ship it", priority: 1 })).json() as { id: string };
-  const milestone = (await req("POST", `/api/objectives/${objective.id}/milestones`, { title: "Ready for anyone to install", targetDate: "2026-10-10" })).json() as { id: string };
+  const milestone = (await req("POST", `/api/objectives/${objective.id}/milestones`, { title: "Ready for anyone to install", targetDate: daysFromToday(-5) })).json() as { id: string };
   await req("POST", `/api/projects/${project.id}/tickets`, { title: "Left to build", milestoneId: milestone.id, state: "in_progress" });
   await req("PATCH", `/api/milestones/${milestone.id}`, { ceoManagesRisk: true });
   const ticket = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Install guide", state: "ready" })).json() as { id: string };
@@ -54,11 +55,15 @@ async function ceoClient() {
   return c;
 }
 
-/** The card the owner answered on 3 Dec: the id the CEO's plan line named on 7 Dec. */
-async function closedCard() {
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+/** How the server writes a closing day in a plan note ("3 Dec"), read from the same clock-derived date the test uses. */
+const dayText = (d: Date) => `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`;
+
+/** A card the owner already answered two days ago: the shape the CEO's plan line named in the 7 Dec cock-up. */
+async function closedCard(answeredAt = daysFrom(new Date(), -2)) {
   const [d] = await ctx.db
     .insert(decisions)
-    .values({ companyId: ctx.company.id, kind: "question", question: "Publish the install guide?", options: ["Yes", "No"], recommendedOption: "Yes", raisedByAgentId: ctx.ceo.id, status: "answered", answer: "Yes", answeredAt: new Date("2026-12-03T10:00:00Z") })
+    .values({ companyId: ctx.company.id, kind: "question", question: "Publish the install guide?", options: ["Yes", "No"], recommendedOption: "Yes", raisedByAgentId: ctx.ceo.id, status: "answered", answer: "Yes", answeredAt })
     .returning();
   return d!;
 }
@@ -82,7 +87,7 @@ describe("planRefs reads the cards and tickets a plan names", () => {
 });
 
 describe("a plan that names a closed card is refused on save (BOS-3953)", () => {
-  it("roadmap set_plan refuses a card answered on 3 Dec, by prefix or full id, and keeps the old plan", async () => {
+  it("roadmap set_plan refuses a card answered on an earlier day, by prefix or full id, and keeps the old plan", async () => {
     const c = await ceoClient();
     const d = await closedCard();
     for (const named of [d.id.slice(0, 8), d.id]) {
@@ -91,7 +96,7 @@ describe("a plan that names a closed card is refused on save (BOS-3953)", () => 
       expect(textOf(res)).toMatch(/already answered or closed/);
       expect(textOf(res)).toMatch(/say so without the id/);
       expect(textOf(res)).toContain(d.id.slice(0, 8));
-      expect(textOf(res)).toContain("3 Dec");
+      expect(textOf(res)).toContain(dayText(d.answeredAt!));
     }
     expect(await milestonePlan()).toBeNull();
     await c.close();
@@ -111,17 +116,18 @@ describe("a plan that names a closed card is refused on save (BOS-3953)", () => 
   it("a withdrawn card counts as closed too", async () => {
     const c = await ceoClient();
     const d = await openCard();
-    await ctx.db.update(decisions).set({ status: "withdrawn", answeredAt: new Date("2026-12-04T09:00:00Z") }).where(eq(decisions.id, d.id));
+    const withdrawnAt = daysFrom(new Date(), -1);
+    await ctx.db.update(decisions).set({ status: "withdrawn", answeredAt: withdrawnAt }).where(eq(decisions.id, d.id));
     const res = await setPlan(c, `Waiting on card ${d.id.slice(0, 8)}.`);
     expect(res.isError).toBe(true);
-    expect(textOf(res)).toContain("4 Dec");
+    expect(textOf(res)).toContain(dayText(withdrawnAt));
     await c.close();
   });
 
   it("a plan that says it was settled, without the id, is accepted", async () => {
     const c = await ceoClient();
-    await closedCard();
-    const res = await setPlan(c, "The owner approved the install guide on 3 Dec; the last step is the docs link.");
+    const d = await closedCard();
+    const res = await setPlan(c, `The owner approved the install guide on ${dayText(d.answeredAt!)}; the last step is the docs link.`);
     expect(res.isError).not.toBe(true);
     expect(await milestonePlan()).toMatch(/^The owner approved/);
     await c.close();
@@ -159,8 +165,9 @@ describe("a plan is shown against what it names (BOS-3953)", () => {
     // Control: while the card is open, both show the plan as written.
     expect(await milestonePlan()).toBe(plan);
     expect(await ticketPlan()).toBe(plan);
-    await ctx.db.update(decisions).set({ status: "answered", answer: "Yes", answeredAt: new Date("2026-12-03T10:00:00Z") }).where(eq(decisions.id, d.id));
-    const out = `Out of date: card ${d.id.slice(0, 8)} closed 3 Dec.`;
+    const closedAt = daysFrom(new Date(), -3);
+    await ctx.db.update(decisions).set({ status: "answered", answer: "Yes", answeredAt: closedAt }).where(eq(decisions.id, d.id));
+    const out = `Out of date: card ${d.id.slice(0, 8)} closed ${dayText(closedAt)}.`;
     expect(await milestonePlan()).toBe(`${plan} (${out})`);
     expect(await ticketPlan()).toBe(`${plan} (${out})`);
     // Nothing was stored: the row still holds the plan as written.
@@ -192,12 +199,58 @@ describe("a card named in a plan closing wakes the CEO once (BOS-3953)", () => {
     const woken = await ceoWakes();
     expect(woken).toHaveLength(1);
     const note = woken[0]!.note ?? "";
-    expect(note).toContain(`Your plan for the milestone "Ready for anyone to install" names card ${d.id.slice(0, 8)}, which just closed (Yes)`);
+    expect(note).toContain(`Your plan for the milestone "Ready for anyone to install" names card ${d.id.slice(0, 8)}, which just closed (answered: Yes)`);
     expect(note).toContain(`"Install guide" names card ${d.id.slice(0, 8)}`);
     expect(note).toMatch(/Rewrite or clear/);
     // Once: answering the same card again (a double tap, a retry) closes nothing, so it tells the CEO nothing more.
     await ctx.decisions.answer(d.id, "Yes", { note: "Again.", settledBy: { agentId: ctx.ceo.id } }).catch(() => null);
     expect(await ceoWakes()).toHaveLength(1);
+  });
+
+  it("a card its author withdraws wakes the CEO once, saying how it closed", async () => {
+    const d = await raise("Publish the guide?");
+    const plan = `Waiting on card ${d.id.slice(0, 8)}.`;
+    await ctx.db.update(milestones).set({ ceoPlan: plan }).where(eq(milestones.id, ctx.milestone.id));
+    expect(await ctx.decisions.withdraw(d.id, { agentId: ctx.worker.id }, "No longer needed")).not.toBeNull();
+    const woken = await ceoWakes();
+    expect(woken).toHaveLength(1);
+    const note = woken[0]!.note ?? "";
+    expect(note).toContain(`names card ${d.id.slice(0, 8)}, which just closed (withdrawn: No longer needed)`);
+    expect(note).toContain(`the milestone "Ready for anyone to install"`);
+    // Withdrawing it again closes nothing, so there is no second wake.
+    expect(await ctx.decisions.withdraw(d.id, { agentId: ctx.worker.id }, "Again")).toBeNull();
+    expect(await ceoWakes()).toHaveLength(1);
+  });
+
+  it("a card Boss Man closes itself wakes the CEO once, saying Boss Man closed it", async () => {
+    const d = await openCard();
+    const plan = `Waiting on card ${d.id.slice(0, 8)}.`;
+    await ctx.db.update(milestones).set({ ceoPlan: plan }).where(eq(milestones.id, ctx.milestone.id));
+    const card = { id: d.id, companyId: ctx.company.id, question: d.question };
+    expect(await closeCardBySystem(ctx.db, card, "Its ticket is finished", { now: () => new Date() })).toBe(true);
+    const woken = await ceoWakes();
+    expect(woken).toHaveLength(1);
+    const note = woken[0]!.note ?? "";
+    expect(note).toContain(`names card ${d.id.slice(0, 8)}, which just closed (closed by Boss Man: Its ticket is finished)`);
+    expect(note).toContain(`the milestone "Ready for anyone to install"`);
+    // Closing it again finds nothing open, so there is no second wake.
+    expect(await closeCardBySystem(ctx.db, card, "Again", { now: () => new Date() })).toBe(false);
+    expect(await ceoWakes()).toHaveLength(1);
+  });
+
+  it("the looks-stuck plan card shows the live Out of date note after its 300-character cut", async () => {
+    const d = await openCard();
+    const body = "Review the rollout checklist and verify the install guide steps against the latest build. ".repeat(4);
+    const plan = `${body}card ${d.id.slice(0, 8)}.`;
+    expect(body.length).toBeGreaterThan(300);
+    const closedAt = daysFrom(new Date(), -2);
+    await ctx.db.update(decisions).set({ status: "answered", answer: "Yes", answeredAt: closedAt }).where(eq(decisions.id, d.id));
+    await ctx.db.update(ticketsTable).set({ systemState: "review", ceoPlan: plan, ceoPlanDeadline: daysFrom(new Date(), -1), ceoPlanAlertedAt: null }).where(eq(ticketsTable.id, ctx.ticket.id));
+    await ctx.sweeps.run();
+    const card = (await ctx.db.select().from(decisions).where(eq(decisions.companyId, ctx.company.id))).find((x) => x.question.includes(`The plan for "Install guide"`));
+    expect(card).toBeTruthy();
+    const live = `(Out of date: card ${d.id.slice(0, 8)} closed ${dayText(closedAt)}.)`;
+    expect(card!.question).toContain(`The plan was: ${plan.slice(0, 300)} ${live}`);
   });
 
   it("wakes no one when no plan names the card", async () => {

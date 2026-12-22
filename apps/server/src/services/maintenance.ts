@@ -10,6 +10,7 @@ import type { Db } from "../db/client.js";
 import { agents, checkWorkers, companies, decisions, runnerEvents, runs, settings, tickets } from "../db/schema.js";
 import { CANCEL_RUNNER_UPDATE, CANCEL_UPDATE, DEADLINE_WAIT_MINUTES, STOP_AND_UPDATE, STOP_CHECKS_UPDATE_NOW, STOP_THESE_CARRY_ON, SWAP_WHEN_DONE, WAIT_TEN_MORE } from "./decisions.js";
 import type { NotifyInput } from "./notifications.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { expectRestart } from "./runner-restarts.js";
 import { untrusted, wrapUpEndWords, wrapUpWords, type WrapEnd, type WrapTieView } from "@boss-man/shared";
 import { autoWrapDue, autoWrapStuck, EMPTY_CHAIN, forUpdateOf, handsOverAtGoLive, stepTie, tieView, type AutoWrap, type UpdateChain, type WrapTie } from "./update-chain.js";
@@ -594,10 +595,12 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
   }
 
   async function withdrawQuestion() {
-    await db
+    const closed = await db
       .update(decisions)
       .set({ status: "withdrawn", dedupeKey: null })
-      .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'maintenance'`));
+      .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'maintenance'`))
+      .returning({ id: decisions.id, companyId: decisions.companyId });
+    for (const c of closed) await notifyCeoPlansCardClosed(db, c.companyId, c.id, { how: "closed by Boss Man", detail: "the maintenance question no longer applies" });
   }
 
   /** Whether this runner still needs recreating in this drain. */

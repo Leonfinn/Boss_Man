@@ -13,6 +13,7 @@ import { wakeUpdateWatchers, wakeWatchers } from "./watch-triggers.js";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, ownerHolds, owners, projects, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import { priorityGroup } from "./priority-group.js";
 import { AnswerError, APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW, TODO_FAILED, UPDATE_RUNNERS, clearOwnerTodo, fixesLiveHeading, markDecisionNotificationRead, raiseOwnerTodo, readyHeading, reraiseHeldHandApply, vetOwnerTodoSteps, type DecisionContext, type DeployUpdate, type DeployUrgent, type LiveFix } from "./decisions.js";
@@ -1265,8 +1266,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   /** A card closed by the product, not answered: its notification is marked read here (BOS-413). */
   async function withdrawOpen(id: string, notice?: ClosedNotice | ((steps?: string[]) => ClosedNotice)) {
     const [row] = await db.select({ context: decisions.context }).from(decisions).where(eq(decisions.id, id));
-    await db.update(decisions).set({ status: "withdrawn", answeredAt: new Date(), dedupeKey: null }).where(and(eq(decisions.id, id), eq(decisions.status, "open")));
+    const [closed] = await db.update(decisions).set({ status: "withdrawn", answeredAt: new Date(), dedupeKey: null }).where(and(eq(decisions.id, id), eq(decisions.status, "open"))).returning({ id: decisions.id, companyId: decisions.companyId });
     await markDecisionNotificationRead(db, id);
+    if (closed) await notifyCeoPlansCardClosed(db, closed.companyId, closed.id, { how: "closed by Boss Man", detail: "the card is no longer needed" });
     // BOS-739: a card the system closed leaves a notice where it was, so an owner part-way through its
     // hand steps knows why it closed (and where to carry on). Its steps stay readable with the notice.
     const ctx = row?.context as SelfDeployContext | undefined;

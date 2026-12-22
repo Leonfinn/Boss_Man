@@ -110,7 +110,7 @@ import { workService, WorkError } from "./services/work.js";
 import { workingHoursNotes } from "./services/working-hours-note.js";
 import { refreshBriefs } from "./services/project-brief.js";
 import { planningService } from "./services/planning.js";
-import { planShown } from "./services/plan-refs.js";
+import { planShown, setPlanWakeHook } from "./services/plan-refs.js";
 import { chaptersService } from "./services/chapters.js";
 import { FeedbackError, feedbackService } from "./services/feedback.js";
 import { portalRoutes, sendLogo, type PortalLimits } from "./portal.js";
@@ -674,6 +674,8 @@ export async function buildApp(opts: AppOptions) {
     alert: (companyId, question, o) => alerts.raise({ companyId, question, ...o }),
   });
   decisionsSvc.setWakeHook((w) => scheduler.notify(w.agentId, w));
+  // BOS-3953: every card close path can wake the CEO when a plan names the closed card.
+  setPlanWakeHook((w) => scheduler.notify(w.agentId, w));
   // DR-058: a withdrawn owner card tells the feed (a quiet note) as well as Decisions.
   decisionsSvc.setNotifyHook((n) => notes.notify(n));
   const maintenance = maintenanceService(db, {

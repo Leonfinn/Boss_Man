@@ -8,7 +8,7 @@ import type { NotifyInput } from "./notifications.js";
 import { answerWakeTarget } from "./answer-wake-target.js";
 import { heldTicketForAnswer } from "./answer-held-ticket.js";
 import { dropSettledCardWakes } from "./settled-card-wakes.js";
-import { planCardClosedNote, plansNamingCard } from "./plan-refs.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { applyFenceAnswer, applyFenceUnavailableAnswer, applyGuardAnswer, checkFenceAnswer } from "./fence-default.js";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import {
@@ -500,6 +500,7 @@ export async function clearCarriedCards(db: Db, ticketId: string, withdrawal: Wi
     if (done) {
       cleared++;
       await markDecisionNotificationRead(db, r.id, new Date(withdrawal.at));
+      await notifyCeoPlansCardClosed(db, r.companyId, r.id, { how: "closed by Boss Man", detail: withdrawal.note });
     }
   }
   return cleared;
@@ -524,6 +525,7 @@ export async function clearMergeCards(db: Db, ticketId: string, withdrawal: With
     if (done) {
       cleared++;
       await markDecisionNotificationRead(db, r.id, new Date(withdrawal.at));
+      await notifyCeoPlansCardClosed(db, r.companyId, r.id, { how: "closed by Boss Man", detail: withdrawal.note });
     }
   }
   // An answered or withdrawn card keeps its key (the column is unique), which would swallow a fresh insert silently (BOS-362).
@@ -535,7 +537,7 @@ export async function clearMergeCards(db: Db, ticketId: string, withdrawal: With
  * One open sign-off card per ticket (BOS-446): a new review round closes the older "Merge it, or send it back?"
  * cards, and the ticket's wait on them. Returns how many were closed.
  */
-export async function supersedeSignoffs(db: Db, ticketId: string, withdrawal: Withdrawal) {
+export async function supersedeSignoffs(db: Db, ticketId: string, withdrawal: Withdrawal, defer?: Array<{ id: string; companyId: string; note: string }>) {
   const rows = await db
     .select()
     .from(decisions)
@@ -551,6 +553,9 @@ export async function supersedeSignoffs(db: Db, ticketId: string, withdrawal: Wi
       cleared++;
       await markDecisionNotificationRead(db, r.id, new Date(withdrawal.at));
       await db.delete(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, r.id));
+      // A caller inside a transaction passes `defer` and wakes after commit (a wake query on the outer connection would wait on it).
+      if (defer) defer.push({ id: r.id, companyId: r.companyId, note: withdrawal.note });
+      else await notifyCeoPlansCardClosed(db, r.companyId, r.id, { how: "closed by Boss Man", detail: withdrawal.note });
     }
   }
   return cleared;
@@ -1034,6 +1039,7 @@ export async function withdrawOwnerSetup(db: Db, cardId: string, ticketIds: stri
     if (ticketIds.length) await db.update(tickets).set({ ownerSetupDecisionId: null }).where(inArray(tickets.id, ticketIds));
     await record(db, { companyId: row.companyId, ticketId: ticketIds[0] ?? (open.context as { ticketId?: string }).ticketId ?? null, kind: "decision_withdrawn", summary: note, at: now });
     if (deps?.notify) await leaveClosedNotice(db, row.id, closedNotice, { notify: deps.notify, now: deps.now });
+    await notifyCeoPlansCardClosed(db, row.companyId, row.id, { how: "closed by Boss Man", detail: note });
   }
   return row ?? null;
 }
@@ -1047,6 +1053,7 @@ export async function clearOwnerTodo(db: Db, key: string, summary: string) {
     .returning({ id: decisions.id, companyId: decisions.companyId });
   if (row) await record(db, { companyId: row.companyId, kind: "decision_answered", summary, at: new Date() });
   if (row) await markDecisionNotificationRead(db, row.id);
+  if (row) await notifyCeoPlansCardClosed(db, row.companyId, row.id, { how: "closed by Boss Man", detail: summary });
   return row ?? null;
 }
 
@@ -2882,8 +2889,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
 
     /** Takes a skill decision off the owner's queue when the proposal ended some other way. */
     async withdrawSkill(id: string) {
-      const [done] = await db.update(decisions).set({ status: "withdrawn", dedupeKey: null, answeredAt: now() }).where(and(eq(decisions.id, id), eq(decisions.status, "open"))).returning({ id: decisions.id });
-      if (done) await markDecisionNotificationRead(db, id, now());
+      const [done] = await db.update(decisions).set({ status: "withdrawn", dedupeKey: null, answeredAt: now() }).where(and(eq(decisions.id, id), eq(decisions.status, "open"))).returning({ id: decisions.id, companyId: decisions.companyId });
+      if (done) {
+        await markDecisionNotificationRead(db, id, now());
+        await notifyCeoPlansCardClosed(db, done.companyId, id, { how: "closed by Boss Man", detail: "the skill proposal ended" }, { wake, log });
+      }
     },
 
     setLoopHooks(hooks: LoopHooks) {
@@ -3739,6 +3749,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         await markDecisionNotificationRead(db, d.id, now());
         const [held] = await db.select({ ticketId: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, newId));
         await record(db, { companyId: d.companyId, agentId: input.agentId, ticketId: held?.ticketId, kind: "decision_reissued", summary: `CEO reissued "${d.question}" with more detail${via}`, at: now() });
+        await notifyCeoPlansCardClosed(db, d.companyId, d.id, { how: "withdrawn", detail: "the CEO reissued it with more detail" }, { wake, log });
         return { outcome: "reissue" as const, id: newId, inPlace: false };
       }
       const raiser = d.raisedByAgentId ? (await db.select({ role: agents.role }).from(agents).where(eq(agents.id, d.raisedByAgentId)))[0] : undefined;
@@ -3869,6 +3880,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if (!closed) return null;
       await markDecisionNotificationRead(db, d.id, now());
       await record(db, { companyId: d.companyId, agentId: input.agentId, kind: "decision_withdrawn", summary: `${ceo.name} withdrew "${d.question}": ${note}`, at: now() });
+      await notifyCeoPlansCardClosed(db, d.companyId, d.id, { how: "withdrawn", detail: note }, { wake, log });
       if (facts && rb?.ok) await noticeWithdrawn(d, facts, { agentId: input.agentId, agent: ceo.name, reason: rb.reason, replacedBy: rb.replacedBy });
       // BOS-4263: keep the ticket held on the covering shared-fault or CI-pause card without sending it back or touching its
       // approvals. An existing reviewer hold stays untouched; a ticket with no hold yet gets Boss Man's hold on that card.
@@ -4162,14 +4174,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       await dropSettledCardWakes(db, d.companyId, id, now).catch((err) => log(`answering decision ${id} was saved, but dropping the CEO's wakes for it failed: ${(err as Error).message}`));
       // BOS-3953: a CEO plan (a milestone's or a ticket's) that names this card is now out of date: the CEO is told once to rewrite or clear it.
       // A permission card is answered all day and no plan is about one, so only the other kinds are looked up.
-      if (wake && ctx.type !== "permission") {
-        try {
-          const note = planCardClosedNote(id, answer, await plansNamingCard(db, d.companyId, id));
-          const [ceo] = note ? await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt))) : [];
-          if (ceo && note) await wake({ agentId: ceo.id, reason: "decision answered", priority: 3, note });
-        } catch (err) {
-          log(`answering decision ${id} was saved, but looking for CEO plans that name it failed: ${(err as Error).message}`);
-        }
+      if (ctx.type !== "permission") {
+        await notifyCeoPlansCardClosed(db, d.companyId, id, { how: "answered", detail: answer }, { wake, log });
       }
 
       // The answer goes on the conversation of every ticket the card was about (BOS-951): the wake that
@@ -4728,6 +4734,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       await db.delete(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, id));
       for (const f of freed) await releaseIfFree(f.ticketId, false);
       await record(db, { companyId: d.companyId, agentId: actor.agentId, ticketId: freed[0]?.ticketId, kind: "decision_withdrawn", summary: `Withdrew "${d.question}"${reason ? `: ${reason}` : ""}`, at: now() });
+      await notifyCeoPlansCardClosed(db, d.companyId, id, { how: "withdrawn", detail: reason?.trim() || "taken back by the agent that raised it" }, { wake, log });
       if (facts && rb?.ok) {
         const [who] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, actor.agentId));
         await noticeWithdrawn(d, facts, { agentId: actor.agentId, agent: who?.name ?? "An agent", reason: rb.reason, replacedBy: rb.replacedBy });

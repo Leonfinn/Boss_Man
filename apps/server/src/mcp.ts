@@ -29,6 +29,7 @@ import { imageMarkdown, seenImageDates, TicketImageError, type ticketImagesServi
 import { screenMismatchSites } from "./services/outside-site-mismatch.js";
 import { readZip, ZipReadError } from "./services/attachment-zip.js";
 import { ceoPlanText } from "./services/ceo-plan.js";
+import { planShown } from "./services/plan-refs.js";
 import { AnswerError, APPROVE_PLAN, CEO_QUESTION_HANDOVER_MINUTES, KEEP_PLANNING, OPENING_WHY_MAX, OWNER_HANDS_HINT, OWNER_ONLY_KINDS, REPLACES_MAX, checkAsk, fillCardText, FIXES_LIVE_MAX, fixesLiveProblem, type DroppedOrderLink, type decisionsService } from "./services/decisions.js";
 import { myOpenCards, myOpenCardsText, openQuestionCardsOnTicket, secondOpenCardRefusal } from "./services/second-open-card.js";
 import { LINT_OVERRIDE_HELP, lintOverrideSchema } from "./services/lint-override.js";
@@ -1654,6 +1655,8 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
       const workflowLine = t.branch && !t.mergeCommit && ["in_progress", "review", "blocked"].includes(t.systemState)
         ? await review.diff(t.id, scope.companyId).then((d) => workflowWarningLine(changedWorkflowFiles(d.files.map((f) => f.path))), () => "")
         : "";
+      // BOS-3953: the plan reads against the live cards and tickets it names ("Out of date" when one closed).
+      const ceoPlan = ceoPlanText({ ...t, ceoPlan: await planShown(db, scope.companyId, t.ceoPlan) }, new Date(), 2000);
       // One page covers the whole thing, description through conversation, so a long owner message is
       // followed rather than cut; the whole text is paged by offset, and a long line is split and continued.
       const head = [
@@ -1680,7 +1683,7 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
           : []),
         ...(t.ownerSetup?.trim() ? ["", "## After it goes live, the owner will need to", ...t.ownerSetup.trim().split(/\r?\n/).map((l) => `- ${l.trim()}`)] : []),
         ...(t.fixesLive?.trim() ? ["", "## Fixes live", `${t.fixesLive.trim()} (when it merges, the deploy card is marked urgent and the owner is paged once).`] : []),
-        ...(ceoPlanText(t, new Date(), 2000) ? ["", "## CEO plan", ceoPlanText(t, new Date(), 2000)!] : []),
+        ...(ceoPlan ? ["", "## CEO plan", ceoPlan] : []),
         ...(t.plan && t.planApprovedAt ? ["", "## Approved plan", t.plan] : []),
         "",
         "## What it produced",
