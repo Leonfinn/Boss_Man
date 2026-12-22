@@ -7,8 +7,10 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { runners } from "../src/db/schema.js";
+import { agents, runners, runs } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
+import { REPLY_PURPOSE } from "../src/services/scheduler.js";
+import { previousRunNote, toolCallsOfRun } from "../src/services/run-trace.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -96,7 +98,39 @@ describe("a dead run's tool calls (BOS-4522)", () => {
     await c.emit({ type: "run.ended", runId: first.runId, stopReason: "end_turn", error: null });
     await c.scheduler.wake({ agentId: c.ceo.id, reason: "follow-up", ticketId: t.id });
     await c.scheduler.tick();
-    expect(c.starts().slice(1).every((s) => !s.prompt.includes("ended without finishing"))).toBe(true);
+    const later = c.starts().slice(1);
+    expect(later.length, "a second run started").toBeGreaterThan(0);
+    expect(later.every((s) => !s.prompt.includes("ended without finishing"))).toBe(true);
+  });
+
+  it("a later run that died before any call, or a finished reply run, does not hide the run that sent calls", async () => {
+    const c = (ctx = await setup());
+    const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Router change", assigneeAgentId: c.ceo.id })).json() as { id: string };
+    await c.scheduler.tick();
+    const first = c.starts()[0]!;
+    await c.emit({ type: "run.started", runId: first.runId, agentId: c.ceo.id, acpSessionId: "sess-1", model: "opus" });
+    await c.emit({ type: "run.update", runId: first.runId, update: { kind: "tool_call", toolCallId: "r1", title: "Apply patch to router.conf", toolKind: "edit", status: "in_progress" } });
+    await c.emit({ type: "run.ended", runId: first.runId, stopReason: null, error: "network lost" });
+    const [a] = await c.db.select({ startedAt: runs.startedAt }).from(runs).where(eq(runs.id, first.runId));
+    const after = (s: number) => new Date(a!.startedAt.getTime() + s * 1000);
+    // Run B: never started (the network still down). Then a short reply run that finished.
+    await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, ticketId: t.id, startedAt: after(60), endedAt: after(61), outcome: "lost: never started" });
+    await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, ticketId: t.id, startedAt: after(120), endedAt: after(130), outcome: "done", purpose: REPLY_PURPOSE });
+
+    const note = await previousRunNote(c.db, c.ceo.id, t.id, [REPLY_PURPOSE]);
+    expect(note).toContain("Your last 2 runs on this ticket ended without finishing");
+    expect(note).toContain("lost: never started");
+    expect(note).toMatch(/edit: Apply patch to router\.conf \(sent, no result\)/);
+    // The wake itself carries it.
+    await c.scheduler.wake({ agentId: c.ceo.id, reason: "follow-up", ticketId: t.id });
+    await c.scheduler.tick();
+    const later = c.starts().slice(1);
+    expect(later.length, "a second run started").toBeGreaterThan(0);
+    expect(later.some((s) => s.prompt.includes("Apply patch to router.conf (sent, no result)"))).toBe(true);
+
+    // A finished work run after them ends the look-back.
+    await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, ticketId: t.id, startedAt: after(200), endedAt: after(260), outcome: "done" });
+    expect(await previousRunNote(c.db, c.ceo.id, t.id, [REPLY_PURPOSE])).toBeNull();
   });
 
   it("the CEO reads any run's calls of its company with runs tools: titles and status, no output", async () => {
@@ -106,13 +140,34 @@ describe("a dead run's tool calls (BOS-4522)", () => {
     const first = c.starts()[0]!;
     await c.emit({ type: "run.started", runId: first.runId, agentId: c.ceo.id, acpSessionId: "sess-1", model: "opus" });
     await c.emit({ type: "run.update", runId: first.runId, update: { kind: "tool_call", toolCallId: "a", title: "Edit router.conf", toolKind: "edit", status: "in_progress", inputSummary: "SECRET-INPUT" } });
+    // A shell call's title is the command: a heredoc body with an unlabelled password redact() can't spot.
+    const command = "cat > /tmp/router.cfg <<EOF\nadmin_password hunter2-FAKE\nEOF\nsshpass -p FAKE-PW ssh admin@example.com reload";
+    await c.emit({ type: "run.update", runId: first.runId, update: { kind: "tool_call", toolCallId: "b", title: command, toolKind: "execute", status: "in_progress" } });
+    await c.emit({ type: "run.update", runId: first.runId, update: { kind: "tool_call", toolCallId: "c", title: "router_set {\"password\":\"FAKE-OTHER\"}", toolKind: "other", status: "completed" } });
     const client = await c.mcp(c.ceo.id, first.runId);
     const out = JSON.parse(textOf(await client.callTool({ name: "runs", arguments: { action: "tools", runId: first.runId } })));
-    expect(out.calls).toHaveLength(1);
+    expect(out.calls).toHaveLength(3);
     expect(out.calls[0]).toMatchObject({ tool: "edit", target: "Edit router.conf", result: "sent, no result" });
-    expect(JSON.stringify(out)).not.toContain("SECRET-INPUT");
-    const other = textOf(await client.callTool({ name: "runs", arguments: { action: "tools", runId: "00000000-0000-4000-8000-000000000000" } }));
-    expect(other).toMatch(/not in your company/);
+    expect(out.calls[1]).toMatchObject({ tool: "execute", target: "", result: "sent, no result" });
+    expect(out.calls[2]).toMatchObject({ tool: "other", target: "", result: "completed" });
+    const json = JSON.stringify(out);
+    for (const secret of ["SECRET-INPUT", "hunter2", "FAKE-PW", "FAKE-OTHER", "cat >"]) expect(json).not.toContain(secret);
+
+    // The run's own agent sees its command's first line, cut before the heredoc, and none of the body.
+    const own = await toolCallsOfRun(c.db, first.runId, "own-agent");
+    expect(own[1]!.target).toBe("cat > /tmp/router.cfg");
+    expect(JSON.stringify(own)).not.toMatch(/hunter2|FAKE-PW/);
+
+    // A run of another company, real: dropping the company check would return its calls.
+    const other = (await c.req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const [theirs] = await c.db.insert(runs).values({ companyId: other.company.id, agentId: other.ceo.id, startedAt: new Date(), endedAt: new Date(), outcome: "lost: runner restarted" }).returning();
+    expect(textOf(await client.callTool({ name: "runs", arguments: { action: "tools", runId: theirs!.id } }))).toMatch(/not in your company/);
     await client.close();
+
+    // Not the CEO: an agent that has the runs tool (the analyst) is refused.
+    const [analyst] = await c.db.insert(agents).values({ companyId: c.company.id, name: "Moony", role: "worker", agentKind: "claude", template: "data-analytics" }).returning();
+    const asAnalyst = await c.mcp(analyst!.id, first.runId);
+    expect(textOf(await asAnalyst.callTool({ name: "runs", arguments: { action: "tools", runId: first.runId } }))).toMatch(/Only your company's CEO/);
+    await asAnalyst.close();
   });
 });

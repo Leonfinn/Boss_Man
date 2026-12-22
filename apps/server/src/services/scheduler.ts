@@ -943,7 +943,7 @@ export function schedulerService(
         if (t.t.systemState === "done" && w.reason !== WATCH_REASON && w.reason !== REVIEW_REASON && !fromOwner(w)) lines.push("", "This ticket is already done. Read its state note once; if nothing on it needs doing, say so in one line and end your run after this one turn: a run on a finished ticket holds a slot for nothing.");
         if (notStarted) lines.push("", `You have NOT started this ticket: ${notStarted} You can read it, reply on it and suggest what it waits for, but don't begin the work.`);
         // BOS-4522: how this agent's last run here ended, when it did not finish, and what it did: never leave the agent to guess "not started".
-        const lastRun = await previousRunNote(db, agent.id, t.t.id);
+        const lastRun = await previousRunNote(db, agent.id, t.t.id, [REPLY_PURPOSE]);
         if (lastRun) lines.push("", lastRun);
         if (t.t.body) lines.push("", cut(t.t.body, 8000, () => "read the full ticket with tickets read"));
         const note = stateNoteLine(t.t, now());
