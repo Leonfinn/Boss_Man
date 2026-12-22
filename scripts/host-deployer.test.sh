@@ -1114,6 +1114,26 @@ req server "$c1" 33333333-3333-3333-3333-333333333333
 host
 has "$D/outbox/status.json" "already handled"
 
+# 3d. BOS-4101: history.jsonl has a size limit. Past BOSSMAN_HISTORY_MAX_BYTES (here 4000 bytes, 5 MB by default) the next entry
+# cuts it to its newest half from a whole line: the oldest entries go, the newest stay, and the cut is logged. On the old code the
+# file only ever grew, so every check below failed.
+for i in $(seq 1 200); do printf '{"id": "00000000-0000-0000-0000-%012d", "result": "deployed"}\n' "$i" >>"$D/outbox/history.jsonl"; done
+[[ $(stat -c %s "$D/outbox/history.jsonl") -gt 10000 ]] || fail "3d: the fixture history is not over the limit"
+req server "$c1" 33333333-3333-3333-3333-333333333333
+BOSSMAN_HISTORY_MAX_BYTES=4000 host
+has "$D/outbox/status.json" "already handled"
+[[ $(stat -c %s "$D/outbox/history.jsonl") -le 4000 ]] || fail "3d: history.jsonl was not cut: $(stat -c %s "$D/outbox/history.jsonl") bytes"
+has "$D/outbox/history.jsonl" '"00000000-0000-0000-0000-000000000200"'
+hasnt "$D/outbox/history.jsonl" '"00000000-0000-0000-0000-000000000001"'
+[[ $(head -c 1 "$D/outbox/history.jsonl") == "{" ]] || fail "3d: the cut left half a line first: $(head -n 1 "$D/outbox/history.jsonl")"
+[[ $(tail -n 1 "$D/outbox/history.jsonl") == *'"33333333-3333-3333-3333-333333333333"'* ]] || fail "3d: the newest entry is not last"
+has "$D/deployer.log" "history.jsonl passed its limit of 4000 bytes"
+# Under the limit nothing is cut.
+before="$(stat -c %s "$D/outbox/history.jsonl")"
+req server "$c1" 33333333-3333-3333-3333-333333333333
+host
+[[ $(stat -c %s "$D/outbox/history.jsonl") -gt "$before" ]] || fail "3d: a file under the limit was cut"
+
 # 4. Rate limit: a second server deploy inside 10 minutes is refused, and the webhook says so.
 c2="$(push apps/server/b)"
 req server "$c2"
@@ -2375,10 +2395,17 @@ mv "$T/bin/docker.real" "$T/bin/docker"
 [[ $(status result) == rolled_back ]] || fail "db restarted during the swap: $(cat "$D/outbox/status.json")"
 has "$D/outbox/status.json" "whole-stack check found"; plain "S3 database restarted during the swap"; live_is blue
 
-# --- The staging lane (BOS-1472): its own request/status files, main-only commits, smoke checks, memory hold ---
+# --- The staging lane (BOS-1472, BOS-4484): its own request/status files, main-only commits, smoke checks, memory hold, on-demand start/auto-stop ---
 cat >"$T/w/scripts/deploy-staging.sh" <<'STUB'
 #!/usr/bin/env bash
 echo "deploy-staging.sh $* production_dirs=${BOSSMAN_PRODUCTION_DIRS:-}" >>"$STUB_LOG"
+if [[ ${1:-} == --stop ]]; then
+  if [[ -n ${STUB_STAGING_STOP_RC:-} ]]; then
+    echo "${STUB_STAGING_STOP_MSG:-stop failed}"
+    exit "$STUB_STAGING_STOP_RC"
+  fi
+  exit 0
+fi
 [[ -z ${STUB_STAGING_RC:-} ]] || { echo "build step failed: image pull denied"; echo "login with password=hunter2 rejected"; echo "curl -H Authorization: Bearer faketoken123 failed"; echo "retry Authorization: Basic dXNlcjpwYXNz failed"; echo "sent bearer standalone55 once"; exit "$STUB_STAGING_RC"; }
 git checkout --quiet "$1"
 STUB
@@ -2430,11 +2457,18 @@ host
 has "$D/outbox/staging-lane.json" '"configured": "true"'
 sid="$(node -e 'console.log(crypto.randomUUID())')"
 sreq "$s1" "$sid"; host
-[[ $(sstatus result) == deployed && $(sstatus smoke) == passed && $(sstatus check_address) == pass && $(sstatus check_signin) == skipped ]] || fail "staging deploy: $(cat "$D/outbox/staging-status.json")"
+[[ $(sstatus result) == deployed && $(sstatus smoke) == passed && $(sstatus check_address) == pass && $(sstatus check_signin) == skipped && $(sstatus staging_stopped) == true ]] || fail "staging deploy: $(cat "$D/outbox/staging-status.json")"
 [[ $(sstatus to_commit) == "$s1" && $(sstatus id) == "$sid" && $(sstatus runner_image) == abc123 ]] || fail "staging status fields: $(cat "$D/outbox/staging-status.json")"
 [[ $(git -C "$T/stg" rev-parse HEAD) == "$s1" ]] || fail "the stub did not check out the commit"
 has "$STUB_LOG" "deploy-staging.sh $s1 production_dirs=$(cd "$T/src" && pwd)"
 has "$STUB_LOG" "smoke-staging.sh $s1 before="
+has "$STUB_LOG" "deploy-staging.sh --stop production_dirs=$(cd "$T/src" && pwd)"
+# Order: deploy -> smoke -> stop (BOS-4484: default STAGING_IDLE_SECONDS=0 stops staging right after smoke checks).
+l_dep="$(grep -n "^deploy-staging.sh $s1 " "$STUB_LOG" | head -n 1 | cut -d: -f1)"
+l_smk="$(grep -n "^smoke-staging.sh $s1 " "$STUB_LOG" | head -n 1 | cut -d: -f1)"
+l_stp="$(grep -n "^deploy-staging.sh --stop " "$STUB_LOG" | head -n 1 | cut -d: -f1)"
+((l_dep < l_smk && l_smk < l_stp)) || fail "staging order wrong (deploy=$l_dep smoke=$l_smk stop=$l_stp): $(cat "$STUB_LOG")"
+has "$D/outbox/staging-status.json" "stopped to free host memory"
 has "$D/outbox/staging-history.jsonl" "$sid"
 [[ ! -e $D/outbox/status.json ]] || fail "a staging deploy wrote production's status.json"
 hasnt "$D/outbox/history.jsonl" "$sid"
@@ -2449,16 +2483,28 @@ sreq "$s1"; host
 has "$R" "only one staging deploy"
 [[ $(sstatus result) == deployed && $(sstatus id) == "$sid" ]] || fail "a rate-limit refusal replaced the last real staging record: $(cat "$D/outbox/staging-status.json")"
 hasnt "$D/outbox/staging-status.json" "only one staging deploy"
-[[ $(grep -c "^deploy-staging.sh" "$STUB_LOG") == 1 ]] || fail "staging deployed more than once: $(cat "$STUB_LOG")"
+[[ $(grep -c "^deploy-staging.sh [0-9a-f]" "$STUB_LOG") == 1 ]] || fail "staging deployed more than once: $(cat "$STUB_LOG")"
+
+# BOS-4101: staging-history.jsonl has the same size limit as history.jsonl. The newest entries stay (the replay check reads them),
+# the oldest go, and the file starts on a whole line. On the old code it only ever grew.
+for i in $(seq 1 200); do printf '{"id": "00000000-0000-0000-0000-%012d", "target": "staging", "result": "deployed"}\n' "$i" >>"$D/outbox/staging-history.jsonl"; done
+[[ $(stat -c %s "$D/outbox/staging-history.jsonl") -gt 10000 ]] || fail "the fixture staging history is not over the limit"
+sreq "$s1" "$sid"; BOSSMAN_HISTORY_MAX_BYTES=4000 host
+has "$R" "already handled"
+[[ $(stat -c %s "$D/outbox/staging-history.jsonl") -le 4000 ]] || fail "staging-history.jsonl was not cut: $(stat -c %s "$D/outbox/staging-history.jsonl") bytes"
+has "$D/outbox/staging-history.jsonl" '"00000000-0000-0000-0000-000000000200"'
+hasnt "$D/outbox/staging-history.jsonl" '"00000000-0000-0000-0000-000000000001"'
+[[ $(head -c 1 "$D/outbox/staging-history.jsonl") == "{" ]] || fail "the staging cut left half a line first"
+has "$D/deployer.log" "staging-history.jsonl passed its limit of 4000 bytes"
 
 # Only main: a commit on a side branch is refused before anything runs.
 rm -f "$D/state/last-staging"; sreq "$side"; host
 has "$R" "is not on main"
-[[ $(grep -c "^deploy-staging.sh" "$STUB_LOG") == 1 ]] || fail "a non-main commit reached deploy-staging.sh"
+[[ $(grep -c "^deploy-staging.sh [0-9a-f]" "$STUB_LOG") == 1 ]] || fail "a non-main commit reached deploy-staging.sh"
 # A commit from before the lane (no scripts/smoke-staging.sh) is refused, and the lane file says which repository staging follows.
 rm -f "$D/state/last-staging"; sreq "$c1"; host
 has "$R" "older than the staging lane"
-[[ $(grep -c "^deploy-staging.sh" "$STUB_LOG") == 1 ]] || fail "a pre-lane commit reached deploy-staging.sh"
+[[ $(grep -c "^deploy-staging.sh [0-9a-f]" "$STUB_LOG") == 1 ]] || fail "a pre-lane commit reached deploy-staging.sh"
 has "$D/outbox/staging-lane.json" "\"origin\": \"$T/origin.git\""
 # A malformed request (shell characters in the commit) is refused.
 # shellcheck disable=SC2016 # the command substitution is literal text in the request: it must never be run
@@ -2484,12 +2530,13 @@ chmod 644 "$D/smoke-credentials"; rm -f "$D/state/last-staging"; sreq "$s1"; hos
 [[ $(sstatus check_signin) == skipped ]] || fail "a world-readable smoke account file was used"
 rm -f "$D/smoke-credentials"
 
-# A failing smoke check is reported with its name; a failing deploy is "failed" and smoke is not run.
+# A failing smoke check is reported with its name; a failing deploy is "failed" and smoke is not run (and auto-stop still cleans up).
 rm -f "$D/state/last-staging"; sreq "$s1"; STUB_SMOKE_FAIL=1 host
-[[ $(sstatus smoke) == failed && $(sstatus failed_checks) == board && $(sstatus check_board) == fail ]] || fail "smoke failure: $(cat "$D/outbox/staging-status.json")"
+[[ $(sstatus smoke) == failed && $(sstatus failed_checks) == board && $(sstatus check_board) == fail && $(sstatus staging_stopped) == true ]] || fail "smoke failure: $(cat "$D/outbox/staging-status.json")"
 rm -f "$D/state/last-staging"; : >"$STUB_LOG"; sreq "$s1"; STUB_STAGING_RC=1 host
-[[ $(sstatus result) == failed && $(sstatus smoke) == skipped ]] || fail "deploy failure: $(cat "$D/outbox/staging-status.json")"
+[[ $(sstatus result) == failed && $(sstatus smoke) == skipped && $(sstatus staging_stopped) == true ]] || fail "deploy failure: $(cat "$D/outbox/staging-status.json")"
 hasnt "$STUB_LOG" "smoke-staging.sh"
+has "$STUB_LOG" "deploy-staging.sh --stop"
 # The failed record carries the run's last log lines, with secrets blanked, so nobody has to open the host.
 has "$D/outbox/staging-status.json" "image pull denied"
 has "$D/outbox/staging-status.json" "password=[redacted]"
@@ -2512,6 +2559,111 @@ rm -f "$D/state/last-staging" "$D/state/last-server"; sreq "$s1"; : >"$STUB_LOG"
 c2="$(push apps/server/b)"; (cd "$T/src" && git fetch -q origin main); req server "$c2"; host
 [[ -e $D/inbox/staging-request.json ]] || fail "staging ran ahead of a waiting production request"
 rm -f "$D/inbox/staging-request.json"
+
+# BOS-4484: on-demand start from stopped, delayed idle stop, STAGING_IDLE_SECONDS=off, Day-1 fallback, manual-start grace, and --self-check validation.
+mkdir -p "$T/stg-bin"
+cat >"$T/stg-bin/docker" <<'STGDOCK'
+#!/usr/bin/env bash
+echo "stg-docker $*" >>"$STG_DOCK_LOG"
+case "$*" in
+  *"ps -q --filter label=com.docker.compose.project=boss-man-staging"*)
+    [[ ${STG_RUNNING:-0} == 1 ]] && echo "stg-srv-1"
+    ;;
+  *"ps -q --filter label=boss-man.stack=staging"*)
+    [[ ${STG_RUNNING:-0} == 1 ]] && echo "stg-run-1"
+    ;;
+  *"ps -q --filter label=com.docker.compose.project=boss-man"*)
+    echo "prod-srv-1"
+    ;;
+  *"ps -aq --filter label=boss-man.stack=staging --filter label=boss-man.launcher=1"*)
+    [[ ${STG_RUNNING:-0} == 1 ]] && echo "stg-run-1"
+    ;;
+  *"inspect -f {{.State.StartedAt}}"*)
+    echo "${STG_STARTED_AT:-2026-10-20T12:00:00Z}"
+    ;;
+esac
+exit 0
+STGDOCK
+chmod +x "$T/stg-bin/docker"
+sed "s#^export PATH=.*#export PATH=$T/stg-bin:\$PATH#" "$here/host-deployer.sh" >"$T/stg-bin/hd.sh"
+chmod +x "$T/stg-bin/hd.sh"
+stg_host() { "$T/stg-bin/hd.sh" >"$T/out" 2>&1 || { cat "$T/out"; fail "stg host-deployer exited non-zero"; }; }
+printf 'COMPOSE_PROJECT_NAME=boss-man-staging\nBOSSMAN_STACK=staging\n' >"$T/stg/.env"
+export STG_DOCK_LOG="$T/stg-docker.log"
+
+# 1. Start-from-stopped path with fake docker: staging starts (0 running -> deploy -> smoke -> --stop), production unchanged.
+: >"$STUB_LOG"; : >"$STG_DOCK_LOG"; rm -f "$D/state/last-staging" "$D/state/staging-stop-after"
+sreq "$s1"; STG_RUNNING=0 stg_host
+[[ $(sstatus result) == deployed && $(sstatus smoke) == passed && $(sstatus staging_stopped) == true ]] || fail "start-from-stopped failed: $(cat "$D/outbox/staging-status.json")"
+has "$STUB_LOG" "deploy-staging.sh $s1"
+has "$STUB_LOG" "smoke-staging.sh $s1 before=prod-srv-1"
+has "$STUB_LOG" "deploy-staging.sh --stop"
+
+# 2. STAGING_IDLE_SECONDS=600: stays up after deploy, records deadline, does not stop early, stops once deadline elapses.
+conf 0; printf 'STAGING_DIR=%s\nSTAGING_RATE_LIMIT_SECONDS=0\nSTAGING_IDLE_SECONDS=600\n' "$T/stg" >>"$D/host.conf"
+: >"$STUB_LOG"; rm -f "$D/state/last-staging" "$D/state/staging-stop-after"
+sreq "$s1"; STG_RUNNING=1 stg_host
+[[ $(sstatus result) == deployed && $(sstatus staging_stopped) == false ]] || fail "delayed idle deploy: $(cat "$D/outbox/staging-status.json")"
+hasnt "$STUB_LOG" "deploy-staging.sh --stop"
+[[ -s $D/state/staging-stop-after ]] || fail "delayed idle did not write staging-stop-after"
+# Before deadline: idle tick leaves staging running.
+: >"$STUB_LOG"; STG_RUNNING=1 stg_host
+hasnt "$STUB_LOG" "deploy-staging.sh --stop"
+# Past deadline: idle tick stops staging and clears staging-stop-after.
+printf '1\n' >"$D/state/staging-stop-after"
+: >"$STUB_LOG"; STG_RUNNING=1 stg_host
+has "$STUB_LOG" "deploy-staging.sh --stop"
+[[ ! -e $D/state/staging-stop-after ]] || fail "staging-stop-after not cleared after stop"
+
+# 3. STAGING_IDLE_SECONDS=off: never stops staging on deploy or idle ticks.
+conf 0; printf 'STAGING_DIR=%s\nSTAGING_RATE_LIMIT_SECONDS=0\nSTAGING_IDLE_SECONDS=off\n' "$T/stg" >>"$D/host.conf"
+: >"$STUB_LOG"; rm -f "$D/state/last-staging" "$D/state/staging-stop-after"
+sreq "$s1"; STG_RUNNING=1 stg_host
+hasnt "$STUB_LOG" "deploy-staging.sh --stop"
+STG_RUNNING=1 stg_host
+hasnt "$STUB_LOG" "deploy-staging.sh --stop"
+
+# 4. Day-1 already-running staging (deployer-started) stops on the first idle tick, including fallback to $REPO/scripts/deploy-staging.sh when staging checkout predates --stop.
+conf 0; printf 'STAGING_DIR=%s\nSTAGING_RATE_LIMIT_SECONDS=0\nSTAGING_IDLE_SECONDS=0\n' "$T/stg" >>"$D/host.conf"
+rm -f "$D/state/staging-stop-after"
+printf '{"id":"%s","target":"staging","result":"deployed","message":"Staging runs %s.","to_commit":"%s","started":"2026-10-20T12:00:00Z","ended":"2026-10-20T12:05:00Z","at":"2026-10-20T12:05:00Z"}\n' "$(node -e 'console.log(crypto.randomUUID())')" "${s1:0:8}" "$s1" >"$D/outbox/staging-status.json"
+cat >"$T/src/scripts/deploy-staging.sh" <<'REPOFALLBACK'
+#!/usr/bin/env bash
+echo "repo-fallback-deploy-staging.sh $* staging_dir=${BOSSMAN_STAGING_DIR:-} production_dirs=${BOSSMAN_PRODUCTION_DIRS:-}" >>"$STUB_LOG"
+exit 0
+REPOFALLBACK
+chmod +x "$T/src/scripts/deploy-staging.sh"
+: >"$STUB_LOG"; : >"$STG_DOCK_LOG"
+STG_RUNNING=1 STG_STARTED_AT="2026-10-20T12:04:00Z" STUB_STAGING_STOP_RC=1 STUB_STAGING_STOP_MSG="ERROR: Unknown option: --stop" stg_host
+has "$STUB_LOG" "repo-fallback-deploy-staging.sh --stop staging_dir=$T/stg production_dirs=$(cd "$T/src" && pwd)"
+rm -f "$T/src/scripts/deploy-staging.sh"
+
+# 5. Manual start grace: a container started freshly after the last deployer run is NOT killed immediately; once past STAGING_MANUAL_IDLE_SECONDS it stops.
+rm -f "$D/state/staging-stop-after"
+now_iso="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+: >"$STUB_LOG"
+STG_RUNNING=1 STG_STARTED_AT="$now_iso" stg_host
+hasnt "$STUB_LOG" "deploy-staging.sh --stop"
+: >"$STUB_LOG"
+STG_RUNNING=1 STG_STARTED_AT="2026-10-20T13:00:00Z" stg_host
+has "$STUB_LOG" "deploy-staging.sh --stop"
+
+# 6. Cut-off staging run with running containers marks failed AND stops the leftover containers on the same tick.
+cut2="$(node -e 'console.log(crypto.randomUUID())')"
+printf '{"id":"%s","target":"staging","result":"running","message":"Running","to_commit":"%s","started":"2026-10-20T12:00:00Z","ended":"","at":"2026-10-20T12:00:00Z"}\n' "$cut2" "$s1" >"$D/outbox/staging-status.json"
+: >"$STUB_LOG"
+STG_RUNNING=1 stg_host
+[[ $(sstatus result) == failed && $(sstatus id) == "$cut2" ]] || fail "cut-off staging with running containers not marked failed"
+has "$STUB_LOG" "deploy-staging.sh --stop"
+
+# 7. --self-check rejects invalid STAGING_IDLE_SECONDS / STAGING_MANUAL_IDLE_SECONDS.
+conf 0; printf 'STAGING_IDLE_SECONDS=banana\n' >>"$D/host.conf"
+if out="$("$here/host-deployer.sh" --self-check 2>&1)"; then fail "--self-check accepted STAGING_IDLE_SECONDS=banana: $out"; fi
+[[ $out == *"STAGING_IDLE_SECONDS"* ]] || fail "--self-check idle error: $out"
+conf 0; printf 'STAGING_MANUAL_IDLE_SECONDS=999999\n' >>"$D/host.conf"
+if out="$("$here/host-deployer.sh" --self-check 2>&1)"; then fail "--self-check accepted STAGING_MANUAL_IDLE_SECONDS=999999: $out"; fi
+[[ $out == *"STAGING_MANUAL_IDLE_SECONDS"* ]] || fail "--self-check manual idle error: $out"
+
 # The staging section left host.conf pointing at the staging checkout; the sections below set their own.
 conf 0
 
@@ -2581,6 +2733,17 @@ has "$PLLOG" "ntfy user change-pass phone-read"; has "$PLLOG" "ntfy access phone
 plreq reset phone-read alerts "$PUB" "$ID3"; : >"$PLLOG"; plhost
 hasnt "$PLLOG" "change-pass" # the same id again is ignored
 [[ $(plres id) == "$ID3" ]] || fail "PL3: a replay overwrote the answer"
+# PL3b. BOS-4101: the phone sign-in log has a size limit too. Past it, the next entry cuts the log to its newest half; the new id
+# is in it (the replay check above reads this file) and the oldest lines are gone. On the old code it only ever grew.
+for i in $(seq 1 200); do printf '2026-01-01T00:00:00Z 00000000-0000-0000-0000-%012d created phone-read\n' "$i" >>"$PD/state/phone-login.log"; done
+[[ $(stat -c %s "$PD/state/phone-login.log") -gt 10000 ]] || fail "PL3b: the fixture log is not over the limit"
+plreq reset phone-read alerts "$PUB"; BOSSMAN_HISTORY_MAX_BYTES=3000 plhost
+[[ $(plres result) == reset ]] || fail "PL3b: $(cat "$PD/outbox/phone-login.json")"
+[[ $(stat -c %s "$PD/state/phone-login.log") -le 3000 ]] || fail "PL3b: the phone sign-in log was not cut: $(stat -c %s "$PD/state/phone-login.log") bytes"
+has "$PD/state/phone-login.log" " $PLID reset phone-read"
+has "$PD/state/phone-login.log" "0000-000000000200 created"
+hasnt "$PD/state/phone-login.log" "0000-000000000001 created"
+[[ $(head -c 4 "$PD/state/phone-login.log") == 2026 ]] || fail "PL3b: the cut left half a line first"
 # PL4. Reset of a user that is not there.
 cp "$PLW/users" "$PLW/users.keep"; : >"$PLW/users"
 plreq reset phone-read alerts "$PUB"; : >"$PLLOG"; plhost

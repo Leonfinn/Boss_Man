@@ -41,6 +41,7 @@ function stub(extra: Record<string, unknown> = {}) {
                 card({ id: "t4", title: "Delta task" }),
               ],
             },
+            ...((extra.extraColumns as unknown[] | undefined) ?? []),
           ],
         });
       if (url.endsWith("/features")) return json({ settings: { demandWeight: 1, ceoTriage: false }, drivers: [], maxDemand: 0, features: [feat("f1", "Dark mode"), feat("f2", "Export")] });
@@ -318,6 +319,21 @@ describe("board filters", () => {
     expect(shown()).toEqual(["Alpha", "Beta", "Gamma", "Delta"]);
     fireEvent.click(screen.getByRole("button", { name: "Show 4 tasks" }));
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("BOS-3472: Show N tasks agrees with the lane headings, counting done tasks the Done heading counts but the board did not load", async () => {
+    // The live "Show N tasks" button is the phone sheet's.
+    vi.stubGlobal("matchMedia", (q: string) => ({ matches: q.includes("max-width: 640px"), media: q, addEventListener: () => {}, removeEventListener: () => {} }));
+    const doneCol = { id: "col9", name: "Done", systemState: "done", wipLimit: null, tickets: [card({ id: "d1", title: "Old task", systemState: "done" })] };
+    stub({ doneTotal: 30, extraColumns: [doneCol] });
+    open();
+    await screen.findByText("Alpha task", { selector: "h3 a" });
+    openPanel();
+    // 4 in Ready + the Done heading's 30 (1 loaded, 29 not loaded); main said "Show 5 tasks" under headings adding up to 34.
+    expect(screen.getByRole("button", { name: "Show 34 tasks" })).toBeTruthy();
+    // With a filter on, the Done heading counts only the loaded cards that pass, and so does Show N.
+    fireEvent.click(screen.getByRole("switch", { name: /^Working now/ }));
+    expect(screen.getByRole("button", { name: "Show 2 tasks" })).toBeTruthy();
   });
 
   it("puts the company's own prefix in the search hint", async () => {

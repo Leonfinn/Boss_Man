@@ -21,6 +21,7 @@ import { ticketBlockerFinished } from "./ticket-links.js";
 import { activity, agents, checkJobs, companies, decisions, notifications, reviewRequests, runs, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { CHECK_SLOTS_KEY, DEFAULT_CHECK_SLOTS } from "./check-queue.js";
 import { MERGE_LINE_KIND } from "./merge-line.js";
+import { trainFacts } from "./merge-train.js";
 import { HELD_AGENT } from "./fair-share.js";
 import { isBackgroundLaneTitle } from "./check-gate.js";
 import { heldTicketIds, pendingPreflight } from "./review-holds.js";
@@ -72,6 +73,10 @@ export type Facts = {
   /** The ticket's last merge-line row, if it is in the line. */
   line: { event: string; hold?: string; at: Date; to?: string } | null;
   seatsFree: boolean;
+  /** BOS-3879: how many places of the project's merge line are taken (seated members) and how many it has in all, from the
+   * project's train, for the seat alert's words. Both null when this server has no train for the ticket's project. */
+  taken: number | null;
+  capacity: number | null;
   lastRun: { id: string; outcome: string | null; endedAt: Date | null } | null;
   /** The newest backwards state move in the event window, from the history. */
   movedBack: { id: string; text: string } | null;
@@ -137,11 +142,29 @@ export function judge(f: Facts, now: Date): Verdict {
   if (f.movedBack) alarms.push({ cause: "moved_back", key: `moved_back:${f.movedBack.id}`, text: seen(`moved backwards (${f.movedBack.text})`) });
   if (f.left) alarms.push({ cause: "left_line", key: `left:${f.left.id}`, text: seen(`sent back from the merge line (left, moved to ${f.left.to})`) });
   const lr = f.lastRun;
-  if (lr && lr.endedAt && lr.outcome && CUT_OFF.test(lr.outcome) && !f.liveRuns.length && now.getTime() - lr.endedAt.getTime() < EVENT_WINDOW_MS) {
+  // BOS-4404: a run cut off while a wake is already queued or held for the ticket (the never-started retry, a resume) is
+  // not news: that wake is the next step. On 17-18 Dec these alarms woke the CEO every few minutes for runs Boss Man was
+  // already starting again, and every one of those CEO runs only looked.
+  const nextWake = f.queuedWakes > 0 || f.deferredWakes.length > 0;
+  if (lr && lr.endedAt && lr.outcome && CUT_OFF.test(lr.outcome) && !f.liveRuns.length && !nextWake && now.getTime() - lr.endedAt.getTime() < EVENT_WINDOW_MS) {
     alarms.push({ cause: "cut_off", key: `cut_off:${lr.id}`, text: seen(`its last run was cut off (${lr.outcome}, ended ${ageWords(now.getTime() - lr.endedAt.getTime())} ago)`) });
   }
-  if (waitingSeat && f.seatsFree && now.getTime() - lineEv!.at.getTime() >= QUIET_AFTER_MS) {
-    alarms.push({ cause: "seat_free", key: `seat_free:${lineEv!.at.toISOString()}`, text: `it has waited ${ageWords(now.getTime() - lineEv!.at.getTime())} for a place in the merge line while a check slot is free` });
+  // BOS-3879: the alarm's words say which wait it is. A seat waiter whose train's places are all taken (seated >= capacity) is
+  // stuck behind a full line, and Move to front is the lever: the seats taken and the capacity come from the project's train,
+  // never from the check-slot count. A place free while the ticket waits is the odd state this alarm exists to flag; when the
+  // train's facts are unknown (no train on this server) fall back to the check-slot reading and the older words.
+  if (waitingSeat && now.getTime() - lineEv!.at.getTime() >= QUIET_AFTER_MS) {
+    const took = `it has waited ${ageWords(now.getTime() - lineEv!.at.getTime())}`;
+    const full = f.taken !== null && f.capacity !== null && f.capacity > 0 && f.taken >= f.capacity;
+    // No train facts on this server: the older check-slot reading, kept so a free slot is still flagged.
+    const text = full
+      ? `${took} for a place in the merge line (all ${f.capacity} places taken): moves first once one frees`
+      : f.taken !== null
+        ? `${took} for a place in the merge line (${f.taken} of ${f.capacity ?? "?"} places taken) while a place is free: moves first once one frees`
+        : f.seatsFree
+          ? `${took} for a place in the merge line while a check slot is free`
+          : null;
+    if (text) alarms.push({ cause: "seat_free", key: `seat_free:${lineEv!.at.toISOString()}`, text });
   }
   for (const c of ciRuns) {
     const ran = now.getTime() - c.since.getTime();
@@ -175,10 +198,20 @@ type Episode = {
   stoppedAt: string | null;
   ownerNotificationId: string | null;
   ownerTold: boolean;
+  /** BOS-4404: when the ticket's assignee was last woken for "nothing is under way", in code, before the CEO is told. */
+  assigneeWokenAt?: string | null;
 };
 
 const KEY = (ticketId: string) => `priority_watch:${ticketId}`;
 const blank = (): Episode => ({ told: [], stoppedAt: null, ownerNotificationId: null, ownerTold: false });
+/** BOS-4404: when the company's CEO was last woken by the watch; not matched by KEY's `priority_watch:%` sweep. */
+const CEO_KEY = (companyId: string) => `priority_watch_ceo_told:${companyId}`;
+/** BOS-4404: "nothing is under way" wakes the assignee first; the CEO hears only if it is still so this long after. */
+export const ASSIGNEE_FIRST_MS = 15 * 60_000;
+/** BOS-4404: the assignee is woken for "nothing" at most this often; a stop within it goes to the CEO once the first wait is past. */
+export const ASSIGNEE_AGAIN_MS = 60 * 60_000;
+/** BOS-4404: in the app, the CEO is woken by the watch at most this often per company (alarms in between wait and go together). */
+export const CEO_EVERY_MS = 30 * 60_000;
 
 export function priorityWatchService(
   db: Db,
@@ -189,6 +222,10 @@ export function priorityWatchService(
     now?: () => Date;
     /** Where a tell that did not get through is logged (BOS-2632); it is tried again on the next pass. */
     log?: (message: string) => void;
+    /** BOS-4404: wakes the ticket's own assignee for "nothing is under way", before the CEO; without it the CEO is told at once. */
+    wakeAssignee?: (input: { companyId: string; ticketId: string; agentId: string; note: string }) => Promise<Told>;
+    /** BOS-4404: the CEO is woken by the watch at most this often per company; alarms in between wait and go together. Without it, every pass. */
+    ceoEveryMs?: number;
   },
 ) {
   const now = deps.now ?? (() => new Date());
@@ -295,6 +332,10 @@ export function priorityWatchService(
       line,
       githubCi: githubCi ? { since: githubCi.at, commit: githubCi.commit } : null,
       seatsFree: busyJobs < slots,
+      // BOS-3879: the seat alert reads the project's merge train itself, so "all N places taken" is the seated count against
+      // the train's own capacity (Rex's review: the earlier code used the check-slot count, which nothing had seated against).
+      taken: trainFacts(t.projectId)?.seated.length ?? null,
+      capacity: trainFacts(t.projectId)?.seats ?? null,
       lastRun: lastRun ? { id: lastRun.id, outcome: lastRun.outcome, endedAt: lastRun.endedAt } : null,
       movedBack,
       heldBusy,
@@ -311,6 +352,7 @@ export function priorityWatchService(
       const out = { checked: 0, told: 0, ownerTold: 0, cleared: 0 };
       if (!force && t.getTime() - lastRunAt < WATCH_EVERY_MS) return out;
       lastRunAt = t.getTime();
+      const batch = new Map<string, Array<{ ticketId: string; ref: string; title: string; alarms: Verdict["alarms"]; e: Episode }>>();
       const rows = await db
         .select({ ticket: tickets, prefix: companies.ticketPrefix })
         .from(tickets)
@@ -332,15 +374,39 @@ export function priorityWatchService(
         const verdict = judge(await gather(ticket, t), t);
         const e = await read(ticket.id);
         const ref = ticketRef(prefix, ticket.number) ?? ticket.id;
+        // BOS-4404: an assignee woken within the hour is remembered through a clear, so their wake leading nowhere reaches the CEO.
+        const wokenAt = e.assigneeWokenAt ? new Date(e.assigneeWokenAt).getTime() : null;
+        const recentWake = wokenAt !== null && t.getTime() - wokenAt < ASSIGNEE_AGAIN_MS;
         if (!verdict.alarms.length) {
           if (e.stoppedAt || e.ownerNotificationId || e.told.length) {
             if (e.ownerNotificationId) await db.update(notifications).set({ readAt: t }).where(and(eq(notifications.id, e.ownerNotificationId), isNull(notifications.readAt)));
-            await write(ticket.id, null);
+            await write(ticket.id, recentWake ? { ...blank(), assigneeWokenAt: e.assigneeWokenAt } : null);
             out.cleared++;
-          }
+          } else if (e.assigneeWokenAt && !recentWake) await write(ticket.id, null);
           continue;
         }
-        const fresh = verdict.alarms.filter((a) => !e.told.includes(a.key));
+        let fresh = verdict.alarms.filter((a) => !e.told.includes(a.key));
+        // BOS-4404: "nothing is under way" first wakes the ticket's own assignee, in code; the CEO hears only when there is
+        // no assignee (or it is the CEO), or the assignee's wake has led nowhere ASSIGNEE_FIRST_MS later.
+        const nothing = fresh.find((a) => a.cause === "nothing");
+        if (nothing && deps.wakeAssignee && ticket.assigneeAgentId) {
+          const [who] = await db.select({ role: agents.role }).from(agents).where(eq(agents.id, ticket.assigneeAgentId));
+          if (who && who.role !== "ceo") {
+            if (!recentWake) {
+              const note = `Priority watch: ${ref} "${ticket.title}" is urgent and nothing is under way on it (${nothing.text}). Carry it on now, or say on the ticket what it waits for.`;
+              if (await tellOnce(`priority watch assignee ${ticket.id}`, () => deps.wakeAssignee!({ companyId: ticket.companyId, ticketId: ticket.id, agentId: ticket.assigneeAgentId!, note }), deps.log)) e.assigneeWokenAt = t.toISOString();
+              fresh = fresh.filter((a) => a !== nothing);
+            } else if (t.getTime() - wokenAt! < ASSIGNEE_FIRST_MS) fresh = fresh.filter((a) => a !== nothing);
+          }
+        }
+        // BOS-4404: with ceoEveryMs, every ticket's fresh alarms in this pass go into one CEO wake per company (sent after
+        // the loop), at most once every ceoEveryMs; an alarm held back stays untold, so it goes with the next one.
+        if (fresh.length && deps.ceoEveryMs) {
+          const list = batch.get(ticket.companyId) ?? [];
+          list.push({ ticketId: ticket.id, ref, title: ticket.title, alarms: fresh, e });
+          batch.set(ticket.companyId, list);
+          fresh = [];
+        }
         const isStopped = stopped(verdict);
         if (fresh.length) {
           const note = `Priority watch: ${ref} "${ticket.title}" is urgent and its next step is in doubt. ${fresh.map((a) => `Cause: ${a.text}.`).join(" ")} Get it moving now, or say what is blocking it.`;
@@ -373,6 +439,24 @@ export function priorityWatchService(
           e.ownerNotificationId = null;
         }
         await write(ticket.id, e);
+      }
+      // BOS-4404: one CEO wake per company for the whole pass, and none within ceoEveryMs of the last one. On 17 Dec the
+      // watch woke the CEO 64 times in 7 hours, one ticket at a time, and every one of those runs only looked.
+      for (const [companyId, list] of batch) {
+        const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, CEO_KEY(companyId)));
+        const last = typeof row?.value === "string" ? Date.parse(row.value) : NaN;
+        if (Number.isFinite(last) && t.getTime() - last < deps.ceoEveryMs!) continue;
+        const head = list.length === 1 ? `${list[0]!.ref} "${list[0]!.title}" is urgent and its next step is in doubt.` : `${list.length} urgent tickets have a next step in doubt.`;
+        const body = list.map((x) => `${list.length === 1 ? "" : `${x.ref} "${x.title}": `}${x.alarms.map((a) => `Cause: ${a.text}.`).join(" ")}`).join(" ");
+        const note = `Priority watch: ${head} ${body} Get ${list.length === 1 ? "it" : "them"} moving now, or say what is blocking ${list.length === 1 ? "it" : "each"}.`;
+        if (await tellOnce(`priority watch CEO ${companyId}`, () => deps.tellCeo({ companyId, ticketId: list[0]!.ticketId, note }), deps.log)) {
+          await db.insert(settings).values({ key: CEO_KEY(companyId), value: t.toISOString() }).onConflictDoUpdate({ target: settings.key, set: { value: t.toISOString() } });
+          for (const x of list) {
+            x.e.told = [...x.e.told, ...x.alarms.map((a) => a.key)].slice(-20);
+            await write(x.ticketId, x.e);
+            out.told++;
+          }
+        }
       }
       return out;
     },

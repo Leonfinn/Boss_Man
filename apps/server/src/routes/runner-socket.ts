@@ -13,6 +13,21 @@ type Runners = ReturnType<typeof runnersService>;
 let ingestWaiting = 0;
 export const runnerIngestWaiting = () => ingestWaiting;
 
+// shortcut: per runner, how far this process has applied what its socket received (BOS-4404); a live gauge of in-flight
+// stores like ingestWaiting, lost on restart, harmless because a new socket starts caught up and the runner resends.
+// The arrival times of the events still waiting, oldest first.
+const behind = new Map<string, number[]>();
+/**
+ * BOS-4404: the time up to which everything this runner sent has been applied: now when nothing waits, else when the
+ * oldest event still waiting arrived. One runner's events are applied one at a time, so a run's "started" can wait
+ * here behind other runs' events; the never-started, lost-run, stalled-run and hung-run sweeps (BOS-4421) measure a run's
+ * silence up to this time, not up to now.
+ */
+export function runnerCaughtUpTo(runnerId: string, now: Date): Date {
+  const oldest = behind.get(runnerId)?.[0];
+  return oldest === undefined ? now : new Date(Math.min(now.getTime(), oldest));
+}
+
 export async function runnerSocketRoutes(
   app: FastifyInstance,
   runners: Runners,
@@ -58,6 +73,9 @@ export async function runnerSocketRoutes(
       let release: (() => void) | null = null;
       // Ingest strictly in arrival order so acks stay cumulative.
       let queue = Promise.resolve();
+      // When each event still waiting in `queue` arrived, oldest first (BOS-4404, runnerCaughtUpTo).
+      const arrivals: number[] = [];
+      behind.set(runner.id, arrivals);
 
       const timer = setInterval(() => {
         if (Date.now() - lastHeard > heartbeatMs * 3) {
@@ -108,8 +126,12 @@ export async function runnerSocketRoutes(
               socket.close(1011, "hello failed");
             });
             return;
+          case "harness.versions":
+            queue = queue.then(() => runners.updateHarnessVersions(runner, msg.harnessVersions)).catch((err) => app.log.warn({ err, runnerId: runner.id }, "updating the runner's harness versions failed"));
+            return;
           case "event":
             ingestWaiting++;
+            arrivals.push(Date.now());
             queue = queue
               .then(async () => {
                 await runners.ingest(runner, msg.entry);
@@ -123,6 +145,7 @@ export async function runnerSocketRoutes(
               // Counted down however the event ends, a failed hello ahead of it included (Jane, BOS-472).
               .finally(() => {
                 ingestWaiting--;
+                arrivals.shift();
               });
             return;
           case "check.progress":
@@ -133,6 +156,10 @@ export async function runnerSocketRoutes(
             return;
           case "reply":
             runners.resolveReply(msg);
+            return;
+          case "run.setup":
+            // BOS-4404: a sign of life from a run still setting up; written at once, not behind the event queue.
+            void runners.setupSeen(runner, msg.runId, msg.step).catch((err) => app.log.warn({ err, runnerId: runner.id, runId: msg.runId }, "recording a run's setup step failed"));
             return;
           case "ping":
             send({ type: "pong" });
@@ -145,6 +172,8 @@ export async function runnerSocketRoutes(
       socket.on("close", () => {
         clearInterval(timer);
         release?.();
+        // A newer socket of the same runner may already have taken its place.
+        if (behind.get(runner.id) === arrivals) behind.delete(runner.id);
       });
     },
   );

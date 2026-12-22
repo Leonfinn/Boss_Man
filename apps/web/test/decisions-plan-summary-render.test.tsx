@@ -89,12 +89,19 @@ const read = () => {
   const body = (card.querySelector(".body") as HTMLElement | null) ?? card;
   const bodyBox = body.getBoundingClientRect();
   const block = card.querySelector('[data-testid="plan-owner-summary"]') as HTMLElement | null;
+  const costLine = card.querySelector('[data-testid="plan-cost-range"]') as HTMLElement | null;
   const heading = card.querySelector("h2") as HTMLElement | null;
   const r = block?.getBoundingClientRect();
+  const c = costLine?.getBoundingClientRect();
   const h = heading?.getBoundingClientRect();
   return {
     hasBlock: !!block,
     text: block?.innerText ?? null,
+    hasCostLine: !!costLine,
+    costText: costLine?.innerText ?? null,
+    // The cost line sits below the summary block (BOS-3766), and inside the card's body.
+    costBelowSummary: !!c && !!r && c.top >= r.bottom - 0.5,
+    costInside: !c || (c.left >= bodyBox.left - 0.5 && c.right <= bodyBox.right + 0.5),
     // The summary sits above the question's heading, and inside the card's body.
     above: !!r && !!h && r.bottom <= h.top + 0.5,
     inside: !r || (r.left >= bodyBox.left - 0.5 && r.right <= bodyBox.right + 0.5),
@@ -116,7 +123,21 @@ const page = (d: Decision) =>
     <Decisions decisions={[d]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />,
   )}</main></body></html>`;
 const withSummary = page(plan());
+const withOutcomeWarning = page(
+  plan({
+    context: {
+      type: "permission",
+      ownerSummary: SUMMARY,
+      outcomeLine: 'When this works, the owner sees, in one CEO card per affected agent, "this model is paid from X, which can\'t run it: pick Y".',
+      outcomeWarning:
+        'Check the Outcome line before approving: it names a card as the outcome and it has the owner see a failure message ("this model is paid from X, which can\'t run it: pick Y"). Does this remove the problem, or only report it?',
+      planText: `For the owner: ${SUMMARY}\n\n1. Add a card.`,
+    },
+  }),
+);
 const without = page(plan({ context: { type: "permission", planText: "1. Do it." } }));
+// BOS-3766: a plan card with the past-work cost range line, and one without it.
+const withCost = page(plan({ context: { type: "permission", ownerSummary: SUMMARY, planText: "1. Do it.", planCostRange: { lowMicros: 4_000_000, highMicros: 11_000_000 } } }));
 
 describe.skipIf(!browser)("plan card summary in a real browser (BOS-3339)", () => {
   for (const d of devices) {
@@ -142,6 +163,46 @@ describe.skipIf(!browser)("plan card summary in a real browser (BOS-3339)", () =
     });
   }
 
+  it("shows the Outcome line and warning box above the heading with no overflow (BOS-4428)", async () => {
+    const p = await browser!.newPage({ viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 });
+    try {
+      await p.setContent(withOutcomeWarning, { waitUntil: "load" });
+      const res = await p.evaluate(() => {
+        const card = document.querySelector("li.decision") as HTMLElement | null;
+        const body = (card?.querySelector(".body") as HTMLElement | null) ?? card;
+        const sum = card?.querySelector('[data-testid="plan-owner-summary"]') as HTMLElement | null;
+        const outcome = card?.querySelector('[data-testid="plan-outcome-line"]') as HTMLElement | null;
+        const warn = card?.querySelector('[data-testid="plan-outcome-warning"]') as HTMLElement | null;
+        const heading = card?.querySelector("h2") as HTMLElement | null;
+        if (!card || !body || !sum || !outcome || !warn || !heading) return null;
+        const b = body.getBoundingClientRect();
+        const s = sum.getBoundingClientRect();
+        const w = warn.getBoundingClientRect();
+        const h = heading.getBoundingClientRect();
+        return {
+          outcomeText: outcome.innerText,
+          warnText: warn.innerText,
+          between: s.bottom <= w.top + 0.5 && w.bottom <= h.top + 0.5,
+          inside: w.left >= b.left - 0.5 && w.right <= b.right + 0.5,
+          visible: w.width > 0 && w.height > 0,
+          overflow: card.scrollWidth - card.clientWidth,
+        };
+      });
+      expect(res).not.toBeNull();
+      expect(res!.outcomeText).toContain("Outcome:");
+      expect(res!.warnText).toContain("Outcome check");
+      expect(res!.warnText).toContain("names a card as the outcome");
+      expect(res!.between).toBe(true);
+      expect(res!.inside).toBe(true);
+      expect(res!.visible).toBe(true);
+      expect(res!.overflow).toBeLessThanOrEqual(1);
+      const path = await shotPath("outcome-warning-safari-1550");
+      if (path) await p.screenshot({ path, fullPage: true });
+    } finally {
+      await p.close();
+    }
+  });
+
   it("a card with no summary (one raised before this) shows no summary block", async () => {
     const p = await browser!.newPage({ viewport: { width: 1550, height: 900 } });
     try {
@@ -149,6 +210,24 @@ describe.skipIf(!browser)("plan card summary in a real browser (BOS-3339)", () =
       const g = await p.evaluate(read);
       expect(g).not.toBeNull();
       expect(g!.hasBlock).toBe(false);
+      expect(g!.hasCostLine).toBe(false);
+    } finally {
+      await p.close();
+    }
+  });
+
+  it("a plan card with a cost range shows one plain line below the summary, inside the card (BOS-3766)", async () => {
+    const p = await browser!.newPage({ viewport: { width: 1550, height: 900 } });
+    try {
+      await p.setContent(withCost, { waitUntil: "load" });
+      const g = await p.evaluate(read);
+      expect(g).not.toBeNull();
+      expect(g!.hasCostLine).toBe(true);
+      expect(g!.costText).toBe("Similar work cost about $4 to $11");
+      expect(g!.costBelowSummary).toBe(true);
+      expect(g!.costInside).toBe(true);
+      const path = scratch ? (await import("node:path")).join(scratch, "plan-cost-range.png") : null;
+      if (path) await p.screenshot({ path, fullPage: true });
     } finally {
       await p.close();
     }

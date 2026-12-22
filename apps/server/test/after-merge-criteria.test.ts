@@ -952,10 +952,10 @@ describe("after-merge criteria", () => {
       const t = await source();
       const r = await close(t.id, "1 fail: the name doesn't resolve from the owner's phone", { followUps: [{ title: "Make the Tailscale name resolve", assignee: "CEO", why: "The live check failed: the name doesn't resolve.", criterion: 1, size: 2 }] });
       expect(r).toContain("is now done");
-      // The hand-on, plus the check ticket that carries its long watch (BOS-2417); no "Follow-up to" ticket.
+      // The hand-on only (BOS-4460: its check ticket opens when the hand-on merges); no "Follow-up to" ticket.
       const made = (await inProject()).filter((x) => x.id !== t.id);
       const handOn = made.find((x) => x.title === "Make the Tailscale name resolve")!;
-      expect(made.map((x) => x.checksTicketId ?? x.id)).toEqual([handOn.id, handOn.id]);
+      expect(made.map((x) => x.id)).toEqual([handOn.id]);
       expect(made.some((x) => x.title.startsWith("Follow-up to"))).toBe(false);
       expect(r).toContain(`open ticket ${await refOf(handOn.id)} (#/tickets/${handOn.id}) already checks it, a follow-up of this ticket that carries the criterion`);
       expect(r).not.toMatch(/An after-merge check failed/);
@@ -1084,6 +1084,25 @@ describe("after-merge criteria", () => {
       const make = (text: string) => c.callTool({ name: "create_ticket", arguments: { title: "Roadmap link", project: "Customer app", size: 1, acceptanceCriteria: [{ text, after: "merge" }] } });
       expect(textOf(await make('Opens (page: https://roadmap.example.com shows "Roadmap")'))).toContain("<title>");
       expect(textOf(await make("The roadmap page opens from https://roadmap.example.com"))).toMatch(/can close on a status code/);
+    });
+  });
+
+  // BOS-4282: BOS-4252 was a no-code measurement whose criterion only mentioned the GitHub suspension in brackets.
+  describe("outside-service evidence only when the criterion asks for the service's result (BOS-4282)", () => {
+    const BACKGROUND = "A before and after table from our own runner's logs (quick checks did not run during the GitHub suspension) says whether checks stay within the limit";
+    const GITHUB_RESULT = "GitHub shows the workflow run is green";
+    const close = async (id: string, summary: string) => textOf(await (await ctx.agent(ctx.dev.id)).callTool({ name: "set_ticket_state", arguments: { ticketId: id, state: "done", summary } }));
+
+    it("closes a no-code criterion that only mentions GitHub in brackets with a quoted reading", async () => {
+      const t = await ctx.ticket({ noCode: true, assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BACKGROUND] });
+      expect(await close(t.id, '1 pass: "busiest window 8.2 cores vs cap 8, 10.1 before lanes"')).toContain("is now done");
+    });
+
+    it("still refuses a bare pass when the criterion asks for GitHub's own result", async () => {
+      const t = await ctx.ticket({ noCode: true, assigneeAgentId: ctx.dev.id, acceptanceCriteria: [GITHUB_RESULT] });
+      const r = await close(t.id, "1 pass");
+      expect(r).toContain("needs evidence");
+      expect((await ctx.row(t.id)).systemState).not.toBe("done");
     });
   });
 

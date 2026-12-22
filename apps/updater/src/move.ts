@@ -9,10 +9,11 @@ import { installPack, type PackOptions } from "./pack.js";
 import { imageRef, pullByDigest, tagCurrentImages, type PullOptions } from "./pull.js";
 import { getVerifiedRelease, type ReleaseDeps } from "./release.js";
 import { ADDONS_IMAGE, compareVersions, REQUIRED_IMAGE_NAMES, type Instruction } from "./schema.js";
-import { NEXT_SUFFIX, selfUpdate, type HandoverGate } from "./selfupdate.js";
+import { healSelfNetwork, NEXT_SUFFIX, selfUpdate, type HandoverGate } from "./selfupdate.js";
 import { checkLayout, frontAlias, LAYOUT, otherColour } from "./spec.js";
 import type { StateStore } from "./state.js";
 import { type Colours, colourRef, colourRefOf, digestOf, findColours, flipAlias, isSwap, liveColour, PLAIN_MESSAGES, pruneAfterSwap, releaseOf, removeNewColour, soakAndFinish, switchBack, waitReady, runSwap, type Clock, type Probe, type SwapDeps } from "./swap.js";
+import type { Watchman } from "./watch.js";
 
 export type MoveDeps = {
   cfg: Config;
@@ -27,6 +28,8 @@ export type MoveDeps = {
   gate?: HandoverGate;
   /** Tests: whether the launcher reports a run starting (GET /busy). */
   launcherBusy?: () => Promise<boolean>;
+  /** BOS-4040: always-on liveness watchman (present on swap-enabled installs). */
+  watch?: Watchman;
 };
 
 /** The release the install runs now: the live colour's label once a swap has run, else what was last recorded, else the setting. */
@@ -133,9 +136,10 @@ export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
  *  - updating-updater: the half-made `updater-next` is removed and the notice recorded.
  * The live colour is never removed, and the stopped standby is never started.
  */
-export async function recover(deps: MoveDeps): Promise<Promise<void> | null> {
+export async function recover(deps: MoveDeps, opts: { skipSelfNetwork?: boolean } = {}): Promise<Promise<void> | null> {
   const { cfg, docker, state } = deps;
   const s = state.load();
+  if (!opts.skipSelfNetwork) await healSelfNetwork(deps);
   const interrupted = () => state.fail(new UpdaterError("interrupted", "The updater was restarted in the middle of the update, so it stopped. The version that was serving keeps serving; the update can be started again."));
   if (s.stage === "verifying" || s.stage === "pulling" || s.stage === "installing-pack") {
     await docker.remove(`${cfg.namePrefix}-pack`).catch(() => undefined);

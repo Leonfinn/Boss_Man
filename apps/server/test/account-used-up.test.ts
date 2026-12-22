@@ -9,7 +9,7 @@ import { and, eq, like, or } from "drizzle-orm";
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, decisions, failureSignatures, fundingSources, reviewRequests, runners, runs, tickets, wakes } from "../src/db/schema.js";
+import { agents, companies, decisions, failureSignatures, fundingSources, quotaSamples, reviewRequests, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { REVIEW_REASON } from "../src/services/scheduler.js";
 import { agentProcessExitedError, isAgentProcessExitedError } from "@boss-man/shared";
 import { parseLimitReset, PROBE_MS, recordUsedUp, spreadOffsetMs, SPREAD_MS, USED_UP_PREFIX, usedUpLimit, usedUpView, windowCapMs } from "../src/services/account-used-up.js";
@@ -188,7 +188,7 @@ afterEach(async () => {
   ctx = undefined;
 });
 
-async function setup(opts: { secondAccount?: boolean } = {}) {
+async function setup(opts: { secondAccount?: boolean; defaultLogin?: boolean } = {}) {
   const { db, close } = await openPglite();
   const clock = { t: new Date(START) };
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: () => new Date(clock.t) });
@@ -216,12 +216,13 @@ async function setup(opts: { secondAccount?: boolean } = {}) {
   const hire = async (name: string) => (await req("POST", `/api/companies/${company.id}/agents`, { name })).json() as { id: string };
   const rex = await hire("Rex");
   const rod = await hire("Rod");
-  for (const a of [ceo, rex, rod]) await db.update(agents).set({ fundingSourceId: source.id }).where(eq(agents.id, a.id));
+  // With defaultLogin, no "Paid from" account: the agents run on the company's default login (BOS-3730).
+  for (const a of [ceo, rex, rod]) await db.update(agents).set({ fundingSourceId: opts.defaultLogin ? null : source.id }).where(eq(agents.id, a.id));
   const tick = async () => {
     await built.scheduler.slow();
     return built.scheduler.tick();
   };
-  const accountCards = () => db.select().from(decisions).where(and(eq(decisions.companyId, company.id), like(decisions.question, "%Claude Max%")));
+  const accountCards = () => db.select().from(decisions).where(and(eq(decisions.companyId, company.id), like(decisions.question, opts.defaultLogin ? "%default Claude login%" : "%Claude Max%")));
   return { ...built, db, close, req, company, ceo, rex, rod, source, second, commands, endRun, tick, clock, release, accountCards };
 }
 
@@ -360,15 +361,59 @@ describe("a used-up account (BOS-3701)", () => {
     const [src] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id));
     expect(src!.usedUpUntil!.getTime()).toBe(c.clock.t.getTime() + PROBE_MS);
 
-    // The probe works: the hold ends and the other wake starts within the spread (and after BOS-463's made-up "full"
-    // reading from the refusal expires, an hour after it, which still holds routine work until then).
+    // The probe works: the hold ends and the other wakes start within the spread. BOS-3730: not at the end of BOS-463's
+    // made-up "full" hour from the refusal (START + 60 min), which held routine work until then before.
     await c.endRun(c.commands.at(-1)!.runId, null);
     await waitUntil("the hold to end", async () => (await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id)))[0]!.usedUpSince === null);
-    c.clock.t = new Date(START.getTime() + 61 * MIN + SPREAD_MS);
+    c.clock.t = new Date(START.getTime() + PROBE_MS + MIN + SPREAD_MS);
+    expect(c.clock.t.getTime()).toBeLessThan(START.getTime() + 60 * MIN);
     await c.tick();
     // The other two held wakes: the agent the probe didn't take, and the CEO's refused review, put back by BOS-1438.
     expect(c.commands).toHaveLength(4);
     expect(await heldUsedUp(c)).toHaveLength(0);
+  });
+
+  it("2d. with two ranked accounts and no reset time given, probes the first account after 30 minutes even while the fallback is free (BOS-4283)", async () => {
+    const c = (ctx = await setup({ secondAccount: true }));
+    await c.db.update(fundingSources).set({ name: "Plan Alpha" }).where(eq(fundingSources.id, c.source.id));
+    await c.db.update(fundingSources).set({ name: "Plan Beta" }).where(eq(fundingSources.id, c.second!.id));
+    await c.scheduler.wake({ agentId: c.ceo.id, reason: REVIEW_REASON, note: "Review BOS-1" });
+    await c.tick();
+    const first = c.commands.at(-1)!;
+    await c.endRun(first.runId, "Plan Alpha: You've hit your weekly limit");
+    await waitUntil("usedUpUntil recorded", async () => (await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id)))[0]!.usedUpSince !== null);
+
+    // Before the probe time, work falls back to Plan Beta.
+    await c.scheduler.wake({ agentId: c.rex.id, reason: "nudge", note: "before probe" });
+    await c.tick();
+    const beforeProbe = c.commands.at(-1)!;
+    const [rBefore] = await c.db.select().from(runs).where(eq(runs.id, beforeProbe.runId));
+    expect(rBefore!.fundingSourceId).toBe(c.second!.id);
+    await c.endRun(beforeProbe.runId, null);
+
+    // Once the 30-minute probe time passes, one wake probes Plan Alpha even though Plan Beta is free,
+    // and concurrent wakes still use Plan Beta rather than being held.
+    c.clock.t = new Date(START.getTime() + PROBE_MS + MIN);
+    const beforeProbeTick = c.commands.length;
+    await c.scheduler.wake({ agentId: c.rex.id, reason: "nudge", note: "probe candidate 1" });
+    await c.scheduler.wake({ agentId: c.rod.id, reason: "nudge", note: "probe candidate 2" });
+    await c.tick();
+    const launchedAtProbe = c.commands.slice(beforeProbeTick);
+    expect(launchedAtProbe.length).toBeGreaterThanOrEqual(2);
+    const probeRuns = await Promise.all(launchedAtProbe.map(async (cmd) => (await c.db.select().from(runs).where(eq(runs.id, cmd.runId)))[0]!));
+    const onAlpha = probeRuns.filter((r) => r.fundingSourceId === c.source.id);
+    const onBeta = probeRuns.filter((r) => r.fundingSourceId === c.second!.id);
+    expect(onAlpha).toHaveLength(1);
+    expect(onBeta.length).toBeGreaterThanOrEqual(1);
+
+    // A clean probe ends the hold on Plan Alpha; once BOS-463's made-up 1-hour reading expires, runs return to Plan Alpha.
+    for (const r of probeRuns) await c.endRun(r.id, null);
+    await waitUntil("Plan Alpha hold cleared", async () => (await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id)))[0]!.usedUpSince === null);
+    c.clock.t = new Date(START.getTime() + 61 * MIN + SPREAD_MS);
+    await c.scheduler.wake({ agentId: c.rex.id, reason: "nudge", note: "back on alpha" });
+    await c.tick();
+    const [afterClear] = await c.db.select().from(runs).where(eq(runs.id, c.commands.at(-1)!.runId));
+    expect(afterClear!.fundingSourceId).toBe(c.source.id);
   });
 
   it("3. stall and no-verdict alerts for a reviewer held this way name the account, not the reviewer", async () => {
@@ -398,5 +443,103 @@ describe("a used-up account (BOS-3701)", () => {
     await c.sweeps.run();
     const again = ((await c.accountCards())[0]!.context as { items?: Array<{ question: string }> }).items ?? [];
     expect(again.filter((i) => i.question.includes("Needs review"))).toHaveLength(1);
+  });
+});
+
+describe("BOS-3730: the company's default login, the probe and the owner's pass", () => {
+  it("4. agents with no account are held when the default login's runs end on a weekly limit, and start again at the reset", async () => {
+    const c = (ctx = await setup({ defaultLogin: true }));
+    const first = await firstRefusal(c);
+    const [r1] = await c.db.select().from(runs).where(eq(runs.id, first.runId));
+    expect(r1!.fundingSourceId).toBeNull(); // the run used the company's default login
+    const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+    expect(co).toMatchObject({ usedUpUntil: RESET, usedUpResetKnown: true, usedUpWindow: "the weekly limit" });
+
+    for (const a of [c.ceo, c.rex, c.rod]) for (const reason of [REVIEW_REASON, "nudge"]) await c.scheduler.wake({ agentId: a.id, reason, note: `${reason} for ${a.id}` });
+    c.clock.t = new Date(START.getTime() + 2 * 3_600_000);
+    await c.tick();
+    await c.tick();
+    expect(c.commands).toHaveLength(1);
+    const held = await heldUsedUp(c);
+    expect(held.length).toBeGreaterThanOrEqual(3);
+    for (const w of held) expect(w.statusReason).toBe(`${USED_UP_PREFIX} waiting for App Co's default Claude login to reset at Mon 16 Nov 15:00 UTC`);
+    const cards = await c.accountCards();
+    expect(cards).toHaveLength(1);
+    // 4: the CEO, Rex, Rod and the agent the new company starts with, all on the default login.
+    expect(cards[0]!.question).toContain("App Co's default Claude login is used up until Mon 16 Nov 15:00 UTC. 4 agents are waiting.");
+
+    // At the reset, spread out, they start again, still on the default login.
+    c.clock.t = new Date(RESET.getTime() + SPREAD_MS);
+    await c.tick();
+    await c.tick();
+    expect(c.commands.length).toBeGreaterThan(1);
+    const [started] = await c.db.select().from(runs).where(eq(runs.id, c.commands.at(-1)!.runId));
+    expect(started!.fundingSourceId).toBeNull();
+
+    // A clean run on the login ends the hold and closes its card.
+    await c.endRun(c.commands.at(-1)!.runId, null);
+    await waitUntil("the default login's hold to end", async () => (await c.db.select().from(companies).where(eq(companies.id, c.company.id)))[0]!.usedUpSince === null);
+    await c.sweeps.run();
+    const [card] = await c.accountCards();
+    expect(card!.status).not.toBe("open");
+  });
+
+  it("5. the probe's clean run ends BOS-463's made-up full reading, so routine work isn't held for the rest of its hour", async () => {
+    const c = (ctx = await setup());
+    await firstRefusal(c, "Claude Max: You've hit your weekly limit");
+    const madeUp = () => c.db.select().from(quotaSamples).where(and(eq(quotaSamples.fundingSourceId, c.source.id), eq(quotaSamples.status, "rejected")));
+    expect((await madeUp())[0]!.resetsAt!.getTime()).toBe(START.getTime() + 60 * MIN);
+    await c.scheduler.wake({ agentId: c.rex.id, reason: "nudge", note: "carry on" });
+    c.clock.t = new Date(START.getTime() + PROBE_MS + MIN);
+    await c.tick();
+    await c.endRun(c.commands.at(-1)!.runId, null); // the probe works
+    await waitUntil("the made-up reading to end", async () => (await madeUp())[0]!.resetsAt!.getTime() === c.clock.t.getTime());
+    // A routine wake now starts on the next pass, 29 minutes before the made-up hour would have ended.
+    await c.scheduler.wake({ agentId: c.rod.id, reason: "nudge", note: "next job" });
+    const before = c.commands.length;
+    await c.tick();
+    expect(c.commands.length).toBe(before + 1);
+    const [run] = await c.db.select().from(runs).where(eq(runs.id, c.commands.at(-1)!.runId));
+    expect(run!.agentId).toBe(c.rod.id);
+  });
+
+  it("6. Run now and Make Priority 1 on a held ticket start a run despite the used-up hold; its reviewers stay held", async () => {
+    const c = (ctx = await setup());
+    await firstRefusal(c);
+    const project = (await c.req("POST", `/api/companies/${c.company.id}/projects`, { name: "Site" })).json() as { id: string };
+    const mk = async (title: string) => {
+      const t = (await c.req("POST", `/api/projects/${project.id}/tickets`, { title })).json() as { id: string };
+      await c.db.update(tickets).set({ assigneeAgentId: c.rex.id, systemState: "in_progress" }).where(eq(tickets.id, t.id));
+      await c.scheduler.wake({ agentId: c.rex.id, ticketId: t.id, reason: "nudge", note: `work on ${title}` });
+      return t;
+    };
+    const one = await mk("Run now one");
+    await c.tick();
+    expect(c.commands).toHaveLength(1);
+    expect((await heldUsedUp(c)).filter((w) => w.ticketId === one.id)).toHaveLength(1);
+
+    // Run now: the ticket's wake starts at once, on the used-up account (the owner chose to try it).
+    const res = await c.req("POST", `/api/tickets/${one.id}/run-now`);
+    expect(res.statusCode).toBe(200);
+    await waitUntil("Run now's run", async () => c.commands.length === 2);
+    const [run] = await c.db.select().from(runs).where(eq(runs.id, c.commands.at(-1)!.runId));
+    expect(run).toMatchObject({ ticketId: one.id, agentId: c.rex.id, fundingSourceId: c.source.id });
+    // The account really is still used up: the run is refused too, which keeps the hold to the same reset.
+    await c.endRun(run!.id, REFUSAL);
+    await waitUntil("Run now's refusal to be handled", async () => (await c.db.select().from(runs).where(eq(runs.id, run!.id)))[0]!.endedAt !== null);
+    expect((await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id)))[0]!.usedUpUntil).toEqual(RESET);
+
+    // Make Priority 1: the assignee's held wake starts on the next pass; a reviewer's wake on the same ticket stays held.
+    const two = await mk("Priority one");
+    await c.scheduler.wake({ agentId: c.rod.id, ticketId: two.id, reason: REVIEW_REASON, note: `Review ${two.id}` });
+    await c.tick();
+    const n = c.commands.length;
+    const patched = await c.req("PATCH", `/api/tickets/${two.id}`, { urgent: true });
+    expect(patched.statusCode).toBe(200);
+    await c.tick();
+    const started = await c.db.select().from(runs).where(eq(runs.ticketId, two.id));
+    expect(started.map((r) => r.agentId)).toEqual([c.rex.id]);
+    expect(c.commands.length).toBe(n + 1);
+    expect((await heldUsedUp(c)).filter((w) => w.agentId === c.rod.id && w.ticketId === two.id)).toHaveLength(1);
   });
 });

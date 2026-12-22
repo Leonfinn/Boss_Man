@@ -20,6 +20,8 @@ import { ticketRef, untrusted } from "@boss-man/shared";
 import { agents, companies, decisions, feedbackNotes, githubAlertTickets, githubWatches, projects, tickets } from "../db/schema.js";
 import { redact } from "./error-buffer.js";
 import type { AlertInput } from "./alert-ladder.js";
+import { classifyGithubHttpResult, type GithubCallEvent } from "./github-calls.js";
+import { githubRepoFromUrl, parseGithubRateLimitUntil, type GithubRateLimitGate } from "./github-rate-limit.js";
 import { record } from "./activity.js";
 import { currentAgents } from "./agents.js";
 
@@ -105,6 +107,10 @@ export type GithubWatchDeps = {
   clearCard: (dedupeKey: string, summary: string) => Promise<unknown>;
   /** BOS-2085 (R54): a security alert row was inserted or closed; the company's open go-live cards go back for a re-check. Failures are logged, never block the pass. */
   alertChanged?: (companyId: string, input: { change: "opened" | "closed"; alert: string }) => Promise<unknown>;
+  /** BOS-4245: records hourly GitHub call counts by secret name, kind and result. */
+  onCall?: (event: GithubCallEvent) => Promise<void> | void;
+  /** BOS-4319: per-repository rate-limit wait gate shared with the rest of the server. */
+  rateLimit?: GithubRateLimitGate;
   log?: (m: string) => void;
 };
 
@@ -132,8 +138,17 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
   const clampInterval = (n: number) => Math.min(MAX_INTERVAL_MINUTES, Math.max(MIN_INTERVAL_MINUTES, Math.round(n)));
 
   /** One GitHub call. The token goes only in the Authorization header. */
-  async function call(ctx: { token: string; limitedUntil: Date | null }, url: string, init?: { method?: string; body?: unknown; soft?: boolean }): Promise<{ json: unknown; status: number; next: string | null }> {
+  async function call(
+    ctx: { token: string; limitedUntil: Date | null; companyId?: string; projectId?: string | null; repo?: string | null },
+    url: string,
+    init?: { method?: string; body?: unknown; soft?: boolean },
+  ): Promise<{ json: unknown; status: number; next: string | null }> {
     if (ctx.limitedUntil) throw new WatchError("rate", "GitHub's rate limit is used up", ctx.limitedUntil);
+    const repo = ctx.repo ?? githubRepoFromUrl(url);
+    if (deps.rateLimit && repo) {
+      const held = await deps.rateLimit.active(repo).catch(() => null);
+      if (held) throw new WatchError("rate", "GitHub's rate limit is used up", new Date(held.until));
+    }
     let res: Response;
     try {
       res = await http(url, {
@@ -152,11 +167,20 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     } catch {
       json = null;
     }
+    const msg = json && typeof json === "object" && "message" in json ? String((json as { message: unknown }).message) : "";
+    const callResult = classifyGithubHttpResult(res.status, { headers: res.headers, message: msg, optionalProbe: !!init?.soft });
+    if (deps.onCall && ctx.companyId) {
+      await Promise.resolve(deps.onCall({ companyId: ctx.companyId, projectId: ctx.projectId ?? null, tokenName: WATCH_TOKEN_ENV, kind: "read", result: callResult })).catch(() => undefined);
+    }
     const remaining = res.headers.get("x-ratelimit-remaining");
     const resetAt = Number(res.headers.get("x-ratelimit-reset")) > 0 ? new Date(Number(res.headers.get("x-ratelimit-reset")) * 1000) : null;
     const retryAfter = Number(res.headers.get("retry-after"));
-    if (res.status === 429 || (res.status === 403 && (retryAfter > 0 || remaining === "0"))) {
-      const at = retryAfter > 0 ? new Date(now().getTime() + retryAfter * 1000) : (resetAt ?? new Date(now().getTime() + 15 * 60_000));
+    if (callResult === "rate_limited") {
+      const hasHeaderTime = retryAfter > 0 || (res.headers.get("retry-after")?.trim() ?? "").length > 0 || (resetAt !== null && resetAt.getTime() > now().getTime());
+      const at = hasHeaderTime ? parseGithubRateLimitUntil(res.headers, now()) : new Date(now().getTime() + 15 * 60_000);
+      if (deps.rateLimit && repo) {
+        await deps.rateLimit.record({ repo, companyId: ctx.companyId ?? null, projectId: ctx.projectId ?? null, tokenName: WATCH_TOKEN_ENV, until: at, status: res.status, said: msg }).catch(() => undefined);
+      }
       throw new WatchError("rate", "GitHub's rate limit is used up", at);
     }
     // A soft call (the alert lists) hands a 403 or 404 back to the caller, which tells "disabled" from "no permission".
@@ -289,7 +313,13 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
       const err = data?.errors?.[0];
       if (err) {
         if (err.type === "NOT_FOUND") throw new WatchError("not_found", "GitHub doesn't know this repository, or the token can't see it");
-        if (err.type === "RATE_LIMITED" || err.type === "MAX_NODE_LIMIT_EXCEEDED") throw new WatchError("rate", "GitHub's rate limit is used up", new Date(now().getTime() + 15 * 60_000));
+        if (err.type === "RATE_LIMITED" || err.type === "MAX_NODE_LIMIT_EXCEEDED") {
+          const at = new Date(now().getTime() + 15 * 60_000);
+          if (deps.rateLimit && repo) {
+            await deps.rateLimit.record({ repo, companyId: row.companyId, projectId: row.projectId, tokenName: WATCH_TOKEN_ENV, until: at, status: 200, said: err.message ?? err.type }).catch(() => undefined);
+          }
+          throw new WatchError("rate", "GitHub's rate limit is used up", at);
+        }
         if (err.type === "FORBIDDEN" || err.type === "INSUFFICIENT_SCOPES") throw new WatchError("permission", "The token isn't allowed to read this repository's discussions: it needs Discussions read access");
         throw new WatchError("other", "GitHub's discussions query was refused");
       }
@@ -604,9 +634,9 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     });
   }
 
-  const tokenCtx = async (companyId: string) => {
+  const tokenCtx = async (companyId: string, projectId?: string | null, repo?: string | null) => {
     const token = await deps.token(companyId);
-    return token ? { token, limitedUntil: null as Date | null } : null;
+    return token ? { token, limitedUntil: null as Date | null, companyId, projectId: projectId ?? null, repo: repo ?? null } : null;
   };
 
   /** One alert's details for the reviewer. Named fields only: the alert's `secret` value is never copied, and every GitHub string is redacted and capped. */
@@ -614,7 +644,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     if (!(await alertCaller(agentId, companyId))) return { ok: false, text: "Only the security reviewer and the CEO can read GitHub security alerts." };
     const tg = await targetOf(companyId, ticketId, alert);
     if (typeof tg === "string") return { ok: false, text: tg };
-    const ctx = await tokenCtx(companyId);
+    const ctx = await tokenCtx(companyId, tg.projectId, tg.repo);
     if (!ctx) return { ok: false, text: `No GitHub token is granted to this company as ${WATCH_TOKEN_ENV}.` };
     const base = `https://api.github.com/repos/${tg.repo}`;
     try {
@@ -705,7 +735,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
       if (ceo) await deps.notify(ceo.id, { ticketId, reason: "alert close needs the CEO", priority: 2, note: `${who.name} wrote the fix on this security-alert ticket and wants to close the alert. Check it and close it yourself with security_alert close.` }).catch(() => undefined);
       return { ok: false, text: "You wrote the fix on this ticket, so the CEO must confirm before the alert is closed. I've asked the CEO to check it and close it." };
     }
-    const ctx = await tokenCtx(companyId);
+    const ctx = await tokenCtx(companyId, tg.projectId, tg.repo);
     if (!ctx) return { ok: false, text: `No GitHub token is granted to this company as ${WATCH_TOKEN_ENV}.` };
     const comment = `${tg.ref}: ${input.reason}${tg.kind === "secret" ? (input.reason === "revoked" ? `, ${rotation}` : `, checked ${location}`) : `, ${note}`}`.slice(0, 270);
     const url = `https://api.github.com/repos/${tg.repo}/${tg.kind === "secret" ? "secret-scanning" : "dependabot"}/alerts/${tg.n}`;
@@ -771,11 +801,20 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     return { companyId, projectId: w.projectId, repo: w.repo!, noteId, kind, ghId, number };
   }
 
-  type Ctx = { token: string; limitedUntil: Date | null };
+  type Ctx = { token: string; limitedUntil: Date | null; companyId?: string; projectId?: string | null; repo?: string | null };
   type Gql = { data?: Json | null; errors?: Array<{ type?: string; message?: string }> } | null;
   const gql = async (ctx: Ctx, query: string, variables: Json) => {
     const r = await call(ctx, "https://api.github.com/graphql", { method: "POST", body: { query, variables }, soft: true });
-    return { status: r.status, json: r.json as Gql };
+    const json = r.json as Gql;
+    const rlErr = (json?.errors ?? []).find((e) => e.type === "RATE_LIMITED" || e.type === "MAX_NODE_LIMIT_EXCEEDED");
+    if (rlErr) {
+      const at = new Date(now().getTime() + 15 * 60_000);
+      if (deps.rateLimit && ctx.repo) {
+        await deps.rateLimit.record({ repo: ctx.repo, companyId: ctx.companyId ?? null, projectId: ctx.projectId ?? null, tokenName: WATCH_TOKEN_ENV, until: at, status: r.status, said: rlErr.message ?? rlErr.type }).catch(() => undefined);
+      }
+      throw new WatchError("rate", "GitHub's rate limit is used up", at);
+    }
+    return { status: r.status, json };
   };
   const gqlRefused = (g: { status: number; json: Gql }) => g.status === 403 || g.status === 404 || (g.json?.errors ?? []).some((e) => e.type === "FORBIDDEN" || e.type === "INSUFFICIENT_SCOPES");
 
@@ -848,7 +887,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     if (input.close && !REPLY_CLOSE_REASONS.includes(input.close)) return { ok: false, text: `close must be one of: ${REPLY_CLOSE_REASONS.join(", ")}.` };
     const tg = await replyTargetOf(companyId, noteId);
     if (typeof tg === "string") return { ok: false, text: tg };
-    const ctx = await tokenCtx(companyId);
+    const ctx = await tokenCtx(companyId, tg.projectId, tg.repo);
     if (!ctx) return { ok: false, text: `No GitHub token is granted to this company as ${WATCH_TOKEN_ENV}.` };
     let where: string;
     try {
@@ -953,7 +992,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     try {
       const token = await deps.token(row.companyId);
       if (!token) throw new WatchError("token", `No token: add a secret and grant it to this company as ${WATCH_TOKEN_ENV}`);
-      const ctx = { token, limitedUntil: null as Date | null };
+      const ctx = { token, limitedUntil: null as Date | null, companyId: row.companyId, projectId: row.projectId, repo: row.repo };
       if (row.watchIssues) await syncIssues(ctx, row, out);
       if (row.watchDiscussions) await syncDiscussions(ctx, row, out);
       if (row.watchAlerts) await syncAlerts(ctx, row);

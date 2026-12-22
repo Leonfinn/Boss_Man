@@ -98,11 +98,19 @@ jobs:
           fetch-depth: 0 # the commit input is checked against the history of main
       # Pull the BuildKit image the builder runs, with retries (BOS-3376), then boot from the cached image so
       # setup-buildx does not fetch it again: one Docker Hub TLS timeout failed a whole run on 2 Dec 2026.
+      # BOS-4344: on 16 Dec 2026 every Docker Hub pull on GitHub's runners failed for over an hour. Pull Docker Hub images
+      # (BuildKit, the node base image) through mirror.gcr.io; the daemon falls back to Docker Hub for anything it lacks.
+      - name: Pull Docker Hub images through mirror.gcr.io (BOS-4344)
+        run: scripts/use-docker-mirror.sh
       - name: Pull BuildKit (retries a network drop; BOS-3376)
         run: scripts/pull-buildkit.sh
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
         with:
           driver-opts: image=moby/buildkit:buildx-stable-1
+          # The builder is a container with its own BuildKit: it does not read the daemon's mirrors (BOS-4344).
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       - name: Install cosign v2.4.1 (retries the download, checks a pinned SHA-256; BOS-1726)
         run: scripts/install-cosign.sh v2.4.1
       - name: Read and check the publishing settings (fails loudly when Docker Hub is on and a secret is missing)
@@ -261,6 +269,13 @@ jobs:
             exit 1
           fi
           echo "What's new entries of $VERSION carry their image label at ${SHA:0:12}."
+      - name: One-command install script gate (BOS-4145; required from 0.1.0-beta.5 on, manual beta.4 and older keep the legacy path)
+        if: ${{ env.RELEASE_SKIP == '' }}
+        env:
+          SHA: ${{ env.RELEASE_SHA }}
+        run: |
+          set -euo pipefail
+          scripts/release-install-script.sh check-commit "$GITHUB_EVENT_NAME" "$VERSION" "$SHA" > /dev/null
       - name: The version is new, and the commit being released has its images
         if: ${{ env.RELEASE_SKIP == '' }}
         env:
@@ -272,11 +287,18 @@ jobs:
           # Every refusal is an annotation too: annotations are readable without the job log (BOS-2602).
           refuse() { echo "$1"; echo "::error title=Release refused::$(echo "$1" | tr '\n' ' ' | cut -c1-400)"; exit 1; }
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || refuse "Version '$VERSION' is not like 0.1.0 or 0.1.0-beta.1."
-          if gh release view "v$VERSION" > /dev/null 2>&1; then refuse "Version $VERSION is already released. Pick a new version."; fi
+          # BOS-4141: a GitHub 429/5xx or timeout is retried; only GitHub's own "release not found" means a new version. Any
+          # other failure stops the run, so an outage is never taken for "not released yet".
+          rc=0
+          scripts/retry-external.sh --label "gh release view v$VERSION" -- gh release view "v$VERSION" > /dev/null 2> "$RUNNER_TEMP/view.err" || rc=$?
+          if [ "$rc" = 0 ]; then refuse "Version $VERSION is already released. Pick a new version."; fi
+          grep -qi 'release not found' "$RUNNER_TEMP/view.err" || refuse "Could not check whether $VERSION is already released (GitHub: $(tr '\n' ' ' < "$RUNNER_TEMP/view.err" | cut -c1-300)). Nothing was tagged; run Release again in a few minutes."
           first="$(scripts/publish-images.sh prefixes | head -n 1)"
           missing=""
           for name in $(scripts/publish-images.sh images); do
-            docker buildx imagetools inspect "$first/$name:$TAG" > /dev/null 2>&1 || missing="$missing $name"
+            # digest-if-any: nothing when the image is not there; a registry that kept failing stops the run instead.
+            d="$(scripts/publish-images.sh digest-if-any "$first/$name:$TAG")" || refuse "Could not read $first/$name:$TAG: the registry kept failing. Nothing was tagged; run Release again in a few minutes."
+            [ -n "$d" ] || missing="$missing $name"
           done
           if [ -n "$missing" ]; then
             refuse "No image for commit $SHA ($TAG) for:$missing. Either the 'Publish images' run for that commit has not finished (wait, then run this again), or an image was added to PUBLISH_IMAGES after that commit was published: re-run 'Publish images' for the commit (Actions > Publish images > the run > Re-run all jobs), or type the sha of an older green main commit in the commit box."
@@ -286,9 +308,9 @@ jobs:
           # A version tag on a different digest is another release's image: refuse, never move it.
           for p in $(scripts/publish-images.sh prefixes); do
             for name in $(scripts/publish-images.sh images); do
-              existing="$(docker buildx imagetools inspect "$p/$name:$VERSION" --format '{{json .Manifest}}' 2> /dev/null | jq -r .digest || true)"
+              existing="$(scripts/publish-images.sh digest-if-any "$p/$name:$VERSION")" || refuse "Could not read $p/$name:$VERSION: the registry kept failing. Nothing was tagged; run Release again in a few minutes."
               [ -n "$existing" ] || continue
-              want="$(docker buildx imagetools inspect "$first/$name:$TAG" --format '{{json .Manifest}}' | jq -r .digest)"
+              want="$(scripts/publish-images.sh digest "$first/$name:$TAG")"
               if [ "$existing" != "$want" ]; then refuse "$p/$name:$VERSION already exists and is not the image of commit $SHA (it is on commit ${HELD:-unknown}). Leave the commit box blank to finish $VERSION on that commit, or pick a new version."; fi
               echo "::notice::$p/$name:$VERSION is already on this commit's image: resuming a half-finished release."
             done
@@ -317,8 +339,13 @@ jobs:
     with:
       sha: ${{ needs.resolve.outputs.sha }}
     secrets: inherit
+    # BOS-4154: a called workflow cannot ask for more than its caller grants, and GitHub checks that before it reads any `if:`.
+    # publish.yml's report-failure job asks for actions: read and contents: write, so they are granted here or every run of this
+    # workflow would fail at startup. Each job in publish.yml sets its own narrower permissions, so settings, build and merge
+    # do not get them.
     permissions:
-      contents: read
+      contents: write
+      actions: read
       packages: write
       id-token: write
 
@@ -328,8 +355,9 @@ jobs:
     if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.skip == '' }}
     runs-on: ubuntu-24.04
     # BOS-2097: no green run yet to time. It builds nothing, only re-tags, signs and uploads (publish.yml's similar
-    # "publish" job: longest 1.3 min), so 15 minutes; a hung step would otherwise hold the release-images group for 6 hours.
-    timeout-minutes: 15
+    # "publish" job: longest 1.3 min). BOS-4141: 25, not 15, so the bounded retries of every registry, Sigstore and GitHub
+    # call can run out with their own message instead of the time limit; a hung step still cannot hold the group for hours.
+    timeout-minutes: 25
     environment: publish
     permissions:
       contents: write # the GitHub release that carries release.json
@@ -357,11 +385,19 @@ jobs:
           fetch-depth: 0
       # Pull the BuildKit image the builder runs, with retries (BOS-3376), then boot from the cached image so
       # setup-buildx does not fetch it again: one Docker Hub TLS timeout failed a whole run on 2 Dec 2026.
+      # BOS-4344: on 16 Dec 2026 every Docker Hub pull on GitHub's runners failed for over an hour. Pull Docker Hub images
+      # (BuildKit, the node base image) through mirror.gcr.io; the daemon falls back to Docker Hub for anything it lacks.
+      - name: Pull Docker Hub images through mirror.gcr.io (BOS-4344)
+        run: scripts/use-docker-mirror.sh
       - name: Pull BuildKit (retries a network drop; BOS-3376)
         run: scripts/pull-buildkit.sh
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
         with:
           driver-opts: image=moby/buildkit:buildx-stable-1
+          # The builder is a container with its own BuildKit: it does not read the daemon's mirrors (BOS-4344).
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       - name: Install cosign v2.4.1 (retries the download, checks a pinned SHA-256; BOS-1726)
         run: scripts/install-cosign.sh v2.4.1
       - name: Read the publishing settings
@@ -409,7 +445,7 @@ jobs:
           first="$(scripts/publish-images.sh prefixes | head -n 1)"
           : > "$RUNNER_TEMP/verified-digests"
           for name in $(scripts/publish-images.sh release-images "$TAG"); do
-            digest="$(docker buildx imagetools inspect "$first/$name:$TAG" --format '{{json .Manifest}}' | jq -r .digest)"
+            digest="$(scripts/publish-images.sh digest "$first/$name:$TAG")"
             scripts/publish-images.sh copy "$name" "$TAG" "$digest"
             scripts/publish-images.sh verify "$name" "$digest"
             # Keep the digest that was verified; the tagging step reuses it, it never looks it up again.
@@ -426,7 +462,8 @@ jobs:
           moving="$stage"; [ "$stage" != stable ] || moving=latest
           for p in $(scripts/publish-images.sh prefixes); do
             while read -r name digest; do
-              docker buildx imagetools create -t "$p/$name:$VERSION" -t "$p/$name:$moving" "$p/$name@$digest"
+              # BOS-4141: a registry 429/5xx or timeout is retried; tagging the same digest again is a no-op.
+              scripts/retry-external.sh --label "tag $p/$name" -- docker buildx imagetools create -t "$p/$name:$VERSION" -t "$p/$name:$moving" "$p/$name@$digest"
             done < "$RUNNER_TEMP/verified-digests"
           done
       - name: Write release.json from what the registries now hold, and sign it
@@ -439,8 +476,10 @@ jobs:
           # Reading the version tag back proves it landed, with the same digest, in every registry.
           scripts/publish-images.sh release-json "$VERSION" "$SHA" "$VERSION" > release.json
           jq . release.json
-          cosign sign-blob --yes --bundle release.json.sigstore.json release.json
-          cosign verify-blob --bundle release.json.sigstore.json \
+          # BOS-4129: retried on a transient Sigstore/Rekor fault via scripts/cosign-sign.sh (same helper as publish.yml, BOS-4128).
+          scripts/cosign-sign.sh sign-blob --yes --bundle release.json.sigstore.json release.json
+          # BOS-4141: a Sigstore 429/5xx or timeout is retried; a bad signature or identity fails at once.
+          scripts/retry-external.sh --label "cosign verify-blob release.json" -- cosign verify-blob --bundle release.json.sigstore.json \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main" \
             release.json
@@ -454,15 +493,14 @@ jobs:
           # they were at the released commit, so they match that release's images. BOS-3203: a pressed run with a blank box
           # now takes the newest checked commit, often older than the head, so this is no longer for the weekly run only.
           git checkout "$RELEASE_SHA" -- docker-compose.images.yml docker-compose.ntfy.images.yml docker-compose.cloudflared.images.yml deploy/penpot.yml
-          # BOS-3669: the one-command install script is optional here. A commit older than the one that added it has no such file,
-          # and failing at this point, after the images are tagged, would strand the version (a rerun fails at the same line).
-          # The checked-out head has the file, so ask the released commit's own tree, never the working folder.
+          # BOS-4145: from 0.1.0-beta.5 on, every release must carry scripts/install-images.sh (already checked in `resolve`
+          # before tagging, and enforced here too so a release can never go out without it). Manual runs (workflow_dispatch)
+          # for 0.1.0-beta.4 and older keep the old path without the script. Ask the released commit's own tree, never the working folder.
           install_script=""
-          if [ -n "$(git ls-tree --name-only "$RELEASE_SHA" scripts/install-images.sh)" ]; then
+          script_status="$(scripts/release-install-script.sh check-commit "$GITHUB_EVENT_NAME" "$VERSION" "$RELEASE_SHA")"
+          if [ "$script_status" = present ]; then
             git checkout "$RELEASE_SHA" -- scripts/install-images.sh
             install_script=install-images.sh
-          else
-            echo "::notice::$RELEASE_SHA has no scripts/install-images.sh, so this release carries no one-command install script."
           fi
           # The image install needs all four images. Until the runner image is published (BOS-972) a release has no images.env;
           # say so and carry on, so the existing beta release is not held up.
@@ -484,8 +522,10 @@ jobs:
           sign_files=(images.env docker-compose.images.yml docker-compose.ntfy.images.yml docker-compose.cloudflared.images.yml penpot.yml)
           if [ -n "$install_script" ]; then cp scripts/install-images.sh install-images.sh; sign_files+=(install-images.sh); fi
           for f in "${sign_files[@]}"; do
-            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
-            cosign verify-blob --bundle "$f.sigstore.json" \
+            # BOS-4129: retried on a transient Sigstore/Rekor fault via scripts/cosign-sign.sh.
+            scripts/cosign-sign.sh sign-blob --yes --bundle "$f.sigstore.json" "$f"
+            # BOS-4141: a Sigstore 429/5xx or timeout is retried; a bad signature or identity fails at once.
+            scripts/retry-external.sh --label "cosign verify-blob $f" -- cosign verify-blob --bundle "$f.sigstore.json" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
               --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main" \
               "$f"
@@ -500,21 +540,51 @@ jobs:
           # website's "What's new" page shows, for a pressed run as well since BOS-2666 (the docs gate above refused an
           # empty list).
           RELEASE_VERSION="$VERSION" scripts/release-notes.sh "${RELEASE_PREV_SHA:-}" "$SHA" > "$RUNNER_TEMP/notes.md"
-          flags=(--prerelease)
-          [ "$(scripts/release-docs-gate.sh stage-of "$VERSION")" != stable ] || flags=()
+          prerelease=yes
+          [ "$(scripts/release-docs-gate.sh stage-of "$VERSION")" != stable ] || prerelease=no
           assets=(release.json release.json.sigstore.json)
           if [ -f images.env ]; then assets+=(images.env images.env.sigstore.json docker-compose.images.yml docker-compose.images.yml.sigstore.json docker-compose.ntfy.images.yml docker-compose.ntfy.images.yml.sigstore.json docker-compose.cloudflared.images.yml docker-compose.cloudflared.images.yml.sigstore.json penpot.yml penpot.yml.sigstore.json); fi
-          # BOS-3669: only a release whose commit has the script carries it (the step above makes install-images.sh then).
-          if [ -f install-images.sh ]; then assets+=(install-images.sh install-images.sh.sigstore.json); fi
+          # BOS-4145: from 0.1.0-beta.5 on (and any non-manual run), an installable release must attach install-images.sh
+          # and its signature; manual runs for 0.1.0-beta.4 and older keep the old path (attach only when present).
+          if [ -f images.env ] && ! scripts/release-install-script.sh is-legacy-manual "$GITHUB_EVENT_NAME" "$VERSION"; then
+            assets+=(install-images.sh install-images.sh.sigstore.json)
+          elif [ -f install-images.sh ]; then
+            assets+=(install-images.sh install-images.sh.sigstore.json)
+          fi
           # BOS-2601: this step failed in 1 s on release #3 and the job log is not readable by agents. Name any missing
           # file, and put GitHub's own error text in an annotation (annotations are readable without the log).
           for f in "${assets[@]}"; do
             [ -s "$f" ] || { echo "::error title=Release file missing::$f is missing or empty, nothing was published. Files here: $(ls | tr '\n' ' ')"; exit 1; }
           done
-          if ! out="$(gh release create "v$VERSION" "${assets[@]}" "${flags[@]}" --target "$SHA" \
-            --title "Boss Man $VERSION" --notes-file "$RUNNER_TEMP/notes.md" 2>&1)"; then
+          # BOS-4141: scripts/release-create.sh retries a GitHub 429/5xx or timeout without leaving a half-made release (it
+          # finishes one an earlier try made with gh release upload --clobber); a refusal (401/403, 422) fails at once.
+          if ! out="$(scripts/release-create.sh "v$VERSION" "$SHA" "Boss Man $VERSION" "$RUNNER_TEMP/notes.md" "$prerelease" "${assets[@]}" 2>&1)"; then
             echo "$out"
             echo "::error title=gh release create failed::$(echo "$out" | tr '\n' ' ' | cut -c1-400)"
             exit 1
           fi
           echo "$out"
+
+  # BOS-4154: when any job above failed, leave the failing step and its last log lines as a comment on the commit. A run
+  # can be deleted (Release #12 was, before anyone read it); a commit comment cannot go with it. The main-CI watcher reads
+  # these comments and opens the ticket. A separate job, because a step cannot read its own job's log. The same script is
+  # used by publish.yml. GitHub-hosted, no secret of ours: only this run's own token, limited to what this job needs.
+  report-failure:
+    needs: [resolve, addons, release]
+    if: ${{ failure() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read # the failed jobs and their logs
+      contents: write # a comment on the commit
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci-failure-report.mjs
+          sparse-checkout-cone-mode: false # a file path, not a folder
+          persist-credentials: false
+      - name: Post the failing step and its last log lines on the commit (secrets redacted; BOS-4154)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/ci-failure-report.mjs

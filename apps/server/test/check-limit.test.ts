@@ -1,6 +1,6 @@
 // BOS-1152: the runners follow "Checks at once" after a launcher restart, and a lower limit always says why.
 import { describe, expect, it } from "vitest";
-import { agentsAtOnce, budgetLine, checkLimitReconciler, limitReason, MEMORY_DEADBAND_BYTES, memoryLine, runnerOff } from "../src/services/check-limit.js";
+import { agentsAtOnce, budgetLine, checkLimitReconciler, isTransientStagingRun, limitReason, MEMORY_DEADBAND_BYTES, memoryLine, runnerMemoryOverText, runnerOff, STAGING_TRANSIENT_CAP_MS } from "../src/services/check-limit.js";
 import type { LauncherChecks } from "../src/services/launcher.js";
 
 const GB = 1024 ** 3;
@@ -29,9 +29,12 @@ describe("BOS-2802: memoryLine leads with how many agents the machine can run", 
   const why = "6 GB: 6 agents at once and 1 check would need 11 GB; this 8 GB machine keeps 2 GB for the server and database.";
   const small = lc({ slots: 1, memoryBytes: 6 * GB, agents: 6, ceilingBytes: 6 * GB, why, runners: [{ slug: "a", slots: 1, memoryBytes: 6 * GB }] });
   it("with checks: agents alone, agents plus a check, what a check is, and what to lower", () => {
-    expect(memoryLine(small, "a", true)).toBe(
-      "This machine can run 4 agents at once, or 1 agent plus 1 check. (A check is an automated test run of code changes before they merge; only code projects need one.) Agents at once is set to 6: lower it to 1 to keep room for a check.",
+    // BOS-4106: a check is counted at 5 GB (it peaks at 4 to 4.7 GB), so an 8 GB runner fits 1 agent beside one.
+    const eight = { ...small, ceilingBytes: 8 * GB };
+    expect(memoryLine(eight, "a", true)).toBe(
+      "This machine can run 6 agents at once, or 1 agent plus 1 check. (A check is an automated test run of code changes before they merge; only code projects need one.) Agents at once is set to 6: lower it to 1 to keep room for a check.",
     );
+    expect(memoryLine(small, "a", true)).toMatch(/^This machine can run 4 agents at once, with no room for a check beside them\./);
   });
   it("without checks: agents only, no mention of a check, and what to lower", () => {
     expect(memoryLine(small, "a", false)).toBe("This machine can run 4 agents at once. Agents at once is set to 6: lower it to 4.");
@@ -42,7 +45,7 @@ describe("BOS-2802: memoryLine leads with how many agents the machine can run", 
   });
   it("says nothing to lower when the settings fit, and when no check fits at all", () => {
     const big = lc({ agents: 6, ceilingBytes: 30 * GB, why, runners: [{ slug: "a", slots: 3, memoryBytes: 22 * GB }] });
-    expect(memoryLine({ ...big, memoryBytes: 22 * GB }, "a", true)).toMatch(/^This machine can run 28 agents at once, or 25 agents plus 1 check\. \(A check is .*\)$/);
+    expect(memoryLine({ ...big, memoryBytes: 22 * GB }, "a", true)).toMatch(/^This machine can run 28 agents at once, or 23 agents plus 1 check\. \(A check is .*\)$/);
     expect(memoryLine(lc({ agents: 1, ceilingBytes: 4 * GB, memoryBytes: 4 * GB, why, runners: [] }), undefined, true)).toMatch(/^This machine can run 2 agents at once, with no room for a check beside them\./);
   });
   it("falls back to the launcher's own line when it did not send the machine's limit", () => {
@@ -84,6 +87,53 @@ describe("BOS-4032: memoryLine with the host shared between runners", () => {
     expect(budgetLine({ budget: { ...budget, over: true } })).toMatch(/That is more than the machine has, so it may run out of memory\.$/);
     expect(budgetLine({ budget: null })).toBeNull();
     expect(budgetLine({})).toBeNull();
+  });
+});
+
+describe("BOS-4106: Settings says when a runner got less than it needs, and what other containers are allowed", () => {
+  // A launcher whose runner limits are ceilings (it sends peerIdleBytes). A 30 GB machine with Penpot and a staging runner.
+  const budget = {
+    hostBytes: 30 * GB,
+    reserveBytes: 4.5 * GB,
+    otherLimitedBytes: 10.6 * GB,
+    guardBytes: 0,
+    others: [
+      { name: "penpot", memoryBytes: 4.6 * GB },
+      { name: "boss-man-staging-runner-x", memoryBytes: 4 * GB, runner: true },
+      { name: "other-tool", memoryBytes: 2 * GB },
+    ],
+    unlimited: ["db"],
+    budgetBytes: 17.9 * GB,
+    peerIdleBytes: GB,
+    short: [],
+    needBytes: 30 * GB,
+    runnersBytes: 24 * GB,
+    scaled: true,
+    over: false,
+  };
+  const runners = [
+    { slug: "boss-man-co", slots: 1, memoryBytes: 16.75 * GB, plannedBytes: 16.75 * GB, plannedSlots: 1, why: "16.8 GB: less than ...", neededBytes: 19 * GB },
+    { slug: "small", slots: 1, memoryBytes: 8 * GB, plannedBytes: 8 * GB, plannedSlots: 1, why: "8 GB: 1 agent at once and 1 check." },
+  ];
+  it("names the short runner with what it needs, and the other containers' limits without the other stack's runner", () => {
+    const line = memoryLine(lc({ why: "x", memoryBytes: 16 * GB, budget, runners }));
+    expect(line).toBe(
+      "Memory on this 30 GB machine: 4.5 GB is kept for the server and database, and other containers are allowed 6.6 GB (penpot 4.6 GB, other-tool 2 GB). " +
+        "Each runner may use up to its own limit while the other runners are idle (counted at 1 GB each). " +
+        "boss-man-co got less memory than its settings need, so fewer agents or checks fit at once. To give them more: give penpot or other-tool a smaller memory limit, lower Agents at once, or add memory. " +
+        "Each company's runner: boss-man-co 16.8 GB (less than the 19 GB it needs), small 8 GB.",
+    );
+  });
+  it("says nothing about a shortfall when every runner got what it needs", () => {
+    const line = budgetLine({ budget, runners: [runners[1]!] });
+    expect(line).toBe("Memory on this 30 GB machine: 4.5 GB is kept for the server and database, and other containers are allowed 6.6 GB (penpot 4.6 GB, other-tool 2 GB). Each runner may use up to its own limit while the other runners are idle (counted at 1 GB each).");
+  });
+  it("names a runner under 6 GB, and the card says what holds the memory instead of 'adds up to more than it has'", () => {
+    const over = { ...budget, short: ["boss-man-co"], over: true };
+    expect(budgetLine({ budget: over, runners })).toMatch(/boss-man-co is under the 6 GB a runner with an agent should have\. To give them more: give penpot or other-tool a smaller memory limit/);
+    const card = runnerMemoryOverText(over);
+    expect(card).toMatch(/^A Boss Man runner on this 30 GB machine has a memory limit that doesn't fit beside everything else: 4\.5 GB is kept for the server, database and Docker, other containers are allowed 6\.6 GB \(penpot 4\.6 GB, other-tool 2 GB\), and each other runner is counted at 1 GB while idle\. boss-man-co is under the 6 GB/);
+    expect(card).not.toMatch(/add up to more/);
   });
 });
 
@@ -225,6 +275,41 @@ describe("checkLimitReconciler", () => {
   it("skips quietly when the launcher is off or too old", async () => {
     const rec = checkLimitReconciler({ slots: async () => 3, launch: { enabled: true, setChecks: async () => {}, checks: async () => null }, holdActive: async () => false, startDrain: async () => {} });
     expect(await rec.step()).toBe("off");
+  });
+
+  it("BOS-4484: defers runner drains and budget alerts while an on-demand staging deploy is actively running, then resumes once it finishes", async () => {
+    const calls: string[] = [];
+    let stagingActive = true;
+    const overBudget = { hostBytes: 39 * GB, reserveBytes: 6 * GB, otherLimitedBytes: 12 * GB, others: [], unlimited: [], budgetBytes: 18.75 * GB, needBytes: 23 * GB, runnersBytes: 18.75 * GB, actualRunnersBytes: 23 * GB, scaled: true, over: true };
+    const offRunner = [{ slug: "main", slots: 2, memoryBytes: 23 * GB, plannedBytes: 18.75 * GB, plannedSlots: 1 }];
+    const current = lc({ slots: 1, requested: 3, budget: overBudget, runners: offRunner });
+    const rec = checkLimitReconciler({
+      slots: async () => 3,
+      launch: { enabled: true, setChecks: async () => {}, checks: async () => current },
+      onBudget: async () => { calls.push("budget"); },
+      holdActive: async () => false,
+      startDrain: async () => { calls.push("drain"); },
+      stagingRunning: async () => stagingActive,
+    });
+    // While staging is running, neither onBudget nor startDrain fires.
+    expect(await rec.step()).toBe("waiting");
+    expect(calls).toEqual([]);
+    // Once staging finishes (or fails open past the failsafe cap), enforcement resumes immediately.
+    stagingActive = false;
+    expect(await rec.step()).toBe("draining");
+    expect(calls).toEqual(["budget", "drain"]);
+  });
+});
+
+describe("isTransientStagingRun (BOS-4484)", () => {
+  const now = Date.parse("2026-12-20T16:40:00Z");
+  it("is true only for a fresh running staging status and fails open when stale, finished or invalid", () => {
+    expect(isTransientStagingRun({ result: "running", started: "2026-12-20T16:38:00Z" }, now)).toBe(true);
+    expect(isTransientStagingRun({ result: "running", started: new Date(now - STAGING_TRANSIENT_CAP_MS).toISOString() }, now)).toBe(false);
+    expect(isTransientStagingRun({ result: "running", started: new Date(now + 5 * 60_000).toISOString() }, now)).toBe(false);
+    expect(isTransientStagingRun({ result: "deployed", started: "2026-12-20T16:38:00Z" }, now)).toBe(false);
+    expect(isTransientStagingRun({ result: "running", started: "not-a-date" }, now)).toBe(false);
+    expect(isTransientStagingRun(null, now)).toBe(false);
   });
 });
 

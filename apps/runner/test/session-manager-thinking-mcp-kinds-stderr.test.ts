@@ -185,4 +185,13 @@ describe("stderrTail", () => {
     expect(tail.endsWith("-end")).toBe(true);
     expect(tail.startsWith("start-")).toBe(false);
   });
+
+  it("preserves Failed query when a long Drizzle params list (e.g. OpenCode sandboxes) follows it (BOS-4515)", () => {
+    const sandboxes = JSON.stringify(Array.from({ length: 15 }, (_, i) => `/home/node/workspaces/tickets/00000000-0000-4000-8000-${String(i).padStart(12, "0")}`));
+    const stderr = `Error: Unexpected error\n\nFailed query: insert into "project" ("id", "worktree", "sandboxes") values (?, ?, ?) on conflict ("project"."id") do update set "sandboxes" = ?\nparams: abc,/home/node/workspaces/tickets/main,${sandboxes}\n`;
+    const tail = stderrTail(stderr);
+    expect(tail.length).toBeLessThanOrEqual(600);
+    expect(tail).toContain("Error: Unexpected error");
+    expect(tail).toContain('Failed query: insert into "project"');
+  });
 });

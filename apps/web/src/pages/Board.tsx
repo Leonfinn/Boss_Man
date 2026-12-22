@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { blockBucket, blockedHeading, boardLane, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, boardLane, boardLaneBreakdown, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, REVIEW_STAGE_WORDS, reviewStageWords, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -699,7 +699,15 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
     const n = b.ticketNumber ?? numberOf(b.ticketId!);
     return n ? ticketRef(prefix, n) : null;
   };
-  const waitsFull = blockers.map((b) => `${refOf(b) ? `${refOf(b)} · ` : ""}${b.ticketTitle ?? "a task"}${b.until ? ` (until ${b.until})` : ""}`).join("; ");
+  // BOS-3636: name the lane the blocker is shown in, in the same words as the Blocked lane's group heading, so a card's
+  // "Waits on BOS-3609 (approved, waiting to merge)" can never read "(in review)" for work that is approved and merging.
+  const blockerLane = (b: (typeof blockers)[number]) =>
+    b.ticketState ? boardLane({ systemState: b.ticketState, reviewStage: b.ticketReviewStage ?? null, waitingOnOwner: b.ticketWaitingOnOwner ?? null }).words : "";
+  const waitsLine = (b: (typeof blockers)[number]) => {
+    const lane = blockerLane(b);
+    return `${refOf(b) ? `${refOf(b)} · ` : ""}${b.ticketTitle ?? "a task"}${lane ? ` (${lane})` : ""}${b.until ? ` (until ${b.until})` : ""}`;
+  };
+  const waitsFull = blockers.map(waitsLine).join("; ");
   const titleCut = useCut(titleRef, t.title, open);
   const noteCut = useCut(noteRef, noteText, open);
   const waitsCut = useCut(waitsRef, waitsFull, open);
@@ -736,7 +744,12 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           </span>
         )}
         {t.looksStuck && <span className="tag amber" title="The watchdog has handed this to the Scrum Master.">Looks stuck</span>}
-        {t.reviewStage === "checking" && <span className="tag">Being checked</span>}
+        {t.reviewStage === "checking" && <span className="tag" title={reviewStageWords("checking")}>Being checked</span>}
+        {t.reviewStage === "held_before_review" && t.heldBeforeReview && (
+          <span className="tag amber" title="Finished, and held before review: approved work in the merge queue changes the same files. Its reviews open after that merges.">
+            Held · {t.heldBeforeReview}
+          </span>
+        )}
         {t.systemState === "review" && t.build && (
           <span className={`tag${t.build.state === "failed" ? " amber" : t.build.state === "passed" ? " green" : ""}`} title={buildTitle(t.build)}>
             {buildWords(t.build)}
@@ -818,6 +831,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
             {blockers.map((b) => (
               <span key={b.ticketId} className="waits-line">
                 <a href={`#/tickets/${b.ticketId}`}>{refOf(b) ? `${refOf(b)} · ` : ""}{b.ticketTitle ?? "a task"}</a>
+                {blockerLane(b) ? ` (${blockerLane(b)})` : ""}
                 {b.until ? ` (until ${b.until})` : ""}
               </span>
             ))}
@@ -826,12 +840,16 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           <span ref={waitsRef} className="note clamp1" title={hover(waitsCut, waitsFull)}>
             Waits on{" "}
             {blockers.length === 1 ? (
-              <a href={`#/tickets/${blockers[0]!.ticketId}`}>{refOf(blockers[0]!) ? `${refOf(blockers[0]!)} · ` : ""}{blockers[0]!.ticketTitle ?? "a task"}</a>
+              <>
+                <a href={`#/tickets/${blockers[0]!.ticketId}`}>{refOf(blockers[0]!) ? `${refOf(blockers[0]!)} · ` : ""}{blockers[0]!.ticketTitle ?? "a task"}</a>
+                {blockerLane(blockers[0]!) ? ` (${blockerLane(blockers[0]!)})` : ""}
+              </>
             ) : (
               blockers.map((b, i) => (
                 <span key={b.ticketId}>
                   {i > 0 && ", "}
                   <a href={`#/tickets/${b.ticketId}`}>{refOf(b) ?? b.ticketTitle ?? "a task"}</a>
+                  {blockerLane(b) ? ` (${blockerLane(b)})` : ""}
                 </span>
               ))
             )}
@@ -909,24 +927,90 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
   );
 }
 
+type BoardElSource = {
+  current: HTMLElement | null;
+  subscribe: (fn: (el: HTMLElement | null) => void) => () => void;
+};
+
+/** BOS-2828 / BOS-4121: "More columns to the right" hint, isolated from Board state so scrolling to
+ * the right edge never re-renders the whole Kanban board or shifts layout mid-swipe. */
+function BoardMoreHint({ source }: { source: BoardElSource }) {
+  const [boardEl, setBoardEl] = useState<HTMLElement | null>(() => source.current);
+  useEffect(() => {
+    setBoardEl(source.current);
+    return source.subscribe(setBoardEl);
+  }, [source]);
+  const [state, setState] = useState({ overflows: false, more: false });
+  useEffect(() => {
+    if (!boardEl) {
+      setState((cur) => (cur.overflows || cur.more ? { overflows: false, more: false } : cur));
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const measure = () => {
+      const over = boardEl.scrollWidth - boardEl.clientWidth;
+      const overflows = over > 8;
+      const more = over - boardEl.scrollLeft > 8;
+      setState((cur) => (cur.overflows === overflows && cur.more === more ? cur : { overflows, more }));
+    };
+    const hasScrollEnd = "onscrollend" in window;
+    const onScroll = () => {
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => { timer = null; measure(); }, 150);
+    };
+    const onScrollEnd = () => {
+      if (timer !== null) { clearTimeout(timer); timer = null; }
+      measure();
+    };
+    measure();
+    if (!hasScrollEnd) boardEl.addEventListener("scroll", onScroll, { passive: true });
+    boardEl.addEventListener("scrollend", onScrollEnd, { passive: true });
+    window.addEventListener("resize", measure);
+    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    ro?.observe(boardEl);
+    if (boardEl.firstElementChild) ro?.observe(boardEl.firstElementChild);
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+      if (!hasScrollEnd) boardEl.removeEventListener("scroll", onScroll);
+      boardEl.removeEventListener("scrollend", onScrollEnd);
+      window.removeEventListener("resize", measure);
+      ro?.disconnect();
+    };
+  }, [boardEl]);
+  if (!state.overflows) return null;
+  return (
+    <p className="board-more muted" role={state.more ? "note" : undefined} aria-hidden={!state.more || undefined} style={state.more ? undefined : { visibility: "hidden" }}>
+      More columns to the right: scroll sideways →
+    </p>
+  );
+}
+
 export function Board({ companies, projectId, subpage, go, onCompaniesChanged, decisionsOpen }: { companies: Company[]; projectId: string | undefined; subpage?: string; go: (to: string) => void; onCompaniesChanged: () => void; /** The Decisions badge's figure, so the board can say how many open questions hold no task. */ decisionsOpen?: number | null }) {
   // The wheel over the sideways board must scroll the page even when the hand adds a little sideways movement (BOS-1915).
-  const boardScrollRef = useWheelToPage();
-  const hasCode = useHasCode();
-  // BOS-2828: columns that run off the right edge say so, until the owner has scrolled to the last one.
-  const [moreRight, setMoreRight] = useState(false);
-  useEffect(() => {
-    const el = document.querySelector<HTMLElement>(".board-scroll");
-    if (!el) return setMoreRight(false);
-    const measure = () => setMoreRight(el.scrollWidth - el.clientWidth - el.scrollLeft > 8);
-    measure();
-    el.addEventListener("scroll", measure, { passive: true });
-    window.addEventListener("resize", measure);
-    return () => {
-      el.removeEventListener("scroll", measure);
-      window.removeEventListener("resize", measure);
+  const wheelToPageRef = useWheelToPage();
+  // Subscribable ref so BoardMoreHint sees .board-scroll mount/unmount without causing extra Board re-renders.
+  const boardElSource = useRef<(BoardElSource & { set: (el: HTMLElement | null) => void }) | null>(null);
+  if (!boardElSource.current) {
+    const listeners = new Set<(el: HTMLElement | null) => void>();
+    const src = {
+      current: null as HTMLElement | null,
+      subscribe(fn: (el: HTMLElement | null) => void) {
+        listeners.add(fn);
+        return () => { listeners.delete(fn); };
+      },
+      set(el: HTMLElement | null) {
+        if (src.current === el) return;
+        src.current = el;
+        for (const fn of listeners) fn(el);
+      },
     };
-  });
+    boardElSource.current = src;
+  }
+  const boardScrollRef = useCallback((el: HTMLElement | null) => {
+    boardElSource.current!.set(el);
+    wheelToPageRef(el);
+  }, [wheelToPageRef]);
+  const hasCode = useHasCode();
   const projects = usePoll(
     async (signal) => (await Promise.all(companies.map((c) => api<Project[]>(`/api/companies/${c.id}/projects`, { signal })))).flat(),
     60_000,
@@ -1082,6 +1166,16 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   const lanes = yourReviewFirst(laneList);
   const heldCount = lanes.find((l) => l.held)?.tickets.length ?? 0;
   const shownTotal = lanes.reduce((n, l) => n + l.tickets.filter(passes).length, 0);
+  // BOS-3472: "Show N tasks" agrees with the lane headings (TOTALS_CARDS "board-lanes"). The Done heading shows the server's
+  // count of every done task when nothing is filtered out, though only the newest are loaded: those not loaded are a part
+  // of their own, where main's "Show N" counted the loaded ones only. CSV and the empty check still use the loaded rows.
+  const doneLane = lanes.find((l) => l.col.systemState === "done");
+  const doneShown = doneLane ? doneLane.tickets.filter(passes).length : 0;
+  const doneNotLoaded = doneLane && !words.length && doneShown === doneLane.tickets.length && board.data?.doneTotal != null ? Math.max(0, board.data.doneTotal - doneShown) : 0;
+  const laneTotals = boardLaneBreakdown(
+    lanes.map((l, i) => ({ key: `${i}`, label: l.col.name, count: l.tickets.filter(passes).length })),
+    doneNotLoaded,
+  );
   // BOS-3971: the In review column is split into lanes that render to its right (Being checked, Approved merging, Passed
   // held, and the owner's "Your review"). At phone width the plain In review lane reads "0 / Nothing to review" with the
   // cards off-screen. So for each review column, count what sits in its sibling lanes, so its own header can say where the
@@ -1427,7 +1521,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
               agents={company?.agents ?? []}
               features={featureList}
               workingCount={board.data?.workingAgents}
-              shownCount={board.data ? shownTotal : undefined}
+              shownCount={board.data ? laneTotals.total : undefined}
               anyOn={filterCount > 0}
               onClear={clearFilters}
               onClose={closeFilter}
@@ -1486,7 +1580,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
       )}
       {view === "features" && featureList.length > 0 && !visibleFeatures.length && <p className="muted">No features in the states you have switched on. Switch more states on above.</p>}
       {view === "features" && <FeatureCards features={visibleFeatures} onAddTask={(featureId) => { setNote(null); openForm({ mode: "task", featureId }); }} />}
-      {view !== "features" && moreRight &&<p className="board-more muted" role="note">More columns to the right: scroll sideways →</p>}
+      {view !== "features" && <BoardMoreHint source={boardElSource.current} />}
       {view !== "features" && (
       <div className="board-frame">
       <div className="board-scroll" ref={boardScrollRef}>
@@ -1565,7 +1659,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
             return (
               <section className={`lane${mine ? " mine" : ""}${parked ? " parked" : ""}`} key={mine ? "your-review" : merging ? "merging" : held ? "held" : liveCheck ? "live-check" : parkedUntil ? "parked-until" : checking ? "being-checked" : col.id} id={mine ? "your-review" : undefined} aria-labelledby={mine ? "lane-your-review" : merging ? "lane-merging" : held ? "lane-held" : liveCheck ? "lane-live-check" : parkedUntil ? "lane-parked-until" : checking ? "lane-being-checked" : `lane-${col.id}`}>
                 {mine ? (
-                  <OwnerAsksLaneHead waiting={shown} decisionsOpen={decisionsOpen} />
+                  <OwnerAsksLaneHead waiting={shown} decisionsOpen={decisionsOpen} hint={REVIEW_STAGE_WORDS.waitingForYou ?? undefined} />
                 ) : merging ? (
                   <header className="lane-head">
                     <div className="lane-title">
@@ -1573,7 +1667,8 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                       <span className="mono">{shown.length}</span>
                     </div>
                     <span className="lane-hint">
-                      {hasCode ? <>Every reviewer approved. Boss Man checks and merges these itself. <a href={`#/merge-queue/${current?.companyId ?? ""}`}>See the merge queue</a></> : "Every reviewer approved."}
+                      {REVIEW_STAGE_WORDS.approvedMerging}{" "}
+                      {hasCode && <><a href={`#/merge-queue/${current?.companyId ?? ""}`}>See the merge queue</a></>}
                     </span>
                   </header>
                 ) : held ? (
@@ -1583,8 +1678,9 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                       <span className="mono">{shown.length}</span>
                     </div>
                     <span className="lane-hint">
+                      {REVIEW_STAGE_WORDS.passedHeld}{" "}
                       {tickets.every((t) => t.hold?.system)
-                        ? "Approved, but the merge waits on another ticket to be merged and live. Nothing is wrong: each one merges by itself afterwards."
+                        ? "Here the merge waits on another ticket to be merged and live. Nothing is wrong: each one merges by itself afterwards."
                         : "A reviewer passed these but is holding the merge on purpose. Nothing is wrong, and nobody is woken until the hold ends."}
                     </span>
                     {heldSummary(mergeLines.data) && <HeldBehindFixLine held={heldSummary(mergeLines.data)!} />}
@@ -1595,7 +1691,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                       <h2 id="lane-being-checked" tabIndex={-1}>Being checked</h2>
                       <span className="mono">{shown.length}</span>
                     </div>
-                    <span className="lane-hint">Handed in. Boss Man is running each quick check, and nobody is asked to review until it passes. If it fails, the task goes back to its agent. Nothing is stuck.</span>
+                    <span className="lane-hint" data-testid="lane-being-checked-words">{REVIEW_STAGE_WORDS.beingChecked} Nobody is asked to review until it passes, and if it fails the task goes back to its agent.</span>
                   </header>
                 ) : liveCheck ? (
                   <WatchLaneHead tickets={shown} />
@@ -1620,6 +1716,10 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                         <svg width="15" height="15" {...iconProps}>{PENCIL}</svg>
                       </button>
                     </div>
+                    {/* BOS-3742: the owner terms list explains the ticket stage word "In review" where the column first shows it. */}
+                    {!done && col.systemState === "review" && label(col) === "In review" && (
+                      <span className="lane-hint" data-testid="lane-review-words">{REVIEW_STAGE_WORDS.inReview}</span>
+                    )}
                     {/* BOS-3971: the plain In review lane names what sits in its sibling lanes, so its header never reads "Nothing to review" while review tickets exist. Left-side lanes point left, right-side lanes point right. */}
                     {isReviewBase && elsewhereParts.length > 0 && (
                       <span className="lane-hint" data-testid="lane-review-elsewhere">
