@@ -20,7 +20,6 @@ type Kind = "to-blocked" | "update-state-blocked" | "direct-write" | "hold";
 /** Every listed writer: the file, the way it writes, how many sites, and why it is a real wait and never unstarted work. */
 const WRITERS: Array<{ file: string; kind: Kind; count: number; why: string }> = [
   { file: "services/ticket-links.ts", kind: "to-blocked", count: 1, why: "addTicketDependency with hold: moves the ticket a card holds to Blocked; every caller passes a decision (checked below), so it waits on an answer" },
-  { file: "services/overlap-hold.ts", kind: "to-blocked", count: 1, why: "finished work (moves from review only, so it has a branch) held before review behind a ticket that changes the same files, until that merge" },
   { file: "services/work.ts", kind: "update-state-blocked", count: 1, why: "a parent that asked for a sub-task's result waits on it until done; a sub-task is a short, named help request, the parent's own work already running or assigned" },
   { file: "mcp-tickets.ts", kind: "hold", count: 1, why: "raise_decision / plan card on a ticket: waits on the owner's answer" },
   { file: "services/decisions.ts", kind: "hold", count: 4, why: "a card an agent raised with blocksTicketId (also the extra tickets it blocks, a plan card and the risk-review card): waits on the owner's answer" },
