@@ -251,6 +251,85 @@ describe("BOS-4495: a queued wake is work in hand; one fault per release", () =>
     expect(await blockerCards()).toHaveLength(1);
   });
 
+  it("a Ready ticket held by the company-wide WIP limit counts as in hand too", async () => {
+    await ctx.merge();
+    const [busy] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.project, title: "Other work", systemState: "in_progress", assigneeAgentId: ctx.ceo.id }).returning();
+    await ctx.db.update(tickets).set({ wipHeldAt: clock }).where(eq(tickets.id, ctx.waiting.id));
+    await ctx.db.insert(settings).values({ key: "wip_limits", value: { agent: null, company: 1 } });
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(0);
+    for (let i = 0; i < 4; i++) {
+      ctx.advance(5);
+      await ctx.built.ledger.pass();
+    }
+    expect(await blockerCards()).toHaveLength(0);
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, busy!.id));
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(1);
+  });
+
+  it("many queued wakes with no live runs do not look like busy slots: the fault still raises past the ceiling", async () => {
+    await ctx.merge({ wakeStays: true });
+    const [dev] = await ctx.db.select().from(agents).where(eq(agents.id, ctx.dev.id));
+    // Four more agents each with a queued wake fill the company's freeSlots count (which subtracts queued wakes), while no run is live.
+    for (let i = 0; i < 4; i++) {
+      const [a] = await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: `Other ${i}`, role: dev!.role, agentKind: dev!.agentKind }).returning();
+      await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: a!.id, reason: "unblocked", status: "queued", createdAt: clock });
+    }
+    expect(await ctx.built.scheduler.freeSlots(ctx.companyId)).toBe(0);
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(0);
+    ctx.advance(16);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(1);
+  });
+
+  it("a grouped fault stays open until every ticket on it is met, not just the first", async () => {
+    const mkWaiting = async (title: string) => {
+      const [w] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.project, title, systemState: "blocked", assigneeAgentId: ctx.dev.id }).returning();
+      await ctx.db.insert(ticketDependencies).values({ blockedTicketId: w!.id, blockerTicketId: ctx.blocker.id, until: "merged" });
+      return w!;
+    };
+    const more = [await mkWaiting("Export the sounds"), await mkWaiting("Export the fonts")];
+    await ctx.merge();
+    await ctx.db.update(wakes).set({ status: "dropped", statusReason: "chain too deep" }).where(eq(wakes.reason, "unblocked"));
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    const [card] = await blockerCards();
+    expect(card).toBeDefined();
+    const rows = await ctx.db.select().from(expectations).where(and(eq(expectations.kind, "blocker-done-not-moved"), eq(expectations.faultId, card!.id)));
+    expect(rows).toHaveLength(3);
+    // Only the first ticket starts a run: the shared card must stay open for the other two.
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: ctx.waiting.id, startedAt: clock, endedAt: clock, outcome: "done" });
+    ctx.advance(1);
+    await ctx.built.alerts.sweep();
+    expect((await ctx.db.select().from(decisions).where(eq(decisions.id, card!.id)))[0]!.status).toBe("open");
+    // The rest are still stuck: when they too get a run, the card closes.
+    for (const t of more) await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: t.id, startedAt: clock, endedAt: clock, outcome: "done" });
+    ctx.advance(1);
+    await ctx.built.alerts.sweep();
+    expect((await ctx.db.select().from(decisions).where(eq(decisions.id, card!.id)))[0]!.status).toBe("withdrawn");
+  });
+
+  it("an urgent and a non-urgent ticket released by one blocker get their own cards of the right kind, not a dropped fault", async () => {
+    const [urgent] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.project, title: "Urgent export", systemState: "blocked", assigneeAgentId: ctx.dev.id, urgent: true }).returning();
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: urgent!.id, blockerTicketId: ctx.blocker.id, until: "merged" });
+    await ctx.merge();
+    await ctx.db.update(wakes).set({ status: "dropped", statusReason: "chain too deep" }).where(eq(wakes.reason, "unblocked"));
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    const cards = await blockerCards();
+    expect(cards).toHaveLength(2);
+    const kinds = cards.map((c) => (c.context as { decisionsKind?: string }).decisionsKind).sort();
+    expect(kinds).toEqual(["alert:fault", "alert:fault_owner"]);
+    const rows = await ctx.db.select().from(expectations).where(and(eq(expectations.kind, "blocker-done-not-moved"), sql`${expectations.faultId} is not null`));
+    expect(rows).toHaveLength(2);
+    for (const r of rows) expect(r.faultId).not.toBeNull();
+  });
+
   it("with no wake on record for the assignee since the release, it raises at 30 minutes and says so", async () => {
     await ctx.merge({ wakeStays: true });
     await ctx.db.delete(wakes).where(eq(wakes.ticketId, ctx.waiting.id));

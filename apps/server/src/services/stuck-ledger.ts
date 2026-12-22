@@ -14,7 +14,7 @@
  * rows where the event happens (startExpectation) or read an existing table through an adapter as update-wait-overdue does.
  */
 import { and, desc, eq, gte, inArray, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
-import { actsNext, parkedOnPurpose } from "@boss-man/shared";
+import { actsNext, isInfiniteModel, parkedOnPurpose } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, detectorTallies, expectations, runs, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { mergeContext } from "./decision-context.js";
@@ -196,7 +196,7 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
       // lasts; once it clears and no run follows, the rule raises on the next pass.
       if (t.systemState === "ready" && t.wipHeldAt) {
         const { hold } = await agentWipHold(db, t);
-        if (hold && (hold.scope === "agent" || hold.scope === "next_up" || hold.scope === "queue")) {
+        if (hold && (hold.scope === "agent" || hold.scope === "company" || hold.scope === "next_up" || hold.scope === "queue")) {
           return { cause: `the ticket waits in Ready for its agent to have room (${hold.scope}: ${hold.reason})`, until: new Date(ctx.now.getTime() + 5 * 60_000) };
         }
       }
@@ -212,8 +212,12 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
       if (explained) return explained;
       const ceiling = new Date(w.createdAt.getTime() + WAKE_QUEUED_CEILING_MIN * 60_000);
       if (ceiling.getTime() > ctx.now.getTime()) return { cause: "its wake is queued and waiting for a run slot", until: ceiling };
-      // Past the ceiling: a stall only while a slot sat free. Every slot busy (the count is 0) is the queue, not a stall.
-      if ((await ctx.freeSlots?.(row.companyId)) === 0) return { cause: "its wake is queued and every run slot is busy", until: new Date(ctx.now.getTime() + 15 * 60_000) };
+      // Past the ceiling: a stall unless live runs actually fill the assignee's pool. The scheduler's freeSlots also counts
+      // queued wakes (so a stalled scheduler with many queued wakes looks full); only live work runs are real occupancy.
+      const [asg] = await db.select({ model: agents.model }).from(agents).where(eq(agents.id, t.assigneeAgentId));
+      const infinite = isInfiniteModel(asg?.model);
+      const live = await db.select({ model: runs.model }).from(runs).where(and(eq(runs.companyId, row.companyId), isNull(runs.endedAt), sql`(${runs.purpose} is null or ${runs.purpose} not in ('chat', 'reply'))`));
+      if (live.some((r) => isInfiniteModel(r.model) === infinite)) return { cause: "its wake is queued and every run slot is busy", until: new Date(ctx.now.getTime() + 15 * 60_000) };
       return null;
     },
     async fixer(db, row) {
@@ -229,6 +233,10 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
     // one, so a release of 20 raises one card that lists them, not 20. Same blocker, same event, same finish time.
     async joinKey(db, row) {
       const ref = row.subjectRef as BlockerRef;
+      // Urgent tickets raise `fault_owner`; non-urgent ones raise `fault`. Different kinds share the same unique dedupe key,
+      // so a card of the wrong kind would fail the insert and drop the fault. Join only a card of the same kind.
+      const [t] = await db.select({ urgent: tickets.urgent }).from(tickets).where(eq(tickets.id, row.subject));
+      const decisionsKind = t?.urgent ? "alert:fault_owner" : "alert:fault";
       const [open] = await db
         .select({ key: sql<string>`${decisions.context}->'fault'->>'key'` })
         .from(expectations)
@@ -242,6 +250,7 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
             sql`${expectations.subjectRef}->>'blockerTicketId' = ${ref.blockerTicketId}`,
             sql`${expectations.subjectRef}->>'event' = ${ref.event}`,
             eq(decisions.status, "open"),
+            sql`${decisions.context}->>'decisionsKind' = ${decisionsKind}`,
           ),
         )
         .orderBy(decisions.createdAt)
@@ -432,9 +441,27 @@ export const WAIT_END_GRACE_MS = 5 * 60_000;
 export async function expectationMetReason(db: Db, expectationId: string, now: Date, waits?: () => Promise<ActiveWait[]>): Promise<string | null> {
   const [row] = await db.select().from(expectations).where(eq(expectations.id, expectationId));
   if (!row) return "the deadline is no longer on record";
+  const waitFn = waits ?? (() => activeWaits(db));
   const rule = EXPECT_RULES[row.kind as ExpectKind];
   if (!rule) return "its kind of deadline is no longer checked";
-  return rule.met(db, { ...row, kind: row.kind as ExpectKind }, { now, waits: waits ?? (() => activeWaits(db)) });
+  const reason = await rule.met(db, { ...row, kind: row.kind as ExpectKind }, { now, waits: waitFn });
+  if (!reason) return null;
+  // BOS-4495: several tickets released by one blocker share one card. It stays open until every expectation pointing at it
+  // is met, not just the first one; otherwise one ticket starting its run would close the card for the rest.
+  if (row.faultId) {
+    const siblings = await db.select().from(expectations).where(and(eq(expectations.faultId, row.faultId), ne(expectations.id, row.id)));
+    const reasons = [reason];
+    for (const s of siblings) {
+      if (s.metAt) continue;
+      const sr = EXPECT_RULES[s.kind as ExpectKind];
+      if (!sr) continue;
+      const r = await sr.met(db, { ...s, kind: s.kind as ExpectKind }, { now, waits: waitFn });
+      if (!r) return null;
+      reasons.push(r);
+    }
+    return [...new Set(reasons)].join("; ");
+  }
+  return reason;
 }
 
 /** alert-clearing.ts updateWaitGone: the wait (kind and start) is no longer on. */

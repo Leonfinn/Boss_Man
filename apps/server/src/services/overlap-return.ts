@@ -62,11 +62,21 @@ export type CleanVerdict = { clean: true } | { clean: false; why: "clash" | "no_
 export function oneAtATime() {
   // lost on restart, harmless because a restart drops every pending try and the next release asks again
   let tail: Promise<unknown> = Promise.resolve();
-  return <T>(work: () => Promise<T>): Promise<T> => {
-    const run = tail.then(work, work);
+  let pending = 0;
+  const queue = <T>(work: () => Promise<T>): Promise<T> => {
+    pending++;
+    const counted = async () => {
+      try {
+        return await work();
+      } finally {
+        pending--;
+      }
+    };
+    const run = tail.then(counted, counted);
     tail = run.catch(() => undefined);
     return run;
   };
+  return Object.assign(queue, { pending: () => pending });
 }
 
 /**
@@ -118,14 +128,16 @@ export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapRet
     const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
     if (!t) return false;
     companyId = t.companyId;
+    // Only a ticket the same-file hold actually touched says anything here: ordinary waits-on releases call this too, and
+    // must stay silent (no "no same-file hold" row on every unblock).
+    const holdRows = await overlapHoldBlockers(db, ticketId);
+    if (!t.reviewHeldAt && !holdRows.size) return false;
     // BOS-3884: a ticket held now waits in Review with the "held before review" mark; one held by an older server is in Blocked.
     const heldInReview = t.systemState === "review" && !!t.reviewHeldAt;
     if ((!heldInReview && t.systemState !== "blocked" && t.systemState !== "ready" && t.systemState !== "backlog") || !t.assigneeAgentId || t.noCode || t.mergedAt) return declined("not_eligible", { state: t.systemState });
     // Still waiting on something: not released, so not ours to return. In Review only the same-files hold counts: a card or a
     // plain waits-on link there holds the merge ("Passed, held"), not the reviews.
     if (heldInReview ? (await heldBeforeReviewBy(db, ticketId)).length : (await openBlockers(db, ticketId)).length) return declined("still_waiting");
-    // Only a ticket the overlap hold sent out of review: its rows name the blockers.
-    if (!(await overlapHoldBlockers(db, ticketId)).size) return declined("no_hold_rows");
     // BOS-3327: if main took this branch's update number, renumber it on the branch now, so the author doesn't hand-edit the
     // journal. The head changes with the renumber, so the quick check no longer covers it: the author is woken (below the
     // early return), with the wake's note saying what moved. A clash beyond update numbers, or no clash, falls through.
@@ -151,7 +163,13 @@ export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapRet
         // on the mark so two passes never return it twice.
         (await db.update(tickets).set({ reviewHeldAt: null, checkHoldAt: at, ...returnedNote(head, at), lastActivityAt: at }).where(and(eq(tickets.id, ticketId), eq(tickets.systemState, "review"), isNotNull(tickets.reviewHeldAt))).returning({ id: tickets.id })).length > 0
       : await moveTicket(db, ticketId, "review", { from: ["blocked", "ready", "backlog"], expectedVersion: t.version, internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: the same-file hold lifted and the branch is unchanged and merges cleanly", fields: { checkHoldAt: at, ...returnedNote(head, at) }, now: at }).then((r) => r.changed, () => false);
-    if (!moved) return declined("move_lost", { head: head.slice(0, 8) });
+    if (!moved) {
+      // A second release that ran alongside this one may already have returned it: that is success, not a lost move.
+      const [cur] = await db.select({ systemState: tickets.systemState, reviewHeldAt: tickets.reviewHeldAt }).from(tickets).where(eq(tickets.id, ticketId));
+      const already = heldInReview ? cur?.systemState === "review" && !cur.reviewHeldAt : cur?.systemState === "review";
+      if (already) return true;
+      return declined("move_lost", { head: head.slice(0, 8) });
+    }
     await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId, author: "system", text: `The ticket it was held behind has merged. Your branch is unchanged since its passing quick check (${head.slice(0, 8)}) and merges cleanly with main, so Boss Man ${heldInReview ? "is opening its reviews" : "put it back in review"} itself. You need to do nothing.` });
     await record(db, { companyId: t.companyId, ticketId, kind: OVERLAP_RETURN_KIND, summary: `Back in review by itself: the same-file hold lifted, head ${head.slice(0, 8)} unchanged since its passing quick check.`, at });
     await Promise.resolve(d.settle(ticketId)).catch(() => undefined);

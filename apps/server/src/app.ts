@@ -622,8 +622,34 @@ export async function buildApp(opts: AppOptions) {
     auditRate: Number(process.env.PA_AUDIT_RATE ?? 0.1),
     timeZone: async () => (await notes.getSettings()).quietHours?.timeZone,
   });
-  // BOS-4495: the clean-with-main tries of released same-file holds go through one queue (see oneAtATime).
-  const cleanTries = oneAtATime();
+  // BOS-4495: clean-with-main and migration-adoption tries go one at a time per runner, not across companies: a silent
+  // runner only holds its own company's releases. Idle queues are pruned so the map stays bounded.
+  const cleanTries = new Map<string, ReturnType<typeof oneAtATime>>();
+  const withRunnerTries = <T>(runnerId: string, work: () => Promise<T>): Promise<T> => {
+    let q = cleanTries.get(runnerId);
+    if (!q) {
+      q = oneAtATime();
+      cleanTries.set(runnerId, q);
+    }
+    const queue = q;
+    return queue(work).finally(() => {
+      if (queue.pending() === 0 && cleanTries.get(runnerId) === queue) cleanTries.delete(runnerId);
+    });
+  };
+  // BOS-4495: two overlapping releases of one ticket join the first one's try, instead of the second reading a stale held
+  // state and moving the ticket to Ready after the first already returned it to review.
+  const releaseInFlight = new Map<string, Promise<boolean>>();
+  const releaseHeldOnce = (ticketId: string, run: () => Promise<boolean>): Promise<boolean> => {
+    const existing = releaseInFlight.get(ticketId);
+    if (existing) return existing;
+    const p = run()
+      .catch(() => false)
+      .finally(() => {
+        if (releaseInFlight.get(ticketId) === p) releaseInFlight.delete(ticketId);
+      });
+    releaseInFlight.set(ticketId, p);
+    return p;
+  };
   const scheduler = schedulerService(db, {
     runners,
     chapters,
@@ -640,33 +666,39 @@ export async function buildApp(opts: AppOptions) {
     recordFiles: (ticketId) => review.recordFiles(ticketId),
     // BOS-3143: `review`, `runners` and `checkHold` are built further down; this only runs when a same-file hold lifts.
     returnHeldToReview: (ticketId) =>
-      returnHeldToReview(db, ticketId, {
-        head: (id) => review.diff(id).then((d) => (d.unsynced ? null : d.head)).catch(() => null),
-        cleanWithMain: async (id) => {
-          const [t] = await db.select({ projectId: tickets.projectId, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, id));
-          const [runner] = t ? await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, t.companyId)) : [];
-          const [p] = t ? await db.select({ defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, t.projectId)) : [];
-          if (!t || !runner || !p) return { clean: false, why: "no_runner" } as const;
-          // BOS-4495: one try at a time (releases from two merges used to send ~20 at once and time out together), each with
-          // the runner to itself for its full wait; the answer says clash or no answer, and only a clash is the branch's fault.
-          return cleanTries(async () => cleanVerdictOf(await runners.request<MergeResult>(runner.id, (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId: id, target: p.defaultBranch, message: "Check before review", phase: "prepare" }) as never, MERGE_WAIT_MS).catch(() => null)));
-        },
-        adoptMigrations: async (id) => {
-          const [t] = await db.select({ projectId: tickets.projectId, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, id));
-          if (!t) return null;
-          const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, t.companyId));
-          const [p] = await db.select({ defaultBranch: projects.defaultBranch, gitHost: projects.gitHost, repoUrl: projects.repoUrl }).from(projects).where(eq(projects.id, t.projectId));
-          // Only a runner that has the step: an older one would drop the command and the branch would stay clashing.
-          if (!runner || !p || !runners.can(runner.id, "migration-adopt")) return null;
-          const parsedRepo = p.gitHost === "github" && p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
-          const repoName = parsedRepo ? `${parsedRepo.owner}/${parsedRepo.repo}` : null;
-          const sendAdopt = () => runners.request<AdoptMergeResult>(runner.id, (requestId) => ({ type: "workspace.adoptMerge", requestId, projectId: t.projectId, ticketId: id, target: p.defaultBranch }) as never, MERGE_WAIT_MS).catch(() => null);
-          const r = repoName && githubWritesLate ? await githubWritesLate.runPush({ repo: repoName, token: "GIT_TOKEN", kind: "push" }, sendAdopt) : await sendAdopt();
-          return r?.status === "adopted" ? r.renamed : null;
-        },
-        settle: async (id) => checkHold?.settle(id),
-        now: opts.now,
-      }),
+      releaseHeldOnce(ticketId, () =>
+        returnHeldToReview(db, ticketId, {
+          head: (id) => review.diff(id).then((d) => (d.unsynced ? null : d.head)).catch(() => null),
+          cleanWithMain: async (id) => {
+            const [t] = await db.select({ projectId: tickets.projectId, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, id));
+            const [runner] = t ? await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, t.companyId)) : [];
+            const [p] = t ? await db.select({ defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, t.projectId)) : [];
+            if (!t || !runner || !p) return { clean: false, why: "no_runner" } as const;
+            // BOS-4495: one try at a time per runner (not per server, so one company's silent runner never holds another's
+            // releases), each with the runner to itself for its full wait; only a clash is the branch's fault.
+            return withRunnerTries(runner.id, async () => cleanVerdictOf(await runners.request<MergeResult>(runner.id, (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId: id, target: p.defaultBranch, message: "Check before review", phase: "prepare" }) as never, MERGE_WAIT_MS).catch(() => null)));
+          },
+          adoptMigrations: async (id) => {
+            const [t] = await db.select({ projectId: tickets.projectId, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, id));
+            if (!t) return null;
+            const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, t.companyId));
+            const [p] = await db.select({ defaultBranch: projects.defaultBranch, gitHost: projects.gitHost, repoUrl: projects.repoUrl }).from(projects).where(eq(projects.id, t.projectId));
+            // Only a runner that has the step: an older one would drop the command and the branch would stay clashing.
+            if (!runner || !p || !runners.can(runner.id, "migration-adopt")) return null;
+            const parsedRepo = p.gitHost === "github" && p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
+            const repoName = parsedRepo ? `${parsedRepo.owner}/${parsedRepo.repo}` : null;
+            // BOS-4495: migration adoption shares the runner's repo lock with the clean-with-main try, so serialise it on
+            // the same per-runner queue.
+            return withRunnerTries(runner.id, async () => {
+              const sendAdopt = () => runners.request<AdoptMergeResult>(runner.id, (requestId) => ({ type: "workspace.adoptMerge", requestId, projectId: t.projectId, ticketId: id, target: p.defaultBranch }) as never, MERGE_WAIT_MS).catch(() => null);
+              const r = repoName && githubWritesLate ? await githubWritesLate.runPush({ repo: repoName, token: "GIT_TOKEN", kind: "push" }, sendAdopt) : await sendAdopt();
+              return r?.status === "adopted" ? r.renamed : null;
+            });
+          },
+          settle: async (id) => checkHold?.settle(id),
+          now: opts.now,
+        }),
+      ),
     quietHours: async () => (await notes.getSettings()).quietHours,
     notifyOwner: (n) => notes.notify({ ...n, agentId: null }),
     tickOnWake: opts.tickOnWake,

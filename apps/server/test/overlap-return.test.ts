@@ -1,6 +1,7 @@
 // BOS-3143: when a same-file hold lifts, an unchanged branch that merges cleanly goes back to review by itself (no author run);
 // anything else keeps the single "unblocked" wake. Real app, real scheduler; the runner's two answers (head, clean merge) are fakes.
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
@@ -9,6 +10,7 @@ import { activity, checkJobs, ticketMessages, tickets, wakes } from "../src/db/s
 import { lineEvent } from "../src/services/merge-line.js";
 import { OVERLAP_HOLD_KIND } from "../src/services/overlap-hold.js";
 import { cleanVerdictOf, OVERLAP_DECLINED_KIND, OVERLAP_RETURN_KIND, oneAtATime, returnHeldToReview } from "../src/services/overlap-return.js";
+import { settleHeldBeforeReview } from "../src/services/overlap-hold.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -145,8 +147,9 @@ describe("BOS-4495: every release that does not return the ticket says why", () 
     const done = await mk("Finished", { systemState: "done" });
     expect(await returnHeldToReview(ctx.db, done.id, deps())).toBe(false);
     expect(await declined(b.id)).toEqual(["migration_renumbered", "move_lost"]);
-    expect(await declined(plain.id)).toEqual(["no_hold_rows"]);
-    expect(await declined(done.id)).toEqual(["not_eligible"]);
+    // An ordinary release of a ticket with no same-file hold (or that was never held at all) stays silent.
+    expect(await declined(plain.id)).toEqual([]);
+    expect(await declined(done.id)).toEqual([]);
   });
 
   it("a clean return writes no declined row", async () => {
@@ -172,9 +175,7 @@ describe("BOS-4495: ten held branches released at once all go back to review, on
     let peak = 0;
     let tries = 0;
     let answer: "prepared" | "error" = "prepared";
-    const seen: string[] = [];
     ctx.runners.connect(reg.runnerId, (c) => {
-      seen.push(c.type);
       if (c.type === "workspace.diff") queueMicrotask(() => ctx.runners.resolveReply({ requestId: c.requestId, ok: true, data: { baseCommit: "a".repeat(40), head: HEAD, commits: [], files: [], diff: "", truncated: false } }));
       if (c.type === "workspace.merge") {
         tries++;
@@ -201,7 +202,7 @@ describe("BOS-4495: ten held branches released at once all go back to review, on
     await ctx.db.update(tickets).set({ mergeCommit: "abc1234", mergedAt: new Date() }).where(eq(tickets.id, a.id));
     await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "merged", commit: "abc1234" });
     // Two merges a minute apart used to release overlapping batches: every release asked at once.
-    await Promise.race([Promise.all(held10.map((b) => ctx.scheduler.releaseIfUnblocked(b.id))), new Promise((_, rej) => setTimeout(() => rej(new Error(`stuck: ${JSON.stringify(seen)}`)), 15000))]);
+    await Promise.all(held10.map((b) => ctx.scheduler.releaseIfUnblocked(b.id)));
     expect(tries).toBe(10);
     expect(peak).toBe(1);
     for (const b of held10) {
@@ -246,6 +247,210 @@ describe("BOS-4495: clean-with-main tries run one at a time", () => {
     expect(order).toEqual(Array.from({ length: 20 }, (_, i) => i));
     expect(results[3]).toBe(-1);
     expect(results[19]).toBe(19);
+  });
+});
+
+describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restart recovery", () => {
+  const diffReply = (requestId: string) =>
+    ctx.runners.resolveReply({ requestId, ok: true, data: { baseCommit: "a".repeat(40), head: HEAD, commits: [], files: [], diff: "", truncated: false } });
+  const mergeReply = (requestId: string) =>
+    ctx.runners.resolveReply({ requestId, ok: true, data: { status: "prepared", commit: "d".repeat(40), tree: "t".repeat(40), targetSha: "e".repeat(40) } });
+  const addTicketDependency = async (blockedTicketId: string, blockerTicketId: string, companyId = ctx.co.company.id) => {
+    const { addTicketDependency: add } = await import("../src/services/ticket-links.js");
+    await add(ctx.db, { companyId, blockedTicketId, blockerTicketId, until: "merged", actor: { type: "system" }, now: () => new Date() });
+  };
+  const heldInReview = async (aId: string, title: string, companyId = ctx.co.company.id, projectId = ctx.project.id, devId = ctx.dev.id) => {
+    const b = (await ctx.db.insert(tickets).values({ companyId, projectId, title, assigneeAgentId: devId, systemState: "review", reviewHeldAt: new Date(), branch: `bossman/${title}` }).returning())[0]!;
+    await ctx.db.insert(activity).values({ companyId, ticketId: b.id, kind: OVERLAP_HOLD_KIND, summary: "held", detail: { blockerIds: [aId], files: ["x"] } });
+    await addTicketDependency(b.id, aId, companyId);
+    await ctx.db.insert(checkJobs).values({ companyId, projectId, ticketId: b.id, kind: "pre_review", scope: "quick", commit: HEAD, tree: `tree-${title}`, state: "passed" });
+    return b;
+  };
+
+  it("clean-with-main tries are serialised per runner: one company's silent runner does not hold another company's release", async () => {
+    const coB = (await ctx.req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string } };
+    const devB = (await ctx.req("POST", `/api/companies/${coB.company.id}/agents`, { name: "Dev B" })).json() as { id: string };
+    const projectB = (await ctx.req("POST", `/api/companies/${coB.company.id}/projects`, { name: "Site B" })).json() as { id: string };
+    await ctx.req("PATCH", `/api/projects/${ctx.project.id}`, { repoUrl: "https://github.com/example/a.git" });
+    await ctx.req("PATCH", `/api/projects/${projectB.id}`, { repoUrl: "https://github.com/example/b.git" });
+    const regA = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/runner`, {})).json() as { runnerId: string };
+    const regB = (await ctx.req("POST", `/api/companies/${coB.company.id}/runner`, {})).json() as { runnerId: string };
+    let silentMerge: string | null = null;
+    ctx.runners.connect(regA.runnerId, (c) => {
+      if (c.type === "workspace.diff") queueMicrotask(() => diffReply(c.requestId));
+      if (c.type === "workspace.merge") silentMerge = c.requestId; // connected but never answers
+      return true;
+    }, []);
+    let askedB = 0;
+    ctx.runners.connect(regB.runnerId, (c) => {
+      if (c.type === "workspace.diff") queueMicrotask(() => diffReply(c.requestId));
+      if (c.type === "workspace.merge") {
+        askedB++;
+        queueMicrotask(() => mergeReply(c.requestId));
+      }
+      return true;
+    }, []);
+    const aA = await mk("Blocker A", { assigneeAgentId: null });
+    const aB = (await ctx.db.insert(tickets).values({ companyId: coB.company.id, projectId: projectB.id, title: "Blocker B", systemState: "review", assigneeAgentId: null }).returning())[0]!;
+    for (const a of [aA, aB]) await ctx.db.update(tickets).set({ systemState: "review", mergeCommit: "abc1234", mergedAt: new Date() }).where(eq(tickets.id, a.id));
+    const bA = await heldInReview(aA.id, "Held A");
+    const bB = await heldInReview(aB.id, "Held B", coB.company.id, projectB.id, devB.id);
+    const releaseA = ctx.scheduler.releaseIfUnblocked(bA.id);
+    for (let i = 0; i < 200 && !silentMerge; i++) await new Promise((r) => setTimeout(r, 5));
+    expect(silentMerge).not.toBeNull();
+    // Company B's healthy runner is asked and its ticket returns while A's try is still pending.
+    const releasedB = await Promise.race([ctx.scheduler.releaseIfUnblocked(bB.id), new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 2000))]);
+    expect(releasedB).toBe(true);
+    expect((await row(bB.id)).systemState).toBe("review");
+    expect(askedB).toBe(1);
+    expect((await row(bA.id)).systemState).toBe("review"); // held, not yet returned
+    if (silentMerge) mergeReply(silentMerge);
+    expect(await releaseA).toBe(true);
+    expect((await row(bA.id)).systemState).toBe("review");
+  });
+
+  it("two overlapping releases of one held ticket return it once, with no Ready move and no author wake", async () => {
+    await ctx.req("PATCH", `/api/projects/${ctx.project.id}`, { repoUrl: "https://github.com/example/a.git" });
+    const reg = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/runner`, {})).json() as { runnerId: string };
+    const pendingMerges: string[] = [];
+    ctx.runners.connect(reg.runnerId, (c) => {
+      if (c.type === "workspace.diff") queueMicrotask(() => diffReply(c.requestId));
+      if (c.type === "workspace.merge") {
+        pendingMerges.push(c.requestId);
+        setTimeout(() => mergeReply(c.requestId), 20);
+      }
+      return true;
+    }, []);
+    const a = await mk("Blocker", { assigneeAgentId: null });
+    await ctx.db.update(tickets).set({ systemState: "review", mergeCommit: "abc1234", mergedAt: new Date() }).where(eq(tickets.id, a.id));
+    const b = await heldInReview(a.id, "Overlapping");
+    const [r1, r2] = await Promise.all([ctx.scheduler.releaseIfUnblocked(b.id), ctx.scheduler.releaseIfUnblocked(b.id)]);
+    expect([r1, r2]).toEqual([true, true]);
+    expect((await row(b.id)).systemState).toBe("review");
+    expect((await row(b.id)).reviewHeldAt).toBeNull();
+    expect(await unblocked(b.id)).toEqual([]);
+    expect(pendingMerges).toHaveLength(1);
+  });
+
+  it("a server restart partway through queued tries leaves the sweep to return the rest to review", async () => {
+    await ctx.req("PATCH", `/api/projects/${ctx.project.id}`, { repoUrl: "https://github.com/example/a.git" });
+    const reg = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/runner`, {})).json() as { runnerId: string };
+    const oldMerges: string[] = [];
+    let oldReleased = false;
+    ctx.runners.connect(reg.runnerId, (c) => {
+      if (c.type === "workspace.diff") queueMicrotask(() => diffReply(c.requestId));
+      if (c.type === "workspace.merge") {
+        // Before the restart the old queue hangs; after it, replies drain so the abandoned promises finish cleanly.
+        if (oldReleased) queueMicrotask(() => mergeReply(c.requestId));
+        else oldMerges.push(c.requestId);
+      }
+      return true;
+    }, []);
+    const a = await mk("Blocker", { assigneeAgentId: null });
+    await ctx.db.update(tickets).set({ systemState: "review", mergeCommit: "abc1234", mergedAt: new Date() }).where(eq(tickets.id, a.id));
+    const guarded = await Promise.all(Array.from({ length: 4 }, (_, i) => heldInReview(a.id, `Held ${i}`)));
+    const oldTries = Promise.all(guarded.map((b) => ctx.scheduler.releaseIfUnblocked(b.id)));
+    for (let i = 0; i < 200 && !oldMerges.length; i++) await new Promise((r) => setTimeout(r, 5));
+    expect(oldMerges.length).toBe(1);
+    // A fresh server instance (new process, empty in-memory try queue) picks the held tickets up on its sweep.
+    const fresh = await buildApp({ db: ctx.db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
+    fresh.runners.connect(reg.runnerId, (c) => {
+      if (c.type === "workspace.diff") queueMicrotask(() => fresh.runners.resolveReply({ requestId: c.requestId, ok: true, data: { baseCommit: "a".repeat(40), head: HEAD, commits: [], files: [], diff: "", truncated: false } }));
+      if (c.type === "workspace.merge") queueMicrotask(() => fresh.runners.resolveReply({ requestId: c.requestId, ok: true, data: { status: "prepared", commit: "d".repeat(40), tree: "t".repeat(40), targetSha: "e".repeat(40) } }));
+      return true;
+    }, []);
+    try {
+      // The sweep runs on each pass until nothing is held any more (a release can need more than one pass).
+      await settleHeldBeforeReview(ctx.db, (id) => fresh.scheduler.releaseIfUnblocked(id));
+      for (const b of guarded) {
+        expect((await row(b.id)).systemState).toBe("review");
+        expect((await row(b.id)).reviewHeldAt).toBeNull();
+      }
+    } finally {
+      oldReleased = true;
+      for (const id of oldMerges) mergeReply(id);
+      await oldTries.catch(() => undefined);
+      await fresh.app.close();
+    }
+  });
+
+  it("migration adoption shares the per-runner queue: two releases on one runner never run adoptMerge together", async () => {
+    await ctx.req("PATCH", `/api/projects/${ctx.project.id}`, { repoUrl: "https://github.com/example/a.git" });
+    const reg = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/runner`, {})).json() as { runnerId: string };
+    let adoptInFlight = 0;
+    let adoptPeak = 0;
+    let adopts = 0;
+    ctx.runners.connect(reg.runnerId, (c) => {
+      if (c.type === "workspace.diff") queueMicrotask(() => diffReply(c.requestId));
+      if (c.type === "workspace.merge") queueMicrotask(() => mergeReply(c.requestId));
+      if (c.type === "workspace.adoptMerge") {
+        adopts++;
+        adoptInFlight++;
+        adoptPeak = Math.max(adoptPeak, adoptInFlight);
+        setTimeout(() => {
+          adoptInFlight--;
+          ctx.runners.resolveReply({ requestId: c.requestId, ok: true, data: { status: "none" } });
+        }, 10);
+      }
+      return true;
+    }, ["migration-adopt"]);
+    const a = await mk("Blocker", { assigneeAgentId: null });
+    await ctx.db.update(tickets).set({ systemState: "review", mergeCommit: "abc1234", mergedAt: new Date() }).where(eq(tickets.id, a.id));
+    const b1 = await heldInReview(a.id, "Adopt one");
+    const b2 = await heldInReview(a.id, "Adopt two");
+    const [r1, r2] = await Promise.all([ctx.scheduler.releaseIfUnblocked(b1.id), ctx.scheduler.releaseIfUnblocked(b2.id)]);
+    expect([r1, r2]).toEqual([true, true]);
+    expect(adopts).toBe(2);
+    expect(adoptPeak).toBe(1);
+    expect((await row(b1.id)).systemState).toBe("review");
+    expect((await row(b2.id)).systemState).toBe("review");
+  });
+
+  it("replays the 21 Dec merge_line_records burst: every released ticket returns or records why, and every queued try runs", async () => {
+    type Row = { at: string; event: string; t: string; hold?: string };
+    const rows = JSON.parse(readFileSync(new URL("./fixtures/bos-4495-merge-line-21-dec.json", import.meta.url), "utf8")) as Row[];
+    // A full calendar day around the 01:23/01:24 burst and its 30-minute false alarms, ids as letters, no names or hosts.
+    expect(rows[0]!.at.startsWith("2026-12-21T00:")).toBe(true);
+    expect(rows.at(-1)!.at.startsWith("2026-12-21T23:")).toBe(true);
+    const merges = rows.filter((r) => r.event === "merged");
+    expect(merges.length).toBeGreaterThanOrEqual(35);
+    await ctx.req("PATCH", `/api/projects/${ctx.project.id}`, { repoUrl: "https://github.com/example/a.git" });
+    const reg = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/runner`, {})).json() as { runnerId: string };
+    let tries = 0;
+    ctx.runners.connect(reg.runnerId, (c) => {
+      if (c.type === "workspace.diff") queueMicrotask(() => diffReply(c.requestId));
+      if (c.type === "workspace.merge") {
+        tries++;
+        const n = tries;
+        queueMicrotask(() =>
+          n % 5 === 0
+            ? ctx.runners.resolveReply({ requestId: c.requestId, ok: true, data: { status: "conflicts", commit: "d".repeat(40), tree: "t".repeat(40), targetSha: "e".repeat(40), conflicts: ["x"] } })
+            : mergeReply(c.requestId),
+        );
+      }
+      return true;
+    }, []);
+    let released = 0;
+    for (const [i, m] of merges.entries()) {
+      const a = await mk(`Replay blocker ${i}`, { assigneeAgentId: null });
+      await ctx.db.update(tickets).set({ systemState: "review", mergeCommit: "abc1234", mergedAt: new Date(m.at) }).where(eq(tickets.id, a.id));
+      const b = await heldInReview(a.id, `Replay held ${i}`);
+      expect(await ctx.scheduler.releaseIfUnblocked(b.id)).toBe(true);
+      released++;
+      const after = await row(b.id);
+      const declined = (await ctx.db.select().from(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, OVERLAP_DECLINED_KIND)))).map((r) => (r.detail as { why: string }).why);
+      if (i % 5 === 4) {
+        // A real clash is recorded and wakes the author as before.
+        expect(after.systemState).toBe("ready");
+        expect(declined).toEqual(["clash"]);
+      } else {
+        expect(after.systemState).toBe("review");
+        expect(after.reviewHeldAt).toBeNull();
+        expect(declined).toEqual([]);
+      }
+    }
+    expect(released).toBe(merges.length);
+    expect(tries).toBe(merges.length);
   });
 });
 
