@@ -142,6 +142,7 @@ export type PlanCardClose = { how: "answered" | "withdrawn" | "closed by Boss Ma
 export type PlanWake = (input: { agentId: string; reason: string; priority?: number; note: string }) => Promise<unknown>;
 
 // Wired once by app.ts to scheduler.notify, so every close path can wake the CEO without threading a hook through each service.
+// shortcut: one hook per process, set at start-up; lost on restart, harmless because start-up registers it again.
 let planWake: PlanWake | null = null;
 
 export function setPlanWakeHook(hook: PlanWake | null) {
