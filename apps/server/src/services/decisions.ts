@@ -29,6 +29,8 @@ import {
   judgePermission,
   selfSetVariableRefusal,
   shellFileWriteRefusal,
+  ENV_PRINT_HINT,
+  ENV_PRINT_RULE,
   inlineCodeRefusal,
   INLINE_CODE_REFUSAL_RULE,
   INLINE_CODE_RULE,
@@ -2382,6 +2384,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         }
       }
       if (outcome === "allow" || outcome === "deny") {
+        // BOS-4569: the hint goes before the verdict, so the agent reads why and what to run instead as its next turn.
+        if (rule === ENV_PRINT_RULE) send(runner.id, { type: "run.message", runId: event.runId, text: ENV_PRINT_HINT, interrupt: false });
         record(null);
         // BOS-1453: a plain /tmp cleanup is allowed with no card, so the owner's activity feed is where it shows: the agent and the command.
         if (rule === TEMP_CLEANUP_AUTO_RULE) {
