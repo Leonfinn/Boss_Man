@@ -190,6 +190,7 @@ async function setup(o: { slots?: number } = {}) {
             const done = await db.update(checkJobs).set({ state: "passed", exitCode: 0, logTail: "ok", startedAt: new Date(), endedAt: new Date() }).where(and(eq(checkJobs.id, j.id), inArray(checkJobs.state, ["queued", "running"]))).returning();
             if (done.length) checks.set(names.get(j.ticketId!)!, (checks.get(names.get(j.ticketId!)!) ?? 0) + 1);
           }
+        // test-lines-ok: the stand-in check runner's own poll for queued checks, until the test ends; nothing waits on its length
         await new Promise((r) => setTimeout(r, 20));
       }
     })();
