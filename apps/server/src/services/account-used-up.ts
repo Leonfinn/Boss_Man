@@ -15,10 +15,15 @@
 //   sweeps put their line on that card, naming the account, instead of blaming the agent.
 //
 // Any funding source kind can be used up (Claude account, API key, Synthetic, Ollama): the hold reads only the refusal.
+//
+// BOS-3730: a Claude agent with no "Paid from" account runs on its company's default login and its runs record no
+// funding source, so the same hold is kept on the company row for that login (a "hold target": a funding source, or a
+// company's default login). A clean run that ends a hold also ends BOS-463's made-up "full for an hour" reading, and
+// the owner's Run now and an urgent ticket pass the hold.
 import { dateFormat, isAgentProcessExitedError } from "@boss-man/shared";
-import { and, eq, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { and, eq, gt, isNotNull, isNull, lt, sql, type SQL } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { activity, agents, decisions, fundingSources, runs } from "../db/schema.js";
+import { activity, agents, companies, decisions, fundingSources, quotaSamples, runs } from "../db/schema.js";
 import { record } from "./activity.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { accountOutage } from "./loop-guards.js";
@@ -41,6 +46,59 @@ export const USED_UP_ALERT_KIND = "account_used_up_alert";
 export const isUsedUpReason = (reason: string | null | undefined) => !!reason?.startsWith(USED_UP_PREFIX);
 
 type SourceHold = Pick<typeof fundingSources.$inferSelect, "usedUpUntil" | "usedUpSince" | "usedUpResetKnown">;
+type HoldFields = Pick<typeof fundingSources.$inferSelect, "usedUpUntil" | "usedUpSince" | "usedUpResetKnown" | "usedUpWindow">;
+
+/** The key a company's default login goes by in cards and activity rows, where a funding source's id goes otherwise (loop-guards.ts uses it too). */
+export const DEFAULT_LOGIN_ID = "company";
+/** A company's default Claude login as a hold target (BOS-3730): `defaultOf` is the company. */
+export type DefaultLogin = HoldFields & { id: typeof DEFAULT_LOGIN_ID; name: string; defaultOf: string };
+/** What a used-up hold sits on: a funding source, or a company's default login. */
+export type HoldTarget = typeof fundingSources.$inferSelect | DefaultLogin;
+const isDefault = (t: HoldTarget): t is DefaultLogin => "defaultOf" in t;
+
+/** Whether an agent's runs use its company's default Claude login: a Claude agent with no "Paid from" account (BOS-3730). */
+export const onDefaultLogin = (a: { fundingSourceId: string | null; agentKind: string }) => !a.fundingSourceId && a.agentKind === "claude";
+
+/** Build a company's default login hold target from an already-read company row (used by the scheduler's batched pass, BOS-3815). */
+export const defaultLoginFrom = (c: HoldFields & { id: string; name: string }): DefaultLogin => ({
+  id: DEFAULT_LOGIN_ID,
+  defaultOf: c.id,
+  name: `${c.name}'s default Claude login`,
+  usedUpUntil: c.usedUpUntil,
+  usedUpSince: c.usedUpSince,
+  usedUpResetKnown: c.usedUpResetKnown,
+  usedUpWindow: c.usedUpWindow,
+});
+
+/** A company's default login with its hold, or null for an unknown company. */
+export async function defaultLogin(db: Db, companyId: string): Promise<DefaultLogin | null> {
+  const [c] = await db
+    .select({ id: companies.id, name: companies.name, usedUpUntil: companies.usedUpUntil, usedUpSince: companies.usedUpSince, usedUpResetKnown: companies.usedUpResetKnown, usedUpWindow: companies.usedUpWindow })
+    .from(companies)
+    .where(eq(companies.id, companyId));
+  return c ? defaultLoginFrom(c) : null;
+}
+
+/** Where a hold is stored: a funding source row, or the company row of a default login. */
+type HoldKey = { fundingSourceId: string } | { companyId: string };
+const keyOf = (t: HoldTarget): HoldKey => (isDefault(t) ? { companyId: t.defaultOf } : { fundingSourceId: t.id });
+
+async function loadHold(db: Db, key: HoldKey): Promise<HoldTarget | null> {
+  if ("companyId" in key) return defaultLogin(db, key.companyId);
+  const [src] = await db.select().from(fundingSources).where(eq(fundingSources.id, key.fundingSourceId));
+  return src ?? null;
+}
+
+/** Writes hold fields on the target's row when `extra` (built on either table's same-named columns) holds; true when a row changed. */
+async function updateHold(db: Db, key: HoldKey, set: Partial<HoldFields>, extra?: (c: HoldFieldColumns) => SQL | undefined): Promise<boolean> {
+  if ("companyId" in key) {
+    const rows = await db.update(companies).set(set).where(and(eq(companies.id, key.companyId), extra?.(companies))).returning({ id: companies.id });
+    return rows.length > 0;
+  }
+  const rows = await db.update(fundingSources).set(set).where(and(eq(fundingSources.id, key.fundingSourceId), extra?.(fundingSources))).returning({ id: fundingSources.id });
+  return rows.length > 0;
+}
+type HoldFieldColumns = Pick<typeof fundingSources | typeof companies, "usedUpUntil" | "usedUpSince" | "usedUpResetKnown">;
 
 /**
  * The limit a run's error says the account has used up, or null. A login, key or credit problem is not one (no reset
@@ -171,10 +229,11 @@ export function usedUpReason(account: string, resetAt: Date, known: boolean): st
  * Records a limit refusal on the run's funding source, inside the run-end transaction. A refusal in the same period
  * keeps the period's start (one alert per period) and never replaces a known reset with a probe time.
  */
-export async function recordUsedUp(tx: Db, input: { fundingSourceId: string; text: string; at: Date }, lastRealReset?: (window: string) => Promise<Date | null>): Promise<{ until: Date; known: boolean; since: Date; newPeriod: boolean } | null> {
+export async function recordUsedUp(tx: Db, input: ({ fundingSourceId: string } | { companyId: string }) & { text: string; at: Date }, lastRealReset?: (window: string) => Promise<Date | null>): Promise<{ until: Date; known: boolean; since: Date; newPeriod: boolean } | null> {
   const limit = usedUpLimit(input.text);
   if (!limit) return null;
-  const [src] = await tx.select().from(fundingSources).where(eq(fundingSources.id, input.fundingSourceId));
+  const key: HoldKey = "fundingSourceId" in input ? { fundingSourceId: input.fundingSourceId } : { companyId: input.companyId };
+  const src = await loadHold(tx, key);
   if (!src) return null;
   const at = input.at;
   // BOS-3741: a dead process's error ends in its stderr, which the agent's own session may be able to write. A limit
@@ -195,22 +254,31 @@ export async function recordUsedUp(tx: Db, input: { fundingSourceId: string; tex
     known = true;
   }
   const since = samePeriod ? src.usedUpSince! : at;
-  await tx.update(fundingSources).set({ usedUpUntil: until, usedUpResetKnown: known, usedUpSince: since, usedUpWindow: limit.window }).where(eq(fundingSources.id, src.id));
+  await updateHold(tx, key, { usedUpUntil: until, usedUpResetKnown: known, usedUpSince: since, usedUpWindow: limit.window });
   return { until, known, since, newPeriod: !samePeriod };
 }
 
 /**
- * A run on the source finished cleanly: the hold is over. Only a run started after the period began counts (one
- * that was going all along proves nothing). The held wakes then start spread out from now.
+ * A run on the source (or, with no source, on the company's default login) finished cleanly: the hold is over. Only a
+ * run started after the period began counts (one that was going all along proves nothing). The held wakes then start
+ * spread out from now.
+ *
+ * BOS-3730: the refusal also left BOS-463's made-up "full" reading (status "rejected", reset an hour on), which held
+ * routine work through the quota hold for the rest of that hour after a good probe. The clean run proves the account
+ * has room, so a refused reading taken before it started is marked reset now. The row stays (it is history); a real
+ * reading replaces it as before.
  */
-export async function endUsedUpOnCleanRun(tx: Db, run: { fundingSourceId: string | null; startedAt: Date }, at: Date): Promise<boolean> {
-  if (!run.fundingSourceId) return false;
-  const ended = await tx
-    .update(fundingSources)
-    .set({ usedUpUntil: at, usedUpResetKnown: true, usedUpSince: null })
-    .where(and(eq(fundingSources.id, run.fundingSourceId), isNotNull(fundingSources.usedUpSince), lt(fundingSources.usedUpSince, run.startedAt)))
-    .returning({ id: fundingSources.id });
-  return ended.length > 0;
+export async function endUsedUpOnCleanRun(tx: Db, run: { fundingSourceId: string | null; companyId?: string | null; startedAt: Date }, at: Date): Promise<boolean> {
+  const key: HoldKey | null = run.fundingSourceId ? { fundingSourceId: run.fundingSourceId } : run.companyId ? { companyId: run.companyId } : null;
+  if (!key) return false;
+  const ended = await updateHold(tx, key, { usedUpUntil: at, usedUpResetKnown: true, usedUpSince: null }, (c) => and(isNotNull(c.usedUpSince), lt(c.usedUpSince, run.startedAt)));
+  if (ended && "fundingSourceId" in key) {
+    await tx
+      .update(quotaSamples)
+      .set({ resetsAt: at })
+      .where(and(eq(quotaSamples.fundingSourceId, key.fundingSourceId), eq(quotaSamples.status, "rejected"), gt(quotaSamples.resetsAt, at), lt(quotaSamples.observedAt, run.startedAt)));
+  }
+  return ended;
 }
 
 /**
@@ -229,14 +297,10 @@ export async function endUsedUpOnReading(tx: Db, fundingSourceId: string, sample
 }
 
 /** Takes the probe for a source whose probe time has passed: true for exactly one caller, which moves the next probe on. */
-export async function claimProbe(db: Db, source: { id: string; usedUpUntil: Date | null }, t: Date): Promise<boolean> {
-  if (!source.usedUpUntil) return false;
-  const rows = await db
-    .update(fundingSources)
-    .set({ usedUpUntil: new Date(t.getTime() + PROBE_MS) })
-    .where(and(eq(fundingSources.id, source.id), eq(fundingSources.usedUpUntil, source.usedUpUntil), eq(fundingSources.usedUpResetKnown, false)))
-    .returning({ id: fundingSources.id });
-  return rows.length > 0;
+export async function claimProbe(db: Db, source: HoldTarget, t: Date): Promise<boolean> {
+  const was = source.usedUpUntil;
+  if (!was) return false;
+  return updateHold(db, keyOf(source), { usedUpUntil: new Date(t.getTime() + PROBE_MS) }, (c) => and(eq(c.usedUpUntil, was), eq(c.usedUpResetKnown, false)));
 }
 
 type Source = typeof fundingSources.$inferSelect;
@@ -252,11 +316,11 @@ export async function accountsFor(db: Db, source: Source): Promise<Source[]> {
   return pool.length ? pool : [source];
 }
 
-export type UsedUpHold = { source: Source; resetAt: Date; known: boolean };
+export type UsedUpHold<T extends HoldTarget = HoldTarget> = { source: T; resetAt: Date; known: boolean };
 
 /** The used-up account that holds every account `accounts` could use, or null when one of them has room. */
-export function holdOf(accounts: Source[], t: Date): UsedUpHold | null {
-  let first: UsedUpHold | null = null;
+export function holdOf<T extends HoldTarget>(accounts: T[], t: Date): UsedUpHold<T> | null {
+  let first: UsedUpHold<T> | null = null;
   for (const a of accounts) {
     const v = usedUpView(a, t);
     if (v.state === "free") return null;
@@ -279,8 +343,14 @@ export function accountUsedUp(
   /** The used-up account an agent's next run waits for, or null when it has an account with room. */
   async function holdFor(agentId: string, t = deps.now()): Promise<UsedUpHold | null> {
     // The agent's own setting is right here: it says where its NEXT run goes (served-account.ts).
-    const [a] = await db.select({ fundingSourceId: agents.fundingSourceId }).from(agents).where(eq(agents.id, agentId));
-    if (!a?.fundingSourceId) return null;
+    const [a] = await db.select({ fundingSourceId: agents.fundingSourceId, agentKind: agents.agentKind, companyId: agents.companyId }).from(agents).where(eq(agents.id, agentId));
+    if (!a) return null;
+    // BOS-3730: a Claude agent with no account runs on its company's default login, which has a hold of its own.
+    if (onDefaultLogin(a)) {
+      const login = await defaultLogin(db, a.companyId);
+      return login?.usedUpUntil ? holdOf([login], t) : null;
+    }
+    if (!a.fundingSourceId) return null;
     const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, a.fundingSourceId));
     if (!source?.usedUpUntil && source?.fallbackRank == null) return null;
     return source ? holdOf(await accountsFor(db, source), t) : null;
@@ -292,12 +362,14 @@ export function accountUsedUp(
     let n = 0;
     for (const r of rows) {
       const hold = await holdFor(r.id, t);
-      if (hold && (hold.source.id === sourceId || (await accountsFor(db, hold.source)).some((x) => x.id === sourceId))) n++;
+      if (!hold) continue;
+      const src = hold.source;
+      if (src.id === sourceId || (!isDefault(src) && (await accountsFor(db, src)).some((x) => x.id === sourceId))) n++;
     }
     return n;
   }
 
-  function cardText(source: Source, hold: { until: Date; known: boolean }, waiting: number): string {
+  function cardText(source: HoldTarget, hold: { until: Date; known: boolean }, waiting: number): string {
     if (waiting === 0) {
       const when0 = hold.known ? `until ${resetWords(hold.until)}` : `(${source.usedUpWindow ?? "its usage limit"}; no reset time given)`;
       return `${source.name} is used up ${when0}. No agents are waiting: new runs go to an account in the owner's list that has room. Nothing needs doing.`;
@@ -316,7 +388,7 @@ export function accountUsedUp(
     return !!row;
   }
 
-  async function raiseFor(companyId: string, source: Source, question: string, onCard?: "ceo" | "owner"): Promise<{ id: string } | null> {
+  async function raiseFor(companyId: string, source: HoldTarget, question: string, onCard?: "ceo" | "owner"): Promise<{ id: string } | null> {
     // To the CEO; to the owner only when no account has room for the CEO itself. A line for an open card goes on that card.
     const ceoCan = onCard ? onCard === "ceo" : deps.ceoCanRun ? await deps.ceoCanRun(companyId) : true;
     // An answered card keeps its key (alert-kinds.ts groupBy); free it so a later period's raise isn't swallowed by it.
@@ -343,15 +415,18 @@ export function accountUsedUp(
      * on that source gets one alert for the period, never one per run.
      */
     async afterRun(runId: string): Promise<number> {
-      const [run] = await db.select({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, outcome: runs.outcome }).from(runs).where(eq(runs.id, runId));
-      if (!run?.fundingSourceId || !usedUpLimit(run.outcome)) return 0;
-      const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, run.fundingSourceId));
+      const [run] = await db.select({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, outcome: runs.outcome, agentKind: agents.agentKind }).from(runs).innerJoin(agents, eq(agents.id, runs.agentId)).where(eq(runs.id, runId));
+      if (!run || !usedUpLimit(run.outcome)) return 0;
+      // BOS-3730: a run with no funding source used its company's default login; only that company's agents wait on it.
+      const onDefault = onDefaultLogin(run);
+      if (!run.fundingSourceId && !onDefault) return 0;
+      const source: HoldTarget | null = onDefault ? await defaultLogin(db, run.companyId) : await loadHold(db, { fundingSourceId: run.fundingSourceId! });
       if (!source?.usedUpSince || !source.usedUpUntil) return 0;
       const t = deps.now();
-      const companies = new Set<string>([run.companyId]);
-      for (const r of await db.selectDistinct({ companyId: agents.companyId }).from(agents).where(and(eq(agents.fundingSourceId, source.id), isNull(agents.retiredAt)))) companies.add(r.companyId);
+      const companySet = new Set<string>([run.companyId]);
+      if (!isDefault(source)) for (const r of await db.selectDistinct({ companyId: agents.companyId }).from(agents).where(and(eq(agents.fundingSourceId, source.id), isNull(agents.retiredAt)))) companySet.add(r.companyId);
       let raised = 0;
-      for (const companyId of companies) {
+      for (const companyId of companySet) {
         if (await alreadyTold(companyId, source.id, source.usedUpSince)) continue;
         const waiting = await waitingAgents(companyId, source.id, t);
         const question = cardText(source, { until: source.usedUpUntil, known: source.usedUpResetKnown }, waiting);

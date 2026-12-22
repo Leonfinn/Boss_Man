@@ -12,7 +12,7 @@ import { recordRunChangeAfterEnd } from "./run-changes.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
 import { opencodeMajor, recordOpencodeMajor } from "./opencode-version.js";
 import { redact } from "./error-buffer.js";
-import { costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
+import { agents, costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
 import type { fundingService } from "./funding.js";
 import { endUsedUpOnCleanRun, recordUsedUp } from "./account-used-up.js";
 import { endAgentModelLimitOnCleanRun, isModelLimitOutcome, recordAgentModelLimit } from "./agent-model-limit.js";
@@ -134,19 +134,28 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       if (usage) await tx.update(runs).set(tokens).where(eq(runs.id, runId));
       return undefined;
     }
-    // BOS-3701 & BOS-4168: a refusal for a usage limit marks either the agent's model (for 0-token quota messages,
-    // third-party/model-specific quotas, Google/Antigravity runs, or runs without a funding source) or the funding
-    // source as used up until the reset; a clean run ends either hold.
+    // BOS-3701, BOS-3730 & BOS-4168: a refusal for a usage limit marks either the agent's model (0-token quota
+    // messages, third-party/model-specific quotas, Google/Antigravity runs, or non-Claude runs with no funding
+    // source), the funding source, or (a Claude agent with no source) the company's default login as used up until
+    // the reset the provider gave (else the next 30-minute probe); a clean run ends the hold.
     if (ended && outcome?.startsWith("error:")) {
       const [src] = ended.fundingSourceId ? await tx.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, ended.fundingSourceId)) : [];
-      if (ended.agentId && isModelLimitOutcome({ text: outcome, sourceProvider: src?.provider ?? null, fromZeroTokenMessage, hasFundingSource: !!ended.fundingSourceId })) {
+      const [ag] = ended.agentId ? await tx.select({ agentKind: agents.agentKind }).from(agents).where(eq(agents.id, ended.agentId)) : [];
+      const onDefault = !ended.fundingSourceId && ag?.agentKind === "claude";
+      if (ended.agentId && isModelLimitOutcome({ text: outcome, sourceProvider: src?.provider ?? null, fromZeroTokenMessage, hasFundingSource: !!ended.fundingSourceId || onDefault })) {
         await recordAgentModelLimit(tx as unknown as Db, { agentId: ended.agentId, model: ended.model ?? null, text: outcome, at });
       } else if (ended.fundingSourceId) {
         const sourceId = ended.fundingSourceId;
         await recordUsedUp(tx as unknown as Db, { fundingSourceId: sourceId, text: outcome, at }, (window) => lastRealReset(tx as unknown as Db, sourceId, limitWindowKey(window.replace(/^the /, "")), at));
+      } else if (onDefault) {
+        await recordUsedUp(tx as unknown as Db, { companyId: ended.companyId, text: outcome, at });
       }
     } else if (ended && !/^(lost|interrupted|cancelled|stopped)/i.test(outcome ?? "")) {
       if (ended.fundingSourceId) await endUsedUpOnCleanRun(tx as unknown as Db, { fundingSourceId: ended.fundingSourceId, startedAt: ended.startedAt }, at);
+      else if (ended.agentId) {
+        const [ag] = await tx.select({ agentKind: agents.agentKind }).from(agents).where(eq(agents.id, ended.agentId));
+        if (ag?.agentKind === "claude") await endUsedUpOnCleanRun(tx as unknown as Db, { fundingSourceId: null, companyId: ended.companyId, startedAt: ended.startedAt }, at);
+      }
       if (ended.agentId) await endAgentModelLimitOnCleanRun(tx as unknown as Db, { agentId: ended.agentId, startedAt: ended.startedAt }, at);
     }
     // A run refused with "weekly limit" proves its account is full whatever the last reading said: mark it
