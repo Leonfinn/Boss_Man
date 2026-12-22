@@ -69,12 +69,12 @@ describe("carry a passed merge across a main move (BOS-1762)", () => {
   it("lands on the moved main when main's new commits touch none of the ticket's files", async () => {
     const o = origin();
     const { ws, spec } = await ticket(o, { "mine.txt": "mine\n" });
-    const p = (await ws.merge(spec, "main", "Merge A", {}, null, { phase: "prepare" })) as Prepared;
+    const p = (await ws.merge(spec, "main", "Merge A", {}, { phase: "prepare" })) as Prepared;
     const base = o.mainSha();
     o.pushChange({ "theirs.txt": "theirs\n" });
     o.pushChange({ "docs/other.md": "more\n" });
     const moved = o.mainSha();
-    const r = await ws.merge(spec, "main", "Merge A", {}, null, { phase: "finish", commit: p.commit, tree: p.tree, carry: true });
+    const r = await ws.merge(spec, "main", "Merge A", {}, { phase: "finish", commit: p.commit, tree: p.tree, carry: true });
     expect(r).toMatchObject({ status: "merged", checked: { sha: p.commit, tree: p.tree }, carried: { from: base, to: moved, commits: 2, files: 2 } });
     // The landed commit is the merge of the ticket's branch on the new main: parents new main and the tested branch head.
     expect(git(o.url, "rev-parse", "main^1")).toBe(moved);
@@ -88,10 +88,10 @@ describe("carry a passed merge across a main move (BOS-1762)", () => {
   it("re-tests (main_moved, nothing pushed) when main touched a file the ticket changes", async () => {
     const o = origin();
     const { ws, spec } = await ticket(o, { "app.txt": "line 1\nline 2\nline 3\nmine\n" });
-    const p = (await ws.merge(spec, "main", "Merge A", {}, null, { phase: "prepare" })) as Prepared;
+    const p = (await ws.merge(spec, "main", "Merge A", {}, { phase: "prepare" })) as Prepared;
     o.pushChange({ "app.txt": "theirs\nline 2\nline 3\n" });
     const moved = o.mainSha();
-    const r = await ws.merge(spec, "main", "Merge A", {}, null, { phase: "finish", commit: p.commit, tree: p.tree, carry: true });
+    const r = await ws.merge(spec, "main", "Merge A", {}, { phase: "finish", commit: p.commit, tree: p.tree, carry: true });
     expect(r).toEqual({ status: "main_moved", notCarried: { why: "main changed files this ticket changes", files: ["app.txt"] } });
     expect(o.mainSha()).toBe(moved);
   });
@@ -103,10 +103,10 @@ describe("carry a passed merge across a main move (BOS-1762)", () => {
   ])("re-tests when main changed %s, though the ticket's files are untouched", async (_what, change, file, what) => {
     const o = origin();
     const { ws, spec } = await ticket(o, { "mine.txt": "mine\n" });
-    const p = (await ws.merge(spec, "main", "Merge A", {}, null, { phase: "prepare" })) as Prepared;
+    const p = (await ws.merge(spec, "main", "Merge A", {}, { phase: "prepare" })) as Prepared;
     o.pushChange(change);
     const moved = o.mainSha();
-    const r = await ws.merge(spec, "main", "Merge A", {}, null, { phase: "finish", commit: p.commit, tree: p.tree, carry: true });
+    const r = await ws.merge(spec, "main", "Merge A", {}, { phase: "finish", commit: p.commit, tree: p.tree, carry: true });
     expect(r).toEqual({ status: "main_moved", notCarried: { why: `main changed ${what}`, files: [file] } });
     expect(o.mainSha()).toBe(moved);
   });
@@ -121,10 +121,10 @@ describe("carry a passed merge across a main move (BOS-1762)", () => {
     const o = origin();
     // Server code only: a file at the root would re-test on another package's config (it may be built by it).
     const { ws, spec } = await ticket(o, { "apps/server/src/mine.ts": "export {};\n" });
-    const p = (await ws.merge(spec, "main", "Merge A", {}, null, { phase: "prepare" })) as Prepared;
+    const p = (await ws.merge(spec, "main", "Merge A", {}, { phase: "prepare" })) as Prepared;
     o.pushChange(change);
     const moved = o.mainSha();
-    const r = await ws.merge(spec, "main", "Merge A", {}, null, { phase: "finish", commit: p.commit, tree: p.tree, carry: true });
+    const r = await ws.merge(spec, "main", "Merge A", {}, { phase: "finish", commit: p.commit, tree: p.tree, carry: true });
     expect(r).toMatchObject({ status: "merged", carried: { to: moved } });
     expect(git(o.url, "rev-parse", "main^1")).toBe(moved);
   });
@@ -132,10 +132,10 @@ describe("carry a passed merge across a main move (BOS-1762)", () => {
   it("re-tests when main and the ticket both add a migration in the same folder (different files, no journal)", async () => {
     const o = origin();
     const { ws, spec } = await ticket(o, { "db/migrations/002_mine.sql": "select 2;\n" });
-    const p = (await ws.merge(spec, "main", "Merge A", {}, null, { phase: "prepare" })) as Prepared;
+    const p = (await ws.merge(spec, "main", "Merge A", {}, { phase: "prepare" })) as Prepared;
     o.pushChange({ "db/migrations/002_theirs.sql": "select 3;\n" });
     const moved = o.mainSha();
-    const r = await ws.merge(spec, "main", "Merge A", {}, null, { phase: "finish", commit: p.commit, tree: p.tree, carry: true });
+    const r = await ws.merge(spec, "main", "Merge A", {}, { phase: "finish", commit: p.commit, tree: p.tree, carry: true });
     expect(r).toEqual({ status: "main_moved", notCarried: { why: "main changed migrations (this ticket changes them too)", files: ["db/migrations/002_theirs.sql"] } });
     expect(o.mainSha()).toBe(moved);
   });
@@ -143,23 +143,23 @@ describe("carry a passed merge across a main move (BOS-1762)", () => {
   it("without carry, a disjoint move is still main_moved (today's behaviour, and what an old server sends)", async () => {
     const o = origin();
     const { ws, spec } = await ticket(o, { "mine.txt": "mine\n" });
-    const p = (await ws.merge(spec, "main", "Merge A", {}, null, { phase: "prepare" })) as Prepared;
+    const p = (await ws.merge(spec, "main", "Merge A", {}, { phase: "prepare" })) as Prepared;
     o.pushChange({ "theirs.txt": "theirs\n" });
     const moved = o.mainSha();
-    expect(await ws.merge(spec, "main", "Merge A", {}, null, { phase: "finish", commit: p.commit, tree: p.tree })).toEqual({ status: "main_moved" });
+    expect(await ws.merge(spec, "main", "Merge A", {}, { phase: "finish", commit: p.commit, tree: p.tree })).toEqual({ status: "main_moved" });
     expect(o.mainSha()).toBe(moved);
   });
 
   it("never carries a branch that changed after the tested merge was built", async () => {
     const o = origin();
     const { ws, spec, dir } = await ticket(o, { "mine.txt": "mine\n" });
-    const p = (await ws.merge(spec, "main", "Merge A", {}, null, { phase: "prepare" })) as Prepared;
+    const p = (await ws.merge(spec, "main", "Merge A", {}, { phase: "prepare" })) as Prepared;
     writeFileSync(path.join(dir, "late.txt"), "untested\n");
     git(dir, "add", ".");
     git(dir, "commit", "-qm", "late commit");
     o.pushChange({ "theirs.txt": "theirs\n" });
     const moved = o.mainSha();
-    const r = await ws.merge(spec, "main", "Merge A", {}, null, { phase: "finish", commit: p.commit, tree: p.tree, carry: true });
+    const r = await ws.merge(spec, "main", "Merge A", {}, { phase: "finish", commit: p.commit, tree: p.tree, carry: true });
     expect(r).toEqual({ status: "main_moved", notCarried: { why: "the branch is not the one that was tested" } });
     expect(o.mainSha()).toBe(moved);
   });
@@ -167,7 +167,7 @@ describe("carry a passed merge across a main move (BOS-1762)", () => {
   it("a push that loses a race to another landing says carryEligible, and the next finish lands on the newer tip", async () => {
     const o = origin();
     const { ws, spec } = await ticket(o, { "mine.txt": "mine\n" });
-    const p = (await ws.merge(spec, "main", "Merge A", {}, null, { phase: "prepare" })) as Prepared;
+    const p = (await ws.merge(spec, "main", "Merge A", {}, { phase: "prepare" })) as Prepared;
     o.pushChange({ "theirs.txt": "theirs\n" });
     // The racing landing waits on a side branch; origin's hook moves main to it and refuses the first push to main.
     o.pushChange({ "race.txt": "race\n" }, "race");
@@ -187,10 +187,10 @@ describe("carry a passed merge across a main move (BOS-1762)", () => {
     );
     chmodSync(hook, 0o755);
     const race = git(o.url, "rev-parse", "race");
-    const first = await ws.merge(spec, "main", "Merge A", {}, null, { phase: "finish", commit: p.commit, tree: p.tree, carry: true });
+    const first = await ws.merge(spec, "main", "Merge A", {}, { phase: "finish", commit: p.commit, tree: p.tree, carry: true });
     expect(first).toEqual({ status: "main_moved", carryEligible: true });
     expect(o.mainSha()).toBe(race);
-    const second = await ws.merge(spec, "main", "Merge A", {}, null, { phase: "finish", commit: p.commit, tree: p.tree, carry: true });
+    const second = await ws.merge(spec, "main", "Merge A", {}, { phase: "finish", commit: p.commit, tree: p.tree, carry: true });
     expect(second).toMatchObject({ status: "merged", carried: { to: race } });
     expect(git(o.url, "rev-parse", "main^1")).toBe(race);
     expect(git(o.url, "show", "main:race.txt")).toBe("race");
@@ -207,9 +207,9 @@ describe("prepare's carry answer for a queued merge (BOS-1820)", () => {
   it("main changed a check script: carry refused, naming the file, and the new merge is kept", async () => {
     const o = origin();
     const { ws, spec } = await ticket(o, { "mine.txt": "mine\n" });
-    const p = (await ws.merge(spec, "main", "Merge A", {}, null, { phase: "prepare" })) as Prepared;
+    const p = (await ws.merge(spec, "main", "Merge A", {}, { phase: "prepare" })) as Prepared;
     o.pushChange({ "scripts/check-test-lines.mjs": "// new rule\n" });
-    const r = (await ws.merge(spec, "main", "Merge A", {}, null, { phase: "prepare", carryFrom: { commit: p.commit, tree: p.tree } })) as Prepared & { carry?: unknown };
+    const r = (await ws.merge(spec, "main", "Merge A", {}, { phase: "prepare", carryFrom: { commit: p.commit, tree: p.tree } })) as Prepared & { carry?: unknown };
     expect(r.status).toBe("prepared");
     expect(r.tree).not.toBe(p.tree);
     expect(r.carry).toEqual({ ok: false, why: "main changed check scripts", files: ["scripts/check-test-lines.mjs"] });
@@ -219,9 +219,9 @@ describe("prepare's carry answer for a queued merge (BOS-1820)", () => {
   it("a file-disjoint main move: carry ok, and the queued merge stays the kept one", async () => {
     const o = origin();
     const { ws, spec } = await ticket(o, { "mine.txt": "mine\n" });
-    const p = (await ws.merge(spec, "main", "Merge A", {}, null, { phase: "prepare" })) as Prepared;
+    const p = (await ws.merge(spec, "main", "Merge A", {}, { phase: "prepare" })) as Prepared;
     o.pushChange({ "theirs.txt": "theirs\n" });
-    const r = (await ws.merge(spec, "main", "Merge A", {}, null, { phase: "prepare", carryFrom: { commit: p.commit, tree: p.tree } })) as Prepared & { carry?: unknown };
+    const r = (await ws.merge(spec, "main", "Merge A", {}, { phase: "prepare", carryFrom: { commit: p.commit, tree: p.tree } })) as Prepared & { carry?: unknown };
     expect(r.tree).not.toBe(p.tree);
     expect(r.carry).toEqual({ ok: true });
     expect(kept(repoOf(ws))).toBe(p.commit);
@@ -230,12 +230,12 @@ describe("prepare's carry answer for a queued merge (BOS-1820)", () => {
   it("main unmoved: no carry answer, nothing to decide; without carryFrom the answer is today's", async () => {
     const o = origin();
     const { ws, spec } = await ticket(o, { "mine.txt": "mine\n" });
-    const p = (await ws.merge(spec, "main", "Merge A", {}, null, { phase: "prepare" })) as Prepared;
-    const same = (await ws.merge(spec, "main", "Merge A", {}, null, { phase: "prepare", carryFrom: { commit: p.commit, tree: p.tree } })) as Prepared & { carry?: unknown };
+    const p = (await ws.merge(spec, "main", "Merge A", {}, { phase: "prepare" })) as Prepared;
+    const same = (await ws.merge(spec, "main", "Merge A", {}, { phase: "prepare", carryFrom: { commit: p.commit, tree: p.tree } })) as Prepared & { carry?: unknown };
     expect(same.tree).toBe(p.tree);
     expect(same.carry).toBeUndefined();
     o.pushChange({ "scripts/check-x.sh": "true\n" });
-    const plain = (await ws.merge(spec, "main", "Merge A", {}, null, { phase: "prepare" })) as Prepared & { carry?: unknown };
+    const plain = (await ws.merge(spec, "main", "Merge A", {}, { phase: "prepare" })) as Prepared & { carry?: unknown };
     expect(plain.carry).toBeUndefined();
     expect(kept(repoOf(ws))).toBe(plain.commit);
   });

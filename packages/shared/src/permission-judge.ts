@@ -1107,7 +1107,12 @@ function shellSegments(c: string, bad?: { v: boolean }): { words: string[]; out:
       for (; j < c.length && depth > 0; j++) { if (c[j] === "(") depth++; else if (c[j] === ")") depth--; }
       const body = c.slice(start, j);
       if (depth === 0 && !/\$\(|\x60/.test(body)) { cur += "ARITH"; has = true; i = j - 1; continue; }
-      if (depth !== 0 && bad) bad.v = true;
+      if (depth !== 0) {
+        // An unclosed arithmetic run reaches the end of the command: fail closed and stop here, so a long run of `( (`
+        // is read once instead of rescanning the rest from every `((` (BOS-4347 / BOS-4419).
+        if (bad) bad.v = true;
+        break;
+      }
     }
     if (ch === "$" && c[i + 1] === "(") { endSeg(); modes.push("sub"); i++; continue; }
     // Inside double quotes a space or newline belongs to the word (`bash -c "python3 c.py"` is one inner command, not two words).
