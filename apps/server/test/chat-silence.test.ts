@@ -6,10 +6,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, ownerChatMessages, runs, wakes } from "../src/db/schema.js";
-import { CHAT_REASON, CHAT_RETRY_GIVE_UP_MS, NO_REPLY_NOTE, RUNNER_OFFLINE } from "../src/services/chat.js";
-import { chatSilenceService, MAX_RESTARTS, RESTARTED_WORDS, SILENCE_MARK } from "../src/services/chat-silence.js";
+import { agents, companies, ownerChatMessages, runs, wakes } from "../src/db/schema.js";
+import { CHAT_REASON, CHAT_RETRY_GIVE_UP_MS, chatService, NO_REPLY_NOTE, RUNNER_OFFLINE, SILENCE_MARK } from "../src/services/chat.js";
+import { chatSilenceService, MAX_RESTARTS, RESTARTED_WORDS } from "../src/services/chat-silence.js";
 import { HELD_CHAT } from "../src/services/fair-share.js";
+import { HOLDING } from "../src/services/pa.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -42,7 +43,16 @@ async function setup() {
   const lines = async (companyId: string, agentId: string) =>
     (await db.select().from(ownerChatMessages).where(and(eq(ownerChatMessages.companyId, companyId), eq(ownerChatMessages.agentId, agentId), eq(ownerChatMessages.role, "system")))).filter((m) => m.text.startsWith(SILENCE_MARK)).map((m) => m.text);
   const setClock = (secs: number) => (clock = at(secs));
-  return { ...built, db, req, company, ceo, other, pa, notified, silence, owner, chatRun, lines, setClock };
+  const reply = (companyId: string, agentId: string, secs: number, runId: string | null, text = "On it.") => db.insert(ownerChatMessages).values({ companyId, agentId, role: "assistant", text, runId, createdAt: at(secs) });
+  return { ...built, db, req, company, ceo, other, pa, notified, silence, owner, chatRun, reply, lines, setClock };
+}
+
+/** The agent is answering one message when the owner sends another: the run that posts that reply never had the second. */
+async function sentMidRun(c: Awaited<ReturnType<typeof setup>>) {
+  const run = await c.chatRun(c.company.id, c.ceo.id, 1, { endedAt: at(60), outcome: "end_turn" });
+  await c.owner(c.company.id, c.ceo.id, 0, { runId: run.id });
+  await c.owner(c.company.id, c.ceo.id, 30);
+  await c.reply(c.company.id, c.ceo.id, 60, run.id);
 }
 
 describe("owner chat silence line (BOS-3659)", () => {
@@ -90,10 +100,16 @@ describe("owner chat silence line (BOS-3659)", () => {
     expect(await c.lines(c.company.id, c.ceo.id)).toHaveLength(3);
   });
 
-  it("says nothing for a message that was answered, and nothing in another company's chat", async () => {
+  it("says nothing for a message its run answered, or a later run did, and nothing in another company's chat", async () => {
     const c = await setup();
-    await c.owner(c.company.id, c.ceo.id, 0);
-    await c.db.insert(ownerChatMessages).values({ companyId: c.company.id, agentId: c.ceo.id, role: "assistant", text: "On it.", createdAt: at(100) });
+    const run = await c.chatRun(c.company.id, c.ceo.id, 5, { endedAt: at(110), outcome: "end_turn" });
+    await c.owner(c.company.id, c.ceo.id, 0, { runId: run.id });
+    await c.reply(c.company.id, c.ceo.id, 100, run.id);
+    // A run that failed keeps its claim; the reply of a later run, which had the message in its prompt, answers it.
+    const failed = await c.chatRun(c.company.id, c.ceo.id, 115, { endedAt: at(120), outcome: "lost: runner restarted" });
+    await c.owner(c.company.id, c.ceo.id, 112, { runId: failed.id });
+    const retry = await c.chatRun(c.company.id, c.ceo.id, 130, { endedAt: at(150), outcome: "end_turn" });
+    await c.reply(c.company.id, c.ceo.id, 140, retry.id);
     await c.silence.sweep(at(400));
     expect(await c.lines(c.company.id, c.ceo.id)).toEqual([]);
     // Another company's unanswered message gets its own line in its own chat only.
@@ -107,7 +123,7 @@ describe("owner chat silence line (BOS-3659)", () => {
     const c = await setup();
     await c.owner(c.company.id, c.ceo.id, 0);
     // The never-began cut-off: the server ended the run and the runner then reported it cancelled.
-    await c.chatRun(c.company.id, c.ceo.id, -170, { endedAt: at(13), outcome: "cancelled" });
+    await c.chatRun(c.company.id, c.ceo.id, 1, { endedAt: at(13), outcome: "cancelled" });
     await c.silence.sweep(at(75));
     expect(c.notified).toMatchObject([{ agentId: c.ceo.id, reason: CHAT_REASON }]);
     const [line] = await c.lines(c.company.id, c.ceo.id);
@@ -117,7 +133,7 @@ describe("owner chat silence line (BOS-3659)", () => {
 
   it("says a run that never began was cut off for that, in words", async () => {
     const c = await setup();
-    await c.owner(c.company.id, c.ceo.id, 0);
+    await c.owner(c.company.id, c.ceo.id, -183);
     await c.chatRun(c.company.id, c.ceo.id, -183, { endedAt: at(0), outcome: "lost: never started" });
     await c.silence.sweep(at(190));
     expect((await c.lines(c.company.id, c.ceo.id))[0]).toContain("the runner never confirmed it had started, within 3 minutes");
@@ -127,7 +143,7 @@ describe("owner chat silence line (BOS-3659)", () => {
   it("stops after 3 restarts with a line that says so", async () => {
     const c = await setup();
     await c.owner(c.company.id, c.ceo.id, 0);
-    await c.chatRun(c.company.id, c.ceo.id, -170, { endedAt: at(13), outcome: "cancelled" });
+    await c.chatRun(c.company.id, c.ceo.id, 1, { endedAt: at(13), outcome: "cancelled" });
     for (let i = 0; i < MAX_RESTARTS; i++) await c.silence.sweep(at(75 + i * 300));
     expect(c.notified).toHaveLength(MAX_RESTARTS);
     await c.silence.sweep(at(75 + MAX_RESTARTS * 300));
@@ -140,13 +156,13 @@ describe("owner chat silence line (BOS-3659)", () => {
   it("does not start again a run someone stopped by hand, or one the model ended silent (BOS-1734)", async () => {
     const c = await setup();
     await c.owner(c.company.id, c.ceo.id, 0);
-    await c.chatRun(c.company.id, c.ceo.id, -100, { endedAt: at(10), outcome: "cancelled", cancelRequestedAt: at(9) });
+    await c.chatRun(c.company.id, c.ceo.id, 1, { endedAt: at(10), outcome: "cancelled", cancelRequestedAt: at(9) });
     await c.silence.sweep(at(200));
     expect((await c.lines(c.company.id, c.ceo.id))[0]).toContain(`was stopped by hand at ${hm(10)}, so I did not start it again`);
     expect(c.notified).toEqual([]);
 
     await c.owner(c.company.id, c.pa.id, 0);
-    await c.chatRun(c.company.id, c.pa.id, -100, { endedAt: at(10), outcome: "end_turn" });
+    await c.chatRun(c.company.id, c.pa.id, 1, { endedAt: at(10), outcome: "end_turn" });
     await c.silence.sweep(at(200));
     expect((await c.lines(c.company.id, c.pa.id))[0]).toContain(`ended at ${hm(10)} without a reply (it ended its turn without writing one; stop reason "end_turn")`);
     expect(c.notified).toEqual([]);
@@ -176,7 +192,7 @@ describe("owner chat silence line (BOS-3659)", () => {
     const c = await setup();
     await c.owner(c.company.id, c.ceo.id, 0);
     // The run chat.ts asked for after the first silent end: its wake carries NO_REPLY_NOTE, and it was cut off too.
-    const second = await c.chatRun(c.company.id, c.ceo.id, -100, { endedAt: at(10), outcome: "cancelled" });
+    const second = await c.chatRun(c.company.id, c.ceo.id, 1, { endedAt: at(10), outcome: "cancelled" });
     await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.ceo.id, reason: CHAT_REASON, status: "launched", runId: second.id, note: NO_REPLY_NOTE });
     await c.silence.sweep(at(200));
     expect(c.notified).toEqual([]);
@@ -187,7 +203,7 @@ describe("owner chat silence line (BOS-3659)", () => {
   it("starts a cut-off run that has no retry behind it once, with NO_REPLY_NOTE so chat.ts does not ask a third time", async () => {
     const d = await setup();
     await d.owner(d.company.id, d.ceo.id, 0);
-    await d.chatRun(d.company.id, d.ceo.id, -100, { endedAt: at(10), outcome: "cancelled" });
+    await d.chatRun(d.company.id, d.ceo.id, 1, { endedAt: at(10), outcome: "cancelled" });
     await d.silence.sweep(at(200));
     expect(d.notified).toHaveLength(1);
     expect(d.notified[0]!.note).toContain(NO_REPLY_NOTE);
@@ -226,6 +242,65 @@ describe("owner chat silence line (BOS-3659)", () => {
     await c.silence.sweep(at(200));
     expect((await c.lines(c.company.id, c.pa.id))[0]).toContain(`Pip's chat run started at ${hm(-50)}`);
     expect(await c.lines(c.company.id, c.ceo.id)).toEqual([]);
+  });
+
+  it("says why for a message sent mid-run once the earlier one's reply has posted", async () => {
+    const c = await setup();
+    await sentMidRun(c);
+    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.ceo.id, reason: CHAT_REASON, status: "deferred", statusReason: "the Claude Max 2 plan's 5-hour limit is used up", notBefore: at(3600) });
+    await c.silence.sweep(at(630));
+    const all = await c.lines(c.company.id, c.ceo.id);
+    expect(all).toHaveLength(1);
+    expect(all[0]).toContain(`Your message from ${hm(30)}`);
+    expect(all[0]).toContain("held: the Claude Max 2 plan's 5-hour limit is used up");
+  });
+
+  it("starts a run for a message sent mid-run that nothing is queued for, not reading the earlier run's end as its own", async () => {
+    const c = await setup();
+    await sentMidRun(c);
+    await c.silence.sweep(at(630));
+    expect(c.notified).toHaveLength(1);
+    const [line] = await c.lines(c.company.id, c.ceo.id);
+    expect(line).toContain("none has taken up your message");
+    expect(line).toContain(RESTARTED_WORDS);
+  });
+
+  it("waits for the reply of the run that claimed a message, not any reply posted after it was sent", async () => {
+    const c = await setup();
+    const first = await c.chatRun(c.company.id, c.ceo.id, 1, { endedAt: at(60), outcome: "end_turn" });
+    await c.owner(c.company.id, c.ceo.id, 0, { runId: first.id });
+    const later = await c.chatRun(c.company.id, c.ceo.id, 70, { lastEventAt: at(80) });
+    await c.owner(c.company.id, c.ceo.id, 30, { runId: later.id });
+    await c.reply(c.company.id, c.ceo.id, 60, first.id);
+    await c.silence.sweep(at(250));
+    expect((await c.lines(c.company.id, c.ceo.id))[0]).toContain("is working on your message");
+    await c.reply(c.company.id, c.ceo.id, 260, later.id);
+    await c.silence.sweep(at(600));
+    expect(await c.lines(c.company.id, c.ceo.id)).toHaveLength(1);
+  });
+
+  it("does not count a card result as the answer, but does count the PA's \"Passing this to the CEO.\"", async () => {
+    const c = await setup();
+    const run = await c.chatRun(c.company.id, c.ceo.id, 1, { endedAt: at(10), outcome: "end_turn" });
+    await c.owner(c.company.id, c.ceo.id, 0, { runId: run.id });
+    await c.reply(c.company.id, c.ceo.id, 20, null, "Done: the update is live.");
+    const paRun = await c.chatRun(c.company.id, c.pa.id, 1, { endedAt: at(30), outcome: "end_turn" });
+    await c.owner(c.company.id, c.pa.id, 0, { runId: paRun.id });
+    await c.reply(c.company.id, c.pa.id, 20, null, HOLDING);
+    await c.silence.sweep(at(200));
+    expect(await c.lines(c.company.id, c.ceo.id)).toHaveLength(1);
+    expect(await c.lines(c.company.id, c.pa.id)).toEqual([]);
+  });
+
+  it("keeps the waiting message in the run's prompt after a day of its own lines on a paused company", async () => {
+    const c = await setup();
+    await c.db.update(companies).set({ paused: true }).where(eq(companies.id, c.company.id));
+    await c.owner(c.company.id, c.ceo.id, 0);
+    for (let s = 200; s < 86_400; s += s < 3600 ? 300 : 3600) await c.silence.sweep(at(s));
+    expect((await c.lines(c.company.id, c.ceo.id)).length).toBeGreaterThan(30);
+    const prompt = await chatService(c.db, { notify: async () => {}, workspaceRoot: "/ws" }).prompt(c.company.id, c.ceo.id);
+    expect(prompt).toContain("Owner: Where are we on the update?");
+    expect(prompt).not.toContain(SILENCE_MARK);
   });
 
   it("is part of the minute sweep, and runs while a runner is being restarted", async () => {

@@ -5,13 +5,13 @@
 //
 // It only reads runs, wakes and messages and writes chat lines (plus one `notify` to start a run), so it runs in every sweep, update
 // hold included: a restart or an update is itself a named reason. It keeps no state of its own: the lines it posted are the memory.
-import { and, asc, count, desc, eq, gt, gte, inArray, isNotNull, isNull, like, not, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, gte, inArray, isNotNull, isNull, like, not, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { agents, companies, ownerChatMessages, runs, wakes } from "../db/schema.js";
-import { CHAT_REASON, CHAT_RETRY_GIVE_UP_MS, NO_REPLY_NOTE, RUNNER_OFFLINE, stopWords } from "./chat.js";
+import { CHAT_REASON, CHAT_RETRY_GIVE_UP_MS, NO_REPLY_NOTE, RUNNER_OFFLINE, SILENCE_MARK, stopWords, unansweredOwner, WAITING_MAX_MS } from "./chat.js";
 import { HELD_CHAT } from "./fair-share.js";
 import { swapUntilForScreen } from "./maintenance.js";
-import { PA_BRIEF_START } from "./pa.js";
+import { HOLDING, PA_BRIEF_START } from "./pa.js";
 import type { ChatTraceService } from "./chat-trace.js";
 
 /** A message unanswered this long gets its first line (the owner's rule, 4 Dec: "more than 180s you need to explain why"). */
@@ -21,15 +21,11 @@ export const SILENCE_EVERY_MS = 300_000;
 /** After an hour unanswered the lines thin to one an hour, so a message left for days doesn't fill the chat. */
 const SLOW_AFTER_MS = 60 * 60_000;
 const SLOW_EVERY_MS = 60 * 60_000;
-/** Beyond a day nothing more is said: the owner has plainly left it. */
-const GIVE_UP_AFTER_MS = 24 * 60 * 60_000;
 /** A chat run that was cut off, with no run or wake left for the message, is started again once the message is this old. */
 export const RESTART_AFTER_MS = 60_000;
 /** Runs Boss Man starts again for one waiting message (one per line) before it says it has stopped. */
 export const MAX_RESTARTS = 3;
 
-/** Every line this step posts starts with this, so the next pass can find its own lines in the chat. */
-export const SILENCE_MARK = "Boss Man: no reply yet.";
 /** The words that say a line started the chat run again (counted against MAX_RESTARTS). */
 export const RESTARTED_WORDS = "I started it again";
 export const SILENCE_RESTART_NOTE = "A chat message sat unanswered with no run working on it; started again.";
@@ -78,7 +74,8 @@ export function chatSilenceService(db: Db, deps: { notify: (agentId: string, inp
             const step = deps.trace?.live(live.id)?.steps.at(-1)?.summary;
             return step ? `it is working: its latest step is "${step.slice(0, 160)}"` : `it last reported ${ago(t.getTime() - live.lastEventAt.getTime())} ago`;
           })();
-      const mine = firstMessage.runId === live.id;
+      // A run that started after the message has it in its prompt, whichever run claimed it.
+      const mine = firstMessage.runId === live.id || live.startedAt >= waitingSince;
       return {
         text: mine ? `${since} and is working on your message, and has not replied yet; ${doing}.` : `your message came in while ${since}; it waits for that run, which is busy: ${doing}.`,
         restart: false,
@@ -102,11 +99,12 @@ export function chatSilenceService(db: Db, deps: { notify: (agentId: string, inp
       return { text: `${name}'s chat run is ${queued.status === "deferred" ? "held" : "waiting"}: ${r}${queued.notBefore ? `, until ${clock(queued.notBefore)}` : ""}.`, restart: false };
     }
 
-    // Nothing running and nothing queued: say how the last chat run for this message ended.
+    // Nothing running and nothing queued: say how the last chat run for this message ended. A run that was already going
+    // when the message came in, and never claimed it, is not one of those.
     const [last] = await db
       .select({ id: runs.id, outcome: runs.outcome, startedAt: runs.startedAt, endedAt: runs.endedAt, cancelRequestedAt: runs.cancelRequestedAt, stopReason: runs.stopReason })
       .from(runs)
-      .where(and(eq(runs.companyId, companyId), eq(runs.agentId, agent.id), eq(runs.purpose, "chat"), isNotNull(runs.endedAt), gte(runs.endedAt, waitingSince)))
+      .where(and(eq(runs.companyId, companyId), eq(runs.agentId, agent.id), eq(runs.purpose, "chat"), isNotNull(runs.endedAt), or(gte(runs.startedAt, waitingSince), firstMessage.runId ? eq(runs.id, firstMessage.runId) : undefined)))
       .orderBy(desc(runs.endedAt))
       .limit(1);
     if (last) {
@@ -133,30 +131,23 @@ export function chatSilenceService(db: Db, deps: { notify: (agentId: string, inp
       .orderBy(desc(wakes.createdAt))
       .limit(1);
     if (dropped) return { text: `${name}'s chat run was dropped before it started${dropped.reason ? ` (${dropped.reason})` : ""}.`, restart: true };
-    return { text: `I can't tell why from the record: no chat run for ${name} is running or waiting, and none ended since your message.`, restart: true };
+    return { text: `I can't tell why from the record: no chat run for ${name} is running or waiting, and none has taken up your message.`, restart: true };
   }
 
   /** One thread: the owner's messages with no reply. Returns what it did. */
   async function thread(companyId: string, agentId: string, t: Date): Promise<"line" | "restarted" | null> {
     const [agent] = await db.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
     if (!agent || agent.retiredAt) return null;
-    const [reply] = await db
-      .select({ at: ownerChatMessages.createdAt })
-      .from(ownerChatMessages)
-      .where(and(eq(ownerChatMessages.companyId, companyId), eq(ownerChatMessages.agentId, agentId), eq(ownerChatMessages.role, "assistant")))
-      .orderBy(desc(ownerChatMessages.createdAt))
-      .limit(1);
     // A message the PA passed on to the CEO is the PA's, not the owner's own: the owner already read the PA's "passed on" line.
-    const waiting = await db
+    const [first] = await db
       .select()
       .from(ownerChatMessages)
-      .where(and(eq(ownerChatMessages.companyId, companyId), eq(ownerChatMessages.agentId, agentId), eq(ownerChatMessages.role, "owner"), not(like(ownerChatMessages.text, `${PA_BRIEF_START}%`)), ...(reply ? [gt(ownerChatMessages.createdAt, reply.at)] : [])))
+      .where(and(unansweredOwner(db, companyId, agentId, t, HOLDING), not(like(ownerChatMessages.text, `${PA_BRIEF_START}%`))))
       .orderBy(asc(ownerChatMessages.createdAt))
       .limit(1);
-    const first = waiting[0];
     if (!first) return null;
     const waited = t.getTime() - first.createdAt.getTime();
-    if (waited < RESTART_AFTER_MS || waited > GIVE_UP_AFTER_MS) return null;
+    if (waited < RESTART_AFTER_MS) return null;
 
     const [lastLine] = await db
       .select({ at: ownerChatMessages.createdAt })
@@ -195,7 +186,7 @@ export function chatSilenceService(db: Db, deps: { notify: (agentId: string, inp
   return {
     /** The minute sweep: every thread with an unanswered owner message from the last day. Never throws for one thread's sake. */
     async sweep(t: Date = now()): Promise<{ lines: number; restarted: number; failed: number }> {
-      const since = new Date(t.getTime() - GIVE_UP_AFTER_MS);
+      const since = new Date(t.getTime() - WAITING_MAX_MS);
       // One query per company, on (company_id, created_at): without the company the filter is a scan of the whole table every minute.
       const threads: Array<{ companyId: string; agentId: string | null }> = [];
       for (const co of await db.select({ id: companies.id }).from(companies)) {

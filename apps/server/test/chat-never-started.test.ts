@@ -9,9 +9,8 @@ import { PROTOCOL_VERSION, type RunnerCommand, type RunnerEvent } from "@boss-ma
 import { buildApp } from "../src/app.js";
 import { runnerIngestWaiting } from "../src/routes/runner-socket.js";
 import { openPglite } from "../src/db/client.js";
-import { runners, runs, wakes } from "../src/db/schema.js";
-import { START_RETRY_NOTE, chatRetryDelayMs } from "../src/services/chat.js";
-import { SILENCE_MARK } from "../src/services/chat-silence.js";
+import { ownerChatMessages, runners, runs, wakes } from "../src/db/schema.js";
+import { START_RETRY_NOTE, SILENCE_MARK, chatRetryDelayMs } from "../src/services/chat.js";
 import { neverStartedTries } from "../src/services/sweeps.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 
@@ -121,6 +120,31 @@ describe("a chat run that never starts (BOS-4404)", () => {
     await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Are you there?" });
     await c.scheduler.tick();
     expect(c.chatStarts()).toHaveLength(held + 1);
+  });
+
+  it("BOS-3659: a message sent while an earlier one was being answered backs off like any other", async () => {
+    const c = await setup();
+    c.connect();
+    c.advance(11 * MIN);
+    await c.db.delete(wakes);
+    // Chat rows are stamped by the database, runs by the app clock: one clock in production, 11 minutes apart here.
+    const onAppClock = (text: string) => c.db.update(ownerChatMessages).set({ createdAt: c.clock() }).where(eq(ownerChatMessages.text, text));
+    await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Status?" });
+    await onAppClock("Status?");
+    await c.scheduler.tick();
+    const first = c.chatStarts()[0]!;
+    c.advance(MIN);
+    await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "And the merges?" });
+    await onAppClock("And the merges?");
+    await c.emit({ type: "run.update", runId: first.runId, update: { kind: "agent_message", text: "All fine." } });
+    await onAppClock("All fine.");
+    await c.emit({ type: "run.ended", runId: first.runId, stopReason: "end_turn", error: null });
+    for (let i = 0; i < 2; i++) {
+      await c.scheduler.tick();
+      c.advance(4 * MIN);
+      expect((await c.sweep()).neverStartedRuns).toBe(1);
+    }
+    expect((await c.db.select().from(wakes).where(eq(wakes.status, "deferred"))).map((w) => w.note)).toEqual([START_RETRY_NOTE]);
   });
 
   it("backs off at once, 5, 15, then every 30 minutes; the retry count is read anywhere in a wake's note", () => {

@@ -5,7 +5,8 @@
 // Boss Man's board tools is refused. Each agent has its own conversation and answers one
 // message batch at a time.
 import path from "node:path";
-import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, ne, notExists, notLike, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { agentIdentity, builtInRulesFor } from "@boss-man/shared";
 import { readPurpose, togglesOf } from "./purpose.js";
 import type { Db } from "../db/client.js";
@@ -145,6 +146,41 @@ export function chatRetryDelayMs(failures: number): number {
   return failures <= 1 ? 0 : failures === 2 ? 5 * 60_000 : failures === 3 ? 15 * 60_000 : 30 * 60_000;
 }
 
+/** Every "why no reply yet" line (BOS-3659) starts with this: the sweep finds its own lines by it, and the prompt leaves them out. */
+export const SILENCE_MARK = "Boss Man: no reply yet.";
+/** Past this an unanswered message is no longer chased: the owner has plainly left it. */
+export const WAITING_MAX_MS = 24 * 60 * 60_000;
+
+const replyRow = alias(ownerChatMessages, "reply");
+/**
+ * The thread's owner messages of the last day that no reply answers. A reply answers a message when it came from the run that
+ * claimed it, or from a run that started after it was sent (so the message was in its prompt): one sent mid-run still waits
+ * after that run's reply. `ack` is a reply with no run that answers a claimed message (the PA's "Passing this to the CEO.").
+ */
+export function unansweredOwner(db: Db, companyId: string, agentId: string, t: Date, ack?: string) {
+  return and(
+    eq(ownerChatMessages.companyId, companyId),
+    eq(ownerChatMessages.agentId, agentId),
+    eq(ownerChatMessages.role, "owner"),
+    gte(ownerChatMessages.createdAt, new Date(t.getTime() - WAITING_MAX_MS)),
+    notExists(
+      db
+        .select({ id: replyRow.id })
+        .from(replyRow)
+        .leftJoin(runs, eq(runs.id, replyRow.runId))
+        .where(
+          and(
+            eq(replyRow.companyId, companyId),
+            eq(replyRow.agentId, agentId),
+            eq(replyRow.role, "assistant"),
+            gte(replyRow.createdAt, ownerChatMessages.createdAt),
+            or(eq(replyRow.runId, ownerChatMessages.runId), gte(runs.startedAt, ownerChatMessages.createdAt), ack ? and(eq(replyRow.text, ack), isNotNull(ownerChatMessages.runId)) : undefined),
+          ),
+        ),
+    ),
+  );
+}
+
 /** Why a run stopped, in plain words with the recorded outcome kept (BOS-1734). */
 export function stopWords(outcome: string | null): string {
   if (!outcome) return "no stop reason was recorded";
@@ -191,16 +227,10 @@ export function chatService(
   async function startFailed(r: { runId: string; companyId: string; agentId: string; name: string; startedAt: Date | null; stop: string; did: string }) {
     const t = now();
     const mine = and(eq(ownerChatMessages.companyId, r.companyId), eq(ownerChatMessages.agentId, r.agentId));
-    const [answered] = await db
-      .select({ at: ownerChatMessages.createdAt })
-      .from(ownerChatMessages)
-      .where(and(mine, eq(ownerChatMessages.role, "assistant")))
-      .orderBy(desc(ownerChatMessages.createdAt))
-      .limit(1);
     const [oldest] = await db
       .select({ at: ownerChatMessages.createdAt })
       .from(ownerChatMessages)
-      .where(and(mine, eq(ownerChatMessages.role, "owner"), answered ? gt(ownerChatMessages.createdAt, answered.at) : undefined))
+      .where(unansweredOwner(db, r.companyId, r.agentId, t))
       .orderBy(asc(ownerChatMessages.createdAt))
       .limit(1);
     const since = oldest?.at ?? r.startedAt ?? t;
@@ -383,7 +413,8 @@ export function chatService(
         await db
           .select()
           .from(ownerChatMessages)
-          .where(and(eq(ownerChatMessages.companyId, companyId), eq(ownerChatMessages.agentId, agentId)))
+          // The "why no reply yet" lines are left out before the limit: a day of them would push the waiting message out.
+          .where(and(eq(ownerChatMessages.companyId, companyId), eq(ownerChatMessages.agentId, agentId), or(ne(ownerChatMessages.role, "system"), notLike(ownerChatMessages.text, `${SILENCE_MARK}%`))))
           .orderBy(desc(ownerChatMessages.createdAt))
           .limit(HISTORY)
       )
