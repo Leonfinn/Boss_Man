@@ -133,6 +133,27 @@ describe("a dead run's tool calls (BOS-4522)", () => {
     expect(await previousRunNote(c.db, c.ceo.id, t.id, [REPLY_PURPOSE])).toBeNull();
   });
 
+  it("many later runs that failed before any call do not push out the run that sent calls (review round 2)", async () => {
+    const c = (ctx = await setup());
+    const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Router change", assigneeAgentId: c.ceo.id })).json() as { id: string };
+    await c.scheduler.tick();
+    const first = c.starts()[0]!;
+    await c.emit({ type: "run.started", runId: first.runId, agentId: c.ceo.id, acpSessionId: "sess-1", model: "opus" });
+    await c.emit({ type: "run.update", runId: first.runId, update: { kind: "tool_call", toolCallId: "r1", title: "Apply patch to router.conf", toolKind: "edit", status: "in_progress" } });
+    await c.emit({ type: "run.ended", runId: first.runId, stopReason: null, error: "network lost" });
+    const [a] = await c.db.select({ startedAt: runs.startedAt }).from(runs).where(eq(runs.id, first.runId));
+    const after = (s: number) => new Date(a!.startedAt.getTime() + s * 1000);
+    // 12 retries with the internet down, each failing before any call: more than the 3 listed places and the old 10-run look-back.
+    for (let i = 1; i <= 12; i++) {
+      await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, ticketId: t.id, startedAt: after(60 * i), endedAt: after(60 * i + 5), outcome: i % 2 ? "error: could not reach the model" : `lost: retry ${i}` });
+    }
+    const note = await previousRunNote(c.db, c.ceo.id, t.id, [REPLY_PURPOSE]);
+    expect(note).toContain("Your last 13 runs on this ticket ended without finishing");
+    expect(note).toMatch(/edit: Apply patch to router\.conf \(sent, no result\)/);
+    expect(note).toContain("12 of these runs sent no tool call that reached Boss Man");
+    expect(note).toContain("lost: retry 12");
+  });
+
   it("the CEO reads any run's calls of its company with runs tools: titles and status, no output", async () => {
     const c = (ctx = await setup());
     await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Router change", assigneeAgentId: c.ceo.id });
