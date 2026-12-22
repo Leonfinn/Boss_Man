@@ -126,6 +126,12 @@ test("REPORT_SHA, when set, is the commit commented on, not GITHUB_SHA (a workfl
   assert.deepEqual(urls, ["/repos/o/r/commits/abc123/comments"]);
 });
 
+test("REPORT_WORKFLOW names the run over the workflow file's own name (a Release rehearsal, BOS-4148)", async () => {
+  const gh = fakeGithub([{ id: 7, name: "release", conclusion: "failure", steps: [{ name: "Sign", conclusion: "failure" }] }], { 7: "##[error]bad" });
+  const [first] = await report({ ...env, CI_REPORT_DRY_RUN: "1", REPORT_WORKFLOW: "Release rehearsal" }, gh.http);
+  assert.match(first, /"workflow":"Release rehearsal"/);
+});
+
 test("dry run posts nothing", async () => {
   const gh = fakeGithub([{ id: 7, name: "release", conclusion: "failure", steps: [{ name: "Sign", conclusion: "failure" }] }], { 7: "boom\n##[error]bad" });
   const out = [];
