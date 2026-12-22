@@ -1216,11 +1216,23 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
               const kept = r.result.keptLog;
               const whole = kept ? ((await queue.readLog(t.companyId, ticketId, kept.jobId).catch(() => null))?.log ?? null) : null;
               const tests = failingTestFiles(whole ?? r.result.output, kept?.jobId);
+              let mainFiles: string[] | null = null;
               if (tests.length) {
                 const startedAt = r.startedAt ?? null;
-                const mainFiles = startedAt ? await mainGainedFilesSince(deps.runners, runner.id, t.projectId, defaultBranch, startedAt) : null;
-                if (mainFiles !== null && !mainTouchesTests(mainFiles, tests)) return settle(r);
+                mainFiles = startedAt ? await mainGainedFilesSince(deps.runners, runner.id, t.projectId, defaultBranch, startedAt) : null;
               }
+              // BOS-4336: the reads above awaited (the log read and a main-log call, up to 15 s behind the runner's repo lock):
+              // a cancel, hand-over, newer attempt or fix-first move meanwhile decides this attempt, before any send-back.
+              {
+                const stop = await goneOrCi();
+                if (stop) return stop;
+              }
+              const staleNow = train.stale(ticketId);
+              if (staleNow) {
+                if (!(await restack(staleNow))) return { status: "main_moved" };
+                continue;
+              }
+              if (mainFiles !== null && tests.length && !mainTouchesTests(mainFiles, tests)) return settle(r);
             }
             // BOS-4356: the in-memory train.rerun flag is lost on a server restart. Read the failed merge jobs already recorded
             // for this tree and command (non-infra): this failure makes two, so that tree already had its one automatic re-run

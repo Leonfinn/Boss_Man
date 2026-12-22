@@ -1,13 +1,12 @@
-// BOS-4520 / BOS-3955: the committed 21 Dec fixture (test/fixtures/merge-line-21-dec.ts, exported from merge_line_records,
-// ids as letters, no names or host details) replayed through the check queue at 1, 3 and 5 slots and through the merge queue's
-// failure decision at 1, 3 and 5 seats.
+// BOS-3955: the committed 21 Dec fixture (test/fixtures/merge-line-21-dec.ts, exported from merge_line_records, ids as
+// letters, no names or host details) replayed through the check queue at 1, 3 and 5 slots. BOS-4520's failure decision is
+// replayed through the real merge-train landing code in merge-train-landing.test.ts at 1, 3 and 5 seats.
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { agents, checkJobs, companies, projects, settings, tickets } from "../src/db/schema.js";
 import { checkQueue, QUICK_STARVE_MS } from "../src/services/check-queue.js";
-import { MergeTrain, resetTrains } from "../src/services/merge-train.js";
-import { mainTouchesTests } from "../src/services/main-rerun.js";
+import { resetTrains } from "../src/services/merge-train.js";
 import { DEC21_CHECK_JOBS, DEC21_INCIDENT, DEC21_LINE } from "./fixtures/merge-line-21-dec.js";
 
 const shared = openPglite();
@@ -146,78 +145,3 @@ describe("21 Dec check queue replay (BOS-3955)", () => {
   }
 });
 
-/**
- * Replay the fixture's incident through the merge train's own attribution and the BOS-4520 decision:
- * the head fails its check on a test main's new commits don't touch, with no member ahead; it is sent back at once (no re-run),
- * and the tickets stacked behind it are restarted without it (stale members restack; waiting members take a fresh seat).
- */
-function replayIncident(slots: number) {
-  const tr = new MergeTrain({ seats: () => slots, now: () => 0, unprovenCap: () => slots });
-  const head = DEC21_INCIDENT.head;
-  const stacked = DEC21_INCIDENT.stacked;
-  [head, ...stacked].forEach((id, i) => tr.join(id, { priority: 1, place: i + 1 }));
-  for (const id of [head, ...stacked]) tr.seated(id);
-  const seatedBefore = tr.seatedIds();
-  let prev: string | null = null;
-  let n = 0;
-  for (const m of tr.list()) {
-    const commit = `c${++n}`;
-    tr.prepared(m.ticketId, { base: prev ?? "main", commit, tree: `t${n}`, onMain: prev === null });
-    prev = commit;
-  }
-  // The head's check fails. Nothing is ahead of it, so the failure stands; main's new commits touch no failing test.
-  tr.failed(head);
-  const verdict = tr.failure(head);
-  const untouched = !mainTouchesTests([], ["apps/site/test/site.test.ts"]);
-  let reruns = 0;
-  if (verdict === "stands" && untouched) {
-    tr.leave(head);
-  } else if (verdict === "stands") {
-    // Today's path: the one automatic re-run.
-    reruns++;
-    tr.rerun(head);
-  }
-  const behind = stacked.map((id) => {
-    if (tr.queue().includes(id)) {
-      const seated = tr.seated(id);
-      return { id, outcome: seated ? "fresh seat" : "still waiting" };
-    }
-    if (tr.seatedIds().includes(id)) {
-      const why = tr.stale(id);
-      if (why) {
-        tr.restack(id);
-        return { id, outcome: "restacked", why };
-      }
-      return { id, outcome: "seated unchanged" };
-    }
-    return { id, outcome: "gone" };
-  });
-  return { verdict, untouched, reruns, seatedBefore, hasHead: tr.seatedIds().includes(head), behind };
-}
-
-describe("21 Dec incident replay through the merge train rules (BOS-4520)", () => {
-  for (const slots of [1, 3, 5]) {
-    it(`${slots} seat${slots > 1 ? "s" : ""}: the failed head is sent back on its first failure, no re-run, and the stack restarts without it`, () => {
-      const r = replayIncident(slots);
-      expect(r.verdict).toBe("stands");
-      expect(r.untouched).toBe(true);
-      expect(r.reruns).toBe(0);
-      expect(r.hasHead).toBe(false);
-      expect(r.behind.some((b) => b.outcome === "gone")).toBe(false);
-      const restacked = r.behind.filter((b) => b.outcome === "restacked").length;
-      if (slots === 5) {
-        // All four were seated: the three checks stacked on the head all restack at once (the live incident had 5 slots).
-        expect(r.seatedBefore).toHaveLength(4);
-        expect(restacked).toBe(3);
-      } else if (slots === 3) {
-        expect(r.seatedBefore).toHaveLength(3);
-        expect(restacked).toBe(2);
-        expect(r.behind.filter((b) => b.outcome === "fresh seat").length).toBe(1);
-      } else {
-        expect(r.seatedBefore).toHaveLength(1);
-        expect(restacked).toBe(0);
-        expect(r.behind.filter((b) => b.outcome === "fresh seat").length).toBe(1);
-      }
-    });
-  }
-});
