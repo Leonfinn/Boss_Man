@@ -65,21 +65,21 @@ describe("merge train on the runner (BOS-1366)", () => {
     const o = origin();
     const main0 = o.mainSha();
     const { ws, a, b } = await twoTickets(o, ["a.txt", "a\n"], ["b.txt", "b\n"]);
-    const pa = (await ws.merge(a, "main", "Merge A", {}, null, { phase: "prepare" })) as Prepared;
+    const pa = (await ws.merge(a, "main", "Merge A", {}, { phase: "prepare" })) as Prepared;
     expect(pa.status).toBe("prepared");
-    const pb = (await ws.merge(b, "main", "Merge B", {}, null, { phase: "prepare", base: pa.commit })) as Prepared;
+    const pb = (await ws.merge(b, "main", "Merge B", {}, { phase: "prepare", base: pa.commit })) as Prepared;
     expect(pb.status).toBe("prepared");
     expect(pb.targetSha).toBe(pa.commit);
     // B's tree holds A's work as well as its own: B is checked on main plus A.
     expect(git(o.url, "rev-parse", "main")).toBe(main0);
 
     // B can't land before A: main is not yet B's base.
-    expect(await ws.merge(b, "main", "Merge B", {}, null, { phase: "finish", commit: pb.commit, tree: pb.tree, expectBase: pa.commit })).toEqual({ status: "main_moved" });
+    expect(await ws.merge(b, "main", "Merge B", {}, { phase: "finish", commit: pb.commit, tree: pb.tree, expectBase: pa.commit })).toEqual({ status: "main_moved" });
     expect(o.mainSha()).toBe(main0);
 
-    const la = await ws.merge(a, "main", "Merge A", {}, null, { phase: "finish", commit: pa.commit, tree: pa.tree, expectBase: main0 });
+    const la = await ws.merge(a, "main", "Merge A", {}, { phase: "finish", commit: pa.commit, tree: pa.tree, expectBase: main0 });
     expect(la).toMatchObject({ status: "merged", commit: pa.commit });
-    const lb = await ws.merge(b, "main", "Merge B", {}, null, { phase: "finish", commit: pb.commit, tree: pb.tree, expectBase: pa.commit });
+    const lb = await ws.merge(b, "main", "Merge B", {}, { phase: "finish", commit: pb.commit, tree: pb.tree, expectBase: pa.commit });
     expect(lb).toMatchObject({ status: "merged", commit: pb.commit });
     // A fast-forward to exactly the checked commits: main is B's prepared commit, whose first parent is A's.
     expect(o.mainSha()).toBe(pb.commit);
@@ -93,11 +93,11 @@ describe("merge train on the runner (BOS-1366)", () => {
     const o = origin();
     const main0 = o.mainSha();
     const { ws, a } = await twoTickets(o, ["a.txt", "a\n"], ["b.txt", "b\n"]);
-    const pa = (await ws.merge(a, "main", "Merge A", {}, null, { phase: "prepare" })) as Prepared;
+    const pa = (await ws.merge(a, "main", "Merge A", {}, { phase: "prepare" })) as Prepared;
     o.pushChange("other.txt", "someone else\n");
     const moved = o.mainSha();
     expect(moved).not.toBe(main0);
-    expect(await ws.merge(a, "main", "Merge A", {}, null, { phase: "finish", commit: pa.commit, tree: pa.tree, expectBase: main0 })).toEqual({ status: "main_moved" });
+    expect(await ws.merge(a, "main", "Merge A", {}, { phase: "finish", commit: pa.commit, tree: pa.tree, expectBase: main0 })).toEqual({ status: "main_moved" });
     expect(o.mainSha()).toBe(moved);
   });
 
@@ -106,22 +106,22 @@ describe("merge train on the runner (BOS-1366)", () => {
     const o = origin();
     const main0 = o.mainSha();
     const { ws, a, b } = await twoTickets(o, ["a.txt", "a\n"], ["b.txt", "b\n"]);
-    const pa = (await ws.merge(a, "main", "Merge A", {}, null, { phase: "prepare" })) as Prepared;
-    const pb = (await ws.merge(b, "main", "Merge B", {}, null, { phase: "prepare", base: pa.commit })) as Prepared;
+    const pa = (await ws.merge(a, "main", "Merge A", {}, { phase: "prepare" })) as Prepared;
+    const pb = (await ws.merge(b, "main", "Merge B", {}, { phase: "prepare", base: pa.commit })) as Prepared;
     // Claiming main0 as B's base doesn't help: the tree on main0 differs from B's checked tree.
-    expect(await ws.merge(b, "main", "Merge B", {}, null, { phase: "finish", commit: pb.commit, tree: pb.tree, expectBase: main0 })).toEqual({ status: "main_moved" });
+    expect(await ws.merge(b, "main", "Merge B", {}, { phase: "finish", commit: pb.commit, tree: pb.tree, expectBase: main0 })).toEqual({ status: "main_moved" });
     expect(o.mainSha()).toBe(main0);
   });
 
   it("won't prepare on a base that isn't built on main's tip, or that this runner doesn't have", async () => {
     const o = origin();
     const { ws, a, b } = await twoTickets(o, ["a.txt", "a\n"], ["b.txt", "b\n"]);
-    const pa = (await ws.merge(a, "main", "Merge A", {}, null, { phase: "prepare" })) as Prepared;
+    const pa = (await ws.merge(a, "main", "Merge A", {}, { phase: "prepare" })) as Prepared;
     o.pushChange("other.txt", "someone else\n"); // A's prepared merge is now on an old main
-    expect(await ws.merge(b, "main", "Merge B", {}, null, { phase: "prepare", base: pa.commit })).toEqual({ status: "main_moved" });
-    expect(await ws.merge(b, "main", "Merge B", {}, null, { phase: "prepare", base: "0123456789abcdef0123456789abcdef01234567" })).toEqual({ status: "main_moved" });
+    expect(await ws.merge(b, "main", "Merge B", {}, { phase: "prepare", base: pa.commit })).toEqual({ status: "main_moved" });
+    expect(await ws.merge(b, "main", "Merge B", {}, { phase: "prepare", base: "0123456789abcdef0123456789abcdef01234567" })).toEqual({ status: "main_moved" });
     // Main itself as the base is plain prepare.
-    const onMain = (await ws.merge(b, "main", "Merge B", {}, null, { phase: "prepare", base: o.mainSha() })) as Prepared;
+    const onMain = (await ws.merge(b, "main", "Merge B", {}, { phase: "prepare", base: o.mainSha() })) as Prepared;
     expect(onMain).toMatchObject({ status: "prepared", targetSha: o.mainSha() });
   });
 
@@ -129,10 +129,10 @@ describe("merge train on the runner (BOS-1366)", () => {
     const o = origin();
     const main0 = o.mainSha();
     const { ws, a, b } = await twoTickets(o, ["app.txt", "line 1\nA's line 2\nline 3\n"], ["app.txt", "line 1\nB's line 2\nline 3\n"]);
-    const pa = (await ws.merge(a, "main", "Merge A", {}, null, { phase: "prepare" })) as Prepared;
-    expect(await ws.merge(b, "main", "Merge B", {}, null, { phase: "prepare", base: pa.commit })).toEqual({ status: "conflicts", files: ["app.txt"] });
+    const pa = (await ws.merge(a, "main", "Merge A", {}, { phase: "prepare" })) as Prepared;
+    expect(await ws.merge(b, "main", "Merge B", {}, { phase: "prepare", base: pa.commit })).toEqual({ status: "conflicts", files: ["app.txt"] });
     // On main alone B is clean: the train must not send B back for a clash with a member that may never land.
-    expect((await ws.merge(b, "main", "Merge B", {}, null, { phase: "prepare" })).status).toBe("prepared");
+    expect((await ws.merge(b, "main", "Merge B", {}, { phase: "prepare" })).status).toBe("prepared");
     expect(o.mainSha()).toBe(main0);
   });
 });

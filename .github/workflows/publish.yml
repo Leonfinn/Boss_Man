@@ -204,7 +204,7 @@ jobs:
           "$RUNNER_TEMP/publish-tools/scripts/push-image.sh" docker buildx build -f "$df" "${args[@]}" \
             --label "org.opencontainers.image.source=https://github.com/$REPO" \
             --label "org.opencontainers.image.revision=$SHA" \
-            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            --label "org.opencontainers.image.licenses=LicenseRef-PolyForm-Shield-1.0.0" \
             --provenance=mode=max --sbom=true \
             --output "type=image,name=$PRIMARY/$NAME,push-by-digest=true,name-canonical=true,push=true" \
             --metadata-file meta.json .
@@ -353,3 +353,28 @@ jobs:
         env:
           DIGEST: ${{ steps.join.outputs.digest }}
         run: echo "- \`$NAME\` \`$TAG\` = \`$DIGEST\` in every registry, signed, with SBOM and provenance" >> "$GITHUB_STEP_SUMMARY"
+
+  # BOS-4154: when a job above failed, leave the failing step and its last log lines as a comment on the commit, so the
+  # cause outlives a deleted run (see release.yml, which uses the same script). Not when the Release workflow called this
+  # one (inputs.sha set): its own report-failure job reports the whole run, this one's jobs included.
+  report-failure:
+    needs: [settings, build, merge]
+    if: ${{ failure() && inputs.sha == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read # the failed jobs and their logs
+      contents: write # a comment on the commit
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci-failure-report.mjs
+          sparse-checkout-cone-mode: false # a file path, not a folder
+          persist-credentials: false
+      - name: Post the failing step and its last log lines on the commit (secrets redacted; BOS-4154)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # A run started by CI's workflow_run has GITHUB_SHA = main's tip, not the commit whose build failed.
+          REPORT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: node scripts/ci-failure-report.mjs

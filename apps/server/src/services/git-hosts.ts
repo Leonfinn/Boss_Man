@@ -164,13 +164,19 @@ export function stepSeconds(start: unknown, end: unknown): number | null {
 /** One GitHub Actions run on a branch (BOS-1072): enough to name the run and tell whether it failed. */
 export type WorkflowRun = {
   id: number;
+  /** GitHub Actions run number (#5, #12, …), when returned by the API (BOS-4159). */
+  runNumber?: number;
   attempt: number;
   name: string;
+  /** GitHub Actions display_title, when returned by the API (may carry a version on manual Release runs). */
+  displayTitle?: string;
   event: string;
   status: string;
   conclusion: string | null;
   headSha: string;
   headMessage: string;
+  /** The head commit's ISO timestamp, when GitHub includes it (BOS-4342). */
+  headTimestamp?: string;
   /** The workflow's file, e.g. .github/workflows/ci.yml (BOS-1688: a commit that changed it is a suspect). */
   path?: string;
   url: string;
@@ -178,7 +184,7 @@ export type WorkflowRun = {
   updatedAt: string;
 };
 /** `seconds` (BOS-2082): how long the step ran, from GitHub's started_at and completed_at; null while unknown. */
-export type WorkflowStep = { number: number; name: string; status: string; conclusion: string | null; seconds?: number | null };
+export type WorkflowStep = { number: number; name: string; status: string; conclusion: string | null; seconds?: number | null; startedAt?: string | null; completedAt?: string | null };
 /** `runner`: the runner that took the job, null while none has (BOS-1630). */
 export type WorkflowJob = { id: number; name: string; status: string; conclusion: string | null; url: string; runner?: string | null; steps: WorkflowStep[] };
 /** The error annotations a failed check run published, grouped under the check's (the job's) name. */
@@ -187,7 +193,12 @@ export type MergeAttempt = { merged: true; commit: string | null } | { merged: f
 /** A pull request and the commits that made it: the host lists them in order, oldest first. */
 export type PullRequestCommits = { pull: PullRequest; commits: string[] };
 /** A compare between two commits (BOS-1688): its commits, oldest first, and every file the range changed (old names of renames too). */
-export type CompareDetail = { commits: Array<{ sha: string; message: string; parents: string[] }>; files: string[] };
+export type CompareDetail = {
+  commits: Array<{ sha: string; message: string; parents: string[] }>;
+  files: string[];
+  /** GitHub's compare relation ("ahead" | "behind" | "identical" | "diverged"), when returned (BOS-4342). */
+  status?: string;
+};
 
 /** BOS-1749: every branch the merge gate pushes for CI starts with this (protocol.ts ciBranchFor); the only branches ever deleted. */
 export const CI_BRANCH_PREFIX = "bossman-ci/";
@@ -231,16 +242,137 @@ export function logExcerpt(log: string): { errors: string[]; tail: string[] } {
   return { errors, tail };
 }
 
+const ISO_LINE_RE = /^(\d{4}-\d\d-\d\dT[\d:.]+Z)\s?(.*)$/;
+const POST_JOB_RE = /^(?:Post job cleanup\.|Cleaning up orphan processes|##\[group\]Post\b)/i;
+const EXIT_CODE_RE = /^##\[error\]Process completed with exit code\b/i;
+
+/** Strip a leading echoed-script `##[group]Run ... ##[endgroup]` block when runtime output follows it (BOS-4159). */
+function stripEchoedScript(lines: string[]): string[] {
+  const firstNonEmpty = lines.findIndex((l) => l.trim().length > 0);
+  if (firstNonEmpty < 0) return lines;
+  const head = lines[firstNonEmpty]!.replace(ISO_LINE_RE, "$2").trim();
+  if (!/^##\[group\]Run\b/.test(head)) return lines;
+  const endIdx = lines.findIndex((l, i) => i > firstNonEmpty && l.replace(ISO_LINE_RE, "$2").trim() === "##[endgroup]");
+  if (endIdx < 0) return lines;
+  const after = lines.slice(endIdx + 1);
+  return after.some((l) => l.replace(ISO_LINE_RE, "$2").trim().length > 0) ? after : lines;
+}
+
+/**
+ * Isolate the failing step's own lines from a GitHub Actions job log (BOS-4159) so earlier passing steps' echoed
+ * scripts and post-job cleanup lines (`Post Checkout`, `Cleaning up orphan processes`) are never quoted as the error.
+ * Uses the step's `startedAt`..`completedAt` window when timestamps exist, else `##[group]` / exit-code boundaries.
+ */
+export function stepLogSlice(
+  log: string,
+  step?: { name?: string; startedAt?: string | null; completedAt?: string | null },
+): { text: string; isolated: boolean } {
+  const raw = log.split(/\r?\n/);
+  const bodyOf = (l: string) => l.replace(ISO_LINE_RE, "$2").trim();
+
+  // 1. Timestamp window from the step's started_at / completed_at (GitHub step timestamps are whole seconds, while
+  //    log lines have sub-second precision, so completedAt + 999ms covers the final second).
+  if (step?.startedAt) {
+    const startMs = Date.parse(step.startedAt);
+    const endMs = step.completedAt ? Date.parse(step.completedAt) + 999 : Infinity;
+    if (Number.isFinite(startMs)) {
+      const picked: string[] = [];
+      let inWindow = false;
+      for (const line of raw) {
+        const m = ISO_LINE_RE.exec(line);
+        if (m) {
+          const ts = Date.parse(m[1]!);
+          inWindow = Number.isFinite(ts) && ts >= startMs && ts <= endMs;
+        }
+        if (inWindow) {
+          if (picked.length && POST_JOB_RE.test(bodyOf(line))) break;
+          picked.push(line);
+        }
+      }
+      if (picked.some((l) => bodyOf(l).length > 0)) {
+        return { text: stripEchoedScript(picked).join("\n"), isolated: true };
+      }
+    }
+  }
+
+  // 2. Boundary fallback: locate the failing step by its `##[error]Process completed with exit code` line (walking
+  //    back to the step's `##[group]` header) or by a `##[group]` matching the step's name.
+  let exitIdx = -1;
+  for (let i = raw.length - 1; i >= 0; i--) {
+    if (EXIT_CODE_RE.test(bodyOf(raw[i]!))) {
+      exitIdx = i;
+      break;
+    }
+  }
+  if (exitIdx >= 0) {
+    let startIdx = 0;
+    for (let i = exitIdx - 1; i >= 0; i--) {
+      const b = bodyOf(raw[i]!);
+      if (/^##\[group\]/.test(b)) {
+        startIdx = i;
+        break;
+      }
+    }
+    const picked = raw.slice(startIdx, exitIdx + 1);
+    return { text: stripEchoedScript(picked).join("\n"), isolated: true };
+  }
+
+  if (step?.name) {
+    const needle = step.name.trim().toLowerCase();
+    const gIdx = needle
+      ? raw.findIndex((l) => {
+          const b = bodyOf(l);
+          return b.startsWith("##[group]") && b.slice("##[group]".length).trim().toLowerCase().includes(needle);
+        })
+      : -1;
+    if (gIdx >= 0) {
+      let endIdx = raw.length;
+      let sawEndgroup = false;
+      for (let i = gIdx + 1; i < raw.length; i++) {
+        const b = bodyOf(raw[i]!);
+        if (POST_JOB_RE.test(b)) {
+          endIdx = i;
+          break;
+        }
+        if (b === "##[endgroup]") sawEndgroup = true;
+        else if (sawEndgroup && /^##\[group\]/.test(b)) {
+          endIdx = i;
+          break;
+        }
+      }
+      const picked = raw.slice(gIdx, endIdx);
+      return { text: stripEchoedScript(picked).join("\n"), isolated: true };
+    }
+  }
+
+  return { text: log, isolated: false };
+}
+
 /**
  * The one reader of a failed job's log, shared by the main-CI watcher and the merge gate's CI send-back (BOS-1667).
  * `lines` is never empty: the error lines, then the end of the log (secrets redacted), or one line saying why the
- * log can't be had. `readable` is true only when real log lines came back. `read` fetches the raw log.
+ * log can't be had. When `step` is given and the step's own lines can be isolated from the job log (BOS-4159), only
+ * that step's own error lines are returned — never the tail of the whole job log. `readable` is true only when real
+ * log lines came back. `read` fetches the raw log.
  */
-export async function readFailureLog(cfg: GitHostConfig, jobId: number, read: () => Promise<string>): Promise<{ lines: string[]; readable: boolean }> {
+export async function readFailureLog(
+  cfg: GitHostConfig,
+  jobId: number,
+  read: () => Promise<string>,
+  step?: { name?: string; startedAt?: string | null; completedAt?: string | null },
+): Promise<{ lines: string[]; readable: boolean }> {
   if (cfg.kind !== "github") return { lines: ["(The job log isn't available from this git host; Boss Man can only read job logs on GitHub.)"], readable: false };
   if (!jobId) return { lines: ["(No job ran, so there is no job log.)"], readable: false };
   try {
-    const { errors, tail } = logExcerpt(await read());
+    const raw = await read();
+    if (step) {
+      const sliced = stepLogSlice(raw, step);
+      if (sliced.isolated) {
+        const lines = errorLines(sliced.text);
+        if (lines.length) return { lines, readable: true };
+      }
+    }
+    const { errors, tail } = logExcerpt(raw);
     if (!errors.length && !tail.length) return { lines: ["(The job log was empty.)"], readable: false };
     return { lines: [...errors, ...(tail.length ? ["… end of the log:", ...tail] : [])], readable: true };
   } catch (e) {
@@ -265,21 +397,36 @@ const MAX_WORKFLOWS = 30;
 
 const toWorkflowRun = (r: Record<string, unknown>): WorkflowRun => {
   const head = (r.head_commit ?? {}) as Record<string, unknown>;
+  const runNumber = Number(r.run_number ?? 0);
   return {
     id: Number(r.id),
+    ...(runNumber > 0 ? { runNumber } : {}),
     attempt: Number(r.run_attempt ?? 1),
     name: String(r.name ?? r.workflow_name ?? "CI"),
+    ...(typeof r.display_title === "string" && r.display_title ? { displayTitle: r.display_title } : {}),
     event: String(r.event ?? ""),
     status: String(r.status ?? ""),
     conclusion: typeof r.conclusion === "string" ? r.conclusion : null,
     headSha: String(r.head_sha ?? ""),
     headMessage: typeof head.message === "string" ? head.message : "",
+    ...(typeof head.timestamp === "string" && head.timestamp ? { headTimestamp: head.timestamp } : {}),
     ...(typeof r.path === "string" && r.path ? { path: r.path.split("@")[0]! } : {}),
     url: String(r.html_url ?? ""),
     createdAt: String(r.created_at ?? ""),
     updatedAt: String(r.updated_at ?? r.created_at ?? ""),
   };
 };
+
+/** BOS-4154: one commit comment, as the failure reports are read. `author` is the login that wrote it. */
+export type CommitComment = { id: number; sha: string; author: string; body: string; url: string; createdAt: string };
+const toCommitComment = (r: Record<string, unknown>): CommitComment => ({
+  id: Number(r.id),
+  sha: String(r.commit_id ?? ""),
+  author: String((r.user as Record<string, unknown> | null)?.login ?? ""),
+  body: typeof r.body === "string" ? r.body : "",
+  url: String(r.html_url ?? ""),
+  createdAt: String(r.created_at ?? ""),
+});
 
 /** BOS-4372: how long a display poll keeps the host's "no such branch" before asking again. A merge copy (bossman-ci/) is pushed by Boss Man itself, so its answer is kept for less. */
 export const MISSING_BRANCH_MS = 30 * 60_000;
@@ -794,6 +941,42 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
     },
 
     /**
+     * BOS-4154: the commit comments of a repo with an id above `afterId`, oldest first, read from the newest end (GitHub lists
+     * them oldest first, so the last page is found from the Link header; at most `maxPages` pages of 100 are read back). The
+     * release and publish workflows leave their failure report as a comment (scripts/ci-failure-report.mjs), which outlives
+     * a deleted run. GitHub only: [] elsewhere.
+     */
+    async recentCommitComments(cfg: GitHostConfig, token: string, afterId: number, maxPages = 3): Promise<CommitComment[]> {
+      if (cfg.kind !== "github") return [];
+      const base = `${cfg.apiBase}/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/comments?per_page=100`;
+      const get = async (page: number) => {
+        await waitRateLimit(cfg);
+        const res = await http(`${base}&page=${page}`, { headers: authHeaders(cfg, token), signal: AbortSignal.timeout(TIMEOUT_MS) });
+        const text = await res.text();
+        let json: unknown = null;
+        try {
+          json = text ? JSON.parse(text) : null;
+        } catch {
+          json = null;
+        }
+        // optionalProbe: a token without "Contents: Read-only" is refused here every poll; that is not a refused-read alert (BOS-4372).
+        const rl = await recordCall(cfg, token, "read", res, { message: messageOf(json, res.status), optionalProbe: true });
+        if (!res.ok || !Array.isArray(json)) throw new GitHostError(res.status, `Couldn't read the commit comments: ${messageOf(json, res.status)}`, rlErr(rl));
+        const last = /<[^>]*[?&]page=(\d+)[^>]*>;\s*rel="last"/.exec(res.headers.get("link") ?? "");
+        return { rows: json as Array<Record<string, unknown>>, last: last ? Number(last[1]) : 1 };
+      };
+      const first = await get(1);
+      // not state: locals of one call.
+      let out: CommitComment[] = [];
+      for (let page = first.last, n = 0; page >= 1 && n < maxPages; page--, n++) {
+        const { rows } = page === 1 ? first : await get(page);
+        out = [...rows.map(toCommitComment), ...out];
+        if (rows.length && Number(rows[0]!.id) <= afterId) break;
+      }
+      return out.filter((c) => c.id > afterId);
+    },
+
+    /**
      * BOS-3211: the newest runs of one workflow, named by its file (e.g. release.yml, which GitHub accepts in place of the
      * workflow's id), on a branch, newest first. GitHub only: [] elsewhere.
      */
@@ -825,6 +1008,8 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
           status: String(s.status ?? ""),
           conclusion: typeof s.conclusion === "string" ? s.conclusion : null,
           seconds: stepSeconds(s.started_at, s.completed_at),
+          startedAt: typeof s.started_at === "string" ? s.started_at : null,
+          completedAt: typeof s.completed_at === "string" ? s.completed_at : null,
         })),
       }));
     },
@@ -990,6 +1175,7 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
       if (!res.ok || !res.json || Array.isArray(res.json)) throw new GitHostError(res.status, `Couldn't compare ${from.slice(0, 8)} with ${to.slice(0, 8)}: ${messageOf(res.json, res.status)}`, rlErr(res));
       const rows = Array.isArray(res.json.commits) ? (res.json.commits as Array<Record<string, unknown>>) : [];
       const files = Array.isArray(res.json.files) ? (res.json.files as Array<Record<string, unknown>>) : [];
+      const status = typeof res.json.status === "string" && res.json.status ? res.json.status : undefined;
       return {
         commits: rows
           .filter((c) => typeof c.sha === "string" && c.sha)
@@ -1003,6 +1189,7 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
             };
           }),
         files: files.flatMap((f) => [f.filename, f.previous_filename]).filter((n): n is string => typeof n === "string" && !!n),
+        ...(status ? { status } : {}),
       };
     },
 

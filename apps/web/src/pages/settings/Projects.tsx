@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { api, usd, type Agent, type Company, type PricedCoverage, type Project } from "../../api";
 import { moneyText } from "../../components/MoneyFigure";
 import { hashQuery, usePoll } from "../../hooks";
@@ -447,7 +447,9 @@ type CostMonth = { month: string; recordedMicros: number; correctedMicros: numbe
 type CostRepairReadout = {
   // Both are optional: a server answer without them (an older database still doing its one dry run) must still render.
   report?: { dryRun: boolean; months: CostMonth[]; runsChanged: number; rowsChanged: number };
-  audit?: { duplicateRowCount: number; orphanRowCount: number; mismatchedRowCount: number };
+  // BOS-4268: audit is null when the old cost-row checks have not been computed yet (they run at server start, off the
+  // request); the panel says so rather than scanning inside the request and timing out.
+  audit?: { duplicateRowCount: number; orphanRowCount: number; mismatchedRowCount: number } | null;
   figuresAt: string | null;
   held: { at: string | null; novMicros: number | null } | null;
 };
@@ -462,24 +464,48 @@ export function CostRepairReadout({ p }: { p: Project }) {
   // there is nothing to poll for, and a poll here would keep the minutes-long first read going (BOS-3415).
   const [r, setR] = useState<CostRepairReadout | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const load = useCallback(() => {
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshNote, setRefreshNote] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const latest = useRef<CostRepairReadout | null>(null);
+  const load = useCallback((mode: "initial" | "refresh" = "initial") => {
+    if (mode === "refresh") {
+      setRefreshing(true);
+      setRefreshNote(null);
+      setRefreshError(null);
+    }
     setError(null);
     api<CostRepairReadout>(`/api/projects/${p.id}/cost-repair`)
       .then((got) => {
         // An answer with neither report nor audit is not the readout (a quiet server's empty reply): retry, never render it.
         if (!got.report && !got.audit) throw new Error("The server did not return the correction's figures. Try again.");
+        // BOS-4489: a Refresh that returns the same figures gave the owner nothing to see, so say plainly it checked and
+        // nothing changed (or that the figures were updated if they did change).
+        if (mode === "refresh") {
+          const unchanged = latest.current != null && JSON.stringify(latest.current) === JSON.stringify(got);
+          setRefreshNote(unchanged ? `Figures unchanged — checked ${new Date().toLocaleTimeString()}.` : "Figures updated.");
+        }
+        latest.current = got;
         setR(got);
       })
-      .catch((e: Error) => setError(e.message));
+      .catch((e: Error) => {
+        // BOS-4489: a failed Refresh must say so visibly in the panel; the initial load's error is shown by LoadError.
+        if (mode === "refresh" && latest.current != null) setRefreshError(`Could not refresh: ${e.message}`);
+        else setError(e.message);
+      })
+      .finally(() => {
+        if (mode === "refresh") setRefreshing(false);
+      });
   }, [p.id]);
-  useEffect(load, [load]);
+  const refresh = useCallback(() => load("refresh"), [load]);
+  useEffect(() => load("initial"), [load]);
   return (
     <section aria-labelledby={`cost-repair-${p.id}`} style={{ display: "grid", gap: 8, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
       <h3 id={`cost-repair-${p.id}`}>Cost correction</h3>
       {r ? (
-        <CostRepairPanel r={r} onRefresh={load} />
+        <CostRepairPanel r={r} onRefresh={refresh} refreshing={refreshing} refreshNote={refreshNote} refreshError={refreshError} />
       ) : error ? (
-        <LoadError what="the cost correction's figures" message={error} onRetry={load} />
+        <LoadError what="the cost correction's figures" message={error} onRetry={() => load("initial")} />
       ) : (
         <Loader label="Loading the cost correction's figures" />
       )}
@@ -492,15 +518,25 @@ export function CostRepairReadout({ p }: { p: Project }) {
  * stylesheet and measure it (BOS-3719). A reply with no report yet (an older database still doing its one dry run, or
  * none) shows the note and the audit only, never a crash on a missing table.
  */
-export function CostRepairPanel({ r, onRefresh }: { r: CostRepairReadout; onRefresh?: () => void }) {
+export function CostRepairPanel({ r, onRefresh, refreshing, refreshNote, refreshError }: { r: CostRepairReadout; onRefresh?: () => void; refreshing?: boolean; refreshNote?: string | null; refreshError?: string | null }) {
   return (
     <>
       <p className="muted" style={{ fontSize: 13, margin: 0 }}>
         The one-time correction of past cost rows. Figures are what the correction saw and did{r.figuresAt ? `, saved ${new Date(r.figuresAt).toLocaleString()}` : ""}. Read-only.{" "}
         {onRefresh && (
-          <button type="button" className="linkish" onClick={onRefresh}>
-            Refresh
+          <button type="button" className="linkish" onClick={onRefresh} disabled={refreshing} aria-busy={refreshing || undefined}>
+            {refreshing ? "Refreshing…" : "Refresh"}
           </button>
+        )}
+        {refreshNote && (
+          <span role="status" style={{ marginLeft: 6 }}>
+            {refreshNote}
+          </span>
+        )}
+        {refreshError && (
+          <span role="alert" style={{ marginLeft: 6 }}>
+            {refreshError}
+          </span>
         )}
       </p>
       {r.report?.months && (
@@ -539,9 +575,13 @@ export function CostRepairPanel({ r, onRefresh }: { r: CostRepairReadout; onRefr
           Held back: November's token-priced total was {r.held.novMicros != null ? usd(r.held.novMicros) : "outside the expected range"}, so nothing was changed until it is settled.
         </p>
       )}
-      {r.audit && (
+      {r.audit ? (
         <p className="muted" style={{ fontSize: 13, margin: 0 }}>
           Old cost-row check: {r.audit.duplicateRowCount} run{r.audit.duplicateRowCount === 1 ? "" : "s"} with more than one cost row, {r.audit.orphanRowCount} cost row{r.audit.orphanRowCount === 1 ? "" : "s"} with no run, {r.audit.mismatchedRowCount} row{r.audit.mismatchedRowCount === 1 ? "" : "s"} whose company or funding source differs from its run's.
+        </p>
+      ) : (
+        <p className="muted" style={{ fontSize: 13, margin: 0 }}>
+          Old cost-row check: not ready yet. The server works it out shortly after it starts; it will show here then.
         </p>
       )}
     </>
@@ -572,6 +612,9 @@ function ProjectCard({ p, go, agents, onStar, starBusy, onChanged, stats }: { p:
             project. It used to draw on the first active project card only (BOS-3719), which hid it on the card the owner
             was actually looking at. */}
         {open && <CostRepairReadout p={p} />}
+        {/* BOS-4302: archiving used to be findable only at the bottom of the board's Config tab; the same section is
+            here, where the owner looks. The server still refuses while the project has open tasks, inline. */}
+        {open && <ArchiveProject p={p} onChanged={onChanged} />}
         <GithubWatch projectId={p.id} />
       </div>
     </div>
