@@ -5,10 +5,26 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { activity, companies, tickets } from "../db/schema.js";
+import { activity, companies, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { blockedHolds, openBlockers } from "./ticket-links.js";
 import { systemMoveTicket } from "./ticket-transition.js";
+
+export const PARK_WAITERS_DONE = "park_waiting_tickets:bos-3890";
+
+/** The one-time start-up pass, guarded by a setting so it runs once; a failure leaves the guard unset for the next start. */
+export async function parkNeverStartedWaitersOnce(db: Db, log: (message: string) => void = (m) => console.warn(m)): Promise<string[]> {
+  try {
+    const [done] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, PARK_WAITERS_DONE));
+    if (done) return [];
+    const moved = await parkNeverStartedWaiters(db, { log });
+    await db.insert(settings).values({ key: PARK_WAITERS_DONE, value: { at: new Date().toISOString(), moved: moved.length } }).onConflictDoNothing();
+    return moved;
+  } catch (err) {
+    log(`moving waiting tickets to backlog (BOS-3890) failed, will try again on the next start: ${err instanceof Error ? err.message : String(err)}`);
+    return [];
+  }
+}
 
 /**
  * Tickets in Blocked that were never started and only wait on another ticket's link go to Backlog; the link is kept and

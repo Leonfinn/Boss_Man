@@ -2,12 +2,13 @@
 // Seeded the way the live board has them: an assigned ticket in Blocked with a "waits on" row and no run, branch or history
 // of work. The cases that must stay in Blocked (started, dated, on an owner's card, a parent waiting on its sub-task) sit beside it.
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, ticketDependencies, tickets } from "../src/db/schema.js";
-import { parkNeverStartedWaiters } from "../src/services/park-waiting-tickets.js";
+import { parkNeverStartedWaiters, parkNeverStartedWaitersOnce } from "../src/services/park-waiting-tickets.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -84,6 +85,20 @@ describe("the one-time pass for waiting tickets nobody started (BOS-3890)", () =
     await c.decisions.raise({ companyId: c.company.id, agentId: c.ceo.id, question: "Ship it?", options: ["Yes", "No"], recommended: "Yes", blocksTicketId: cardOnly.id, triedFirst: "Read it" });
     expect(await parkNeverStartedWaiters(c.db)).toEqual([]);
     for (const t of [dated, onCard, parent, cardOnly]) expect((await c.row(t.id)).systemState).toBe("blocked");
+  });
+
+  it("runs once at start-up: a second start moves nothing, and the minute sweep never does it", async () => {
+    const c = (ctx = await setup());
+    const blocker = await c.ticket("in_progress");
+    const first = await c.waiter(blocker);
+    await c.sweeps.run();
+    expect((await c.row(first.id)).systemState).toBe("blocked");
+    expect(await parkNeverStartedWaitersOnce(c.db, () => {})).toEqual([first.id]);
+    const later = await c.waiter(blocker);
+    expect(await parkNeverStartedWaitersOnce(c.db, () => {})).toEqual([]);
+    expect((await c.row(later.id)).systemState).toBe("blocked");
+    const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+    expect(main).toMatch(/onPromote\([\s\S]*void parkNeverStartedWaitersOnce\(db,[\s\S]*leader\.onDemote/);
   });
 
   it("leaves a check ticket to its own pass (BOS-3886)", async () => {

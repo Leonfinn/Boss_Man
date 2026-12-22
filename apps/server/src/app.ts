@@ -135,7 +135,6 @@ import { watchEndSweeps } from "./services/event-check-end.js";
 import { ownerMoveRefusal, watchingSweep } from "./services/watching-state.js";
 import { parkWaitingChecks, splitStuckWatches } from "./services/after-merge-check-tickets.js";
 import { openBlockers } from "./services/ticket-links.js";
-import { parkNeverStartedWaiters } from "./services/park-waiting-tickets.js";
 import { landingTurnAlertSweep, usualCiWait, usualMergeCheck } from "./services/landing-turn-eta.js";
 import { softHold } from "./services/deploy-wait-hold.js";
 import { checkGate } from "./services/check-gate.js";
@@ -1137,7 +1136,6 @@ export async function buildApp(opts: AppOptions) {
     eventChecks: async () => {
       await splitStuckWatches(db, work, { log: (line) => app.log.info(line) });
       await parkWaitingChecks(db, { log: (line) => app.log.info(line) }); // BOS-3886
-      await parkNeverStartedWaiters(db, { log: (line) => app.log.info(line) }); // BOS-3890
       await watchingSweep(db, { now: opts.now, log: (line) => app.log.info(line) });
       return watchEndSweeps(db, { now: opts.now, notify: (agentId, input) => scheduler.notify(agentId, input), close: (ticketId) => work.updateTicket(ticketId, { state: "done", outcome: "completed", overLimit: true }) });
     },
