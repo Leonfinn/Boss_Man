@@ -207,7 +207,13 @@ describe("check workers: scheduling (BOS-1435)", () => {
       await s.db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
       await s.d.pump();
       expect((await s.job(a.id)).runnerId).toBe(s.co.runnerId);
-      expect((await s.job(b.id)).workerId).toBe(w.id);
+      // BOS-4581: with two slots, the second non-fixesMain merge waits and the last quick-capable slot stays open, so a
+      // quick check takes the worker's slot instead.
+      expect((await s.job(b.id)).state).toBe("queued");
+      const c = await s.req(s.co, { kind: "pre_review", scope: "quick" });
+      await s.d.pump();
+      expect((await s.job(c.id)).workerId).toBe(w.id);
+      expect(await s.job(b.id)).toMatchObject({ state: "queued" });
       expect((await s.q.status(s.co.id)).running).toHaveLength(2);
       expect(s.d.idleSlots(s.co.id)).toEqual([]);
     });

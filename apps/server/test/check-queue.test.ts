@@ -134,14 +134,14 @@ describe("check queue", () => {
   it("slots is a setting", async () => {
     const s = await setup();
     await s.db.insert(settings).values({ key: CHECK_SLOTS_KEY, value: 2 });
-    await s.req({ tree: "a" });
-    await s.req({ tree: "b" });
-    await s.req({ tree: "c" });
+    await s.req({ tree: "a", kind: "pre_review", scope: "quick" });
+    await s.req({ tree: "b", kind: "pre_review", scope: "quick" });
+    await s.req({ tree: "c", kind: "pre_review", scope: "quick" });
     expect(await s.q.claimNext(null)).toHaveLength(2);
     await s.close();
   });
 
-  it("with 3 slots, merge checks leave the last slot to a waiting quick check (BOS-1264), and use it when none waits", async () => {
+  it("with 3 slots, merge checks leave the last slot to a waiting quick check (BOS-1264), and keep it open when none waits (BOS-4581)", async () => {
     const s = await setup();
     await s.db.insert(settings).values({ key: CHECK_SLOTS_KEY, value: 3 });
     const merges = [await s.req({ tree: "m1" }), await s.req({ tree: "m2" }), await s.req({ tree: "m3" })].map((r) => r.job);
@@ -149,8 +149,52 @@ describe("check queue", () => {
     // Two merges start, then the quick check takes the third slot ahead of the third merge.
     expect((await s.q.claimNext(null)).map((j) => j.id)).toEqual([merges[0]!.id, merges[1]!.id, quick.id]);
     await s.q.complete(quick.id, { commit: quick.commit, exitCode: 0, logTail: "", runnerId: null });
-    // No quick check waits any more, so the last merge may use the free slot.
-    expect((await s.q.claimNext(null)).map((j) => j.id)).toEqual([merges[2]!.id]);
+    // No quick check waits any more: the last slot stays open for an incoming quick check, so the third merge cannot take it.
+    expect(await s.q.claimNext(null)).toEqual([]);
+    const q2 = (await s.req({ tree: "q2", kind: "pre_review", scope: "quick" })).job;
+    expect((await s.q.claimNext(null)).map((j) => j.id)).toEqual([q2.id]);
+    await s.close();
+  });
+
+  it("BOS-4581: with 2 or more slots, stacked full merge checks leave one slot open with no quick check waiting, even right after a post-deploy hold lifts", async () => {
+    const s = await setup();
+    await s.db.insert(settings).values({ key: CHECK_SLOTS_KEY, value: 5 });
+    // During a deploy/update hold idle slots are not spare capacity for the merge train.
+    await s.db.insert(settings).values({ key: DEPLOY_WAIT_KEY, value: { phase: "waiting", approvedAt: T(0).toISOString() } });
+    expect(await s.q.spareSlots(s.companyId, 5, T(1))).toBe(0);
+    expect(await s.q.claimNext(null, T(1))).toEqual([]);
+    await s.db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
+    expect(await s.q.spareSlots(s.companyId, 5, T(1))).toBe(5);
+    const merges = [] as string[];
+    for (let i = 0; i < 5; i++) merges.push((await s.req({ tree: `m${i}` })).job.id);
+    // Right after the hold lifts and with no quick check waiting, four full merge checks start and the fifth waits:
+    // one slot is left free for an incoming quick check.
+    expect((await s.q.claimNext(null, T(2))).map((j) => j.id)).toEqual(merges.slice(0, 4));
+    const [left] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, merges[4]!));
+    expect(left!.state).toBe("queued");
+    const quick = (await s.req({ tree: "q1", kind: "pre_review", scope: "quick" })).job;
+    expect((await s.q.claimNext(null, T(3))).map((j) => j.id)).toEqual([quick.id]);
+    await s.close();
+  });
+
+  it("BOS-4581: a fixesMain merge may still take the last slot with no quick check waiting", async () => {
+    const s = await setup();
+    await s.db.insert(settings).values({ key: CHECK_SLOTS_KEY, value: 2 });
+    const fix1 = (await s.req({ tree: "f1", fixesMain: true })).job;
+    const fix2 = (await s.req({ tree: "f2", fixesMain: true })).job;
+    expect((await s.q.claimNext(null)).map((j) => j.id)).toEqual([fix1.id, fix2.id]);
+    await s.close();
+  });
+
+  it("BOS-4581: a single-slot setup still admits and runs merge checks without deadlocking", async () => {
+    const s = await setup();
+    const m1 = (await s.req({ tree: "m1" })).job;
+    const m2 = (await s.req({ tree: "m2" })).job;
+    expect((await s.q.claimNext(null)).map((j) => j.id)).toEqual([m1.id]);
+    await s.q.complete(m1.id, { commit: m1.commit, exitCode: 0, logTail: "", runnerId: null });
+    expect((await s.q.claimNext(null)).map((j) => j.id)).toEqual([m2.id]);
+    await s.q.complete(m2.id, { commit: m2.commit, exitCode: 0, logTail: "", runnerId: null });
+    expect(await s.q.claimNext(null)).toEqual([]);
     await s.close();
   });
 

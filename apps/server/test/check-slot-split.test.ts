@@ -164,6 +164,17 @@ describe("dispatch with the owner's split (BOS-1602)", () => {
     expect(s.toRunner).toEqual([m[0], m[1], q1]);
   });
 
+  it("BOS-4581: the kept quick slot respects a merge-only machine, so a merge check can always run somewhere", async () => {
+    const s = await setup({ runnerSlots: 1 });
+    await s.worker(1, { takes: "merge", mergeKept: 0 });
+    const m = await s.req("merge");
+    const q = await s.req("pre_review");
+    await s.pump();
+    // The runner's only slot takes the quick check it may need, and the merge-only worker takes the merge.
+    expect(s.toRunner).toEqual([q]);
+    expect(s.toWorker).toEqual([m]);
+  });
+
   it("merge train seats count only slots that can run merges; a quick-checks-only worker adds none", async () => {
     const s = await setup({ runnerSlots: 3, runnerPolicy: kept(2) });
     expect(await s.d.mergeCapacity(s.co.id)).toBe(3);
