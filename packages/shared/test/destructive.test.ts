@@ -1864,6 +1864,8 @@ describe("inline computed names, Python vars()/__dict__ and non-literal write ta
     `python3 -c 'import os; os.__dict__["sys" "tem"]("id")'`,
     `python3 -c 'import os as o; d = vars(o); d["system"]("id")'`,
     `python3 -c 'import os as o; d = o.__dict__; d["system"]("id")'`,
+    `python3 -c 'import os; print(vars((os)))'`,
+    `python3 -c 'import os; print((os).__dict__)'`,
     `python3 -c 'vars(obj)[name]("id")'`,
     `python3 -c 'obj.__dict__.get(name)("id")'`,
     // Kind E: write target that is not one plain literal, or is a literal outside checkout/scratch//tmp.
@@ -1916,10 +1918,35 @@ describe("inline computed names, Python vars()/__dict__ and non-literal write ta
     `python3 -c 'print(open(p, mode="r").read())'`,
     `python3 -c 'import os; print(open(os.path.join(d, f), encoding="utf-8").read())'`,
     `python3 -c 'print(vars(args))'`,
+    `python3 -c 'print(vars(vars(args)))'`,
     `python3 -c 'import json; print(json.dumps(obj.__dict__))'`,
+    `python3 -c 'print(a.__dict__.__dict__)'`,
+    `python3 -c 'print((a.__dict__).__dict__)'`,
     `python3 -c 'class A: pass\nprint(A().__dict__)'`,
   ])("still allows existing probes and safe literal writes: %j", (c) => {
     expect(commandRisks(c), c).toEqual([]);
     expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  it("keeps BOS-4525 inline scanners linear on 100,000-character inputs", () => {
+    const cases: Array<[string, string, "allow" | "owner"]> = [
+      ["open( x20k", `python3 -c '${"open(".repeat(20_000)}'`, "owner"],
+      ["open(Path( x10k", `python3 -c '${"open(Path(".repeat(10_000)}'`, "owner"],
+      ["writeFileSync( x7.1k", `node -e '${"writeFileSync(".repeat(7_143)}'`, "owner"],
+      [".__dict__ chain 100k", `python3 -c 'a${".__dict__".repeat(11_111)}'`, "allow"],
+      ["escaped quote 100k", `python3 -c '"${'\\"'.repeat(50_000)}'`, "allow"],
+    ];
+    for (const [label, cmd, expected] of cases) {
+      const start = process.cpuUsage();
+      const res = evaluatePermission(exec(cmd), []);
+      const cpuMs = (process.cpuUsage(start).user + process.cpuUsage(start).system) / 1000;
+      expect(res.outcome, label).toBe(expected);
+      expect(cpuMs, `${label} took ${cpuMs.toFixed(1)} ms CPU`).toBeLessThan(1000);
+    }
+    const nestedVars = `python3 -c '${"vars(".repeat(10_000)}${")".repeat(10_000)}'`;
+    const start = process.cpuUsage();
+    expect(commandRisks(nestedVars)).toEqual([]);
+    const cpuMs = (process.cpuUsage(start).user + process.cpuUsage(start).system) / 1000;
+    expect(cpuMs, `nested vars( took ${cpuMs.toFixed(1)} ms CPU`).toBeLessThan(1000);
   });
 });

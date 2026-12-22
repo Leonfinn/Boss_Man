@@ -939,6 +939,19 @@ function inlineLiteralEnd(s: string, at: number): number {
   return -1;
 }
 
+function inlineLiteralUnclosedStop(s: string, at: number, q: string): number {
+  for (let i = at; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if (c === "\n" || c === "\r") return i;
+    if (q === "`" && c === "$" && s[i + 1] === "{") return i;
+  }
+  return s.length;
+}
+
 function inlineSpace(s: string, at: number): number {
   while (at < s.length && /\s/.test(s[at]!)) at++;
   return at;
@@ -976,6 +989,8 @@ function inlineCallParenPairs(code: string, isPy: boolean): Map<number, number> 
   const stack: number[] = [];
   const tplBraces: number[] = [];
   let inTemplate = false;
+  let noSingleUntil = -1;
+  let noDoubleUntil = -1;
   for (let i = 0; i < code.length; i++) {
     const ch = code[i]!;
     if (inTemplate) {
@@ -1014,12 +1029,15 @@ function inlineCallParenPairs(code: string, isPy: boolean): Map<number, number> 
       i += 2;
       continue;
     }
-    if (ch === "'" || ch === '"') {
+    if ((ch === "'" && i >= noSingleUntil) || (ch === '"' && i >= noDoubleUntil)) {
       const end = inlineLiteralEnd(code, i);
       if (end > 0) {
         i = end - 1;
         continue;
       }
+      const stop = inlineLiteralUnclosedStop(code, i + 1, ch);
+      if (ch === "'") noSingleUntil = stop;
+      else noDoubleUntil = stop;
     }
     if (!isPy && ch === "`") {
       inTemplate = true;
@@ -1086,18 +1104,23 @@ function inlineFollowedByMemberAccess(code: string, at: number): boolean {
   return false;
 }
 
-/** Dotted identifier immediately before code[at] (ignoring whitespace and grouping parens), or "" if another expression precedes it. */
-function inlineDottedTargetBefore(code: string, at: number): string {
+/** Dotted identifier immediately before code[at] (ignoring whitespace and grouping parens), or "" if another expression or an already-checked non-module `.__dict__` precedes it. */
+function inlineDottedTargetBefore(code: string, at: number, checkedEnds: Set<number>): string {
   let end = at;
   while (end > 0 && /\s/.test(code[end - 1]!)) end--;
+  if (checkedEnds.has(end)) return "";
   let parens = 0;
   while (end > 0 && code[end - 1] === ")") {
     parens++;
     end--;
     while (end > 0 && /\s/.test(code[end - 1]!)) end--;
+    if (checkedEnds.has(end)) return "";
   }
   let start = end;
-  while (start > 0 && /[\w.]/.test(code[start - 1]!)) start--;
+  while (start > 0 && /[\w.]/.test(code[start - 1]!)) {
+    if (checkedEnds.has(start)) return "";
+    start--;
+  }
   const name = code.slice(start, end);
   if (!name) return "";
   let before = start;
@@ -1117,6 +1140,10 @@ function hasHiddenComputedInlineName(prog: string, code: string): boolean {
   if (!isPy && !isJs) return false;
   let pyModules: Set<string> | undefined;
   let pyParens: Map<number, number> | undefined;
+  const checkedDictEnds = new Set<number>();
+  let noSingleUntil = -1;
+  let noDoubleUntil = -1;
+  let noBacktickUntil = -1;
   const isPyModule = (name: string): boolean => {
     if (!name) return false;
     pyModules ??= pythonModuleNames(code);
@@ -1124,12 +1151,20 @@ function hasHiddenComputedInlineName(prog: string, code: string): boolean {
   };
   for (let i = 0; i < code.length; i++) {
     const c = code[i]!;
-    if (c === "'" || c === '"' || c === "`") {
+    if (
+      (c === "'" && i >= noSingleUntil) ||
+      (c === '"' && i >= noDoubleUntil) ||
+      (c === "`" && i >= noBacktickUntil)
+    ) {
       const end = inlineLiteralEnd(code, i);
       if (end > 0) {
         i = end - 1;
         continue;
       }
+      const stop = inlineLiteralUnclosedStop(code, i + 1, c);
+      if (c === "'") noSingleUntil = stop;
+      else if (c === '"') noDoubleUntil = stop;
+      else noBacktickUntil = stop;
     }
     if (c === "[") {
       if (inlineLiteralConcatAt(code, i + 1)) return true;
@@ -1142,7 +1177,8 @@ function hasHiddenComputedInlineName(prog: string, code: string): boolean {
     }
     if (!isPy) continue;
     if (c === "." && code.startsWith(".__dict__", i) && !/[\w$]/.test(code[i + 9] ?? "")) {
-      if (inlineFollowedByMemberAccess(code, i + 9) || isPyModule(inlineDottedTargetBefore(code, i))) return true;
+      if (inlineFollowedByMemberAccess(code, i + 9) || isPyModule(inlineDottedTargetBefore(code, i, checkedDictEnds))) return true;
+      checkedDictEnds.add(i + 9);
       continue;
     }
     if (c === "v" && code.startsWith("vars", i) && !/[\w$]/.test(code[i - 1] ?? "") && !/[\w$]/.test(code[i + 4] ?? "")) {
@@ -1153,9 +1189,21 @@ function hasHiddenComputedInlineName(prog: string, code: string): boolean {
       if (close === undefined) continue;
       if (close < 0) return true;
       if (inlineFollowedByMemberAccess(code, close + 1)) return true;
-      let arg = code.slice(open + 1, close).trim();
-      while (arg.startsWith("(") && arg.endsWith(")")) arg = arg.slice(1, -1).trim();
-      if (isPyModule(arg)) return true;
+      let s = open + 1;
+      let e = close;
+      while (s < e && /\s/.test(code[s]!)) s++;
+      while (e > s && /\s/.test(code[e - 1]!)) e--;
+      while (s < e && code[s] === "(" && pyParens.get(s) === e - 1) {
+        s++;
+        e--;
+        while (s < e && /\s/.test(code[s]!)) s++;
+        while (e > s && /\s/.test(code[e - 1]!)) e--;
+      }
+      if (s < e) {
+        let k = s;
+        while (k < e && /[\w.]/.test(code[k]!)) k++;
+        if (k === e && isPyModule(code.slice(s, e))) return true;
+      }
     }
   }
   return false;
@@ -1224,14 +1272,25 @@ function splitInlineCallArgs(code: string, start: number, end: number, pairs: Ma
   const out: string[] = [];
   let argStart = start;
   let depth = 0;
+  let noSingleUntil = -1;
+  let noDoubleUntil = -1;
+  let noBacktickUntil = -1;
   for (let i = start; i < end; i++) {
     const ch = code[i]!;
-    if (ch === "'" || ch === '"' || ch === "`") {
+    if (
+      (ch === "'" && i >= noSingleUntil) ||
+      (ch === '"' && i >= noDoubleUntil) ||
+      (ch === "`" && i >= noBacktickUntil)
+    ) {
       const litEnd = inlineLiteralEnd(code, i);
       if (litEnd > 0 && litEnd <= end) {
         i = litEnd - 1;
         continue;
       }
+      const stop = inlineLiteralUnclosedStop(code, i + 1, ch);
+      if (ch === "'") noSingleUntil = stop;
+      else if (ch === '"') noDoubleUntil = stop;
+      else noBacktickUntil = stop;
     }
     if (ch === "(") {
       const close = pairs.get(i);
@@ -1338,11 +1397,13 @@ function writesOutsideInline(prog: string, code: string): boolean {
     const { writes, pathArg } = parsePythonOpenCall(splitInlineCallArgs(code, openIdx + 1, closeIdx, parenPairs()));
     if (writes && isUnsafeInlineWritePath(pathArg)) return true;
   }
+  const pathWriteSuffix = /\s*\.\s*(?:write_text|write_bytes|touch|mkdir|unlink|rmdir)\s*\(/y;
   for (const m of code.matchAll(/\bPath\s*\(/g)) {
     const openIdx = m.index! + m[0].length - 1;
     const closeIdx = parenPairs().get(openIdx);
     if (closeIdx === undefined || closeIdx < 0) continue;
-    if (!/^\s*\.\s*(?:write_text|write_bytes|touch|mkdir|unlink|rmdir)\s*\(/.test(code.slice(closeIdx + 1))) continue;
+    pathWriteSuffix.lastIndex = closeIdx + 1;
+    if (!pathWriteSuffix.test(code)) continue;
     const args = splitInlineCallArgs(code, openIdx + 1, closeIdx, parenPairs());
     if (args.length !== 1 || isUnsafeInlineWritePath(args[0])) return true;
   }
