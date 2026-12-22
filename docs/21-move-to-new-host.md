@@ -255,13 +255,13 @@ docker compose kill -s SIGUSR2 server-green
 
 Then start the proxy and the other services except Tailscale (name them: for example `docker compose up -d --no-deps proxy launcher`; the service names are in your compose files). **Do not start Tailscale yet**: it starts in stage 5, after these checks.
 
-The app answers on the port `BOSSMAN_HOST_PORT` sets in the new host's `.env` (3100 unless you changed it; the feedback portal uses `BOSSMAN_PORTAL_HOST_PORT`, 3101 by default, and has no `/api/ready`). Run this in the folder you run compose from. It reads the port from `.env` and falls back to 3100:
+The app answers on the port `BOSSMAN_HOST_PORT` sets in the new host's `.env` (3100 unless you changed it; the feedback portal uses `BOSSMAN_PORTAL_HOST_PORT`, 3101 by default, and has no `/api/ready`). Run this in the folder you run compose from. It reads the address and port from `.env` and falls back to `127.0.0.1` and 3100, the compose file's defaults:
 
 ```sh
-PORT=$(grep -s '^BOSSMAN_HOST_PORT=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); curl -sS "http://<host-ip>:${PORT:-3100}/api/ready"
+BIND=$(grep -s '^BOSSMAN_BIND=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); PORT=$(grep -s '^BOSSMAN_HOST_PORT=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); curl -sS "http://${BIND:-127.0.0.1}:${PORT:-3100}/api/ready"
 ```
 
-For example, with the default port: `curl -sS http://192.168.1.50:3100/api/ready`. If you see `Connection refused`, the server has not started yet or the port is wrong: wait a minute, then check the port matches `BOSSMAN_HOST_PORT` in `.env`.
+With the defaults, that is `curl -sS http://127.0.0.1:3100/api/ready`. If you see `Connection refused`, the server has not started yet or the port is wrong: wait a minute, then check the port matches `BOSSMAN_HOST_PORT` in `.env`.
 
 It must show `"role":"leader"` and `"standbyReason":null`. Ticket and migration counts must equal the numbers you wrote down in stage 3. (A `standbyReason` that says "moved away" means this database holds a mark made in this same database: only the old host's database should. Do not carry on; ask the CEO.)
 
