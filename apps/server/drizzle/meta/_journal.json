@@ -1636,8 +1636,15 @@
     {
       "idx": 252,
       "version": "7",
-      "when": 1797700884262,
-      "tag": "0252_run_fence_report",
+      "when": 1797802903463,
+      "tag": "0252_company_default_used_up",
+      "breakpoints": true
+    },
+    {
+      "idx": 253,
+      "version": "7",
+      "when": 1797898944362,
+      "tag": "0253_run_fence_report",
       "breakpoints": true
     }
   ]

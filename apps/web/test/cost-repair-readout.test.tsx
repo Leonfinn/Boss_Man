@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CostRepairReadout } from "../src/pages/settings/Projects";
 
@@ -62,7 +62,7 @@ describe("Settings → Projects → Cost correction (BOS-3415)", () => {
 
   it("does not render an empty table for an answer with neither report nor audit, and retries", async () => {
     let empty = true;
-    vi.stubGlobal("fetch", vi.fn(async () => (empty ? json({ figuresAt: null, held: null }) : json(readout))));
+    vi.stubGlobal("fetch", vi.fn(async () => (empty ? json({ report: undefined, audit: null, figuresAt: null, held: null }) : json(readout))));
     render(<CostRepairReadout p={project} />);
     // The quiet server's reply has neither report nor audit: that is not the readout, so show the error with Retry.
     await screen.findByText(/Couldn't load the cost correction's figures/);
@@ -71,6 +71,110 @@ describe("Settings → Projects → Cost correction (BOS-3415)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await screen.findByText("2026-11");
     expect(screen.getByRole("table")).toBeTruthy();
+  });
+
+  // BOS-4268: the old cost-row checks are computed at server start, so an early open answers with audit null. The panel says
+  // the check is not ready yet (rather than scanning and timing out), and still shows the per-month figures it does have.
+  it("says the old cost-row check is not ready yet when audit is null, and still shows the monthly figures", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json({ ...readout, audit: null })));
+    render(<CostRepairReadout p={project} />);
+    await screen.findByText("2026-11");
+    expect(screen.getByText(/Old cost-row check: not ready yet\./)).toBeTruthy();
+    expect(screen.queryByText(/with more than one cost row/)).toBeNull();
+  });
+
+  // BOS-4489: the Refresh link looked dead because it refetched the same read-only figures with no feedback. While it
+  // runs it says "Refreshing…" and is disabled, then it says whether the figures changed.
+  it("gives visible feedback while refreshing and says when the figures are unchanged", async () => {
+    let release: (res: Response) => void = () => {};
+    let calls = 0;
+    const fetch = vi.fn(async () => {
+      calls++;
+      if (calls === 1) return json(readout);
+      return new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+    });
+    vi.stubGlobal("fetch", fetch);
+    render(<CostRepairReadout p={project} />);
+    await screen.findByText("2026-11");
+    const button = screen.getByRole("button", { name: "Refresh" }) as HTMLButtonElement;
+    fireEvent.click(button);
+    // Immediately busy: the link reads "Refreshing…", is disabled, and the fetch is in flight.
+    const busy = screen.getByRole("button", { name: "Refreshing…" }) as HTMLButtonElement;
+    expect(busy.disabled).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("status")).toBeNull();
+    await act(async () => {
+      release(json(readout));
+    });
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toMatch(/^Figures unchanged — checked /);
+    // The readout is still there, read-only, and the button is back to its normal state.
+    expect(screen.getByText("2026-11")).toBeTruthy();
+    const again = screen.getByRole("button", { name: "Refresh" }) as HTMLButtonElement;
+    expect(again.disabled).toBe(false);
+  });
+
+  it("says the figures were updated when the refreshed readout differs", async () => {
+    let calls = 0;
+    const fetch = vi.fn(async () => {
+      calls++;
+      return json(calls === 1 ? readout : { ...readout, audit: { duplicateRowCount: 0, orphanRowCount: 0, mismatchedRowCount: 0 } });
+    });
+    vi.stubGlobal("fetch", fetch);
+    render(<CostRepairReadout p={project} />);
+    await screen.findByText("2026-11");
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect((await screen.findByRole("status")).textContent).toBe("Figures updated.");
+    expect(screen.getByText(/Old cost-row check: 0 runs with more than one cost row/)).toBeTruthy();
+  });
+
+  // BOS-4489 review: a failed Refresh must give a visible response in the panel too, and the next click clears it.
+  it("shows a failed refresh in the panel and clears the note on the next click", async () => {
+    let calls = 0;
+    let releaseThird: (res: Response) => void = () => {};
+    const fetch = vi.fn(async () => {
+      calls++;
+      if (calls === 1) return json(readout);
+      if (calls === 2) return json({ error: "boom" }, 500);
+      return new Promise<Response>((resolve) => {
+        releaseThird = resolve;
+      });
+    });
+    vi.stubGlobal("fetch", fetch);
+    render(<CostRepairReadout p={project} />);
+    await screen.findByText("2026-11");
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/^Could not refresh: .*boom/);
+    // Figures stay on screen, read-only, and the control returns to normal.
+    expect(screen.getByText("2026-11")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Refresh" }) as HTMLButtonElement).disabled).toBe(false);
+    // The next click clears the failure note while the new request runs, then shows the outcome note.
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+    expect(screen.getByRole("button", { name: "Refreshing…" })).toBeTruthy();
+    await act(async () => {
+      releaseThird(json(readout));
+    });
+    expect((await screen.findByRole("status")).textContent).toMatch(/^Figures unchanged — checked /);
+  });
+
+  it("shows a failed refresh when the reply has neither report nor audit", async () => {
+    let calls = 0;
+    const fetch = vi.fn(async () => {
+      calls++;
+      return calls === 1 ? json(readout) : json({ report: undefined, audit: null, figuresAt: null, held: null });
+    });
+    vi.stubGlobal("fetch", fetch);
+    render(<CostRepairReadout p={project} />);
+    await screen.findByText("2026-11");
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("Could not refresh: The server did not return the correction's figures. Try again.");
+    expect(screen.getByText("2026-11")).toBeTruthy();
   });
 
   it("loads once, not on a timer", async () => {
