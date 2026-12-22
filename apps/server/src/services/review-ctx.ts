@@ -419,9 +419,10 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     if (commit) await recordTicketMerge(db, { companyId: t.companyId, ticketId: t.id, commit, at: mergedAt, files });
     await announceMerged(t.id);
     if (carry) t = { ...t, acceptanceCriteria: carry.criteria, stateNote: carry.note };
-    // BOS-3016: a criterion carried over as after merge that names a watch gets its own check ticket, as at create_ticket.
-    // The merge has landed, so a failure here must not undo it: the criterion then stays on the ticket as before.
-    if (carry) await openLongWatchChecks(db, deps.work, t.id, { byAgentId: null }).catch(() => undefined);
+    // BOS-4460: open long-watch and event-watch check tickets when the build merges, not at creation (BOS-3016:
+    // also covers criteria carried over as after merge on this merge). The merge has landed, so a failure here
+    // must not undo it: the criterion then stays on the ticket as before.
+    if (commit) await openLongWatchChecks(db, deps.work, t.id, { byAgentId: null, onMerge: true }).catch(() => undefined);
     await lineEvent(db, t, { event: "merged", commit });
     if (commit) await tellCeoLiveFix(t, commit).catch(() => undefined);
     if (commit) await pagePriorityMerge(t).catch(() => undefined);

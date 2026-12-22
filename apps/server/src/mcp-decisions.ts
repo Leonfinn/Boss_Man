@@ -14,6 +14,7 @@ import { type CardLint, lintLines } from "./services/steps.js";
 import { cardIdInput, resolveCardId, resolveReplacedBy } from "./services/card-id.js";
 import { ReviewError, type HoldInput } from "./services/review.js";
 import { checkQueue } from "./services/check-queue.js";
+import { bookCeoCheckWatch, setLiveFixTrusted } from "./services/ceo-check-watch.js";
 import { otherMergeControls } from "./services/merge-control-log.js";
 import { diffFilesHeading, pageDiff, staleBaseWarning } from "./services/review-diff-page.js";
 import { producedBlock, ticketHasRepo } from "./services/no-repo-wording.js";
@@ -25,6 +26,7 @@ import { RetroError } from "./services/retro.js";
 import { ADDONS } from "./services/addons.js";
 import { seenImageDates } from "./services/ticket-images.js";
 import { screenMismatchSites } from "./services/outside-site-mismatch.js";
+import { openWorkflowReds } from "./services/ci-red-cards.js";
 import { criterionLines, fail, FIXES_LIVE_HELP, REF, text, type Scope } from "./mcp-common.js";
 import type { Services } from "./mcp.js";
 
@@ -290,7 +292,7 @@ export function registerDecisionTools(
           let r;
           if (input.outcome === "reissue") {
             if (!input.question || !input.options || !input.recommended) return fail("A reissue needs question, options and recommended.");
-            const ask = checkAsk({ triedFirst: input.triedFirst ?? "", question: input.question, why: input.openingWhy, minutes: input.minutes, ownerMustDo: input.ownerMustDo, steps: input.steps, options: input.options, lintOverride: input.lintOverride, byCeo: true, hosts: await hostFacts.hosts(), serverHost: await hostFacts.serverHost(), ...(input.newHost ? { newHost: input.newHost } : {}), hostValues: await hostFacts.valuesFor(input.steps, input.question, input.options, input.triedFirst), addons: input.steps?.length ? await addons?.() : undefined, setsUp: input.setsUp, proof: input.proof, ...(input.steps?.length && selfDeployCards ? { selfDeploy: await selfDeployCards() } : {}), ...(await seenImageDates(db, scope.companyId, input.steps).then((images) => (images ? { images } : {}))), ...(await screenMismatchSites(db, scope.companyId, input.steps, await hostFacts.serverHost()).then((mismatchedSites) => (mismatchedSites ? { mismatchedSites } : {}))) });
+            const ask = checkAsk({ triedFirst: input.triedFirst ?? "", question: input.question, why: input.openingWhy, minutes: input.minutes, ownerMustDo: input.ownerMustDo, steps: input.steps, options: input.options, lintOverride: input.lintOverride, byCeo: true, hosts: await hostFacts.hosts(), serverHost: await hostFacts.serverHost(), ...(input.newHost ? { newHost: input.newHost } : {}), hostValues: await hostFacts.valuesFor(input.steps, input.question, input.options, input.triedFirst), addons: input.steps?.length ? await addons?.() : undefined, setsUp: input.setsUp, proof: input.proof, ...(input.steps?.length && selfDeployCards ? { selfDeploy: await selfDeployCards() } : {}), ...(await seenImageDates(db, scope.companyId, input.steps).then((images) => (images ? { images } : {}))), ...(await screenMismatchSites(db, scope.companyId, input.steps, await hostFacts.serverHost()).then((mismatchedSites) => (mismatchedSites ? { mismatchedSites } : {}))), ...(await openWorkflowReds(db, scope.companyId, input.steps).then((workflowReds) => (workflowReds ? { workflowReds } : {}))) });
             if (ask.error) return fail(ask.error);
             if (input.urgent && (input.urgentWhy?.trim().length ?? 0) < 10) return fail("An urgent reissue needs urgentWhy: one short sentence (10 to 200 characters) on what the owner must act on now (it is shown on their phone list).");
             const reissueSteps = ask.steps ?? input.steps;
@@ -408,8 +410,10 @@ export function registerDecisionTools(
           // also moves an urgent ticket (already tier 0), which the old tier-only raise left where it was.
           const seat = await checkQueue(db).moveSeatWaiter(scope.companyId, input.ticketId, me.name, input.reason.trim());
           if (!job && !seat) return fail("That ticket has no merge or quick check waiting for a check slot, and isn't waiting for a place in a full merge line (it may be running, held, already first, or not queued yet), so there is nothing to move.");
+          // BOS-4234: wake the CEO when this ticket's next check ends, pass or fail.
+          await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: input.ticketId, trigger: "prioritise_merge" });
           const what = job ? (job.kind === "merge" ? "merge" : "quick check") : "merge (it was waiting for a place in the merge line)";
-          return text(`This ${what} is next in line, below a fix for a broken main. It still runs its whole check; nothing was skipped, and a check already running is not stopped.`);
+          return text(`This ${what} is next in line, below a fix for a broken main. It still runs its whole check; nothing was skipped, and a check already running is not stopped. You will be woken when its next check ends, pass or fail.`);
         }
         if (input.action === "release_hold" || input.action === "cancel_hold") {
           const by = { name: me.name, agentId: scope.agentId, isCeo: me.role === "ceo" };
@@ -491,6 +495,10 @@ export function registerDecisionTools(
           const bad = fixesLiveProblem(input.fixesLive);
           if (bad) return fail(bad);
           await db.update(tickets).set({ fixesLive: input.fixesLive.trim() }).where(eq(tickets.id, rt.id));
+          if (!rt.mergeCommit && rt.systemState !== "done") {
+            await setLiveFixTrusted(db, rt.id, "reviewer");
+            if (!rt.noCode) await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: rt.id, trigger: "fixesLive" });
+          }
           await record(db, { companyId: scope.companyId, agentId: scope.agentId, ticketId: rt.id, kind: "reorganised", summary: `${me.name} marked it as fixing a live problem: ${input.fixesLive.trim()}` });
         }
         // "Passed, hold merge" (BOS-808): the pass stands and the merge waits for the tickets, decisions or date named.

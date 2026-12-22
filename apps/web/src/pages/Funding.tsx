@@ -7,14 +7,28 @@ import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
 import { LoadError } from "../components/LoadError";
+import { Fold, fundingFoldKey } from "../components/Fold";
 import { NumberField, NumberFieldProblem, readNumber } from "../components/NumberField";
 
 const pct = (f: number) => `${Math.round(f * 100)}%`;
+/** "1st", "2nd", "3rd": a place in the Claude account switch order (design BOS-4131 4.2). */
+const ordinal = (n: number) => {
+  const tens = n % 100;
+  const suffix = tens >= 11 && tens <= 13 ? "th" : (["th", "st", "nd", "rd"][n % 10] ?? "th");
+  return `${n}${suffix}`;
+};
 /** "Thu 29 Oct at 14:04": day, date and time in the same style as the reset line. */
 const dayAndTime = (iso: string) => {
   const d = new Date(iso);
   const day = d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
   return `${day} at ${d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}`;
+};
+
+/** "Fable can use up to 50% of your weekly limit." becomes "Up to 50% of the weekly limit" for the joined reset line (BOS-4131 4.2). */
+const shortLimitNote = (note: string) => {
+  const m = /use up to (.+)\.?$/.exec(note);
+  if (!m) return note;
+  return `Up to ${m[1]!.replace(/\byour\b/, "the").replace(/\.$/, "")}`;
 };
 
 /**
@@ -61,8 +75,23 @@ const rateText = (perHour: number) => {
   return `about ${p >= 10 ? Math.round(p) : Number(p.toFixed(1))}% an hour`;
 };
 
+/**
+ * Whether a limit's forecast is the calm one, so its words can join the reset line (BOS-4144, design BOS-4131 4.2):
+ * "Resets Thu 11 Dec, 13:00 · won't run out before then". An amber forecast (running out, held, used up, the week first)
+ * keeps its own line, so this is false for it.
+ */
+function isCalmForecast(f: FundingStatus["forecasts"][string] | undefined, held: boolean, now = new Date()): boolean {
+  if (!f) return false;
+  if (f.usedUpUntil && new Date(f.usedUpUntil).getTime() > now.getTime()) return false;
+  if (f.weekRunsOutAt && new Date(f.weekRunsOutAt).getTime() > now.getTime()) return false;
+  if (f.perHour === null) return false;
+  if (f.perHour > 0 && f.runsOutAt && new Date(f.runsOutAt).getTime() <= now.getTime()) return false;
+  if (f.runsOutAt && f.perHour > 0 && f.beforeReset) return false;
+  return true;
+}
+
 /** The limit estimate under a quota bar (R78): how fast it's going, and whether it lasts until the reset. */
-function Forecast({ f, held, observedAt, window }: { f: FundingStatus["forecasts"][string] | undefined; held?: boolean; observedAt?: string; window?: string }) {
+function Forecast({ f, held, observedAt, window, calm }: { f: FundingStatus["forecasts"][string] | undefined; held?: boolean; observedAt?: string; window?: string; calm?: boolean }) {
   // The account's weekly limit is used up (BOS-3633): no limit of it can run on, so none gets a run-out time. The weekly
   // limit says so itself; the others say the account is held until it resets. Ignored once that reset time has passed.
   if (f?.usedUpUntil && new Date(f.usedUpUntil).getTime() > Date.now()) {
@@ -83,6 +112,8 @@ function Forecast({ f, held, observedAt, window }: { f: FundingStatus["forecasts
   }
   // The rate the date was worked out from, so the two always agree (BOS-1012).
   const rate = `at ${rateText(f.runsOutPerHour ?? f.perHour)}`;
+  // BOS-4144: the calm forecast is joined to the reset line as just "won't run out before then" (design BOS-4131 4.2).
+  if (calm) return <span style={{ fontSize: 12 }}>{f.perHour <= 0 || !f.runsOutAt ? "not rising at the moment" : "won't run out before then"}</span>;
   const [warn, text] = f.perHour <= 0 || !f.runsOutAt ? [false, "Not rising at the moment"] : f.beforeReset ? [true, `Runs out about ${dayAndTime(f.runsOutAt)} ${rate}, if the week so far keeps on as it has`] : [false, `Won't run out before it resets ${rate}, at the week's pace so far`];
   return (
     <span className={warn ? undefined : "muted"} style={{ fontSize: 12, color: warn ? "var(--amber-ink)" : undefined }}>
@@ -110,13 +141,17 @@ function UnpricedRuns({ s }: { s: FundingStatus }) {
   );
 }
 
-/** Use per day over the last week (R78): tokens on a subscription, money otherwise. */
+/**
+ * Use per day over the last week (R78): tokens on a subscription, money otherwise. BOS-4144: the 7 short bars stay in
+ * view (the at-a-glance picture); the per-day list and its note fold under "Tokens per day" (design BOS-4131 4.2).
+ */
 function Daily({ s }: { s: FundingStatus }) {
   const sub = s.source.kind === "subscription";
   // "Not recorded" is said once, at the top of the card (CardTokens), so it is not repeated here.
   if (!s.daily.some((d) => d.runs > 0 || d.costMicros > 0)) return null;
   const value = (d: FundingStatus["daily"][number]) => (sub ? d.tokens.total : d.costMicros);
   const top = Math.max(1, ...s.daily.map(value));
+  const dayRows = s.daily.filter((d) => d.tokens.total > 0);
   return (
     <figure style={{ margin: 0, display: "flex", flexDirection: "column", gap: 6 }}>
       <figcaption className="muted" style={{ fontSize: 12 }}>
@@ -138,21 +173,21 @@ function Daily({ s }: { s: FundingStatus }) {
           );
         })}
       </ul>
-      {s.daily.some((d) => d.tokens.total > 0) && (
-        <ul className="day-split muted" aria-label="Tokens per day, split by kind">
-          {s.daily
-            .filter((d) => d.tokens.total > 0)
-            .map((d) => (
+      {dayRows.length > 0 && (
+        <Fold stateKey={fundingFoldKey(s.source.id, "tokens-per-day")} label="Tokens per day" meta="by kind, 7 days">
+          <ul className="day-split muted" aria-label="Tokens per day, split by kind">
+            {dayRows.map((d) => (
               <li key={d.day}>
                 <strong>{new Date(`${d.day}T12:00:00Z`).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })}</strong>: {shortTokens(d.tokens.total)} tokens, {d.runs} run{d.runs === 1 ? "" : "s"}
                 <span className="tk-split">{tokenBreakdown(d.tokens)}</span>
               </li>
             ))}
-        </ul>
+          </ul>
+          <span className="muted" style={{ fontSize: 12 }}>
+            Counts the runs this account served, cache reads and writes included. Days follow the server's time zone{s.timeZone ? ` (${s.timeZone})` : ""}.
+          </span>
+        </Fold>
       )}
-      <span className="muted" style={{ fontSize: 12 }}>
-        Counts the runs this account served, cache reads and writes included. Days follow the server's time zone{s.timeZone ? ` (${s.timeZone})` : ""}.
-      </span>
       {s.notRecorded && s.notRecorded.runs > 0 && <NotRecorded lost={s.notRecorded} sub={sub} />}
     </figure>
   );
@@ -198,8 +233,7 @@ function Weeks({ s }: { s: FundingStatus }) {
   const day = (iso: string) => new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short" });
   const hasData = weeks.some((w) => w.plans.length || w.spendMicros > 0 || w.holds.length);
   return (
-    <details className="weeks">
-      <summary>Last 8 weeks</summary>
+    <Fold stateKey={fundingFoldKey(s.source.id, "last-8-weeks")} label="Last 8 weeks">
       {!hasData ? (
         <p className="muted" style={{ fontSize: 13 }}>Nothing recorded yet. Each reset, week of spend and hold shows here as it happens.</p>
       ) : (
@@ -231,7 +265,7 @@ function Weeks({ s }: { s: FundingStatus }) {
           Download CSV
         </button>
       )}
-    </details>
+    </Fold>
   );
 }
 
@@ -246,9 +280,8 @@ function ByCompany({ s }: { s: FundingStatus }) {
   const b = byCompanyBreakdown(rows, sub, s.whoUsedIt);
   const boss = b.parts.find((p) => p.key === "bossCalls");
   return (
-    <div className="by-company">
-      <span className="muted">Last 7 days, by company</span>
-      <ul>
+    <Fold stateKey={fundingFoldKey(s.source.id, "by-company")} label="By company" meta={`${rows.length} ${rows.length === 1 ? "company" : "companies"}`}>
+      <ul className="by-company">
         {rows.map((r) => (
           <li key={r.companyId}>
             <span>{r.name}</span>
@@ -266,7 +299,7 @@ function ByCompany({ s }: { s: FundingStatus }) {
         )}
         <LeftoverLine id="funding-by-company" breakdown={b} format={sub ? (n) => `${shortTokens(n)} tokens` : usd} as="li" />
       </ul>
-    </div>
+    </Fold>
   );
 }
 
@@ -296,7 +329,7 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
   const list = (title: string, by: "agents" | "projects", rows: Row[], others: { tokens: Tokens; costMicros: number; share: number; count: number } | null | undefined) => (
     <div>
       <span className="muted">{title}</span>
-      <ul>
+      <ul className="who-rows">
         {rows.map((r, i) => line(r, `${i}`))}
         {others && line({ name: `Everyone else (${others.count})`, ...others }, "others")}
         <LeftoverLine id={`who-used-${by}`} breakdown={whoUsedItBreakdown(w, by)} format={basis} plainFormat={plain} as="li" />
@@ -307,8 +340,7 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
   // split, so it must not read as "Not used" while the chart above shows runs (BOS-3377): say the cost was not counted.
   const runsThisWeek = s.daily.reduce((n, d) => n + d.runs, 0);
   return (
-    <details className="weeks">
-      <summary>Who used it, last 7 days</summary>
+    <Fold stateKey={fundingFoldKey(s.source.id, "who-used-it")} label="Who used it" meta="last 7 days">
       {w.totalTokens.total <= 0 && w.totalMicros <= 0 ? (
         runsThisWeek > 0 ? (
           <span className="muted">
@@ -326,7 +358,7 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
               <span className="muted" style={{ display: "block", fontSize: 12 }}>
                 {ownerTerm("boss-man-itself")?.meaning}
               </span>
-              <ul>
+              <ul className="who-rows">
                 {w.bossCalls!.map((r) => (
                   <li key={r.caller}>
                     <span>{r.label}</span>
@@ -343,7 +375,7 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
           {list("By project", "projects", w.projects, w.projectsOthers)}
         </>
       )}
-    </details>
+    </Fold>
   );
 }
 
@@ -398,6 +430,8 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
   const tokens = usePoll((signal) => (claude ? api<Array<{ id: string; name: string; kind: string }>>("/api/secrets", { signal }) : Promise.resolve([])), 60_000, "secrets-for-funding");
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The values as last saved (BOS-4144): anything different keeps the Hold settings fold open.
+  const [savedValue, setSavedValue] = useState(() => JSON.stringify([String(Math.round((s.source.quotaHoldAt ?? 0.95) * 100)), s.source.quotaOverage ?? "pause", s.source.quotaDisabledWindows ?? [], s.source.fallbackRank ? String(s.source.fallbackRank) : "", s.source.secretId ?? ""]));
   const windows = s.windowsSeen ?? s.quota.map((q) => q.window);
   const save = async () => {
     setError(null);
@@ -405,14 +439,20 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
     try {
       await api(`/api/funding-sources/${s.source.id}`, { method: "PATCH", body: { quotaHoldAt: holdAt / 100, quotaOverage: overage, quotaDisabledWindows: off, ...(claude ? { fallbackRank: rank.trim() === "" ? null : Math.round(rankNum as number), secretId: secretId || undefined } : {}) } });
       setSaved(true);
+      setSavedValue(JSON.stringify([holdAtText, overage, off, rank, secretId]));
       setTimeout(() => setSaved(false), 2000);
     } catch (err) {
       setError((err as Error).message);
     }
   };
   const toggle = (w: string, on: boolean) => setOff((cur) => (on ? cur.filter((x) => x !== w) : [...cur, w]));
+  // The form's own unsaved state, kept only so the fold stays open while it holds a change or a problem (BOS-4144,
+  // design BOS-4131 section 5): a keystroke on any control changes what a Save would write.
+  const dirty = !holdAtOk || !rankOk || JSON.stringify([holdAtText, overage, off, rank, secretId]) !== savedValue;
+  const holdAtShown = holdAtOk ? holdAt : Math.round((s.source.quotaHoldAt ?? 0.95) * 100);
+  const rankShown = rankOk ? (rank.trim() === "" ? null : Math.round(rankNum as number)) : (s.source.fallbackRank ?? null);
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 8, borderTop: "1px solid var(--line)", paddingTop: 10 }}>
+    <Fold stateKey={fundingFoldKey(s.source.id, "hold-settings")} label="Hold settings" meta={holdSummary(s, overage, claude, google, holdAtShown, off, rankShown)} forceOpen={dirty || !!error}>
       <span style={{ fontWeight: 600, fontSize: 13 }}>When the subscription is nearly used up</span>
       {/* Each label sits above its control: side by side they crush the label and push the select out of the card. */}
       <label className="field-stack">
@@ -466,7 +506,7 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
               <label key={w} className="window-hold">
                 <input type="checkbox" checked={!off.includes(w)} onChange={(e) => toggle(w, e.target.checked)} />
                 <span>
-                  Can trigger the hold: {windowLabel(w).name} <span className="mono">({w})</span>
+                  {windowLabel(w).name} <span className="mono">({w})</span>
                 </span>
                 {latest && <span className="mono muted pct">{pct(windowHasReset(latest.resetsAt ? new Date(latest.resetsAt) : null, new Date()) ? 0 : latest.utilization)}</span>}
               </label>
@@ -498,9 +538,11 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
               ))}
             </select>
           </label>
-          <span className="muted" style={{ fontSize: 12 }}>
-            When an account in the list reaches its hold level, new runs go to the next one with room, and back again once the first resets. Runs already going finish where they started. Add each plan's token first under Settings, Secrets (Add secret, kind Claude setup-token), then create a Claude subscription source here for it.
-          </span>
+          <Fold stateKey={fundingFoldKey(s.source.id, "switching")} label="How switching works">
+            <span className="muted" style={{ fontSize: 12 }}>
+              When an account in the list reaches its hold level, new runs go to the next one with room, and back again once the first resets. Runs already going finish where they started. Add each plan's token first under Settings, Secrets (Add secret, kind Claude setup-token), then create a Claude subscription source here for it.
+            </span>
+          </Fold>
         </div>
       )}
       <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
@@ -510,14 +552,37 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
         {saved && <span className="muted" style={{ fontSize: 12 }}>Saved.</span>}
         {error && <span className="error" style={{ fontSize: 12 }}>{error}</span>}
       </div>
-    </div>
+    </Fold>
   );
+}
+
+/** Hold settings, in the words the design note sets (BOS-4131 4.2), so the closed line still says what is set. */
+function holdSummary(
+  s: FundingStatus,
+  overage: "pause" | "urgent" | "all",
+  claude: boolean,
+  google: boolean,
+  holdAtPct: number,
+  disabledWindows: string[],
+  fallbackRank: number | null,
+): string {
+  const held = `Held at ${holdAtPct}%`;
+  // A Google subscription always holds, so it has no extra-usage choice (BOS-3379).
+  if (google) return `${held} · everything held at the limit`;
+  const extra = overage === "pause" ? "everything held at the limit" : overage === "urgent" ? (s.source.provider === "synthetic" ? "urgent work keeps running on top-up credit" : "urgent work keeps running") : s.source.provider === "synthetic" ? "all work keeps running on top-up credit" : "all work keeps running";
+  const windows = s.windowsSeen ?? s.quota.map((q) => q.window);
+  const on = windows.filter((w) => !disabledWindows.includes(w)).length;
+  const limits = windows.length ? ` · ${on} of ${windows.length} limit${windows.length === 1 ? "" : "s"}` : "";
+  const order = claude ? (fallbackRank ? ` · ${ordinal(fallbackRank)} in the switch order` : " · not in the switch order") : "";
+  return `${held} · ${extra}${limits}${order}`;
 }
 
 /**
  * Synthetic's own reading; an unreadable one is unknown, never an error. The plan spends its weekly
  * credits, so that is what the bar shows when Synthetic reports them (BOS-260); the old request
  * window is shown only when there is nothing weekly, and always labelled as that, never as usage.
+ * BOS-4144 (design BOS-4131 4.3): the figure, bar, renewal and checked warning stay in view; the
+ * explanations, trend and top-up note live in the card's one bottom "How these figures are counted" fold.
  */
 function ProviderQuotaBlock({ q }: { q: NonNullable<FundingStatus["providerQuota"]> }) {
   if (q.used === null || q.limit === null)
@@ -535,31 +600,38 @@ function ProviderQuotaBlock({ q }: { q: NonNullable<FundingStatus["providerQuota
       <div className={`bar${fraction >= 0.8 ? " warn" : ""}`} aria-hidden="true">
         <span style={{ width: pct(Math.min(1, fraction)) }} />
       </div>
+      {q.renewsAt && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          Renews {when(q.renewsAt)} ({until(q.renewsAt)})
+        </span>
+      )}
+      <span className="muted" style={{ fontSize: 12 }}>
+        Checked {ago(q.ageSeconds)}{q.warned.length ? ` · you've been warned at ${q.warned.join("% and ")}%` : ""}
+      </span>
+    </div>
+  );
+}
+
+/** Synthetic's folded notes (design BOS-4131 4.3): rendered inside the card's single "How these figures are counted" fold. */
+function ProviderQuotaNotes({ q }: { q: NonNullable<FundingStatus["providerQuota"]> }) {
+  const weekly = (q.measure ?? "requests") === "weekly";
+  return (
+    <>
       {weekly ? (
         <span className="muted" style={{ fontSize: 12 }}>
           Credits come back 2% at a time. Boss Man started reading weekly credits on 31 Oct; earlier readings in this list were the old request count.
         </span>
       ) : (
-        <>
-          {q.renewsAt && (
-            <span className="muted" style={{ fontSize: 12 }}>
-              Renews {when(q.renewsAt)} ({until(q.renewsAt)})
-            </span>
-          )}
-          <span className="muted" style={{ fontSize: 12 }}>
-            This is Synthetic's request window, which the weekly plan often doesn't use. Synthetic's API doesn't report weekly credits for this account, so this isn't total usage.
-          </span>
-        </>
+        <span className="muted" style={{ fontSize: 12 }}>
+          This is Synthetic's request window, which the weekly plan often doesn't use. Synthetic's API doesn't report weekly credits for this account, so this isn't total usage.
+        </span>
       )}
       <Trend q={q} />
       {/* api.synthetic.new has no balance field or route (checked 9 Nov 2026, BOS-934), so this can only say so. */}
       <span className="muted" style={{ fontSize: 12 }}>
         Top-up credit: not shown. Synthetic's API doesn't report the balance; see it at synthetic.new. Whether work uses it is your choice under "I have top-up credit" below.
       </span>
-      <span className="muted" style={{ fontSize: 12 }}>
-        Checked {ago(q.ageSeconds)}{q.warned.length ? ` · you've been warned at ${q.warned.join("% and ")}%` : ""}
-      </span>
-    </div>
+    </>
   );
 }
 
@@ -665,27 +737,46 @@ export function GoogleAccount({ source, startLink = null }: { source: FundingSou
         </span>
       )}
       {/* Security round 1 (B2): agy must read its own sign-in, so an agent on a Gemini model can too. Scopes read from
-          agy 1.5.23's own sign-in link on 4 Dec 2026: cloud-platform and offline access, among others. */}
-      <span style={{ fontSize: 12 }}>
-        <strong>Agents on Google models can read this sign-in.</strong> Google's tool needs it on the runner, so an agent running there can read it, and could use it from elsewhere. It reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects. Sign in with a Google Account you keep only for this, with no Cloud projects or billing on it.
+          agy 1.5.23's own sign-in link on 4 Dec 2026: cloud-platform and offline access, among others. BOS-4144: the
+          warning stays one line with the "!" mark; the rest of it and Google's terms fold under "About this sign-in",
+          which opens by itself until Google is signed in (design BOS-4131 section 4.1). */}
+      <span className="card-warning">
+        <span>
+          <strong>Agents on Google models can read this sign-in.</strong> Use a Google Account you keep only for this.
+        </span>
       </span>
-      <span className="muted" style={{ fontSize: 12 }}>
-        Agents on this subscription run through Google's own Antigravity tool on your runner, as Google's terms allow; the sign-in stays there and never reaches Boss Man's server. Use a personal Google Account (not Workspace), for your own subscription only. Google uses these conversations to improve its products unless you turn that off in Antigravity's settings (where exactly: not yet confirmed). Boss Man's own model calls stay on your other funding sources.
-      </span>
+      <Fold stateKey={fundingFoldKey(source.id, "about-signin")} label="About this sign-in" meta="why, and Google's terms" forceOpen={state !== "signed_in" || !!link}>
+        <span style={{ fontSize: 12 }}>
+          Google's tool needs it on the runner, so an agent running there can read it, and could use it from elsewhere. It reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects. Sign in with a Google Account you keep only for this, with no Cloud projects or billing on it.
+        </span>
+        <span className="muted" style={{ fontSize: 12 }}>
+          Agents on this subscription run through Google's own Antigravity tool on your runner, as Google's terms allow; the sign-in stays there and never reaches Boss Man's server. Use a personal Google Account (not Workspace), for your own subscription only. Google uses these conversations to improve its products unless you turn that off in Antigravity's settings (where exactly: not yet confirmed). Boss Man's own model calls stay on your other funding sources.
+        </span>
+      </Fold>
     </div>
   );
 }
 
 /**
- * The card's token figure for the last 7 days: all four kinds added up, with the breakdown under it (BOS-3425), so it
- * can be checked against the plan's usage % and list price. Runs the account served and runs no record ties to it (said
- * apart) are added; the chart and the by-company totals show the same runs, so the figures agree.
+ * The card's last-7-day token figure and its four kinds through the card's TOTALS_CARDS builder (BOS-3472).
+ * A server total the four kinds don't cover shows as "Not itemised"; the breakdown itself folds into "How these
+ * figures are counted" (BOS-4144, design BOS-4131 4.2).
  */
-function CardTokens({ s }: { s: FundingStatus }) {
-  // BOS-3472: the day bars added up through the card's TOTALS_CARDS builder; a server total the four kinds don't cover shows as "Not itemised".
+function cardTokenFigure(s: FundingStatus) {
   const b = fundingTokensBreakdown(s.daily, s.notRecorded);
   const kind = (k: string) => b.parts.find((p) => p.key === k)?.value ?? 0;
   const total: Tokens = { total: b.total, input: kind("input"), output: kind("output"), cacheRead: kind("cacheRead"), cacheWrite: kind("cacheWrite") };
+  return { b, total };
+}
+
+/**
+ * The card's token figure for the last 7 days: all four kinds added up (BOS-3425), so it can be checked against the
+ * plan's usage % and list price. Runs the account served and runs no record ties to it (said apart) are added; the chart
+ * and the by-company totals show the same runs, so the figures agree. BOS-4144: the breakdown folds into the card's
+ * "How these figures are counted" (design BOS-4131 4.2), so only the total stays in view here.
+ */
+function CardTokens({ s }: { s: FundingStatus }) {
+  const { total } = cardTokenFigure(s);
   const lost = s.notRecorded && s.notRecorded.runs > 0 ? s.notRecorded : null;
   if (total.total <= 0 && !lost) return null;
   const runs = s.daily.reduce((n, d) => n + d.runs, 0);
@@ -695,12 +786,6 @@ function CardTokens({ s }: { s: FundingStatus }) {
         <strong>{tokensFull(total.total)}</strong> tokens in the last 7 days
         {runs > 0 ? <span className="muted"> · {runs.toLocaleString()} run{runs === 1 ? "" : "s"}</span> : null}
       </span>
-      {total.total > 0 && (
-        <span className="muted" style={{ fontSize: 12 }}>
-          {tokenBreakdown(total)}
-          <LeftoverLine id="funding-tokens" breakdown={b} format={shortTokens} /> (cache reads and writes are most of a run's tokens and most of what the plan is charged for)
-        </span>
-      )}
       {lost && <NotRecorded lost={lost} sub={s.source.kind === "subscription"} />}
     </div>
   );
@@ -723,7 +808,7 @@ function ProviderUsageLine({ s }: { s: FundingStatus }) {
   return (
     <span className="muted" style={{ fontSize: 12 }} data-testid="provider-usage-line">
       {name} says: {usd(u.usedMicros)} used ({what}
-      {u.limitMicros !== null ? `, of a ${usd(u.limitMicros)} limit on the key` : ""}; as of {ago(u.ageSeconds) || "now"}). It isn't the same period as Boss Man's figure above.
+      {u.limitMicros !== null ? `, of a ${usd(u.limitMicros)} limit on the key` : ""}; as of {ago(u.ageSeconds) || "now"}).
     </span>
   );
 }
@@ -770,6 +855,14 @@ export function SourceCard({ s }: { s: FundingStatus }) {
           // every limit reads as empty, the same rule the hold uses, so Fable and This week never show last week's figure.
           const beforeReset = windowHasReset(q.resetsAt ? new Date(q.resetsAt) : null, new Date());
           const utilization = beforeReset ? 0 : q.utilization;
+          const held = !beforeReset && utilization >= (s.source.quotaHoldAt ?? 0.95);
+          const f = s.forecasts[q.window];
+          // BOS-4144 (design BOS-4131 4.2): the limit note and a calm forecast join the reset line as one line:
+          // "Up to 50% of the weekly limit · resets Thu 11 Dec, 13:00 · won't run out before then". An amber forecast
+          // (running out, held, used up, the week first) keeps its own line below.
+          const calm = isCalmForecast(f, held);
+          const resetJoined = !beforeReset && q.resetsAt;
+          const calmJoined = calm && resetJoined;
           return (
           <div key={q.window} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
@@ -781,23 +874,23 @@ export function SourceCard({ s }: { s: FundingStatus }) {
             <div className={`bar${utilization >= 0.9 ? " warn" : ""}`} aria-hidden="true">
               <span style={{ width: pct(Math.min(1, utilization)) }} />
             </div>
-            {label.note && (
+            {q.resetsAt || label.note ? (
               <span className="muted" style={{ fontSize: 12 }}>
-                {label.note}
-              </span>
-            )}
-            {q.resetsAt && (
-              <span className="muted" style={{ fontSize: 12 }}>
-                {beforeReset ? "No reading since its reset; updates on the next run" : `Resets ${when(q.resetsAt)}`}
+                {label.note ? shortLimitNote(label.note) : null}
+                {label.note && q.resetsAt ? " · " : null}
+                {/* BOS-4144: when the limit note leads the line, "resets" is lowercase to read as one sentence (4.2). */}
+                {beforeReset ? "No reading since its reset; updates on the next run" : q.resetsAt ? `${label.note ? "resets" : "Resets"} ${when(q.resetsAt)}` : null}
                 {q.overageInUse ? " · using usage credits" : ""}
+                {calmJoined ? " · " : null}
+                {calmJoined ? <Forecast window={q.window} f={f} held={held} observedAt={q.observedAt} calm /> : null}
               </span>
-            )}
+            ) : null}
             {q.observedAt < newestReport && !isMadeUpReading(asReading(q)) && (
               <span className="muted" style={{ fontSize: 12 }}>
                 Not in the latest report; last reported by {s.source.provider === "anthropic" ? "Claude" : "the account"} {when(q.observedAt)}
               </span>
             )}
-            <Forecast window={q.window} f={s.forecasts[q.window]} held={!beforeReset && utilization >= (s.source.quotaHoldAt ?? 0.95)} observedAt={q.observedAt} />
+            {!calmJoined && <Forecast window={q.window} f={f} held={held} observedAt={q.observedAt} />}
           </div>
           );
         })
@@ -823,31 +916,54 @@ export function SourceCard({ s }: { s: FundingStatus }) {
       <ByCompany s={s} />
       <WhoUsedIt s={s} />
       <Weeks s={s} />
-      {s.coverage === "boss_man_runs_only" && s.source.kind !== "subscription" && (
-        <span className="muted" style={{ fontSize: 12 }}>
-          Counted from what Boss Man spent: its agents' runs, and its own calls for wiki and meaning search and the permission second opinion. Spend outside Boss Man isn't included: see the{" "}
-          <a href="https://console.anthropic.com/settings/cost" target="_blank" rel="noreferrer">
-            Console cost page
-          </a>
-          .
-        </span>
-      )}
-      {(s.whoUsedIt?.bossCalls?.length ?? 0) > 0 && (
-        <span className="muted" style={{ fontSize: 12 }}>
-          {ownerTerm("wiki-search-embeddings")?.meaning} {ownerTerm("permission-second-opinion")?.meaning}
-        </span>
-      )}
-      {s.source.provider === "ollama" && (
-        <span className="muted" style={{ fontSize: 12 }}>
-          Cost is the runs' tokens at Ollama Cloud's published prices ({OLLAMA_PRICE_SOURCE}), a list-price estimate, not a
-          bill. Ollama bills every token as pay-as-you-go, with cached input at its own per-model price and no separate
-          cache-write price. Spend outside Boss Man, and Ollama's off-peak rates, aren't included; see the usage page at{" "}
-          <a href="https://ollama.com/settings" target="_blank" rel="noreferrer">
-            ollama.com
-          </a>
-          .
-        </span>
-      )}
+      {/* BOS-4144 (design BOS-4131 4.2/4.4): the token breakdown, the footnotes and the API-credit same-period note all
+          fold under one "How these figures are counted", always last on the card. Only drawn when there is at least one
+          footnote or the breakdown to hold (5: an empty fold is not drawn). */}
+      {(() => {
+        const { b, total } = cardTokenFigure(s);
+        const providerQuota = s.providerQuota && s.providerQuota.used !== null && s.providerQuota.limit !== null ? s.providerQuota : null;
+        return (s.coverage === "boss_man_runs_only" && s.source.kind !== "subscription") || (s.whoUsedIt?.bossCalls?.length ?? 0) > 0 || s.source.provider === "ollama" || s.providerUsage || providerQuota || b.total > 0 ? (
+          <Fold stateKey={fundingFoldKey(s.source.id, "counted")} label="How these figures are counted">
+            {providerQuota && <ProviderQuotaNotes q={providerQuota} />}
+            {b.total > 0 && (
+              <span className="token-breakdown muted" style={{ fontSize: 12 }}>
+                {tokenBreakdown(total)}
+                <LeftoverLine id="funding-tokens" breakdown={b} format={shortTokens} /> (cache reads and writes are most of a run's tokens and most of what the plan is charged for)
+              </span>
+            )}
+            {s.coverage === "boss_man_runs_only" && s.source.kind !== "subscription" && (
+              <span className="muted" style={{ fontSize: 12 }}>
+                Counted from what Boss Man spent: its agents' runs, and its own calls for wiki and meaning search and the permission second opinion. Spend outside Boss Man isn't included: see the{" "}
+                <a href="https://console.anthropic.com/settings/cost" target="_blank" rel="noreferrer">
+                  Console cost page
+                </a>
+                .
+              </span>
+            )}
+            {s.providerUsage && (
+              <span className="muted" style={{ fontSize: 12 }}>
+                It isn't the same period as Boss Man's figure above.
+              </span>
+            )}
+            {(s.whoUsedIt?.bossCalls?.length ?? 0) > 0 && (
+              <span className="muted" style={{ fontSize: 12 }}>
+                {ownerTerm("wiki-search-embeddings")?.meaning} {ownerTerm("permission-second-opinion")?.meaning}
+              </span>
+            )}
+            {s.source.provider === "ollama" && (
+              <span className="muted" style={{ fontSize: 12 }}>
+                Cost is the runs' tokens at Ollama Cloud's published prices ({OLLAMA_PRICE_SOURCE}), a list-price estimate, not a
+                bill. Ollama bills every token as pay-as-you-go, with cached input at its own per-model price and no separate
+                cache-write price. Spend outside Boss Man, and Ollama's off-peak rates, aren't included; see the usage page at{" "}
+                <a href="https://ollama.com/settings" target="_blank" rel="noreferrer">
+                  ollama.com
+                </a>
+                .
+              </span>
+            )}
+          </Fold>
+        ) : null;
+      })()}
       {s.incompleteSince && (
         <span className="muted" style={{ fontSize: 12 }}>
           OpenCode counts only the last model call of each run, not every call in it, so this card's tokens and cost for

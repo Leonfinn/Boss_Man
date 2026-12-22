@@ -5,6 +5,7 @@
 import { UpdaterError, type Config } from "./config.js";
 import type { Docker } from "./docker.js";
 import { PACK_HASH_RE } from "./schema.js";
+import { LOG_CONFIG } from "./spec.js";
 
 export const PACK_ROOT = "/opt/bossman-claude";
 export const PACK_LABEL = "boss-man.updater-pack";
@@ -31,6 +32,7 @@ export function packInstallerSpec(cfg: Pick<Config, "installLabel" | "packVolume
       Init: true,
       Memory: 2 * 1024 ** 3,
       PidsLimit: 512,
+      LogConfig: LOG_CONFIG,
       RestartPolicy: { Name: "no" },
     },
   };

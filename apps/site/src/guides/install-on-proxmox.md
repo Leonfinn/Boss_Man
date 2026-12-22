@@ -22,13 +22,7 @@ In the Proxmox web page, make a new VM and install Ubuntu Server or Debian in it
 
 ### 2. Open a terminal in the VM
 
-Every command on this page runs in the VM, not on the Proxmox server itself. Use the VM's **Console** in the Proxmox web page, or connect from your laptop. Open Terminal (macOS) or PowerShell (Windows), and use the user name and address you gave the VM:
-
-```sh Run on your laptop
-ssh <your user name>@<host-ip>
-```
-
-For example, `ssh alex@192.168.1.20`. The first time, type `yes` to trust the VM, then type its password.
+Every command on this page runs in the VM, not on the Proxmox server itself. Use the VM's **Console** in the Proxmox web page, or connect from your laptop. Open Terminal (macOS) or PowerShell (Windows). Type `ssh`, a space, the user name you gave the VM, `@` and the VM's address, then press Enter. For example, with the user name `alex` and the address `192.168.1.20`, type `ssh alex@192.168.1.20`. The first time, type `yes` to trust the VM, then type its password.
 
 Check the VM's kernel with `uname -r`. It must print 5.19 or newer. 6.12 or newer gives the full agent fence.
 
