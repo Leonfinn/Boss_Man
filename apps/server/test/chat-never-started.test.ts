@@ -2,7 +2,7 @@
 // waited 7 hours for a reply. These tests replay that pattern on the server: a chat run the runner never starts,
 // the never-started sweep ending it, then the runner's late "cancelled" answer to the sweep's stop.
 import { randomBytes } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import WebSocket from "ws";
 import { PROTOCOL_VERSION, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
@@ -137,7 +137,9 @@ describe("a chat run that never starts (BOS-4404)", () => {
     await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "And the merges?" });
     await onAppClock("And the merges?");
     await c.emit({ type: "run.update", runId: first.runId, update: { kind: "agent_message", text: "All fine." } });
-    await onAppClock("All fine.");
+    c.advance(MIN);
+    // The reply is saved after the event returns.
+    await vi.waitFor(async () => expect(await c.db.update(ownerChatMessages).set({ createdAt: c.clock() }).where(eq(ownerChatMessages.role, "assistant")).returning()).toHaveLength(1), { timeout: 10_000 });
     await c.emit({ type: "run.ended", runId: first.runId, stopReason: "end_turn", error: null });
     for (let i = 0; i < 2; i++) {
       await c.scheduler.tick();
