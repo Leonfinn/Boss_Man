@@ -17,6 +17,8 @@ For what an update changes, whether work stops and what you press, in plain word
 
 You need no scripts and no source code. Run the commands below in the folder with `images.env`. They assume the project name `boss-man`, which it is unless you set another with `-p` or `COMPOSE_PROJECT_NAME`; if you did, use your name in place of `boss-man`.
 
+**Backups sit on the same disk as your data. Copying them off the machine is a step you do yourself for now.** If the disk fails, the backups go with it.
+
 ### Update
 
 Take a new release from **Settings → Server and runner → Updates**: choose **Install** and the version. The steps, and what you see, are in [How updates work](/guides/how-updates-work#on-an-image-install). The runners update with the release, so there is no separate runner update. **Build and update runners** and `scripts/deploy.sh` do not apply to this install.
@@ -34,7 +36,7 @@ These copies are on the same machine. To keep them somewhere else, this copies t
 (umask 077 && docker run --rm -v boss-man_backups:/from:ro pgvector/pgvector:0.8.7-pg17-bookworm tar czf - -C /from . > boss-man-backups.tgz)
 ```
 
-Move the file off the machine. Tested steps to restore one of these backups on an image install are not written yet. If an update fails, Boss Man goes back to the version you had by itself, and your data stays as it was.
+Move the file off the machine. The steps to restore one of these backups onto a fresh image install are in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md), under "Daily database backup, copy-off and restore"; they were confirmed on a Debian 12 machine with Docker on 20 December 2026. If an update fails, Boss Man goes back to the version you had by itself, and your data stays as it was.
 
 ### Copy the two keys
 

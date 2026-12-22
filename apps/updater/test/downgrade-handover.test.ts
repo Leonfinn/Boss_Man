@@ -2,9 +2,12 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { runMove } from "../src/move.js";
+import { reconcile } from "../src/firststart.js";
+import { recover, runMove } from "../src/move.js";
+import { ensureSelfNetwork, healSelfNetwork } from "../src/selfupdate.js";
 import { createServer } from "../src/server.js";
-import { OLD_COMMIT } from "./fake-daemon.js";
+import { stateStore } from "../src/state.js";
+import { OLD_COMMIT, swapConfig } from "./fake-daemon.js";
 import { closeAll, closers, rel, setup } from "./swap-helpers.js";
 import { sha } from "./helpers.js";
 
@@ -77,9 +80,11 @@ describe("test 10: the downgrade defence, and the standby exception", () => {
 describe("test 11: the updater hands over to the next updater", () => {
   const UPDATER = "ghcr.io/leonfinn/boss-man-updater@sha256:" + "9".repeat(64);
 
-  async function start(over: { release?: object } = {}) {
+  async function start(over: { release?: object; cfg?: Record<string, string> } = {}) {
     const s = await setup(over);
-    s.daemon.addPlain("updater", { "boss-man.install": "test" }, UPDATER);
+    const selfName = s.cfg.swap.selfName;
+    s.daemon.addPlain(selfName, { "boss-man.install": "test" }, UPDATER);
+    s.daemon.find(selfName)!.networks["test_updater"] = [...new Set([selfName, s.cfg.swap.selfAlias])];
     const exited: number[] = [];
     const u = createServer(s.deps, KEY, Promise.resolve(), (c) => void exited.push(c));
     await new Promise<void>((r) => u.server.listen(0, "127.0.0.1", r));
@@ -95,7 +100,7 @@ describe("test 11: the updater hands over to the next updater", () => {
         req.on("error", reject);
         req.end(body);
       });
-    return { ...s, exited, post };
+    return { ...s, exited, post, port };
   }
 
   test("the new updater calls in: names are swapped, the old one will not restart and exits, the result is recorded", async () => {
@@ -197,5 +202,131 @@ describe("test 11: the updater hands over to the next updater", () => {
     expect(s.state.get()).toMatchObject({ stage: "idle", pending: { version: "0.2.0", serverDigest: sha("7") } });
     // No backup, migration or colour yet.
     expect(s.daemon.calls.some((c) => c.path.includes("/exec") || c.path.includes("create?name=server-") || c.path.includes("migrate"))).toBe(false);
+  });
+
+  test("BOS-4285: the 200 handover response reaches the new updater before its selfNetwork interface is disconnected", async () => {
+    const s = await start();
+    let disconnectedAtResponse: boolean | null = null;
+    const port = (s.port);
+    s.daemon.onStart = (name) => {
+      if (name !== "updater-next") return;
+      const body = JSON.stringify({ digest: sha("4") });
+      const req = http.request({ host: "127.0.0.1", port, method: "POST", path: "/handover", headers: { authorization: `Bearer ${KEY}`, "content-length": Buffer.byteLength(body), connection: "close" } }, (res) => {
+        expect(res.statusCode).toBe(200);
+        // Check while the HTTP response is open, before closing our side of the socket.
+        disconnectedAtResponse = s.daemon.calls.some((c) => c.path === "/networks/test_updater/disconnect");
+        res.resume();
+      });
+      req.end(body);
+    };
+    await runMove(s.deps, { version: "0.2.0", serverDigest: sha("7") });
+    await vi.waitFor(() => expect(s.exited).toEqual([0]));
+    expect(disconnectedAtResponse).toBe(false);
+    // After the response is sent, the alias is still attached before exit.
+    expect(s.daemon.calls.some((c) => c.path === "/networks/test_updater/disconnect")).toBe(true);
+    expect(s.daemon.find("updater")!.networks["test_updater"]).toEqual(["updater"]);
+  });
+
+  test("BOS-4285: a transient connect failure after the handover reply is retried and attaches both aliases", async () => {
+    const s = await start({ cfg: { UPDATER_NAME_PROJECT: "acme" } });
+    let failedOnce = false;
+    const isSelfConnect = (c: { path: string; body: unknown }) => c.path === "/networks/test_updater/connect" && (c.body as { Container?: string })?.Container === "acme-updater";
+    s.daemon.onStart = (name) => void (name === "acme-updater-next" && s.post(sha("4")));
+    s.daemon.failCall = (c) => {
+      if (isSelfConnect(c) && !failedOnce) {
+        failedOnce = true;
+        return { status: 500, body: Buffer.from('{"message":"temporary daemon error"}') };
+      }
+      return undefined;
+    };
+    await runMove(s.deps, { version: "0.2.0", serverDigest: sha("7") });
+    await vi.waitFor(() => expect(s.exited).toEqual([0]));
+    expect(failedOnce).toBe(true);
+    expect(s.daemon.calls.filter(isSelfConnect)).toHaveLength(2);
+    expect(s.daemon.find("acme-updater")!.networks["test_updater"]).toEqual(["acme-updater", "updater"]);
+    expect(s.state.get().report).toMatchObject({ level: "info" });
+  });
+
+  test("BOS-4285: old updater never writes state after 200; new updater records a no-action problem report that survives reconcile and clears once healed", async () => {
+    const s = await start({ cfg: { UPDATER_NAME_PROJECT: "acme" } });
+    const isSelfConnect = (c: { path: string; body: unknown }) => c.path === "/networks/test_updater/connect" && (c.body as { Container?: string })?.Container === "acme-updater";
+    let replied = false;
+    let writesAfterReply = 0;
+    const origUpdate = s.state.update.bind(s.state);
+    s.state.update = ((change) => {
+      if (replied) writesAfterReply++;
+      return origUpdate(change);
+    }) as typeof s.state.update;
+    s.daemon.onStart = (name) => {
+      if (name === "acme-updater-next") void s.post(sha("4")).then(() => (replied = true));
+    };
+    s.daemon.failCall = (c) => (isSelfConnect(c) ? { status: 500, body: Buffer.from('{"message":"daemon unavailable"}') } : undefined);
+    await runMove(s.deps, { version: "0.2.0", serverDigest: sha("7") });
+    await vi.waitFor(() => expect(s.exited).toEqual([0]));
+    // Old updater retried 3 times, left acme-updater off selfNetwork, and never wrote state.json after sending 200.
+    expect(s.daemon.calls.filter(isSelfConnect)).toHaveLength(3);
+    expect(s.daemon.find("acme-updater")!.networks["test_updater"]).toBeUndefined();
+    expect(writesAfterReply).toBe(0);
+    expect(s.state.get().report).toMatchObject({ level: "info" });
+
+    // Old updater container stops on exit(0); new updater takes ownership of state.json and runs its post-takeover heal.
+    s.daemon.find("acme-updater-old")!.running = false;
+    const newCfg = swapConfig({ UPDATER_STATE_DIR: s.cfg.stateDir, UPDATER_NAME_PROJECT: "acme", UPDATER_CURRENT_VERSION: "0.2.0", UPDATER_IS_NEXT: "1" });
+    const newState = stateStore(s.cfg.stateDir);
+    newState.load();
+    const newDeps = { ...s.deps, cfg: newCfg, state: newState };
+    await recover(newDeps, { skipSelfNetwork: true });
+    expect(await healSelfNetwork(newDeps, { waitForOld: true })).toBe("failed");
+    // Reconcile runs right after in settle(true): the problem report must survive in live state and on disk.
+    await reconcile(newDeps);
+    expect(newState.get().report).toMatchObject({ level: "problem", acknowledged: false });
+    expect(newState.get().report?.text).toMatch(/0\.2\.0/);
+    expect(newState.get().report?.text).toMatch(/within 5 minutes/i);
+    expect(newState.get().report?.text).toMatch(/no action is needed/i);
+    expect(newState.get().report?.text).not.toMatch(/restart/i);
+    expect(stateStore(s.cfg.stateDir).load().report).toEqual(newState.get().report);
+
+    // Daemon recovers: the next settle tick re-attaches both aliases and clears the stale problem report.
+    s.daemon.failCall = undefined;
+    expect(await healSelfNetwork(newDeps)).toBe("reattached");
+    expect(s.daemon.find("acme-updater")!.networks["test_updater"]).toEqual(["acme-updater", "updater"]);
+    expect(newState.get().report).toMatchObject({ level: "info", acknowledged: true });
+    expect(stateStore(s.cfg.stateDir).load().report).toEqual(newState.get().report);
+
+    // A subsequent check is a no-op once both aliases are present.
+    const callsBefore = s.daemon.calls.length;
+    expect(await healSelfNetwork(newDeps)).toBe("ok");
+    expect(s.daemon.calls.slice(callsBefore).filter((c) => c.method !== "GET")).toEqual([]);
+  });
+
+  test("BOS-4285: restart recover() re-attaches selfNetwork and clears a self-network problem report, while preserving unrelated problems", async () => {
+    const s = await setup({ cfg: { UPDATER_NAME_PROJECT: "acme", UPDATER_CURRENT_VERSION: "0.2.0", UPDATER_IS_NEXT: "1" } });
+    const u = s.daemon.addPlain("acme-updater", { "boss-man.install": "test" }, UPDATER);
+    const isSelfConnect = (c: { path: string; body: unknown }) => c.path === "/networks/test_updater/connect" && (c.body as { Container?: string })?.Container === "acme-updater";
+    s.daemon.failCall = (c) => (isSelfConnect(c) ? { status: 500, body: Buffer.from('{"message":"daemon unavailable"}') } : undefined);
+    expect(await healSelfNetwork(s.deps)).toBe("failed");
+    expect(s.state.get().report).toMatchObject({ level: "problem", acknowledged: false });
+
+    // Restart after daemon recovers: recover() loads state first, re-attaches, and clears the self-network problem.
+    s.daemon.failCall = undefined;
+    const restartedState = stateStore(s.cfg.stateDir);
+    await recover({ ...s.deps, state: restartedState });
+    expect(u.networks["test_updater"]).toEqual(["acme-updater", "updater"]);
+    expect(restartedState.get().report).toMatchObject({ level: "info", acknowledged: true });
+
+    // Unrelated problem reports are preserved even when selfNetwork is re-attached.
+    u.networks["test_updater"] = ["acme-updater"];
+    restartedState.update({ report: { level: "problem", text: "Updated to 0.2.0. Launcher not replaced yet.", at: new Date().toISOString(), acknowledged: false } });
+    expect(await healSelfNetwork({ ...s.deps, state: restartedState })).toBe("reattached");
+    expect(u.networks["test_updater"]).toEqual(["acme-updater", "updater"]);
+    expect(restartedState.get().report).toMatchObject({ level: "problem", text: "Updated to 0.2.0. Launcher not replaced yet.", acknowledged: false });
+  });
+
+  test("BOS-4285: startup re-attaches selfNetwork when the container is missing selfAlias (e.g. hand-recreated)", async () => {
+    const s = await setup({ cfg: { UPDATER_NAME_PROJECT: "acme" } });
+    const u = s.daemon.addPlain("acme-updater", { "boss-man.install": "test" }, UPDATER);
+    u.networks["test_updater"] = ["acme-updater"];
+    expect(await ensureSelfNetwork(s.deps)).toBe("reattached");
+    expect(u.networks["test_updater"]).toEqual(["acme-updater", "updater"]);
   });
 });
