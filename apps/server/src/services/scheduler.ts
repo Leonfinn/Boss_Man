@@ -4,7 +4,7 @@
 // and holds low-priority work while a subscription window is nearly used up (R33).
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { antigravityModelGroup, CARRY_ON_MINUTES, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
+import { antigravityModelGroup, CARRY_ON_MINUTES, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, SINGLE_DESIGN_LABEL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
 import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE, START_RETRY_WHY } from "./chat.js";
 import { dueChatReport, raiseReportCard } from "./chat-report-back.js";
@@ -51,7 +51,7 @@ import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.
 import { briefSlug, findBrief, findWikiKeeper } from "./project-brief.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
-import { accountsFor, claimProbe, holdOf, PROBE_MS, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView } from "./account-used-up.js";
+import { accountsFor, claimProbe, defaultLogin, defaultLoginFrom, holdOf, onDefaultLogin, PROBE_MS, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView, type HoldTarget } from "./account-used-up.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
@@ -305,8 +305,8 @@ export function planFirstText(agentKind: string): string {
   return `This ticket is plan-first, and you have no plan mode or ExitPlanMode here. Investigate without changing anything, then call submit_plan (with this ticket's id and your plan) so the plan approver gets a card to answer. Do not change code until the plan is approved; stop and wait for the answer. ${PLAN_SUMMARY_LINE} ${PLAN_REAL_USE_LINE}`;
 }
 
-/** BOS-3339 (DR-086): every plan opens with the planner's plain words; both plan doors refuse a plan without them. */
-const PLAN_SUMMARY_LINE = `Open the plan with a paragraph that begins "${OWNER_SUMMARY_LABEL}" and says in 1 to ${OWNER_SUMMARY_MAX_SENTENCES} plain sentences what the change does for the owner and what they would notice: no file names, code words or ticket jargon, and not the ticket's title. The plan is refused without it, and the owner reads it first on the plan card. Straight after it, put the ${OUTCOME_SKILL} skill's Outcome check block, starting with a line "${OUTCOME_LABEL} When this works, the owner …" (or "${OUTCOME_LABEL} no visible change" for a change the owner does not see): the plan is refused without that line too (BOS-3491).`;
+/** BOS-3339 (DR-086), BOS-3491, BOS-4428: every plan opens with the planner's plain words, an Outcome line, and at least two designs compared; both plan doors refuse a plan without them. */
+const PLAN_SUMMARY_LINE = `Open the plan with a paragraph that begins "${OWNER_SUMMARY_LABEL}" and says in 1 to ${OWNER_SUMMARY_MAX_SENTENCES} plain sentences what the change does for the owner and what they would notice: no file names, code words or ticket jargon, and not the ticket's title. The plan is refused without it, and the owner reads it first on the plan card. Straight after it, put the ${OUTCOME_SKILL} skill's Outcome check block, starting with a line "${OUTCOME_LABEL} When this works, the owner …" (or "${OUTCOME_LABEL} no visible change" for a change the owner does not see), and compare at least two designs (for a watch ticket or a one-line fix, add "${SINGLE_DESIGN_LABEL} watch ticket" or "${SINGLE_DESIGN_LABEL} one-line fix"): the plan is refused without that line too (BOS-3491, BOS-4428).`;
 
 /** BOS-1571: the plan approver reads how the owner lives with a feature before any code is written. */
 const PLAN_REAL_USE_LINE = `If the ticket has a "Usability gate" criterion, end the plan with a "${REAL_USE_LABEL}" walk-through: day 1, after routine updates and restarts, a week on, the owner away, and every step the owner repeats with how often. ${OUTGOING_LINE}`;
@@ -979,7 +979,8 @@ export function schedulerService(
         // BOS-3713: how to wait is HOW_TO_WAIT, once: it is one of the starter rules every prompt carries (builtInRulesFor), not repeated here.
         lines.push("", PLAIN_SUMMARY_RULE);
         if (!reviewing) lines.push("", "Before you end your run, record the ticket's current state in its note: call set_ticket_state with the ticket's current state and a summary (what's done, what's next, anything blocking), so colleagues read it from the ticket and not from your session." + (t.t.systemState === "review" ? " This ticket is already in review: a set_ticket_state to review only updates the note and does not re-request reviews (ticket_reply also works)." : ""));
-        if (t.t.planFirst && !t.t.planApprovedAt) lines.push("", planFirstText(agent.agentKind));
+        // BOS-4425: plan mode is the assignee's work, not an approver's (or a reviewer's, or a short reply run's).
+        if (t.t.planFirst && !t.t.planApprovedAt && t.t.assigneeAgentId === agent.id && !reviewing && !isReplyLane(w.reason) && w.reason !== WATCH_REASON) lines.push("", planFirstText(agent.agentKind));
         else if (t.t.plan && t.t.planApprovedAt) lines.push("", "The approved plan for this ticket:", cut(t.t.plan, 8000, () => "read the full ticket with tickets read"));
         // BOS-3000: the first run since the owner approved the plan says so, so a "Starts when ... has a free slot" note isn't read as "wait".
         if (t.t.planFirst && t.t.planApprovedAt && (t.t.systemState === "ready" || t.t.systemState === "in_progress")) {
@@ -1404,7 +1405,7 @@ export function schedulerService(
     // Work on a provider ticket for an engagement is charged back to the requester (R26).
     const [ticket] = runTicketId
       ? await db
-          .select({ engagementId: tickets.engagementId, projectId: tickets.projectId, repoUrl: projects.repoUrl, defaultBranch: projects.defaultBranch, planFirst: tickets.planFirst, planApprovedAt: tickets.planApprovedAt })
+          .select({ engagementId: tickets.engagementId, projectId: tickets.projectId, repoUrl: projects.repoUrl, defaultBranch: projects.defaultBranch, planFirst: tickets.planFirst, planApprovedAt: tickets.planApprovedAt, assigneeAgentId: tickets.assigneeAgentId })
           .from(tickets)
           .innerJoin(projects, eq(projects.id, tickets.projectId))
           .where(eq(tickets.id, runTicketId))
@@ -1482,8 +1483,9 @@ export function schedulerService(
       // A PA never gets Claude's own shell, file or web tools, however it was woken (R87).
       ...(caps.boardToolsOnly ? { boardToolsOnly: true } : {}),
       // A ticket in a project with a repo works in its own worktree and branch (R38).
-      // A plan-first ticket starts in plan mode until its plan is approved (R40). Plan mode is the assignee's: a reviewer is never put in it (BOS-371).
-      ...(ticket?.planFirst && !ticket.planApprovedAt && w.reason !== REVIEW_REASON ? { mode: "plan" as const } : {}),
+      // A plan-first ticket starts in plan mode until its plan is approved (R40). Plan mode is the assignee's: a reviewer is never put in it (BOS-371),
+      // and neither is the approver woken to answer the plan card, or any other run that is not the planner's (BOS-4425).
+      ...(ticket?.planFirst && !ticket.planApprovedAt && ticket.assigneeAgentId === agent.id && !reply && w.reason !== REVIEW_REASON ? { mode: "plan" as const } : {}),
       ...(ticket?.repoUrl && workTicketId && !copy ? { workspace: { projectId: ticket.projectId, ticketId: workTicketId, repoUrl: ticket.repoUrl, baseRef: ticket.defaultBranch } } : {}),
       ...(copy ? { workspace: { projectId: copy.projectId, ticketId: copy.ticketId, repoUrl: copy.repoUrl, baseRef: copy.baseRef, review: true } } : {}),
       prompt: (chapter?.prompt ?? wakePrompt) + (noCheckout ? (workTicketId && ticket && !ticket.repoUrl ? noRepoFolderNote : noCheckoutNote)(runFolder(workspaceRoot, agent.id, { ticketId: workTicketId, reply })) : "") + withheldNote,
@@ -1707,8 +1709,13 @@ export function schedulerService(
      * waits instead of landing on the owner.
      */
     async ceoCanRun(companyId: string): Promise<boolean> {
-      const [ceo] = await db.select({ id: agents.id, fundingSourceId: agents.fundingSourceId, paused: agents.paused, model: agents.model }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+      const [ceo] = await db.select({ id: agents.id, fundingSourceId: agents.fundingSourceId, agentKind: agents.agentKind, paused: agents.paused, model: agents.model }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
       if (!ceo) return true;
+      // BOS-3730: a CEO on the company's default login can't run while that login is used up.
+      if (onDefaultLogin(ceo)) {
+        const login = await defaultLogin(db, companyId);
+        if (login && usedUpView(login, now()).state !== "free") return false;
+      }
       // A clean run since the last usage/auth failure says the account has room again.
       const since = new Date(now().getTime() - 24 * 3_600_000);
       const recent = await db
@@ -2468,7 +2475,16 @@ export function schedulerService(
       const passAgentIds = [...new Set(pass.map((w) => w.agentId))];
       let passTickets = await readPassTickets(passTicketIds);
       let passAgents = await readPassAgents(passAgentIds);
-      const passCompanies = new Map(passCompanyIds.length ? (await db.select({ id: companies.id, prefix: companies.ticketPrefix }).from(companies).where(inArray(companies.id, passCompanyIds))).map((c) => [c.id, c]) : []);
+      const passCompanies = new Map(
+        passCompanyIds.length
+          ? (
+              await db
+                .select({ id: companies.id, name: companies.name, prefix: companies.ticketPrefix, usedUpUntil: companies.usedUpUntil, usedUpSince: companies.usedUpSince, usedUpResetKnown: companies.usedUpResetKnown, usedUpWindow: companies.usedUpWindow })
+                .from(companies)
+                .where(inArray(companies.id, passCompanyIds))
+            ).map((c) => [c.id, c])
+          : [],
+      );
       // The runner's agy sign-in state (BOS-3379) comes with it, so a Google agent's wake reads no runner row of its own.
       const passRunners = new Map(passCompanyIds.length ? (await db.select({ id: runners.id, companyId: runners.companyId, agy: runners.agySigninState }).from(runners).where(inArray(runners.companyId, passCompanyIds))).map((r) => [r.companyId, r]) : []);
       const changedAgents = new Set<string>();
@@ -2721,7 +2737,7 @@ export function schedulerService(
         // Above high priority a wake, or any wake on an urgent ticket, still goes through the quota
         // check: under the default "pause" it is held at the limit, so nothing spends unapproved
         // extra usage (BOS-253).
-        const urgentTicket = w.ticketId && w.reason !== WATCH_REASON && wt ? { urgent: wt.urgent } : undefined;
+        const urgentTicket = w.ticketId && w.reason !== WATCH_REASON && wt ? { urgent: wt.urgent, assigneeAgentId: wt.assigneeAgentId } : undefined;
         // BOS-1943: a high priority alone no longer skips the hold. Resumes, check results, GitHub feedback
         // and "changes requested" wakes carry priority 3 but are routine work; they were starting on a held
         // account. Only a wake someone is waiting on (chats, reviews, owner answers, alerts) skips it.
@@ -2731,21 +2747,37 @@ export function schedulerService(
         // its class or priority: a run there fails at once (721 did on 4-5 Dec, most of them reviews and alerts that skip the
         // quota hold above). An agent with an account in its list that has room runs there; otherwise the wake waits for
         // the reset, or, with no reset known, one wake per account takes the 30-minute probe.
+        // BOS-3730: a Claude agent with no account is held by its company's default login the same way; the owner's Run
+        // now (OWNER_OVERRIDE_PRIORITY) and an urgent ticket's own work pass the hold: the owner chose to try the account.
+        // Only the assignee's wakes pass for urgent, not its reviewers' or alerts (on 4-5 Dec the failing runs were mostly
+        // those); a refusal there only extends the hold.
         const usedUpSkip = new Set<string>();
-        let usedUpProbe: typeof fundingSources.$inferSelect | null = null;
+        let usedUpProbe: HoldTarget | null = null;
+        let usedUpBypass = false;
         let usedUpFallback = false;
-        if (agent?.fundingSourceId && !isChat && !isInfiniteModel(agent.model)) {
-          const [own] = await db.select().from(fundingSources).where(eq(fundingSources.id, agent.fundingSourceId));
-          const accounts = own ? await accountsFor(db, own) : [];
+        const ownerBypass = w.priority >= OWNER_OVERRIDE_PRIORITY || (!!urgentTicket?.urgent && urgentTicket.assigneeAgentId === w.agentId);
+        if (agent && (agent.fundingSourceId || onDefaultLogin(agent)) && !isChat && !isInfiniteModel(agent.model)) {
+          let accounts: HoldTarget[] = [];
+          if (agent.fundingSourceId) {
+            const [own] = await db.select().from(fundingSources).where(eq(fundingSources.id, agent.fundingSourceId));
+            accounts = own ? await accountsFor(db, own) : [];
+          } else {
+            const c = passCompanies.get(w.companyId);
+            accounts = c ? [defaultLoginFrom(c)] : [];
+          }
           const views = accounts.map((a) => ({ a, v: usedUpView(a, t, w) }));
           for (const x of views) if (x.v.state !== "free") usedUpSkip.add(x.a.id);
           // BOS-4283: probe a higher-priority account whose probe time has passed even when a later fallback is free;
           // otherwise no run ever retries it and work sticks on the fallback until the fallback runs out too.
           const firstAvailable = views.find((x) => x.v.state === "free" || x.v.state === "probe");
-          if (firstAvailable?.v.state === "probe") {
+          if (accounts.length && usedUpSkip.size === accounts.length && ownerBypass) {
+            // Every account is used up and the owner asked: run on the agent's own as if it had room (no probe taken).
+            usedUpSkip.clear();
+            usedUpBypass = true;
+          } else if (firstAvailable?.v.state === "probe") {
             usedUpProbe = firstAvailable.a;
           } else if (accounts.length && usedUpSkip.size === accounts.length) {
-            const first = views.reduce((m, x) => (x.v.state === "held" && (!m || x.v.until < m.until) ? { a: x.a, until: x.v.until, resetAt: x.v.resetAt, known: x.v.known } : m), null as { a: typeof fundingSources.$inferSelect; until: Date; resetAt: Date; known: boolean } | null);
+            const first = views.reduce((m, x) => (x.v.state === "held" && (!m || x.v.until < m.until) ? { a: x.a, until: x.v.until, resetAt: x.v.resetAt, known: x.v.known } : m), null as { a: HoldTarget; until: Date; resetAt: Date; known: boolean } | null);
             if (first) {
               await defer(usedUpReason(first.a.name, first.resetAt, first.known), first.until);
               continue;
@@ -2798,9 +2830,10 @@ export function schedulerService(
               checked.push({ source: a, rank: a.fallbackRank ?? 0, passes: quotaPasses(a, full, samples, !!urgentTicket?.urgent), hasRoom: full.length === 0, full });
             }
             const picked = pickAccount(checked);
-            // A used-up account's probe (BOS-3701) is the test of the account itself: BOS-463's made-up "full" reading
-            // from the refusal must not stop it.
-            if (holdApplies && !usedUpProbe && !picked) {
+            // A used-up account's probe (BOS-3701), or the owner's pass of the used-up hold (BOS-3730), is the test of the
+            // account itself: BOS-463's made-up "full" reading from the refusal must not stop it. A refused account spends
+            // no extra usage, so an urgent ticket passing here breaks no "pause" setting.
+            if (holdApplies && !usedUpProbe && !usedUpBypass && !picked) {
               // Every account is full: wait for the one that frees up first.
               const resets = checked.map((c) => c.full.reduce<Date | null>((m, s) => (s.resetsAt && (!m || s.resetsAt > m) ? s.resetsAt : m), null));
               const until = resets.reduce<Date | null>((m, r) => (r && (!m || r < m) ? r : m), null);
@@ -2829,8 +2862,14 @@ export function schedulerService(
         // another hold stops never uses it up. Exactly one wake per account wins it; the rest fall back to any free
         // account (BOS-4283) or wait for the next probe when every account is unavailable.
         if (usedUpProbe) {
-          if (await claimProbe(db, usedUpProbe, t)) {
-            onSource = usedUpProbe.id;
+          const claimed = await claimProbe(db, usedUpProbe, t);
+          if ("defaultOf" in usedUpProbe) {
+            const c = passCompanies.get(usedUpProbe.defaultOf);
+            if (c) c.usedUpUntil = new Date(t.getTime() + PROBE_MS);
+          }
+          if (claimed) {
+            // A default login's probe runs on the company's token, recorded as no funding source.
+            if (!("defaultOf" in usedUpProbe)) onSource = usedUpProbe.id;
           } else if (!usedUpFallback) {
             await defer(usedUpReason(usedUpProbe.name, new Date(t.getTime() + PROBE_MS), false), new Date(t.getTime() + PROBE_MS));
             continue;
