@@ -235,7 +235,25 @@ describe.skipIf(!claude)("SessionManager with Claude Code over ACP (stub model)"
   it("refuses a skill file that would land outside its folder", async () => {
     const h = harness(null, { expectError: true, skills: [{ name: "evil", files: [{ path: "../../escape.txt", content: "eA==" }] }] });
     await h.ended;
-    expect(h.events.find((e) => e.type === "run.ended")).toMatchObject({ error: expect.stringContaining("Couldn't set up the agent's skills") });
+    const error = (h.events.find((e) => e.type === "run.ended") as { error: string }).error;
+    expect(error).toBe("This run didn't start because the agent's skills couldn't be set up. The skill \"evil\" has a file outside its own folder, so it was refused. Details: ../../escape.txt");
+    expect(error).not.toContain("Couldn't set up the agent's skills");
+  }, 30_000);
+
+  // BOS-3771 review round 3 (Freddy): any other fault writing the skills (here the skills folder is a file, ENOTDIR;
+  // a full disk or a read-only folder is the same branch) gave the raw errno and the runner's host path straight after
+  // the plain sentence. Now: a plain sentence, the raw reason only under Details, and no host path.
+  it("a skills folder the runner can't write gives a plain reason, the raw one under Details without the path", async () => {
+    const blocked = path.join(mkdtempSync(path.join(tmpdir(), "bm-skills-blocked-")), "not-a-folder");
+    writeFileSync(blocked, "x");
+    const h = harness(null, { expectError: true, skillsRoot: blocked, skills: [{ name: "ok", files: [{ path: "SKILL.md", content: "eA==" }] }] });
+    await h.ended;
+    const error = (h.events.find((e) => e.type === "run.ended") as { error: string }).error;
+    const [plain, raw] = error.split(" Details: ");
+    expect(plain).toBe("This run didn't start because the runner couldn't write the agent's skills to its disk. Restart the runner and run again; if it happens again, the runner's disk may be full.");
+    expect(raw).toMatch(/^ENOTDIR: not a directory/);
+    expect(error).not.toContain(blocked);
+    expect(error).not.toContain("skills couldn't be set up. ENOTDIR");
   }, 30_000);
 
   it("pins an unlisted model at launch (spike S2 finding)", async () => {
@@ -328,7 +346,7 @@ describe.skipIf(!claude)("runs in a git workspace (R38)", () => {
     const h = harness(null, { expectError: true, workspaces: fake, workspace: { projectId: randomUUID(), ticketId: randomUUID(), repoUrl: "x", baseRef: "main" } });
     await h.ended;
     expect(calls).toBe(3);
-    expect((h.events.find((e) => e.type === "run.ended") as { error: string }).error).toBe("Couldn't prepare the git workspace: boom");
+    expect((h.events.find((e) => e.type === "run.ended") as { error: string }).error).toBe("This run didn't start because the runner couldn't prepare the ticket's working copy. Details: boom");
   }, 30_000);
 
   it("gives up on a lock that never frees once the retry limit is up", async () => {
@@ -342,7 +360,7 @@ describe.skipIf(!claude)("runs in a git workspace (R38)", () => {
     const workspaces = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
     const h = harness(null, { expectError: true, workspaces, workspace: { projectId: randomUUID(), ticketId: randomUUID(), repoUrl: "/nonexistent/repo", baseRef: "main" } });
     await h.ended;
-    expect((h.events.find((e) => e.type === "run.ended") as { error: string }).error).toMatch(/^Couldn't prepare the git workspace/);
+    expect((h.events.find((e) => e.type === "run.ended") as { error: string }).error).toMatch(/^This run didn't start because the runner couldn't prepare the ticket's working copy\. Details: /);
   }, 30_000);
 });
 
@@ -387,7 +405,7 @@ describe("a coding tool that won't start", () => {
     const ended = events.filter((e) => e.type === "run.ended");
     expect(ended).toHaveLength(1);
     expect(ended[0]).toMatchObject({ runId, stopReason: null });
-    expect(String((ended[0] as { error: string }).error)).toMatch(/couldn't start claude.*not found/i);
+    expect(String((ended[0] as { error: string }).error)).toMatch(/^The agent's program \(Claude Code\) couldn't be started on this runner\b.*Details: .*not found/);
     expect(JSON.parse(readFileSync(stateFile, "utf8"))).toEqual({ runs: [] });
 
     // The runner stayed up: the same manager starts a second run with the fake harness, and it gets as far as a session.
