@@ -109,8 +109,9 @@ describe("fixesLive pre-review check queue priority (BOS-4234)", () => {
     const liveJob = await s.enqueue(liveFix.id, { kind: "pre_review", minutesAgo: 1 });
     await s.enqueue(plainUrgent.id, { kind: "pre_review", minutesAgo: 15 });
 
-    // Trusted fixesLive quick pre-review check goes first; plain urgent pre-review check still waits behind both merges.
-    expect(await s.order()).toEqual([liveFix.id, m2.id, m1.id, plainUrgent.id]);
+    // Trusted fixesLive quick pre-review check goes first; plain urgent pre-review check goes ahead of the two young merges
+    // (BOS-4518), with urgent m2 before ordinary m1.
+    expect(await s.order()).toEqual([liveFix.id, plainUrgent.id, m2.id, m1.id]);
 
     const rows = (await s.q.list(s.co.id)).rows;
     const liveRow = rows.find((r) => r.ticketId === liveFix.id)!;
