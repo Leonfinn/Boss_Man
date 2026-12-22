@@ -1,7 +1,7 @@
 // DR-085 (BOS-3245): the stuck-work ledger core. A deadline from a stored event time, one fault card per key on the alert
 // ladder, the delivering wake's receipt, the act-by climb, and the owner only for an urgent ticket. Injected clock throughout.
 import { randomBytes, randomUUID } from "node:crypto";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -508,6 +508,54 @@ describe("receipts and climbs (criterion 4)", () => {
     await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, t2!.id));
     await ctx.built.alerts.sweep();
     expect(await openCeoFaults()).toHaveLength(0);
+  });
+
+  it("BOS-4538: a restart or throw between grouping the lead card and climbNow recovers without self-wrapping and closes once every member clears", async () => {
+    const [t1] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Half-state alpha", systemState: "ready", assigneeAgentId: ctx.dev.id }).returning();
+    const [t2] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Half-state beta", systemState: "ready", assigneeAgentId: ctx.dev.id }).returning();
+    const c1 = await ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "blocker-done-not-moved", key: "k-half-1", ticketId: t1!.id, evidence: "Alpha stuck.", fixerAgentId: ctx.dev.id, blocksOwner: false, clearWhen: { kind: "ticketDone", ticketId: t1!.id } });
+    await ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "blocker-done-not-moved", key: "k-half-2", ticketId: t2!.id, evidence: "Beta stuck.", fixerAgentId: ctx.dev.id, blocksOwner: false, clearWhen: { kind: "ticketDone", ticketId: t2!.id } });
+    ctx.advance(10);
+
+    // Fail right between the lead-card grouped update and climbNow: lead is grouped on the fixer rung and the second card is still open.
+    vi.spyOn(ctx.built.alerts, "climbNow").mockRejectedValueOnce(new Error("simulated notify failure"));
+    await expect(ctx.built.ledger.pass()).rejects.toThrow("simulated notify failure");
+
+    const halfCards = (await ctx.faultCards()).filter((c) => c.status === "open");
+    expect(halfCards).toHaveLength(2);
+    const halfLead = halfCards.find((c) => c.id === c1!.id)!;
+    expect((halfLead.context as { ladder: Ladder }).ladder.rung).toBe("fixer");
+    expect((halfLead.context as { undeliveredWakes?: { grouped?: boolean; members?: unknown[] } }).undeliveredWakes?.grouped).toBe(true);
+
+    // Restart and run the next pass: the grouped lead recovers cleanly, climbs once, withdraws the duplicate, and keeps both original keys/closers.
+    await ctx.restart();
+    await ctx.built.ledger.pass();
+
+    const openAfter = (await ctx.faultCards()).filter((c) => c.status === "open");
+    expect(openAfter).toHaveLength(1);
+    expect(openAfter[0]!.id).toBe(c1!.id);
+    expect((openAfter[0]!.context as { ladder: Ladder }).ladder.rung).toBe("ceo");
+    expect(openAfter[0]!.question).toContain('"Half-state alpha"');
+    expect(openAfter[0]!.question).toContain('"Half-state beta"');
+    const members = (openAfter[0]!.context as { undeliveredWakes: { members: Array<{ key: string; clearWhen: Array<{ kind: string }> }> } }).undeliveredWakes.members;
+    expect(members.map((m) => m.key)).toEqual(["k-half-1", "k-half-2"]);
+    expect(members.every((m) => m.clearWhen.every((cw) => cw.kind !== "undeliveredGroupCleared"))).toBe(true);
+    expect(await ctx.built.ledger.openFault(ctx.companyId, "k-half-1")).toEqual({ id: c1!.id });
+    expect(await ctx.built.ledger.openFault(ctx.companyId, "k-half-2")).toEqual({ id: c1!.id });
+    expect(await ceoAlertHops()).toHaveLength(1);
+
+    // Clear both members one by one and confirm the grouped alert drops the first and closes on the second.
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, t1!.id));
+    await ctx.built.alerts.sweep();
+    const afterOne = await openCeoFaults();
+    expect(afterOne).toHaveLength(1);
+    expect(afterOne[0]!.question).not.toContain('"Half-state alpha"');
+    expect(afterOne[0]!.question).toContain('"Half-state beta"');
+
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, t2!.id));
+    await ctx.built.alerts.sweep();
+    expect(await openCeoFaults()).toHaveLength(0);
+    expect((await ctx.db.select().from(decisions).where(eq(decisions.id, c1!.id)))[0]!.status).toBe("withdrawn");
   });
 
   it("BOS-4538: a burst of 25 long-titled undelivered wakes stays within the grouped question length cap", async () => {

@@ -578,14 +578,12 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
     if (!group || !Array.isArray(group.members) || !group.members.length) {
       return "all grouped faults are cleared";
     }
-    const remaining: UndeliveredMember[] = [];
     const clearedReasons: string[] = [];
+    const clearedIds = new Set<string>();
+    const clearedKeys = new Set<string>();
     for (const member of group.members) {
       const memberConditions = clearWhenOf({ clearWhen: member.clearWhen }).filter((mc) => mc.kind !== "undeliveredGroupCleared");
-      if (!memberConditions.length) {
-        remaining.push(member);
-        continue;
-      }
+      if (!memberConditions.length) continue;
       const memberCard: Card = member.createdAt ? { ...row, createdAt: new Date(member.createdAt) } : row;
       let memberCleared: string | null = null;
       for (const mc of memberConditions) {
@@ -597,18 +595,31 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       }
       if (memberCleared) {
         clearedReasons.push(memberCleared);
-      } else {
-        remaining.push(member);
+        clearedIds.add(member.cardId);
+        clearedKeys.add(member.key);
       }
     }
-    if (!remaining.length) {
+    if (!clearedIds.size) return null;
+    // Re-read before writing or closing so a member folded in by receipts() during evaluation is not overwritten or dropped.
+    const [latest] = await db
+      .select({ status: decisions.status, context: decisions.context })
+      .from(decisions)
+      .where(eq(decisions.id, row.id));
+    if (!latest || latest.status !== "open") return null;
+    const latestCtx = latest.context as typeof ctx;
+    const latestGroup = latestCtx?.undeliveredWakes;
+    if (!latestGroup || !Array.isArray(latestGroup.members) || !latestGroup.members.length) {
       return clearedReasons.length ? [...new Set(clearedReasons)].join(", and ") : "all grouped faults are cleared";
     }
-    if (remaining.length < group.members.length) {
-      const nextGroup: UndeliveredGroup = { ...group, grouped: true, members: remaining };
-      const anyOwner = remaining.some((m) => m.ownerLevel);
-      const downgradeOwner = !anyOwner && ctx?.decisionsKind === "alert:fault_owner" && ctx?.ladder?.rung !== "owner";
-      const nextFault = ctx?.fault ? { ...ctx.fault, kind: remaining[0]!.kind } : undefined;
+    const freshRemaining = latestGroup.members.filter((m) => !clearedIds.has(m.cardId) && !clearedKeys.has(m.key));
+    if (!freshRemaining.length) {
+      return clearedReasons.length ? [...new Set(clearedReasons)].join(", and ") : "all grouped faults are cleared";
+    }
+    if (freshRemaining.length < latestGroup.members.length) {
+      const nextGroup: UndeliveredGroup = { ...latestGroup, grouped: true, members: freshRemaining };
+      const anyOwner = freshRemaining.some((m) => m.ownerLevel);
+      const downgradeOwner = !anyOwner && latestCtx?.decisionsKind === "alert:fault_owner" && latestCtx?.ladder?.rung !== "owner";
+      const nextFault = latestCtx?.fault ? { ...latestCtx.fault, kind: freshRemaining[0]!.kind } : undefined;
       await db
         .update(decisions)
         .set({
@@ -616,8 +627,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
           context: mergeContext({
             undeliveredWakes: nextGroup,
             ...(nextFault ? { fault: nextFault } : {}),
-            ...(downgradeOwner && ctx?.ladder
-              ? { decisionsKind: "alert:fault", ladder: { ...ctx.ladder, kind: "fault", topRung: "ceo" } }
+            ...(downgradeOwner && latestCtx?.ladder
+              ? { decisionsKind: "alert:fault", ladder: { ...latestCtx.ladder, kind: "fault", topRung: "ceo" } }
               : {}),
           }),
         })

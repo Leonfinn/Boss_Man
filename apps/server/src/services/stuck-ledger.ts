@@ -805,17 +805,27 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       };
     };
 
+    const membersFromCard = async (
+      card: typeof decisions.$inferSelect,
+      ticketId: string | null,
+      why: string,
+    ): Promise<UndeliveredMember[]> => {
+      const ctx = card.context as { undeliveredWakes?: UndeliveredGroup };
+      if (ctx.undeliveredWakes?.grouped && Array.isArray(ctx.undeliveredWakes.members) && ctx.undeliveredWakes.members.length) {
+        return ctx.undeliveredWakes.members;
+      }
+      return [await memberFromCard(card, ticketId, why)];
+    };
+
     for (const batch of byAgent.values()) {
       const companyId = batch[0]!.d.companyId;
       const agentId = batch[0]!.agentId;
       const [agent] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, agentId));
       const agentName = agent?.name ?? "an agent";
-      const entries: UndeliveredMember[] = [];
-      for (const item of batch) {
-        entries.push(await memberFromCard(item.d, item.ticketId, item.why));
-      }
       const faultKey = `undelivered-wakes:${agentId}`;
       const groupKey = `fault:${companyId}:${faultKey}`;
+      // Match an open undelivered-wakes card already past the fixer rung, OR a half-grouped card still on the fixer rung
+      // (e.g. if the server restarted or climbNow threw after grouping the lead card and before climbing/withdrawing the rest).
       const [existing] = await db
         .select()
         .from(decisions)
@@ -825,7 +835,11 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
             eq(decisions.status, "open"),
             FAULT_KINDS_SQL,
             or(sql`${decisions.context}->'undeliveredWakes'->>'agentId' = ${agentId}`, eq(decisions.dedupeKey, groupKey)),
-            sql`${decisions.context}->'ladder'->>'rung' <> 'fixer'`,
+            or(
+              sql`${decisions.context}->'ladder'->>'rung' <> 'fixer'`,
+              sql`coalesce(${decisions.context}->'undeliveredWakes'->>'grouped', '') = 'true'`,
+              eq(decisions.dedupeKey, groupKey),
+            ),
           ),
         )
         .orderBy(decisions.createdAt)
@@ -839,20 +853,25 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
           ladder: Ladder;
           decisionsKind?: string;
         };
+        const toFold = batch.filter((b) => b.d.id !== existing.id);
         const prevMembers: UndeliveredMember[] = existingCtx.undeliveredWakes?.members?.length
           ? existingCtx.undeliveredWakes.members
           : [await memberFromCard(existing, existingCtx.ladder.ticketId ?? null, existingCtx.ladder.hops.at(-1)?.why ?? "its wake did not start")];
         const seenIds = new Set(prevMembers.map((x) => x.cardId));
         const seenKeys = new Set(prevMembers.map((x) => x.key));
         const addedEntries: UndeliveredMember[] = [];
-        const addedBatch: FixerUndelivered[] = [];
-        for (let i = 0; i < entries.length; i++) {
-          const e = entries[i]!;
-          if (seenIds.has(e.cardId) || seenKeys.has(e.key)) continue;
-          seenIds.add(e.cardId);
-          seenKeys.add(e.key);
-          addedEntries.push(e);
-          addedBatch.push(batch[i]!);
+        const addedItems: Array<{ question: string; at: string }> = [];
+        for (const item of toFold) {
+          const itemMembers = await membersFromCard(item.d, item.ticketId, item.why);
+          let itemAdded = false;
+          for (const e of itemMembers) {
+            if (seenIds.has(e.cardId) || seenKeys.has(e.key)) continue;
+            seenIds.add(e.cardId);
+            seenKeys.add(e.key);
+            addedEntries.push(e);
+            itemAdded = true;
+          }
+          if (itemAdded) addedItems.push({ question: item.d.question, at: t.toISOString() });
         }
         const nextMembers = [...prevMembers, ...addedEntries];
         const nextGroup: UndeliveredGroup = {
@@ -862,7 +881,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
           members: nextMembers,
         };
         const prevItems = Array.isArray(existingCtx.items) ? existingCtx.items : [{ question: existing.question, at: existing.createdAt.toISOString() }];
-        const nextItems = [...prevItems, ...addedBatch.map((b) => ({ question: b.d.question, at: t.toISOString() }))];
+        const nextItems = [...prevItems, ...addedItems];
         const anyOwner = nextMembers.some((m) => m.ownerLevel);
         const upgradeOwner = existingCtx.decisionsKind !== "alert:fault_owner" && anyOwner;
         if (existing.dedupeKey !== groupKey) {
@@ -880,15 +899,30 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
               fault: { kind: (nextMembers[0]?.kind ?? existingCtx.fault?.kind ?? "blocker-done-not-moved") as FaultContext["kind"], key: faultKey },
               ladder: { ...existingCtx.ladder, ticketId: null, groupBy: groupKey, ...(upgradeOwner ? { kind: "fault_owner" as const, topRung: "owner" as const } : {}) },
               ...(upgradeOwner ? { decisionsKind: "alert:fault_owner" } : {}),
-              lastAppendedAt: t.toISOString(),
+              ...(addedItems.length ? { lastAppendedAt: t.toISOString() } : {}),
             }),
           })
           .where(and(eq(decisions.id, existing.id), eq(decisions.status, "open")))
           .returning({ id: decisions.id });
         if (updated.length) {
-          await withdrawFolded(batch.map((b) => b.d), existing.id);
+          if (existingCtx.ladder.rung === "fixer") {
+            const label = actsNext({ open: true, rung: existingCtx.ladder.rung }, t).label;
+            const reasons = [...new Set(nextMembers.map((e) => e.why))];
+            const climbWhy = `not delivered to ${label}: ${nextMembers.length} wakes (${reasons.length === 1 ? reasons[0] : "undelivered"})`;
+            if (await deps.alerts.climbNow(existing.id, climbWhy)) {
+              await withdrawFolded(toFold.map((b) => b.d), existing.id);
+              climbed++;
+            }
+          } else {
+            await withdrawFolded(toFold.map((b) => b.d), existing.id);
+          }
           continue;
         }
+      }
+
+      const entries: UndeliveredMember[] = [];
+      for (const item of batch) {
+        entries.push(...(await membersFromCard(item.d, item.ticketId, item.why)));
       }
 
       if (batch.length === 1) {
