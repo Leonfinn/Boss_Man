@@ -505,6 +505,8 @@ export async function buildApp(opts: AppOptions) {
       const closed = await clearing.check();
       await runnerRebuilt(db, { companyId, wake: (input) => scheduler.notify(input.agentId, input as { ticketId: string; reason: string; note: string; priority?: number }), now: opts.now?.() });
       if (closed) await notes.syncDecisions();
+      // BOS-4193: runner code that just reached the runners can finish a feature whose last ticket closed at merge.
+      await feedback.syncLiveFeatures(companyId).catch(() => undefined);
     } });
   // The live commit each company's server runs (BOS-284): a deploy, a switch-back, a rollback or a
   // restart after a hand-apply wakes the Release Manager. Its deps are filled in further down.
@@ -514,6 +516,8 @@ export async function buildApp(opts: AppOptions) {
     closeTicket: (id) => work.updateTicket(id, { state: "done" }),
     notifyOwner: (n) => notes.notify({ ...n, agentId: null }),
     afterLive: (companyId) => releaseGoLive?.(companyId) ?? Promise.resolve(),
+    // BOS-4193: a new live commit re-runs the feature release rule, so a feature whose last ticket closed at merge releases now its code runs.
+    afterLiveChange: (companyId) => feedback.syncLiveFeatures(companyId),
     // DR-052: go-live setup cards are filled and checked with the host's facts, like every other owner card.
     // hostFacts is created just below; this only runs on a later release pass.
     // BOS-1650: the values behind `[when <fact>]` steps come from the same record server_status shows; null when it can't be read.
@@ -688,6 +692,8 @@ export async function buildApp(opts: AppOptions) {
     // BOS-1645: `review` is built further down; this only runs during a drain pass.
     landingMerges: () => review.landingMergesByCompany(),
     landingMergeIds: () => review.landingMergeIds(),
+    // BOS-4473: the same gate count the deploy wait's checksRunning adds, so the wrap-up banner counts what that wait counts.
+    gateChecksRunning: () => review.gateState().running,
     landingEndsAt: async () => (await review.landingWaitFacts()).endsAt,
     // BOS-2672: the owner's wrap-up is tied to the whole update chain it was pressed for (`deployWait` is built further down; this only runs on a pass).
     updateChain: (tied) => readUpdateChain(db, { wait: () => deployWait.get(), trialUntil: () => selfDeploy.trialUntil(), facts: () => selfDeploy.chainFacts() }, tied),

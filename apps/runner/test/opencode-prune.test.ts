@@ -707,4 +707,174 @@ describe("OpenCode session prune (BOS-616)", () => {
     expect(r3).toMatchObject({ databases: 2, deleted: 0, failed: 0, converted: 2, vacuumBlocked: 0 });
     expect([...failures.values()][0]!.count).toBe(1);
   });
+
+  it("defers a busy agent's deletes and incremental vacuum without touching its DB, prunes idle siblings, and finishes on targeted retry (BOS-4515)", async () => {
+    const { root, bin, stateDir } = setup();
+    const agents = path.join(root, "agents");
+    const georgeId = "11111111-1111-4111-8111-111111111111";
+    const zippyId = "22222222-2222-4222-8222-222222222222";
+    const otherId = "33333333-3333-4333-8333-333333333333";
+    const georgeHome = dataHome(path.join(agents, georgeId, ".local"), "share", { ses_gOld: 10, ses_gNew: 1 });
+    const zippyHome = dataHome(path.join(agents, zippyId, ".local"), "share", { ses_zOld: 10, ses_zNew: 1 });
+    const otherHome = dataHome(path.join(agents, otherId, ".local"), "share", { ses_oOld: 10 });
+    fakeControl(otherHome, { listFail: true });
+
+    // Seed both george and zippy with auto_vacuum = 2 and freed pages waiting to be reclaimed.
+    for (const h of [georgeHome, zippyHome]) {
+      const db = new DatabaseSync(path.join(h, "opencode", "opencode.db"));
+      db.exec("pragma auto_vacuum = 2; vacuum; pragma journal_mode = wal; create table junk (id integer primary key, data text)");
+      const ins = db.prepare("insert into junk (id, data) values (?, ?)");
+      db.exec("begin");
+      for (let i = 0; i < 400; i++) ins.run(i, "x".repeat(4096));
+      db.exec("commit");
+      db.exec("delete from junk");
+      db.close();
+    }
+    const georgeDb = path.join(georgeHome, "opencode", "opencode.db");
+    const zippyDb = path.join(zippyHome, "opencode", "opencode.db");
+    const georgeFreelistBefore = Number(one(georgeDb, "pragma freelist_count"));
+    expect(georgeFreelistBefore).toBeGreaterThan(200);
+
+    const failures: OpencodePruneFailureState = new Map();
+    const retryDelays: number[] = [];
+    const logs: string[] = [];
+    const homes = [georgeHome, zippyHome, otherHome];
+
+    // Pass 1: george has a live OpenCode run; zippy is idle; other fails listing.
+    const r1 = await pruneOpencodeSessions({
+      keepDays: 3,
+      dataHomes: homes,
+      agentsRoot: agents,
+      stateDir,
+      whileDatabaseIdle: (agentId, fn) => (agentId === georgeId ? Promise.resolve(null) : fn({ shouldYield: () => false })),
+      vacuumRetryDelayMs: 60_000,
+      scheduleVacuumRetry: (ms) => retryDelays.push(ms),
+      failureCounts: failures,
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+      log: (m) => logs.push(m),
+    });
+    expect(r1).toMatchObject({ databases: 3, deleted: 1, failed: 1, deferred: 1, deferredDataHomes: [georgeHome] });
+    expect(left(zippyHome)).toEqual(["ses_zNew"]);
+    expect(Number(one(zippyDb, "pragma freelist_count"))).toBe(0);
+    // George's DB was untouched: no deletes, no incremental vacuum, no failure recorded.
+    expect(left(georgeHome)).toEqual(["ses_gNew", "ses_gOld"]);
+    expect(Number(one(georgeDb, "pragma freelist_count"))).toBe(georgeFreelistBefore);
+    expect(retryDelays).toEqual([60_000]);
+    expect(failures.size).toBe(1);
+    expect([...failures.values()][0]!.count).toBe(1);
+    expect(logs.join("\n")).toMatch(/deferred because an OpenCode run is live; retrying in 1 min/);
+
+    // Pass 2: targeted retry once george goes idle finishes george's DB without touching other's failure count.
+    const r2 = await pruneOpencodeSessions({
+      keepDays: 3,
+      dataHomes: homes,
+      onlyDataHomes: new Set(r1.deferredDataHomes),
+      agentsRoot: agents,
+      stateDir,
+      whileDatabaseIdle: (_agentId, fn) => fn({ shouldYield: () => false }),
+      failureCounts: failures,
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+    });
+    expect(r2).toMatchObject({ databases: 1, deleted: 1, failed: 0, deferred: 0, deferredDataHomes: [] });
+    expect(left(georgeHome)).toEqual(["ses_gNew"]);
+    expect(Number(one(georgeDb, "pragma freelist_count"))).toBe(0);
+    // otherHome's prior failure entry is preserved across a targeted retry.
+    expect(failures.size).toBe(1);
+    expect([...failures.values()][0]!.count).toBe(1);
+  });
+
+  it("yields after the current delete or incremental_vacuum slice when a waiting OpenCode run arrives (BOS-4515)", async () => {
+    const { root, bin, stateDir } = setup();
+
+    // Case A: yield mid-delete batch as soon as a waiting run arrives after the first delete.
+    const delHome = dataHome(root, "del-yield", { ses_1: 20, ses_2: 19, ses_3: 18, ses_4: 17 });
+    {
+      const db = new DatabaseSync(path.join(delHome, "opencode", "opencode.db"));
+      db.exec("pragma auto_vacuum = 2; vacuum;");
+      db.close();
+    }
+    const delLogs: string[] = [];
+    const delRetries: number[] = [];
+    const rDel = await pruneOpencodeSessions({
+      keepDays: 3,
+      dataHomes: [delHome],
+      stateDir,
+      whileDatabaseIdle: (_agentId, fn) => fn({ shouldYield: () => left(delHome).length <= 3 }),
+      vacuumRetryDelayMs: 60_000,
+      scheduleVacuumRetry: (ms) => delRetries.push(ms),
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+      log: (m) => delLogs.push(m),
+    });
+    expect(rDel).toMatchObject({ databases: 1, deleted: 1, failed: 0, deferred: 1, deferredDataHomes: [delHome] });
+    expect(left(delHome)).toEqual(["ses_2", "ses_3", "ses_4"]);
+    expect(delRetries).toEqual([60_000]);
+    expect(delLogs.join("\n")).toMatch(/yielded to a waiting OpenCode run; resuming in 1 min/);
+
+    // Case B: yield mid-incremental_vacuum after the first slice instead of draining all freed pages.
+    const vacHome = dataHome(root, "vac-yield", { ses_recent: 1 });
+    const vacFile = path.join(vacHome, "opencode", "opencode.db");
+    {
+      const db = new DatabaseSync(vacFile);
+      db.exec("pragma auto_vacuum = 2; vacuum; pragma journal_mode = wal; create table junk (id integer primary key, data text)");
+      const ins = db.prepare("insert into junk (id, data) values (?, ?)");
+      db.exec("begin");
+      for (let i = 0; i < 1500; i++) ins.run(i, "y".repeat(4096));
+      db.exec("commit");
+      db.exec("delete from junk");
+      db.close();
+    }
+    const freelistBefore = Number(one(vacFile, "pragma freelist_count"));
+    expect(freelistBefore).toBeGreaterThan(1000);
+    const vacLogs: string[] = [];
+    const rVac = await pruneOpencodeSessions({
+      keepDays: 3,
+      dataHomes: [vacHome],
+      stateDir,
+      stepPages: 150,
+      maxSteps: 20,
+      vacuumSliceSteps: 2,
+      whileDatabaseIdle: (_agentId, fn) => fn({ shouldYield: () => Number(one(vacFile, "pragma freelist_count")) < freelistBefore }),
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+      log: (m) => vacLogs.push(m),
+    });
+    const freelistAfter = Number(one(vacFile, "pragma freelist_count"));
+    expect(rVac).toMatchObject({ databases: 1, deleted: 0, failed: 0, deferred: 1, deferredDataHomes: [vacHome] });
+    expect(rVac.reclaimedBytes).toBeGreaterThan(0);
+    expect(freelistAfter).toBeLessThan(freelistBefore);
+    expect(freelistAfter).toBeGreaterThan(0); // yielded after first slice, did not drain all pages
+    expect(vacLogs.join("\n")).toMatch(/yielded to a waiting OpenCode run/);
+  });
+
+  it("skips whileDatabaseIdle on an already-clean database with nothing to delete or reclaim (BOS-4515)", async () => {
+    const { root, bin, stateDir } = setup();
+    const clean = dataHome(root, "clean", { ses_new: 0.5 });
+    {
+      const db = new DatabaseSync(path.join(clean, "opencode", "opencode.db"));
+      db.exec("pragma auto_vacuum = 2; vacuum;");
+      db.close();
+    }
+    let holdCalls = 0;
+    const r = await pruneOpencodeSessions({
+      keepDays: 3,
+      dataHomes: [clean],
+      stateDir,
+      whileDatabaseIdle: (_agentId, fn) => {
+        holdCalls++;
+        return fn({ shouldYield: () => false });
+      },
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+    });
+    expect(r).toMatchObject({ databases: 1, deleted: 0, failed: 0, deferred: 0, deferredDataHomes: [] });
+    expect(holdCalls).toBe(0);
+  });
 });
