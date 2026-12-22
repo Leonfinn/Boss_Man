@@ -877,4 +877,46 @@ describe("OpenCode session prune (BOS-616)", () => {
     expect(r).toMatchObject({ databases: 1, deleted: 0, failed: 0, deferred: 0, deferredDataHomes: [] });
     expect(holdCalls).toBe(0);
   });
+
+  it("counts deferrals, forces one bounded window after N, and counts a window that cannot start as a failure (BOS-4519)", async () => {
+    const { root, bin, stateDir } = setup();
+    const agents = path.join(root, "agents");
+    const georgeId = "11111111-1111-4111-8111-111111111111";
+    const georgeHome = dataHome(path.join(agents, georgeId, ".local"), "share", { ses_gOld: 10, ses_gNew: 1 });
+    const failures: OpencodePruneFailureState = new Map();
+    const deferrals = new Map<string, number>();
+    const calls: Array<{ bounded: boolean }> = [];
+    const logs: string[] = [];
+    const base = { keepDays: 3, dataHomes: [georgeHome], agentsRoot: agents, stateDir, failureCounts: failures, deferralCounts: deferrals, boundedAfterDeferrals: 3, bin, now: NOW, env: { PATH: process.env.PATH }, log: (m: string) => logs.push(m) };
+    // The agent is always busy: the plain hold is refused, and so is the bounded one (the run never ends in time).
+    const busy = <T,>(_a: string | null, _fn: unknown, bounded?: unknown): Promise<T | null> => {
+      calls.push({ bounded: Boolean(bounded) });
+      return Promise.resolve(null);
+    };
+    for (let pass = 1; pass <= 2; pass++) {
+      await pruneOpencodeSessions({ ...base, whileDatabaseIdle: busy as never });
+      expect([...deferrals.values()]).toEqual([pass]);
+      expect(failures.size).toBe(0); // a deferral alone is not a failure
+    }
+    expect(calls.every((c) => !c.bounded)).toBe(true);
+    // Third deferral in a row: one bounded window is tried, it cannot start, so it is a failure and the count starts again.
+    const r3 = await pruneOpencodeSessions({ ...base, whileDatabaseIdle: busy as never });
+    expect(calls.at(-1)).toEqual({ bounded: true });
+    expect(r3.deferredDataHomes).toEqual([georgeHome]);
+    expect([...failures.values()][0]).toMatchObject({ count: 1 });
+    expect([...failures.values()][0]!.reason).toMatch(/kept running/);
+    expect(deferrals.size).toBe(0);
+    expect(logs.join("\n")).toMatch(/deferred 3 times in a row/);
+
+    // After three more deferrals, the bounded window runs: the work is done and both counts clear.
+    for (let pass = 0; pass < 2; pass++) await pruneOpencodeSessions({ ...base, whileDatabaseIdle: busy as never });
+    const r6 = await pruneOpencodeSessions({
+      ...base,
+      whileDatabaseIdle: ((_a: string | null, fn: (c: { shouldYield: () => boolean }) => Promise<unknown>, bounded?: unknown) => (bounded ? fn({ shouldYield: () => false }) : Promise.resolve(null))) as never,
+    });
+    expect(r6).toMatchObject({ deleted: 1, failed: 0 });
+    expect(left(georgeHome)).toEqual(["ses_gNew"]);
+    expect(deferrals.size).toBe(0);
+    expect(failures.size).toBe(0);
+  });
 });
