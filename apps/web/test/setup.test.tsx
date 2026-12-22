@@ -347,7 +347,7 @@ describe("setup wizard frame (BOS-2826)", () => {
 });
 
 describe("setup wizard: a new company's run time limit (BOS-3666)", () => {
-  const withLimit: Company = { ...company, maxRunMinutes: 90 };
+  const withLimit: Company = { ...company, maxRunMinutes: 480 };
 
   it("shows the limit the new company was given, on the company step", async () => {
     stubFetchByUrl({
@@ -357,7 +357,7 @@ describe("setup wizard: a new company's run time limit (BOS-3666)", () => {
     });
     render(<Setup companies={[withLimit]} go={() => {}} onChanged={() => {}} />);
     const field = (await screen.findByLabelText("Most minutes one run may go")) as HTMLInputElement;
-    expect(field.value).toBe("90");
+    expect(field.value).toBe("480");
   });
 
   it("lets the owner clear it, and the clear goes to the server as no limit", async () => {

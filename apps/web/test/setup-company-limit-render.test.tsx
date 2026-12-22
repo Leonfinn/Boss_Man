@@ -53,7 +53,7 @@ afterAll(async () => {
 const scratch = process.env.BOSSMAN_SCRATCH;
 const shotPath = async (name: string) => (scratch ? (await import("node:path")).join(scratch, `setup-company-limit-${name}.png`) : null);
 
-const company: Company = { id: "c1", name: "A very long company name, the kind a new owner might paste in", mission: "Research and write a monthly report on garden-centre trends for our customers.", paused: false, maxRunMinutes: 90, agents: [] };
+const company: Company = { id: "c1", name: "A very long company name, the kind a new owner might paste in", mission: "Research and write a monthly report on garden-centre trends for our customers.", paused: false, maxRunMinutes: 480, agents: [] };
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="page">${renderToStaticMarkup(<CompanyStep company={company} onCreated={() => {}} />)}</div></main></body></html>`;
 
@@ -93,7 +93,7 @@ describe.skipIf(!browser)("setup company step: the run time limit field (BOS-366
         await page.setContent(html, { waitUntil: "load" });
         const got = await page.evaluate(read);
         expect(got.hasField).toBe(true);
-        expect(got.value).toBe("90");
+        expect(got.value).toBe("480");
         expect(got.hasLabel).toBe(true);
         expect(got.labelAbove).toBe(true);
         expect(got.saveVisible).toBe(true);

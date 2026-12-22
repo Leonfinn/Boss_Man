@@ -344,7 +344,7 @@ describe("the activity log for fence, advice and run limit changes (BOS-2063)", 
   it("records each changed setting with its new value, and nothing for an unchanged one", async () => {
     const c = (ctx = await setup(["fence"]));
     const url = `/api/companies/${c.company.id}`;
-    // A new company now starts with a default run time limit (BOS-3666, 90 minutes), so 120 is the real change here.
+    // A new company now starts with a default run time limit (BOS-3666, 480 minutes), so 120 is the real change here.
     expect((await c.req("PATCH", url, { fenceMode: "off", permissionJudge: "advise", maxRunMinutes: 120 })).statusCode).toBe(200);
     expect(await lines(c)).toEqual(expect.arrayContaining(["Owner set the agent fence to Off", "Owner set permission-card advice to Advise", "Owner set runs to end after 120 minutes"]));
     expect(await lines(c)).toHaveLength(3);

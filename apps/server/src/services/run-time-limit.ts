@@ -17,17 +17,16 @@ export const LEAVE_RUN_LIMIT = "Leave it";
  * BOS-3666: the limit a company starts with when the setup wizard creates it, so a new user's first runaway run
  * has a stop. The owner can change or clear it on the same step and in Settings.
  *
- * The figure comes from the runs history, not a guess. The runs-history export in
- * engineering/watches/bos-3529-runs-10-dec-1320-1720 (221 runs, 10 Dec 2026 13:20-17:20 UTC) includes ordinary
- * ticket work: its longest ticket run — the 100th percentile (the maximum) — was 918 seconds (15.3 minutes, Brains
- * on BOS-4106). The fuller week export in engineering/bos-3436-runs-export-method (8,951 runs, 26 Nov 15:00 to
- * 3 Dec 15:00 UTC) has ordinary developers' mean run times of 8-15 minutes (Zippy 495 s, George 784 s, Bungle
- * 904 s; medians 107-201 s), and the longest of its 368 timer-woken runs — also the 100th percentile — was 397
- * seconds (6.6 minutes). 90 minutes (5,400 s) is 5.9x the longest ticket run and 13.6x the longest timer-woken
- * run, so it stops a run that has genuinely hung without cutting off even the slowest honest run, and the owner
- * still gets the "stop or raise it" card if it fires.
+ * The figure comes from the runs history, not a guess. The 14-day export in
+ * engineering/analytics/bos-3666-how-long-runs-last-8-to-21-december-2026 covers 8 to 21 December 2026 and includes
+ * background (infinite-model) runs: of 9,209 ticket runs, the longest that ended normally took 344 minutes
+ * (background p99 = 344; all normal runs p99 = 61), and the 99.9th percentile of all ticket runs was 311 minutes
+ * (the longest of any kind, 602 minutes, was stopped as hung). 480 minutes (8 hours) is 1.4x the longest honest
+ * ticket run and above the 99.9th percentile; it would have stopped 2 of the 9,209 runs (one hung, one still
+ * running after its ticket was finished). That leaves plenty of room for honest work while still stopping a run
+ * that has genuinely hung, and the owner still gets the "stop or raise it" card if it fires.
  */
-export const DEFAULT_MAX_RUN_MINUTES = 90;
+export const DEFAULT_MAX_RUN_MINUTES = 480;
 
 /** The text a stopped run carries as its reason; the outcome is "stopped: " plus this. */
 export const runLimitReason = (minutes: number) => `run time limit (${minutes} min)`;
