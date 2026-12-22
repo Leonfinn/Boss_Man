@@ -1804,6 +1804,16 @@ describe("inline code hidden execution, secret reads and outside writes go to th
     `node -e 'const {env}=process; console.log(env.GH)'`,
     `node -e 'console.log(process["e"+"nv"])'`,
     `node -e 'console.log(Object.entries(process).find(([k])=>k==="env"))'`,
+    // BOS-4526: process as a value, Reflect and descriptors.
+    `node -e 'const p=process; console.log(p.env)'`,
+    `node -e 'console.log(Reflect.get(process, "en"+"v"))'`,
+    `node -e 'console.log(Reflect.get(globalThis.process, "e"+"nv"))'`,
+    `node -e 'console.log(Object.getOwnPropertyDescriptor(globalThis.process, "e"+"nv").value)'`,
+    `node -e 'console.log({...process}.env)'`,
+    `node -e 'console.log(Object.keys(globalThis.process))'`,
+    `python3 -c 'import os as o; print(o.environ)'`,
+    `python3 -c 'from os import environ as e; print(e)'`,
+    `python3 -c 'import os; print(getattr(os, "envi"+"ron"))'`,
     // Kind E: writes, renames, copies and moves to a literal path outside checkout, scratch or /tmp.
     `node -e 'require("fs").writeFileSync("/etc/x", "y")'`,
     `node -e 'require("fs").renameSync("/home/node/other", "/tmp/x")'`,
@@ -1819,6 +1829,8 @@ describe("inline code hidden execution, secret reads and outside writes go to th
 
   it.each([
     "node -e 'console.log(process.version)'",
+    "node -e 'console.log(process.platform, process.argv.length, process.cwd())'",
+    "node -e 'process.stdout.write(String(globalThis.process.pid)); process.exit(0)'",
     "node -e 'console.log(1)'",
     `node -e 'const {chromium}=require("playwright");console.log("exec:",chromium.executablePath())'`,
     `node -e 'const s = "git branch -a"; const t = "ls -d /tmp"'`,
