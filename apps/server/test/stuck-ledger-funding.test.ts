@@ -128,6 +128,18 @@ describe("the daily check (BOS-3392)", () => {
     expect(cards[0]!.question).toContain("Claude app");
   });
 
+  it("a Google plan is compared on its own allowance reading, and its card names Google, not Claude (BOS-3545)", async () => {
+    const [g] = await ctx.db.insert(fundingSources).values({ name: "Google AI plan", kind: "subscription", provider: "google" }).returning();
+    await ctx.run(g!.id, "2026-11-30T10:00:00", 2_500_000);
+    await ctx.sample(g!.id, "2026-11-30T09:00:00", 0.2, "gemini.five_hour");
+    await ctx.sample(g!.id, "2026-11-30T18:00:00", 0.2, "gemini.five_hour");
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain('Google plan "Google AI plan"');
+    expect(cards[0]!.question).not.toContain("Claude");
+  });
+
   it("use that the reading followed raises nothing; a run on another account is not counted against this one", async () => {
     const a = await ctx.account("Claude Max");
     const b = await ctx.account("Claude Max 2");
