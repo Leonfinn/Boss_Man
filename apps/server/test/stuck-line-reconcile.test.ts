@@ -187,8 +187,8 @@ describe("no-landing", () => {
 describe("queue-growing", () => {
   it("raises it when the queue is higher on 3 passes in a row and the oldest check has waited over 60 minutes", async () => {
     const { api, starts, found } = fakeApi(ctx.db);
-    // The oldest queued check has waited 70 minutes at the first pass, and stays under the 90-minute quick ceiling.
-    const oldest = ctx.at(70);
+    // The oldest queued check has waited 45 minutes at the first sample; 3 samples (15 minutes) later it is 60, and 70 at the last.
+    const oldest = ctx.at(45);
     let first = true;
     let now = ctx.clock;
     let seq = 0;
@@ -199,7 +199,7 @@ describe("queue-growing", () => {
         first = false;
       }
       await lineReconcile(ctx.db, now, api, {});
-      now = new Date(now.getTime() + MIN);
+      now = new Date(now.getTime() + 5 * MIN);
     }
 
     const growing = found.filter((f) => f.kind === "queue-growing");

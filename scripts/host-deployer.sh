@@ -53,6 +53,9 @@
 #   STAGING_RATE_LIMIT_SECONDS  min gap between two staging deploys (300)
 #   STAGING_TIMEOUT_SECONDS     longest a staging deploy may run before it is stopped (1800). The lane shares the deployer's one lock, so
 #                               a production request that arrives meanwhile waits for it (at most this long, and an urgent one too).
+#   STAGING_IDLE_SECONDS        seconds to keep staging up after a deploy and smoke check before stopping it to free host memory (BOS-4484):
+#                               0 (default) = stop immediately after the smoke check; 1-86400 = stop after that many idle seconds; off = keep running.
+#   STAGING_MANUAL_IDLE_SECONDS grace window (seconds, default 1800, 0-86400) before auto-stopping a staging stack started by hand outside the deployer.
 #   WATCH_ENABLED               1 = always-on liveness watchman (DR-020 Part H, default 1); 0 = off
 #   WATCH_DOWN_TICKS            consecutive 1-minute misses before evidence capture, recovery or alert (default 3, 1-30)
 #   WATCH_RECOVERY_WAIT_SECONDS seconds to wait for /api/ready after a recovery action (default 45, 5-300)
@@ -109,7 +112,7 @@ deployer_sha() {
 }
 WEBHOOK_URL="" WEBHOOK_ON_SUCCESS=0 RATE_LIMIT_SECONDS=600 AVAILABLE_REFRESH_SECONDS=300
 ROOT_SCRIPTS=approve # BOS-2884: approve = a change to the root-run scripts goes in with Approve; hand = the owner applies it (as before)
-STAGING_DIR="" STAGING_RATE_LIMIT_SECONDS=300 STAGING_TIMEOUT_SECONDS=1800 # the staging lane (BOS-1472); off while STAGING_DIR is empty
+STAGING_DIR="" STAGING_RATE_LIMIT_SECONDS=300 STAGING_TIMEOUT_SECONDS=1800 STAGING_IDLE_SECONDS=0 STAGING_MANUAL_IDLE_SECONDS=1800 # the staging lane (BOS-1472, BOS-4484); off while STAGING_DIR is empty
 BG_STOP_SECONDS="${BG_STOP_SECONDS:-60}" # a planned stop's grace before Docker sends SIGKILL (BOS-794); the server's shutdown drains work
 [[ $BG_STOP_SECONDS =~ ^[0-9]{1,4}$ ]] || BG_STOP_SECONDS=60
 # BOS-2058 (rule b): the idle colour's build has an end of its own. A build that hangs is stopped here, the update fails
@@ -211,6 +214,17 @@ fi
 if [[ -n $HEARTBEAT_URL ]]; then
   [[ $HEARTBEAT_URL =~ ^https?://[^[:space:]\"\'\\]+$ ]] || { echo "ERROR: HEARTBEAT_URL in host.conf must be an http:// or https:// URL without spaces or quotes." >&2; exit 1; }
 fi
+# Staging idle-stop settings (BOS-4484): validated on every run and by --self-check before a swap.
+if [[ $STAGING_IDLE_SECONDS != off ]]; then
+  if ! { [[ $STAGING_IDLE_SECONDS =~ ^[0-9]{1,5}$ ]] && ((10#$STAGING_IDLE_SECONDS >= 0 && 10#$STAGING_IDLE_SECONDS <= 86400)); }; then
+    echo "ERROR: STAGING_IDLE_SECONDS in host.conf must be off or a whole number from 0 to 86400." >&2; exit 1
+  fi
+  STAGING_IDLE_SECONDS=$((10#$STAGING_IDLE_SECONDS))
+fi
+if ! { [[ $STAGING_MANUAL_IDLE_SECONDS =~ ^[0-9]{1,5}$ ]] && ((10#$STAGING_MANUAL_IDLE_SECONDS >= 0 && 10#$STAGING_MANUAL_IDLE_SECONDS <= 86400)); }; then
+  echo "ERROR: STAGING_MANUAL_IDLE_SECONDS in host.conf must be a whole number from 0 to 86400." >&2; exit 1
+fi
+STAGING_MANUAL_IDLE_SECONDS=$((10#$STAGING_MANUAL_IDLE_SECONDS))
 # BOS-2884: --self-check reads the settings above (a bad host.conf or ROOT_SCRIPTS already stopped us) and writes nothing.
 # self_update runs the new copy with it before swapping it in.
 if ((SELFCHECK)); then echo "host-deployer: self-check ok (ROOT_SCRIPTS=$ROOT_SCRIPTS)"; exit 0; fi
@@ -2538,13 +2552,139 @@ staging_lane_file() { # tells the server whether the lane is on, so it only offe
   chmod 644 "$OUTBOX/staging-lane.json.tmp"; mv "$OUTBOX/staging-lane.json.tmp" "$OUTBOX/staging-lane.json"
 }
 staging_git() { (umask 022; git -c safe.directory="$STAGING_DIR" -C "$STAGING_DIR" "$@"); }
+# BOS-4484: read-only .env reader for the staging checkout (never sources .env), matching deploy-staging.sh.
+staging_env_get() { # key
+  local f="$STAGING_DIR/.env" line v
+  [[ -f $f && ! -L $f ]] || return 0
+  line="$({ grep -E "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=" "$f" || true; } | tail -n 1)"
+  [[ -n $line ]] || return 0
+  v="${line#*=}"; v="${v#"${v%%[![:space:]]*}"}"
+  if [[ $v == \"* ]]; then v="${v#\"}"; v="${v%%\"*}"
+  elif [[ $v == \'* ]]; then v="${v#\'}"; v="${v%%\'*}"
+  else v="${v%%[[:space:]]#*}"; v="${v%"${v##*[![:space:]]}"}"; fi
+  printf '%s\n' "$v"
+}
+staging_project() {
+  local p; p="$(staging_env_get COMPOSE_PROJECT_NAME)"; p="${p:-boss-man-staging}"
+  [[ $p =~ ^[a-z0-9][a-z0-9_-]*$ && $p != boss-man ]] || return 1
+  printf '%s\n' "$p"
+}
+staging_stack() {
+  local s; s="$(staging_env_get BOSSMAN_STACK)"; s="${s:-staging}"
+  [[ $s =~ ^[a-z0-9][a-z0-9]{0,15}$ && $s != runner && $s != netguard ]] || return 1
+  printf '%s\n' "$s"
+}
+# Running container IDs belonging to the staging compose project or staging launcher stack (deduplicated).
+staging_running_ids() {
+  have_docker || return 1
+  [[ -d $STAGING_DIR ]] || return 1
+  local proj stack cid
+  proj="$(staging_project)" || return 1
+  stack="$(staging_stack)" || return 1
+  local -a ids=()
+  while IFS= read -r cid; do
+    [[ -n $cid ]] || continue
+    [[ " ${ids[*]:-} " == *" $cid "* ]] || ids+=("$cid")
+  done < <(
+    docker ps -q --filter "label=com.docker.compose.project=$proj" 2>/dev/null || true
+    docker ps -q --filter "label=boss-man.stack=$stack" 2>/dev/null || true
+  )
+  ((${#ids[@]} > 0)) || return 1
+  printf '%s\n' "${ids[@]}"
+}
+staging_newest_started_epoch() { # cid...
+  local cid ts ep max=""
+  for cid in "$@"; do
+    ts="$(docker inspect -f '{{.State.StartedAt}}' "$cid" 2>/dev/null || true)"
+    [[ -n $ts ]] || continue
+    ep="$(date -d "$ts" +%s 2>/dev/null || true)"
+    [[ $ep =~ ^[0-9]+$ ]] || continue
+    if [[ -z $max ]] || ((ep > max)); then max=$ep; fi
+  done
+  [[ -n $max ]] && printf '%s\n' "$max"
+}
+# Fallback for Day 1 when STAGING_DIR is still checked out at a commit older than deploy-staging.sh --stop (BOS-4484):
+# delegates to the production checkout's deploy-staging.sh --stop with BOSSMAN_STAGING_DIR so host-deployer never runs
+# docker compose stop/down directly.
+staging_stop_fallback() {
+  [[ -x $REPO/scripts/deploy-staging.sh ]] || return 1
+  (cd "$STAGING_DIR" && BOSSMAN_STAGING_DIR="$STAGING_DIR" BOSSMAN_PRODUCTION_DIRS="$REPO" timeout 180 "$REPO/scripts/deploy-staging.sh" --stop) >>"$LOG" 2>&1
+}
+# Stops staging containers without removing volumes, data or built images (BOS-4484). Never touches production.
+staging_stop() {
+  if ((DRY)); then log "[dry-run] would stop staging stack in $STAGING_DIR"; return 0; fi
+  [[ -d $STAGING_DIR ]] || return 1
+  if [[ -x $STAGING_DIR/scripts/deploy-staging.sh ]]; then
+    local out="" rc=0
+    out="$(cd "$STAGING_DIR" && BOSSMAN_PRODUCTION_DIRS="$REPO" timeout 180 scripts/deploy-staging.sh --stop 2>&1)" || rc=$?
+    [[ -z $out ]] || printf '%s\n' "$out" >>"$LOG"
+    if ((rc == 0)); then return 0; fi
+    # Older staging checkout from before --stop existed: stop it with the same isolated compose + stack-label steps.
+    if [[ $out == *"Unknown option: --stop"* ]]; then
+      log "Staging checkout predates --stop; stopping staging stack with fallback."
+      staging_stop_fallback
+      return $?
+    fi
+    return "$rc"
+  fi
+  staging_stop_fallback
+}
+# BOS-4484: stops an idle staging stack on any deployer tick when no deploy request is waiting, freeing ~6 GB for
+# production's runner. Handles Day-1 already-running staging, delayed STAGING_IDLE_SECONDS windows, interrupted deploys,
+# and forgotten manual runs (after STAGING_MANUAL_IDLE_SECONDS grace).
+staging_idle_tick() {
+  [[ -n $STAGING_DIR && $STAGING_IDLE_SECONDS != off ]] || return 0
+  have_docker || return 0
+  local -a ids=()
+  local cid
+  while IFS= read -r cid; do [[ -n $cid ]] && ids+=("$cid"); done < <(staging_running_ids || true)
+  if ((${#ids[@]} == 0)); then
+    ((DRY)) || rm -f "$STATE/staging-stop-after"
+    return 0
+  fi
+  local now_s due=0 why="" deadline=""
+  now_s="$(date +%s)"
+  if [[ -f $STATE/staging-stop-after && ! -L $STATE/staging-stop-after ]]; then
+    deadline="$(cat "$STATE/staging-stop-after" 2>/dev/null || true)"
+    if [[ $deadline =~ ^[0-9]+$ ]] && ((now_s >= deadline)); then
+      due=1 why="idle window elapsed"
+    fi
+  else
+    local newest="" ended="" ended_s="" grace
+    newest="$(staging_newest_started_epoch "${ids[@]}" || true)"
+    if [[ -f $OUTBOX/staging-status.json && ! -L $OUTBOX/staging-status.json ]]; then
+      ended="$(jfield ended <"$OUTBOX/staging-status.json" 2>/dev/null || true)"
+      [[ -n $ended ]] && ended_s="$(date -d "$ended" +%s 2>/dev/null || true)"
+      [[ $ended_s =~ ^[0-9]+$ ]] || ended_s=""
+    fi
+    if [[ -n $newest && -n $ended_s ]] && ((newest <= ended_s + 60)); then
+      if ((now_s >= ended_s + STAGING_IDLE_SECONDS)); then
+        due=1 why="idle after last staging deploy"
+      fi
+    elif [[ -n $newest ]]; then
+      grace=$((STAGING_IDLE_SECONDS > STAGING_MANUAL_IDLE_SECONDS ? STAGING_IDLE_SECONDS : STAGING_MANUAL_IDLE_SECONDS))
+      if ((now_s >= newest + grace)); then
+        due=1 why="idle after manual start (${grace}s grace)"
+      fi
+    fi
+  fi
+  ((due)) || return 0
+  if ((DRY)); then log "[dry-run] staging idle ($why): would stop staging stack to free host memory."; return 0; fi
+  log "Stopping idle staging stack ($why) to free host memory."
+  if staging_stop; then
+    rm -f "$STATE/staging-stop-after"
+    log "Staging stack stopped to free host memory."
+  else
+    log "Warning: could not stop idle staging stack; will retry on the next tick."
+  fi
+}
 smoke_credentials_ok() { # the smoke account file: a plain file of ours, mode 600
   local f="$D/smoke-credentials"
   [[ -f $f && ! -L $f && $(stat -c %u "$f") == "$(id -u)" && $(stat -c %a "$f") =~ ^[0-7]00$ ]]
 }
 # A staging deploy that was cut off (host restart, killed deployer, out of memory) leaves staging-status.json at "running" for
 # ever, and the server then refuses every later staging request. Same rule as recover_interrupted: we hold the lock here, so
-# nothing is running; say so. Files only; no container is touched.
+# nothing is running; say so. Files only; no container is touched here (staging_idle_tick stops any running staging stack).
 recover_staging_interrupted() {
   local sf="$OUTBOX/staging-status.json" st
   [[ -f $sf && ! -L $sf ]] || return 0
@@ -2554,11 +2694,16 @@ recover_staging_interrupted() {
   S_ID="$(jfield id <<<"$st")" S_COMMIT="$(jfield to_commit <<<"$st")" S_STARTED="$(jfield started <<<"$st")" S_KV=(smoke=skipped)
   [[ -z $S_ID ]] && S_ID="interrupted-$(date +%s)"
   staging_done failed "The staging deploy of ${S_COMMIT:0:8} was cut off before it finished (the deployer was stopped part-way). Check what staging runs, then ask again; scripts/deploy-staging.sh --rollback in the staging folder puts the last good commit back."
+  # BOS-4484: if containers were left running by the interrupted deploy, let staging_idle_tick stop them on this tick.
+  if [[ -n $STAGING_DIR && $STAGING_IDLE_SECONDS != off ]]; then printf '0\n' >"$STATE/staging-stop-after"; fi
 }
 staging_tick() {
   local sreq="$INBOX/staging-request.json"
   staging_lane_file
-  [[ -e $sreq || -L $sreq ]] || return 0
+  if [[ ! -e $sreq && ! -L $sreq ]]; then
+    staging_idle_tick || log "Warning: staging idle check stopped with an error; production is unaffected."
+    return 0
+  fi
   if [[ -z $STAGING_DIR ]]; then
     # Lane off: answer once so the requester isn't left waiting, and drop the file.
     S_ID="" S_COMMIT="" S_STARTED="$(now)"
@@ -2617,6 +2762,7 @@ staging_tick() {
   if ((DRY)); then log "[dry-run] staging checks passed: would run scripts/deploy-staging.sh ${commit:0:8} in the staging folder, then the smoke checks"; return 0; fi
 
   printf '%s\n' "$(date +%s)" >"$STATE/last-staging"
+  rm -f "$STATE/staging-stop-after"
   write_staging_status running "Running: staging ${commit:0:8}"
   log "Running the staging deploy for ${commit:0:8} (request $id)."
   local before="" rc=0 log_from=0
@@ -2629,6 +2775,18 @@ staging_tick() {
     local tail_text
     tail_text="$(staging_log_tail "$log_from")"
     [[ -z $tail_text ]] || S_KV+=("log_tail=$tail_text")
+    # BOS-4484: do not leave a half-started failed staging stack holding host memory when auto-stop is on.
+    if [[ $STAGING_IDLE_SECONDS == 0 ]]; then
+      if staging_stop; then
+        S_KV+=(staging_stopped=true)
+      else
+        log "Warning: could not stop staging stack after failed deploy; will retry on the next tick."
+        S_KV+=(staging_stopped=false)
+        printf '0\n' >"$STATE/staging-stop-after"
+      fi
+    elif [[ $STAGING_IDLE_SECONDS != off ]]; then
+      printf '%s\n' "$(($(date +%s) + STAGING_IDLE_SECONDS))" >"$STATE/staging-stop-after"
+    fi
     staging_done failed "The staging deploy of ${commit:0:8} stopped with an error (exit $rc). The last lines of its log are in the staging record (log_tail); the deployer log on the host has the rest. Staging was not rolled back: scripts/deploy-staging.sh --rollback in the staging folder does that."; return 0
   fi
   # The smoke checks, from the checkout just deployed (merged code, like the deploy script itself).
@@ -2649,7 +2807,28 @@ staging_tick() {
     S_KV=(smoke=skipped)
   fi
   [[ -z $img ]] || S_KV+=(runner_image="$img")
-  staging_done deployed "Staging runs ${commit:0:8}.${failed:+ Smoke checks failed: $failed.}"
+  # BOS-4484: stop staging right after smoke checks (default STAGING_IDLE_SECONDS=0) while staging-status.json is still
+  # "running", so host memory is freed before the final status lands and production's runner reconciler never churns.
+  if [[ $STAGING_IDLE_SECONDS == 0 ]]; then
+    log "Stopping staging stack after smoke checks to free host memory."
+    if staging_stop; then
+      S_KV+=(staging_stopped=true)
+      rm -f "$STATE/staging-stop-after"
+      staging_done deployed "Staging tested ${commit:0:8} and stopped to free host memory.${failed:+ Smoke checks failed: $failed.}"
+    else
+      log "Warning: could not stop staging stack after smoke checks; will retry on the next tick."
+      S_KV+=(staging_stopped=false)
+      printf '0\n' >"$STATE/staging-stop-after"
+      staging_done deployed "Staging runs ${commit:0:8}.${failed:+ Smoke checks failed: $failed.}"
+    fi
+  elif [[ $STAGING_IDLE_SECONDS != off ]]; then
+    printf '%s\n' "$(($(date +%s) + STAGING_IDLE_SECONDS))" >"$STATE/staging-stop-after"
+    S_KV+=(staging_stopped=false)
+    staging_done deployed "Staging runs ${commit:0:8}.${failed:+ Smoke checks failed: $failed.}"
+  else
+    rm -f "$STATE/staging-stop-after"
+    staging_done deployed "Staging runs ${commit:0:8}.${failed:+ Smoke checks failed: $failed.}"
+  fi
 }
 
 # BOS-1004: "Create phone login". The server asks (inbox/phone-login.json) for the phone's read-only ntfy user; this
