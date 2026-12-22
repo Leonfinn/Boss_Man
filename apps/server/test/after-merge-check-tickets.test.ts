@@ -14,6 +14,7 @@ import { workflowService } from "../src/services/workflow.js";
 import { issueRunToken } from "../src/mcp.js";
 import { appendLine, CHECK_REPORTED_REASON, checkTicketDoneRefusal, checkTicketVerdict, FOLD_FROM, LONG_WATCH_FROM, longWatchNote, openLongWatchChecks, parkWaitingChecks, splitStuckWatches, SPLIT_LATER_FROM } from "../src/services/after-merge-check-tickets.js";
 import { reviewContext, type ReviewDeps } from "../src/services/review-ctx.js";
+import { mergeHolds, mergeWaits } from "../src/services/review-holds.js";
 import { EVENT_CHECK_END_FROM, eventCheckEndSweep, watchEndSweeps } from "../src/services/event-check-end.js";
 import { openBlockers } from "../src/services/ticket-links.js";
 import { wakeClass } from "../src/services/wake-classes.js";
@@ -1174,5 +1175,77 @@ describe("BOS-4460: finishMerged opens long-watch check tickets on merge (not at
     const reported = await c.setState(c.dev.id, { ticketId: legacy!.id, state: "done", summary: "1 pass: no main run cancelled in 3 days" });
     expect(reported.isError, reported.text).toBe(false);
     expect((await c.row(made.id!)).stateNote).toMatch(/reported: 2 pass/);
+  });
+});
+
+describe("BOS-4565: a check ticket made before its build merges does not hold that build's merge", () => {
+  it("create_ticket checksCriterion on an unmerged build links check -> build, lets the build merge, and still blocks closing when untied", async () => {
+    const c = await setup();
+    const ctx = reviewContext(c.db, { work: c.work } as unknown as ReviewDeps);
+    const [build] = await c.db
+      .insert(tickets)
+      .values({ companyId: c.co.company.id, projectId: c.project.id, title: "Unmerged build with check", systemState: "review", assigneeAgentId: c.dev.id, acceptanceCriteria: [BEFORE, LIVE], stateNote: "1 pass" })
+      .returning();
+
+    // Creating a check for an unmerged build does not add build -> check; instead check waits on build's merge.
+    const made = await c.create(c.dev.id, { title: "Check before merge", checksCriterion: { ticket: build!.id, criterion: 2 } });
+    expect(made.isError, made.text).toBe(false);
+    expect(made.text).toContain("waits for that ticket to merge");
+    expect((await c.row(made.id!)).systemState).toBe("backlog");
+    expect(await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, build!.id))).toEqual([]);
+    expect((await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, made.id!))).map((d) => [d.blockerTicketId, d.until])).toEqual([[build!.id, "merged"]]);
+
+    // Explicit waitsOn on the unmerged build is also accepted with no cycle refusal.
+    const explicit = await c.create(c.dev.id, { title: "Check with explicit waitsOn", checksCriterion: { ticket: build!.id, criterion: 2 }, waitsOn: build!.id });
+    expect(explicit.isError, explicit.text).toBe(false);
+    expect((await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, explicit.id!))).map((d) => [d.blockerTicketId, d.until])).toEqual([[build!.id, "merged"]]);
+
+    // The merge gate has nothing holding the build while its check tickets are open.
+    expect(await mergeWaits(c.db, build!)).toEqual([]);
+    expect(await mergeHolds(c.db, build!.id)).toEqual([]);
+
+    // Before merge, the build still cannot close with criterion 2 unreported.
+    const preMergeClose = await c.setState(c.dev.id, { ticketId: build!.id, state: "done", summary: "1 pass" });
+    expect(preMergeClose.isError).toBe(true);
+    expect(preMergeClose.text).toContain(`Not reported: "${LIVE.text}"`);
+
+    // The build merges cleanly with its checks open, and the check moves to Watching when released.
+    await ctx.finishMerged(await c.row(build!.id), "d".repeat(40), ["apps/server/src/app.ts"]);
+    await c.scheduler.releaseIfUnblocked(made.id!);
+    expect((await c.row(made.id!)).systemState).toBe("watching");
+    await c.db.update(tickets).set({ liveAt: new Date(), goLiveWait: null }).where(eq(tickets.id, build!.id));
+
+    // Once both checks are untied (cancelled without a verdict), the merged build still cannot close without reporting criterion 2.
+    for (const id of [made.id!, explicit.id!]) {
+      const cancelled = await c.setState(c.co.ceo.id, { ticketId: id, state: "done", outcome: "cancelled", summary: "Dropped before running" });
+      expect(cancelled.isError, cancelled.text).toBe(false);
+    }
+    const untiedClose = await c.setState(c.dev.id, { ticketId: build!.id, state: "done", summary: "1 pass; live now" });
+    expect(untiedClose.isError).toBe(true);
+    expect(untiedClose.text).toContain(`Not reported: "${LIVE.text}"`);
+  });
+
+  it("mergeWaits and mergeHolds ignore a legacy or sub-task waits-on link to the ticket's own check, while keeping normal waits", async () => {
+    const c = await setup();
+    const [build] = await c.db
+      .insert(tickets)
+      .values({ companyId: c.co.company.id, projectId: c.project.id, title: "Build with sub-task check", systemState: "review", assigneeAgentId: c.dev.id, acceptanceCriteria: [BEFORE, LIVE], stateNote: "1 pass" })
+      .returning();
+    const [other] = await c.db
+      .insert(tickets)
+      .values({ companyId: c.co.company.id, projectId: c.project.id, title: "Unrelated prerequisite", systemState: "in_progress", assigneeAgentId: c.other.id })
+      .returning();
+
+    // Sub-task check adds build -> check (until: done) via waitOnSubtask; mergeWaits must still ignore it.
+    const sub = await c.create(c.dev.id, { title: "Sub-task check", parent: build!.id, checksCriterion: { ticket: build!.id, criterion: 2 } });
+    expect(sub.isError, sub.text).toBe(false);
+    expect((await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, build!.id))).map((d) => [d.blockerTicketId, d.until])).toEqual([[sub.id, "done"]]);
+    expect(await mergeWaits(c.db, build!)).toEqual([]);
+    expect(await mergeHolds(c.db, build!.id)).toEqual([]);
+
+    // A normal waits-on link to another open ticket still holds the merge.
+    await c.work.addDependency(build!.id, { ticketId: other!.id, until: "merged" }, c.dev.id);
+    expect(await mergeWaits(c.db, build!)).toEqual([other!.id]);
+    expect(await mergeHolds(c.db, build!.id)).toEqual([{ kind: "waits", ids: [other!.id] }]);
   });
 });

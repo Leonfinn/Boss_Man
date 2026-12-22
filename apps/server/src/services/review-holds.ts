@@ -203,8 +203,9 @@ export async function waitsOnFix(db: Db, t: { id: string; projectId: string }, f
  */
 export async function mergeWaits(db: Db, t: { id: string; projectId: string; fixesMergeCheck: boolean }): Promise<string[]> {
   const linked = await db
-    .select({ id: ticketDependencies.blockerTicketId, until: ticketDependencies.until })
+    .select({ id: ticketDependencies.blockerTicketId, until: ticketDependencies.until, checksTicketId: tickets.checksTicketId })
     .from(ticketDependencies)
+    .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
     .where(and(eq(ticketDependencies.blockedTicketId, t.id), isNotNull(ticketDependencies.blockerTicketId)));
   const gate = t.fixesMergeCheck
     ? []
@@ -214,7 +215,8 @@ export async function mergeWaits(db: Db, t: { id: string; projectId: string; fix
         .where(and(eq(tickets.projectId, t.projectId), eq(tickets.fixesMergeCheck, true), ne(tickets.id, t.id), ne(tickets.systemState, "done")));
   const holding: string[] = [];
   for (const g of gate) if (await waitsOnFix(db, t, g.id)) holding.push(g.id);
-  const waits = [...linked.map((l) => ({ id: l.id!, until: l.until === "done" ? ("done" as const) : ("merged" as const) })), ...holding.map((id) => ({ id, until: "merged" as const }))].filter((w) => w.id !== t.id);
+  // BOS-4565: a ticket's own after-merge check (checksTicketId = t.id) can't finish before t merges, so never hold t's merge on it.
+  const waits = [...linked.filter((l) => l.checksTicketId !== t.id).map((l) => ({ id: l.id!, until: l.until === "done" ? ("done" as const) : ("merged" as const) })), ...holding.map((id) => ({ id, until: "merged" as const }))].filter((w) => w.id !== t.id);
   const out: string[] = [];
   for (const w of waits) if (!out.includes(w.id) && !(await ticketInForce(db, w.id, w.until))) out.push(w.id);
   return out;
