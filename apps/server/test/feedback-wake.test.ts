@@ -112,6 +112,20 @@ describe("feedback note wakes (BOS-4261)", () => {
     expect(await c.wakeRows(c.support!.id)).toHaveLength(1);
   });
 
+  it("wakes Support when a portal visitor edits their comment on an existing vote", async () => {
+    ctx = await setup();
+    const c = ctx;
+    const f = await c.feedback.createFeature(c.company.id, { title: "Exports", status: "planned", portalVisible: true, publicSummary: "Download your data." });
+    await c.feedback.portalVote(c.company.id, "visitor-2", { featureId: f.id, importance: "important", comment: "First version" });
+    expect(await c.wakeRows(c.support!.id)).toHaveLength(1);
+    // The first wake was already handled; an edited comment updates the same note and queues a fresh wake.
+    await c.db.delete(wakes).where(eq(wakes.reason, "feedback note"));
+    await c.feedback.portalVote(c.company.id, "visitor-2", { featureId: f.id, importance: "important", comment: "Edited version" });
+    const rows = await c.wakeRows(c.support!.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.note).toContain("via portal");
+  });
+
   it("words the CEO fallback as paused Support when the Support agent is paused", async () => {
     ctx = await setup({ ceoTriage: true });
     const c = ctx;
