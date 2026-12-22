@@ -242,6 +242,20 @@ describe("receipts and climbs (criterion 4)", () => {
     expect((await ctx.ladderOf(c2!.id)).rung).toBe("ceo");
   });
 
+  it("BOS-4536: a queued wake behind its agent's own live run does not climb; it does after 2 hours, or once no run is live", async () => {
+    const [t2] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Other", systemState: "ready", assigneeAgentId: ctx.dev.id }).returning();
+    const c2 = await ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "blocker-done-not-moved", key: "k-behind-run", ticketId: t2!.id, evidence: "Stuck.", fixerAgentId: ctx.dev.id, blocksOwner: false, clearWhen: { kind: "expectationMet", expectationId: "00000000-0000-0000-0000-000000000000" } });
+    // The agent is in a live run on another ticket.
+    const [live] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock }).returning();
+    ctx.advance(60);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(c2!.id)).rung).toBe("fixer");
+    // The run ends and the wake still has not started: it climbs.
+    await ctx.db.update(runs).set({ endedAt: clock, outcome: "done" }).where(eq(runs.id, live!.id));
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(c2!.id)).rung).toBe("ceo");
+  });
+
   it("not acted on by actBy: climbs once to the CEO, parks there, and never reaches the owner", async () => {
     const card = await raised();
     ctx.advance(31);
