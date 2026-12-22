@@ -416,10 +416,33 @@ export class MergeTrain {
   }
 
   /**
+   * BOS-4550: a seated member whose check has failed (and, while it waits on the ticket ahead, may be sent back without its
+   * commit ever landing). Its commit is not a base for anything behind it: on 22 Dec three tickets were built on a member whose
+   * check had failed 38 to 46 minutes earlier, and all three failed on its test.
+   */
+  private failedBase(m: TrainMember): boolean {
+    return m.status === "failed";
+  }
+
+  /**
+   * BOS-4550: the member a ticket at `i` stacks on: the nearest member ahead whose check has not failed. The head is never
+   * skipped (it prepares on main; a failed head either reruns on its commit or leaves, and the member behind restacks then).
+   */
+  private baseMember(i: number): TrainMember {
+    let j = i - 1;
+    while (j > 0 && this.failedBase(this.members[j]!)) j--;
+    return this.members[j]!;
+  }
+
+  /**
    * BOS-3859: true while the unproven cap keeps the next ticket out of a free seat, so the stall clock doesn't read it as an
    * empty seat. A merge-line fix (priority 0, not head-only) is never held by the cap.
    */
   private capHolds(): boolean {
+    // BOS-4550: while a seated member's check has failed, nobody new is seated behind it: its base is skipped by baseMember,
+    // so a new ticket would be built on the failed member's commit and repeat its failure. A merge-line fix (priority 0, not
+    // head-only) still goes first, as below, and is prepared on the member ahead of the failed one.
+    if (this.members.some((m) => this.failedBase(m))) return ![...this.waiting.values()].some((w) => w.priority === 0 && !w.headOnly);
     // BOS-3940: a free check slot with no queued check to take it is capacity going to waste (7 Dec 10:00: two members waited
     // on GitHub, three tickets waited for a seat, most slots idle). Each such slot lets one more member be unproven; the caller
     // reads it again on every poll.
@@ -507,13 +530,14 @@ export class MergeTrain {
 
   /**
    * Where to prepare: null = on main (the head), otherwise the prepared commit of the member ahead. `wait` while the member
-   * ahead hasn't prepared yet.
+   * ahead hasn't prepared yet. BOS-4550: a failed member is skipped, so the ticket is prepared on the member ahead of the
+   * failed one.
    */
   baseFor(ticketId: string): { wait: true } | { wait: false; base: string | null } {
     const i = this.index(ticketId);
     if (i < 0) throw new Error(`Ticket ${ticketId} is not in the merge train.`);
     if (i === 0) return { wait: false, base: null };
-    const ahead = this.members[i - 1]!;
+    const ahead = this.baseMember(i);
     return ahead.commit ? { wait: false, base: ahead.commit } : { wait: true };
   }
 
@@ -566,7 +590,7 @@ export class MergeTrain {
     const m = this.members[i]!;
     if (!m.base) return null;
     if (i === 0) return this.lost.has(m.base) ? "ahead_left" : null;
-    const ahead = this.members[i - 1]!;
+    const ahead = this.baseMember(i);
     if (!ahead.commit) return "ahead_changed";
     if (ahead.commit === m.base) return null;
     return this.lost.has(m.base) && !this.members.some((x) => x.commit === m.base) ? "ahead_left" : "ahead_changed";
