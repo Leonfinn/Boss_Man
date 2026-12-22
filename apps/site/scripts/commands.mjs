@@ -56,21 +56,9 @@ const UNCLOSED_SUB = /\$\(/g;
 // every one), and a differently-worded `<host-ip>` line fails. When a ticket removes a placeholder, delete its line; the
 // ratchet test in commands-gate.test.ts fails while a line no longer matches the real site, so a stale entry cannot linger
 // and re-allow a fixed block.
-export const RECORDED_PLACEHOLDERS = [
-  { page: "/guides/install-boss-man", placeholder: "<host-ip>", line: "BOSSMAN_BIND=<host-ip>" }, // BOS-4209: the .env heredoc's BOSSMAN_BIND
-  { page: "/guides/install-on-linux", placeholder: "<your user name>", line: "ssh <your user name>@<host-ip>" }, // BOS-4209: the ssh line
-  { page: "/guides/install-on-linux", placeholder: "<host-ip>", line: "ssh <your user name>@<host-ip>" }, // BOS-4209: the ssh line
-  { page: "/guides/install-on-proxmox", placeholder: "<your user name>", line: "ssh <your user name>@<host-ip>" }, // BOS-4209: the ssh line
-  { page: "/guides/install-on-proxmox", placeholder: "<host-ip>", line: "ssh <your user name>@<host-ip>" }, // BOS-4209: the ssh line
-  { page: "docs/00-first-time-install.md", placeholder: "<host-ip>", line: "BOSSMAN_BIND=<host-ip>" }, // BOS-4209: the .env heredoc
-  { page: "docs/00-first-time-install.md", placeholder: "<host-ip>", line: "curl -sS http://<host-ip>:<your BOSSMAN_HOST_PORT, 3100 unless you changed it>/api/health" }, // BOS-4209: the health check
-  { page: "docs/00-first-time-install.md", placeholder: "<your BOSSMAN_HOST_PORT, 3100 unless you changed it>", line: "curl -sS http://<host-ip>:<your BOSSMAN_HOST_PORT, 3100 unless you changed it>/api/health" }, // BOS-4209: the health check
-  { page: "docs/00-first-time-install.md", placeholder: "<repo-https-url>", line: "git clone <repo-https-url> $B/src" }, // BOS-4209
-  { page: "docs/00-first-time-install.md", placeholder: "<repo-ssh-url>", line: 'git clone -c core.sshCommand="ssh -i $B/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$B/known_hosts" <repo-ssh-url> $B/src' }, // BOS-4209
-  { page: "docs/35-install-from-images.md", placeholder: "<host-ip>", line: "ssh <your user name>@<host-ip>" }, // BOS-4209: the ssh line
-  { page: "docs/35-install-from-images.md", placeholder: "<your user name>", line: "ssh <your user name>@<host-ip>" }, // BOS-4209: the ssh line
-  { page: "docs/35-install-from-images.md", placeholder: "<namespace>", line: "BOSSMAN_REGISTRY=docker.io/<namespace>" }, // BOS-4209
-];
+// BOS-4209 fixed every line that was here, so the list is empty and the stopgap is gone: the gate now refuses every
+// placeholder in a copyable command. Keep the list only for a future pending line, recorded on its ticket.
+export const RECORDED_PLACEHOLDERS = [];
 
 // The lines of a block with their indentation trimmed, so a recorded `line` matches a block indented inside a list.
 const blockLines = (block) => (block ?? "").split("\n").map((l) => l.trim());

@@ -1,9 +1,11 @@
 /**
  * The check queue's growth reading for the stuck-work ledger's `queue-growing` kind (BOS-3247, design section 10 row 1).
- * The queue length is stored once per ledger pass (a settings row, the last 6 readings), so a restart or a takeover keeps the
- * history. "Growing" is: on 3 passes in a row the length is higher than it was 3 passes before, the latest 3-pass window
- * shows net growth at or above MIN_GROWING_LEN (BOS-4116), and the oldest non-yielding waiting check has waited over 60
- * minutes. Whatever the slots are doing: on 17 Nov every slot was busy and the queue still reached 50.
+ * The queue length is sampled every QUEUE_SAMPLE_MIN minutes (a settings row, the last 6 readings), so a restart or a takeover
+ * keeps the history. "Growing" is: on 3 samples in a row the length is higher than it was 3 samples before, the latest 3-sample
+ * window shows net growth at or above MIN_GROWING_LEN (BOS-4116), and the oldest non-yielding waiting check has waited over 60
+ * minutes. Sampling every 5 minutes (6 readings = 25 minutes of history, 15-minute comparison span) measures sustained growth
+ * instead of 1-minute arrival jitter against 10-25 minute checks (BOS-4509). Whatever the slots are doing: on 17 Nov every slot
+ * was busy and the queue still reached 50.
  */
 import { and, asc, eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
@@ -14,6 +16,8 @@ import { trainView } from "./merge-train.js";
 
 export const QUEUE_READINGS_KEY = (companyId: string) => `queue_readings:${companyId}`;
 export const QUEUE_READINGS_KEPT = 6;
+/** BOS-4509: the minimum gap between stored readings, so arrivals between checks do not move one 5-minute window. */
+export const QUEUE_SAMPLE_MIN = 5;
 export const QUEUE_PASSES = 3;
 export const MIN_GROWING_LEN = 3;
 export const OLDEST_WAIT_MIN = 60;
@@ -21,8 +25,8 @@ export const OLDEST_WAIT_MIN = 60;
 export type QueueReading = { at: string; len: number };
 
 /**
- * Pure: genuine sustained queue growth over the last 3 passes (needs 6 readings).
- * Requires each of the last 3 readings to exceed the one 3 passes earlier, net growth across the last 3 readings
+ * Pure: genuine sustained queue growth over the last 3 samples (needs 6 readings).
+ * Requires each of the last 3 readings to exceed the one 3 samples earlier, net growth across the last 3 readings
  * (`r[5] > r[3]`) so a single +1/+k step held flat (e.g. [1, 1, 1, 2, 2, 2]) or a draining burst does not fire,
  * and a latest depth of at least MIN_GROWING_LEN so tiny 0→1→2 blips do not fire (BOS-4116).
  */
@@ -192,11 +196,22 @@ export function oldestMinFrom(oldestQueuedAt: Date | null, at: Date, floor: Date
   return Math.floor((at.getTime() - start.getTime()) / 60_000);
 }
 
-/** One ledger pass's reading: appended and kept (last 6). Returns the readings now stored and the live facts. */
+/**
+ * One ledger pass's reading: appended and kept (last 6) only once QUEUE_SAMPLE_MIN minutes have passed since the last stored
+ * reading (BOS-4509), so the ledger's 1-minute passes do not turn short arrival jitter into sustained growth. Returns the
+ * readings now stored and the live facts.
+ */
 export async function recordQueueReading(db: Db, companyId: string, at: Date, floor: Date | null = null): Promise<{ readings: QueueReading[]; len: number; oldestMin: number }> {
   const now = await queueNow(db, companyId, at);
-  const next = [...(await readings(db, companyId)), { at: at.toISOString(), len: now.len }].slice(-QUEUE_READINGS_KEPT);
-  await db.insert(settings).values({ key: QUEUE_READINGS_KEY(companyId), value: next }).onConflictDoUpdate({ target: settings.key, set: { value: next } });
+  const stored = await readings(db, companyId);
+  const last = stored[stored.length - 1];
+  const lastMs = last ? Date.parse(last.at) : NaN;
+  const due = !last || !Number.isFinite(lastMs) || at.getTime() - lastMs >= QUEUE_SAMPLE_MIN * 60_000;
+  let next = stored;
+  if (due) {
+    next = [...stored, { at: at.toISOString(), len: now.len }].slice(-QUEUE_READINGS_KEPT);
+    await db.insert(settings).values({ key: QUEUE_READINGS_KEY(companyId), value: next }).onConflictDoUpdate({ target: settings.key, set: { value: next } });
+  }
   return { readings: next, len: now.len, oldestMin: oldestMinFrom(now.oldestQueuedAt, at, floor) };
 }
 
