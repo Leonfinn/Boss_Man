@@ -392,3 +392,37 @@ export const MADE_UP_READING_MS = 60 * 60_000;
 export function isMadeUpReading(s: { observedAt: Date; resetsAt?: Date | null }): boolean {
   return !!s.resetsAt && s.resetsAt.getTime() - s.observedAt.getTime() === MADE_UP_READING_MS;
 }
+
+/**
+ * BOS-4168: whether text is a standalone provider quota or usage-limit notice (such as Antigravity's
+ * "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits.
+ * Resets in 145h33m36s."), rather than normal agent prose that happens to mention quotas.
+ * Auth/login, credit-balance and short rate-limit errors are excluded (they have their own handling).
+ */
+export function isProviderQuotaMessage(text: string | null | undefined): boolean {
+  if (!text) return false;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 600) return false;
+  const cleaned = trimmed
+    .replace(/^error:\s*/i, "")
+    .replace(/^[⚠⚠️❗❌🚫\s*-]+/u, "")
+    .replace(/^[A-Za-z0-9 .'-]{2,40}:\s+/, "")
+    .replace(/^[⚠⚠️❗❌🚫\s*-]+/u, "")
+    .trim();
+  if (!cleaned) return false;
+  if (/(authentication|unauthori[sz]ed|identity verification|invalid api key|logged out|sign in again|out of credit|credit balance|rate limit)/i.test(cleaned)) {
+    return false;
+  }
+  return /^(?:(?:your\s+|the\s+)?(?:third[- ]party|model|provider|weekly|daily|5-hour|five-hour|session|usage|claude(?:\s+ai)?|gemini|openai|anthropic|antigravity)\s+(?:usage\s+)?(?:quota|limit)\s*(?:reached|exceeded|exhausted|hit|is\s+(?:out|exhausted|full|used\s+up)|\||·|∙|:|\.|,|\s+will\s+reset|\s+resets)|you(?:'ve| have)\s+(?:hit|reached|exceeded)\s+your\s+(?:[\w-]+\s+)?(?:usage\s+|weekly\s+|daily\s+|session\s+|model\s+)?(?:limit|quota)|quota\s+(?:reached|exceeded|exhausted|limit|for\s+this\s+model\s+(?:has\s+been\s+)?(?:reached|exceeded|exhausted))|usage\s+limit\s+(?:reached|exceeded|exhausted|hit)|limit\s+reached(?:\b|\|))/i.test(
+    cleaned,
+  );
+}
+
+/**
+ * BOS-4168: whether a provider quota message names a per-model or third-party quota (such as Antigravity's Claude
+ * quota on a Google subscription) rather than a whole-account funding limit.
+ */
+export function isModelSpecificQuotaMessage(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return /(?:third[- ]party\s+quota|model\s+quota|quota\s+for\s+this\s+model|switch\s+to\s+gemini\s+models)/i.test(text);
+}

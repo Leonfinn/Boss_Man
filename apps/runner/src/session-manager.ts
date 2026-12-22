@@ -11,7 +11,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
+import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, isProviderQuotaMessage, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
@@ -1747,12 +1747,14 @@ export class SessionManager {
 
     // session/load replays the old conversation as updates; that history isn't this run's work.
     let replaying = false;
+    let sawToolCall = false;
     const onUpdate = (n: SessionNotification) => {
       if (replaying) return;
       const u = n.update as Record<string, unknown> & { sessionUpdate: string };
       switch (u.sessionUpdate) {
         case "tool_call":
         case "tool_call_update": {
+          sawToolCall = true;
           // Text written after a tool call is a new block, never glued onto the text before it (BOS-3651).
           message.split();
           // Remembered for a permission request about the same call; bounded per run.
@@ -1923,9 +1925,16 @@ export class SessionManager {
       state.nextStepPoll = undefined;
       for (const settle of state.pendingPermissions.values()) settle("deny");
       const reply = message.update();
-      if (reply) emit({ type: "run.update", runId: cmd.runId, update: reply });
       const counted = unreadUsage ? addUsage(usage, unreadUsage) : usage;
-      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(counted ? { usage: counted } : {}) });
+      // BOS-4168: if the harness returned 0 tokens, no tool calls and a standalone provider quota message as its only
+      // output, treat it as a run error rather than posting the quota text as an agent_message on the ticket.
+      const totalTokens = (counted?.inputTokens ?? 0) + (counted?.outputTokens ?? 0) + (counted?.cachedReadTokens ?? 0) + (counted?.cachedWriteTokens ?? 0);
+      if (!error && !sawToolCall && totalTokens === 0 && reply && isProviderQuotaMessage(reply.text)) {
+        emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: reply.text.trim().slice(0, 500), ...(counted ? { usage: counted } : {}) });
+      } else {
+        if (reply) emit({ type: "run.update", runId: cmd.runId, update: reply });
+        emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(counted ? { usage: counted } : {}) });
+      }
       connection.close();
       killGroup(child, 5000, mark);
       dropSkills();

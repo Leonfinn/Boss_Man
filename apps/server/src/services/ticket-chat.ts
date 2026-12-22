@@ -2,7 +2,7 @@
 // hears: straight into its live run if there is one, otherwise as a new run on the ticket.
 // Agents answer with the ticket_reply tool, and each run's last message lands here too.
 import { and, desc, eq, isNull, lt, ne, or, type SQL } from "drizzle-orm";
-import { systemAuthor, untrusted } from "@boss-man/shared";
+import { isProviderQuotaMessage, systemAuthor, untrusted } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, ownerReplies, runs, skillProposals, ticketMessages, tickets } from "../db/schema.js";
 import { RunError, type runsService } from "./runs.js";
@@ -185,6 +185,8 @@ export function ticketChatService(db: Db, deps: { runs: ReturnType<typeof runsSe
       // (the owner has their own route). The proposer must not be able to talk the reviewer into a verdict.
       const refusal = await reviewTicketWriteRefusal(db, input.companyId, input.ticketId, input.agentId);
       if (refusal) throw new TicketChatError(403, refusal);
+      // BOS-4168: never post a standalone provider quota message as a ticket reply.
+      if (isProviderQuotaMessage(input.text)) throw new TicketChatError(422, "Provider quota messages cannot be posted as a ticket reply.");
       const [m] = await db
         .insert(ticketMessages)
         .values({ companyId: input.companyId, ticketId: input.ticketId, author: "agent", agentId: input.agentId, runId: input.runId, text: input.text.slice(0, MAX_TEXT) })
@@ -200,6 +202,9 @@ export function ticketChatService(db: Db, deps: { runs: ReturnType<typeof runsSe
     /** A ticket run's closing message joins the conversation, so the owner sees what it said. */
     async onAgentMessage(runId: string, text: string) {
       if (!text.trim()) return;
+      // BOS-4168: never post a standalone provider quota notice (e.g. Antigravity's "Third-party quota reached")
+      // as a ticket comment, and do not clear the owner's awaiting-reply marker for it.
+      if (isProviderQuotaMessage(text)) return;
       const [r] = await db.select({ companyId: runs.companyId, ticketId: runs.ticketId, agentId: runs.agentId, purpose: runs.purpose }).from(runs).where(eq(runs.id, runId));
       if (!r?.ticketId || r.purpose === "chat") return;
       await db.insert(ticketMessages).values({ companyId: r.companyId, ticketId: r.ticketId, author: "agent", agentId: r.agentId, runId, text: text.slice(0, MAX_TEXT), delivery: "end_of_run" });
