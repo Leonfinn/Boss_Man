@@ -7,7 +7,7 @@ import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { ownerChatMessages, runners, wakes } from "../src/db/schema.js";
-import { NO_REPLY_NOTE, STEER_PREFIX, STEERED_STATE } from "../src/services/chat.js";
+import { chatService, NO_REPLY_NOTE, STEER_PREFIX, STEERED_STATE } from "../src/services/chat.js";
 
 // A step the test runs inside the confirmation's own wait (the report-back read), to send a message exactly then. Off unless a test sets it.
 const inWait = vi.hoisted(() => ({ run: null as null | (() => Promise<void>) }));
@@ -46,7 +46,10 @@ async function setup() {
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json();
   const [runner] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
   const sent: RunnerCommand[] = [];
-  const disconnect = built.runners.connect(reg.runnerId, (c) => (sent.push(c), true));
+  const connect = () => built.runners.connect(reg.runnerId, (c) => (sent.push(c), true));
+  let drop = connect();
+  /** Takes the runner offline; calling the result brings it back. */
+  const disconnect = () => (drop(), () => void (drop = connect()));
   let seq = 0;
   const emit = (event: RunnerEvent) => built.runners.ingest(runner!, { seq: ++seq, at: new Date().toISOString(), event });
   // Events are handled without being awaited by the socket, so wait for the thing the handler does, with a deadline.
@@ -75,7 +78,8 @@ async function setup() {
   const delivered = (runId: string, text: string, steered = true) => emit({ type: "run.update", runId, update: { kind: "message_delivered", text, fullLength: text.length, ...(steered ? { steered: true } : {}) } });
   const reply = (runId: string, text: string) => emit({ type: "run.update", runId, update: { kind: "agent_message", text } });
   const end = (runId: string) => emit({ type: "run.ended", runId, stopReason: "end_turn", error: null });
-  return { ...built, disconnect, db, req, company, ceo, worker, sent, emit, until, say, state, messages, chatWakes, steers, starts, live, delivered, reply, end };
+  const fail = (runId: string, error: string) => emit({ type: "run.ended", runId, stopReason: null, error });
+  return { ...built, disconnect, db, req, company, ceo, worker, sent, emit, until, say, state, messages, chatWakes, steers, starts, live, delivered, reply, end, fail };
 }
 
 describe("a message sent while the agent is answering (BOS-3656)", () => {
@@ -218,6 +222,51 @@ describe("a message sent while the agent is answering (BOS-3656)", () => {
     expect((await c.messages(c.ceo.id)).map((m) => m.runId)).toEqual([null, null]);
     const again = (await c.chatWakes(c.ceo.id)).filter((w) => !w.runId && w.status === "queued");
     expect(again.map((w) => w.note)).toEqual([NO_REPLY_NOTE]);
+  });
+
+  it("confirmed, then the run fails after some text: the next chat run is asked and answers the passed-in message", async () => {
+    const c = await setup();
+    const runId = await c.live(c.ceo.id, "First.");
+    await c.say("Second.", c.ceo.id);
+    await c.delivered(runId, `${STEER_PREFIX}Second.`);
+    // The runner sends whatever the run had written before it says the run failed.
+    await c.reply(runId, "Let me check.");
+    await c.fail(runId, "API Error: overloaded");
+    await c.until("the next chat run", async () => (await c.scheduler.tick(), c.starts().length === 2));
+    const next = c.starts()[1]!;
+    expect(next.prompt).toContain("Owner: Second.");
+    // The first message was this run's own and stays with it, as before; only the passed-in one is given back.
+    await c.until("the second message claimed again", async () => (await c.messages(c.ceo.id))[1]!.runId === next.runId);
+    expect((await c.messages(c.ceo.id)).map((m) => m.runId)).toEqual([runId, next.runId]);
+    // The same failure again: the message was that run's from its start, so it is not asked a third time.
+    await c.fail(next.runId, "API Error: overloaded");
+    const lines = async () => (await c.db.select().from(ownerChatMessages).where(eq(ownerChatMessages.role, "system"))).length;
+    await c.until("the second failure line", async () => (await lines()) === 2);
+    await c.scheduler.tick();
+    expect(c.starts()).toHaveLength(2);
+  });
+
+  it("the server restarted between the steer and the confirmation: the message is still claimed and the wake dropped", async () => {
+    const c = await setup();
+    const runId = await c.live(c.ceo.id, "First.");
+    await c.say("Second.", c.ceo.id);
+    // A fresh chat service holds nothing in memory, as after a restart; the runner's run lives on.
+    const restarted = chatService(c.db, { notify: async () => {}, workspaceRoot: "/ws" });
+    await restarted.onMessageDelivered(runId, `${STEER_PREFIX}Second.`);
+    expect((await c.messages(c.ceo.id)).map((m) => m.runId)).toEqual([runId, runId]);
+    expect((await c.chatWakes(c.ceo.id)).filter((w) => !w.runId).map((w) => w.status)).toEqual(["dropped"]);
+  });
+
+  it("a message that never reached the run is not taken for a longer one that starts with its words", async () => {
+    const c = await setup();
+    const runId = await c.live(c.ceo.id, "First.");
+    const reconnect = c.disconnect();
+    await c.say("Stop", c.ceo.id);
+    reconnect();
+    await c.say("Stop the merge queue", c.ceo.id);
+    await c.delivered(runId, `${STEER_PREFIX}Stop the merge queue`);
+    expect((await c.messages(c.ceo.id)).map((m) => m.runId)).toEqual([runId, null, runId]);
+    expect((await c.chatWakes(c.ceo.id)).filter((w) => !w.runId).map((w) => w.status)).toEqual(["queued"]);
   });
 
   it("a runner that is not connected: nothing is steered, the message waits for the queued wake as before", async () => {

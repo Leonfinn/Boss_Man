@@ -187,8 +187,8 @@ export function chatService(
   },
 ) {
   const now = deps.now ?? (() => new Date());
-  // shortcut: messages passed into a live chat run and not yet confirmed by the runner, by run (BOS-3656); lost on restart, harmless because the queued owner_chat wake is the record and a restart ends the run.
-  const steered = new Map<string, { pending: Array<{ id: string; snippet: string }> }>();
+  // shortcut: the live chat runs a message was passed into, for the state line only (BOS-3656); lost on a server restart (the run lives on), when the line reads plain "answering".
+  const steered = new Set<string>();
   // shortcut: replies being saved, by run, so the end-of-run check sees them; lost on restart, harmless because a run dies with the restart.
   const saving = new Map<string, Promise<unknown>>();
   // shortcut: how many changes the run had when it last replied, so the run-end line lists only what came after (BOS-758).
@@ -298,21 +298,11 @@ export function chatService(
     return queued.status === "deferred" || queued.reason ? `waiting: ${queued.reason ?? "deferred"}` : "queued";
   }
 
-  /** Passes an owner message into the agent's live chat run, if it has one. Remembered before it is sent, so a quick confirmation finds it. */
-  async function steerIntoLive(companyId: string, agentId: string, messageId: string, text: string): Promise<boolean> {
-    if (!deps.steer) return false;
+  /** Passes an owner message into the agent's live chat run, if it has one. */
+  async function steerIntoLive(companyId: string, agentId: string, text: string) {
+    if (!deps.steer) return;
     const [live] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.companyId, companyId), eq(runs.agentId, agentId), eq(runs.purpose, "chat"), isNull(runs.endedAt)));
-    if (!live) return false;
-    const line = `${STEER_PREFIX}${text}`;
-    const entry = steered.get(live.id) ?? { pending: [] };
-    entry.pending.push({ id: messageId, snippet: line.slice(0, SNIPPET) });
-    steered.set(live.id, entry);
-    const sent = await deps.steer(companyId, live.id, line).catch(() => false);
-    if (!sent) {
-      entry.pending = entry.pending.filter((p) => p.id !== messageId);
-      if (!entry.pending.length) steered.delete(live.id);
-    }
-    return sent;
+    if (live && (await deps.steer(companyId, live.id, `${STEER_PREFIX}${text}`))) steered.add(live.id);
   }
 
   return {
@@ -323,7 +313,7 @@ export function chatService(
       await deps.notify(agent.id, { reason: CHAT_REASON, priority: 4 });
       // BOS-3656: the agent is already answering, so the new message is also passed into that run, which reads it at its next step.
       // The message stays unclaimed (and the wake above stays queued) until the runner confirms it reached a model turn: onMessageDelivered.
-      if (agent.duty !== "assistant") await steerIntoLive(companyId, agent.id, m!.id, text).catch(() => false);
+      if (agent.duty !== "assistant") await steerIntoLive(companyId, agent.id, text).catch(() => {});
       return m!;
     },
 
@@ -333,21 +323,28 @@ export function chatService(
      * a report is still owed. Anything else stays unclaimed, and the queued wake answers it.
      */
     async onMessageDelivered(runId: string, text: string) {
-      const held = steered.get(runId);
-      if (!held?.pending.length || saving.has(runId)) return;
+      if (!text.includes(STEER_PREFIX) || saving.has(runId)) return;
       const [r] = await db.select({ companyId: runs.companyId, agentId: runs.agentId, purpose: runs.purpose, endedAt: runs.endedAt }).from(runs).where(eq(runs.id, runId));
       if (r?.purpose !== "chat" || r.endedAt || !r.agentId) return;
-      // Each delivered line answers one pending message: the same words sent twice are not both counted from one delivery.
+      // Matched against the unclaimed rows, not memory: a restarted server still gets the confirmation of a run that lived through it.
+      const waiting = await db
+        .select({ id: ownerChatMessages.id, text: ownerChatMessages.text })
+        .from(ownerChatMessages)
+        .where(and(eq(ownerChatMessages.companyId, r.companyId), eq(ownerChatMessages.agentId, r.agentId), eq(ownerChatMessages.role, "owner"), isNull(ownerChatMessages.runId)))
+        .orderBy(asc(ownerChatMessages.createdAt), asc(ownerChatMessages.id));
+      // Each delivered line answers one message: the same words sent twice are not both counted from one delivery.
       let rest = text;
       const hit: string[] = [];
-      for (const p of held.pending) {
-        const at = rest.indexOf(p.snippet);
+      for (const m of waiting) {
+        const line = `${STEER_PREFIX}${m.text}`;
+        const snippet = line.slice(0, SNIPPET);
+        // A whole line ends the report or is followed by the runner's blank-line join, so "Hi" is not found in "Hi there".
+        const at = line.length > SNIPPET ? rest.indexOf(snippet) : `${rest}\n\n`.indexOf(`${snippet}\n\n`);
         if (at < 0) continue;
-        rest = rest.slice(0, at) + rest.slice(at + p.snippet.length);
-        hit.push(p.id);
+        rest = rest.slice(0, at) + rest.slice(at + snippet.length);
+        hit.push(m.id);
       }
       if (!hit.length) return;
-      held.pending = held.pending.filter((p) => !hit.includes(p.id));
       await db.update(ownerChatMessages).set({ runId }).where(and(inArray(ownerChatMessages.id, hit), eq(ownerChatMessages.role, "owner"), isNull(ownerChatMessages.runId)));
       // The run may have ended without a reply while this was claiming: its end has then already released its messages, so give these back too.
       // (The delivery came before the reply in the runner's stream, so a run that did reply answered them.)
@@ -595,6 +592,15 @@ export function chatService(
       if (!interrupted && r.duty !== "assistant" && r.agentId && r.startedAt) await settleReports(db, r.companyId, r.agentId, r.startedAt, runId).catch(() => 0);
       if (error) {
         await db.insert(ownerChatMessages).values({ companyId: r.companyId, agentId: r.agentId, role: "system", text: `The reply couldn't be finished: ${error.slice(0, 500)}`, runId });
+        // BOS-3656: a message passed in mid-run had its fallback wake dropped, so give it back and ask again, even after partial text.
+        // Only ones newer than the run: the next run claims them at its start, so a failure that repeats isn't retried for ever.
+        if (r.duty === "assistant" || !r.agentId || !r.startedAt) return;
+        const back = await db
+          .update(ownerChatMessages)
+          .set({ runId: null })
+          .where(and(eq(ownerChatMessages.runId, runId), eq(ownerChatMessages.role, "owner"), gt(ownerChatMessages.createdAt, r.startedAt)))
+          .returning({ id: ownerChatMessages.id });
+        if (back.length) await deps.notify(r.agentId, { reason: CHAT_REASON, priority: 4, causedByRunId: runId });
         return;
       }
       // The PA answers only through pa_reply, which posts its own message.

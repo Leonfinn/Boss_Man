@@ -15,7 +15,8 @@ afterEach(() => {
 });
 
 const company = { id: "c1", name: "App Co", agents: [{ id: "a1", name: "Radagast", role: "ceo" }] } as unknown as Company;
-const owner = (id: string, text: string, s: number) => ({ id, role: "owner", text, createdAt: new Date(2026, 11, 4, 19, 5, s).toISOString() });
+const sentFrom = Date.now() - 60_000;
+const owner = (id: string, text: string, s: number) => ({ id, role: "owner", text, createdAt: new Date(sentFrom + s * 1000).toISOString() });
 
 function chatWith(state: string) {
   stubFetchByUrl({
