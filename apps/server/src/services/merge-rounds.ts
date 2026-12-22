@@ -1184,20 +1184,6 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           if (r.status === "check_failed") {
             // Killed, timed out or unanswered keep today's handling; anything else may be a real test failure.
             const infra = r.result.timedOut || (r.result as { noAnswer?: boolean }).noAnswer || checkNeverFinished(r.result) !== null;
-            // BOS-4520: a failure on a test that none of main's new commits since this check started touched cannot be fixed by
-            // re-running it on the newer main. Send it back at once instead of waiting on the members ahead or re-running it,
-            // so the tickets stacked behind restack and check again straight away. Stale members keep today's restack, and an
-            // unknown answer (no "main-log", a failed read, no failed test file named) keeps today's wait/re-run.
-            if (!infra && !train.stale(ticketId)) {
-              const kept = r.result.keptLog;
-              const whole = kept ? ((await queue.readLog(t.companyId, ticketId, kept.jobId).catch(() => null))?.log ?? null) : null;
-              const tests = failingTestFiles(whole ?? r.result.output, kept?.jobId);
-              if (tests.length) {
-                const startedAt = r.startedAt ?? null;
-                const mainFiles = startedAt ? await mainGainedFilesSince(deps.runners, runner.id, t.projectId, defaultBranch, startedAt) : null;
-                if (mainFiles !== null && !mainTouchesTests(mainFiles, tests)) return settle(r);
-              }
-            }
             train.failed(ticketId);
             let verdict = train.failure(ticketId);
             while (verdict === "wait") {
@@ -1215,12 +1201,27 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
               if (!(await restack(train.stale(ticketId) ?? "ahead_changed"))) return { status: "main_moved" };
               continue;
             }
-            // The failure stands. Killed, timed out or unanswered keep today's handling; anything else runs once more.
+            // The failure stands: every member ahead has passed (or this member is the head), so the failure is its own.
+            // BOS-4520: when no commit main gained since this check started touched a failing test, a re-run on the newer main
+            // cannot fix it. Send it back at once without the one automatic flaky re-run (DR-059 answer 3b, amended on purpose
+            // for an untouched test), so the tickets stacked behind restack and check again straight away. A touched test, a
+            // stale member, an unknown reading (no "main-log", a failed read, more than 20 new main commits, no failed test file
+            // named) or an infra failure keeps today's handling; main's red rule (BOS-3983) still holds it in checkFailed.
             {
               const stop = notMine() ? await goneOrCi() : null;
               if (stop) return stop;
             }
             if (infra) return settle(r);
+            if (!train.stale(ticketId)) {
+              const kept = r.result.keptLog;
+              const whole = kept ? ((await queue.readLog(t.companyId, ticketId, kept.jobId).catch(() => null))?.log ?? null) : null;
+              const tests = failingTestFiles(whole ?? r.result.output, kept?.jobId);
+              if (tests.length) {
+                const startedAt = r.startedAt ?? null;
+                const mainFiles = startedAt ? await mainGainedFilesSince(deps.runners, runner.id, t.projectId, defaultBranch, startedAt) : null;
+                if (mainFiles !== null && !mainTouchesTests(mainFiles, tests)) return settle(r);
+              }
+            }
             // BOS-4356: the in-memory train.rerun flag is lost on a server restart. Read the failed merge jobs already recorded
             // for this tree and command (non-infra): this failure makes two, so that tree already had its one automatic re-run
             // (or was checked twice across a restart) and is never run again automatically.
