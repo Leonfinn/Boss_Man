@@ -388,6 +388,8 @@ describe("stale requests (BOS-123)", () => {
 const SUMMARY_PARA = "For the owner: The new check notices a stuck job within a minute. You will see one plain card for it instead of finding it hours later.";
 /** BOS-3491: and the outcome-first-design skill's Outcome line straight after it. */
 const OUTCOME_LINE = "Outcome: When this works, the owner hears of every stuck job within a minute, with nobody watching.";
+/** BOS-4428: and at least two designs compared. */
+const DESIGNS_BLOCK = "Design A (chosen): heartbeat watcher checks every minute.\nDesign B (rejected): manual check by the owner.";
 
 describe("submit_plan (BOS-531)", () => {
   it("saves the plan on a plan-first ticket and approving the card sets planApprovedAt", async () => {
@@ -395,7 +397,7 @@ describe("submit_plan (BOS-531)", () => {
     const t = await c.ticket("Plan me", c.worker.id);
     await c.db.update(tickets).set({ planFirst: true }).where(eq(tickets.id, t.id));
     const client = await c.mcp(c.worker.id);
-    const plan1 = `${SUMMARY_PARA}\n\n${OUTCOME_LINE}\n\nStep 1: do the thing.`;
+    const plan1 = `${SUMMARY_PARA}\n\n${OUTCOME_LINE}\n\n${DESIGNS_BLOCK}\n\nStep 1: do the thing.`;
     const r = await client.callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: plan1 } });
     expect(isError(r), textOf(r)).toBe(false);
     const [mid] = await c.db.select().from(tickets).where(eq(tickets.id, t.id));
@@ -426,6 +428,8 @@ describe("submit_plan (BOS-531)", () => {
       ["a file name", "For the owner: The check reads decisions.ts every minute and tells you when a job is stuck.\n\nStep 1.", /engineer wording/],
       // BOS-3491: a good summary but no Outcome line; the refusal names the skill and gives the block's first lines.
       ["no Outcome line", `${SUMMARY_PARA}\n\nStep 1: do the thing.`, /no line starting "Outcome:"[\s\S]*outcome-first-design skill[\s\S]*## Outcome check\nOutcome: When this works, the owner …/],
+      // BOS-4428: a good summary and Outcome line, but fewer than two designs compared.
+      ["fewer than two designs", `${SUMMARY_PARA}\n\n${OUTCOME_LINE}\n\nStep 1: do the thing.`, /compares fewer than two designs[\s\S]*Single design: watch ticket[\s\S]*Single design: one-line fix/],
     ];
     for (const [name, plan, why] of bad) {
       const r = await client.callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan } });
@@ -440,10 +444,11 @@ describe("submit_plan (BOS-531)", () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Plan me", c.worker.id);
     await c.db.update(tickets).set({ planFirst: true }).where(eq(tickets.id, t.id));
-    const r = await (await c.mcp(c.worker.id)).callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: `${SUMMARY_PARA}\n${OUTCOME_LINE}\n\nStep 1: do the thing.` } });
+    const r = await (await c.mcp(c.worker.id)).callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: `${SUMMARY_PARA}\n${OUTCOME_LINE}\n\n${DESIGNS_BLOCK}\n\nStep 1: do the thing.` } });
     expect(isError(r), textOf(r)).toBe(false);
     const [card] = await c.db.select().from(decisions).where(eq(decisions.status, "open"));
-    expect((card!.context as { ownerSummary?: string }).ownerSummary).toBe(SUMMARY_PARA.replace("For the owner: ", ""));
+    expect((card!.context as { ownerSummary?: string; outcomeLine?: string }).ownerSummary).toBe(SUMMARY_PARA.replace("For the owner: ", ""));
+    expect((card!.context as { outcomeLine?: string }).outcomeLine).toBe(OUTCOME_LINE.replace("Outcome: ", ""));
   });
   it("leaves a plan stored before the Outcome line rule alone: its open card is still approved as before (BOS-3491)", async () => {
     const c = (ctx = await setup());
