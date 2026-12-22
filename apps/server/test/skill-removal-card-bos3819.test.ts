@@ -133,7 +133,7 @@ describe("BOS-3819: the CEO asks to remove skills", () => {
     // Even if advice.state were somehow "asking", advise(reissue) refuses to rewrite the card in place.
     await c.db
       .update(decisions)
-      .set({ context: sql`jsonb_set(${decisions.context}, '{advice}', '{"state":"asking","askedAt":"2026-12-10T00:00:00.000Z"}'::jsonb)` })
+      .set({ context: sql`jsonb_set(${decisions.context}, '{advice}', ${JSON.stringify({ state: "asking", askedAt: new Date().toISOString() })}::jsonb)` })
       .where(eq(decisions.id, card!.id));
     await expect(
       c.decisions.advise({ id: card!.id, companyId: c.company.id, agentId: c.ceo.id, outcome: "reissue", question: "Remove one skill: seo-audit.", options: ["Remove them", "Keep them"], recommended: "Remove them", triedFirst: "Checked." }),
