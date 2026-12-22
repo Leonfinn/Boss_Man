@@ -24,6 +24,8 @@ mk() { # mk <file> <images...>
 mk "$t/all.json" server launcher netguard runner updater
 mk "$t/norunner.json" server launcher netguard updater
 export GITHUB_REPOSITORY=example/boss-man
+dbd="$(dg 9)"
+export BOSSMAN_DB_IMAGE="pgvector/pgvector:0.8.7-pg17-bookworm@$dbd"
 
 if ! "$S" "$t/all.json" > "$t/app.yml" 2> "$t/err"; then bad "renders a full release: $(cat "$t/err")"; echo "check-all: render-truenas-compose failed"; exit 1; fi
 ok "renders a full release"
@@ -59,10 +61,17 @@ docker compose --env-file "$t/images.env" -f docker-compose.images.yml config --
   && bad "the base file starts the key step without its profile" || ok "the base file keeps the key step behind its profile"
 
 # The release workflow gives the database image by digest too (BOSSMAN_DB_IMAGE), so every image in the file is by digest.
-dbd="$(dg 9)"
-BOSSMAN_DB_IMAGE="pgvector/pgvector:0.8.7-pg17-bookworm@$dbd" "$S" "$t/all.json" > "$t/pinned.yml" 2> "$t/err" || bad "render with a pinned database image: $(cat "$t/err")"
-unpinned="$(docker compose -f "$t/pinned.yml" config --format json 2>&1 | jq -r '.services | to_entries[] | select(.value.image | test("@sha256:[0-9a-f]{64}$") | not) | .key')"
-[ -z "$unpinned" ] && ok "with BOSSMAN_DB_IMAGE pinned, every image in the file is given by digest" || bad "not by digest: $unpinned"
+unpinned="$(echo "$cfg" | jq -r '.services | to_entries[] | select(.value.image | test("@sha256:[0-9a-f]{64}$") | not) | .key')"
+[ -z "$unpinned" ] && ok "every image in the file is given by digest" || bad "not by digest: $unpinned"
+for db in "" "pgvector/pgvector:0.8.7-pg17-bookworm" "pgvector/pgvector@sha256:abc"; do
+  if BOSSMAN_DB_IMAGE="$db" "$S" "$t/all.json" > "$t/refuse.out" 2>&1; then bad "refused the database image '$db'"
+  else grep -q 'by digest' "$t/refuse.out" && ok "refuses the database image '$db'" || bad "database image '$db': $(cat "$t/refuse.out")"; fi
+done
+
+# The file is published: a setting in the caller's environment that the compose files read must not end up in it.
+if HEARTBEAT_URL=https://dummy.example.com/from-the-caller BOSSMAN_BIND=192.0.2.7 BOSSMAN_PORT=4999 "$S" "$t/all.json" > "$t/env.yml" 2> "$t/err"; then
+  cmp -s "$t/env.yml" "$t/app.yml" && ok "nothing from the caller's environment reaches the file" || bad "the caller's environment changed the file: $(diff "$t/app.yml" "$t/env.yml" | head -n 6 | tr '\n' ' ')"
+else bad "render with caller settings: $(cat "$t/err")"; fi
 
 # Another listed registry is used for every image.
 "$S" "$t/all.json" docker.io/me > "$t/hub.yml" 2> "$t/err" && grep -q 'image: docker.io/me/boss-man-updater@' "$t/hub.yml" && ok "a chosen registry is used" || bad "registry choice: $(cat "$t/err")"

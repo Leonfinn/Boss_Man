@@ -8,7 +8,8 @@
 # called boss-man), BOSSMAN_BIND=0.0.0.0 (the page opens from another computer) and BOSSMAN_INSECURE_COOKIES=1 (sign-in works on a
 # page that is not HTTPS; the guide says to remove it once HTTPS is set up). deploy/truenas-apps.yml adds the one-off key step.
 # Needs jq and the Docker CLI with the Compose plugin (a daemon is not needed: `config` only reads). Run from anywhere.
-# GITHUB_REPOSITORY (the repository whose workflow signed the release) must be set, as for render-image-env.sh.
+# GITHUB_REPOSITORY (the repository whose workflow signed the release) must be set, as for render-image-env.sh, and
+# BOSSMAN_DB_IMAGE (name:tag@sha256:...). No other setting of the caller's reaches the file: it is published.
 # Exit 0 = printed; 1 = the release is not usable, or the file it made would not pass TrueNAS's own check.
 set -euo pipefail
 
@@ -18,14 +19,16 @@ rel="${1:-}" want="${2:-}"
 if [ -z "$rel" ] || [ ! -f "$rel" ]; then die "usage: render-truenas-compose.sh <release.json> [registry]"; fi
 if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then die "the Docker CLI with the Compose plugin is not installed"; fi
 [ -n "${GITHUB_REPOSITORY:-}" ] || die "GITHUB_REPOSITORY is not set: the updater needs the repository that signed the release"
-# An outer COMPOSE_* setting would change what is rendered.
-unset COMPOSE_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES
+db="${BOSSMAN_DB_IMAGE:-}"
+[[ "$db" =~ ^[a-z0-9./:_-]+@sha256:[0-9a-f]{64}$ ]] || die "BOSSMAN_DB_IMAGE must name the database image by digest (name:tag@sha256:...)"
 
 t="$(mktemp -d)"; trap 'rm -rf "$t"' EXIT
 scripts/render-image-env.sh "$rel" ${want:+"$want"} > "$t/images.env" || exit 1
-printf 'COMPOSE_PROJECT_NAME=ix-boss-man\nBOSSMAN_BIND=0.0.0.0\nBOSSMAN_INSECURE_COOKIES=1\n' >> "$t/images.env"
+printf 'COMPOSE_PROJECT_NAME=ix-boss-man\nBOSSMAN_BIND=0.0.0.0\nBOSSMAN_INSECURE_COOKIES=1\nBOSSMAN_DB_IMAGE=%s\n' "$db" >> "$t/images.env"
 
-docker compose --env-file "$t/images.env" -f docker-compose.images.yml -f deploy/truenas-apps.yml config > "$t/app.yml" 2> "$t/err" \
+# Compose prefers the environment to the settings file, so an empty one: nothing but images.env fills the file in.
+env -i PATH="$PATH" HOME="$HOME" ${DOCKER_CONFIG:+DOCKER_CONFIG="$DOCKER_CONFIG"} \
+  docker compose --env-file "$t/images.env" -f docker-compose.images.yml -f deploy/truenas-apps.yml config > "$t/app.yml" 2> "$t/err" \
   || die "compose refused the files: $(tr '\n' ' ' < "$t/err")"
 
 # The two checks TrueNAS makes itself, made here first. 1: nothing left to fill in (a single $ before a brace; $$ is a literal $ that
