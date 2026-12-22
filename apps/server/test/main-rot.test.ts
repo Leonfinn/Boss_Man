@@ -81,12 +81,13 @@ describe("the failing test files a check log names (repo paths)", () => {
 
 describe("BOS-4520: main's new commits since a merge check started", () => {
   it("reads the files main gained after the check started, ignores older commits, and says unknown when it cannot tell", async () => {
-    const since = new Date("2026-12-21T17:58:00.000Z");
+    const now = Date.now();
+    const since = new Date(now);
     const old = "1".repeat(40);
     const fresh = "2".repeat(40);
     const commits: MainLogResult["commits"] = [
-      { sha: fresh, at: "2026-12-21T18:10:00.000Z", subject: "new", message: "new", files: [TEST] },
-      { sha: old, at: "2026-12-21T17:00:00.000Z", subject: "old", message: "old" },
+      { sha: fresh, at: new Date(now + 60_000).toISOString(), subject: "new", message: "new", files: [TEST] },
+      { sha: old, at: new Date(now - 3_600_000).toISOString(), subject: "old", message: "old" },
     ];
     const asks: Array<string[] | undefined> = [];
     const runs = (features: string[], reply?: () => Promise<MainLogResult>) => ({
@@ -107,7 +108,7 @@ describe("BOS-4520: main's new commits since a merge check started", () => {
     expect(await mainGainedFilesSince(runs(["main-log"], async () => ({ commits: [commits[1]!] })), "runner", "project", "main", since)).toEqual([]);
     // A failed read, or more than 20 new commits, is unknown rather than "main touched nothing".
     expect(await mainGainedFilesSince(runs(["main-log"], async () => Promise.reject(new Error("gone"))), "runner", "project", "main", since)).toBeNull();
-    const many = Array.from({ length: 21 }, (_, i) => ({ sha: String(i).padStart(40, "a"), at: "2026-12-21T18:00:00.000Z", subject: "n", message: "n" }));
+    const many = Array.from({ length: 21 }, (_, i) => ({ sha: String(i).padStart(40, "a"), at: new Date(now + 60_000).toISOString(), subject: "n", message: "n" }));
     expect(await mainGainedFilesSince(runs(["main-log"], async () => ({ commits: many })), "runner", "project", "main", since)).toBeNull();
   });
 });
