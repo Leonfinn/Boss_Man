@@ -326,7 +326,8 @@ If Boss Man stops answering for 3 consecutive minutes (about 3 minutes):
 - The updater saves redacted diagnostics (container states, exit codes and the last 40 log lines of the live server) into its `updater-state` volume (`watch-evidence.log`, rotated once to `watch-evidence.prev.log`, capped at 256 KiB per file / 512 KiB total).
 - If the database container is stopped or unhealthy, the updater does **not** restart the server or database — it alerts your phone straight away.
 - Otherwise, it makes up to 2 automatic start or restart attempts per outage (at most 3 in any rolling 24-hour window), promoting a restarted server colour if it boots in standby.
-- If automatic recovery does not restore Boss Man, the updater sends **one** urgent alert to your phone (and **one** notice when Boss Man answers again). Once you configure ntfy in Settings → Notifications, Boss Man automatically shares that publish route with the updater; you can also set `NTFY_ALERT_URL` or `WEBHOOK_URL` in `images.env`.
+- If automatic recovery does not restore Boss Man, the updater sends **one** urgent alert to your phone (and **one** notice when Boss Man answers again; if a back-up notice fails to send, the updater retries it automatically on subsequent healthy minutes up to 10 times). Once you configure ntfy in Settings → Notifications, Boss Man automatically shares that publish route with the updater; you can also set `NTFY_ALERT_URL` or `WEBHOOK_URL` in `images.env`. Settings → Server and runner → Updates shows **Route saved** until an actual alert delivery succeeds, then switches to **Connected**.
+- A typo or invalid value in an optional watch setting in `images.env` (`HEARTBEAT_URL`, `WEBHOOK_URL`, `NTFY_ALERT_*`, `WATCH_*`, or `UPDATER_EGRESS_NETWORK`) never stops the updater from starting: only that setting is ignored or falls back to its default, and a warning names the setting on Settings → Server and runner → Updates.
 
 **Known limit — stuck Docker daemon or dead host:** because the updater runs inside Docker, it cannot see or report a stuck Docker daemon or a dead host. An outside dead-man-switch heartbeat (`HEARTBEAT_URL` in `images.env`, pinged on every healthy minute) is the only cover for a stuck Docker daemon or a dead host on an images install. Settings → Server and runner → Updates shows whether your outside heartbeat is set. The `updater` container joins a dedicated `egress` network so it can reach outside heartbeat and alert addresses (even when `HEARTBEAT_URL` is not set).
 
@@ -360,18 +361,18 @@ Add any of these to `images.env`, then run the start command again (section 3, s
 
 #### Container log limit: when an existing install gets it
 
-Every container on the packaged install keeps at most 3 files of 10 MB (30 MB) of log; Docker enforces it, so no alert is needed.
+Every container on the packaged install keeps at most 3 files of 10 MB (30 MB) of log; Docker enforces it once applied, so no runtime growth alert is needed.
 
-- **A new install** has the limit on every container from the first start, and keeps it across restarts and updates.
-- **An install made before it existed** gets it in three parts, because different things recreate different containers:
-  1. **`db`, `backup`, `proxy`:** compose owns them, and pressing **Install** never recreates them. Download the new `docker-compose.images.yml` from the release page into the install folder and run this once. It names the three services so it cannot touch the updater, which the updater replaces itself and which a bare `up -d` could start again from an older image. (`setup` is not in the list: it only runs when you ask for it, so it takes the limit the next time you run it.)
+- **A new install** has the 30 MB limit on every container from the first start, and keeps it across restarts and updates. Nothing extra is needed from you.
+- **An install made before it existed** is checked automatically by the updater (read-only: it never touches your database volume or backups). If any compose-owned container (`db`, `backup`, `proxy`, or `setup` if present) lacks the 30 MB log limit, Boss Man shows a notice on **Settings → Server and runner → Updates** and sends one alert naming the uncapped containers and the exact one-off command below. An older install picks the limit up in three parts, because different things recreate different containers:
+  1. **`db`, `backup`, `proxy`:** compose owns them, and pressing **Install** never recreates them. Download the new `docker-compose.images.yml` from the release page into the install folder and run this once. It names the three services so it cannot touch the updater, which the updater replaces itself and which a bare `up -d` could start again from an older image, and it leaves your `db-data` volume and `backups` volume untouched. Once applied, the Updates-page notice clears by itself on the next check. (`setup` is not in the list: it only runs when you ask for it, so it takes the limit the next time you run it.)
 
      ```
      docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy
      ```
 
   2. **Each company's network guard:** it gets the limit when that company's runner next restarts after the update that brings the new launcher.
-  3. **`launcher` and `updater`:** the updater recreates them, and the first update after this change is still made by the older updater, so they get the limit at the next update after that one. Pressing **Install** as usual does steps 2 and 3; only step 1 needs the command.
+  3. **`launcher` and `updater`:** the updater recreates them, and the first update after this change is still made by the older updater, so they get the limit at the next update after that one. Pressing **Install** as usual does steps 2 and 3; only step 1 needs the one-off command.
 
   The server's two colours and the runners already had the limit.
 

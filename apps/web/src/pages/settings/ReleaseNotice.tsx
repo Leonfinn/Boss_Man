@@ -22,10 +22,20 @@ export type UpdaterWatchStatus = {
   state: "healthy" | "degraded" | "down" | "paused";
   consecutiveFails: number;
   alertChannel: "ntfy_local" | "ntfy_url" | "webhook" | "none";
+  /** BOS-4180: true only after a real 2xx alert delivery on the active route. */
+  alertDeliveryProved?: boolean;
   heartbeatConfigured: boolean;
   downSince: string | null;
   pausedUntil: string | null;
   lastIncident: UpdaterWatchIncident | null;
+  /** BOS-4180: secret-free warnings for optional images.env watch settings that were invalid and degraded. */
+  configWarnings?: string[];
+};
+
+export type ComposeLogCaps = {
+  uncapped: string[];
+  ceilingMb: number;
+  checkedAt: string;
 };
 
 export type UpdaterProgress = {
@@ -34,6 +44,7 @@ export type UpdaterProgress = {
   error: { code: string; message: string } | null;
   report: { level: "info" | "problem"; text: string; acknowledged: boolean } | null;
   watch?: UpdaterWatchStatus | null;
+  composeLogCaps?: ComposeLogCaps | null;
 };
 
 export function watchStateWords(w: UpdaterWatchStatus): string {
@@ -43,10 +54,11 @@ export function watchStateWords(w: UpdaterWatchStatus): string {
   return "Standing aside or retrying";
 }
 
-export function watchAlertWords(channel: UpdaterWatchStatus["alertChannel"]): string {
-  if (channel === "ntfy_local") return "Connected (bundled ntfy)";
-  if (channel === "ntfy_url") return "Connected (ntfy)";
-  if (channel === "webhook") return "Connected (webhook)";
+export function watchAlertWords(channel: UpdaterWatchStatus["alertChannel"], alertDeliveryProved = false): string {
+  const prefix = alertDeliveryProved ? "Connected" : "Route saved";
+  if (channel === "ntfy_local") return `${prefix} (bundled ntfy)`;
+  if (channel === "ntfy_url") return `${prefix} (ntfy)`;
+  if (channel === "webhook") return `${prefix} (webhook)`;
   return "Not set up (set up ntfy in Settings → Notifications)";
 }
 
@@ -116,6 +128,8 @@ export function ReleaseNoticeBody({ v, busy, set, install, dismiss, extra }: { v
   const act = { busy, view: extra };
   const up = v.install?.updater ?? null;
   const watch = up?.watch ?? null;
+  const uncappedLogCaps = up?.composeLogCaps?.uncapped ?? [];
+  const logCapCeilingMb = up?.composeLogCaps?.ceilingMb ?? 30;
   const running = !!up && RUNNING.has(up.stage);
   // What the updater last did, until it is read: a finished install, a roll-back or a failure.
   const finished = up && !running && up.stage !== "idle" && (up.report || up.error) && !(up.report?.acknowledged ?? false) ? up : null;
@@ -192,7 +206,7 @@ export function ReleaseNoticeBody({ v, busy, set, install, dismiss, extra }: { v
             <strong>Server watch:</strong> {watchStateWords(watch)}
           </p>
           <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-            <strong>Phone alerts:</strong> {watchAlertWords(watch.alertChannel)}
+            <strong>Phone alerts:</strong> {watchAlertWords(watch.alertChannel, watch.alertDeliveryProved === true)}
           </p>
           <p className="muted" style={{ margin: 0, fontSize: 13 }} data-testid="updater-watch-heartbeat">
             <strong>Outside heartbeat:</strong> {watch.heartbeatConfigured ? "Set" : "Not set"}
@@ -202,6 +216,64 @@ export function ReleaseNoticeBody({ v, busy, set, install, dismiss, extra }: { v
               ? "The updater runs inside Docker, so a stuck Docker daemon or a dead host is not covered without an outside heartbeat — your outside heartbeat is set."
               : "The updater runs inside Docker, so a stuck Docker daemon or a dead host is not covered without an outside heartbeat. To add one, set HEARTBEAT_URL in images.env and re-run the start command (installs made before this release must download the newer docker-compose.images.yml from the release page first)."}
           </p>
+          {watch.configWarnings && watch.configWarnings.length > 0 && (
+            <div
+              data-testid="updater-watch-warnings"
+              role="alert"
+              style={{
+                marginTop: 6,
+                padding: "8px 10px",
+                borderRadius: 6,
+                border: "1px solid var(--border, rgba(128,128,128,0.3))",
+                fontSize: 13,
+              }}
+            >
+              <p style={{ margin: "0 0 4px" }}>
+                <strong>Watch setting warning:</strong> Boss Man started normally, but one or more optional watch settings in <code>images.env</code> were ignored or reset to their defaults:
+              </p>
+              <ul style={{ margin: 0, paddingLeft: 18 }}>
+                {watch.configWarnings.map((msg, idx) => (
+                  <li key={idx}>{msg}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+      {uncappedLogCaps.length > 0 && (
+        <div
+          data-testid="compose-log-cap-notice"
+          role="alert"
+          style={{
+            borderTop: "1px solid var(--border, rgba(128,128,128,0.2))",
+            paddingTop: 10,
+            marginTop: 4,
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+            fontSize: 13,
+          }}
+        >
+          <p style={{ margin: 0 }}>
+            <strong>Container log limit missing ({uncappedLogCaps.join(", ")}):</strong> These containers on your older install do not yet have the {logCapCeilingMb} MB per-container log limit, so Docker keeps their logs until the disk fills. Your database volume and backups are untouched.
+          </p>
+          <p className="muted" style={{ margin: 0 }}>
+            Download the newer <code>docker-compose.images.yml</code> from the release page into your install folder and run this command once (this notice clears by itself once applied):
+          </p>
+          <pre
+            style={{
+              margin: 0,
+              padding: "8px 10px",
+              borderRadius: 6,
+              overflowX: "auto",
+              maxWidth: "100%",
+              whiteSpace: "pre-wrap",
+              overflowWrap: "anywhere",
+              fontSize: 12,
+            }}
+          >
+            <code>docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy</code>
+          </pre>
         </div>
       )}
       {act.view}

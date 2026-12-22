@@ -99,7 +99,7 @@ describe("ReleaseNotice", () => {
     await waitFor(() => expect(puts).toEqual([{ ntfy: true }, { enabled: false }]));
   });
 
-  it("shows updater server watch, outside heartbeat status, and the Docker/dead-host known limit (BOS-4040)", async () => {
+  it("shows updater server watch, truthful Route saved vs Connected wording, config warnings, and compose log-cap notice (BOS-4040, BOS-4180, BOS-4126)", async () => {
     const watch = {
       version: 1 as const,
       enabled: true,
@@ -107,32 +107,65 @@ describe("ReleaseNotice", () => {
       state: "healthy" as const,
       consecutiveFails: 0,
       alertChannel: "ntfy_local" as const,
+      alertDeliveryProved: false,
       heartbeatConfigured: false,
       downSince: null,
       pausedUntil: null,
       lastIncident: null,
+      configWarnings: ["HEARTBEAT_URL (UPDATER_HEARTBEAT_URL) must start with http:// or https://; outside heartbeat pings were disabled."],
     };
-    stubFetchByUrl({
-      "/api/release-watch": { ...base, available: null, install: { linked: true, updater: { stage: "idle", version: null, error: null, report: null, watch } } },
-    });
-    const { unmount } = render(<ReleaseNotice />);
-    const box = await screen.findByTestId("updater-watch");
-    expect(box.textContent).toContain("Server watch: Active (server answering)");
-    expect(box.textContent).toContain("Phone alerts: Connected (bundled ntfy)");
-    expect(screen.getByTestId("updater-watch-heartbeat").textContent).toContain("Outside heartbeat: Not set");
-    expect(box.textContent).toContain("stuck Docker daemon or a dead host is not covered without an outside heartbeat");
-    expect(box.textContent).toContain("download the newer docker-compose.images.yml from the release page first");
-    unmount();
-
+    const composeLogCaps = {
+      uncapped: ["db", "backup", "proxy"],
+      ceilingMb: 30,
+      checkedAt: "2026-12-22T19:00:00Z",
+    };
     stubFetchByUrl({
       "/api/release-watch": {
         ...base,
         available: null,
-        install: { linked: true, updater: { stage: "idle", version: null, error: null, report: null, watch: { ...watch, heartbeatConfigured: true } } },
+        install: { linked: true, updater: { stage: "idle", version: null, error: null, report: null, watch, composeLogCaps } },
+      },
+    });
+    const { unmount } = render(<ReleaseNotice />);
+    const box = await screen.findByTestId("updater-watch");
+    expect(box.textContent).toContain("Server watch: Active (server answering)");
+    expect(box.textContent).toContain("Phone alerts: Route saved (bundled ntfy)");
+    expect(box.textContent).not.toContain("Phone alerts: Connected");
+    expect(screen.getByTestId("updater-watch-heartbeat").textContent).toContain("Outside heartbeat: Not set");
+    expect(box.textContent).toContain("stuck Docker daemon or a dead host is not covered without an outside heartbeat");
+    expect(box.textContent).toContain("download the newer docker-compose.images.yml from the release page first");
+    const warnings = screen.getByTestId("updater-watch-warnings");
+    expect(warnings.textContent).toContain("HEARTBEAT_URL");
+    const logCap = screen.getByTestId("compose-log-cap-notice");
+    expect(logCap.textContent).toContain("db, backup, proxy");
+    expect(logCap.textContent).toContain("30 MB");
+    expect(logCap.textContent).toContain("database volume and backups are untouched");
+    expect(logCap.textContent).toContain("docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy");
+    unmount();
+
+    // Once alert delivery is proved and compose log caps are applied, switches to "Connected" and hides warnings/log-cap notice
+    stubFetchByUrl({
+      "/api/release-watch": {
+        ...base,
+        available: null,
+        install: {
+          linked: true,
+          updater: {
+            stage: "idle",
+            version: null,
+            error: null,
+            report: null,
+            watch: { ...watch, alertDeliveryProved: true, heartbeatConfigured: true, configWarnings: undefined },
+            composeLogCaps: { uncapped: [], ceilingMb: 30, checkedAt: "2026-12-22T19:05:00Z" },
+          },
+        },
       },
     });
     render(<ReleaseNotice />);
     expect((await screen.findByTestId("updater-watch-heartbeat")).textContent).toContain("Outside heartbeat: Set");
+    expect(screen.getByTestId("updater-watch").textContent).toContain("Phone alerts: Connected (bundled ntfy)");
     expect(screen.getByTestId("updater-watch").textContent).toContain("stuck Docker daemon or a dead host is not covered without an outside heartbeat");
+    expect(screen.queryByTestId("updater-watch-warnings")).toBeNull();
+    expect(screen.queryByTestId("compose-log-cap-notice")).toBeNull();
   });
 });

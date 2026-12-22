@@ -102,6 +102,8 @@ export type WatchConfig = {
   webhookUrl: string | null;
   /** External dead-man-switch URL pinged only on healthy leader ticks. */
   heartbeatUrl: string | null;
+  /** BOS-4180: secret-free warnings for optional watch settings that were invalid and degraded or ignored. */
+  warnings: string[];
 };
 
 export type Config = {
@@ -168,44 +170,62 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     if (!Number.isInteger(n) || n <= 0) throw new UpdaterError("config", `${name} must be a whole number above zero.`);
     return n;
   };
-  const range = (name: string, dflt: number, min: number, max: number): number => {
+  const watchWarnings: string[] = [];
+  const optRange = (name: string, label: string, dflt: number, min: number, max: number): number => {
     const raw = env[name]?.trim();
     if (!raw) return dflt;
     const n = Number(raw);
-    if (!Number.isInteger(n) || n < min || n > max) throw new UpdaterError("config", `${name} must be a whole number from ${min} to ${max}.`);
+    if (!Number.isInteger(n) || n < min || n > max) {
+      watchWarnings.push(`${label} must be a whole number from ${min} to ${max}; using default (${dflt}).`);
+      return dflt;
+    }
     return n;
   };
-  const flag = (name: string, dflt: boolean): boolean => {
+  const optFlag = (name: string, label: string, dflt: boolean): boolean => {
     const raw = env[name]?.trim();
     if (!raw) return dflt;
     if (raw === "1") return true;
     if (raw === "0") return false;
-    throw new UpdaterError("config", `${name} must be 0 or 1.`);
+    watchWarnings.push(`${label} must be 0 or 1; using default (${dflt ? "1" : "0"}).`);
+    return dflt;
   };
-  const optUrl = (name: string): string | null => {
+  const optUrl = (name: string, label: string, disabledNote: string): { value: string | null; invalid: boolean } => {
     const raw = env[name]?.trim();
-    if (!raw) return null;
-    if (/[\s\x00-\x1f]/.test(raw) || raw.length > 500) throw new UpdaterError("config", `${name} is not a valid http(s) URL.`);
+    if (!raw) return { value: null, invalid: false };
+    if (/[\s\x00-\x1f]/.test(raw) || raw.length > 500) {
+      watchWarnings.push(`${label} is not a valid http(s) URL; ${disabledNote}.`);
+      return { value: null, invalid: true };
+    }
     let u: URL;
     try {
       u = new URL(raw);
     } catch {
-      throw new UpdaterError("config", `${name} is not a valid http(s) URL.`);
+      watchWarnings.push(`${label} is not a valid http(s) URL; ${disabledNote}.`);
+      return { value: null, invalid: true };
     }
-    if (u.protocol !== "http:" && u.protocol !== "https:") throw new UpdaterError("config", `${name} must start with http:// or https://.`);
-    return raw;
+    if (u.protocol !== "http:" && u.protocol !== "https:") {
+      watchWarnings.push(`${label} must start with http:// or https://; ${disabledNote}.`);
+      return { value: null, invalid: true };
+    }
+    return { value: raw, invalid: false };
   };
-  const optTopic = (name: string): string | null => {
+  const optTopic = (name: string, label: string): { value: string | null; invalid: boolean } => {
     const raw = env[name]?.trim();
-    if (!raw) return null;
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(raw)) throw new UpdaterError("config", `${name} must be 1 to 64 letters, digits, - or _.`);
-    return raw;
+    if (!raw) return { value: null, invalid: false };
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(raw)) {
+      watchWarnings.push(`${label} must be 1 to 64 letters, digits, - or _; explicit ntfy alerts were disabled.`);
+      return { value: null, invalid: true };
+    }
+    return { value: raw, invalid: false };
   };
-  const optToken = (name: string): string | null => {
+  const optToken = (name: string, label: string): { value: string | null; invalid: boolean } => {
     const raw = env[name]?.trim();
-    if (!raw) return null;
-    if (/[\r\n\x00-\x1f]/.test(raw) || raw.length > 500) throw new UpdaterError("config", `${name} is not a valid token.`);
-    return raw;
+    if (!raw) return { value: null, invalid: false };
+    if (/[\r\n\x00-\x1f]/.test(raw) || raw.length > 500) {
+      watchWarnings.push(`${label} is not a valid token; explicit ntfy alerts were disabled.`);
+      return { value: null, invalid: true };
+    }
+    return { value: raw, invalid: false };
   };
   const repo = need("UPDATER_REPO", REPO_RE, "the GitHub repository, like owner/name");
   const registry = need("UPDATER_REGISTRY", REGISTRY_RE, "the registry and namespace, like ghcr.io/example").toLowerCase();
@@ -234,7 +254,14 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       if (/^BOSSMAN_(COLOUR|ROLE)=/.test(l)) throw new UpdaterError("config", "UPDATER_SPEC_ENV must not set BOSSMAN_COLOUR or BOSSMAN_ROLE: the updater sets them for each colour.");
     }
     const egressRaw = env["UPDATER_EGRESS_NETWORK"]?.trim() || "";
-    if (egressRaw && !NAME_RE.test(egressRaw)) throw new UpdaterError("config", "UPDATER_EGRESS_NETWORK is not valid (a Docker network name).");
+    let egressNetwork: string | null = null;
+    if (egressRaw) {
+      if (NAME_RE.test(egressRaw)) {
+        egressNetwork = egressRaw;
+      } else {
+        watchWarnings.push("UPDATER_EGRESS_NETWORK is not a valid Docker network name and was ignored.");
+      }
+    }
     swap = {
       frontNetwork: need("UPDATER_FRONT_NETWORK", NAME_RE, "the private network the proxy and the colours share"),
       launcherNetwork: need("UPDATER_LAUNCHER_NETWORK", NAME_RE, "the network the server shares with the launcher"),
@@ -243,7 +270,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       serverMounts: mounts("UPDATER_SPEC_MOUNTS"),
       selfMounts: mounts("UPDATER_SELF_MOUNTS"),
       selfNetwork: need("UPDATER_SELF_NETWORK", NAME_RE, "the updater's own network"),
-      egressNetwork: egressRaw || null,
+      egressNetwork,
       selfName: env["UPDATER_SELF_NAME"]?.trim() || projectName(nameProject, "updater"),
       selfAlias: env["UPDATER_SELF_ALIAS"]?.trim() || "updater",
       nameProject,
@@ -300,22 +327,34 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     }
   }
   const proxyHostRaw = env["UPDATER_PROXY_HOST"]?.trim() || "proxy";
-  if (!NAME_RE.test(proxyHostRaw)) throw new UpdaterError("config", "UPDATER_PROXY_HOST is not valid (a host name on the front network).");
+  let proxyHost = "proxy";
+  if (NAME_RE.test(proxyHostRaw)) {
+    proxyHost = proxyHostRaw;
+  } else {
+    watchWarnings.push("UPDATER_PROXY_HOST is not a valid host name; using default (proxy).");
+  }
+  const ntfyUrlRes = optUrl("UPDATER_NTFY_ALERT_URL", "NTFY_ALERT_URL (UPDATER_NTFY_ALERT_URL)", "explicit ntfy alerts were disabled");
+  const ntfyTopicRes = optTopic("UPDATER_NTFY_ALERT_TOPIC", "NTFY_ALERT_TOPIC (UPDATER_NTFY_ALERT_TOPIC)");
+  const ntfyTokenRes = optToken("UPDATER_NTFY_ALERT_TOKEN", "NTFY_ALERT_TOKEN (UPDATER_NTFY_ALERT_TOKEN)");
+  const ntfyExplicitInvalid = ntfyUrlRes.invalid || ntfyTopicRes.invalid || ntfyTokenRes.invalid;
+  const webhookRes = optUrl("UPDATER_WEBHOOK_URL", "WEBHOOK_URL (UPDATER_WEBHOOK_URL)", "webhook alerts were disabled");
+  const heartbeatRes = optUrl("UPDATER_HEARTBEAT_URL", "HEARTBEAT_URL (UPDATER_HEARTBEAT_URL)", "outside heartbeat pings were disabled");
   const watch: WatchConfig = {
-    enabled: flag("UPDATER_WATCH_ENABLED", true),
-    downTicks: range("UPDATER_WATCH_DOWN_TICKS", 3, 1, 30),
-    recoveryWaitSeconds: range("UPDATER_WATCH_RECOVERY_WAIT_SECONDS", 45, 5, 300),
-    maxAttempts: range("UPDATER_WATCH_MAX_ATTEMPTS", 2, 0, 10),
-    maxDaily: range("UPDATER_WATCH_MAX_DAILY", 3, 0, 50),
-    notifyOnRecovery: flag("UPDATER_WATCH_NOTIFY_ON_RECOVERY", false),
-    intervalSeconds: range("UPDATER_WATCH_INTERVAL_SECONDS", 60, 5, 3600),
-    proxyHost: proxyHostRaw,
-    proxyPort: range("UPDATER_PROXY_PORT", 3100, 1, 65535),
-    ntfyAlertUrl: optUrl("UPDATER_NTFY_ALERT_URL"),
-    ntfyAlertTopic: optTopic("UPDATER_NTFY_ALERT_TOPIC"),
-    ntfyAlertToken: optToken("UPDATER_NTFY_ALERT_TOKEN"),
-    webhookUrl: optUrl("UPDATER_WEBHOOK_URL"),
-    heartbeatUrl: optUrl("UPDATER_HEARTBEAT_URL"),
+    enabled: optFlag("UPDATER_WATCH_ENABLED", "WATCH_ENABLED (UPDATER_WATCH_ENABLED)", true),
+    downTicks: optRange("UPDATER_WATCH_DOWN_TICKS", "WATCH_DOWN_TICKS (UPDATER_WATCH_DOWN_TICKS)", 3, 1, 30),
+    recoveryWaitSeconds: optRange("UPDATER_WATCH_RECOVERY_WAIT_SECONDS", "WATCH_RECOVERY_WAIT_SECONDS (UPDATER_WATCH_RECOVERY_WAIT_SECONDS)", 45, 5, 300),
+    maxAttempts: optRange("UPDATER_WATCH_MAX_ATTEMPTS", "WATCH_MAX_ATTEMPTS (UPDATER_WATCH_MAX_ATTEMPTS)", 2, 0, 10),
+    maxDaily: optRange("UPDATER_WATCH_MAX_DAILY", "WATCH_MAX_DAILY (UPDATER_WATCH_MAX_DAILY)", 3, 0, 50),
+    notifyOnRecovery: optFlag("UPDATER_WATCH_NOTIFY_ON_RECOVERY", "WATCH_NOTIFY_ON_RECOVERY (UPDATER_WATCH_NOTIFY_ON_RECOVERY)", false),
+    intervalSeconds: optRange("UPDATER_WATCH_INTERVAL_SECONDS", "WATCH_INTERVAL_SECONDS (UPDATER_WATCH_INTERVAL_SECONDS)", 60, 5, 3600),
+    proxyHost,
+    proxyPort: optRange("UPDATER_PROXY_PORT", "UPDATER_PROXY_PORT", 3100, 1, 65535),
+    ntfyAlertUrl: ntfyExplicitInvalid ? null : ntfyUrlRes.value,
+    ntfyAlertTopic: ntfyExplicitInvalid ? null : ntfyTopicRes.value,
+    ntfyAlertToken: ntfyExplicitInvalid ? null : ntfyTokenRes.value,
+    webhookUrl: webhookRes.value,
+    heartbeatUrl: heartbeatRes.value,
+    warnings: watchWarnings,
   };
   return {
     swap,

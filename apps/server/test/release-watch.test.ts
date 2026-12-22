@@ -1,7 +1,7 @@
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { openPglite } from "../src/db/client.js";
 import { settings } from "../src/db/schema.js";
-import { compareVersions, releaseWatchService, summarize } from "../src/services/release-watch.js";
+import { buildNtfyRouteReader, compareVersions, COMPOSE_LOG_CAP_COMMAND, releaseWatchService, summarize } from "../src/services/release-watch.js";
 import type { NotifyInput } from "../src/services/notifications.js";
 
 let close: (() => Promise<void>) | undefined;
@@ -355,5 +355,132 @@ describe("install through the updater", () => {
     expect(await t.svc.syncWatchIncident()).toBe(false);
     expect(t.sentNotes).toHaveLength(1);
     expect(t.wokeCeo).toHaveLength(1);
+  });
+
+  it("BOS-4212 #1: failed settings read or secret reveal never wipes or downgrades the updater's saved ntfy route", async () => {
+    const logs: string[] = [];
+    const { db, close: c } = await openPglite(undefined, { fresh: true });
+    close = c;
+    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+    const reader = buildNtfyRouteReader({
+      getSettings: async () => ({ ntfy: { url: "http://ntfy:80", topic: "bm", tokenSecretId: "sec-1" } }),
+      revealSecret: async () => null,
+    });
+    await expect(reader()).rejects.toThrow(/could not be revealed/);
+
+    const readerThrows = buildNtfyRouteReader({
+      getSettings: async () => {
+        throw new Error("db timeout");
+      },
+      revealSecret: async () => "tk_ok",
+    });
+    await expect(readerThrows()).rejects.toThrow(/db timeout/);
+
+    const readerOk = buildNtfyRouteReader({
+      getSettings: async () => ({ ntfy: { url: "http://ntfy:80", topic: "bm", tokenSecretId: "sec-1" } }),
+      revealSecret: async () => "tk_ok",
+    });
+    expect(await readerOk()).toEqual({ url: "http://ntfy:80", topic: "bm", token: "tk_ok" });
+
+    const svc = releaseWatchService(db, {
+      env: LINKED,
+      readKey: () => "the-key\n",
+      fetch: (async (url: string | URL, init?: RequestInit) => {
+        calls.push({ url: String(url), method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as unknown as typeof fetch,
+      notify: async () => undefined,
+      hasNtfy: async () => true,
+      readNtfyRoute: reader,
+      log: (m) => void logs.push(m),
+    });
+
+    // When readNtfyRoute throws, syncAlertRoute returns false and NEVER calls PUT /watch/alert-route
+    expect(await svc.syncAlertRoute()).toBe(false);
+    expect(calls).toEqual([]);
+    expect(logs.some((l) => l.includes("keeping existing updater route"))).toBe(true);
+  });
+
+  it("BOS-4180 + BOS-4126: passes through alertDeliveryProved, configWarnings, and composeLogCaps and sends one deduped log-cap alert that clears once applied", async () => {
+    const t = await linkedSetup();
+    t.setStatus({
+      stage: "idle",
+      version: null,
+      error: null,
+      report: null,
+      watch: {
+        version: 1,
+        enabled: true,
+        checkedAt: "2026-12-22T19:00:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "ntfy_local",
+        alertDeliveryProved: false,
+        heartbeatConfigured: false,
+        downSince: null,
+        pausedUntil: null,
+        lastIncident: null,
+        configWarnings: ["HEARTBEAT_URL must start with http:// or https://; outside heartbeat pings were disabled."],
+      },
+      composeLogCaps: {
+        uncapped: ["db", "backup", "proxy"],
+        ceilingMb: 30,
+        checkedAt: "2026-12-22T19:00:00Z",
+      },
+    });
+
+    const view = await t.svc.status();
+    expect(view).toMatchObject({
+      active: true,
+      install: {
+        linked: true,
+        updater: {
+          watch: {
+            alertDeliveryProved: false,
+            configWarnings: ["HEARTBEAT_URL must start with http:// or https://; outside heartbeat pings were disabled."],
+          },
+          composeLogCaps: { uncapped: ["db", "backup", "proxy"], ceilingMb: 30 },
+        },
+      },
+    });
+
+    // Sends ONE deduped owner alert naming the uncapped services and exact command
+    expect(await t.svc.syncLogCapNotice()).toBe(true);
+    expect(t.sentNotes).toHaveLength(1);
+    expect(t.sentNotes[0]).toMatchObject({
+      level: "flag",
+      title: "Container log limit missing on older install",
+      link: "#/settings/updates",
+    });
+    expect(t.sentNotes[0]!.body).toContain("db, backup, proxy");
+    expect(t.sentNotes[0]!.body).toContain("30 MB");
+    expect(t.sentNotes[0]!.body).toContain(COMPOSE_LOG_CAP_COMMAND);
+    expect(t.sentNotes[0]!.body).toContain("database volume and backups are untouched");
+
+    // Repeat with same uncapped services -> no duplicate alert
+    expect(await t.svc.syncLogCapNotice()).toBe(false);
+    expect(t.sentNotes).toHaveLength(1);
+
+    // Once all services are capped -> clears seen marker
+    t.setStatus({
+      stage: "idle",
+      version: null,
+      error: null,
+      report: null,
+      composeLogCaps: { uncapped: [], ceilingMb: 30, checkedAt: "2026-12-22T19:05:00Z" },
+    });
+    expect(await t.svc.syncLogCapNotice()).toBe(false);
+    expect(t.sentNotes).toHaveLength(1);
+
+    // If a service later becomes uncapped again -> alerts once again
+    t.setStatus({
+      stage: "idle",
+      version: null,
+      error: null,
+      report: null,
+      composeLogCaps: { uncapped: ["proxy"], ceilingMb: 30, checkedAt: "2026-12-22T19:10:00Z" },
+    });
+    expect(await t.svc.syncLogCapNotice()).toBe(true);
+    expect(t.sentNotes).toHaveLength(2);
   });
 });

@@ -3,7 +3,9 @@
 import { loadConfig, UpdaterError } from "./config.js";
 import { dockerClient, socketTransport } from "./docker.js";
 import { converge, firstStart, installPinned, reconcile, relinkServer } from "./firststart.js";
+import { inspectComposeLogCaps, type ComposeLogCaps } from "./log-caps.js";
 import { recover, runMove, type MoveDeps } from "./move.js";
+import { createUpdaterCoordinator } from "./scheduler.js";
 import { callHandover, healSelfNetwork, newGate, OLD_SUFFIX } from "./selfupdate.js";
 import { createServer } from "./server.js";
 import { dropToUnprivileged, readKey } from "./startup.js";
@@ -14,6 +16,7 @@ const log = (m: string) => console.log(`[updater] ${m}`);
 
 async function main() {
   const cfg = loadConfig();
+  for (const w of cfg.watch.warnings) log(`watch config warning: ${w}`);
   log(dropToUnprivileged(cfg.dockerSock));
   const key = readKey(cfg.keyFile);
   const sw = cfg.swap;
@@ -28,19 +31,23 @@ async function main() {
   });
   const state = stateStore(cfg.stateDir);
   const gate = newGate();
-  let settling = false;
-  let firstStartDone = !sw;
+  let cachedLogCaps: ComposeLogCaps | null = null;
+  const refreshLogCaps = async () => {
+    if (!sw) return;
+    cachedLogCaps = await inspectComposeLogCaps(docker, sw.dbContainer).catch(() => cachedLogCaps);
+  };
+  let coordinator: ReturnType<typeof createUpdaterCoordinator> | null = null;
   const watch = sw
     ? createWatchman({
         cfg: { ...cfg, swap: sw },
         docker,
         state,
-        isBusy: () => settling,
-        initialReady: () => firstStartDone,
+        isBusy: () => coordinator?.isBusy() ?? false,
+        initialReady: () => coordinator?.isInitialReady() ?? false,
         log,
       })
     : undefined;
-  const deps: MoveDeps = { cfg, docker, state, gate, watch };
+  const deps: MoveDeps = { cfg, docker, state, gate, watch, logCaps: () => cachedLogCaps, refreshLogCaps };
   // This updater was started by the previous one (section 8): pass its own checks (the Docker socket answers, the state volume is
   // readable, the key was read above), then ask the old updater to hand over. If the old one never answers, stop.
   const s = state.load();
@@ -70,40 +77,40 @@ async function main() {
   if (sw) {
     const relinkTried = { done: false };
     const pinnedTried = { done: false };
-    const settle = async (atStart: boolean) => {
-      // A tick that fires while the previous one still waits (a busy launcher is waited on for up to 10 minutes) is skipped.
-      if (settling) return;
-      settling = true;
-      try {
-        // Only at start: firstStart removes a half-made `launcher-next`, which at any other time could be a move's own.
-        if (atStart) {
-          for (const n of await firstStart(deps)) log(n);
-          firstStartDone = true;
-          if (takingOver) await healSelfNetwork(deps, { waitForOld: true });
-        } else {
-          await healSelfNetwork(deps);
+    coordinator = createUpdaterCoordinator({
+      watch,
+      initialReady: false,
+      runSettle: async (atStart, markInitialReady) => {
+        try {
+          // Only at start: firstStart removes a half-made `launcher-next`, which at any other time could be a move's own.
+          if (atStart) {
+            for (const n of await firstStart(deps)) log(n);
+            markInitialReady();
+            if (takingOver) await healSelfNetwork(deps, { waitForOld: true });
+          } else {
+            await healSelfNetwork(deps);
+          }
+          for (const n of await reconcile(deps)) log(n);
+          await converge(deps);
+          // BOS-2896: a newer release pinned by the install file moves the server by itself.
+          for (const n of await installPinned(deps, pinnedTried)) log(n);
+          // BOS-2717: a server made before the Install button existed is given its link by itself.
+          for (const n of await relinkServer(deps, relinkTried)) log(n);
+          // BOS-4126: read-only log-cap inspection of compose-owned services (db, backup, proxy, setup).
+          await refreshLogCaps();
+        } catch (e) {
+          log(`reconcile failed: ${String((e as Error)?.message ?? e)}`);
         }
-        for (const n of await reconcile(deps)) log(n);
-        await converge(deps);
-        // BOS-2896: a newer release pinned by the install file moves the server by itself.
-        for (const n of await installPinned(deps, pinnedTried)) log(n);
-        // BOS-2717: a server made before the Install button existed is given its link by itself.
-        for (const n of await relinkServer(deps, relinkTried)) log(n);
-      } catch (e) {
-        log(`reconcile failed: ${String((e as Error)?.message ?? e)}`);
-      } finally {
-        if (atStart) firstStartDone = true;
-        settling = false;
-      }
-      if (atStart && watch) void watch.tick();
-    };
-    void settle(true);
-    const settleTimer = setInterval(() => void settle(false), 5 * 60_000);
+      },
+    });
+    await refreshLogCaps();
+    void coordinator.settle(true);
+    const settleTimer = setInterval(() => void coordinator?.settle(false), 5 * 60_000);
     settleTimer.unref();
     timers.push(settleTimer);
     // BOS-4040: always-on liveness watchman (checks /api/ready every 60s, recovers once within limits, alerts phone).
     if (watch) {
-      const watchTimer = setInterval(() => void watch.tick(), cfg.watch.intervalSeconds * 1000);
+      const watchTimer = setInterval(() => void coordinator?.watchTick(), cfg.watch.intervalSeconds * 1000);
       watchTimer.unref();
       timers.push(watchTimer);
     }
