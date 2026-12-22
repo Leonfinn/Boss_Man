@@ -3,12 +3,12 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
-import { UpdateImpactTable, heldTimeWords, type UpdateImpactDay } from "../src/pages/settings/System";
+import { UpdateImpactTable, heldTimeWords, shortDay, type UpdateImpactDay } from "../src/pages/settings/System";
 
 // BOS-3729: the "Updates and held starts" table on Settings → Server and runner → Updates, at the owner's phone
-// (390) and Safari (1550). It must show the last 14 days, keep every column readable, and scroll its own table
-// sideways on a phone instead of pushing the page wider. It also checks the page before the card was added, so the
-// change is visible in the before/after screenshots kept in BOSSMAN_SCRATCH. Skipped, not failed, without a browser.
+// (390) and Safari (1550). It must show the last 14 days with all five columns readable inside the viewport, dates on
+// one line, and the page never scrolled wider. It also checks the page before the card was added, so the change is
+// visible in the before/after screenshots kept in BOSSMAN_SCRATCH. Skipped, not failed, without a browser.
 
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 
@@ -77,6 +77,18 @@ const read = () => {
   const box = table?.getBoundingClientRect();
   const rows = table ? [...table.querySelectorAll("tbody tr")] : [];
   const heads = table ? [...table.querySelectorAll("thead th")].map((th) => th.textContent) : [];
+  // Each date cell's text line boxes: one rect means the date stayed on a single line.
+  const dateLines = rows
+    .map((r) => r.querySelector("td"))
+    .filter((td): td is HTMLTableCellElement => td !== null)
+    .map((td) => {
+      const range = document.createRange();
+      range.selectNodeContents(td);
+      return range.getClientRects().length;
+    });
+  // The right edge of the last column (and every other cell), so nothing is off screen.
+  const cells = table ? [...table.querySelectorAll("th, td")] : [];
+  const maxRight = cells.reduce((m, c) => Math.max(m, c.getBoundingClientRect().right), 0);
   return {
     hasTable: !!table,
     heads,
@@ -85,6 +97,8 @@ const read = () => {
     lastRow: rows.at(-1) ? [...rows.at(-1)!.querySelectorAll("td")].map((td) => td.textContent) : [],
     overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     inside: !!box && box.left >= -0.5 && box.right <= window.innerWidth + 0.5,
+    dateLines,
+    maxRight,
     summary: (document.querySelector("p.muted") as HTMLElement | null)?.innerText ?? "",
   };
 };
@@ -112,6 +126,10 @@ describe.skipIf(!browser)("updates and held starts table in a real browser (BOS-
         // The card fits the page (its own scroller takes any sideways overflow), so the page never scrolls sideways.
         expect(after.inside, "the table sits inside the viewport").toBe(true);
         expect(after.overflow, "the page doesn't scroll sideways").toBeLessThanOrEqual(1);
+        // Every date stays on one line, and the last column's right edge is inside the viewport.
+        expect(after.dateLines).toHaveLength(14);
+        expect(after.dateLines.every((n) => n === 1), "every date cell is one line tall").toBe(true);
+        expect(after.maxRight, "the last column's right edge is inside the viewport").toBeLessThanOrEqual(d.viewport.width + 0.5);
         const afterShot = shotPath(`${d.name}-after`);
         if (afterShot) await pg.screenshot({ path: afterShot, fullPage: true });
       } finally {
@@ -120,9 +138,11 @@ describe.skipIf(!browser)("updates and held starts table in a real browser (BOS-
     });
   }
 
-  it("writes held time the way the owner reads it", () => {
+  it("writes held time and dates the way the owner reads them", () => {
     expect(heldTimeWords(0)).toBe("0");
     expect(heldTimeWords(32)).toBe("32m");
     expect(heldTimeWords(125)).toBe("2h 05m");
+    expect(shortDay("2026-11-24")).toBe("24 Nov");
+    expect(shortDay("2026-12-04")).toBe("4 Dec");
   });
 });

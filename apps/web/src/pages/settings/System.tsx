@@ -126,6 +126,18 @@ export function heldTimeWords(minutes: number): string {
   return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
 }
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** A UTC day in the short form the table uses ("24 Nov"), so it stays on one line on a phone. */
+export function shortDay(day: string): string {
+  const [, m, d] = day.split("-");
+  const month = MONTHS[Number(m) - 1];
+  return month && d ? `${Number(d)} ${month}` : day;
+}
+
+const impactHead = { padding: "4px 8px 4px 0", fontWeight: 600, verticalAlign: "bottom" as const };
+const impactCell = { padding: "4px 8px 4px 0", whiteSpace: "nowrap" as const };
+
 /**
  * BOS-3729: the table itself, split from the fetching so a render test can drive it with fixed days. It shows the
  * price of frequent updates beside the updates themselves, and nothing here changes what Boss Man does.
@@ -136,17 +148,17 @@ export function UpdateImpactTable({ days }: { days: UpdateImpactDay[] }) {
   return (
     <>
       <p className="muted" style={{ fontSize: 14 }}>
-        The price of keeping Boss Man up to date, per day for the last 14 days: how many times the server and the runners were updated, how long new runs and checks were kept from starting while an update waited, and how many merges a new server had to start again. Over 14 days that is {totalUpdates} update{totalUpdates === 1 ? "" : "s"} and {heldTimeWords(totalHeld)} of held starts. Nothing here changes what Boss Man does; it only makes the cost of frequent updates visible so it can be judged.
+        The price of keeping Boss Man up to date, per day for the last 14 days: how many times the server was updated or restarted and the runners were updated, how long new runs and checks were kept from starting while an update waited, and how many merges a new server had to start again. Over 14 days that is {totalUpdates} update{totalUpdates === 1 ? "" : "s"} and {heldTimeWords(totalHeld)} of held starts. Nothing here changes what Boss Man does; it only makes the cost of frequent updates visible so it can be judged.
       </p>
       <div style={{ overflowX: "auto" }} data-testid="update-impact">
-        <table style={{ borderCollapse: "collapse", fontSize: 14 }}>
+        <table style={{ borderCollapse: "collapse", fontSize: 13, width: "100%", minWidth: 0 }}>
           <thead>
             <tr className="muted" style={{ textAlign: "left" }}>
-              <th style={{ paddingRight: 16, fontWeight: 600 }}>Day</th>
-              <th style={{ paddingRight: 16, fontWeight: 600 }}>Server updates</th>
-              <th style={{ paddingRight: 16, fontWeight: 600 }}>Runner updates</th>
-              <th style={{ paddingRight: 16, fontWeight: 600 }}>Held starts</th>
-              <th style={{ paddingRight: 16, fontWeight: 600 }}>Merges restarted</th>
+              <th style={impactHead}>Day</th>
+              <th style={impactHead}>Server updates</th>
+              <th style={impactHead}>Runner updates</th>
+              <th style={impactHead}>Held starts</th>
+              <th style={impactHead}>Merges restarted</th>
             </tr>
           </thead>
           <tbody>
@@ -157,11 +169,11 @@ export function UpdateImpactTable({ days }: { days: UpdateImpactDay[] }) {
             ) : (
               days.map((d) => (
                 <tr key={d.day}>
-                  <td style={{ paddingRight: 16 }}>{d.day}</td>
-                  <td style={{ paddingRight: 16 }}>{d.serverUpdates}</td>
-                  <td style={{ paddingRight: 16 }}>{d.runnerUpdates}</td>
-                  <td style={{ paddingRight: 16 }}>{heldTimeWords(d.heldMinutes)}</td>
-                  <td style={{ paddingRight: 16 }}>{d.restartedMerges}</td>
+                  <td style={impactCell} title={d.day}>{shortDay(d.day)}</td>
+                  <td style={impactCell}>{d.serverUpdates}</td>
+                  <td style={impactCell}>{d.runnerUpdates}</td>
+                  <td style={impactCell}>{heldTimeWords(d.heldMinutes)}</td>
+                  <td style={{ padding: "4px 0", whiteSpace: "nowrap" }}>{d.restartedMerges}</td>
                 </tr>
               ))
             )}

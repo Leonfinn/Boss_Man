@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openPglite } from "../src/db/client.js";
 import { activity, companies, settings, updateHolds } from "../src/db/schema.js";
 import { eq } from "drizzle-orm";
-import { heldMinutesOnDay, REFRESH_EVERY_MS, RESTARTED_ATTEMPT_PREFIX, UPDATE_IMPACT_KEEP_DAYS, UPDATE_IMPACT_KEY, updateImpactService } from "../src/services/update-impact.js";
+import { CAP_RELEASED_EVENT, heldMinutesOnDay, REFRESH_EVERY_MS, RESTARTED_ATTEMPT_PREFIX, UPDATE_IMPACT_KEEP_DAYS, UPDATE_IMPACT_KEY, updateImpactService } from "../src/services/update-impact.js";
 import { serverStatusService } from "../src/services/server-status.js";
 
 let db: Awaited<ReturnType<typeof openPglite>>["db"];
@@ -29,8 +29,8 @@ async function line(at: string, event: "takeover" | "attempt", by?: string) {
 }
 
 /** One update hold row; an update hold (kind "update") is what holds new run starts for an update. */
-async function hold(start: string, end: string | null, kind = "update") {
-  await db.insert(updateHolds).values({ startedAt: new Date(start), endedAt: end ? new Date(end) : null, kind, reason: "test" });
+async function hold(start: string, end: string | null, kind = "update", extra: { reason?: string; events?: { at: string; text: string }[] } = {}) {
+  await db.insert(updateHolds).values({ startedAt: new Date(start), endedAt: end ? new Date(end) : null, kind, reason: extra.reason ?? "test", events: extra.events ?? [] });
 }
 
 describe("heldMinutesOnDay", () => {
@@ -59,8 +59,11 @@ describe("update impact per day (BOS-3729)", () => {
     await line("2026-12-04T09:00:00Z", "attempt", RESTARTED);
     await hold("2026-12-04T10:00:00Z", "2026-12-04T10:40:00Z");
     await hold("2026-12-04T10:20:00Z", "2026-12-04T11:00:00Z");
-    // A wrap-up hold keeps starts out too, but it is not the price of an update, so it is left out.
-    await hold("2026-12-04T10:05:00Z", "2026-12-04T12:00:00Z", "wrapup");
+    // A standalone owner wrap-up keeps starts out too, but it is not the price of an update, so it is left out.
+    await hold("2026-12-04T10:05:00Z", "2026-12-04T12:00:00Z", "wrapup", {
+      reason: "asking agents to wrap up",
+      events: [{ at: "2026-12-04T10:05:00Z", text: "Wrap-up tied to: nothing (no update was waiting)" }],
+    });
     // An ordinary merge attempt (not restarted by a switch) is not counted.
     await line("2026-12-04T09:30:00Z", "attempt", "Rex - Code Reviewer");
     // 5 Dec: one takeover, two restarted merges, one update hold spilling 30 minutes into 6 Dec.
@@ -73,6 +76,41 @@ describe("update impact per day (BOS-3729)", () => {
     expect(days.find((d) => d.day === "2026-12-04")).toMatchObject({ serverUpdates: 2, runnerUpdates: 2, heldMinutes: 60, restartedMerges: 1 });
     expect(days.find((d) => d.day === "2026-12-05")).toMatchObject({ serverUpdates: 1, runnerUpdates: 1, heldMinutes: 30, restartedMerges: 2 });
     expect(days.find((d) => d.day === "2026-12-06")).toMatchObject({ serverUpdates: 0, runnerUpdates: 0, heldMinutes: 30, restartedMerges: 0 });
+  });
+
+  it("counts building holds and wrap-up holds tied to an update, without double counting a taken-over wrap-up", async () => {
+    // A failed build: blocks starts for 45 minutes, its row stays "building", and no runner update follows.
+    await hold("2026-12-04T08:00:00Z", "2026-12-04T08:45:00Z", "building", { reason: "building the new runner image" });
+    // The owner's standalone wrap-up: left out.
+    await hold("2026-12-04T09:00:00Z", "2026-12-04T09:30:00Z", "wrapup", {
+      reason: "asking agents to wrap up",
+      events: [{ at: "2026-12-04T09:00:00Z", text: "Wrap-up tied to: nothing (no update was waiting)" }],
+    });
+    // A wrap-up tied to a server update: counted as held time, not as a runner update.
+    await hold("2026-12-04T10:00:00Z", "2026-12-04T10:20:00Z", "wrapup", {
+      reason: "asking agents to wrap up for the server update",
+      events: [{ at: "2026-12-04T10:00:00Z", text: "Wrap-up tied to: the server update (approved)" }],
+    });
+    // Boss Man's own wrap-up for a runner update, taken over at 11:10: the wrap-up row closes and the update row
+    // opens at that same minute, so the two count 10 + 20 = 30 minutes together (no double count).
+    await hold("2026-12-04T11:00:00Z", "2026-12-04T11:10:00Z", "wrapup", {
+      reason: "Boss Man is wrapping up for the runner update",
+      events: [{ at: "2026-12-04T11:00:00Z", text: "Wrap-up tied to: the runner update (queued)" }],
+    });
+    await hold("2026-12-04T11:10:00Z", "2026-12-04T11:30:00Z", "update", { reason: "runner update" });
+    // A settings-change hold is left out: it is not the price of an update.
+    await hold("2026-12-04T13:00:00Z", "2026-12-04T13:30:00Z", "settings", { reason: "setting change" });
+
+    const days = await svc().sourceDays(companyId, "2026-12-04", "2026-12-04");
+    expect(days[0]).toMatchObject({ serverUpdates: 0, runnerUpdates: 1, heldMinutes: 45 + 20 + 30, restartedMerges: 0 });
+  });
+
+  it("stops counting a hold when the hard cap released new work", async () => {
+    await hold("2026-12-04T10:00:00Z", "2026-12-04T12:00:00Z", "update", {
+      events: [{ at: "2026-12-04T11:00:00Z", text: CAP_RELEASED_EVENT }],
+    });
+    const days = await svc().sourceDays(companyId, "2026-12-04", "2026-12-04");
+    expect(days[0]!.heldMinutes).toBe(60);
   });
 
   it("shows the last 14 days oldest first, zeros where a day had nothing", async () => {

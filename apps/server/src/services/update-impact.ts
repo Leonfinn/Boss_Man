@@ -7,9 +7,11 @@
 //   - server switches: one "takeover" merge_line row per company each time a server takes charge (merge-line.ts)
 //   - merge attempts restarted by a switch: the "attempt" rows the resume-after-a-switch pass writes, whose `by`
 //     begins with RESTARTED_ATTEMPT_PREFIX (sweeps.ts resumeMergesOnPromotion, DR-026)
-//   - update holds: one update_holds row per runner-update hold, kept after the hold itself is gone
-//     (update-hold-history.ts); the minutes a day held new starts is the UNION of their intervals, so two holds
-//     that overlap count once.
+//   - update holds: one update_holds row per hold, kept after the hold itself is gone (update-hold-history.ts); the
+//     minutes a day held new starts is the UNION of the intervals of holds that belong to an update: runner updates
+//     ("update"), the build of a new image ("building", even when the build fails), and wrap-ups tied to a server or
+//     runner update. A standalone owner wrap-up and a settings-change hold are left out on purpose: neither is the
+//     price of an update. Two holds that overlap count once.
 // No new per-request logging: the figures are read from those records and kept as one settings row per company.
 // Size ceiling: at most UPDATE_IMPACT_KEEP_DAYS (30) daily entries, five small numbers each, about 5 KB per company.
 // writeStored() slices to the newest 30 and drops anything outside the window, so the row cannot grow past that
@@ -29,6 +31,11 @@ export const UPDATE_IMPACT_KEY = "update_impact_days:";
 export const RESTARTED_ATTEMPT_PREFIX = "Boss Man (the server restarted";
 /** Stored rows are recomputed at most this often when read, so today's figures stay current without a write per poll. */
 export const REFRESH_EVERY_MS = 5 * 60_000;
+/** The event text update-hold-history.ts records when a hold released new work at its hard cap; counting stops there. */
+export const CAP_RELEASED_EVENT = "Hard cap passed with work still going: new work is no longer held";
+/** The event text update-hold-history.ts records for what a wrap-up is tied to ("Wrap-up tied to: ..."). */
+const WRAP_TIE_EVENT = "Wrap-up tied to:";
+const WRAP_STANDALONE = "nothing (no update was waiting)";
 
 export type UpdateImpactDay = {
   /** UTC calendar day, YYYY-MM-DD. */
@@ -45,6 +52,29 @@ export type UpdateImpactDay = {
 
 type Stored = { refreshedAt: string; days: UpdateImpactDay[] };
 type HoldInterval = { start: number; end: number };
+type HoldRow = { startedAt: Date; endedAt: Date | null; kind: string; reason: string; events: { at: string; text: string }[] };
+
+/**
+ * Whether a hold's time is the price of an update. "update" is a runner update waiting for runs; "building" is the
+ * build of the new runner image, counted even if the build fails (its row stays "building" and no update follows). A
+ * "wrapup" counts only when it was tied to a server or runner update: the tie is in its "Wrap-up tied to:" event, or
+ * in its reason for rows recorded before that event existed. An owner's standalone wrap-up and a "settings" hold (a
+ * setting change, not an update) are left out.
+ */
+function isUpdateHold(h: HoldRow): boolean {
+  if (h.kind === "update" || h.kind === "building") return true;
+  if (h.kind !== "wrapup") return false;
+  const tied = h.events.find((e) => e.text.startsWith(WRAP_TIE_EVENT));
+  if (tied) return !tied.text.includes(WRAP_STANDALONE);
+  return /for the (server|runner) update/i.test(h.reason);
+}
+
+/** A hold stops holding new work at its hard cap, so its counted interval ends at that event's time when present. */
+function heldUntil(h: HoldRow, fallbackEnd: number): number {
+  const cap = h.events.find((e) => e.text === CAP_RELEASED_EVENT);
+  const at = cap ? Date.parse(cap.at) : NaN;
+  return Number.isFinite(at) ? Math.min(fallbackEnd, at) : fallbackEnd;
+}
 
 const DAY_MS = 86_400_000;
 const dayKey = (d: Date) => d.toISOString().slice(0, 10);
@@ -139,23 +169,24 @@ export function updateImpactService(db: Db, now: () => Date = () => new Date()) 
     }
 
     // Update holds are server-wide: one row per hold, kept after the hold's settings row is gone. A hold that began
-    // before the window can still cover the first day, so it is read too; a wrap-up is not an update and is left out.
+    // before the window can still cover the first day, so it is read too.
     const holds = await db
-      .select({ startedAt: updateHolds.startedAt, endedAt: updateHolds.endedAt, kind: updateHolds.kind })
+      .select({ startedAt: updateHolds.startedAt, endedAt: updateHolds.endedAt, kind: updateHolds.kind, reason: updateHolds.reason, events: updateHolds.events })
       .from(updateHolds)
       .where(and(lt(updateHolds.startedAt, to), or(isNull(updateHolds.endedAt), gte(updateHolds.endedAt, from))));
-    // Only runner-update holds count as "held for an update": a settings or wrap-up hold also keeps starts out but is
-    // not the price of an update, so it is left out.
     const at = now();
     const intervals: HoldInterval[] = [];
     for (const h of holds) {
-      if (h.kind !== "update") continue;
+      if (!isUpdateHold(h)) continue;
       const start = h.startedAt.getTime();
-      const end = (h.endedAt ?? at).getTime();
+      const end = heldUntil(h, (h.endedAt ?? at).getTime());
       if (end <= start) continue;
       intervals.push({ start, end });
-      const d = byDay.get(dayKey(h.startedAt));
-      if (d) d.runnerUpdates++;
+      // Only a runner-update row counts as a runner update; a failed build or a wrap-up adds held time but no update.
+      if (h.kind === "update") {
+        const d = byDay.get(dayKey(h.startedAt));
+        if (d) d.runnerUpdates++;
+      }
     }
     for (const d of byDay.values()) d.heldMinutes = heldMinutesOnDay(d.day, intervals);
     return [...byDay.values()];
