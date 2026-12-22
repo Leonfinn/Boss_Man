@@ -378,65 +378,45 @@ On Ubuntu or Debian, install Docker with the lines under "Install Docker" above,
 
 ### TrueNAS SCALE
 
-**TrueNAS installs Boss Man as an app, from its Apps screen (Install via YAML, which takes a Docker Compose file).** Why (BOS-3735, 13 Dec 2026): the owner asked that TrueNAS follow TrueNAS's own guidelines, which put an app on the Apps screen, not in a shell, so TrueNAS shows it, starts it with the machine and lists its logs. The one command is no longer the lead (it has never run on a real TrueNAS machine). **Nothing on this route has been run on a real TrueNAS machine yet: the screen steps are checked against TrueNAS's own documentation for 25.10 "Goldeye" (the Custom App screens, 13 Dec 2026) and its source code, and every one is "not yet confirmed" until someone sees it on a real screen.** The file the steps make was checked here with `docker compose config` (the check TrueNAS runs on it); nothing was started, because the runner has no Docker daemon.
+**TrueNAS installs Boss Man as an app, from its Apps screen (Install via YAML, which takes a Docker Compose file).** Why (BOS-3735, 13 Dec 2026): the owner asked that TrueNAS follow TrueNAS's own guidelines, which put an app on the Apps screen, not in a shell, so TrueNAS shows it, starts it with the machine and lists its logs. The one command is no longer the lead (it has never run on a real TrueNAS machine). **Nothing on this route has been run on a real TrueNAS machine yet: the screen steps are checked against TrueNAS's own documentation for 25.10 "Goldeye" (the Custom App screens, 13 Dec 2026) and its source code, and every one is "not yet confirmed" until someone sees it on a real screen.** **No shell is needed to install (BOS-4545, 22 Dec 2026).** The owner's ruling that day: TrueNAS recommends installing a custom Compose app through its web page, not from a shell. Each release therefore carries one more file, `docker-compose.truenas.yml`, made and signed by the release workflow from the signed `release.json` (`scripts/render-truenas-compose.sh`, with the overlay `deploy/truenas-apps.yml`). Everything TrueNAS would otherwise ask a shell to fill in is already written into it: the registry, every image digest, the project name `ix-boss-man`, `BOSSMAN_BIND=0.0.0.0` and `BOSSMAN_INSECURE_COOKIES=1`, port 3100, and no `${...}` left, so TrueNAS's own `docker compose config` accepts it with no settings file (the release's `docker-compose.images.yml` fails that check with "required variable BOSSMAN_REGISTRY is missing a value", seen with Compose 5.7). The one-off `setup`, which makes the master key and the database password, is part of the file: it runs at every start, **never replaces a key that exists** (`apps/launcher/src/setup.ts`, `writeOnce`), and the database and the updater start only after it has finished. It then shows as an exited container, `ix-boss-man-setup-1`, with exit code 0; that is normal, not a fault. **Checked here (22 Dec 2026): the file passes `docker compose config` with an empty environment, and its key step, project name and start order are tested (`scripts/render-truenas-compose.test.sh`). Not yet confirmed on a real TrueNAS machine: that the Apps screen accepts it, and how its app card shows the exited key step.** Only releases made after this change carry the file; an older release does not, and the guide for those is "Older release or no file" below.
 
-What you need: TrueNAS SCALE 24.10 or newer, with a pool chosen for apps (Apps → Configuration → Choose Pool; Docker answers only after that), and a shell: **System → Shell** (root; not yet confirmed that a newer TrueNAS still gives root there).
+What you need: TrueNAS SCALE 24.10 or newer, with a pool chosen for apps (Apps → Configuration → Choose Pool; Docker answers only after that), and a browser on any computer that can reach the NAS. No shell, no dataset and no download to the NAS.
 
-**Why the shell is still needed once.** TrueNAS accepts a pasted file only if `docker compose config` accepts it with no settings file next to it. The release's `docker-compose.images.yml` gets its image names from `images.env`, so TrueNAS refuses it as it is ("required variable BOSSMAN_REGISTRY is missing a value", seen here with Compose 5.7). The steps below make the shell fill those names in, once, and give you a file that has them all. The keys are made in the shell too, because the file TrueNAS runs has no one-off key step.
+1. In your browser, open the [releases page](https://github.com/Leonfinn/Boss_Man/releases). The newest release is at the top, pre-releases included. Under **Assets** of that release, open `docker-compose.truenas.yml`. If your browser shows the text, select all of it and copy it. If it saves the file instead, open the saved file in any text editor, select all of it and copy it. (Not yet confirmed which of the two GitHub does for this file.) Copy the whole file, about 370 lines, starting at the comment lines `# Boss Man ... for TrueNAS SCALE`. If the release has no such file, see "Older release or no file" below.
 
-1. Make the folder on a dataset and download the release's two files into it: section 1 above, "On TrueNAS, make it on a dataset instead". Run every later command in that folder.
+2. In the TrueNAS web page: **Apps → Discover Apps**, then the three-dot menu beside **Custom App**, then **Install via YAML**. Type `boss-man` as the **Name**; it must be exactly that, because TrueNAS runs the app as the Compose project `ix-boss-man` and every volume, network and container name of Boss Man comes from that name. Paste the file into **Custom Config** and press **Save**. The first start downloads the images, so it takes a few minutes. (Screen names from TrueNAS's 25.10 documentation; not yet confirmed on a real screen, and not yet confirmed where 24.10 puts the button.)
 
-2. TrueNAS runs every app as a Compose project named `ix-` and then the name you give the app, and every Docker volume, network and container name of Boss Man comes from that project name. So the app must be called `boss-man`, and the file must say `ix-boss-man`. This adds that name, and the two settings of section 3, step 2, to `images.env`:
+3. Wait for the app to be up. On the Apps screen the `boss-man` card should show it running; its containers list holds `ix-boss-man-db-1`, `ix-boss-man-proxy-1` and `ix-boss-man-updater`, and within a few minutes `ix-boss-man-server-blue` and `ix-boss-man-launcher`. The key step `ix-boss-man-setup-1` shows as exited with code 0. (Not yet confirmed how TrueNAS words this on its card; if the card says the app failed because that container exited, that is a fault of the card, not of Boss Man: open the logs of `ix-boss-man-setup-1`, which end with "Setup is done", and tell the Boss Man team.)
 
-   ```
-   printf '\nCOMPOSE_PROJECT_NAME=ix-boss-man\nBOSSMAN_BIND=0.0.0.0\nBOSSMAN_INSECURE_COOKIES=1\n' >> images.env
-   ```
+4. Open `http://<NAS address>:3100` in a browser (your NAS's address is the one you use for the TrueNAS page) and create the owner account, as in section 3, step 4. The first page can take a few minutes to answer.
 
-   Boss Man listens on port 3100. TrueNAS's own web page uses 80 and 443. This prints nothing when 3100 is free; if it prints a line, see [docs/06](06-install-truenas.md) for another port:
-
-   ```
-   ss -tlnp | grep -E ':3100\b'
-   ```
-
-3. Make the keys (section 3, step 1; the same command, which now makes the volumes `ix-boss-man_config` and `ix-boss-man_db-secret`):
-
-   ```
-   docker compose --env-file images.env -f docker-compose.images.yml run --rm setup
-   ```
-
-4. Make the file for the Apps screen. This writes it to `boss-man-app.yaml` (the first line is `name: ix-boss-man`), then prints it:
-
-   ```
-   docker compose --env-file images.env -f docker-compose.images.yml config > boss-man-app.yaml
-   ```
-
-   ```
-   cat boss-man-app.yaml
-   ```
-
-   Select all of the printed text and copy it. It is about 300 lines.
-
-5. In the TrueNAS web page: **Apps → Discover Apps**, then the three-dot menu beside **Custom App**, then **Install via YAML**. Type `boss-man` as the **Name**, paste the file into **Custom Config**, and press **Save**. The first start downloads the images, so it takes a few minutes. (Screen names from TrueNAS's 25.10 documentation; not yet confirmed on a real screen, and not yet confirmed where 24.10 puts the button.)
-
-6. Check that it runs. The first line lists Boss Man's containers: straight away `ix-boss-man-db-1`, `ix-boss-man-proxy-1` and `ix-boss-man-updater`, and within a few minutes `ix-boss-man-server-blue` and `ix-boss-man-launcher`. The second prints a line starting `{"ok":true`:
-
-   ```
-   docker ps --filter label=com.bossman.install=ix-boss-man --format '{{.Names}}  {{.Status}}'
-   ```
-
-   ```
-   curl -sS http://127.0.0.1:3100/api/health
-   ```
-
-   Then open `http://<NAS address>:3100` in a browser and create the owner account, as in section 3, step 4.
-
-7. Copy the two key volumes off the machine (the command of "Back up two volumes", with the TrueNAS volume names). `boss-man-keys.tgz` holds the master key and the database password, so keep it as private as a password manager export:
+5. **Copy the two keys off the machine before you rely on Boss Man.** This is the one thing the Apps screen cannot do: it has no button for copying a Docker volume (not yet confirmed), so it is the only step that opens **System → Shell**. It does not install anything and can wait until Boss Man runs. `boss-man-keys.tgz` holds the master key and the database password, so keep it as private as a password manager export (the same command as "Back up two volumes", with the TrueNAS volume names):
 
    ```
    (umask 077 && docker run --rm -v ix-boss-man_config:/from/config:ro -v ix-boss-man_db-secret:/from/db-secret:ro pgvector/pgvector:0.8.7-pg17-bookworm tar czf - -C /from . > boss-man-keys.tgz)
    ```
 
-**Updates, and the app's own buttons (read before you press one).** Updates work as on any host: Settings → Server and runner → Updates → Install. The updater does them through the Docker API, by label (`com.bossman.install=ix-boss-man`), and does not use Compose, so it does not matter that TrueNAS started the stack. The server, launcher, runners and network guards it makes carry no Compose project label, so TrueNAS's "remove orphans" step does not remove them (read from the code, not run). **But do not use the app card's Stop, Start, Redeploy, Edit or Delete (a stopgap until BOS-4279 is fixed: remove this warning then).** In TrueNAS's source (25.10, 25.04 and 24.10 alike) Start, Redeploy and Edit run `docker compose down` and then `up --force-recreate --remove-orphans`, and Stop and Delete run `down --remove-orphans`. After its first update the updater is a container Compose does not own, so a later `up` would try to make `ix-boss-man-updater` again and Docker would refuse the name; Stop would stop the database and the proxy and leave the server, launcher and updater running. This comes from reading the code of both sides, not from a run: no TrueNAS machine or Docker daemon was available. To remove an install, use "Start again from nothing" below with `ix-boss-man` as the project name, then delete the app card. The compose file keeps its data in Docker volumes in TrueNAS's apps pool, not in your dataset: copy the keys (step 7) and the daily database backups ("Daily database backup, copy-off and restore") off the machine; it is not yet confirmed how TrueNAS's own app backups treat them.
+**If port 3100 is already in use** the app fails to start with "port is already allocated". Before you press Save, in the pasted file find the line `published: "3100"` (under `target: 3100`) and change the number in quotes to a free one, such as `3102`; then use that port in the browser. Do not change `target`.
+
+**Older release or no file.** A release made before 22 Dec 2026 has no `docker-compose.truenas.yml`. Update to a release that has it, or make the same file in the TrueNAS shell (**System → Shell**): section 1 above, "On TrueNAS, make it on a dataset instead", downloads `docker-compose.images.yml` and `images.env` into a folder on a pool; then these four commands, run in that folder, add the settings, make the keys, and print the file to paste in step 2:
+
+```
+printf '\nCOMPOSE_PROJECT_NAME=ix-boss-man\nBOSSMAN_BIND=0.0.0.0\nBOSSMAN_INSECURE_COOKIES=1\n' >> images.env
+```
+
+```
+docker compose --env-file images.env -f docker-compose.images.yml run --rm setup
+```
+
+```
+docker compose --env-file images.env -f docker-compose.images.yml config > boss-man-app.yaml
+```
+
+```
+cat boss-man-app.yaml
+```
+
+**Updates, and the app's own buttons (read before you press one).** Updates work as on any host: Settings → Server and runner → Updates → Install. The updater does them through the Docker API, by label (`com.bossman.install=ix-boss-man`), and does not use Compose, so it does not matter that TrueNAS started the stack. The server, launcher, runners and network guards it makes carry no Compose project label, so TrueNAS's "remove orphans" step does not remove them (read from the code, not run). **But do not use the app card's Stop, Start, Redeploy, Edit or Delete (a stopgap until BOS-4279 is fixed: remove this warning then).** In TrueNAS's source (25.10, 25.04 and 24.10 alike) Start, Redeploy and Edit run `docker compose down` and then `up --force-recreate --remove-orphans`, and Stop and Delete run `down --remove-orphans`. After its first update the updater is a container Compose does not own, so a later `up` would try to make `ix-boss-man-updater` again and Docker would refuse the name; Stop would stop the database and the proxy and leave the server, launcher and updater running. This comes from reading the code of both sides, not from a run: no TrueNAS machine or Docker daemon was available. (The key step in the file is not the problem: a Redeploy runs it again, and it never replaces a key that exists, so a Redeploy before the first update is harmless to the keys. The warning stays because of the updater's name clash after an update; the real-machine test, BOS-4280, takes the update and the restart.) To remove an install, use "Start again from nothing" below with `ix-boss-man` as the project name, then delete the app card. The compose file keeps its data in Docker volumes in TrueNAS's apps pool, not in your dataset: copy the keys (step 5) and the daily database backups ("Daily database backup, copy-off and restore") off the machine; it is not yet confirmed how TrueNAS's own app backups treat them.
 
 #### Preview: the one command, from TrueNAS's shell
 

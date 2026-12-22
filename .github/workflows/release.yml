@@ -521,6 +521,17 @@ jobs:
           # so the guide's pasted command downloads it from the release it installs. The script is taken from the released commit.
           sign_files=(images.env docker-compose.images.yml docker-compose.ntfy.images.yml docker-compose.cloudflared.images.yml penpot.yml)
           if [ -n "$install_script" ]; then cp scripts/install-images.sh install-images.sh; sign_files+=(install-images.sh); fi
+          # BOS-4545: docker-compose.truenas.yml, the whole install as one file with every setting written out, for TrueNAS SCALE's
+          # Apps screen (Install via YAML; no shell step). Made from the signed release.json with the generator as it was at the
+          # released commit; a commit from before the generator existed makes no file (the guide says which releases carry it). A
+          # generator that fails fails the release here, loudly, rather than shipping a file TrueNAS would refuse.
+          if git cat-file -e "$RELEASE_SHA:scripts/render-truenas-compose.sh" 2> /dev/null && git cat-file -e "$RELEASE_SHA:deploy/truenas-apps.yml" 2> /dev/null; then
+            git checkout "$RELEASE_SHA" -- scripts/render-truenas-compose.sh deploy/truenas-apps.yml
+            scripts/render-truenas-compose.sh release.json > docker-compose.truenas.yml
+            sign_files+=(docker-compose.truenas.yml)
+          else
+            echo "::notice title=No TrueNAS file::Commit $RELEASE_SHA has no scripts/render-truenas-compose.sh, so this release has no docker-compose.truenas.yml."
+          fi
           for f in "${sign_files[@]}"; do
             # BOS-4129: retried on a transient Sigstore/Rekor fault via scripts/cosign-sign.sh.
             scripts/cosign-sign.sh sign-blob --yes --bundle "$f.sigstore.json" "$f"
@@ -544,6 +555,8 @@ jobs:
           [ "$(scripts/release-docs-gate.sh stage-of "$VERSION")" != stable ] || prerelease=no
           assets=(release.json release.json.sigstore.json)
           if [ -f images.env ]; then assets+=(images.env images.env.sigstore.json docker-compose.images.yml docker-compose.images.yml.sigstore.json docker-compose.ntfy.images.yml docker-compose.ntfy.images.yml.sigstore.json docker-compose.cloudflared.images.yml docker-compose.cloudflared.images.yml.sigstore.json penpot.yml penpot.yml.sigstore.json); fi
+          # BOS-4545: the TrueNAS Apps file and its signature, when this release made one.
+          if [ -f docker-compose.truenas.yml ]; then assets+=(docker-compose.truenas.yml docker-compose.truenas.yml.sigstore.json); fi
           # BOS-4145: from 0.1.0-beta.5 on (and any non-manual run), an installable release must attach install-images.sh
           # and its signature; manual runs for 0.1.0-beta.4 and older keep the old path (attach only when present).
           if [ -f images.env ] && ! scripts/release-install-script.sh is-legacy-manual "$GITHUB_EVENT_NAME" "$VERSION"; then
