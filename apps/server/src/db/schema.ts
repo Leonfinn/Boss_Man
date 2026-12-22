@@ -915,6 +915,12 @@ export const runs = pgTable("runs", {
   costCheck: text("cost_check"),
   purpose: text("purpose"),
   /**
+   * BOS-4547: whether this run was given the company's tool servers, decided once by the scheduler when it made the run
+   * (runCapabilities().skillsAndToolServers). The server hands a run the logins of the company's tool servers only when
+   * this is true; null (a run from before this column), false or no run row all mean "hand none over" (secrets.resolveCompanyEnv).
+   */
+  toolServersGiven: boolean("tool_servers_given"),
+  /**
    * BOS-2088: the run started while an update held other work, because its ticket is urgent or fixes a live problem
    * (wake-classes.ts duringUpdate). No update waits for it (runner-busy.ts updateWaitCountsRun): the swap cuts it off and
    * the interrupted-run recovery resumes it afterwards.
