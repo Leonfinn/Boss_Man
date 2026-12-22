@@ -11,7 +11,8 @@ import { SKILL_ADD } from "../src/services/decisions.js";
 
 // Round 3 fixes (BOS-86): prose commands, repeated paths, proposer text near the reviewer, plan-first, install retry, double answer.
 const b64 = (s: string) => Buffer.from(s).toString("base64");
-const md = (extra = "") => `---\nname: tidy\ndescription: Tidies notes.\n---\n${extra}`;
+// BOS-3613: a skill with no instructions is refused, so the default draft has a line of them.
+const md = (extra = "Tidy the notes.\n") => `---\nname: tidy\ndescription: Tidies notes.\n---\n${extra}`;
 const f = (path: string, content: string) => ({ path, content: b64(content) });
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
