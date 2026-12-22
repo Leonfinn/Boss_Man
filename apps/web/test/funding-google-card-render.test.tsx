@@ -60,6 +60,9 @@ const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</st
 const read = () =>
   [...document.querySelectorAll("section.source-card")].map((card) => {
     const el = card as HTMLElement;
+    // BOS-4144: Google's terms fold under "About this sign-in", closed once signed in, so open folds before reading the
+    // card's text and measuring (an opened fold only adds width, so the fit check still holds).
+    for (const d of el.querySelectorAll("details")) (d as HTMLDetailsElement).open = true;
     const box = el.getBoundingClientRect();
     const inside = (n: Element) => {
       const r = n.getBoundingClientRect();

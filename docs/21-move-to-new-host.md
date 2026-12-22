@@ -179,22 +179,22 @@ ntfy runs as its own Compose project, so that list does not show it. Stop it too
 docker compose -p boss-man-ntfy --env-file .env -f deploy/ntfy.yml --profile ntfy stop
 ```
 
-3. Take the backup now that nothing writes. Run this line in bash (`pipefail` is not accepted by every plain `sh`). Note the file name it prints; the later checks use that exact name, not a pattern, so an earlier try cannot hide a bad new file. It is written to a `.partial` file and renamed only if `pg_dump` succeeded; `umask 077` keeps it root-only. Write down its table counts:
+3. Take the backup now that nothing writes. Run this line in bash (`pipefail` is not accepted by every plain `sh`). It is written to a `.partial` file and renamed only if `pg_dump` succeeded; `umask 077` keeps it root-only. It prints the backup's path and saves its file name in `../bossman-final.name`, beside the backup. The later checks read that exact name, not a pattern, so an earlier try cannot hide a bad new file: the line deletes the old name file first and writes a new one only when the backup succeeded. Write down its table counts:
 
 ```sh
-bash -c 'set -o pipefail; umask 077; f=../bossman-final-$(date +%F-%H%M).sql.gz; docker compose exec -T db pg_dump -U bossman bossman | gzip > "$f.partial" && mv "$f.partial" "$f" && echo "$f"'
+bash -c 'set -o pipefail; umask 077; rm -f ../bossman-final.name; n=bossman-final-$(date +%F-%H%M).sql.gz; docker compose exec -T db pg_dump -U bossman bossman | gzip > "../$n.partial" && mv "../$n.partial" "../$n" && echo "$n" > ../bossman-final.name && echo "../$n"'
 ```
 
-Check the file is not tiny and decompresses cleanly (`gzip -t`) before going on:
+Check the file is not tiny and decompresses cleanly (`gzip -t`) before going on. If it says `No such file or directory` for `bossman-final.name`, the backup failed: read the error above it and take the backup again.
 
 ```sh
-ls -l ../<the file name printed above> && gzip -t ../<the file name printed above> && echo gzip-ok
+f=../$(cat ../bossman-final.name) && ls -l "$f" && gzip -t "$f" && echo gzip-ok
 ```
 
-4. Copy the backup, `secrets/`, the old `.env` **under another name** (for example `.env.old-host`), `$BOSSMAN_DATA` (without `postgres/`, which is rebuilt from the dump, but **including** `tailscale/` and `ntfy/`) and the whole deployer folder `$D` (`inbox`, `outbox`, `state`, `proxy/active.caddy` naming the live colour, `host-deployer.sh`, and `host.conf` only if you have one: it is optional) to the new host. **Never copy the old `.env` over the new host's `.env`** from stage 1: it would bring back the old host's data and deployer paths, bind addresses, portal URL and Docker group id, and the stack would fail during downtime. On the new host, compare the two files and carry over only the secrets that differ (for example `POSTGRES_PASSWORD`, which must match the old host's); or skip the copy if stage 1 already set every secret. Use the tool you trust (`rsync -a` keeps owners and times; **Unconfirmed**: check it is installed with `command -v rsync`). Note which colour is live (`grep reverse_proxy $D/proxy/active.caddy`). Compare checksums of `master.key` and the backup on both sides:
+4. Copy the backup and `bossman-final.name` (both to the new host's folder above `src/`), `secrets/`, the old `.env` **under another name** (for example `.env.old-host`), `$BOSSMAN_DATA` (without `postgres/`, which is rebuilt from the dump, but **including** `tailscale/` and `ntfy/`) and the whole deployer folder `$D` (`inbox`, `outbox`, `state`, `proxy/active.caddy` naming the live colour, `host-deployer.sh`, and `host.conf` only if you have one: it is optional) to the new host. **Never copy the old `.env` over the new host's `.env`** from stage 1: it would bring back the old host's data and deployer paths, bind addresses, portal URL and Docker group id, and the stack would fail during downtime. On the new host, compare the two files and carry over only the secrets that differ (for example `POSTGRES_PASSWORD`, which must match the old host's); or skip the copy if stage 1 already set every secret. Use the tool you trust (`rsync -a` keeps owners and times; **Unconfirmed**: check it is installed with `command -v rsync`). Note which colour is live (`grep reverse_proxy $D/proxy/active.caddy`). Compare checksums of `master.key` and the backup on both sides. Run this in the folder you run compose from, on each host; both must print the same two lines:
 
 ```sh
-sha256sum secrets/master.key ../<the file name printed above>
+n=$(cat ../bossman-final.name) && sha256sum secrets/master.key "../$n"
 ```
 
 5. Only when the checksums match, stop the database too. Do not delete anything:
@@ -221,7 +221,7 @@ First start the database, because the load needs it running:
 docker compose up -d db
 ```
 
-Then follow `runbooks/database-restore-and-bluegreen-rollback` section 2 for the load step only, using the final backup (there is no running writer to stop on a fresh host). Then start **only the live colour**; do not run a bare `docker compose up -d` (under blue/green it starts both colours, and a standby green with a leading blue breaks routing; `docs/06` step 9d.5). Migrate with the live colour's tag, then start that colour (replace `blue` with the live colour):
+Then follow `runbooks/database-restore-and-bluegreen-rollback` section 2 for the load step only, using the final backup (`cat ../bossman-final.name` prints its file name; there is no running writer to stop on a fresh host). Then start **only the live colour**; do not run a bare `docker compose up -d` (under blue/green it starts both colours, and a standby green with a leading blue breaks routing; `docs/06` step 9d.5). Migrate with the live colour's tag, then start that colour (replace `blue` with the live colour):
 
 ```sh
 BOSSMAN_MIGRATE_TAG=blue docker compose run --rm migrate
@@ -241,13 +241,13 @@ docker compose kill -s SIGUSR2 server-green
 
 Then start the proxy and the other services except Tailscale (name them: for example `docker compose up -d --no-deps proxy launcher`; the service names are in your compose files). **Do not start Tailscale yet**: it starts in stage 5, after these checks.
 
-The app answers on the port `BOSSMAN_HOST_PORT` sets in the new host's `.env` (3100 unless you changed it; the feedback portal uses `BOSSMAN_PORTAL_HOST_PORT`, 3101 by default, and has no `/api/ready`). Run this in the folder you run compose from. It reads the port from `.env` and falls back to 3100:
+The app answers on the port `BOSSMAN_HOST_PORT` sets in the new host's `.env` (3100 unless you changed it; the feedback portal uses `BOSSMAN_PORTAL_HOST_PORT`, 3101 by default, and has no `/api/ready`). Run this on the new host, in the folder you run compose from. It reads the address (`BOSSMAN_BIND`) and the port from `.env`, and falls back to 127.0.0.1 and 3100, the defaults:
 
 ```sh
-PORT=$(grep -s '^BOSSMAN_HOST_PORT=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); curl -sS "http://<host-ip>:${PORT:-3100}/api/ready"
+B=$(grep -s '^BOSSMAN_BIND=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); case "$B" in ''|0.0.0.0) B=127.0.0.1;; esac; PORT=$(grep -s '^BOSSMAN_HOST_PORT=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); curl -sS "http://$B:${PORT:-3100}/api/ready"
 ```
 
-For example, with the default port: `curl -sS http://192.168.1.50:3100/api/ready`. If you see `Connection refused`, the server has not started yet or the port is wrong: wait a minute, then check the port matches `BOSSMAN_HOST_PORT` in `.env`.
+With the defaults this is `curl -sS http://127.0.0.1:3100/api/ready`. If you see `Connection refused`, the server has not started yet or the port is wrong: wait a minute, then check the port matches `BOSSMAN_HOST_PORT` in `.env`.
 
 It must show `"role":"leader"`. Ticket and migration counts must equal the numbers you wrote down in stage 3.
 

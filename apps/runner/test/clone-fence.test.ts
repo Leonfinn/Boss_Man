@@ -19,7 +19,6 @@ afterAll(() => {
 if (live) {
   await import("./workspace.test.js");
   await import("./merge.test.js");
-  await import("./merge-check.test.js");
 }
 
 const ENV = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };

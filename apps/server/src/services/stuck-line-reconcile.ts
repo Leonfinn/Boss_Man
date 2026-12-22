@@ -3,7 +3,7 @@
  * queue for `queue-growing`. The write is idempotent (the unique index on kind, subject and start), so a crash between an
  * event and the next pass loses nothing, and a restart or a takeover keeps every clock: the row, not this function, holds it.
  */
-import { and, asc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { checkJobs, companies, decisions, expectations, projects, settings, tickets } from "../db/schema.js";
 import { QUICK_CEILING_MIN } from "./check-queue.js";
@@ -12,7 +12,7 @@ import { checkLimitMs } from "./check-dispatcher.js";
 import { lastLandingAt, openCiWaitSince, passedCheckWaitingToLand, seatAheadStillWorking } from "./merge-line.js";
 import { blocksClass, trackUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
 import { CI_WAIT_OVER_MIN, OVER_LIMIT_GRACE_MIN, ciWaitOver, ciWaitsOf, landingDueFrom, lastMergeCheck, lastProjectCheckEnd, lastNotAFaultAt, lineIsPaused, maintenanceHoldOn, noLandingHeld, type LineKind } from "./stuck-line-rules.js";
-import { QUEUE_PASSES, lengthGrowing, recordQueueReading, OLDEST_WAIT_MIN } from "./queue-growth.js";
+import { QUEUE_PASSES, lengthGrowing, overdueQuickChecks, recordQueueReading, OLDEST_WAIT_MIN } from "./queue-growth.js";
 import { CHECK_CAP_FACTOR } from "@boss-man/shared";
 
 export type LineApi = {
@@ -180,8 +180,8 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
     started++;
   }
 
-  // queue-growing: one reading per pass per company; the fault when the condition holds. Folded into the update wait that is
-  // holding new checks when there is one (same key, so one cause is one card).
+  // queue-growing: one reading per pass per company, stored at most once every QUEUE_SAMPLE_MIN minutes (BOS-4509); the fault
+  // when the condition holds. Folded into the update wait that is holding new checks when there is one (same key, so one cause is one card).
   // BOS-3992: while an update hold is stopping new checks on purpose, no card is opened (that would open the update-wait key
   // before the wait is overdue) and the oldest check is measured from the hold's end, so held time never counts after it lifts.
   const checkWait = (await api.waits()).find((w) => blocksClass(w.kind, "merge-check") || blocksClass(w.kind, "quick-check-runner") || blocksClass(w.kind, "full-check"));
@@ -202,24 +202,19 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
   // quick checks on purpose (that wait has its own overdue fault), and when the hold ends, time held under the hold does not
   // count: a check queued before or during the hold is measured from the hold's end plus QUICK_CEILING_MIN.
   // BOS-3992: a runner update or wrap-up hold blocks checks too, so it pauses this deadline in the same way.
+  // BOS-4463: a background-lane quick check's intentional deferral (the lane age) is not counted either: its deadline starts
+  // when that window ends, plus QUICK_CEILING_MIN.
   const quickHeld = (await api.waits()).some((w) => blocksClass(w.kind, "quick-check-runner")) || (await maintenanceHoldOn(db));
   const { floor: quickFloor } = await trackUpdateHoldFloor(db, "quick-check-runner", quickHeld, t);
   for (const c of quickHeld ? [] : await db.select({ id: companies.id }).from(companies)) {
     await api.tally(c.id, "quick-check-overdue", { checked: 1 });
-    const cutoff = new Date(t.getTime() - QUICK_CEILING_MIN * 60_000);
-    if (quickFloor && quickFloor.getTime() >= cutoff.getTime()) continue;
-    const over = await db
-      .select({ id: checkJobs.id, ticketId: checkJobs.ticketId, queuedAt: checkJobs.queuedAt, title: tickets.title })
-      .from(checkJobs)
-      .leftJoin(tickets, eq(tickets.id, checkJobs.ticketId))
-      .where(and(eq(checkJobs.companyId, c.id), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "pre_review"), lt(checkJobs.queuedAt, cutoff)))
-      .orderBy(asc(checkJobs.queuedAt));
+    const over = await overdueQuickChecks(db, c.id, t, quickFloor);
     const oldest = over[0];
     if (!oldest) continue;
-    const effectiveStart = quickFloor && quickFloor.getTime() > oldest.queuedAt.getTime() ? quickFloor : oldest.queuedAt;
-    const minutes = Math.floor((t.getTime() - effectiveStart.getTime()) / 60_000);
+    const { minutes } = oldest;
     const more = over.length > 1 ? `; ${over.length - 1} more wait${over.length === 2 ? "s" : ""} past it` : "";
-    const words = `The quick check of ${oldest.title ? `"${oldest.title}"` : "a ticket"} has waited ${minutes} minutes, past the ${QUICK_CEILING_MIN} minutes the check line promises${more}. Look at which machines are running quick checks and what holds their slots (the Merge queue's Quick checks tab) before anything is moved.`;
+    const waited = oldest.deferred ? `has waited ${minutes} minutes since its background-lane deferral ended` : `has waited ${minutes} minutes`;
+    const words = `The quick check of ${oldest.title ? `"${oldest.title}"` : "a ticket"} ${waited}, past the ${QUICK_CEILING_MIN} minutes the check line promises${more}. Look at which machines are running quick checks and what holds their slots (the Merge queue's Quick checks tab) before anything is moved.`;
     const card = await api.found("quick-check-overdue", { companyId: c.id, subject: oldest.id, ticketId: oldest.ticketId, ref: { words, jobId: oldest.id, minutes, over: over.length }, once: true });
     if (card) raised++;
   }

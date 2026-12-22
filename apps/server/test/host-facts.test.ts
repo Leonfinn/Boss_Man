@@ -169,6 +169,9 @@ describe("host facts settings record (BOS-419)", () => {
     expect(m.tailscale.state).toBe("stopped");
     expect(m.ntfy.state).toBe("stopped");
     expect(m.penpot.state).toBe("running");
+    // BOS-4485: a Penpot taken down on purpose is a known host state, not ignored as unknown.
+    const down = mergeHostAddons(unknownAddons("test"), { penpot: "taken_down" }, "t");
+    expect(down.penpot.state).toBe("taken_down");
   });
 });
 

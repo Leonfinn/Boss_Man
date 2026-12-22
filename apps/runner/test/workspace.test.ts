@@ -64,7 +64,9 @@ describe("git workspaces (R38)", () => {
     rmSync(path.join(w.path, ".git"), { recursive: true, force: true });
     writeFileSync(path.join(w.path, ".git"), `gitdir: ${path.join(ws.repoDir(ids.project), "worktrees", "a")}\n`);
     writeFileSync(path.join(w.path, "work.txt"), "uncommitted\n");
-    await expect(ws.ensure(spec)).rejects.toThrow(/old-style worktree copy/);
+    // BOS-3771: plain words first, with no ticket number; the path and "worktree" only under Details.
+    await expect(ws.ensure(spec)).rejects.toThrow(/^This ticket's working copy is from an older version of Boss Man, so the runner no longer works in it\. .*Details: .* is an old-style worktree copy\.$/);
+    await expect(ws.ensure(spec)).rejects.not.toThrow(/BOS-344/);
     await expect(ws.release(spec)).rejects.toThrow(/old-style worktree copy/);
     // Housekeeping, even long after, warns and keeps it (a copy "git no longer knows" used to be removed after ten minutes).
     const later = Date.now();
@@ -82,7 +84,7 @@ describe("git workspaces (R38)", () => {
     renameSync(goodGit, `${goodGit}-aside`);
     writeFileSync(goodGit, `gitdir: ${path.join(ws.repoDir(ids.project), "worktrees", "a")}\n`);
     await expect(ws.release(spec)).rejects.toThrow(/old-style worktree copy/);
-    expect((await ws.housekeeping()).releaseFailures).toEqual([{ ticketId: ids.a, reason: expect.stringContaining("old-style worktree copy") }]);
+    expect((await ws.housekeeping()).releaseFailures).toEqual([{ ticketId: ids.a, reason: expect.stringMatching(/^This ticket's working copy is from an older version of Boss Man/) }]);
     rmSync(goodGit);
     renameSync(`${goodGit}-aside`, goodGit);
     await ws.release(spec);
@@ -607,6 +609,27 @@ describe("kept scratch per ticket (BOS-592)", () => {
     const released = await again.housekeeping(Date.now() + RELEASED_SCRATCH_KEEP_MS + 1000);
     expect(released.removed).toContain(ids.a);
     expect(existsSync(scratch)).toBe(false);
+  });
+
+  it("keeps the scratch of a run with no checkout for the week after its last write, not the few hours of a released ticket (BOS-4472)", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "bm-ws-root-"));
+    const ws = new Workspaces(root);
+    const dir = ws.openNoCheckoutScratch(ids.a);
+    expect(dir).toBe(ws.scratchDir(ids.a));
+    writeFileSync(path.join(dir, "payload.bin"), "x");
+    // Opening it again (the next run) leaves what is there.
+    expect(new Workspaces(root).openNoCheckoutScratch(ids.a)).toBe(dir);
+    expect(readFileSync(path.join(dir, "payload.bin"), "utf8")).toBe("x");
+    // It has no checkout to release, so past the released limit it is still there...
+    const day = await ws.housekeeping(Date.now() + RELEASED_SCRATCH_KEEP_MS + 1000);
+    expect(day.removed).not.toContain(ids.a);
+    expect(existsSync(dir)).toBe(true);
+    // ...and only the week without a write clears it.
+    const week = await ws.housekeeping(Date.now() + SCRATCH_KEEP_MS + 1000);
+    expect(week.removed).toContain(ids.a);
+    expect(existsSync(dir)).toBe(false);
+    // The name has to be an id: nothing can make a folder outside the scratch root.
+    expect(() => ws.openNoCheckoutScratch("../../etc")).toThrow();
   });
 
   it("only ever touches per-ticket folders of its own scratch, and counts them as used disk", async () => {
