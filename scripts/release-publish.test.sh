@@ -41,13 +41,20 @@ case "$1 $2" in
     case "$*" in *--json*) cut -d' ' -f2 "$FAKE/releases/$3" ;; esac ;;
   "release delete")
     [ -z "${FAKE_KEEP_ON_DELETE:-}" ] || exit 0
+    [ -e "$FAKE/releases/$3" ] || { echo "release not found" >&2; exit 1; }
     rm -f "$FAKE/releases/$3"
-    case "$*" in *--cleanup-tag*) rm -f "$FAKE/tags/$3" ;; esac ;;
+    # As gh does: --cleanup-tag on a release with no tag deletes the release, then fails on the missing ref.
+    case "$*" in *--cleanup-tag*)
+      [ -e "$FAKE/tags/$3" ] || { echo "HTTP 422: Reference does not exist" >&2; exit 1; }
+      rm -f "$FAKE/tags/$3" ;;
+    esac ;;
   "release list")
     for f in "$FAKE/releases/"*; do [ -e "$f" ] || continue
       [ "$(cut -d' ' -f1 "$f")" = draft ] && case "$(basename "$f")" in rehearsal-*) basename "$f" ;; esac
     done; true ;;
-  "api repos/acme/boss-man/git/ref/tags/"*) [ -e "$FAKE/tags/${2##*/}" ] ;;
+  "api repos/acme/boss-man/git/ref/tags/"*)
+    [ -z "${FAKE_API_503:-}" ] || { echo "gh: HTTP 503: Service Unavailable" >&2; exit 1; }
+    [ -e "$FAKE/tags/${2##*/}" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; } ;;
   *) echo "fake gh: unexpected: $*" >&2; exit 99 ;;
 esac
 EOF
@@ -73,7 +80,7 @@ run 1 prepare >/dev/null || fail "prepare failed"
 [ "$(wc -l < "$S/work/release-assets.txt" | tr -d ' ')" = 14 ] || fail "expected 14 release files in the list"
 out="$(run 1 rehearse)" || fail "rehearse failed: $out"
 grep -q 'release create rehearsal-555-1 .*--draft' "$S/fake/log" || fail "the draft was not created under the rehearsal name"
-grep -q 'release delete rehearsal-555-1 --yes --cleanup-tag' "$S/fake/log" || fail "the draft was not deleted with its tag"
+grep -qx 'release delete rehearsal-555-1 --yes' "$S/fake/log" || fail "the draft, which has no tag, was not deleted without --cleanup-tag"
 [ -z "$(left)" ] || fail "the rehearsal left a release or a tag: $(left)"
 grep -q 'release create v0.1.0-beta.5' "$S/fake/log" && fail "the rehearsal created the real release"
 echo "$out" | grep -q "14 files" || fail "the result line does not say how many files: $out"
@@ -84,6 +91,10 @@ out="$(run 1 public 2>&1)" && fail "public ran in a rehearsal"
 echo "$out" | grep -q "refusing to publish in a rehearsal" || fail "public's refusal does not say why: $out"
 out="$(run 0 rehearse 2>&1)" && fail "rehearse ran in a real run"
 echo "$out" | grep -q "refusing to rehearse in a real run" || fail "rehearse's refusal does not say why: $out"
+# Publishing fails closed: an empty or odd setting is not a real run.
+for mode in "" true; do
+  out="$(run "$mode" public 2>&1)" && fail "public ran with REHEARSAL='$mode'"
+done
 [ -z "$(left)" ] || fail "a refused command still made something"
 
 # 3. The real run: one public pre-release v0.1.0-beta.5 with the same files, no draft flag.
@@ -131,6 +142,14 @@ extra=(FAKE_DRAFT_MAKES_TAG=1)
 out="$(run 1 rehearse 2>&1)" || fail "a draft that made a tag, then deleted with its tag, must pass: $out"
 extra=()
 [ -z "$(find "$S/fake/tags" -type f)" ] || fail "the tag the draft made is still there"
+grep -qx 'release delete rehearsal-555-1 --yes --cleanup-tag' "$S/fake/log" || fail "a draft with a tag was not deleted with it"
+
+# GitHub not answering is never read as "there is no tag".
+reset; files "${all_files[@]}"; run 1 prepare >/dev/null
+extra=(FAKE_API_503=1)
+out="$(run 1 rehearse 2>&1)" && fail "rehearse passed while GitHub answered 503"
+extra=()
+echo "$out" | grep -q "Could not read GitHub" || fail "the outage is not named: $out"
 
 # 8. A rehearsal never creates the real version's release even when its tag already existed: the state is unchanged.
 reset; files "${all_files[@]}"; : > "$S/fake/tags/v0.1.0-beta.5"; run 1 prepare >/dev/null

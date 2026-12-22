@@ -42,8 +42,8 @@ RETRY="$HERE/retry-external.sh"
 # next week's first line is 7 days on). 0 switches the wait off.
 MIN_AGE_HOURS="${RELEASE_MIN_AGE_HOURS:-120}"
 # BOS-4148: 1 in a Release rehearsal (release.yml sets it for a run that releases nothing): the pick then ignores the two
-# "nothing to do this week" skips above (the wait after the newest beta, and "nothing new since it"), so every rehearsal
-# rehearses the next release. Any other skip or refusal still ends the run red there: it would stop a real press too.
+# "nothing to do this week" skips above (the wait after the newest beta, and "nothing new since it"), and with no checked
+# commit to take it falls back to the newest green one with images, so there is nearly always something to rehearse.
 REHEARSAL="${REHEARSAL:-0}"
 
 say() { echo "release-pick: $*" >&2; }
@@ -146,6 +146,21 @@ cmd_pick() {
     chosen="$sha"
     break
   done <<< "$list"
+
+  # BOS-4148: code merges after every docs check, so a mid-week rehearsal often has no checked commit to take. It rehearses
+  # the newest one this workflow could release apart from that; release.yml's docs gate then says it is not ready.
+  if [ -z "$chosen" ] && [ "$REHEARSAL" = 1 ]; then
+    while read -r sha; do
+      [ -n "$sha" ] || continue
+      ! "$GATE" covered "$sha" > /dev/null 2>&1 || continue # a checked one was judged above
+      git diff --quiet "$sha" origin/main -- .github/workflows/ || continue
+      ci_passed "$sha" || continue
+      images_ready "$sha" || continue
+      say "${sha:0:12}: rehearsed although its docs are not checked"
+      chosen="$sha"
+      break
+    done <<< "$list"
+  fi
 
   if [ -z "$chosen" ]; then
     # BOS-4158: say the REAL reason each of the newest candidates was turned down (no green CI run, images missing, workflow

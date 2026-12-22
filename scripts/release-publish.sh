@@ -10,14 +10,16 @@
 #
 # Run it in the folder that holds the release files. Settings from the environment, as release.yml sets them:
 #   VERSION, RELEASE_SHA, RELEASE_PREV_SHA   what is being released
-#   REHEARSAL                                1 in a rehearsal (nothing public is written), anything else is a real run
+#   REHEARSAL                                1 in a rehearsal (nothing public is written), 0 in a real run; `public` and
+#                                            `rehearse` each refuse anything else
 #   GITHUB_REPOSITORY, GH_TOKEN, RUNNER_TEMP, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT   from GitHub
 #
 # The fixed names a rehearsal makes are "rehearsal-<run id>-<attempt>"; no real release is ever called that.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REHEARSAL="${REHEARSAL:-0}"
+REHEARSAL="${REHEARSAL:-}"
+RETRY="$HERE/retry-external.sh"
 TMP="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
 NOTES="$TMP/notes.md"
 LIST="$TMP/release-assets.txt"
@@ -71,22 +73,46 @@ create() {
 }
 
 cmd_public() {
-  [ "$REHEARSAL" != 1 ] || die "refusing to publish in a rehearsal (REHEARSAL=1)"
+  [ "$REHEARSAL" = 0 ] || die "refusing to publish in a rehearsal: a real run sets REHEARSAL to 0, it is '$REHEARSAL'"
   create "v${VERSION:?VERSION}"
 }
 
+# lookup <what GitHub says when it is not there> <command...>: 0 it is there, 1 GitHub says it is not. Anything else (an
+# outage that outlasts the retries, a refusal) stops the run: it is never read as "not there".
+lookup() {
+  local absent="$1" err rc=0
+  shift
+  err="$(mktemp)"
+  "$RETRY" --label "$1 $2 ${*: -1}" -- "$@" > /dev/null 2> "$err" || rc=$?
+  if [ "$rc" != 0 ] && ! grep -qi "$absent" "$err"; then
+    cat "$err" >&2
+    fail "Could not read GitHub" "$1 $2 ${*: -1}: $(cat "$err")"
+  fi
+  rm -f "$err"
+  [ "$rc" = 0 ]
+}
 # The release named <tag> exists (a draft too), as gh sees it.
-release_exists() { gh release view "$1" > /dev/null 2>&1; }
+release_exists() { lookup 'release not found' gh release view "$1"; } # retry-checked: lookup retries it
 # The git tag exists in the repository.
-tag_exists() { gh api "repos/${GITHUB_REPOSITORY:?GITHUB_REPOSITORY}/git/ref/tags/$1" > /dev/null 2>&1; }
+tag_exists() { lookup 'HTTP 404' gh api "repos/${GITHUB_REPOSITORY:?GITHUB_REPOSITORY}/git/ref/tags/$1"; } # retry-checked: lookup retries it
+
+# A draft makes no git tag, and `gh release delete --cleanup-tag` then deletes the release and fails on the missing tag
+# (GitHub answers 422), so the flag is passed only when there is a tag.
+delete_draft() {
+  local flags=(--yes) rc=0
+  if tag_exists "$1"; then flags+=(--cleanup-tag); fi
+  "$RETRY" --label "gh release delete $1" -- gh release delete "$1" "${flags[@]}" || rc=$?
+  # A retry after a delete whose answer was lost finds nothing: the draft is gone, which is what was asked.
+  if [ "$rc" != 0 ] && release_exists "$1"; then return "$rc"; fi
+}
 
 cmd_sweep() {
   local list t
   # A killed rehearsal leaves its draft. Only drafts named rehearsal-* are touched, never a real release.
-  list="$(gh release list --limit 100 --json tagName,isDraft --jq ".[] | select(.isDraft and (.tagName | startswith(\"$PREFIX\"))) | .tagName")" || die "could not list the releases"
+  list="$("$RETRY" --label "gh release list" -- gh release list --limit 100 --json tagName,isDraft --jq ".[] | select(.isDraft and (.tagName | startswith(\"$PREFIX\"))) | .tagName")" || die "could not list the releases"
   for t in $list; do
     echo "release-publish: deleting the draft $t that an earlier rehearsal left behind"
-    gh release delete "$t" --yes --cleanup-tag
+    delete_draft "$t"
   done
 }
 
@@ -100,17 +126,17 @@ cmd_rehearse() {
   # Always clean up, also when the create fails halfway or the run is cancelled (the sweep above is the net for a kill).
   # The name is a global: the trap can run after this function has returned (a failed create under errexit), when a local is gone.
   REHEARSAL_TAG="$tag"
-  cleanup() { if release_exists "$REHEARSAL_TAG"; then gh release delete "$REHEARSAL_TAG" --yes --cleanup-tag > /dev/null 2>&1 || true; fi; }
+  cleanup() { (delete_draft "$REHEARSAL_TAG") > /dev/null 2>&1 || true; }
   trap cleanup EXIT
   # A DRAFT makes no git tag until it is published. It does take the same upload, notes, target commit and token rights as
   # the public release, which is where run #3 failed with a 403 (BOS-2601).
   create "$tag" --draft
-  release_exists "$tag" || fail "Rehearsal: the draft is missing" "gh release create said it made $tag, but gh release view cannot see it."
+  release_exists "$tag" || fail "Rehearsal: the draft is missing" "gh release create said it made $tag, but gh release view cannot see it." # retry-checked: message
   local want got
   want="$(wc -l < "$LIST" | tr -d ' ')"
-  got="$(gh release view "$tag" --json assets --jq '.assets | length')" || die "could not read the draft's files"
+  got="$("$RETRY" --label "gh release view $tag" -- gh release view "$tag" --json assets --jq '.assets | length')" || die "could not read the draft's files"
   [ "$got" = "$want" ] || fail "Rehearsal: files did not upload" "The draft holds $got files, the release has $want."
-  gh release delete "$tag" --yes --cleanup-tag
+  delete_draft "$tag" || fail "Rehearsal: the draft was not deleted" "gh release delete $tag failed and the draft is still there." # retry-checked: message
   # What the rehearsal must prove: nothing of it is left, and the real version's release and tag are as they were.
   release_exists "$tag" && fail "Rehearsal left a release" "$tag is still a release after it was deleted."
   tag_exists "$tag" && fail "Rehearsal left a tag" "git tag $tag exists after the draft was deleted."

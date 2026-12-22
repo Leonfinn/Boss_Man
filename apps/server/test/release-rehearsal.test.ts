@@ -2,8 +2,12 @@
 // that no run has tried. These checks keep it that way: which runs are rehearsals (and that a mistake can only ever rehearse),
 // that the rehearsal skips exactly the steps that publish and nothing else, that every step that could write is guarded, and
 // that the watcher and the install test treat a rehearsal as its own thing.
-import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it, onTestFinished } from "vitest";
 import { parse } from "yaml";
 import { AGENT_TEMPLATES } from "@boss-man/shared";
 import { REHEARSAL_RUN_NAME } from "../src/services/git-hosts.js";
@@ -130,9 +134,12 @@ describe("the steps are one list for both", () => {
     const inside = all.filter((s) => /REHEARSAL/.test(s.run ?? "")).map((s) => s.name);
     expect(inside).toEqual([
       "Pick the commit and the version (weekly runs and rehearsals started by a push or the daily line; a weekly skip ends the run green with its reason)",
+      "Docs gate (BOS-2666; stage wording, What's new, a recorded docs check; before any tag or release, both ways of starting)",
+      'Image label gate (BOS-2841; the What\'s new entries of this release say "In image <version>" in the commit being released)',
       "Hand what was decided to the next jobs",
       "Check every image in every registry (identical digest, signature, SBOM, provenance)",
       "Add the version and beta tags (the same digests, nothing is rebuilt)",
+      "Write release.json from what the registries now hold, and sign it",
     ]);
   });
 
@@ -183,6 +190,127 @@ describe("the steps are one list for both", () => {
     const script = read("scripts/release-publish.sh");
     expect(script).toContain("install-images.sh install-images.sh.sigstore.json");
     expect(script).toContain("penpot.yml penpot.yml.sigstore.json");
+  });
+});
+
+/** Runs one step's own `run` block as GitHub would, in a folder that holds `scripts` and fake docker and cosign commands. */
+function runStep(dir: string, name: string, env: Record<string, string>) {
+  const all = [...(wf.jobs.resolve!.steps ?? []), ...(wf.jobs.release!.steps ?? [])];
+  const step = all.find((s) => s.name?.startsWith(name));
+  if (!step?.run) throw new Error(`no step "${name}"`);
+  writeFileSync(join(dir, "github-env"), "");
+  writeFileSync(join(dir, "summary"), "");
+  const r = spawnSync("bash", ["-c", step.run], {
+    cwd: dir,
+    encoding: "utf8",
+    env: { PATH: `${join(dir, "bin")}:${process.env.PATH}`, HOME: dir, TMPDIR: dir, RUNNER_TEMP: dir,GITHUB_ENV: join(dir, "github-env"), GITHUB_STEP_SUMMARY: join(dir, "summary"), ...env },
+  });
+  return { status: r.status, out: `${r.stdout}${r.stderr}`, githubEnv: readFileSync(join(dir, "github-env"), "utf8") };
+}
+
+function sandbox(commands: Record<string, string[]>) {
+  const dir = mkdtempSync(join(tmpdir(), "rehearsal-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "bin"));
+  for (const [path, lines] of Object.entries(commands)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), ["#!/usr/bin/env bash", ...lines, ""].join("\n"), { mode: 0o755 });
+  }
+  return dir;
+}
+
+describe("a rehearsal's steps, run", () => {
+  const D = `sha256:${"a".repeat(64)}`;
+  // A registry that holds the commit's own tag and nothing else until a tag is really written; --dry-run writes none.
+  const docker = [
+    "shift 2",
+    'case "$1" in',
+    "create)",
+    '  case " $* " in *" --dry-run "*) exit 0 ;; esac',
+    '  while [ $# -gt 0 ]; do [ "$1" != -t ] || echo "$2" >> "$HOME/tags"; shift; done ;;',
+    "inspect)",
+    '  case "$2" in *@* | *:sha-*) ;; *) grep -qxF "$2" "$HOME/tags" || { echo "ERROR: $2: not found" >&2; exit 1; } ;; esac',
+    '  case "$*" in',
+    `  *--raw*) echo '{"manifests":[{"digest":"${D}","platform":{"os":"linux","architecture":"amd64"}},{"digest":"${D}","platform":{"os":"linux","architecture":"arm64"}}]}' ;;`,
+    `  *) echo '{"digest":"${D}"}' ;;`,
+    "  esac ;;",
+    "esac",
+  ];
+  const cosign = ['while [ $# -gt 0 ]; do [ "$1" != --bundle ] || [ -e "$2" ] || echo bundle > "$2"; shift; done'];
+
+  // Many short processes: a minute is for GitHub's slower machines, and still catches a step left retrying a missing tag.
+  it.each(["1", "0"])("tags and then signs release.json with REHEARSAL=%s, writing tags only in a real run", { timeout: 60_000 }, (rehearsal) => {
+    const dir = sandbox({ "bin/docker": docker, "bin/cosign": cosign });
+    const root = fileURLToPath(new URL("../../../", import.meta.url));
+    symlinkSync(join(root, "scripts"), join(dir, "scripts"));
+    writeFileSync(join(dir, "tags"), "");
+    const names = ["boss-man-server", "boss-man-launcher", "boss-man-netguard"];
+    writeFileSync(join(dir, "verified-digests"), names.map((n) => `${n} ${D}\n`).join(""));
+    const env = {
+      REHEARSAL: rehearsal,
+      VERSION: "0.1.0-beta.9",
+      TAG: "sha-0123456789ab",
+      RELEASE_TAG: "sha-0123456789ab",
+      SHA: "HEAD",
+      GIT_DIR: execFileSync("git", ["rev-parse", "--absolute-git-dir"], { cwd: root, encoding: "utf8" }).trim(),
+      GITHUB_REPOSITORY: "acme/boss-man",
+      IMAGE_PREFIXES: "ghcr.io/me",
+      RETRY_PAUSE: "0",
+      PUBLISH_READ_TRIES: "1",
+      COSIGN_SIGN_PAUSE: "0",
+    };
+    const tagged = runStep(dir, "Add the version and beta tags", env);
+    expect(tagged.status, tagged.out).toBe(0);
+    const signed = runStep(dir, "Write release.json", env);
+    expect(signed.status, signed.out).toBe(0);
+    const json = JSON.parse(readFileSync(join(dir, "release.json"), "utf8")) as { version: string; images: Array<{ name: string }> };
+    expect(json.version).toBe("0.1.0-beta.9");
+    expect(json.images.map((i) => i.name)).toEqual(names);
+    const written = readFileSync(join(dir, "tags"), "utf8");
+    if (rehearsal === "1") expect(written).toBe("");
+    else expect(written).toContain("ghcr.io/me/boss-man-server:0.1.0-beta.9\n");
+  });
+
+  const decided = { VERSION: "0.1.0-beta.9", SHA: "0".repeat(40), RELEASE_SHA: "0".repeat(40), RELEASE_PREV_SHA: "" };
+  const refusing = ['[ "$1" != prev ] || exit 0', 'echo "CHANGELOG.md: no new entry" >&2', "exit 1"];
+
+  it.each([
+    ["Docs gate", "scripts/release-docs-gate.sh"],
+    ["Image label gate", "scripts/changelog-label.sh"],
+  ])("%s: a push or daily rehearsal goes on as not ready, anything someone asked for stops", (gate, script) => {
+    const dir = sandbox({ [script]: refusing });
+    const run = (REHEARSAL: string, GITHUB_EVENT_NAME: string) => runStep(dir, gate, { ...decided, REHEARSAL, GITHUB_EVENT_NAME });
+    for (const event of ["push", "schedule"]) {
+      const r = run("1", event);
+      expect(r.status, r.out).toBe(0);
+      expect(r.githubEnv).toContain("NOT_READY=CHANGELOG.md: no new entry\n");
+      expect(r.out).toContain("::warning ");
+    }
+    for (const [rehearsal, event] of [["1", "workflow_dispatch"], ["0", "workflow_dispatch"], ["0", "schedule"]] as const) {
+      const r = run(rehearsal, event);
+      expect(r.status, `${rehearsal} ${event}: ${r.out}`).toBe(1);
+    }
+  });
+
+  it.each(["refuse", "skip"])("a pick that says %s ends a rehearsal green as not run", (word) => {
+    const dir = sandbox({ "scripts/release-pick.sh": [`echo '${word}=no commit has images yet'`] });
+    const r = runStep(dir, "Pick the commit and the version", { REHEARSAL: "1", GITHUB_EVENT_NAME: "push" });
+    expect(r.status, r.out).toBe(0);
+    expect(r.githubEnv).toBe("RELEASE_SKIP=no commit has images yet\n");
+    expect(r.out).toContain("::warning title=Release rehearsal not run");
+    const real = runStep(dir, "Pick the commit and the version", { REHEARSAL: "0", GITHUB_EVENT_NAME: "schedule" });
+    expect(real.status, real.out).toBe(word === "refuse" ? 1 : 0);
+  });
+
+  it("never prints the PASSED line for a commit a Release is not ready for", () => {
+    const dir = sandbox({});
+    const env = { ...decided, GITHUB_REPOSITORY: "acme/boss-man", GITHUB_SERVER_URL: "https://github.com", GITHUB_RUN_ID: "7" };
+    const notReady = runStep(dir, "Say what the rehearsal proved", { ...env, NOT_READY: "no docs check" });
+    expect(notReady.status, notReady.out).toBe(0);
+    expect(notReady.out).toContain("not ready: no docs check");
+    expect(notReady.out).not.toContain("PASSED");
+    const ready = runStep(dir, "Say what the rehearsal proved", { ...env, NOT_READY: "" });
+    expect(ready.out).toContain(`Release rehearsal PASSED: version 0.1.0-beta.9, commit ${"0".repeat(40)}`);
   });
 });
 

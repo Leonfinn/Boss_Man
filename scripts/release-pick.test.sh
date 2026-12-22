@@ -292,7 +292,16 @@ reset; good "$C1"; good "$C2"; echo "$C2" >"$S/fake/target"
 out="$(REHEARSAL=1 pick)"
 { [ "$(field "$out" sha)" = "$C2" ] && [ "$(field "$out" version)" = "0.1.0-beta.11" ]; } || fail "a rehearsal must rehearse a commit with nothing new, got: $out"
 case "$(pick)" in skip=*"nothing new"*) ;; *) fail "a real weekly run must still skip when nothing is new" ;; esac
-# Everything else still stops a rehearsal as it stops a press: no green commit with its images is a skip line (the workflow turns it red).
+# With no checked commit (code merged since the docs check) a rehearsal still takes the newest green one with images, where a
+# real run refuses; release.yml's docs gate then says it is not ready.
+reset; good "$C3"; good "$C4"; touch "$S/fake/uncovered/$C3" "$S/fake/uncovered/$C4"
+out="$(REHEARSAL=1 pick)"
+[ "$(field "$out" sha)" = "$C4" ] || fail "a rehearsal with no checked commit must rehearse the newest green one, got: $out"
+case "$(pick)" in refuse=*) ;; *) fail "a real run must still refuse with no checked commit" ;; esac
+# A checked commit is still preferred to a newer unchecked one.
+reset; good "$C3"; good "$C4"; touch "$S/fake/uncovered/$C4"
+[ "$(field "$(REHEARSAL=1 pick)" sha)" = "$C3" ] || fail "a rehearsal must prefer the checked commit a press would take"
+# With no green commit that has its images there is nothing to rehearse: a skip or refuse line (release.yml says "not run").
 reset
 out="$(REHEARSAL=1 pick)"
 case "$out" in skip=*|refuse=*) ;; *) fail "a rehearsal with no good commit must still say skip or refuse, got: $out" ;; esac
