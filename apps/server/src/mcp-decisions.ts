@@ -25,6 +25,8 @@ import { WatchdogError } from "./services/watchdog.js";
 import { RetroError } from "./services/retro.js";
 import { ADDONS } from "./services/addons.js";
 import { seenImageDates } from "./services/ticket-images.js";
+import { serverIsGoLive } from "./services/go-live-wait.js";
+import { siteDiffShotsBlock } from "./services/site-shots-move.js";
 import { screenMismatchSites } from "./services/outside-site-mismatch.js";
 import { openWorkflowReds } from "./services/ci-red-cards.js";
 import { criterionLines, fail, FIXES_LIVE_HELP, REF, text, type Scope } from "./mcp-common.js";
@@ -470,6 +472,9 @@ export function registerDecisionTools(
             ? `Fixes live: ${rt.fixesLive.trim()}\nWhen this merges the deploy card is headed "Urgent: contains the fix for" these words and pages the owner. Check it names a real live symptom this change fixes; correct it with submit fixesLive, or request changes.\n\n`
             : "";
           const gate = usabilityGateBlock(rt, d.files.map((f) => f.path), d.diff);
+          const siteShots = (await serverIsGoLive(db, scope.companyId))
+            ? await siteDiffShotsBlock(db, { ticketId: rt.id, companyId: scope.companyId, ticketCreatedAt: rt.createdAt, reviewerAgentId: scope.agentId ?? null, files: d.files.map((f) => f.path) })
+            : "";
           // BOS-3954: a passed quick check's squeeze finding (report only in the log) is a must-fix, so it heads the diff.
           const squeezed = d.head ? await checkQueue(db).squeezeFindings(rt.id, d.head).catch(() => [] as string[]) : [];
           const squeeze =
@@ -480,7 +485,7 @@ export function registerDecisionTools(
           // BOS-2986: a diff the runner couldn't measure from main says so first, and its file list isn't called the branch's.
           // BOS-3123: a branch that changes GitHub workflows says its new CI steps haven't run yet.
           const wfLine = workflowWarningLine(changedWorkflowFiles(d.files.map((f) => f.path)));
-          return text(`${staleBaseWarning(d.staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${moved}${checklist}${setup}${live}${squeeze}${gate}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${d.staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(d.staleBase)}\n${files || "(none)"}\n\n${patch}${d.truncated ? "\n[diff truncated by the runner]" : ""}`);
+          return text(`${staleBaseWarning(d.staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${moved}${checklist}${setup}${live}${squeeze}${gate}${siteShots}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${d.staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(d.staleBase)}\n${files || "(none)"}\n\n${patch}${d.truncated ? "\n[diff truncated by the runner]" : ""}`);
         }
         if (!input.verdict) return fail("Give the verdict.");
         // BOS-2864: a ticket made after the rule can't be approved holding a criterion no agent can observe from the runner.
