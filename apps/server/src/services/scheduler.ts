@@ -280,6 +280,10 @@ export type WakeInput = {
   replyLane?: boolean;
   /** BOS-3703: a "decision" wake for the CEO that can wait in the CEO's batch (a lesson card). Other reasons are placed by wake-classes.ts. Not stored. */
   batch?: boolean;
+  /** BOS-4173: for a schedule_check / monitor wake, whether it was "time-only" ("check due") or "event" ("event arrived"). */
+  waitKind?: "time-only" | "event" | null;
+  /** BOS-4173: for a time-only schedule_check wake, the one-line `outside` reason given when booked. */
+  waitOutside?: string | null;
 };
 
 /**
@@ -854,7 +858,7 @@ export function schedulerService(
     const paused = new Set((await db.select({ id: companies.id }).from(companies).where(eq(companies.paused, true))).map((c) => c.id));
     for (const x of due) {
       if (paused.has(x.companyId)) continue;
-      const claimed = await db.update(tickets).set({ monitorAt: null, monitorRestartAt: null }).where(and(eq(tickets.id, x.id), eq(tickets.monitorAt, x.monitorAt!))).returning({ id: tickets.id });
+      const claimed = await db.update(tickets).set({ monitorAt: null, monitorRestartAt: null, monitorOutside: null }).where(and(eq(tickets.id, x.id), eq(tickets.monitorAt, x.monitorAt!))).returning({ id: tickets.id });
       if (!claimed.length) continue;
       const log = (summary: string) => record(db, { companyId: x.companyId, agentId: x.assigneeAgentId, ticketId: x.id, kind: "monitor", summary, at: now() });
       // DR-080: a watch's daily re-read fires in Watching too.
@@ -882,10 +886,10 @@ export function schedulerService(
       }
       const n = x.monitorAttempts + 1;
       await db.update(tickets).set({ monitorAttempts: n }).where(eq(tickets.id, x.id));
-      const w = await self.notify(x.assigneeAgentId, { ticketId: x.id, reason: "check due", note: `Check due (${n} of ${x.monitorMax}): ${x.monitorNote}. Re-check it now. If you still need to wait, call schedule_check again; otherwise carry on or finish.${x.monitorRestartAt ? ` The runner restarted at ${x.monitorRestartAt.toISOString()}; any background check you started is gone. Check its log and rerun only what you need.` : ""}` });
+      const w = await self.notify(x.assigneeAgentId, { ticketId: x.id, reason: "check due", waitKind: "time-only", waitOutside: x.monitorOutside ?? null, note: `Check due (${n} of ${x.monitorMax}): ${x.monitorNote}. Re-check it now. If you still need to wait, call schedule_check again; otherwise carry on or finish.${x.monitorRestartAt ? ` The runner restarted at ${x.monitorRestartAt.toISOString()}; any background check you started is gone. Check its log and rerun only what you need.` : ""}` });
       if (w.status === "dropped") {
         // Retry next tick.
-        await db.update(tickets).set({ monitorAt: x.monitorAt, monitorAttempts: x.monitorAttempts, monitorRestartAt: x.monitorRestartAt }).where(eq(tickets.id, x.id));
+        await db.update(tickets).set({ monitorAt: x.monitorAt, monitorAttempts: x.monitorAttempts, monitorRestartAt: x.monitorRestartAt, monitorOutside: x.monitorOutside }).where(eq(tickets.id, x.id));
         continue;
       }
       await log(`Check ${n} of ${x.monitorMax} fired: ${x.monitorNote}`);
@@ -1839,7 +1843,7 @@ export function schedulerService(
       const held = hold && hold.until > due ? hold : null;
       const [row] = await db
         .insert(wakes)
-        .values({ ...base, reason: CEO_BATCH_REASON, ticketId: null, note: renderBatch([item], minutes), batchItems: [item], status: "deferred", statusReason: held?.why ?? CEO_BATCH_WAIT_WHY, notBefore: held?.until ?? due })
+        .values({ ...base, reason: CEO_BATCH_REASON, ticketId: null, waitKind: null, waitOutside: null, note: renderBatch([item], minutes), batchItems: [item], status: "deferred", statusReason: held?.why ?? CEO_BATCH_WAIT_WHY, notBefore: held?.until ?? due })
         .returning();
       return outcomeOf(row!);
     },
@@ -1879,6 +1883,8 @@ export function schedulerService(
         causedByAgentId,
         deployId: input.deployId ?? null,
         resumeRunId: input.resumeRunId ?? null,
+        waitKind: input.waitKind ?? null,
+        waitOutside: input.waitOutside ?? null,
       };
 
       // Someone waiting on this wake is never dropped for looking like a loop (DR-002): the loop
@@ -2068,7 +2074,14 @@ export function schedulerService(
       const replaces = wakeClassOf(input) === "scheduled" && input.reason !== WATCH_REASON && input.reason !== TREE_REASON && !!note;
       const [row] = await db
         .update(wakes)
-        .set({ ...(pairedReason ? { reason: WATCH_TRIGGER_REASON } : {}), note: replaces ? note : listed ? waiting.note : [waiting.note, note].filter(Boolean).join(input.reason === REVIEW_REASON ? "\n" : "\n\n"), priority: Math.max(waiting.priority, priority), notBefore, ...(release ? { status: "queued" as const, statusReason: null } : {}) })
+        .set({
+          ...(pairedReason ? { reason: WATCH_TRIGGER_REASON } : {}),
+          note: replaces ? note : listed ? waiting.note : [waiting.note, note].filter(Boolean).join(input.reason === REVIEW_REASON ? "\n" : "\n\n"),
+          priority: Math.max(waiting.priority, priority),
+          notBefore,
+          ...(release ? { status: "queued" as const, statusReason: null } : {}),
+          ...(replaces && input.waitKind !== undefined ? { waitKind: input.waitKind ?? null, waitOutside: input.waitOutside ?? null } : {}),
+        })
         .where(eq(wakes.id, waiting.id))
         .returning();
       if (release && deps.tickOnWake !== false) void this.tick().catch((err) => deps.log?.(`scheduler pass after a wake failed: ${(err as Error).message}`));
@@ -2157,7 +2170,7 @@ export function schedulerService(
         return;
       }
       const at = new Date(now().getTime() + CARRY_ON_MS);
-      await db.update(tickets).set({ monitorAt: at, monitorNote: CARRY_ON_NOTE, ...(progressed ? { monitorAttempts: 0 } : {}) }).where(and(eq(tickets.id, t.id), isNull(tickets.monitorAt)));
+      await db.update(tickets).set({ monitorAt: at, monitorNote: CARRY_ON_NOTE, monitorOutside: null, ...(progressed ? { monitorAttempts: 0 } : {}) }).where(and(eq(tickets.id, t.id), isNull(tickets.monitorAt)));
       await record(db, { companyId: t.companyId, agentId: run.agentId, ticketId: t.id, kind: "monitor", summary: `${name} ${cutOff ? "was stopped before finishing" : "stopped"} with this still in progress and no check set, so Boss Man will wake ${name} at ${at.toISOString().slice(11, 16)} UTC to carry on.`, at: now() });
     },
 

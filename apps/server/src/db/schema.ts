@@ -556,6 +556,8 @@ export const tickets = pgTable(
     monitorMax: integer("monitor_max").notNull().default(5),
     /** When a runner restart happened while this check was waiting (BOS-352, BOS-1075); the wake at its booked time says so, then this is cleared. */
     monitorRestartAt: timestamp("monitor_restart_at", { withTimezone: true }),
+    /** BOS-4173: the one-line `outside` reason given to a time-only `schedule_check`; carried onto the wake when `monitorDue` fires, null for event waits and Boss Man's own timers. */
+    monitorOutside: text("monitor_outside"),
     customFields: jsonb("custom_fields").notNull().default({}),
     /** The ticket's acceptance criteria (1 to 10 non-empty ones); a plain string is checked at review, `{ text, after: "merge" }` once the work is live. Empty means none. */
     acceptanceCriteria: jsonb("acceptance_criteria").$type<Criterion[]>().notNull().default([]),
@@ -882,6 +884,10 @@ export const wakes = pgTable(
     launchedAt: timestamp("launched_at", { withTimezone: true }),
     /** BOS-3703: the notes a "ceo batch" wake gathers (ceo-batch.ts BatchItem), oldest first; null on every other wake. Its size is the batch size shown in runs history. */
     batchItems: jsonb("batch_items").$type<Array<{ reason: string; ticketId: string | null; ticketRef: string | null; ticketTitle: string | null; fromAgent: string | null; note: string; at: string }>>(),
+    /** BOS-4173: for a schedule_check / monitor wake, whether it was "time-only" ("check due") or "event" ("event arrived"); null for other wakes and rows written before this. */
+    waitKind: text("wait_kind").$type<"time-only" | "event">(),
+    /** BOS-4173: for a time-only schedule_check wake, the one-line `outside` reason given when booked; null when none was given or on any other wake. */
+    waitOutside: text("wait_outside"),
   },
   (t) => [index("wakes_status_priority").on(t.status, t.priority), index("wakes_run_id").on(t.runId)],
 );
