@@ -210,14 +210,26 @@ export async function diskUsage(target: string, seen: Set<string> = new Set()): 
       if (seen.has(id)) return;
       seen.add(id);
     }
-    // Allocated blocks where the platform reports them, so sparse files aren't overcounted.
-    total += typeof st.blocks === "bigint" ? Number(st.blocks) * 512 : Number(st.size);
+    // Allocated blocks, the way `du` counts, so a compressed file's small on-disk use is honoured. But some
+    // filesystems (tmpfs and overlay layers, and one check worker) report a tiny or zero block count for a file
+    // that really holds data: a 6 MiB file can read as two 512-byte blocks. There the file's size is the honest
+    // figure, so a file is never counted below its size. BOS-4051 acts on this figure (a 23 GiB scratch must be
+    // seen), and an over-count of a rare sparse file only warns a little sooner, while an under-count hides growth.
+    const blocks = typeof st.blocks === "bigint" ? Number(st.blocks) * 512 : 0;
+    total += st.isDirectory() ? blocks : Math.max(blocks, Number(st.size));
     if (!st.isDirectory()) return;
     const names = await readdir(p).catch(() => [] as string[]);
     for (const n of names) await walk(path.join(p, n));
   };
   await walk(target);
   return total;
+}
+
+/** A size in plain words for the agent and the log, e.g. "23.0 GiB", "640 MiB". */
+export function formatDiskSize(bytes: number): string {
+  const units: Array<[string, number]> = [["GiB", 1024 ** 3], ["MiB", 1024 ** 2], ["KiB", 1024]];
+  for (const [unit, size] of units) if (bytes >= size) return `${(bytes / size).toFixed(unit === "GiB" ? 1 : 0)} ${unit}`;
+  return `${Math.round(bytes)} B`;
 }
 
 /** BOS-1413: a merge pinned to the reviewed head refuses any other branch commit. No pin (an older server) keeps the old behaviour. */
@@ -2732,6 +2744,10 @@ export class Workspaces {
       const released = !existsSync(this.ticketDir(ticketId)) && !existsSync(path.join(this.root, "reviews", ticketId));
       const age = now - (statSync(dir, { throwIfNoEntry: false })?.mtimeMs ?? now);
       if ((released && age > RELEASED_SCRATCH_KEEP_MS) || age > SCRATCH_KEEP_MS) {
+        // BOS-4051: the sweep says which folder it removed, how big it was and why, so a read of the runner's log shows a
+        // released ticket's scratch going (the count line in main.ts alone can't tell scratch from a worktree).
+        const size = formatDiskSize(await diskUsage(dir));
+        console.log(`[runner] removed kept scratch of ticket ${ticketId} (${size}): ${released && age > RELEASED_SCRATCH_KEEP_MS ? "its work is released and the folder has been quiet" : "no write for a week"}`);
         rmSync(dir, { recursive: true, force: true });
         removed.push(ticketId);
         continue;

@@ -2,6 +2,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ServerHealth } from "../src/pages/settings/System";
+import { BiggestScratch } from "../src/pages/settings/System";
 import { stubFetchByUrl } from "./stub-fetch";
 
 // BOS-2380: Settings → System → Server health shows the disk, the database and its growth, the limit counts and slow queries.
@@ -91,6 +92,19 @@ describe("Server health", () => {
     expect(fold.textContent).toContain("890.0 GB of 1000.0 GB");
     expect(fold.textContent).toContain("+10.0 GB");
     expect(text("health-disk-trend")).toContain("full in about 20 days");
+  });
+
+  it("names tickets whose kept scratch is over the ceiling, and says nothing when none is (BOS-4051)", () => {
+    const { rerender } = render(<BiggestScratch scratch={[{ ticketId: "a", title: "OpenCode soak", bytes: 23 * GB }, { ticketId: "b", title: "Long proof run", bytes: 7 * GB }]} />);
+    const line = screen.getByTestId("health-scratch").textContent ?? "";
+    expect(line).toContain("over the 5.0 GB size limit");
+    expect(line).toContain("OpenCode soak 23.0 GB");
+    expect(line).toContain("Long proof run 7.0 GB");
+    expect(line).toContain("nothing is deleted for you");
+    rerender(<BiggestScratch scratch={[]} />);
+    expect(screen.queryByTestId("health-scratch")).toBeNull();
+    rerender(<BiggestScratch scratch={undefined} />);
+    expect(screen.queryByTestId("health-scratch")).toBeNull();
   });
 
   it("says so when there is no history or no disk reading", async () => {

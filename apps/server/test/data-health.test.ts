@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { companies, decisions, runners, serverSizeReadings, settings } from "../src/db/schema.js";
+import { companies, decisions, projects, runners, serverSizeReadings, settings, tickets } from "../src/db/schema.js";
 import { limitCounts, recordLimitHit, resetLimitCounts } from "../src/db/limit-counts.js";
 import { makeLimitWatcher, dbPoolLimits } from "../src/db/client.js";
 import { maskQuery, dataHealthService, type DockerDf } from "../src/services/data-health.js";
@@ -512,6 +512,72 @@ describe("where the used space goes (BOS-3455)", () => {
     expect(t.length).toBeLessThanOrEqual(5);
     expect(t[0]).toEqual({ name: expect.any(String), bytes: expect.any(Number), weekAgoBytes: null }); // no week-old reading yet: no change is guessed
     expect(t.map((x) => x.bytes)).toEqual([...t.map((x) => x.bytes)].sort((a, b) => b - a));
+  });
+
+  it("names tickets whose kept scratch is over the 5 GiB ceiling, biggest first (BOS-4051)", async () => {
+    const opened = await openPglite();
+    close = opened.close;
+    const [co] = await opened.db.insert(companies).values({ name: "Co" }).returning({ id: companies.id });
+    const [proj] = await opened.db.insert(projects).values({ companyId: co!.id, name: "App" }).returning({ id: projects.id });
+    const now = new Date("2026-11-23T09:00:00Z");
+    const [soak] = await opened.db.insert(tickets).values({ companyId: co!.id, projectId: proj!.id, number: 1, title: "OpenCode soak" }).returning({ id: tickets.id });
+    const [proofs] = await opened.db.insert(tickets).values({ companyId: co!.id, projectId: proj!.id, number: 2, title: "Long proof run" }).returning({ id: tickets.id });
+    const [small] = await opened.db.insert(tickets).values({ companyId: co!.id, projectId: proj!.id, number: 3, title: "Small job" }).returning({ id: tickets.id });
+    // The runner's last report: 23 GiB and 7 GiB (over the ceiling) and 1 GiB (under it).
+    await opened.db.insert(runners).values({
+      companyId: co!.id,
+      tokenHash: "hash-one",
+      diskCheckedAt: now,
+      diskScratch: [{ ticketId: proofs!.id, bytes: 7 * GB }, { ticketId: small!.id, bytes: 1 * GB }, { ticketId: soak!.id, bytes: 23 * GB }],
+    });
+    const svc = dataHealthService(opened.db, { now: () => now, statfs: disk(50), dockerDf: async () => null, workspacesBytes: async () => null });
+    const scratch = (await svc.read()).scratch;
+    expect(scratch).toEqual([
+      { ticketId: soak!.id, title: "OpenCode soak", bytes: 23 * GB },
+      { ticketId: proofs!.id, title: "Long proof run", bytes: 7 * GB },
+    ]);
+  });
+
+  // BOS-4051: the per-ticket scratch rows are a list beside the disk card, not parts of it: kept scratch already sits inside
+  // "Runner workspaces", so naming the tickets must not add a figure or move "Not itemised". A fixture shaped like the case that
+  // was reported (one ticket's folder 23 GiB, another 7.4 GiB, on a 500 GB disk with 250 GB used) shows the parts, "Not itemised"
+  // and the total still add up with the rows present, and are the same figures as with no scratch list at all.
+  it("lists the over-ceiling scratch tickets without changing the card's parts, 'Not itemised' or total (BOS-4051)", async () => {
+    const opened = await openPglite();
+    close = opened.close;
+    const [co] = await opened.db.insert(companies).values({ name: "Co" }).returning({ id: companies.id });
+    const [proj] = await opened.db.insert(projects).values({ companyId: co!.id, name: "App" }).returning({ id: projects.id });
+    const now = new Date("2026-11-23T09:00:00Z");
+    const [soak] = await opened.db.insert(tickets).values({ companyId: co!.id, projectId: proj!.id, number: 1, title: "OpenCode soak" }).returning({ id: tickets.id });
+    const [proofs] = await opened.db.insert(tickets).values({ companyId: co!.id, projectId: proj!.id, number: 2, title: "Long proof run" }).returning({ id: tickets.id });
+    const soakBytes = 23 * GB;
+    const proofsBytes = Math.round(7.4 * GB);
+    const [runner] = await opened.db.insert(runners).values({ companyId: co!.id, tokenHash: "hash-one", diskCheckedAt: now, diskFolders: hostFolders() }).returning({ id: runners.id });
+    const svc = dataHealthService(opened.db, { now: () => now, statfs: disk(250, 500), dockerDf: async () => df, workspacesBytes: async () => null, backupsBytes: async () => 3 * GB });
+
+    const without = await svc.read();
+    expect(without.scratch).toEqual([]);
+
+    await opened.db.update(runners).set({ diskScratch: [{ ticketId: proofs!.id, bytes: proofsBytes }, { ticketId: soak!.id, bytes: soakBytes }] }).where(eq(runners.id, runner!.id));
+    const withRows = await svc.read();
+    const b = withRows.breakdown!;
+    // The rows are there, biggest first.
+    expect(withRows.scratch).toEqual([
+      { ticketId: soak!.id, title: "OpenCode soak", bytes: soakBytes },
+      { ticketId: proofs!.id, title: "Long proof run", bytes: proofsBytes },
+    ]);
+    // The card: 45 GB Docker + 162 GB runner folders + 3 GB backups = 210 GB counted, "Not itemised" 40 GB, total 250 GB.
+    expect(b.total).toBe(250 * GB);
+    expect(b.sum).toBe(210 * GB);
+    expect(b.remainder).toBe(40 * GB);
+    expect(b.sum + b.remainder).toBe(b.total);
+    expect(b.parts.reduce((a, p) => a + p.value, 0)).toBe(b.sum);
+    // No part of the card is a scratch row: the tickets' folders are inside the Runner workspaces figure, which is big enough to hold them.
+    expect(b.parts.map((p) => p.key)).toEqual(["images", "buildCache", "volumes", "containers", "workspaces", "runnerData", "opencode", "claude", "backups"]);
+    expect(soakBytes + proofsBytes).toBeLessThanOrEqual(part(b, "workspaces")!.value);
+    // Naming the tickets changed none of the card's figures.
+    const w = without.breakdown!;
+    expect({ total: b.total, sum: b.sum, remainder: b.remainder, parts: b.parts.map((p) => [p.key, p.value]) }).toEqual({ total: w.total, sum: w.sum, remainder: w.remainder, parts: w.parts.map((p) => [p.key, p.value]) });
   });
 
   it("BOS-3476: keeps the day's ten biggest tables, and shows each one's size from the week-old row", async () => {
