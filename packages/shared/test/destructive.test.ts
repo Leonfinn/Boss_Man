@@ -1842,3 +1842,144 @@ describe("inline code hidden execution, secret reads and outside writes go to th
     expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
   });
 });
+
+describe("tsx and ts-node inline code is judged like node while script files stay allowed (BOS-4568)", () => {
+  // Criterion 1 & 2: deletes outside checkout and process.env reads via tsx, ts-node,
+  // other ts-node bin names, eval/print/preload flags, stdin, and wrappers (npx, pnpm exec, node_modules/.bin).
+  it.each([
+    // Direct tsx -e and ts-node -e: delete outside checkout & process.env read
+    `tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `ts-node -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `ts-node -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    // Through npx, pnpm exec, pnpm dlx, direct pnpm bin, pnpx, and node_modules/.bin
+    `npx tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `npx tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `npx -y tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `npx ts-node -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `npx ts-node -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm exec tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm exec tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm --filter server exec tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm dlx tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm -C apps/server tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpx tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `node_modules/.bin/tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `node_modules/.bin/tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `./node_modules/.bin/tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `node_modules/.bin/ts-node -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `node_modules/.bin/ts-node -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    // Flags (-p, --eval, --print, -p -e, --print -e, -r/--import) and other ts-node bin names
+    `tsx -p 'process.env'`,
+    `tsx --eval 'require("fs").rmSync("/etc/x")'`,
+    `tsx --eval='console.log(process.env)'`,
+    `tsx --print 'process.env'`,
+    `ts-node -p 'process.env'`,
+    `ts-node -p -e 'process.env'`,
+    `ts-node -p -e "$CODE"`,
+    `ts-node -p -T -e "$CODE"`,
+    `ts-node --print -e "$CODE"`,
+    "ts-node -p -e 'zx.$`id`'",
+    "ts-node --print -e 'zx.$`id`'",
+    `ts-node --eval 'require("fs").rmSync("/etc/x")'`,
+    `ts-node --print 'process.env'`,
+    `ts-node-esm -e 'require("fs").rmSync("/etc/x")'`,
+    `ts-node-esm -e 'console.log(process.env)'`,
+    `ts-node-script -e 'require("fs").rmSync("/etc/x")'`,
+    `ts-node-cwd -e 'console.log(process.env)'`,
+    `ts-node-transpile-only -e 'require("fs").rmSync("/etc/x")'`,
+    `tsx -r 'data:text/javascript,eval(1)' app.ts`,
+    `ts-node -r 'data:text/javascript,eval(1)' app.ts`,
+    `tsx --import 'data:text/javascript,console.log(\`x\`)' app.ts`,
+    // Stdin / pipe / unknown option
+    `echo 'require("fs").rmSync("/etc/x")' | tsx`,
+    `ts-node <<< 'console.log(process.env)'`,
+    `x=-e; tsx $x 'require("fs").rmSync("/etc/x")'`,
+  ])("routes %j to the owner", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  // Criterion 3: every node inline check in destructive.ts also applies to tsx, ts-node and ts-node-esm.
+  const nodeOwnerSuffixes = [
+    `-e 'require("fs").rmSync("/etc/passwd")'`,
+    `-e 'fs.unlinkSync("/etc/hosts")'`,
+    `-e 'const c = "git push origin main"'`,
+    `-e 'const c = "git branch -D main"'`,
+    `-e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `-e 'fs.readFileSync("/run/secrets/db")'`,
+    `-e 'const {env}=process; console.log(env.GH)'`,
+    `-e 'const p=process; console.log(p.env)'`,
+    `-e 'console.log(Reflect.get(process, "en"+"v"))'`,
+    `-e 'console.log({...process}.env)'`,
+    `-e "$CODE"`,
+    `--eval="$CODE"`,
+    `-e 'require("child" + "_process")'`,
+    `-e 'require(mod)'`,
+    `-e 'import(\`child_\${"process"}\`)'`,
+    `-e 'require("fs")["r"+"m"+"Sync"]("/etc/x")'`,
+    `-e 'require("vm").runInNewContext("1")'`,
+    `-e 'require("module")._load("child_"+"process")'`,
+    `-e 'new (Object.getPrototypeOf(async()=>{}).constructor)("console.log(1)")()'`,
+    `-e 'require("fs").writeFileSync("/etc/x", "y")'`,
+    `-e 'require("fs").renameSync("/home/node/other", "/tmp/x")'`,
+    `-e 'zx.$\`rm -rf /\`'`,
+    `-e 'console.log(\`unclosed)'`,
+    `-e 'eval(atob("YQ=="))'`,
+    `--import 'data:text/javascript,console.log(\`x\`)' app.ts`,
+  ];
+
+  it.each(
+    ["tsx", "ts-node", "ts-node-esm"].flatMap((bin) => nodeOwnerSuffixes.map((suffix) => `${bin} ${suffix}`)),
+  )("applies every node owner check to %j", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  // Benign template-literal inline code matches node's CEO-first unchecked-inline routing.
+  it.each([
+    "tsx -e 'console.log(`ok`)'",
+    "tsx -p '`ok`'",
+    "ts-node -e 'console.log(`ok`)'",
+    "ts-node -p -e 'console.log(`ok`)'",
+    "ts-node-esm -e 'console.log(`ok`)'",
+  ])("routes benign template-literal inline %j to CEO-first like node", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), c).toBe(true);
+    expect(evaluatePermission(exec(c), []), c).toEqual({ outcome: "ceo", rule: INLINE_CODE_RULE, position: 3 });
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  // Criterion 4: safe one-liners and running script files keep the same allow outcome with no new card.
+  it.each([
+    "tsx -e 'console.log(1)'",
+    "ts-node -e 'console.log(1)'",
+    "tsx -e 'console.log(process.version)'",
+    "ts-node -e 'console.log(process.platform, process.argv.length)'",
+    "tsx src/main.ts",
+    "tsx watch src/main.ts",
+    "tsx --tsconfig tsconfig.json src/main.ts",
+    "node_modules/.bin/tsx script.mts",
+    "node_modules/.bin/tsx src/main.ts",
+    "ts-node script.ts",
+    "ts-node -T -P tsconfig.json script.ts",
+    "ts-node-esm script.mts",
+    "npx tsx src/main.ts",
+    "pnpm exec tsx src/main.ts",
+    "pnpm tsx src/main.ts",
+    "tsx $BOSSMAN_SCRATCH/probe.ts",
+    "tsx --version",
+    "ts-node -r dotenv/config src/index.ts",
+  ])("allows %j with no new card", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+});

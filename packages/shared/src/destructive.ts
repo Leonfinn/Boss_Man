@@ -534,11 +534,17 @@ const KUBE_VALUED = ["-n", "--namespace", "--context", "--cluster", "--kubeconfi
 const AWS_VALUED = ["--profile", "--region", "--output", "--endpoint-url", "--query", "--color", "--ca-bundle", "--cli-read-timeout", "--cli-connect-timeout"];
 const REDIS_VALUED = ["-h", "-p", "-s", "-a", "-u", "-n", "-r", "-i", "-d", "--user", "--pass", "--sni", "--cacert", "--cacertdir", "--cert", "--key"];
 
+// Node-like JS/TS runtimes that accept node's inline/preload flags (-e/-p/--eval/--print/-r/--require/--import/--loader).
+// ts-node installs under five bin names: ts-node, ts-node-cwd, ts-node-esm, ts-node-script, ts-node-transpile-only (BOS-4568).
+const NODE_LIKE_PROGRAM = /^(?:node|nodejs|bun|tsx|ts-node(?:-(?:cwd|esm|script|transpile-only))?)$/;
+const isNodeLikeProgram = (prog: string): boolean => NODE_LIKE_PROGRAM.test(prog);
+const isJsInlineProgram = (prog: string): boolean => isNodeLikeProgram(prog) || prog === "deno";
+
 // Interpreters, and the options that hand them code in the command itself.
 const INLINE: Array<[RegExp, RegExp]> = [
   [/^(python[\d.]*|pypy[\d.]*)$/, /^-[a-zA-Z]*c/],
   // -r/--require and --import (or a loader) load a module first, which may be inline code (data: URLs).
-  [/^(node|nodejs|bun)$/, /^(-[a-zA-Z]*[epr]|--eval|--print|--require|--import|--loader|--experimental-loader)(=|$)/],
+  [NODE_LIKE_PROGRAM, /^(-[a-zA-Z]*[epr]|--eval|--print|--require|--import|--loader|--experimental-loader)(=|$)/],
   [/^deno$/, /^eval$/],
   // -M/-m put their value into a `use` line, so it can carry code: -M'File::Path;rmtree("/x")'.
   [/^perl[\d.]*$/, /^-[a-zA-Z]*[eEmM]/],
@@ -648,7 +654,7 @@ function hasInlineBranchDelete(text: string): boolean {
 
 // Non-inline preload/loader flags: code they pull in stays owner-only (BOS-4329).
 const NON_INLINE_LOADER: Array<[RegExp, RegExp]> = [
-  [/^(node|nodejs|bun)$/, /^(-[a-zA-Z]*r|--require|--import|--loader|--experimental-loader)(=|$)/],
+  [NODE_LIKE_PROGRAM, /^(-[a-zA-Z]*r|--require|--import|--loader|--experimental-loader)(=|$)/],
   [/^perl[\d.]*$/, /^-[a-zA-Z]*[mM]/],
 ];
 
@@ -691,9 +697,10 @@ function inlineCodeOperands(prog: string, args: Word[]): Word[] {
     }
     return out;
   }
+  const isNodeLike = isNodeLikeProgram(prog);
   const shortOnly = /^(python[\d.]*|pypy[\d.]*)$/.test(prog)
     ? /^-[a-zA-Z]*c$/
-    : /^(node|nodejs|bun)$/.test(prog)
+    : isNodeLike
       ? /^-[a-zA-Z]*[ep]$/
       : /^perl[\d.]*$/.test(prog)
         ? /^-[a-zA-Z]*[eE]$/
@@ -704,7 +711,7 @@ function inlineCodeOperands(prog: string, args: Word[]): Word[] {
             : null;
   const shortJoined = /^(python[\d.]*|pypy[\d.]*)$/.test(prog)
     ? /^-[a-bd-zA-Z]*c(.+)$/s
-    : /^(node|nodejs|bun)$/.test(prog)
+    : isNodeLike
       ? /^-[a-df-oq-zA-Z]*[ep](.+)$/s
       : /^perl[\d.]*$/.test(prog)
         ? /^-[a-df-zA-DF-Z]*[eE](.+)$/s
@@ -713,17 +720,28 @@ function inlineCodeOperands(prog: string, args: Word[]): Word[] {
           : /^php[\d.]*$/.test(prog)
             ? /^-[a-qs-zA-Z]*r(.+)$/s
             : null;
+  // ts-node accepts `-p`/`--print` as a boolean modifier before `-e`/`--eval` (`ts-node -p -e '<code>'`), so track
+  // the last eval flag before `--` in O(n) to avoid consuming a following flag as `-p`'s code operand (BOS-4568).
+  let lastNodeEval = -1;
+  if (isNodeLike) {
+    for (let i = 0; i < args.length && args[i]!.text !== "--"; i++) {
+      const t = args[i]!.text;
+      if (/^-[a-zA-Z]*e/.test(t) || /^--eval(=|$)/.test(t)) lastNodeEval = i;
+    }
+  }
   const out: Word[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a.text === "--") break;
-    if (/^(node|nodejs|bun)$/.test(prog) && /^--(eval|print)(=|$)/.test(a.text)) {
+    if (isNodeLike && /^--(eval|print)(=|$)/.test(a.text)) {
       const eq = a.text.indexOf("=");
       if (eq >= 0) out.push({ ...a, text: a.text.slice(eq + 1) });
+      else if (a.text === "--print" && args[i + 1]?.text.startsWith("-") && i < lastNodeEval) continue;
       else if (args[i + 1]) out.push(args[++i]!);
       continue;
     }
     if (shortOnly?.test(a.text)) {
+      if (isNodeLike && /^-[a-df-zA-Z]*p$/.test(a.text) && args[i + 1]?.text.startsWith("-") && i < lastNodeEval) continue;
       if (args[i + 1]) out.push(args[++i]!);
       continue;
     }
@@ -920,7 +938,7 @@ function inlineCodeText(prog: string, args: Word[]): string {
 
 /** True when CODE_DELETES/CODE_HIDDEN matched ONLY known benign constructs (BOS-4329); everything else fails closed to owner. */
 function isOnlyBenignInlineCode(prog: string, text: string): boolean {
-  const isJs = /^(node|nodejs|bun|deno)$/.test(prog);
+  const isJs = isJsInlineProgram(prog);
   const isPy = /^(python[\d.]*|pypy[\d.]*)$/.test(prog);
   if (CODE_DELETES.test(text.replace(BENIGN_CODE_DELETES, " "))) return false;
   if (text.includes("`")) {
@@ -956,14 +974,14 @@ const REFLECT_READ = /\bReflect\s*\.\s*(?:get|ownKeys|getOwnPropertyDescriptors?
 /** True when inline code uses a computed-name, vm/module built-in or constructor pattern that hides execution. */
 function hasHiddenInlineExecution(prog: string, code: string): boolean {
   if (HIDDEN_COMPUTED_MEMBER.test(code)) return true;
-  if (/^(?:node|nodejs|bun|deno)$/.test(prog) && HIDDEN_JS_BUILTIN.test(code)) return true;
+  if (isJsInlineProgram(prog) && HIDDEN_JS_BUILTIN.test(code)) return true;
   return false;
 }
 
 /** True when inline code reads the environment without the usual process.env / os.environ spelling. */
 function hasHiddenInlineSecretRead(code: string, prog = ""): boolean {
   if (HIDDEN_PROCESS_ENV.test(code)) return true;
-  if (/^(?:node|nodejs|bun|deno)$/.test(prog)) {
+  if (isJsInlineProgram(prog)) {
     // BOS-4526: process passed on as a value (alias, argument, spread) or read by Reflect/descriptor reaches env without
     // the word. Only a named safe field of process is allowed.
     const bare = code.replace(/\b(?:globalThis|global)\s*\.\s*(?=process\b)/g, "");
@@ -1023,7 +1041,7 @@ function pythonModeWrites(modeArg: string | undefined): boolean {
 
 /** True when inline code writes, renames, copies or moves to a literal path outside its checkout, scratch or /tmp. */
 function writesOutsideInline(prog: string, code: string): boolean {
-  const isJs = /^(?:node|nodejs|bun|deno)$/.test(prog);
+  const isJs = isJsInlineProgram(prog);
   const isPy = /^(?:python[\d.]*|pypy[\d.]*)$/.test(prog);
   if (!isJs && !isPy) return false;
   const twoPath = /\b(?:copyFileSync|copyFile|cpSync|renameSync|rename|symlinkSync|symlink|linkSync|shutil\.(?:copy|copy2|copyfile|copytree|move)|os\.(?:rename|replace|symlink|link))\s*\(([^)\r\n]*)\)/g;
@@ -1403,14 +1421,24 @@ export function commandRisks(command: string | string[]): Risk[] {
           wrapped = true;
           continue;
         }
-        if ((prog === "pnpm" || prog === "yarn") && args.some((a) => a.text === "exec" || a.text === "dlx")) {
-          w = afterOptions(args.slice(args.findIndex((a) => a.text === "exec" || a.text === "dlx") + 1));
-          wrapped = true;
-          continue;
+        if (prog === "pnpm" || prog === "yarn") {
+          const subIdx = args.findIndex((a) => a.text === "exec" || a.text === "dlx");
+          if (subIdx >= 0) {
+            w = afterOptions(args.slice(subIdx + 1));
+            wrapped = true;
+            continue;
+          }
+          // pnpm/yarn also run a local package bin directly (`pnpm tsx -e …`, `pnpm -C apps/server tsx -e …`, BOS-4568).
+          const rest = afterOptions(args, ["-C", "--dir", "--filter", "-F", "--cwd"]);
+          if (rest[0] && isNodeLikeProgram(rest[0].text.split("/").pop()!)) {
+            w = rest;
+            wrapped = true;
+            continue;
+          }
         }
-        // npm exec / npm x / npx / bunx / bun x run a package's program, like pnpm exec.
+        // npm exec / npm x / npx / pnpx / bunx / bun x run a package's program, like pnpm exec.
         const npmSub = prog === "npm" || prog === "bun" ? args.findIndex((a) => a.text === "exec" || a.text === "x") : -1;
-        if (prog === "npx" || prog === "bunx" || npmSub >= 0) {
+        if (prog === "npx" || prog === "pnpx" || prog === "bunx" || npmSub >= 0) {
           const rest = npmSub >= 0 ? args.slice(npmSub + 1) : args;
           const call = rest.findIndex((a) => /^(-c|--call)$/.test(a.text) || a.text.startsWith("--call="));
           if (call >= 0) {
@@ -2128,7 +2156,7 @@ export function commandRisks(command: string | string[]): Risk[] {
           if (CODE_BRANCH_DELETE_ARGV.test(text) || hasInlineBranchDelete(text)) return destroys(`runs ${prog} code that deletes a git branch`);
           if (CODE_SECRETS_ENV.test(text) || CODE_SECRETS_PATH.test(text) || hasHiddenInlineSecretRead(text, prog)) return destroys(`runs ${prog} code that reads secrets or environment values`);
           if (isInline && hasDynamicInlineCode(prog, args)) return destroys(`runs ${prog} code only known when it runs`);
-          if (/^(node|nodejs|bun|deno)$/.test(prog) && hasDynamicJsImport(text)) return destroys(`runs ${prog} code that loads a dynamic module`);
+          if (isJsInlineProgram(prog) && hasDynamicJsImport(text)) return destroys(`runs ${prog} code that loads a dynamic module`);
           if (hasHiddenInlineExecution(prog, text)) return destroys(`runs ${prog} code that hides what it runs`);
           if (writesOutsideInline(prog, text)) return destroys(`runs ${prog} code that writes outside its checkout or /tmp`);
           if (CODE_DELETES.test(text) || CODE_HIDDEN.test(text)) {
