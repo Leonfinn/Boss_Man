@@ -128,9 +128,12 @@ for guide in docs/35-install-from-images.md apps/site/src/guides/_shared/install
   # BOS-2851: the "remove from a host that runs only this install" caveat is gone; another install on the host is untouched.
   if grep -qF 'runs only this install' "$guide" || grep -qF 'runs just this install' "$guide"; then bad "$guide still says to remove only from a host that runs only this install"; else ok "$guide drops the 'runs only this install' caveat"; fi
 done
-# BOS-4492: the install guide also removes containers and networks by Compose's own project label (the website's guide follows in BOS-4491's wake).
-for c in 'docker ps -aq --filter label=com.docker.compose.project=boss-man | xargs -r docker rm -f' 'docker network ls -q --filter label=com.docker.compose.project=boss-man | xargs -r docker network rm' 'docker network ls -q --filter label=com.docker.compose.project=boss-man'; do
-  grep -qF -- "$c" docs/35-install-from-images.md && ok "docs/35 has the removal command: $c" || bad "docs/35 lacks the removal command: $c"
+# BOS-4492: both guides (docs/35 and the website's shared block, which every host page is built from) also remove containers and
+# networks by Compose's own project label, and check for leftovers of both kinds.
+for guide in docs/35-install-from-images.md apps/site/src/guides/_shared/install/after-the-install.md; do
+  for c in 'docker ps -aq --filter label=com.docker.compose.project=boss-man | xargs -r docker rm -f' 'docker network ls -q --filter label=com.docker.compose.project=boss-man | xargs -r docker network rm' "docker ps -a --format '{{.Names}}' --filter label=com.docker.compose.project=boss-man" 'docker network ls -q --filter label=com.docker.compose.project=boss-man'; do
+    grep -qF -- "$c" "$guide" && ok "$guide has the removal command: $c" || bad "$guide lacks the removal command: $c"
+  done
 done
 echo "$cfg" | jq -r '.services.updater.environment.UPDATER_LAUNCHER_ENV' | grep -q '^BOSSMAN_INSTALL_LABEL=com.bossman.install=' && ok "the launcher gets the install label to stamp on runners, guards and the pack volume" || bad "UPDATER_LAUNCHER_ENV lacks BOSSMAN_INSTALL_LABEL"
 # BOS-2788: docker-compose.images.yml is not a default Compose file name, so every guide step that runs compose with images.env must
