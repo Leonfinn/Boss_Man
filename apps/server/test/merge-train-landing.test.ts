@@ -713,6 +713,7 @@ describe("merge train: a failed test main's new commits don't touch is sent back
       if (seated.includes(DEC21_INCIDENT.head)) {
         expect(await c.waitFor(async () => (await c.db.select({ state: checkJobs.state }).from(checkJobs).where(and(eq(checkJobs.ticketId, head!), eq(checkJobs.kind, "merge"))))[0]?.state === "failed")).toBe(true);
       }
+      // test-lines-ok: a "nothing happens yet" wait while the member ahead is still checking; there is no event for the absence of a send-back
       await new Promise((r) => setTimeout(r, 200));
       expect(await c.events(head!, "attempt_failed")).toEqual([]);
       expect(await c.events(head!, "rerun")).toEqual([]);
