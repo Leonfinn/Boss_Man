@@ -53,10 +53,14 @@ export async function nameSecurityReviewer(db: TestApp["db"], agentId: string, o
  * Retirement sets `retiredAt` and `paused`, the shape retire leaves behind. Every agent-list test uses this team,
  * so a list that shows agents but forgets the `currentAgents(companyId)` filter leaks the retired one and fails.
  */
-export async function seedTeam(db: TestApp["db"], companyId: string): Promise<{ active: string; paused: string; retired: string }> {
-  const [active] = await db.insert(agents).values({ companyId, name: "Active Hand", role: "worker", agentKind: "claude" } as never).returning({ id: agents.id });
-  const [paused] = await db.insert(agents).values({ companyId, name: "On Break", role: "worker", agentKind: "claude", paused: true } as never).returning({ id: agents.id });
-  const [retired] = await db.insert(agents).values({ companyId, name: "Gone Away", role: "worker", agentKind: "claude", paused: true, retiredAt: new Date() } as never).returning({ id: agents.id });
+export async function seedTeam(
+  db: TestApp["db"],
+  companyId: string,
+  overrides: { active?: Partial<typeof agents.$inferInsert>; paused?: Partial<typeof agents.$inferInsert>; retired?: Partial<typeof agents.$inferInsert> } = {},
+): Promise<{ active: string; paused: string; retired: string }> {
+  const [active] = await db.insert(agents).values({ companyId, name: "Active Hand", role: "worker", agentKind: "claude", ...overrides.active } as never).returning({ id: agents.id });
+  const [paused] = await db.insert(agents).values({ companyId, name: "On Break", role: "worker", agentKind: "claude", paused: true, ...overrides.paused } as never).returning({ id: agents.id });
+  const [retired] = await db.insert(agents).values({ companyId, name: "Gone Away", role: "worker", agentKind: "claude", paused: true, retiredAt: new Date(), ...overrides.retired } as never).returning({ id: agents.id });
   return { active: active!.id, paused: paused!.id, retired: retired!.id };
 }
 
