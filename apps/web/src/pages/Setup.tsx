@@ -156,6 +156,13 @@ export function CompanyStep({ company, onCreated }: { company: Company | undefin
         <label htmlFor="setup-mission">What it's for</label>
         <DraftTextarea draftKey={missionKey} id="setup-mission" rows={3} maxLength={2000} placeholder="e.g. Research and write a monthly report on garden-centre trends for our customers." value={mission} onChange={setMission} />
       </div>
+      {company ? (
+        <SaveButton {...sv} busy={busy} disabled={!name.trim()} style={{ alignSelf: "flex-start" }} />
+      ) : (
+        <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={busy || !name.trim()}>
+          Create the company
+        </button>
+      )}
       {company && (
         <div className="field">
           <label htmlFor="setup-run-limit">Most minutes one run may go</label>
@@ -165,13 +172,6 @@ export function CompanyStep({ company, onCreated }: { company: Company | undefin
           </div>
           <p className="muted" style={{ fontSize: 14, margin: 0 }}>{limitNote}</p>
         </div>
-      )}
-      {company ? (
-        <SaveButton {...sv} busy={busy} disabled={!name.trim()} style={{ alignSelf: "flex-start" }} />
-      ) : (
-        <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={busy || !name.trim()}>
-          Create the company
-        </button>
       )}
       {note && (
         <p role={note.ok ? "status" : "alert"} className={note.ok ? "muted" : "error"}>

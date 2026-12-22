@@ -19,6 +19,7 @@ import { addTicketDependency } from "./ticket-links.js";
 import { applySettings, PackageSettings, screenSettings } from "./company-settings-package.js";
 import { AGENT_NOTES_FILE, applyNotes, notesLine, screenNotes, screenWatchdog } from "./company-way-of-working.js";
 import { oldToolLines, resolveChoice, rewriteTicket, suggestTemplate, templateChoices, templateInstructions } from "./import-role-templates.js";
+import { DEFAULT_MAX_RUN_MINUTES } from "./run-time-limit.js";
 
 export class ImportError extends Error {
   constructor(
@@ -549,7 +550,7 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
       .insert(companies)
       // BOS-3269: importedAt marks this as an import after the "Finish moving in" list existed, so the list shows and no
       // separate card is raised. importWishes is written below, once the parked tickets have their new ids.
-      .values({ name, mission: pkg.company.mission ?? null, goalCheckDays: pkg.company.goalCheckDays, ticketPrefix: pkg.company.ticketPrefix ?? defaultTicketPrefix(name), ...(pkg.company.standingRules ? { standingRules: pkg.company.standingRules, standingRulesBy: "import", standingRulesAt: new Date() } : {}), nextTicketNumber: Math.max(0, ...seen) + 1 + (pkg.projects.length ? rewrites.length : 0), importedAt: new Date(), watchdog: watchdog.settings })
+      .values({ name, mission: pkg.company.mission ?? null, goalCheckDays: pkg.company.goalCheckDays, ticketPrefix: pkg.company.ticketPrefix ?? defaultTicketPrefix(name), ...(pkg.company.standingRules ? { standingRules: pkg.company.standingRules, standingRulesBy: "import", standingRulesAt: new Date() } : {}), nextTicketNumber: Math.max(0, ...seen) + 1 + (pkg.projects.length ? rewrites.length : 0), importedAt: new Date(), watchdog: watchdog.settings, maxRunMinutes: DEFAULT_MAX_RUN_MINUTES })
       .returning();
     // companies.id is the database's own default (gen_random_uuid), so a missing row means the insert did not
     // take at all, not that the id was blank. Say so plainly instead of dereferencing undefined and letting

@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Setup, SetupChecklist } from "../src/pages/Setup";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -349,13 +350,11 @@ describe("setup wizard: a new company's run time limit (BOS-3666)", () => {
   const withLimit: Company = { ...company, maxRunMinutes: 90 };
 
   it("shows the limit the new company was given, on the company step", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        const body = url === "/api/setup-progress" ? { dismissed: false, step: 0, companyId: "c1" } : url.endsWith("/projects") ? [] : [];
-        return new Response(JSON.stringify(body), { status: 200 });
-      }),
-    );
+    stubFetchByUrl({
+      "/api/setup-progress": { dismissed: false, step: 0, companyId: "c1" },
+      "/api/companies/c1/setup-checklist": [],
+      "/api/companies/c1/projects": [],
+    });
     render(<Setup companies={[withLimit]} go={() => {}} onChanged={() => {}} />);
     const field = (await screen.findByLabelText("Most minutes one run may go")) as HTMLInputElement;
     expect(field.value).toBe("90");
@@ -363,14 +362,18 @@ describe("setup wizard: a new company's run time limit (BOS-3666)", () => {
 
   it("lets the owner clear it, and the clear goes to the server as no limit", async () => {
     const patches: unknown[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string, init?: RequestInit) => {
+    stubFetchByUrl({
+      "/api/setup-progress": (url, init) => {
+        if (init?.method === "PUT") return {};
+        return { dismissed: false, step: 0, companyId: "c1" };
+      },
+      "/api/companies/c1": (url, init) => {
         if (init?.method === "PATCH") patches.push(JSON.parse(String(init.body)));
-        const body = url === "/api/setup-progress" ? { dismissed: false, step: 0, companyId: "c1" } : url.endsWith("/projects") ? [] : [];
-        return new Response(JSON.stringify(body), { status: 200 });
-      }),
-    );
+        return withLimit;
+      },
+      "/api/companies/c1/setup-checklist": [],
+      "/api/companies/c1/projects": [],
+    });
     render(<Setup companies={[withLimit]} go={() => {}} onChanged={() => {}} />);
     const field = (await screen.findByLabelText("Most minutes one run may go")) as HTMLInputElement;
     fireEvent.change(field, { target: { value: "" } });
