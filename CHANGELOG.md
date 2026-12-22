@@ -120,6 +120,15 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 3cff2aa76d31a124fc43a0f6b9e93f3bcc2bdf35 -->
 
+## 22 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Roadmap: each feature card now says where its work really is, for example "2 approved, waiting to merge · held for your sign-off · 1 being built · 0 of 3 done". Before, a card said "Not started" until its first task was done. Now it says that only when none of its tasks has begun. The milestones you unfold on a card have the same line.
+- Decisions: when a card asks you to check finished work and your note says the problem is still there ("still wrong", "still broken", "not fixed"), Boss Man no longer records the check as passed, even if you pressed the passing option. It records a fail. If you type your own answer instead of choosing an option, it may leave the check open for the agent to read. If you asked to hear about a task in chat and it closes after an answer like that, the message that it is done says so in its first sentence and quotes you.
+- GitHub: when GitHub cancels a check that runs before review, or the check runs out of time, Boss Man now asks for the re-run only with the second account's token, never with your own GitHub token. With no second account set up, there is no automatic re-run, and the task says why.
+- Guide to moving Boss Man to a new machine: two commands had a gap to fill in with the backup's file name, and failed if you pasted them as they were. The backup step now saves the file name, and the later commands read it, so you can paste them unchanged.
+
 ## 21 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).
