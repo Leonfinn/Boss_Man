@@ -58,6 +58,8 @@ describe("R19d criterion 1: outside-site button, link or field needs quoted word
     expect(r19d(["Open http://localhost:3100/settings and press Rotate."])).toEqual([]);
     // Existing Boss Man screen checks (R7/R8) still judge Boss Man steps as before.
     expect(lintOwnerSteps(["Open Settings → Secrets and press Fake Button."], { serverHost: SERVER, now: NOW }).refuse.map((f) => f.rule)).toEqual(["R7"]);
+    // A card saying the runner can't reach the owner's host (not an outside web page) is unaffected.
+    expect(r19d(["Open Settings → Server and runner → Updates."], { triedFirst: "I can't reach the owner's host from the runner." })).toEqual([]);
   });
 });
 

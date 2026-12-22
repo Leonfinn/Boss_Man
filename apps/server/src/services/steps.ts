@@ -749,12 +749,13 @@ function hasValidDate(prose: string, now: Date): boolean {
   return false;
 }
 
-/** Card wording saying nobody on our side could open the page (needs a sign-in or the browser fails). */
+/** Card wording saying nobody on our side could open an outside web page (needs a sign-in or the browser fails). */
+const WEB_TARGET = String.raw`(?:the|this|that|their|those|a|an|its)?\s*(?:[\w'-]+\s+){0,3}(?:page|site|website|screen|form|url|link|portal|dashboard)\b|https?:\/\/\S+`;
 const CANNOT_OPEN_PAGE = new RegExp(
   [
-    String.raw`\b(?:nobody|no one)(?:\s+on\s+our\s+side)?\s+(?:can|could|is able to)\s+(?:open|reach|load|view|see|access)\b`,
-    String.raw`\b(?:we|i|agents?|an agent|boss man)\s+(?:can(?:'t|not)|could(?:'t| not)|(?:are|am|is)\s+unable\s+to|haven'?t\s+been\s+able\s+to)\s+(?:open|reach|load|view|see|access)\b`,
-    String.raw`\b(?:can(?:'t|not)|could(?:'t| not)|unable\s+to)\s+(?:open|reach|load|view|see|access)\s+(?:the|this|that|their|those)?\s*(?:[\w'-]+\s+){0,3}(?:page|site|website|screen|form|url|link|portal|dashboard)\b`,
+    String.raw`\b(?:nobody|no one)(?:\s+on\s+our\s+side)?\s+(?:can|could|is able to)\s+(?:open|reach|load|view|see|access)\s+(?:${WEB_TARGET}|\bit\b)`,
+    String.raw`\b(?:we|i|agents?|an agent|boss man)\s+(?:can(?:'t|not)|could(?:'t| not)|(?:are|am|is)\s+unable\s+to|haven'?t\s+been\s+able\s+to)\s+(?:open|reach|load|view|see|access)\s+(?:${WEB_TARGET})`,
+    String.raw`\b(?:can(?:'t|not)|could(?:'t| not)|unable\s+to)\s+(?:open|reach|load|view|see|access)\s+(?:${WEB_TARGET})`,
     String.raw`\b(?:page|site|website|screen|form|url|portal|dashboard)\s+(?:needs?|requires?)\s+(?:a\s+|your\s+)?(?:sign-?in|log-?in)\b`,
     String.raw`\bbehind\s+(?:a\s+|your\s+)?(?:sign-?in|log-?in)\b`,
     String.raw`\b(?:headless\s+)?browser\s+(?:failed|fails|wouldn'?t\s+start|could(?:n'?t|\s+not)\s+(?:start|open|load)|is\s+(?:broken|down|unavailable)|crashed)\b`,
