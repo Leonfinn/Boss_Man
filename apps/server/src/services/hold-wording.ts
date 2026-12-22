@@ -213,8 +213,10 @@ export function findHolds(text: string): Hold[] {
       const bound = BOUND_WORD.exec(segment);
       if (!date && !bound) continue;
       const boundText = !date && bound ? segment.slice(bound.index + bound[0].length).slice(0, 160) : "";
-      const boundTokens = boundText ? tokenize(boundText) : [];
-      if (!date && !boundTokens.length) continue;
+      const boundTokens = boundText ? [...new Set(tokenize(boundText))] : [];
+      // Without a date, an ordinary "blocked on X" or "waiting before X" is not a named hold: require at least
+      // three distinct content words after the bound word.
+      if (!date && boundTokens.length < 3) continue;
       const phrase = segment.length > 220 ? `${segment.slice(0, 217)}...` : segment;
       const key = `${term.key}|${date ? date.key : boundTokens.slice(0, 8).join(" ")}`;
       if (out.has(key)) continue;
@@ -231,7 +233,7 @@ export function matchesHold(text: string, hold: Hold): boolean {
   if (!hold.boundTokens.length) return false;
   const tokens = new Set(tokenize(hay));
   const hits = hold.boundTokens.filter((t) => tokens.has(t)).length;
-  return hits >= Math.max(1, Math.ceil(hold.boundTokens.length * 0.6));
+  return hits >= Math.max(2, Math.ceil(hold.boundTokens.length * 0.8));
 }
 
 function excerpt(text: string, hold: Hold): string {
@@ -356,7 +358,7 @@ export async function notifyStaleHoldWording(db: Db, input: StaleHoldInput): Pro
   const done = new Set(prior.map((r) => (r.detail as { key?: unknown } | null)?.key).filter((k): k is string => typeof k === "string"));
   const fresh = holds.filter((h) => !done.has(h.key));
   if (!fresh.length) return { woke: false, holds: [] };
-  const sourceTicketId = input.trigger.action === "sign-off" ? input.trigger.ticketId ?? null : null;
+  const sourceTicketId = input.trigger.action === "sign-off" || input.trigger.action === "approval" ? input.trigger.ticketId ?? null : null;
   const found = (await findHoldPlaces(db, input.companyId, fresh))
     .map((f) => {
       if (!sourceTicketId) return f;

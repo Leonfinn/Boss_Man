@@ -398,7 +398,7 @@ export async function approve(this: ReviewSelf, ctx: ReviewCtx, t: typeof ticket
   if (!o.reviewerAgentId) {
     await notifyStaleHoldWording(db, {
       companyId: t.companyId,
-      trigger: { action: "sign-off", ticketId: t.id, cardTitle: t.title },
+      trigger: { action: "approval", ticketId: t.id, cardTitle: t.title },
       texts: [t.title, t.body, t.stateNote, t.plan, t.ceoPlan],
       wake: reviewState.wake ? (w) => reviewState.wake!(w.agentId, { reason: w.reason, note: w.note, priority: w.priority }) : undefined,
       now: new Date(),

@@ -1,8 +1,9 @@
 // BOS-4290: an owner's sign-off or plan approval that ends a named hold wakes the CEO once, listing every place the
 // old hold wording still appears; nothing is sent when no copy remains.
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
+import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agentNotes, agents, companies, decisions, projects, tickets, wikiPages } from "../src/db/schema.js";
 import { APPROVE_MERGE, APPROVE_PLAN, decisionsService } from "../src/services/decisions.js";
@@ -88,6 +89,12 @@ describe("hold wording detection", () => {
       }),
     ).toBe(false);
   });
+
+  it("does not treat ordinary wait or blocked wording as a named hold", () => {
+    expect(findHolds("Waiting for review before merge.")).toHaveLength(0);
+    expect(findHolds("Blocked on the runner when it restarts.")).toHaveLength(0);
+    expect(findHolds("Blocked until the check passes.")).toHaveLength(0);
+  });
 });
 
 describe("an owner sign-off that ends a named hold (BOS-4290)", () => {
@@ -166,6 +173,46 @@ describe("an owner sign-off that ends a named hold (BOS-4290)", () => {
     expect(staleWakes(c.woken)).toEqual([]);
   });
 
+  it("sends no wake for ordinary waiting or blocked wording on a sign-off", async () => {
+    const c = (ctx = await setup());
+    const source = await c.ticket({ body: "Setup is done.", stateNote: "Ready for sign-off." });
+    await c.ticket({ title: "Review work", body: "Waiting for review before merge." });
+    await c.ticket({ title: "Runner work", body: "Blocked on the runner when it restarts." });
+    await c.ticket({ title: "Check work", body: "Blocked until the check passes." });
+    const card = await c.signoffCard(source.id, "Approve sign-off? Blocked on the runner when it restarts.");
+    await c.svc.answer(card.id, APPROVE_MERGE, { by: "leon" });
+    expect(staleWakes(c.woken)).toEqual([]);
+  });
+
+  it("wakes for a dateless hold with a multi-word bound", async () => {
+    const c = (ctx = await setup());
+    const source = await c.ticket({ body: "The team waits pending the owner's sign-off of the setup phase." });
+    await c.db.update(agents).set({ instructions: "Still pending the owner's sign-off of the setup phase." }).where(eq(agents.id, c.eng.id));
+    const card = await c.signoffCard(source.id, "Approve the setup?");
+    await c.svc.answer(card.id, APPROVE_MERGE, { by: "leon" });
+    const wakes = staleWakes(c.woken);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]!.note).toContain("Engineer");
+  });
+
+  it("ignores a plain question with no ticket even when its answer starts with Approve", async () => {
+    const c = (ctx = await setup());
+    const [card] = await c.db
+      .insert(decisions)
+      .values({
+        companyId: c.company.id,
+        kind: "question",
+        question: "Approve the read-only until 18 Dec setup?",
+        options: ["Approve it", "Not yet"],
+        recommendedOption: "Approve it",
+        tier: "owner",
+        context: { type: "question" },
+      })
+      .returning();
+    await c.svc.answer(card!.id, "Approve it", { by: "leon" });
+    expect(staleWakes(c.woken)).toEqual([]);
+  });
+
   it("also checks after the owner approves a plan", async () => {
     const c = (ctx = await setup());
     const source = await c.ticket({ body: "Phase 1 is read-only until 18 Dec.", systemState: "blocked" });
@@ -187,5 +234,41 @@ describe("an owner sign-off that ends a named hold (BOS-4290)", () => {
     expect(wakes).toHaveLength(1);
     expect(wakes[0]!.note).toContain("Engineer");
     expect(wakes[0]!.note).toContain("read-only until 18 Dec");
+  });
+});
+
+describe("the owner's approval directly on the ticket (review-rounds.ts)", () => {
+  it("wakes the CEO, calls it an approval rather than a sign-off, and skips the ticket itself", async () => {
+    const { db, close } = await openPglite();
+    const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
+    try {
+      const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
+      const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+      const co = (await built.app.inject({ method: "POST", url: "/api/companies", headers: { cookie }, payload: { name: "App Co" } })).json() as { company: { id: string }; ceo: { id: string } };
+      const [project] = await db.insert(projects).values({ companyId: co.company.id, name: "Dev" }).returning();
+      const [source] = await db
+        .insert(tickets)
+        .values({ companyId: co.company.id, projectId: project!.id, title: "Setup the server", number: 1, systemState: "review", body: "Setup phase: the server stays read-only until 18 Dec." })
+        .returning();
+      await db.insert(agents).values({ companyId: co.company.id, name: "Engineer", role: "worker", agentKind: "opencode", instructions: "Keep the server read-only until 18 Dec." });
+
+      const woken: Array<{ agentId: string; reason: string; note?: string | null }> = [];
+      built.review.setWakeHook(async (agentId, w) => {
+        woken.push({ agentId, ...w });
+        return { status: "queued" };
+      });
+      built.review.landApproved = (async () => ({ verdict: "approved", outcome: "landing", delivered: null })) as unknown as typeof built.review.landApproved;
+
+      await built.review.approve(source!, { reviewer: "the owner" });
+      const wakes = staleWakes(woken);
+      expect(wakes).toHaveLength(1);
+      expect(wakes[0]!.note).toContain("The owner's approval on APP-1");
+      expect(wakes[0]!.note).not.toContain("sign-off");
+      expect(wakes[0]!.note).toContain("Agent instructions");
+      expect(wakes[0]!.note).toContain("Engineer");
+    } finally {
+      await built.app.close();
+      await close();
+    }
   });
 });
