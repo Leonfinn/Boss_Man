@@ -177,6 +177,7 @@ const sumTokens = (rows: Array<{ tokens: TokenKinds }>): TokenKinds => rows.redu
 );
 
 function spendRows(rows: SpendReportRow[], by: "agent" | "feature" | "project"): Array<{ key: string; name: string; micros: number }> {
+  // not state: a local that lives for this one call
   const sums = new Map<string, { key: string; name: string; micros: number }>();
   for (const r of rows) {
     const id = by === "agent" ? r.agentId : by === "feature" ? r.featureId : r.projectId;
