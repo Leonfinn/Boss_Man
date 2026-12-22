@@ -310,14 +310,17 @@ export function unpricedModelWarning(
   kind: string | null | undefined,
   model: string | null | undefined,
   provider?: string | null,
-  fetched?: ListPrice | null,
+  /** A funding source's `pricedModels`: "provider/key" for each price Boss Man has already read (BOS-3485). */
+  read?: readonly string[],
 ): string | null {
   if (!kind || !DOLLAR_KINDS.includes(kind)) return null;
   if (!model || !model.trim() || model.trim().toLowerCase() === "default") return null;
-  if (hasListPrice(model, provider, fetched)) return null;
+  if (hasListPrice(model, provider)) return null;
+  const priced = priceProviderOf(provider, model);
+  if (priced && read?.includes(`${priced}/${priceKey(priced, model)}`)) return null;
   // BOS-3485: a provider with a published price list Boss Man can read gets the price when the model first runs; one with none
   // (Bedrock, Foundry, a gateway) really is uncounted, so the warning says so up front.
-  return provider && PRICE_SOURCE_PROVIDERS.includes(priceProviderOf(provider, model) ?? provider)
+  return provider && PRICE_SOURCE_PROVIDERS.includes(priced ?? provider)
     ? "Boss Man has no price for this model yet: it reads it from the provider's own price list when the model first runs, and counts the cost then."
     : "Boss Man has no price for this model: its cost won't be counted.";
 }

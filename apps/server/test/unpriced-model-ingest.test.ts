@@ -132,6 +132,9 @@ describe("a run on a model the built-in list lacks, when the provider's page can
     // The funding card names the source and when it was read.
     const status = (await c.app.inject({ method: "GET", url: `/api/funding-sources/${credit!.id}/status`, headers: { cookie: await cookieOf(c) } })).json() as { prices?: { prices: Array<{ model: string; source: string; fetchedAt: string }> } };
     expect(status.prices?.prices).toEqual([expect.objectContaining({ model: "unpriced-model-one", source: "ollama.com/pricing", fetchedAt: expect.any(String) })]);
+    // The model forms read this list, so they stop saying there is no price.
+    const list = (await c.app.inject({ method: "GET", url: "/api/funding-sources", headers: { cookie: await cookieOf(c) } })).json() as Array<{ pricedModels?: string[] }>;
+    expect(list[0]?.pricedModels).toEqual(["ollama/unpriced-model-one"]);
   });
 });
 

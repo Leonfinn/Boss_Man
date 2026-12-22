@@ -51,6 +51,7 @@ import { failuresForStatus } from "./services/merge-failures.js";
 import { estimateStatus, mergeEstimateService } from "./services/merge-estimates.js";
 import { raiseCostAlert, raiseUnpricedAlert, unpricedFindingsFor } from "./services/cost-check.js";
 import { companiesUsingPrice, heldPriceCard, modelPricesService } from "./services/model-prices.js";
+import { pricedModelKeys } from "./services/model-price-read.js";
 import { makeFetchPage } from "./services/price-sources.js";
 import { addonsService, mergeHostAddons, unknownAddons } from "./services/addons.js";
 import { probeColours } from "./services/bluegreen.js";
@@ -2516,7 +2517,10 @@ export async function buildApp(opts: AppOptions) {
       return reply.code(201).send(saved.row);
     });
 
-    owner.get("/api/funding-sources", async () => funding.list());
+    owner.get("/api/funding-sources", async () => {
+      const pricedModels = await pricedModelKeys(db); // BOS-3485
+      return (await funding.list()).map((s) => (pricedModels.length ? { ...s, pricedModels } : s));
+    });
 
     /**
      * BOS-3609: a read-only view of the run-source repair, so the owner and Data & Analytics can read which runs were

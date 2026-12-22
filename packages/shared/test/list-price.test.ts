@@ -232,10 +232,11 @@ describe("unpricedModelWarning (BOS-3384)", () => {
     for (const provider of ["bedrock", "foundry", "gateway"]) expect(unpricedModelWarning("api_payg", "acme-large", provider)).toBe(line);
     for (const provider of PRICE_SOURCE_PROVIDERS) expect(unpricedModelWarning("api_payg", "acme-large", provider)).toBe(lookedUp);
   });
-  it("uses a fetched price: a model the built-in list lacks is quiet once its price was read (BOS-3485)", () => {
-    const fetched = fetchedListPrice({ input: 1.1, output: 3.3, cacheRead: null, cacheWrite: null });
-    expect(unpricedModelWarning("api_payg", "ergo", "ollama", fetched)).toBeNull();
-    expect(unpricedModelWarning("api_payg", "ergo", "ollama")).toBe(lookedUp);
+  it("is quiet for a model the built-in list lacks once its price was read (BOS-3485)", () => {
+    expect(unpricedModelWarning("api_payg", "ollama-cloud/ergo:cloud", "ollama", ["ollama/ergo"])).toBeNull();
+    expect(unpricedModelWarning("api_payg", "ergo", "ollama", [])).toBe(lookedUp);
+    // Another provider's price for the same name doesn't count.
+    expect(unpricedModelWarning("api_payg", "ergo", "openrouter", ["ollama/ergo"])).toBe(lookedUp);
   });
 });
 

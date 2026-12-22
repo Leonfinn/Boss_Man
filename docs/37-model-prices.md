@@ -31,7 +31,8 @@ where Ollama's own page says $2.
    output, cache write), source address, source kind, when it was read (`fetched_at`) and last checked
    (`last_checked_at`).
 3. **Earlier runs.** Every run still marked `skipped:no_list_price` for that model is costed from its tokens: one
-   `list_estimate` cost row each, never a second (`repriceUnpricedRuns`, narrowed to the model).
+   `list_estimate` cost row each, never a second (`repriceUnpricedRuns`, narrowed to the model). The model forms (hire,
+   agent setup, model change) stop warning that the model has no price.
 4. **A lookup that fails** is retried at +1 minute, +10 minutes, +1 hour and +6 hours. The screens read "price being
    looked up". The fifth failure makes the price `failed`: the screens read "no price known" and the CEO gets
    BOS-3383's card once per funding source and model, naming the reason (page unreachable, model not listed, page changed

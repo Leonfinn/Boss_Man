@@ -56,7 +56,7 @@ describe("hire form", () => {
 describe("unpriced model warning (BOS-3384)", () => {
   it("shows the warning on the hire form for a pay-as-you-go source and an unpriced model, and not for a priced one", async () => {
     // The only source that can pay for an Ollama model, so "Paid from" follows the model (BOS-3335).
-    const sources = [{ id: "s1", name: "Ollama Cloud", kind: "api_payg", provider: "ollama" }];
+    const sources = [{ id: "s1", name: "Ollama Cloud", kind: "api_payg", provider: "ollama", pricedModels: ["ollama/ergo"] }];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
@@ -83,6 +83,10 @@ describe("unpriced model warning (BOS-3384)", () => {
     expect(funding.textContent).toBe("Ollama Cloud");
     expect(warning()).toBeNull();
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "claude-opus-4-5" } });
+    expect(warning()).toBeNull();
+    // BOS-3485: a model the built-in list lacks is quiet once its price has been read.
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "ollama/ergo" } });
+    expect(funding.textContent).toBe("Ollama Cloud");
     expect(warning()).toBeNull();
   });
 });

@@ -22,6 +22,11 @@ export async function modelPriceRow(h: Pick<Db, "select">, fundingProvider: stri
   return row ?? null;
 }
 
+/** "provider/key" for every model with a price in use, so a form stops saying Boss Man has none. */
+export async function pricedModelKeys(h: Pick<Db, "select">): Promise<string[]> {
+  return (await h.select().from(modelPrices)).filter((r) => rowPrice(r)).map((r) => `${r.provider}/${r.model}`);
+}
+
 /** The fetched price in use for a model on a funding provider, or null (then the built-in list is the fallback). */
 export async function fetchedPriceFor(h: Pick<Db, "select">, fundingProvider: string | null | undefined, model: string | null | undefined): Promise<ListPrice | null> {
   return rowPrice(await modelPriceRow(h, fundingProvider, model));

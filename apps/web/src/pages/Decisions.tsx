@@ -493,6 +493,14 @@ function useQueueView() {
 }
 
 
+/** BOS-3485: the "no price" line on a hire, quiet once the model's price has been read. Mounted only when it would otherwise show. */
+function HireUnpricedNote({ kind, model, provider }: { kind: string | undefined; model: string | null | undefined; provider: string | undefined }) {
+  const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 60_000, "sources");
+  if (!sources.data && !sources.error) return null;
+  const text = unpricedModelWarning(kind, model, provider, Array.isArray(sources.data) ? sources.data[0]?.pricedModels : undefined);
+  return text ? <span className="error" style={{ display: "block" }}>{text}</span> : null;
+}
+
 /** Current vs proposed harness, provider, model and paid from on a model-change card (BOS-128). */
 function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Decision; editing: boolean; onEdit: () => void; onCancel: () => void; onSubmit: (config: ModelConfigView) => void; busy: boolean }) {
   const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 60_000, `model-change-sources-${d.id}`);
@@ -508,7 +516,8 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
   const fitProblem = modelFitProblem(form.harness, form.provider, form.model);
   // BOS-3384: the proposed (or, while editing, the edited) setup, checked for a price before the owner approves.
   const checked = editing ? form : proposed;
-  const unpriced = unpricedModelWarning(checked.fundingSourceId ? sources.data?.find((s) => s.id === checked.fundingSourceId)?.kind : undefined, checked.model, checked.fundingSourceId ? sources.data?.find((s) => s.id === checked.fundingSourceId)?.provider : undefined);
+  const paying = checked.fundingSourceId ? sources.data?.find((s) => s.id === checked.fundingSourceId) : undefined;
+  const unpriced = unpricedModelWarning(paying?.kind, checked.model, paying?.provider, paying?.pricedModels);
   const paidFrom = (c: ModelConfigView) => c.fundingSourceName ?? sources.data?.find((s) => s.id === c.fundingSourceId)?.name ?? c.fundingSourceId;
   // The same automatic pick as the Agents page (BOS-3335): the model lists the sources that can pay for it, one is set, several
   // are a short list, none says so and blocks saving.
@@ -1580,7 +1589,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                     {role ? <span className="muted"> · {role}</span> : null}
                                     {h.reason ? <span style={{ display: "block" }}>{h.reason}</span> : null}
                                     {h.fundingSourceKind === "subscription" && h.fundingSourceName ? <span className="muted" style={{ display: "block" }}>On your {h.fundingSourceName}: no extra cost</span> : payg ? <span className="muted" style={{ display: "block" }}>Pay as you go: you pay for the time they work</span> : null}
-                                    {unpricedModelWarning(h.fundingSourceKind, h.model, h.provider) && <span className="error" style={{ display: "block" }}>{unpricedModelWarning(h.fundingSourceKind, h.model, h.provider)}</span>}
+                                    {unpricedModelWarning(h.fundingSourceKind, h.model, h.provider) && <HireUnpricedNote kind={h.fundingSourceKind} model={h.model} provider={h.provider} />}
                                     {h.skills?.length ? <span className="muted" style={{ display: "block" }}>Gets from the start: {h.skills.join(", ")}</span> : null}
                                     {(h.harness || h.provider || h.model || h.fundingSourceName) && (
                                       <details style={{ marginTop: 2 }}>
