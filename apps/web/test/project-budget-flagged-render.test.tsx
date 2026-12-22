@@ -58,11 +58,13 @@ const runs = Array.from({ length: 6 }, (_, i) => ({
   endedAt: `2026-11-2${i}T10:00:00Z`,
 }));
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<FlaggedRunsList runs={runs} />)}</main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<FlaggedRunsList runs={runs} stateKey="budget-fold:p1:flagged-runs" />)}</main></body></html>`;
 
 /* istanbul ignore next -- runs in the browser */
 const read = () => {
-  const details = document.querySelector("[data-flagged-runs]") as HTMLElement;
+  // BOS-4144: the fold is closed by default; the test opens it before reading the rows (design BOS-4131 8).
+  const details = document.querySelector("details.fold") as HTMLDetailsElement;
+  details.open = true;
   const lis = [...details.querySelectorAll("li")].map((li) => {
     const el = li as HTMLElement;
     return { text: el.innerText, overflow: el.scrollWidth - el.clientWidth };

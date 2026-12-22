@@ -92,7 +92,7 @@ const read = () => {
   const card = document.querySelector(".source-card") as HTMLElement;
   for (const d of card.querySelectorAll("details")) d.open = true; // "Who used it" is a fold the owner opens by one click
   const box = card.getBoundingClientRect();
-  const splits = [...card.querySelectorAll(".tk-split, .card-tokens > span.muted")] as HTMLElement[];
+  const splits = [...card.querySelectorAll(".tk-split, .token-breakdown")] as HTMLElement[];
   return {
     overflow: card.scrollWidth - card.clientWidth,
     lines: splits.map((el) => {
