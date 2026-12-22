@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-// BOS-4444: the Add form under Settings → Secrets asks which agents get a new key. Rendered to markup with the real
-// styles.css and read in a headless browser at the owner's two devices and a phone: the question sits inside the
-// form, both choices and the every-agent warning are drawn and readable, the tick-boxes of a long agent name stay
-// inside the form, and the page does not scroll sideways. A real-browser check, not a CSS-text one. Skipped, not
+// BOS-4444: the Add form under Settings → Secrets and the Penpot form ask which agents get a key. Rendered to markup
+// with the real styles.css and read in a headless browser at the owner's two devices and a phone: the question sits
+// inside the form, both choices and the every-agent warning are drawn and readable, the tick-boxes of a long agent name
+// stay inside the form, and the page does not scroll sideways. A real-browser check, not a CSS-text one. Skipped, not
 // failed, where no browser is installed.
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Credentials } from "../src/pages/settings/Credentials";
+import { PenpotSettings } from "../src/pages/settings/Tools";
 import { stubFetchByUrl } from "./stub-fetch";
 
 const css = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
@@ -23,11 +24,15 @@ const company: Company = {
   agents: [agent("a1", "Ada"), agent("a2", "Bo"), agent("a3", "A very long agent name for the head of infrastructure and incident response")],
 };
 
-// The form as the owner sees it after choosing a kind and "Only the agents I tick"; a second render with nothing chosen.
+// Each form as the owner sees it with nothing chosen, then with "Only the agents I tick" and the long name ticked.
 let withNothing = "";
 let withPicked = "";
+let penpotNothing = "";
+let penpotPicked = "";
+const unset = { set: false, hint: null, secretName: null };
 beforeAll(async () => {
-  stubFetchByUrl({ "/api/companies/c1/grants": [], "/api/companies/c1/deploy-targets": [], "/api/secrets": [] });
+  const penpot = { configured: false, url: null, urlHint: null, guardAddress: null, guardTrustsPrivate: false, token: unset, email: unset, password: unset, agentIds: [], exportAgentIds: [] };
+  stubFetchByUrl({ "/api/companies/c1/grants": [], "/api/companies/c1/deploy-targets": [], "/api/secrets": [], "/api/companies/c1/penpot": penpot });
   const { cleanup, fireEvent, render, screen } = await import("@testing-library/react");
   const first = render(<Credentials company={company} />);
   const kind = (await screen.findByLabelText("Add")) as HTMLSelectElement;
@@ -36,6 +41,15 @@ beforeAll(async () => {
   fireEvent.click(screen.getByRole("radio", { name: "Only the agents I tick" }));
   fireEvent.click(screen.getByRole("checkbox", { name: /^A very long agent name/ }));
   withPicked = first.container.innerHTML;
+  cleanup();
+  const second = render(<PenpotSettings company={company} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Set up Penpot" }));
+  // A typed export password brings up the second question.
+  fireEvent.change(screen.getByLabelText("Export password (optional)"), { target: { value: "fake-password" } });
+  penpotNothing = second.container.innerHTML;
+  for (const radio of screen.getAllByRole("radio", { name: "Only the agents I tick" })) fireEvent.click(radio);
+  for (const box of screen.getAllByRole("checkbox", { name: /^A very long agent name/ })) fireEvent.click(box);
+  penpotPicked = second.container.innerHTML;
   cleanup();
 });
 
@@ -47,7 +61,7 @@ afterAll(() => {
 
 type Page = {
   setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;
-  evaluate: <T>(fn: () => T) => Promise<T>;
+  evaluate: <T, A>(fn: (arg: A) => T, arg: A) => Promise<T>;
   screenshot: (opts: { path: string; fullPage?: boolean }) => Promise<unknown>;
   close: () => Promise<void>;
 };
@@ -83,10 +97,10 @@ const doc = (inner: string) => `<!doctype html><html><head><meta charset="utf-8"
 body { margin: 0; } main { padding: 16px; }
 </style></head><body><main>${inner}</main></body></html>`;
 
-/** Where the question's parts sit, against their own form and the page. */
-const read = () => {
+/** Where a question's parts sit, against their own form and the page. */
+const read = ({ legend, saveText }: { legend: string; saveText: string }) => {
   const form = document.querySelector("form") as HTMLElement;
-  const fs = [...form.querySelectorAll("fieldset")].find((f) => f.textContent?.includes("Which agents get this key")) as HTMLElement;
+  const fs = [...form.querySelectorAll("fieldset")].find((f) => f.querySelector("legend")?.textContent === legend) as HTMLElement;
   const fb = form.getBoundingClientRect();
   const sb = fs.getBoundingClientRect();
   const inside = (el: Element) => {
@@ -96,7 +110,7 @@ const read = () => {
   const radios = [...fs.querySelectorAll('input[type="radio"]')] as HTMLInputElement[];
   const boxes = [...fs.querySelectorAll('input[type="checkbox"]')] as HTMLInputElement[];
   const warning = [...fs.querySelectorAll("p")].find((p) => p.textContent?.includes("Anything an agent holds")) as HTMLElement | undefined;
-  const save = [...form.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Save") as HTMLButtonElement | undefined;
+  const save = [...form.querySelectorAll("button")].find((b) => b.textContent?.trim() === saveText) as HTMLButtonElement | undefined;
   const saveBox = save?.getBoundingClientRect();
   return {
     fieldsetInside: inside(fs),
@@ -131,7 +145,7 @@ describe.skipIf(!browser)("the Add form asks which agents get a key, on the real
         const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
         try {
           await page.setContent(doc(state === "nothing chosen" ? withNothing : withPicked), { waitUntil: "load" });
-          const m = await page.evaluate(read);
+          const m = await page.evaluate(read, { legend: "Which agents get this key", saveText: "Save" });
           expect(m.fieldsetInside).toBe(true);
           expect(m.radiosShown).toBe(true);
           expect(m.warningShown).toBe(true);
@@ -147,6 +161,31 @@ describe.skipIf(!browser)("the Add form asks which agents get a key, on the real
             expect(m.boxesInside).toEqual([true, true, true]);
           }
           if (scratch) await page.screenshot({ path: join(scratch, `credentials-who-gets-it-${d.name}-${state.replace(" ", "-")}.png`), fullPage: true });
+        } finally {
+          await page.close();
+        }
+      });
+    }
+  }
+});
+
+describe.skipIf(!browser)("the Penpot form asks which agents get each login, on the real page (BOS-4444)", () => {
+  for (const d of devices) {
+    for (const state of ["nothing chosen", "named agents"] as const) {
+      it(`${d.name}, ${state}: both questions fit inside the form, before Save, and the page does not scroll sideways`, async () => {
+        const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+        try {
+          await page.setContent(doc(state === "nothing chosen" ? penpotNothing : penpotPicked), { waitUntil: "load" });
+          for (const legend of ["Which agents use Penpot", "Which agents export PNGs"]) {
+            const m = await page.evaluate(read, { legend, saveText: "Save Penpot" });
+            expect(m.fieldsetInside).toBe(true);
+            expect(m.radiosShown).toBe(true);
+            expect(m.warningShown).toBe(true);
+            expect(m.saveBelowOrBeside).toBe(true);
+            expect(m.pageScroll).toBeLessThanOrEqual(1);
+            expect(m.boxesInside).toEqual(state === "nothing chosen" ? [] : [true, true, true]);
+          }
+          if (scratch) await page.screenshot({ path: join(scratch, `penpot-who-gets-it-${d.name}-${state.replace(" ", "-")}.png`), fullPage: true });
         } finally {
           await page.close();
         }

@@ -2201,7 +2201,7 @@ export async function buildApp(opts: AppOptions) {
       const { id } = IdParam.parse(req.params);
       const body = GrantInput.parse(req.body);
       // A choice that says nothing ("only these agents", none named) or two at once is refused, never read as "every agent".
-      if (body.agentIds && (body.agentIds.length === 0 ? !body.everyAgent : body.everyAgent)) {
+      if (body.agentIds?.length ? body.everyAgent : !body.everyAgent && (body.everyAgent === false || !!body.agentIds)) {
         return reply.code(422).send({ error: "choose_agents", message: "Name at least one agent, or choose every agent." });
       }
       try {

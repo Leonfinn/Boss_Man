@@ -254,6 +254,7 @@ describe("which agents get a key", () => {
       const s = await setup();
       expect((await post(s.c, "EMPTY_KEY", { agentIds: [] })).statusCode).toBe(422);
       expect((await post(s.c, "BOTH_KEY", { agentIds: [s.a], everyAgent: true })).statusCode).toBe(422);
+      expect((await post(s.c, "NOT_EVERY_KEY", { everyAgent: false })).statusCode).toBe(422);
       expect((await t.app.inject({ method: "GET", url: `/api/companies/${s.c}/grants`, headers: { cookie } })).json()).toEqual([]);
     });
 

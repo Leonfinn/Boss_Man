@@ -87,7 +87,7 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   // BOS-2669 ticket 3: the Edit shortcuts dialog, opened from the menu on any screen.
   "shortcuts-editor.tsx": "Any screen",
   "components/ImageAttach.tsx": "Any screen",
-  // BOS-4444: the "Which agents get this key" choice on the Secrets page's Add form.
+  // BOS-4444: the choice of who gets a key, on the Secrets page's Add form and the Penpot form.
   "components/AgentChoice.tsx": "Secrets",
   // The "Finish moving in" list an import leaves on the Dashboard: its per-step Skip and "Hide this list" (BOS-3269).
   "components/ImportChecklist.tsx": "Any screen",

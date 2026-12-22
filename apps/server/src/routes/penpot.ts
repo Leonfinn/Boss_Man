@@ -57,7 +57,13 @@ const PenpotInput = z.object({
   agentIds: z.array(Uuid).max(200),
   /** Who gets the export login (email and password); empty means every agent. */
   exportAgentIds: z.array(Uuid).max(200),
+  /** BOS-4444: what the form's choice said. `false` with an empty list is a choice not made, and is refused. */
+  everyAgent: z.boolean().optional(),
+  exportEveryAgent: z.boolean().optional(),
 });
+
+/** "Only these agents" with none named, or both choices at once. Left out (an older caller), the list alone decides. */
+const unclearChoice = (every: boolean | undefined, ids: string[]) => (every === true ? ids.length > 0 : every === false && !ids.length);
 
 export function penpotRoutes(owner: FastifyInstance, deps: { db: Db; secretsSvc: ReturnType<typeof secretsService> }) {
   const { db, secretsSvc } = deps;
@@ -107,7 +113,7 @@ export function penpotRoutes(owner: FastifyInstance, deps: { db: Db; secretsSvc:
   }
 
   /** Saves one field for this company only: a secret shared with another grant gets a copy, so the other keeps its value. */
-  async function setValue(companyId: string, companyName: string, f: Field, value: string, current: { id: string; secretId: string } | null) {
+  async function setValue(companyId: string, companyName: string, f: Field, value: string, current: { id: string; secretId: string } | null, agentIds: string[]) {
     const env = PENPOT_ENV[f];
     if (current) {
       const others = (await secretsSvc.grantsForSecret(current.secretId)).filter((x) => x.id !== current.id);
@@ -120,7 +126,7 @@ export function penpotRoutes(owner: FastifyInstance, deps: { db: Db; secretsSvc:
     const slot = await secretSlot(env, companyName);
     const secretId = "reuse" in slot ? slot.reuse : (await secretsSvc.create({ name: slot.name, kind: "generic", value, acceptUnusualFormat: true })).secret.id;
     if ("reuse" in slot) await secretsSvc.rotate(secretId, value, { acceptUnusualFormat: true });
-    await secretsSvc.grant(secretId, companyId, env);
+    await secretsSvc.grant(secretId, companyId, env, undefined, agentIds);
   }
 
   owner.get("/api/companies/:id/penpot", async (req, reply) => {
@@ -142,20 +148,21 @@ export function penpotRoutes(owner: FastifyInstance, deps: { db: Db; secretsSvc:
     const after = (f: Field) => (b[f] === null ? false : !!next[f] || !!g[f]);
     if (!after("url") || !after("token")) return reply.code(400).send({ error: "invalid", message: "Penpot needs its address and an access token." });
     if (after("email") !== after("password")) return reply.code(400).send({ error: "invalid", message: "Give both the export email and password, or neither." });
+    if (unclearChoice(b.everyAgent, b.agentIds) || (after("password") && unclearChoice(b.exportEveryAgent, b.exportAgentIds))) {
+      return reply.code(400).send({ error: "choose_agents", message: "Name at least one agent, or choose every agent." });
+    }
     const wanted = [...new Set([...b.agentIds, ...b.exportAgentIds])];
     if (wanted.length) {
       const mine = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, id));
       const ids = new Set(mine.map((a) => a.id));
       if (!wanted.every((a) => ids.has(a))) return reply.code(400).send({ error: "invalid_agents", message: "Every agent must belong to this company." });
     }
+    const who = (f: Field) => (f === "url" || f === "token" ? b.agentIds : b.exportAgentIds);
+    // A saved grant's list is set before its value changes, and a new grant is made with its list, so no value is ever held by more agents than the owner chose (BOS-4444).
+    for (const f of FIELDS) if (g[f] && b[f] !== null) await secretsSvc.setGrantAgents(g[f]!.id, who(f));
     for (const f of FIELDS) {
       if (b[f] === null && g[f]) await secretsSvc.revoke(g[f]!.id);
-      else if (next[f] !== undefined) await setValue(id, c.name, f, next[f]!, g[f]);
-    }
-    const now = await grantsOf(id);
-    for (const f of FIELDS) {
-      const grant = now[f];
-      if (grant) await secretsSvc.setGrantAgents(grant.id, f === "url" || f === "token" ? b.agentIds : b.exportAgentIds);
+      else if (next[f] !== undefined) await setValue(id, c.name, f, next[f]!, g[f], who(f));
     }
     return view(id);
   });

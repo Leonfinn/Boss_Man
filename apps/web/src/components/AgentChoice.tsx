@@ -26,11 +26,11 @@ export const whoSentence = (w: WhoGetsIt, agents: Pick<Agent, "id" | "name">[], 
  * Which agents get a new key. Neither choice is ticked to start with: "Every agent" is something the owner picks, with
  * the consequence beside it, and not what happens when nothing is picked.
  */
-export function AgentChoice({ agents, value, onChange }: { agents: Pick<Agent, "id" | "name">[]; value: WhoGetsIt; onChange: (v: WhoGetsIt) => void }) {
+export function AgentChoice({ agents, value, onChange, legend = "Which agents get this key" }: { agents: Pick<Agent, "id" | "name">[]; value: WhoGetsIt; onChange: (v: WhoGetsIt) => void; legend?: string }) {
   const name = useId();
   return (
     <fieldset style={{ border: 0, padding: 0, margin: 0, gridColumn: "1 / -1" }}>
-      <legend style={{ fontWeight: 600 }}>Which agents get this key</legend>
+      <legend style={{ fontWeight: 600 }}>{legend}</legend>
       <label style={{ display: "block" }}>
         <input type="radio" name={name} required checked={value.who === "every"} onChange={() => onChange({ who: "every", agentIds: [] })} /> Every agent in this company
       </label>
@@ -48,7 +48,7 @@ export function AgentChoice({ agents, value, onChange }: { agents: Pick<Agent, "
               <input type="checkbox" checked={value.agentIds.includes(a.id)} onChange={(e) => onChange({ who: "some", agentIds: e.target.checked ? [...value.agentIds, a.id] : value.agentIds.filter((id) => id !== a.id) })} /> {a.name}
             </label>
           ))}
-          {agents.length > 0 && value.agentIds.length === 0 && <span className="muted" style={{ fontSize: 13 }}>Tick at least one agent.</span>}
+          {agents.length > 0 && <span className="muted" style={{ fontSize: 13 }}>{value.agentIds.length === 0 ? "Tick at least one agent." : "An agent you hire later does not get it until you tick them."}</span>}
         </div>
       )}
     </fieldset>

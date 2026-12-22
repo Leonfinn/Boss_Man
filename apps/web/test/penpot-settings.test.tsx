@@ -51,10 +51,39 @@ describe("Penpot settings", () => {
     expect((screen.getByLabelText("Penpot address") as HTMLInputElement).value).toBe("http://192.168.1.50:9001");
     expect((screen.getByLabelText("Access token") as HTMLInputElement).value).toBe("");
     expect((screen.getByLabelText("Access token") as HTMLInputElement).required).toBe(false);
-    fireEvent.click(screen.getAllByLabelText("Developer")[0]!);
+    // What is saved for the token is already chosen; there is no export login, so no export question.
+    expect((screen.getByRole("radio", { name: "Only the agents I tick" }) as HTMLInputElement).checked).toBe(true);
+    expect(screen.queryByText("Which agents export PNGs")).toBeNull();
+    fireEvent.click(screen.getByLabelText("Developer"));
     fireEvent.click(screen.getByRole("button", { name: "Save Penpot" }));
     await vi.waitFor(() => expect(calls.find((c) => c.method === "PUT")).toBeTruthy());
-    expect(calls.find((c) => c.method === "PUT")).toMatchObject({ url: "/api/companies/c1/penpot", body: { url: "http://192.168.1.50:9001", token: "", email: "", password: "", agentIds: ["a1", "a2"], exportAgentIds: [] } });
+    expect(calls.find((c) => c.method === "PUT")).toMatchObject({ url: "/api/companies/c1/penpot", body: { url: "http://192.168.1.50:9001", token: "", email: "", password: "", agentIds: ["a1", "a2"], everyAgent: false, exportAgentIds: [] } });
+  });
+
+  it("on first set-up, chooses nobody and cannot save until the owner does, for the token and for an export login (BOS-4444)", async () => {
+    const calls = stub(notSet);
+    render(<PenpotSettings company={company} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Set up Penpot" }));
+    const save = () => screen.getByRole("button", { name: "Save Penpot" }) as HTMLButtonElement;
+    expect(screen.getAllByRole("radio").map((r) => (r as HTMLInputElement).checked)).toEqual([false, false]);
+    expect(screen.getByText(/Anything an agent holds can be sent out to the internet/)).toBeTruthy();
+    expect(save().disabled).toBe(true);
+    fireEvent.click(screen.getByRole("radio", { name: "Every agent in this company" }));
+    expect(save().disabled).toBe(false);
+    // An export login is a second thing to give out, so it is asked for too.
+    fireEvent.change(screen.getByLabelText("Export password (optional)"), { target: { value: "fake-password" } });
+    expect(screen.getByText("Which agents export PNGs")).toBeTruthy();
+    expect(save().disabled).toBe(true);
+    fireEvent.click(screen.getAllByRole("radio", { name: "Only the agents I tick" })[1]!);
+    expect(save().disabled).toBe(true);
+    fireEvent.click(screen.getByLabelText("Designer"));
+    expect(save().disabled).toBe(false);
+    fireEvent.change(screen.getByLabelText("Penpot address"), { target: { value: "http://192.168.1.50:9001" } });
+    fireEvent.change(screen.getByLabelText("Access token"), { target: { value: "fake-token" } });
+    fireEvent.change(screen.getByLabelText("Export email (optional)"), { target: { value: "agent@example.com" } });
+    fireEvent.click(save());
+    await vi.waitFor(() => expect(calls.find((c) => c.method === "PUT")).toBeTruthy());
+    expect(calls.find((c) => c.method === "PUT")).toMatchObject({ body: { agentIds: [], everyAgent: true, exportAgentIds: ["a1"], exportEveryAgent: false } });
   });
 
   it("asks for the address and token on first set-up", async () => {

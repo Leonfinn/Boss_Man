@@ -428,7 +428,8 @@ function GitStep({ company, onChanged }: { company: Company; onChanged: () => vo
     e.preventDefault();
     void act.run(async () => {
       if (!made.current.secretId) made.current.secretId = (await api<{ secret: { id: string } }>("/api/secrets", { method: "POST", body: { name: `${company.name} git token`, kind: "generic", value: value.trim() } })).secret.id;
-      await api(`/api/secrets/${made.current.secretId}/grants`, { method: "POST", body: { companyId: company.id, envName: "GIT_TOKEN" } });
+      // BOS-4444: not asked who gets it, because no agent does: the runner strips the git login from every agent's environment.
+      await api(`/api/secrets/${made.current.secretId}/grants`, { method: "POST", body: { companyId: company.id, envName: "GIT_TOKEN", everyAgent: true } });
       made.current = {};
       setValue("");
       grants.reload();
@@ -466,6 +467,9 @@ function GitStep({ company, onChanged }: { company: Company; onChanged: () => vo
           <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={act.busy || !value.trim()}>
             Save the token
           </button>
+          <small className="muted" style={{ fontSize: 13 }}>
+            It is saved for {company.name}. No agent is handed this token: Boss Man keeps it and uses it to save their work.
+          </small>
         </form>
       )}
       {projects.data && <TokenHelp projects={withRepo} />}
