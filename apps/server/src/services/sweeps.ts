@@ -50,7 +50,7 @@ import { CARRY_ON_NOTE, IDLE_AGENTS_REASON, IDLE_SLOT_REASON, MISSED_REASON, NOT
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { PLAN_GRACE_MS, planHoldsAlerts } from "./ceo-plan.js";
 import { GIT_RETRY_NOTE } from "./git-transport-fault.js";
-import { checkPassedSince, MERGE_LINE_KIND } from "./merge-line.js";
+import { checkPassedSince, lastAttemptCancelled, MERGE_LINE_KIND } from "./merge-line.js";
 import { BANNER_FAULT_KINDS } from "./line-faults.js";
 import { waitingForSeat } from "./merge-train.js";
 import type { LineFound } from "./stuck-line-rules.js";
@@ -638,7 +638,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         continue;
       }
       if (waiting.has(r.run.id)) continue;
-      const idle = t.getTime() - (r.run.lastEventAt ?? r.run.startedAt).getTime();
+      // BOS-4421: measured up to where the server has applied this runner's events (heard), not up to now: a run whose
+      // "started" waits in our own queue on a connected runner is not lost. An offline runner has no backlog, so heard() is `t`.
+      // (The restart window above stays on the clock: a run begun before the runner's restart is gone whatever the queue holds.)
+      const idle = heard(r.runnerId, t).getTime() - (r.run.lastEventAt ?? r.run.startedAt).getTime();
       const stall = isInfiniteModel(r.run.model) ? limits.infiniteStallAfterMs : limits.stallAfterMs;
       if (idle < stall + limits.lostAfterMs) continue;
       if (r.runnerId && opts.isConnected(r.runnerId) && r.run.lastEventAt) continue;
@@ -788,7 +791,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     // raised, so an open alert is closed for the same reasons a new one would not be raised.
     const busy = new Map<string, string>();
     const idleOf = async (run: (typeof live)[number], withBusyChecks: boolean) => {
-      const idle = t.getTime() - (run.run.lastEventAt ?? run.run.startedAt).getTime();
+      // BOS-4421: silence is measured up to where the server has applied this runner's events (heard), not up to now.
+      const idle = heard(run.runnerId, t).getTime() - (run.run.lastEventAt ?? run.run.startedAt).getTime();
       // Infinite mode (BOS-279) is slow between tokens, so its runs get a longer silence before they count as stalled.
       const infinite = isInfiniteModel(run.run.model);
       const stallAfter = infinite ? Math.max(limits.stallAfterMs, limits.infiniteStallAfterMs) : limits.stallAfterMs;
@@ -905,7 +909,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     for (const r of live) {
       // A runner that only just reconnected has not replayed its events yet: a healthy run's lastEventAt can be old (BOS-3409).
       if (waiting.has(r.run.id) || !r.runnerId || !opts.isConnected(r.runnerId) || opts.runnerSettling?.(r.runnerId)) continue;
-      const idle = t.getTime() - r.run.lastEventAt!.getTime();
+      // BOS-4421: measured up to where the server has applied this runner's events, not up to now: a run whose events wait
+      // in our own queue behind other runs' events is working, not hung. Once the queue has caught up, heard() is `t`.
+      const idle = heard(r.runnerId, t).getTime() - r.run.lastEventAt!.getTime();
       const infinite = isInfiniteModel(r.run.model);
       const own = infinite ? Math.max(limits.hungAfterMs, limits.hungInCommandAfterMs) : limits.hungAfterMs;
       // During a drain a quiet run with no command going gets the short limit; an infinite-mode run is silent between tokens by nature and keeps its own.
@@ -1195,6 +1201,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       if (!rows.length || evaluate(rows) !== "passed") continue;
       // A merge that is alive holds the sweep back. Chat, chases and note refreshes on the ticket don't count (BOS-362).
       if (opts.landingActive?.(ticket.id)) continue;
+      // BOS-4171: a merge the CEO or the owner stopped with cancel_merge was not interrupted, so neither the retry nor the
+      // "merge didn't finish" card applies until someone starts a new attempt (retry_merge or the owner's merge button). The
+      // stop is a stored merge-line row, so a server restart still tells it apart from a merge cut off with no stop.
+      if (await lastAttemptCancelled(db, ticket.id)) continue;
       // Held at the merge gate (DR-061 Q2b, mergeHolds): the owner's sign-off, a reviewer's hold (BOS-808), a card that
       // holds the merge or a wait on another ticket. Neither a merge retry nor a merge-stuck card for a ticket held on
       // purpose. A plain question linked to the ticket holds nothing, so it no longer stops the sweep.
