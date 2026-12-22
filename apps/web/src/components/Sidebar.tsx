@@ -145,7 +145,7 @@ function CompanySwitcher({ companies, current, waiting, onPick, onCreate }: { co
             <form onSubmit={create} className="switcher-new">
               <div className="field">
                 <label htmlFor="new-company">New company name</label>
-                <input id="new-company" autoFocus maxLength={80} placeholder="e.g. Fernleaf Studio" value={name} onChange={(e) => setName(e.target.value)} />
+                <input id="new-company" autoFocus maxLength={80} placeholder="e.g. Fernleaf" value={name} onChange={(e) => setName(e.target.value)} />
               </div>
               <fieldset className="switcher-new-purpose" style={{ border: 0, padding: 0, margin: 0 }}>
                 <legend>
