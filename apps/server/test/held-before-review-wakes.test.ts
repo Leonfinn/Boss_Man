@@ -65,7 +65,8 @@ async function held() {
   await approve(a2.id);
   const b = await mk("Chat header name", { diffFiles: FILES });
   await ctx.scheduler.onTicketReview(b.id, null);
-  expect((await row(b.id)).systemState).toBe("blocked");
+  expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
+  expect((await row(b.id)).reviewHeldAt).not.toBeNull();
   await ctx.db.delete(wakes).where(eq(wakes.ticketId, b.id));
   return { a1, a2, b };
 }
@@ -78,14 +79,14 @@ describe("a ticket held before review is not woken while it is held (BOS-3752)",
       await ctx.sweeps.run();
       await ctx.watchdog.run();
     }
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
     expect(await authorWakes(b.id)).toEqual([]);
   });
 
   it("each blocker's merge books no wake; the last one books exactly one 'unblocked', and no re-check on top of it", async () => {
     const { a1, a2, b } = await held();
     await merge(a1.id, "aaa1111");
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
     expect(await authorWakes(b.id)).toEqual([]);
     // Nor in the hours after it: the sweeps still book nothing for a ticket that waits on A2.
     for (let h = 1; h <= 6; h++) {
@@ -125,7 +126,8 @@ describe("wake paths that previously bypassed holds (BOS-4177)", () => {
     await ctx.scheduler.onTicketReview(u.id, null);
     const b = await mk("Held B", { diffFiles: FILES });
     await ctx.scheduler.onTicketReview(b.id, null);
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
     await ctx.db.delete(wakes);
 
     // U merges, then closes: neither A (yielded to U) nor B (held behind A) gets a stale-note wake.
@@ -208,7 +210,7 @@ describe("wake paths that previously bypassed holds (BOS-4177)", () => {
     expect(await ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, ready.id), eq(wakes.reason, MISSED_REASON)))).toHaveLength(1);
   });
 
-  it("overlapHold closes pre-hold event waits and scheduled checks so moving to Blocked fires neither 'event arrived' nor 'check due'", async () => {
+  it("overlapHold closes pre-hold event waits and scheduled checks so holding before review fires neither 'event arrived' nor 'check due'", async () => {
     const a = await mk("Approved A", { diffFiles: FILES, assigneeAgentId: ctx.other.id });
     await approve(a.id);
     const b = await mk("Has pre-hold wait", { diffFiles: FILES, monitorAt: new Date(T0 - 60_000), monitorNote: "Check review progress" });
@@ -224,7 +226,8 @@ describe("wake paths that previously bypassed holds (BOS-4177)", () => {
     });
 
     await ctx.scheduler.onTicketReview(b.id, null);
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
     await ctx.db.delete(wakes).where(eq(wakes.ticketId, b.id));
 
     // Slow pass runs eventWaitsPass and monitorDue: neither fires while held.
