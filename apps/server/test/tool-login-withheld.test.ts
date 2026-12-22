@@ -88,6 +88,14 @@ describe("the server's answer to a run's secrets fetch leaves tool logins out (B
       const env = await c.secrets.resolveCompanyEnv(c.company.id, "run", start.runId);
       expect(names(env), label).toEqual(given ? [OTHER, TOOL].sort() : [OTHER]);
     }
+
+    // Every harness gets the same answer: the server decides before the runner starts any program.
+    for (const agentKind of ["claude", "codex", "opencode", "antigravity"]) {
+      await c.db.update(agents).set({ agentKind, duty: "assistant" }).where(eq(agents.id, c.worker.id));
+      const start = await c.chat(c.worker.id);
+      expect(start?.agentKind, agentKind).toBe(agentKind);
+      expect(names(await c.secrets.resolveCompanyEnv(c.company.id, "run", start.runId)), agentKind).toEqual([OTHER]);
+    }
   });
 
   it("answers from the record, not from the agent as it is now: a role or duty edited after the run started changes nothing", async () => {
