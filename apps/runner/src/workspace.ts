@@ -484,10 +484,11 @@ export class Workspaces {
 
   /**
    * Fetches origin's branches from the recorded address into refs/remotes/origin, as `git fetch origin` did.
+   * Prunes branches deleted upstream (BOS-4458) so the origin view never keeps stale remote branches.
    * Always time-limited (BOS-893), so a stalled network can't hang the step: every caller says how long it may take.
    */
   private async fetchOrigin(repo: string, auth: Record<string, string>, timeoutMs: number, tags = false) {
-    await this.git(["fetch", "--quiet", await this.remoteUrl(repo), "+refs/heads/*:refs/remotes/origin/*", ...(tags ? ["+refs/tags/*:refs/tags/*"] : [])], { cwd: repo, env: auth, timeoutMs });
+    await this.git(["fetch", "--quiet", "--prune", await this.remoteUrl(repo), "+refs/heads/*:refs/remotes/origin/*", ...(tags ? ["+refs/tags/*:refs/tags/*"] : [])], { cwd: repo, env: auth, timeoutMs });
     // Every fetch keeps the agents' view current; a failure there never fails the caller (a merge, a check).
     await this.writeOriginView(repo).catch((err: unknown) => console.warn(`[runner] couldn't update ${repo}'s origin view (BOS-853): ${firstLine(err)}`));
   }
@@ -574,7 +575,7 @@ export class Workspaces {
       // The view may not exist yet (a copy made before BOS-853): it's made from what the shared repo has.
       await this.writeOriginView(repo).catch(() => undefined);
     }
-    const r = await this.git(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", repo, "+refs/remotes/origin/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"], { cwd: dir, repo }).then(
+    const r = await this.git(["fetch", "--quiet", "--prune", "--no-tags", "--no-write-fetch-head", repo, "+refs/remotes/origin/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"], { cwd: dir, repo }).then(
       () => null,
       (err: unknown) => err,
     );
