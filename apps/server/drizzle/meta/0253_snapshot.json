@@ -1,5 +1,5 @@
 {
-  "id": "b3a1c9d2-5e47-4f08-9a61-2c7d8e4f0a15",
+  "id": "db351d94-fb36-4dad-8980-138e6feaa205",
   "prevId": "f79d19e3-2952-4d4e-8f1b-ef424ce3baa3",
   "version": "7",
   "dialect": "postgresql",
@@ -13273,12 +13273,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "monitor_outside": {
-          "name": "monitor_outside",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "custom_fields": {
           "name": "custom_fields",
           "type": "jsonb",
@@ -13435,6 +13429,12 @@
         },
         "check_hold_at": {
           "name": "check_hold_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "review_held_at": {
+          "name": "review_held_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -14017,18 +14017,6 @@
         "batch_items": {
           "name": "batch_items",
           "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "wait_kind": {
-          "name": "wait_kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "wait_outside": {
-          "name": "wait_outside",
-          "type": "text",
           "primaryKey": false,
           "notNull": false
         }
