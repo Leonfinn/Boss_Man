@@ -620,6 +620,12 @@ export const tickets = pgTable(
      * Cleared on any move out of review.
      */
     checkHoldAt: timestamp("check_hold_at", { withTimezone: true }),
+    /**
+     * "Held before review" (BOS-3884): set while finished work waits in review behind a same-files hold (overlap-hold.ts):
+     * approved work in the merge line changes the same files, so no review round opens until that merges. The ticket stays
+     * in Review (it is finished, so never in Blocked) with its waits-on link; cleared when its reviews open or it leaves review.
+     */
+    reviewHeldAt: timestamp("review_held_at", { withTimezone: true }),
     /** What the owner did that made it so (BOS-1192), e.g. `the owner answered "Approve BOS-1095?"`. */
     stateNoteStaleReason: text("state_note_stale_reason"),
     /** Its number in the company's sequence (shown as PREFIX-number); set by a database trigger on insert unless given. */
@@ -740,7 +746,12 @@ export const decisions = pgTable("decisions", {
 },
   // The open queue is read on the dashboard, brief and ladder, and the notifications sweep scans status (BOS-407).
   // Every hot read also names the company, so the two go together (BOS-546); status alone still serves the sweeps that cross companies.
-  (t) => [index("decisions_status").on(t.status), index("decisions_company_status").on(t.companyId, t.status)],
+  // BOS-4264: a finished ticket's report reads the owner's newest answer on it, scoped to the company and ordered by time.
+  (t) => [
+    index("decisions_status").on(t.status),
+    index("decisions_company_status").on(t.companyId, t.status),
+    index("decisions_company_answered_at").on(t.companyId, t.answeredAt).where(sql`${t.status} = 'answered'`),
+  ],
 );
 
 export const engagementStatus = pgEnum("engagement_status", [

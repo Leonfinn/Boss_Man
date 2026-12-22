@@ -322,8 +322,9 @@ describe("BOS-2934: a check ticket always has an assignee", () => {
     const c = await setup();
     const at = new Date();
     const watch = { text: "Over 3 days live, no new stuck alerts appear", after: "merge" as const };
-    // Named nobody: the build's own assignee.
+    // Named nobody: the build's own assignee (BOS-4460: check opens once the build merges).
     const built = await c.work.createTicket(c.project.id, { title: "Build with a watch", state: "backlog", createdByAgentId: null, acceptanceCriteria: [BEFORE, watch], assigneeAgentId: c.dev.id });
+    await c.db.update(tickets).set({ mergeCommit: "a".repeat(40), mergedAt: at }).where(eq(tickets.id, built.id));
     const [made] = await openLongWatchChecks(c.db, c.work, built.id, { byAgentId: null, assigneeAgentId: null });
     expect((await c.row(made!.id)).assigneeAgentId).toBe(c.dev.id);
     // Built unassigned, assigned later: the sweep gives the check the build's assignee; a live build wakes them.
