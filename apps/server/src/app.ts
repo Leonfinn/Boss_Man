@@ -1864,7 +1864,7 @@ export async function buildApp(opts: AppOptions) {
   app.addHook("onClose", async () => stopReleaseWatch());
   // BOS-4235: about 15 minutes after the owner presses "Done" on a go-live setup card whose step names a fact Boss Man can read
   // (the launcher's envMemoryCap is the first), the fact is read; if it still shows the old state the card comes back with the reading.
-  const setupReadback = setupReadbackService(db, { sources: { launcherChecks: () => launch.checks() }, now: opts.now, isLeader: () => leader.isLeader(), log: (m) => app.log.warn(m) });
+  const setupReadback = setupReadbackService(db, { sources: { launcherChecks: () => launch.checks() }, now: opts.now, isLeader: () => leader.isLeader(), log: (m) => app.log.warn(m), wake: (w) => scheduler.notify(w.agentId, w) });
   const stopSetupReadback = setupReadback.start();
   app.addHook("onClose", async () => stopSetupReadback());
   // BOS-1749: bossman-ci/* branches the gate's own cleanup missed (a restart mid-check, a refused delete) are deleted from GitHub.

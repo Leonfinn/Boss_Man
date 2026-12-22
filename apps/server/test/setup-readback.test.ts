@@ -6,10 +6,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, decisions, tickets } from "../src/db/schema.js";
-import { TODO_DONE, TODO_PARTLY, raiseOwnerSetup } from "../src/services/decisions.js";
+import { activity, agents, decisions, settings, tickets } from "../src/db/schema.js";
+import { OWNER_HAND_BACK, TODO_DONE, TODO_PARTLY, raiseOwnerSetup } from "../src/services/decisions.js";
 import type { LauncherChecks } from "../src/services/launcher.js";
 import { checkOwnerSetup } from "../src/services/owner-setup-check.js";
+import { isRunnerOnlyStep } from "../src/services/runner-image.js";
 import { READBACK_AFTER_MS, READBACK_GIVE_UP_MS, READBACK_MAX_REOPENS, setupReadbackService } from "../src/services/setup-readback.js";
 import { READBACK_FACT_KEYS, takeReadbacks } from "../src/services/setup-readback-facts.js";
 
@@ -40,10 +41,16 @@ async function setup() {
     return card!.id;
   };
   const answered = async (id: string) => (await built.decisions.answer(id, TODO_DONE, { by: "owner" }), (await db.select().from(decisions).where(eq(decisions.id, id)))[0]!);
+  const wakes: { agentId: string; reason: string; note: string }[] = [];
   /** The read-back service on a clock `afterMs` after the card was answered, reading `lc` from the launcher. */
-  const readback = (card: { answeredAt: Date | null }, afterMs: number, lc: () => LauncherChecks | null) => setupReadbackService(db, { sources: { launcherChecks: async () => lc() }, now: () => new Date(card.answeredAt!.getTime() + afterMs) });
-  const open = () => db.select().from(decisions).where(and(eq(decisions.companyId, co.company.id), eq(decisions.status, "open")));
-  return { ...built, db, close, companyId: co.company.id, ticket, raise, answered, readback, open };
+  const readback = (card: { answeredAt: Date | null }, afterMs: number, lc: () => LauncherChecks | null) => setupReadbackService(db, { sources: { launcherChecks: async () => lc() }, now: () => new Date(card.answeredAt!.getTime() + afterMs), wake: async (w) => wakes.push(w) });
+  const openAll = () => db.select().from(decisions).where(and(eq(decisions.companyId, co.company.id), eq(decisions.status, "open")));
+  /** Open go-live setup cards only: the CEO's cards and any other question are not counted. */
+  const open = async () => (await openAll()).filter((d) => (d.context as { type?: string } | null)?.type === "owner_setup");
+  const ceoCards = async () => (await openAll()).filter((d) => d.dedupeKey?.startsWith("owner-setup-reread-ceo:"));
+  const said = async () => (await db.select().from(activity).where(eq(activity.ticketId, ticket.id))).map((a) => a.summary).join("\n");
+  const ceo = (await db.select().from(agents).where(and(eq(agents.companyId, co.company.id), eq(agents.role, "ceo"))))[0]!;
+  return { ...built, db, close, companyId: co.company.id, projectId: project.id, ticket, raise, answered, readback, open, ceoCards, said, wakes, ceoId: ceo.id };
 }
 
 describe("the [reread <fact>] marker", () => {
@@ -65,6 +72,19 @@ describe("the [reread <fact>] marker", () => {
   it("is case and spacing tolerant, and takes the step number after a [when] step is dropped", () => {
     expect(takeReadbacks(["[Reread  Runner_Memory-Cap REMOVED] Do it."])).toEqual({ steps: ["Do it."], readbacks: [{ step: 1, fact: FACT }], findings: [] });
   });
+
+  it("may stand before a [when] marker: both come off and the fact is still read back", () => {
+    const c = checkOwnerSetup([`[reread ${FACT}] [when network guard allow line can go] Open Settings → Server and runner → Updates and press Build and update runners.`], {}, "write");
+    expect(c.steps).toEqual(["Open Settings → Server and runner → Updates and press Build and update runners."]);
+    expect(c.readbacks).toEqual([{ step: 1, fact: FACT }]);
+  });
+
+  it("is refused on a step that only asks for the runner update, which gets no setup card to read back from", () => {
+    const step = `[reread ${FACT}] Rebuild the runners: Settings → Server and runner → Updates → Build and update runners`;
+    expect(isRunnerOnlyStep(step)).toBe(true);
+    const c = checkOwnerSetup([step], {}, "write");
+    expect([...c.hard, ...c.soft]).toContainEqual(expect.objectContaining({ step: 1, rule: "R20", problem: expect.stringContaining("only asks for the runner update") }));
+  });
 });
 
 describe("the read-back about 15 minutes after Done (criteria 1 and 2)", () => {
@@ -79,8 +99,11 @@ describe("the read-back about 15 minutes after Done (criteria 1 and 2)", () => {
     // 15 minutes after Done: the launcher still reports the 9 GB cap from the old .env line.
     expect(await ctx.readback(card, READBACK_AFTER_MS, () => reading(9 * GIB)).pass()).toEqual({ read: 1, reopened: 1, unreadable: 0 });
     const [again] = await ctx.open();
-    expect(again!.question).toContain("you pressed \"Done\" about 15 minutes ago");
-    expect(again!.question).toContain("Step 2: the runner launcher still reports BOSSMAN_RUNNER_MEMORY as set, to 9 GB");
+    // The Decisions page draws only the first paragraph of a setup card, so the reading has to be in it.
+    const drawn = again!.question.split("\n\n")[0]!;
+    expect(drawn).toContain("you pressed \"Done\", but the change has not taken effect");
+    expect(drawn).toContain("Boss Man read: the runner launcher still reports BOSSMAN_RUNNER_MEMORY as set, to 9 GB");
+    expect(drawn).toContain("(step 2)");
     expect(again!.question).toContain("1. Open Settings → Server and runner → Limits and checks and note the memory line.");
     expect(again!.options).toEqual([TODO_DONE, TODO_PARTLY]);
     expect(again!.tier).toBe("owner");
@@ -124,15 +147,22 @@ describe("the read-back about 15 minutes after Done (criteria 1 and 2)", () => {
   it.each([
     ["the launcher does not answer", () => null],
     ["an older launcher has no budget.envMemoryCap field", () => reading(undefined)],
-  ])("%s: nothing is assumed, it is tried again, and after the give-up time the ticket says it could not be read", async (_name, lc) => {
+  ])("%s: nothing is assumed, it is tried again, and after the give-up time the CEO gets a card", async (_name, lc) => {
     ctx = await setup();
     const card = await ctx.answered(await ctx.raise());
     expect(await ctx.readback(card, READBACK_AFTER_MS, lc).pass()).toEqual({ read: 0, reopened: 0, unreadable: 1 });
     expect(await ctx.open()).toEqual([]);
+    expect(await ctx.ceoCards()).toEqual([]);
     expect(await ctx.readback(card, READBACK_GIVE_UP_MS, lc).pass()).toEqual({ read: 0, reopened: 0, unreadable: 1 });
     expect(await ctx.open()).toEqual([]);
-    expect((await ctx.db.select().from(activity).where(eq(activity.ticketId, ctx.ticket.id))).map((a) => a.summary).join("\n")).toContain("could not read back the setup");
+    const [ask, ...more] = await ctx.ceoCards();
+    expect(more).toEqual([]);
+    expect(ask!.tier).toBe("ceo");
+    expect(ask!.question).toContain("Boss Man could not read back the setup");
+    expect(ctx.wakes).toEqual([expect.objectContaining({ agentId: ctx.ceoId, reason: OWNER_HAND_BACK, note: expect.stringContaining(ask!.id) })]);
+    expect(await ctx.said()).toContain("The CEO was asked to follow it up");
     expect(await ctx.readback(card, READBACK_GIVE_UP_MS + 60_000, lc).pass()).toEqual({ read: 0, reopened: 0, unreadable: 0 });
+    expect(await ctx.ceoCards()).toHaveLength(1);
   });
 
   it("a card that came back and was answered Done again is read again, and stops coming back after the limit", async () => {
@@ -146,6 +176,22 @@ describe("the read-back about 15 minutes after Done (criteria 1 and 2)", () => {
     }
     expect(await ctx.readback(card, READBACK_AFTER_MS, () => reading(9 * GIB)).pass()).toEqual({ read: 1, reopened: 0, unreadable: 0 });
     expect(await ctx.open()).toEqual([]);
-    expect((await ctx.db.select().from(activity).where(eq(activity.ticketId, ctx.ticket.id))).map((a) => a.summary).join("\n")).toContain(`came back ${READBACK_MAX_REOPENS} times`);
+    const [ask] = await ctx.ceoCards();
+    expect(ask!.question).toContain(`came back ${READBACK_MAX_REOPENS} times`);
+    expect(ask!.question).toContain("BOSSMAN_RUNNER_MEMORY as set, to 9 GB");
+    expect(ctx.wakes).toEqual([expect.objectContaining({ agentId: ctx.ceoId, reason: OWNER_HAND_BACK })]);
+  });
+
+  it("reads nothing once the merge the card is about has been rolled back", async () => {
+    ctx = await setup();
+    const card = await ctx.answered(await ctx.raise());
+    const before = "b".repeat(40);
+    await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.projectId, title: "Earlier work", systemState: "done", mergeCommit: before, mergedAt: new Date(Date.now() - 2 * 3_600_000) });
+    await ctx.db.update(tickets).set({ mergeCommit: "a".repeat(40), mergedAt: new Date(Date.now() - 3_600_000) }).where(eq(tickets.id, ctx.ticket.id));
+    await ctx.db.insert(settings).values({ key: `live_release:${ctx.companyId}`, value: { new: before } });
+    expect(await ctx.readback(card, READBACK_AFTER_MS, () => reading(9 * GIB)).pass()).toEqual({ read: 0, reopened: 0, unreadable: 0 });
+    expect(await ctx.open()).toEqual([]);
+    const [old] = await ctx.db.select().from(decisions).where(eq(decisions.id, card.id));
+    expect((old!.context as { readback: unknown }).readback).toMatchObject({ result: "rolled back" });
   });
 });

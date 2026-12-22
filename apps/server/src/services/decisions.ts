@@ -89,7 +89,7 @@ import { signoffFacts, type SignoffFacts } from "./signoff-facts.js";
 import { planOverlapNote as overlapNoteOf, planOverlaps } from "./merge-line-conflicts.js";
 import { overrideLines, parseStoredOverride, resolveOverride } from "./lint-override.js";
 import { type CardLint, type LintFinding, SCREEN_DIFFERENT_OPTION, THIS_HOST_POINTER, fillHostTokensIn, lintLines, outsideSiteKeys, unfilledTokens } from "./steps.js";
-import { HOST_TOKEN_HELP, NOT_GIVEN, type OwnerSetupFacts, checkOwnerSetup } from "./owner-setup-check.js";
+import { HOST_TOKEN_HELP, type OwnerSetupFacts, checkOwnerSetup, setupWhyLines } from "./owner-setup-check.js";
 import { otherProducts } from "./go-live-wait.js";
 import { loadCompanyFacts } from "./company-facts.js";
 import type { Addon } from "./addons.js";
@@ -940,10 +940,7 @@ export async function raiseOwnerSetup(db: Db, t: { companyId: string; tickets: {
         : `${t.tickets.length} tickets are live: ${t.tickets.map((x) => `"${x.title}"`).join(", ")}.`;
   // BOS-1650: the card opens with why it matters and what skipping costs. A ticket written before these existed is
   // still raised, saying "not given", so nothing is dropped.
-  const given = (v: string | null | undefined) => v?.trim() || NOT_GIVEN;
-  const whyLines = t.tickets.length === 1
-    ? `Why: ${given(filledTickets[0]!.why)}\nIf you skip it: ${given(filledTickets[0]!.ifSkipped)}`
-    : filledTickets.map((x) => `"${x.title}"\nWhy: ${given(x.why)}\nIf you skip it: ${given(x.ifSkipped)}`).join("\n\n");
+  const whyLines = setupWhyLines(filledTickets);
   const [row] = await db
     .insert(decisions)
     .values({

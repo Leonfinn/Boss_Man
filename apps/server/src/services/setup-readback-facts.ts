@@ -1,9 +1,10 @@
 // BOS-4235 (cock-ups review R3, 10 Dec 11:36): the facts a go-live setup step can name so Boss Man reads them back after the
 // owner presses "Done". A step starts `[reread runner memory cap removed] Delete the line ...`; the marker comes off before the
 // owner reads it (takeReadbacks), and setup-readback.ts reads the fact about 15 minutes after "Done". Only types are imported
-// here, so owner-setup-check.ts (which decisions.ts imports) can use it without a cycle.
+// from the server here, so owner-setup-check.ts (which decisions.ts imports) can use it without a cycle.
 //
 // A small table in the shape of owner-setup-when.ts: a fact is a key, a reader and the words for what was read.
+import { READBACK_MARKER } from "@boss-man/shared";
 import type { LauncherChecks } from "./launcher.js";
 import type { LintFinding } from "./steps.js";
 
@@ -35,8 +36,6 @@ export const READBACK_FACTS: Record<string, { means: string; read: (src: Readbac
 };
 export const READBACK_FACT_KEYS: readonly string[] = Object.keys(READBACK_FACTS);
 
-/** The start of a step Boss Man reads back after "Done": `[reread runner memory cap removed]`. */
-export const READBACK_MARKER = /^\s*\[reread\s+([A-Za-z][A-Za-z0-9 _-]{2,80}?)\s*\]\s*/i;
 /** A fact key as compared: lower case, single spaces. */
 export const readbackKey = (raw: string) => raw.toLowerCase().replace(/[\s_-]+/g, " ").trim();
 

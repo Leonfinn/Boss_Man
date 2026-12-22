@@ -152,7 +152,7 @@ const WRITERS: Record<string, { counts: Record<string, number>; why: string }> =
   "src/services/review-rounds.ts": { counts: { insert: 1, question: 1 }, why: "lesson (tier ceo; submit, moved from review.ts, BOS-1904)" },
   "src/services/review-common.ts": { counts: { insert: 1, question: 1 }, why: "check_stuck (no agent; raiseCheckStuck, moved from review.ts, BOS-1901)" },
   "src/services/review-ctx.ts": { counts: { insert: 1, question: 1 }, why: "carried (type carried, ticketId, blocker, one option; refuseCarried, moved from review.ts, BOS-1901)" },
-  "src/services/setup-readback.ts": { counts: { insert: 1, question: 1 }, why: "BOS-4235: the setup card raised again when a read-back still shows the old state (type owner_setup, kind question, no raising agent, no approveSummary, owner-only answer)" },
+  "src/services/setup-readback.ts": { counts: { insert: 2, question: 2 }, why: "BOS-4235: the setup card raised again when a read-back still shows the old state (type owner_setup, kind question, no raising agent, no approveSummary, owner-only answer); the CEO's card when the read-back gives up (tier ceo, kind question, no raising agent, no approveSummary)" },
   "src/services/signoff.ts": { counts: { insert: 1 }, why: "kind approval: risk_review (moved here from review.ts)" },
   "src/services/runners.ts": { counts: { insert: 1 }, why: "kind budget" },
   "src/services/scheduler.ts": { counts: { insert: 4, question: 1 }, why: "kind budget: budget_limit, project_cap, ticket_cap; unblocked-but-unassigned notice (no raising agent, one option)" },
