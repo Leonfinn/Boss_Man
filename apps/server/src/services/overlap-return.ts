@@ -7,11 +7,14 @@ import { and, desc, eq, isNotNull } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { openChangeRequestsNote, openChangeRequestsOnHead } from "./review-change-requests.js";
 import { heldBeforeReviewBy, overlapHoldBlockers } from "./overlap-hold.js";
 import { openBlockers } from "./ticket-links.js";
 import { moveTicket } from "./ticket-moves.js";
 
 export const OVERLAP_RETURN_KIND = "overlap_hold_returned";
+/** BOS-4580: why a hold release left the ticket where it was instead of reopening its reviews by itself. */
+export const OVERLAP_RETURN_DECLINED_KIND = "overlap_hold_return_declined";
 /** BOS-3327: a marker carried from the release pass to the wake that follows it, so a slow wake still names the renumber. */
 export const MIGRATION_RENAMED_MARKER_KIND = "migration_renamed_for_wake";
 
@@ -80,6 +83,21 @@ export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapRet
     }
     const head = await d.head(ticketId);
     if (!head) return false;
+    // BOS-4580: a reviewer's request for changes on this same head is still unanswered, so do not reopen the reviews
+    // over it: the author has to answer the request (with a new head or in words) first.
+    const openChanges = await openChangeRequestsOnHead(db, ticketId, head);
+    if (openChanges.length) {
+      const at = d.now?.() ?? new Date();
+      await record(db, {
+        companyId: t.companyId,
+        ticketId,
+        kind: OVERLAP_RETURN_DECLINED_KIND,
+        summary: `Not returned to review by itself: a reviewer asked for changes on head ${head.slice(0, 8)} and the request is unanswered. ${openChangeRequestsNote(openChanges)}`,
+        detail: { reason: "changes_requested", head, requestIds: openChanges.map((r) => r.id) },
+        at,
+      });
+      return false;
+    }
     const [last] = await db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "pre_review"))).orderBy(desc(checkJobs.queuedAt)).limit(1);
     if (!last || last.state !== "passed" || last.commit !== head) return false;
     if (!(await d.cleanWithMain(ticketId))) return false;

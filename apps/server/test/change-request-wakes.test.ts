@@ -1,0 +1,165 @@
+// BOS-4580: an older queued "unblocked" wake must not overtake a reviewer's request for changes, and a move to review
+// on the same head the changes were requested on is refused once unless the author says why no code change is needed.
+import { randomBytes, randomUUID } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { and, desc, eq } from "drizzle-orm";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { RunnerCommand } from "@boss-man/shared";
+import { buildApp } from "../src/app.js";
+import { openPglite } from "../src/db/client.js";
+import { activity, agents, reviewRequests, runs, runners, tickets, wakes } from "../src/db/schema.js";
+import { issueRunToken } from "../src/mcp.js";
+import { CHANGES_ANSWERED_IN_WORDS_KIND } from "../src/services/review-change-requests.js";
+
+const HEAD = "a".repeat(40);
+const NEW_HEAD = "b".repeat(40);
+const DIFF = { baseCommit: "a".repeat(40), head: HEAD, commits: [{ sha: HEAD, subject: "Work" }], files: [{ path: "x", added: 1, removed: 0 }], diff: "diff --git a/x b/x", truncated: false };
+const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).content[0]?.text ?? "");
+
+let ctx: Awaited<ReturnType<typeof setup>> | undefined;
+let branchHead = HEAD;
+let now = new Date("2026-12-22T14:00:00Z");
+
+afterEach(async () => {
+  branchHead = HEAD;
+  now = new Date("2026-12-22T14:00:00Z");
+  await Promise.all((ctx?.clients ?? []).map((c) => c.close().catch(() => undefined)));
+  await ctx?.app.close();
+  await ctx?.close();
+  ctx = undefined;
+});
+
+async function setup() {
+  const { db, close } = await openPglite();
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: () => now });
+  await built.app.listen({ host: "127.0.0.1", port: 0 });
+  const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
+  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
+  const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+  const req = (method: "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
+  const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json() as { id: string };
+  const [senior] = await db.insert(agents).values({ companyId: company.id, name: "Sam", role: "worker", agentKind: "claude", title: "Senior Developer", template: "senior-dev" }).returning();
+  const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Customer app" })).json() as { id: string };
+  await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git" });
+  const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+  const [runnerRow] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
+  const sent: RunnerCommand[] = [];
+  built.runners.connect(
+    reg.runnerId,
+    (c) => {
+      sent.push(c);
+      const ok = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: true, data }));
+      if (c.type === "workspace.diff") ok({ ...DIFF, head: branchHead, commits: [{ sha: branchHead, subject: "Work" }] });
+      if (c.type === "workspace.head") ok({ head: branchHead });
+      if (c.type === "workspace.file") ok({ path: c.path, content: "#!/bin/sh\n", truncated: false });
+      if (c.type === "workspace.covers") ok({ covers: false, reason: "", newCommits: 0, handMerges: 0 });
+      if (c.type === "workspace.verify") ok({ ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 1 });
+      if (c.type === "workspace.merge") ok({ status: "merged", commit: "c".repeat(40) });
+      if (c.type === "workspace.migrations") ok({ needed: false, reason: "No other branch uses this ticket's migration numbers." });
+      return true;
+    },
+    ["signoff-covers", "branch-head"],
+  );
+  const clients: Client[] = [];
+  const mcp = async (agentId: string) => {
+    const token = await issueRunToken(db, { companyId: company.id, agentId, runId: randomUUID() });
+    const c = new Client({ name: "test", version: "0" });
+    await c.connect(new StreamableHTTPClientTransport(new URL(`http://${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+    clients.push(c);
+    return c;
+  };
+  const row = async (id: string) => (await db.select().from(tickets).where(eq(tickets.id, id)))[0]!;
+  const mkTicket = async () => {
+    const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Add rate limiting", assigneeAgentId: worker.id })).json() as { id: string };
+    await db.update(tickets).set({ branch: `bossman/${t.id}` }).where(eq(tickets.id, t.id));
+    return t;
+  };
+  /** A ticket with one open code review, then the reviewer asks for changes (which sends it back to in progress). */
+  const changesRequested = async (summary = "Escape the filter.") => {
+    const t = await mkTicket();
+    await db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, t.id));
+    await built.scheduler.onTicketReview(t.id, worker.id);
+    const open = (await db.select().from(reviewRequests).where(and(eq(reviewRequests.ticketId, t.id), eq(reviewRequests.status, "pending"))))[0]!;
+    expect(open.reviewerAgentId).toBe(senior!.id);
+    await db.delete(wakes);
+    const res = await built.review.submit(t.id, { verdict: "changes_requested", summary, reviewer: "Sam", reviewerAgentId: senior!.id });
+    expect(res.outcome).toBe("sent_back");
+    expect((await row(t.id)).systemState).toBe("in_progress");
+    return t;
+  };
+  return { ...built, db, close, mcp, worker, senior: senior!, runnerRow, sent, row, mkTicket, changesRequested, clients };
+}
+beforeEach(async () => {
+  ctx = await setup();
+});
+
+describe("BOS-4580: an older unblocked wake does not overtake a request for changes", () => {
+  it("drops the queued unblocked wake when a reviewer asks for changes, so one run opens with the requested changes", async () => {
+    const c = ctx!;
+    const t = await c.mkTicket();
+    await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, t.id));
+    await c.scheduler.onTicketReview(t.id, c.worker.id);
+    const open = (await c.db.select().from(reviewRequests).where(and(eq(reviewRequests.ticketId, t.id), eq(reviewRequests.status, "pending"))))[0]!;
+    await c.db.delete(wakes);
+    now = new Date("2026-12-22T14:44:13Z");
+    await c.scheduler.notify(c.worker.id, { ticketId: t.id, reason: "unblocked", note: "Boss Man put it back in review itself. You need to do nothing." });
+    now = new Date("2026-12-22T14:56:17Z");
+    await c.review.submit(t.id, { verdict: "changes_requested", summary: "Escape the filter.", reviewer: "Sam", reviewerAgentId: open.reviewerAgentId! });
+    // A later concurrency pause would age both wakes to equal rank: on main the older unblocked wake would start first.
+    now = new Date("2026-12-22T17:28:31Z");
+    await c.scheduler.tick();
+    const starts = c.sent.filter((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start");
+    expect(starts).toHaveLength(1);
+    const [run] = await c.db.select().from(runs).where(eq(runs.id, starts[0]!.runId));
+    expect(run).toMatchObject({ agentId: c.worker.id, ticketId: t.id, origin: "review" });
+    const [wake] = await c.db.select().from(wakes).where(eq(wakes.runId, starts[0]!.runId));
+    expect(wake!.reason).toBe("review");
+    expect(wake!.note).toContain("Escape the filter.");
+    const old = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.reason, "unblocked")));
+    expect(old.map((w) => w.status)).toEqual(["dropped"]);
+  });
+});
+
+describe("BOS-4580: moving to review on the same head the changes were requested on", () => {
+  it("is refused once naming the open request, then goes through with a noCodeChangeReason that the reviewers see", async () => {
+    const c = ctx!;
+    const t = await c.changesRequested();
+    const mcp = await c.mcp(c.worker.id);
+    const refused = textOf(await mcp.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "review", summary: "Fixed the filter." } }));
+    expect(refused).toContain("Not moved to review");
+    expect(refused).toContain(`the branch head (${HEAD.slice(0, 8)})`);
+    expect(refused).toContain("Escape the filter.");
+    expect(refused).toContain("Sam");
+    expect(refused).toContain("noCodeChangeReason");
+    expect((await c.row(t.id)).systemState).toBe("in_progress");
+    expect(new Set((await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id))).map((r) => r.round))).toEqual(new Set([1]));
+
+    const reason = "The missing write-up is in the state note; no code change was needed.";
+    const allowed = textOf(await mcp.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "review", summary: "Fixed the filter.", noCodeChangeReason: reason } }));
+    expect(allowed).toContain("is now review");
+    const after = await c.row(t.id);
+    expect(after.systemState).toBe("review");
+    expect(after.stateNote).toContain(reason);
+    expect(new Set((await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id))).map((r) => r.round))).toEqual(new Set([1, 2]));
+    const answered = await c.db.select().from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, CHANGES_ANSWERED_IN_WORDS_KIND)));
+    expect(answered).toHaveLength(1);
+    expect(answered[0]!.detail).toMatchObject({ head: HEAD, reason });
+    const [reviewerWake] = await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.senior.id), eq(wakes.reason, "review requested"))).orderBy(desc(wakes.createdAt)).limit(1);
+    expect(reviewerWake!.note).toContain(t.id);
+    expect(reviewerWake!.note).toContain(reason);
+  });
+
+  it("goes through on a new head with no extra step", async () => {
+    const c = ctx!;
+    const t = await c.changesRequested();
+    branchHead = NEW_HEAD;
+    const mcp = await c.mcp(c.worker.id);
+    const moved = textOf(await mcp.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "review", summary: "Fixed the filter." } }));
+    expect(moved).toContain("is now review");
+    expect((await c.row(t.id)).systemState).toBe("review");
+    expect(new Set((await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id))).map((r) => r.round))).toEqual(new Set([1, 2]));
+    expect(await c.db.select().from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, CHANGES_ANSWERED_IN_WORDS_KIND)))).toEqual([]);
+  });
+});

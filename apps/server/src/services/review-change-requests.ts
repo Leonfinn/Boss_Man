@@ -1,0 +1,105 @@
+// BOS-4580: a reviewer's request for changes stays open until the code changes or the author answers it in words.
+// The move to review and overlap-return.ts both read this, so a released hold does not reopen reviews on the same head.
+import { and, eq, inArray, isNull } from "drizzle-orm";
+import type { Db } from "../db/client.js";
+import { activity, agents, wakes } from "../db/schema.js";
+import { record } from "./activity.js";
+import { latestRows } from "./review-kinds.js";
+
+export const CHANGES_ANSWERED_IN_WORDS_KIND = "changes_requested_answered_in_words";
+export const NO_CODE_CHANGE_REASON_MIN = 10;
+export const NO_CODE_CHANGE_REASON_MAX = 240;
+
+export type OpenChangeRequest = {
+  id: string;
+  kind: string;
+  reviewer: string | null;
+  reviewerAgentId: string | null;
+  head: string | null;
+  notes: string | null;
+};
+
+/** Why a `noCodeChangeReason` is not acceptable, or null when it is. */
+export function noCodeChangeReasonProblem(why: string): string | null {
+  const t = why.trim();
+  if (t.length < NO_CODE_CHANGE_REASON_MIN) return `noCodeChangeReason needs a reason of at least ${NO_CODE_CHANGE_REASON_MIN} characters: say why no code change is needed (e.g. "the missing write-up is added in the state note").`;
+  if (/[\r\n]/.test(t)) return "noCodeChangeReason must be one line.";
+  return null;
+}
+
+/** True when the newest round still has any request for changes not settled in words. */
+export async function hasUnansweredChangeRequests(db: Db, ticketId: string): Promise<boolean> {
+  const rows = (await latestRows(db, ticketId)).filter((r) => r.status === "changes_requested");
+  if (!rows.length) return false;
+  const answered = await answeredRequestIds(db, ticketId, rows.map((r) => r.id));
+  return rows.some((r) => !answered.has(r.id));
+}
+
+/** Requests for changes in the ticket's newest round on this head that no word answer has settled. */
+export async function openChangeRequestsOnHead(db: Db, ticketId: string, head: string | null): Promise<OpenChangeRequest[]> {
+  if (!head) return [];
+  const rows = (await latestRows(db, ticketId)).filter((r) => r.status === "changes_requested" && r.head === head);
+  if (!rows.length) return [];
+  const answered = await answeredRequestIds(db, ticketId, rows.map((r) => r.id));
+  const open = rows.filter((r) => !answered.has(r.id));
+  if (!open.length) return [];
+  const reviewerIds = [...new Set(open.flatMap((r) => (r.reviewerAgentId ? [r.reviewerAgentId] : [])))];
+  const names = reviewerIds.length ? await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, reviewerIds)) : [];
+  const byId = new Map(names.map((a) => [a.id, a.name]));
+  return open.map((r) => ({
+    id: r.id,
+    kind: r.kind,
+    reviewer: r.reviewerAgentId ? (byId.get(r.reviewerAgentId) ?? null) : null,
+    reviewerAgentId: r.reviewerAgentId,
+    head: r.head,
+    notes: r.notes,
+  }));
+}
+
+async function answeredRequestIds(db: Db, ticketId: string, requestIds: string[]): Promise<Set<string>> {
+  if (!requestIds.length) return new Set();
+  const wanted = new Set(requestIds);
+  const rows = await db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, ticketId), eq(activity.kind, CHANGES_ANSWERED_IN_WORDS_KIND)));
+  const out = new Set<string>();
+  for (const r of rows) {
+    const ids = (r.detail as { requestIds?: unknown } | null)?.requestIds;
+    if (!Array.isArray(ids)) continue;
+    for (const id of ids) if (typeof id === "string" && wanted.has(id)) out.add(id);
+  }
+  return out;
+}
+
+/** Records that the author answered these requests in words, so a later check does not hold the same head again. */
+export async function recordChangesAnsweredInWords(
+  db: Db,
+  input: { companyId: string; ticketId: string; agentId?: string | null; head: string; reason: string; requests: OpenChangeRequest[]; at?: Date },
+) {
+  const reason = input.reason.trim();
+  await record(db, {
+    companyId: input.companyId,
+    agentId: input.agentId ?? null,
+    ticketId: input.ticketId,
+    kind: CHANGES_ANSWERED_IN_WORDS_KIND,
+    summary: `Answered in words on the same head (${input.head.slice(0, 8)}): ${reason}`,
+    detail: { head: input.head, reason, requestIds: input.requests.map((r) => r.id) },
+    at: input.at,
+  });
+}
+
+/** Drops queued or deferred unblocked wakes for the author on this ticket, so an old release note cannot overtake a review request. */
+export async function dropQueuedUnblockedWakes(db: Db, agentId: string | null, ticketId: string): Promise<number> {
+  if (!agentId) return 0;
+  const rows = await db
+    .update(wakes)
+    .set({ status: "dropped", statusReason: "a reviewer asked for changes; the review wake says what to do" })
+    .where(and(eq(wakes.agentId, agentId), eq(wakes.ticketId, ticketId), eq(wakes.reason, "unblocked"), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId)))
+    .returning({ id: wakes.id });
+  return rows.length;
+}
+
+/** The open requests as lines for a refusal or note. */
+export function openChangeRequestsNote(requests: OpenChangeRequest[]): string {
+  return requests
+    .map((r) => `- the ${r.kind} review${r.reviewer ? ` by ${r.reviewer}` : ""}${r.notes?.trim() ? `: ${r.notes.trim().slice(0, 300)}` : ""}`)
+    .join("\n");
+}

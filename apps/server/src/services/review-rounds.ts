@@ -13,6 +13,7 @@ import { serverIsGoLive } from "./go-live-wait.js";
 import { RunnerGone } from "./runners.js";
 import { effectivePolicy, otherReviewers } from "./review-policy.js";
 import { activeRows, decide, dropAnsweredReviewWakes, evaluate, hasInconsistentApprovedHeads, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
+import { dropQueuedUnblockedWakes } from "./review-change-requests.js";
 import { REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, supersedeSignoffs, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
 import { derivedSignoff, openSignoffCard, priorSignoff, raiseSignoffCard, restoreNoReviewerCard, restoreSignoffCard, type SignoffCover } from "./signoff.js";
 import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, lessonsForCeo, normalizeLesson } from "./project-brief.js";
@@ -319,6 +320,9 @@ export async function submit(
     // BOS-1958: keep the head this verdict was given on, so a later move to review can tell whether the code changed since.
     const askedHead = (await readNowHead()) ?? row.readHead;
     await decide(db, row.id, { status: "changes_requested", notes: formatReviewComments(who, input.comments ?? [], diffText, input.summary), comments: input.comments ?? [], head: askedHead });
+    // BOS-4580: an older queued "unblocked" wake would start the author on the old "you need to do nothing" note; drop it
+    // now that a reviewer has asked for changes, so the review wake is what starts the next run.
+    await dropQueuedUnblockedWakes(db, t.assigneeAgentId, t.id).catch(() => 0);
   }
   // BOS-3943 (companion to reversing R85's mover-skip): if this reviewer already had a queued review wake for this ticket (e.g. they moved it to review and answered in the same run), drop or trim it now.
   await dropAnsweredReviewWakes(db, row.reviewerAgentId, t.id).catch(() => undefined);
@@ -553,9 +557,12 @@ export async function withdrawStaleSignoff(this: ReviewSelf, ctx: ReviewCtx, tic
 
 /** Moves the ticket back to in progress and gives the agent the review. */
 export async function sendBack(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, text: string, reviewer: string, causedByRunId?: string | null) {
-  const { deps, ticketWithRepo, tellAgent } = ctx;
+  const { db, deps, ticketWithRepo, tellAgent } = ctx;
   const { t } = await ticketWithRepo(ticketId);
   await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true });
+  // BOS-4580: an older queued "unblocked" wake would start the author on the old "you need to do nothing" note and
+  // could overtake this review wake. Drop it so the next run opens with the changes asked for.
+  await dropQueuedUnblockedWakes(db, t.assigneeAgentId, ticketId).catch(() => 0);
   return tellAgent({ ...t, systemState: "in_progress" }, text, "review", causedByRunId);
 }
 
