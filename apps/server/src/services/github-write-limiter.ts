@@ -258,7 +258,7 @@ export async function readRecentGithubWriteCounts(db: Db, atMs = Date.now(), win
  */
 export async function readGithubWriteHealth(
   db: Db,
-  opts: { limiter?: Pick<GithubWriteLimiter, "stats24h"> & Partial<Pick<GithubWriteLimiter, "refreshCaps">>; atMs?: number; defaultCap?: number } = {},
+  opts: { limiter?: Pick<GithubWriteLimiter, "stats24h"> & Partial<Pick<GithubWriteLimiter, "refreshCaps" | "capForCompany">>; atMs?: number; defaultCap?: number } = {},
 ): Promise<GithubWriteHealth> {
   const atMs = opts.atMs ?? Date.now();
   await opts.limiter?.refreshCaps?.().catch(() => undefined);
@@ -270,6 +270,7 @@ export async function readGithubWriteHealth(
       kind: githubCallCounts.kind,
       total: sql<number>`coalesce(sum(${githubCallCounts.count}), 0)::int`,
       currentHour: sql<number>`coalesce(sum(case when ${githubCallCounts.hour} = ${toHour} then ${githubCallCounts.count} else 0 end), 0)::int`,
+      companyId: githubCallCounts.companyId,
     })
     .from(githubCallCounts)
     .where(
@@ -280,17 +281,18 @@ export async function readGithubWriteHealth(
         inArray(githubCallCounts.kind, [...GITHUB_WRITE_KINDS]),
       ),
     )
-    .groupBy(githubCallCounts.tokenName, githubCallCounts.kind);
+    .groupBy(githubCallCounts.tokenName, githubCallCounts.kind, githubCallCounts.companyId);
 
   // not state: local per-call aggregation of `github_call_counts` rows.
-  const dbByToken = new Map<GithubTokenName, { counts: Record<GithubWriteKind, number>; currentHour: number }>();
+  const dbByToken = new Map<GithubTokenName, { counts: Record<GithubWriteKind, number>; currentHour: number; companies: string[] }>();
   for (const r of rows) {
     if (!isGithubTokenName(r.tokenName) || !isGithubWriteKind(r.kind)) continue;
     let entry = dbByToken.get(r.tokenName);
     if (!entry) {
-      entry = { counts: emptyCounts(), currentHour: 0 };
+      entry = { counts: emptyCounts(), currentHour: 0, companies: [] };
       dbByToken.set(r.tokenName, entry);
     }
+    if (!entry.companies.includes(r.companyId)) entry.companies.push(r.companyId);
     entry.counts[r.kind] += Math.max(0, Number(r.total) || 0);
     entry.currentHour += Math.max(0, Number(r.currentHour) || 0);
   }
@@ -312,11 +314,14 @@ export async function readGithubWriteHealth(
     const lastHour = live ? (liveEntry?.lastHour ?? 0) : (dbEntry?.currentHour ?? 0);
     const queued = liveEntry?.queued ?? 0;
     if (total === 0 && lastHour === 0 && queued === 0) continue;
+    // BOS-4424: after a restart the limiter holds only the last hour, so a company that wrote earlier is asked for its cap.
+    const caps = await Promise.all((dbEntry?.companies ?? []).map((c) => opts.limiter?.capForCompany?.(c)));
+    const known = [liveEntry?.cap, ...caps].filter((c): c is number => typeof c === "number");
     byToken.push({
       token,
       total,
       lastHour,
-      cap: liveEntry?.cap ?? defaultCap,
+      cap: known.length ? Math.min(...known) : defaultCap,
       queued,
       nextSlotAt: liveEntry?.nextSlotAt ?? null,
       counts,
@@ -758,9 +763,12 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
       });
     },
 
+    /** BOS-4424: the hourly cap a company's writes are held to (its strictest project's, else the default). */
+    capForCompany: (companyId: string): Promise<number> => resolveBucketCap(companyId),
+
     /**
      * BOS-4424: re-reads every bucket's cap from the projects' current settings (the strictest one for its company), so the
-     * Health card shows a cap changed in Settings at once instead of the one the last write was held to.
+     * Health card shows a cap changed in Settings at once, and writes waiting under a lower cap are let through.
      */
     async refreshCaps(): Promise<void> {
       if (!opts.capForCompany) return;
@@ -768,6 +776,7 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
         [...buckets.values()].map(async (b) => {
           if (!b.companyId) return;
           b.lastCap = await resolveBucketCap(b.companyId);
+          if (b.queue.length) await drain(b);
         }),
       );
     },

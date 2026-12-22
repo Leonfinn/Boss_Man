@@ -127,7 +127,7 @@ const WORKFLOW_MARK = "wf";
 
 export function ciPreflightService(db: Db, deps: PreflightDeps) {
   // ticket → head being run and its promise; lost on restart, so a "started" row is kept and recover() restarts the run.
-  const running = new Map<string, { head: string; done: Promise<void>; push: PushControl }>();
+  const running = new Map<string, { head: string; projectId: string; done: Promise<void>; push: PushControl }>();
   const timing = deps.timing ?? CI_TIMING;
   /** BOS-4423: cancels a run's push while it still waits (for the rate-limit gate or the hourly write budget); a push already sent is left alone. */
   const abortQueuedPush = (push: PushControl, why: string) => {
@@ -328,7 +328,7 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         // BOS-3118: with the result recorded, a merge held for this run may push its own copy (a newer one if the branch is gone).
         await Promise.resolve(deps.releaseHolds?.(t.id)).catch(() => undefined);
       });
-    running.set(t.id, { head, done, push });
+    running.set(t.id, { head, projectId: t.projectId, done, push });
     return true;
   }
 
@@ -437,6 +437,8 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         .where(and(eq(tickets.projectId, projectId), inArray(checkResults.kind, [PREFLIGHT_STARTED_KIND, PREFLIGHT_WAITING_KIND])))
         .orderBy(desc(checkResults.at))
         .limit(500);
+      // BOS-4423: cancel every queued push of the project, whatever its head: the rows below look at the newest one per ticket.
+      for (const live of running.values()) if (live.projectId === projectId) abortQueuedPush(live.push, "GitHub CI before review was released for this ticket");
       const released: string[] = [];
       const seen = new Set<string>();
       for (const r of rows) {
@@ -446,9 +448,6 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         const done = await latest(r.ticketId, PREFLIGHT_KIND, r.sha);
         const na = await latest(r.ticketId, PREFLIGHT_NA_KIND, r.sha);
         if ((done && done.at >= r.at) || (na && na.at >= r.at)) continue; // already has its answer
-        // BOS-4423: a push of this ticket still waiting for GitHub write budget is cancelled: no run is wanted any more.
-        const live = running.get(r.ticketId);
-        if (live && live.head === r.sha) abortQueuedPush(live.push, "GitHub CI before review was released for this ticket");
         await db.insert(checkResults).values({ companyId: r.companyId, ticketId: r.ticketId, sha: r.sha, kind: PREFLIGHT_NA_KIND, passed: true, detail: reason.slice(0, 500) });
         await record(db, { companyId: r.companyId, ticketId: r.ticketId, kind: PREFLIGHT_ACTIVITY, summary: `GitHub's CI jobs before review will not run on ${short(r.sha)}: ${reason.slice(0, 300)} The ticket is no longer held for them.` }).catch(() => undefined);
         await Promise.resolve(deps.settleHold?.(r.ticketId)).catch(() => undefined);
@@ -481,7 +480,8 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         if (running.has(s.ticketId)) continue;
         if (await latest(s.ticketId, PREFLIGHT_KIND, s.sha)) continue;
         // BOS-4243: released by a change of the project's GitHub CI setting (releaseProject): no run is coming back.
-        const released = await latest(s.ticketId, PREFLIGHT_NA_KIND, s.sha);
+        // BOS-4423: a mark on any commit since this start counts, or a push cancelled by it would come back after a restart.
+        const released = await latest(s.ticketId, PREFLIGHT_NA_KIND);
         if (released && released.at >= s.at) continue;
         const [t] = await db.select().from(tickets).where(eq(tickets.id, s.ticketId));
         if (!t || (t.systemState !== "in_progress" && t.systemState !== "review")) continue;
@@ -561,6 +561,12 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       if (reason) {
         await db.insert(checkResults).values({ companyId: t.companyId, ticketId: t.id, sha: d.head, kind: PREFLIGHT_NA_KIND, passed: true, detail: reason.slice(0, 500) });
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `The author marked GitHub's CI jobs before review as not applicable: ${reason.slice(0, 300)}` }).catch(() => undefined);
+        // BOS-4423: no run is wanted any more. A cancelled run settles nothing itself, so the hold is settled here.
+        const live = running.get(t.id);
+        if (live) {
+          abortQueuedPush(live.push, "GitHub CI before review was marked not applicable");
+          await Promise.resolve(deps.settleHold?.(t.id)).catch(() => undefined);
+        }
         return "GitHub's CI jobs are marked not applicable with your reason; the ticket is no longer held for them.";
       }
       if (running.get(t.id)?.head === d.head) return "GitHub's CI jobs for this commit are already running; you will be woken with the result.";
