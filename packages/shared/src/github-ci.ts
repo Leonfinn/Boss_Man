@@ -18,6 +18,13 @@ export const usesGithubCi = (value: string | null | undefined): boolean => githu
 /** "Before a release only" runs the project's full check at the merge gate for every ticket, not only high and critical ones. */
 export const fullCheckAtGate = (value: string | null | undefined): boolean => githubCiMode(value) === "before_release";
 
+/**
+ * Whether the merge gate runs the full check for every ticket because of this setting. The setting only exists for a GitHub
+ * project (Settings hides it on any other host), so a project moved to Gitea keeps a stored "before a release only" that
+ * nobody can see or change: it must not force the full check on every merge (BOS-4389).
+ */
+export const fullCheckAtGateOn = (gitHost: string | null | undefined, value: string | null | undefined): boolean => gitHost === "github" && fullCheckAtGate(value);
+
 /** The words for each value, in one place so Settings, the ticket page, cards and tests agree. */
 export const GITHUB_CI_LABELS: Record<GithubCiMode, { label: string; help: string }> = {
   every_merge: {

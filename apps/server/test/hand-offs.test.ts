@@ -307,9 +307,9 @@ describe("set_ticket_state done with hand-off wording", () => {
       expect((await ctx.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.systemState).toBe("done");
     });
 
-    // BOS-2643: BOS-2302 and BOS-2298 came from BOS-2283's followUps with a 3-day watch in their criteria, merged in hours
-    // and sat open for 3 days. A carried watch of a day or more now opens its own check ticket; a one-time reading doesn't.
-    it("a carried watch of a day or more opens its own check ticket, which waits on the follow-up's merge", async () => {
+    // BOS-4460: carried watches and after-merge criteria stay on the follow-up until it merges (no premature check ticket
+    // sitting in Backlog while the follow-up is unbuilt); finishMerged opens the check ticket when the follow-up merges.
+    it("a carried watch of a day or more stays on the follow-up until it merges, with no check ticket opened yet", async () => {
       const WATCH = { text: "Over 3 days live, no main CI run is cancelled for a higher priority waiting request", after: "merge" as const };
       const ONCE = { text: "One go-live reading shows the run", after: "merge" as const };
       const t = await ctx.ticket({ acceptanceCriteria: ["Workflow change written", WATCH, ONCE] });
@@ -318,24 +318,14 @@ describe("set_ticket_state done with hand-off wording", () => {
       expect((r as { isError?: boolean }).isError, textOf(r)).toBeFalsy();
       const all = await ctx.db.select().from(tickets);
       const made = all.find((x) => x.title === "Stop cancelling main runs")!;
-      const checks = all.filter((x) => x.checksTicketId === made.id);
-      // BOS-2927: the one-time reading (criterion 3) is split out too, so both are checks and neither is a before-merge criterion.
-      expect(checks.map((x) => x.checksCriterion).sort()).toEqual([2, 3]);
-      const check = checks.find((x) => x.checksCriterion === 2)!;
-      expect(check.acceptanceCriteria).toEqual([WATCH.text]);
-      expect([check.assigneeAgentId, check.systemState, check.noCode]).toEqual([ctx.dev.id, "backlog", true]); // BOS-3886: waits in Backlog with its link
-      // One way only: the check waits on the follow-up's merge, and the follow-up waits on nothing, so it can start.
-      const deps = await ctx.db.select().from(ticketDependencies);
-      expect(deps.filter((d) => d.blockedTicketId === check.id).map((d) => [d.blockerTicketId, d.until])).toEqual([[made.id, "merged"]]);
-      expect(deps.filter((d) => d.blockedTicketId === made.id)).toEqual([]);
+      expect(all.filter((x) => x.checksTicketId === made.id)).toEqual([]);
+      expect(made.acceptanceCriteria).toEqual(["Workflow change written", WATCH, ONCE]);
       expect(await openBlockers(ctx.db, made.id)).toEqual([]);
-      expect(textOf(r)).toMatch(/with its long watch on check tickets [A-Z]+-\d+, [A-Z]+-\d+/);
-      // The closing ticket's note names both, so whoever reads it finds the watch.
-      expect((await ctx.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.stateNote).toMatch(/for Dev, .*with check tickets [A-Z]+-\d+, [A-Z]+-\d+ for its long watch/);
+      expect(textOf(r)).not.toContain("check ticket");
     });
 
-    // BOS-2797: a carried criterion that waits on a future event is split the same way.
-    it("a carried criterion that waits on a future event opens its own check ticket, which waits on the follow-up's merge", async () => {
+    // BOS-2797 / BOS-4460: a carried criterion that waits on a future event stays on the follow-up until merge.
+    it("a carried criterion that waits on a future event stays on the follow-up until it merges", async () => {
       const EVENT = { text: "After the next beta release, a real image install shows the new-release note within a day", after: "merge" as const };
       const t = await ctx.ticket({ acceptanceCriteria: ["Note written", EVENT] });
       const c = await ctx.agent(ctx.co.ceo.id);
@@ -343,27 +333,24 @@ describe("set_ticket_state done with hand-off wording", () => {
       expect((r as { isError?: boolean }).isError, textOf(r)).toBeFalsy();
       const all = await ctx.db.select().from(tickets);
       const made = all.find((x) => x.title === "Show the release note")!;
-      const checks = all.filter((x) => x.checksTicketId === made.id);
-      expect(checks.map((x) => [x.checksCriterion, x.acceptanceCriteria, x.systemState])).toEqual([[2, [EVENT.text], "backlog"]]); // both criteria carried (neither reported), the event is 2nd
-      const deps = await ctx.db.select().from(ticketDependencies);
-      expect(deps.filter((d) => d.blockedTicketId === checks[0]!.id).map((d) => [d.blockerTicketId, d.until])).toEqual([[made.id, "merged"]]);
+      expect(all.filter((x) => x.checksTicketId === made.id)).toEqual([]);
+      expect(made.acceptanceCriteria).toEqual(["Note written", EVENT]);
     });
 
-    // BOS-2927 item 2: any carried after-merge criterion (not only a watch) is a check ticket, never a before-merge criterion.
-    it("BOS-2927: a carried one-time after-merge criterion opens a check ticket too", async () => {
+    // BOS-2927 item 2 / BOS-4460: a carried one-time after-merge criterion stays after merge (never before-merge) with no check ticket before merge.
+    it("BOS-2927: a carried one-time after-merge criterion stays after merge and opens no check ticket before merge", async () => {
       const t = await ctx.ticket({ acceptanceCriteria: ["Workflow change written", { text: "One go-live reading shows the run", after: "merge" }] });
       const c = await ctx.agent(ctx.co.ceo.id);
       const r = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "Done; handing the rest on.", followUps: [{ title: "Read it once live", assignee: "Dev", why: "x", size: 2 }] } });
       expect((r as { isError?: boolean }).isError, textOf(r)).toBeFalsy();
       const all = await ctx.mine();
       const made = all.find((x) => x.title === "Read it once live")!;
-      const checks = all.filter((x) => x.checksTicketId === made.id);
-      expect(checks.map((x) => [x.checksCriterion, x.acceptanceCriteria])).toEqual([[2, ["One go-live reading shows the run"]]]);
+      expect(all.filter((x) => x.checksTicketId === made.id)).toEqual([]);
       // The follow-up keeps it as an after-merge criterion, not a before-merge one.
       expect(made.acceptanceCriteria).toEqual(["Workflow change written", { text: "One go-live reading shows the run", after: "merge" }]);
     });
 
-    it("BOS-2927: a carried before-merge criterion that needs a real host is marked after merge and split out", async () => {
+    it("BOS-2927: a carried before-merge criterion that needs a real host is marked after merge and waits until merge for its check", async () => {
       const t = await ctx.ticket({ acceptanceCriteria: ["Code written", "Works on the owner's host, one real install"] });
       const c = await ctx.agent(ctx.co.ceo.id);
       const r = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "Done; handing the rest on.", followUps: [{ title: "Check on a host", assignee: "Dev", why: "x", size: 1 }] } });
@@ -371,7 +358,7 @@ describe("set_ticket_state done with hand-off wording", () => {
       const all = await ctx.mine();
       const made = all.find((x) => x.title === "Check on a host")!;
       expect(made.acceptanceCriteria).toEqual(["Code written", { text: "Works on the owner's host, one real install", after: "merge" }]);
-      expect(all.filter((x) => x.checksTicketId === made.id)).toHaveLength(1);
+      expect(all.filter((x) => x.checksTicketId === made.id)).toEqual([]);
     });
   });
 

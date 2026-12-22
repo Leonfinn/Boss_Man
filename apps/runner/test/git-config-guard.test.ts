@@ -523,7 +523,7 @@ describe("the guard's own behaviour (BOS-332)", () => {
     f.plant("filter.x.clean", f.p.pass);
     const lock = path.join(f.w.path, ".git", "config.lock"); // the clone's own config, which the agent plants into
     writeFileSync(lock, "");
-    await expect(f.ws.checkpoint(f.spec, "after a turn")).rejects.toThrow(/Refusing to run git/);
+    await expect(f.ws.checkpoint(f.spec, "after a turn")).rejects.toThrow(/^The runner stopped because a git setting it doesn't allow keeps coming back\. .* Details: .*which the runner couldn't remove\.$/);
     expect(f.p.ran()).toBe(false);
     rmSync(lock);
     expect(await f.ws.checkpoint(f.spec, "after a turn")).not.toBeNull();
@@ -576,7 +576,7 @@ describe("the guard's section fallback (BOS-797)", () => {
   it("an unset that fails on a held config.lock removes no section, refuses the call, and heals on the next call", async () => {
     const x = repo();
     const log: string[] = [];
-    await expect(new GitConfigGuard({ PATH: failingUnset("error: could not lock config file config: File exists") }, (m) => log.push(m)).check(x.file)).rejects.toThrow(/Refusing to run git/);
+    await expect(new GitConfigGuard({ PATH: failingUnset("error: could not lock config file config: File exists") }, (m) => log.push(m)).check(x.file)).rejects.toThrow(/^The runner stopped because a git setting it doesn't allow keeps coming back\. .* Details: .*which the runner couldn't remove\.$/);
     // Nothing removed at all, not even the filter section: a lock failure is retried, never worked around.
     expect(x.keys()).toEqual(expect.arrayContaining([...kept, "core.editor", "filter.x.clean"]));
     expect(log.join("\n")).toContain("config.lock is held");
@@ -593,7 +593,7 @@ describe("the guard's section fallback (BOS-797)", () => {
     // Every leftover key is named; their order follows `git config --list`, which differs between git versions (2.56 lists
     // extensions.worktreeconfig before core.editor).
     const refused = await guard.check(x.file).then(() => null, (e: Error) => e.message);
-    expect(refused).toMatch(/Refusing to run git/);
+    expect(refused).toMatch(/^The runner stopped because a git setting it doesn't allow keeps coming back\. .* Details: .*which the runner couldn't remove\.$/);
     for (const key of ["core.editor", "extensions.worktreeconfig", "remote.origin.pushurl", "remote.shared.pushurl"]) expect(refused).toContain(key);
     const keys = x.keys();
     expect(keys).toEqual(expect.arrayContaining(kept));

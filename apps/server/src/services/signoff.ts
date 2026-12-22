@@ -8,7 +8,7 @@ import { RISK_TIERS, riskOf, ruleFor, type RiskTier } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, reviewHolds, reviewRequests, ticketDependencies, ticketReviews, tickets } from "../db/schema.js";
 import { APPROVE_MERGE, supersedeSignoffs } from "./decisions.js";
-import { evaluate, latestRows } from "./review-kinds.js";
+import { evaluate, hasInconsistentApprovedHeads, latestRows } from "./review-kinds.js";
 import { effectivePolicy } from "./review-policy.js";
 import { addTicketDependency } from "./ticket-links.js";
 import { overlapHold } from "./overlap-hold.js";
@@ -98,6 +98,9 @@ export async function derivedSignoff(db: Db, t: Ticket, head?: string | null): P
   let since: Date;
   if (rows.length) {
     if (evaluate(rows) !== "passed") return { state: "reviews_pending" };
+    // BOS-4454: a round whose stamped approvals disagree (or mix stamped and unstamped rows) will be rejected by
+    // passedHead at merge time, so it is never ready for an owner sign-off card.
+    if (hasInconsistentApprovedHeads(rows)) return { state: "reviews_pending" };
     since = new Date(Math.max(...rows.map((r) => (r.decidedAt ?? r.createdAt).getTime())));
   } else if (latest?.verdict === "approved") since = latest.at;
   else return { state: "reviews_pending" };
@@ -363,7 +366,8 @@ export function ownerReviewsPhrase(kinds: string[]): string | null {
  * the ticket leaves review. Returns the card's id, or null when none was needed.
  */
 export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new Date(), headOf?: (ticketId: string) => Promise<string | null>): Promise<string | null> {
-  if (t.systemState !== "review" || t.checkHoldAt) return null;
+  // BOS-3884: held before review (same files) has no review open on purpose, like "Being checked": not the owner's.
+  if (t.systemState !== "review" || t.checkHoldAt || t.reviewHeldAt) return null;
   if (await openSignoffCard(db, t.id)) return null;
   // Any open card the ticket waits on holds it, whatever its tier (a CEO-tier review-loop card too).
   const [other] = await db
