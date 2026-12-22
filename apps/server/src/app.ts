@@ -35,7 +35,7 @@ import { runnersService } from "./services/runners.js";
 import { connectionSummary } from "./services/runner-connections.js";
 import { allowsPrivate, type HostLookup, LauncherError, launcherService, type LauncherOptions } from "./services/launcher.js";
 import { watchCiTokenGrant } from "./services/ci-identity-card.js";
-import { AnswerError, UPDATE_RUNNERS, clearOwnerTodo, decisionsService, setDecisionSettledListener, setOwnerTodoFacts } from "./services/decisions.js";
+import { APPROVE_MERGE, APPROVE_WORK, AnswerError, UPDATE_RUNNERS, clearOwnerTodo, decisionsService, setDecisionSettledListener, setOwnerTodoFacts } from "./services/decisions.js";
 import { githubWatchService, WATCH_TOKEN_ENV } from "./services/github-watch.js";
 import { markOwnerOpened, recentClosedNotices } from "./services/closed-notice.js";
 import { checkHoldWait, getHold, maintenanceService } from "./services/maintenance.js";
@@ -3540,7 +3540,7 @@ export async function buildApp(opts: AppOptions) {
       if (!t) return reply.code(404).send({ error: "not_found" });
       if (t.systemState !== "review") return reply.code(409).send({ error: "review", message: "This ticket isn't in review, so there's nothing to approve." });
       const [signoff] = await db
-        .select({ id: decisions.id, question: decisions.question })
+        .select({ id: decisions.id, question: decisions.question, options: decisions.options })
         .from(decisions)
         .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'risk_review'`, sql`${decisions.context}->>'ticketId' = ${id}`))
         .limit(1);
@@ -3550,8 +3550,10 @@ export async function buildApp(opts: AppOptions) {
         // markDone when there is nothing to merge (no repo, or no code), so it finishes in the same press.
         const [row] = await db.select({ noCode: tickets.noCode, repoUrl: projects.repoUrl }).from(tickets).innerJoin(projects, eq(projects.id, tickets.projectId)).where(eq(tickets.id, id));
         const markDone = !row?.repoUrl || !!row?.noCode;
+        // BOS-4017: a project with no code repo has "Approve", not "Approve and merge"; send whichever the card offers.
+        const approve = (signoff.options as string[]).includes(APPROVE_MERGE) ? APPROVE_MERGE : APPROVE_WORK;
         try {
-          const r = await decisionsSvc.answer(signoff.id, "Approve and merge", { by: await ownerName(req), merge: { markDone } });
+          const r = await decisionsSvc.answer(signoff.id, approve, { by: await ownerName(req), merge: { markDone } });
           // null means another press or the CEO settled it first: the merge below still runs once, safely.
           signoffAnswered = r !== null;
         } catch (err) {
