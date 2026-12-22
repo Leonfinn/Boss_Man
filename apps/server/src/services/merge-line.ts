@@ -527,6 +527,24 @@ export async function recordCancelled(db: Db, t: { id: string; companyId: string
 
 // BOS-4217: the seat-wait's own reason is part of the hold, so a wait that changes cause (cap → update hold → restart) is
 // a new hold row, not the same one kept open.
+/**
+ * BOS-4171: true when the ticket's last merge-line "approved", "attempt" or "left" row is a stop by cancel_merge (a "left"
+ * to cancelled) and nothing has started a merge since. Such a merge was stopped on purpose, not interrupted, so the sweep's
+ * automatic retry and its "merge didn't finish" card leave it alone until someone starts a new attempt (retry_merge or the
+ * owner's merge button), which writes a newer "attempt" row. A server restart writes no such row, so an interrupted merge is
+ * still retried as before. An approval after the stop also ends the skip: it is a fresh decision to merge.
+ */
+export async function lastAttemptCancelled(db: Db, ticketId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ detail: activity.detail })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), inArray(sql`${activity.detail}->>'event'`, ["approved", "attempt", "left"])))
+    .orderBy(desc(activity.at))
+    .limit(1);
+  const e = row?.detail as unknown as MergeLineEvent | undefined;
+  return e?.event === "left" && e.to === CANCELLED;
+}
+
 const sameHold =(a:Extract<MergeLineEvent, { event: "hold_started" }>, b: Extract<MergeLineEvent, { event: "hold_started" }>) =>
   a.hold === b.hold &&
   a.why === b.why &&
