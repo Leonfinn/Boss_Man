@@ -4,7 +4,7 @@
 import type { MergeResult } from "@boss-man/shared";
 import type { SlowJob } from "./ci-flake.js";
 import type { GithubTokenName } from "./github-write-limiter.js";
-import { actionsRefusalKind, GitHostError, type CiRun, type CiStatus, type GitHostConfig, type gitHostService, type RerunAnswer } from "./git-hosts.js";
+import { actionsRefusalKind, GitHostError, type CancelAnswer, type CiRun, type CiStatus, type GitHostConfig, type gitHostService, type RerunAnswer } from "./git-hosts.js";
 
 /** BOS-1070: how the gate waits for CI. Tests pass shorter ones through deps.ciTiming. */
 export const CI_TIMING = {
@@ -182,7 +182,7 @@ export async function withActionsToken<R>(
   call: (token: string, tokenName: GithubTokenName) => Promise<R>,
   ok: (r: R) => boolean,
   refusal: (r: R) => ActionsRefusal | null,
-  what = "an Actions write",
+  what = "make an Actions write",
 ): Promise<ActionsResult<R>> {
   const ci = target.actionsToken && target.actionsToken !== target.token ? target.actionsToken : null;
   if (!ci) return target.ownerTokenNeverWrites ? { skipped: { why: OWNER_TOKEN_SKIP } } : { got: await call(target.token, "GIT_TOKEN") };
@@ -207,7 +207,7 @@ export async function withActionsToken<R>(
   }
   // BOS-4255: a refusal about permission (or one this can't read) ends here on a target that never writes with the owner's token.
   if (target.ownerTokenNeverWrites) return { got: first, secondOnly: true };
-  // BOS-4265: the owner's token is about to be used after a refusal that was not read as a suspension: put GitHub's words on
+  // BOS-4265: the owner's token is about to be used after a failure that was not read as a suspension: put GitHub's words on
   // record first. A recording problem is swallowed; it never stops the call.
   try {
     await target.pause?.fellBack?.(why, what);
@@ -220,6 +220,13 @@ export async function withActionsToken<R>(
 /** BOS-4238: the refusal inside a RerunAnswer. */
 const rerunRefusalOf = (r: RerunAnswer): ActionsRefusal | null =>
   r.ok ? null : r.status !== undefined || r.rateLimited ? { status: r.status, said: r.said ?? r.why, ...(r.rateLimited ? { rateLimited: true } : {}) } : null;
+
+/**
+ * BOS-4238: the refusal inside a CancelAnswer. One with words but no status (the runs could not be read) keeps them for the
+ * fall back record (BOS-4265); with no status it is never read as a suspension.
+ */
+export const cancelRefusalOf = (r: CancelAnswer): ActionsRefusal | null =>
+  r.status !== undefined || r.rateLimited || r.refused ? { status: r.status, said: r.said ?? r.refused ?? "", ...(r.rateLimited ? { rateLimited: true } : {}) } : null;
 
 /**
  * BOS-2345: rerun-failed-jobs with the Actions token. A refusal names each token tried, by its secret's name (never its

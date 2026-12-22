@@ -115,18 +115,30 @@ export const CI_TOKEN_FALLBACK_KIND = "ci_token_fallback";
 /** One row per distinct wording in this window, so a refusal that repeats on every poll writes no flood. */
 export const CI_TOKEN_FALLBACK_DEDUPE_MS = 6 * 60 * 60_000;
 
+/** What happened, so a network fault or a GitHub 5xx is never recorded as a refusal. Status 0: the call got no answer. */
+function fallbackWords(status: number | undefined, said: string): { wording: string; happened: string } {
+  if (status !== undefined && status > 0) {
+    const wording = `HTTP ${status}: ${said || "no words"}`;
+    if (status >= 400 && status < 500) return { wording, happened: "GitHub refused the second account's token" };
+    return { wording, happened: "GitHub did not refuse the second account's token, but the call failed" };
+  }
+  if (said) return { wording: `No answer from GitHub: ${said}`, happened: "The call with the second account's token got no answer" };
+  return { wording: "GitHub's words were not kept", happened: "The call with the second account's token did not succeed" };
+}
+
 /**
- * BOS-4265: GitHub refused the second account's token, Boss Man did not read it as stopped (BOS-4238: actionsRefusalKind) and
- * is about to use GIT_TOKEN. Writes GitHub's status and words (redacted, cut to 200 characters: saidOf) to the activity log, once
- * per distinct wording per 6 hours, so GitHub's real wording for a suspension is on record the first time it is not matched.
- * The summary keeps the part the reader needs first (the activity summary is cut at 300 characters); `detail` holds all of it.
+ * BOS-4265: the call with the second account's token failed, Boss Man did not read it as stopped (BOS-4238: actionsRefusalKind)
+ * and is about to use GIT_TOKEN. Writes GitHub's status and words (redacted, cut to 200 characters: saidOf) to the activity log,
+ * once per distinct wording per 6 hours, so GitHub's real wording for a suspension is on record the first time it is not matched.
+ * The summary starts with them (the CEO's brief cuts a line at 100 characters); `detail` holds all of it.
  * Never throws: a recording problem must not stop a merge.
  */
 export async function recordCiTokenFallback(db: Db, companyId: string, refusal: ActionsRefusal | null, what: string, now: Date = new Date()): Promise<boolean> {
   try {
     const status = refusal?.status;
     const said = refusal ? saidOf(refusal.said) : "";
-    const wording = status !== undefined || said ? `${status !== undefined ? `HTTP ${status}` : "no status"}: ${said || "no words"}` : "GitHub's words were not kept";
+    const { wording, happened } = fallbackWords(status, said);
+    const notStopped = status !== undefined && status >= 400 && status < 500 ? " It did not read this as a suspension." : "";
     const [seen] = await db
       .select({ id: activity.id })
       .from(activity)
@@ -136,7 +148,7 @@ export async function recordCiTokenFallback(db: Db, companyId: string, refusal: 
     await record(db, {
       companyId,
       kind: CI_TOKEN_FALLBACK_KIND,
-      summary: `GitHub refused the second account's token (${wording.slice(0, 110)}), so Boss Man used GIT_TOKEN to ${what}. It did not read this as a suspension. Check githubstatus.com for an incident at this time.`,
+      summary: `${wording.slice(0, 110)}. ${happened}, so Boss Man tried GIT_TOKEN to ${what}.${notStopped} Check githubstatus.com for an incident at this time.`,
       detail: { status: status ?? null, said, wording, what },
       at: now,
     });

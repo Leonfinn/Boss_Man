@@ -2,15 +2,16 @@
 // ends by itself or on a new grant, and the owner has one card per refusal episode. GitHub wording here is MADE UP.
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { companies, decisions, settings } from "../src/db/schema.js";
+import { activity, companies, decisions, settings } from "../src/db/schema.js";
+import { rerunRunWith } from "../src/services/ci-publish.js";
+import { gitHostService } from "../src/services/git-hosts.js";
 import { secretsService } from "../src/services/secrets.js";
 import { SCREEN_DIFFERENT_OPTION } from "../src/services/steps.js";
 import { ownerTodoFixKey } from "../src/services/decisions.js";
 import { watchCiTokenGrant } from "../src/services/ci-identity-card.js";
 import { CI_TOKEN_FALLBACK_DEDUPE_MS, CI_TOKEN_FALLBACK_KIND, CI_TOKEN_PAUSE_MS, activeCiPause, ciPauseCardKey, ciPauseGate, clearCiPause, pauseCiToken, raiseCiPauseCard, recordCiTokenFallback } from "../src/services/ci-token-pause.js";
-import { activity } from "../src/db/schema.js";
 
 async function withCompany<T>(slug: string, body: (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string) => Promise<T>) {
   const { db, close } = await openPglite();
@@ -195,8 +196,41 @@ describe("a new token ends the pause", () => {
 
 // BOS-4265: the activity row written when the owner's token is used after a refusal that was not read as a suspension.
 describe("the fall back record (BOS-4265)", () => {
-  const rows = (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string) => db.select().from(activity).where(eq(activity.companyId, companyId));
-  const t0 = new Date("2026-12-16T10:00:00Z");
+  const rows = (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string) =>
+    db.select().from(activity).where(and(eq(activity.companyId, companyId), eq(activity.kind, CI_TOKEN_FALLBACK_KIND)));
+  const t0 = new Date();
+
+  it("says refused only for a 4xx: a GitHub 5xx and no answer at all are named as what they were", async () => {
+    await withCompany("fallback-e", async (db, id) => {
+      const cases = [
+        { refusal: { status: 404, said: "Not Found" }, starts: "HTTP 404: Not Found. GitHub refused the second account's token" },
+        { refusal: { status: 502, said: "Server Error" }, starts: "HTTP 502: Server Error. GitHub did not refuse the second account's token" },
+        { refusal: { status: 0, said: "fetch failed" }, starts: "No answer from GitHub: fetch failed. The call with the second account's token got no answer" },
+        { refusal: { said: "couldn't read the runs on abc (no answer)" }, starts: "No answer from GitHub: couldn't read the runs on abc (no answer)." },
+        { refusal: null, starts: "GitHub's words were not kept. The call with the second account's token did not succeed" },
+      ];
+      for (const c of cases) expect(await recordCiTokenFallback(db, id, c.refusal, "cancel", t0)).toBe(true);
+      const summaries = (await rows(db, id)).map((r) => r.summary);
+      for (const c of cases) expect(summaries.filter((s) => s.startsWith(c.starts))).toHaveLength(1);
+      // Only the 404 is a refusal.
+      expect(summaries.filter((s) => /GitHub refused|read this as a suspension/.test(s))).toHaveLength(1);
+    });
+  });
+
+  it("through the real GitHub client, a network that is down is not recorded as a refusal", async () => {
+    await withCompany("fallback-f", async (db, id) => {
+      const hosts = gitHostService({
+        fetch: (async () => {
+          throw new TypeError("fetch failed");
+        }) as typeof fetch,
+      });
+      const cfg = { kind: "github" as const, owner: "acme", repo: "app", apiBase: "https://api.example.com" };
+      await rerunRunWith(hosts, { cfg, token: "main-token", actionsToken: "ci-token", pause: ciPauseGate(db, id) }, 7);
+      const [row] = await rows(db, id);
+      expect(row!.summary).toMatch(/^No answer from GitHub: fetch failed\./);
+      expect(row!.summary).not.toContain("refused");
+    });
+  });
 
   it("one row with GitHub's status and words, once for the same wording twice in a window, again after 6 hours, and twice for two wordings", async () => {
     await withCompany("fallback-a", async (db, id) => {

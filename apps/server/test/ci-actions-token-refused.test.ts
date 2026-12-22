@@ -3,7 +3,7 @@
 // falls back. GitHub's real wording for a suspended account is not yet confirmed from a real refusal: every message below is
 // MADE UP for the test, and a 401 is the one status that always counts.
 import { describe, expect, it } from "vitest";
-import { publishAndWait, rerunRunWith, withActionsToken, type ActionsRefusal, type CiPauseGate, type CiPauseState, type CiTarget, type PublishDeps } from "../src/services/ci-publish.js";
+import { cancelRefusalOf, publishAndWait, rerunRunWith,withActionsToken, type ActionsRefusal, type CiPauseGate, type CiPauseState, type CiTarget, type PublishDeps } from "../src/services/ci-publish.js";
 import { actionsRefusalKind, gitHostService, type CancelAnswer, type CiRun, type CiStatus, type GitHostConfig, type RerunAnswer } from "../src/services/git-hosts.js";
 
 const cfg: GitHostConfig = { kind: "github", apiBase: "https://api.example.com", owner: "acme", repo: "app" };
@@ -351,5 +351,21 @@ describe("BOS-4238: through the real GitHub client (a stubbed network)", () => {
     const r = await withActionsToken({ cfg, token: mainToken, actionsToken: ciToken, pause: fakeGate().gate }, cancel, (a) => a.still === 0, (a) => (a.status !== undefined ? { status: a.status, said: a.said ?? a.refused ?? "" } : null));
     expect(asked.some((a) => a.startsWith("main "))).toBe(true);
     expect(r.paused).toBeUndefined();
+  });
+
+  it("BOS-4265: a cancel that could not read the runs keeps those words for the record and is not read as a suspension", async () => {
+    const hosts = gitHostService({
+      fetch: (async (_url: string, init: RequestInit) => {
+        if (String((init.headers as Record<string, string>).authorization) === `Bearer ${ciToken}`) throw new TypeError("fetch failed");
+        return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+      }) as typeof fetch,
+    });
+    const g = fakeGate();
+    const cancel = (token: string): Promise<CancelAnswer> => hosts.cancelRuns(cfg, token, "abc");
+    const r = await withActionsToken({ cfg, token: mainToken, actionsToken: ciToken, pause: g.gate }, cancel, (a) => a.still === 0, cancelRefusalOf, "cancel");
+    expect(g.fallbacks).toEqual([{ refusal: { status: undefined, said: "couldn't read the runs on abc (no answer)" }, what: "cancel" }]);
+    expect(r.paused).toBeUndefined();
+    expect(g.marks).toHaveLength(0);
+    expect(r.got?.still).toBe(0);
   });
 });
