@@ -14,6 +14,7 @@ import { type CardLint, lintLines } from "./services/steps.js";
 import { cardIdInput, resolveCardId, resolveReplacedBy } from "./services/card-id.js";
 import { ReviewError, type HoldInput } from "./services/review.js";
 import { checkQueue } from "./services/check-queue.js";
+import { bookCeoCheckWatch, setLiveFixTrusted } from "./services/ceo-check-watch.js";
 import { otherMergeControls } from "./services/merge-control-log.js";
 import { diffFilesHeading, pageDiff, staleBaseWarning } from "./services/review-diff-page.js";
 import { producedBlock, ticketHasRepo } from "./services/no-repo-wording.js";
@@ -409,8 +410,10 @@ export function registerDecisionTools(
           // also moves an urgent ticket (already tier 0), which the old tier-only raise left where it was.
           const seat = await checkQueue(db).moveSeatWaiter(scope.companyId, input.ticketId, me.name, input.reason.trim());
           if (!job && !seat) return fail("That ticket has no merge or quick check waiting for a check slot, and isn't waiting for a place in a full merge line (it may be running, held, already first, or not queued yet), so there is nothing to move.");
+          // BOS-4234: wake the CEO when this ticket's next check ends, pass or fail.
+          await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: input.ticketId, trigger: "prioritise_merge" });
           const what = job ? (job.kind === "merge" ? "merge" : "quick check") : "merge (it was waiting for a place in the merge line)";
-          return text(`This ${what} is next in line, below a fix for a broken main. It still runs its whole check; nothing was skipped, and a check already running is not stopped.`);
+          return text(`This ${what} is next in line, below a fix for a broken main. It still runs its whole check; nothing was skipped, and a check already running is not stopped. You will be woken when its next check ends, pass or fail.`);
         }
         if (input.action === "release_hold" || input.action === "cancel_hold") {
           const by = { name: me.name, agentId: scope.agentId, isCeo: me.role === "ceo" };
@@ -492,6 +495,10 @@ export function registerDecisionTools(
           const bad = fixesLiveProblem(input.fixesLive);
           if (bad) return fail(bad);
           await db.update(tickets).set({ fixesLive: input.fixesLive.trim() }).where(eq(tickets.id, rt.id));
+          if (!rt.mergeCommit && rt.systemState !== "done") {
+            await setLiveFixTrusted(db, rt.id, "reviewer");
+            if (!rt.noCode) await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: rt.id, trigger: "fixesLive" });
+          }
           await record(db, { companyId: scope.companyId, agentId: scope.agentId, ticketId: rt.id, kind: "reorganised", summary: `${me.name} marked it as fixing a live problem: ${input.fixesLive.trim()}` });
         }
         // "Passed, hold merge" (BOS-808): the pass stands and the merge waits for the tickets, decisions or date named.
