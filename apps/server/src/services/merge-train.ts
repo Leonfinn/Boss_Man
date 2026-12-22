@@ -579,12 +579,18 @@ export class MergeTrain {
    */
   onMain(sha: string) {
     if (!sha) return;
-    this.tip = sha;
+    if (!this.superseded.has(sha)) this.tip = sha;
     this.lost.delete(sha);
   }
 
   /** Main's tip as last seen by a prepare on main; a commit equal to it is never marked lost. */
   private tip: string | null = null;
+
+  /**
+   * BOS-4550: main tips that a landing has moved past. A late answer about main (a clash's land-alone probe, or a prepare on
+   * main behind a skipped head) can name an older tip; it must not roll `tip` back and falsely mark the new head stale.
+   */
+  private superseded = new Set<string>();
 
   private lose(commit: string) {
     if (commit !== this.tip) this.lost.add(commit);
@@ -826,6 +832,8 @@ export class MergeTrain {
     if (i < 0) return;
     const [m] = this.members.splice(i, 1);
     this.bypassed.delete(ticketId);
+    // BOS-4550: the base it landed on is now behind main; a late answer naming it must not roll `tip` back.
+    if (m?.base && m.base !== m.commit) this.superseded.add(m.base);
     if (m?.commit) this.onMain(m.commit);
     if (this.fix === ticketId) this.fix = null;
     this.lastLanding = this.now();

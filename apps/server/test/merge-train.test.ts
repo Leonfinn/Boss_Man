@@ -1439,6 +1439,42 @@ describe("merge train: a failed member is not a base to stack on (BOS-4550)", ()
     expect(tr.stale("behind")).toBe("main_moved");
   });
 
+  it("a late answer about main after the head lands does not roll main back and restack the new head (BOS-4550)", () => {
+    const tr = train(5);
+    join(tr, ["head", "behind", "tail"]);
+    tr.seated("head");
+    tr.prepared("head", { base: "main0", commit: "H1", tree: "tH", onMain: true });
+    prep(tr, "behind", "H1", "B1");
+    prep(tr, "tail", "B1", "T1");
+    tr.passed("head");
+    tr.passed("behind");
+    tr.landed("head");
+    expect(tr.isHead("behind")).toBe(true);
+    // A clashing member's land-alone probe fetched main0 just before the landing answered: the answer arrives late.
+    tr.onMain("main0");
+    expect(tr.stale("behind")).toBeNull();
+    expect(tr.stale("tail")).toBeNull();
+  });
+
+  it("a prepare on main that fetched the old tip before a skipped head landed is stale on main_moved (BOS-4550)", () => {
+    const tr = train(5);
+    join(tr, ["head", "failed", "behind"]);
+    tr.seated("head");
+    tr.prepared("head", { base: "main0", commit: "H1", tree: "tH", onMain: true });
+    prep(tr, "failed", "H1", "F1");
+    prep(tr, "behind", "F1", "B1");
+    tr.failed("failed");
+    tr.restack("behind");
+    tr.passed("head");
+    tr.landed("head");
+    expect(tr.baseFor("behind")).toEqual({ wait: false, base: null });
+    // The skipped head passes and lands F1 while behind's prepare on main still fetches H1.
+    tr.passed("failed");
+    tr.landed("failed");
+    tr.prepared("behind", { base: "H1", commit: "B2", tree: "tB2", onMain: true });
+    expect(tr.stale("behind")).toBe("main_moved");
+  });
+
   it("a priority-0 fix behind a failed head skips its commit and prepares on main (BOS-3983, BOS-4550)", () => {
     const tr = train(5);
     join(tr, ["head", "failed"]);
