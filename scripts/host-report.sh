@@ -56,7 +56,7 @@ if [[ -n ${BOSSMAN_REPORT_ENV:-} ]]; then
         BOSSMAN_BIND | BOSSMAN_HOST_PORT | BOSSMAN_PORTAL_BIND | BOSSMAN_PORTAL_HOST_PORT | PENPOT_BIND | PENPOT_HOST_PORT | \
         NTFY_BIND | NTFY_HOST_PORT | BOSSMAN_REPORT_DOCKER_DIR | BOSSMAN_REPORT_PROBE | BOSSMAN_REPORT_PROBE_AT | \
         BOSSMAN_REPORT_PROBE_ENC | BOSSMAN_REPORT_HOLD_SIZE | BOSSMAN_REPORT_NETGUARD_ENV | BOSSMAN_REPORT_NETGUARD_LINES | \
-        BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR | BOSSMAN_REPORT_BACKUPS)
+        BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR | BOSSMAN_REPORT_PENPOT_CONFIGURED | BOSSMAN_REPORT_BACKUPS)
         export "${_kv%%=*}=${_kv#*=}"; _report_env_keys+=" ${_kv%%=*}" ;;
     esac
   done < <(printf '%s' "$BOSSMAN_REPORT_ENV" | base64 -d 2>/dev/null || true)
@@ -208,6 +208,19 @@ docker_read() { # docker args...
     return 0
   fi
   timeout 10 docker "$@" 2>/dev/null || true
+}
+# BOS-4485 review: like docker_read, but returns non-zero when the read failed, timed out or was never made. A
+# successful empty read still returns 0 (root's dkr writes an empty file for it), so callers can tell "no containers"
+# from "could not ask Docker". Use this where an empty answer must not be mistaken for a fact.
+docker_read_ok() { # docker args...
+  local key
+  key="docker.$(printf '%s\0' "$@" | sha256sum | cut -c1-24)"
+  if [[ -n ${BOSSMAN_REPORT_DOCKER_DIR:-} ]]; then
+    [[ -f $BOSSMAN_REPORT_DOCKER_DIR/$key.txt ]] || return 1
+    cat "$BOSSMAN_REPORT_DOCKER_DIR/$key.txt" 2>/dev/null || return 1
+    return 0
+  fi
+  timeout 10 docker "$@" 2>/dev/null
 }
 dk_key() { printf 'docker.%s' "$(printf '%s\0' "$@" | sha256sum | cut -c1-24)"; }
 # BOS-2919: docker reports sizes as text ("40.5GB", "512MB", "1.2kB", "12B"; reclaimable also carries "(38%)").
@@ -437,14 +450,47 @@ host_extra_facts() {
   mt="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo 2>/dev/null)" || mt=""
   ma="$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo 2>/dev/null)" || ma=""
   if [[ $mt =~ ^[0-9]+$ && $ma =~ ^[0-9]+$ ]]; then out+="$sep\"memory\": {\"totalKb\": $mt, \"availableKb\": $ma}"; fi
-  # --- add-ons (DR-023): found by their Compose service label; only not_set_up | stopped | needs_login | running
-  local pair name svc state ids ts adds="" adsep=""
+  # --- add-ons (DR-023): found by their Compose service label; only not_set_up | taken_down | stopped | needs_login | running
+  # BOS-4485: `taken_down` is the deliberate case: Penpot was set up and then stopped on purpose (`docker compose down`,
+  # keeping its volumes and settings), so no containers exist but any of its settings or Compose volumes remain. It is
+  # not a warning. `stopped` stays the warning state for containers that exist (or a Tailscale login) but are not running,
+  # such as a crashed, exited or killed add-on. `not_set_up` only when neither settings nor volumes exist (never installed).
+  penpot_configured() {
+    # Root reads the checkout's .env (which the reporter may not be able to open) and hands over only this yes/no fact.
+    if [[ -n ${BOSSMAN_REPORT_PENPOT_CONFIGURED:-} ]]; then
+      [[ $BOSSMAN_REPORT_PENPOT_CONFIGURED == yes ]] && return 0
+      return 1
+    fi
+    [[ -n ${PENPOT_SECRET_KEY:-} || -n ${PENPOT_DB_PASSWORD:-} || -n ${PENPOT_BIND:-} || -n ${PENPOT_PUBLIC_URI:-} ]] && return 0
+    [[ -r $REPO/.env ]] || return 1
+    local l v
+    while IFS= read -r l || [[ -n $l ]]; do
+      if [[ $l =~ ^[[:space:]]*(export[[:space:]]+)?PENPOT_(SECRET_KEY|DB_PASSWORD|BIND|PUBLIC_URI)[[:space:]]*=(.*)$ ]]; then
+        v="${BASH_REMATCH[3]}"
+        v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+        v="${v%\"}"; v="${v#\"}"; v="${v%\'}"; v="${v#\'}"
+        [[ -n $v ]] && return 0
+      fi
+    done <"$REPO/.env"
+    return 1
+  }
+  penpot_volume_remains() {
+    local v
+    for v in penpot_postgres_v15 penpot_assets; do
+      [[ -n "$(docker_read volume ls --filter "label=com.docker.compose.volume=$v" --format '{{.Name}}')" ]] && return 0
+    done
+    return 1
+  }
+  local pair name svc state ids ts ps_ok adds="" adsep=""
   for pair in $ADDON_SERVICES; do
     name="${pair%%:*}" svc="${pair#*:}" state=not_set_up
-    if have_docker; then
-      ids="$(docker_read ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}')" || ids=""
+    if have_docker || [[ -n ${BOSSMAN_REPORT_DOCKER_DIR:-} ]]; then
+      if ids="$(docker_read_ok ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}')"; then ps_ok=true; else ps_ok=false; ids=""; fi
       if [[ -n $ids ]]; then
         if grep -q ' running$' <<<"$ids"; then state=running; else state=stopped; fi
+      elif [[ $ps_ok == true && $name == penpot ]] && { penpot_configured || penpot_volume_remains; }; then
+        # Only a successful empty read means no containers: a failed read stays not_set_up (a warning), never taken_down.
+        state=taken_down
       fi
     fi
     if [[ $name == tailscale ]]; then

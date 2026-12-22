@@ -293,7 +293,7 @@ if(!h.paths.src||!h.paths.deployer||!h.paths.install)bad("paths");
 if(!Array.isArray(h.compose.files)||typeof h.compose.bluegreen!=="boolean")bad("compose");
 if(!Array.isArray(h.network.addresses)||typeof h.network.ports!=="object")bad("network");
 if(!(h.memory.totalKb>0)||h.memory.availableKb>h.memory.totalKb)bad("memory");
-for(const a of ["tailscale","ntfy","penpot"])if(!["not_set_up","stopped","needs_login","running"].includes(h.addons[a]))bad("addon "+a);
+for(const a of ["tailscale","ntfy","penpot"])if(!["not_set_up","taken_down","stopped","needs_login","running"].includes(h.addons[a]))bad("addon "+a);
 if(Object.keys(h.addons).length!==3)bad("addons list");
 if(!h.checks.state_file_sizes)bad("checks");
 ' "$D/outbox/host.json" || fail "host.json extra facts are malformed: $(cat "$D/outbox/host.json")"
@@ -896,6 +896,16 @@ if [[ $(id -u) == 0 ]]; then
   rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/state/repo-probe"
   env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "the report failed on a root-owned checkout with a shared .env (BOS-3347)"; }
   has "$RO/deployer/outbox/host.json" '"netguardEnv": {"envFound": false, "lines": []}'
+  rm -f "$RO/src/.env"
+  # BOS-4485: on a root-owned checkout, root reads whether Penpot's settings exist in the private .env and hands over
+  # only that yes/no fact. An empty value is not a setting; a secret value is never part of what is handed over.
+  pp_fns="$(sed -n '/^report_penpot_facts() {/,/^}/p' "$here/host-deployer.sh")"
+  pp_run() { (REPO="$RO/src" bash -c "$pp_fns"$'\n''report_penpot_facts; printf "%s" "$BOSSMAN_REPORT_PENPOT_CONFIGURED"'); }
+  printf 'SECRET_TOKEN=abc123\nPENPOT_BIND=\n' >"$RO/src/.env"; chown root:root "$RO/src/.env"; chmod 600 "$RO/src/.env"
+  [[ -z $(pp_run) ]] || fail "root treated an empty Penpot setting as configured (BOS-4485)"
+  printf 'SECRET_TOKEN=abc123\nPENPOT_SECRET_KEY=never-printed-secret\n' >"$RO/src/.env"; chown root:root "$RO/src/.env"; chmod 600 "$RO/src/.env"
+  pp_out="$(pp_run)"
+  [[ $pp_out == yes ]] || fail "root did not hand over that Penpot's settings exist in the private .env (BOS-4485): got '$pp_out'"
   rm -f "$RO/src/.env"
   # A host with no usable `nobody` account (the lookup finds none) still refuses, with a stale line saying why.
   mkdir -p "$T/nonb"
