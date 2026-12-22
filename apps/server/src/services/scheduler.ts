@@ -143,6 +143,8 @@ export const IDLE_SLOT_REASON = "idle slot";
 export const IDLE_AGENTS_REASON = "idle agents";
 /** Free run slots and idle agents for 30 minutes, but every open ticket waits on another: the CEO is told what everything waits on (BOS-1662). */
 export const NOTHING_STARTABLE_REASON = "nothing startable";
+/** BOS-4301: the daily idle-engagement check's one CEO wake, listing every open engagement nobody has touched for 3 days. */
+export const IDLE_ENGAGEMENTS_REASON = "idle engagements";
 /** The owner's "Run now" on a held ticket (BOS-1943): the one priority that skips the quota hold whatever the wake's reason. */
 export const OWNER_OVERRIDE_PRIORITY = 5;
 /** An agent's question answered by the owner (decisions.ts). */
