@@ -104,7 +104,7 @@ export function clockText(iso: string, now = new Date()): string {
 }
 
 /** BOS-1517: the one status line of a ticket in the merge pipeline, from the server's live view (the queue and the ticket page show the same). */
-export type StatusLine = { step: string; since: string; next: string; blocker: string | null; /** BOS-2359: estimated land time (ISO), when the server could work one out. */ landsAt?: string; /** BOS-3945: a GitHub CI wait's restart history, when it restarted. */ ci?: CiWaitInfo };
+export type StatusLine = { step: string; since: string; next: string; blocker: string | null; /** BOS-4217: why a seat wait is happening, in plain words. */ message?: string; /** BOS-2359: estimated land time (ISO), when the server could work one out. */ landsAt?: string; /** BOS-3945: a GitHub CI wait's restart history, when it restarted. */ ci?: CiWaitInfo };
 
 /** "Attempt 4 (3 restarts)." — BOS-3945: the attempt number and the count of restarts, shown only when the run restarted. */
 export function attemptText(restarts: number): string {
@@ -154,7 +154,8 @@ function landsText(line: StatusLine): string {
 /** BOS-1546: the same line as one short sentence for a board card: "Waiting for a check slot (2 ahead) · since 09:10. In the way: BOS-7 must merge first." */
 export function statusLineText(line: StatusLine): string {
   const blocker = line.blocker ? ` In the way: ${line.blocker.replace(/\.$/, "")}.` : "";
-  return `${upFirst(line.step)} · since ${clockText(line.since)}.${blocker}${landsText(line)}`;
+  const reason = line.message ? ` Why: ${line.message.replace(/\.$/, "")}.` : "";
+  return `${upFirst(line.step)} · since ${clockText(line.since)}.${reason}${blocker}${landsText(line)}`;
 }
 
 /** BOS-2359: a project's landing turn: the holder, what it waits for, when it should land (see the server's LandingTurnView). */
@@ -182,12 +183,14 @@ export function StatusLineView({ line }: { line: StatusLine }) {
     <>
       <p className="mq-line" data-status-line="true">
         <strong>{upFirst(line.step)}</strong> · since {clockText(line.since)} ({waited(Math.max(0, Math.round((Date.now() - new Date(line.since).getTime()) / 60_000)))}).
+        {line.message ? <span className="mq-sl-part" data-seat-why="true"> Why: {line.message.replace(/\.$/, "")}.</span> : null}
         {line.next ? <span className="mq-sl-part"> Next: {line.next.replace(/\.$/, "")}.</span> : null}
         {line.blocker ? <span className="mq-sl-part" data-in-the-way="true"> In the way: {line.blocker.replace(/\.$/, "")}.</span> : null}
         {line.landsAt ? <span className="mq-sl-part" data-lands-at="true">{landsText(line)}</span> : null}
       </p>
       {line.ci ? <CiRestarts ci={line.ci} /> : null}
     </>
+
   );
 }
 

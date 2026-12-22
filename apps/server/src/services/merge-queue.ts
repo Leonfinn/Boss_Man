@@ -232,6 +232,8 @@ export type StatusLine = {
   since: string;
   next: string;
   blocker: string | null;
+  /** BOS-4217: why a seat wait is happening, in plain words, shown in the row's message. */
+  message?: string;
   /** BOS-2359: when the ticket is estimated to land (ISO): one usual GitHub wait after its run began, or after the landing turn ahead of it. Absent when not known. */
   landsAt?: string;
   /** BOS-3945: a seat waiting only for GitHub CI carries its restart history, so the ticket page shows the same figures as the queue. */
@@ -260,6 +262,31 @@ export type LandingTurnView = {
 
 /** The label of a merge waiting for a place in the merge line; the place count is added to this same text, so both use the one constant. */
 const PLACE_WAIT_LABEL = "waiting for a place in the merge line";
+
+/**
+ * BOS-4217: why a merge that is NOT seated waits for a place, in plain words, and how long it is expected to last. `rank` is the
+ * order the reason is read at the moment the wait is recorded (merge-rounds.ts seatWaitReason), so the first matching fact wins.
+ * "slots_full" starts the row's own step (every place taken), so its message carries the "waiting for a place" prefix.
+ */
+export type SeatWaitReason = "slots_full" | "check_slots_full" | "update_hold" | "interrupted" | "queue_off" | "other";
+export const SEAT_WAIT_WORDS: Record<SeatWaitReason, { prefix?: string; words: string }> = {
+  slots_full: { prefix: PLACE_WAIT_LABEL, words: "every place in the merge line is taken" },
+  check_slots_full: { words: "the line is holding a free place open because every check slot is busy, so it has nowhere to run its check" },
+  update_hold: { words: "a server or runner update is holding new checks, so the line is not starting new merges" },
+  interrupted: { words: "the server restarted during its merge, and only a few restarted merges go at once after an update" },
+  queue_off: { words: "the merge line is turned off, so it waits in the older one-at-a-time way" },
+  other: { words: "another cause the merge record does not name" },
+};
+
+/**
+ * BOS-4217: the row's step and message for a seat wait, from the reason recorded on its merge line (or worked out now when there
+ * is none yet). The message is what the Merge queue page shows beside the waiting ticket in plain words.
+ */
+export function seatWaitCopy(reason: SeatWaitReason, detail: string | null): { step: string; message: string } {
+  const r = SEAT_WAIT_WORDS[reason] ?? SEAT_WAIT_WORDS.other;
+  const body = reason === "slots_full" ? r.words : reason === "other" && detail ? detail : r.words;
+  return { step: r.prefix ?? PLACE_WAIT_LABEL, message: `${r.prefix ?? PLACE_WAIT_LABEL}: ${body}` };
+}
 
 /**
  * waiting_for_ci (BOS-1871): its landing is under way, its check holds no slot any more, and it waits only for GitHub CI on its merge copy.
@@ -309,6 +336,8 @@ export type WaitingRow = {
   ci?: CiWaitInfo;
   /** BOS-1515: held by the merge train to land on main alone: who it clashed with (refs), the files, since when. */
   heldAlone?: { clashWith: string[]; files: string[]; since: string | null; holdsLine: boolean } | null;
+  /** BOS-4217: why it waits for a place in plain words, shown beside the row; absent for every other state. */
+  seatWhy?: string | null;
 };
 
 /** BOS-1515: a ticket the merge train holds to land on main alone (merge-stall.ts mergeTrainStatus). */
@@ -580,6 +609,8 @@ export function mergeQueueService(
     places?: (companyId: string) => Promise<Map<string, { place: number | null; why: string | null; seatPlace?: number | null; lane?: string | null }>>;
     /** BOS-2508: each ticket the merge train holds waiting for a seat, with its place among them (1 = seated next), job or not. */
     seatPlaces?: (companyId: string) => Promise<Map<string, number>>;
+    /** BOS-4217: why a ticket waits for a place, from its newest merge-line hold (worked out now when it has none yet). */
+    seatWaitReason?: (ticketId: string) => Promise<{ reason: SeatWaitReason; detail: string | null } | null>;
     /** BOS-1486: whether this company's runner is connected right now (a waiting merge can't start without one). */
     runnerConnected?: (companyId: string) => Promise<boolean>;
     /** BOS-1486: a runner update is holding the line (a wrap-up hold is not one). */
@@ -1139,8 +1170,11 @@ export function mergeQueueService(
           continue;
         }
         if (detail?.seatWait?.includes(r.id) || trainSeats.has(r.id)) {
+          // BOS-4217: say why it waits for a place, from the reason on its merge line (or worked out now when it has none yet).
+          const r0 = await deps.seatWaitReason?.(r.id).catch(() => null);
+          const copy = seatWaitCopy(r0?.reason ?? "slots_full", r0?.detail ?? null);
           blockerOf.set(r.id, "Every place in the merge line is taken.");
-          waiting.push({ ...base, state: "waiting_for_seat", label: `${PLACE_WAIT_LABEL}${why}`, stuck: overAnHour, next: "It gets a place as soon as one frees; its check then starts by itself.", actor: "system", decisionId: null });
+          waiting.push({ ...base, state: "waiting_for_seat", label: `${copy.step}${why}`, stuck: overAnHour, next: "It gets a place as soon as one frees; its check then starts by itself.", actor: "system", decisionId: null, seatWhy: copy.message });
           continue;
         }
         if (detail?.mainRed) {
@@ -1192,7 +1226,7 @@ export function mergeQueueService(
           const s = stepOf.get(w.ticketId);
           if (s) stepOf.set(w.ticketId, `${s}; ${p.lane}`);
         }
-        w.statusLine = { step: stepOf.get(w.ticketId) ?? w.label, since: sinceOf.get(w.ticketId) ?? t.toISOString(), next: w.next ?? "", blocker: blockerOf.get(w.ticketId) ?? null, ...(w.ci ? { ci: w.ci } : {}) };
+        w.statusLine = { step: stepOf.get(w.ticketId) ?? w.label, since: sinceOf.get(w.ticketId) ?? t.toISOString(), next: w.next ?? "", blocker: blockerOf.get(w.ticketId) ?? null, ...(w.seatWhy ? { message: w.seatWhy } : {}), ...(w.ci ? { ci: w.ci } : {}) };
       }
       // BOS-2359: who holds each landing turn, what it waits for, and when it and the tickets behind it should land: one usual
       // GitHub wait (the median of recent passed waits) per landing. The estimate goes onto the same status line (BOS-1517).

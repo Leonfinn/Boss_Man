@@ -4,7 +4,7 @@ import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, checkJobs, checkResults, companies, decisions, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets } from "../src/db/schema.js";
-import { failingLine, failingStep, mergeQueueService } from "../src/services/merge-queue.js";
+import { failingLine, failingStep, mergeQueueService, seatWaitCopy } from "../src/services/merge-queue.js";
 import { MERGE_LINE_KIND } from "../src/services/merge-line.js";
 import { CHECK_QUEUE_MODE_KEY, CHECK_SLOTS_KEY } from "../src/services/check-queue.js";
 
@@ -33,6 +33,27 @@ const approve = (c: Awaited<ReturnType<typeof setup>>, ticketId: string, status 
   c.db.insert(reviewRequests).values({ ticketId, kind: "code", round: 1, status });
 
 describe("merge queue screen (BOS-587)", () => {
+  // BOS-4217: each reason a merge waits for a place has its own plain words, and the step stays the "waiting for a place" line
+  // so the place count is added to it as before. Never "seat" or "train" (BOS-3642).
+  it("words each seat-wait reason in the owner's terms, without 'seat' or 'train'", () => {
+    const expected: Record<string, RegExp> = {
+      slots_full: /^waiting for a place in the merge line: every place in the merge line is taken$/,
+      check_slots_full: /^waiting for a place in the merge line: the line is holding a free place open because every check slot is busy/,
+      update_hold: /^waiting for a place in the merge line: a server or runner update is holding new checks/,
+      interrupted: /^waiting for a place in the merge line: the server restarted during its merge/,
+      queue_off: /^waiting for a place in the merge line: the merge line is turned off/,
+      other: /^waiting for a place in the merge line: another cause the merge record does not name$/,
+    };
+    for (const [reason, re] of Object.entries(expected)) {
+      const copy = seatWaitCopy(reason as Parameters<typeof seatWaitCopy>[0], null);
+      expect(copy.message).toMatch(re);
+      expect(copy.step).toBe("waiting for a place in the merge line");
+      expect(copy.message).not.toMatch(/\bseat\b|\btrain\b/);
+    }
+    // "other" uses the named detail when there is one.
+    expect(seatWaitCopy("other", "the fix for a broken main is landing first").message).toBe("waiting for a place in the merge line: the fix for a broken main is landing first");
+  });
+
   it("reads a failing step in one plain line", () => {
     expect(failingLine("ok\nerror TS2322: bad type\nmore")).toMatch(/TS2322/);
     expect(failingLine("")).toBeNull();
@@ -498,6 +519,27 @@ describe("merge queue screen in server mode (BOS-597)", () => {
       // BOS-2508: with no place of its own, the company-wide count is worded as what it counts, never as "ahead".
       expect(other.statusLine!.step).toBe("waiting for a check slot (3 checks waiting in the shared line)");
       expect(other.statusLine!.blocker).toMatch(/Every slot is busy: slot 1: APP-1/);
+    });
+
+    // BOS-4217: a seat wait names why it is happening in plain words, taken from the reason on the ticket's merge line.
+    it("says why a merge waits for a place: every place taken, an update hold, or an interruption", async () => {
+      const c = (ctx = await setup());
+      const id = await waitingMerge(c);
+      const seat = async () => ({ slots: 2, busy: [{ ref: "APP-1", title: "A", kind: "merge check" }, { ref: "APP-2", title: "B", kind: "merge check" }], mainRed: false, fixRef: null, seatWait: [id] });
+      const why = (reason: "slots_full" | "update_hold" | "interrupted" | "other", detail: string | null = null) => ({ seatWaitReason: async () => ({ reason, detail }) });
+      const full = await labelOf(c, id, { queueDetail: seat, ...why("slots_full") });
+      expect(full.statusLine!.message).toBe("waiting for a place in the merge line: every place in the merge line is taken");
+      expect(full.statusLine!.step).toBe("waiting for a place in the merge line");
+      const update = await labelOf(c, id, { queueDetail: seat, ...why("update_hold") });
+      expect(update.statusLine!.message).toMatch(/a server or runner update is holding new checks/);
+      expect(update.statusLine!.step).toBe("waiting for a place in the merge line");
+      const restart = await labelOf(c, id, { queueDetail: seat, ...why("interrupted") });
+      expect(restart.statusLine!.message).toMatch(/the server restarted during its merge/);
+      const other = await labelOf(c, id, { queueDetail: seat, ...why("other", "the fix for a broken main is landing first") });
+      expect(other.statusLine!.message).toBe("waiting for a place in the merge line: the fix for a broken main is landing first");
+      // No reason recorded and no lookup: it says every place is taken rather than nothing.
+      const none = await labelOf(c, id, { queueDetail: seat });
+      expect(none.statusLine!.message).toBe("waiting for a place in the merge line: every place in the merge line is taken");
     });
 
     // BOS-1803: a seat waiter says how many wait ahead for a seat, and a lane merge says so, on the row and the ticket's status line.

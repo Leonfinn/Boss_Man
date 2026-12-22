@@ -50,9 +50,9 @@
 // lookup off the company-wide range), so it survives a server restart. Recording never fails the merge it
 // describes: a write error is swallowed. The rows carry no agent, so the brief and "what did this run do"
 // readers that count an agent's activity never see them; the brief also skips the kind outright.
-import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { activity, checkJobs, companies, settings, tickets } from "../db/schema.js";
+import { activity, checkJobs, companies, mergeRestartHolds, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 
 export const MERGE_LINE_KIND = "merge_line";
@@ -60,6 +60,19 @@ export const MERGE_LINE_KIND = "merge_line";
 export const CANCELLED = "cancelled";
 
 export type HoldReason = "carried" | "sign_off" | "card" | "review_hold" | "host" | "unchecked" | "waits_on" | "train" | "turn" | "quick_check" | "release_window";
+
+/**
+ * BOS-4217: why a merge waits for a place in the merge line (hold "train", and "turn" where known). The merge line used to
+ * say only "waiting for a place in the merge train", so a reading could not tell a full line from a server update or a
+ * restart holding it (BOS-4014: 233 min of waits with slots looking free). "other" always carries its `whyText`.
+ *   slots_full       every seat in the line is taken
+ *   check_slots_full the unproven cap keeps it out of a free seat because the check slots are all busy
+ *   update_hold      a server update or runner update is holding new checks
+ *   interrupted      the server restarted during its merge, and only a few merges restart at once
+ *   queue_off        the owner turned the merge line off, so it waits for its landing turn in the old way
+ *   other            anything else, named in `whyText`
+ */
+export type SeatWaitWhy = "slots_full" | "check_slots_full" | "update_hold" | "interrupted" | "queue_off" | "other";
 export type CheckWay = "gate" | "merged" | "queue";
 
 export type MergeLineEvent =
@@ -73,7 +86,8 @@ export type MergeLineEvent =
   /** ranOn (BOS-1435): "company runner" or the check worker's name, for a queued check. */
   | { event: "check_started"; check: string; way: CheckWay; jobId?: string; ranOn?: string }
   | { event: "check_ended"; check: string; way: CheckWay; jobId?: string; passed: boolean | null; why?: string }
-  | { event: "hold_started"; hold: HoldReason; note?: string; carried?: Array<{ ticketId: string; title: string }>; decisionId?: string | null }
+  /** BOS-4217: `why`/`whyText` say why a "train" or "turn" wait for a place is happening (see SeatWaitWhy). */
+  | { event: "hold_started"; hold: HoldReason; note?: string; why?: SeatWaitWhy; whyText?: string; carried?: Array<{ ticketId: string; title: string }>; decisionId?: string | null }
   | { event: "hold_ended"; hold: HoldReason; since: string; heldMs: number }
   | { event: "merged"; commit: string | null }
   /** BOS-1461: a merge attempt that did not land, with why (`reason`) and the check job it was about, when there is one. */
@@ -189,7 +203,10 @@ const SUMMARY: { [K in MergeLineEvent["event"]]: (e: Extract<MergeLineEvent, { e
   rerun: (e) => `Merge line: failed check run once more${e.passed === true ? ": passed (a flaky failure)" : e.passed === false ? ": failed again" : ""}`,
   check_started: () => "Merge line: check started",
   check_ended: (e) => `Merge line: check ${e.passed === true ? "passed" : e.passed === false ? "failed" : "did not finish"}`,
-  hold_started: (e) => (e.hold === "turn" ? `Merge line: waiting behind another ticket's landing turn${e.note ? `: ${e.note}` : ""}` : `Merge line: held (${e.hold})${e.note ? `: ${e.note}` : ""}`),
+  hold_started: (e) =>
+    e.hold === "turn"
+      ? `Merge line: waiting behind another ticket's landing turn${e.note ? `: ${e.note}` : ""}`
+      : `Merge line: held (${e.hold})${e.why ? ` [${e.why}${e.whyText ? `: ${e.whyText}` : ""}]` : ""}${e.note ? `: ${e.note}` : ""}`,
   hold_ended: (e) => `Merge line: hold (${e.hold}) ended after ${Math.round(e.heldMs / 60_000)} min`,
   merged: (e) => `Merge line: merged${e.commit ? ` as ${e.commit.slice(0, 12)}` : ""}`,
   attempt_failed: (e) => `Merge line: merge attempt failed (${e.reason})${e.note ? `: ${e.note}` : ""}`,
@@ -453,6 +470,47 @@ export async function lastLandingAt(db: Db, companyId: string, projectId: string
 }
 
 /**
+ * BOS-4217: the reason on this ticket's newest merge-line "train" hold, or null when its newest row is not such a hold (it is
+ * seated, waiting for a check, merged, gone). Read from the stored rows, so the Merge queue page and a reading agree.
+ */
+export async function newestSeatHold(db: Db, ticketId: string): Promise<{ reason: string; detail: string | null; at: Date } | null> {
+  const [row] = await db
+    .select({ detail: activity.detail, at: activity.at })
+    .from(activity)
+    .where(and(eq(activity.kind, MERGE_LINE_KIND), eq(activity.ticketId, ticketId)))
+    .orderBy(desc(activity.at))
+    .limit(1);
+  const d = row?.detail as { event?: unknown; hold?: unknown; why?: unknown; whyText?: unknown } | null | undefined;
+  if (!d || d.event !== "hold_started" || d.hold !== "train") return null;
+  const reason = typeof d.why === "string" ? d.why : null;
+  return { reason: reason ?? "other", detail: typeof d.whyText === "string" ? d.whyText : null, at: row!.at };
+}
+
+/**
+ * BOS-4217: records that this ticket's merge was started again after a server takeover (the restart cap's own count), so a wait
+ * for a place reads as "interrupted" rather than "slots full". Best effort: a failure only loses the reason.
+ */
+export async function markRestarted(db: Db, ticketId: string): Promise<void> {
+  await db.insert(mergeRestartHolds).values({ ticketId }).onConflictDoUpdate({ target: mergeRestartHolds.ticketId, set: { since: new Date() } }).catch(() => undefined);
+}
+
+/** BOS-4217: whether this ticket's merge was restarted after a takeover and has not passed a check since; false on a failed read. */
+export async function restartedSinceStart(db: Db, ticketId: string): Promise<boolean> {
+  const [row] = await db.select({ since: mergeRestartHolds.since }).from(mergeRestartHolds).where(eq(mergeRestartHolds.ticketId, ticketId)).catch(() => []);
+  return !!row;
+}
+
+/** BOS-4217: drops a ticket's restart mark (its check passed, or it left the approved list); best effort. */
+export async function clearRestarted(db: Db, ticketId: string): Promise<void> {
+  await db.delete(mergeRestartHolds).where(eq(mergeRestartHolds.ticketId, ticketId)).catch(() => undefined);
+}
+
+/** BOS-4217: drops restart marks older than a day (a merge that never finished leaves a row behind); best effort. */
+export async function pruneRestartHolds(db: Db, now = new Date()): Promise<void> {
+  await db.delete(mergeRestartHolds).where(lt(mergeRestartHolds.since, new Date(now.getTime() - LAST_LANDING_LOOKBACK_MS))).catch(() => undefined);
+}
+
+/**
  * BOS-3542: records that the CEO or the owner stopped this ticket's merge attempt. It is a "left" row (to: cancelled), which every
  * loop of a landing already reads through leftLineSince, so the attempt ends wherever it waits (a train seat, a check round, a
  * GitHub CI wait, a retry pause), from the stored row and so across a restart. lineEvent drops a "left" for a ticket that
@@ -467,6 +525,8 @@ export async function recordCancelled(db: Db, t: { id: string; companyId: string
   await record(db, { companyId: t.companyId, ticketId: t.id, kind: MERGE_LINE_KIND, summary: summaryOf(e), detail: e as unknown as Record<string, unknown>, at: new Date() });
 }
 
+// BOS-4217: the seat-wait's own reason is part of the hold, so a wait that changes cause (cap → update hold → restart) is
+// a new hold row, not the same one kept open.
 /**
  * BOS-4171: true when the ticket's last merge-line "approved", "attempt" or "left" row is a stop by cancel_merge (a "left"
  * to cancelled) and nothing has started a merge since. Such a merge was stopped on purpose, not interrupted, so the sweep's
@@ -487,6 +547,7 @@ export async function lastAttemptCancelled(db: Db, ticketId: string): Promise<bo
 
 const sameHold =(a:Extract<MergeLineEvent, { event: "hold_started" }>, b: Extract<MergeLineEvent, { event: "hold_started" }>) =>
   a.hold === b.hold &&
+  a.why === b.why &&
   (a.carried ?? []).map((c) => c.ticketId).sort().join(",") === (b.carried ?? []).map((c) => c.ticketId).sort().join(",");
 
 /**
