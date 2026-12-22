@@ -115,7 +115,7 @@ export function summaryCovered(message: string, named: string[]): boolean {
   });
 }
 /** BOS-2082: GitHub's answer to a re-run of failed jobs; `why` is said on the ticket when it refused. */
-export type RerunAnswer = { ok: true } | { ok: false; status?: number; why: string; /** BOS-4238: GitHub's own words (redacted, cut), kept so a refused account can be told from a missing permission. */ said?: string; /** BOS-4238: no call was made: the second account's token is paused after GitHub refused it as suspended, blocked or revoked. */ paused?: true; /** BOS-4319: GitHub answered with a rate-limit refusal; never fall back to the other token. */ rateLimited?: true; retryAt?: Date };
+export type RerunAnswer = { ok: true } | { ok: false; status?: number; why: string; /** BOS-4238: GitHub's own words (redacted, cut), kept so a refused account can be told from a missing permission. */ said?: string; /** BOS-4238: no call was made: the second account's token is paused after GitHub refused it as suspended, blocked or revoked. */ paused?: true; /** BOS-4255: no call was made: this target never writes with the owner's token and has no second account's token. */ skipped?: true; /** BOS-4319: GitHub answered with a rate-limit refusal; never fall back to the other token. */ rateLimited?: true; retryAt?: Date };
 /** GitHub's message in one line, redacted and cut (a refusal is quoted on cards and tickets). */
 export const saidOf = (message: string): string => redactForModel(message).replace(/\s+/g, " ").slice(0, 200);
 /**
@@ -127,7 +127,7 @@ export const saidOf = (message: string): string => redactForModel(message).repla
  * Wording GitHub gives for a suspension is not yet confirmed from a real refusal, so a 403 with other words stays "other"
  * (the old fall back); a 401 is always "stopped".
  */
-export const STOPPED_WORDS =/suspend|revoked|bad credentials|\b(?:account|user|token)\b[^.]{0,60}\b(?:blocked|disabled|flagged|locked)\b|\b(?:blocked|disabled|flagged|locked)\b[^.]{0,40}\b(?:account|user|token)\b/i;
+export const STOPPED_WORDS = /suspend|revoked|bad credentials|\b(?:account|user|token)\b[^.]{0,60}\b(?:blocked|disabled|flagged|locked)\b|\b(?:blocked|disabled|flagged|locked)\b[^.]{0,40}\b(?:account|user|token)\b/i;
 export function actionsRefusalKind(status: number | undefined, message: string, opts?: { rateLimited?: boolean }): "stopped" | "rate_limited" | "other" {
   if (opts?.rateLimited || status === 429 || (status === 403 && RATE_LIMIT_TEXT.test(message))) return "rate_limited";
   if (status === 401) return "stopped";

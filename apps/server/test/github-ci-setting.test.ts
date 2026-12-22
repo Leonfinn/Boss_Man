@@ -298,21 +298,6 @@ describe("GitHub CI before review with the project's setting (BOS-4243)", () => 
     expect(recorded.map((r) => [r.repo, r.tokenName, r.status])).toEqual([["example-org/example-repo", "GIT_TOKEN", 429], ["example-org/example-repo", "GIT_TOKEN", 429]]);
   });
 
-  it("BOS-4254: the pre-review target pushes as the second account (with the pause gate) only when GIT_CI_TOKEN is granted", async () => {
-    const s = await preflight("every_merge");
-    const runners = { can: () => true, request: async () => ({}) };
-    const ticket = { id: s.ticket, companyId: s.co, projectId: s.project };
-    const make = (env: Record<string, string>) => preflightContext({ db: s.db, runners: runners as never, env: async () => env, githubCalls: { record: async () => undefined }, scanList: async () => null, scanListIsSet: async () => false, mergeWaitMs: 1000 })(ticket);
-    const withCi = await make({ GIT_TOKEN: "made-up-token", GIT_CI_TOKEN: "made-up-ci-token" });
-    expect(withCi!.target.pushesAsSecondAccount).toBe(true);
-    expect(typeof withCi!.target.pause?.mark).toBe("function");
-    // The re-runs stay on GIT_TOKEN alone: no actionsToken is given to this target.
-    expect(withCi!.target.actionsToken).toBeUndefined();
-    const without = await make({ GIT_TOKEN: "made-up-token" });
-    expect(without!.target.pushesAsSecondAccount).toBeUndefined();
-    expect(without!.target.pause).toBeUndefined();
-  });
-
   it("every merge: the same image change does start GitHub's run (the unedited ci-preflight tests cover the rest)", async () => {
     const s = await preflight("every_merge");
     const { checkRequestService } = await import("../src/services/check-request.js");

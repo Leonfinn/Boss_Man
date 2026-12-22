@@ -147,7 +147,7 @@ describe("BOS-4254: a refused push through publishAndWait", () => {
   const refusing = (text: string) => ({ publish: async () => Promise.reject(new Error(text)) as never });
   const pushTargets: Array<[string, () => CiTarget & { _g: ReturnType<typeof fakeGate> }]> = [
     ["the merge gate's target (actionsToken set)", () => { const _g = fakeGate(); return { cfg, token: "main-token", actionsToken: "ci-token", pause: _g.gate, _g }; }],
-    ["the pre-review target (the runner pushes as the second account, no Actions write with it)", () => { const _g = fakeGate(); return { cfg, token: "main-token", pushesAsSecondAccount: true, pause: _g.gate, _g }; }],
+    ["the pre-review target (never writes with the owner's token)", () => { const _g = fakeGate(); return { cfg, token: "main-token", actionsToken: "ci-token", ownerTokenNeverWrites: true, pause: _g.gate, _g }; }],
   ];
 
   it.each(pushTargets)("%s: the recorded wording marks the pause once and answers paused; nothing is read or pushed after", async (_n, make) => {
@@ -190,14 +190,14 @@ describe("BOS-4254: a refused push through publishAndWait", () => {
   it("while a pause is on no push is made at all (BOS-4238), also for the pre-review target", async () => {
     let pushes = 0;
     const g = fakeGate({ said: "x", until: new Date(Date.now() + 60_000) });
-    const r = await wait({ cfg, token: "main-token", pushesAsSecondAccount: true, pause: g.gate }, fakeGitHub(null, passed).hosts as never, { publish: async () => (pushes++, Promise.reject(new Error(RECORDED))) as never });
+    const r = await wait({ cfg, token: "main-token", actionsToken: "ci-token", ownerTokenNeverWrites: true, pause: g.gate }, fakeGitHub(null, passed).hosts as never, { publish: async () => (pushes++, Promise.reject(new Error(RECORDED))) as never });
     expect(r.outcome).toEqual({ kind: "paused", said: "x" });
     expect(pushes).toBe(0);
   });
 
   it("a push GitHub takes reports the second account as recovered, also for the pre-review target", async () => {
     const g = fakeGate();
-    await wait({ cfg, token: "main-token", pushesAsSecondAccount: true, pause: g.gate }, fakeGitHub(null, passed).hosts as never);
+    await wait({ cfg, token: "main-token", actionsToken: "ci-token", ownerTokenNeverWrites: true, pause: g.gate }, fakeGitHub(null, passed).hosts as never);
     expect(g.events).toEqual(["recovered"]);
   });
 });

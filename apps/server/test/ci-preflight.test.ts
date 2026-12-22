@@ -20,7 +20,7 @@ const wf = { path: "apps/runner/Dockerfile", added: 1, removed: 0 };
 const wfEdit = { path: ".github/workflows/ci.yml", added: 1, removed: 0 };
 const diff = (files: WorkspaceDiff["files"], head = "headcommit1"): WorkspaceDiff => ({ baseCommit: "b", head, tree: `tree-${head}`, commits: [{ sha: head, subject: "x" }], files, diff: "", truncated: false });
 
-async function setup(opts: { files: WorkspaceDiff["files"]; ci?: "passed" | "failed"; head?: string; context?: boolean; mainWorkflows?: boolean; quick?: "passed" | "none"; paths?: string[]; texts?: Record<string, string>; /** BOS-4254: the runner's push fails with this text; the target pushes as the second account and records each pause it is asked to mark. */ publishError?: string }) {
+async function setup(opts: { files: WorkspaceDiff["files"]; ci?: "passed" | "failed"; head?: string; context?: boolean; mainWorkflows?: boolean; quick?: "passed" | "none"; paths?: string[]; texts?: Record<string, string>; /** BOS-4254: the runner's push fails with this text; the target has a second account's token and records each pause it is asked to mark. */ publishError?: string }) {
   const { db } = await shared;
   await db.delete(checkJobs);
   await db.delete(settings);
@@ -55,7 +55,7 @@ async function setup(opts: { files: WorkspaceDiff["files"]; ci?: "passed" | "fai
     context: async () =>
       opts.context === false
         ? null
-        : { target: { cfg, token: "made-up-token", ...(opts.publishError ? { pause, pushesAsSecondAccount: true } : {}) }, prepare: async () => ({ status: "prepared", commit: "mergecommit1", tree: "mergetree1", targetSha: "mainhead1" }), publish, unpublish, ...(opts.mainWorkflows ? { mainWorkflows: true } : {}) },
+        : { target: { cfg, token: "made-up-token", ...(opts.publishError ? { pause, actionsToken: "made-up-ci-token", ownerTokenNeverWrites: true } : {}) }, prepare: async () => ({ status: "prepared", commit: "mergecommit1", tree: "mergetree1", targetSha: "mainhead1" }), publish, unpublish, ...(opts.mainWorkflows ? { mainWorkflows: true } : {}) },
   });
   const raw = checkRequestService(db, { diff: async () => d, preflight });
   // These tests are about the CI hold; the quick check hold (BOS-1922) is tested in check-request.test.ts, so a queued quick job counts as passed here.
@@ -69,13 +69,13 @@ const settled = async (s: Awaited<ReturnType<typeof setup>>) => {
 
 describe("GitHub CI before review (BOS-1664)", () => {
   // BOS-4254: the runner pushes this copy as the second account too. The text is the live wording of the 11 Dec refusals.
-  it("a push refused as the second account being suspended marks the pause and tells the author GitHub CI is paused, not that the code failed", async () => {
+  it("a push refused as the second account being suspended marks the pause and skips GitHub CI before review, without failing the ticket", async () => {
     const s = await setup({ files: [wf], publishError: "Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: remote: Your account is suspended. Please visit https://support.github" });
     await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
     await settled(s);
     expect(s.marks).toEqual([expect.objectContaining({ status: 403, said: expect.stringContaining("Your account is suspended") })]);
     expect(s.wakes[0]!.note).toContain("GitHub CI is paused");
-    expect(s.wakes[0]!.note).not.toMatch(/could not be started/);
+    expect(s.wakes[0]!.note).toContain("): skipped.");
   });
 
   it("a CI change publishes the merge, reads the run, stores the pass and wakes the author", async () => {
