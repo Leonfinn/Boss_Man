@@ -9,7 +9,7 @@ import { buildApp } from "../src/app.js";
 import { issueRunToken } from "../src/mcp.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, decisions, detectorTallies, expectations, features, runs, settings, stuckCounts, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { agents, decisions, detectorTallies, expectations, features, runs, settings, stuckCounts, ticketDependencies, ticketMessages, tickets, wakes, watchdogActions } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
 import { READBACK_MAX_MS, recordFaultPlan, startForFeatures, startReadback } from "../src/services/stuck-ledger.js";
 import { HOLD_REASON, WRAPUP_HOLD_REASON } from "../src/services/maintenance.js";
@@ -242,10 +242,15 @@ describe("receipts and climbs (criterion 4)", () => {
     expect((await ctx.ladderOf(c2!.id)).rung).toBe("ceo");
   });
 
-  const raiseQueuedFault = async (key: string) => {
-    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: key, systemState: "ready", assigneeAgentId: ctx.dev.id }).returning();
-    return ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "blocker-done-not-moved", key, ticketId: t!.id, evidence: "Stuck.", fixerAgentId: ctx.dev.id, blocksOwner: false, clearWhen: { kind: "expectationMet", expectationId: "00000000-0000-0000-0000-000000000000" } });
+  const raiseQueuedFault = async (key: string, opts: { title?: string; agentId?: string } = {}) => {
+    const agentId = opts.agentId ?? ctx.dev.id;
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: opts.title ?? key, systemState: "ready", assigneeAgentId: agentId }).returning();
+    return ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "blocker-done-not-moved", key, ticketId: t!.id, evidence: "Stuck.", fixerAgentId: agentId, blocksOwner: false, clearWhen: { kind: "expectationMet", expectationId: "00000000-0000-0000-0000-000000000000" } });
   };
+  const openCeoFaults = async () =>
+    (await ctx.faultCards()).filter((c) => c.status === "open" && (c.context as { ladder: Ladder }).ladder.rung === "ceo");
+  const ceoAlertHops = () =>
+    ctx.db.select().from(watchdogActions).where(and(eq(watchdogActions.companyId, ctx.companyId), eq(watchdogActions.kind, "alert_hop"), eq(watchdogActions.targetAgentId, ctx.ceo.id)));
 
   it("BOS-4536: a queued wake behind its agent's live run does not climb at 60 minutes; it climbs once that run has ended", async () => {
     const c2 = await raiseQueuedFault("k-behind-run");
@@ -269,7 +274,7 @@ describe("receipts and climbs (criterion 4)", () => {
     expect((await ctx.ladderOf(c2!.id)).rung).toBe("ceo");
   });
 
-  it("BOS-4536: five wakes freed for one busy agent raise nothing inside the window, and all climb after 120 minutes", async () => {
+  it("BOS-4536 / BOS-4538: five wakes freed for one busy agent raise nothing inside the window, and raise one grouped alert after 120 minutes", async () => {
     const cards = [];
     for (let i = 0; i < 5; i++) cards.push(await raiseQueuedFault(`k-five-${i}`));
     await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock });
@@ -278,7 +283,93 @@ describe("receipts and climbs (criterion 4)", () => {
     for (const c of cards) expect((await ctx.ladderOf(c!.id)).rung).toBe("fixer");
     ctx.advance(31);
     await ctx.built.ledger.pass();
-    for (const c of cards) expect((await ctx.ladderOf(c!.id)).rung).toBe("ceo");
+    const ceoCards = await openCeoFaults();
+    expect(ceoCards).toHaveLength(1);
+    for (let i = 0; i < 5; i++) expect(ceoCards[0]!.question).toContain(`"k-five-${i}"`);
+    expect(await ceoAlertHops()).toHaveLength(1);
+  });
+
+  it("BOS-4538: 5 undelivered wakes for one agent with no live run raise one alert naming all 5; a sixth joins the same alert", async () => {
+    const names = ["Fix billing", "Add search", "Trim logs", "Cache feed", "Sort queue"];
+    for (let i = 0; i < names.length; i++) await raiseQueuedFault(`k-grp-${i}`, { title: names[i] });
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+
+    const firstPass = await openCeoFaults();
+    expect(firstPass).toHaveLength(1);
+    expect(firstPass[0]!.question).toContain("5 undelivered wakes for Developer");
+    for (const name of names) expect(firstPass[0]!.question).toContain(`"${name}"`);
+    expect((firstPass[0]!.context as { items: unknown[] }).items).toHaveLength(5);
+    expect((await ctx.faultCards()).filter((c) => c.status === "open")).toHaveLength(1);
+    expect(await ceoAlertHops()).toHaveLength(1);
+    const ceoWakesBefore = (await ctx.faultWakes()).filter((w) => w.agentId === ctx.ceo.id);
+    expect(ceoWakesBefore).toHaveLength(1);
+
+    // A sixth undelivered wake for the same agent joins the open alert rather than raising a new one.
+    await raiseQueuedFault("k-grp-5", { title: "Update footer" });
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+
+    const secondPass = await openCeoFaults();
+    expect(secondPass).toHaveLength(1);
+    expect(secondPass[0]!.id).toBe(firstPass[0]!.id);
+    expect(secondPass[0]!.question).toContain("6 undelivered wakes for Developer");
+    for (const name of [...names, "Update footer"]) expect(secondPass[0]!.question).toContain(`"${name}"`);
+    expect((secondPass[0]!.context as { items: unknown[] }).items).toHaveLength(6);
+    expect((await ctx.faultCards()).filter((c) => c.status === "open")).toHaveLength(1);
+    expect(await ceoAlertHops()).toHaveLength(1);
+    expect((await ctx.faultWakes()).filter((w) => w.agentId === ctx.ceo.id)).toHaveLength(1);
+  });
+
+  it("BOS-4538: undelivered wakes for two different agents raise two alerts, one per agent", async () => {
+    const [other] = await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: "Designer", role: "worker", agentKind: "claude" }).returning();
+    for (const title of ["API retry", "Webhook timeout", "Queue drain"]) await raiseQueuedFault(`k-a-${title}`, { title, agentId: ctx.dev.id });
+    for (const title of ["Header layout", "Mobile drawer"]) await raiseQueuedFault(`k-b-${title}`, { title, agentId: other!.id });
+
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+
+    const ceoCards = await openCeoFaults();
+    expect(ceoCards).toHaveLength(2);
+    expect((await ctx.faultCards()).filter((c) => c.status === "open")).toHaveLength(2);
+    expect(await ceoAlertHops()).toHaveLength(2);
+
+    const devCard = ceoCards.find((c) => c.question.includes("Developer"));
+    const otherCard = ceoCards.find((c) => c.question.includes("Designer"));
+    expect(devCard).toBeDefined();
+    expect(otherCard).toBeDefined();
+    for (const title of ["API retry", "Webhook timeout", "Queue drain"]) {
+      expect(devCard!.question).toContain(`"${title}"`);
+      expect(otherCard!.question).not.toContain(`"${title}"`);
+    }
+    for (const title of ["Header layout", "Mobile drawer"]) {
+      expect(otherCard!.question).toContain(`"${title}"`);
+      expect(devCard!.question).not.toContain(`"${title}"`);
+    }
+  });
+
+  it("BOS-4538: a second undelivered wake arriving in a later pass joins the first alert, and a clean run closes it", async () => {
+    await raiseQueuedFault("k-stag-1", { title: "First job" });
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    const afterFirst = await openCeoFaults();
+    expect(afterFirst).toHaveLength(1);
+
+    await raiseQueuedFault("k-stag-2", { title: "Second job" });
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    const afterSecond = await openCeoFaults();
+    expect(afterSecond).toHaveLength(1);
+    expect(afterSecond[0]!.id).toBe(afterFirst[0]!.id);
+    expect(afterSecond[0]!.question).toContain('"First job"');
+    expect(afterSecond[0]!.question).toContain('"Second job"');
+    expect(await ceoAlertHops()).toHaveLength(1);
+
+    // Once the agent finishes a clean run, alert-clearing withdraws the grouped alert by itself.
+    ctx.advance(2);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock, endedAt: clock, outcome: "done" });
+    await ctx.built.alerts.sweep();
+    expect(await openCeoFaults()).toHaveLength(0);
   });
 
   it("not acted on by actBy: climbs once to the CEO, parks there, and never reaches the owner", async () => {
