@@ -10,7 +10,9 @@
 #     /api/health answering and the owner-account page served;
 #   3 `up -d --force-recreate`, and TrueNAS's Redeploy (`down --remove-orphans`, then `up -d --force-recreate --remove-orphans`),
 #     leave the master key and the database password byte for byte as they were (sha256 before and after) and the data intact
-#     (a made-up row put in the database before comes back).
+#     (a made-up row put in the database before comes back);
+#   4 the TrueNAS backup copy, removal and restore commands of docs/35, read out of its code blocks and run as printed (`up -d`
+#     stands in for Install via YAML), bring the made-up row and the saved master key back on a fresh install.
 # At the end it removes what it made, as docs/35 "Start again from nothing" says, and fails if a container or volume remains.
 # That removal takes the database and the keys, so run this only on a throw-away Docker host: it refuses, touching nothing,
 # when the machine already has a container, volume or network of the project ix-boss-man, or when Docker cannot say.
@@ -41,6 +43,17 @@ fi
 fail=0
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
+guide="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/docs/35-install-from-images.md"
+# The command lines in the code blocks under one "#### " heading of the guide, as written.
+guide_cmds() { awk -v h="#### $1" '$0==h{s=1;next} /^###/{s=0} s&&/^```/{f=!f;next} s&&f' "$guide"; }
+c_copy="$(guide_cmds "TrueNAS: copy the keys and database backups off")"
+c_restore="$(guide_cmds "TrueNAS: restore onto a fresh install")"
+c_remove="$(guide_cmds "TrueNAS: remove Boss Man completely")"
+count() { printf '%s\n' "$1" | grep -c .; }
+if [ "$(count "$c_copy") $(count "$c_restore") $(count "$c_remove")" != "2 10 6" ]; then
+  echo "truenas-file-live: the guide's TrueNAS commands are not the ones this test runs (copy, restore, remove: want 2 10 6 lines, got $(count "$c_copy") $(count "$c_restore") $(count "$c_remove")). Nothing was started or removed."
+  exit 1
+fi
 T="$(mktemp -d)"
 cp "$src" "$T/app.yml"
 cd "$T" || exit 1 # an empty folder: no settings file, no other compose file next to it
@@ -108,5 +121,35 @@ if dc down --remove-orphans > "$T/down.log" 2>&1 && dc up -d --force-recreate --
 wait_health "after Redeploy"
 ok "the server answers /api/health after Redeploy"
 check_same "after Redeploy"
+
+# 4. The guide's commands, each line run in this folder as printed; the first that fails stops the test.
+as_written() { # as_written <what> <command lines>
+  local cmd
+  while IFS= read -r cmd; do
+    timeout 180 bash -o pipefail -c "$cmd" < /dev/null >> "$T/guide.log" 2>&1 || { diag; bad "$1: the guide's command failed: $cmd: $(tail -n 5 "$T/guide.log" | tr '\n' ';')"; exit 1; }
+  done <<< "$2"
+  ok "$1: the guide's commands work as written"
+}
+# A fresh daily backup that holds the made-up row: the service dumps at once when it starts and finds none.
+docker exec "$P-backup-1" bash -c 'rm -f -- /backups/daily-*' > "$T/backup.log" 2>&1 && docker restart "$P-backup-1" >> "$T/backup.log" 2>&1 || { bad "could not restart the backup service: $(cat "$T/backup.log")"; exit 1; }
+deadline=$((SECONDS + 120))
+until docker exec "$P-backup-1" bash -c 'ls /backups/daily-*.sql.gz' > "$T/backup.log" 2>&1; do
+  [ "$SECONDS" -lt "$deadline" ] || { diag; bad "the backup service made no daily file within 2 minutes"; exit 1; }
+  sleep 2
+done
+as_written "copy the keys and backups off" "$c_copy"
+[ "$(stat -c %a "$T/boss-man-keys.tgz")" = 600 ] && ok "the keys archive is readable only by its owner" || bad "keys archive mode is $(stat -c %a "$T/boss-man-keys.tgz")"
+as_written "remove completely" "$(head -n 4 <<< "$c_remove")"
+while IFS= read -r cmd; do
+  left="$(bash -c "$cmd" 2>&1)" && [ -z "$left" ] && ok "nothing is left: $cmd" || bad "after the removal '$cmd' printed: $left"
+done <<< "$(tail -n 2 <<< "$c_remove")"
+if ! dc up -d > "$T/up4.log" 2>&1; then cat "$T/up4.log"; diag; bad "the fresh install for the restore failed"; exit 1; fi
+wait_health "fresh install for the restore"
+as_written "restore onto a fresh install" "$c_restore"
+wait_health "after the restore"
+rows="$(dc exec -T db psql -U bossman -d bossman -At -c "SELECT x FROM truenas_file_marker" 2>&1)"
+[ "$rows" = 42 ] && ok "after the restore: the made-up row is back" || bad "after the restore: the made-up row is not back: $rows"
+restored="$(keys_sum 2> "$T/keys.err")"
+[ "$(head -n 1 <<< "$restored")" = "$(head -n 1 <<< "$keys_before")" ] && ok "after the restore: the saved master key is in place" || bad "after the restore: the master key is not the saved one"
 [ "$fail" = 0 ] && echo "truenas-file-live: everything passed"
 exit "$fail"

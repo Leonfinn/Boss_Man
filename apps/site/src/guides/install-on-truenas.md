@@ -23,7 +23,13 @@ Not yet confirmed on a real TrueNAS machine. The screen names below come from Tr
 
 In your browser, open the [releases page](@repo/releases). The newest release is at the top. Under its **Assets**, open `docker-compose.truenas.yml`. If your browser shows the text, select all of it and copy it. If it saves the file instead, open the saved file in any text editor, select all of it and copy it. (Not yet confirmed which of the two GitHub does for this file.)
 
-Copy all of it: it is about 370 lines and starts with comment lines that begin `# Boss Man`. Do not change anything in it. It holds the exact fingerprints (digests) of the images the release signed.
+Copy all of it: it is about 370 lines and starts with comment lines that begin `# Boss Man`. Do not change anything in it unless a step below says so. It holds the exact fingerprints (digests) of the images the release signed.
+
+**Check the file's signature (optional).** Do this on your own computer, before you paste. It needs a free tool called [cosign](https://docs.sigstore.dev/cosign/installation/). Download `docker-compose.truenas.yml` and `docker-compose.truenas.yml.sigstore.json` from the same release into one folder, run this there, and copy the text to paste from that saved file. It should print `Verified OK`:
+
+```sh Run on your own computer
+cosign verify-blob --bundle docker-compose.truenas.yml.sigstore.json --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity https://github.com/Leonfinn/Boss_Man/.github/workflows/release.yml@refs/heads/main docker-compose.truenas.yml
+```
 
 ### 2. Install it on the Apps screen
 
@@ -37,7 +43,7 @@ In the TrueNAS web page:
 
 The first start downloads the images, so it takes a few minutes. Not yet confirmed on a real TrueNAS screen, and not yet confirmed where TrueNAS 24.10 puts the **Install via YAML** button.
 
-**If the app says a port is already allocated.** Something else on the machine uses port 3100. Before you press **Save**, find the line `published: "3100"` in what you pasted (it sits under `target: 3100`) and change the number in quotes to a free one, for example `3102`. Leave `target: 3100` alone. Then use that number in step 4.
+**If the install fails.** The usual cause is that something else on the machine already uses port 3100 (TrueNAS's message only says the `up` action failed; its log says `port is already allocated`). TrueNAS takes an app whose first start failed off the Apps screen again, so do the steps above once more with the same name, and before you press **Save** find the line `published: "3100"` in what you pasted (it sits under `target: 3100`) and change the number in quotes to a free one, for example `3102`. Leave `target: 3100` alone. Then use that number in step 4. This comes from reading TrueNAS's code, not from a run on a real machine.
 
 ### 3. Wait until it runs
 
@@ -55,25 +61,93 @@ That is the whole install: you used no shell.
 
 ## After the install: copy the keys off this machine
 
-This is not part of the install, and it is the one part that needs a shell, because the Apps screen has no button for copying Docker's storage areas (not yet confirmed). Boss Man works without it, but do it before you rely on Boss Man: without the master key, Boss Man cannot read your stored secrets again, and a copy that stays on this machine is lost with it. Open **System → Shell** in the TrueNAS web page. This makes one file, `boss-man-keys.tgz`, readable only by you. Move it to another machine or disk and treat it like a password:
+This is not part of the install. It needs a shell, because the Apps screen has no button for copying Docker's storage areas (not yet confirmed). Boss Man works without it, but do it before you rely on Boss Man: without the master key, Boss Man cannot read your stored secrets again, and a copy that stays on this machine is lost with it.
+
+Open **System → Shell** in the TrueNAS web page. If Docker answers "permission denied", type `sudo -i` first. Go to a folder in one of your storage pools (`cd /mnt && ls` lists the pools), then make one file with the keys, `boss-man-keys.tgz`, readable only by you:
 
 ```sh Run in the TrueNAS shell
 (umask 077 && docker run --rm -v ix-boss-man_config:/from/config:ro -v ix-boss-man_db-secret:/from/db-secret:ro pgvector/pgvector:0.8.7-pg17-bookworm tar czf - -C /from . > boss-man-keys.tgz)
+```
+
+Copy the daily database backups next to it. The first one is made within about 15 minutes of the first start:
+
+```sh Run in the TrueNAS shell
+docker cp ix-boss-man-backup-1:/backups/. ./boss-man-backups
+```
+
+Move `boss-man-keys.tgz` and the `boss-man-backups` folder to another machine or disk, and treat the keys file like a password. None of the commands on this page from here on has been run on a real TrueNAS machine yet.
+
+## Restore onto a fresh install
+
+First install Boss Man from the Apps screen as above, with the same release as your backup or a newer one, and wait until it runs. Do not make an owner account. Then open **System → Shell** (`sudo -i` if needed), go to the folder that holds `boss-man-keys.tgz` and `boss-man-backups`, and run these in order.
+
+Stop Boss Man, then start only the database and wait until it says "accepting connections":
+
+```sh Run in the TrueNAS shell
+docker ps -q --filter label=com.bossman.install=ix-boss-man | xargs -r docker stop
+docker stop ix-boss-man-backup-1
+docker start ix-boss-man-db-1
+until docker exec ix-boss-man-db-1 pg_isready -U bossman; do sleep 2; done
+```
+
+Put your saved master key back. Only the key: the new install's database password already matches its database.
+
+```sh Run in the TrueNAS shell
+docker run --rm -v ix-boss-man_config:/to/config -v "$PWD":/from:ro pgvector/pgvector:0.8.7-pg17-bookworm tar xzpf /from/boss-man-keys.tgz -C /to ./config
+```
+
+Empty the new database and load your newest daily backup into it:
+
+```sh Run in the TrueNAS shell
+docker exec ix-boss-man-db-1 dropdb -U bossman --force bossman
+docker exec ix-boss-man-db-1 createdb -U bossman bossman
+gunzip -c "$(ls -1 boss-man-backups/daily-*.sql.gz | tail -n 1)" | docker exec -i ix-boss-man-db-1 psql -q -U bossman -d bossman -v ON_ERROR_STOP=1
+```
+
+Start everything again, then sign in with your old owner account:
+
+```sh Run in the TrueNAS shell
+docker ps -aq --filter label=com.bossman.install=ix-boss-man | xargs -r docker start
+docker start ix-boss-man-backup-1
+```
+
+## Remove Boss Man completely
+
+**This deletes your company data, your keys and the database.** Copy off what you want to keep first. Deleting the app card alone is not enough, because Boss Man's server, launcher and runners are not the card's to remove. In **System → Shell** (`sudo -i` if needed), remove the containers:
+
+```sh Run in the TrueNAS shell
+docker ps -aq --filter label=com.bossman.install=ix-boss-man | xargs -r docker rm -f
+docker ps -aq --filter label=com.docker.compose.project=ix-boss-man | xargs -r docker rm -f
+```
+
+Now delete the `boss-man` app on the Apps screen. Then remove its storage and networks:
+
+```sh Run in the TrueNAS shell
+docker volume ls -q --filter name=^ix-boss-man_ | xargs -r docker volume rm
+docker network ls -q --filter name=^ix-boss-man_ | xargs -r docker network rm
+```
+
+Both of these only list, and both must print nothing:
+
+```sh Run in the TrueNAS shell
+docker ps -a --format '{{.Names}}' --filter label=com.bossman.install=ix-boss-man
+docker volume ls -q --filter name=ix-boss-man
 ```
 
 ## Updates, and the app's buttons
 
 Update Boss Man from its own screen, **Settings → Server and runner → Updates → Install**, as on any other machine: see [How updates work](/guides/how-updates-work#on-an-image-install). That does not use the Apps screen.
 
-**Do not press Stop, Start, Redeploy, Edit or Delete on Boss Man's app card.** After its first update, Boss Man's updater is a container that Compose does not own, so TrueNAS's Start would try to make it again and Docker would refuse, and Stop would stop the database but leave the server running. This comes from reading TrueNAS's code and Boss Man's, not from a run on a real machine, and it is a known gap that the Boss Man team has on its list to fix. To remove Boss Man completely, follow "Start again from nothing" in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md#start-again-from-nothing) with `ix-boss-man` as the project name, then delete the app card.
+**Do not press Stop, Start, Redeploy, Edit or Delete on Boss Man's app card.** After its first update, Boss Man's updater is a container that Compose does not own, so TrueNAS's Start would try to make it again and Docker would refuse, and Stop would stop the database but leave the server running. This comes from reading TrueNAS's code and Boss Man's, not from a run on a real machine, and it is a known gap that the Boss Man team has on its list to fix. To remove Boss Man, use "Remove Boss Man completely" above.
 
-Boss Man's data lives in Docker's own storage on your apps pool. Copy the keys (see above) and the daily database backups off the machine: see "Daily database backup, copy-off and restore" in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md). It is not yet confirmed how TrueNAS's own app backups treat that storage.
+Boss Man's data lives in Docker's own storage on your apps pool, so copy the keys and the daily database backups off the machine (see above). It is not yet confirmed how TrueNAS's own app backups treat that storage.
 
 ## If something goes wrong
 
 - **TrueNAS says the file is invalid, or a required variable is missing.** You pasted the release's `docker-compose.images.yml`, or only part of the file. Copy all of `docker-compose.truenas.yml` again, from its first line to its last.
 - **The release has no `docker-compose.truenas.yml`.** See "Which releases have the file" at the top of this page.
 - **The page does not open from another computer.** Check you used the TrueNAS address with `:3100` (or the port you chose in step 2). If the app shows running but the page does not open, a firewall is blocking that port.
-- **The app card says the app failed, and `ix-boss-man-setup-1` is the one that stopped.** Open the logs of that container and send what they say to the Boss Man team on [GitHub](@repo/issues). A normal run ends with `Setup is done`.
+- **The app card says the app failed, and `ix-boss-man-setup-1` is the one that stopped.** Open the logs of that container. A normal run ends with `Setup is done`. If they say `Setup stopped and made no new key`, the master key has been lost: follow "If the master key is lost" in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md#if-the-master-key-is-lost). Otherwise send what they say to the Boss Man team on [GitHub](@repo/issues).
+- **The install fails again with a different port.** Send the error TrueNAS shows to the Boss Man team on [GitHub](@repo/issues).
 
 {{> install/no-port-forward}}

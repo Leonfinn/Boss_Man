@@ -49,4 +49,15 @@ run
 grep -q "refusing to run" <<< "$out" && fail "refused an empty machine: $out"
 grep -q "FAIL config -q" <<< "$out" || fail "an empty machine did not reach the first step: $out"
 
+# The live test runs the guide's own commands: a guide edit that drops one stops it before anything starts, and the run above
+# (which reached the first step) shows the guide as it is has them all.
+mkdir -p "$S/tree/scripts" "$S/tree/docs"
+cp "$REPO_ROOT/scripts/truenas-file-live.sh" "$S/tree/scripts/"
+grep -v '^docker start ix-boss-man-db-1$' "$REPO_ROOT/docs/35-install-from-images.md" > "$S/tree/docs/35-install-from-images.md"
+: > "$S/log"
+out="$(env PATH="$S/bin:$PATH" FAKE_LOG="$S/log" "$S/tree/scripts/truenas-file-live.sh" "$S/app.yml" 2>&1)" && rc=0 || rc=$?
+[ "$rc" = 1 ] || fail "a guide with a restore step missing: exit $rc: $out"
+grep -q "got 2 9 6" <<< "$out" || fail "a guide with a restore step missing, not named: $out"
+[ -z "$(touched)" ] || fail "a guide with a restore step missing, it still ran: $(touched)"
+
 echo "truenas-file-live.test.sh: ok"
