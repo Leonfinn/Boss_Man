@@ -1,12 +1,15 @@
 import { randomBytes } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { runners, runs, tickets, wakes } from "../src/db/schema.js";
+import { STATUS_REASON } from "../src/services/progress.js";
 
 const IDLE_STOP_REASON = "its ticket is in review or done and the agent has a Ready ticket waiting";
+/** Deadline for the background run.ended handling; generous for GitHub's slower machines. */
+const WAIT = { timeout: 20_000, interval: 50 };
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -77,13 +80,12 @@ describe("BOS-4583: wakes steered into a stopping or ended run", () => {
 
     // Once the stopping run ends, a new run starts whose opening prompt carries the requested changes.
     await c.emit({ type: "run.ended", runId, stopReason: "cancelled", error: null });
-    // Flush the async run.ended listener chain.
-    await new Promise((r) => setTimeout(r, 50));
-    await c.scheduler.tick();
-
-    const launched = c.starts();
-    expect(launched).toHaveLength(2);
-    expect(launched[1]!.prompt).toContain(reviewNote);
+    // The run.ended handling runs in the background; wait for the queued wake to start.
+    await vi.waitFor(async () => {
+      await c.scheduler.tick();
+      expect(c.starts()).toHaveLength(2);
+    }, WAIT);
+    expect(c.starts()[1]!.prompt).toContain(reviewNote);
   });
 
   it("requeues a steered wake exactly once with its full note when the run ends before the model received it", async () => {
@@ -102,22 +104,25 @@ describe("BOS-4583: wakes steered into a stopping or ended run", () => {
 
     // The run ends without ever emitting a message_delivered event for that steer.
     await c.emit({ type: "run.ended", runId, stopReason: "cancelled", error: null });
-    await new Promise((r) => setTimeout(r, 50));
+
+    // One original steered row + one requeued row (already launched by run.ended -> tick or still queued).
+    const reviewWakes = await vi.waitFor(async () => {
+      const rows = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, ticket.id), eq(wakes.reason, "review")));
+      expect(rows).toHaveLength(2);
+      return rows;
+    }, WAIT);
 
     // Even if requeueUnreceivedSteeredWakes is called again, it must only requeue once.
     const secondCall = await c.scheduler.requeueUnreceivedSteeredWakes(runId);
     expect(secondCall).toEqual([]);
-
-    const reviewWakes = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, ticket.id), eq(wakes.reason, "review")));
-    // One original steered row + one requeued row (already launched by run.ended -> tick or still queued).
-    expect(reviewWakes).toHaveLength(2);
     const requeued = reviewWakes.find((w) => w.id !== steered.id)!;
     expect(requeued.note).toBe(fullNote);
 
-    await c.scheduler.tick();
-    const launched = c.starts();
-    expect(launched).toHaveLength(2);
-    expect(launched[1]!.prompt).toContain(fullNote);
+    await vi.waitFor(async () => {
+      await c.scheduler.tick();
+      expect(c.starts()).toHaveLength(2);
+    }, WAIT);
+    expect(c.starts()[1]!.prompt).toContain(fullNote);
   });
 
   it("does not requeue a steered wake when the run received it before ending", async () => {
@@ -140,7 +145,9 @@ describe("BOS-4583: wakes steered into a stopping or ended run", () => {
       update: { kind: "message_delivered", text: deliveredText, fullLength: deliveredText.length, steered: true },
     });
     await c.emit({ type: "run.ended", runId, stopReason: "end_turn", error: null });
-    await new Promise((r) => setTimeout(r, 50));
+    // Asked directly, the step finds the wake received and requeues nothing; it claims each wake
+    // atomically, so the background run.ended handling cannot requeue it either.
+    expect(await c.scheduler.requeueUnreceivedSteeredWakes(runId)).toEqual([]);
     await c.scheduler.tick();
 
     const reviewWakes = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, ticket.id), eq(wakes.reason, "review")));
@@ -184,10 +191,12 @@ describe("BOS-4583: wakes steered into a stopping or ended run", () => {
       update: { kind: "message_delivered", text: "Message from the owner: status check?", fullLength: 37 },
     });
     await c.emit({ type: "run.ended", runId, stopReason: "cancelled", error: null });
-    await new Promise((r) => setTimeout(r, 50));
 
-    const reviewWakes = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, ticket.id), eq(wakes.reason, "review")));
-    expect(reviewWakes).toHaveLength(2);
+    const reviewWakes = await vi.waitFor(async () => {
+      const rows = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, ticket.id), eq(wakes.reason, "review")));
+      expect(rows).toHaveLength(2);
+      return rows;
+    }, WAIT);
     expect(reviewWakes.find((w) => w.id !== steered.id)!.note).toBe(reviewNote);
   });
 
@@ -210,9 +219,21 @@ describe("BOS-4583: wakes steered into a stopping or ended run", () => {
       update: { kind: "message_delivered", text: fullText.slice(0, 4000), fullLength: fullText.length, steered: true },
     });
     await c.emit({ type: "run.ended", runId, stopReason: "end_turn", error: null });
-    await new Promise((r) => setTimeout(r, 50));
+    expect(await c.scheduler.requeueUnreceivedSteeredWakes(runId)).toEqual([]);
 
     const reviewWakes = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, ticket.id), eq(wakes.reason, "review")));
     expect(reviewWakes).toHaveLength(1);
+  });
+
+  it("does not requeue a status check: it asked the ended run to post, and a new run just for that wastes a slot", async () => {
+    const c = (ctx = await setup());
+    const { ticket, runId } = await c.startRunOn("Quiet run");
+
+    const steered = await c.scheduler.notify(c.worker.id, { ticketId: ticket.id, reason: STATUS_REASON, note: "You haven't posted on this ticket for 60 minutes." });
+    expect(steered.outcome).toBe("steered");
+
+    await c.emit({ type: "run.ended", runId, stopReason: "end_turn", error: null });
+    expect(await c.scheduler.requeueUnreceivedSteeredWakes(runId)).toEqual([]);
+    expect(await c.db.select().from(wakes).where(and(eq(wakes.ticketId, ticket.id), eq(wakes.reason, STATUS_REASON)))).toHaveLength(1);
   });
 });

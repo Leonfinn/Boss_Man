@@ -18,6 +18,7 @@ import { pickAccount } from "./claude-accounts.js";
 import { activity, agentSkills, agents, checkJobs, companies, costEvents, decisions, engagements, fundingQuotaHolds, fundingSources, mcpServers, projects, nudges, quotaSamples, runnerEvents, runners, runs, secretGrantAgents, secretGrants, settings, skillProposals, reviewRequests, ticketArtifacts, ticketDependencies, ticketMessages, tickets, wakes, wikiPages, workflowColumns } from "../db/schema.js";
 import { redact } from "./error-buffer.js";
 import { IDLE_FINISHED_TICKET_STOP } from "./runs.js";
+import { STATUS_REASON } from "./progress.js";
 import { cut, issueRunToken, TREE_REASON } from "../mcp.js";
 export { TREE_REASON };
 import { record } from "./activity.js";
@@ -3165,6 +3166,9 @@ export function schedulerService(
       };
       const requeued: string[] = [];
       for (const w of steered) {
+        // A status check asks the live run it was steered into to post; once that run has ended the ask
+        // is moot, and queuing it again would start a whole new run just to say "still working".
+        if (w.reason === STATUS_REASON) continue;
         if (received(w)) continue;
         const claimed = await db
           .update(wakes)
