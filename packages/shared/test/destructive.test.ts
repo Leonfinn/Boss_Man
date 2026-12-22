@@ -1870,6 +1870,28 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     expect(evaluatePermission(exec(cmd), []).outcome).toBe(expectedOutcome);
   });
 
+  it("scales linearly in CPU time between 50,000 and 100,000 chars for repeated open( and Path(", () => {
+    const build = (token: string, len: number) => `python3 -c '${token.repeat(Math.ceil(len / token.length)).slice(0, len)}'`;
+    const cpuMicros = (cmd: string, reps = 3): number => {
+      const start = process.cpuUsage();
+      for (let i = 0; i < reps; i++) expect(evaluatePermission(exec(cmd), []).outcome).toBe("allow");
+      const diff = process.cpuUsage(start);
+      return diff.user + diff.system;
+    };
+    for (const token of ["open(", "Path("]) {
+      const cmd50k = build(token, 50_000);
+      const cmd100k = build(token, 100_000);
+      // Warm up JIT once before measuring.
+      evaluatePermission(exec(cmd50k), []);
+      const cpu50 = cpuMicros(cmd50k);
+      const cpu100 = cpuMicros(cmd100k);
+      // Linear growth (~2x) stays well under 3x (with a 250 ms floor against timer noise) and well under 1 s total;
+      // quadratic backtracking (~4x and multi-second) fails both bounds on main before the fix.
+      expect(cpu100, `${token}: 50k=${cpu50}us 100k=${cpu100}us`).toBeLessThan(1_000_000);
+      expect(cpu100, `${token}: 50k=${cpu50}us 100k=${cpu100}us`).toBeLessThanOrEqual(Math.max(cpu50 * 3, 250_000));
+    }
+  });
+
   it("still catches nested Path() and open() outside writes, sed e/w flags, and DESTRUCTIVE forms", () => {
     expect(evaluatePermission(exec(`python3 -c 'Path("Path("/etc/passwd").write_text("x")'`), []).outcome).toBe("owner");
     expect(evaluatePermission(exec(`python3 -c 'open("a", "r"); open("/etc/passwd", "w")'`), []).outcome).toBe("owner");
