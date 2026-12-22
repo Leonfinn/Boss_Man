@@ -36,13 +36,13 @@ async function setup(opts: { secondAccount?: boolean; waitForCi?: boolean } = {}
   const master = { version: 1, key: randomBytes(32) };
   const boot = () => buildApp({ db, master, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
   let built = await boot();
-  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
+  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "owner", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   await db.insert(settings).values({ key: "wait_for_ci", value: opts.waitForCi ?? true });
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
-  await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/leon/site.git" });
+  await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/example-org/site.git" });
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const sent: RunnerCommand[] = [];
   const connect = () =>

@@ -100,7 +100,7 @@ describe("BOS-4238: what counts as GitHub refusing the account, not its permissi
   });
 });
 
-// BOS-4254: the runner's push of the merge copy is refused. The first line is the live wording Brains recorded on 12 Dec from the 15
+// BOS-4254: the runner's push of the merge copy is refused. The first line is the live wording recorded on 12 Dec from the 15
 // refused pushes of 11 Dec (our records cut the text before git's status line, so it has none); the rest are MADE UP for the test.
 const PUSH = "Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: ";
 const RECORDED = `${PUSH}remote: Your account is suspended. Please visit https://support.github`;

@@ -1000,7 +1000,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
   });
 
   // BOS-4254: the runner's push of the merge copy is refused as the second account being suspended. The wording is the live text
-  // Brains recorded on 11 Dec from the 15 refused pushes (our records cut it before git's status line), so no status is in it.
+  // Recorded on 11 Dec from the 15 refused pushes (our records cut it before git's status line), so no status is in it.
   describe("BOS-4254: the runner's push is refused as the second account being suspended", () => {
     const PUSH_SUSPENDED = "Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: remote: Your account is suspended. Please visit https://support.github";
     const pausedCards = (c: NonNullable<typeof ctx>) => c.db.select({ dedupeKey: decisions.dedupeKey, status: decisions.status, tier: decisions.tier, question: decisions.question }).from(decisions).where(sql`${decisions.question} like 'GitHub refused the second account''s token for Boss Man%'`);

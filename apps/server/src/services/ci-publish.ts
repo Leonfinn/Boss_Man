@@ -168,7 +168,7 @@ const LOGIN_REFUSED = /^(?:fatal:\s*Authentication failed|remote:\s*(?:Invalid u
 /**
  * BOS-4254: GitHub's refusal of the account behind a failed push, read line by line from the runner's error text, or null when the
  * text is not a failed push, is about the pushed content, or says nothing about a refused login. An account line reads as git's own
- * `returned error: NNN` status, or 403 when our records cut the text before it (Brains, 12 Dec); a refused login reads as 401. A
+ * `returned error: NNN` status, or 403 when our records cut the text before it (12 Dec); a refused login reads as 401. A
  * plain "Permission to ... denied" 403 is neither.
  */
 export function pushRefusalOf(message: string): ActionsRefusal | null {
