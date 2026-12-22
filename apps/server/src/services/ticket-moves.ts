@@ -9,6 +9,7 @@ import { agents, tickets, workflowColumns } from "../db/schema.js";
 import { record } from "./activity.js";
 import { agentWipHold, cantMoveSql, countWip } from "./agent-wip.js";
 import { lineEvent } from "./merge-line.js";
+import { clearCeoCheckWatch, clearLiveFixTrusted } from "./ceo-check-watch.js";
 import { WorkError } from "./ticket-links.js";
 // A cycle (watching-state → ticket-transition → here), used only inside functions, so it is safe at load time.
 import { ensureWatchingColumn } from "./watching-state.js";
@@ -179,7 +180,11 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
     // Out of review without a merge (sent back, cancelled, closed by hand) ends its pass through the merge line (BOS-769).
     // A merge records "merged" first, and an unapproved ticket was never in the line, so lineEvent writes nothing for either.
     if (t.systemState === "review") await lineEvent(db, t, { event: "left", to: target }, at);
-    if (target === "done") await opts.hooks?.onDone?.(updated);
+    if (target === "done") {
+      await clearCeoCheckWatch(db, t.id).catch(() => undefined);
+      await clearLiveFixTrusted(db, t.id).catch(() => undefined);
+      await opts.hooks?.onDone?.(updated);
+    }
     if (target === "review" && (opts.reviewRound ?? "new") === "new") await opts.hooks?.onReview?.(updated);
   }
   // A task of the feature started, finished, reopened, moved or was added: the feature's status may need to follow.
