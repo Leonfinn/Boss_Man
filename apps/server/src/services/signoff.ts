@@ -12,7 +12,7 @@ import { evaluate, hasInconsistentApprovedHeads, latestRows } from "./review-kin
 import { effectivePolicy } from "./review-policy.js";
 import { addTicketDependency } from "./ticket-links.js";
 import { overlapHold } from "./overlap-hold.js";
-import type { TrialRunners } from "./trial-clash.js";
+import { trialWithin, type TrialRunners } from "./trial-clash.js";
 import { record } from "./activity.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 
@@ -449,8 +449,12 @@ export async function sweepNoReviewerCards(db: Db, tellCeo?: (companyId: string,
     .innerJoin(companies, eq(companies.id, tickets.companyId))
     .where(and(eq(tickets.systemState, "review"), eq(companies.paused, false)));
   let raised = 0;
+  // BOS-4470: one time budget for every trial merge of the step, under the sweep's step limit. Once a slow runner has used it
+  // up, the rest waits for the next pass: a ticket never gets an owner card only because its trial had no time left.
+  const within = trial && trialWithin(trial);
   for (const { t } of rows) {
-    const id = await restoreNoReviewerCard(db, t, new Date(), headOf, trial);
+    if (within && within.left() <= 0) break;
+    const id = await restoreNoReviewerCard(db, t, new Date(), headOf, within);
     if (!id) continue;
     raised++;
     await tellCeo?.(t.companyId, `"${t.title}" (${t.id}) is in review and no agent can review it, so it waited on the owner with no card. Boss Man raised one (card ${id}); it is in the owner's Decisions. Nothing to do unless it stays unanswered.`).catch(() => undefined);

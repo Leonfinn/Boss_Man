@@ -4,7 +4,7 @@
 // the held branch has with main alone is not blamed on the one ahead, and migration bookkeeping never counts.
 // It moves no ref, pushes nothing and fetches at most once per pass.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -166,6 +166,23 @@ describe("trial merge on the runner (BOS-4470)", () => {
     // A second pass straight after doesn't fetch again: the repo's last fetch is fresh.
     const again = await o.ws.trialMerge(project, "main", [{ ticketId: tickets[0]!, ahead: [br(A)] }], true);
     expect(again.fetched).toBe(false);
+    expect(fetches).toHaveBeenCalledTimes(1);
+  });
+
+  it("a remote that doesn't answer: the trial still answers from the copy here, and the next batches don't try the fetch again", async () => {
+    const o = await origin({ "src/app.ts": TEN });
+    await o.commit(A, { "src/app.ts": line(5, "BY-A") });
+    await o.commit(B, { "src/app.ts": line(5, "BY-B") });
+    const internals = o.ws as unknown as { fetchOrigin: unknown; lastFetchAt: Map<string, number> };
+    internals.lastFetchAt.clear();
+    const fetches = vi.spyOn(internals as never, "fetchOrigin" as never);
+    renameSync(o.bare, `${o.bare}-gone`);
+    dirs.push(`${o.bare}-gone`);
+    for (let i = 0; i < 3; i++) {
+      const r = await o.ws.trialMerge(project, "main", [{ ticketId: B, ahead: [br(A)] }], true);
+      expect(r.fetched).toBe(false);
+      expect(r.items[0]!.ahead).toEqual([{ ticketId: A, result: "clash", files: ["src/app.ts"] }]);
+    }
     expect(fetches).toHaveBeenCalledTimes(1);
   });
 

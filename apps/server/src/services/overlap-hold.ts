@@ -28,14 +28,14 @@ import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, companies, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { namedFiles, sharedWithOpenTickets } from "./branch-overlaps.js";
+import { namedFiles, sharedWithOpenTickets, type BranchOverlap } from "./branch-overlaps.js";
 import { closeWaits } from "./event-waits.js";
 import { inMergeLine } from "./merge-line-conflicts.js";
 import { holdsSameFilesPlace, remergePendingNow } from "./remerge-pending.js";
 import { addTicketDependency, linkFinished, openBlockers, openCardIds, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { moveTicket } from "./ticket-moves.js";
 import { clearClashesOf, openClashFile, recordClashes } from "./branch-clashes.js";
-import { realClashes, type TrialRunners } from "./trial-clash.js";
+import { realClashes, type TrialAnswer, type TrialRunners } from "./trial-clash.js";
 
 export const OVERLAP_HOLD_KIND = "overlap_hold";
 /** How long the hold waits for the runner to say which files the branch changes before it uses what is recorded. */
@@ -77,7 +77,7 @@ async function trialUnavailable(db: Db, t: { id: string; companyId: string }, ah
       .where(and(eq(activity.ticketId, t.id), eq(activity.kind, OVERLAP_TRIAL_UNAVAILABLE_KIND), sql`${activity.at} > ${new Date(at.getTime() - 3_600_000).toISOString()}::timestamptz`))
       .limit(1);
     if (recent) return;
-    await record(db, { companyId: t.companyId, ticketId: t.id, kind: OVERLAP_TRIAL_UNAVAILABLE_KIND, summary: "Not held: the runner couldn't try the merge with the approved work ahead, so the reviews open; the merge queue still refuses a real clash at merge", detail: { aheadIds: ahead }, at });
+    await record(db, { companyId: t.companyId, ticketId: t.id, kind: OVERLAP_TRIAL_UNAVAILABLE_KIND, summary: "No new hold: the runner couldn't try the merge with the approved work ahead; the merge queue still refuses a real clash at merge", detail: { aheadIds: ahead }, at });
   } catch {
     /* a log only */
   }
@@ -108,6 +108,8 @@ async function linked(db: Db, blocked: string, blocker: string): Promise<boolean
   return !!row;
 }
 
+const unlink = (db: Db, blocked: string, blocker: string) => db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, blocked), eq(ticketDependencies.blockerTicketId, blocker)));
+
 async function post(db: Db, companyId: string, ticketId: string, text: string, at: Date) {
   await db.insert(ticketMessages).values({ companyId, ticketId, author: "system", text });
   await db.update(tickets).set({ lastActivityAt: at }).where(eq(tickets.id, ticketId));
@@ -115,16 +117,17 @@ async function post(db: Db, companyId: string, ticketId: string, text: string, a
 
 /**
  * `tested` (BOS-4470): "skipped" when no approved ticket ahead shares a file (nothing to try), "unavailable" when the runner
- * gave no answer, otherwise "clash" or "clean". `unreadable`: tickets ahead the runner couldn't read (neither clean nor a clash).
+ * gave no answer, "error" when something failed here before an outcome (a database error), otherwise "clash" or "clean".
+ * `unreadable`: tickets ahead the runner couldn't read (neither clean nor a clash).
  */
-export type OverlapHoldResult = { held: boolean; behind: string[]; yielded: string[]; tested?: "skipped" | "unavailable" | "clean" | "clash"; unreadable?: string[] };
+export type OverlapHoldResult = { held: boolean; behind: string[]; yielded: string[]; tested?: "skipped" | "unavailable" | "error" | "clean" | "clash"; unreadable?: string[] };
 
 /**
  * Run just before a ticket's review rounds open. True `held` means the ticket was marked held before review (in Review) behind the approved
  * tickets in `behind`, and the caller must not open its reviews. Never throws: a failure here opens the reviews as
  * before (advisory is the safe side).
  */
-export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (ticketId: string) => Promise<unknown>; now?: () => Date; /** BOS-4470: the runners, for the trial merge; without them nothing is held. */ trial?: TrialRunners } = {}): Promise<OverlapHoldResult> {
+export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (ticketId: string) => Promise<unknown>; now?: () => Date; /** BOS-4470: the runners, for the trial merge; without them nothing is held. */ trial?: TrialRunners; /** An answer already asked for (the re-test asks in batches), used instead of asking again. */ answer?: TrialAnswer } = {}): Promise<OverlapHoldResult> {
   const none: OverlapHoldResult = { held: false, behind: [], yielded: [], tested: "skipped" };
   try {
     const now = o.now ?? (() => new Date());
@@ -139,50 +142,52 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
       clearTimeout(timer);
     }
     const t = (await read()) ?? before;
-    if (t.systemState !== "review" || !t.diffFiles?.length) return none;
-    const overlaps = await sharedWithOpenTickets(db, t, t.diffFiles);
-    if (!overlaps.length) return none;
-    const inLine: Array<(typeof overlaps)[number] & { pending?: boolean; approvedAt: number }> = [];
-    for (const ov of overlaps) {
-      const line = await inMergeLine(db, ov.ticketId);
-      if (line.inLine) inLine.push({ ...ov, approvedAt: line.approvedAt?.getTime() ?? 0 });
-      // BOS-3889: sent back only for a clash with main, a priority ticket keeps its place for up to 4 hours.
-      else if (await remergePendingNow(db, ov.ticketId, now())) inLine.push({ ...ov, pending: true, approvedAt: Number.MAX_SAFE_INTEGER });
-    }
+    if (t.systemState !== "review") return none;
+    const inLine = await approvedAhead(db, t, now());
     if (!inLine.length) return none;
-    // Merge-queue order (approved first, first; a re-merge still pending last): the first real clash is the one the note names.
-    inLine.sort((a, b) => a.approvedAt - b.approvedAt);
     // BOS-4470: a shared file name is only the shortlist. The runner tries the merge (this branch on main with each ticket
     // ahead merged first) and only a real clash holds. No answer is never a hold: the reviews open, and the merge queue
     // still refuses a real clash at merge. The file-name rule is never used as a fallback.
-    const answer = o.trial ? await realClashes(db, o.trial, t, inLine.map((a) => a.ticketId)) : null;
+    const answer = o.answer ?? (o.trial ? await realClashes(db, o.trial, t, inLine.map((a) => a.ticketId)) : null);
     if (!answer) {
       await trialUnavailable(db, t, inLine.map((a) => a.ticketId), now());
       return { ...none, tested: "unavailable" };
     }
     await recordClashes(db, t, answer, now());
     const clashOf = new Map(answer.clashes.map((c) => [c.ticketId, c.files]));
+    // A ticket ahead the answer says nothing about (approved since it was asked for) is no better known than an unreadable one.
+    const unreadable = inLine.map((a) => a.ticketId).filter((id) => !clashOf.has(id) && !answer.clean.includes(id));
     // Links this hold made earlier behind a ticket now tested clean are removed, so a hold lifted by hand stays lifted.
     const madeBefore = await overlapHoldBlockers(db, t.id);
-    for (const id of answer.clean) if (madeBefore.has(id)) await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, t.id), eq(ticketDependencies.blockerTicketId, id)));
+    for (const id of answer.clean) if (madeBefore.has(id)) await unlink(db, t.id, id);
     const ahead = inLine.filter((a) => clashOf.has(a.ticketId)).map((a) => ({ ...a, files: clashOf.get(a.ticketId)! }));
-    if (!ahead.length) return { ...none, tested: "clean", unreadable: answer.unreadable };
+    if (!ahead.length) return { ...none, tested: "clean", unreadable };
     const flags = await db.select({ id: tickets.id, urgent: tickets.urgent, fixesLive: tickets.fixesLive }).from(tickets).where(inArray(tickets.id, ahead.map((a) => a.ticketId)));
     const urgentA = new Set(flags.filter(isUrgent).map((f) => f.id));
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
     const me = { ref: ticketRef(c?.prefix, t.number), title: t.title };
     const at = now();
-    const out: OverlapHoldResult = { held: false, behind: [], yielded: [], tested: "clash", unreadable: answer.unreadable };
+    const out: OverlapHoldResult = { held: false, behind: [], yielded: [], tested: "clash", unreadable };
     const hold: typeof ahead = [];
     // BOS-4384: links this hold made earlier (a second move to review while A is still ahead) keep holding as before.
     const made = await overlapHoldBlockers(db, t.id);
     for (const a of ahead) {
       if (isUrgent(t) && !urgentA.has(a.ticketId)) {
+        // BOS-4470: a hold made before this ticket was urgent still has it waiting on A. That link is the hold's own, so it
+        // is turned round; a link someone chose is left as it is.
+        const mine = made.has(a.ticketId) && (await linked(db, t.id, a.ticketId));
         // BOS-3889: A is out fixing a clash, not approved: nothing to yield, and an urgent B is never held behind it.
-        if (a.pending) continue;
+        if (a.pending) {
+          if (mine) await unlink(db, t.id, a.ticketId);
+          continue;
+        }
         // The hold goes the other way round: the approved, non-urgent ticket waits for this one.
-        if (!(await linked(db, a.ticketId, t.id)) && !(await linked(db, t.id, a.ticketId))) {
-          await addTicketDependency(db, { companyId: t.companyId, blockedTicketId: a.ticketId, blockerTicketId: t.id, until: "merged", actor: { type: "system" }, now: () => at });
+        if (!(await linked(db, a.ticketId, t.id)) && (mine || !(await linked(db, t.id, a.ticketId)))) {
+          // Both or neither: a failure between the two would leave a real clash with no order at all.
+          await db.transaction(async (tx) => {
+            if (mine) await unlink(tx, t.id, a.ticketId);
+            await addTicketDependency(tx, { companyId: t.companyId, blockedTicketId: a.ticketId, blockerTicketId: t.id, until: "merged", actor: { type: "system" }, now: () => at });
+          });
           await post(db, t.companyId, a.ticketId, overlapYieldNote(me, a.files), at);
           await record(db, { companyId: t.companyId, ticketId: a.ticketId, kind: OVERLAP_HOLD_KIND, summary: `Waits for urgent ${me.ref ?? me.title} to land first`, detail: { blockerIds: [t.id], files: a.files, yieldTo: true }, at });
         }
@@ -236,9 +241,39 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
     out.held = true;
     out.behind = hold.map((a) => a.ticketId);
     return out;
-  } catch {
-    return none;
+  } catch (err) {
+    // The reviews open (advisory is the safe side), but the caller is told nothing was tested: a re-test never lifts a hold on it.
+    console.warn(`[overlap-hold] ${ticketId}: ${err instanceof Error ? err.message : String(err)}`);
+    return { ...none, tested: "error" };
   }
+}
+
+type Ahead = BranchOverlap & { pending?: boolean; approvedAt: number };
+
+/**
+ * The approved work ahead of `t` worth a trial merge, in merge-queue order (approved first, first; a re-merge still pending
+ * last), so the first real clash is the one a note names: each ticket that shares a counted file name, plus the ones a hold
+ * already has it waiting on, whose file lists may have changed or been cleared since (BOS-4470).
+ */
+export async function approvedAhead(db: Db, t: typeof tickets.$inferSelect, at: Date): Promise<Ahead[]> {
+  const near: BranchOverlap[] = t.diffFiles?.length ? await sharedWithOpenTickets(db, t, t.diffFiles) : [];
+  const holders = (await heldBeforeReviewBy(db, t.id)).filter((h) => !near.some((n) => n.ticketId === h.id));
+  if (holders.length) {
+    const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
+    const rows = await db.select({ id: tickets.id, state: tickets.systemState, urgent: tickets.urgent }).from(tickets).where(inArray(tickets.id, holders.map((h) => h.id)));
+    for (const h of holders) {
+      const r = rows.find((x) => x.id === h.id);
+      if (r) near.push({ ticketId: h.id, ref: ticketRef(c?.prefix, h.number), title: h.title, state: r.state, urgent: !!r.urgent, files: [] });
+    }
+  }
+  const out: Ahead[] = [];
+  for (const n of near) {
+    const line = await inMergeLine(db, n.ticketId);
+    if (line.inLine) out.push({ ...n, approvedAt: line.approvedAt?.getTime() ?? 0 });
+    // BOS-3889: sent back only for a clash with main, a priority ticket keeps its place for up to 4 hours.
+    else if (await remergePendingNow(db, n.ticketId, at)) out.push({ ...n, pending: true, approvedAt: Number.MAX_SAFE_INTEGER });
+  }
+  return out.sort((a, b) => a.approvedAt - b.approvedAt);
 }
 
 /** The blockers named by the ticket's overlap-hold rows (it waited on them before review), newest rows first. */

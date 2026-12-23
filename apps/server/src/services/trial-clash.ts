@@ -21,9 +21,37 @@ export type TrialRunners = {
 /** How long the server waits for one trial-merge batch (the runner's own budget is 2 s plus a wait for the repo lock). */
 export const TRIAL_REQUEST_MS = 30_000;
 
+/**
+ * The time a sweep step may spend waiting on trial merges (BOS-4470): under the sweep's 20 s step limit, with room left to
+ * write what was found. A step wraps its runners in `trialWithin` with this.
+ */
+export const TRIAL_STEP_BUDGET_MS = 15_000;
+
+/**
+ * The same runners with one time budget for every request made through them: each request waits at most what is left, and
+ * once nothing is `left` (ms) a request is refused at once, without reaching the runner. For a sweep step, whose whole
+ * run is cut off after 20 s: one TRIAL_REQUEST_MS wait alone would pass that.
+ */
+export function trialWithin(trial: TrialRunners, budgetMs: number = TRIAL_STEP_BUDGET_MS, clock: () => number = Date.now): TrialRunners & { left(): number } {
+  const end = clock() + budgetMs;
+  return {
+    isConnected: (id) => trial.isConnected(id),
+    can: (id, feature) => trial.can(id, feature),
+    request: async (id, build, timeoutMs = TRIAL_REQUEST_MS) => {
+      const left = end - clock();
+      if (left <= 0) throw new Error("the step's time for trial merges is used up");
+      return trial.request(id, build, Math.min(timeoutMs, left));
+    },
+    left: () => end - clock(),
+  };
+}
+
 export type TrialClash = { ticketId: string; files: string[] };
-/** One held ticket's answer: `clashes` in the order the tickets ahead were given; `unreadable`: ahead tickets with no answer. */
-export type TrialAnswer = { ticketId: string; clashes: TrialClash[]; clean: string[]; unreadable: string[] };
+/**
+ * One held ticket's answer: `clashes` in the order the tickets ahead were given; `unreadable`: ahead tickets with no answer.
+ * `headUnread`: the runner answered but couldn't read the held ticket's own branch, so every ticket ahead is unreadable.
+ */
+export type TrialAnswer = { ticketId: string; clashes: TrialClash[]; clean: string[]; unreadable: string[]; headUnread?: boolean };
 
 type Held = { id: string; companyId: string; projectId: string };
 
@@ -38,10 +66,12 @@ async function runnerFor(db: Db, runnersSvc: TrialRunners, companyId: string): P
 
 /**
  * Tries the merge for up to TRIAL_MERGE_BATCH held tickets of one project, each against its tickets ahead (merge-queue
- * order). Returns an answer per held ticket that the runner could read (a held ticket missing from the result had no
- * answer), or null when the runner gave none at all. `fetch`: true on a pass's first batch only (BOS-4433 point 1).
+ * order). Returns an answer per held ticket the runner got to, or null when it answered nothing at all (none connected, a
+ * timeout, a refusal). A held ticket missing from the list wasn't reached in the time: ask again later. `fetch`: true on a
+ * pass's first batch only (BOS-4433 point 1).
  */
 export async function trialBatch(db: Db, runnersSvc: TrialRunners, companyId: string, projectId: string, items: Array<{ ticketId: string; ahead: string[] }>, fetch: boolean): Promise<TrialAnswer[] | null> {
+  const out: TrialAnswer[] = [];
   try {
     if (!items.length) return [];
     const runner = await runnerFor(db, runnersSvc, companyId);
@@ -53,7 +83,6 @@ export async function trialBatch(db: Db, runnersSvc: TrialRunners, companyId: st
     // A ticket with no branch recorded uses the runner's own name for it (workspace.ts branchFor); a branch the runner
     // doesn't have comes back "unreadable", never clean.
     const branchOf = new Map(rows.map((r) => [r.id, r.branch || `bossman/${r.id}`]));
-    const out: TrialAnswer[] = [];
     if (!runner.trial) {
       for (const item of items) {
         const ahead = item.ahead.filter((a) => branchOf.has(a));
@@ -64,9 +93,11 @@ export async function trialBatch(db: Db, runnersSvc: TrialRunners, companyId: st
         );
         const clashes = (r?.conflicts ?? []).filter((c) => c.clashes).map((c) => ({ ticketId: c.ticketId, files: realClashFiles(c.files, []) })).filter((c) => c.files.length);
         const clashing = new Set(clashes.map((c) => c.ticketId));
-        // mergeLine lists clashes only, so a branch it couldn't read looks clean here. Accepted: either way nothing is
-        // held, the merge queue still refuses a real clash, and the go-live re-test never uses this path.
-        out.push({ ticketId: item.ticketId, clashes, clean: ahead.filter((a) => !clashing.has(a)), unreadable: item.ahead.filter((a) => !branchOf.has(a)) });
+        // mergeLine lists clashes only: a ticket missing from it is either clean or one it couldn't read, and nothing here
+        // tells which. So nothing is called clean (that would remove a hold's link); the rest is "unreadable", which holds
+        // nothing either. It also doesn't say what the held branch clashes in with main alone, so until the runner is
+        // updated a clash with main that the ticket ahead has already merged in can be named as that ticket's.
+        out.push({ ticketId: item.ticketId, clashes, clean: [], unreadable: item.ahead.filter((a) => !clashing.has(a)) });
       }
       return out;
     }
@@ -90,7 +121,11 @@ export async function trialBatch(db: Db, runnersSvc: TrialRunners, companyId: st
       first = false;
       for (const it of r.items) {
         const asked = batch.find((b) => b.ticketId === it.ticketId);
-        if (!asked || !it.head) continue;
+        if (!asked) continue;
+        if (!it.head) {
+          out.push({ ticketId: it.ticketId, clashes: [], clean: [], unreadable: asked.ahead, headUnread: true });
+          continue;
+        }
         const clashes = it.ahead.filter((a) => a.result === "clash" && a.files.length).map((a) => ({ ticketId: a.ticketId, files: a.files }));
         out.push({
           ticketId: it.ticketId,
@@ -106,12 +141,14 @@ export async function trialBatch(db: Db, runnersSvc: TrialRunners, companyId: st
     }
     return out;
   } catch {
-    return null;
+    // What was answered before the failure still counts; with nothing answered, the runner gave no answer.
+    return out.length ? out : null;
   }
 }
 
 /** One held ticket against the tickets ahead of it: its answer, or null when the runner gave none. */
 export async function realClashes(db: Db, runnersSvc: TrialRunners, held: Held, ahead: string[], fetch = true): Promise<TrialAnswer | null> {
   const r = await trialBatch(db, runnersSvc, held.companyId, held.projectId, [{ ticketId: held.id, ahead }], fetch);
-  return r?.find((a) => a.ticketId === held.id) ?? null;
+  const answer = r?.find((a) => a.ticketId === held.id);
+  return answer && !answer.headUnread ? answer : null;
 }

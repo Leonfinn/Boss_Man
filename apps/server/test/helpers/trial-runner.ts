@@ -26,7 +26,18 @@ export const clashOnSharedFiles =
     return mine.filter((f) => theirs.has(f));
   };
 
-export type FakeTrial = TrialRunners & { calls: Array<{ held: string; ahead: string[]; fetch: boolean }>; setRule(rule: ClashRule): void; disconnect(): void };
+/**
+ * `calls`: one row per held ticket asked about. `requests`: one row per request sent to the runner, answered or not.
+ * `setGate`: run before each answer, after the request is logged; it may wait (a slow runner) or throw (a refusal). A
+ * request whose gate outlasts its timeout is rejected, as the runners service does.
+ */
+export type FakeTrial = TrialRunners & {
+  calls: Array<{ held: string; ahead: string[]; fetch: boolean }>;
+  requests: Array<{ held: string[]; fetch: boolean; timeoutMs: number | undefined }>;
+  setRule(rule: ClashRule): void;
+  setGate(gate: ((n: number) => Promise<void>) | null): void;
+  disconnect(): void;
+};
 
 /** Answers a workspace.trialMerge request with `rule`; null when it isn't one. */
 export async function answerTrial(cmd: RunnerCommand, rule: ClashRule): Promise<TrialMergeResult | null> {
@@ -54,11 +65,15 @@ export async function fakeTrialRunner(db: Db, companyId: string, rule: ClashRule
   const id = row!.id;
   let current = rule;
   let connected = true;
+  let gate: ((n: number) => Promise<void>) | null = null;
   const calls: FakeTrial["calls"] = [];
+  const requests: FakeTrial["requests"] = [];
   const orig = svc ? { isConnected: svc.isConnected.bind(svc), can: svc.can.bind(svc), request: svc.request.bind(svc) } : null;
   const fake: FakeTrial = {
     calls,
+    requests,
     setRule: (r) => (current = r),
+    setGate: (g) => (gate = g),
     disconnect: () => (connected = false),
     isConnected: (rid) => (rid === id ? connected : (orig?.isConnected(rid) ?? false)),
     can: (rid, feature) => (rid === id ? connected && feature === "trial-merge" : (orig?.can(rid, feature as never) ?? false)),
@@ -66,6 +81,14 @@ export async function fakeTrialRunner(db: Db, companyId: string, rule: ClashRule
       if (rid !== id) return (orig!.request as unknown as (r: string, b: typeof build, t?: number) => Promise<T>)(rid, build, timeoutMs);
       if (!connected) throw new Error("runner gone");
       const cmd = build(randomUUID());
+      if (cmd.type === "workspace.trialMerge") {
+        requests.push({ held: cmd.items.map((i) => i.ticketId), fetch: cmd.fetch, timeoutMs });
+        if (gate) {
+          let timer: NodeJS.Timeout | undefined;
+          const late = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error("The runner didn't answer in time.")), timeoutMs)));
+          await Promise.race([gate(requests.length), late]).finally(() => clearTimeout(timer));
+        }
+      }
       const answer = await answerTrial(cmd, current);
       if (!answer) throw new Error(`fake trial runner: no answer for ${cmd.type}`);
       if (cmd.type === "workspace.trialMerge") for (const i of cmd.items) calls.push({ held: i.ticketId, ahead: i.ahead.map((a) => a.ticketId), fetch: cmd.fetch });

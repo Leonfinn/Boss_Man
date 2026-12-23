@@ -1,31 +1,52 @@
 // Go-live re-test of the same-files holds (BOS-4470, BOS-4433 section 5). Before the trial merge, a ticket was held before
 // review on a shared file name alone; BOS-4465 measured 85 of 121 such holds as merging with no clash. Once a project's
-// runner can try a merge ("trial-merge"), this sweep step tries each ticket held today again through the same overlapHold
-// every move to review uses:
-//  - a real clash: the hold stays, its state note names one ticket and one file, and a clash record is written;
-//  - no real clash: the links the hold made are removed (never a link someone chose), one note says so, and the ordinary
-//    release runs (releaseIfUnblocked → releaseHeldReview: the reviews open when the branch is unchanged, passed and clean,
-//    otherwise the ticket goes to Ready with one wake);
-//  - no answer, or a ticket ahead it couldn't read: left as is and tried on the next pass; after 3 such passes the CEO is
-//    told once, listing them.
-// At most RETEST_RELEASES_PER_PASS releases per pass, oldest hold first, so the wakes spread over several passes. The
-// pass's place is kept in a settings row per project (which tickets are settled, how often each failed), so a restart or a
-// blue/green swap carries on, and the project is marked done once every held ticket has an answer.
-import { and, asc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
-import { ticketRef } from "@boss-man/shared";
+// runner can try a merge ("trial-merge"), this sweep step tries each ticket held today again and gives the answer to the
+// same overlapHold every move to review uses:
+//  - a real clash: the hold stays, its state note names one ticket and one file, and a clash record is written. An urgent
+//    ticket is never held behind one that isn't: the wait is turned round and it is released;
+//  - every ticket ahead tested clean: the links the hold made are removed (never a link someone chose), one note says so,
+//    and the ordinary release runs (releaseIfUnblocked → releaseHeldReview: the reviews open when the branch is unchanged,
+//    passed and clean, otherwise the ticket goes to Ready with one wake);
+//  - anything else (no answer, a branch it couldn't read, a database error) lifts nothing: the ticket stays held and is
+//    tried on a later pass; after 3 such passes the CEO is told once, with the cause.
+//
+// A pass is bounded: tickets go to the runner in batches of 5 with one fetch per project, at most RETEST_RELEASES_PER_PASS
+// releases and RETEST_TESTS_PER_PASS tests, and TRIAL_STEP_BUDGET_MS of waiting in all, under the sweep's step limit. A
+// runner that gives no answer ends that project's pass at once. The place reached is saved after every ticket in a settings
+// row per project (who is settled, how often each failed, where to go on), so a restart, a blue/green swap or a pass cut
+// short carries on from there, and the project is marked done once every held ticket has an answer.
+import { and, asc, eq, isNotNull, isNull } from "drizzle-orm";
+import { ticketRef, TRIAL_MERGE_BATCH } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { companies, runners, settings, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
+import { companies, runners, settings, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { heldBeforeReviewBy, overlapHold, overlapHoldBlockers } from "./overlap-hold.js";
+import { approvedAhead, heldBeforeReviewBy, overlapHold } from "./overlap-hold.js";
 import { openBlockers, openCardIds } from "./ticket-links.js";
-import type { TrialRunners } from "./trial-clash.js";
+import { TRIAL_STEP_BUDGET_MS, trialBatch, trialWithin, type TrialAnswer, type TrialRunners } from "./trial-clash.js";
 
 export const RETEST_RELEASES_PER_PASS = 10;
+/** Tickets sent to the runner per pass, over all projects: 5 batches, so the repo's other work gets its turn between passes. */
+export const RETEST_TESTS_PER_PASS = 25;
 export const RETEST_FAILS_BEFORE_CEO = 3;
 export const RETEST_KEY_PREFIX = "overlap_retest:";
 
-type RetestState = { done: boolean; settled: string[]; fails: Record<string, number>; toldCeo: boolean; released: number; stillHeld: number };
-const empty = (): RetestState => ({ done: false, settled: [], fails: {}, toldCeo: false, released: 0, stillHeld: 0 });
+type Failure = "unreadable" | "error";
+type RetestState = {
+  done: boolean;
+  settled: string[];
+  /** Per ticket: how many passes gave no usable answer, and why the last one didn't. */
+  fails: Record<string, { n: number; why: Failure }>;
+  /** Passes in a row the runner answered nothing at all. */
+  silent: number;
+  told: { stuck?: boolean; silent?: boolean };
+  released: number;
+  stillHeld: number;
+  /** The last ticket this project's passes got to; the next pass goes on after it and wraps round. */
+  after: string | null;
+  /** When this project last had a turn (ms), so one project with a hanging runner never keeps the others waiting. */
+  askedAt: number;
+};
+const empty = (): RetestState => ({ done: false, settled: [], fails: {}, silent: 0, told: {}, released: 0, stillHeld: 0, after: null, askedAt: 0 });
 
 async function readState(db: Db, projectId: string): Promise<RetestState> {
   const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, RETEST_KEY_PREFIX + projectId));
@@ -41,6 +62,8 @@ export type RetestDeps = {
   release: (ticketId: string) => Promise<boolean>;
   tellCeo?: (companyId: string, note: string) => Promise<unknown>;
   now?: () => Date;
+  /** The pass's time for trial merges (tests shorten it). */
+  budgetMs?: number;
 };
 
 export type RetestTally = { projects: number; tested: number; released: number; stillHeld: number; noAnswer: number };
@@ -48,38 +71,79 @@ export type RetestTally = { projects: number; tested: number; released: number; 
 /** One pass over every project whose runner can try a merge and whose re-test isn't done yet. Never throws per ticket. */
 export async function retestOverlapHolds(db: Db, deps: RetestDeps): Promise<RetestTally> {
   const now = deps.now ?? (() => new Date());
+  const budgetMs = deps.budgetMs ?? TRIAL_STEP_BUDGET_MS;
+  const trial = trialWithin(deps.trial, budgetMs);
   const tally: RetestTally = { projects: 0, tested: 0, released: 0, stillHeld: 0, noAnswer: 0 };
   // Held tickets in Review (BOS-3884's settle step moves the ones an older server parked in Blocked there first), oldest hold first.
   const held = await db
-    .select({ id: tickets.id, companyId: tickets.companyId, projectId: tickets.projectId, number: tickets.number, blockedUntil: tickets.blockedUntil })
+    .select()
     .from(tickets)
     .where(and(eq(tickets.systemState, "review"), isNotNull(tickets.reviewHeldAt), isNull(tickets.mergedAt), isNull(tickets.checkHoldAt)))
-    .orderBy(asc(tickets.reviewHeldAt));
+    .orderBy(asc(tickets.reviewHeldAt), asc(tickets.id));
   // not state: this pass's held tickets grouped by project, built and dropped inside one call.
   const byProject = new Map<string, typeof held>();
   for (const h of held) byProject.set(h.projectId, [...(byProject.get(h.projectId) ?? []), h]);
-  let releasedThisPass = 0;
+  const work: Array<{ projectId: string; list: typeof held; state: RetestState }> = [];
   for (const [projectId, list] of byProject) {
-    const companyId = list[0]!.companyId;
-    const [r] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId));
-    if (!r || !deps.trial.isConnected(r.id) || !deps.trial.can(r.id, "trial-merge")) continue;
+    const [r] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, list[0]!.companyId));
+    if (!r || !trial.isConnected(r.id) || !trial.can(r.id, "trial-merge")) continue;
     const state = await readState(db, projectId);
-    if (state.done) continue;
+    if (!state.done) work.push({ projectId, list, state });
+  }
+  work.sort((a, b) => a.state.askedAt - b.state.askedAt);
+
+  let releasedThisPass = 0;
+  let testedThisPass = 0;
+  // A batch isn't started on the last fifth of the time: a runner given no time to answer would be counted as silent.
+  const full = () => releasedThisPass >= RETEST_RELEASES_PER_PASS || testedThisPass >= RETEST_TESTS_PER_PASS || trial.left() < budgetMs / 5;
+
+  for (const { projectId, list, state } of work) {
+    if (full()) break;
     tally.projects++;
+    const companyId = list[0]!.companyId;
     const [co] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, companyId));
-    const failing: string[] = [];
-    let open = 0;
-    for (const h of list) {
-      if (state.settled.includes(h.id)) continue;
-      if (releasedThisPass >= RETEST_RELEASES_PER_PASS) {
-        open++;
-        continue;
+    const prefix = co?.prefix ?? null;
+    const save = () => writeState(db, projectId, state);
+    state.askedAt = now().getTime();
+
+    // From where the last pass stopped. A ticket that can't be tested now stays open and is looked at again next pass.
+    const start = list.findIndex((h) => h.id === state.after) + 1;
+    const queue = [...list.slice(start), ...list.slice(0, start)].filter((h) => !state.settled.includes(h.id));
+    let fetch = true;
+    while (queue.length && !full()) {
+      const size = Math.min(TRIAL_MERGE_BATCH, RETEST_RELEASES_PER_PASS - releasedThisPass, RETEST_TESTS_PER_PASS - testedThisPass);
+      const batch: Array<{ h: (typeof held)[number]; ahead: string[] }> = [];
+      while (queue.length && batch.length < size) {
+        const h = queue.shift()!;
+        if (await waitsOnMore(db, h, now())) continue;
+        const ahead = (await approvedAhead(db, h, now())).map((a) => a.ticketId);
+        // Nothing approved ahead any more: releaseLeftOverlapHolds lets it go, with its own note.
+        if (ahead.length) batch.push({ h, ahead });
       }
-      try {
-        const outcome = await retestOne(db, deps, h, co?.prefix ?? null, now());
+      if (!batch.length) break;
+      // Saved before the runner is asked, so a batch that never comes back isn't the first one of every pass.
+      state.after = batch[batch.length - 1]!.h.id;
+      await save();
+      const answers = await trialBatch(db, trial, companyId, projectId, batch.map((b) => ({ ticketId: b.h.id, ahead: b.ahead })), fetch);
+      fetch = false;
+      testedThisPass += batch.length;
+      if (!answers) {
+        state.silent++;
+        tally.noAnswer += batch.length;
+        await save();
+        break;
+      }
+      state.silent = 0;
+      for (const { h } of batch) {
+        // Not reached in the runner's time: its turn comes round again.
+        const answer = answers.find((a) => a.ticketId === h.id);
+        if (!answer) continue;
+        if (trial.left() <= 0) break;
+        state.after = h.id;
+        const outcome = await settleOne(db, deps, h, answer, prefix, now()).catch((): Outcome => "error");
         tally.tested++;
-        if (outcome === "released" || outcome === "free") {
-          if (outcome === "released") releasedThisPass++;
+        if (outcome === "released") {
+          releasedThisPass++;
           tally.released++;
           state.released++;
           state.settled.push(h.id);
@@ -87,49 +151,83 @@ export async function retestOverlapHolds(db: Db, deps: RetestDeps): Promise<Rete
           tally.stillHeld++;
           state.stillHeld++;
           state.settled.push(h.id);
-        } else if (outcome === "other") {
-          state.settled.push(h.id);
-        } else {
+        } else if (outcome !== "wait") {
           tally.noAnswer++;
-          open++;
-          state.fails[h.id] = (state.fails[h.id] ?? 0) + 1;
-          if (state.fails[h.id]! >= RETEST_FAILS_BEFORE_CEO) failing.push(ticketRef(co?.prefix, h.number) ?? h.id);
+          state.fails[h.id] = { n: (state.fails[h.id]?.n ?? 0) + 1, why: outcome };
         }
-      } catch {
-        open++;
+        await save();
       }
     }
-    if (failing.length && !state.toldCeo && deps.tellCeo) {
-      state.toldCeo = true;
-      await deps
-        .tellCeo(companyId, `The trial-merge re-test of today's same-files holds (BOS-4470) got no answer from the runner for ${failing.join(", ")} on ${RETEST_FAILS_BEFORE_CEO} passes. They stay held and are tried again each pass; a branch the runner can't read is the usual cause.`)
-        .catch(() => undefined);
-    }
-    if (!open) state.done = true;
-    await writeState(db, projectId, state);
+
+    await tellIfStuck(deps, companyId, prefix, list, state);
+    state.done = list.every((h) => state.settled.includes(h.id));
+    await save();
   }
   return tally;
 }
 
-type Outcome = "released" | "free" | "held" | "no_answer" | "other";
-
-async function retestOne(db: Db, deps: RetestDeps, h: { id: string; companyId: string; blockedUntil: Date | null }, prefix: string | null, at: Date): Promise<Outcome> {
+/** BOS-4384: a ticket that also waits on something someone chose (a link, a card, a date) is left alone while it does. */
+async function waitsOnMore(db: Db, h: { id: string; blockedUntil: Date | null }, at: Date): Promise<boolean> {
   const by = await heldBeforeReviewBy(db, h.id);
-  if (!by.length) return "other"; // its hold lifted meanwhile: settleHeldBeforeReview releases it
-  // BOS-4384: a ticket that also waits on something someone chose (a link, a card, a date) is left alone.
-  if ((await openBlockers(db, h.id)).length !== by.length || (await openCardIds(db, h.id)).length) return "other";
-  if (h.blockedUntil && h.blockedUntil.getTime() > at.getTime()) return "other";
-  const r = await overlapHold(db, h.id, { trial: deps.trial, now: () => at });
-  if (r.held) return "held";
-  if (r.tested === "unavailable" || (r.unreadable?.length ?? 0) > 0) return "no_answer";
-  // Clean, or no approved ticket ahead shares a file any more: the links this hold made (never a chosen one) go.
-  const made = await overlapHoldBlockers(db, h.id);
-  const names = by.filter((b) => made.has(b.id)).map((b) => ticketRef(prefix, b.number) ?? `"${b.title}"`);
-  if (made.size) await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, h.id), inArray(ticketDependencies.blockerTicketId, [...made])));
-  if ((await heldBeforeReviewBy(db, h.id)).length) return "no_answer";
-  const text = `No longer held before review: a trial merge found no real clash with ${names.join(", ") || "the approved work ahead"}, which only shares file names with this branch. Boss Man opens the reviews if the branch is unchanged, passed and clean with main; otherwise it is woken to merge main and move to review again.`;
+  if (!by.length) return true; // its hold lifted meanwhile: settleHeldBeforeReview releases it
+  if (h.blockedUntil && h.blockedUntil.getTime() > at.getTime()) return true;
+  return (await openBlockers(db, h.id)).length !== by.length || (await openCardIds(db, h.id)).length > 0;
+}
+
+/** "wait": the ticket changed while the runner was asked, or nothing is decided about it yet; neither settled nor a failure. */
+type Outcome = "released" | "held" | "wait" | Failure;
+
+async function settleOne(db: Db, deps: RetestDeps, h: typeof tickets.$inferSelect, answer: TrialAnswer, prefix: string | null, at: Date): Promise<Outcome> {
+  if (await waitsOnMore(db, h, at)) return "wait";
+  // A ticket approved ahead of it since the runner was asked isn't in the answer: ask again next pass.
+  const known = new Set([...answer.clean, ...answer.unreadable, ...answer.clashes.map((c) => c.ticketId)]);
+  if ((await approvedAhead(db, h, at)).some((a) => !known.has(a.ticketId))) return "wait";
+  // Something ahead couldn't be read and nothing clashes: nothing is known, so nothing changes, not even one link.
+  if (answer.unreadable.length && !answer.clashes.length) return "unreadable";
+  const by = await heldBeforeReviewBy(db, h.id);
+  const r = await overlapHold(db, h.id, { answer, now: () => at });
+  if (r.tested === "error") return "error";
+  if (r.tested !== "clean" && r.tested !== "clash") return "wait";
+  // A real clash with one ticket and no answer about another: held, and tried again for the other.
+  if (r.held) return r.unreadable?.length ? "unreadable" : "held";
+  if ((await heldBeforeReviewBy(db, h.id)).length) return r.unreadable?.length ? "unreadable" : r.tested === "clash" ? "held" : "wait";
+  if (r.tested === "clean" && r.unreadable?.length) return "unreadable";
+  // Lifted. A clash that holds nothing is an urgent ticket's: it is never held behind one that isn't (BOS-2968).
+  const clashing = new Set(answer.clashes.map((c) => c.ticketId));
+  const named = r.tested === "clean" ? by : r.yielded.length ? by.filter((b) => r.yielded.includes(b.id)) : by.filter((b) => clashing.has(b.id));
+  const names = (named.length ? named : by).map((b) => ticketRef(prefix, b.number) ?? `"${b.title}"`).join(", ");
+  const lifted =
+    r.tested === "clean"
+      ? { why: `a trial merge found no real clash with ${names}`, summary: `Same-files hold lifted by the trial-merge re-test: no real clash with ${names}` }
+      : r.yielded.length
+        ? { why: `a trial merge found a real clash with ${names}, but this ticket is urgent, so it goes first and ${names} now waits for it`, summary: `Same-files hold turned round by the trial-merge re-test: urgent, so it goes before ${names}` }
+        : { why: `this ticket is urgent, and ${names} is back with its author to fix a clash with main, so it doesn't go first`, summary: `Same-files hold lifted by the trial-merge re-test: urgent, and ${names} is not approved now` };
+  const text = `No longer held before review: ${lifted.why}. Boss Man opens the reviews if the branch is unchanged, passed and clean with main; otherwise it is woken to merge main and move to review again.`;
   await db.insert(ticketMessages).values({ companyId: h.companyId, ticketId: h.id, author: "system", text });
   await db.update(tickets).set({ lastActivityAt: at }).where(eq(tickets.id, h.id));
-  await record(db, { companyId: h.companyId, ticketId: h.id, kind: "overlap_retest_released", summary: `Same-files hold lifted by the trial-merge re-test: no real clash with ${names.join(", ")}`, detail: { blockerIds: [...made] }, at });
-  return (await deps.release(h.id).catch(() => false)) ? "released" : "free";
+  await record(db, { companyId: h.companyId, ticketId: h.id, kind: "overlap_retest_released", summary: lifted.summary, detail: { blockerIds: by.map((b) => b.id), tested: r.tested }, at });
+  // A release that fails here leaves the hold's links gone, so the "held before review" sweep step finishes it.
+  await deps.release(h.id).catch(() => false);
+  return "released";
+}
+
+/** The CEO's one note per cause: which tickets stay held, and what is really in the way. */
+async function tellIfStuck(deps: RetestDeps, companyId: string, prefix: string | null, list: Array<{ id: string; number: number | null; title: string }>, state: RetestState) {
+  if (!deps.tellCeo) return;
+  const open = list.filter((h) => !state.settled.includes(h.id));
+  const refs = (hs: typeof open) => hs.map((h) => ticketRef(prefix, h.number) ?? `"${h.title}"`).join(", ");
+  const say = (note: string) => deps.tellCeo!(companyId, `The trial-merge re-test of today's same-files holds (BOS-4470) ${note} They stay held and are tried again each pass.`).catch(() => undefined);
+  if (state.silent >= RETEST_FAILS_BEFORE_CEO && !state.told.silent && open.length) {
+    state.told.silent = true;
+    await say(`got no answer from the runner on ${RETEST_FAILS_BEFORE_CEO} passes in a row: it didn't reply in time or refused the trial merges. Not tested yet: ${refs(open)}. Check the runner's log.`);
+  }
+  const stuck = (why: Failure) => refs(open.filter((h) => (state.fails[h.id]?.n ?? 0) >= RETEST_FAILS_BEFORE_CEO && state.fails[h.id]!.why === why));
+  const unreadable = stuck("unreadable");
+  const failed = stuck("error");
+  if ((unreadable || failed) && !state.told.stuck) {
+    state.told.stuck = true;
+    await say(
+      `couldn't settle some tickets on ${RETEST_FAILS_BEFORE_CEO} passes.${unreadable ? ` The runner answered, but couldn't read this ticket's branch or that of a ticket ahead: ${unreadable}.` : ""}${failed ? ` Boss Man's own step failed on the server (its log says why): ${failed}.` : ""}`,
+    );
+  }
 }

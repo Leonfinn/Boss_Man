@@ -202,7 +202,7 @@ const bg = createBackground(
     // stored row is read and returns). A short first pass so a start-time failure is retried soon, not a day later. // leader-only
     { name: "cost repair readout backfill", everyMs: Number(env.BOSSMAN_COST_REPAIR_FIGURES_MS ?? 6 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_COST_REPAIR_FIGURES_FIRST_MS ?? 60_000), run: () => backfillReadoutExtras(db).then(() => undefined) },
     // Trial-merge clash records cleared over 90 days ago are removed daily, and the table's 10 MB ceiling is checked (BOS-4470). // leader-only
-    { name: "branch clashes prune", everyMs: Number(env.BOSSMAN_BRANCH_CLASHES_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_BRANCH_CLASHES_PRUNE_FIRST_MS ?? 40 * 60_000), run: () => pruneBranchClashes(db, { alert: (input) => alerts.raise(input) }).then(() => undefined) },
+    { name: "branch clashes prune", everyMs: Number(env.BOSSMAN_BRANCH_CLASHES_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_BRANCH_CLASHES_PRUNE_FIRST_MS ?? 40 * 60_000), run: () => pruneBranchClashes(db, { alert: (input) => alerts.raise(input), homeCompany: () => serverCompany(db, { notify: (n) => notes.notify(n) }) }).then(() => undefined) },
     // GitHub call counts older than 90 days are removed daily, and the table's 20 MB ceiling is checked (BOS-4245). // leader-only
     { name: "github call counts prune", everyMs: Number(env.BOSSMAN_GITHUB_CALLS_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_GITHUB_CALLS_PRUNE_FIRST_MS ?? 35 * 60_000), run: () => githubCalls.prune({ stop: () => leader.role() !== "leader" }) },
   ],

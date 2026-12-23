@@ -61,6 +61,8 @@ export const RUN_START_FETCH_TIMEOUT_MS = 60_000;
  * nothing saying it was git. The fetch runs in its own process group, so its transport helper goes with it too.
  */
 export const FETCH_TIMEOUT_MS = 60_000;
+/** A trial merge's fetch (BOS-4470): short, because the server's sweep step waits for the answer and can do without a newer main. */
+export const TRIAL_FETCH_TIMEOUT_MS = 10_000;
 
 /** Runs a command in its own process group, killed whole at the timeout; output kept to the last 4 KB. Never rejects on exit. */
 function runGroup(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<{ code: number | null; timedOut: boolean; output: string }> {
@@ -390,7 +392,7 @@ export class Workspaces {
   /** How long one workspace.trialMerge call may keep starting items under the repo lock (BOS-4470); tests shorten it. */
   trialBudgetMs = TRIAL_MERGE_BUDGET_MS;
 
-  /** When each shared repo last fetched successfully, by repo folder (BOS-4470): a trial merge skips a fresh one. In memory: a restart costs one more fetch. */
+  /** When each shared repo last fetched, or a trial merge last tried to, by repo folder (BOS-4470): a trial merge skips a fresh one. In memory: a restart costs one more fetch. */
   private lastFetchAt = new Map<string, number>();
 
   /**
@@ -2435,7 +2437,8 @@ export class Workspaces {
    * is pushed, and no branch code runs (merge-tree runs no hooks, and merge drivers come from the runner's own config).
    * Only exit codes and conflicted file names are read. One repo lock per call; after `trialBudgetMs` no new item starts
    * (at least one always does, so every call makes progress) and the answer says `done: false`. A fetch happens only when
-   * the caller asks (a pass's first batch) and the repo's last fetch is older than TRIAL_MERGE_FETCH_FRESH_MS.
+   * the caller asks (a pass's first batch) and the repo's last fetch is older than TRIAL_MERGE_FETCH_FRESH_MS; one that
+   * fails doesn't fail the trial.
    */
   async trialMerge(projectId: string, target: string, items: Array<{ ticketId: string; ahead: Array<{ ticketId: string; branch: string }> }>, fetch: boolean, secrets: Record<string, string | undefined> = {}): Promise<TrialMergeResult> {
     const auth = gitAuthEnv(secrets);
@@ -2444,11 +2447,18 @@ export class Workspaces {
       if (!existsSync(path.join(repo, "HEAD"))) throw new Error("This runner has no copy of that project's repo.");
       let fetched = false;
       if (fetch && Date.now() - (this.lastFetchAt.get(repo) ?? 0) > TRIAL_MERGE_FETCH_FRESH_MS) {
-        await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
-        fetched = true;
+        // The attempt counts, not only a success: with the remote not answering, the next batch must not wait for it again
+        // while it holds the repo lock. The trial then uses the refs already here; the merge queue tests on main as it is.
+        this.lastFetchAt.set(repo, Date.now());
+        try {
+          await this.fetchOrigin(repo, auth, Math.min(this.fetchTimeoutMs, TRIAL_FETCH_TIMEOUT_MS));
+          fetched = true;
+        } catch (err) {
+          console.warn(`[runner] trial merge: couldn't fetch main, using the copy already here: ${firstLine(err)}`);
+        }
       }
       const started = Date.now();
-      const g = (args: string[]) => this.gitCode(args, { cwd: repo });
+      const g =(args: string[]) => this.gitCode(args, { cwd: repo });
       const sha = async (ref: string) => {
         const r = await g(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
         return r.code === 0 ? r.stdout.trim() : null;

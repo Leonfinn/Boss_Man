@@ -39,6 +39,13 @@ describe("clash records (BOS-4470)", () => {
     expect(await openClashFile(db, held.id, [thirdId, otherId])).toEqual({ otherId, file: "apps/server/src/app.ts" });
   });
 
+  it("a pair that still clashes, but in another file now, keeps its one row and names the new file", async () => {
+    await recordClashes(db, held, { clashes: [{ ticketId: otherId, files: ["a.ts"] }], clean: [] }, at(2));
+    await recordClashes(db, held, { clashes: [{ ticketId: otherId, files: ["b.ts"] }], clean: [] }, at(1));
+    expect((await rows()).map((r) => [r.files, r.clearedAt])).toEqual([[["b.ts"], null]]);
+    expect(await openClashFile(db, held.id, [otherId])).toEqual({ otherId, file: "b.ts" });
+  });
+
   it("a clean test clears the pair's open row; a later clash opens a new one", async () => {
     await recordClashes(db, held, { clashes: [{ ticketId: otherId, files: ["a.ts"] }], clean: [] }, at(3));
     await recordClashes(db, held, { clashes: [], clean: [otherId] }, at(2));

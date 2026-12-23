@@ -22,15 +22,20 @@ const capped = (files: string[]) => files.slice(0, TRIAL_MERGE_FILES_MAX).map((f
 
 /**
  * Records one trial's answer for a held ticket: a clash with a ticket that has no open row adds one, a clash already open
- * changes nothing, and a ticket now tested clean has its open row cleared. Tickets the runner couldn't read are left as
+ * is kept (its files brought up to date when they differ), and a ticket now tested clean has its open row cleared. Tickets the runner couldn't read are left as
  * they were (no answer is neither clean nor a clash). Never throws: the records are a log, not the hold.
  */
 export async function recordClashes(db: Db, held: Held, answer: { clashes: Array<{ ticketId: string; files: string[] }>; clean: string[] }, at: Date): Promise<void> {
   try {
     const open = await db
-      .select({ id: branchClashes.id, other: branchClashes.otherTicketId })
+      .select({ id: branchClashes.id, other: branchClashes.otherTicketId, files: branchClashes.files })
       .from(branchClashes)
       .where(and(eq(branchClashes.ticketId, held.id), isNull(branchClashes.clearedAt)));
+    // Still clashing, but in other files now: the Board label reads this row, so it must name the same file as the notes.
+    for (const o of open) {
+      const files = capped(answer.clashes.find((c) => c.ticketId === o.other)?.files ?? []);
+      if (files.length && files.join("\n") !== o.files.join("\n")) await db.update(branchClashes).set({ files }).where(eq(branchClashes.id, o.id));
+    }
     const openFor = new Set(open.map((o) => o.other));
     const fresh = answer.clashes.filter((c) => !openFor.has(c.ticketId) && c.files.length);
     if (fresh.length)

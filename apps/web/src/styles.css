@@ -482,6 +482,8 @@ p { margin: 0; }
 @media (prefers-reduced-motion: reduce) { .ticket .row .icon-btn svg { transition: none; } }
 .ticket .top { gap: 4px; }
 .ticket .top .tag, .ticket .top .type { white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+/* The held-before-review tag names a ticket and a file (BOS-4470): on a narrow card it wraps, so the file is never cut off. */
+.ticket .top .tag.wraps { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
 .ticket .top .ref { margin-left: auto; font-size: 12px; }
 .ticket .clamp2, .done-list .clamp2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .ticket .clamp1 { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
