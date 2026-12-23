@@ -2533,7 +2533,7 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
 
   it("reads no more than the limit when each program is a script that starts another (BOS-4568)", () => {
     let script = `python3 -c "${"open(".repeat(10_000)}"`;
-    for (let i = 0; i < 4; i++) script = `npx bash -c '${script.replace(/'/g, `'\\''`)}'`;
+    for (let i = 0; i < 4; i++) script = "npx bash -c '" + script.replaceAll("'", "'\\''") + "'";
     expect(charactersReread(script)).toBeLessThanOrEqual(MAX_REREAD_CHARS);
     expect(evaluatePermission(exec(script), []).outcome).toBe("owner");
   });
