@@ -1,0 +1,79 @@
+# How Boss Man gets a model's price (BOS-3485)
+
+A run's dollar cost is its tokens at the price of the model on the account that served it. Boss Man reads that price from
+the **provider's own published price list** and keeps it with the address it came from and the time it was read. Nobody
+types a price in. A short built-in list (`packages/shared/src/list-price.ts`) stays as the fallback for a host with no
+internet; a price that was read wins over it.
+
+## Where each provider's price is read
+
+Checked on 8 Dec 2026 from a runner. Each source is one fixed https address (`apps/server/src/services/price-sources.ts`).
+
+| Provider (funding provider) | Source | Kind |
+|---|---|---|
+| Ollama Cloud (`ollama`) | `https://ollama.com/pricing`, the model table (read by its header names; off-peak rows left out). `ollama.com/api/tags` and `/v1/models` list model names only | the provider's own page: no price API exists |
+| OpenRouter (`openrouter`) | `https://openrouter.ai/api/v1/models` (no key) | the provider's API |
+| Anthropic API (`anthropic`) | `https://platform.claude.com/docs/en/about-claude/pricing.md`, the model table; fallback the LiteLLM catalogue's `anthropic` rows. `/v1/models` needs a key and lists no price | the provider's own page, then a community catalogue |
+| OpenAI (`openai`) | the LiteLLM catalogue's `openai` rows (`https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`). OpenAI's own price page is script-built and was not confirmed readable | a community catalogue; the screens say so |
+| DeepSeek, Gemini | the same catalogue's rows, registered for when a funding provider for them exists (none today) | a community catalogue |
+| Bedrock, Foundry, a gateway | none: the price depends on the owner's contract | goes straight to "no price known" with that reason |
+| Synthetic, a Google subscription | not dollar-measured (allowance) | out of scope |
+
+A price for one provider is never used for another: OpenRouter lists `kimi-k3.1-pro` at about $0.25 in per million tokens
+where Ollama's own page says $2.
+
+## What happens
+
+1. **A run on a model with no price.** At the run's start Boss Man begins reading the provider's list; at the run's end,
+   before its cost is saved and outside the database transaction, it waits up to 5 seconds for the answer
+   (`ModelPrices.beforeRunEvent`, called from `runners.ts` `ingest`). Only a dollar-measured source is looked up.
+2. **Stored.** One row per provider and model in `model_prices`: dollars per million tokens (input, cached input,
+   output, cache write), source address, source kind, when it was read (`fetched_at`) and last checked
+   (`last_checked_at`).
+3. **Earlier runs.** Every run still marked `skipped:no_list_price` for that model is costed from its tokens: one
+   `list_estimate` cost row each, never a second (`repriceUnpricedRuns`, narrowed to the model). The model forms (hire,
+   agent setup, model change) stop warning that the model has no price.
+4. **A lookup that fails** is retried at +1 minute, +10 minutes, +1 hour and +6 hours. The screens read "price being
+   looked up". The fifth failure makes the price `failed`: the screens read "no price known" and the CEO gets
+   BOS-3383's card once per funding source and model, naming the reason (page unreachable, model not listed, page changed
+   shape, no source for the provider). A failed price is tried again once a day and the card closes by itself when a price
+   is stored.
+5. **The daily read.** Every minute the leader checks whether the stored time of the last daily read is over 24 hours
+   old (`model_prices_refresh` in `settings`), so a restart changes nothing. It reads each provider used by a
+   dollar-measured source once and updates every stored price and every model used in the last 30 days.
+6. **The 2x rule.** A new price more than 2x above or below the one in use (or, for a model never read before, the
+   built-in list's) is **held**: the old price keeps being used, the CEO gets one card (`price_change_held`, key
+   `price-held:<provider>:<model>`, so a daily read of the same figure raises nothing new), and the CEO decides with the
+   `model_prices` tool (`list`, `apply`, `keep`). `keep` remembers the figure so it is not held again.
+
+## On the owner's host
+
+- The reads come from the **server**, not a runner, and the network guard only wraps runner containers, so no guard line
+  is needed. All four addresses are HTTPS on port 443: `ollama.com`, `openrouter.ai`, `platform.claude.com`,
+  `raw.githubusercontent.com`. Only if a host filters the server's own outbound traffic do they need allowing.
+- Cost: no money; about 1 to 6 MB a day (the LiteLLM file is about 5 MB and is read only when OpenAI or Anthropic's
+  fallback is used).
+- Roll back: revert the commit. The `model_prices` table can stay unused; costs already written are ordinary
+  `list_estimate` rows.
+
+## In real use: day 1, restarts, a week on, owner away
+
+Nobody repeats a step: no owner step, daily or otherwise.
+
+- **Day 1.** The first run on an unpriced model gets its price read before the cost is saved, earlier unpriced runs of
+  that model are costed, and Funding's "Prices used" fold shows each price's source and read time.
+- **Restarts and updates.** Pending retries and the "daily read due" time are stored in the database (`model_prices`,
+  `model_prices_refresh`), so a server restart or update neither loses a retry nor re-reads early. The reads come from the
+  server, so a runner rebuild changes nothing and no network-guard line exists to lose.
+- **A week on.** The daily read runs about 7 times. A price that moved more than 2x is held, the old price keeps being
+  used, and the CEO gets one card; the same figure read again the next day raises nothing new (same card key), and
+  `keep` stops it being held again.
+- **Owner away.** Nothing waits on the owner. A lookup that fails every retry raises one CEO card with the reason; the
+  CEO, not the owner, sees it and the card closes by itself when a price is later stored. The held-price card is also the
+  CEO's, decided with `model_prices`; it is not phone-approvable.
+
+## When a source changes shape
+
+Every parser reads by header names and refuses a price of zero (except OpenRouter's free models), a negative one or one
+above $1,000 per million. A page that no longer has the table fails the read loudly (the retry and card above) instead
+of storing a wrong figure. Add the new shape to the parser and a fixture in `apps/server/test/fixtures/price-sources/`.

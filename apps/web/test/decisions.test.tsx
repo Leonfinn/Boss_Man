@@ -84,6 +84,17 @@ describe("decision queue", () => {
     await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/decisions/d1/answer", expect.objectContaining({ body: JSON.stringify({ answer: "Hire the ticked ones", picks: [0] }) })));
   });
 
+  it("a team plan warns about a model with no price, and not once its price was read (BOS-3485)", async () => {
+    const sources = [{ id: "s1", name: "Ollama Cloud", kind: "api_payg", provider: "ollama", pricedModels: ["ollama/ergo"] }];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(String(url) === "/api/funding-sources" ? sources : {}), { status: 200 })));
+    const hire = (name: string, model: string) => ({ name, model, harness: "opencode", provider: "ollama", fundingSourceName: "Ollama Cloud", fundingSourceKind: "api_payg", reason: "Writes." });
+    const plan = decision({ kind: "approval", question: "Hire 2 agents?", options: ["Hire the ticked ones", "Not now"], context: { type: "team_plan", hires: [hire("Rae", "ergo"), hire("Sam", "qwen3:14b")] } });
+    render(<Decisions decisions={[plan]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    await waitFor(() => expect(screen.getByText(/has no price for this model/)).toBeTruthy());
+    expect(screen.getAllByText(/has no price for this model/)).toHaveLength(1);
+    expect(screen.getByRole("checkbox", { name: /Sam/ }).closest("label")?.textContent).toContain("has no price for this model");
+  });
+
   it("a hire card lists the skills the new agent gets from its first run (BOS-889)", () => {
     const hire = decision({
       kind: "approval",
@@ -725,7 +736,8 @@ describe("model change cards (BOS-128)", () => {
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "claude-opus-4-5" } });
     expect(screen.queryByText(warning)).toBeNull();
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "qwen3:14b" } });
-    expect(screen.getByText(warning)).toBeTruthy();
+    // BOS-3485: Ollama has a price list Boss Man reads, so for an Ollama account the warning says the price is read when the model first runs.
+    expect(screen.getByText("Boss Man has no price for this model yet: it reads it from the provider's own price list when the model first runs, and counts the cost then.")).toBeTruthy();
     // BOS-3377: an Ollama Cloud model the Ollama table prices is quiet, now that the warning sees the source's provider.
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "ollama/kimi-k3.1-pro" } });
     expect(screen.queryByText(warning)).toBeNull();

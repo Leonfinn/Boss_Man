@@ -8,7 +8,7 @@ import { and, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { mergeContext } from "./decision-context.js";
 import type { Db } from "../db/client.js";
 import { DEFAULT_LOGIN_ID } from "./account-used-up.js";
-import { agents, decisions, features, fundingSources, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
+import { agents, decisions, features, fundingSources, modelPrices, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { COST_REPAIR_HELD } from "./cost-repair.js";
 import { record } from "./activity.js";
 import { dropSettledCardWakes } from "./settled-card-wakes.js";
@@ -141,7 +141,9 @@ export type ClearWhen =
    * BOS-3383: a model with no list price on a dollar-measured funding source. Closes when Boss Man has a price for the
    * model, or the source is gone or no longer of the kind (`sourceKind`) the card was raised for (cost-check.ts).
    */
-  | { kind: "unpricedModelGone"; fundingSourceId: string; model: string; sourceKind: string };
+  | { kind: "unpricedModelGone"; fundingSourceId: string; model: string; sourceKind: string }
+  /** A held price (BOS-3485): the CEO applied or kept it, or the provider's price came back within 2x, so nothing is held. */
+  | { kind: "priceHeldGone"; provider: string; model: string };
 
 type Card = { id: string; companyId: string; status: string; createdAt: Date; question: string; context: unknown };
 
@@ -216,6 +218,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "unpricedModelGone":
         if (typeof c.fundingSourceId === "string" && typeof c.model === "string" && typeof c.sourceKind === "string") out.push({ kind: "unpricedModelGone", fundingSourceId: c.fundingSourceId, model: c.model, sourceKind: c.sourceKind });
+        break;
+      case "priceHeldGone":
+        if (typeof c.provider === "string" && typeof c.model === "string") out.push({ kind: "priceHeldGone", provider: c.provider, model: c.model });
         break;
       case "spendReconcileClosed":
         if (typeof c.companyId === "string" && typeof c.month === "string") out.push({ kind: "spendReconcileClosed", companyId: c.companyId, month: c.month });
@@ -470,6 +475,10 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return backInBandReason(db, c.companyId, card.createdAt);
       case "unpricedModelGone":
         return unpricedGoneReason(db, c);
+      case "priceHeldGone": {
+        const [row] = await db.select({ held: modelPrices.heldInputPerM }).from(modelPrices).where(and(eq(modelPrices.provider, c.provider), eq(modelPrices.model, c.model)));
+        return row && row.held !== null ? null : "no price is held for this model any more";
+      }
       case "spendReconcileClosed":
         return reconcileClosedReason(db, c.companyId, c.month, now());
       case "costRepairReleased": {

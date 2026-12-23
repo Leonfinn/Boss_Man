@@ -342,6 +342,12 @@ export const ALERT_KINDS = {
   unpriced_model: {
     topRung: "ceo",
   },
+  // model-prices.ts (BOS-3485): a model's published price moved by more than 2x, so the new price is held and the old one
+  // keeps being used until the CEO applies or keeps it. Stops at the CEO, never the owner; one card per company, provider
+  // and model, closed by itself (priceHeldGone) once nothing is held for it.
+  price_change_held: {
+    topRung: "ceo",
+  },
   // spend-reconcile.ts (BOS-3207): a month's recorded cost is outside 0.4 to 1.5 of its runs' tokens at list price.
   // Stops at the CEO, never the owner; one card per company and month, closed by itself (spendReconcileClosed) once
   // the month is back in band or a month after it ended.

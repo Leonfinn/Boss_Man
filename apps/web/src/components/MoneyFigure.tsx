@@ -18,8 +18,13 @@ const runsLine = (n: number) => `${n} run${n === 1 ? "" : "s"}`;
  */
 export function moneyParts(micros: number, coverage?: PricedCoverage): { priced: string | null; note: string | null } {
   if (!coverage || coverage.unpricedRuns <= 0) return { priced: usd(micros), note: null };
-  const note =
-    coverage.pricedRuns > 0
+  // BOS-3485: Boss Man is reading the price from the provider's own list (a lookup failed and is retried): say so, not "no price known".
+  const lookingUp = coverage.unpricedModels.length > 0 && coverage.unpricedModels.every((m) => coverage.lookingUp?.includes(m));
+  const note = lookingUp
+    ? coverage.pricedRuns > 0
+      ? `${runsLine(coverage.unpricedRuns)} on ${coverage.unpricedModels.join(", ")} ${coverage.unpricedRuns === 1 ? "has" : "have"} a price being looked up: not counted yet`
+      : "price being looked up: cost not counted yet"
+    : coverage.pricedRuns > 0
       ? `${runsLine(coverage.unpricedRuns)} on ${coverage.unpricedModels.join(", ")} ${coverage.unpricedRuns === 1 ? "has" : "have"} no price: not counted`
       : "no price known: cost not counted";
   // A total that has some priced runs still shows the counted figure; one with none shows no figure at all.

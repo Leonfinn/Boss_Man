@@ -12,7 +12,26 @@
 // recorded figure of 0.2x to 0.5x of the $10/$50 row is still caught.
 
 export type PriceRange = { lo: number; hi: number };
-export type ListPrice = { input: PriceRange; output: PriceRange; cacheRead?: PriceRange };
+export type ListPrice = { input: PriceRange; output: PriceRange; cacheRead?: PriceRange; cacheWrite?: PriceRange };
+
+/**
+ * BOS-3485: a price Boss Man read from the provider's own published source (apps/server model-prices.ts), in US dollars
+ * per million tokens, as one figure per side. The server reads the row for a run's provider and model and passes it to
+ * the functions below as `fetched`; it wins over the built-in table, which stays as the fallback for a host that cannot
+ * reach the internet. A price for one provider is never used for another (OpenRouter lists kimi-k3.1-pro at $0.25 in
+ * where Ollama's own page says $2).
+ */
+export type FetchedPriceRow = { input: number; output: number; cacheRead: number | null; cacheWrite: number | null };
+
+export function fetchedListPrice(row: FetchedPriceRow | null | undefined): ListPrice | null {
+  if (!row) return null;
+  return {
+    input: p(row.input),
+    output: p(row.output),
+    ...(row.cacheRead !== null ? { cacheRead: p(row.cacheRead) } : {}),
+    ...(row.cacheWrite !== null ? { cacheWrite: p(row.cacheWrite) } : {}),
+  };
+}
 
 const p = (lo: number, hi = lo): PriceRange => ({ lo, hi });
 
@@ -129,8 +148,12 @@ export function ollamaPriceFor(provider: string | null | undefined, model: strin
  * prices, or an Ollama Cloud model by Ollama's published table (BOS-3377). A bare Ollama name with no Ollama provider is
  * not priced, because a local Ollama model of the same name costs nothing on a bill.
  */
-export const hasListPrice = (model: string | null | undefined, provider?: string | null): boolean =>
-  listPriceFor(model) !== null || ollamaPriceFor(provider, model) !== null;
+export const hasListPrice = (model: string | null | undefined, provider?: string | null, fetched?: ListPrice | null): boolean =>
+  fetched != null || listPriceFor(model) !== null || ollamaPriceFor(provider, model) !== null;
+
+/** The price a run's tokens are costed at: the one fetched from the provider (BOS-3485), else the built-in table. */
+const priceOf = (model: string | null | undefined, provider: string | null | undefined, fetched: ListPrice | null | undefined): ListPrice | null =>
+  fetched ?? listPriceFor(model) ?? ollamaPriceFor(provider, model);
 
 /**
  * Whether the model is priced from Ollama's own table for this provider (BOS-3377 review), regardless of whether it also
@@ -138,8 +161,8 @@ export const hasListPrice = (model: string | null | undefined, provider?: string
  * cost row keeps no figure (BOS-3208 says a tokens-only plan run is tokens only), and filling one in would add spend the
  * plan never reported. An "ollama-cloud/<name>" prefix is enough, since the runner sends no provider.
  */
-export const isOllamaPriced = (provider: string | null | undefined, model: string | null | undefined): boolean =>
-  ollamaPriceFor(provider, model) !== null;
+export const isOllamaPriced = (provider: string | null | undefined, model: string | null | undefined, fetched?: ListPrice | null): boolean =>
+  fetched != null || ollamaPriceFor(provider, model) !== null;
 
 /**
  * Whether a run on this funding provider should leave the agent tool's cost out of the plan-use figure (BOS-3208).
@@ -184,15 +207,17 @@ export function expectedCostMicros(
   model: string | null | undefined,
   t: RunTokens,
   provider?: string | null,
+  fetched?: ListPrice | null,
 ): { lo: number; hi: number } | null {
-  const price = listPriceFor(model) ?? ollamaPriceFor(provider, model);
+  const price = priceOf(model, provider, fetched);
   if (!price) return null;
   const at = (side: "lo" | "hi") => {
     const inPrice = price.input[side];
     // A published cache-read price replaces the Claude multiplier; without one the Claude multiplier applies.
     const readPrice = price.cacheRead ? price.cacheRead[side] : inPrice * CACHE_READ[side];
-    // Ollama publishes no cache-write price; its runs record none, so that term is nil for it.
-    const writePrice = price.cacheRead ? inPrice * 1.25 : inPrice * CACHE_WRITE[side];
+    // Ollama publishes no cache-write price; its runs record none, so that term is nil for it. A fetched price that
+    // carries a cache-write figure (OpenRouter, Anthropic) uses it.
+    const writePrice = price.cacheWrite ? price.cacheWrite[side] : price.cacheRead ? inPrice * 1.25 : inPrice * CACHE_WRITE[side];
     return t.input * inPrice + t.output * price.output[side] + t.cacheRead * readPrice + t.cacheWrite * writePrice;
   };
   // Prices are dollars per million tokens, so tokens x price is already micro-dollars.
@@ -207,14 +232,15 @@ export function expectedCostMicros(
  * passes. When correcting a recorded figure to list price, the standard rates give the one figure to correct to: a
  * range row (a bare "opus"/"sonnet" alias) is taken at its top, the current rate of that family.
  */
-export function standardCostMicros(model: string | null | undefined, t: RunTokens, provider?: string | null): number | null {
-  const price = listPriceFor(model) ?? ollamaPriceFor(provider, model);
+export function standardCostMicros(model: string | null | undefined, t: RunTokens, provider?: string | null, fetched?: ListPrice | null): number | null {
+  const price = priceOf(model, provider, fetched);
   if (!price) return null;
   const inPrice = price.input.hi;
   // Ollama publishes a cached-input price and no cache-write price; expectedCostMicros charges no cache write for it, so
-  // this must agree (BOS-3377 review). Claude uses the standard multipliers.
+  // this must agree (BOS-3377 review). Claude uses the standard multipliers. A fetched price's own cache-write figure
+  // (BOS-3485) is used when it has one.
   const readPrice = price.cacheRead ? price.cacheRead.hi : inPrice * 0.1;
-  const writePrice = price.cacheRead ? 0 : inPrice * 1.25;
+  const writePrice = price.cacheWrite ? price.cacheWrite.hi : price.cacheRead ? 0 : inPrice * 1.25;
   const micros = t.input * inPrice + t.output * price.output.hi + t.cacheRead * readPrice + t.cacheWrite * writePrice;
   return Math.round(micros);
 }
@@ -248,12 +274,12 @@ export type CostCheck =
   | { status: "skipped"; reason: "no_list_price" | "no_recorded_cost" | "no_tokens" | "too_small" };
 
 /** Compares a run's recorded cost with its tokens at list price. Skips (never flags) what it cannot judge. */
-export function checkRunCost(model: string | null | undefined, t: RunTokens, recordedMicros: number, provider?: string | null): CostCheck {
+export function checkRunCost(model: string | null | undefined, t: RunTokens, recordedMicros: number, provider?: string | null, fetched?: ListPrice | null): CostCheck {
   // A run with no tokens costs nothing, so it is never "unpriced": this is asked first, before the price lookup, so a
   // zero-token run on a model with no price is not stored as `no_list_price` and does not count as "no price" on a card
   // (BOS-3970). Checked on the raw tokens, since with zero tokens no price is needed to know the cost is nothing.
   if (t.input + t.output + t.cacheRead + t.cacheWrite <= 0) return { status: "skipped", reason: "no_tokens" };
-  const expected = expectedCostMicros(model, t, provider);
+  const expected = expectedCostMicros(model, t, provider, fetched);
   if (!expected) return { status: "skipped", reason: "no_list_price" };
   if (recordedMicros <= 0) return { status: "skipped", reason: "no_recorded_cost" };
   if (expected.hi <= 0) return { status: "skipped", reason: "no_tokens" };
@@ -284,8 +310,51 @@ export function unpricedModelWarning(
   kind: string | null | undefined,
   model: string | null | undefined,
   provider?: string | null,
+  /** A funding source's `pricedModels`: "provider/key" for each price Boss Man has already read (BOS-3485). */
+  read?: readonly string[],
 ): string | null {
   if (!kind || !DOLLAR_KINDS.includes(kind)) return null;
   if (!model || !model.trim() || model.trim().toLowerCase() === "default") return null;
-  return hasListPrice(model, provider) ? null : "Boss Man has no price for this model: its cost won't be counted.";
+  if (hasListPrice(model, provider)) return null;
+  const priced = priceProviderOf(provider, model);
+  if (priced && read?.includes(`${priced}/${priceKey(priced, model)}`)) return null;
+  // BOS-3485: a provider with a published price list Boss Man can read gets the price when the model first runs; one with none
+  // (Bedrock, Foundry, a gateway) really is uncounted, so the warning says so up front.
+  return provider && PRICE_SOURCE_PROVIDERS.includes(priced ?? provider)
+    ? "Boss Man has no price for this model yet: it reads it from the provider's own price list when the model first runs, and counts the cost then."
+    : "Boss Man has no price for this model: its cost won't be counted.";
+}
+
+/** The funding providers whose own published price list Boss Man reads (apps/server price-sources.ts keeps the same list; a test checks they agree). */
+export const PRICE_SOURCE_PROVIDERS: readonly string[] = ["ollama", "openrouter", "anthropic", "openai"];
+
+/**
+ * The provider whose published price list prices a run (BOS-3485): an "ollama-cloud/" or "ollama/" model prefix proves
+ * Ollama (the rule `ollamaPriceFor` already uses), else the funding source's provider. Null when neither is known.
+ */
+export function priceProviderOf(provider: string | null | undefined, model: string | null | undefined): string | null {
+  if (model && OLLAMA_PREFIX.test(model.trim().toLowerCase())) return "ollama";
+  return provider ? provider : null;
+}
+
+/**
+ * The key a fetched price is stored and looked up under (BOS-3485): lower case, with the "provider/" prefix, a
+ * ":cloud" note and a "[1m]"-style suffix dropped. OpenRouter keeps its "vendor/model" id whole, because that is the id
+ * its list uses. Anthropic's ids and its page's names meet in one shape: no "claude-" prefix, dots as dashes, no date
+ * or "-latest" suffix, so "claude-opus-5-5-20261001" and the page's "Claude Opus 5.5" are both "opus-5-5".
+ */
+export function priceKey(provider: string, model: string): string {
+  let id = model.trim().toLowerCase().replace(/\[.*\]$/, "").replace(/:cloud$/, "");
+  if (provider === "openrouter") return id.replace(/^openrouter\//, "");
+  id = id.replace(OLLAMA_PREFIX, "");
+  if (provider === "ollama") return id.replace(/^[a-z0-9-]+\//, "").replace(/^.*\//, "");
+  if (provider === "anthropic") {
+    return id
+      .replace(/^anthropic\//, "")
+      .replace(/^claude[-.\s]+/, "")
+      .replace(/\s+/g, "-")
+      .replace(/\./g, "-")
+      .replace(/-(latest|\d{8})$/, "");
+  }
+  return id.replace(new RegExp(`^${provider}/`), "");
 }

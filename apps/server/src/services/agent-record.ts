@@ -6,7 +6,7 @@ import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { resultWhere } from "./runs.js";
 import { agents, companies, costEvents, runs, ticketReviews, ticketTransitions, tickets } from "../db/schema.js";
-import { coverageFromRows, pricedCoverage, type PricedCoverage } from "./cost-check.js";
+import { coverageFromRows, pendingPrices, pricedCoverage, type PricedCoverage } from "./cost-check.js";
 
 const DAY = 86_400_000;
 export const RECORD_DAYS = 30;
@@ -87,7 +87,8 @@ export function agentRecordService(db: Db, deps: { now?: () => Date } = {}) {
             .where(and(inArray(runs.ticketId, ids), eq(runs.agentId, agentId)))
             .groupBy(runs.ticketId, runs.model, runs.costCheck)
         : [];
-      const coverageFor = (ticketId: string | null) => coverageFromRows(coverageRows.filter((c) => c.ticketId === ticketId));
+      const pending = await pendingPrices(db); // BOS-3485
+      const coverageFor = (ticketId: string | null) => coverageFromRows(coverageRows.filter((c) => c.ticketId === ticketId), pending);
       const finishedAt = (r: (typeof rows)[number]) => r.mergedAt ?? r.stateChangedAt;
       const cycles = rows.flatMap((r) => {
         const s = startAt.get(r.id);
@@ -108,7 +109,7 @@ export function agentRecordService(db: Db, deps: { now?: () => Date } = {}) {
         sendBacks: [...sendBacks.values()].reduce((a, b) => a + b, 0),
         medianMergeMs: median(cycles),
         costPerFinishedMicros: rows.length ? total / rows.length : null,
-        costPerFinishedCoverage: coverageFromRows(coverageRows),
+        costPerFinishedCoverage: coverageFromRows(coverageRows, pending),
         recent: rows.slice(0, RECENT).map((r) => ({ id: r.id, ref: ticketRef(company?.prefix, r.number), title: r.title, size: r.size, finishedAt: finishedAt(r).toISOString(), sendBacks: sendBacks.get(r.id) ?? 0, costMicros: costOf.get(r.id) ?? 0, costCoverage: coverageFor(r.id) })),
       };
     },

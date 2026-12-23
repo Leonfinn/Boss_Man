@@ -6,7 +6,7 @@ import type { Db } from "../db/client.js";
 import { activity, agents, companies, costEvents, fundingSources, runnerEvents, runners, runs, tickets, wakes } from "../db/schema.js";
 import { record } from "./activity.js";
 import { servedAccounts } from "./served-account.js";
-import { coverageFromRows, pricedCoverage } from "./cost-check.js";
+import { coverageFromRows, pendingPrices, pricedCoverage } from "./cost-check.js";
 import type { runnersService } from "./runners.js";
 
 /**
@@ -185,8 +185,9 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
         .where(where)
         .groupBy(wakes.reason, runs.costCheck, runs.model);
       const total = counts.reduce((n, r) => n + r.runs, 0);
+      const pending = await pendingPrices(db); // BOS-3485
       return counts
-        .map((r) => ({ reason: r.reason, runs: r.runs, costMicros: costOf.get(r.reason) ?? 0, share: total ? r.runs / total : 0, coverage: coverageFromRows(checkRows.filter((x) => x.reason === r.reason)) }))
+        .map((r) => ({ reason: r.reason, runs: r.runs, costMicros: costOf.get(r.reason) ?? 0, share: total ? r.runs / total : 0, coverage: coverageFromRows(checkRows.filter((x) => x.reason === r.reason), pending) }))
         .sort((a, b) => b.runs - a.runs || b.costMicros - a.costMicros);
     },
 
