@@ -123,6 +123,35 @@ describe("review diff pages stay on one base and head (BOS-4656)", () => {
     expect(later.text).toContain("start again from the first page");
   });
 
+  it("pages an unchanged long diff with no line missing or repeated, and still reads one file by path", async () => {
+    const longDiff = `diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n${Array.from({ length: 7000 }, (_, i) => `+line ${i}`).join("\n")}\n`;
+    answer = () => ({ ...DIFF, diff: longDiff });
+    let offset: number | undefined;
+    let joined = "";
+    for (let i = 0; i < 10; i++) {
+      const r = await reviewDiff(offset === undefined ? {} : { offset });
+      expect(r.isError).toBe(false);
+      const filesAt = r.text.indexOf("\nFiles:\n");
+      const patchStart = r.text.indexOf("\n\n", filesAt) + 2;
+      const body = r.text.slice(patchStart);
+      const cut = body.indexOf("\n[DIFF CUT HERE");
+      const end = body.indexOf("\n[End of the diff");
+      if (cut >= 0) {
+        joined += body.slice(0, cut);
+        offset = Number(/with offset (\d+) for/.exec(body.slice(cut))![1]);
+      } else {
+        joined += end >= 0 ? body.slice(0, end) : body;
+        break;
+      }
+    }
+    expect(joined).toBe(longDiff);
+
+    // Reading one file by path still works under the same pin.
+    const byPath = await reviewDiff({ path: "a.ts" });
+    expect(byPath.isError).toBe(false);
+    expect(byPath.text).toContain("diff --git a/a.ts b/a.ts");
+  });
+
   it("keeps the stale-base warning on later pages of a diff that started from the recorded start", async () => {
     const reason = "fetching origin failed: timed out";
     answer = () => ({ ...DIFF, staleBase: reason });
