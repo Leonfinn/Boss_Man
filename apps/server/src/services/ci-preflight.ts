@@ -65,16 +65,30 @@ export const DEFER_ESCALATE_MS = 2 * 60 * 60_000;
  * refusal. Bare status numbers and "permission denied" are not matched: a path like auth.ts:403 or a local EACCES must not look
  * like a refused push.
  */
-const HOST_REFUSED = /suspend|unauthori[sz]ed|forbidden|authentication failed|access denied|bad credentials|could not read from remote|could not resolve host|unable to access|connection (?:refused|reset|timed out)|econn(?:refused|reset)|enotfound|service unavailable|bad gateway|(?:returned error|http error|http status|status code):? (?:401|403|502|503|504)\b|http (?:401|403|502|503|504)\b/i;
+const HOST_REFUSED = /suspend|unauthori[sz]ed|forbidden|authentication failed|access denied|bad credentials|could not read from remote|could not resolve host|unable to access|failed to connect to|operation timed out|network is unreachable|temporary failure in name resolution|the remote end hung up unexpectedly|early eof|empty reply from server|ssh: connect to host|couldn't connect to server|connection (?:refused|reset|timed out)|econn(?:refused|reset)|enotfound|service unavailable|bad gateway|(?:returned error|http error|http status|status code):? (?:401|403|502|503|504)\b|http (?:401|403|502|503|504)\b/i;
+/**
+ * BOS-4231: a refusal the git host sends about the branch's own content (a too-large file, a secret-scanning block, a
+ * repository rule). It can name a path like docs/suspend-demo.mp4 or auth.ts:403, so it is checked before HOST_REFUSED:
+ * such a refusal goes back to the author, not held as the host's fault.
+ */
+const BRANCH_REFUSED = /pre-receive hook declined|push declined due to repository rule violations|\bGH0\d{2}\b|exceeds GitHub's file size limit/i;
 /** The runner's error for a git push that git itself refused: "Couldn't push the merge commit to <branch> for the git host's CI: <stderr>". */
 const RUNNER_PUSH_FAILURE = /^Couldn't push (?:the merge commit to \S+ for the git host's CI|the renumbered branch|[^:]+): /;
+/** The runner's error for a fetch from the git host: "git fetch failed (exit 128): <stderr>". */
+const RUNNER_FETCH_FAILURE = /^git fetch failed \(exit \d+\): /;
+/** The runner stopped a fetch that timed out: the host could not be reached. */
+const RUNNER_FETCH_TIMEOUT = /^git fetch timed out after \d+ s and was stopped$/i;
+/** Node's own exec error shape for a git fetch or push (untimed path): "Command failed: git fetch ...". */
+const NODE_GIT_FAILURE = /^Command failed: git (?:fetch|push)\b/i;
 /** An error the runner raised itself (a secrets-scan block, a conflicts answer, a local failure): never a host refusal. */
 const NOT_A_PUSH_ERROR = /^(?:Not pushed to GitHub|The runner answered|GitHub's CI run could not be started|The commit to publish)/i;
 /** A git client's own stderr line, without the runner's wrapper: remote:/fatal:/ssh:/HTTP 401/returned error/connection errors. */
 const GIT_STDERR_LINE = /^(?:remote:|fatal:|error:|ssh:|warning:|The requested URL|Could not resolve host|Connection (?:refused|reset|timed out)|HTTP (?:401|403|502|503|504)\b)/i;
 export const hostRefusedPush = (message: string) => {
   if (NOT_A_PUSH_ERROR.test(message)) return false;
-  if (!RUNNER_PUSH_FAILURE.test(message) && !GIT_STDERR_LINE.test(message)) return false;
+  if (BRANCH_REFUSED.test(message)) return false;
+  if (RUNNER_FETCH_TIMEOUT.test(message)) return true;
+  if (!RUNNER_PUSH_FAILURE.test(message) && !RUNNER_FETCH_FAILURE.test(message) && !NODE_GIT_FAILURE.test(message) && !GIT_STDERR_LINE.test(message)) return false;
   return HOST_REFUSED.test(message);
 };
 
@@ -255,22 +269,44 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
   };
   const deferredWords = (detail: string | null) => parseDeferred(detail ?? "").words || "see the ticket";
 
+  /** Masks numbers and hex ids so a changing time ("after 107 ms") or request id adds no ticket line (BOS-4231). */
+  const maskWords = (s: string) =>
+    s
+      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "#")
+      .replace(/\b(?=[0-9a-f]*\d)[0-9a-f]{6,}\b/gi, "#")
+      .replace(/\d+/g, "#");
+
   /**
    * BOS-4231: keeps "GitHub's run is held, not failed" for a commit: a row the hold reads as waiting, and one line on the ticket.
-   * The same words again (a retry refused the same way) only refresh the row's time, so the retry clock restarts and a ticket
-   * held for days gets no row or line per try; the first time of the episode is kept in the row so a lasting refusal can be
-   * escalated once. Returns whether the words were new.
+   * One row per refusal episode: a retry refused again refreshes its time, so a ticket held for days gets no row or line per
+   * try. The first time of the episode (`since`) is carried across every push refusal on this head, whatever the host's words
+   * (git's "failed to connect ... after 107 ms" changes on every try), until a result or not-applicable mark comes in between;
+   * so a lasting refusal is escalated once at two hours. Only words that differ after masking numbers/ids add a ticket line.
+   * Returns whether the ticket line's words were new.
    */
   async function defer(t: { id: string; companyId: string }, head: string, agentId: string, needsMain: boolean, why: "push" | "fix", text: string): Promise<boolean> {
     const prev = await latest(t.id, PREFLIGHT_DEFERRED_KIND, head);
     const prevD = prev?.detail ? parseDeferred(prev.detail) : null;
     const words = text.slice(0, 800);
-    const same = !!prev && !!prevD && prevD.agentId === agentId && prevD.needsMain === needsMain && prevD.why === why && prevD.words === words;
-    const since = same ? (prevD?.since ?? prev!.at.getTime()) : Date.now();
+    // A result or not-applicable mark recorded after the previous deferral ends that episode; a retry's "started" row does not.
+    let ended = false;
+    if (prev) {
+      for (const k of [PREFLIGHT_KIND, PREFLIGHT_NA_KIND]) {
+        const x = await latest(t.id, k, head);
+        if (x && x.at > prev.at) ended = true;
+      }
+    }
+    const sameKind = !!prev && !!prevD && prevD.agentId === agentId && prevD.needsMain === needsMain && prevD.why === why;
+    // Push refusals share one episode whatever the words or agent/mark on the same head; a fix hold only while its text stands.
+    const continues = !!prev && !!prevD && !ended && (why === "fix" ? sameKind : prevD.why === "push");
+    const since = continues ? (prevD!.since ?? prev!.at.getTime()) : Date.now();
+    const sameWords = sameKind && (why === "push" ? maskWords(prevD!.words) === maskWords(words) : prevD!.words === words);
     const detail = `${agentId}|${needsMain ? WORKFLOW_MARK : ""}|${why}|${since}|${words}`.slice(0, 1100);
-    if (same && prev) {
+    if (continues && prev) {
       await db.update(checkResults).set({ at: new Date(), detail }).where(eq(checkResults.id, prev.id));
-      return false;
+      if (sameWords) return false;
+      await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `GitHub CI before review for commit ${short(head)} is held, not failed: ${text.slice(0, 600)}` }).catch(() => undefined);
+      return true;
     }
     await db.insert(checkResults).values({ companyId: t.companyId, ticketId: t.id, sha: head, kind: PREFLIGHT_DEFERRED_KIND, passed: false, detail });
     await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `GitHub CI before review for commit ${short(head)} is held, not failed: ${text.slice(0, 600)}` }).catch(() => undefined);
@@ -280,6 +316,7 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
   /** Returns "superseded" when a newer push replaced this run: nothing was kept, and the branch now belongs to that push. */
   async function run(t: { id: string; companyId: string; projectId: string }, agentId: string, head: string, ctx: PreflightContext, needsMain = false): Promise<"superseded" | void> {
     let passed = false;
+    let pushed = false;
     let deferred = false;
     let deferredMessage = "";
     let text: string;
@@ -295,7 +332,20 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       } else {
         let pushedBranch = "";
         const outcome = await publishAndWait(
-          { hosts: deps.hosts, target: ctx.target, timing, publish: (commit) => (needsMain ? ctx.publish(commit, true) : ctx.publish(commit)), announce: async (branch) => { pushedBranch = branch; await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `Pushed your branch merged with main (${short(prep.commit)}) to ${branch} for GitHub's CI jobs. Nothing to do; you are woken with the result.` }); } },
+          {
+            hosts: deps.hosts,
+            target: ctx.target,
+            timing,
+            publish: async (commit) => {
+              const res = needsMain ? await ctx.publish(commit, true) : await ctx.publish(commit);
+              if (res.status === "published" && res.hasWorkflows === true) pushed = true;
+              return res;
+            },
+            announce: async (branch) => {
+              pushedBranch = branch;
+              await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `Pushed your branch merged with main (${short(prep.commit)}) to ${branch} for GitHub's CI jobs. Nothing to do; you are woken with the result.` });
+            },
+          },
           prep,
           { stopped: false },
         );
@@ -358,10 +408,11 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
     }
     await db.insert(checkResults).values({ companyId: t.companyId, ticketId: t.id, sha: head, kind: skipped ? PREFLIGHT_NA_KIND : PREFLIGHT_KIND, passed, detail: text.slice(0, skipped ? 500 : 1000) });
     await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `GitHub CI before review: ${skipped ? "skipped" : passed ? "passed" : "failed"} for commit ${short(head)}. ${text.slice(0, 600)}` }).catch(() => undefined);
-    // BOS-4231: a run that got through ends an earlier escalation's refusal episode; say on the ticket once that it is working again.
+    // BOS-4231: a run whose push got through ends an earlier escalation's refusal episode; say on the ticket once that GitHub is
+    // working again. A merge conflict, a secrets-scan block or a runner error never reached GitHub, so it is not recovery.
     const escalated = await latest(t.id, PREFLIGHT_ESCALATED_KIND);
     const recovered = await latest(t.id, PREFLIGHT_RECOVERED_KIND);
-    if (escalated && (!recovered || recovered.at < escalated.at)) {
+    if (pushed && escalated && (!recovered || recovered.at < escalated.at)) {
       await db.insert(checkResults).values({ companyId: t.companyId, ticketId: t.id, sha: head, kind: PREFLIGHT_RECOVERED_KIND, passed: true, detail: `GitHub CI before review worked again for commit ${short(head)}` });
       await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `GitHub CI before review worked again for commit ${short(head)}: the refusal the CEO was told about is over.` }).catch(() => undefined);
     }
@@ -597,7 +648,8 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         if (running.has(r.ticketId)) continue;
         if (d.why === "push" && now.getTime() - r.at.getTime() < DEFER_RETRY_MS) continue;
         // BOS-2284: retry only for the commit whose newest quick check passed; a newer commit still being checked is not run.
-        const [lastJob] = await db.select({ state: checkJobs.state, commit: checkJobs.commit }).from(checkJobs).where(and(eq(checkJobs.ticketId, r.ticketId), eq(checkJobs.kind, "pre_review"))).orderBy(desc(checkJobs.queuedAt)).limit(1);
+        // BOS-4231: endedAt breaks a queue-time tie (a check run again after main's fault keeps the failed one's queue time, BOS-3567).
+        const [lastJob] = await db.select({ state: checkJobs.state, commit: checkJobs.commit }).from(checkJobs).where(and(eq(checkJobs.ticketId, r.ticketId), eq(checkJobs.kind, "pre_review"))).orderBy(desc(checkJobs.queuedAt), desc(checkJobs.endedAt)).limit(1);
         if (!lastJob || lastJob.state !== "passed" || lastJob.commit !== r.sha) continue;
         const ctx = await deps.context(t).catch(() => null);
         if (!ctx) continue;

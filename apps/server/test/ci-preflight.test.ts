@@ -600,7 +600,7 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
   });
 
   /** A ticket the agent handed in: in review, "Being checked", its quick check passed, GitHub's run started from the hand-in. */
-  async function held(o: { ci?: "passed" | "failed" | "refused"; fixes?: () => Promise<string[]>; wakeCeo?: (t: { id: string; companyId: string; title: string }, note: string) => Promise<boolean> | boolean } = {}) {
+  async function held(o: { ci?: "passed" | "failed" | "refused"; fixes?: () => Promise<string[]>; wakeCeo?: (t: { id: string; companyId: string; title: string }, note: string) => Promise<boolean> | boolean; prepare?: () => Promise<MergeResult> } = {}) {
     const s = await setup({ files: [wf], ci: "passed" });
     // The sweep reads every ticket's deferral: start from none, so earlier tests' tickets are not retried here.
     await s.db.delete(checkResults);
@@ -624,7 +624,7 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
         ...(o.wakeCeo
           ? { wakeCeo: (t: { id: string; companyId: string; title: string }, note: string) => (ceoTickets.push(t.id), ceoNotes.push(note), o.wakeCeo!(t, note)) }
           : {}),
-        context: async () => ({ target: { cfg, token: "x" }, prepare: async () => ({ status: "prepared", commit: "mergecommit1", tree: "t", targetSha: "mainhead1" }), publish: s.publish, unpublish: s.unpublish }),
+        context: async () => ({ target: { cfg, token: "x" }, prepare: o.prepare ?? (async () => ({ status: "prepared", commit: "mergecommit1", tree: "t", targetSha: "mainhead1" })), publish: s.publish, unpublish: s.unpublish }),
       });
     pf = makePf();
     const [t] = await s.db.select().from(tickets).where(eq(tickets.id, s.ticket));
@@ -656,6 +656,22 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
     expect(await h.hold.settle(h.s.ticket)).toBe("waiting");
     expect((await h.state()).systemState).toBe("review");
     expect(h.wakes).toEqual([]);
+  });
+
+  it("a git host unreachable during the runner's fetch holds the ticket in review too", async () => {
+    const h = await held({
+      prepare: async () => {
+        throw new Error("git fetch failed (exit 128): fatal: unable to access 'https://example.com/example-org/example-repo.git/': Could not resolve host: example.com");
+      },
+    });
+    await h.pf.start(h.t, h.s.agent, h.s.d);
+    await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
+    expect(await h.rows("ci_preflight")).toEqual([]);
+    expect(await h.pf.holdState(h.s.ticket, "headcommit1")).toMatchObject({ state: "deferred", detail: expect.stringMatching(/git fetch failed[\s\S]*Could not resolve host/) });
+    expect(await h.hold.settle(h.s.ticket)).toBe("waiting");
+    expect((await h.state()).systemState).toBe("review");
+    expect(h.wakes).toEqual([]);
+    expect(h.s.publish).not.toHaveBeenCalled();
   });
 
   it("a ticket that is not held (a request_check in the middle of the work) is told once that GitHub's run did not start, and that it starts in review", async () => {
@@ -701,6 +717,84 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
     expect(await h.hold.settle(h.s.ticket)).toBe("waiting");
   });
 
+  it("a refusal repeated with only a changing time in its words keeps one row and adds no ticket line", async () => {
+    const h = await held();
+    let n = 0;
+    h.s.publish.mockImplementation(async () => {
+      n++;
+      throw new Error(`Couldn't push the merge commit to bossman-ci/x for the git host's CI: fatal: unable to access 'https://example.com/x.git': Failed to connect to example.com port 443 after ${100 + n * 7} ms: Connection timed out`);
+    });
+    await h.pf.start(h.t, h.s.agent, h.s.d);
+    await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
+    for (let i = 0; i < 2; i++) {
+      const before = h.s.publish.mock.calls.length;
+      await vi.waitFor(async () => expect((await h.pf.retryDeferred(new Date(Date.now() + DEFER_RETRY_MS * (i + 3)))).started).toBe(1), { timeout: 5000 });
+      await vi.waitFor(() => expect(h.s.publish).toHaveBeenCalledTimes(before + 1), { timeout: 5000 });
+      await vi.waitFor(async () => {
+        const started = await h.rows("ci_preflight_started");
+        const row = (await h.rows("ci_preflight_deferred"))[0]!;
+        expect(row.detail).toContain(`after ${100 + (before + 1) * 7} ms`);
+        expect(row.at.getTime()).toBeGreaterThanOrEqual(started[started.length - 1]!.at.getTime());
+      }, { timeout: 5000 });
+    }
+    expect(await h.rows("ci_preflight_deferred")).toHaveLength(1);
+    const lines = (await h.s.db.select().from(activity).where(and(eq(activity.ticketId, h.s.ticket), eq(activity.kind, "ci_preflight")))).map((r) => r.summary).filter((s) => /is held, not failed/.test(s));
+    expect(lines).toHaveLength(1);
+    await h.s.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, h.s.ticket));
+  });
+
+  it("the two-hour clock counts from the first refusal whatever the host says, and the CEO is told once", async () => {
+    const h = await held({ wakeCeo: () => true });
+    let n = 0;
+    h.s.publish.mockImplementation(async () => {
+      n++;
+      throw new Error(
+        n % 2 === 0
+          ? "Couldn't push the merge commit to bossman-ci/x for the git host's CI: remote: Your account is suspended."
+          : `Couldn't push the merge commit to bossman-ci/x for the git host's CI: fatal: unable to access 'https://example.com/x.git': Failed to connect to example.com port 443 after ${100 + n * 11} ms: Connection timed out`,
+      );
+    });
+    await h.pf.start(h.t, h.s.agent, h.s.d);
+    await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
+    const first = (await h.rows("ci_preflight_deferred"))[0]!;
+    const firstSince = (first.detail ?? "").split("|")[3];
+    for (let i = 0; i < 6; i++) {
+      const before = h.s.publish.mock.calls.length;
+      const at = new Date(first.at.getTime() + (i + 1) * (DEFER_RETRY_MS + 60_000));
+      await vi.waitFor(async () => expect((await h.pf.retryDeferred(at)).started).toBe(1), { timeout: 5000 });
+      await vi.waitFor(() => expect(h.s.publish).toHaveBeenCalledTimes(before + 1), { timeout: 5000 });
+      await vi.waitFor(async () => {
+        const started = await h.rows("ci_preflight_started");
+        expect(started.length).toBe(i + 2);
+        const row = (await h.rows("ci_preflight_deferred"))[0]!;
+        expect(row.at.getTime()).toBeGreaterThanOrEqual(started[started.length - 1]!.at.getTime());
+      }, { timeout: 5000 });
+    }
+    expect(await h.rows("ci_preflight_deferred")).toHaveLength(1);
+    expect(((await h.rows("ci_preflight_deferred"))[0]!.detail ?? "").split("|")[3]).toBe(firstSince);
+    expect(h.ceoTickets).toEqual([h.s.ticket]);
+    expect(h.ceoNotes).toHaveLength(1);
+    expect(h.ceoNotes[0]).toMatch(/held for over 2 hours/);
+    expect((await h.state()).systemState).toBe("review");
+    expect(await h.pf.holdState(h.s.ticket, "headcommit1")).toMatchObject({ state: "deferred" });
+    await h.s.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, h.s.ticket));
+  });
+
+  it("a run that never reached the host (a secrets-scan block) does not say GitHub is working again", async () => {
+    const h = await held({ wakeCeo: () => true });
+    h.s.publish.mockRejectedValueOnce(new Error(SUSPENDED));
+    await h.pf.start(h.t, h.s.agent, h.s.d);
+    await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
+    const deferral = (await h.rows("ci_preflight_deferred"))[0]!;
+    h.s.publish.mockRejectedValue(new Error("Not pushed to GitHub: the secrets scan found something in the branch.\nBLOCKED apps/server/src/auth.ts:1"));
+    await h.pf.retryDeferred(new Date(deferral.at.getTime() + DEFER_ESCALATE_MS + 60_000));
+    await vi.waitFor(async () => expect(await h.rows("ci_preflight")).toMatchObject([{ passed: false }]), { timeout: 5000 });
+    expect(h.ceoNotes).toHaveLength(1);
+    expect(await h.rows("ci_preflight_recovered")).toEqual([]);
+    await vi.waitFor(async () => expect((await h.state()).systemState).toBe("in_progress"), { timeout: 5000 });
+    await h.s.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, h.s.ticket));
+  });
+
   it("a real CI failure on the branch still sends the ticket back to In progress with the failing job", async () => {
     const h = await held({ ci: "failed" });
     await h.pf.start(h.t, h.s.agent, h.s.d);
@@ -718,6 +812,8 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
       "Not pushed to GitHub: the secrets scan found something in the branch.\nBLOCKED apps/server/src/auth.ts:403",
       "Not pushed to GitHub: the secrets scan found something in the branch.\nBLOCKED routes/forbidden.ts:12",
       "Couldn't push the merge commit to bossman-ci/x for the git host's CI: Not pushed to GitHub: secrets scan at auth.ts:401",
+      "Couldn't push the merge commit to bossman-ci/x for the git host's CI: remote: error: File docs/suspend-demo.mp4 is 120.00 MB; this exceeds GitHub's file size limit of 100.00 MB\nremote: error: GH013: Repository rule violations found for refs/heads/bossman-ci/x.\nremote: error: pre-receive hook declined",
+      "Couldn't push the merge commit to bossman-ci/x for the git host's CI: remote: error: GH013: Repository rule violations found for refs/heads/bossman-ci/x.\nremote: push declined due to repository rule violations\nremote: - push protection found a secret in docs/forbidden.txt",
       "EACCES: permission denied, mkdir '/tmp/x'",
       "timed out",
     ]) {
@@ -849,8 +945,35 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
   });
 
   it("hostRefusedPush reads the host's refusal, not an error of the runner's own", () => {
-    for (const m of ["remote: Your account is suspended.", "The requested URL returned error: 403", "HTTP 401 Unauthorized", "fatal: Authentication failed for 'https://example.com/x.git'", "Could not resolve host: example.com", "Connection timed out", "Couldn't push the merge commit to bossman-ci/x for the git host's CI: remote: Your account is suspended.", "Couldn't push the merge commit to bossman-ci/x for the git host's CI: fatal: unable to access 'https://example.com/x.git': The requested URL returned error: 403"]) expect(hostRefusedPush(m)).toBe(true);
-    for (const m of ["push failed", "The runner answered the CI publish with \"conflicts\"", "Not pushed to GitHub: the owner's private-details list couldn't be read", "Not pushed to GitHub: the secrets scan found something in the branch.\nBLOCKED apps/server/src/auth.ts:403", "Not pushed to GitHub: the secrets scan found something in the branch.\nBLOCKED routes/forbidden.ts:12", "EACCES: permission denied, mkdir '/tmp/x'", "timed out", ""]) expect(hostRefusedPush(m)).toBe(false);
+    for (const m of [
+      "remote: Your account is suspended.",
+      "The requested URL returned error: 403",
+      "HTTP 401 Unauthorized",
+      "fatal: Authentication failed for 'https://example.com/x.git'",
+      "Could not resolve host: example.com",
+      "Connection timed out",
+      "Couldn't push the merge commit to bossman-ci/x for the git host's CI: remote: Your account is suspended.",
+      "Couldn't push the merge commit to bossman-ci/x for the git host's CI: fatal: unable to access 'https://example.com/x.git': The requested URL returned error: 403",
+      "git fetch failed (exit 128): fatal: unable to access 'https://example.com/x.git/': Could not resolve host: example.com",
+      "git fetch failed (exit 128): fatal: unable to access 'https://example.com/x.git/': Failed to connect to example.com port 443 after 107 ms: Connection timed out",
+      "git fetch timed out after 120 s and was stopped",
+      "Command failed: git fetch origin\nfatal: unable to access 'https://example.com/x.git/': The requested URL returned error: 403",
+    ])
+      expect(hostRefusedPush(m)).toBe(true);
+    for (const m of [
+      "push failed",
+      "The runner answered the CI publish with \"conflicts\"",
+      "Not pushed to GitHub: the owner's private-details list couldn't be read",
+      "Not pushed to GitHub: the secrets scan found something in the branch.\nBLOCKED apps/server/src/auth.ts:403",
+      "Not pushed to GitHub: the secrets scan found something in the branch.\nBLOCKED routes/forbidden.ts:12",
+      "Couldn't push the merge commit to bossman-ci/x for the git host's CI: remote: error: File docs/suspend-demo.mp4 is 120.00 MB; this exceeds GitHub's file size limit of 100.00 MB\nremote: error: GH013: Repository rule violations found for refs/heads/bossman-ci/x.\nremote: error: pre-receive hook declined",
+      "Couldn't push the merge commit to bossman-ci/x for the git host's CI: remote: error: GH013: Repository rule violations found for refs/heads/bossman-ci/x.\nremote: push declined due to repository rule violations\nremote: - push protection found a secret in docs/forbidden.txt",
+      "git fetch failed (exit 128): fatal: not a git repository (or any of the parent directories): .git",
+      "EACCES: permission denied, mkdir '/tmp/x'",
+      "timed out",
+      "",
+    ])
+      expect(hostRefusedPush(m)).toBe(false);
   });
 });
 
