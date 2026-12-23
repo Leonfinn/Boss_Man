@@ -162,6 +162,10 @@ export const ALERT_KINDS = {
   github_rate_limited: {
     topRung: "ceo",
   },
+  // merge-status.ts sweepCiBranches (BOS-4308): a CI branch sweep saw more than 25 live bossman-ci/* branches or more than 5 consecutive delete failures.
+  ci_branch_sweep: {
+    topRung: "ceo",
+  },
   // sweeps.ts missedWork (BOS-1015): a ticket woken again and again with nothing running on it. The Scrum Master
   // settles it first, then the CEO; it reaches the owner only if the CEO escalates it.
   looks_stuck: {

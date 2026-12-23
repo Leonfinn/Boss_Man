@@ -34,9 +34,16 @@ function setup(open = false) {
 }
 
 describe("warningKeys", () => {
+  const f = (o: Record<string, string>) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, { value: v }]));
   it("lists failing checks and add-ons that are not running, and nothing else", () => {
-    const f = Object.fromEntries(Object.entries({ "check.container_status.unhealthy": "1", "check.container_status.total": "9", "addon.ntfy": "stopped", "addon.penpot": "running", "repo.probe": "ok" }).map(([k, v]) => [k, { value: v }]));
-    expect(warningKeys(f)).toEqual(["addon.ntfy", "check.container_status.unhealthy"]);
+    expect(warningKeys(f({ "check.container_status.unhealthy": "1", "check.container_status.total": "9", "addon.ntfy": "stopped", "addon.penpot": "running", "repo.probe": "ok" }))).toEqual(["addon.ntfy", "check.container_status.unhealthy"]);
+  });
+  it("treats an add-on taken down on purpose as not a warning, but a crashed one still warns (BOS-4485)", () => {
+    expect(warningKeys(f({ "addon.penpot": "taken_down", "addon.ntfy": "running" }))).toEqual([]);
+    expect(warningKeys(f({ "addon.penpot": "not_set_up" }))).toEqual(["addon.penpot"]);
+    // Containers exist but are not running: a crash, not a deliberate stop.
+    expect(warningKeys(f({ "addon.ntfy": "stopped", "addon.penpot": "taken_down" }))).toEqual(["addon.ntfy"]);
+    expect(warningKeys(f({ "addon.ntfy": "needs_login", "addon.tailscale": "running" }))).toEqual(["addon.ntfy"]);
   });
 });
 
@@ -130,11 +137,34 @@ describe("host warning watch", () => {
     t.report("2026-11-26T09:00:00Z", { "addon.ntfy": "stopped" });
     expect(await t.svc.check()).toEqual([]);
   });
+
+  it("raises no alert for an add-on taken down on purpose, but still alerts for a crashed one (BOS-4485)", async () => {
+    const t = setup();
+    t.report("2026-11-26T11:58:00Z", { "addon.penpot": "taken_down" });
+    await t.svc.check();
+    t.report("2026-11-26T11:59:00Z", { "addon.penpot": "taken_down" });
+    expect(await t.svc.check()).toEqual([]);
+    expect(t.raised).toEqual([]);
+    expect(await t.svc.handling()).toEqual({});
+  });
+
+  it("raises an alert when an add-on's containers exist but are not running (stopped)", async () => {
+    const t = setup();
+    t.report("2026-11-26T11:58:00Z", { "addon.ntfy": "stopped" });
+    await t.svc.check();
+    t.report("2026-11-26T11:59:00Z", { "addon.ntfy": "stopped" });
+    expect(await t.svc.check()).toEqual(["addon.ntfy"]);
+    expect(t.raised[0]).toMatchObject({ kind: "host_warning", dedupeKey: "alert:host-warning:addon.ntfy" });
+  });
 });
 
 describe("the closer", () => {
   it("holds while the host still reports the warning and lets go when it does not", async () => {
     const put = (facts: Record<string, string>) => db.insert(settings).values({ key: HOST_FACTS_KEY, value: rec("2026-11-26T11:59:00Z", facts) }).onConflictDoUpdate({ target: settings.key, set: { value: rec("2026-11-26T11:59:00Z", facts) } });
+    await put({ "addon.ntfy": "stopped" });
+    expect(await hostWarningGoneReason(db, "addon.ntfy")).toBeNull();
+    await put({ "addon.ntfy": "taken_down" });
+    expect(await hostWarningGoneReason(db, "addon.ntfy")).toContain("no longer reports");
     await put({ "addon.ntfy": "stopped" });
     expect(await hostWarningGoneReason(db, "addon.ntfy")).toBeNull();
     await put({ "addon.ntfy": "running" });
