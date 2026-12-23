@@ -131,7 +131,8 @@ describe("a message sent while the agent is answering (BOS-3656)", () => {
   });
 
   // The runner's own lines reach the server as `agent_message`, like the agent's words. They must not pass for the reply.
-  const saved = (c: Awaited<ReturnType<typeof setup>>, text: string) => async () => (await c.db.select().from(ownerChatMessages).where(eq(ownerChatMessages.text, text))).length > 0;
+  // By its start: a line taken for a reply may get a check's note added under it.
+  const saved = (c: Awaited<ReturnType<typeof setup>>, text: string) => async () => (await c.db.select().from(ownerChatMessages)).some((m) => m.text.startsWith(text));
 
   it("a setup status line before the passed-in message: the message is still claimed and answered once", async () => {
     const c = await setup();
