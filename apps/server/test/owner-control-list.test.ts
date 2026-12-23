@@ -462,8 +462,8 @@ describe("OWNER_CONTROLS matches the web app", () => {
     expect([...screensOf("pages/settings/Projects.tsx#ProjectRow")].sort()).toEqual(["Config", "Projects", "Setup"]);
     expect([...screensOf("pages/settings/Runner.tsx#Runner")].sort()).toEqual(["Server and runner"]);
     expect([...screensOf("pages/Funding.tsx#Funding")]).toEqual(["Funding"]);
-    // A funding source is added on Funding (and in Setup), the place for it since BOS-1019.
-    expect([...screensOf("pages/settings/Funding.tsx#Funding")].sort()).toEqual(["Funding", "Setup"]);
+    // A funding source is added on Funding (and in Setup), and on a new company's first screen on the Board (BOS-3864).
+    expect([...screensOf("pages/settings/Funding.tsx#Funding")].sort()).toEqual(["Board", "Funding", "Setup"]);
     // Since BOS-2815 the connect step sets up the CEO's account with its own rows, so the shared Credentials panel is
     // no longer shown on Setup; it stays on Secrets.
     expect([...screensOf("pages/settings/Credentials.tsx#Credentials")].sort()).toEqual(["Secrets"]);
