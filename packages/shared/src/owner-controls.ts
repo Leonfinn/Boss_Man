@@ -318,7 +318,7 @@ export const OWNER_FIELDS = {
     // The git-token step's box (BOS-2823), then the funding panel Setup shares with Settings and Projects. Since
     // BOS-2815 the shared Credentials panel is no longer shown on Setup (the connect step sets up the account).
     "Git token", "Name",
-    "Editing …", "New funding source", "Kind", "Provider", "Monthly grant (USD)", "Cycle starts on",
+    "Editing …", "New funding source", "Kind", "Provider", "Ollama account key", "Monthly grant (USD)", "Cycle starts on",
     "Reviews for this project", "Cost cap per task (USD)", "Monthly spend cap (USD)", "Git repo", "Default branch",
     "When work is approved", "GitHub CI", "Before merging, Boss Man will", "For high-risk work, also", "GitHub writes per hour (CI token)",
   ],
@@ -492,7 +492,7 @@ export const OWNER_FIELDS = {
     "Hold routine work at (80–100)", "I have extra usage", "I have top-up credit",
     "Order (1 is used first; leave empty to keep this account out of the list)", "Login for this account",
     // Adding or editing a funding source (BOS-1019: it lives here, not on a separate tab).
-    "Editing …", "New funding source", "Kind", "Provider", "Monthly grant (USD)", "Cycle starts on",
+    "Editing …", "New funding source", "Kind", "Provider", "Ollama account key", "Monthly grant (USD)", "Cycle starts on",
     // A project's monthly cap (its Budget tab, BOS-1564).
     "Cap per month (USD)", "At the limit",
     // The code Google shows after its sign-in page (BOS-3379).
