@@ -8,6 +8,7 @@
 # A test counts as touched when
 #   - it changed, or it names a changed file by its repo path (deploy/ntfy.yml, docker-compose.yml, .github/workflows/ci.yml),
 #   - or it names a changed file of its own folder by file name (scripts/x.test.sh runs "$here/x.sh" and the helpers beside it),
+#     except that a fixture-paths-only test ignores test-lines-baseline.json, which it names only in a temp-repo fixture (BOS-4564),
 #     both on a code line: a line whose first non-space character is # does not count (a trailing "# ..." after code still
 #     does, which can only pick a test too many). A test whose subject is reached indirectly names it on a code line too
 #     (install-images.test.sh checks apps/updater/src/config.ts exists),
@@ -55,6 +56,9 @@ git ls-files '*.test.sh' | while IFS= read -r t; do
   while IFS= read -r c; do
     [ "$(dirname "$c")" = "$dir" ] || continue
     base="$(basename "$c")"
+    # A fixture-paths-only test names scripts/test-lines-baseline.json only in a temp-repo fixture, never reading the real
+    # one (BOS-4564): skip that data file for it. Scripts and other data files beside it (e.g. squeeze-skip.txt) still count.
+    if [ "$path_rule" = 0 ] && [ "$base" = "test-lines-baseline.json" ]; then continue; fi
     # The file name as a whole word: x.sh must not match check-x.sh.
     if grep -qE "(^|[^A-Za-z0-9_.-])${base//./\\.}([^A-Za-z0-9_.-]|$)" <<<"$code"; then
       echo "$t"

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { commandRisks, isUncheckedInlineRisk } from "../src/destructive.js";
+import { commandRisks, isUncheckedInlineRisk, matchesDestructive } from "../src/destructive.js";
+import { ENV_PRINT_HINT, ENV_PRINT_RULE } from "../src/env-print.js";
 import { evaluatePermission, INLINE_CODE_RULE, recommendedVerdict } from "../src/policy.js";
 
 const exec = (command: string | string[]) => ({ title: typeof command === "string" ? command : command.join(" "), kind: "execute", rawInput: { command } });
@@ -2001,9 +2002,8 @@ describe("inline computed names, Python vars()/__dict__ and non-literal write ta
       [".__dict__ chain 100k", `python3 -c 'a${".__dict__".repeat(11_111)}'`, "allow"],
       ["escaped quote 100k", `python3 -c '"${'\\"'.repeat(50_000)}'`, "allow"],
       // Round 3: safe writes each followed by an unclosed regex. A fresh regex state per write call re-read the rest of
-      // the line once per call (14 s at 88k characters against 1.6 s on main, Jane and Dougal). Each unit has a space:
-      // without one, main's own rm/unlink pattern (`\S*\/` over one 100k word) costs about 2 s by itself, on main too
-      // (a separate ticket), and would hide what this case measures.
+      // the line once per call (14 s at 88k characters against 1.6 s on main, Jane and Dougal). Each unit has a space,
+      // so no other pattern reads the script as one 100k word and hides what this case measures.
       ['writeFileSync("/tmp/x", /[); x3.6k', `node -e '${'writeFileSync("/tmp/x", /[); '.repeat(3_600)}'`, "allow"],
       ['writeFileSync("a", /[); x4.2k', `node -e '${'writeFileSync("a", /[); '.repeat(4_200)}'`, "allow"],
       ['writeFileSync("a", /[ nested x4.5k', `node -e '${'writeFileSync("a", /[ '.repeat(4_500)}${")".repeat(4_500)}'`, "allow"],
@@ -2020,5 +2020,297 @@ describe("inline computed names, Python vars()/__dict__ and non-literal write ta
     expect(commandRisks(nestedVars)).toEqual([]);
     const cpuMs = (process.cpuUsage(start).user + process.cpuUsage(start).system) / 1000;
     expect(cpuMs, `nested vars( took ${cpuMs.toFixed(1)} ms CPU`).toBeLessThan(1000);
+  });
+});
+
+describe("long-command linearity in evaluatePermission and commandRisks (BOS-4567)", () => {
+  // No wall-clock ratio assertions (which flake on busy runners): if any quadratic regex or scan
+  // returns, these 100,000-character commands blow past vitest's timeout.
+  it.each([
+    // BOS-4525: a write call that never closes has an unknown path, so it goes to the owner. The commented twins are not
+    // calls to the parsing check, so they still run the whole literal check that BOS-4567 made linear.
+    ["python3 open(", `python3 -c '${"open(".repeat(20_000)}'`, "owner", 1],
+    ["python3 # open(", `python3 -c '# ${"open(".repeat(20_000)}'`, "allow", 0],
+    ["python3 Path(", `python3 -c '${"Path(".repeat(20_000)}'`, "allow", 0],
+    ["python3 Path('", `python3 -c '${"Path('".repeat(16_700)}'`, "allow", 0],
+    ["node rename(", `node -e '${"rename(".repeat(14_300)}'`, "owner", 1],
+    ["node // rename(", `node -e '// ${"rename(".repeat(14_300)}'`, "allow", 0],
+    ["node mkdir(", `node -e '${"mkdir(".repeat(16_700)}'`, "owner", 1],
+    ["node // mkdir(", `node -e '// ${"mkdir(".repeat(16_700)}'`, "allow", 0],
+    ["rm repeated", "rm ".repeat(33_400), "allow", 0],
+    ["find repeated", "find ".repeat(20_000), "allow", 0],
+    ["git push repeated", "git push ".repeat(11_200), "owner", 1],
+    ["glob [ repeated", "echo " + "[".repeat(100_000), "allow", 0],
+    ["env prefix repeated", "a=1 ".repeat(25_000) + "echo hi", "allow", 0],
+    ["node { env repeated", `node -e '{${" env".repeat(25_000)}'`, "allow", 0],
+    ["sed s/ repeated", `sed '${"s/".repeat(50_000)}'`, "allow", 0],
+    ["sed newlines repeated", `sed '${"\n".repeat(100_000)}'`, "allow", 0],
+    ["sed CR repeated", `sed '${"\r".repeat(100_000)}'`, "allow", 0],
+    ["cleanupScope find repeated", `rm -rf /tmp/a; echo ${"find ".repeat(20_000)}`, "allow", 1],
+    ["bwrap many args", "bwrap " + "a ".repeat(10_000), "owner", 1],
+    ["dataText > repeated", "echo " + ">".repeat(100_000), "allow", 0],
+    ["dataText '' repeated", "echo " + "'' ".repeat(33_400), "allow", 0],
+    ["segments << repeated", "echo " + "<<".repeat(50_000), "allow", 0],
+    ["plainPaths /a/../", "echo " + "/a".repeat(25_000) + "/..".repeat(25_000), "allow", 0],
+    ["rm flag -rrr…_", "echo rm -" + "r".repeat(100_000) + "_", "allow", 0],
+    ["rm flag -fff…_ after rm -rf", "rm -rf /tmp/a; echo rm -" + "f".repeat(100_000) + "_", "owner", 1],
+  ] as const)("stays linear on 100k-char input (%s)", (_label, cmd, expectedOutcome, expectedRisks) => {
+    expect(cmd.length).toBeGreaterThanOrEqual(20_000);
+    expect(commandRisks(cmd).length).toBe(expectedRisks);
+    expect(evaluatePermission(exec(cmd), []).outcome).toBe(expectedOutcome);
+    expect(["allow", "deny"]).toContain(recommendedVerdict(exec(cmd)));
+  });
+
+  it("stays linear on 800,000 chars of repeated ' -delete' with no newline (BOS-4567 review round 2)", () => {
+    // A backward newline search per `-delete` match took 11.7 s here; a linear scan takes milliseconds,
+    // so a quadratic return blows past vitest's timeout.
+    const cmd = "echo " + " -delete".repeat(100_000);
+    expect(matchesDestructive(cmd)).toBe(false);
+    expect(matchesDestructive("find ." + " -delete".repeat(100_000))).toBe(true);
+    expect(matchesDestructive("echo" + " -delete".repeat(50_000) + "\nfind ." + " -delete".repeat(50_000))).toBe(true);
+    expect(matchesDestructive("find .\necho" + " -delete".repeat(100_000))).toBe(false);
+  });
+
+  it("scales linearly in CPU time between 50,000 and 100,000 chars for repeated open( and Path(", () => {
+    // In a Python comment, so the literal check reads all of it (BOS-4525 stops at the first unclosed open( in code).
+    const build = (token: string, len: number) => `python3 -c '# ${token.repeat(Math.ceil(len / token.length)).slice(0, len)}'`;
+    const cpuMicros = (cmd: string, reps = 3): number => {
+      const start = process.cpuUsage();
+      for (let i = 0; i < reps; i++) expect(evaluatePermission(exec(cmd), []).outcome).toBe("allow");
+      const diff = process.cpuUsage(start);
+      return diff.user + diff.system;
+    };
+    for (const token of ["open(", "Path("]) {
+      const cmd50k = build(token, 50_000);
+      const cmd100k = build(token, 100_000);
+      // Warm up JIT once before measuring.
+      evaluatePermission(exec(cmd50k), []);
+      const cpu50 = cpuMicros(cmd50k);
+      const cpu100 = cpuMicros(cmd100k);
+      // Linear 100k takes ~15-30 ms for 3 reps (~75-150 ms on a 5x slower runner), well below the
+      // 250 ms floor and 1 s ceiling; quadratic backtracking takes ~20+ s for 3 reps (~4x growth)
+      // and fails both the 1 s cap and the 3x ratio even on a 2.5-5x slower runner.
+      expect(cpu100, `${token}: 50k=${cpu50}us 100k=${cpu100}us`).toBeLessThan(1_000_000);
+      expect(cpu100, `${token}: 50k=${cpu50}us 100k=${cpu100}us`).toBeLessThanOrEqual(Math.max(cpu50 * 3, 250_000));
+    }
+  });
+
+  it("still catches nested Path() and open() outside writes, sed e/w flags, and DESTRUCTIVE forms", () => {
+    expect(evaluatePermission(exec(`python3 -c 'Path("Path("/etc/passwd").write_text("x")'`), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec(`python3 -c 'open("a", "r"); open("/etc/passwd", "w")'`), []).outcome).toBe("owner");
+    // Unclosed outer call before a newline with a second call whose name precedes the newline and `(` follows it (BOS-4567 reviews).
+    for (const cmd of [
+      "python3 -c 'print(open(open\n(\"/etc/passwd\",\"w\")))'",
+      "python3 -c 'x=[open(f, open\n(\"/etc/passwd\",\"w\").write(\"x\"))]'",
+      "node -e 'fs.writeFileSync(a ?? fs.writeFileSync\n(\"/etc/passwd\",\"x\"))'",
+      "node -e 'f(rename(rename\n(\"/etc/a\",\"/etc/b\")))'",
+      "python3 -c 'open(open\n(\"/etc/x\",\"w\"))'",
+      "node -e 'mkdirSync(mkdirSync\n(\"/etc/b\"))'",
+      "python3 -c 'os.rename(os.rename\n(\"/etc/a\",\"/etc/b\"))'",
+      "python3 -c 'Path(\"a\", Path\n(\"/etc/x\").write_text(\"y\"))'",
+    ]) {
+      expect(evaluatePermission(exec(cmd), []).outcome, cmd).toBe("owner");
+    }
+    expect(evaluatePermission(exec(`sed 's/a/b/e'`), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec(`sed -i 's/a/b/w /etc/x' /dev/null`), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec("sed ';\n  e id'"), []).outcome).toBe("owner");
+    expect(matchesDestructive("rm a -rf")).toBe(true);
+    expect(matchesDestructive("rm -rf /tmp/x")).toBe(true);
+    expect(matchesDestructive("rm a-rf")).toBe(false);
+    expect(matchesDestructive("find . -delete")).toBe(true);
+    expect(matchesDestructive("find . \\\n-delete")).toBe(true);
+    expect(matchesDestructive("find . -exec\nrm")).toBe(true);
+    expect(matchesDestructive("find .\n\n-delete")).toBe(false);
+    expect(matchesDestructive("find-delete")).toBe(false);
+    expect(matchesDestructive("git push origin --force")).toBe(true);
+    expect(matchesDestructive("git push\n--force")).toBe(true);
+    expect(matchesDestructive("git push origin\n--force")).toBe(false);
+    expect(matchesDestructive("git push origin main")).toBe(false);
+  });
+});
+
+describe("commands that print environment values are refused at once (BOS-4569)", () => {
+  const refused = { outcome: "deny", rule: ENV_PRINT_RULE, position: 1 };
+  // Nothing may lift the refusal, an "Allow always" for every shell command included.
+  const allowAll = [{ name: "Allow the shell", match: { kinds: ["execute"] }, outcome: "allow" as const }];
+
+  const dumps: Array<string | string[]> = [
+    // The ticket's forms.
+    "env",
+    "printenv",
+    "env | grep -i token",
+    "printenv > file",
+    "printenv GIT_TOKEN",
+    "export -p",
+    "declare -x",
+    "set",
+    "cat /proc/self/environ",
+    // Spelled another way.
+    "/usr/bin/env",
+    "'env'",
+    "e\\nv",
+    "env -0",
+    "env -u HOME",
+    "env X=1",
+    "env -S 'X=1'",
+    "env -Sprintenv",
+    "env -vSprintenv",
+    "env printenv",
+    "printenv -0",
+    "printenv PATH GIT_TOKEN",
+    "printenv db_password",
+    "printenv DATABASE_URL",
+    'printenv "$NAME"',
+    "export",
+    "typeset -x",
+    "declare",
+    "declare -p API_KEY",
+    // Run by something else.
+    "sudo env",
+    "timeout 5 printenv",
+    "time env",
+    "command env",
+    "bash -c 'env'",
+    "bash -c \"bash -c 'export -p'\"",
+    "eval env",
+    "bash <<'E'\nset\nE",
+    "watch env",
+    "echo x | xargs env",
+    "find . -maxdepth 0 -exec env \\;",
+    "ssh host.example.com env",
+    "bwrap --ro-bind / / env",
+    'echo "$(env)"',
+    "echo `printenv`",
+    "cat <(env)",
+    "cd /x && env; ls",
+    "if true; then env; fi",
+    "case x in x) env;; esac",
+    ["env"],
+    ["bash", "-lc", "printenv"],
+    // The process's own file.
+    "cat /proc/1/environ",
+    "cat /proc/$$/environ",
+    "cat /proc//self/./environ",
+    "cat /proc/self/env*",
+    "cat < /proc/self/environ",
+    "tr '\\0' '\\n' < /proc/self/environ",
+    "strings /proc/self/environ | sort",
+    "grep -a TOKEN /proc/self/environ",
+    "cp /proc/self/environ /tmp/x",
+    'echo "$(< /proc/self/environ)"',
+    "while read -r l; do echo; done < /proc/self/environ",
+    'f=/proc/self/environ; cat "$f"',
+    "cd /proc/self && cat environ",
+    "xargs -0 -n1 < /proc/self/environ",
+    // Filters that still let values through.
+    "env | sort",
+    "env | cut -d= -f2",
+    "env | cut -d= -f1-",
+    "env | cut -d= -f1,2",
+    "env | cut -c1-80",
+    "env | grep -o 'TOKEN=.*'",
+    "env | tee f | cut -d= -f1",
+    "env > f | cut -d= -f1",
+    "env >&2 | cut -d= -f1",
+    "env | sort -o f | cut -d= -f1",
+    "env | sort > f | cut -d= -f1",
+    "env | { head -n1 | cut -d= -f1; cat; }",
+    "env | wc --files0-from=-",
+    "env | awk -F= '{print $2}'",
+    "env | sed 's/=.*/=x/;p'",
+    "printenv GIT_TOKEN | cut -d= -f1",
+    "env > /dev/null > f",
+  ];
+  it.each(dumps.map((c) => [c]))("refuses %j with no card", (c) => {
+    expect(evaluatePermission(exec(c), [])).toEqual(refused);
+    expect(evaluatePermission(exec(c), allowAll)).toEqual(refused);
+  });
+
+  it("isn't hidden by a long command", () => {
+    expect(evaluatePermission(exec(`echo ${"a".repeat(60_000)}; env`), [])).toEqual(refused);
+  });
+
+  const fine: Array<string | string[]> = [
+    // The ticket's forms.
+    "env X=1 pnpm test",
+    "env | cut -d= -f1",
+    "printenv PATH",
+    "set -euo pipefail",
+    "export X=1",
+    // Names, a count or a yes/no.
+    "env | cut -d '=' -f 1 | sort",
+    "env | sort | cut -d= -f1",
+    "env |\n  sort |\n  cut -d= -f1",
+    // test-lines-ok: the command text is the input under test, nothing here runs it
+    "env 2>/dev/null | cut -f1 -d=",
+    "env | grep -i token | cut -d= -f1",
+    "env | cut -d= -f1 | grep -i token > names.txt",
+    "env | sed 's/=.*//'",
+    "env | awk -F= '{print $1}'",
+    "env | grep -o '^[^=]*'",
+    "env | grep -o '^GIT_[A-Z_]*'",
+    "printenv | wc -l",
+    "env | grep -c TOKEN",
+    'env | grep -q "^$NAME=" && echo yes',
+    "printenv GIT_TOKEN | wc -c",
+    "printenv GIT_TOKEN > /dev/null && echo set",
+    "tr '\\0' '\\n' < /proc/self/environ | cut -d= -f1",
+    "cut -z -d= -f1 /proc/self/environ",
+    "wc -c < /proc/self/environ",
+    // Ordinary shell use.
+    "env -i",
+    "env --help",
+    "env -u CI X=1 node x.mjs",
+    "env bash x.sh",
+    "printenv PATH HOME",
+    "printenv GIT_AUTHOR_NAME",
+    "set -x; ls; set +x",
+    "set -- a b",
+    "set -o",
+    "export PATH=$PATH:/x",
+    "export -f f",
+    "declare -a list",
+    "declare -f",
+    "declare -p list",
+    "command -v env",
+    "which printenv",
+    "man env",
+    "git config set user.name x",
+    "echo env; echo 'printenv'",
+    "echo hi # env",
+    "cat <<'E' | wc -l\nenv\nset\nE",
+    "ls -l /proc/self/environ",
+    "timeout 5 ls /proc/self/environ",
+    "grep -rn '/proc/self/environ' packages",
+    "grep -rn -e /proc/self/environ packages",
+    "rg --glob '*.ts' /proc/self/environ packages",
+    "git commit -m '/proc/self/environ'",
+    "cat /proc/self/status",
+    // Built into one RegExp, this pattern took minutes.
+    `cat /proc/self/${"*a".repeat(40)}z`,
+    "cat src/environ",
+    "case x in\n env) ls;;\n a|set) ls;;\nesac",
+    "for x in env set; do echo; done",
+    ["git", "log", "env"],
+  ];
+  it.each(fine.map((c) => [c]))("leaves %j alone, with no card", (c) => {
+    expect(evaluatePermission(exec(c), []).outcome).toBe("allow");
+  });
+
+  it("doesn't take a container's service name for the program", () => {
+    expect(evaluatePermission(exec("docker compose exec app env"), []).rule).not.toBe(ENV_PRINT_RULE);
+  });
+
+  it("covers a command sent without the shell kind, or as the title alone", () => {
+    expect(evaluatePermission({ title: "Show settings", kind: "other", rawInput: { command: "env" } }, [])).toEqual(refused);
+    expect(evaluatePermission({ title: "printenv", kind: "execute", rawInput: null }, [])).toEqual(refused);
+    expect(evaluatePermission({ title: "env", kind: "read", rawInput: { path: "env" } }, []).outcome).toBe("allow");
+  });
+
+  it("names the safe forms in the hint, and those are not refused", () => {
+    for (const safe of ["env | cut -d= -f1", "printenv PATH", "env X=1 program"]) {
+      expect(ENV_PRINT_HINT).toContain(`\`${safe}\``);
+      expect(evaluatePermission(exec(safe), []).outcome, safe).toBe("allow");
+    }
   });
 });

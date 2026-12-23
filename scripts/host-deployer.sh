@@ -1246,6 +1246,12 @@ report_docker_facts() { # dir
   for pair in $ADDON_SERVICES; do
     name="${pair%%:*}" svc="${pair#*:}"
     dkr ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}'
+    # BOS-4485: Penpot's Compose volumes, so a deliberate stop (containers gone, volumes kept) is reported as stopped
+    # rather than not set up. Filtered by the volume label deploy/penpot.yml gives them, never by project or host name.
+    if [[ $name == penpot ]]; then
+      dkr volume ls --filter label=com.docker.compose.volume=penpot_postgres_v15 --format '{{.Name}}'
+      dkr volume ls --filter label=com.docker.compose.volume=penpot_assets --format '{{.Name}}'
+    fi
     if [[ $name == tailscale ]] && ! command -v tailscale >/dev/null 2>&1; then
       local tids tre=$' running(\n|$)' tfirst # a line ending in " running" (it was a grep, a head and a cut)
       dk_read ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}'; tids=$DK_OUT
@@ -1297,10 +1303,46 @@ report_env_block() {
       BOSSMAN_BIND BOSSMAN_HOST_PORT BOSSMAN_PORTAL_BIND BOSSMAN_PORTAL_HOST_PORT PENPOT_BIND PENPOT_HOST_PORT NTFY_BIND NTFY_HOST_PORT \
       BOSSMAN_REPORT_DOCKER_DIR BOSSMAN_REPORT_PROBE BOSSMAN_REPORT_PROBE_AT BOSSMAN_REPORT_PROBE_ENC \
       BOSSMAN_REPORT_HOLD_SIZE BOSSMAN_REPORT_NETGUARD_ENV BOSSMAN_REPORT_NETGUARD_LINES \
-      BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR; do
+      BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR BOSSMAN_REPORT_PENPOT_CONFIGURED; do
       [[ -n ${!k:-} ]] && printf '%s=%s\0' "$k" "${!k}"
     done
   } | base64 -w0 2>/dev/null || true
+}
+# BOS-4485: whether Penpot's settings exist, read by root and handed to the reporter as one yes/no value
+# (BOSSMAN_REPORT_PENPOT_CONFIGURED=yes, empty otherwise), never the file or any secret. The reporter of a root-owned
+# checkout runs as `nobody` and cannot open a private .env, so without this a Penpot whose settings remain would only be
+# found by its volumes (and would read not_set_up if its volumes were removed). Root opens the file ONCE and checks the
+# open file, not the path, exactly as report_netguard_facts does: it must be a plain file root itself owns and no one
+# else can write. Only the presence of a non-empty PENPOT_SECRET_KEY, PENPOT_DB_PASSWORD, PENPOT_BIND or
+# PENPOT_PUBLIC_URI line is recorded. Sets the variable (empty when nothing is handed over); never fails.
+report_penpot_facts() {
+  # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads it with ${!k}
+  BOSSMAN_REPORT_PENPOT_CONFIGURED=""
+  if [[ -n ${PENPOT_SECRET_KEY:-} || -n ${PENPOT_DB_PASSWORD:-} || -n ${PENPOT_BIND:-} || -n ${PENPOT_PUBLIC_URI:-} ]]; then
+    # shellcheck disable=SC2034 # as above
+    BOSSMAN_REPORT_PENPOT_CONFIGURED=yes
+    return 0
+  fi
+  local st mode nl v
+  {
+    st="$(stat -L -c '%F %u %a' /dev/stdin 2>/dev/null)" || return 0
+    [[ $st =~ ^regular\ (empty\ )?file\ 0\ ([0-7]{3,4})$ ]] || return 0
+    mode="${BASH_REMATCH[2]}"
+    (((8#$mode & 8#022) == 0)) || return 0
+    while IFS= read -r nl || [[ -n $nl ]]; do
+      if [[ $nl =~ ^[[:space:]]*(export[[:space:]]+)?PENPOT_(SECRET_KEY|DB_PASSWORD|BIND|PUBLIC_URI)[[:space:]]*=(.*)$ ]]; then
+        v="${BASH_REMATCH[3]}"
+        v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+        v="${v%\"}"; v="${v#\"}"; v="${v%\'}"; v="${v#\'}"
+        if [[ -n $v ]]; then
+          # shellcheck disable=SC2034 # as above
+          BOSSMAN_REPORT_PENPOT_CONFIGURED=yes
+          break
+        fi
+      fi
+    done
+  } 2>/dev/null <"$REPO/.env" || true
+  return 0
 }
 # BOS-3347: the network guard's allow lines, read by root and handed to the reporter as facts. The reporter of a root-owned
 # checkout runs as `nobody` (BOS-3336) and cannot open a private `.env`, so without this the panel said the `.env` was not
@@ -1569,6 +1611,7 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
   BOSSMAN_REPORT_NETGUARD_ENV="" BOSSMAN_REPORT_NETGUARD_LINES=""
   ((root_owned == 0)) || report_netguard_facts # sets both (empty when nothing is handed over)
   report_bluegreen_facts # BOS-3364: root's own reading of blue/green and the live colour, whoever the reporter runs as
+  report_penpot_facts # BOS-4485: whether Penpot's settings exist, handed over as yes/no (never the .env or a secret)
   # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads each with ${!k}
   BOSSMAN_REPORT_DOCKER_DIR="$STATE/report-docker" BOSSMAN_REPORT_PROBE="$REPORT_PROBE" BOSSMAN_REPORT_PROBE_AT="$REPORT_PROBE_AT" BOSSMAN_REPORT_PROBE_ENC="$REPORT_PROBE_ENC"
   if ((EUID == 0)); then

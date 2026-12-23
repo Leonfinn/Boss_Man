@@ -290,7 +290,7 @@ if [ "$head_subj" != "GitHub CI before review (workflows from main)" ]; then
   # release.yml checks check-commit both in resolve (before tagging) and in release, and states the manual beta.4 legacy path.
   [ "$(grep -c 'scripts/release-install-script.sh check-commit' "$REL_WF")" -ge 2 ] \
     || fail "release.yml must call scripts/release-install-script.sh check-commit in both resolve and release jobs"
-  awk '/scripts\/release-install-script\.sh check-commit/{if(!g)g=NR} /imagetools create -t/{if(!c)c=NR} END{exit !(g && c && g < c)}' "$REL_WF" \
+  awk '/scripts\/release-install-script\.sh check-commit/{if(!g)g=NR} /imagetools create .*-t /{if(!c)c=NR} END{exit !(g && c && g < c)}' "$REL_WF" \
     || fail "release.yml must refuse a commit missing scripts/install-images.sh before tagging images"
   grep -q '0.1.0-beta.4 and older' "$REL_WF" || fail "release.yml must state the manual beta.4 and older legacy path"
   if grep -q 'so this release carries no one-command install script' "$REL_WF"; then
