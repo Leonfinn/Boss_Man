@@ -13,6 +13,9 @@ export const HEARTBEAT_MS = 15_000;
 
 const Uuid = z.string().uuid();
 
+/** The most of a permission request's detail (a plan) the runner sends; it cuts at this length. */
+export const PERMISSION_DETAIL_MAX = 20_000;
+
 /** One window of Google's Antigravity allowance on the wire (BOS-3379); `resetsAt` is ISO or null. */
 const AgyWindowWire = z.object({
   group: z.enum(["gemini", "partner"]),
@@ -88,7 +91,7 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     rawInput: z.unknown(),
     optionKinds: z.array(z.string()),
     /** Text the agent attached to the request, e.g. the plan when it asks to leave plan mode (R40). */
-    detail: z.string().max(20_000).optional(),
+    detail: z.string().max(PERMISSION_DETAIL_MAX).optional(),
     /** The agent's id for the tool call, so two requests for one call (OpenCode asks for a folder, then the command) can be told apart from a repeat. */
     toolCallId: z.string().max(200).optional(),
   }),
