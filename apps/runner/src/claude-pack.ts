@@ -4,7 +4,7 @@
 // the one copy of the rules both the runner and the installer follow. Pure and injectable, so a
 // test drives every path (a missing pack, a tampered lock, a failed canary) without a real npm.
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 /** Where the named volume is mounted in the runner and the installer container. */
@@ -164,6 +164,43 @@ export function parseClaudeVersion(output: string): string | null {
   return /\d+\.\d+\.\d+(?:[-+][\w.]+)?/.exec(output)?.[0] ?? null;
 }
 
+/**
+ * BOS-4449 (DR-098): Claude Code's program file is execute-only. The kernel marks a process "not dumpable" when the file it
+ * was started from can't be read by its user, and then no other process of that user (an agent's command) can open its
+ * /proc/<pid>/environ or memory: the model login the program holds stays out of reach. The runner mounts the pack read-only,
+ * so only the installer (the one container that mounts it read-write) can set this mode.
+ */
+export const EXECUTE_ONLY = 0o111;
+
+/**
+ * The real file `claude` runs (node_modules/.bin/claude is a link to @anthropic-ai/claude-code/bin/claude.exe), resolved and
+ * kept inside the pack folder: a link that leads anywhere else is refused, so the installer never changes a file outside it.
+ */
+export function claudeProgramFile(dir: string): string {
+  const root = realpathSync(dir);
+  const file = realpathSync(claudeBin(dir));
+  if (path.relative(root, file).startsWith("..") || path.isAbsolute(path.relative(root, file))) throw new Error(`the pack's claude link leads outside the pack (${file})`);
+  if (!statSync(file).isFile()) throw new Error(`the pack's claude program isn't a file (${file})`);
+  return file;
+}
+
+/** Whether the pack's Claude Code program file is execute-only (mode 0111, nothing more). */
+export function isExecuteOnly(dir: string): boolean {
+  return (statSync(claudeProgramFile(dir)).mode & 0o7777) === EXECUTE_ONLY;
+}
+
+/**
+ * Sets the pack's Claude Code program file to execute-only, in place (BOS-4449). The file's bytes, the lockfile and so the
+ * folder's hash and READY marker are unchanged. Returns true when the mode was changed, false when it already was 0111.
+ */
+export function makeExecuteOnly(dir: string): boolean {
+  const file = claudeProgramFile(dir);
+  if ((statSync(file).mode & 0o7777) === EXECUTE_ONLY) return false;
+  chmodSync(file, EXECUTE_ONLY);
+  if ((statSync(file).mode & 0o7777) !== EXECUTE_ONLY) throw new Error(`the pack's claude program is still not execute-only after chmod (${file})`);
+  return true;
+}
+
 /** The steps the installer runs, in order; a test drives each one through this type. */
 export type InstallSteps = {
   /** Copies the pinned package.json and lockfile into the folder. */
@@ -174,6 +211,8 @@ export type InstallSteps = {
   claudeVersion: (dir: string) => Promise<string>;
   /** Runs the canary against the pack; true only when a real session worked. */
   canary: (dir: string) => Promise<boolean>;
+  /** BOS-4449: sets Claude Code's program file to execute-only; true when it changed the mode. Defaults to makeExecuteOnly. */
+  executeOnly?: (dir: string) => boolean;
 };
 
 /**
@@ -189,12 +228,23 @@ export async function installPack(opts: {
   steps: InstallSteps;
   log?: (msg: string) => void;
   now?: () => string;
-}): Promise<{ installed: boolean; dir: string; version: string }> {
+}): Promise<{ installed: boolean; dir: string; version: string; modeApplied?: boolean }> {
   const { root, hash, version, steps, log = () => {} } = opts;
+  const executeOnly = steps.executeOnly ?? makeExecuteOnly;
   const dir = packDirFor(root, hash);
   if (readPack(root, hash).ready) {
-    log(`the Claude pack ${hash} is already ready`);
-    return { installed: false, dir, version };
+    // BOS-4449: a pack made before this change (same lockfile, so the same hash) has a readable claude program. It is made
+    // execute-only in place and the canary runs again against it; the hash and the READY marker stay as they are, so the
+    // updater's pack check still matches and an older runner (a rollback) starts the same folder. A canary that fails now
+    // throws, so the installer exits non-zero and the launcher reports the pack fault.
+    if (!executeOnly(dir)) {
+      log(`the Claude pack ${hash} is already ready (its claude program is execute-only)`);
+      return { installed: false, dir, version, modeApplied: false };
+    }
+    log(`the Claude pack ${hash} was ready with a readable claude program: made it execute-only, running the canary again`);
+    if (!(await steps.canary(dir))) throw new Error("the Claude pack's canary failed after its claude program was made execute-only");
+    log(`the Claude pack ${hash} is ready (Claude Code ${version}, claude program execute-only)`);
+    return { installed: false, dir, version, modeApplied: true };
   }
   mkdirSync(root, { recursive: true });
   // Build in a private folder beside the final one and rename it into place only when READY is written
@@ -208,6 +258,9 @@ export async function installPack(opts: {
     await steps.npmCi(work);
     const got = parseClaudeVersion(await steps.claudeVersion(work));
     if (got !== version) throw new Error(`the pack installed Claude Code ${got ?? "an unknown version"}, but ${version} is pinned`);
+    // BOS-4449: execute-only before the canary, so the canary starts the program the way every run will: a pin that can't
+    // start from an unreadable file fails here, at install, not on a run.
+    executeOnly(work);
     if (!(await steps.canary(work))) throw new Error("the Claude pack's canary failed");
     markReady(work, { version, hash, ...(opts.now ? { at: opts.now() } : {}) });
     if (readPack(root, hash).ready) {

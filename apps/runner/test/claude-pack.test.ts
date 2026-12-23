@@ -1,11 +1,11 @@
 // The Claude pack (DR-050, BOS-972): content-addressed folders, the READY marker written only after
 // every check passed, a runner that never starts on a not-ready pack and never crashes without one,
 // and the installer's fixed order (copy, npm ci, version, canary, then READY).
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { adapterBin, claudeBin, cleanStalePacks, discardDir, installPack, lockHash, markReady, packDirFor, packEnv, packPaths, parseClaudeVersion, readPack, sourceLockHash } from "../src/claude-pack.js";
+import { EXECUTE_ONLY, adapterBin, claudeBin, cleanStalePacks, discardDir, installPack, isExecuteOnly, lockHash, makeExecuteOnly, markReady, packDirFor, packEnv, packPaths, parseClaudeVersion, readPack, sourceLockHash } from "../src/claude-pack.js";
 import { defaultBin } from "../src/session-manager.js";
 
 const roots: string[] = [];
@@ -156,6 +156,88 @@ describe("installPack runs the fixed order: copy, npm ci, version, canary, then 
     const again = await installPack({ root: r, hash: HASH, version: "2.1.316", steps: steps(order) });
     expect(again.installed).toBe(false);
     expect(order).toEqual([]);
+  });
+});
+
+describe("the claude program is execute-only (BOS-4449, DR-098)", () => {
+  const modeOf = (file: string) => statSync(file).mode & 0o7777;
+  /** Lays out a pack the way npm does: .bin/claude a link to @anthropic-ai/claude-code/bin/claude.exe, mode 0755. */
+  const npmLayout = (dir: string) => {
+    const exe = path.join(dir, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+    mkdirSync(path.dirname(exe), { recursive: true });
+    mkdirSync(path.dirname(packPaths(dir).claudeBin), { recursive: true });
+    writeFileSync(exe, "#!/bin/sh\necho 2.1.316\n", { mode: 0o755 });
+    symlinkSync("../@anthropic-ai/claude-code/bin/claude.exe", packPaths(dir).claudeBin);
+    writeFileSync(packPaths(dir).adapterBin, "#!/bin/sh\n", { mode: 0o755 });
+    return exe;
+  };
+  const stepsSeeingMode = (seen: number[], opts: { canary?: boolean } = {}) => ({
+    copySource: (dir: string) => writeFileSync(path.join(dir, "package.json"), "{}"),
+    npmCi: async (dir: string) => void npmLayout(dir),
+    claudeVersion: async () => "2.1.316 (Claude Code)",
+    canary: async (dir: string) => {
+      seen.push(modeOf(realpathSync(packPaths(dir).claudeBin)));
+      return opts.canary ?? true;
+    },
+  });
+
+  it("a fresh install sets 0111 on claude.exe before the canary, so the canary starts the execute-only file", async () => {
+    const r = root();
+    const seen: number[] = [];
+    await installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode(seen) });
+    expect(seen).toEqual([EXECUTE_ONLY]);
+    const dir = packDirFor(r, HASH);
+    expect(modeOf(path.join(dir, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"))).toBe(0o111);
+    expect(isExecuteOnly(dir)).toBe(true);
+    // Only the program: the adapter is a script the private Node reads.
+    expect(modeOf(packPaths(dir).adapterBin)).toBe(0o755);
+  });
+
+  it("a pack already ready at 0755 (an existing host) is made 0111 in place, the canary runs again, hash and READY unchanged", async () => {
+    const r = root();
+    const dir = packDirFor(r, HASH);
+    mkdirSync(packPaths(dir).nodeModules, { recursive: true });
+    const exe = npmLayout(dir);
+    const ready = markReady(dir, { version: "2.1.316", hash: HASH, at: "2026-12-01T00:00:00.000Z" });
+    const markerBefore = readFileSync(packPaths(dir).ready, "utf8");
+    expect(modeOf(exe)).toBe(0o755);
+    const seen: number[] = [];
+    const out = await installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode(seen) });
+    expect(out).toMatchObject({ installed: false, dir, modeApplied: true });
+    expect(modeOf(exe)).toBe(0o111);
+    expect(seen).toEqual([0o111]); // the canary ran once, after the mode was set
+    expect(readFileSync(packPaths(dir).ready, "utf8")).toBe(markerBefore);
+    expect(readPack(r, HASH)).toEqual({ ready: true, dir, version: ready.version });
+  });
+
+  it("a ready pack already at 0111 is left alone: no canary, cheap re-run", async () => {
+    const r = root();
+    const seen: number[] = [];
+    await installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode(seen) });
+    seen.length = 0;
+    const again = await installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode(seen) });
+    expect(again).toMatchObject({ installed: false, modeApplied: false });
+    expect(seen).toEqual([]);
+  });
+
+  it("a canary that fails after the in-place change throws, so the installer exits non-zero", async () => {
+    const r = root();
+    const dir = packDirFor(r, HASH);
+    mkdirSync(packPaths(dir).nodeModules, { recursive: true });
+    npmLayout(dir);
+    markReady(dir, { version: "2.1.316", hash: HASH });
+    await expect(installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode([], { canary: false }) })).rejects.toThrow(/canary failed after its claude program was made execute-only/);
+  });
+
+  it("never changes a file outside the pack: a claude link leading out is refused", () => {
+    const r = root();
+    const dir = packDirFor(r, HASH);
+    mkdirSync(path.dirname(packPaths(dir).claudeBin), { recursive: true });
+    const outside = path.join(r, "outside-claude");
+    writeFileSync(outside, "x", { mode: 0o755 });
+    symlinkSync(outside, packPaths(dir).claudeBin);
+    expect(() => makeExecuteOnly(dir)).toThrow(/outside the pack/);
+    expect(modeOf(outside)).toBe(0o755);
   });
 });
 

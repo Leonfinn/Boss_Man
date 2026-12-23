@@ -13,6 +13,7 @@ import { refreshSyntheticModels } from "./synthetic-models.js";
 import { INFINITE_MODEL_CHOICE, isInfiniteModel } from "@boss-man/shared";
 import { prepareOpencodeConfigHome, reopenOpencodeConfigHome } from "./opencode-config-home.js";
 import { newRunMark, RUN_MARK_ENV } from "./run-procs.js";
+import { adapterCommand, programLaunchFromEnv, type ProgramLaunch } from "./program-launch.js";
 
 export type ProbedModels = Array<{ value: string; name: string; description: string | null }>;
 
@@ -30,7 +31,7 @@ const CLAUDE_PASSED_ON = ["PATH", "LANG", "TZ", "CLAUDE_CODE_EXECUTABLE", "HTTPS
 export async function probeModels(
   agentKind: string,
   credentials: Record<string, string>,
-  opts: { baseEnv?: NodeJS.ProcessEnv; adapterBin?: string; timeoutMs?: number } = {},
+  opts: { baseEnv?: NodeJS.ProcessEnv; adapterBin?: string; timeoutMs?: number; programLaunch?: ProgramLaunch | null } = {},
 ): Promise<ProbedModels> {
   const base = opts.baseEnv ?? process.env;
   const home = mkdtempSync(path.join(tmpdir(), "bm-models-"));
@@ -72,7 +73,16 @@ export async function probeModels(
   // BOS-4084: a mark of its own, like a run's, so the stop below also ends what the adapter started in a session of its own.
   const mark = newRunMark();
   env[RUN_MARK_ENV] = mark;
-  const child = spawn(opts.adapterBin ?? defaultBin(agentKind), adapterArgs(agentKind), { env, cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
+  // BOS-4449: the probe's adapter holds the login too, so on a hardened runner it starts the same way as a run's.
+  let launch: { bin: string; args: string[] };
+  try {
+    launch = adapterCommand(agentKind, opts.adapterBin ?? defaultBin(agentKind), adapterArgs(agentKind), opts.programLaunch === undefined ? programLaunchFromEnv() : opts.programLaunch);
+  } catch (err) {
+    if (agentKind === "opencode") reopenOpencodeConfigHome(probeXdg);
+    rmSync(home, { recursive: true, force: true });
+    throw err;
+  }
+  const child = spawn(launch.bin, launch.args, { env, cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
   let stderr = "";
   child.stderr?.on("data", (d) => (stderr = (stderr + String(d)).slice(-2000)));
   const connection = acpClient({ name: "boss-man-runner" }).connect(
