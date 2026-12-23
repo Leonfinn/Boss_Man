@@ -342,8 +342,8 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
       ];
       const otherTakes = (job: CheckJob, thisKey: string): boolean => {
         const long = job.kind === "merge" || job.scope === "full";
-        if (thisKey !== MACHINE_RUNNER && runnerUp && (!long || runnerPolicy!.takes !== "checks")) return true;
-        return workers.some((w) => w.id !== thisKey && w.limit > 0 && (!long || (!workerQuickOnly && w.policy?.takes !== "checks")) && !noCodeOn.get(job.id)?.has(w.id));
+        if (thisKey !== MACHINE_RUNNER && runnerUp && job.avoidMachine !== MACHINE_RUNNER && (!long || runnerPolicy!.takes !== "checks")) return true;
+        return workers.some((w) => w.id !== thisKey && w.id !== job.avoidMachine && w.limit > 0 && (!long || (!workerQuickOnly && w.policy?.takes !== "checks")) && !noCodeOn.get(job.id)?.has(w.id));
       };
       for (const dedicatedOnly of split ? [true, false] : [false]) {
         // The company runner first, so a worker only gets what the runner has no free slot for. BOS-1471: the runner's

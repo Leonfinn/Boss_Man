@@ -175,13 +175,16 @@ export function freeQuickSlots(limit: number, p: SlotPolicy, u: SlotUse): number
  *    last free one for a waiting quick check even when there is only one (that is the "either" slot's point);
  *  - checks-only machine: the rule still holds between full and quick pre-review checks;
  *  - merges-only machine: no quick check can wait for it, so no reserve.
- * A merge that fixes main is exempt from the reserve, as before. Neither kind starves: a job is refused only when every slot
- * it may use is busy, or a quick check is waiting for the last free either slot (and quick checks finish in minutes).
+ * A merge that fixes main is exempt from the reserve, as before. Neither kind starves while the reserve applies: a job is
+ * refused only when every slot it may use is busy, or a long job wants the last free either slot that a quick check needs
+ * (and quick checks finish in minutes).
  *
  * `dedicatedOnly` (the dispatcher's first pass): only kept slots, merges-only and checks-only machines, so a quick check goes
  * to a checks-only machine before an either slot and a merge to a kept slot before an either slot.
  * `lastQuickSlot` (BOS-4581): this merge would take the last free slot in the company that can run a quick pre-review check,
- * so a non-fixesMain merge leaves it open for incoming quick checks even when none is waiting yet.
+ * so a non-fixesMain merge leaves it open for incoming quick checks even when none is waiting yet. `claimOnWhy` only sets it
+ * when another ready machine could really take the merge or the company has 2+ quick-capable slots, so a lone quick-capable
+ * slot can never hold a merge that has nowhere else to run.
  */
 export function admits(limit: number, p: SlotPolicy, use: SlotUse, j: Pick<CheckJob, "kind" | "scope" | "fixesMain">, opts: { quickWaits: boolean; dedicatedOnly?: boolean; lastQuickSlot?: boolean }): boolean {
   if (use.merge + use.check >= limit) return false;
@@ -619,7 +622,7 @@ export function checkQueue(db: Db) {
   }
 
   /** Give the free slots (per company: one runner each) to the next jobs, marking them running on this runner. Returns what to start. */
-  async function claimNext(runnerId: string | null, now = new Date(), companyId?: string, runnerSlots?: number, opts: { dedicatedOnly?: boolean; othersUp?: OthersUp } = {}): Promise<CheckJob[]> {
+  async function claimNext(runnerId: string | null, now = new Date(), companyId?: string, runnerSlots?: number, opts: { dedicatedOnly?: boolean; othersUp?: OthersUp; machines?: SlotMachine[] } = {}): Promise<CheckJob[]> {
     return (await claimNextWhy(runnerId, now, companyId, runnerSlots, opts)).jobs;
   }
 
@@ -718,21 +721,13 @@ export function checkQueue(db: Db) {
     // dispatcher (runner + ready workers); a direct claim with no layout counts only this machine.
     const currentKey = worker ?? MACHINE_RUNNER;
     const machines: SlotMachine[] = opts.machines?.length ? opts.machines : [{ key: currentKey, limit, policy }];
+    // A check worker's slots are shared by every company set up on it, so its running jobs count for all companies; a
+    // company runner's slots are counted for this company only (the same rule as `machineCond`/`useOn` above).
     const otherUse = new Map<string, SlotUse>();
     if (companyId && machines.some((m) => m.key !== currentKey)) {
-      const rows = await (tx as unknown as Db)
-        .select({ workerId: checkJobs.workerId, kind: checkJobs.kind, scope: checkJobs.scope })
-        .from(checkJobs)
-        .where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.state, "running")));
-      for (const r of rows) {
-        const key = r.workerId ?? MACHINE_RUNNER;
-        const u = otherUse.get(key) ?? { merge: 0, check: 0, longCheck: 0 };
-        if (r.kind === "merge") u.merge++;
-        else {
-          u.check++;
-          if (r.scope === "full") u.longCheck++;
-        }
-        otherUse.set(key, u);
+      for (const m of machines) {
+        if (m.key === currentKey) continue;
+        otherUse.set(m.key, await useOn(tx as unknown as Db, machineCond(m.key === MACHINE_RUNNER ? null : m.key, companyId)));
       }
     }
     const totalSlots = machines.reduce((n, m) => n + m.limit, 0);
@@ -745,8 +740,18 @@ export function checkQueue(db: Db) {
       return s.checkOnly > 0 ? u.longCheck : Math.max(0, u.merge - s.mergeOnly) + u.longCheck;
     };
     const longQuickUsed = () => machines.reduce((n, m) => n + longInQuick(m.limit, m.policy, useOf(m)), 0);
+    // Another ready machine could really take this job (takes merges, can get the code, is not the avoided one). When the
+    // dispatcher supplies `othersUp` that is its per-job test; otherwise fall back to the machine layout alone.
+    const otherCanTake = (j: CheckJob) => {
+      if (typeof opts.othersUp === "function") return opts.othersUp(j, currentKey);
+      if (typeof opts.othersUp === "boolean") return opts.othersUp;
+      return machines.some((m) => m.key !== currentKey && m.key !== j.avoidMachine && m.limit > 0 && m.policy.takes !== "checks");
+    };
     const quickSlotKept = (j: CheckJob) => {
       if (j.kind !== "merge" || j.fixesMain || totalSlots < 2 || quickCapacity < 1) return false;
+      // BOS-4581 (Jane): a lone quick-capable slot may hold a merge only when another ready machine can really take it;
+      // otherwise the runner with 1 slot plus a merge-only worker that can't get the code (or is avoided) would deadlock.
+      if (quickCapacity < 2 && !otherCanTake(j)) return false;
       return quickWaits ? longQuickUsed() >= quickCapacity - 1 : freeQuick() <= 1;
     };
     // BOS-3654: under the window's hold, only `runnerQuick` quick checks at once (candidates are quick ones only: longHeld).
@@ -782,7 +787,7 @@ export function checkQueue(db: Db) {
       : checksOnly
         ? declineOf(j0, "machine_policy", "this machine is set to take pre-review checks only", true)
         : reserveHeld
-          ? declineOf(j0, "reserve", quickWaits ? "the last free slot is kept for a quick check that is waiting" : "the last free slot is kept open for incoming quick checks", false)
+          ? declineOf(j0, "reserve", quickWaits ? "the last free slot is kept for a quick check that is waiting" : "the last free slot is kept open for incoming quick checks", !quickWaits)
           : declineOf(j0, "slot_rules", "this machine's slot rules (slots kept for merges) do not allow it yet", false);
     return { jobs: [], declined };
     });
