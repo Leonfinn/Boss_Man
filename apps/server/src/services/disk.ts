@@ -25,7 +25,10 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
 
     async onReport(runner: { id: string; companyId: string }, report: DiskReport, at: Date) {
       // BOS-3455, BOS-3475: the folder sizes ride on only some reports; a report without them keeps the last ones.
-      const opencodeSummary = report.opencodeDatabases?.length ? summariseOpencodeDatabases(report.opencodeDatabases) : undefined;
+      // The summary is said on the Runner working data line, so it counts only agents' own databases (in their homes there);
+      // the runner's own database (agentId null) is in the OpenCode run history folder.
+      const agentDatabases = (report.opencodeDatabases ?? []).filter((d) => d.agentId !== null);
+      const opencodeSummary = agentDatabases.length ? summariseOpencodeDatabases(agentDatabases) : undefined;
       const diskFolders = report.folders ? { totalBytes: report.totalBytes ?? null, folders: report.folders, ...(opencodeSummary ? { opencodeDatabases: opencodeSummary } : {}) } : undefined;
       await db.update(runners).set({ diskUsedBytes: report.usedBytes, diskCheckedAt: at, diskFolders }).where(eq(runners.id, runner.id));
 

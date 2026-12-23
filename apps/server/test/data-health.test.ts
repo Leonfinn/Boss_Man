@@ -430,13 +430,13 @@ describe("where the used space goes (BOS-3455)", () => {
     // No ceiling yet: the review found the homes hold far more than OpenCode, so it is set from a reading (the growth watch covers it until then).
     expect(data.ceiling ?? null).toBeNull();
     expect(data.note).toMatch(/Inside: OpenCode history inside 20 agent homes 60\.0 GB, opencode-prune 22\.0 GB/);
-    expect(data.note).toMatch(/21 OpenCode databases take 61\.0 GB \(largest 9\.0 GB\), 40\.0 GB of that space not yet given back; 18 not yet set up to shrink, so deleting old sessions does not make them smaller; 3010 sessions, the oldest 40 days old/);
+    expect(data.note).toMatch(/21 agents' own OpenCode databases take 61\.0 GB \(largest 9\.0 GB\), 40\.0 GB of that space not yet given back; 18 not yet set up to shrink, so deleting old sessions does not make them smaller; 3010 sessions, the oldest 40 days old/);
     // The OpenCode line says it is the runner's own folder and that agents' own databases are counted under working data, not here.
     const oc = part(b, "opencode")!;
     expect(oc.ceiling).toBe(15 * GB);
     expect(oc.note).toMatch(/agents' own databases are in Runner working data, not counted here too/);
     expect(oc.note).toMatch(/Inside: snapshot 9\.0 GB/);
-    expect(oc.note).not.toMatch(/OpenCode databases take/);
+    expect(oc.note).not.toMatch(/OpenCode databases? takes?/);
     // Nothing is added twice: the parts' sum is still the folders' sizes, however much the notes say.
     expect(b.sum).toBe((45 + 90 + 10) * GB);
   });

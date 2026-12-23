@@ -50,12 +50,20 @@ export function summariseOpencodeDatabases(dbs: readonly OpencodeDatabaseReport[
   };
 }
 
-/** One sentence about all OpenCode databases, for the line that holds most of them (the runners' working data). */
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/**
+ * One sentence about the agents' own OpenCode databases, for the line that holds them (the runners' working data). The summary
+ * passed in counts only agents' databases (the server leaves out the runner's own, which is in the OpenCode run history folder).
+ */
 export function opencodeDatabasesNote(o: OpencodeDatabases | undefined): string {
   if (!o || o.databases === 0) return "";
-  const parts = [`${o.databases} OpenCode database${o.databases === 1 ? "" : "s"} take ${gb(o.bytes)} (largest ${gb(o.largestBytes)}), ${gb(o.freeBytes)} of that space not yet given back`];
+  const one = o.databases === 1;
+  const parts = [
+    `${one ? "1 agent's own OpenCode database takes" : `${o.databases} agents' own OpenCode databases take`} ${gb(o.bytes)}${one ? "" : ` (largest ${gb(o.largestBytes)})`}, ${gb(o.freeBytes)} of that space not yet given back`,
+  ];
   if (o.notIncremental > 0) parts.push(`${o.notIncremental} not yet set up to shrink, so deleting old sessions does not make ${o.notIncremental === 1 ? "it" : "them"} smaller`);
-  parts.push(`${o.sessions} sessions${o.oldestDays === null ? "" : `, the oldest ${o.oldestDays} days old`}`);
+  parts.push(`${plural(o.sessions, "session", "sessions")}${o.oldestDays === null ? "" : `, the oldest ${plural(o.oldestDays, "day", "days")} old`}`);
   return `. ${parts.join("; ")}`;
 }
 

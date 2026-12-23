@@ -228,14 +228,26 @@ describe("workspace clean-up and disk caps (R54)", () => {
       ],
     );
     const [runnerAfter] = await c.db.select({ diskFolders: runners.diskFolders }).from(runners).where(eq(runners.id, c.runnerRow.id));
+    // Only the agent's own database: the runner's own (agentId null) is in the OpenCode run history folder, not working data.
     expect(runnerAfter?.diskFolders?.opencodeDatabases).toEqual({
-      databases: 2,
-      bytes: 14 * GB,
-      freeBytes: 3 * GB,
-      notIncremental: 1,
-      sessions: 340,
+      databases: 1,
+      bytes: 12 * GB,
+      freeBytes: 2 * GB,
+      notIncremental: 0,
+      sessions: 300,
       oldestDays: 4,
       largestBytes: 12 * GB,
     });
+
+    // A runner with only its own database (no fence) stores no summary, so the working data line says nothing about OpenCode.
+    await c.report(
+      [],
+      0,
+      { freeBytes: 200 * GB, totalBytes: 500 * GB },
+      [{ key: "runnerData", bytes: 1 * GB, inDockerVolume: false }],
+      [{ agentId: null, bytes: 2 * GB, freeBytes: 0, incremental: true, sessions: 40, oldestSessionAgeMs: 2 * DAY }],
+    );
+    const [runnerOwnOnly] = await c.db.select({ diskFolders: runners.diskFolders }).from(runners).where(eq(runners.id, c.runnerRow.id));
+    expect(runnerOwnOnly?.diskFolders?.opencodeDatabases).toBeUndefined();
   });
 });

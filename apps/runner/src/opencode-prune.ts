@@ -209,9 +209,7 @@ try {
   }
   let steps = 0;
   if (mode === 2) {
-    // A pass gives back at most maxSteps steps and never works longer than two minutes, so one huge database can't hold the pass.
-    const stop = Date.now() + 120000;
-    while (steps < maxSteps && Date.now() < stop && get("freelist_count") > 0) {
+    while (steps < maxSteps && get("freelist_count") > 0) {
       db.exec("pragma incremental_vacuum(" + stepPages + ")");
       steps++;
     }
