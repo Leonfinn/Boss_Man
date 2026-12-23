@@ -136,9 +136,11 @@ export function cardAnswerLine(question: string, by: string, verdicts: ReadonlyA
  * sentences (on . ; and newlines); a sentence counts for a criterion when it contains enough of
  * the criterion's words (60%, or every word if the criterion has few), and that sentence's pass
  * or fail word is the verdict. Numbered verdicts ("1 pass; 2 fail: why", "C3 ok") in criteria order
- * also count when they start a segment; a fail from either reading wins, and the word reading skips any sentence
- * that starts with a numbered verdict (BOS-2144, BOS-4604), so its words can't give another criterion a pass.
- * A criterion no sentence claims comes back as null: not reported.
+ * also count when they start a segment; a fail from either reading wins. The word reading withholds its pass from a
+ * sentence that starts with a numbered verdict (BOS-2144, BOS-4604), so its words can't give another criterion a pass,
+ * while a fail it states in words still counts; a later numbered sentence for a criterion that already has a numbered
+ * verdict is still read by its words so a restated fail is not lost (BOS-4604). A criterion no sentence claims comes
+ * back as null: not reported.
  */
 export function readVerdicts(criteria: readonly Criterion[], note: string | null | undefined): Array<{ criterion: string; verdict: Verdict }> {
   const texts = criteria.map(criterionText);
@@ -154,13 +156,21 @@ export function readVerdicts(criteria: readonly Criterion[], note: string | null
   const bag = segments.map((s) => new Set(tokens(s)));
   const raw = segments;
   // The segment each numbered verdict sits in (a segment may hold commas, which also split verdicts).
-  // A sentence that starts with a numbered verdict ("1 pass: ...", "1 pass, 2 fail") is read by its number
-  // only for every criterion (BOS-4604), not word-matched; a mid-sentence count ("..., 2 ok of 5 checks") is not.
+  // A sentence that starts with a numbered verdict ("1 pass: ...", "1 pass, 2 fail") withholds its pass from
+  // word matching (BOS-4604), but a fail stated in its words still counts, and a later numbered sentence for a
+  // number that already has its verdict is still word-read so a restated fail is not lost. A mid-sentence count
+  // ("..., 2 ok of 5 checks") is not a numbered sentence.
   const numberedAt = new Map<number, { verdict: Exclude<Verdict, null>; at: number }>();
   const numberedSentences = new Set<number>();
+  const numbersLeading = new Map<number, Set<number>>();
   segments.forEach((s, at) => {
     for (const [n, v] of numberedVerdicts(texts.length, s.split(","))) {
-      if (v.at === 0) numberedSentences.add(at);
+      if (v.at === 0) {
+        numberedSentences.add(at);
+        const led = numbersLeading.get(at) ?? new Set<number>();
+        led.add(n);
+        numbersLeading.set(at, led);
+      }
       if (!numberedAt.has(n)) numberedAt.set(n, { verdict: v.verdict, at });
     }
   });
@@ -173,12 +183,18 @@ export function readVerdicts(criteria: readonly Criterion[], note: string | null
       const need = want.length <= 2 ? want.length : Math.ceil(want.length * 0.6);
       let best = -1;
       for (let i = 0; i < bag.length; i++) {
-        // A sentence that starts with a numbered verdict is read by its number only (BOS-2144, BOS-4604):
+        // A sentence that starts with a numbered verdict withholds a pass from word matching (BOS-2144, BOS-4604):
         // restating a criterion worded with a negated fail ("no failed step", "nothing fails") must not turn
-        // that pass into a fail, and its words must not give another criterion a pass. Other sentences are
-        // still read, so a fail stated elsewhere still wins; so does a fail word in a sentence whose "2 ok"
-        // is only a count after a comma.
-        if (numberedSentences.has(i)) continue;
+        // that pass into a fail, and its words must not give another criterion a pass. A fail stated in its words
+        // still counts (Rod, BOS-4604), and a later numbered sentence for this criterion's number (whose first
+        // verdict was kept in another sentence) is still word-read so a restated fail is not lost (Jane, BOS-4604).
+        // Other sentences are still read, so a fail stated elsewhere still wins; so does a fail word in a sentence
+        // whose "2 ok" is only a count after a comma.
+        if (numberedSentences.has(i)) {
+          if (byNumber?.at === i) continue;
+          const leadsThis = numbersLeading.get(i)?.has(idx + 1) ?? false;
+          if (!leadsThis && !FAIL.test(withoutOwnWords(raw[i]!, criterion))) continue;
+        }
         const hit = want.filter((w) => bag[i]!.has(w)).length;
         if (hit >= need && hit > (best < 0 ? 0 : want.filter((w) => bag[best]!.has(w)).length)) best = i;
       }
