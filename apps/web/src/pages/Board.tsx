@@ -751,6 +751,11 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
             Held · {t.heldBeforeReview}
           </span>
         )}
+        {t.reviewStage === "needs_main_merged" && (
+          <span className="tag amber" title="Finished, held in Review while its author merges main into the branch and hands it in again. Its reviews are closed until then.">
+            Held: merge main
+          </span>
+        )}
         {t.systemState === "review" && t.build && (
           <span className={`tag${t.build.state === "failed" ? " amber" : t.build.state === "passed" ? " green" : ""}`} title={buildTitle(t.build)}>
             {buildWords(t.build)}

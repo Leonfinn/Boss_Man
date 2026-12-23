@@ -386,7 +386,8 @@ export function ownerReviewsPhrase(kinds: string[]): string | null {
  */
 export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new Date(), headOf?: (ticketId: string) => Promise<string | null>): Promise<string | null> {
   // BOS-3884: held before review (same files) has no review open on purpose, like "Being checked": not the owner's.
-  if (t.systemState !== "review" || t.checkHoldAt || t.reviewHeldAt) return null;
+  // BOS-4542: waiting in Review for its author to merge main is the same: its reviews are closed on purpose.
+  if (t.systemState !== "review" || t.checkHoldAt || t.reviewHeldAt || t.needsMainMergedAt) return null;
   if (await openSignoffCard(db, t.id)) return null;
   // Any open card the ticket waits on holds it, whatever its tier (a CEO-tier review-loop card too).
   const [other] = await db

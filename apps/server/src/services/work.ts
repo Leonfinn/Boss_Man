@@ -428,6 +428,12 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const withPr = new Set([...rows.filter((r) => r.t.pullRequestUrl).map((r) => r.t.id), ...offBoardReview.filter((id) => byId.get(id)?.pullRequestUrl)]);
       // BOS-1906: a ticket "Being checked" has no review open on purpose; it is not the owner's until its check has passed.
       const beingChecked = new Set([...rows.filter((r) => r.t.systemState === "review" && r.t.checkHoldAt).map((r) => r.t.id), ...offBoardReview.filter((id) => byId.get(id)?.checkHoldAt)]);
+      // BOS-4542: finished work staying in Review for its author to merge main has no review open on purpose either; it is
+      // not the owner's and shows "Held: merge main" until the author hands it in.
+      const needsMainMerged = new Set([
+        ...rows.filter((r) => r.t.systemState === "review" && r.t.needsMainMergedAt).map((r) => r.t.id),
+        ...offBoardReview.filter((id) => byId.get(id)?.needsMainMergedAt),
+      ]);
       // BOS-3884: finished work held before review (same files) has no review open on purpose either; it shows "Held · waits on
       // BOS-n (same files)" in Review and is nobody's to act on until that merges.
       const heldBeforeReview = new Map<string, string>();
@@ -481,7 +487,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         const q = await checkQueue(db).status(p.companyId);
         for (const j of [...q.running, ...q.queued]) if (inProgressIds.has(j.ticketId) && j.kind === "pre_review") ownCheck.add(j.ticketId);
       }
-      for (const id of inReviewAny) if (!beingChecked.has(id) && !heldBeforeReview.has(id) && !pendingAny.has(id) && !withPr.has(id) && !signoffWaiting.has(id) && !deps.some((d) => d.blockedTicketId === id && d.blockerDecisionId && signoffs.has(d.blockerDecisionId))) unreviewed.add(id);
+      for (const id of inReviewAny) if (!beingChecked.has(id) && !needsMainMerged.has(id) && !heldBeforeReview.has(id) && !pendingAny.has(id) && !withPr.has(id) && !signoffWaiting.has(id) && !deps.some((d) => d.blockedTicketId === id && d.blockerDecisionId && signoffs.has(d.blockerDecisionId))) unreviewed.add(id);
       // Who is running on each ticket right now, so a card can show live work. A run counts for a
       // ticket when it is on it, was about it without being on it (a nudge that named it), or a
       // wake's note names it (a review wake can list several tickets in one run). Chat runs don't.
@@ -632,7 +638,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         // Only for a ticket in review that isn't the owner's to act on: those are in Your review.
         // A reviewer's hold (BOS-808): passed, but kept from merging on purpose. Its own stage, apart from waiting for a reviewer or merging.
         const hold = t.systemState === "review" ? (holds.get(t.id) ?? null) : null;
-        const reviewStage = t.systemState !== "review" || waitingOnOwner ? null : beingChecked.has(t.id) ? ("checking" as const) : heldBeforeReview.has(t.id) ? ("held_before_review" as const) : hold ? ("held" as const) : passed.has(t.id) || withPr.has(t.id) || merging.has(t.id) ? ("merging" as const) : ("awaiting_review" as const);
+        const reviewStage = t.systemState !== "review" || waitingOnOwner ? null : beingChecked.has(t.id) ? ("checking" as const) : needsMainMerged.has(t.id) ? ("needs_main_merged" as const) : heldBeforeReview.has(t.id) ? ("held_before_review" as const) : hold ? ("held" as const) : passed.has(t.id) || withPr.has(t.id) || merging.has(t.id) ? ("merging" as const) : ("awaiting_review" as const);
         return { waitingDecisionId, askedId, waitingOnOwner, hold, reviewStage };
       };
       const cards = rows.map(({ t, milestoneTarget }) => {

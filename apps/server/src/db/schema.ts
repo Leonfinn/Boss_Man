@@ -628,6 +628,12 @@ export const tickets = pgTable(
      * in Review (it is finished, so never in Blocked) with its waits-on link; cleared when its reviews open or it leaves review.
      */
     reviewHeldAt: timestamp("review_held_at", { withTimezone: true }),
+    /**
+     * BOS-4542: set when a same-files hold lifted but the branch could not return to review by itself (a clash with main,
+     * a new head, a renumber): the finished ticket stays in Review with its reviews closed and its author is woken to
+     * merge main and hand it in again. Cleared when it leaves review or is handed in.
+     */
+    needsMainMergedAt: timestamp("needs_main_merged_at", { withTimezone: true }),
     /** What the owner did that made it so (BOS-1192), e.g. `the owner answered "Approve BOS-1095?"`. */
     stateNoteStaleReason: text("state_note_stale_reason"),
     /** Its number in the company's sequence (shown as PREFIX-number); set by a database trigger on insert unless given. */

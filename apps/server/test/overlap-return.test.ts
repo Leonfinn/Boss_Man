@@ -357,7 +357,7 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
     expect((await row(bA.id)).systemState).toBe("review");
   });
 
-  it("a connected runner that never answers makes the rest of the batch decline at once: 5 held tickets reach Ready within one wait, not five", async () => {
+  it("a connected runner that never answers makes the rest of the batch decline at once: 5 held tickets stay in Review within one wait, not five", async () => {
     await ctx.req("PATCH", `/api/projects/${ctx.project.id}`, { repoUrl: "https://github.com/example/a.git" });
     const reg = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/runner`, {})).json() as { runnerId: string };
     let tries = 0;
@@ -384,7 +384,8 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
       expect(await releases).toEqual([true, true, true, true, true]);
       expect(tries).toBe(1);
       for (const b of held5) {
-        expect((await row(b.id)).systemState).toBe("ready");
+        expect((await row(b.id)).systemState).toBe("review");
+        expect((await row(b.id)).needsMainMergedAt).not.toBeNull();
         expect(await unblocked(b.id)).toHaveLength(1);
         const declined = (await ctx.db.select().from(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, OVERLAP_DECLINED_KIND)))).map((r) => (r.detail as { why: string }).why);
         expect(declined).toEqual(["no_answer"]);
@@ -525,7 +526,8 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
       expect(adopts).toBe(1);
       expect(merges).toBe(0);
       for (const b of held5) {
-        expect((await row(b.id)).systemState).toBe("ready");
+        expect((await row(b.id)).systemState).toBe("review");
+        expect((await row(b.id)).needsMainMergedAt).not.toBeNull();
         expect(await unblocked(b.id)).toHaveLength(1);
         const declined = (await ctx.db.select().from(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, OVERLAP_DECLINED_KIND)))).map((r) => (r.detail as { why: string }).why);
         expect(declined).toEqual(["no_answer"]);
@@ -569,7 +571,8 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
       expect(adopts).toBe(1);
       expect(merges).toBe(0);
       for (const b of held5) {
-        expect((await row(b.id)).systemState).toBe("ready");
+        expect((await row(b.id)).systemState).toBe("review");
+        expect((await row(b.id)).needsMainMergedAt).not.toBeNull();
         expect(await unblocked(b.id)).toHaveLength(1);
         const declined = (await ctx.db.select().from(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, OVERLAP_DECLINED_KIND)))).map((r) => (r.detail as { why: string }).why);
         expect(declined).toEqual(["no_answer"]);
@@ -608,7 +611,8 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
       for (let i = 0; i < 100; i++) await new Promise((r) => setImmediate(r));
       await vi.advanceTimersByTimeAsync(MERGE_WAIT_MS + 1000);
       expect(await p1).toBe(true);
-      expect((await row(b1.id)).systemState).toBe("ready");
+      expect((await row(b1.id)).systemState).toBe("review");
+      expect((await row(b1.id)).needsMainMergedAt).not.toBeNull();
       expect(adopts).toBe(1);
       expect(merges).toBe(0);
 
@@ -629,7 +633,8 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
       for (let i = 0; i < 100; i++) await new Promise((r) => setImmediate(r));
       await vi.advanceTimersByTimeAsync(MERGE_WAIT_MS + 1000);
       expect(await p3).toBe(true);
-      expect((await row(b3.id)).systemState).toBe("ready");
+      expect((await row(b3.id)).systemState).toBe("review");
+      expect((await row(b3.id)).needsMainMergedAt).not.toBeNull();
       expect(adopts).toBe(3);
       expect(merges).toBe(1);
       silent = false;
@@ -693,13 +698,18 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
       const after = await row(b.id);
       const declined = (await ctx.db.select().from(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, OVERLAP_DECLINED_KIND)))).map((r) => (r.detail as { why: string }).why);
       if (i % 5 === 4) {
-        // A real clash is recorded and wakes the author as before.
-        expect(after.systemState).toBe("ready");
+        // A real clash is recorded, stays in Review marked needs main merged, and wakes the author once.
+        expect(after.systemState).toBe("review");
+        expect(after.reviewHeldAt).toBeNull();
+        expect(after.needsMainMergedAt).not.toBeNull();
         expect(declined).toEqual(["clash"]);
+        expect(await unblocked(b.id)).toHaveLength(1);
       } else {
         expect(after.systemState).toBe("review");
         expect(after.reviewHeldAt).toBeNull();
+        expect(after.needsMainMergedAt).toBeNull();
         expect(declined).toEqual([]);
+        expect(await unblocked(b.id)).toEqual([]);
       }
     }
     expect(tries).toBe(merges.length);

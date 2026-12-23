@@ -590,6 +590,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       bounces: bounces.get(r.id) ?? 0,
       checks: checks.get(r.id),
       beingChecked: r.systemState === "review" && !!r.checkHoldAt,
+      needsMainMerged: r.systemState === "review" && !!r.needsMainMergedAt,
     }));
     return {
       tickets: snapTickets,

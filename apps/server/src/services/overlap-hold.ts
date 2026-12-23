@@ -8,10 +8,10 @@
 //    "held before review" (tickets.reviewHeldAt, BOS-3884: finished work never counts as Blocked), with one note naming
 //    the files. Its reviews don't open.
 //  - When A merges, the release (onTicketMerged → releaseIfUnblocked → releaseHeldReview) opens B's reviews when its branch
-//    is unchanged, passed and clean (overlap-return.ts); otherwise it moves B to Ready and wakes its assignee once; the
-//    wake's note (unblockedNote) says A is on main, merge main only if it clashes (an unneeded merge is a new head and
-//    costs a new quick check), then move to review. A branch that is unchanged and merges cleanly goes back to review by
-//    itself.
+//    is unchanged, passed and clean (overlap-return.ts); otherwise (BOS-4542) it keeps B in Review marked "needs main
+//    merged", with its reviews closed, and wakes its assignee once with the reason; the wake's note (unblockedNote and the
+//    release) says A is on main, merge main if needed, then move to review (hand in on the same state). B never drops back
+//    to Ready behind the start gate. A branch that is unchanged and merges cleanly goes back to review by itself.
 //  - A only in progress, or in review and not approved: nothing held, the BOS-2179 note stays advisory.
 //  - B urgent (urgent flag or fixesLive) and A not: B is never held. A waits on B instead (it waits in review as
 //    "Passed, held" with its approvals kept, BOS-1509).
@@ -40,6 +40,18 @@ import { moveTicket } from "./ticket-moves.js";
 export const OVERLAP_HOLD_KIND = "overlap_hold";
 /** How long the hold waits for the runner to say which files the branch changes before it uses what is recorded. */
 export const RECORD_FILES_WAIT_MS = 15_000;
+/**
+ * BOS-4542: how long one sweep pass may spend releasing held tickets before it returns and lets the next pass finish the
+ * rest. Well under the sweep step limit (20 s): a batch of releases each waiting on a trial merge used to hold the step
+ * past its limit, so it timed out three passes running and raised a false owner alert.
+ */
+export const RELEASE_PASS_BUDGET_MS = 12_000;
+export type ReleaseSweepOptions = {
+  /** Milliseconds of release work one pass may do (default RELEASE_PASS_BUDGET_MS). */
+  budgetMs?: number;
+  /** Monotonic clock for tests; defaults to Date.now. */
+  clock?: () => number;
+};
 
 type Named = { ref: string | null; title: string };
 const nameOf = (t: Named) => (t.ref ? `${t.ref} "${t.title}"` : `"${t.title}"`);
@@ -336,8 +348,11 @@ export async function stillHeldBy(db: Db, ticketId: string, prefix: string | nul
  *    released, the same as onTicketMerged would have.
  * Idempotent: a moved ticket no longer matches the first part, and a released one no longer has the mark.
  */
-export async function settleHeldBeforeReview(db: Db, release: (ticketId: string) => Promise<unknown>, now: () => Date = () => new Date()): Promise<{ moved: number; released: number }> {
+export async function settleHeldBeforeReview(db: Db, release: (ticketId: string) => Promise<unknown>, now: () => Date = () => new Date(), opts: ReleaseSweepOptions = {}): Promise<{ moved: number; released: number }> {
   const out = { moved: 0, released: 0 };
+  const clock = opts.clock ?? Date.now;
+  const budgetMs = opts.budgetMs ?? RELEASE_PASS_BUDGET_MS;
+  let spentMs = 0;
   const parked = await db
     .selectDistinct({ id: tickets.id, companyId: tickets.companyId, blockedUntil: tickets.blockedUntil, version: tickets.version })
     .from(activity)
@@ -361,7 +376,10 @@ export async function settleHeldBeforeReview(db: Db, release: (ticketId: string)
   const held = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.systemState, "review"), isNotNull(tickets.reviewHeldAt)));
   for (const h of held) {
     if ((await heldBeforeReviewBy(db, h.id)).length) continue;
+    if (spentMs >= budgetMs) break;
+    const started = clock();
     if (await Promise.resolve(release(h.id)).catch(() => false)) out.released++;
+    spentMs += clock() - started;
   }
   return out;
 }
@@ -371,7 +389,10 @@ export async function settleHeldBeforeReview(db: Db, release: (ticketId: string)
  * review) no longer holds anything back, so the link is removed and the held ticket released (its assignee is woken
  * by the release). Returns how many links were removed.
  */
-export async function releaseLeftOverlapHolds(db: Db, release: (ticketId: string) => Promise<unknown>, now: () => Date = () => new Date()): Promise<number> {
+export async function releaseLeftOverlapHolds(db: Db, release: (ticketId: string) => Promise<unknown>, now: () => Date = () => new Date(), opts: ReleaseSweepOptions = {}): Promise<number> {
+  const clock = opts.clock ?? Date.now;
+  const budgetMs = opts.budgetMs ?? RELEASE_PASS_BUDGET_MS;
+  let spentMs = 0;
   const rows = await db
     .selectDistinct({ ticketId: tickets.id, companyId: tickets.companyId })
     .from(activity)
@@ -394,10 +415,11 @@ export async function releaseLeftOverlapHolds(db: Db, release: (ticketId: string
       if (ticketBlockerFinished(l) || !l.blocker) continue;
       // BOS-3889: a priority ticket sent back only for a clash with main still holds its place (up to 4 hours).
       if (await holdsSameFilesPlace(db, l.blocker, now())) continue;
-      await db.delete(ticketDependencies).where(eq(ticketDependencies.id, l.id));
       gone.push(l);
     }
     if (!gone.length) continue;
+    if (spentMs >= budgetMs) break;
+    for (const l of gone) await db.delete(ticketDependencies).where(eq(ticketDependencies.id, l.id));
     removed += gone.length;
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, r.companyId));
     const names = gone.map((g) => ticketRef(c?.prefix, g.number) ?? `"${g.title}"`);
@@ -405,7 +427,9 @@ export async function releaseLeftOverlapHolds(db: Db, release: (ticketId: string
     // date); otherwise the note names what still does, so nobody moves it or tells the owner it is moving.
     const still = await stillHeldBy(db, r.ticketId, c?.prefix ?? null, now());
     await post(db, r.companyId, r.ticketId, overlapLeftNote(names, still), now());
+    const started = clock();
     await release(r.ticketId);
+    spentMs += clock() - started;
   }
   return removed;
 }

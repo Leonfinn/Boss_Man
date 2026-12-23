@@ -146,8 +146,9 @@ describe("a priority ticket sent back only for a clash keeps its place (BOS-3889
     expect(told[0]).toContain(`${ref(a.number)} "Gemini funding" has not come back to the merge line within 4 hours`);
     expect(await release(after)).toBe(1);
     expect(await deps(b.id)).toEqual([]);
-    expect((await row(b.id)).systemState).toBe("ready");
-    expect((await notes(b.id)).at(-1)).toContain(`No longer held before review: ${ref(a.number)} left the merge line without merging`);
+    expect((await row(b.id)).systemState).toBe("review");
+    expect((await row(b.id)).needsMainMergedAt).not.toBeNull();
+    expect((await notes(b.id)).some((n) => n.includes(`No longer held before review: ${ref(a.number)} left the merge line without merging`))).toBe(true);
 
     expect(await endRemergePending(ctx.db, tell, () => later(REMERGE_PENDING_MS + 120_000))).toBe(0);
     expect(told).toHaveLength(1);
