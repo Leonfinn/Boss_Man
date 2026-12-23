@@ -1,9 +1,9 @@
 // The browser talks to the server's JSON API on the same origin, with the session cookie.
 import { reportAnswered, reportFailure, reportSlow } from "./server-watch";
 import { sharedGet } from "./shared-get";
-import type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, PortalShowVerdict, RecurSchedule } from "@boss-man/shared";
+import type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress, PortalShowVerdict, RecurSchedule } from "@boss-man/shared";
 
-export type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport };
+export type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress };
 
 export class ApiError extends Error {
   constructor(
@@ -360,6 +360,8 @@ export type Ticket = {
   quotaHeldAgent?: boolean;
   /** In review with no agent able to review it, so the owner approves it on the ticket. */
   noReviewer?: boolean;
+  /** BOS-4017: its project has no code repo, so approving finishes the work rather than merging it. */
+  noRepo?: boolean;
   /** Who an open agent review waits on and why, e.g. "Sam is busy on BOS-7". */
   reviewWait?: string | null;
   /** BOS-1546: a merged ticket that only waits to go live, in plain words, and the owner's open update card if there is one. */
@@ -664,7 +666,9 @@ export type RoadmapFeature = {
   publicSummary: string | null;
   showPublicly: boolean;
   tickets: { total: number; done: number };
-  milestones: Array<{ id: string; title: string; targetDate: string | null; pinned: Horizon | null }>;
+  /** BOS-4379: ticket counts by stage, and a few words on what holds approved work; absent from an older server. */
+  progress?: FeatureProgress | null;
+  milestones: Array<{ id: string; title: string; targetDate: string | null; pinned: Horizon | null; progress?: FeatureProgress | null }>;
 };
 export type FeatureRoadmapCompany = { id: string; name: string; features: RoadmapFeature[] };
 

@@ -32,9 +32,10 @@ describe("lintOwnerSteps R9", () => {
     expect(refuse[1]!.problem).toMatch(/relies on ntfy \("test push"\), which is not set up/);
   });
 
-  it("refuses stopped and needs_login, warns on unknown, and passes running", () => {
+  it("refuses stopped, taken_down and needs_login, warns on unknown, and passes running", () => {
     const s = ["Open Penpot and export the frame."];
     expect(r9(s, facts({ penpot: "stopped" })).refuse.map((f) => f.rule)).toEqual(["R9"]);
+    expect(r9(s, facts({ penpot: "taken_down" })).refuse[0]!.problem).toMatch(/stopped on purpose/);
     expect(r9(s, facts({ penpot: "needs_login" })).refuse[0]!.problem).toMatch(/waiting for a login/);
     const unknown = r9(s, facts({ penpot: "unknown" }));
     expect(unknown.refuse).toEqual([]);
