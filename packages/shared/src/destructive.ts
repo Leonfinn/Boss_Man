@@ -941,15 +941,32 @@ function isOnlyBenignInlineCode(prog: string, text: string): boolean {
 // BOS-4419: inline-code variants from the BOS-4329 reviews that hide execution, secret reads or outside writes from the
 // word lists. Each check is by kind (computed names, built-in modules, process env, write targets), not by exact string.
 // A computed member index that concatenates string literals hides an API name: fs["r"+"m"+"Sync"], globalThis["ev"+"al"],
-// os.__dict__["sys"+"tem"], process["e"+"nv"], module["_"+"load"].
-const HIDDEN_COMPUTED_MEMBER = /(?:\b(?:fs|os|globalThis|module|process)\b|require\s*\(\s*['"](?:node:)?(?:fs|os|module)['"]\s*\)|\bimport\s*\(\s*['"](?:node:)?(?:fs|os|module)['"]\s*\))(?:\s*\.\s*[A-Za-z_$][\w$]*)*\s*\[\s*(?:'[^'\r\n]*'|"[^"\r\n]*")\s*(?:\+\s*(?:'[^'\r\n]*'|"[^"\r\n]*")\s*)+\]/;
+// os.__dict__["sys"+"tem"], process["e"+"nv"], module["_"+"load"]. BOS-4535: on any object, since an alias or a call can
+// stand for each of those (g["pro"+"cess"], vars(os)["envi"+"ron"]) and honest code has no reason to split a name.
+const HIDDEN_COMPUTED_MEMBER = /[\w$)\]]\s*(?:\?\.\s*)?\[\s*(?:'[^'\r\n]*'|"[^"\r\n]*")\s*(?:\+\s*(?:'[^'\r\n]*'|"[^"\r\n]*")\s*)+\]/;
+// BOS-4535: an escape that spells a name character (JS allows a backslash-u escape inside an identifier).
+const NAME_ESCAPE = /(?<!\\)\\+(?:u\{0*([0-9a-f]{2})\}|u00([0-9a-f]{2})|x([0-9a-f]{2}))/gi;
+
+/**
+ * Inline code with escaped name characters written out, so the word lists see the name that runs. Other escapes (a tick mark,
+ * a colour code, a quote) stay as they are. Any number of backslashes counts: an unquoted heredoc is read before the
+ * shell halves them.
+ */
+function decodeNameEscapes(code: string): string {
+  return code.replace(NAME_ESCAPE, (all, a?: string, b?: string, c?: string) => {
+    const ch = String.fromCharCode(parseInt((a ?? b ?? c)!, 16));
+    return /[\w$]/.test(ch) ? ch : all;
+  });
+}
 // vm and module built-ins run code or load modules the word list misses; .constructor reaches Function without the word.
 const HIDDEN_JS_BUILTIN = /\brequire\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)|\bfrom\s+['"](?:node:)?(?:vm|module)['"]|\bimport\s+['"](?:node:)?(?:vm|module)['"]|\bimport\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)|\bgetBuiltinModule\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)|\b(?:runInNewContext|runInThisContext)\b|\.\s*constructor\b/;
 // Reading process without process.env: env destructuring, any computed index on process, or an env-named key beside process.
 const HIDDEN_PROCESS_ENV = /\{[^{}\r\n]*\benv\b[^{}\r\n]*\}\s*=\s*(?:globalThis\s*\.\s*)?process\b|\bprocess\s*\[|\bprocess\b[^;\r\n]{0,2000}?['"]env['"]/;
 
 // BOS-4526: the bare word process anywhere except as the start of a safe named field (process.version, process.argv, ...).
-const PROCESS_AS_VALUE = /(?<![\w$.])process\b(?!\s*\.\s*(?:version|versions|platform|arch|argv|cwd|exit|exitCode|pid|uptime|hrtime|memoryUsage|stdout|stderr|nextTick|emitWarning)\b)/;
+// BOS-4535: also as a property (this.process, g.process), since any name can stand for the global object. A call of a
+// process() method (postcss().process(css)) is a library's own: the global process can't be called.
+const PROCESS_AS_VALUE = /(?<![\w$])process\b(?!\s*\.\s*(?:version|versions|platform|arch|argv|cwd|exit|exitCode|pid|uptime|hrtime|memoryUsage|stdout|stderr|nextTick|emitWarning)\b)(?!(?<=\.\s*process)\s*\()/;
 // Reflect reads and property descriptors read a named field of any object, including process, from a computed name.
 const REFLECT_READ = /\bReflect\s*\.\s*(?:get|ownKeys|getOwnPropertyDescriptors?)\b|\bgetOwnPropertyDescriptors?\b|\bgetOwnPropertyNames\b/;
 
@@ -966,8 +983,7 @@ function hasHiddenInlineSecretRead(code: string, prog = ""): boolean {
   if (/^(?:node|nodejs|bun|deno)$/.test(prog)) {
     // BOS-4526: process passed on as a value (alias, argument, spread) or read by Reflect/descriptor reaches env without
     // the word. Only a named safe field of process is allowed.
-    const bare = code.replace(/\b(?:globalThis|global)\s*\.\s*(?=process\b)/g, "");
-    if (PROCESS_AS_VALUE.test(bare)) return true;
+    if (PROCESS_AS_VALUE.test(code)) return true;
     if (REFLECT_READ.test(code)) return true;
   }
   // Python: environ/getenv through an alias of os (import os as o; from os import environ as e).
@@ -2120,7 +2136,7 @@ export function commandRisks(command: string | string[]): Risk[] {
           const code = isInline ? args : cmd.stdin;
           const hasDynamic = code.some((a) => a.dynamic);
           // Code built from variables may come from elsewhere in the command, so read all of it; a pipe gives no code to read.
-          const text = hasDynamic || (!isInline && !cmd.stdin.length) ? flat : code.map((a) => a.text).join(" ");
+          const text = decodeNameEscapes(hasDynamic || (!isInline && !cmd.stdin.length) ? flat : code.map((a) => a.text).join(" "));
           if (!isInline && !cmd.stdin.length && !cmd.piped) return;
           // BOS-4329: inline pushes, branch deletes, secret/env reads, dynamic code operands and dynamic JS require/import
           // stay owner-only even when no other CODE_DELETES/CODE_HIDDEN word appears.
@@ -2135,7 +2151,7 @@ export function commandRisks(command: string | string[]): Risk[] {
             const loaderFlag = NON_INLINE_LOADER.find(([p]) => p.test(prog))?.[1];
             const hasLoaderFlag = !!loaderFlag && opts.some((a) => loaderFlag.test(a.text));
             const canBeBenignInline = !cmd.elsewhere && !hasDynamic && !hasLoaderFlag && (isInline || (!cmd.piped && cmd.stdin.length > 0));
-            const scriptText = isInline ? inlineCodeText(prog, args) : text;
+            const scriptText = isInline ? decodeNameEscapes(inlineCodeText(prog, args)) : text;
             if (canBeBenignInline && isOnlyBenignInlineCode(prog, scriptText)) {
               return destroys(`${UNCHECKED_INLINE_WHY_PREFIX}${prog}${UNCHECKED_INLINE_WHY_SUFFIX}`);
             }

@@ -15,7 +15,7 @@ import { findReleaseManager } from "./release-log.js";
 import { isBackgroundLaneTitle } from "./check-gate.js";
 import { CI_PAUSED, rerunRunWith } from "./ci-publish.js";
 import { ciPauseGate } from "./ci-token-pause.js";
-import { errorLines, jobTimeLimit, readFailureLog, MAX_LINE, MAX_LINES, type CommitComment, type GitHostConfig, type WorkflowJob, type WorkflowRun, type gitHostService } from "./git-hosts.js";
+import { errorLines, jobTimeLimit, readFailureLog, MAX_LINE, MAX_LINES, REHEARSAL_RUN_NAME, type CommitComment, type GitHostConfig, type WorkflowJob, type WorkflowRun, type gitHostService } from "./git-hosts.js";
 
 /** The owner's switch: absent means on. Server-wide, like the other background watchers. */
 export const MAIN_CI_SWITCH = "main_ci_watch";
@@ -145,8 +145,14 @@ export type PublishFailureNotice = {
   failedSteps: Array<{ job: string; step: string }>;
 };
 
-/** BOS-4159: Release and Publish images workflows route to the Release Manager (else CEO), never main's newest merger. */
+/** BOS-4148: a run of release.yml that releases nothing (git-hosts.ts names it). Its file is the Release workflow's, so only the name tells. */
+export function isRehearsalWorkflow(name: string): boolean {
+  return name.trim().toLowerCase() === REHEARSAL_RUN_NAME.toLowerCase();
+}
+
+/** The Release itself (never a rehearsal of it): what someone waiting on a press is told about. */
 export function isReleaseWorkflow(name: string, path?: string): boolean {
+  if (isRehearsalWorkflow(name)) return false;
   const n = name.trim().toLowerCase();
   const p = (path ?? "").trim().toLowerCase();
   return n === "release" || p === "release.yml" || p.endsWith("/release.yml");
@@ -158,7 +164,8 @@ export function isPublishWorkflow(name: string, path?: string): boolean {
   return n === "publish images" || p === "publish.yml" || p.endsWith("/publish.yml");
 }
 
-export const isReleaseOrPublishWorkflow = (name: string, path?: string): boolean => isReleaseWorkflow(name, path) || isPublishWorkflow(name, path);
+/** BOS-4159: these never go to main's newest merger (releaseOwner: the Release Manager, else the CEO; a rehearsal, the CEO). */
+export const isReleaseOrPublishWorkflow = (name: string, path?: string): boolean => isRehearsalWorkflow(name) || isReleaseWorkflow(name, path) || isPublishWorkflow(name, path);
 
 const RELEASE_CARD_RE = /actions\/workflows\/release\.yml|\brelease\.yml\b|\bactions\s*(?:→|->|>)\s*release\b|\b(?:start|run|press|re-run|rerun|re-press|repress)\s+(?:the\s+)?release\b|\brelease\s*(?:→|->|>)\s*run workflow\b/i;
 
@@ -472,9 +479,9 @@ export function mainCiService(
     return out;
   }
 
-  /** The company's live Release Manager, or the CEO when the company has none (BOS-4159). */
-  async function releaseOwner(companyId: string): Promise<{ agentId: string | null; name: string | null; isReleaseManager: boolean }> {
-    const rm = await findReleaseManager(db, companyId);
+  /** The company's live Release Manager, or the CEO when the company has none (BOS-4159). A rehearsal's red goes to the CEO (BOS-4148). */
+  async function releaseOwner(companyId: string, workflow = ""): Promise<{ agentId: string | null; name: string | null; isReleaseManager: boolean }> {
+    const rm = isRehearsalWorkflow(workflow) ? null : await findReleaseManager(db, companyId);
     if (rm) return { agentId: rm.id, name: rm.name, isReleaseManager: true };
     const [ceo] = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
     return { agentId: ceo?.id ?? null, name: ceo?.name ?? null, isReleaseManager: false };
@@ -704,7 +711,7 @@ export function mainCiService(
       return;
     }
     const owner = isReleaseOrPublishWorkflow(workflow, run.path)
-      ? await releaseOwner(p.companyId)
+      ? await releaseOwner(p.companyId, workflow)
       : await db
           .select({ id: agents.id, name: agents.name })
           .from(agents)
@@ -807,7 +814,7 @@ export function mainCiService(
       // BOS-4159: Release and Publish images failures go to the Release Manager (else CEO), never main's newest merger.
       const who = isReleaseOrPublishWorkflow(report.workflow)
         ? await (async () => {
-            const ro = await releaseOwner(p.companyId);
+            const ro = await releaseOwner(p.companyId, report.workflow);
             return { agentId: ro.agentId, ticketTitle: await ticketOfCommit(p.id, c.sha), byCeo: !ro.isReleaseManager, lead: null };
           })()
         : await breaker(p.id, p.companyId, c.sha);
@@ -898,7 +905,8 @@ export function mainCiService(
     if (state.low === undefined || !reached) {
       try {
         const have = new Set(runs.filter((r) => r.status === "completed").map((r) => r.name));
-        const quiet = (await deps.gitHosts.quietWorkflowRuns?.(cfg, token, p.defaultBranch)) ?? [];
+        // BOS-4148: 100 a workflow, not the default 5: rehearsals share the Release's file and would crowd out its last real run.
+        const quiet = (await deps.gitHosts.quietWorkflowRuns?.(cfg, token, p.defaultBranch, 100)) ?? [];
         const added = new Map<string, WorkflowRun>();
         for (const r of quiet.sort((a, b) => b.id - a.id)) if (EVENTS.has(r.event) && r.status === "completed" && !have.has(r.name) && !added.has(r.name)) added.set(r.name, r);
         for (const r of added.values()) extra.add(r.id);
@@ -1060,6 +1068,25 @@ export function mainCiService(
         judged[run.id] = run.attempt;
         continue;
       }
+      // BOS-4148: a rehearsal that found nothing to rehearse ends green with its release job skipped. That says nothing
+      // either way, so an earlier red rehearsal stays open.
+      if (run.conclusion === "success" && isRehearsalWorkflow(workflow)) {
+        let ran: boolean;
+        try {
+          ran = (await deps.gitHosts.runJobs(cfg, token, run.id)).some((j) => j.name === "release" && j.conclusion !== "skipped");
+        } catch (err) {
+          deps.log?.(`main CI: couldn't read run ${run.id}: ${(err as Error).message}`);
+          break;
+        }
+        if (!ran) {
+          judged[run.id] = run.attempt;
+          if (run.id === newest.id && !newestFailed && Object.values(state.open).some((o) => o.workflow === workflow)) {
+            newestFailed = true;
+            failing++;
+          }
+          continue;
+        }
+      }
       let found: Failure[] = [];
       if (bad || hiccup) {
         try {
@@ -1211,7 +1238,7 @@ export function mainCiService(
         // BOS-4159: Release and Publish images failures go to the Release Manager (else CEO), never main's newest merger.
         const who = isReleaseOrPublishWorkflow(workflow, run.path)
           ? await (async () => {
-              const ro = await releaseOwner(p.companyId);
+              const ro = await releaseOwner(p.companyId, workflow);
               const ticketTitle = await ticketOfCommit(p.id, top?.sha ?? first.headSha);
               return { agentId: ro.agentId, ticketTitle, byCeo: !ro.isReleaseManager, lead: null };
             })()

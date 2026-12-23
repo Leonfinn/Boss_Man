@@ -1,5 +1,5 @@
 {
-  "id": "f6a06a7b-8948-45ec-9ce1-96ffd4cdf2b5",
+  "id": "911d6c28-4f2c-43fa-9a70-e341867778f1",
   "prevId": "81bad20c-0295-4899-80af-c311272c0cc7",
   "version": "7",
   "dialect": "postgresql",
@@ -165,6 +165,28 @@
           ],
           "isUnique": false,
           "where": "\"activity\".\"kind\" = 'overlap_hold' and \"activity\".\"detail\"->>'remerge' = 'true'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_repeat_watch": {
+          "name": "activity_repeat_watch",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"detail\"->>'runId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"activity\".\"kind\" = 'run_repeat_watch'",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -13295,12 +13317,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "monitor_outside": {
-          "name": "monitor_outside",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "custom_fields": {
           "name": "custom_fields",
           "type": "jsonb",
@@ -14045,18 +14061,6 @@
         "batch_items": {
           "name": "batch_items",
           "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "wait_kind": {
-          "name": "wait_kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "wait_outside": {
-          "name": "wait_outside",
-          "type": "text",
           "primaryKey": false,
           "notNull": false
         }
