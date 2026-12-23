@@ -12,7 +12,7 @@ import { evaluate, hasInconsistentApprovedHeads, latestRows } from "./review-kin
 import { effectivePolicy } from "./review-policy.js";
 import { addTicketDependency } from "./ticket-links.js";
 import { overlapHold } from "./overlap-hold.js";
-import { trialWithin, type TrialRunners } from "./trial-clash.js";
+import { TRIAL_STEP_BUDGET_MS, trialWithin, type TrialRunners } from "./trial-clash.js";
 import { record } from "./activity.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 
@@ -449,11 +449,12 @@ export async function sweepNoReviewerCards(db: Db, tellCeo?: (companyId: string,
     .innerJoin(companies, eq(companies.id, tickets.companyId))
     .where(and(eq(tickets.systemState, "review"), eq(companies.paused, false)));
   let raised = 0;
-  // BOS-4470: one time budget for every trial merge of the step, under the sweep's step limit. Once a slow runner has used it
-  // up, the rest waits for the next pass: a ticket never gets an owner card only because its trial had no time left.
+  // BOS-4470: one time budget for every trial merge of the step, under the sweep's step limit. On its last fifth the rest
+  // waits for the next pass, so no trial is started with next to no time to answer. A trial that was given fair time and
+  // still got no answer holds nothing, and the ticket then gets its owner card as it would without a trial.
   const within = trial && trialWithin(trial);
   for (const { t } of rows) {
-    if (within && within.left() <= 0) break;
+    if (within && within.left() < TRIAL_STEP_BUDGET_MS / 5) break;
     const id = await restoreNoReviewerCard(db, t, new Date(), headOf, within);
     if (!id) continue;
     raised++;

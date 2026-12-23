@@ -7,10 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, branchClashes, settings, ticketDependencies, ticketMessages, tickets } from "../src/db/schema.js";
+import { activity, branchClashes, checkJobs, decisions, settings, ticketDependencies, ticketMessages, tickets } from "../src/db/schema.js";
 import { lineEvent } from "../src/services/merge-line.js";
-import { OVERLAP_TRIAL_UNAVAILABLE_KIND } from "../src/services/overlap-hold.js";
-import { RETEST_KEY_PREFIX, RETEST_RELEASES_PER_PASS, RETEST_TESTS_PER_PASS, retestOverlapHolds } from "../src/services/overlap-retest.js";
+import { OVERLAP_HOLD_KIND, OVERLAP_TRIAL_UNAVAILABLE_KIND, settleHeldBeforeReview } from "../src/services/overlap-hold.js";
+import { RETEST_KEY_PREFIX, RETEST_RELEASES_PER_PASS, RETEST_TESTS_PER_PASS, retestOverlapHolds, type RetestDeps } from "../src/services/overlap-retest.js";
+import { returnHeldToReview } from "../src/services/overlap-return.js";
+import { TRIAL_STEP_BUDGET_MS } from "../src/services/trial-clash.js";
 import { clashOnSharedFiles, fakeTrialRunner } from "./helpers/trial-runner.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -25,7 +27,7 @@ async function setup() {
   const dev = (await req("POST", `/api/companies/${co.company.id}/agents`, { name: "Dev" })).json() as { id: string };
   const other = (await req("POST", `/api/companies/${co.company.id}/agents`, { name: "Other" })).json() as { id: string };
   const project = (await req("POST", `/api/companies/${co.company.id}/projects`, { name: "Customer app" })).json() as { id: string };
-  // Holds are made under the old rule (every shared file "clashes"); each test then says what the trial finds now.
+  // Every shared file clashes until a test says what the trial finds.
   const trial = await fakeTrialRunner(db, co.company.id, clashOnSharedFiles(db), built.runners as never);
   return { ...built, db, close, co, dev, other, project, trial };
 }
@@ -46,23 +48,32 @@ const row = async (id: string) => (await ctx.db.select().from(tickets).where(eq(
 const deps = (blocked: string) => ctx.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, blocked));
 const notes = async (id: string) => (await ctx.db.select().from(ticketMessages).where(and(eq(ticketMessages.ticketId, id), eq(ticketMessages.author, "system")))).map((m) => m.text);
 const ref = (n: number | null) => `APP-${n}`;
-const pass = () => retestOverlapHolds(ctx.db, { trial: ctx.trial, release: (id) => ctx.scheduler.releaseIfUnblocked(id) });
-const passTelling = (told: string[]) => retestOverlapHolds(ctx.db, { trial: ctx.trial, release: (id) => ctx.scheduler.releaseIfUnblocked(id), tellCeo: async (_c, note) => told.push(note) });
+/** One pass on a clock that stands still, so how fast this machine is never ends it early; a test of the time moves its own clock. */
+const pass = (over: Partial<RetestDeps> = {}) => retestOverlapHolds(ctx.db, { trial: ctx.trial, release: (id) => ctx.scheduler.releaseIfUnblocked(id), clock: () => 0, ...over });
+const passTelling = (told: string[]) => pass({ tellCeo: async (_c, note) => told.push(note) });
+const isDone = async () => ((await ctx.db.select().from(settings).where(eq(settings.key, RETEST_KEY_PREFIX + ctx.project.id)))[0]?.value as { done: boolean } | undefined)?.done;
+const FROZEN = ["setTimeout", "clearTimeout", "Date"] as const;
+const tick = () => new Promise((r) => setImmediate(r));
 /** Held: in Review with the mark and a link the hold made. */
 const isHeld = async (id: string) => !!(await row(id)).reviewHeldAt && (await deps(id)).length > 0;
 
-/** An approved ticket A and `n` finished tickets held behind it on the old file-name rule. */
+/** An approved ticket A and `n` finished tickets held behind it the way the old file-name rule left them, oldest hold first. */
 async function heldBehindOne(n: number) {
   const a = await mk("Approved work", { assigneeAgentId: ctx.other.id });
   await approve(a.id);
-  const held: string[] = [];
-  for (let i = 0; i < n; i++) {
-    const b = await mk(`Held ${i}`);
-    await ctx.scheduler.onTicketReview(b.id, null);
-    held.push(b.id);
-  }
-  for (const id of held) expect(await isHeld(id)).toBe(true);
+  const now = Date.now();
+  const rows = await ctx.db
+    .insert(tickets)
+    .values(Array.from({ length: n }, (_, i) => ({ companyId: ctx.co.company.id, projectId: ctx.project.id, title: `Held ${i}`, assigneeAgentId: ctx.dev.id, systemState: "review" as const, diffFiles: FILES, reviewHeldAt: new Date(now - (n - i) * 60_000) })))
+    .returning({ id: tickets.id });
+  const held = rows.map((r) => r.id);
+  await oldHold(held, a.id);
   return { a, held };
+}
+/** What a hold under the old rule wrote: its record (files only, no trial) and a waits-on link. */
+async function oldHold(ids: string[], blocker: string) {
+  await ctx.db.insert(activity).values(ids.map((id) => ({ companyId: ctx.co.company.id, ticketId: id, kind: OVERLAP_HOLD_KIND, summary: "Held before review", detail: { blockerIds: [blocker], files: FILES }, at: new Date(Date.now() - 3_600_000) })));
+  await ctx.db.insert(ticketDependencies).values(ids.map((id) => ({ blockedTicketId: id, blockerTicketId: blocker, until: "merged" as const })));
 }
 
 describe("go-live re-test of today's same-files holds (BOS-4470)", () => {
@@ -91,7 +102,6 @@ describe("go-live re-test of today's same-files holds (BOS-4470)", () => {
     expect(await isHeld(held[0]!)).toBe(true);
     expect((await row(held[0]!)).stateNote).toBe(`Held: clashes with ${ref(a.number)} in apps/server/src/services/sweeps.ts. It stays in Review; its reviews open after ${ref(a.number)} merges.`);
     const clashes = await ctx.db.select().from(branchClashes).where(eq(branchClashes.ticketId, held[0]!));
-    // One open row for the pair: the hold's first trial wrote it, and a repeat test that finds a clash again changes nothing.
     expect(clashes.map((c) => [c.otherTicketId, c.clearedAt])).toEqual([[a.id, null]]);
   });
 
@@ -105,13 +115,47 @@ describe("go-live re-test of today's same-files holds (BOS-4470)", () => {
 
     expect((await deps(held[0]!)).map((d) => d.blockerTicketId)).toContain(chosen.id);
     expect((await row(held[0]!)).reviewHeldAt).not.toBeNull();
-    expect(ctx.trial.calls.filter((c) => c.held === held[0]).length).toBe(1); // only the original hold's trial, none from the re-test
+    expect(ctx.trial.calls.filter((c) => c.held === held[0])).toEqual([]); // not even tried
+  });
+
+  it("a hold still parked in Blocked behind a second link keeps the re-test open: it is tried and released once it reaches Review", async () => {
+    const { a } = await heldBehindOne(1);
+    const chosen = await mk("Something else", { systemState: "in_progress", diffFiles: ["docs/x.md"] });
+    const parked = await mk("Parked", { systemState: "blocked" });
+    await oldHold([parked.id], a.id);
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: parked.id, blockerTicketId: chosen.id, until: "merged" });
+    ctx.trial.setRule(() => []);
+    const settle = () => settleHeldBeforeReview(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id));
+
+    await settle();
+    expect((await pass()).released).toBe(1);
+    expect((await row(parked.id)).systemState).toBe("blocked");
+    expect(await isDone()).toBe(false);
+
+    // Days later the second link clears.
+    await ctx.db.update(tickets).set({ systemState: "done", mergeCommit: "abc1234", mergedAt: new Date() }).where(eq(tickets.id, chosen.id));
+    expect((await settle()).moved).toBe(1);
+    expect((await pass()).released).toBe(1);
+    expect((await row(parked.id)).reviewHeldAt).toBeNull();
+    expect(await isDone()).toBe(true);
+  });
+
+  it("a ticket the re-test puts back in review says no real clash was found, not that the other ticket has merged", async () => {
+    const { a, held } = await heldBehindOne(1);
+    const b = held[0]!;
+    await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: b, kind: "pre_review", scope: "quick", commit: "1111111aaaaaaa", tree: "t", state: "passed" });
+    ctx.trial.setRule(() => []);
+
+    await pass({ release: (id) => returnHeldToReview(ctx.db, id, { head: async () => "1111111aaaaaaa", cleanWithMain: async () => true, settle: async () => undefined }) });
+
+    expect((await row(b)).stateNote).toBe(`Back in review by itself: a trial merge found no real clash with ${ref(a.number)}, and this branch (1111111a) is unchanged since its passing quick check and merges cleanly with main.`);
+    const said = (await notes(b)).join("\n");
+    expect(said).toContain(`A trial merge found no real clash with ${ref(a.number)}. Your branch is unchanged`);
+    expect(said).not.toContain("has merged");
   });
 
   it(`releases at most ${RETEST_RELEASES_PER_PASS} per pass, oldest hold first, and carries on after a restart without releasing anything twice`, async () => {
     const { held } = await heldBehindOne(RETEST_RELEASES_PER_PASS + 2);
-    // Oldest hold first: give each a distinct hold time in creation order.
-    for (const [i, id] of held.entries()) await ctx.db.update(tickets).set({ reviewHeldAt: new Date(Date.now() - (held.length - i) * 60_000) }).where(eq(tickets.id, id));
     ctx.trial.setRule(() => []);
 
     const first = await pass();
@@ -119,8 +163,7 @@ describe("go-live re-test of today's same-files holds (BOS-4470)", () => {
     const stillHeld = [];
     for (const id of held) if ((await row(id)).reviewHeldAt) stillHeld.push(id);
     expect(stillHeld).toEqual(held.slice(RETEST_RELEASES_PER_PASS));
-    const [state] = await ctx.db.select().from(settings).where(eq(settings.key, RETEST_KEY_PREFIX + ctx.project.id));
-    expect((state!.value as { done: boolean }).done).toBe(false);
+    expect(await isDone()).toBe(false);
 
     // The restart: a new app on the same database; nothing of the pass is held in memory.
     await ctx.app.close();
@@ -133,8 +176,7 @@ describe("go-live re-test of today's same-files holds (BOS-4470)", () => {
     for (const id of held) expect((await row(id)).reviewHeldAt).toBeNull();
     // Each ticket got exactly one "no longer held" note across both passes.
     for (const id of held) expect((await notes(id)).filter((n) => n.startsWith("No longer held before review: a trial merge")).length).toBe(1);
-    const [done] = await ctx.db.select().from(settings).where(eq(settings.key, RETEST_KEY_PREFIX + ctx.project.id));
-    expect((done!.value as { done: boolean }).done).toBe(true);
+    expect(await isDone()).toBe(true);
     // Done is done: a third pass tries nothing.
     expect((await pass()).tested).toBe(0);
   });
@@ -252,16 +294,18 @@ describe("go-live re-test of today's same-files holds (BOS-4470)", () => {
   it("a runner that never answers: the pass waits no longer than its budget, and the next one goes on with other tickets", async () => {
     const { held } = await heldBehindOne(7);
     ctx.trial.requests.length = 0;
-    ctx.trial.setGate(() => new Promise(() => undefined));
-    const budgetMs = 200;
-    const short = () => retestOverlapHolds(ctx.db, { trial: ctx.trial, release: (id) => ctx.scheduler.releaseIfUnblocked(id), budgetMs });
+    // Each request uses up the time it was given, on the test's own clock, and is then rejected as the runners service does.
+    let t = 0;
+    ctx.trial.setGate(async (n) => {
+      t += ctx.trial.requests[n - 1]!.timeoutMs!;
+      throw new Error("The runner didn't answer in time.");
+    });
 
-    await short();
-    await short();
+    await pass({ clock: () => t });
+    await pass({ clock: () => t });
 
-    expect(ctx.trial.requests).toHaveLength(2);
-    // The request itself is cut to what is left of the budget: far under the 30 s a single request may take, and the sweep's 20 s.
-    for (const r of ctx.trial.requests) expect(r.timeoutMs! > 0 && r.timeoutMs! <= budgetMs).toBe(true);
+    // The request is cut to the pass's budget: under the 30 s a single request may take, and the sweep's 20 s.
+    expect(ctx.trial.requests.map((r) => r.timeoutMs)).toEqual([TRIAL_STEP_BUDGET_MS, TRIAL_STEP_BUDGET_MS]);
     // The first pass asked about five tickets; the second starts with the two it never got to.
     expect(new Set(ctx.trial.requests.flatMap((r) => r.held))).toEqual(new Set(held));
     for (const id of held) expect(await isHeld(id)).toBe(true);
@@ -269,7 +313,6 @@ describe("go-live re-test of today's same-files holds (BOS-4470)", () => {
 
   it(`tries at most ${RETEST_TESTS_PER_PASS} tickets a pass, and the next pass goes on where it stopped`, async () => {
     const { held } = await heldBehindOne(RETEST_TESTS_PER_PASS + 2);
-    for (const [i, id] of held.entries()) await ctx.db.update(tickets).set({ reviewHeldAt: new Date(Date.now() - (held.length - i) * 60_000) }).where(eq(tickets.id, id));
     // Nothing settles, so only the saved place can get the second pass to the last two.
     ctx.trial.setRule(() => "unreadable");
     ctx.trial.calls.length = 0;
@@ -293,13 +336,19 @@ describe("go-live re-test of today's same-files holds (BOS-4470)", () => {
     const answered = new Promise<void>((r) => (answer = r));
     ctx.trial.setGate(() => (asked(), answered));
 
-    const first = ctx.sweeps.run();
-    await reached;
-    const second = await ctx.sweeps.run();
-    expect(second.failedSteps).toContain("overlap re-test");
-    expect(ctx.trial.requests).toHaveLength(1);
-    answer();
-    expect((await first).failedSteps).not.toContain("overlap re-test");
+    // Time stands still: the second sweep may take as long as it likes without the first one's request running out.
+    vi.useFakeTimers({ toFake: [...FROZEN] });
+    try {
+      const first = ctx.sweeps.run();
+      await reached;
+      const second = await ctx.sweeps.run();
+      expect(second.failedSteps).toContain("overlap re-test");
+      expect(ctx.trial.requests).toHaveLength(1);
+      answer();
+      expect((await first).failedSteps).not.toContain("overlap re-test");
+    } finally {
+      vi.useRealTimers();
+    }
 
     const released: string[] = [];
     for (const id of held) if (!(await row(id)).reviewHeldAt) released.push(id);
@@ -307,6 +356,45 @@ describe("go-live re-test of today's same-files holds (BOS-4470)", () => {
     const tried = ctx.trial.calls.map((c) => c.held).filter((id) => held.includes(id));
     expect(tried).toHaveLength(new Set(tried).size);
     for (const id of released) expect((await notes(id)).filter((n) => n.startsWith("No longer held before review: a trial merge"))).toHaveLength(1);
+  });
+
+  it("more slow releases than a sweep has time for: no step fails or raises a card, each release starts once, and all of them finish", async () => {
+    const { held } = await heldBehindOne(6);
+    ctx.trial.setRule(() => []);
+    const started: string[] = [];
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const release = ctx.scheduler.releaseIfUnblocked.bind(ctx.scheduler);
+    const spy = vi.spyOn(ctx.scheduler, "releaseIfUnblocked").mockImplementation(async (id: string) => {
+      started.push(id);
+      await gate;
+      return release(id);
+    });
+    const failed: string[] = [];
+    vi.useFakeTimers({ toFake: [...FROZEN] });
+    try {
+      for (let i = 1; i <= held.length; i++) {
+        const sweep = ctx.sweeps.run();
+        while (started.length < i) await tick();
+        // The release uses up all the time the step waits; the sweep's own limit (20 s) is not reached.
+        await vi.advanceTimersByTimeAsync(TRIAL_STEP_BUDGET_MS);
+        failed.push(...(await sweep).failedSteps);
+        expect(started).toHaveLength(i);
+      }
+      // All of them still run: a further sweep starts none again and waits for none.
+      failed.push(...(await ctx.sweeps.run()).failedSteps);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(failed.filter((s) => ["overlap re-test", "held before review", "release left overlap holds"].includes(s))).toEqual([]);
+    expect((await ctx.db.select().from(decisions)).filter((d) => d.question.includes("safety step"))).toEqual([]);
+
+    open();
+    await vi.waitFor(async () => {
+      for (const id of held) expect((await row(id)).reviewHeldAt).toBeNull();
+    }, { timeout: 20_000 });
+    expect([...started].sort()).toEqual([...held].sort());
+    spy.mockRestore();
   });
 
   it("a runner without the trial merge: the re-test does nothing yet", async () => {

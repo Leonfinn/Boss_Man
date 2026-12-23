@@ -433,6 +433,49 @@ export async function stillHeldBy(db: Db, ticketId: string, prefix: string | nul
 }
 
 /**
+ * How long one sweep step waits on releases in all (BOS-4470), under the sweep's 20 s step limit. A release tries the merge
+ * with main on the runner, one at a time per runner, so a burst of lifted holds takes longer than a step has. A step that
+ * runs out of time counts as failed, and three failed passes raise an owner card.
+ */
+export const RELEASE_WAIT_MS = 10_000;
+export type ReleaseWait = { waitMs?: number; clock?: () => number };
+
+/** Tickets whose release is under way. shortcut: in memory, lost on restart, which drops the releases too; the next pass starts them again. */
+const releasing = new Set<string>();
+
+/**
+ * Release a ticket but wait at most `ms`: "running" when it isn't finished by then. It goes on by itself, and until it ends
+ * no other sweep step starts it again (nor waits on it), so a slow release is never run twice at once.
+ */
+export async function releaseWithin(release: (ticketId: string) => Promise<unknown>, ticketId: string, ms: number): Promise<boolean | "running"> {
+  if (releasing.has(ticketId)) return "running";
+  releasing.add(ticketId);
+  const going = (async () => !!(await release(ticketId)))().finally(() => releasing.delete(ticketId));
+  // A failure after the wait has nobody left to tell; the "held before review" step releases the ticket on a later pass.
+  going.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([going, new Promise<"running">((r) => (timer = setTimeout(() => r("running"), Math.max(0, ms))))]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** One wait for all the releases of a step. `used`: the time is up and at least one was started, so every pass gets one further. */
+function releasesWithin(release: (ticketId: string) => Promise<unknown>, o: ReleaseWait) {
+  const clock = o.clock ?? Date.now;
+  const end = clock() + (o.waitMs ?? RELEASE_WAIT_MS);
+  let started = false;
+  return {
+    used: () => started && clock() >= end,
+    release: (ticketId: string) => {
+      if (!releasing.has(ticketId)) started = true;
+      return releaseWithin(release, ticketId, end - clock());
+    },
+  };
+}
+
+/**
  * BOS-3884 sweep step, two parts:
  *  - Finished work an older server held in Blocked (before this change, or the old colour during a blue/green swap) moves to
  *    Review with the "held before review" mark, keeping its links and activity rows, so the release below and the Board treat
@@ -442,7 +485,7 @@ export async function stillHeldBy(db: Db, ticketId: string, prefix: string | nul
  *    released, the same as onTicketMerged would have.
  * Idempotent: a moved ticket no longer matches the first part, and a released one no longer has the mark.
  */
-export async function settleHeldBeforeReview(db: Db, release: (ticketId: string) => Promise<unknown>, now: () => Date = () => new Date()): Promise<{ moved: number; released: number }> {
+export async function settleHeldBeforeReview(db: Db, release: (ticketId: string) => Promise<unknown>, now: () => Date = () => new Date(), o: ReleaseWait = {}): Promise<{ moved: number; released: number }> {
   const out = { moved: 0, released: 0 };
   const parked = await db
     .selectDistinct({ id: tickets.id, companyId: tickets.companyId, blockedUntil: tickets.blockedUntil, version: tickets.version })
@@ -465,9 +508,11 @@ export async function settleHeldBeforeReview(db: Db, release: (ticketId: string)
     if (moved) out.moved++;
   }
   const held = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.systemState, "review"), isNotNull(tickets.reviewHeldAt)));
+  const within = releasesWithin(release, o);
   for (const h of held) {
     if ((await heldBeforeReviewBy(db, h.id)).length) continue;
-    if (await Promise.resolve(release(h.id)).catch(() => false)) out.released++;
+    if (within.used()) break;
+    if ((await within.release(h.id).catch(() => false)) === true) out.released++;
   }
   return out;
 }
@@ -477,14 +522,17 @@ export async function settleHeldBeforeReview(db: Db, release: (ticketId: string)
  * review) no longer holds anything back, so the link is removed and the held ticket released (its assignee is woken
  * by the release). Returns how many links were removed.
  */
-export async function releaseLeftOverlapHolds(db: Db, release: (ticketId: string) => Promise<unknown>, now: () => Date = () => new Date()): Promise<number> {
+export async function releaseLeftOverlapHolds(db: Db, release: (ticketId: string) => Promise<unknown>, now: () => Date = () => new Date(), o: ReleaseWait = {}): Promise<number> {
   const rows = await db
     .selectDistinct({ ticketId: tickets.id, companyId: tickets.companyId })
     .from(activity)
     .innerJoin(tickets, eq(tickets.id, activity.ticketId))
     .where(and(eq(activity.kind, OVERLAP_HOLD_KIND), or(eq(tickets.systemState, "blocked"), eq(tickets.systemState, "review"))));
   let removed = 0;
+  const within = releasesWithin(release, o);
   for (const r of rows) {
+    // Before any link of the next ticket is removed: what is left keeps its links and its turn comes next pass.
+    if (within.used()) break;
     // An urgent yield's link waits for the urgent ticket's merge, which is what it is for; only holds behind approved
     // work are checked (overlapHoldBlockers leaves yields out).
     const blockers = await overlapHoldBlockers(db, r.ticketId);
@@ -513,7 +561,7 @@ export async function releaseLeftOverlapHolds(db: Db, release: (ticketId: string
     // date); otherwise the note names what still does, so nobody moves it or tells the owner it is moving.
     const still = await stillHeldBy(db, r.ticketId, c?.prefix ?? null, now());
     await post(db, r.companyId, r.ticketId, overlapLeftNote(names, still), now());
-    await release(r.ticketId);
+    await within.release(r.ticketId);
   }
   return removed;
 }

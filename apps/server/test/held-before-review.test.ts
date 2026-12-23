@@ -3,7 +3,7 @@
 // and the brief's blocked count leave it out, and its reviews open only when the hold lifts. Tickets an older server held
 // in Blocked move to Review with their hold kept (sweep step settleHeldBeforeReview). Runs the real app's scheduler.
 import { randomBytes } from "node:crypto";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
@@ -206,6 +206,38 @@ describe("tickets an older server held in Blocked move to Review with their hold
 
     expect((await sweep()).moved).toBe(0);
     for (const t of [withLink, withCard, withDate]) expect((await row(t.id)).systemState).toBe("blocked");
+  });
+
+  it("BOS-4470: slow releases never hold up the step: each pass gets further, no release is started twice, and a finished one counts", async () => {
+    const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const held: string[] = [];
+    for (let i = 0; i < 6; i++) held.push((await heldTheOldWay(a.id)).id);
+    await ctx.db.update(tickets).set({ systemState: "review", reviewHeldAt: new Date() }).where(eq(tickets.title, "Held the old way"));
+    await ctx.db.update(tickets).set({ mergeCommit: "abc1234", mergedAt: new Date(), systemState: "done" }).where(eq(tickets.id, a.id));
+    const started: string[] = [];
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const release = async (id: string) => {
+      started.push(id);
+      await gate;
+      return ctx.scheduler.releaseIfUnblocked(id);
+    };
+    // The time is used up at once, so a pass that waited for its releases would never end here.
+    const passNow = () => settleHeldBeforeReview(ctx.db, release, undefined, { waitMs: 0 });
+
+    for (let i = 0; i < held.length; i++) {
+      expect(await passNow()).toEqual({ moved: 0, released: 0 });
+      expect(started).toHaveLength(i + 1);
+    }
+    expect(await passNow()).toEqual({ moved: 0, released: 0 });
+    expect([...started].sort()).toEqual([...held].sort());
+
+    open();
+    await vi.waitFor(async () => {
+      for (const id of held) expect((await row(id)).reviewHeldAt).toBeNull();
+    }, { timeout: 20_000 });
+    expect(started).toHaveLength(held.length);
   });
 
   it("a held ticket in Review whose hold lifted with no merge signal seen is released by the sweep", async () => {
