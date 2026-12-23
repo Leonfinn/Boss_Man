@@ -5,10 +5,41 @@
 // The Merge queue view carries the answer (`line`), and the Dashboard/Decisions banner and the jam notifier both read it,
 // so they can never disagree. Before this, any approved ticket that had waited an hour counted as "stuck", so a line
 // that landed every 15 to 30 minutes with 17 tickets behind 3 slots paged the owner.
-import { figureText, slowEstimateClause, slowLineCounts, type EstimateUnreliable } from "@boss-man/shared";
-import type { MergeQueueView } from "./merge-queue.js";
+import { CHECK_CAP_FACTOR, figureText, slowEstimateClause, slowLineCounts, type EstimateUnreliable } from "@boss-man/shared";
+import type { MergeQueueView, RunningNow } from "./merge-queue.js";
 import { PHASE_LABEL, waitedText } from "./merge-queue.js";
 import { faultFixText, type LineFault } from "./line-faults.js";
+import { DEFAULT_NO_OUTPUT_MINUTES } from "./check-queue.js";
+
+/** BOS-4671: a running merge check is overdue past this many times the longest recorded full one. */
+export const LONGEST_CHECK_FACTOR = 1.5;
+
+/** Why a running row looks stuck: `forMin` is the silent or running time, `limitMin` what it went past. */
+export type CheckStall = { why: "silent" | "too_long" | "push"; forMin: number; limitMin: number };
+
+/**
+ * Pure. Whether a running merge check looks stuck (BOS-4671); null while it is working. A long check that still writes
+ * output is slow, not stuck, until it is well past every recorded one. Without records, only past the runner's hard cap.
+ */
+export function mergeCheckStall(c: { elapsedMs: number; silentMs: number; longestMs: number | null; timeLimitMs: number }): CheckStall | null {
+  const silentLimit = DEFAULT_NO_OUTPUT_MINUTES * 60_000;
+  if (c.silentMs >= silentLimit) return { why: "silent", forMin: Math.round(c.silentMs / 60_000), limitMin: DEFAULT_NO_OUTPUT_MINUTES };
+  // Never "too long" inside the check's own time limit, however short the recorded ones were.
+  const limit = c.longestMs === null ? c.timeLimitMs * CHECK_CAP_FACTOR : Math.max(c.longestMs * LONGEST_CHECK_FACTOR, c.timeLimitMs);
+  return c.elapsedMs > limit ? { why: "too_long", forMin: Math.round(c.elapsedMs / 60_000), limitMin: Math.round(limit / 60_000) } : null;
+}
+
+function stallWords(r: RunningNow): { title: string; reason: string } {
+  const doing = PHASE_LABEL[r.phase as keyof typeof PHASE_LABEL] ?? "working on it";
+  if (r.stall?.why === "silent") {
+    return { title: `The merge check of ${refOf(r)} has written nothing for ${waitedText(r.stall.forMin)}`, reason: `${refOf(r)} has stopped making progress: its check looks hung` };
+  }
+  if (r.stall?.why === "push") {
+    return { title: `${refOf(r)} has been pushing to main for ${waitedText(r.stall.forMin)}`, reason: `The push of ${refOf(r)} to main is not finishing` };
+  }
+  const past = r.stall ? `has run past ${waitedText(r.stall.limitMin)}, far longer than a merge check should take here` : "is taking far longer than a merge check should";
+  return { title: `${refOf(r)} has been ${r.phase === "merging" ? "merging" : "in its check"} for ${waitedText(r.minutes)}`, reason: `${refOf(r)} ${past}, and Boss Man is still ${doing}` };
+}
 
 /** Nothing landed for this long while mergeable work waits: stuck (the merge stall alarm's own limit, BOS-1515). */
 export const NO_LANDING_MIN = 45;
@@ -110,6 +141,8 @@ export type HealthOpts = {
   pause?: LinePause | null;
   /** BOS-3247: the open stuck-work faults that mean merges are not moving (line-faults.ts). The banner's words come from the first. */
   faults?: LineFault[] | null;
+  /** BOS-4671: when a merge check last wrote output (epoch ms); null/absent when none has lately. A writing check means work is moving. */
+  checkOutputAt?: number | null;
   /** BOS-2505: when the last ticket of the line is expected to land (epoch ms, from lineClearAt); null/absent when it can't be told yet. */
   clearAt?: number | null;
   /** BOS-3477: how many tickets clearAt covers (merge-queue.ts counts the ones lineClearAt used). */
@@ -151,12 +184,15 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
   // BOS-3247: an open stuck-work fault is the line's own finding, so the banner reads it: what is stuck (the fault's words), who
   // has it and whether they have started a run on it, or that nobody has picked it up yet. The checks below stay for what no
   // fault covers yet (a deadline not reached).
-  if (opts.faults?.length) {
-    const f = opts.faults[0]!;
-    return { state: "stuck", cause: "fault", title: upFirst(f.words.split(/(?<=[.!?])\s/)[0] ?? f.words).slice(0, 200), reason: f.words, fix: faultFixText(f), others: opts.faults.length - 1, ownerLevel: f.ownerLevel };
+  const overLimit = running.filter((r) => r.overLimit);
+  // BOS-4671: a grown queue is slow, not stuck, while every running merge check is still working.
+  const working = running.length > 0 && !overLimit.length;
+  const open = (opts.faults ?? []).filter((f) => !(working && f.kind === "queue-growing"));
+  if (open.length) {
+    const f = open[0]!;
+    return { state: "stuck", cause: "fault", title: upFirst(f.words.split(/(?<=[.!?])\s/)[0] ?? f.words).slice(0, 200), reason: f.words, fix: faultFixText(f), others: open.length - 1, ownerLevel: f.ownerLevel };
   }
 
-  const overLimit = running.filter((r) => r.overLimit);
   // A stuck waiting row that is not simply waiting its turn for a slot or seat: no runner, a host fault, a carried-work wait.
   const faults = mergeable.filter((w) => w.stuck && !CAPACITY_STATES.has(w.state));
 
@@ -165,8 +201,7 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
     return {
       state: "stuck",
       cause: "check_too_long",
-      title: `${refOf(r)} has been ${r.phase === "merging" ? "merging" : "in its check"} for ${waitedText(r.minutes)}`,
-      reason: `${refOf(r)} is past the one-hour limit for a merge check, and Boss Man is still ${PHASE_LABEL[r.phase as keyof typeof PHASE_LABEL] ?? "working on it"}`,
+      ...stallWords(r),
       fix: "The CEO opens the ticket's check log and, if the check has hung, stops it so the line moves on.",
       others: overLimit.length + mergeable.length - 1,
     };
@@ -198,7 +233,9 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
   const turnWaiting = waiting.filter((w) => w.actor === "system" && !w.decisionId && w.state === "waiting_for_turn");
   const stalled = mergeable.length + turnWaiting.length;
   const stalledOldest = Math.max(oldestWait, ...turnWaiting.map((w) => w.minutes));
-  const quietMin = sinceLandingMin ?? stalledOldest;
+  // BOS-4671: quiet means no landing and no merge check writing output, so a long check in progress is never "nothing merged".
+  const sinceOutputMin = opts.checkOutputAt == null ? Infinity : Math.round((nowMs - opts.checkOutputAt) / 60_000);
+  const quietMin = Math.min(sinceLandingMin ?? stalledOldest, sinceOutputMin);
   if (stalled && quietMin >= NO_LANDING_MIN && stalledOldest >= NO_LANDING_MIN) {
     return {
       state: "stuck",

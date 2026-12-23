@@ -161,7 +161,7 @@ describe("merge queue screen in server mode (BOS-597)", () => {
     render(<MergeQueue companies={[company]} companyId="c1" />);
     expect(await screen.findByText("Behind the queue")).toBeTruthy();
     expect(screen.getByText(/Waiting for a check slot \(2 ahead\)\. Boss Man starts it as soon as a slot frees/)).toBeTruthy();
-    expect(screen.getByText("0 merge checks running · 1 check slot in all, shared with quick checks · flagged after an hour")).toBeTruthy();
+    expect(screen.getByText("0 merge checks running · 1 check slot in all, shared with quick checks · flagged when one looks stuck")).toBeTruthy();
   });
 
   // BOS-3116: with every merge waiting on GitHub CI the running figure is 0, so the waits are named beside it.
@@ -179,7 +179,7 @@ describe("merge queue screen in server mode (BOS-597)", () => {
     vi.stubGlobal("fetch", vi.fn(async () => json(server)));
     render(<MergeQueue companies={[company]} companyId="c1" />);
     expect(await screen.findByText("Waiting on GitHub 1")).toBeTruthy();
-    expect(screen.getByText("0 merge checks running · 2 waiting for GitHub CI · 1 check slot in all, shared with quick checks · flagged after an hour")).toBeTruthy();
+    expect(screen.getByText("0 merge checks running · 2 waiting for GitHub CI · 1 check slot in all, shared with quick checks · flagged when one looks stuck")).toBeTruthy();
   });
 });
 

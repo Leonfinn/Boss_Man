@@ -15,11 +15,13 @@ import { GITHUB_WAIT_LABEL, holdView, mergeHolds } from "./review-holds.js";
 import { holdsMergeSql } from "./ticket-links.js";
 import { clashWords } from "./merge-line.js";
 import { ciWaitRestartsFor, type CiRestart, type CiRestartHistory } from "./ci-wait-restarts.js";
-import { mergeLineHealth, startBrakeOff, type StartBrakeOff, type HeldBehindFix, type HeldFix, type MergeLineHealth } from "./merge-line-health.js";
+import { mergeCheckStall, mergeLineHealth, NO_LANDING_MIN, startBrakeOff, type CheckStall, type StartBrakeOff, type HeldBehindFix, type HeldFix, type MergeLineHealth } from "./merge-line-health.js";
+import { checkLimitMs } from "./check-dispatcher.js";
+import { DEFAULT_NO_OUTPUT_MINUTES } from "./check-queue.js";
 import { openLineFaults } from "./line-faults.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { goLiveWaitWords } from "@boss-man/shared";
-import { landingEtas, lineClearAt, turnOverdue } from "./landing-turn-eta.js";
+import { landingEtas, lineClearAt, longestMergeCheck, turnOverdue } from "./landing-turn-eta.js";
 import { companyReleaseWindows } from "./release-window.js";
 import { ciBudgetWaitWords } from "./github-write-limiter.js";
 
@@ -29,7 +31,7 @@ const placeOf = (workerId: string | null, worker: string | null) => (workerId ? 
 /** BOS-1942: the running check jobs of a company, oldest first, each with where it runs (read from the job's record). */
 export async function runningCheckJobs(db: Db, companyId: string) {
   const rows = await db
-    .select({ ticketId: checkJobs.ticketId, kind: checkJobs.kind, startedAt: checkJobs.startedAt, workerId: checkJobs.workerId, worker: checkWorkers.name })
+    .select({ ticketId: checkJobs.ticketId, kind: checkJobs.kind, scope: checkJobs.scope, startedAt: checkJobs.startedAt, lastOutputAt: checkJobs.lastOutputAt, workerId: checkJobs.workerId, worker: checkWorkers.name })
     .from(checkJobs)
     .leftJoin(checkWorkers, eq(checkWorkers.id, checkJobs.workerId))
     .where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.state, "running")))
@@ -183,8 +185,8 @@ async function heldBehindFixOf(
 
 /** How many recently finished items the screen shows. */
 export const RECENT_LIMIT = 10;
-/** A merge still running after this long is flagged: a check may take an hour, a merge some minutes. */
-export const RUNNING_LIMIT_MS = 60 * 60_000;
+/** A push to main still running after this long is flagged. A merge check is judged by mergeCheckStall instead (BOS-4671). */
+export const PUSH_LIMIT_MS = 60 * 60_000;
 /** A ticket in review, approved and waiting to merge for longer than this is flagged as stuck. */
 export const WAITING_LIMIT_MS = 60 * 60_000;
 /**
@@ -210,8 +212,9 @@ export type RunningNow = {
   /** What is running: the merge check, or the agent's own check before review. */
   what: "merge_check" | "agent_check";
   slot: number;
-  /** True past the limit, so the screen says what happens next. */
+  /** True when it looks stuck (BOS-4671), so the screen says what happens next; `stall` says why. */
   overLimit: boolean;
+  stall?: CheckStall;
   /** BOS-1070: waiting for GitHub CI on the merge commit (beside the check): minutes so far, and the jobs still running. */
   ci?: CiWaitInfo;
   /** BOS-4241: waiting for the hourly GitHub write budget before pushing the CI copy. */
@@ -569,7 +572,7 @@ export function mergeQueueService(
     limit: () => Promise<number>;
     /** The check queue's own slot setting and mode (BOS-316); null when it is not running. */
     /** This company's running check jobs, oldest start first: what really holds a slot (server mode). */
-    runningChecks?: (companyId: string) => Promise<Array<{ ticketId: string; kind: string; startedAt?: Date | null; ranOn?: string | null }>>;
+    runningChecks?: (companyId: string) => Promise<Array<{ ticketId: string; kind: string; scope?: string; startedAt?: Date | null; lastOutputAt?: Date | null; ranOn?: string | null }>>;
     /** BOS-1942: where each ticket's latest finished merge check ran (worker name or "company runner"), for a landing that waits only for GitHub CI. */
     endedMergePlaces?: (companyId: string, ticketIds: string[]) => Promise<Map<string, string>>;
     /** BOS-1942: the name Boss Man records for this server's host. */
@@ -764,11 +767,13 @@ export function mergeQueueService(
     const turnWait = new Map<string, TurnWait>(); // not state: local to this call
     // BOS-1942: where each running merge check runs, from its check job.
     const ranOnOf = new Map<string, string>();
+    // BOS-4671: each running merge check's scope and last output, what "stuck" is judged from.
+    const checkJobOf = new Map<string, { scope: string; lastOutputAt: Date | null }>(); // not state: local to this call
     // The queue's status read is the "slot use is known" signal (BOS-1503: there is no other mode); a failed read means unknown.
     const queueKnown = deps.runningChecks ? await deps.queueStatus?.(companyId).catch(() => null) : null;
     if (deps.runningChecks && queueKnown) {
       const held = await deps.runningChecks(companyId);
-      held.forEach((j, i) => { if (j.kind === "merge" && !slotOf.has(j.ticketId)) { slotOf.set(j.ticketId, i + 1); if (j.startedAt) checkStart.set(j.ticketId, j.startedAt); if (j.ranOn) ranOnOf.set(j.ticketId, j.ranOn); } });
+      held.forEach((j, i) => { if (j.kind === "merge" && !slotOf.has(j.ticketId)) { slotOf.set(j.ticketId, i + 1); if (j.startedAt) checkStart.set(j.ticketId, j.startedAt); if (j.ranOn) ranOnOf.set(j.ticketId, j.ranOn); checkJobOf.set(j.ticketId, { scope: j.scope ?? "full", lastOutputAt: j.lastOutputAt ?? null }); } });
       for (const l of live) if (!slotOf.has(l.ticketId) && /restarted/i.test(l.startedBy)) restarted.add(l.ticketId);
       for (const l of live) if (!slotOf.has(l.ticketId) && l.ci) ciWait.set(l.ticketId, l.ci);
       for (const l of live) if (!slotOf.has(l.ticketId) && l.ciBudget) ciBudgetWait.set(l.ticketId, l.ciBudget);
@@ -785,7 +790,7 @@ export function mergeQueueService(
         live.push({ ticketId: j.ticketId, startedAt: (j.startedAt ?? new Date(0)).toISOString(), startedBy: "the merge gate (no landing is waiting on it)" });
       }
     }
-    return { live, slotOf, restarted, checkStart, ciWait, ciBudgetWait, turnWait, ranOnOf };
+    return { live, slotOf, restarted, checkStart, ciWait, ciBudgetWait, turnWait, ranOnOf, checkJobOf };
   }
 
   return {
@@ -809,7 +814,7 @@ export function mergeQueueService(
       const [company] = await db.select({ prefix: companies.ticketPrefix, brakeLimit: companies.holdStartsMergesWaiting }).from(companies).where(eq(companies.id, companyId));
       const prefix = company?.prefix ?? null;
 
-      const { live, slotOf, restarted, checkStart, ciWait, ciBudgetWait, turnWait, ranOnOf } = await liveMerges(companyId);
+      const { live, slotOf, restarted, checkStart, ciWait, ciBudgetWait, turnWait, ranOnOf, checkJobOf } = await liveMerges(companyId);
       // BOS-3945: each seat's GitHub CI restart history, read from the merge records, so a run that restarted says why.
       const ciSeats = new Map<string, Date>();
       for (const l of live) if (l.ci) ciSeats.set(l.ticketId, new Date(l.ci.since));
@@ -836,21 +841,30 @@ export function mergeQueueService(
       const liveTitles = liveIds.length
         ? new Map((await db.select({ id: tickets.id, title: tickets.title, number: tickets.number }).from(tickets).where(inArray(tickets.id, liveIds))).map((r) => [r.id, r]))
         : new Map<string, { id: string; title: string; number: number | null }>();
+      const longest = checkJobOf.size ? await longestMergeCheck(db, companyId, t).catch(() => null) : null;
       const running: RunningNow[] = live.map((l, i) => {
         const row = liveTitles.get(l.ticketId);
         const started = checkStart.get(l.ticketId) ?? new Date(l.startedAt);
         const elapsed = t.getTime() - started.getTime();
         const phase = l.phase ?? "checking";
         const slot = slotOf.get(l.ticketId) ?? (i % Math.max(1, limit)) + 1;
-        const over = elapsed > RUNNING_LIMIT_MS;
         // BOS-2479: a push with no slot of its own says so, with when the push began (the banner's "being pushed").
         const pushOnly = !!l.pushingSince && !slotOf.has(l.ticketId);
+        // BOS-4671: only a check with a job can be judged; a marker alone says nothing about progress.
+        const job = checkJobOf.get(l.ticketId);
+        const pushMs = pushOnly ? t.getTime() - Date.parse(l.pushingSince!) : 0;
+        const stall: CheckStall | null = job
+          ? mergeCheckStall({ elapsedMs: elapsed, silentMs: t.getTime() - (job.lastOutputAt ?? started).getTime(), longestMs: longest?.ms ?? null, timeLimitMs: checkLimitMs(job) })
+          : pushMs > PUSH_LIMIT_MS
+            ? { why: "push", forMin: mins(pushMs), limitMin: mins(PUSH_LIMIT_MS) }
+            : null;
+        const blocker = !stall ? null : stall.why === "silent" ? `The check has written nothing for ${waitedText(stall.forMin)}.` : stall.why === "push" ? "The push to main is not finishing." : "The check is taking far longer than usual.";
         return {
           statusLine: {
             step: pushOnly ? "pushing to main" : `slot ${slot}: ${PHASE_TEXT[phase]}`,
             since: pushOnly ? l.pushingSince! : started.toISOString(),
             next: phase === "merging" ? "It is done once the merge is in." : "It merges by itself if the check passes.",
-            blocker: over ? "The check has run for over an hour." : null,
+            blocker,
           },
           ticketId: l.ticketId,
           ref: ticketRef(prefix, row?.number),
@@ -861,7 +875,8 @@ export function mergeQueueService(
           minutes: mins(elapsed),
           what: "merge_check",
           slot,
-          overLimit: over,
+          overLimit: !!stall,
+          ...(stall ? { stall } : {}),
           ...(ranOnOf.has(l.ticketId) ? { ranOn: ranOnOf.get(l.ticketId) } : {}),
           ...(l.ci ? { ci: ciInfo(l.ticketId, mins(t.getTime() - new Date(l.ci.since).getTime()), l.ci.waiting, l.ci.rides) } : {}),
           ...(l.ciBudget ? { ciBudget: l.ciBudget } : {}),
@@ -888,6 +903,17 @@ export function mergeQueueService(
       // BOS-2508: tickets the merge train itself holds waiting for a seat (1 = seated next). Such a merge has no check job yet,
       // so the check queue knows nothing of it; without this it fell through to the company-wide "ahead" count.
       const trainSeats = deps.seatPlaces && queue ? await deps.seatPlaces(companyId).catch(() => new Map<string, number>()) : new Map<string, number>();
+
+      // BOS-4671: when a merge check last wrote output. It is stored on the job, so it survives a restart or a runner swap, and
+      // while one wrote lately the queue is moving: a runner briefly away or a long wait is not stuck.
+      const [spoke] = await db
+        .select({ at: checkJobs.lastOutputAt })
+        .from(checkJobs)
+        .where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.kind, "merge"), gte(checkJobs.lastOutputAt, new Date(t.getTime() - NO_LANDING_MIN * 60_000))))
+        .orderBy(desc(checkJobs.lastOutputAt))
+        .limit(1);
+      const checkOutputAt = spoke?.at?.getTime() ?? null;
+      const moving = checkOutputAt !== null && t.getTime() - checkOutputAt < DEFAULT_NO_OUTPUT_MINUTES * 60_000;
 
       const waiting: WaitingRow[] = [];
       // BOS-1517: the status line's own parts, set as each row's reason is worked out (a hold's label is its step).
@@ -983,6 +1009,8 @@ export function mergeQueueService(
         const waitedMs = t.getTime() - r.lastActivityAt.getTime();
         sinceOf.set(r.id, r.lastActivityAt.toISOString());
         const overAnHour = waitedMs > WAITING_LIMIT_MS;
+        // BOS-4671: a long wait behind checks that are still writing is a slow queue, not a stuck one.
+        const queuedTooLong = overAnHour && !moving;
         const base = { ticketId: r.id, ref: ticketRef(prefix, r.number), title: r.title, minutes: mins(waitedMs), risk: riskOf(r.risk), urgent: r.urgent, failedCheck };
         // A reviewer's hold (BOS-808): held on purpose, so never "stuck" and never waiting for a slot.
         // DR-061 Q2b: the one merge-hold answer (mergeHolds), the same one the merge paths refuse on.
@@ -1065,7 +1093,7 @@ export function mergeQueueService(
             ...base,
             state: "waiting_for_other_ticket",
             label: `waiting for ${names} to merge first`,
-            stuck: overAnHour || failedCheck,
+            stuck: queuedTooLong || failedCheck,
             next: one ? `${names} has to be reviewed and merged first.` : `${names} have to be reviewed and merged first.`,
             actor: "system",
             decisionId: null,
@@ -1082,7 +1110,8 @@ export function mergeQueueService(
         // a red main; every slot busy (naming what is in each); otherwise next in line.
         if (runnerUp === false) {
           blockerOf.set(r.id, "No runner is connected.");
-          waiting.push({ ...base, state: "waiting_for_slot", label: `waiting: no runner is connected${why}`, stuck: overAnHour, next: deps.launcherOn?.() ? "Start the runner in Settings → Server and runner → Runner. Boss Man checks it as soon as the runner connects." : "Start the runner container on your host; it connects by itself, and Boss Man checks this as soon as it does.", actor: "system", decisionId: null });
+          // BOS-4671: a runner being swapped or a restart drops the connection for a moment; that alone is not stuck.
+          waiting.push({ ...base, state: "waiting_for_slot", label: `waiting: no runner is connected${why}`, stuck: queuedTooLong && !runnerUpdateOn, next: deps.launcherOn?.() ? "Start the runner in Settings → Server and runner → Runner. Boss Man checks it as soon as the runner connects." : "Start the runner container on your host; it connects by itself, and Boss Man checks this as soon as it does.", actor: "system", decisionId: null });
           continue;
         }
         if (runnerUpdateOn) {
@@ -1131,7 +1160,7 @@ export function mergeQueueService(
             ...base,
             state: "waiting_for_seat",
             label: `waiting to land on main alone: it clashed with ${clash}${why}`,
-            stuck: overAnHour,
+            stuck: queuedTooLong,
             next: alone.holdsLine
               ? "It goes next, once the tickets ahead have landed; others wait behind it until then. It is sent back at once if the clash reaches main."
               : "It goes once the tickets ahead have landed. It is sent back at once if the clash reaches main.",
@@ -1143,7 +1172,7 @@ export function mergeQueueService(
         }
         if (detail?.seatWait?.includes(r.id) || trainSeats.has(r.id)) {
           blockerOf.set(r.id, "Every place in the merge line is taken.");
-          waiting.push({ ...base, state: "waiting_for_seat", label: `${PLACE_WAIT_LABEL}${why}`, stuck: overAnHour, next: "It gets a place as soon as one frees; its check then starts by itself.", actor: "system", decisionId: null });
+          waiting.push({ ...base, state: "waiting_for_seat", label: `${PLACE_WAIT_LABEL}${why}`, stuck: queuedTooLong, next: "It gets a place as soon as one frees; its check then starts by itself.", actor: "system", decisionId: null });
           continue;
         }
         if (detail?.mainRed) {
@@ -1158,15 +1187,15 @@ export function mergeQueueService(
           // the ticket has its own place (replaced below by "(N ahead)").
           const shared = `${queue?.waiting ?? 0} ${queue?.waiting === 1 ? "check" : "checks"} waiting in the shared line`;
           stepOf.set(r.id, `waiting for a check slot (${shared})${why}`);
-          waiting.push({ ...base, state: "waiting_for_check_capacity", label: `waiting for a check slot (${shared}). Every slot is busy: ${names}${why}`, stuck: overAnHour, next: "Boss Man starts it as soon as a slot frees.", actor: "system", decisionId: null });
+          waiting.push({ ...base, state: "waiting_for_check_capacity", label: `waiting for a check slot (${shared}). Every slot is busy: ${names}${why}`, stuck: queuedTooLong, next: "Boss Man starts it as soon as a slot frees.", actor: "system", decisionId: null });
           continue;
         }
         if (!detail) {
           // The status or detail lookup failed: slot use is not known, so don't claim a slot is free.
-          waiting.push({ ...base, state: "waiting_for_check_capacity", label: `waiting for a check slot${why}`, stuck: overAnHour, next: "Boss Man checks and merges it by itself.", actor: "system", decisionId: null });
+          waiting.push({ ...base, state: "waiting_for_check_capacity", label: `waiting for a check slot${why}`, stuck: queuedTooLong, next: "Boss Man checks and merges it by itself.", actor: "system", decisionId: null });
           continue;
         }
-        waiting.push({ ...base, state: "waiting_for_check_capacity", label: `next in line for a check${why}`, stuck: overAnHour, next: "A slot is free; Boss Man checks and merges it by itself.", actor: "system", decisionId: null });
+        waiting.push({ ...base, state: "waiting_for_check_capacity", label: `next in line for a check${why}`, stuck: queuedTooLong, next: "A slot is free; Boss Man checks and merges it by itself.", actor: "system", decisionId: null });
       }
       // BOS-1384: the order the check queue will serve them in (a fix for main, a move to front, urgent, then oldest), with why.
       const places = deps.places ? await deps.places(companyId).catch(() => null) : null;
@@ -1256,7 +1285,7 @@ export function mergeQueueService(
       const refOfId = (id: string) => waiting.find((w) => w.ticketId === id)?.ref ?? running.find((r) => r.ticketId === id)?.ref ?? waiting.find((w) => w.ticketId === id)?.title ?? id.slice(0, 8);
       const clearTickets = clearAt === null ? [] : [...mergeRunning.map((r) => r.ticketId), ...waiting.filter((w) => w.actor === "system" && !w.decisionId && (w.state === "waiting_for_check_capacity" || w.state === "waiting_for_seat" || w.state === "waiting_for_slot")).map((w) => w.ticketId), ...ciWait.keys()].map((ticketId) => ({ ticketId, ref: refOfId(ticketId) }));
       const estimateUnreliable = clearAt !== null && deps.estimates ? estimateAccuracy(await deps.estimates(companyId).catch(() => ({ open: null, settled: [] }))).unreliable : null;
-      const line = mergeLineHealth({ running, waiting, recent: recentRows, slots }, { now: t, emptySeatSince, workerReady, heldBehindFix, pause, clearAt, covered: clearAt === null ? undefined : clearTickets.length, estimateUnreliable, faults });
+      const line = mergeLineHealth({ running, waiting, recent: recentRows, slots }, { now: t, emptySeatSince, workerReady, heldBehindFix, pause, clearAt, covered: clearAt === null ? undefined : clearTickets.length, estimateUnreliable, faults, checkOutputAt });
       // R47: only read the landings when there is no limit, so a company with the brake on pays nothing.
       const landed = company?.brakeLimit == null ? (await mergeQueueQueries.landedSince(db, companyId, new Date(t.getTime() - 24 * 3_600_000))).map((r) => r.at.getTime()) : [];
       const brakeOff = startBrakeOff({ brakeLimit: company?.brakeLimit ?? null, waiting, landed, now: t });

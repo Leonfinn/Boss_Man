@@ -58,6 +58,20 @@ export async function usualMergeCheck(db: Db, companyId: string, now: Date): Pro
   return { ms: median(runs)!, samples: runs.length };
 }
 
+/**
+ * BOS-4671: the longest recent passed full merge check, from the records usualMergeCheck reads; null with too few.
+ * Only full checks count, so a run of quick ones never makes the next full check look overdue.
+ */
+export async function longestMergeCheck(db: Db, companyId: string, now: Date): Promise<{ ms: number; samples: number } | null> {
+  const rows = await db
+    .select({ started: checkJobs.startedAt, ended: checkJobs.endedAt })
+    .from(checkJobs)
+    .where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "passed"), eq(checkJobs.ranFull, true), gte(checkJobs.endedAt, new Date(now.getTime() - CI_WAIT_WINDOW_MS))));
+  const runs = rows.flatMap((r) => (r.started && r.ended ? [r.ended.getTime() - r.started.getTime()] : [])).filter((n) => n > 0);
+  if (runs.length < CI_WAIT_MIN_SAMPLES) return null;
+  return { ms: Math.max(...runs), samples: runs.length };
+}
+
 /** A check never counts as finishing sooner than this from now, even when it has run past the usual time. */
 const MIN_LEFT_MS = 60_000;
 

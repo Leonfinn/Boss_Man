@@ -351,9 +351,12 @@ describe("merge queue screen (BOS-587)", () => {
     const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Running too long" })).json() as { id: string };
     await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, t.id));
     await approve(c, t.id);
-    // The merge is running (not waiting), and it started past the 60-minute limit.
+    // The merge is running (not waiting), and its check has written nothing since it started 90 minutes ago.
+    const startedAt = new Date(Date.now() - 90 * 60_000);
     const service = mergeQueueService(c.db, {
-      runningMerges: () => [{ ticketId: t.id, startedAt: new Date(Date.now() - 90 * 60_000).toISOString(), startedBy: "the reviewer" }],
+      runningMerges: () => [{ ticketId: t.id, startedAt: startedAt.toISOString(), startedBy: "the reviewer" }],
+      runningChecks: async () => [{ ticketId: t.id, kind: "merge", startedAt }],
+      queueStatus: async () => ({ mode: "server", slots: 1, running: 1, waiting: 0 }),
       limit: async () => 1,
     });
     const data = await service.get(c.company.id);
