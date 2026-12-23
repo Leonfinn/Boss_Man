@@ -13,10 +13,10 @@ import { agents, checkJobs, checkWorkers, companies, projects, runners, settings
 import { CHECK_QUEUE_MODE_KEY, DEFAULT_SLOT_POLICY, MACHINE_RUNNER, QUICK_STARVE_MS, checkQueue, type CheckJob, type SlotMachine } from "../src/services/check-queue.js";
 import { DEC22_CHECK_ROWS } from "./fixtures/check-line-22-dec.js";
 
-// About 10 s here, 50-90 s under scripts/squeeze-test.sh and on GitHub's 2.5-5x slower shared runners (inside the
-// squeeze's 200 s stop). The ceiling still catches a replay that hangs or grows out of proportion to the 445 rows,
-// not a machine that is merely slow: the 24 h it replays took days of check time, while this runs in minutes.
-const LIMIT_MS = process.env.GITHUB_ACTIONS === "true" ? 180_000 : 120_000;
+// About 10 s here and about 110 s under scripts/squeeze-test.sh (one slowed CPU); GitHub's shared runners are 2.5-5x
+// slower, so CI gets 180 s (inside the squeeze's 200 s stop). The ceiling still catches a replay that hangs or grows out
+// of proportion to the 445 rows, not a machine that is merely slow.
+const LIMIT_MS = process.env.GITHUB_ACTIONS === "true" ? 180_000 : 150_000;
 
 const shared = openPglite();
 afterAll(async () => (await shared).close());
