@@ -96,7 +96,7 @@ export interface OpencodePruneOptions {
   /** Pages per incremental_vacuum step (default 2000, 8 MB at 4 KB pages) and steps per pass (default 512, up to 4 GB). */
   stepPages?: number;
   maxSteps?: number;
-  /** Steps run per incremental_vacuum child slice before checking shouldYield (default 8, ~64 MB). */
+  /** Steps run per incremental_vacuum child slice before checking shouldYield (default 1, ~8 MB; BOS-4644). */
   vacuumSliceSteps?: number;
   /** Timeout for one incremental_vacuum child slice (default 60 s). */
   incrementalTimeoutMs?: number;
@@ -208,6 +208,7 @@ const db = new DatabaseSync(file);
 try {
   const get = (p) => Object.values(db.prepare("pragma " + p).get())[0];
   db.exec("pragma busy_timeout = 10000");
+  db.exec("pragma cache_size = -65536");
   const pageSize = get("page_size");
   const before = get("page_count");
   let mode = get("auto_vacuum");
@@ -327,8 +328,11 @@ const vacuumInChild = (file: string, convert: boolean, stepPages: number, maxSte
 export const DEFAULT_VACUUM_TIMEOUT_MS = 30 * 60_000;
 /** Delay before retrying a VACUUM or prune deferred by a live OpenCode run (5 minutes, BOS-4049/BOS-4515). */
 export const DEFAULT_VACUUM_RETRY_DELAY_MS = 5 * 60_000;
-/** Steps per incremental_vacuum child slice before checking shouldYield (8 × 8 MB = 64 MB, ~0.2–1.5 s, BOS-4515). */
-export const DEFAULT_VACUUM_SLICE_STEPS = 8;
+/**
+ * Steps per incremental_vacuum child slice before checking shouldYield (1 × 8 MB = 8 MB, BOS-4515). One step
+ * keeps the slice well inside its 60 s timeout even on a large free list with a busy runner (BOS-4644).
+ */
+export const DEFAULT_VACUUM_SLICE_STEPS = 1;
 /** Hard wall-clock timeout per incremental_vacuum child slice (60 s, BOS-4515). */
 export const DEFAULT_INCREMENTAL_TIMEOUT_MS = 60_000;
 
