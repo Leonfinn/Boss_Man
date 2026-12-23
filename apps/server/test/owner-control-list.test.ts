@@ -249,6 +249,7 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
   "pages/Settings.tsx>CeoApprovals": "Team and CEO",
   "pages/Settings.tsx>NudgeCap": "Team and CEO",
   "pages/Settings.tsx>RunTimeLimit": "Team and CEO",
+  "pages/Settings.tsx>WakeModels": "Team and CEO",
   "pages/Settings.tsx>WorkspaceDisk": "Server and runner",
   "pages/Settings.tsx>AdviceTimeout": "Team and CEO",
   "pages/Settings.tsx>StandingRules": "Team and CEO",
