@@ -2333,8 +2333,8 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     ["yarn --x node exec repeated", "yarn --x node exec ".repeat(5_300) + "true", "owner", 2],
     // Two readings at every link, so the number of ways to read it doubles: the cap on readings holds. Each reading made
     // before the cap reports its own chain as too long, hence the count.
-    ["npx --cache npx repeated", "npx --cache npx ".repeat(6_300) + "true", "owner", 13],
-    ["npx --cache npx npx repeated", "npx --cache npx npx ".repeat(5_000) + "true", "owner", 13],
+    ["npx --cache npx repeated", "npx --cache npx ".repeat(6_300) + "true", "owner", 4],
+    ["npx --cache npx npx repeated", "npx --cache npx npx ".repeat(5_000) + "true", "owner", 4],
     // A -c script is read again at every link too.
     ["npx -c npx repeated", "npx -c npx ".repeat(9_000) + "true", "owner", 1],
     ["docker exec, runners repeated", "docker exec c " + "npx --cache npx pnpm dlx -p ".repeat(3_600) + "true", "owner", 1],
@@ -2354,6 +2354,15 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     expect(commandRisks(cmd).length).toBe(expectedRisks);
     expect(evaluatePermission(exec(cmd), []).outcome).toBe(expectedOutcome);
     expect(["allow", "deny"]).toContain(recommendedVerdict(exec(cmd)));
+  });
+
+  it("still refuses what the first reading refuses once the limit on re-read words is used up (BOS-4568)", () => {
+    const filler = "npx --cache npx ".repeat(6_300) + "true; ";
+    for (const c of ["bunx --cache env", "npx -p x env", "bun x --cache env"]) {
+      expect(evaluatePermission(exec(filler + c), []).outcome, c).toBe("deny");
+    }
+    // One long command is read every way without meeting the limit, so it gets no card.
+    expect(evaluatePermission(exec("npx --cache x eslint " + "a.ts ".repeat(20_000)), []).outcome).toBe("allow");
   });
 
   it("stays linear on 800,000 chars of repeated ' -delete' with no newline (BOS-4567 review round 2)", () => {

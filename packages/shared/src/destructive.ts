@@ -1803,14 +1803,15 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
         // Several readings of one package-runner command (which words are option values can't be told for sure): judges all
         // but the last here and returns the last to carry on with, so the strictest reading counts (BOS-4568). With no limit
         // a chain of runners is read again at every link (3 s at 100,000 characters), so past 11 links (as far as the 12 hops
-        // above follow one) or 200,000 words it asks, and still follows the first reading.
+        // above follow one) or 20,000 words it asks, and still follows the first reading. 200,000 words took over 2 s for one
+        // 100,000-character test row, and timed out on a busy machine.
         const follow = (readings: Word[][]): Word[] => {
           const distinct: Word[][] = [];
           for (const r of readings) {
             if (!distinct.some((d) => d.length === r.length && d.every((x, i) => x.text === r[i]!.text && x.dynamic === r[i]!.dynamic))) distinct.push(r);
           }
           for (const words of distinct.slice(0, -1)) {
-            if (readingDepth >= 11 || readingWords > 200_000) {
+            if (readingDepth >= 11 || readingWords > 20_000) {
               if (!readingsCut) destroys("commands nested too deeply to read");
               readingsCut = true;
               return distinct[0]!;
