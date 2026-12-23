@@ -372,6 +372,47 @@ describe("BOS-4495: a queued wake is work in hand; one fault per release", () =>
     expect(await blockerCards()).toHaveLength(1);
   });
 
+  it.each([1, 3, 5])("with maxCompany %i, one run short of full raises the fault past the ceiling and a full house holds it", async (maxCompany) => {
+    const reserved = maxCompany > 2 ? 1 : 0;
+    const full = maxCompany - reserved;
+    await ctx.merge({ wakeStays: true });
+    await ctx.db.insert(settings).values({ key: "run_limits", value: { company: maxCompany } });
+    const [dev] = await ctx.db.select().from(agents).where(eq(agents.id, ctx.dev.id));
+    const live: string[] = [];
+    for (let i = 0; i < full; i++) {
+      const [a] = await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: `Busy ${maxCompany}-${i}`, role: dev!.role, agentKind: dev!.agentKind }).returning();
+      const [r] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: a!.id, startedAt: clock }).returning();
+      live.push(r!.id);
+    }
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(0);
+    // Past the 45-minute ceiling a full house holds the fault.
+    ctx.advance(16);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(0);
+    // One slot frees: the fault raises on the next pass.
+    await ctx.db.update(runs).set({ endedAt: clock }).where(eq(runs.id, live[0]!));
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(1);
+  });
+
+  it("a wake whose notBefore has passed gets the ceiling from notBefore, not from its creation", async () => {
+    await ctx.merge({ wakeStays: true });
+    const wake = await unblockedWake();
+    // Deferred overnight: created at 14:00, deferred until 08:00 the next day (18 hours on).
+    const until = new Date(clock.getTime() + 18 * 3_600_000);
+    await ctx.db.update(wakes).set({ status: "deferred", statusReason: "working hours", notBefore: until }).where(eq(wakes.id, wake.id));
+    // Just after notBefore: past the old createdAt + 45 ceiling, but within 45 minutes of notBefore.
+    ctx.advance(18 * 60 + 1);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(0);
+    ctx.advance(45);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(1);
+  });
+
   it("background slots are shared across companies: one live Infinite-mode run elsewhere leaves a slot free", async () => {
     await ctx.merge({ wakeStays: true });
     const [dev] = await ctx.db.select().from(agents).where(eq(agents.id, ctx.dev.id));

@@ -2,13 +2,14 @@
 // anything else keeps the single "unblocked" wake. Real app, real scheduler; the runner's two answers (head, clean merge) are fakes.
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, checkJobs, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { OVERLAP_HOLD_KIND } from "../src/services/overlap-hold.js";
+import { MERGE_WAIT_MS } from "../src/services/review-common.js";
 import { cleanVerdictOf, OVERLAP_DECLINED_KIND, OVERLAP_RETURN_KIND, oneAtATime, returnHeldToReview } from "../src/services/overlap-return.js";
 import { settleHeldBeforeReview } from "../src/services/overlap-hold.js";
 
@@ -276,9 +277,14 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
     const regA = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/runner`, {})).json() as { runnerId: string };
     const regB = (await ctx.req("POST", `/api/companies/${coB.company.id}/runner`, {})).json() as { runnerId: string };
     let silentMerge: string | null = null;
+    let onSilentMerge: (() => void) | null = null;
+    const silentAsked = new Promise<void>((r) => { onSilentMerge = r; });
     ctx.runners.connect(regA.runnerId, (c) => {
       if (c.type === "workspace.diff") queueMicrotask(() => diffReply(c.requestId));
-      if (c.type === "workspace.merge") silentMerge = c.requestId; // connected but never answers
+      if (c.type === "workspace.merge") {
+        silentMerge = c.requestId; // connected but never answers
+        onSilentMerge?.();
+      }
       return true;
     }, []);
     let askedB = 0;
@@ -296,10 +302,10 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
     const bA = await heldInReview(aA.id, "Held A");
     const bB = await heldInReview(aB.id, "Held B", coB.company.id, projectB.id, devB.id);
     const releaseA = ctx.scheduler.releaseIfUnblocked(bA.id);
-    for (let i = 0; i < 200 && !silentMerge; i++) await new Promise((r) => setTimeout(r, 5));
+    await silentAsked;
     expect(silentMerge).not.toBeNull();
     // Company B's healthy runner is asked and its ticket returns while A's try is still pending.
-    const releasedB = await Promise.race([ctx.scheduler.releaseIfUnblocked(bB.id), new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 2000))]);
+    const releasedB = await ctx.scheduler.releaseIfUnblocked(bB.id);
     expect(releasedB).toBe(true);
     expect((await row(bB.id)).systemState).toBe("review");
     expect(askedB).toBe(1);
@@ -307,6 +313,43 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
     if (silentMerge) mergeReply(silentMerge);
     expect(await releaseA).toBe(true);
     expect((await row(bA.id)).systemState).toBe("review");
+  });
+
+  it("a connected runner that never answers makes the rest of the batch decline at once: 5 held tickets reach Ready within one wait, not five", async () => {
+    await ctx.req("PATCH", `/api/projects/${ctx.project.id}`, { repoUrl: "https://github.com/example/a.git" });
+    const reg = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/runner`, {})).json() as { runnerId: string };
+    let tries = 0;
+    let onFirstAsked: (() => void) | null = null;
+    const firstAsked = new Promise<void>((r) => { onFirstAsked = r; });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      ctx.runners.connect(reg.runnerId, (c) => {
+        if (c.type === "workspace.diff") queueMicrotask(() => diffReply(c.requestId));
+        if (c.type === "workspace.merge") {
+          tries++;
+          onFirstAsked?.();
+        }
+        return true;
+      }, []);
+      const a = await mk("Blocker", { assigneeAgentId: null });
+      await ctx.db.update(tickets).set({ systemState: "review", mergeCommit: "abc1234", mergedAt: new Date() }).where(eq(tickets.id, a.id));
+      const held5 = await Promise.all(Array.from({ length: 5 }, (_, i) => heldInReview(a.id, `Silent ${i}`)));
+      const releases = Promise.all(held5.map((b) => ctx.scheduler.releaseIfUnblocked(b.id)));
+      await firstAsked;
+      // Let the other four releases reach the runner's queue before the first try's 10-minute wait is advanced.
+      for (let i = 0; i < 100; i++) await new Promise((r) => setImmediate(r));
+      await vi.advanceTimersByTimeAsync(2 * MERGE_WAIT_MS);
+      expect(await releases).toEqual([true, true, true, true, true]);
+      expect(tries).toBe(1);
+      for (const b of held5) {
+        expect((await row(b.id)).systemState).toBe("ready");
+        expect(await unblocked(b.id)).toHaveLength(1);
+        const declined = (await ctx.db.select().from(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, OVERLAP_DECLINED_KIND)))).map((r) => (r.detail as { why: string }).why);
+        expect(declined).toEqual(["no_answer"]);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("two overlapping releases of one held ticket return it once, with no Ready move and no author wake", async () => {
@@ -337,12 +380,17 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
     const reg = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/runner`, {})).json() as { runnerId: string };
     const oldMerges: string[] = [];
     let oldReleased = false;
+    let onOldMergeAsked: (() => void) | null = null;
+    const oldMergeAsked = new Promise<void>((r) => { onOldMergeAsked = r; });
     ctx.runners.connect(reg.runnerId, (c) => {
       if (c.type === "workspace.diff") queueMicrotask(() => diffReply(c.requestId));
       if (c.type === "workspace.merge") {
         // Before the restart the old queue hangs; after it, replies drain so the abandoned promises finish cleanly.
         if (oldReleased) queueMicrotask(() => mergeReply(c.requestId));
-        else oldMerges.push(c.requestId);
+        else {
+          oldMerges.push(c.requestId);
+          onOldMergeAsked?.();
+        }
       }
       return true;
     }, []);
@@ -350,7 +398,7 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
     await ctx.db.update(tickets).set({ systemState: "review", mergeCommit: "abc1234", mergedAt: new Date() }).where(eq(tickets.id, a.id));
     const guarded = await Promise.all(Array.from({ length: 4 }, (_, i) => heldInReview(a.id, `Held ${i}`)));
     const oldTries = Promise.all(guarded.map((b) => ctx.scheduler.releaseIfUnblocked(b.id)));
-    for (let i = 0; i < 200 && !oldMerges.length; i++) await new Promise((r) => setTimeout(r, 5));
+    await oldMergeAsked;
     expect(oldMerges.length).toBe(1);
     // A fresh server instance (new process, empty in-memory try queue) picks the held tickets up on its sweep.
     const fresh = await buildApp({ db: ctx.db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });

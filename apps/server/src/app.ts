@@ -623,17 +623,19 @@ export async function buildApp(opts: AppOptions) {
     timeZone: async () => (await notes.getSettings()).quietHours?.timeZone,
   });
   // BOS-4495: clean-with-main and migration-adoption tries go one at a time per runner, not across companies: a silent
-  // runner only holds its own company's releases. Idle queues are pruned so the map stays bounded.
+  // runner only holds its own company's releases. A try that gets no answer trips the queue for the batch, so the tries
+  // queued behind it decline at once as no_answer instead of each waiting a full MERGE_WAIT_MS in turn. Idle queues are
+  // pruned so the map stays bounded.
   // shortcut: in-process per-runner queues, pruned when idle; lost on restart harmlessly because the sweep re-releases held tickets.
   const cleanTries = new Map<string, ReturnType<typeof oneAtATime>>();
-  const withRunnerTries = <T>(runnerId: string, work: () => Promise<T>): Promise<T> => {
+  const withRunnerTries = <T>(runnerId: string, work: () => Promise<T>, opts?: { noAnswer?: (result: T) => boolean; whenTripped?: () => T }): Promise<T> => {
     let q = cleanTries.get(runnerId);
     if (!q) {
       q = oneAtATime();
       cleanTries.set(runnerId, q);
     }
     const queue = q;
-    return queue(work).finally(() => {
+    return queue(work, opts).finally(() => {
       if (queue.pending() === 0 && cleanTries.get(runnerId) === queue) cleanTries.delete(runnerId);
     });
   };
@@ -677,8 +679,13 @@ export async function buildApp(opts: AppOptions) {
             const [p] = t ? await db.select({ defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, t.projectId)) : [];
             if (!t || !runner || !p) return { clean: false, why: "no_runner" } as const;
             // BOS-4495: one try at a time per runner (not per server, so one company's silent runner never holds another's
-            // releases), each with the runner to itself for its full wait; only a clash is the branch's fault.
-            return withRunnerTries(runner.id, async () => cleanVerdictOf(await runners.request<MergeResult>(runner.id, (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId: id, target: p.defaultBranch, message: "Check before review", phase: "prepare" }) as never, MERGE_WAIT_MS).catch(() => null)));
+            // releases), each with the runner to itself for its full wait; only a clash is the branch's fault. A try with
+            // no answer trips the batch: tries queued behind it return no_answer at once, bounding a silent runner's wait.
+            return withRunnerTries(
+              runner.id,
+              async () => cleanVerdictOf(await runners.request<MergeResult>(runner.id, (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId: id, target: p.defaultBranch, message: "Check before review", phase: "prepare" }) as never, MERGE_WAIT_MS).catch(() => null)),
+              { noAnswer: (v) => !v.clean && v.why === "no_answer", whenTripped: () => ({ clean: false, why: "no_answer", detail: "the runner stopped answering earlier tries in this batch" }) as const },
+            );
           },
           adoptMigrations: async (id) => {
             const [t] = await db.select({ projectId: tickets.projectId, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, id));
@@ -690,12 +697,16 @@ export async function buildApp(opts: AppOptions) {
             const parsedRepo = p.gitHost === "github" && p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
             const repoName = parsedRepo ? `${parsedRepo.owner}/${parsedRepo.repo}` : null;
             // BOS-4495: migration adoption shares the runner's repo lock with the clean-with-main try, so serialise it on
-            // the same per-runner queue.
-            return withRunnerTries(runner.id, async () => {
-              const sendAdopt = () => runners.request<AdoptMergeResult>(runner.id, (requestId) => ({ type: "workspace.adoptMerge", requestId, projectId: t.projectId, ticketId: id, target: p.defaultBranch }) as never, MERGE_WAIT_MS).catch(() => null);
-              const r = repoName && githubWritesLate ? await githubWritesLate.runPush({ repo: repoName, token: "GIT_TOKEN", kind: "push" }, sendAdopt) : await sendAdopt();
-              return r?.status === "adopted" ? r.renamed : null;
-            });
+            // the same per-runner queue. A tripped queue skips it (the clean-with-main try that follows reports no_answer).
+            return withRunnerTries(
+              runner.id,
+              async () => {
+                const sendAdopt = () => runners.request<AdoptMergeResult>(runner.id, (requestId) => ({ type: "workspace.adoptMerge", requestId, projectId: t.projectId, ticketId: id, target: p.defaultBranch }) as never, MERGE_WAIT_MS).catch(() => null);
+                const r = repoName && githubWritesLate ? await githubWritesLate.runPush({ repo: repoName, token: "GIT_TOKEN", kind: "push" }, sendAdopt) : await sendAdopt();
+                return r?.status === "adopted" ? r.renamed : null;
+              },
+              { whenTripped: () => null },
+            );
           },
           settle: async (id) => checkHold?.settle(id),
           now: opts.now,

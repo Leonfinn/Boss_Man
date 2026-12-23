@@ -37,7 +37,6 @@ export const OVERLAP_DECLINED_KIND = "overlap_return_declined";
 export const DECLINED_WHY = {
   not_eligible: "the ticket is not a held, assigned, unmerged code ticket",
   still_waiting: "it still waits on something else",
-  no_hold_rows: "no same-file hold is on record for it",
   migration_renumbered: "its update number clashed with main and was renumbered on the branch, so the head changed",
   head_unreadable: "the branch head could not be read (no diff, or the workspace is not synced)",
   no_passing_check: "it has no quick check before review on record, or the last one did not pass",
@@ -53,30 +52,47 @@ export type DeclinedWhy = keyof typeof DECLINED_WHY;
 /** BOS-4495: the answer to the clean-with-main try. A plain boolean still works (true is clean, false is a clash). */
 export type CleanVerdict = { clean: true } | { clean: false; why: "clash" | "no_answer" | "no_runner"; detail?: string };
 
+export type OneAtATimeOptions<T> = {
+  /** BOS-4495: a result that means the runner gave no answer (a timeout or an error reply, not a verdict on the branch). */
+  noAnswer?: (result: T) => boolean;
+  /** BOS-4495: what a try queued behind a no-answer try returns at once, instead of waiting out its own full timeout. */
+  whenTripped?: () => T;
+};
+
 /**
  * BOS-4495: runs the clean-with-main tries one after another. Two merges a minute apart lifted about 20 holds, and 20
  * `workspace.merge` prepare requests at once on one runner ran out their 10-minute wait together, which read as "does not
  * merge cleanly" and woke every author. One at a time, each try has the runner to itself for its own full wait. A try that
  * throws never stops the ones behind it.
+ *
+ * BOS-4495 review (infra): a connected runner that never answers must not make every queued try wait its full 10 minutes
+ * in turn (20 releases would take 200 minutes). When one try gets no answer, the tries already queued behind it on this
+ * runner decline at once as no_answer, so a batch costs about one wait. The trip clears when the queue drains, so a later
+ * release asks a recovered runner again.
  */
 export function oneAtATime() {
   // lost on restart, harmless because a restart drops every pending try and the next release asks again
   let tail: Promise<unknown> = Promise.resolve();
   let pending = 0;
-  const queue = <T>(work: () => Promise<T>): Promise<T> => {
+  let tripped = false;
+  const queue = <T>(work: () => Promise<T>, opts?: OneAtATimeOptions<T>): Promise<T> => {
     pending++;
     const counted = async () => {
       try {
-        return await work();
+        if (tripped && opts?.whenTripped) return opts.whenTripped();
+        const result = await work();
+        if (!tripped && opts?.noAnswer?.(result)) tripped = true;
+        return result;
       } finally {
         pending--;
+        if (pending === 0) tripped = false;
       }
     };
     const run = tail.then(counted, counted);
     tail = run.catch(() => undefined);
     return run;
   };
-  return Object.assign(queue, { pending: () => pending });
+  return Object.assign(queue, { pending: () => pending, tripped: () => tripped });
 }
 
 /**

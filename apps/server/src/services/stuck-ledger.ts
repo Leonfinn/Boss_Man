@@ -221,7 +221,10 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
       }
       const explained = await RUN_RULES["wake-held-long"].knownCause?.(db, { id: null, companyId: row.companyId, kind: "wake-held-long", subject: w.id, subjectRef: {}, startedAt: w.createdAt, dueAt: ctx.now }, ctx);
       if (explained) return explained;
-      const ceiling = new Date(w.createdAt.getTime() + WAKE_QUEUED_CEILING_MIN * 60_000);
+      // BOS-4495 review: count from the later of creation and notBefore, so a wake deferred overnight gets its full grace
+      // once its notBefore passes instead of raising on the first ledger pass after it.
+      const from = w.notBefore && w.notBefore.getTime() > w.createdAt.getTime() ? w.notBefore : w.createdAt;
+      const ceiling = new Date(from.getTime() + WAKE_QUEUED_CEILING_MIN * 60_000);
       if (ceiling.getTime() > ctx.now.getTime()) return { cause: "its wake is queued and waiting for a run slot", until: ceiling };
       // Past the ceiling: a stall unless live runs actually fill the slot pool the assignee needs. Counted against the
       // real limits (background slots shared across companies for Infinite mode; company and all-companies slots
@@ -458,9 +461,11 @@ export async function expectationMetReason(db: Db, expectationId: string, now: D
   const reason = await rule.met(db, { ...row, kind: row.kind as ExpectKind }, { now, waits: waitFn });
   if (!reason) return null;
   // BOS-4495: several tickets released by one blocker share one card. It stays open until every expectation pointing at it
-  // is met, not just the first one; otherwise one ticket starting its run would close the card for the rest.
-  if (row.faultId) {
-    const siblings = await db.select().from(expectations).where(and(eq(expectations.faultId, row.faultId), ne(expectations.id, row.id)));
+  // is met, not just the first one; otherwise one ticket starting its run would close the card for the rest. Only this
+  // kind groups several tickets on one card; other kinds that join a card (wake-held-long joining an update wait) keep
+  // their existing closer.
+  if (row.faultId && row.kind === "blocker-done-not-moved") {
+    const siblings = await db.select().from(expectations).where(and(eq(expectations.faultId, row.faultId), eq(expectations.kind, "blocker-done-not-moved"), ne(expectations.id, row.id)));
     const reasons = [reason];
     for (const s of siblings) {
       if (s.metAt) continue;
