@@ -463,6 +463,8 @@ describe("OWNER_CONTROLS matches the web app", () => {
       addTitleExpr(tag.slice(start + "title={".length, end));
     }
     for (const m of src.matchAll(/<h3[^>]*>([A-Z][^<{]+)<\/h3>/g)) out.push(m[1]!.trim());
+    // The GitHub feedback watcher panel titles itself with a bold <p>, not a Section or h3 (Projects.tsx:282).
+    for (const m of src.matchAll(/<p[^>]*\bfontWeight:\s*600\b[^>]*>([A-Z][^<{]+)<\/p>/g)) out.push(m[1]!.trim());
     for (const m of src.matchAll(/<summary>([A-Z][^<]+)<\/summary>/g)) {
       const t = m[1]!.replace(/\s*\(\s*\{[^}]*\}.*$/s, "").replace(/\{.*$/s, "").trim();
       if (t) out.push(t);
@@ -481,7 +483,7 @@ describe("OWNER_CONTROLS matches the web app", () => {
     ];
     const expected: Partial<Record<keyof typeof OWNER_SECTIONS, string[]>> = {
       Projects: ["New project", "Projects", "Archived"],
-      "Projects → Edit settings": ["Cost correction", "Archive this project", "Archived"],
+      "Projects → Edit settings": ["Cost correction", "GitHub feedback watcher", "Archive this project", "Archived"],
       Config: ["Project brief", "Archive this project", "Archived"],
     };
     for (const [key, label, src] of surfaces) {

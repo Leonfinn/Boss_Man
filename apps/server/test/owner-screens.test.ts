@@ -298,6 +298,8 @@ describe("R8: Projects paths name real projects and real panels (BOS-3680)", () 
       "Open Projects → Edit settings → Archive this project.",
       "Open Projects → Edit settings on the Development row → Archive this project.",
       "Open Projects → Edit settings → Archived.",
+      "Open Projects → Edit settings (on the Development row) → GitHub feedback watcher.",
+      "Open Projects → Edit settings (on the Development row) → GitHub feedback watcher → Watch this repo.",
     ])
       expect(r8p(s), s).toEqual([]);
   });
