@@ -1335,6 +1335,8 @@ run 0 "pre-review server change skips blanket server sweep" env BOSSMAN_MERGE_CH
 grep -qF "SKIP  whole-repo tests (apps/server, 3 of 4 files): skipped on a pre-review check, the merge check and GitHub CI run them (CHECK_QUICK_WHOLE_REPO=1 runs them anyway)" "$t/out" \
   || fail "pre-review server: missing SKIP line: $(cat "$t/out")"
 logged "own-guard.test.ts" "pre-review server runs the branch's own whole-repo test"
+logged "pnpm --filter @boss-man/server exec vitest related --run" "pre-review server still runs the related tests"
+grep -q "^PASS  merge with origin" "$t/out" || fail "pre-review server: the cheap steps did not run: $(cat "$t/out")"
 notlogged "guard-a.test.ts" "pre-review server skips a test reading only the server"
 notlogged "names-caddy.test.ts" "pre-review server skips a Caddyfile test when the Caddyfile did not change"
 notlogged "reads-web.test.ts" "pre-review server skips a web-reading test when web did not change"
