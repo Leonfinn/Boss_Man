@@ -83,7 +83,7 @@ describe("the token and the words", () => {
       "This Google run didn't start because Google's agy tool 1.5.23 no longer keeps other programs on this machine away from its sign-in. Google agents stay stopped until Boss Man has a version that does. Other agents are not affected.",
     );
     const longest = agyStopText("The Google sign-in wasn't read", "1.5.23", { state: "unknown", reason: "it stopped before its local ports could be checked" });
-    expect(longest).toMatch(/couldn't confirm.*It is checked again next time\. Other agents are not affected\.$/);
+    expect(longest).toMatch(/couldn't confirm.*It is checked again within 10 minutes\. Other agents are not affected\.$/);
     expect(longest.length).toBeLessThanOrEqual(300);
   });
 });

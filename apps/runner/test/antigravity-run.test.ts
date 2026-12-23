@@ -25,13 +25,13 @@ afterEach(() => rmSync(dir, { recursive: true, force: true }));
 const runFolder = () => path.join(dir, "antigravity", "runs", RUN);
 
 async function run(opts: { signedIn: boolean; bin?: string; agentKind?: string; granted?: Record<string, string>; mcpServers?: unknown[]; serverCheckTimeoutMs?: number }) {
-  const agy = new Antigravity({ root: path.join(dir, "antigravity"), binOverride: opts.bin ?? FAKE, emit: () => {}, serverCheckTimeoutMs: opts.serverCheckTimeoutMs });
+  const events: RunnerEvent[] = [];
+  const agy = new Antigravity({ root: path.join(dir, "antigravity"), binOverride: opts.bin ?? FAKE, emit: (r) => events.push(r), serverCheckTimeoutMs: opts.serverCheckTimeoutMs });
   if (opts.signedIn) {
     mkdirSync(agy.store(), { recursive: true });
     writeFileSync(path.join(agy.store(), "signed-in"), "x");
   }
   const reportFile = path.join(dir, "report.jsonl");
-  const events: RunnerEvent[] = [];
   let done!: () => void;
   const ended = new Promise<void>((r) => (done = r));
   const manager = new SessionManager({
@@ -52,6 +52,11 @@ async function run(opts: { signedIn: boolean; bin?: string; agentKind?: string; 
   const end = events.find((e) => e.type === "run.ended") as Extract<RunnerEvent, { type: "run.ended" }>;
   return { agy, end, lines, events };
 }
+/** The server was told that Google runs are stopped before the run ended, so it holds the work instead of starting it again. */
+const stopToldFirst = (events: RunnerEvent[]) => {
+  const at = events.findIndex((e) => e.type === "runner.antigravity" && !!e.stopped);
+  return at >= 0 && at < events.findIndex((e) => e.type === "run.ended");
+};
 
 describe("a Google run through the session manager", () => {
   it("starts agy's ACP mode in the run's own folder, with Boss Man's tools in agy's config, auto-update off and the chosen model", async () => {
@@ -121,21 +126,24 @@ describe("a Google run through the session manager", () => {
   });
 
   it("doesn't start on an agy that ignores the token: no agy, no copy of the sign-in, and the reason in plain words", async () => {
-    const { end, lines } = await run({ signedIn: true, bin: agyInMode(dir, "ignores") });
+    const { end, lines, events } = await run({ signedIn: true, bin: agyInMode(dir, "ignores") });
+    expect(stopToldFirst(events)).toBe(true);
     expect(end.error).toMatch(/^This Google run didn't start because Google's agy tool [\d.]+ no longer keeps other programs on this machine away from its sign-in\. Google agents stay stopped until Boss Man has a version that does\. Other agents are not affected\.$/);
     expect(lines).toEqual([]);
     expect(existsSync(path.join(dir, "antigravity", "runs"))).toBe(false); // the sign-in was never copied
   });
 
-  it("doesn't start on an agy whose server never answers, and says it is checked again next time", async () => {
-    const { end, lines } = await run({ signedIn: true, bin: agyInMode(dir, "silent"), serverCheckTimeoutMs: 1_000 });
-    expect(end.error).toMatch(/^This Google run didn't start because Boss Man couldn't confirm .*It is checked again next time/);
+  it("doesn't start on an agy whose server never answers, and says it is checked again", async () => {
+    const { end, lines, events } = await run({ signedIn: true, bin: agyInMode(dir, "silent"), serverCheckTimeoutMs: 1_000 });
+    expect(end.error).toMatch(/^This Google run didn't start because Boss Man couldn't confirm .*It is checked again within 10 minutes/);
+    expect(stopToldFirst(events)).toBe(true);
     expect(lines).toEqual([]);
     expect(existsSync(path.join(dir, "antigravity", "runs"))).toBe(false);
   });
 
   it("asks the run's own agy too: one that opens up there is ended with no prompt and its copy of the sign-in deleted, and the next run isn't started", async () => {
-    const { agy, end, lines } = await run({ signedIn: true, bin: agyInMode(dir, "run-ignores") });
+    const { agy, end, lines, events } = await run({ signedIn: true, bin: agyInMode(dir, "run-ignores") });
+    expect(stopToldFirst(events)).toBe(true);
     expect(end.error).toMatch(/^This Google run didn't start because Google's agy tool [\d.]+ no longer keeps/);
     expect(lines.some((l) => Array.isArray(l.args))).toBe(true); // it did start
     expect(lines.filter((l) => l.prompted || l.setOption)).toEqual([]);

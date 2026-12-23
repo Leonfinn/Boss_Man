@@ -110,7 +110,7 @@ describe.skipIf(!AGY)("the real agy's local server", () => {
     const cwd = path.join(root, "work");
     mkdirSync(cwd);
     copyFileSync(CALLER, path.join(cwd, "caller.mjs")); // the fence lets a run read its own folder
-    const agy = new Antigravity({ root: path.join(root, "antigravity"), binOverride: AGY, emit: () => {} });
+    const agy = new Antigravity({ root: path.join(root, "antigravity"), binOverride: AGY, emit: () => {}, fence: level }); // fenced check, as main.ts sets it
     mkdirSync(agy.store(), { recursive: true });
     writeFileSync(path.join(agy.store(), "antigravity-oauth-token"), JSON.stringify({ access_token: NEEDLE }), { mode: 0o600 });
     writeFileSync(path.join(agy.store(), "settings.json"), JSON.stringify({ modelProvider: "gemini" }));
@@ -202,6 +202,7 @@ describe.skipIf(!AGY)("the real agy's local server", () => {
     { start: "a session", args: ["acp"], ports: 2 },
     { start: "the sign-in", args: ["acp", "--login"], ports: 0 },
     { start: "the usage reading", args: ["usage", "--output-format", "json"], ports: 2 },
+    { start: "the sign-out", args: ["acp"], ports: 2 },
   ])("refuses other programs on every port it opens when it is started for $start", async ({ start, args, ports }) => {
     const session = start === "a session";
     // The usage reading ends in a fraction of a second when it can't get out. This proxy takes its calls and never answers them,
@@ -214,7 +215,7 @@ describe.skipIf(!AGY)("the real agy's local server", () => {
     const config = path.join(gemini, "config", "mcp_config.json");
     for (const f of [signIn, config]) mkdirSync(path.dirname(f), { recursive: true });
     writeFileSync(signIn, JSON.stringify({ token: { access_token: NEEDLE, refresh_token: NEEDLE, token_type: "Bearer", expiry: new Date(Date.now() + 3_600_000).toISOString() }, auth_method: "consumer" }));
-    // A session opens with a key; the other two need agy's own Google sign-in.
+    // A session opens with a key; the others need agy's own Google sign-in.
     if (session) writeFileSync(path.join(gemini, "antigravity-cli", "settings.json"), JSON.stringify({ modelProvider: "gemini" }));
     // A tool server agy starts itself (Boss Man gives it none today): it writes down the environment it was given.
     const local = path.join(root, "local-tool.mjs");
@@ -227,10 +228,11 @@ describe.skipIf(!AGY)("the real agy's local server", () => {
     const gone = new Promise<void>((r) => child.once("close", () => ((over = true), r())));
     child.stdin.on("error", () => {}); // it may end before it reads
     try {
-      if (session) {
+      if (args.length === 1) {
         const ask = (id: number, method: string, params: unknown) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
         ask(1, "initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
-        ask(2, "session/new", { cwd: root, mcpServers: [] });
+        if (session) ask(2, "session/new", { cwd: root, mcpServers: [] });
+        else ask(2, "logout", {});
       }
       const asked = new Map<number, Promise<Refusal[]>>();
       // Until its ports (and, in a session, the tool server) were seen; a start that opens none is watched for 20 s.

@@ -11,7 +11,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv } from "./command-env.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
@@ -1611,16 +1611,19 @@ export class SessionManager {
       mkdirSync(cmd.cwd, { recursive: true });
       if (cmd.agentKind === "antigravity") {
         const agy = this.opts.antigravity;
-        if (!agy?.installed()) throw new Error("Google's agy tool isn't on this runner yet: sign in to Google on Settings → Funding, then this run starts again.");
+        if (!agy || (!agy.installed() && !agy.updateDue())) throw new Error("Google's agy tool isn't on this runner yet: sign in to Google on Settings → Funding, then this run starts again.");
         bin = agy.binPath();
         // BOS-4616: before the sign-in is copied anywhere, this agy must be known to keep other programs out of its local server.
-        const blocked = await agy.blocked("This Google run didn't start");
+        const blocked = await agy.blocked(AGY_RUN_STOPPED);
         if (this.cancelledEarly.delete(cmd.runId)) {
           dropSkills();
           emit({ type: "run.ended", runId: cmd.runId, stopReason: "cancelled", error: null });
           return;
         }
-        if (blocked) throw new Error(blocked);
+        if (blocked) {
+          agy.reportStop(); // before run.ended, so the server holds the put-back work with the reason instead of starting it again
+          throw new Error(blocked);
+        }
         agyDir = agy.runDir(cmd.runId);
         // agy reads its tool servers from its own config file, not from session/new (it advertises no MCP capability).
         const set = agy.launch(agyDir, antigravityServers(this.opts.mcpUrl, cmd, secrets, (m) => emit({ type: "runner.log", level: "warn", message: m })));

@@ -272,6 +272,105 @@ describe("agy's readings", () => {
   });
 });
 
+// BOS-4616: the runner starts no agy that lets other programs at its sign-in. Its reading carries the reason, apart from the sign-in.
+describe("a runner that isn't starting agy", () => {
+  const OPEN = "Google agents are waiting because Google's agy tool 1.5.24 no longer keeps other programs on this machine away from its sign-in. Other agents are not affected.";
+  const UNSURE = "Google agents are waiting because Boss Man couldn't confirm that Google's agy tool 1.5.24 keeps other programs on this machine away from its sign-in: its local port gave no clear answer. Other agents are not affected.";
+  const stopped = (c: NonNullable<typeof ctx>, reason: string, sure: boolean, extra: { ownerSignedOut?: boolean } = {}) =>
+    c.emit({ type: "runner.antigravity", version: "1.5.24", signedIn: "unknown", windows: [], readAt: new Date().toISOString(), error: reason.slice(0, 300), stopped: { reason, sure }, ...extra });
+  const cards = (c: NonNullable<typeof ctx>) => c.db.select().from(decisions).where(sql`${decisions.question} like 'Google agents are waiting%'`);
+  const lapseCards = (c: NonNullable<typeof ctx>) => c.db.select().from(decisions).where(sql`${decisions.dedupeKey} like 'google-signin:%'`);
+  const closed = async (c: NonNullable<typeof ctx>, id: string) => {
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const [d] = await c.db.select().from(decisions).where(eq(decisions.id, id));
+      if (d!.status !== "open" || Date.now() > deadline) return d!.status;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  };
+  /** The stop's own end is handled after the reading is stored, so wait for the answered card's key to go. */
+  const keyGone = async (c: NonNullable<typeof ctx>, id: string) => {
+    const deadline = Date.now() + 10_000;
+    while ((await c.db.select().from(decisions).where(eq(decisions.id, id)))[0]!.dedupeKey && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+  };
+
+  it("holds the work with the reason, shows it on the Google source and tells the CEO once; never says to sign in", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    const w = await c.agentOn(g.id, "gemini-3-pro");
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    await stopped(c, OPEN, true);
+    await stopped(c, OPEN, true);
+    await c.scheduler.tickOnce();
+    expect(await c.wake(w)).toMatchObject({ status: "deferred", statusReason: OPEN });
+    const [src] = (await c.req("GET", "/api/funding-sources")).json() as Array<Record<string, unknown>>;
+    // The sign-in is still there, so the card goes on saying so (and Sign out goes on reaching the runner).
+    expect(src).toMatchObject({ signinState: "signed_in", signinStopReason: OPEN });
+    const made = await cards(c);
+    expect(made).toHaveLength(1);
+    expect(made[0]!.question).toContain(OPEN);
+    expect(made[0]!.question).toContain("Agent gemini-3-pro");
+    expect(made[0]!.question).not.toMatch(/press Sign in/i);
+    expect(made[0]!.tier).toBe("ceo");
+
+    // A runner that starts agy again: the card closes by itself and the work starts.
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    expect(await closed(c, made[0]!.id)).not.toBe("open");
+    await c.scheduler.tickOnce();
+    expect((await c.wake(w)).status).toBe("launched");
+    expect((await c.db.select().from(fundingSources).where(eq(fundingSources.id, g.id)))[0]!.signinStopReason).toBeNull();
+    expect(await lapseCards(c)).toHaveLength(0);
+  });
+
+  it("holds at once on one 'couldn't confirm', but tells the CEO only when the next reading says it again", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    const w = await c.agentOn(g.id, "gemini-3-pro");
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    await stopped(c, UNSURE, false);
+    await c.scheduler.tickOnce();
+    expect(await c.wake(w)).toMatchObject({ status: "deferred", statusReason: UNSURE });
+    expect(await cards(c)).toHaveLength(0);
+    await stopped(c, UNSURE, false);
+    expect(await cards(c)).toHaveLength(1);
+  });
+
+  it("a stop after the CEO answered the last card makes a new one", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.agentOn(g.id, "gemini-3-pro");
+    await stopped(c, OPEN, true);
+    const [first] = await cards(c);
+    await c.db.update(decisions).set({ status: "answered" }).where(eq(decisions.id, first!.id));
+    await stopped(c, OPEN, true); // the same stop: answered, so not asked again
+    expect(await cards(c)).toHaveLength(1);
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    await keyGone(c, first!.id);
+    await stopped(c, OPEN, true);
+    expect(await cards(c)).toHaveLength(2);
+  });
+
+  it("no card when nobody works on the Google source, or after the owner's own Sign out", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await stopped(c, OPEN, true);
+    expect(await cards(c)).toHaveLength(0);
+    await c.agentOn(g.id, "gemini-3-pro");
+    await stopped(c, OPEN, true, { ownerSignedOut: true });
+    expect(await cards(c)).toHaveLength(0);
+  });
+
+  it("the runner lost its sign-in during the stop: the lapse card still comes once agy is asked again", async () => {
+    const c = (ctx = await setup());
+    await c.google();
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    await stopped(c, UNSURE, false);
+    expect(await lapseCards(c)).toHaveLength(0);
+    await c.reading(false);
+    expect(await lapseCards(c)).toHaveLength(1);
+  });
+});
+
 describe("holding Google work", () => {
   it("waits while agy is signed out, and starts once signed in", async () => {
     const c = (ctx = await setup());

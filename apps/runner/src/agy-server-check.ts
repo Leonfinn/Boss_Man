@@ -213,5 +213,5 @@ export async function checkAgyProgram(bin: string, root: string, baseEnv: (home:
 export function agyStopText(what: string, version: string, verdict: Exclude<AgyVerdict, { state: "enforced" }>): string {
   return verdict.state === "open"
     ? `${what} because Google's agy tool ${version} no longer keeps other programs on this machine away from its sign-in. Google agents stay stopped until Boss Man has a version that does. Other agents are not affected.`
-    : `${what} because Boss Man couldn't confirm that Google's agy tool ${version} keeps other programs on this machine away from its sign-in: ${verdict.reason}. It is checked again next time. Other agents are not affected.`;
+    : `${what} because Boss Man couldn't confirm that Google's agy tool ${version} keeps other programs on this machine away from its sign-in: ${verdict.reason}. It is checked again within 10 minutes. Other agents are not affected.`;
 }
