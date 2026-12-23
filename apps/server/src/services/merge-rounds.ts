@@ -11,7 +11,7 @@ import { parseRepoUrl, type MergeResult, type PushResult, VERIFY_ASK_TIMEOUT_MS 
 import { checkJobs, checkResults, checkWorkers, projects, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { clearMergeCards } from "./decisions.js";
-import { FIX_FIRST_TEXT, MACHINE_RUNNER, SUPERSEDED_TEXT } from "./check-queue.js";
+import { FIX_FIRST_TEXT, MACHINE_RUNNER, MERGE_CANCELLED_CHECK_TEXT, SUPERSEDED_TEXT } from "./check-queue.js";
 import { record } from "./activity.js";
 import { lastLandingAt, lineEvent, markRestarted, restartedSinceStart, TRAIN_CLASH_FILES, type SeatWaitWhy } from "./merge-line.js";
 import { classifyGitPushError } from "./github-calls.js";
@@ -95,7 +95,7 @@ export async function markPushing<R extends { status: string }>(pushing: Map<str
 
 export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt, c: CiStepParts) {
   const { db, deps, gate, queue, phases, clashOnMain, namedTickets, prTarget, mergeCarry, mergeRetarget, mergeTurnMinutes, holdForWaits, holdForWindow, refuseIfHeld, turnWaits, pushing, gitRetried, setGitNote } = ctx;
-  const { t, ticketId, opts, runner, repoUrl, defaultBranch, landing, gitHost, gitApiBase, touch, inReview, leftReview, whileActive, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkPrio, serverChecks } = a;
+  const { t, ticketId, opts, runner, repoUrl, defaultBranch, landing, gitHost, gitApiBase, touch, inReview, leftReview, stopped, whileActive, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkPrio, serverChecks } = a;
   const { ciNow, ciWantedNow, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy } = c;
   // A pull request: the host must be known and reachable before anything is pushed (R59).
   const pr = landing === "pull_request" ? await prTarget(t.companyId, repoUrl, gitHost, gitApiBase, t.projectId) : null;
@@ -345,6 +345,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         // would hold the very fix for it. BOS-3569 rule D: a ticket whose branch changes one of main's red files is main's fix too.
         // BOS-3983: read the mark now, not from `t` (read when the landing started): a mark set after it joined lets claimFix seat
         // it alone, and a job queued without the mark would then be held by the red for good.
+        // BOS-4223: a merge stopped while it was being prepared queues no check: cancelMerge found no job to stop then, and
+        // nobody would wait for one queued now.
+        if (await stopped()) return { status: "left_review" };
         const fixesMain = !!(await fixFirstReason(db, { ...t, fixesMergeCheck: await markedFix() }).catch(() => null));
         const { job, reused } = await queue.enqueue({ companyId: t.companyId, projectId: t.projectId, ticketId, kind: "merge", scope: "full", commit: prep.commit, tree: prep.tree, command, priority: checkPrio, ...(fixesMain ? { fixesMain: true } : {}), ...(o.oom ? { avoidMachine: o.oom.avoid, placeAt: o.oom.placeAt } : {}) });
         // BOS-1289: a merge that starts again after a restart has no waiter on the old process's job. It was adopted above when
@@ -407,7 +410,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // review: one already back in review gets a new landing, which reuses this job on the same tree (enqueue's "live")
           // and keeps its place, so cancelling it here would fail that landing with "job stuck".
           if ((cur.state === "queued" || cur.state === "running") && (await (o.leftReview ?? leftReview)())) {
-            if (!(await inReview())) await deps.cancelCheck?.(cur.id, "The ticket left review, so its merge check was stopped.").catch(() => undefined);
+            // BOS-4223: a stopped attempt (cancel_merge) keeps the ticket in review, but no new landing reuses its job, so it is
+            // cancelled too. This covers a stop that came while the landing was still preparing, before the job was queued.
+            if (await stopped()) await deps.cancelCheck?.(cur.id, MERGE_CANCELLED_CHECK_TEXT).catch(() => undefined);
+            else if (!(await inReview())) await deps.cancelCheck?.(cur.id, "The ticket left review, so its merge check was stopped.").catch(() => undefined);
             await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "the ticket left review" });
             return { status: "left_review" };
           }
@@ -485,6 +491,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           await clearMergeCards(db, ticketId, { by: "system", note: "The merge check has now passed, so this retry card is no longer needed.", at: new Date().toISOString() });
         }
         if (cur.state === "cancelled" && cur.reason === SUPERSEDED_TEXT) return { status: "job_superseded" };
+        // BOS-4223: the CEO or the owner stopped this merge attempt and cancelMerge stopped its check with it: the attempt ends
+        // as stopped (the same as the left-review end above), not as a stuck check with a merge card.
+        if (cur.state === "cancelled" && cur.reason === MERGE_CANCELLED_CHECK_TEXT) return { status: "left_review" };
         if (cur.state === "stuck" || cur.state === "cancelled") return { status: "job_stuck", command, reason: cur.reason ?? `The check job was ${cur.state}.`, output: cur.logTail ?? "" };
         // BOS-2218: a test process lost to the kernel's out-of-memory kill is the machine's fault, not the code's. Once, the check
         // runs again keeping its place, off that machine while another is up (the queue falls back to it when none is), before
@@ -1012,6 +1021,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         if (await restartedSinceStart(db, ticketId).catch(() => false)) return { why: "interrupted" };
         if (!(await queue.train())) return { why: "queue_off" };
         if (w === "fix") return { why: "other", whyText: "the fix for a broken main is landing first" };
+        if (w === "failed_ahead") return { why: "other", whyText: "a merge ahead failed its check and is waiting on the ticket ahead, so nothing new is seated behind it" };
         if (w === "seeding") return { why: "other", whyText: "seats are held for the merges that were in line before the server restarted" };
         if (w === "cap") return { why: "slots_full" };
         return { why: "other", whyText: "the merge line had not seated it yet" };

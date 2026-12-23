@@ -23,6 +23,7 @@ export async function seatWaitReasonFor(db: Db, ticketId: string): Promise<SeatW
   if (hold) return { why: "update_hold", detail: hold };
   if (await restartedSinceStart(db, ticketId).catch(() => false)) return { why: "interrupted", detail: null };
   if (w === "fix") return { why: "other", detail: "the fix for a broken main is landing first" };
+  if (w === "failed_ahead") return { why: "other", detail: "a merge ahead failed its check and is waiting on the ticket ahead, so nothing new is seated behind it" };
   if (w === "seeding") return { why: "other", detail: "places are held for the merges that were in line before the server restarted" };
   return { why: "slots_full", detail: null };
 }

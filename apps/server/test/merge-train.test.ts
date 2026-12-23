@@ -1249,3 +1249,495 @@ describe("merge train: each landing holds its place under its own attempt (BOS-4
     expect(tr.list()[0]).toMatchObject({ ticketId: "t", commit: "c1", attempt: "x" });
   });
 });
+
+// BOS-4550 (Brains, cock-ups 22 Dec 12:27): a member whose merge check had failed while it waited on the ticket ahead was still
+// used as a base: BOS-4536, BOS-4205 and 59f896bf were seated behind it 38 to 46 minutes after its check failed, and all three
+// failed on its test within four minutes. Its commit may never land, so nobody new is seated behind it, a ticket already
+// stacked on it is rebuilt on the member ahead of it, and its old check is not kept.
+describe("merge train: a failed member is not a base to stack on (BOS-4550)", () => {
+  const join = (tr: MergeTrain, ids: string[]) => ids.forEach((id, i) => tr.join(id, { priority: 1, place: 10 + i }));
+
+  it("22 Dec 10:38-11:33 replay: head checking, member 2 failed and waiting, an idle slot, a ticket waiting for a place", () => {
+    const clock = { t: 0 };
+    const spare = { v: 3 };
+    const tr = new MergeTrain({ seats: () => 5, now: () => clock.t, spare: () => spare.v });
+    join(tr, ["head"]);
+    tr.seated("head");
+    prep(tr, "head", "main0", "H1");
+    join(tr, ["second"]);
+    tr.seated("second");
+    prep(tr, "second", "H1", "S1");
+    tr.failed("second");
+    expect(tr.failure("second")).toBe("wait");
+    // Old code: two unproven (head checking, second failed), cap 2, spare 3 > preparing 0, so third was seated on S1.
+    join(tr, ["third"]);
+    expect(tr.seated("third")).toBe(false);
+    expect(tr.seatedIds()).toEqual(["head", "second"]);
+    // BOS-3983: a merge-line fix is still never held by the cap, and it is prepared on the head's commit, not the failed one.
+    tr.join("fix", { priority: 0, place: 999 });
+    expect(tr.seated("fix")).toBe(true);
+    expect(tr.baseFor("fix")).toEqual({ wait: false, base: "H1" });
+    // BOS-1515 / BOS-3859: held on purpose while the failed member resolves, not an empty-seat stall.
+    clock.t = 60_000;
+    expect(tr.facts().emptySeatSince).toBeNull();
+  });
+
+  it("a member behind the failed one that has not prepared gets the member ahead as its base", () => {
+    const tr = train(5);
+    join(tr, ["head", "failed", "behind"]);
+    tr.seated("head");
+    prep(tr, "head", "main0", "H1");
+    prep(tr, "failed", "H1", "F1");
+    tr.failed("failed");
+    expect(tr.baseFor("behind")).toEqual({ wait: false, base: "H1" }); // old code: F1
+  });
+
+  it("a ticket stacked on the failed member that hasn't started its check is rebuilt on the member ahead of the failed one", () => {
+    const tr = train(5);
+    join(tr, ["head", "failed", "stacked"]);
+    tr.seated("head");
+    prep(tr, "head", "main0", "H1");
+    prep(tr, "failed", "H1", "F1");
+    prep(tr, "stacked", "F1", "S1");
+    expect(tr.stale("stacked")).toBeNull();
+    tr.failed("failed");
+    expect(tr.stale("stacked")).toBe("ahead_changed");
+    tr.restack("stacked");
+    expect(tr.baseFor("stacked")).toEqual({ wait: false, base: "H1" });
+    prep(tr, "stacked", "H1", "S2");
+    expect(tr.stale("stacked")).toBeNull();
+  });
+
+  it("drops a passed or running stacked check when the member ahead fails, so it can't be kept or reused", () => {
+    const tr = train(5);
+    join(tr, ["head", "failed", "stacked"]);
+    tr.seated("head");
+    prep(tr, "head", "main0", "H1");
+    prep(tr, "failed", "H1", "F1");
+    prep(tr, "stacked", "F1", "S1");
+    tr.checkStarted("stacked", "S1");
+    tr.passed("stacked");
+    tr.ciState("stacked", "S1", "passed");
+    tr.failed("failed");
+    expect(tr.stale("stacked")).toBe("ahead_changed");
+    expect(tr.failure("stacked")).toBe("restack");
+    tr.restack("stacked");
+    expect(tr.list().find((m) => m.ticketId === "stacked")).toMatchObject({ status: "preparing", commit: null, base: null, ci: "none", checkStarted: false });
+  });
+
+  it("a pass behind a rebuilt member no longer covers the failed member's stack (BOS-4239)", () => {
+    const tr = train(5);
+    join(tr, ["head", "failed", "behind"]);
+    tr.seated("head");
+    prep(tr, "head", "main0", "H1");
+    prep(tr, "failed", "H1", "F1");
+    prep(tr, "behind", "F1", "B1");
+    tr.ciState("behind", "B1", "passed");
+    expect(tr.ciCoveredBy("failed")).toEqual({ ticketId: "behind", commit: "B1" });
+    tr.failed("failed");
+    tr.restack("behind");
+    prep(tr, "behind", "H1", "B2");
+    expect(tr.ciCoveredBy("failed")).toBeNull();
+  });
+
+  it("the spare-slot exception still seats tickets as today when no seated member has a failed check (BOS-3940, BOS-4013)", () => {
+    const spare = { v: 3 };
+    const tr = new MergeTrain({ seats: () => 5, now: () => 0, spare: () => spare.v });
+    join(tr, ["a", "b", "c", "d", "e"]);
+    tr.seated("a");
+    prep(tr, "a", "main0", "A1");
+    prep(tr, "b", "A1", "B1");
+    tr.passed("a");
+    tr.ciState("a", "A1", "pending");
+    tr.passed("b");
+    tr.ciState("b", "B1", "pending");
+    expect(tr.seated("c")).toBe(true);
+    expect(tr.seated("d")).toBe(true);
+    expect(tr.seated("e")).toBe(true);
+    expect(tr.seatedIds()).toEqual(["a", "b", "c", "d", "e"]);
+  });
+
+  it("once the failed member reruns, spare slots and the unproven cap behave as before (BOS-3859, BOS-3940)", () => {
+    const spare = { v: 2 };
+    const tr = new MergeTrain({ seats: () => 5, now: () => 0, spare: () => spare.v });
+    join(tr, ["head"]);
+    tr.seated("head");
+    prep(tr, "head", "main0", "H1");
+    join(tr, ["second"]);
+    tr.seated("second");
+    prep(tr, "second", "H1", "S1");
+    tr.failed("second");
+    join(tr, ["third"]);
+    expect(tr.seated("third")).toBe(false);
+    tr.rerun("second");
+    expect(tr.seated("third")).toBe(true);
+    expect(tr.baseFor("third")).toEqual({ wait: false, base: "H1" });
+  });
+
+  it("a failure that stands is re-run without restacking anyone behind (DR-059 3b, BOS-4356)", () => {
+    const tr = train(5);
+    join(tr, ["head", "second", "third"]);
+    tr.seated("head");
+    prep(tr, "head", "main0", "H1");
+    tr.passed("head");
+    prep(tr, "second", "H1", "S1");
+    prep(tr, "third", "S1", "T1");
+    tr.failed("second");
+    expect(tr.failure("second")).toBe("stands");
+    expect(tr.stale("third")).toBeNull();
+    expect(tr.baseFor("third")).toEqual({ wait: false, base: "S1" });
+    expect(tr.rerun("second")).toBe(true);
+    expect(tr.stale("third")).toBeNull();
+    expect(tr.baseFor("third")).toEqual({ wait: false, base: "S1" });
+    // New tickets aren't held during the re-run; they stack behind it as usual.
+    tr.join("late", { priority: 1, place: 99 });
+    expect(tr.seated("late")).toBe(true);
+    expect(tr.baseFor("late")).toEqual({ wait: false, base: "T1" });
+    // The re-run passes: third stays on the member ahead.
+    tr.passed("second");
+    expect(tr.stale("third")).toBeNull();
+  });
+
+  it("the re-run fails: one re-run only (BOS-4356), third stays until second leaves, then rebuilds on head", () => {
+    const tr = train(5);
+    join(tr, ["head", "second", "third"]);
+    tr.seated("head");
+    prep(tr, "head", "main0", "H1");
+    tr.passed("head");
+    prep(tr, "second", "H1", "S1");
+    prep(tr, "third", "S1", "T1");
+    tr.failed("second");
+    expect(tr.rerun("second")).toBe(true);
+    expect(tr.rerun("second")).toBe(false); // BOS-4356: one automatic re-run per tree
+    expect(tr.stale("third")).toBeNull();
+    tr.failed("second");
+    expect(tr.failure("second")).toBe("stands");
+    expect(tr.stale("third")).toBeNull();
+    tr.leave("second");
+    expect(tr.stale("third")).toBe("ahead_left");
+    tr.restack("third");
+    expect(tr.baseFor("third")).toEqual({ wait: false, base: "H1" });
+  });
+
+  it("while a failed member waits on the member ahead, new tickets are held; its re-run releases them and they skip it", () => {
+    const tr = train(5);
+    join(tr, ["head", "second"]);
+    tr.seated("head");
+    prep(tr, "head", "main0", "H1");
+    prep(tr, "second", "H1", "S1");
+    tr.failed("second");
+    expect(tr.failure("second")).toBe("wait");
+    tr.join("third", { priority: 1, place: 99 });
+    expect(tr.seated("third")).toBe(false);
+    tr.passed("head");
+    expect(tr.failure("second")).toBe("stands");
+    expect(tr.seated("third")).toBe(false); // still failed before the re-run starts
+    tr.rerun("second");
+    expect(tr.seated("third")).toBe(true); // not held during the re-run...
+    expect(tr.baseFor("third")).toEqual({ wait: false, base: "H1" }); // ...and it skips the re-running member
+  });
+
+  it("a member already rebuilt past a failed one stays off its commit when it lands ahead and when the re-run starts", () => {
+    const tr = train(5);
+    join(tr, ["head", "failed", "behind"]);
+    tr.seated("head");
+    prep(tr, "head", "main0", "H1");
+    prep(tr, "failed", "H1", "F1");
+    prep(tr, "behind", "F1", "B1");
+    tr.failed("failed");
+    expect(tr.failure("failed")).toBe("wait");
+    expect(tr.stale("behind")).toBe("ahead_changed");
+    tr.restack("behind");
+    prep(tr, "behind", "H1", "B2");
+    tr.passed("behind");
+    // Head lands: F is now the head, failed; X is on H1, which is main.
+    tr.passed("head");
+    tr.landed("head");
+    expect(tr.isHead("failed")).toBe(true);
+    expect(tr.stale("behind")).toBeNull();
+    expect(tr.baseFor("behind")).toEqual({ wait: false, base: null });
+    // F's failure now stands; its re-run starts and must not bounce X back onto F1.
+    expect(tr.failure("failed")).toBe("stands");
+    expect(tr.rerun("failed")).toBe(true);
+    expect(tr.stale("behind")).toBeNull();
+    expect(tr.baseFor("behind")).toEqual({ wait: false, base: null });
+    // Only once F passes does X stack on its commit.
+    tr.passed("failed");
+    expect(tr.stale("behind")).toBe("ahead_changed");
+    tr.restack("behind");
+    expect(tr.baseFor("behind")).toEqual({ wait: false, base: "F1" });
+  });
+
+  it("if the skipped member passes and lands before the member behind reprepares, the behind member is stale on main_moved", () => {
+    const tr = train(5);
+    join(tr, ["head", "failed", "behind"]);
+    tr.seated("head");
+    prep(tr, "head", "main0", "H1");
+    prep(tr, "failed", "H1", "F1");
+    prep(tr, "behind", "F1", "B1");
+    tr.failed("failed");
+    tr.restack("behind");
+    prep(tr, "behind", "H1", "B2");
+    tr.passed("behind");
+    tr.passed("head");
+    tr.landed("head");
+    tr.passed("failed");
+    tr.landed("failed");
+    expect(tr.isHead("behind")).toBe(true);
+    expect(tr.stale("behind")).toBe("main_moved");
+  });
+
+  it("a late answer about main after the head lands does not roll main back and restack the new head (BOS-4550)", () => {
+    const tr = train(5);
+    join(tr, ["head", "behind", "tail"]);
+    tr.seated("head");
+    tr.prepared("head", { base: "main0", commit: "H1", tree: "tH", onMain: true });
+    prep(tr, "behind", "H1", "B1");
+    prep(tr, "tail", "B1", "T1");
+    tr.passed("head");
+    tr.passed("behind");
+    tr.landed("head");
+    expect(tr.isHead("behind")).toBe(true);
+    // A clashing member's land-alone probe fetched main0 just before the landing answered: the answer arrives late.
+    tr.onMain("main0");
+    expect(tr.stale("behind")).toBeNull();
+    expect(tr.stale("tail")).toBeNull();
+  });
+
+  it("a prepare on main that fetched the old tip before a skipped head landed is stale on main_moved (BOS-4550)", () => {
+    const tr = train(5);
+    join(tr, ["head", "failed", "behind"]);
+    tr.seated("head");
+    tr.prepared("head", { base: "main0", commit: "H1", tree: "tH", onMain: true });
+    prep(tr, "failed", "H1", "F1");
+    prep(tr, "behind", "F1", "B1");
+    tr.failed("failed");
+    tr.restack("behind");
+    tr.passed("head");
+    tr.landed("head");
+    expect(tr.baseFor("behind")).toEqual({ wait: false, base: null });
+    // The skipped head passes and lands F1 while behind's prepare on main still fetches H1.
+    tr.passed("failed");
+    tr.landed("failed");
+    tr.prepared("behind", { base: "H1", commit: "B2", tree: "tB2", onMain: true });
+    expect(tr.stale("behind")).toBe("main_moved");
+  });
+
+  it("a priority-0 fix behind a failed head skips its commit and prepares on main (BOS-3983, BOS-4550)", () => {
+    const tr = train(5);
+    join(tr, ["head", "failed"]);
+    tr.seated("head");
+    prep(tr, "head", "main0", "H1");
+    prep(tr, "failed", "H1", "F1");
+    tr.failed("failed");
+    tr.passed("head");
+    tr.landed("head");
+    tr.join("normal", { priority: 1, place: 50 });
+    expect(tr.seated("normal")).toBe(false);
+    tr.join("fix", { priority: 0, place: 99 });
+    expect(tr.seated("fix")).toBe(true);
+    expect(tr.seatedIds()).toEqual(["failed", "fix"]);
+    expect(tr.baseFor("fix")).toEqual({ wait: false, base: null });
+  });
+
+  it("GitHub CI defer and cover skip the failed member together (BOS-4239)", () => {
+    const tr = train(5);
+    join(tr, ["H", "F", "X"]);
+    tr.seated("H");
+    tr.prepared("H", { base: "main0", commit: "H1", tree: "tH", onMain: true });
+    prep(tr, "F", "H1", "F1");
+    prep(tr, "X", "F1", "X1");
+    tr.checkStarted("H", "H1");
+    tr.failed("F");
+    expect(tr.stale("X")).toBe("ahead_changed");
+    tr.restack("X");
+    prep(tr, "X", "H1", "X2");
+    expect(tr.ciPlan("H")).toEqual({ kind: "defer", to: "X" });
+    tr.ciState("X", "X2", "passed");
+    expect(tr.ciCoveredBy("H")).toEqual({ ticketId: "X", commit: "X2" });
+    expect(tr.ciCleared("H")).toBe(true);
+    expect(tr.ciCoveredBy("F")).toBeNull(); // X isn't built on F's commit
+    expect(tr.place("X")).toEqual({ place: 3, ahead: ["H"] });
+  });
+});
+
+// BOS-4550 against the earlier train rules (BOS-3955 review rule): one test per rule, ordering and slot rules at 1, 3 and 5.
+describe("merge train: the failed-member hold against earlier rules (BOS-4550, BOS-3955)", () => {
+  const ids = ["a", "b", "c", "d", "e"];
+
+  for (const seats of [1, 3, 5]) {
+    // BOS-1366 / BOS-1504: seats = check slots, order by tier then place; base is the member ahead unless it is skipped.
+    it(`at ${seats} seat${seats > 1 ? "s" : ""}: order is by place and a failed member waiting ahead is skipped as a base`, () => {
+      const tr = train(seats);
+      ids.forEach((id, i) => tr.join(id, { priority: 1, place: (i + 1) * 10 }));
+      expect(tr.seated("a")).toBe(true);
+      expect(tr.seatedIds()).toEqual(ids.slice(0, seats));
+      expect(tr.queue()).toEqual(ids.slice(seats));
+      let base = "main0";
+      tr.seatedIds().forEach((id) => {
+        prep(tr, id, base, `${id}1`);
+        base = `${id}1`;
+      });
+      if (seats > 1) {
+        const failed = tr.seatedIds()[1]!;
+        tr.failed(failed);
+        expect(tr.failure(failed)).toBe("wait");
+        tr.join("z", { priority: 1, place: 1 });
+        expect(tr.seated("z")).toBe(false);
+        expect(tr.queue()[0]).toBe("z");
+        if (seats > 2) {
+          const behind = tr.seatedIds()[2]!;
+          expect(tr.stale(behind)).toBe("ahead_changed");
+          expect(tr.baseFor(behind)).toEqual({ wait: false, base: tr.list()[0]!.commit });
+        }
+      }
+    });
+
+    // BOS-3859 / BOS-3940 / BOS-4013: the unproven cap and its spare-slot lift still apply, but spare slots don't beat the hold.
+    it(`at ${seats} seat${seats > 1 ? "s" : ""}: cap and spare slots still work and spare slots seat nobody behind a failed member`, () => {
+      const spare = { v: seats * 2 };
+      const tr = new MergeTrain({ seats: () => seats, now: () => 0, spare: () => spare.v });
+      tr.join("head", { priority: 1, place: 1 });
+      expect(tr.seated("head")).toBe(true);
+      prep(tr, "head", "main0", "H1");
+      if (seats === 1) {
+        tr.join("next", { priority: 1, place: 2 });
+        expect(tr.seated("next")).toBe(false);
+        tr.landed("head");
+        expect(tr.seated("next")).toBe(true);
+        expect(tr.baseFor("next")).toEqual({ wait: false, base: null });
+        return;
+      }
+      tr.join("second", { priority: 1, place: 2 });
+      expect(tr.seated("second")).toBe(true);
+      prep(tr, "second", "H1", "S1");
+      tr.failed("second");
+      expect(tr.failure("second")).toBe("wait");
+      tr.join("third", { priority: 1, place: 3 });
+      expect(tr.seated("third")).toBe(false);
+      tr.rerun("second");
+      expect(tr.seated("third")).toBe(true);
+      expect(tr.baseFor("third")).toEqual({ wait: false, base: "H1" });
+    });
+
+    // BOS-4015: a seat whose own check passed needs no check slot, so it doesn't fill the train.
+    it(`at ${seats} seat${seats > 1 ? "s" : ""}: passed seats waiting on GitHub need no slot and still admit one more`, () => {
+      const spare = { v: 1_000 };
+      const tr = new MergeTrain({ seats: () => seats, now: () => 0, spare: () => spare.v, unprovenCap: () => seats });
+      let base = "main0";
+      for (let i = 0; i < seats; i++) {
+        const id = `m${i}`;
+        tr.join(id, { priority: 1, place: i + 1 });
+        expect(tr.seated(id)).toBe(true);
+        tr.prepared(id, { base, commit: `${id}1`, tree: `t-${id}`, onMain: i === 0 });
+        base = `${id}1`;
+        tr.passed(id);
+        tr.ciState(id, `${id}1`, "pending");
+      }
+      tr.join("x", { priority: 1, place: 100 });
+      expect(tr.seated("x")).toBe(true);
+      expect(tr.place("x")).toEqual({ place: seats + 1, ahead: Array.from({ length: seats }, (_, i) => `m${i}`) });
+    });
+
+    // BOS-1515: the empty-seat clock stays quiet while the failed-member hold keeps a waiting ticket out of a free seat.
+    it(`at ${seats} seat${seats > 1 ? "s" : ""}: a hold on a failed member is not an empty-seat stall`, () => {
+      const clock = { t: 1_000 };
+      const spare = { v: seats * 2 };
+      const tr = new MergeTrain({ seats: () => seats, now: () => clock.t, spare: () => spare.v, unprovenCap: () => seats });
+      tr.join("head", { priority: 1, place: 1 });
+      tr.seated("head");
+      prep(tr, "head", "main0", "H1");
+      tr.join("second", { priority: 1, place: 2 });
+      tr.seated("second");
+      if (seats > 1) {
+        prep(tr, "second", "H1", "S1");
+        tr.failed("second");
+        tr.join("third", { priority: 1, place: 3 });
+        expect(tr.seated("third")).toBe(false);
+        clock.t = 2_000;
+        expect(tr.facts().emptySeatSince).toBeNull();
+        tr.passed("head");
+        tr.rerun("second");
+        expect(tr.seated("third")).toBe(true);
+      }
+      expect(tr.facts().emptySeatSince).toBeNull();
+    });
+  }
+
+  // BOS-3983: the fix-first hold still displaces and later re-seats members; a bypassed failed member is cleared on re-seating.
+  it("a fix-first hold still ends the hold on landing and re-seats the displaced members in order (BOS-3983)", () => {
+    const tr = train(5);
+    tr.join("a", { priority: 1, place: 1 });
+    tr.join("b", { priority: 1, place: 2 });
+    tr.seated("a");
+    prep(tr, "a", "main0", "A1");
+    prep(tr, "b", "A1", "B1");
+    tr.failed("b");
+    tr.join("fix", { priority: 0, place: 3, fixesMain: true });
+    expect(tr.seatedIds()).toEqual(["fix"]);
+    expect(tr.queue()).toEqual(["a", "b"]);
+    tr.landed("fix");
+    tr.movedBackSeen("a");
+    tr.movedBackSeen("b");
+    expect(tr.seated("a")).toBe(true);
+    expect(tr.seatedIds()).toEqual(["a", "b"]);
+    expect(tr.facts().seated).toEqual(["a", "b"]);
+  });
+
+  // BOS-1604: restacks off a failed base count normally toward the cap and thrash alarm; starting a re-run doesn't bounce them.
+  it("restacks off a failed base count toward the cap and thrash, and the re-run doesn't bounce them (BOS-1604)", () => {
+    const clock = { t: 0 };
+    const tr = train(5, clock);
+    tr.join("head", { priority: 1, place: 1 });
+    tr.join("failed", { priority: 1, place: 2 });
+    tr.join("behind", { priority: 1, place: 3 });
+    tr.seated("head");
+    prep(tr, "head", "main0", "H1");
+    prep(tr, "failed", "H1", "F1");
+    prep(tr, "behind", "F1", "B1");
+    tr.failed("failed");
+    clock.t = 120_000;
+    expect(tr.restack("behind")).toBe(true);
+    prep(tr, "behind", "H1", "B2");
+    expect(tr.list().find((m) => m.ticketId === "behind")).toMatchObject({ restacks: 1 });
+    tr.passed("head");
+    expect(tr.rerun("failed")).toBe(true);
+    expect(tr.stale("behind")).toBeNull();
+    expect(tr.facts().thrashSince).toBeNull();
+    let stopped = false;
+    for (let i = 0; i < TRAIN_RESTACK_CAP + 5; i++) {
+      prep(tr, "behind", "H1", `B${i + 3}`);
+      if (!tr.restack("behind")) {
+        stopped = true;
+        break;
+      }
+    }
+    expect(stopped).toBe(true);
+    expect(tr.facts().thrashSince).not.toBeNull();
+  });
+
+  // BOS-1289: failed/bypassed are memory only. A rebuilt train has no memory of the hold and seats by its seed order and cap.
+  it("a server restart partway through the hold: the rebuilt train has no failed state and seats by seed order and cap", () => {
+    const spare = { v: 3 };
+    const before = new MergeTrain({ seats: () => 5, now: () => 0, spare: () => spare.v });
+    before.join("head", { priority: 1, place: 0 });
+    before.join("second", { priority: 1, place: 1 });
+    before.seated("head");
+    prep(before, "head", "main0", "H1");
+    prep(before, "second", "H1", "S1");
+    before.failed("second");
+    before.join("third", { priority: 1, place: 2 });
+    expect(before.seated("third")).toBe(false);
+
+    const rebuilt = new MergeTrain({ seats: () => 5, now: () => 0, spare: () => spare.v });
+    rebuilt.seedOrder(["head"]); // only head's merge job is still live; second's failed job is finished
+    rebuilt.join("third", { priority: 1, place: 2 });
+    expect(rebuilt.seated("third")).toBe(false); // waits for the seed
+    rebuilt.join("head", { priority: 1, place: 0 });
+    expect(rebuilt.seated("head")).toBe(true);
+    expect(rebuilt.seated("third")).toBe(true); // no memory of second's failure: normal cap/spare applies
+    expect(rebuilt.baseFor("third")).toEqual({ wait: true }); // waits for head's commit, no failed commit skipped
+    prep(rebuilt, "head", "main0", "H1");
+    expect(rebuilt.baseFor("third")).toEqual({ wait: false, base: "H1" });
+  });
+});

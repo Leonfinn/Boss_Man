@@ -1,5 +1,5 @@
 {
-  "id": "93e43657-a921-4941-bf94-82dfa85d4f35",
+  "id": "911d6c28-4f2c-43fa-9a70-e341867778f1",
   "prevId": "81bad20c-0295-4899-80af-c311272c0cc7",
   "version": "7",
   "dialect": "postgresql",
@@ -165,6 +165,28 @@
           ],
           "isUnique": false,
           "where": "\"activity\".\"kind\" = 'overlap_hold' and \"activity\".\"detail\"->>'remerge' = 'true'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_repeat_watch": {
+          "name": "activity_repeat_watch",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"detail\"->>'runId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"activity\".\"kind\" = 'run_repeat_watch'",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -15458,62 +15480,6 @@
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false
-    },
-    "public.merge_restart_holds": {
-      "checkConstraints": {},
-      "columns": {
-        "since": {
-          "default": "now()",
-          "name": "since",
-          "notNull": true,
-          "primaryKey": false,
-          "type": "timestamp with time zone"
-        },
-        "ticket_id": {
-          "name": "ticket_id",
-          "notNull": true,
-          "primaryKey": true,
-          "type": "uuid"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "foreignKeys": {
-        "merge_restart_holds_ticket_id_tickets_id_fk": {
-          "columnsFrom": [
-            "ticket_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "name": "merge_restart_holds_ticket_id_tickets_id_fk",
-          "onDelete": "cascade",
-          "onUpdate": "no action",
-          "tableFrom": "merge_restart_holds",
-          "tableTo": "tickets"
-        }
-      },
-      "indexes": {
-        "merge_restart_holds_since_idx": {
-          "columns": [
-            {
-              "asc": true,
-              "expression": "since",
-              "isExpression": false,
-              "nulls": "last"
-            }
-          ],
-          "concurrently": false,
-          "isUnique": false,
-          "method": "btree",
-          "name": "merge_restart_holds_since_idx",
-          "with": {}
-        }
-      },
-      "isRLSEnabled": false,
-      "name": "merge_restart_holds",
-      "policies": {},
-      "schema": "",
-      "uniqueConstraints": {}
     }
   },
   "enums": {

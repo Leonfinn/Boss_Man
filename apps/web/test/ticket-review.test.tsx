@@ -106,6 +106,13 @@ describe("ticket in review", () => {
     show({ repoUrl: null }, []);
     expect(await screen.findByText("Approving marks it done.")).toBeTruthy();
   });
+
+  it("BOS-4017: with no code repo and a sign-off card open, the one press finishes the work, never merges", async () => {
+    show({ repoUrl: null, noCode: true, signoffWaiting: true }, []);
+    expect(await screen.findByText(/This is also your sign-off: one press approves, signs off and finishes it\./)).toBeTruthy();
+    expect(screen.queryByText(/signs off and merges\./)).toBeNull();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeTruthy();
+  });
 });
 
 describe("phone ordering hooks (BOS-245)", () => {
