@@ -6,7 +6,7 @@
 # Each service must keep a mem_limit; apps/server/test/compose-memory-limits.test.ts checks that.
 # For more than one tool server, give each tool server and its guard their own volume: in a shared one, one guard's
 # value releases the other's tool server before its own guard is ready.
-#   BOSSMAN_TOOLSERVER_IMAGE   the tool server image you run
+#   BOSSMAN_TOOLSERVER_IMAGE    the tool server image you run
 #   BOSSMAN_TOOLSERVER_COMMAND  the command that image runs (its entrypoint followed by its command); this file starts it
 #                               through a small wait, which replaces the image's own start. To see it, run
 #                               docker image inspect --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}}'
