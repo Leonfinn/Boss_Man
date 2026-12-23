@@ -39,6 +39,7 @@ import { checkMigrations, journalAt, journalProblems, rebaseMigrations } from ".
 import { carryVerdict, nameList } from "./merge-carry.js";
 import { trackCheckGroup, untrackCheckGroup } from "./cpu-sampler.js";
 import { checkSignoffCovers, type SignoffCover } from "./signoff-covers.js";
+import { storeEnv } from "./store.js";
 
 const run = promisify(execFile);
 
@@ -1798,7 +1799,7 @@ export class Workspaces {
     const readWrite: string[] = [];
     if (this.jobFence?.pnpmStore) {
       mkdirSync(this.jobFence.pnpmStore, { recursive: true });
-      env.npm_config_store_dir = this.jobFence.pnpmStore;
+      Object.assign(env, storeEnv(this.jobFence.pnpmStore, this.baseEnv));
       readWrite.push(this.jobFence.pnpmStore);
     }
     // BOS-1095: the web tests find Playwright through NODE_PATH (a global npm tool) and its browsers through
@@ -1857,14 +1858,14 @@ export class Workspaces {
       // A merge check gets this.pnpmStore (its own gate store); a fenced job gets job.fence.env (the shared store);
       // a job on a runner that can't fence falls back to the shared job store, never this.pnpmStore (the gate's), so it
       // doesn't start a store in HOME either (BOS-568 review).
-      const storeEnv = job ? (job.fence ? job.fence.env : this.jobFence?.pnpmStore ? { npm_config_store_dir: this.jobFence.pnpmStore } : {}) : this.pnpmStore ? { npm_config_store_dir: this.pnpmStore } : {};
+      const storeVars = job ? (job.fence ? job.fence.env : this.jobFence?.pnpmStore ? storeEnv(this.jobFence.pnpmStore, this.baseEnv) : {}) : this.pnpmStore ? storeEnv(this.pnpmStore, this.baseEnv) : {};
       // BOS-805: a job also takes a runner slot from the same coord dir (the server's slot orders jobs, the runner's slots are the
       // machine's real limit, shared with hand-run checks and the vitest guard). Only the lock, the slot count (proof) and the
       // runner's slot script are passed on: the job keeps its own result store ("off" in its fence env).
       const queueEnv = this.coordDir ? checkQueueEnv(this.coordDir, this.baseEnv.BOSSMAN_CHECK_SLOT) : null;
       const jobTakesSlot = !!job && !!queueEnv?.BOSSMAN_CHECK_SLOT && existsSync(path.join(dir, "scripts", "check-all.sh"));
       const jobQueueEnv = jobTakesSlot && queueEnv ? { CHECK_ALL_LOCK: queueEnv.CHECK_ALL_LOCK, CHECK_ALL_PAIR_PROOF: queueEnv.CHECK_ALL_PAIR_PROOF, BOSSMAN_CHECK_SLOT: queueEnv.BOSSMAN_CHECK_SLOT } : { BOSSMAN_CHECK_NO_LOCK: "1" };
-      let env = { PATH: this.baseEnv.PATH, HOME: this.baseEnv.HOME, CI: "1", BOSSMAN_MERGE_CHECK: "1", ...this.browserToolEnv(), ...(job ? jobQueueEnv : queueEnv ?? {}), ...storeEnv } as NodeJS.ProcessEnv;
+      let env = { PATH: this.baseEnv.PATH, HOME: this.baseEnv.HOME, CI: "1", BOSSMAN_MERGE_CHECK: "1", ...this.browserToolEnv(), ...(job ? jobQueueEnv : queueEnv ?? {}), ...storeVars } as NodeJS.ProcessEnv;
       // BOS-614: a tree that takes part in the check line (it has scripts/check-all.sh) waits for its slot through the runner's
       // own check-slot.sh, not through the branch's copy of the queue rules: a branch based on older main brought older rules,
       // and old and new waiters jammed with both slots free. Inside, the branch's script gets a private lock and goes straight on.
@@ -2015,7 +2016,7 @@ export class Workspaces {
     if (pnpmStore) {
       mkdirSync(pnpmStore, { recursive: true });
       // pnpm keeps the store's location in HOME's config; without this it starts a new store in the copy.
-      out.npm_config_store_dir = pnpmStore;
+      Object.assign(out, storeEnv(pnpmStore, this.baseEnv));
       readWrite.push(pnpmStore);
     } else delete out.npm_config_store_dir; // never the gate's own store (BOS-568): the fence doesn't grant it
     if (this.baseEnv.NPM_CONFIG_PREFIX) out.NPM_CONFIG_PREFIX = this.baseEnv.NPM_CONFIG_PREFIX;

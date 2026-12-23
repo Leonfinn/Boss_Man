@@ -23,6 +23,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 });
 
 const { diskUsage, Workspaces } = await import("../src/workspace.js");
+const { storeEnv } = await import("../src/store.js");
 
 const ENV = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: ENV }).trim();
@@ -340,7 +341,14 @@ describe("two checkouts share installed packages via pnpm's store (BOS-3938)", (
     const workRoot = tmp("bm-pnpm-work-");
     const store = path.join(workRoot, ".pnpm-store");
     mkdirSync(store, { recursive: true });
-    const pnpmEnv = { ...process.env, npm_config_store_dir: store, XDG_CACHE_HOME: path.join(stage, "cache") };
+    // ZFS, btrfs and XFS can clone a file, and pnpm's own choice there is a clone: a new inode per checkout, which the
+    // size walk counts in full. This preload lets a clone succeed on any machine, so the runner's settings are tested there.
+    const canClone = path.join(stage, "can-clone.cjs");
+    writeFileSync(
+      canClone,
+      'const fs = require("node:fs");\nconst copy = fs.copyFileSync;\nfs.copyFileSync = (a, b, mode) => copy(a, b, mode & ~fs.constants.COPYFILE_FICLONE_FORCE);\n',
+    );
+    const pnpmEnv: NodeJS.ProcessEnv = { ...process.env, ...storeEnv(store, {}), XDG_CACHE_HOME: path.join(stage, "cache"), NODE_OPTIONS: `--require ${canClone}` };
 
     const makeCheckout = (name: string) => {
       const dir = path.join(workRoot, "tickets", name);
@@ -372,6 +380,12 @@ describe("two checkouts share installed packages via pnpm's store (BOS-3938)", (
     expect(binA.dev).toBe(binB.dev);
     expect(binA.ino).toBe(binB.ino);
     expect(binA.nlink).toBeGreaterThanOrEqual(3);
+
+    // The control: left to choose, pnpm clones here, so the link above comes from the runner's setting.
+    const unset = makeCheckout("ticket-c");
+    const { npm_config_package_import_method: _, ...autoEnv } = pnpmEnv;
+    execFileSync("pnpm", ["install", "--offline", "--prefer-offline", "--ignore-scripts"], { cwd: unset, env: autoEnv, encoding: "utf8" });
+    expect(statSync(path.join(unset, "node_modules", "shared-pkg", "data", "f0.txt")).ino).not.toBe(binA.ino);
 
     const seen = new Set<string>();
     const firstWithShared = await diskUsage(first, { seen });
