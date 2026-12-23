@@ -131,29 +131,55 @@ export async function measureFolder(
   return { bytes, inside: topParts(parts) };
 }
 
+/** Where a path inside an agent's home is counted (relative to the home, "/"-joined). Anything not named here is "the rest". */
+type HomeBucket = "opencode" | "claude" | "caches" | "rest";
+const HOME_BUCKETS: Record<string, HomeBucket> = {
+  ".local/share/opencode": "opencode", // OpenCode's session database (opencode-prune.ts)
+  ".claude": "claude", // Claude's run transcripts (agent-history.ts) and settings
+  ".npm": "caches", // npm's download cache
+  ".cache": "caches", // pnpm, Claude's own and the browsers' caches
+};
+/** Folders on the way down to a named one: their own entry is "the rest", their children are looked at one by one. */
+const HOME_WAYPOINTS = new Set([".local", ".local/share"]);
+
 /**
- * Each agent's home is `agents/<id>`; OpenCode keeps its database in `<home>/.local/share/opencode`. Null when there are no homes
- * to split. `bytes` is the whole `agents` folder (its own entry plus every home), so the folder total is unchanged by the split.
+ * Each agent's home is `agents/<id>`. BOS-3475 round 2: the homes are split four ways (OpenCode's databases, Claude's run history,
+ * download caches, the rest), because the review found ~38 GiB of the homes was not OpenCode and nobody had said what it was. One
+ * walk per home with one shared `seen` set, so a hard-linked file is counted once and in exactly one part, and the parts add up to
+ * the folder. Links are never followed: a folder is only walked into when lstat says it is a real folder. Null when there are no homes.
  */
 async function splitAgentHomes(agentsDir: string, usage: (d: string) => Promise<number>, entryBytes: StatSize): Promise<{ parts: InsidePart[]; bytes: number } | null> {
   const homes = await readdir(agentsDir).catch(() => [] as string[]);
   if (!homes.length) return null;
-  let opencode = 0;
+  const sums: Record<HomeBucket, number> = { opencode: 0, claude: 0, caches: 0, rest: entryBytes(await lstat(agentsDir)) };
   let databases = 0;
-  let other = entryBytes(await lstat(agentsDir));
-  for (const h of homes) {
-    const home = path.join(agentsDir, h);
-    const whole = await usage(home);
-    const oc = Math.min(whole, await usage(path.join(home, ".local", "share", "opencode")));
-    if (oc > 0) databases++;
-    opencode += oc;
-    other += whole - oc;
-  }
+  const walkInto = async (abs: string, rel: string): Promise<void> => {
+    const st = await lstat(abs).catch(() => null);
+    if (!st) return;
+    sums.rest += entryBytes(st);
+    if (!st.isDirectory()) return;
+    for (const n of await readdir(abs).catch(() => [] as string[])) {
+      const childRel = rel ? `${rel}/${n}` : n;
+      const childAbs = path.join(abs, n);
+      const bucket = HOME_BUCKETS[childRel];
+      if (bucket) {
+        const size = await usage(childAbs);
+        sums[bucket] += size;
+        if (bucket === "opencode" && size > 0) databases++;
+      } else if (HOME_WAYPOINTS.has(childRel)) await walkInto(childAbs, childRel);
+      else sums.rest += await usage(childAbs);
+    }
+  };
+  for (const h of homes) await walkInto(path.join(agentsDir, h), "");
+  const n = homes.length;
+  const homesWord = `${n} agent home${n === 1 ? "" : "s"}`;
   return {
-    bytes: opencode + other,
+    bytes: sums.opencode + sums.claude + sums.caches + sums.rest,
     parts: [
-      { name: `OpenCode history inside ${databases} agent home${databases === 1 ? "" : "s"}`, bytes: opencode },
-      { name: `the rest of ${homes.length} agent home${homes.length === 1 ? "" : "s"}`, bytes: other },
+      { name: `OpenCode history inside ${databases} agent home${databases === 1 ? "" : "s"}`, bytes: sums.opencode },
+      { name: `Claude run history inside ${homesWord}`, bytes: sums.claude },
+      { name: `download caches inside ${homesWord}`, bytes: sums.caches },
+      { name: `the rest of ${homesWord}`, bytes: sums.rest },
     ],
   };
 }

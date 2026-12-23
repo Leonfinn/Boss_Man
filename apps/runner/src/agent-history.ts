@@ -6,7 +6,8 @@
 // Safe by construction:
 // - Only files named `<anything>.jsonl` directly in a project folder, and session folders named with a UUID, are removed. The
 //   project's `memory` folder (the agent's notes, kept across runs) and everything else in the home are never touched.
-// - An agent with a run live right now is skipped whole, and anything modified inside the keep-for window stays.
+// - An agent with a run live or starting is skipped whole, checked again right before every removal, and a session with any
+//   file modified inside the keep-for window stays whole (its transcript and its folder of tool results go together or not at all).
 // - Nothing is followed through a link: agent homes are the agent's (BOS-321 treats agents as untrusted), so every folder on
 //   the way down is looked at with lstat and must be a real folder, and a file must be a real file.
 // - A run that reopens a session whose transcript is gone starts a fresh one (session-manager.ts); only the earlier conversation is lost.
@@ -61,13 +62,48 @@ function sizeOf(p: string): number {
   return total;
 }
 
+/**
+ * The newest change anywhere in a path (links not followed). A folder's own mtime changes only when an entry is added or removed
+ * directly in it, not when a file deeper down (tool-results/, subagents/) is written, so the folder alone can look old while a
+ * run wrote into it today (review round 1, must-fix 1).
+ */
+function newestMtime(p: string): number {
+  const st = lstatSync(p, { throwIfNoEntry: false });
+  if (!st) return 0;
+  let newest = st.mtimeMs;
+  if (st.isDirectory()) for (const n of names(p)) newest = Math.max(newest, newestMtime(path.join(p, n)));
+  return newest;
+}
+
+/**
+ * One session's files in a project folder: `<id>.jsonl` and the `<id>/` folder beside it. They are judged and removed as one:
+ * the session's age is the newest change in either, so a fresh tool result keeps the transcript and a fresh transcript keeps its
+ * folder. A `.jsonl` not named with a UUID is a session of its own, judged by itself.
+ */
+function sessionsIn(dir: string): Map<string, string[]> {
+  const sessions = new Map<string, string[]>();
+  for (const entry of names(dir)) {
+    const st = lstatSync(path.join(dir, entry), { throwIfNoEntry: false });
+    if (!st) continue;
+    let id: string | null = null;
+    if (st.isFile() && entry.endsWith(".jsonl")) id = entry.slice(0, -".jsonl".length);
+    else if (st.isDirectory() && UUID.test(entry)) id = entry;
+    if (id === null) continue; // `memory` and anything else the agent keeps stays
+    const key = UUID.test(id) ? id.toLowerCase() : `file:${entry}`;
+    sessions.set(key, [...(sessions.get(key) ?? []), path.join(dir, entry)]);
+  }
+  return sessions;
+}
+
 export async function pruneAgentHistory(opts: AgentHistoryOptions): Promise<AgentHistoryResult> {
   const result: AgentHistoryResult = { agents: 0, removed: 0, bytes: 0 };
   if (!(opts.keepDays > 0) || !realDir(opts.agentsRoot)) return result;
   const cutoff = (opts.now ?? Date.now()) - opts.keepDays * DAY;
-  const live = new Set(opts.liveAgentIds?.() ?? []);
+  // Read again right before every removal, not once for the pass: the walk lets other work run between projects, and a run
+  // may start for this agent meanwhile (review round 1, must-fix 2). The session manager counts a run from run.start, setup included.
+  const isLive = (agent: string) => new Set(opts.liveAgentIds?.() ?? []).has(agent);
   for (const agent of names(opts.agentsRoot)) {
-    if (!UUID.test(agent) || live.has(agent)) continue;
+    if (!UUID.test(agent) || isLive(agent)) continue;
     // Every folder from the agents' root down must be a real folder, not a link to somewhere else.
     const home = path.join(opts.agentsRoot, agent);
     const projects = path.join(home, ".claude", "projects");
@@ -76,23 +112,21 @@ export async function pruneAgentHistory(opts: AgentHistoryOptions): Promise<Agen
     for (const project of names(projects)) {
       const dir = path.join(projects, project);
       if (!realDir(dir)) continue;
-      for (const entry of names(dir)) {
-        const target = path.join(dir, entry);
-        const st = lstatSync(target, { throwIfNoEntry: false });
-        if (!st || st.mtimeMs >= cutoff) continue;
-        const transcript = st.isFile() && entry.endsWith(".jsonl");
-        const sessionFolder = st.isDirectory() && UUID.test(entry);
-        if (!transcript && !sessionFolder) continue; // `memory` and anything else the agent keeps stays
-        const bytes = sizeOf(target);
-        try {
-          rmSync(target, { recursive: true, force: true });
-        } catch (err) {
-          opts.log?.(`Agent history clean-up: couldn't remove ${target}: ${String((err as Error)?.message ?? err).slice(0, 200)}`);
-          continue;
+      for (const targets of sessionsIn(dir).values()) {
+        if (Math.max(...targets.map(newestMtime)) >= cutoff) continue;
+        if (isLive(agent)) break; // a run started for this agent: leave the rest of its home alone
+        for (const target of targets) {
+          const bytes = sizeOf(target);
+          try {
+            rmSync(target, { recursive: true, force: true });
+          } catch (err) {
+            opts.log?.(`Agent history clean-up: couldn't remove ${target}: ${String((err as Error)?.message ?? err).slice(0, 200)}`);
+            continue;
+          }
+          result.removed++;
+          result.bytes += bytes;
+          touched = true;
         }
-        result.removed++;
-        result.bytes += bytes;
-        touched = true;
       }
       // Don't hold the runner for a long walk: let anything else waiting go between projects.
       await new Promise<void>((r) => setImmediate(r));

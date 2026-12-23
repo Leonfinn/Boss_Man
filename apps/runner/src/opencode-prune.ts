@@ -894,7 +894,7 @@ async function reclaim(
   alreadyHeld = false,
 ): Promise<ReclaimState | null> {
   const stepPages = Math.max(1, Math.floor(opts.stepPages ?? 2000));
-  const maxSteps = Math.max(1, Math.floor(opts.maxSteps ?? 512));
+  const maxSteps = Math.max(1, Math.floor(opts.maxSteps ?? DEFAULT_MAX_STEPS));
   const sliceSteps = Math.max(1, Math.min(maxSteps, Math.floor(opts.vacuumSliceSteps ?? DEFAULT_VACUUM_SLICE_STEPS)));
   const incTimeoutMs = Math.max(1_000, Math.floor(opts.incrementalTimeoutMs ?? DEFAULT_INCREMENTAL_TIMEOUT_MS));
   const retryDelayMs = Math.max(1_000, Math.floor(opts.vacuumRetryDelayMs ?? DEFAULT_VACUUM_RETRY_DELAY_MS));

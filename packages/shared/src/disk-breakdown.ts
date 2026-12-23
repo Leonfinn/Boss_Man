@@ -24,9 +24,9 @@ const DOCKER_LABEL: Record<DiskDockerPart["key"], string> = { images: "Docker im
 // counted once, under Runner working data (BOS-3475: the owner asked whether the two double count; they don't).
 const FOLDER_LABEL: Record<FolderKey, { label: string; note: string }> = {
   workspaces: { label: "Runner workspaces", note: "ticket checkouts, shared repositories, kept scratch folders and the package cache" },
-  runnerData: { label: "Runner working data", note: "each agent's home folder (including each fenced agent's own OpenCode database) and the OpenCode clean-up backups" },
+  runnerData: { label: "Runner working data", note: "each agent's home folder (including the OpenCode database of an agent that has its own) and the OpenCode clean-up backups" },
   claude: { label: "Claude run history", note: "transcripts of Claude runs" },
-  opencode: { label: "OpenCode run history", note: "the runner's own OpenCode folder (its database, snapshots and logs); fenced agents' databases are in Runner working data, not counted here too" },
+  opencode: { label: "OpenCode run history", note: "the runner's own OpenCode folder (its database, snapshots and logs); agents' own databases are in Runner working data, not counted here too" },
 };
 const gb = (n: number) => `${(n / 1024 ** 3).toFixed(1)} GB`;
 
@@ -53,8 +53,8 @@ export function summariseOpencodeDatabases(dbs: readonly OpencodeDatabaseReport[
 /** One sentence about all OpenCode databases, for the line that holds most of them (the runners' working data). */
 export function opencodeDatabasesNote(o: OpencodeDatabases | undefined): string {
   if (!o || o.databases === 0) return "";
-  const parts = [`${o.databases} OpenCode database${o.databases === 1 ? "" : "s"} take ${gb(o.bytes)} (largest ${gb(o.largestBytes)}), ${gb(o.freeBytes)} of that empty pages`];
-  if (o.notIncremental > 0) parts.push(`${o.notIncremental} not yet switched to incremental vacuum, so deleted sessions do not shrink them`);
+  const parts = [`${o.databases} OpenCode database${o.databases === 1 ? "" : "s"} take ${gb(o.bytes)} (largest ${gb(o.largestBytes)}), ${gb(o.freeBytes)} of that space not yet given back`];
+  if (o.notIncremental > 0) parts.push(`${o.notIncremental} not yet set up to shrink, so deleting old sessions does not make ${o.notIncremental === 1 ? "it" : "them"} smaller`);
   parts.push(`${o.sessions} sessions${o.oldestDays === null ? "" : `, the oldest ${o.oldestDays} days old`}`);
   return `. ${parts.join("; ")}`;
 }

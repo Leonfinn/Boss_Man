@@ -8,7 +8,8 @@ import { diskUsage } from "../src/workspace.js";
 
 // BOS-3475. Made-up agent ids and transcripts in a temp folder; ages are set with utimes, so nothing here waits.
 const DAY = 86_400_000;
-const NOW = Date.UTC(2026, 11, 4, 12);
+// Worked out from the clock at run time (no fixed calendar date): every age below is relative to it.
+const NOW = Date.now();
 const A1 = "11111111-1111-4111-8111-111111111111";
 const A2 = "22222222-2222-4222-8222-222222222222";
 const SESSION = "33333333-3333-4333-8333-333333333333";
@@ -33,6 +34,7 @@ describe("agent history clean-up (BOS-3475)", () => {
     put(path.join(project, "recent.jsonl"), 2);
     put(path.join(project, "memory", "MEMORY.md"), 90); // the agent's notes: old, and must stay
     put(path.join(project, SESSION, "tool-results", "x.txt"), 40, 2048);
+    age(path.join(project, SESSION, "tool-results"), 40);
     age(path.join(project, SESSION), 40);
     put(path.join(project, "notes.txt"), 60); // not a transcript
     put(path.join(root, A1, ".claude", "settings.json"), 90);
@@ -51,6 +53,40 @@ describe("agent history clean-up (BOS-3475)", () => {
     for (const kept of [path.join(project, "recent.jsonl"), path.join(project, "memory", "MEMORY.md"), path.join(project, "notes.txt"), path.join(root, A1, ".claude", "settings.json"), path.join(root, A1, ".cache", "thing")]) expect(existsSync(kept)).toBe(true);
     expect(logs).toHaveLength(1);
     expect(logs[0]).toMatch(/removed 2 Claude transcripts untouched for 14 days from 1 agent home/);
+    rmSync(root, { recursive: true });
+  });
+
+  it("keeps a session whole while any file in it is fresh, however old its folder looks (round 1, must-fix 1)", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "bm-history-"));
+    const project = path.join(root, A1, ".claude", "projects", "p");
+    const S2 = "66666666-6666-4666-8666-666666666666";
+    // Rod's probe: folder 30 days old by its own mtime, a tool result and the transcript written today.
+    put(path.join(project, SESSION, "tool-results", "fresh.txt"), 0);
+    age(path.join(project, SESSION, "tool-results"), 30);
+    age(path.join(project, SESSION), 30);
+    put(path.join(project, `${SESSION}.jsonl`), 0);
+    // Old transcript, but a tool result in its folder written today: both stay.
+    put(path.join(project, S2, "subagents", "agent-1.jsonl"), 0);
+    age(path.join(project, S2, "subagents"), 30);
+    age(path.join(project, S2), 30);
+    put(path.join(project, `${S2}.jsonl`), 30);
+    const r = await pruneAgentHistory({ agentsRoot: root, keepDays: 14, now: NOW });
+    expect(r.removed).toBe(0);
+    for (const kept of [path.join(project, SESSION, "tool-results", "fresh.txt"), path.join(project, `${SESSION}.jsonl`), path.join(project, S2, "subagents", "agent-1.jsonl"), path.join(project, `${S2}.jsonl`)]) expect(existsSync(kept)).toBe(true);
+    rmSync(root, { recursive: true });
+  });
+
+  it("stops on an agent whose run starts partway through the pass (round 1, must-fix 2)", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "bm-history-"));
+    const first = path.join(root, A1, ".claude", "projects", "p1", "old.jsonl");
+    const second = path.join(root, A1, ".claude", "projects", "p2", "old.jsonl");
+    put(first, 30);
+    put(second, 30);
+    // The run starts as soon as one transcript is gone (between projects, where the walk lets other work run).
+    const live = () => (existsSync(first) && existsSync(second) ? [] : [A1]);
+    const r = await pruneAgentHistory({ agentsRoot: root, keepDays: 14, now: NOW, liveAgentIds: live });
+    expect(r.removed).toBe(1);
+    expect([existsSync(first), existsSync(second)].filter(Boolean)).toHaveLength(1);
     rmSync(root, { recursive: true });
   });
 

@@ -5,7 +5,7 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { RunnerEvent } from "@boss-man/shared";
 import { levelFor, probeLandlock } from "../src/fence.js";
 import { probeModels } from "../src/models-probe.js";
