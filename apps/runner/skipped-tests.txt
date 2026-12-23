@@ -13,7 +13,8 @@ test/guard-probe.test.ts | needs Linux with a default gateway in /proc/net/route
 test/models-probe.test.ts | needs the real Claude adapter binary
 test/opencode.test.ts | needs OPENCODE_BIN pointing at a real OpenCode binary
 test/plan-mode.test.ts | needs the Claude adapter binary
-test/resume-spike.test.ts | opt-in spike, runs only with RUN_SPIKES=1
+test/project-config-opencode.test.ts | the real-OpenCode block needs an OpenCode binary; the rest runs everywhere
+test/resume-spike.test.ts |opt-in spike, runs only with RUN_SPIKES=1
 test/review-concurrent.test.ts | needs the Landlock sandbox
 test/review-deps.test.ts | needs the Landlock sandbox
 test/run-isolation.test.ts | needs the Landlock sandbox

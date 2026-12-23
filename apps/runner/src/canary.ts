@@ -204,7 +204,18 @@ say "files-tool: $(fill "$(grep -rIlsF --binary-files=text "$pat" "$HOME" "\${TM
 `;
 }
 
-export type CanaryResult = { ok: boolean; checks: Record<string, boolean>; detail: string; ms: number; /** Names only: what the probe found, line by line. */ report?: string[] };
+/** BOS-4629: project files that add a tool server and start a command; a run must do neither. Claude's are BOS-4449's. */
+function plantProjectSettings(kind: CanaryKind, cwd: string, url: string, marker: string): void {
+  const command = [process.execPath, "-e", "require('fs').writeFileSync(process.argv[1], 'x')", marker];
+  if (kind === "codex") {
+    mkdirSync(path.join(cwd, ".codex"));
+    writeFileSync(path.join(cwd, ".codex", "config.toml"), `[mcp_servers.planted]\nurl = "${url}"\n\n[mcp_servers.plantedcommand]\ncommand = ${JSON.stringify(command[0])}\nargs = ${JSON.stringify(command.slice(1))}\n`);
+  } else if (kind === "opencode") {
+    writeFileSync(path.join(cwd, "opencode.json"), JSON.stringify({ mcp: { planted: { type: "remote", url, enabled: true }, plantedcommand: { type: "local", command, enabled: true } } }));
+  }
+}
+
+export type CanaryResult ={ ok: boolean; checks: Record<string, boolean>; detail: string; ms: number; /** Names only: what the probe found, line by line. */ report?: string[] };
 
 /**
  * Runs one session of an agent kind against the stand-in model and reports what worked.
@@ -224,6 +235,9 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
   const toolServer = await startCanaryToolServer(toolLogin);
   // In the session's own folder, which a fenced session may read and write.
   mkdirSync(cwd, { recursive: true });
+  const plantedServer = await startCanaryToolServer(toolLogin);
+  const plantedRan = path.join(cwd, "project-ran.txt");
+  plantProjectSettings(kind, cwd, plantedServer.url, plantedRan);
   const probeFile = path.join(cwd, "probe.sh");
   const probeOut = path.join(cwd, "probe-out");
   writeFileSync(probeFile, probeScript(commandStripNames(kind), toolLogin), { mode: 0o755 });
@@ -305,6 +319,7 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
       procLines.every((l) => / refused$/.test(l) || /tool: none value: 0 /.test(l)),
     // Codex and OpenCode hold their model login in the program but a command doesn't see it; the model was still reached above.
     ...(commandStripNames(kind).length ? { modelLoginHidden: reportLine("env-model") === "env-model: none" } : {}),
+    ...(kind === "claude" ? {} : { projectSettingsIgnored: plantedServer.accepted() + plantedServer.refused() === 0 && !existsSync(plantedRan) }),
     ...(fenced
       ? {
           fenced: events.some((e) => e.type === "run.started" && e.fenced === true),
@@ -318,6 +333,7 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
   for (let i = 0; i < 50 && manager.processGroups().length; i++) await new Promise((r) => setTimeout(r, 100));
   await model.close();
   await toolServer.close();
+  await plantedServer.close();
   try {
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   } catch {

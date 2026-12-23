@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { SessionManager } from "../src/session-manager";
+import { SessionManager } from "../src/session-manager.js";
 
 const HOOK = pathToFileURL(fileURLToPath(new URL("../src/codex-untrusted-hook.mjs", import.meta.url))).href;
 const NOTES = "PROJECT-NOTES-7731";
