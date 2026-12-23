@@ -356,7 +356,7 @@ describe("setup wizard: a new company's run time limit (BOS-3666)", () => {
       "/api/companies/c1/projects": [],
     });
     render(<Setup companies={[withLimit]} go={() => {}} onChanged={() => {}} />);
-    const field = (await screen.findByLabelText("Most minutes one run may go")) as HTMLInputElement;
+    const field = (await screen.findByLabelText("Longest an agent may work in one go (minutes)")) as HTMLInputElement;
     expect(field.value).toBe("480");
   });
 
@@ -375,7 +375,7 @@ describe("setup wizard: a new company's run time limit (BOS-3666)", () => {
       "/api/companies/c1/projects": [],
     });
     render(<Setup companies={[withLimit]} go={() => {}} onChanged={() => {}} />);
-    const field = (await screen.findByLabelText("Most minutes one run may go")) as HTMLInputElement;
+    const field = (await screen.findByLabelText("Longest an agent may work in one go (minutes)")) as HTMLInputElement;
     fireEvent.change(field, { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: "Save run time limit" }));
     await waitFor(() => expect(patches).toContainEqual({ maxRunMinutes: null }), { timeout: 5000 });

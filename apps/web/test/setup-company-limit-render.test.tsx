@@ -6,8 +6,8 @@ import type { Company } from "../src/api";
 import { CompanyStep } from "../src/pages/Setup";
 import { contentEdgeProblems } from "./content-edge";
 
-// A rendering check of the setup wizard's company step (BOS-3666). The step now carries a "Most minutes one run may
-// go" field, under the company's name and mission, so a new company starts with a run time limit. This renders the
+// A rendering check of the setup wizard's company step (BOS-3666). The step now carries a "Longest an agent may work
+// in one go (minutes)" field, under the company's name and mission, so a new company starts with a run time limit. This renders the
 // real component with the real styles.css and reads it in a headless browser at the owner's two devices (Safari 1550
 // wide, the Brave foldable 1667×724) and a phone width. It checks the field and its Save button are on screen, the
 // field sits inside its row, and nothing runs off the form or touches its padding.
@@ -71,7 +71,7 @@ const read = () => {
   return {
     hasField: !!field,
     value: field?.value ?? null,
-    hasLabel: (label?.innerText ?? "").includes("Most minutes one run may go"),
+    hasLabel: (label?.innerText ?? "").includes("Longest an agent may work in one go (minutes)"),
     labelAbove: !!labelBox && !!fieldBox && labelBox.bottom <= fieldBox.top + 0.5,
     insideForm: !!formBox && !!fieldBox && !!saveBox && fieldBox.left >= formBox.left - 0.5 && fieldBox.right <= formBox.right + 0.5 && saveBox.right <= formBox.right + 0.5,
     saveVisible: !!saveBox && saveBox.width > 0 && saveBox.height > 0,

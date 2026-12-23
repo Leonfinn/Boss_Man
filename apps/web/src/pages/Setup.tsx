@@ -104,7 +104,7 @@ export function CompanyStep({ company, onCreated }: { company: Company | undefin
   useEffect(() => {
     setMins(company?.maxRunMinutes != null ? String(company.maxRunMinutes) : "");
   }, [company?.id, company?.maxRunMinutes]);
-  const limitNote = mins.trim() === "" ? "Leave it empty for no limit." : "Stops any single run longer than this, the same as pressing Stop, and asks whether to raise it.";
+  const limitNote = mins.trim() === "" ? "Empty means no limit: an agent can keep going until you stop it." : "An agent still working after this many minutes is stopped, so a stuck agent can't keep going all night. You'll be asked whether to give it more time.";
   // The mission box is kept in this browser as it is typed (DR-045); it goes once the company is saved.
   const missionKey = `setup-mission/${company?.id ?? "new"}`;
   const [busy, setBusy] = useState(false);
@@ -165,7 +165,7 @@ export function CompanyStep({ company, onCreated }: { company: Company | undefin
       )}
       {company && (
         <div className="field">
-          <label htmlFor="setup-run-limit">Most minutes one run may go</label>
+          <label htmlFor="setup-run-limit">Longest an agent may work in one go (minutes)</label>
           <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
             <input id="setup-run-limit" type="number" min={1} max={10080} step={1} placeholder="No limit" value={mins} onChange={(e) => setMins(e.target.value)} style={{ width: 100 }} />
             <SaveButton dirty={mins.trim() !== (company.maxRunMinutes != null ? String(company.maxRunMinutes) : "")} saved={false} busy={busy} disabled={!limitValid} ariaLabel="Save run time limit" onClick={() => void saveLimit()} />
