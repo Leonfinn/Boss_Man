@@ -24,6 +24,7 @@ import { mainGainedFilesSince } from "./main-rot.js";
 import { failingTestFiles, mainTouchesTests } from "./main-rerun.js";
 import { mergeHolds, mergeWaits } from "./review-holds.js";
 import { urgentYieldBlockers } from "./overlap-hold.js";
+import { inMergeLine } from "./merge-line-conflicts.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
@@ -46,14 +47,18 @@ export const LOST_PLACE_TEXT = "This merge attempt lost its place in the merge q
 export const URGENT_YIELD_STOP_TEXT = "An approved urgent ticket that changes the same files lands first, so this merge check was stopped at once instead of run to the end and thrown away. The ticket stays approved and merges by itself after that one.";
 
 /**
- * BOS-4657: true while the ticket's merge waits on an urgent ticket it yielded to (an open link from overlapHold's yield).
- * One activity read per poll; the links are read only when such a yield was ever recorded.
+ * BOS-4657: true while the ticket's merge waits on an urgent ticket it yielded to (an open link from overlapHold's yield)
+ * and that urgent ticket is itself approved in the merge queue, so it really lands first. A yield link to an urgent ticket
+ * not yet approved (written before BOS-4657, or by hand) stops nothing: the check runs on, and a red result still sends
+ * the ticket back (BOS-3747). One activity read per poll; the links are read only when such a yield was ever recorded.
  */
 async function yieldsToUrgentIn(db: Parameters<typeof mergeWaits>[0], ticketId: string): Promise<boolean> {
   const urgent = await urgentYieldBlockers(db, ticketId);
   if (!urgent.size) return false;
   const [t] = await db.select({ id: tickets.id, projectId: tickets.projectId, fixesMergeCheck: tickets.fixesMergeCheck }).from(tickets).where(eq(tickets.id, ticketId));
-  return !!t && (await mergeWaits(db, t)).some((id) => urgent.has(id));
+  if (!t) return false;
+  for (const id of await mergeWaits(db, t)) if (urgent.has(id) && (await inMergeLine(db, id)).inLine) return true;
+  return false;
 }
 
 /**
