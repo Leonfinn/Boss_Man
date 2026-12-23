@@ -83,11 +83,14 @@ describe("the owner's card", () => {
 
   const refusedAt = (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string, at: Date) =>
     pauseCiToken(db, companyId, { status: 401, said: "Bad credentials (made up)" }, at);
+  // By its words, not its dedupe key: the key is freed on a closed card.
+  const pauseCards = async (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string) =>
+    (await cards(db, companyId)).filter((d) => d.question.startsWith("GitHub refused the second account's token"));
   const markDone = async (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string) => {
-    const [card] = await cards(db, companyId);
+    const [card] = await pauseCards(db, companyId);
     await decisionsService(db, () => false).answer(card!.id, TODO_DONE, {});
   };
-  const statuses = async (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string) => (await cards(db, companyId)).map((d) => d.status).sort();
+  const statuses = async (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string) => (await pauseCards(db, companyId)).map((d) => d.status).sort();
 
   it("an open card stays the only one, also after the pause ran out", async () => {
     await withCompany("pause-e", async (db, id) => {
