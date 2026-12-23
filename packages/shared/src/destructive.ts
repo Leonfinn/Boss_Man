@@ -34,7 +34,10 @@ export const PUSHING = String.raw`\b(git\s+push|npm\s+publish|docker\s+push)\b`;
 
 const DESTRUCTIVE_SIMPLE = /\b(?:mkfs|shred)\b|\bdd\s+if=|\bdocker\s+(?:rm|rmi|system\s+prune|volume\s+rm)\b|\bzfs\s+destroy\b/i;
 const RM_WORD_RE = /\brm\s+/i;
-const RM_FLAG_RE = /(?:^|\s)(?:-[a-zA-Z]*[rf][a-zA-Z]*|--(?:recursive|force))\b/i;
+// The lookahead finds the r/f, then one greedy run takes the letters: same matches as
+// `-[a-zA-Z]*[rf][a-zA-Z]*\b`, which backtracked quadratically on a long run with no word
+// boundary after it (`-rrrr…_`: 10.6 s at 100,000 characters, BOS-4567 review round 3).
+const RM_FLAG_RE = /(?:^|\s)(?:-(?=[a-zA-Z]*[rf])[a-zA-Z]+|--(?:recursive|force))\b/i;
 const FIND_WORD_RE = /\bfind\b/i;
 const FIND_DESTROY_RE = /\s-(?:delete|exec(?:dir)?\s+(?:rm|rmdir|unlink|shred|truncate))\b/gi;
 const GIT_PUSH_RE = /\bgit\s+push\s+/gi;

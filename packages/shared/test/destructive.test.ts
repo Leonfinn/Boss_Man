@@ -1867,6 +1867,8 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     ["dataText '' repeated", "echo " + "'' ".repeat(33_400), "allow", 0],
     ["segments << repeated", "echo " + "<<".repeat(50_000), "allow", 0],
     ["plainPaths /a/../", "echo " + "/a".repeat(25_000) + "/..".repeat(25_000), "allow", 0],
+    ["rm flag -rrr…_", "echo rm -" + "r".repeat(100_000) + "_", "allow", 0],
+    ["rm flag -fff…_ after rm -rf", "rm -rf /tmp/a; echo rm -" + "f".repeat(100_000) + "_", "owner", 1],
   ] as const)("stays linear on 100k-char input (%s)", (_label, cmd, expectedOutcome, expectedRisks) => {
     expect(cmd.length).toBeGreaterThanOrEqual(20_000);
     expect(commandRisks(cmd).length).toBe(expectedRisks);
