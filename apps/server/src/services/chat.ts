@@ -6,7 +6,7 @@
 // message batch at a time.
 import path from "node:path";
 import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
-import { agentIdentity, builtInRulesFor } from "@boss-man/shared";
+import { agentIdentity, builtInRulesFor, isRunnerNotice } from "@boss-man/shared";
 import { readPurpose, togglesOf } from "./purpose.js";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, ownerChatMessages, ownerChatTraces, projects, runs, tickets, wakes } from "../db/schema.js";
@@ -119,7 +119,7 @@ type Agent = typeof agents.$inferSelect;
 export const STEER_PREFIX = "The owner has just added: ";
 /** The chat state while the live run holds a message passed into it (BOS-3656). */
 export const STEERED_STATE = "answering: your new message has been passed to it";
-/** How much of a steered message is matched against what the runner says it delivered (its report is cut at 4000 characters). */
+/** How much of a steered message is matched against what the runner says it delivered (its report is cut at 4000 characters; an older runner joins several into one). */
 const SNIPPET = 1000;
 
 /**
@@ -530,6 +530,12 @@ export function chatService(
      * saved before it as its own progress message, or left out when it is a working note (see replyBlocks).
      */
     async onAgentMessage(runId: string, rawText: string, blocks?: unknown) {
+      // BOS-3656: the runner's own line is saved as Boss Man's, so nothing here takes it for the reply that answered the owner.
+      if (isRunnerNotice(rawText)) {
+        const [r] = await db.select({ companyId: runs.companyId, agentId: runs.agentId, purpose: runs.purpose, duty: agents.duty }).from(runs).innerJoin(agents, eq(agents.id, runs.agentId)).where(eq(runs.id, runId));
+        if (r?.purpose === "chat" && r.duty !== "assistant") await db.insert(ownerChatMessages).values({ companyId: r.companyId, agentId: r.agentId, role: "system", text: rawText, runId });
+        return;
+      }
       const split = replyBlocks(rawText, blocks);
       const text = stripChangeLines(split.reply);
       // Registered at once, so the run-end check waits for the whole save, however many lookups build the notes first.

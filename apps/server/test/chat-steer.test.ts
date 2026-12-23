@@ -3,7 +3,7 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
-import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
+import { diskHoldNotice, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { ownerChatMessages, runners, wakes } from "../src/db/schema.js";
@@ -128,6 +128,61 @@ describe("a message sent while the agent is answering (BOS-3656)", () => {
     await c.until("the fallback wake dropped", async () => (await c.chatWakes(c.ceo.id)).some((w) => w.status === "dropped"));
     expect((await c.messages(c.ceo.id)).map((m) => m.runId)).toEqual([runId, runId, runId]);
     expect((await c.chatWakes(c.ceo.id)).filter((w) => !w.runId && w.status === "queued")).toHaveLength(0);
+  });
+
+  // The runner's own lines reach the server as `agent_message`, like the agent's words. They must not pass for the reply.
+  const saved = (c: Awaited<ReturnType<typeof setup>>, text: string) => async () => (await c.db.select().from(ownerChatMessages).where(eq(ownerChatMessages.text, text))).length > 0;
+
+  it("a setup status line before the passed-in message: the message is still claimed and answered once", async () => {
+    const c = await setup();
+    const runId = await c.live(c.ceo.id, "First.");
+    await c.reply(runId, TOOLS_RETRY_NOTICE);
+    await c.until("the status line saved", saved(c, TOOLS_RETRY_NOTICE));
+    await c.say("Second.", c.ceo.id);
+    await c.delivered(runId, `${STEER_PREFIX}Second.`);
+    expect((await c.messages(c.ceo.id)).map((m) => m.runId)).toEqual([runId, runId]);
+    expect((await c.chatWakes(c.ceo.id)).filter((w) => !w.runId).map((w) => w.status)).toEqual(["dropped"]);
+    await c.reply(runId, "Both are answered.");
+    await c.end(runId);
+    await c.until("the chat to be idle", async () => (await c.state(c.ceo.id)) === "idle");
+    c.sent.length = 0;
+    await c.scheduler.tick();
+    expect(c.starts()).toHaveLength(0);
+    const rows = await c.db.select().from(ownerChatMessages).where(eq(ownerChatMessages.text, TOOLS_RETRY_NOTICE));
+    expect(rows.map((r) => r.role)).toEqual(["system"]);
+  });
+
+  it.each([TOOLS_UNREACHABLE_NOTICE, diskHoldNotice(412)])("a run whose only text is a runner notice has not replied: the messages are asked again (%s)", async (notice) => {
+    const c = await setup();
+    const runId = await c.live(c.ceo.id, "First.");
+    await c.say("Second.", c.ceo.id);
+    await c.delivered(runId, `${STEER_PREFIX}Second.`);
+    await c.reply(runId, notice);
+    await c.until("the notice saved", saved(c, notice));
+    await c.end(runId);
+    await c.until("the asked-again wake", async () => (await c.chatWakes(c.ceo.id)).some((w) => w.note === NO_REPLY_NOTE));
+    expect((await c.messages(c.ceo.id)).map((m) => m.runId)).toEqual([null, null]);
+  });
+
+  it("long held messages reported one each are all claimed, though together they pass the report's 4000 characters", async () => {
+    const c = await setup();
+    const runId = await c.live(c.ceo.id, "First.");
+    const long = ["a", "b"].map((x) => x.repeat(2500));
+    for (const text of long) await c.say(text, c.ceo.id);
+    for (const text of long) await c.delivered(runId, `${STEER_PREFIX}${text}`, false);
+    expect((await c.messages(c.ceo.id)).map((m) => m.runId)).toEqual([runId, runId, runId]);
+    expect((await c.chatWakes(c.ceo.id)).filter((w) => !w.runId).map((w) => w.status)).toEqual(["dropped"]);
+  });
+
+  it("an older runner's joined report, cut at 4000 characters: the message past the cut keeps its wake, not lost", async () => {
+    const c = await setup();
+    const runId = await c.live(c.ceo.id, "First.");
+    const long = ["a", "b"].map((x) => x.repeat(4100));
+    for (const text of long) await c.say(text, c.ceo.id);
+    const joined = long.map((t) => `${STEER_PREFIX}${t}`).join("\n\n");
+    await c.emit({ type: "run.update", runId, update: { kind: "message_delivered", text: joined.slice(0, 4000), fullLength: joined.length } });
+    expect((await c.messages(c.ceo.id)).map((m) => m.runId)).toEqual([runId, runId, null]);
+    expect((await c.chatWakes(c.ceo.id)).filter((w) => !w.runId).map((w) => w.status)).toEqual(["queued"]);
   });
 
   it("two messages, only one confirmed: the other stays unclaimed and the wake stays", async () => {
