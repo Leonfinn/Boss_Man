@@ -620,6 +620,39 @@ describe('no "no agent can review" card while a review asks for changes (BOS-457
     expect(await c.cards(t.id, "open")).toHaveLength(0);
   });
 
+  it("sends the ticket back when a review asks for changes while the only other open review has no reviewer (mixed round through submit)", async () => {
+    const c = await setup();
+    const t = await mkReviewTicket(c, "Security asks, code review has no reviewer");
+    await c.db.insert(reviewRequests).values([
+      { ticketId: t.id, kind: "code", reviewerAgentId: null, round: 1, seq: 0, status: "pending" },
+      { ticketId: t.id, kind: "security", reviewerAgentId: c.senior.id, round: 1, seq: 0, status: "pending" },
+    ]);
+    const result = await c.review.submit(t.id, { verdict: "changes_requested", summary: "Fix the auth check.", reviewer: "Sam", reviewerAgentId: c.senior.id, kind: "security" });
+    expect(result).toMatchObject({ verdict: "changes_requested", outcome: "sent_back" });
+    expect((await c.row(t.id)).systemState).toBe("in_progress");
+    const rows = await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id));
+    expect(rows.find((r) => r.kind === "code")!.status).toBe("skipped");
+    expect(rows.find((r) => r.kind === "security")!.status).toBe("changes_requested");
+    expect(await c.cards(t.id, "open")).toHaveLength(0);
+  });
+
+  it("the sweep sends back a ticket left in review past a changes-requested verdict, and leaves a fresh one alone", async () => {
+    const c = await setup();
+    const old = await mkReviewTicket(c, "Stuck after a changes request");
+    const fresh = await mkReviewTicket(c, "Just sent back");
+    await c.db.insert(reviewRequests).values({ ticketId: old.id, kind: "security", reviewerAgentId: c.senior.id, round: 1, seq: 0, status: "changes_requested", head: "b".repeat(40), decidedAt: new Date(Date.now() - 20 * 60_000) });
+    await c.db.insert(reviewRequests).values({ ticketId: old.id, kind: "code", reviewerAgentId: null, round: 1, seq: 0, status: "pending" });
+    await c.db.insert(reviewRequests).values({ ticketId: fresh.id, kind: "security", reviewerAgentId: c.senior.id, round: 1, seq: 0, status: "changes_requested", head: "b".repeat(40), decidedAt: new Date() });
+    await c.sweeps.run();
+    expect((await c.row(old.id)).systemState).toBe("in_progress");
+    expect((await c.row(fresh.id)).systemState).toBe("review");
+    const rows = await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, old.id));
+    expect(rows.find((r) => r.kind === "code")!.status).toBe("skipped");
+    expect(rows.find((r) => r.kind === "security")!.status).toBe("changes_requested");
+    expect(await c.cards(old.id, "open")).toHaveLength(0);
+    expect(await c.cards(fresh.id, "open")).toHaveLength(0);
+  });
+
   it("still raises the card when a review truly has no agent to take it", async () => {
     const c = await setup();
     const t = await mkReviewTicket(c, "Nobody can take it");

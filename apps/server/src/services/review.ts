@@ -12,7 +12,7 @@ import type { NotifyHook } from "./review-common.js";
 import { reviewContext, type ReviewDeps, type Rest } from "./review-ctx.js";
 import { cancelHold, holdActorCheck, markLive, moveAfterMerge, releaseGoLiveWaiters, releaseHold } from "./review-hold-actions.js";
 import { landOnce, mergePullRequest } from "./merge-attempt.js";
-import { approve, diff, head, keptRound, landApproved, migrations, needsChanges, unsyncedReason, noteRead, overrule, passedHead, passedThisHead, readFile, reAskChangesRequested, requireSignoff, reviewStall, sendBack, sendBackRound, sequence, settle, signoffCovers, signoffStale, submit, withdrawRepeatRounds, withdrawStaleSignoff } from "./review-rounds.js";
+import { approve, diff, head, keptRound, landApproved, migrations, needsChanges, unsyncedReason, noteRead, overrule, passedHead, passedThisHead, readFile, reAskChangesRequested, requireSignoff, reviewStall, sendBack, sendBackRound, sequence, settle, signoffCovers, signoffStale, submit, sweepStuckChangesRequested, withdrawRepeatRounds, withdrawStaleSignoff } from "./review-rounds.js";
 import { registerBoardBuilds } from "./board-build.js";
 import { afterLandingSweep, cancelMerge, claimLanding, land, landVisible, recordLanded, releaseHolds, retryHeldBy, retryMerge, startLanding } from "./merge-land.js";
 import { branchChecks, branchChecksLine, branchChecksOrThrow, branchClash, ciBranchBatcher, type CiBranchPassResult, ciWaitCount, imagesJobLines, followUpFailedChecks, gitAction, landing, landingActive, landingMergeIds, landingMergesByCompany, landingTurnStatus, landingWaitFacts, seatPhase, mergeLineClashes, mergeState, notifyChecks, recordMissedMerge, recordMissedMerges, runningMerges, setMergeCarry, setMergeRetarget, setMergeTurnMinutes, setTemplates, setWaitForCi, sweepCiBranches, syncPullRequests } from "./merge-status.js";
@@ -77,6 +77,7 @@ export function reviewService(
     readFile(...a: Rest<typeof readFile>) { return readFile.call(this, ctx, ...a); },
     submit(...a: Rest<typeof submit>) { return submit.call(this, ctx, ...a); },
     settle(...a: Rest<typeof settle>) { return settle.call(this, ctx, ...a); },
+    sweepStuckChangesRequested(...a: Rest<typeof sweepStuckChangesRequested>) { return sweepStuckChangesRequested.call(this, ctx, ...a); },
     approve(...a: Rest<typeof approve>) { return approve.call(this, ctx, ...a); },
     landApproved(...a: Rest<typeof landApproved>) { return landApproved.call(this, ctx, ...a); },
     sendBackRound(...a: Rest<typeof sendBackRound>) { return sendBackRound.call(this, ctx, ...a); },

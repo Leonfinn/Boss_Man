@@ -7,7 +7,7 @@ import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import { NEW_WORDS_REFUSAL, newWordsLine, newWordsProblem, touchesOwnerScreen } from "@boss-man/shared";
 import { OWNER_STEPS_MISSING, OWNER_STEPS_OK, OWNER_STEPS_WRONG, realUseWalkthrough, type OwnerStepFlag, REAL_USE_REFUSAL, NO_CODE_REAL_USE_REFUSAL, touchesInstallSurface, usabilityGated } from "@boss-man/shared";
 import { formatReviewComments, REVIEW_KINDS, riskOf, ruleFor, slotRef, type MigrationsResult, type ReviewComment, type ReviewSlot, type WorkspaceDiff } from "@boss-man/shared";
-import { agents, decisions, reviewRequests, runners, ticketMessages, tickets } from "../db/schema.js";
+import { agents, companies, decisions, reviewRequests, runners, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { openHoldingCard } from "./ticket-links.js";
 import { serverIsGoLive } from "./go-live-wait.js";
 import { RunnerGone } from "./runners.js";
@@ -325,11 +325,23 @@ export async function submit(
   return this.settle(t, { verdict: input.verdict, reviewer: input.reviewer, reviewerAgentId: input.reviewerAgentId!, background: input.background, causedByRunId: input.causedByRunId, before: active });
 }
 
+/** BOS-4575: a review has asked for changes and no agent holds an active review that could finish the round. */
+function changesRequestedWithNoAgentPending(rows: ReviewRow[]): boolean {
+  return rows.some((r) => r.status === "changes_requested") && !activeRows(rows).some((r) => !!r.reviewerAgentId);
+}
+
 /** After a verdict, an overrule or a new order: wake who is next, send the work back, or approve it. */
 export async function settle(this: ReviewSelf, ctx: ReviewCtx, t: typeof tickets.$inferSelect, o: { verdict: "approved" | "changes_requested"; reviewer: string; reviewerAgentId: string; background?: boolean; causedByRunId?: string | null; before: ReviewRow[] }) {
   const { db, state: reviewState } = ctx;
-  const rows = await latestRows(db, t.id);
-  const state = evaluate(rows);
+  let rows = await latestRows(db, t.id);
+  let state = evaluate(rows);
+  // BOS-4575: a changes-requested verdict is not waiting for reviews no agent can give (they wait on the owner):
+  // skip those and send the work back, as for any failed round.
+  if (state === "waiting" && changesRequestedWithNoAgentPending(rows)) {
+    await skipPending(db, rows);
+    rows = await latestRows(db, t.id);
+    state = evaluate(rows);
+  }
   if (state === "waiting") {
     const was = new Set(o.before.map((r) => r.id));
     if (reviewState.wake) await wakeReviewers(db, t, activeRows(rows).filter((r) => !was.has(r.id)), (id, i) => reviewState.wake!(id, i), [], o.causedByRunId);
@@ -365,6 +377,48 @@ export async function settle(this: ReviewSelf, ctx: ReviewCtx, t: typeof tickets
   const failed = rows.filter((r) => r.status === "changes_requested");
   const text = failed.map((r) => r.notes).join("\n\n");
   const sent = await this.sendBackRound(t, { reviewer: failed.map((r) => (r.kind === "code" ? "the reviewer" : `the ${r.kind} reviewer`)).join(" and "), comments: failed.flatMap((r) => r.comments as ReviewComment[]), text, parts: failed.map((r) => ({ notes: r.notes ?? "", comments: r.comments as ReviewComment[] })), causedByRunId: o.causedByRunId });
+  return sent;
+}
+
+/**
+ * BOS-4575: a changes-requested verdict is written before settle() moves the ticket, so a restart or a failed
+ * send-back can leave it in review for good, with no card and no send-back. Past a short grace, send it back the
+ * same way settle() would; a ticket held by an open card (a review-loop escalation) is left to that card.
+ */
+export async function sweepStuckChangesRequested(this: ReviewSelf, ctx: ReviewCtx, now: Date, graceMs = 10 * 60_000): Promise<number> {
+  const { db } = ctx;
+  const candidates = await db
+    .select({ t: tickets })
+    .from(tickets)
+    .innerJoin(companies, eq(companies.id, tickets.companyId))
+    .where(and(eq(tickets.systemState, "review"), eq(companies.paused, false)));
+  let sent = 0;
+  for (const { t } of candidates) {
+    const rows = await latestRows(db, t.id);
+    const failed = rows.filter((r) => r.status === "changes_requested");
+    if (!failed.length) continue;
+    // A review an agent still holds can finish the round itself, and its settle() will send the work back.
+    if (activeRows(rows).some((r) => !!r.reviewerAgentId)) continue;
+    const since = Math.max(...failed.map((r) => (r.decidedAt ?? r.createdAt).getTime()));
+    if (now.getTime() - since < graceMs) continue;
+    const [held] = await db
+      .select({ id: decisions.id })
+      .from(ticketDependencies)
+      .innerJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
+      .where(and(eq(ticketDependencies.blockedTicketId, t.id), eq(decisions.status, "open")))
+      .limit(1);
+    if (held) continue;
+    await skipPending(db, rows);
+    const result = await this.sendBackRound(t, {
+      reviewer: failed.map((r) => (r.kind === "code" ? "the reviewer" : `the ${r.kind} reviewer`)).join(" and "),
+      comments: failed.flatMap((r) => r.comments as ReviewComment[]),
+      text: failed.map((r) => r.notes).join("\n\n"),
+      parts: failed.map((r) => ({ notes: r.notes ?? "", comments: r.comments as ReviewComment[] })),
+    });
+    if (result.outcome === "escalated") continue;
+    await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_sent_back", summary: "A review asked for changes but the ticket was still in review, so Boss Man sent it back to the assignee." });
+    sent++;
+  }
   return sent;
 }
 
