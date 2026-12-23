@@ -30,6 +30,7 @@ import {
 import type { Db } from "../db/client.js";
 import { isUnpricedCheck, NO_LIST_PRICE_CHECK, pricedCoverage } from "./cost-check.js";
 import { notRecorded, servedBy } from "./served-account.js";
+import { weeklyShares } from "./plan-share.js";
 import { majorAt, opencodeTransitions, type OpencodeTransition } from "./opencode-version.js";
 import { endUsedUpOnReading } from "./account-used-up.js";
 import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runners, runs, secretGrants, settings, tickets } from "../db/schema.js";
@@ -770,6 +771,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         notRecorded: await notRecordedRuns(id, usageWindow(now, timeZone).start, now),
         weeks: await this.weeklyHistory(id, now),
         byCompany: await this.byCompany(id, now, 7, timeZone),
+        /** Each company's part of the plan's own weekly reading (BOS-4674), for the weekly limits shown above it. */
+        weeklyShares: source.kind === "subscription" ? (await weeklyShares(db, source, now)).filter((w) => quota.some((q) => q.window === w.window)) : [],
         whoUsedIt: await this.whoUsedIt(id, now, 7, 5, timeZone),
         unpricedRuns: await this.unpricedRuns(id, now, 7, timeZone),
         /**

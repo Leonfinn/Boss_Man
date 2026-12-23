@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSource, type FundingStatus, type TokenBreakdown as Tokens } from "../api";
 import { usePoll } from "../hooks";
-import { byCompanyBreakdown, fundingTokensBreakdown, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, whoUsedItBreakdown, windowHasReset, windowLabel } from "@boss-man/shared";
+import { byCompanyBreakdown, fundingTokensBreakdown, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, whoUsedItBreakdown, windowHasReset, windowLabel } from "@boss-man/shared";
 import { LeftoverLine } from "../components/Breakdown";
 import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
@@ -271,16 +271,66 @@ function Weeks({ s }: { s: FundingStatus }) {
 
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "");
 
-/** Who used this source in the last 7 days: money for paid sources, tokens for a subscription. */
+/** With no current reading a Google account's allowance is unknown (BOS-3379), so no figure is drawn from an old one. */
+const allowanceUnknown = (s: FundingStatus) => s.source.provider === "google" && (s.source.signinState !== "signed_in" || !!s.source.signinStopReason);
+
+const headStyle = { margin: "8px 0 2px", fontSize: 13, fontWeight: 600 } as const;
+/** Tenths of a point as the owner reads them: "62%", "4.3%"; a company with a trace of use isn't shown as having none. */
+const tenthsText = (n: number) => (n === 0 ? "under 0.1%" : `${n / 10}%`);
+
+/** Each company's part of the plan's own weekly reading (BOS-4674). The parts and the last line add up to the heading. */
+function WeekByCompany({ s, w }: { s: FundingStatus; w: NonNullable<FundingStatus["weeklyShares"]>[number] }) {
+  const b = planShareBreakdown(w);
+  const note =
+    w.state === "reset"
+      ? "The week has reset since the last reading, so every company starts again. The new figures show after the next run."
+      : w.state === "estimated"
+        ? `No new reading from ${s.source.provider === "anthropic" ? "Claude" : "the account"} since ${when(w.readAt)}. These figures are estimated from the runs since then.`
+        : null;
+  return (
+    <div data-testid={`funding-week-by-company-${w.window}`}>
+      <p style={headStyle}>
+        {windowLabel(w.window).name} · {w.total / 10}% used
+      </p>
+      {note && <p className="muted" style={{ margin: "2px 0", fontSize: 13 }}>{note}</p>}
+      <ul className="by-company week-parts">
+        {b.parts.map((p) => (
+          <li key={p.key}>
+            <span>{p.label}</span>
+            <span className="mono nowrap">{tenthsText(p.value)}</span>
+          </li>
+        ))}
+        <LeftoverLine id="funding-week-by-company" breakdown={b} format={tenthsText} as="li" />
+      </ul>
+      {w.learning && w.state !== "reset" && (
+        <p className="muted" style={{ margin: "2px 0", fontSize: 13 }}>
+          {s.source.provider === "synthetic" ? "Small use outside Boss Man can't be told apart on this plan, so it may be counted under a company." : "Too few readings so far to tell small use outside Boss Man apart, so it may be counted under a company."}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Who used this source. A subscription: each company's part of the plan's week, then the last 7 days' tokens, a different
+ * period, so each has its own heading. A paid source: the last 7 days' money.
+ */
 function ByCompany({ s }: { s: FundingStatus }) {
   const rows = s.byCompany ?? [];
-  if (!rows.length) return null;
+  const weeks = allowanceUnknown(s) ? [] : (s.weeklyShares ?? []).filter((w) => w.total > 0 || w.state === "reset");
+  if (!rows.length && !weeks.length) return null;
   const sub = s.source.kind === "subscription";
   // BOS-3472: against the source's 7-day total (the same window and rows as "Who used it"), so a gap shows as "Not itemised".
   const b = byCompanyBreakdown(rows, sub, s.whoUsedIt);
   const boss = b.parts.find((p) => p.key === "bossCalls");
+  // Every company listed under either heading, once each; a deleted one has no id.
+  const listed = new Set([...rows, ...weeks.flatMap((w) => w.parts)].flatMap((r) => r.companyId ?? [])).size;
   return (
-    <Fold stateKey={fundingFoldKey(s.source.id, "by-company")} label="By company" meta={`${rows.length} ${rows.length === 1 ? "company" : "companies"}`}>
+    <Fold stateKey={fundingFoldKey(s.source.id, "by-company")} label="By company" meta={listed ? `${listed} ${listed === 1 ? "company" : "companies"}` : null}>
+      {weeks.map((w) => (
+        <WeekByCompany key={w.window} s={s} w={w} />
+      ))}
+      {weeks.length > 0 && rows.length > 0 && <p style={headStyle}>Last 7 days</p>}
       <ul className="by-company">
         {rows.map((r) => (
           <li key={r.companyId}>
@@ -842,7 +892,7 @@ export function SourceCard({ s }: { s: FundingStatus }) {
       </div>
       {s.source.provider === "google" && <GoogleAccount source={s.source} />}
       <CardTokens s={s} />
-      {s.source.provider === "google" && (s.source.signinState !== "signed_in" || s.source.signinStopReason) ? (
+      {allowanceUnknown(s) ? (
         // BOS-3379: with no current reading the allowance is unknown; an old figure or $0.00 would mislead.
         <span className="muted">Allowance unknown{s.source.signinCheckedAt ? ` since ${when(s.source.signinCheckedAt)}` : ""}: it shows here once the runner reads it while signed in.</span>
       ) : s.credit ? (
