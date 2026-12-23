@@ -1086,6 +1086,11 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         }
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "parent", summary: parent ? `Now a sub-task of "${parent.title}"` : "No longer a sub-task", at: now() });
       }
+      // BOS-4632: a build that turns noCode, or moves (with its sub-tasks) to a project with no repo, no longer gets a
+      // merge commit, so its open checks' "until merged" waits on it would never clear. Every noCode or project change
+      // after create goes through here (update_ticket, the page's PATCH, sub-tasks moved with their parent).
+      const builds = dest ? [updated!, ...kids] : !t.noCode && updated!.noCode ? [updated!] : [];
+      for (const b of builds) await this.alignCheckLinks({ ...b, projectId: updated!.projectId }, actor);
       // BOS-2682: the reason for joining a released (baselined) feature is kept on the ticket.
       if (featureExceptionReason && patch.featureId) await record(db, { companyId: t.companyId, ticketId: t.id, agentId: actor ?? undefined, kind: "reorganised", summary: `Joined the released feature "${(await db.select({ title: features.title }).from(features).where(eq(features.id, patch.featureId)))[0]?.title ?? patch.featureId}" as an exception: ${featureExceptionReason}`, at: now() });
       if (updated!.assigneeAgentId !== t.assigneeAgentId) {
@@ -1101,6 +1106,28 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if ((updated!.ownerSetup ?? null) !== (t.ownerSetup ?? null))
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "reorganised", agentId: patch.byAgentId ?? undefined, summary: `${patch.byAgentId ? ((await db.select({ name: agents.name }).from(agents).where(eq(agents.id, patch.byAgentId)))[0]?.name ?? "An agent") : "The owner"} changed the owner's setup steps`, at: now() });
       return updated;
+    },
+
+    /**
+     * BOS-4632: put an unmerged build's open check links (checksTicketId) in the direction checkWaitsOnBuildMerge gives
+     * for the build as it is now. For a build that will no longer get a merge commit (noCode, or a project with no repo)
+     * that is the one BOS-4565 sets at create for such a build: the check's "until merged" wait on it goes, and the build
+     * waits on the check until done (mergeWaits ignores that link, so it holds no merge). Other waits are left alone.
+     * The reverse change (back to code) needs nothing: a build -> check link never holds a merge.
+     */
+    async alignCheckLinks(build: { id: string; companyId: string; mergeCommit: string | null; noCode: boolean; projectId: string }, actor: string | null) {
+      if (build.mergeCommit || (await checkWaitsOnBuildMerge(db, build))) return;
+      const checks = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.checksTicketId, build.id), ne(tickets.systemState, "done")));
+      for (const c of checks) {
+        await this.removeDependency(c.id, build.id, actor);
+        try {
+          await this.addDependency(build.id, { ticketId: c.id, until: "done", untilReason: "The checked ticket closes only when its check reports." }, actor);
+        } catch (e) {
+          // The write that changed the build has happened; say why the link is missing rather than fail the whole call.
+          if (!(e instanceof WorkError)) throw e;
+          await record(db, { companyId: build.companyId, ticketId: build.id, kind: "dependency", summary: `Could not make it wait on its check ${c.id}: ${e.message}`, at: now() });
+        }
+      }
     },
 
     /** A ticket can wait on another ticket in its company, or on an engagement its company requested (R25). */
