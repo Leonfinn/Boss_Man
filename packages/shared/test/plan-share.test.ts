@@ -162,6 +162,32 @@ describe("the error against the plan's own meter", () => {
     const uneven = meterAccuracy(meter({ readings, use: [use("a", 50, at(47)), use("b", 150, at(95))] }))!;
     expect(uneven.weeks[0]).toMatchObject({ worst: 15, peakPoints: 60 });
   });
+  describe("counts only readings that can be wrong", () => {
+    const start = 120 + 168;
+    const at = (h: number) => start - h;
+    const before = reading(1, 400, -240); // the plan was known before the week began
+    const spend = [use("a", 50, at(47)), use("b", 150, at(95))];
+    const week = [before, reading(30, at(48), -120), reading(60, at(96), -120)];
+
+    it("leaves out the peak, which is always 0 out", () => {
+      expect(meterAccuracy(meter({ readings: week, use: spend }))).toMatchObject({ typical: 15, worst: 15, weeks: [{ readings: 1, typical: 15, within95: 15, worst: 15 }] });
+    });
+    it("is the same however many idle readings come before the first run", () => {
+      // An idle plan's reset slides forward with each reading, so some of these were taken before the week that counts.
+      const sliding = Array.from({ length: 48 }, (_, i) => reading(0, at(i - 24), -120 + Math.min(0, i - 24)));
+      const alone = meterAccuracy(meter({ readings: week, use: spend }))!;
+      expect(meterAccuracy(meter({ readings: [...week, ...sliding], use: spend }))).toEqual(alone);
+    });
+    it("keeps a 0% reading taken after we had spent: that gap is real", () => {
+      const a = meterAccuracy(meter({ readings: [...week, reading(0, at(47), -120)], use: spend }))!;
+      expect(a.weeks[0]).toMatchObject({ readings: 2, worst: 15 }); // 15 points spent and none shown, then 15 out the other way
+      expect(a.typical).toBe(15);
+    });
+    it("gives no figure, not 0, for a week with nothing left to measure", () => {
+      const a = meterAccuracy(meter({ readings: [before, reading(0, at(10), -120), reading(60, at(96), -120)], use: spend }))!;
+      expect(a).toMatchObject({ typical: null, worst: null, weeks: [{ readings: 0, typical: null, within95: null, worst: null, peakPoints: 60, usdPerPoint: 3.33 }] });
+    });
+  });
   it("has no figure while the week is still going, or for credits that come back a little at a time", () => {
     expect(meterAccuracy(meter({ readings: [reading(30, 1)], use: [use("a", 5, 2)] }))).toMatchObject({ weeks: [], typical: null });
     expect(meterAccuracy(meter({ provider: "synthetic", window: "synthetic_weekly", readings: [reading(30, 1)] }))).toBeNull();

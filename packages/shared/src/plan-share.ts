@@ -269,15 +269,16 @@ export function shareMeter(m: MeterInput): MeterShare | null {
 export type WeekAccuracy = {
   start: string;
   end: string;
+  /** How many readings the error is measured at: see `meterAccuracy` for the ones left out. */
   readings: number;
   /** The plan's highest reading that week, in points, and our own list-price cost up to it. */
   peakPoints: number;
   costUsd: number;
   usdPerPoint: number | null;
-  /** How far a company's part can be from the plan's own meter, in points: see `meterAccuracy`. */
-  typical: number;
-  within95: number;
-  worst: number;
+  /** How far a company's part can be from the plan's own meter, in points: see `meterAccuracy`. Null: no reading to measure it at. */
+  typical: number | null;
+  within95: number | null;
+  worst: number | null;
   /** How far the peak was from what the other weeks' normal rate gives for the same cost, in points; null with too few rises. */
   rateMiss: number | null;
 };
@@ -308,9 +309,13 @@ export function meterAccuracy(m: MeterInput): MeterAccuracy | null {
     const peak = w.readings.reduce((a, b) => (b.utilization > a.utilization ? b : a));
     const cost = spent(ledger, w.start.getTime(), peak.at.getTime());
     if (peak.utilization < RISE_STEP || cost <= 0) continue; // nothing to compare
+    // Two kinds of reading are 0 out whatever the split does, and would make it look better than it is: the peak itself, and
+    // 0% before our first run of the week. A 0% after we had spent stays: that gap is real.
     const errors = w.readings
-      .filter((r) => r.at <= peak.at)
-      .map((r) => 100 * Math.abs(peak.utilization * (spent(ledger, w.start.getTime(), r.at.getTime()) / cost) - r.utilization));
+      .filter((r) => r.at < peak.at)
+      .map((r) => ({ u: r.utilization, used: spent(ledger, w.start.getTime(), r.at.getTime()) }))
+      .filter((r) => r.u > 0 || r.used > 0)
+      .map((r) => 100 * Math.abs(peak.utilization * (r.used / cost) - r.u));
     all.push(...errors);
     const others = learnNorm(windows.filter((o) => o !== w).flatMap((o) => o.rises));
     weeks.push({
@@ -320,9 +325,9 @@ export function meterAccuracy(m: MeterInput): MeterAccuracy | null {
       peakPoints: round1(peak.utilization * 100),
       costUsd: Math.round(cost / 1e4) / 100,
       usdPerPoint: Math.round(cost / (peak.utilization * 100) / 1e4) / 100,
-      typical: round1(quantile(errors, 0.5)),
-      within95: round1(quantile(errors, 0.95)),
-      worst: round1(Math.max(...errors)),
+      typical: errors.length ? round1(quantile(errors, 0.5)) : null,
+      within95: errors.length ? round1(quantile(errors, 0.95)) : null,
+      worst: errors.length ? round1(Math.max(...errors)) : null,
       rateMiss: others ? round1(100 * Math.abs(cost * others.perMicro - peak.utilization)) : null,
     });
   }
