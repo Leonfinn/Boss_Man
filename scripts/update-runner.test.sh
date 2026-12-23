@@ -156,7 +156,7 @@ run
 logged "--build-arg BOSSMAN_IMAGE_COMMIT=$head " || fail "the build did not stamp the checkout's commit: $(grep 'docker build --pull' "$FAKE_LOG")"
 # ...and the stamp is the 40-character sha the runner and the server both require.
 [[ $head =~ ^[0-9a-f]{40}$ ]] || fail "the checkout commit is not a full sha: $head"
-# BOS-4512: the launcher is stamped with the same commit, so a by-hand update's launcher step closes on its own answer (GET /version).
+# BOS-4512: the launcher is stamped with the same commit, so a by-hand update's launcher step closes on the host's report.
 logged "launcher build BOSSMAN_COMMIT=$head" || fail "the launcher build was not stamped with the checkout's commit: $(grep 'launcher build' "$FAKE_LOG")"
 
 # BOS-1583: runner add-ons. Hand-set RUNNER_ADDONS in .env keeps working until the owner saves the tick boxes; the saved

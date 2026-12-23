@@ -1235,7 +1235,7 @@ report_docker_facts() { # dir
     dkr ps --filter "label=com.docker.compose.service=$svcname" --format '{{.ID}}'
   done
   # BOS-4512: the commit the running launcher image was built from (its label), for a by-hand update's launcher step.
-  dkr ps --filter label=com.docker.compose.service=launcher --format '{{or (.Label "boss-man.stack") "-"}} {{or (.Label "org.opencontainers.image.revision") "-"}}'
+  dkr ps --filter label=com.docker.compose.project=boss-man --filter label=com.docker.compose.service=launcher --format '{{or (.Label "boss-man.stack") "-"}} {{or (.Label "org.opencontainers.image.revision") "-"}}'
   sids=""
   for svcname in server server-blue server-green; do
     dk_read ps --filter "label=com.docker.compose.service=$svcname" --format '{{.ID}}'; sids+="$DK_OUT "

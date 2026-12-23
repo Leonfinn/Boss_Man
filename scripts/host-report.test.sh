@@ -63,8 +63,10 @@ case "$*" in
   "ps -a --filter label=boss-man.launcher=1 --format "*) ;;
   "ps -aq --filter label=com.docker.compose.project") printf 'abc123def456\nabc123def457\n' ;;
   "ps --filter label=com.docker.compose.service=ntfy --format {{.Names}}") echo bm-ntfy-1 ;;
-  # BOS-4512: two running launchers: the staging stack's (labelled) built from one commit, this install's from another.
-  "ps --filter label=com.docker.compose.service=launcher --format "*) printf 'staging %s\n- %s\n' "$(printf 'a%.0s' {1..40})" "$(printf 'b%.0s' {1..40})" ;;
+  # BOS-4512: this project's launchers: the staging stack's (labelled) built from one commit, this install's from another.
+  "ps --filter label=com.docker.compose.project=boss-man --filter label=com.docker.compose.service=launcher --format "*) printf 'staging %s\n- %s\n' "$(printf 'a%.0s' {1..40})" "$(printf 'b%.0s' {1..40})" ;;
+  # ...and every project's, where a second install's launcher comes first: it must not close this install's step.
+  "ps --filter label=com.docker.compose.service=launcher --format "*) printf -- '- %s\n' "$(printf 'c%.0s' {1..40})" ;;
   "ps --filter label=com.docker.compose.service=server --format {{.ID}}") echo abc123def456 ;;
   "ps --filter label=com.docker.compose.service=server-"*) ;;
   "ps -a --filter label=com.docker.compose.service=tailscale --format {{.ID}} {{.State}}") echo 'fedcba987654 running' ;;

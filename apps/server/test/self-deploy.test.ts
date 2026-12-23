@@ -3077,6 +3077,85 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
     expect((await byId(c, todo!.id)).status).toBe("open");
   });
 
+  const serverTodos = async (c: Awaited<ReturnType<typeof setup>>) => (await c.todos()).filter((d) => (d.context as { target?: string }).target === "server");
+  const stepText = (d: { context: unknown }) => (d.context as { steps: string[] }).steps.join("\n");
+  /** The R6 host fence refuses every step list while `run` goes. */
+  const refusingSteps = async (run: () => Promise<void>) => {
+    setOwnerTodoFacts(async () => ({ serverHost: "other-box", hosts: [{ name: "other-box", ownership: [] }] }));
+    try {
+      await run();
+    } finally {
+      setOwnerTodoFacts(null);
+    }
+  };
+  const NEWER_ONE_CLICK = { deployed: B, tip: C, commits: [{ sha: C, subject: "Add a button" }], paths: ["apps/server/src/x.ts"], infraPaths: [], runnerChanged: false };
+
+  it("a never-approved card whose to-do the card check refuses is tried again until it goes out, and no notice names a card that isn't there", async () => {
+    const { c, card } = await handCard();
+    await refusingSteps(async () => {
+      await deployer(c, OLD, NEWER_ONE_CLICK);
+      await c.selfDeploy.sync();
+    });
+    expect(await serverTodos(c)).toHaveLength(0);
+    const old = await byId(c, card.id);
+    expect(old.status).toBe("withdrawn");
+    expect(notice(old)!.text).toContain("two steps are still to do");
+    expect(notice(old)!.text).not.toContain("Finish the by-hand update");
+    // The facts are right again: the next pass puts every unconfirmed step on the owner's queue, although the card is gone.
+    await deployer(c, OLD, NEWER_ONE_CLICK);
+    await c.selfDeploy.sync();
+    const [todo] = await handLeft(c);
+    expect(stepText(todo!)).toContain("install-deployer.sh");
+    expect(stepText(todo!)).toContain("Build and update runners");
+    await deployer(c, OLD, NEWER_ONE_CLICK);
+    await c.selfDeploy.sync();
+    expect((await handLeft(c)).map((d) => d.id)).toEqual([todo!.id]);
+  });
+
+  it("a to-do whose rewritten steps the card check refuses is not closed as covered by a newer card", async () => {
+    const { c, card } = await handCard();
+    await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Approve" });
+    const [todo] = await serverTodos(c);
+    await refusingSteps(async () => {
+      await deployer(c, OLD, NEWER_ONE_CLICK);
+      await c.selfDeploy.sync();
+    });
+    expect((await byId(c, todo!.id)).status).toBe("open");
+  });
+
+  it("once the server is live the card no longer offers to quiet the machine, and recommends saying it's applied", async () => {
+    const { c, card } = await handCard();
+    await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Approve" });
+    const [todo] = await serverTodos(c);
+    expect(todo!.options).toContain("Quiet the machine first");
+    await c.db.update(decisions).set({ context: { ...(todo!.context as object), quiet: { ready: true } } as never }).where(eq(decisions.id, todo!.id));
+    await deployer(c, OLD, { ...HAND, deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    const same = await byId(c, todo!.id);
+    expect(same.options).not.toContain("Quiet the machine first");
+    expect(same.options).toContain("Done, it's applied");
+    expect(same.recommendedOption).toBe("Done, it's applied");
+    expect(same.context).not.toHaveProperty("quiet");
+  });
+
+  it("a leftovers-only card from before this change is trimmed and closes once the host confirms them", async () => {
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies).limit(1);
+    await c.db.insert(runners).values({ companyId: co!.id, tokenHash: "x", imageCommit: A });
+    const [row] = await c.db
+      .insert(decisions)
+      .values({ companyId: co!.id, kind: "question", question: "Finish the by-hand update.", options: ["Done, it's applied", "A step failed"], recommendedOption: "Done, it's applied", tier: "owner", dedupeKey: "self-deploy:hand-left", context: { type: "owner_todo", ofDecisionId: "00000000-0000-0000-0000-000000000000", steps: ["Old steps."], ownerMustDo: true, handLeft: { deployer: true, runner: true } } as never })
+      .returning();
+    await deployer(c, OLD, { ...HAND, deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    expect((await byId(c, row!.id)).status).toBe("open");
+    expect(stepText(await byId(c, row!.id))).toContain("install-deployer.sh");
+    await c.db.update(runners).set({ imageCommit: B }).where(eq(runners.companyId, co!.id));
+    await deployer(c, NEW, { ...HAND, deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    expect((await byId(c, row!.id)).status).toBe("answered");
+  });
+
   // BOS-4512 (21 Dec): the owner's card for ab6b0234 → ceb5d349 asked to pin, rebuild-live.sh, copy host-deployer.sh, rebuild the
   // launcher and the runners. The server came up and a newer card was raised two minutes later; the owner's card was gone.
   describe("the launcher step (BOS-4512)", () => {
@@ -3141,6 +3220,25 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       const done = await byId(c, todo.id);
       expect(done.status).toBe("answered");
       expect(done.answer).toContain("the runner update rebuilt the launcher too");
+    });
+
+    it("a to-do written before this change keeps its launcher step while a queued runner update covers it", async () => {
+      const { c, todo } = await launcherCard();
+      const before = todo.context as { update: Record<string, unknown> };
+      const { needsLauncherRebuild: _new, ...update } = before.update;
+      await c.db.update(decisions).set({ context: { ...before, update } as never }).where(eq(decisions.id, todo.id));
+      await c.db.insert(settings).values({ key: "self_deploy_runner_due", value: { commit: B, fromCommit: A, after: new Date(Date.now() + 60 * 60_000).toISOString(), offer: true, needs: A, pressed: new Date().toISOString() } });
+      for (let pass = 0; pass < 2; pass++) {
+        await deployer(c, NEW, { ...LAUNCHER_HAND, deployed: B, tip: B });
+        await c.selfDeploy.sync();
+        const open = await byId(c, todo.id);
+        expect(open.status).toBe("open");
+        expect(open.context).toMatchObject({ handProgress: { launcher: "underway" } });
+      }
+      await c.db.delete(settings).where(eq(settings.key, "self_deploy_runner_due"));
+      await deployer(c, NEW, { ...LAUNCHER_HAND, deployed: B, tip: B });
+      await c.selfDeploy.sync();
+      expect(stepText(await byId(c, todo.id))).toContain("docker compose build launcher");
     });
 
     it("an install with no launcher has no step to wait for", async () => {
@@ -3288,6 +3386,23 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       await c.selfDeploy.sync();
       return { c, co: co! };
     };
+
+    it("a by-hand to-do whose server part is live doesn't hold the rebuild of a checkout pinned further ahead (BOS-4512)", async () => {
+      const { c, card } = await handCard();
+      await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Approve" });
+      process.env.BOSSMAN_COMMIT = B;
+      await deployer(c, OLD, { ...HAND, deployed: B, tip: B });
+      await c.selfDeploy.sync();
+      expect(await handLeft(c)).toHaveLength(1);
+      // The checkout is pinned to C by hand; the server still runs B.
+      await deployer(c, OLD, { deployed: C, tip: C, commits: [], paths: [], infraPaths: [], runnerChanged: false, ...LAYOUT });
+      await c.selfDeploy.sync();
+      expect(await finish(c)).toHaveLength(1);
+      // And the card this pass raised is not closed again as covered.
+      await deployer(c, OLD, { deployed: C, tip: C, commits: [], paths: [], infraPaths: [], runnerChanged: false, ...LAYOUT });
+      await c.selfDeploy.sync();
+      expect(await finish(c)).toHaveLength(1);
+    });
 
     it("raises one card with the rebuild and runner steps, never a second on later passes, and closes it once the server runs the commit", async () => {
       const { c } = await pinnedByHand();

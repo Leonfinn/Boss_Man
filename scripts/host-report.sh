@@ -348,12 +348,13 @@ host_extra_facts() {
   out+="$sep\"deployer\": {\"scriptSha\": $(jstr "${BOSSMAN_REPORT_DEPLOYER_SHA:-}"), \"repoSha\": $(jstr "$(file_sha256 "$REPO/scripts/host-deployer.sh")")}"
   # --- BOS-4512: the commit the running launcher image was built from. The image carries it as the label
   # org.opencontainers.image.revision (set at build from BOSSMAN_COMMIT, and by the publish workflow), and a container made from
-  # an image carries its labels. The staging stack's launcher (label boss-man.stack) is another stack's and never counts. Empty
-  # when no launcher is running or its image has no label: the server then leaves a by-hand update's launcher step to the owner.
+  # an image carries its labels. Only the boss-man project's launcher counts (the one update-runner.sh rebuilds), so a second
+  # install's never does, nor the staging stack's (label boss-man.stack). Empty when no launcher is running or its image has no
+  # label: the server then leaves a by-hand update's launcher step to the owner.
   local lstack lrev lcommit=""
   while read -r lstack lrev; do
     if [[ $lstack == - && $lrev =~ ^[0-9a-f]{40}$ ]]; then lcommit=$lrev; break; fi
-  done <<<"$(docker_read ps --filter label=com.docker.compose.service=launcher --format '{{or (.Label "boss-man.stack") "-"}} {{or (.Label "org.opencontainers.image.revision") "-"}}')"
+  done <<<"$(docker_read ps --filter label=com.docker.compose.project=boss-man --filter label=com.docker.compose.service=launcher --format '{{or (.Label "boss-man.stack") "-"}} {{or (.Label "org.opencontainers.image.revision") "-"}}')"
   out+="$sep\"launcher\": {\"imageCommit\": $(jstr "$lcommit")}"
   # --- addresses and ports
   local addrs="" asep="" a n=0 ports="" psep="" k v

@@ -9,7 +9,7 @@
 
 /** The host deployer script, as self-deploy.ts's deployerScriptState reads it from the host's report (BOS-990). */
 export type DeployerEvidence = "current" | "behind" | "unknown" | "none";
-/** The launcher image, from its own answer (GET /version): built from this update's commit or later, or not; null = this install has no launcher. */
+/** The launcher image, from its label in the host's report: built from this update's commit or later, or not; null = this install has no launcher. */
 export type LauncherEvidence = "current" | "behind" | "unknown" | null;
 /** The runners, as runnerUpdateNeed answers (null: this install has no runner). */
 export type RunnerEvidence = "needed" | "not_needed" | "unknown" | null;
