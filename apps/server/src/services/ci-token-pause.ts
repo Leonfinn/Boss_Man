@@ -10,7 +10,7 @@ import { activity, decisions, projects, secretGrants, secrets, settings, tickets
 import { record } from "./activity.js";
 import { pushRefusalOf, CI_PAUSED, type ActionsRefusal, type CiPauseGate, type CiPauseState } from "./ci-publish.js";
 import { clearMergeCards, clearOwnerTodo, raiseOwnerTodo } from "./decisions.js";
-import { actionsRefusalKind, saidOf } from "./git-hosts.js";
+import { actionsRefusalKind, saidOf, storableText } from "./git-hosts.js";
 import { lineEvent } from "./merge-line.js";
 import { WAIT_FOR_CI_KEY } from "./review-common.js";
 import { clearPauseDates, ensurePauseHold } from "./review-holds.js";
@@ -240,12 +240,15 @@ function fallbackWords(status: number | undefined, said: string): { wording: str
   return { wording: "GitHub's words were not kept", happened: "The call with the second account's token did not succeed" };
 }
 
+// BOS-4598: a cancel that got no answer names the commit (cancelRuns), which would make every commit a new wording.
+const sameOnAnyCommit = (wording: string) => wording.replace(/(couldn't read the runs on )[0-9a-f]+/i, "$1a commit");
+
 /**
  * BOS-4265: the call with the second account's token failed, Boss Man did not read it as stopped (BOS-4238: actionsRefusalKind)
  * and is about to use GIT_TOKEN. Writes GitHub's status and words (redacted, cut to 200 characters: saidOf) to the activity log,
  * once per distinct wording per 6 hours, so GitHub's real wording for a suspension is on record the first time it is not matched.
- * The summary starts with them (the CEO's brief cuts a line at 100 characters); `detail` holds all of it.
- * Never throws: a recording problem must not stop a merge.
+ * The summary starts with them (the CEO's brief cuts a line at 100 characters); `detail` holds all of it, and the CEO reads it
+ * with merge_line_records, what "token_fallbacks". Never throws: a recording problem must not stop a merge.
  */
 export async function recordCiTokenFallback(db: Db, companyId: string, refusal: ActionsRefusal | null, what: string, now: Date = new Date()): Promise<boolean> {
   try {
@@ -253,20 +256,25 @@ export async function recordCiTokenFallback(db: Db, companyId: string, refusal: 
     const said = refusal ? saidOf(refusal.said) : "";
     const { wording, happened } = fallbackWords(status, said);
     const notStopped = status !== undefined && status >= 400 && status < 500 ? " It did not read this as a suspension." : "";
-    const [seen] = await db
-      .select({ id: activity.id })
-      .from(activity)
-      .where(and(eq(activity.companyId, companyId), eq(activity.kind, CI_TOKEN_FALLBACK_KIND), gte(activity.at, new Date(now.getTime() - CI_TOKEN_FALLBACK_DEDUPE_MS)), sql`${activity.detail}->>'wording' = ${wording}`))
-      .limit(1);
-    if (seen) return false;
-    await record(db, {
-      companyId,
-      kind: CI_TOKEN_FALLBACK_KIND,
-      summary: `${wording.slice(0, 110)}. ${happened}, so Boss Man tried GIT_TOKEN to ${what}.${notStopped} Check githubstatus.com for an incident at this time.`,
-      detail: { status: status ?? null, said, wording, what },
-      at: now,
+    const key = sameOnAnyCommit(wording);
+    return await db.transaction(async (tx) => {
+      // The look and the write take turns per company, or two identical failures at the same moment each find no row.
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`ci-token-fallback:${companyId}`}))`);
+      const [seen] = await tx
+        .select({ id: activity.id })
+        .from(activity)
+        .where(and(eq(activity.companyId, companyId), eq(activity.kind, CI_TOKEN_FALLBACK_KIND), gte(activity.at, new Date(now.getTime() - CI_TOKEN_FALLBACK_DEDUPE_MS)), sql`${activity.detail}->>'wording' = ${key}`))
+        .limit(1);
+      if (seen) return false;
+      await record(tx as unknown as Db, {
+        companyId,
+        kind: CI_TOKEN_FALLBACK_KIND,
+        summary: `${storableText(wording.slice(0, 110))}. ${happened}, so Boss Man tried GIT_TOKEN to ${what}.${notStopped} Check githubstatus.com for an incident at this time.`,
+        detail: { status: status ?? null, said, wording: key, what },
+        at: now,
+      });
+      return true;
     });
-    return true;
   } catch {
     return false;
   }
