@@ -31,7 +31,7 @@ import { starterJobsService } from "./services/starter-jobs.js";
 import { recommendedSetupService } from "./services/recommended-setup.js";
 import { mergeToggles, purposeWrite } from "./services/purpose.js";
 import { secretGrants, secrets as secretsTable, watchdogActions, checkWorkers } from "./db/schema.js";
-import { runnersService, type GoogleReading } from "./services/runners.js";
+import { RunnerGone, runnersService, RunnerTimeout, type GoogleReading } from "./services/runners.js";
 import { connectionSummary } from "./services/runner-connections.js";
 import { allowsPrivate, type HostLookup, LauncherError, launcherService, type LauncherOptions } from "./services/launcher.js";
 import { watchCiTokenGrant } from "./services/ci-identity-card.js";
@@ -92,7 +92,7 @@ import { deploysService } from "./services/deploys.js";
 import { runsService } from "./services/runs.js";
 import { recoveryService } from "./services/recovery.js";
 import { holdView } from "./services/review-holds.js";
-import { returnHeldToReview } from "./services/overlap-return.js";
+import { cleanVerdictOf, oneAtATime, returnHeldToReview, type CleanVerdict } from "./services/overlap-return.js";
 import { isSignoffPending, MERGE_WAIT_MS, ReviewError, ReviewHeldError, reviewService } from "./services/review.js";
 import { CI_TIMING as CI_PUBLISH_TIMING, type CiTiming } from "./services/ci-publish.js";
 import { ciPreflightService, homeCompanyOnly, type PreflightHoldState } from "./services/ci-preflight.js";
@@ -623,6 +623,46 @@ export async function buildApp(opts: AppOptions) {
     auditRate: Number(process.env.PA_AUDIT_RATE ?? 0.1),
     timeZone: async () => (await notes.getSettings()).quietHours?.timeZone,
   });
+  // BOS-4495: clean-with-main and migration-adoption tries go one at a time per runner, not across companies: a silent
+  // runner only holds its own company's releases. A try that gets no answer (timeout or offline/disconnected runner)
+  // trips the queue for the batch, so the tries queued behind it decline at once as no_answer instead of each waiting a
+  // full MERGE_WAIT_MS in turn. The trip outlasts an empty queue, so tickets released one after another cost one wait too;
+  // it clears when the runner answers or reconnects, or after an idle window when the next try probes it again. A queue
+  // still tripped is kept so that state is not lost; idle queues without a trip are pruned.
+  // shortcut: in-process per-runner queues, pruned when idle; lost on restart harmlessly because the sweep re-releases held tickets.
+  const cleanTries = new Map<string, ReturnType<typeof oneAtATime>>();
+  const withRunnerTries = <T>(runnerId: string, work: () => Promise<T>, opts?: { noAnswer?: (result: T) => boolean; whenTripped?: () => T }): Promise<T> => {
+    let q = cleanTries.get(runnerId);
+    if (!q) {
+      q = oneAtATime();
+      cleanTries.set(runnerId, q);
+    }
+    const queue = q;
+    return queue(work, opts).finally(() => {
+      if (queue.canDrop() && cleanTries.get(runnerId) === queue) cleanTries.delete(runnerId);
+    });
+  };
+  runners.onConnect((runnerId) => {
+    const q = cleanTries.get(runnerId);
+    if (!q) return;
+    q.clearTrip();
+    if (q.canDrop() && cleanTries.get(runnerId) === q) cleanTries.delete(runnerId);
+  });
+  // BOS-4495: two overlapping releases of one ticket join the first one's try, instead of the second reading a stale held
+  // state and moving the ticket to Ready after the first already returned it to review.
+  // shortcut: in-process in-flight release dedupe; lost on restart harmlessly because a fresh release re-reads the ticket.
+  const releaseInFlight = new Map<string, Promise<boolean>>();
+  const releaseHeldOnce = (ticketId: string, run: () => Promise<boolean>): Promise<boolean> => {
+    const existing = releaseInFlight.get(ticketId);
+    if (existing) return existing;
+    const p = run()
+      .catch(() => false)
+      .finally(() => {
+        if (releaseInFlight.get(ticketId) === p) releaseInFlight.delete(ticketId);
+      });
+    releaseInFlight.set(ticketId, p);
+    return p;
+  };
   const scheduler = schedulerService(db, {
     runners,
     chapters,
@@ -639,32 +679,65 @@ export async function buildApp(opts: AppOptions) {
     recordFiles: (ticketId) => review.recordFiles(ticketId),
     // BOS-3143: `review`, `runners` and `checkHold` are built further down; this only runs when a same-file hold lifts.
     returnHeldToReview: (ticketId) =>
-      returnHeldToReview(db, ticketId, {
-        head: (id) => review.diff(id).then((d) => (d.unsynced ? null : d.head)).catch(() => null),
-        cleanWithMain: async (id) => {
-          const [t] = await db.select({ projectId: tickets.projectId, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, id));
-          const [runner] = t ? await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, t.companyId)) : [];
-          const [p] = t ? await db.select({ defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, t.projectId)) : [];
-          if (!t || !runner || !p) return false;
-          const r = await runners.request<MergeResult>(runner.id, (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId: id, target: p.defaultBranch, message: "Check before review", phase: "prepare" }) as never, MERGE_WAIT_MS).catch(() => null);
-          return r?.status === "prepared";
-        },
-        adoptMigrations: async (id) => {
-          const [t] = await db.select({ projectId: tickets.projectId, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, id));
-          if (!t) return null;
-          const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, t.companyId));
-          const [p] = await db.select({ defaultBranch: projects.defaultBranch, gitHost: projects.gitHost, repoUrl: projects.repoUrl }).from(projects).where(eq(projects.id, t.projectId));
-          // Only a runner that has the step: an older one would drop the command and the branch would stay clashing.
-          if (!runner || !p || !runners.can(runner.id, "migration-adopt")) return null;
-          const parsedRepo = p.gitHost === "github" && p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
-          const repoName = parsedRepo ? `${parsedRepo.owner}/${parsedRepo.repo}` : null;
-          const sendAdopt = () => runners.request<AdoptMergeResult>(runner.id, (requestId) => ({ type: "workspace.adoptMerge", requestId, projectId: t.projectId, ticketId: id, target: p.defaultBranch }) as never, MERGE_WAIT_MS).catch(() => null);
-          const r = repoName && githubWritesLate ? await githubWritesLate.runPush({ repo: repoName, token: "GIT_TOKEN", kind: "push" }, sendAdopt) : await sendAdopt();
-          return r?.status === "adopted" ? r.renamed : null;
-        },
-        settle: async (id) => checkHold?.settle(id),
-        now: opts.now,
-      }),
+      releaseHeldOnce(ticketId, () =>
+        returnHeldToReview(db, ticketId, {
+          head: (id) => review.diff(id).then((d) => (d.unsynced ? null : d.head)).catch(() => null),
+          cleanWithMain: async (id) => {
+            const [t] = await db.select({ projectId: tickets.projectId, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, id));
+            const [runner] = t ? await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, t.companyId)) : [];
+            const [p] = t ? await db.select({ defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, t.projectId)) : [];
+            if (!t || !runner || !p) return { clean: false, why: "no_runner" } as const;
+            // BOS-4495: one try at a time per runner (not per server, so one company's silent runner never holds another's
+            // releases), each with the runner to itself for its full wait; only a clash is the branch's fault. Only a real
+            // timeout or an offline/disconnected runner (RunnerTimeout/RunnerGone) trips the batch; an error reply or a
+            // verdict about this one ticket (lost workspace, main moved) does not, so the branches behind it still run.
+            return withRunnerTries(
+              runner.id,
+              async (): Promise<CleanVerdict> => {
+                try {
+                  const r = await runners.request<MergeResult>(runner.id, (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId: id, target: p.defaultBranch, message: "Check before review", phase: "prepare" }) as never, MERGE_WAIT_MS);
+                  return cleanVerdictOf(r);
+                } catch (err) {
+                  const detail = String((err as Error)?.message ?? err).slice(0, 200);
+                  if (err instanceof RunnerTimeout || err instanceof RunnerGone) return { clean: false, why: "no_answer", detail };
+                  return { clean: false, why: "try_failed", detail };
+                }
+              },
+              { noAnswer: (v) => !v.clean && v.why === "no_answer", whenTripped: () => ({ clean: false, why: "no_answer", detail: "the runner stopped answering; waiting for it to answer or reconnect" }) as const },
+            );
+          },
+          adoptMigrations: async (id) => {
+            const [t] = await db.select({ projectId: tickets.projectId, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, id));
+            if (!t) return null;
+            const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, t.companyId));
+            const [p] = await db.select({ defaultBranch: projects.defaultBranch, gitHost: projects.gitHost, repoUrl: projects.repoUrl }).from(projects).where(eq(projects.id, t.projectId));
+            // Only a runner that has the step: an older one would drop the command and the branch would stay clashing.
+            if (!runner || !p || !runners.can(runner.id, "migration-adopt")) return null;
+            const parsedRepo = p.gitHost === "github" && p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
+            const repoName = parsedRepo ? `${parsedRepo.owner}/${parsedRepo.repo}` : null;
+            // BOS-4495: migration adoption shares the runner's repo lock with the clean-with-main try, so serialise it on
+            // the same per-runner queue. A timed-out or offline adopt try trips the queue too (a runner that fails to
+            // answer this also fails the tries behind it); an error reply about this ticket does not. A tripped queue
+            // skips it (the clean-with-main try that follows reports no_answer).
+            const attempt = await withRunnerTries<{ renamed: { from: string; to: string }[] | null; noAnswer: boolean }>(
+              runner.id,
+              async () => {
+                try {
+                  const sendAdopt = () => runners.request<AdoptMergeResult>(runner.id, (requestId) => ({ type: "workspace.adoptMerge", requestId, projectId: t.projectId, ticketId: id, target: p.defaultBranch }) as never, MERGE_WAIT_MS);
+                  const r = repoName && githubWritesLate ? await githubWritesLate.runPush({ repo: repoName, token: "GIT_TOKEN", kind: "push" }, sendAdopt) : await sendAdopt();
+                  return { renamed: r.status === "adopted" ? r.renamed : null, noAnswer: false };
+                } catch (err) {
+                  return { renamed: null, noAnswer: err instanceof RunnerTimeout || err instanceof RunnerGone };
+                }
+              },
+              { noAnswer: (v) => v.noAnswer, whenTripped: () => ({ renamed: null, noAnswer: true }) },
+            );
+            return attempt.renamed;
+          },
+          settle: async (id) => checkHold?.settle(id),
+          now: opts.now,
+        }),
+      ),
     quietHours: async () => (await notes.getSettings()).quietHours,
     notifyOwner: (n) => notes.notify({ ...n, agentId: null }),
     tickOnWake: opts.tickOnWake,
@@ -1368,6 +1441,7 @@ export async function buildApp(opts: AppOptions) {
     // BOS-3248: the free-capacity kinds count free slots as the scheduler does, and the kinds where Boss Man starts the work
     // itself wake the assignee through the scheduler's own notify (so quiet hours, holds and loop limits apply as to any wake).
     freeSlots: (companyId) => scheduler.freeSlots(companyId),
+    slotsBusy: (companyId, infinite) => scheduler.liveSlotsBusy(companyId, infinite),
     wake: (agentId, input) => scheduler.notify(agentId, input),
     log: (m) => app.log.warn(m),
     now: opts.now,

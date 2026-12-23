@@ -144,7 +144,7 @@ describe("held before review stays in Review (BOS-3884)", () => {
     const woke = await unblocked(b.id);
     expect(woke).toHaveLength(1);
     expect(woke[0]!.agentId).toBe(ctx.dev.id);
-    expect(woke[0]!.note).toContain(`${ref(a.number)} is on main. Merge main if it clashes, then move this ticket to review`);
+    expect(woke[0]!.note).toContain(`${ref(a.number)} is on main. Merge main only if it clashes; if it doesn't, keep the head as it is`);
   });
 
   it("the Board's Blocked column and the brief's blocked count leave out held tickets", async () => {

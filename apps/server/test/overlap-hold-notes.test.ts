@@ -9,7 +9,7 @@ const ticket = (ref: string | null, title: string, files: string[] = ["a.ts"]) =
 describe("overlapHoldNote (BOS-4470: one ticket and one file, from the trial merge)", () => {
   it("one approved ticket ahead with one clashing file: names both and says a trial merge found it", () => {
     expect(overlapHoldNote([ticket("APP-12", "Deployer self-update", ["scripts/host-deployer.sh"])], ["scripts/host-deployer.sh"])).toBe(
-      'Held before review: this branch\'s changes clash with APP-12 "Deployer self-update" in scripts/host-deployer.sh. A trial merge found the clash, and APP-12 is approved and ahead in the merge queue. Reviewing now would be undone when it lands, so this ticket waits on it (until merged) and its reviews don\'t open yet. You\'ll be woken once it is on main: merge main, settle the clash, then move this ticket to review.',
+      'Held before review: this branch\'s changes clash with APP-12 "Deployer self-update" in scripts/host-deployer.sh. A trial merge found the clash, and APP-12 is approved and ahead in the merge queue. Reviewing now would be undone when it lands, so this ticket waits on it (until merged) and its reviews don\'t open yet. You\'ll be woken once it is on main: merge main only if it still clashes (an unneeded merge is a new head and costs a new quick check), settle the clash, then move this ticket to review. A branch that is unchanged and merges cleanly goes back to review by itself.',
     );
   });
 
@@ -67,25 +67,25 @@ describe("overlapYieldNote", () => {
 describe("overlapReleasedLine", () => {
   it("one merged ticket with a ref: says is on main and what to do", () => {
     expect(overlapReleasedLine([ticket("APP-9", "Phone Deploy card")])).toBe(
-      "- APP-9 is on main. Merge main if it clashes, then move this ticket to review: its reviews open on that head.",
+      "- APP-9 is on main. Merge main only if it clashes; if it doesn't, keep the head as it is (an unneeded merge is a new head and costs a new quick check). Then move this ticket to review: its reviews open on that head.",
     );
   });
 
   it("one merged ticket without a ref is named by its quoted title", () => {
     expect(overlapReleasedLine([ticket(null, "Phone Deploy card")])).toBe(
-      '- "Phone Deploy card" is on main. Merge main if it clashes, then move this ticket to review: its reviews open on that head.',
+      '- "Phone Deploy card" is on main. Merge main only if it clashes; if it doesn\'t, keep the head as it is (an unneeded merge is a new head and costs a new quick check). Then move this ticket to review: its reviews open on that head.',
     );
   });
 
   it("two merged tickets: says are and lists both with and", () => {
     expect(overlapReleasedLine([ticket("APP-1", "A"), ticket("APP-2", "B")])).toBe(
-      "- APP-1 and APP-2 are on main. Merge main if it clashes, then move this ticket to review: its reviews open on that head.",
+      "- APP-1 and APP-2 are on main. Merge main only if it clashes; if it doesn't, keep the head as it is (an unneeded merge is a new head and costs a new quick check). Then move this ticket to review: its reviews open on that head.",
     );
   });
 
   it("several merged tickets: each by its ref where it has one, else its quoted title", () => {
     expect(overlapReleasedLine([ticket("APP-1", "A"), ticket(null, "B"), ticket("APP-3", "C")])).toBe(
-      '- APP-1, "B" and APP-3 are on main. Merge main if it clashes, then move this ticket to review: its reviews open on that head.',
+      '- APP-1, "B" and APP-3 are on main. Merge main only if it clashes; if it doesn\'t, keep the head as it is (an unneeded merge is a new head and costs a new quick check). Then move this ticket to review: its reviews open on that head.',
     );
   });
 
@@ -94,6 +94,6 @@ describe("overlapReleasedLine", () => {
     expect(line).toBe(
       "- APP-9 is on main. Boss Man merged main into your branch and renumbered your database update (0220 to 0222); the SQL is unchanged. Run your checks, then move this ticket to review.",
     );
-    expect(line).not.toContain("Merge main if it clashes");
+    expect(line).not.toContain("Merge main only if it clashes");
   });
 });
