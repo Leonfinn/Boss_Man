@@ -87,13 +87,20 @@ Synthetic doesn't tell Boss Man the top-up balance, so Boss Man can't show it or
 
 ## OpenCode session history
 
-OpenCode keeps a history of each agent's sessions on the runner. Boss Man keeps it from filling your disk, and no work stops while it does:
+OpenCode keeps a history of each agent's sessions on the runner. Boss Man keeps it from filling your disk:
 
 - Sessions not used for 3 days are cleared.
 - Each agent's history may take up to 10 GB. Above that, the oldest sessions are cleared, and you get a warning, at most once a day, that names the agent and the size.
 - Before the first ever clear-out, Boss Man makes one backup and keeps it for 7 days. Later clear-outs make no copy, so those sessions can't be brought back.
 
-An agent that is always busy may have one run wait up to about 12 minutes while its history is cleared. To change the limits, see [`docs/29-tune-and-troubleshoot.md`](@repo/blob/main/docs/29-tune-and-troubleshoot.md).
+An agent's new runs sometimes wait while this happens, then start by themselves:
+
+- Once for each history, Boss Man shrinks the file. New runs wait until that is done, at most 30 minutes.
+- If an agent is always busy, Boss Man holds its new runs so it can clear the history. That usually takes up to about 12 minutes.
+
+With **Agent fence** on (**Settings › Permissions**), only that agent waits. With it off, all OpenCode agents share one history, so they all wait together.
+
+To change the limits, see [`docs/29-tune-and-troubleshoot.md`](@repo/blob/main/docs/29-tune-and-troubleshoot.md).
 
 The token figures for OpenCode agents count every call to the model, including calls by an agent's helper agents and calls made before a run failed.
 

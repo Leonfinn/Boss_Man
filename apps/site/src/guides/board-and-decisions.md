@@ -91,7 +91,9 @@ A strip at the top of the board says how many tickets wait on you.
 
 Two agents sometimes change the same files. If one ticket is already approved and in the merge queue, the other waits in In review when it is finished, with an amber tag such as **Held · FERN-12**. Its reviews have not opened yet, so nobody spends time on code that is about to change.
 
-You do not need to do anything. When the other ticket merges, the reviews open by themselves. If the work no longer fits, it goes back to its agent first. A **Priority 1** ticket is never held this way.
+You do not need to do anything. When the other ticket merges, the reviews open by themselves. If the work no longer fits, it goes back to its agent first.
+
+A **Priority 1** ticket is never held behind a routine one: the routine ticket waits for it instead. If both are Priority 1, the later one is held as usual.
 
 ## The ticket page
 
