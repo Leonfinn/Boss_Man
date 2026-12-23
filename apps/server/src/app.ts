@@ -92,6 +92,7 @@ import { deploysService } from "./services/deploys.js";
 import { runsService } from "./services/runs.js";
 import { recoveryService } from "./services/recovery.js";
 import { holdView } from "./services/review-holds.js";
+import type { HoldStamp } from "./services/overlap-hold.js";
 import { cleanVerdictOf, oneAtATime, returnHeldToReview, type CleanVerdict } from "./services/overlap-return.js";
 import { isSignoffPending, MERGE_WAIT_MS, ReviewError, ReviewHeldError, reviewService } from "./services/review.js";
 import { CI_TIMING as CI_PUBLISH_TIMING, type CiTiming } from "./services/ci-publish.js";
@@ -650,17 +651,19 @@ export async function buildApp(opts: AppOptions) {
   });
   // BOS-4495: two overlapping releases of one ticket join the first one's try, instead of the second reading a stale held
   // state and moving the ticket to Ready after the first already returned it to review.
+  // BOS-4573: only releases of the same hold join. One for a newer hold must not take the older one's answer.
   // shortcut: in-process in-flight release dedupe; lost on restart harmlessly because a fresh release re-reads the ticket.
   const releaseInFlight = new Map<string, Promise<boolean>>();
-  const releaseHeldOnce = (ticketId: string, run: () => Promise<boolean>): Promise<boolean> => {
-    const existing = releaseInFlight.get(ticketId);
+  const releaseHeldOnce = (ticketId: string, under: HoldStamp | undefined, run: () => Promise<boolean>): Promise<boolean> => {
+    const key = under ? `${ticketId}:${under.heldAt}:${under.holds}` : ticketId;
+    const existing = releaseInFlight.get(key);
     if (existing) return existing;
     const p = run()
       .catch(() => false)
       .finally(() => {
-        if (releaseInFlight.get(ticketId) === p) releaseInFlight.delete(ticketId);
+        if (releaseInFlight.get(key) === p) releaseInFlight.delete(key);
       });
-    releaseInFlight.set(ticketId, p);
+    releaseInFlight.set(key, p);
     return p;
   };
   const scheduler = schedulerService(db, {
@@ -678,8 +681,8 @@ export async function buildApp(opts: AppOptions) {
     // BOS-2968: `review` is built further down; this only runs when a ticket's reviews are about to open.
     recordFiles: (ticketId) => review.recordFiles(ticketId),
     // BOS-3143: `review`, `runners` and `checkHold` are built further down; this only runs when a same-file hold lifts.
-    returnHeldToReview: (ticketId) =>
-      releaseHeldOnce(ticketId, () =>
+    returnHeldToReview: (ticketId, under) =>
+      releaseHeldOnce(ticketId, under, () =>
         returnHeldToReview(db, ticketId, {
           head: (id) => review.diff(id).then((d) => (d.unsynced ? null : d.head)).catch(() => null),
           cleanWithMain: async (id) => {
@@ -736,7 +739,7 @@ export async function buildApp(opts: AppOptions) {
           },
           settle: async (id) => checkHold?.settle(id),
           now: opts.now,
-        }),
+        }, under),
       ),
     quietHours: async () => (await notes.getSettings()).quietHours,
     notifyOwner: (n) => notes.notify({ ...n, agentId: null }),
