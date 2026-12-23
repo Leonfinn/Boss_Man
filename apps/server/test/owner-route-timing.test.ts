@@ -270,6 +270,38 @@ describe("owner GET timing (BOS-3416)", () => {
     expect(later.p95Ms).toBe(100);
   });
 
+  it("weights typical times by how busy each hour was, so quiet slow hours do not outweigh a busy fast one (BOS-3623)", async () => {
+    let clock = 0;
+    let slow = false;
+    const start = Date.parse("2026-12-04T00:00:00Z");
+    const wall = { ms: start };
+    const timing = ownerRouteTiming({ log: () => undefined, now: () => clock, wallNow: () => new Date(wall.ms) });
+    const app = Fastify();
+    apps.push(app);
+    await app.register(async (owner) => {
+      timing.register(owner);
+      owner.get("/api/busy/:id", async () => {
+        clock += slow ? 4_000 : 100;
+        return "ok";
+      });
+    });
+    const HOUR = 60 * 60 * 1000;
+    // One very busy hour: 10,000 loads at 100 ms (98% of the traffic, but capped at 32 samples).
+    wall.ms = start;
+    for (let k = 0; k < 10_000; k++) await app.inject({ method: "GET", url: `/api/busy/${ID}` });
+    // Five quiet hours: 32 loads each at 4 s (160 slow loads, only 2% of the traffic).
+    slow = true;
+    for (let h = 1; h <= 5; h++) {
+      wall.ms = start + h * HOUR;
+      for (let k = 0; k < 32; k++) await app.inject({ method: "GET", url: `/api/busy/${ID}` });
+    }
+    wall.ms = start + 6 * HOUR;
+    const [row] = timing.summary().lastDay.routes;
+    // Weighted by each hour's count / samples.length: the busy hour's 10,000 loads keep the median and 95th at 100 ms,
+    // while the slowest single load is still the quiet hours' 4 s. (Unweighted, the 160 slow samples outvoted the 32 fast ones.)
+    expect(row).toMatchObject({ route: "GET /api/busy/:id", count: 10_160, medianMs: 100, p95Ms: 100, maxMs: 4_000 });
+  });
+
   it("keeps a fixed set of route patterns: a 301st pattern is not timed and is counted as dropped (BOS-3623)", async () => {
     let clock = 0;
     const timing = ownerRouteTiming({ log: () => undefined, now: () => clock });

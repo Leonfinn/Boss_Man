@@ -109,7 +109,8 @@ describe.skipIf(!browser)("settings → system slowest screens table (BOS-3623)"
         expect(got.rows[1]!.text).toContain("The board");
         expect(got.rows[1]!.text).toContain("3.4 s");
         // (On a phone the header row is visually hidden by .stack-table, so only the desktop widths show it.)
-        if (d.viewport.width > 640) expect(got.headers).toEqual(["Screen", "Opened", "Typical", "Slowest"]);
+        if (d.viewport.width > 640) expect(got.headers).toEqual(["Screen", "Times loaded", "Typical", "Slowest"]);
+        expect(await page.evaluate(() => document.querySelector("[data-testid=health-screen-speed-note]")?.textContent ?? "")).toBe("Times loaded includes the page's own automatic refreshes.");
         // Plain names only: no route or URL leaks onto the owner's screen.
         expect(got.rows.every((r) => !/\/api\//.test(r.text))).toBe(true);
         // An unknown route still reads as a screen, not a URL path.

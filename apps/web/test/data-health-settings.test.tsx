@@ -125,6 +125,8 @@ describe("Server health", () => {
     // A route with no plain name still reads as a screen, not as a URL.
     expect(rows[2]!.textContent).toContain("A screen (some-new-route)");
     expect(text("health-screen-speed")).toContain("since");
+    expect([...table.querySelectorAll("thead th")].map((h) => h.textContent?.trim())).toEqual(["Screen", "Times loaded", "Typical", "Slowest"]);
+    expect(text("health-screen-speed-note")).toBe("Times loaded includes the page's own automatic refreshes.");
   });
 
   it("shows only the 10 slowest screens when more routes were timed", async () => {

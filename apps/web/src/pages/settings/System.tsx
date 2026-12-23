@@ -324,7 +324,7 @@ export function ScreenSpeed({ speed }: { speed: ServerHealthView["screenSpeed"] 
             <thead>
               <tr>
                 <th>Screen</th>
-                <th>Opened</th>
+                <th>Times loaded</th>
                 <th>Typical</th>
                 <th>Slowest</th>
               </tr>
@@ -333,13 +333,16 @@ export function ScreenSpeed({ speed }: { speed: ServerHealthView["screenSpeed"] 
               {rows.map((r) => (
                 <tr key={r.route}>
                   <td data-label="Screen" style={{ overflowWrap: "anywhere" }}>{screenName(r.route)}</td>
-                  <td data-label="Opened">{r.count}</td>
+                  <td data-label="Times loaded">{r.count}</td>
                   <td data-label="Typical">{speedMs(r.medianMs)}</td>
                   <td data-label="Slowest">{speedMs(r.maxMs)}</td>
                 </tr>
               ))}
             </tbody>
           </table>
+          <p className="muted" style={{ margin: "4px 0", fontSize: 13 }} data-testid="health-screen-speed-note">
+            Times loaded includes the page's own automatic refreshes.
+          </p>
         </div>
       )}
       {speed.droppedPatterns ? (

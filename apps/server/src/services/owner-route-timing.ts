@@ -22,7 +22,7 @@ export type OwnerRouteSpeed = {
   route: string;
   /** True number of requests in the whole-hour buckets kept in the last 24 hours (not capped by the sample size). */
   count: number;
-  /** Median and 95th percentile of the fixed-size sample kept across those hourly buckets. */
+  /** Median and 95th percentile of the fixed-size sample kept across those hourly buckets, each sample weighted by its hour's count / sample size so a busy hour counts in proportion. */
   medianMs: number;
   p95Ms: number;
   /** True slowest single request in the kept hours, whether or not it fell in the sample. */
@@ -182,16 +182,29 @@ export function ownerRouteTiming(opts: OwnerRouteTimingOptions) {
       }
       let count = 0;
       let maxMs = 0;
-      const values: number[] = [];
+      const weighted: { ms: number; weight: number }[] = [];
       for (const b of day.buckets) {
         count += b.count;
         if (b.maxMs > maxMs) maxMs = b.maxMs;
-        for (const v of b.samples) values.push(v);
+        // Each sample stands for the loads of its hour: a quiet hour's 32 samples weigh 1 each, while a busy hour's
+        // 32 samples share its whole count, so quiet slow hours cannot outweigh one busy fast hour.
+        if (b.samples.length) {
+          const weight = b.count / b.samples.length;
+          for (const v of b.samples) weighted.push({ ms: v, weight });
+        }
         const start = b.hour * HOUR_MS;
         if (earliestBucketStart === null || start < earliestBucketStart) earliestBucketStart = start;
       }
-      values.sort((a, b) => a - b);
-      const at = (q: number) => values[Math.min(values.length - 1, Math.max(0, Math.ceil(q * values.length) - 1))]!;
+      weighted.sort((a, b) => a.ms - b.ms);
+      const at = (q: number) => {
+        const target = q * count;
+        let running = 0;
+        for (const w of weighted) {
+          running += w.weight;
+          if (running + 1e-9 >= target) return w.ms;
+        }
+        return weighted[weighted.length - 1]!.ms;
+      };
       rows.push({ route, count, medianMs: at(0.5), p95Ms: at(0.95), maxMs });
     }
     rows.sort((a, b) => b.maxMs - a.maxMs || b.p95Ms - a.p95Ms);
