@@ -55,18 +55,26 @@ type HoldInterval = { start: number; end: number };
 type HoldRow = { startedAt: Date; endedAt: Date | null; kind: string; reason: string; events: { at: string; text: string }[] };
 
 /**
- * Whether a hold's time is the price of an update. "update" is a runner update waiting for runs; "building" is the
- * build of the new runner image, counted even if the build fails (its row stays "building" and no update follows). A
- * "wrapup" counts only when it was tied to a server or runner update: the tie is in its "Wrap-up tied to:" event, or
- * in its reason for rows recorded before that event existed. An owner's standalone wrap-up and a "settings" hold (a
- * setting change, not an update) are left out.
+ * When a hold begins to count as the price of an update, or null when it never does. "update" is a runner update
+ * waiting for runs; "building" is the build of the new runner image, counted even if the build fails (its row stays
+ * "building" and no update follows). A "wrapup" counts only when it was tied to a server or runner update: the tie is
+ * in its "Wrap-up tied to:" event, or in its reason for rows recorded before that event existed. A wrap-up can start
+ * tied to nothing and later join an update, which adds a second tie event; any tie event naming an update counts it,
+ * and counting starts at that event's time so the standalone part before it stays out. An owner's standalone wrap-up
+ * and a "settings" hold (a setting change, not an update) return null.
  */
-function isUpdateHold(h: HoldRow): boolean {
-  if (h.kind === "update" || h.kind === "building") return true;
-  if (h.kind !== "wrapup") return false;
-  const tied = h.events.find((e) => e.text.startsWith(WRAP_TIE_EVENT));
-  if (tied) return !tied.text.includes(WRAP_STANDALONE);
-  return /for the (server|runner) update/i.test(h.reason);
+function updateHoldStart(h: HoldRow): number | null {
+  const start = h.startedAt.getTime();
+  if (h.kind === "update" || h.kind === "building") return start;
+  if (h.kind !== "wrapup") return null;
+  const ties = h.events.filter((e) => e.text.startsWith(WRAP_TIE_EVENT));
+  if (ties.length) {
+    const updateTies = ties.filter((e) => !e.text.includes(WRAP_STANDALONE));
+    if (!updateTies.length) return null;
+    const times = updateTies.map((e) => Date.parse(e.at)).filter(Number.isFinite);
+    return times.length ? Math.max(start, Math.min(...times)) : start;
+  }
+  return /for the (server|runner) update/i.test(h.reason) ? start : null;
 }
 
 /** A hold stops holding new work at its hard cap, so its counted interval ends at that event's time when present. */
@@ -177,8 +185,8 @@ export function updateImpactService(db: Db, now: () => Date = () => new Date()) 
     const at = now();
     const intervals: HoldInterval[] = [];
     for (const h of holds) {
-      if (!isUpdateHold(h)) continue;
-      const start = h.startedAt.getTime();
+      const start = updateHoldStart(h);
+      if (start === null) continue;
       const end = heldUntil(h, (h.endedAt ?? at).getTime());
       if (end <= start) continue;
       intervals.push({ start, end });

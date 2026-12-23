@@ -105,6 +105,23 @@ describe("update impact per day (BOS-3729)", () => {
     expect(days[0]).toMatchObject({ serverUpdates: 0, runnerUpdates: 1, heldMinutes: 45 + 20 + 30, restartedMerges: 0 });
   });
 
+  it("counts a wrap-up that started standalone and later joined a server update, from the tie time", async () => {
+    await hold("2026-12-04T10:00:00Z", "2026-12-04T10:40:00Z", "wrapup", {
+      reason: "asking agents to wrap up",
+      events: [
+        { at: "2026-12-04T10:00:00Z", text: "Wrap-up tied to: nothing (no update was waiting)" },
+        { at: "2026-12-04T10:05:00Z", text: "Wrap-up tied to: the server update (approved)" },
+      ],
+    });
+    // A wrap-up tied only to nothing is still left out.
+    await hold("2026-12-04T11:00:00Z", "2026-12-04T11:30:00Z", "wrapup", {
+      reason: "asking agents to wrap up",
+      events: [{ at: "2026-12-04T11:00:00Z", text: "Wrap-up tied to: nothing (no update was waiting)" }],
+    });
+    const days = await svc().sourceDays(companyId, "2026-12-04", "2026-12-04");
+    expect(days[0]).toMatchObject({ serverUpdates: 0, runnerUpdates: 0, heldMinutes: 35, restartedMerges: 0 });
+  });
+
   it("stops counting a hold when the hard cap released new work", async () => {
     await hold("2026-12-04T10:00:00Z", "2026-12-04T12:00:00Z", "update", {
       events: [{ at: "2026-12-04T11:00:00Z", text: CAP_RELEASED_EVENT }],
