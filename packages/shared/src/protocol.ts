@@ -617,6 +617,9 @@ export type WorkerMessage = z.infer<typeof WorkerMessage>;
 export const WorkerCommand = z.discriminatedUnion("type", [CheckRunCommand, CheckCancelCommand, CheckAckCommand]);
 export type WorkerCommand = z.infer<typeof WorkerCommand>;
 
+/** The ticket's copy holds changes its branch doesn't: `files` are the author's to commit, `foreign` (BOS-1231) are not. */
+export type UncommittedFiles = { files: string[]; foreign?: string[] };
+
 /** What a ticket changed against its base (R39). */
 export type WorkspaceDiff = {
   baseCommit: string;
@@ -648,6 +651,12 @@ export type WorkspaceDiff = {
    * lists main's changes since that start as its own. Fine for reading; never a file list to decide on (overlap notes).
    */
   staleBase?: string;
+  /**
+   * BOS-4619: files in the ticket's copy that aren't on its branch: tracked changes and untracked files that aren't
+   * ignored. `foreign` (BOS-1231) differ only because the copy fell behind its branch, so they are never the author's
+   * to commit. Absent from an older runner, which behaves as before.
+   */
+  uncommitted?: UncommittedFiles;
 };
 
 /** The outcome of a ticket's check (R47). */
@@ -701,7 +710,7 @@ export const ciBranchFor = (ticketId: string) => `bossman-ci/${ticketId}`;
  * differ only because the branch moved on, so they are never the author's to commit. While any are there, the CEO is
  * told instead of the author.
  */
-export type Uncommitted = { status: "uncommitted"; files: string[]; foreign?: string[] };
+export type Uncommitted = { status: "uncommitted" } & UncommittedFiles;
 
 export type MergeResult =
   /** Server-queued merge check, phase "prepare" (BOS-316): the merge commit is built and kept, not pushed. */

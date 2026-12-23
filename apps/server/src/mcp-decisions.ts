@@ -16,7 +16,7 @@ import { ReviewError, type HoldInput } from "./services/review.js";
 import { checkQueue } from "./services/check-queue.js";
 import { bookCeoCheckWatch, setLiveFixTrusted } from "./services/ceo-check-watch.js";
 import { otherMergeControls } from "./services/merge-control-log.js";
-import { diffFilesHeading, pageDiff, staleBaseWarning } from "./services/review-diff-page.js";
+import { diffFilesHeading, pageDiff, staleBaseWarning, uncommittedWarning } from "./services/review-diff-page.js";
 import { producedBlock, ticketHasRepo } from "./services/no-repo-wording.js";
 import { resolveReviewer } from "./services/review-policy.js";
 import { activeRows, latestRows } from "./services/review-kinds.js";
@@ -480,7 +480,7 @@ export function registerDecisionTools(
           // BOS-2986: a diff the runner couldn't measure from main says so first, and its file list isn't called the branch's.
           // BOS-3123: a branch that changes GitHub workflows says its new CI steps haven't run yet.
           const wfLine = workflowWarningLine(changedWorkflowFiles(d.files.map((f) => f.path)));
-          return text(`${staleBaseWarning(d.staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${moved}${checklist}${setup}${live}${squeeze}${gate}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${d.staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(d.staleBase)}\n${files || "(none)"}\n\n${patch}${d.truncated ? "\n[diff truncated by the runner]" : ""}`);
+          return text(`${uncommittedWarning(d.uncommitted)}${staleBaseWarning(d.staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${moved}${checklist}${setup}${live}${squeeze}${gate}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${d.staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(d.staleBase)}\n${files || "(none)"}\n\n${patch}${d.truncated ? "\n[diff truncated by the runner]" : ""}`);
         }
         if (!input.verdict) return fail("Give the verdict.");
         // BOS-2864: a ticket made after the rule can't be approved holding a criterion no agent can observe from the runner.

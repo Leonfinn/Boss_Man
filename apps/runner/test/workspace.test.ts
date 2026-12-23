@@ -242,6 +242,8 @@ describe("git workspaces (R38)", () => {
     expect(d.commits.map((c) => c.subject)).toEqual(["Add a line"]);
     expect(d.files).toEqual(expect.arrayContaining([{ path: "README.md", added: 2, removed: 0 }, { path: "src.ts", added: 1, removed: 0 }]));
     expect(d.files.map((f) => f.path)).not.toContain(".env");
+    // BOS-4619: the diff names the tracked change and the untracked file, and leaves out the ignored one.
+    expect(d.uncommitted).toEqual({ files: ["README.md", "src.ts"] });
     expect(d.diff).toContain("+and more");
     expect(d.truncated).toBe(false);
     // The agent's own staging area is exactly as it was.

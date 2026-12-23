@@ -142,6 +142,22 @@ export async function unsyncedReason(this: ReviewSelf, ctx: ReviewCtx, ticketId:
   return d?.unsynced ?? null;
 }
 
+/**
+ * BOS-4619: the ticket's copy has files that aren't on its branch, or null. The runner lists them with the merge's own
+ * rule (foreign files split out by BOS-1231), so the move to review and the merge never disagree. Foreign files are
+ * never the author's to commit, so they don't cause a refusal; a no-code ticket is unchecked, and an older runner sends
+ * no list, so the move goes ahead as before.
+ */
+export async function uncommittedRefusal(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<string | null> {
+  const { ticketWithRepo } = ctx;
+  const { t, repoUrl } = await ticketWithRepo(ticketId, companyId);
+  if (!repoUrl || t.noCode || !t.branch) return null;
+  const d = await this.diff(ticketId, companyId).catch(() => null);
+  const files = d?.uncommitted?.files ?? [];
+  if (!files.length) return null;
+  return `Not moved to review: these files in the ticket's copy aren't on its branch because they aren't committed: ${files.join(", ")}. Commit them or remove them, then move the ticket to review again.`;
+}
+
 /** One file of a ticket's work, from the runner that holds its repo (R77). */
 export async function readFile(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, file: string, companyId?: string): Promise<{ text: string; truncated: boolean; from: "worktree" | "branch" }> {
   const { db, deps, ticketWithRepo } = ctx;

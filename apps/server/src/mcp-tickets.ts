@@ -959,6 +959,12 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         const stray = await review.unsyncedReason(ticketId, scope.companyId).catch(() => null);
         if (stray) return fail(`Not moved to review: the ticket's copy holds commits the ticket's branch doesn't have, so a review would approve them and the merge would bring in nothing. ${stray}. Put the work on the ticket's branch, commit, then move the ticket to review again.`);
       }
+      // BOS-4619: uncommitted files are not on the branch, so a review would read code the check never tested and the
+      // merge would send it back. No-code tickets skip this; Boss Man's own moves and the owner's hand moves use moveTicket directly.
+      if (state === "review" && !sameState && !withCriteria.noCode) {
+        const dirty = await review.uncommittedRefusal(ticketId, scope.companyId).catch(() => null);
+        if (dirty) return fail(dirty);
+      }
       // BOS-1664: a branch that changes CI or image files needs GitHub's own jobs green (or marked not applicable) first.
       if (state === "review" && !sameState && checkRequests) {
         const ciHold = await checkRequests.reviewRefusal(scope.companyId, ticketId, scope.agentId).catch(() => null);

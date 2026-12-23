@@ -78,6 +78,7 @@ describe("a ticket's copy behind its own branch (BOS-1231)", () => {
     // The folder now matches its branch: nothing left for anyone to commit.
     expect(git(mine.path, "status", "--porcelain")).toBe("");
     expect(git(mine.path, "rev-parse", "HEAD")).toBe(git(bare, "rev-parse", "main^2"));
+    expect((await ws.diff(spec)).uncommitted).toEqual({ files: [] });
   });
 
   it("a stale copy with the author's own new file: moved up, and only that file is theirs to commit", async () => {
@@ -101,6 +102,10 @@ describe("a ticket's copy behind its own branch (BOS-1231)", () => {
     // The same split for a pull request push, and the server-queued prepare.
     expect(await ws.pushForReview(spec, "main")).toEqual(r);
     expect(await ws.merge(spec, "main", "Merge mine", {}, { phase: "prepare" })).toEqual(r);
+    // And the diff lists the same split for the move to review and the review tool (BOS-4619).
+    const d = await ws.diff(spec);
+    expect(d.uncommitted).toEqual({ files: ["draft.ts"], foreign: expect.any(Array) });
+    expect(d.uncommitted?.foreign?.sort()).toEqual(["check-limit.ts", "launcher.ts", "plan.test.ts"]);
   });
 
   it("an unstaged change listed first keeps its whole path", async () => {

@@ -1,8 +1,24 @@
 // One page of a ticket's diff for the review tool. A diff longer than a page is never cut silently:
 // the page ends on a whole line, and a closing note says how many files and lines are left, names them,
 // and gives the offset (or file path) that fetches the rest.
+import type { UncommittedFiles } from "@boss-man/shared";
 
 export const DIFF_PAGE_CHARS = 60_000;
+
+/**
+ * BOS-4619: the warning that heads a review diff when the ticket's copy has files that aren't on its branch. The diff
+ * includes them, so without this a reviewer would read uncommitted code as if it were on the branch. Empty when clean,
+ * or when an older runner sends no list.
+ */
+export function uncommittedWarning(uncommitted: UncommittedFiles | undefined): string {
+  if (!uncommitted) return "";
+  const files = uncommitted.files ?? [];
+  const foreign = uncommitted.foreign ?? [];
+  const parts: string[] = [];
+  if (files.length) parts.push(`WARNING: these files in the ticket's copy are not on the branch (uncommitted changes): ${files.join(", ")}. The diff below includes them; don't approve code that isn't committed. Commit or remove them, then move the ticket to review again.`);
+  if (foreign.length) parts.push(`WARNING: these files in the ticket's copy are not on the branch (the copy fell behind its branch): ${foreign.join(", ")}. They aren't this ticket's work.`);
+  return parts.length ? `${parts.join("\n\n")}\n\n` : "";
+}
 
 /**
  * BOS-2986: the warning that heads a review diff the runner couldn't measure from the default branch (BOS-2984's
