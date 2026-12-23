@@ -5,6 +5,7 @@
 import { z } from "zod";
 import { RUN_MESSAGE_MAX } from "./owner-message.js";
 import { FOLDER_KEYS } from "./folder-ceilings.js";
+import { formatMemoryBytes, MIB_BYTES } from "./memory-bytes.js";
 
 export const PROTOCOL_VERSION = 1;
 
@@ -882,15 +883,6 @@ export const FENCE_UNAVAILABLE_ERROR =
 export const AGENT_PROCESS_EXITED_PREFIX = "The agent process exited (code ";
 const AGENT_PROCESS_SIGNAL_PREFIX = "The agent process exited (killed by ";
 export const AGENT_PROCESS_OOM_PREFIX = "The agent process was killed for memory (";
-
-const GIB_BYTES = 1024 ** 3;
-const MIB_BYTES = 1024 ** 2;
-/** Formats a byte count for plain-English memory messages: GB from 0.1 GiB up, MB below that. */
-export function formatMemoryBytes(bytes: number): string {
-  if (bytes >= GIB_BYTES / 10) return `${(bytes / GIB_BYTES).toFixed(1)} GB`;
-  if (bytes <= 0) return "0 MB";
-  return `${Math.max(1, Math.round(bytes / MIB_BYTES))} MB`;
-}
 
 export type AgentProcessExitDetail = {
   /** POSIX signal that killed the process (e.g. "SIGKILL", "SIGTERM"), when exited by signal. */
