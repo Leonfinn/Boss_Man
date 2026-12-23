@@ -92,6 +92,13 @@ export function byCompanyBreakdown(
   return breakdown(total, parts);
 }
 
+export const PLAN_SHARE_LEFTOVER = "Outside Boss Man or not itemised";
+
+/** Funding "by company", a subscription's week (BOS-4674): each company's part of the plan's own reading, in tenths of a point. */
+export function planShareBreakdown(w: { total: number; parts: Array<{ companyId: string | null; name: string; share: number }> }): Breakdown {
+  return breakdown(w.total, w.parts.map((p) => ({ key: p.companyId ?? "deleted", label: p.name, value: p.share })), { remainderLabel: PLAN_SHARE_LEFTOVER });
+}
+
 /** Spend page table: each agent's / feature's / project's spend against the report's total (micros). */
 export function spendTableBreakdown(rows: Array<{ key: string; name: string; micros: number }>, totalMicros: number): Breakdown {
   return breakdown(
@@ -196,6 +203,12 @@ export const TOTALS_CARDS: readonly TotalsCard[] = [
       ),
   },
   {
+    key: "funding-week-by-company",
+    card: "Settings → Funding: a subscription's \"By company\", this week's reading",
+    files: ["apps/web/src/pages/Funding.tsx", "apps/server/src/services/plan-share.ts", "packages/shared/src/plan-share.ts"],
+    fixture: () => planShareBreakdown({ total: 620, parts: [{ companyId: "c1", name: "Fernleaf", share: 413 }, { companyId: null, name: "Deleted company", share: 87 }] }),
+  },
+  {
     key: "funding-who-used-it",
     card: "Settings → Funding: a source's \"Who used it, last 7 days\" (top agents, by project)",
     files: ["apps/web/src/pages/Funding.tsx", "apps/server/src/services/funding.ts"],
@@ -251,6 +264,8 @@ export const FIGURES_READING_FILES: readonly string[] = [
   "apps/server/src/services/disk-breakdown.ts",
   "apps/server/src/services/data-health.ts",
   "apps/server/src/services/funding.ts",
+  "packages/shared/src/plan-share.ts",
+  "apps/server/src/services/plan-share.ts",
   "apps/server/src/services/spend-report.ts",
   "apps/web/src/pages/Funding.tsx",
   "apps/web/src/pages/SpendReport.tsx",
