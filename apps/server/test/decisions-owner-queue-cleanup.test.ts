@@ -5,7 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, companies, decisions, notifications, projects, reviewHolds, reviewHoldWaits, reviewRequests, settings, ticketDependencies, tickets, wakes, wikiPages } from "../src/db/schema.js";
+import { activity, companies, decisions, engagements, notifications,projects, reviewHolds, reviewHoldWaits, reviewRequests, settings, ticketDependencies, tickets, wakes, wikiPages } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { raiseReportCard } from "../src/services/chat-report-back.js";
 import { closeInvalidCards } from "../src/services/card-validity.js";
@@ -221,6 +221,36 @@ describe("BOS-4286 rule 1: stale-blocker alerts are CEO-only, never on the owner
     expect((await c.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
     c.advance(25 * HOUR);
     expect((await c.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+  });
+
+  it("keeps a Leave it or a withdrawal settled when the blocker is another company's work", async () => {
+    const c = (ctx = await setup());
+    const waiting = await c.ticket({ title: "Waiting ticket", state: "blocked", assigneeAgentId: c.worker.id });
+    const provider = ((await c.req("POST", "/api/companies", { name: "Hosting Co" })).json() as { company: { id: string } }).company;
+    const [eng] = await c.db
+      .insert(engagements)
+      .values({ requesterCompanyId: c.company.id, providerCompanyId: provider.id, title: "Deploy it", scope: "Ship the release", status: "requested" })
+      .returning();
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: waiting.id, blockerEngagementId: eng!.id });
+    const settleOpenCard = async (args: Record<string, unknown>) => {
+      const [card] = await c.db.select().from(decisions).where(and(eq(decisions.kind, "stale_blocker"), eq(decisions.status, "open")));
+      const mcp = await c.ceoMcp();
+      try {
+        const res = await mcp.callTool({ name: "decisions", arguments: { id: card!.id, ...args } });
+        expect((res as { isError?: boolean }).isError).not.toBe(true);
+      } finally {
+        await mcp.close();
+      }
+    };
+    c.advance(25 * HOUR);
+    expect((await c.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+
+    for (const args of [{ action: "answer", answer: LEAVE_IT }, { action: "withdraw", note: "Already tracked with the provider.", replacedBy: "none" }]) {
+      await settleOpenCard(args);
+      expect((await c.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+      c.advance(25 * HOUR);
+      expect((await c.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+    }
   });
 
   it("offers no Chase on the owner's own blocker ticket, where it would reach nobody", async () => {

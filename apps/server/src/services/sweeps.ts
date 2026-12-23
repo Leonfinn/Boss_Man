@@ -595,7 +595,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     // One wake per company per sweep: these cards reach nobody else.
     for (const [companyId, lines] of toTell) {
       const more = lines.length > 8 ? `\n${lines.length - 8} more are in the decisions list.` : "";
-      await tellCeo(companyId, `${lines.length === 1 ? "A stale-blocker alert is" : `${lines.length} stale-blocker alerts are`} waiting for you; only you see ${lines.length === 1 ? "it" : "them"}. Answer with one of the card's options, or withdraw it.\n${lines.slice(0, 8).join("\n")}${more}`);
+      await tellCeo(companyId, `${lines.length === 1 ? "A stale-blocker alert is" : `${lines.length} stale-blocker alerts are`} waiting for you; only you see ${lines.length === 1 ? "it" : "them"}. Answer with one of the card's options, or withdraw it. If only the owner can move a blocker, ask them with raise_decision.\n${lines.slice(0, 8).join("\n")}${more}`);
     }
     return { open: liveKeys.size, raised };
   }
