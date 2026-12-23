@@ -47,18 +47,69 @@ const PASS = /\b(pass|passed|passes|passing|ok|done|yes|green|✓|✔)\b/i;
 const FAIL = /\b(fail|failed|fails|failing|broken|red|✗|✘)\b/i;
 const VERDICT_WORDS = /\b(?:pass|passed|passes|passing|ok|done|yes|green|fail|failed|fails|failing|broken|red)\b/gi;
 
+/** A single verdict word (no global flag), for checking tokenised words. */
+const VERDICT_TOKEN = /^(?:pass|passed|passes|passing|ok|done|yes|green|fail|failed|fails|failing|broken|red)$/i;
+
+/** The base form of a pass or fail word, so its inflections count as the same word (BOS-4665). */
+const verdictBase = (w: string): string => {
+  const s = w.toLowerCase();
+  if (/^pass(?:ed|es|ing)?$/.test(s)) return "pass";
+  if (/^fail(?:ed|s|ing)?$/.test(s)) return "fail";
+  return s;
+};
+
+type WordAt = { word: string; start: number; end: number };
+
+/** The criterion-style words of a text with their positions in it: lowercase, filler and one-letter words dropped. */
+function wordsAt(s: string): WordAt[] {
+  const out: WordAt[] = [];
+  for (const m of s.matchAll(/[a-z0-9]+/gi)) {
+    const word = m[0].toLowerCase();
+    if (word.length < 2 || STOP.has(word)) continue;
+    out.push({ word, start: m.index!, end: m.index! + m[0].length });
+  }
+  return out;
+}
+
 /**
  * BOS-3344: a sentence that restates a criterion carries the criterion's own verdict words, which are not a verdict.
  * BOS-2659's criterion "no GitHub run fails on a guard ... that the quick check passed" was closed with that sentence
  * plus ": pass", the "fails" it restated outvoted the pass, and Boss Man opened a follow-up for a check that passed.
  * So each verdict word the criterion holds is taken out of the sentence once (same word, any case) before the sentence
  * is read; a bare restatement then reads as not reported, and the author's own pass or fail still counts.
+ * BOS-4665: a restatement with an inflection of the criterion's own word ("failing" for the criterion's "fails",
+ * "the next seated member failing while waiting") is the same restatement, so it is first mapped to the criterion's
+ * own word when the words on both sides match in place. A real report ("two GitHub runs were failing on a guard",
+ * ": fail") does not sit in the criterion's own phrase and still reads as the author's verdict.
  */
 function withoutOwnWords(sentence: string, criterion: string): string {
   const own = new Map<string, number>();
-  for (const w of criterion.match(VERDICT_WORDS) ?? []) own.set(w.toLowerCase(), (own.get(w.toLowerCase()) ?? 0) + 1);
+  const ownWords: Array<{ word: string; base: string; prev: string | null; next: string | null }> = [];
+  const cWords = wordsAt(criterion);
+  cWords.forEach((w, i) => {
+    if (!VERDICT_TOKEN.test(w.word)) return;
+    own.set(w.word, (own.get(w.word) ?? 0) + 1);
+    ownWords.push({
+      word: w.word,
+      base: verdictBase(w.word),
+      prev: cWords[i - 1]?.word ?? null,
+      next: cWords[i + 1]?.word ?? null,
+    });
+  });
   if (!own.size) return sentence;
-  return sentence.replace(VERDICT_WORDS, (w) => {
+  const sWords = wordsAt(sentence);
+  const replacements: Array<{ start: number; end: number; word: string }> = [];
+  sWords.forEach((w, i) => {
+    if (!VERDICT_TOKEN.test(w.word)) return;
+    const base = verdictBase(w.word);
+    const prev = sWords[i - 1]?.word ?? null;
+    const next = sWords[i + 1]?.word ?? null;
+    const match = ownWords.find((c) => c.base === base && c.prev === prev && c.next === next);
+    if (match && match.word !== w.word) replacements.push({ start: w.start, end: w.end, word: match.word });
+  });
+  let out = sentence;
+  for (const r of replacements.reverse()) out = out.slice(0, r.start) + r.word + out.slice(r.end);
+  return out.replace(VERDICT_WORDS, (w) => {
     const left = own.get(w.toLowerCase()) ?? 0;
     if (!left) return w;
     own.set(w.toLowerCase(), left - 1);
