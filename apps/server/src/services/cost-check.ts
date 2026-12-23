@@ -258,10 +258,10 @@ export async function repriceRunsOnSourceChange(db: Db, opts: { dryRun?: boolean
       const s = servedAccount(r, booked.get(r.id));
       if (s.id) accountIds.add(s.id);
     }
-    const accountProvider = new Map<string, string | null>();
+    const accounts = new Map<string, { provider: string | null; kind: string }>();
     if (accountIds.size) {
-      const srcs = await db.select({ id: fundingSources.id, provider: fundingSources.provider }).from(fundingSources).where(inArray(fundingSources.id, [...accountIds]));
-      for (const s of srcs) accountProvider.set(s.id, s.provider);
+      const srcs = await db.select({ id: fundingSources.id, provider: fundingSources.provider, kind: fundingSources.kind }).from(fundingSources).where(inArray(fundingSources.id, [...accountIds]));
+      for (const s of srcs) accounts.set(s.id, s);
     }
     for (const r of rows) {
       const tokens = { input: r.input ?? 0, output: r.output ?? 0, cacheRead: r.cacheRead ?? 0, cacheWrite: r.cacheWrite ?? 0 };
@@ -271,7 +271,8 @@ export async function repriceRunsOnSourceChange(db: Db, opts: { dryRun?: boolean
         skipped++;
         continue;
       }
-      const provider = accountProvider.get(served.id) ?? null;
+      const account = accounts.get(served.id);
+      const provider = account?.provider ?? null;
       // No tokens costs nothing, so it is never "unpriced": re-mark it `no_tokens` with no cost row, so the card stops
       // counting it as "no price" (BOS-3970).
       if (tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite <= 0) {
@@ -281,7 +282,8 @@ export async function repriceRunsOnSourceChange(db: Db, opts: { dryRun?: boolean
       }
       // Freshly read: the serving account now prices its model (the whole point of the move), so its tokens at that
       // account's list price replace any $0/no-price reading.
-      const costMicros = standardCostMicros(r.model, tokens, provider);
+      const fetched = account && DOLLAR_KINDS.includes(account.kind) ? await fetchedPriceFor(db, provider, r.model) : null;
+      const costMicros = standardCostMicros(r.model, tokens, provider, fetched);
       if (costMicros === null || costMicros <= 0) {
         skipped++;
         continue;

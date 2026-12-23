@@ -35,8 +35,7 @@ async function setup(page?: string) {
   const [runnerRow] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
   let seq = 0;
   /** Starts a run on a source with a model, then ends it with tokens and no cost, as an Ollama run does. */
-  async function endRun(sourceId: string, model: string) {
-    const runId = crypto.randomUUID();
+  async function endRun(sourceId: string, model: string, runId: string = crypto.randomUUID()) {
     await built.runners.ingest(runnerRow!, { seq: ++seq, at: new Date().toISOString(), event: { type: "run.started", runId, agentId: ceo.id, acpSessionId: "s", model } });
     await db.update(runs).set({ fundingSourceId: sourceId }).where(eq(runs.id, runId));
     await built.runners.ingest(runnerRow!, { seq: ++seq, at: new Date().toISOString(), event: { type: "run.ended", runId, stopReason: "end_turn", error: null, usage: { inputTokens: 40_000, outputTokens: 2_000, cachedReadTokens: 0, cachedWriteTokens: 0 } } });
@@ -135,6 +134,17 @@ describe("a run on a model the built-in list lacks, when the provider's page can
     // The model forms read this list, so they stop saying there is no price.
     const list = (await c.app.inject({ method: "GET", url: "/api/funding-sources", headers: { cookie: await cookieOf(c) } })).json() as Array<{ pricedModels?: string[] }>;
     expect(list[0]?.pricedModels).toEqual(["ollama/unpriced-model-one"]);
+  });
+
+  it("costs a run moved to an account whose price was fetched, when it ends (BOS-3970)", async () => {
+    const c = (ctx = await setup());
+    const [router] = await c.db.insert(fundingSources).values({ name: "OpenRouter", kind: "api_payg", provider: "openrouter" }).returning();
+    await c.db.insert(modelPrices).values({ provider: "openrouter", model: "acme/unlisted", status: "applied", inputPerM: 1, outputPerM: 4, sourceUrl: "https://openrouter.ai/api/v1/models", sourceKind: "api", fetchedAt: new Date(), lastCheckedAt: new Date() });
+    // The state a moved run is in: marked unpriced on its old account, with its tokens and no cost row.
+    const [moved] = await c.db.insert(runs).values({ companyId: c.company.id, model: "openrouter/acme/unlisted", fundingSourceId: router!.id, startedAt: new Date(), costCheck: "skipped:no_list_price" }).returning();
+    await c.endRun(router!.id, "openrouter/acme/unlisted", moved!.id);
+    // 40,000 in at $1.00 + 2,000 out at $4.00 = $0.048.
+    expect((await c.db.select().from(costEvents).where(eq(costEvents.runId, moved!.id))).map((r) => r.costMicros)).toEqual([48_000]);
   });
 });
 

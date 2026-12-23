@@ -182,8 +182,13 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
   }
 
   /** Re-costs the earlier runs of a model whose price was just applied (one list_estimate row each, never a second). */
+  // One re-cost at a time: a lookup and the minute sweep overlapping could otherwise both add a run's cost row.
+  // not state: only orders this process's own writes
+  let recosting: Promise<unknown> = Promise.resolve();
   async function recost(provider: string, key: string): Promise<number> {
-    const { runs: done } = await repriceUnpricedRuns(db, { only: { provider, key }, limit: 20_000 });
+    const pass = recosting.then(() => repriceUnpricedRuns(db, { only: { provider, key }, limit: 20_000 }));
+    recosting = pass;
+    const { runs: done } = await pass;
     if (done.length) log(`model prices (BOS-3485): costed ${done.length} earlier run${done.length === 1 ? "" : "s"} of ${provider}/${key} at the price just read.`);
     return done.length;
   }
@@ -271,7 +276,7 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
     return due.length;
   }
 
-  /** Unpriced runs on a dollar source whose model has no price row at all (they ended before this service existed, or the hook did not run). */
+  /** Unpriced runs on a dollar source: looks up a model with no price row, and costs a run its price was applied too early to catch. */
   async function sweepUnpriced(limit = 20): Promise<number> {
     const rows = await db
       .selectDistinct({ model: runs.model, provider: fundingSources.provider })
@@ -283,7 +288,14 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
     for (const r of rows) {
       if (!r.model || isInfiniteModel(r.model)) continue;
       const provider = priceProviderOf(r.provider, r.model);
-      if (!provider || (await rowOf(provider, priceKey(provider, r.model)))) continue;
+      if (!provider) continue;
+      const key = priceKey(provider, r.model);
+      const row = await rowOf(provider, key);
+      if (row) {
+        // A run saved after the price was applied, so the re-cost made then did not see it.
+        if (row.inputPerM !== null) await recost(provider, key);
+        continue;
+      }
       if (started >= limit) break;
       started++;
       await ensure(r.provider, r.model).catch((err: unknown) => log(`price lookup for ${r.model} failed: ${err instanceof Error ? err.message : String(err)}`));

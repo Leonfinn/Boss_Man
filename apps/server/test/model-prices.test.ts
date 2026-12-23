@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { companies, costEvents, fundingSources, modelPrices, runs } from "../src/db/schema.js";
-import { checkEndedRun, checkUnpricedRun, NO_LIST_PRICE_CHECK, unpricedGoneReason } from "../src/services/cost-check.js";
+import { checkEndedRun, checkUnpricedRun, NO_LIST_PRICE_CHECK, repriceRunsOnSourceChange, unpricedGoneReason } from "../src/services/cost-check.js";
 import { fetchedPriceFor } from "../src/services/model-price-read.js";
 import { FAILED_RETRY_MS, MAX_ATTEMPTS, modelPricesService, PRICE_REFRESH_KEY, RETRY_DELAYS_MS, type PriceFailure, type PriceHeld } from "../src/services/model-prices.js";
 import { PriceSourceError } from "../src/services/price-sources.js";
@@ -67,6 +67,31 @@ async function unpricedRun(model: string, sourceId = ollamaSource, startedAt = n
 }
 const costRows = (runId: string) => db.select().from(costEvents).where(eq(costEvents.runId, runId));
 const rowFor = async (key: string) => (await db.select().from(modelPrices).where(and(eq(modelPrices.provider, "ollama"), eq(modelPrices.model, key))))[0];
+
+describe("a run still unpriced after its model's price was applied", () => {
+  /** Applies the price through one run, then returns a second run stored unpriced afterwards. */
+  async function lateRun(svc: ReturnType<typeof service>) {
+    await svc.beforeRunEvent({ type: "run.ended", runId: await unpricedRun("ollama-cloud/ergo") });
+    expect(await rowFor("ergo")).toMatchObject({ status: "applied" });
+    return unpricedRun("ollama-cloud/ergo");
+  }
+
+  it("is costed once by the minute sweep, with no second lookup", async () => {
+    const svc = service();
+    const late = await lateRun(svc);
+    const before = reads;
+    expect(await svc.sweepUnpriced()).toBe(0);
+    await svc.sweepUnpriced();
+    expect((await costRows(late)).map((r) => r.costMicros)).toEqual([1_430_000]);
+    expect(reads).toBe(before);
+  });
+
+  it("is costed at the fetched price by the moved-run reprice at start-up", async () => {
+    const late = await lateRun(service());
+    await repriceRunsOnSourceChange(db, { since: new Date(0) });
+    expect((await costRows(late)).map((r) => r.costMicros)).toEqual([1_430_000]);
+  });
+});
 
 describe("a run on a model with no price", () => {
   it("looks the price up before the run's cost is saved, stores price + source + time, and costs the run", async () => {
