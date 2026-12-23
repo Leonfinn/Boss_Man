@@ -2185,6 +2185,47 @@ describe("tsx and ts-node inline code is judged like node while script files sta
     expect(commandRisks(c).length, c).toBeGreaterThan(0);
     expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
   });
+
+  // Round 4 (Jane, yarn 1.22.22): an option that takes the next word hides `exec` when that word is `node` or `tsx`.
+  // Main refuses or cards each of these; f503d944f allowed them. `--some-new-flag` stands for any option not yet listed.
+  it.each([
+    `yarn --otp node exec env`,
+    `yarn --otp node exec printenv GITHUB_TOKEN`,
+    `yarn --otp tsx exec env`,
+    `yarn --otp run node exec env`,
+    `yarn --link-folder node exec env`,
+    `yarn --emoji node exec env`,
+    `yarn --scripts-prepend-node-path node exec env`,
+    `yarn --some-new-flag node exec env`,
+    `yarn --some-new-flag run tsx exec printenv GITHUB_TOKEN`,
+    `yarn workspace web --some-new-flag node exec env`,
+    `pnpm --some-new-flag node exec printenv GITHUB_TOKEN`,
+    `pnpm --some-new-flag tsx dlx env`,
+  ])("refuses %j, which prints the environment", (c) => {
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("deny");
+  });
+
+  it.each([
+    `yarn --otp node exec rm -rf /etc/x`,
+    `yarn --otp node exec git push origin main`,
+    `yarn --some-new-flag node exec rm -rf /etc/x`,
+    `yarn --some-new-flag run node exec rm -rf /etc/x`,
+    `pnpm --some-new-flag tsx exec rm -rf /etc/x`,
+  ])("keeps main's reason on %j", (c) => {
+    expect(commandRisks(c).length, c).toBeGreaterThan(0);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  // The extra reading only adds what follows a later `exec`/`dlx`: script runs with no such word stay allowed.
+  it.each([
+    `pnpm tsx src/cli.ts -p "$PORT"`,
+    `pnpm --silent tsx src/cli.ts -p "$PORT"`,
+    `yarn --otp 123456 node scripts/build.mjs`,
+    `yarn --some-new-flag node scripts/build.mjs`,
+  ])("still allows %j", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
 });
 
 describe("commands that print environment values are refused at once (BOS-4569)", () => {

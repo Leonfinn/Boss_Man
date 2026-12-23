@@ -588,7 +588,10 @@ const PNPM_YARN_VALUED = [
   "--test-pattern", "--changed-files-ignore-pattern",
   "--cwd", "--modules-folder", "--cache-folder", "--global-folder", "--preferred-cache-folder",
   "--registry", "--proxy", "--https-proxy", "--cafile", "--use-yarnrc", "--mutex", "--network-timeout", "--mode",
+  // yarn 1.22.22 takes the next word for these too (Jane, BOS-4568 round 4).
+  "--otp", "--link-folder", "--emoji", "--scripts-prepend-node-path",
 ];
+// An option missing from this list is still safe: readCommand then also judges the words after a later `exec`/`dlx`.
 
 // Flags for tsx / ts-node / node whose value is the next word when not given with `=`.
 // Eval (-e/-p/--eval/--print) and preload (-r/--require/--import/--loader/--experimental-loader) are handled separately.
@@ -1689,9 +1692,23 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
             if (sub === "dlx") next = next.filter((a, i) => i === 0 || a.text !== "--");
             return unwrapPackageRunner(next);
           };
-          let rest = afterOptions(args, PNPM_YARN_VALUED);
+          // Any option before the word read below as the program or as `run` may have taken a word as its value, so that
+          // reading may be wrong: `yarn --otp node exec env` runs env, not node, and with `--otp` listed,
+          // `yarn --otp run node exec env` reads `node` (Jane, yarn 1.22.22). A missing or mistaken list entry is covered too.
+          let unsure = false;
+          const skipOptions = (words: Word[]): Word[] => {
+            const after = afterOptions(words, PNPM_YARN_VALUED);
+            if (after.length < words.length) unsure = true;
+            return after;
+          };
+          // When unsure, the words after a later `exec`/`dlx` are judged too (as main did), so the stricter reading counts.
+          const subIdx = args.findIndex((a) => a.text === "exec" || a.text === "dlx");
+          const alsoReadSub = () => {
+            if (unsure && subIdx >= 0) judge({ ...cmd, words: unwrapSub(args[subIdx]!.text, args.slice(subIdx + 1)), nested: true }, depth + 1, bulk);
+          };
+          let rest = skipOptions(args);
           if ((prog === "yarn" || prog === "yarnpkg") && rest[0]?.text === "workspace" && rest.length >= 2) {
-            rest = afterOptions(rest.slice(2), PNPM_YARN_VALUED);
+            rest = skipOptions(rest.slice(2));
           }
           if (rest[0]?.text === "exec" || rest[0]?.text === "dlx") {
             w = unwrapSub(rest[0].text, rest.slice(1));
@@ -1699,9 +1716,10 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
             continue;
           }
           if (rest[0]?.text === "run") {
-            const runRest = afterOptions(rest.slice(1), PNPM_YARN_VALUED);
+            const runRest = skipOptions(rest.slice(1));
             const runProg = runRest[0] ? stripPackageVersion(runRest[0]).text.split("/").pop()! : "";
             if (runRest[0] && (isNodeLikeProgram(runProg) || runProg === "rimraf")) {
+              alsoReadSub();
               w = unwrapPackageRunner(dropRunnerSep(runRest));
               wrapped = true;
               continue;
@@ -1710,11 +1728,11 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           // pnpm/yarn also run a local package bin directly (`pnpm tsx -e …`, `pnpm --reporter silent tsx -e …`, `yarn workspace x tsx -e …`, BOS-4568).
           const directProg = rest[0] ? stripPackageVersion(rest[0]).text.split("/").pop()! : "";
           if (rest[0] && (isNodeLikeProgram(directProg) || directProg === "rimraf")) {
+            alsoReadSub();
             w = unwrapPackageRunner(dropRunnerSep(rest));
             wrapped = true;
             continue;
           }
-          const subIdx = args.findIndex((a) => a.text === "exec" || a.text === "dlx");
           if (subIdx >= 0) {
             w = unwrapSub(args[subIdx]!.text, args.slice(subIdx + 1));
             wrapped = true;
