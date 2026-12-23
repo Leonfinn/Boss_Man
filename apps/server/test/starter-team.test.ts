@@ -176,6 +176,21 @@ describe("starter team at setup (BOS-3258)", () => {
     expect((await c.live(co.id)).filter((a) => a.template === "scrum-master").length).toBe(0);
   });
 
+  it("BOS-3864: a company created from the company list can set what pays for the CEO and then hire its starter team through the real routes", async () => {
+    const c = (ctx = await setup());
+    const created = (await c.req("POST", "/api/companies", { name: "Created Co", purpose: "code" })).json() as { company: { id: string; purpose: string }; ceo: { id: string } };
+    const co = { id: created.company.id, ceoId: created.ceo.id };
+    expect(created.company.purpose).toBe("code");
+    // The new company has no account paying for its CEO yet, so the hire explains what is missing.
+    expect((await c.hirePost(co.id, ["scrum-master"])).statusCode).toBe(409);
+    const f = await c.funding();
+    await c.setUpCeo(co, f.id);
+    const roles = (await c.team(co.id)).roles;
+    const hired = await c.hirePost(co.id, roles.map((r) => r.id));
+    expect(hired.statusCode, hired.body).toBe(200);
+    expect((await c.team(co.id)).hired).toBe(true);
+  });
+
   it("starts the Wiki Maintainer on the normal model instead of skipping the paused one", async () => {
     const c = (ctx = await setup());
     const co = await c.company("Docs Co");

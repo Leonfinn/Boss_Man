@@ -3,7 +3,8 @@
 // "ceo" and "owner" outcomes become decision-queue rows; the agent waits for the answer.
 
 import { z } from "zod";
-import { commandRisks, DESTRUCTIVE, PUSHING, type Risk } from "./destructive.js";
+import { commandRisks, DESTRUCTIVE, printsEnvironment, PUSHING, type Risk } from "./destructive.js";
+import { ENV_PRINT_RULE } from "./env-print.js";
 import { autoTempCleanup, cleanupScope, explainCommand, readPush, removesReservedTmpEntry, TEMP_DELETE, tempCleanup, writesBeyondTmp } from "./explain.js";
 import { isBenignInlineOnly } from "./inline-code.js";
 
@@ -149,7 +150,7 @@ export const DEFAULT_POLICY: PolicyRuleSpec[] = [...BUILTIN_GUARDS, ...BUILTIN_A
  * code that applies it, used by the live path and the Rules page's test screen.
  */
 export const PERMISSION_TABLE: ReadonlyArray<{ row: number; name: string; why: string }> = [
-  { row: 1, name: "Network guard", why: "Fetching from the home network is denied; nothing may lift it." },
+  { row: 1, name: "Network guard", why: "Fetching from the home network is denied, and so is a command that prints environment values (env, printenv): nothing may lift either." },
   { row: 2, name: "Owner chat and plan approval", why: "Decided by the server before this table (chat: board tools only)." },
   { row: 3, name: "Built-in guards", why: "Destructive, push and cleanup requests ask the owner or CEO. A company allow cannot lift them, except the owner's /tmp-only switch. A plain delete of entries directly in /tmp is allowed by the built-in cleanup rule unless the company turned it off (BOS-1453)." },
   { row: 4, name: "Company deny rules", why: "The owner's own denials beat every allow below the network guard." },
@@ -238,11 +239,16 @@ function dataText(cmd: string): string {
 
 /** What a request's shell command destroys or pushes. An argv array is read as its words, so ["bash", "-lc", "…"] keeps its script whole. */
 function risksOf(info: PermissionInfo): Risk[] {
+  const cmd = shellOf(info);
+  return cmd ? commandRisks(cmd) : [];
+}
+
+/** A request's shell command: its words when it came as an argv array, else its text. */
+function shellOf(info: PermissionInfo): string | string[] | null {
   const raw = info.rawInput && typeof info.rawInput === "object" ? (info.rawInput as Record<string, unknown>) : {};
   const argv = raw["command"] ?? raw["cmd"];
-  if (Array.isArray(argv) && argv.every((x) => typeof x === "string")) return commandRisks(argv);
-  const cmd = commandOf(info.rawInput) ?? (info.kind === "execute" ? info.title : null);
-  return cmd ? commandRisks(cmd) : [];
+  if (Array.isArray(argv) && argv.every((x) => typeof x === "string")) return argv;
+  return commandOf(info.rawInput) ?? (info.kind === "execute" ? info.title : null);
 }
 
 const hits = (info: PermissionInfo, kind: Risk["kind"], legacy: string) => {
@@ -474,6 +480,9 @@ export function decidePermission(info: PermissionInfo, rules: PolicyRuleSpec[], 
   if (reachesPrivateNetwork(info)) return { outcome: "deny", rule: LAN_GUARD, row: 1 };
   // Not a tool at all (BOS-495): refused before any rule, so no allow rule can turn it into a card or an allow.
   if (titleIsPath(info)) return { outcome: "deny", rule: NOT_A_TOOL, row: 1 };
+  // BOS-4569: env, printenv, export -p… would put every password and token in the transcript. No rule or card can allow it; the server sends the agent ENV_PRINT_HINT.
+  const shell = isBossmanCall(info) ? null : shellOf(info);
+  if (shell && printsEnvironment(shell)) return { outcome: "deny", rule: ENV_PRINT_RULE, row: 1 };
   // Row 3: the built-in guard that catches this request, if any.
   const guard = BUILTIN_GUARDS.find((r) => matches(r.match, info));
   // Row 4: company deny rules.

@@ -7,7 +7,7 @@ import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lte, ne, or, sql }
 import { HOST_WARNING_REASON } from "./services/alert-kinds.js";
 import { readFileSync } from "node:fs";
 import { z, ZodError } from "zod";
-import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES, presetToggles } from "@boss-man/shared";
+import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES } from "@boss-man/shared";
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
 import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, windowLabel, AGY_CODE_MAX, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, type RunnerCommand } from "@boss-man/shared";
@@ -29,7 +29,7 @@ import { githubRateLimitService, parseGitPushRateLimitUntil, type GithubRateLimi
 import { setupService } from "./services/setup.js";
 import { starterJobsService } from "./services/starter-jobs.js";
 import { recommendedSetupService } from "./services/recommended-setup.js";
-import { mergeToggles, presetChangeLine } from "./services/purpose.js";
+import { mergeToggles, purposeWrite } from "./services/purpose.js";
 import { secretGrants, secrets as secretsTable, watchdogActions, checkWorkers } from "./db/schema.js";
 import { runnersService } from "./services/runners.js";
 import { connectionSummary } from "./services/runner-connections.js";
@@ -452,7 +452,7 @@ export async function buildApp(opts: AppOptions) {
   let checkWake: ((agentId: string, w: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<unknown>) | undefined;
   let checkHold: ReturnType<typeof checkHoldService> | undefined;
   // BOS-2284: set where the GitHub-CI pre-flight is built (below); the check that ended starts or drops the run that waited for it.
-  let ciPreflightLate: { onQuickEnded: (job: { kind: string; ticketId: string }) => Promise<void>; holdState: (ticketId: string, head: string) => Promise<PreflightHoldState> } | undefined;
+  let ciPreflightLate: { onQuickEnded: (job: { kind: string; ticketId: string }) => Promise<void>; holdState: (ticketId: string, head: string) => Promise<PreflightHoldState>; isRunning: (ticketId: string) => boolean } | undefined;
   // BOS-1093: a set private-details list that can't be read says so once, in the log and to the owner, and the scan runs its secret rules only.
   const scanListWarning: ScanListWarning = {
     log: (m) => app.log.warn(m),
@@ -1114,9 +1114,9 @@ export async function buildApp(opts: AppOptions) {
     // The merge line jam alert (BOS-766) reads the same view the Merge queue screen does; `mergeQueue` is
     // built below, so this resolves it per pass.
     mergeJam: () => mergeJam.run(),
-    // BOS-4242: only a delete pass a merge queued is run here, once its 10-minute window opens; idle minutes make no GitHub
-    // call. The pass is started without awaiting it (as the idle timer below does), so a slow or rate-limited GitHub call
-    // cannot hold the minute sweep or a blue/green demotion waiting for background passes to finish.
+    // BOS-4242/BOS-4308: only a delete pass a merge queued is run here, once its 30-minute window opens (at most 5 deletes per
+    // pass, <= 10/hour); idle minutes make no GitHub call. The pass is started without awaiting it (as the idle timer below does),
+    // so a slow or rate-limited GitHub call cannot hold the minute sweep or a blue/green demotion waiting for background passes to finish.
     ciBranchSweep: () => {
       void review.ciBranchPending()?.catch(() => undefined);
       return Promise.resolve(undefined);
@@ -1496,6 +1496,9 @@ export async function buildApp(opts: AppOptions) {
     onLive: (ticketId) => feedback.syncFeaturesOf([ticketId]),
     recordGithubCall: (event) => githubCalls.record(event),
     githubRateLimit,
+    alert: (input) => alerts.raise(input),
+    preflightActive: (ticketId) => ciPreflightLate?.isRunning(ticketId) ?? false,
+    now: opts.now,
     log: (m) => app.log.warn(m),
   });
   review.setWakeHook((agentId, w) => scheduler.notify(agentId, w));
@@ -1862,10 +1865,10 @@ export async function buildApp(opts: AppOptions) {
   const stopReleaseWatch = releaseWatch.start();
   app.addHook("onClose", async () => stopReleaseWatch());
   // BOS-1749: bossman-ci/* branches the gate's own cleanup missed (a restart mid-check, a refused delete) are deleted from GitHub.
-  // BOS-4242: through the one throttled pass, so a merge can bring it forward and a queued pass runs on the minute sweep, never
-  // more than once in 10 minutes. This idle timer stays the 30-minute leftover schedule: first 5 minutes after start (so old
-  // leftovers go without anyone asking), then every 30 minutes; branches under 6 hours old with no ticket, and branches of
-  // tickets still open, stay.
+  // BOS-4242/BOS-4308: through the one throttled pass (at most 5 deletes per 30-minute pass, <= 10/hour, routed through BOS-4241's
+  // hourly write limiter, raising a CEO alert card if > 25 branches or > 5 consecutive delete failures are seen). This idle timer
+  // stays the 30-minute leftover schedule: first 5 minutes after start, then every 30 minutes; branches under 6 hours old with no
+  // ticket, active CI waits or pre-review runs, and branches of tickets still open, stay.
   const sweepCi = () => void review.ciBranchIdle()?.catch(() => undefined);
   const ciSweepFirst = setTimeout(sweepCi, 5 * 60_000);
   const ciSweepEvery = setInterval(sweepCi, 30 * 60_000);
@@ -2094,13 +2097,17 @@ export async function buildApp(opts: AppOptions) {
     const CompanyInput = z.object({
       name: z.string().trim().min(1).max(80),
       mission: z.string().max(2000).optional(),
+      // BOS-3864: the create-company flow asks for the purpose up front (it can be skipped), so it is stored here the
+      // same way PATCH /api/companies stores a later pick.
+      purpose: z.enum(PURPOSE_IDS).optional(),
       ceo: z.object({ name: z.string().trim().min(1).max(80).default("CEO"), agentKind: z.string().min(1).default("claude"), model: z.string().optional() }).default({ name: "CEO", agentKind: "claude" }),
     });
 
     owner.post("/api/companies", async (req, reply) => {
       const body = CompanyInput.parse(req.body);
+      const purposePicked = body.purpose ? purposeWrite(body.purpose, await checkQueueSvc.train(), null) : null;
       const result = await db.transaction(async (tx) => {
-        const [company] = await tx.insert(companies).values({ name: body.name, mission: body.mission, ticketPrefix: defaultTicketPrefix(body.name) }).returning();
+        const [company] = await tx.insert(companies).values({ name: body.name, mission: body.mission, ticketPrefix: defaultTicketPrefix(body.name), ...(body.purpose && purposePicked ? { purpose: body.purpose, purposeToggles: purposePicked.purposeToggles } : {}) }).returning();
         const [ceo] = await tx
           .insert(agents)
           .values({ companyId: company!.id, name: body.ceo.name, role: "ceo", agentKind: body.ceo.agentKind, model: body.ceo.model, instructions: CEO_TEMPLATE.instructions })
@@ -2109,6 +2116,8 @@ export async function buildApp(opts: AppOptions) {
         await tx.insert(agents).values({ companyId: company!.id, name: "Wiki Maintainer", role: "worker", agentKind: "claude", paused: true, duty: "wiki" });
         return { company: company!, ceo: ceo! };
       });
+      // BOS-3864: a purpose given on create leaves the same activity record as one picked later.
+      if (purposePicked?.change) await record(db, { companyId: result.company.id, kind: "settings", ...purposePicked.change });
       // With the launcher, a new company's runner starts by itself (R55); a failure is the owner's to see.
       if (launch.enabled)
         void launch.start(result.company.id).catch((err) =>
@@ -2125,14 +2134,16 @@ export async function buildApp(opts: AppOptions) {
         // Each toggle can be changed on its own and is kept as the owner left it.
         purposeToggles: z.object(Object.fromEntries(PURPOSE_TOGGLES.map((k) => [k, z.union([z.boolean(), z.array(z.string().max(80)).max(20)]).optional()]))).strict(), nudgesPerHour: z.number().int().min(1).max(1000), adviceTimeoutMinutes: z.number().int().min(5).max(1440), maxRunMinutes: z.number().int().min(1).max(10_080).nullable(), permissionJudge: z.enum(PERMISSION_JUDGE_MODES), autoTempCleanup: z.boolean(), fenceMode: z.enum(FENCE_MODES), diskCapGb: z.number().positive().max(100_000).nullable(), holdStartsMergesWaiting: z.number().int().min(1).max(1000).nullable(), holdStartsQuickChecksQueued: z.number().int().min(1).max(1000).nullable(), holdStartsOwnerWaiting: z.number().int().min(1).max(1000).nullable(), ticketPrefix: z.string().trim().toUpperCase().regex(TICKET_PREFIX, "1 to 10 letters or digits") }).partial().parse(req.body);
       const { diskCapGb, purpose, purposeToggles, ...rest } = b;
+      const [before] = await db.select({ fenceMode: companies.fenceMode, permissionJudge: companies.permissionJudge, maxRunMinutes: companies.maxRunMinutes, purpose: companies.purpose, purposeToggles: companies.purposeToggles }).from(companies).where(eq(companies.id, id));
       // BOS-3256: a picked purpose fills the whole toggle list from the preset; sending toggles alone changes only those
       // keys. Picking a purpose clears anything the owner set before, which the screen has already shown them.
-      const purposePatch =
-        purpose !== undefined
-          ? { purpose, purposeToggles: { ...presetToggles(purpose), mergeTrain: await checkQueueSvc.train() } } // BOS-3941: the merge train is a server-wide switch a purpose doesn't change, so the stored flag keeps what is really on
-          : purposeToggles !== undefined
-            ? { purposeToggles: mergeToggles((await db.select({ t: companies.purposeToggles }).from(companies).where(eq(companies.id, id)))[0]?.t ?? null, purposeToggles) }
-            : {};
+      // BOS-3864: the same helper stores and records a purpose given on create, with the real merge-train switch (BOS-3941).
+      const purposePicked = purpose !== undefined ? purposeWrite(purpose, await checkQueueSvc.train(), before ?? null) : null;
+      const purposePatch = purposePicked
+        ? { purpose, purposeToggles: purposePicked.purposeToggles }
+        : purposeToggles !== undefined
+          ? { purposeToggles: mergeToggles(before?.purposeToggles ?? null, purposeToggles) }
+          : {};
       // Enforce changes what an agent can do without asking (BOS-325): not selectable until BOS-323 has closed the git gap.
       if (b.fenceMode === "enforce" && !FENCE_ENFORCE_AVAILABLE) return reply.code(400).send({ error: "fence_enforce_locked", message: "Enforce isn't available yet: it waits for the fix that stops a fenced agent running programs outside the fence." });
       if (b.fenceMode && b.fenceMode !== "off") {
@@ -2159,11 +2170,10 @@ export async function buildApp(opts: AppOptions) {
         }
       }
       const patch = { ...rest, ...purposePatch, ...(diskCapGb !== undefined ? { diskCapBytes: diskCapGb === null ? null : Math.round(diskCapGb * 1024 ** 3) } : {}), ...(chosenAt ? { fenceModeChosenAt: chosenAt, fenceOffFingerprint: null } : {}) };
-      const [before] = await db.select({ fenceMode: companies.fenceMode, permissionJudge: companies.permissionJudge, maxRunMinutes: companies.maxRunMinutes, purpose: companies.purpose, purposeToggles: companies.purposeToggles }).from(companies).where(eq(companies.id, id));
       const [c] = await db.update(companies).set(patch).where(eq(companies.id, id)).returning();
       if (!c) return reply.code(404).send({ error: "not_found" });
       // Picking or changing the purpose fills the toggles, so record the purpose and what it turned on or off.
-      if (purpose !== undefined && purpose !== before?.purpose) await record(db, { companyId: id, kind: "settings", summary: presetChangeLine(purpose, before?.purposeToggles, before?.purpose, await checkQueueSvc.train()), detail: { purpose } });
+      if (purposePicked?.change) await record(db, { companyId: id, kind: "settings", ...purposePicked.change });
       // BOS-3264: a company that has just picked its purpose gets the starter regular jobs of the roles it already has.
       if (purpose !== undefined && !before?.purpose) await starterJobs.ensure(id).catch((e) => app.log.warn(`Starter regular jobs for ${id}: ${e instanceof Error ? e.message : String(e)}`));
       if (purposeToggles !== undefined && purpose === undefined) await record(db, { companyId: id, kind: "settings", summary: `Owner changed purpose toggles: ${Object.keys(purposeToggles).join(", ")}`, detail: { purposeToggles } });
