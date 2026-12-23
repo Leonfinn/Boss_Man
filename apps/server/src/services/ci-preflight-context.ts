@@ -6,7 +6,8 @@ import { eq } from "drizzle-orm";
 import { parseRepoUrl, usesGithubCi, type MergeResult } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { projects, runners as runnersTable } from "../db/schema.js";
-import type { PreflightContext } from "./ci-preflight.js";
+import { preflightTarget, type PreflightContext } from "./ci-preflight.js";
+import { ciPauseGate } from "./ci-token-pause.js";
 import { classifyGitPushError, type GithubCallsService } from "./github-calls.js";
 import { parseGitPushRateLimitUntil, type GithubRateLimitGate } from "./github-rate-limit.js";
 import { publishCiBranch, unpublishCiBranch, type CiMergeRequest, type GithubWriteLimiter } from "./github-write-limiter.js";
@@ -66,7 +67,12 @@ export function preflightContext(deps: PreflightContextDeps): (t: Ticket) => Pro
     const writeMeta = { token: pushTokenName, companyId: t.companyId, projectId: t.projectId, repo: repoName } as const;
     const where = { projectId: t.projectId, ticketId: t.id, target: p.defaultBranch };
     return {
-      target: { cfg: { kind: "github" as const, apiBase: p.gitApiBase, owner: repo.owner, repo: repo.repo, companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN" }, token },
+      // BOS-4255: re-runs here use the second account's token alone (GIT_CI_TOKEN), with the merge's pause, never the owner's GIT_TOKEN.
+      target: {
+        ...preflightTarget({ kind: "github" as const, apiBase: p.gitApiBase, owner: repo.owner, repo: repo.repo, companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN" }, { token, ...(env.GIT_CI_TOKEN ? { ciToken: env.GIT_CI_TOKEN } : {}) }, ciPauseGate(db, t.companyId)),
+        companyId: t.companyId,
+        projectId: t.projectId,
+      },
       prepare: () => send((requestId) => ({ type: "workspace.merge", requestId, ...where, message: "GitHub CI before review", phase: "prepare" })),
       publish: async (commit, needsMainWorkflows) => {
         // Read again at send time: the runner may have reconnected without the feature since the context was built.

@@ -120,6 +120,15 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 3cff2aa76d31a124fc43a0f6b9e93f3bcc2bdf35 -->
 
+## 22 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Roadmap: each feature card now says where its work really is, for example "2 approved, waiting to merge · held for your sign-off · 1 being built · 0 of 3 done". Before, a card said "Not started" until its first task was done. Now it says that only when none of its tasks has begun. The milestones you unfold on a card have the same line.
+- Decisions: when a card asks you to check finished work and your note says the problem is still there ("still wrong", "still broken", "not fixed"), Boss Man no longer records the check as passed, even if you pressed the passing option. It records a fail. If you type your own answer instead of choosing an option, it may leave the check open for the agent to read. If you asked to hear about a task in chat and it closes after an answer like that, Boss Man tells the agent to report it as still not right, not as finished. When Boss Man writes that message itself, the first sentence says so and quotes you.
+- GitHub: when GitHub cancels a check that runs before review, or the check runs out of time, Boss Man now asks for the re-run only with the second account's token, never with your own GitHub token. With no second account set up, there is no automatic re-run, and the task says why.
+- Guide to moving Boss Man to a new machine: two commands had a gap to fill in with the backup's file name, and failed if you pasted them as they were. The backup step now saves the file name, and the later commands read it, so you can paste them unchanged.
+
 ## 21 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).
@@ -134,6 +143,12 @@ Remember to put an empty line after any line you add outside this comment, so th
 - Backups: the backup commands in the guides now write database dumps that only their owner can read. If you installed from source, the host deployer also tightens older dumps and OpenCode data backups that other users on the machine could read, on its next run.
 - Ready-made images install guide: it now says plainly that backups sit on the same disk as your data, so copying them off the machine is up to you for now. Its restore steps have been tried on a real machine.
 - Approving: when the reviewers approved different versions of a task's work, Boss Man no longer raises a sign-off card that could not go through. It sends the task back for a fresh review round and says why on the task.
+- Updates: while an update waits for running checks to finish, the "Waiting for update" banner and the **Updates** box now count and name the same checks the update is waiting for, including checks on a separate check worker. Before, they could show a lower number than the update was really waiting for.
+- Plans: a task's **Approved plan** is now always the plan its planner wrote. Before, a note written while answering the plan card could replace it. Anyone answering a plan card is no longer asked to write a plan of their own. On update, older tasks where this happened get their planner's plan back where the plan card still holds it.
+- Ready-made images install: after the updater updates itself, it checks its own network connection. If the connection did not come back straight away, it reconnects by itself within 5 minutes. A notice says no action is needed, and it clears once the updater has reconnected.
+- Agents that use OpenCode: their runs no longer fail at the start while old sessions are being cleared out. Each agent's old sessions are now cleared only while that agent is not running. This takes effect after you update the runners.
+- Agents at work are no longer stopped as stuck while their latest messages are still waiting to be processed by Boss Man, so fewer working runs are cut off.
+- Settings → Funding: each card is shorter. Details such as **Who used it**, **By company**, **Last 8 weeks**, **Hold settings** and **How these figures are counted** now fold away under their own heading, with a short summary beside it. Click a heading to open it. Your browser remembers which ones you opened. **Hold settings** stays open while it has unsaved changes, and **About this sign-in** stays open until a Google account is signed in. **Caps per project** folds the same way.
 
 ## 20 December 2026
 

@@ -176,6 +176,17 @@ describe("the window's steps (pure)", () => {
     expect(s.closed).toBeUndefined();
   });
 
+  it("a rehearsal of the Release neither closes the window nor keeps it open (BOS-4148)", () => {
+    const o = opened().state;
+    const rehearsal = (id: number, createdMin: number, status: "completed" | "in_progress") => ({ ...run(id, createdMin, status), name: "Release rehearsal" });
+    const done = stepWindow(o, { record: SHA_B, runs: [rehearsal(7, 30, "completed")], now: at(40) });
+    expect(done.closed).toBeUndefined();
+    expect(done.state.open).not.toBeNull();
+    const limitMin = RELEASE_WINDOW_LIMIT_MS / 60_000 + 1;
+    const lapsed = stepWindow(o, { record: SHA_B, runs: [rehearsal(8, limitMin - 10, "in_progress")], now: at(limitMin) });
+    expect(lapsed.closed).toMatchObject({ why: "time_limit" });
+  });
+
   it("closes at the time limit with no Release run; a run still going then keeps it open until it ends", () => {
     const o = opened().state;
     const limitMin = RELEASE_WINDOW_LIMIT_MS / 60_000 + 1;
@@ -411,7 +422,7 @@ describe("the service reads main through the git host (BOS-3211)", () => {
     const svc = releaseWindowService(c.db, {
       gitHosts: {
         fileText: async (cfg, _token, path, ref) => (host.reads.push(`${cfg.owner}/${cfg.repo}:${path}@${ref}`), host.text),
-        runsOfWorkflow: async (_cfg, _token, file) => (host.reads.push(`runs:${file}`), host.runs),
+        runsOfWorkflow: async (_cfg, _token, file, _branch, limit) => (host.reads.push(`runs:${file}`, `limit:${limit}`), host.runs),
       },
       gitToken: async () => "token-for-test",
       onClosed: async () => void closedCalls++,
@@ -428,6 +439,8 @@ describe("the service reads main through the git host (BOS-3211)", () => {
     clock = at(45);
     expect(await svc.run(c.project.id)).toMatchObject({ closed: 1 });
     expect(host.reads).toContain("runs:release.yml");
+    // Rehearsals share that file, so one page of runs, not the 10 it used to take.
+    expect(host.reads).toContain("limit:100");
     expect(closedCalls).toBe(1);
     const s = await readWindowState(c.db, c.project.id);
     expect(s?.open).toBeNull();

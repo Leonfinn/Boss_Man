@@ -252,6 +252,20 @@ export async function leftLineSince(db: Db, ticketId: string, since: Date): Prom
 }
 
 /**
+ * BOS-4223: true when the merge attempt was stopped (cancel_merge: a "left" row with to "cancelled") at or after `since`. A
+ * stopped attempt's merge check has nobody to reuse it (the ticket stays in review, but no new landing starts until a retry), so
+ * the landing cancels it even though the ticket is in review, unlike a ticket that went out of review and straight back.
+ */
+export async function stoppedSince(db: Db, ticketId: string, since: Date): Promise<boolean> {
+  const [row] = await db
+    .select({ at: activity.at })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, since), sql`${activity.detail}->>'event' = 'left'`, sql`${activity.detail}->>'to' = ${CANCELLED}`))
+    .limit(1);
+  return !!row;
+}
+
+/**
  * A wait for GitHub CI that no longer counts as open: the wait's own 90-minute ceiling (ci-publish.ts) ends it with a
  * `ci_wait_ended` row, so a `ci_wait_started` row older than this with no end row was lost to a crash, not still waiting.
  */

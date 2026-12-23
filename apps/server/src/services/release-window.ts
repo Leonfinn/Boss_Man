@@ -21,7 +21,7 @@ import { parseRepoUrl, type GitHostKind } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { projects, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { GitHostError, type GitHostConfig, type WorkflowJob, type WorkflowRun, type gitHostService } from "./git-hosts.js";
+import { GitHostError, REHEARSAL_RUN_NAME, type GitHostConfig, type WorkflowJob, type WorkflowRun, type gitHostService } from "./git-hosts.js";
 
 /** Where the record line lives, as scripts/release-docs-gate.sh reads it. */
 export const CHANGELOG_PATH = "CHANGELOG.md";
@@ -172,7 +172,8 @@ export function stepWindow(
   }
   if (open && !opened) {
     const since = Date.parse(open.openedAt);
-    const after = (input.runs ?? []).filter((r) => Date.parse(r.createdAt) >= since);
+    // A rehearsal (BOS-4148) runs from the Release's file but releases nothing, so it neither closes nor extends the window.
+    const after = (input.runs ?? []).filter((r) => r.name !== REHEARSAL_RUN_NAME && Date.parse(r.createdAt) >= since);
     const completed = after.filter((r) => r.status === "completed").sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
     const going = after.find((r) => r.status !== "completed");
     let halfMade = open.halfMade;
@@ -358,7 +359,8 @@ export function releaseWindowService(
     let noWorkflow = false;
     if (prev?.open || wouldOpen) {
       try {
-        runs = await deps.gitHosts.runsOfWorkflow(cfg, token, RELEASE_WORKFLOW_FILE, p.defaultBranch, 10);
+        // 100, the most one page holds: a day of pushes can put dozens of rehearsals in front of the real run.
+        runs = await deps.gitHosts.runsOfWorkflow(cfg, token, RELEASE_WORKFLOW_FILE, p.defaultBranch, 100);
       } catch (err) {
         if (err instanceof GitHostError && err.status === 404) noWorkflow = true;
       }
@@ -372,7 +374,7 @@ export function releaseWindowService(
     let taggedRuns: Record<number, boolean | null> | undefined;
     if (prev?.open && runs && deps.gitHosts.runJobs) {
       const since = Date.parse(prev.open.openedAt);
-      const failed = runs.filter((r) => Date.parse(r.createdAt) >= since && r.status === "completed" && r.conclusion !== "success");
+      const failed = runs.filter((r) => r.name !== REHEARSAL_RUN_NAME && Date.parse(r.createdAt) >= since && r.status === "completed" && r.conclusion !== "success");
       if (failed.length) {
         taggedRuns = {};
         for (const r of failed) {
