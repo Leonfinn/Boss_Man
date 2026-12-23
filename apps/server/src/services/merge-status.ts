@@ -3,20 +3,20 @@
 // pull request upkeep, the bossman-ci branch sweep and the merge settings' setters. Each is a review service method moved
 // out whole: it takes the service as `this` (so calls to other methods go through the assembled object, where tests spy
 // on them) and the shared context as `ctx`. review.ts keeps one delegate line per method.
-import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { branchCommitFor, imagesJobLines as imagesJobLines_ } from "./images-job.js";
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { isGateMergeOf, MAIN_LOG_MAX, mergeMessageTicket, wakeCeoIfLiveUnplaced } from "./missed-merges.js";
 import { mergeFacts, recordedMergeKeys, recordTicketMerge } from "./ticket-merges.js";
 import { ciBranchFor, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, usesGithubCi, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
-import { agents, checkResults, companies, decisions, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
+import { agents, checkResults, companies, decisions, projects, runners, settings, ticketDependencies, ticketMerges, tickets } from "../db/schema.js";
 import { actionsRefusalKind, CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
 import { activeCiPause, pauseCiToken } from "./ci-token-pause.js";
 import { ciBudgetWaitWords } from "./github-write-limiter.js";
 import { clearMergeCards } from "./decisions.js";
 import { mergeContext } from "./decision-context.js";
 import { record } from "./activity.js";
-import { mergeLineApproved } from "./merge-line-conflicts.js";
+import { inMergeLine, mergeLineApproved, remergePending } from "./merge-line-conflicts.js";
 import { clearPauseDates, pendingPreflight } from "./review-holds.js";
 import { MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, ReviewError, WAIT_FOR_CI_KEY, type GitTemplates, type LandingView } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
@@ -529,12 +529,13 @@ export async function branchClash(this: ReviewSelf, ctx: ReviewCtx, ticketId: st
 }
 
 /**
- * Which approved branches ahead in the merge line really conflict with this ticket's (BOS-1411). A read-only
- * merge-tree on the runner; [] when there is nothing to tell (the only approved work is this ticket, the runner
- * is away or too old, or nothing clashes). A warning only: it never holds a card or changes a merge, so every
- * answer that isn't a real conflict reads as "no warning". Refs are resolved for the note.
+ * Which approved branches in the merge queue really conflict with this ticket's (BOS-1411), and whether each one is
+ * ahead of this ticket or waiting behind it (BOS-4662). A read-only merge-tree on the runner; [] when there is nothing
+ * to tell (the only approved work is this ticket, the runner is away or too old, or nothing clashes). A warning only: it
+ * never holds a card or changes a merge, so every answer that isn't a real conflict reads as "no warning". Refs are
+ * resolved for the note.
  */
-export async function mergeLineClashes(this: ReviewSelf, ctx: ReviewCtx, ticketId: string): Promise<Array<{ ticketId: string; ref: string | null; title: string; files: string[] }>> {
+export async function mergeLineClashes(this: ReviewSelf, ctx: ReviewCtx, ticketId: string): Promise<Array<{ ticketId: string; ref: string | null; title: string; files: string[]; order: "ahead" | "behind" }>> {
   const { db, deps, ticketWithRepo } = ctx;
   try {
     const { t, repoUrl, defaultBranch } = await ticketWithRepo(ticketId);
@@ -552,9 +553,45 @@ export async function mergeLineClashes(this: ReviewSelf, ctx: ReviewCtx, ticketI
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
     const rows = await db.select({ id: tickets.id, title: tickets.title, number: tickets.number }).from(tickets).where(inArray(tickets.id, (r?.conflicts ?? []).map((x) => x.ticketId)));
     const info = new Map(rows.map((x) => [x.id, { title: x.title, ref: ticketRef(c?.prefix, x.number) }]));
+    // BOS-4662: which lands first. A same-files hold and a waits-on link are both dependency rows; an urgent (or live-fix)
+    // ticket goes first; otherwise the older approval keeps its place. A ticket waiting on this one is behind, not ahead.
+    const otherIds = others.map((o) => o.id);
+    const links = await db
+      .select({ blocked: ticketDependencies.blockedTicketId, blocker: ticketDependencies.blockerTicketId, until: ticketDependencies.until })
+      .from(ticketDependencies)
+      .where(
+        or(
+          and(eq(ticketDependencies.blockedTicketId, t.id), inArray(ticketDependencies.blockerTicketId, otherIds)),
+          and(eq(ticketDependencies.blockerTicketId, t.id), inArray(ticketDependencies.blockedTicketId, otherIds)),
+        ),
+      );
+    const mineWaits = new Set<string>();
+    const waitsOnMine = new Set<string>();
+    for (const l of links) {
+      if (!l.blocker) continue;
+      if (l.blocked === t.id) {
+        const o = byId.get(l.blocker);
+        if (!o) continue;
+        if (l.until === "merged" && o.mergeCommit && o.state !== "done" && !(await remergePending(db, o.id, o.mergedAt))) continue;
+        mineWaits.add(o.id);
+      } else {
+        const o = byId.get(l.blocked);
+        if (!o) continue;
+        if (l.until === "merged" && t.mergeCommit && t.systemState !== "done" && !(await remergePending(db, t.id, t.mergedAt))) continue;
+        waitsOnMine.add(o.id);
+      }
+    }
+    const priority = (x: { urgent: boolean | null; fixesLive: string | null }) => !!x.urgent || !!x.fixesLive?.trim();
+    const mineAt = (await inMergeLine(db, t.id)).approvedAt;
+    const orderOf = (o: (typeof others)[number]): "ahead" | "behind" => {
+      if (waitsOnMine.has(o.id) && !mineWaits.has(o.id)) return "behind";
+      if (mineWaits.has(o.id) && !waitsOnMine.has(o.id)) return "ahead";
+      if (priority(t) !== priority(o)) return priority(o) ? "ahead" : "behind";
+      return mineAt && o.at.getTime() > mineAt.getTime() ? "behind" : "ahead";
+    };
     return (r?.conflicts ?? [])
       .filter((x) => x.clashes && byId.has(x.ticketId))
-      .map((x) => ({ ticketId: x.ticketId, ref: info.get(x.ticketId)?.ref ?? null, title: info.get(x.ticketId)?.title ?? byId.get(x.ticketId)!.branch, files: x.files.slice(0, 20) }));
+      .map((x) => ({ ticketId: x.ticketId, ref: info.get(x.ticketId)?.ref ?? null, title: info.get(x.ticketId)?.title ?? byId.get(x.ticketId)!.branch, files: x.files.slice(0, 20), order: orderOf(byId.get(x.ticketId)!) }));
   } catch {
     return [];
   }

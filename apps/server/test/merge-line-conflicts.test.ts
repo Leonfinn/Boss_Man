@@ -91,10 +91,17 @@ describe("plan files (BOS-1411)", () => {
   });
 });
 
-describe("the conflict line's words (BOS-1411)", () => {
+describe("the conflict line's words (BOS-1411, BOS-4662)", () => {
   it("names the ticket ahead and says a sign-off now will likely need signing again", () => {
-    expect(conflictNote([{ ref: "BOS-1365", title: "x" }])).toBe("Conflicts with BOS-1365, which is ahead in the merge line. If you sign now, it'll likely need signing again after BOS-1365 lands.");
-    expect(conflictNote([{ ref: "BOS-1", title: "a" }, { ref: "BOS-2", title: "b" }])).toContain("Conflicts with BOS-1 and BOS-2, which are ahead");
+    expect(conflictNote([{ ref: "BOS-1365", title: "x" }])).toBe("Conflicts with BOS-1365, which is ahead in the merge queue. If you sign now, it'll likely need signing again after BOS-1365 lands.");
+    expect(conflictNote([{ ref: "BOS-1", title: "a" }, { ref: "BOS-2", title: "b" }])).toBe("Conflicts with BOS-1 and BOS-2, which are ahead in the merge queue. If you sign now, they'll likely need signing again after they land.");
+  });
+  it("names a ticket waiting behind this one as behind, and says signing now is the right order", () => {
+    expect(conflictNote([{ ref: "BOS-1365", title: "x", order: "behind" }])).toBe("Conflicts with BOS-1365, which is waiting behind this ticket in the merge queue. Signing now is the right order: it merges after this one.");
+    expect(conflictNote([{ ref: "BOS-1", title: "a", order: "behind" }, { ref: "BOS-2", title: "b", order: "behind" }])).toContain("which are waiting behind this ticket in the merge queue. Signing now is the right order: they merge after this one.");
+    expect(conflictNote([{ ref: "BOS-1", title: "a" }, { ref: "BOS-2", title: "b", order: "behind" }])).toBe(
+      "Conflicts with BOS-1, which is ahead in the merge queue. If you sign now, it'll likely need signing again after BOS-1 lands. Conflicts with BOS-2, which is waiting behind this ticket in the merge queue. Signing now is the right order: it merges after this one.",
+    );
   });
   it("plan overlap note names the tickets and suggests a waits-on link", () => {
     const note = planOverlapNote([{ ticketId: "x", ref: "BOS-9", title: "Urgent fix", state: "review", urgent: true, files: ["src/a.ts"] }]);
@@ -115,13 +122,13 @@ describe("a real conflict on the sign-off card (BOS-1411)", () => {
     const [card] = await c.cards(mine.id, "open");
     expect(card).toBeTruthy();
     expect(card!.question).toContain("Conflicts with");
-    expect(card!.question).toContain("ahead in the merge line");
+    expect(card!.question).toContain("ahead in the merge queue");
     expect(card!.question).toMatch(/APP-\d+|BOS-\d+|"The urgent fix"/);
     expect((card!.context as { conflictsBecause?: string }).conflictsBecause).toContain("If you sign now, it'll likely need signing again");
     // The brief the CEO gets carries the same line.
     const brief = await c.briefMarkdown();
-    expect(brief).toContain("Merge-line conflicts");
-    expect(brief).toContain("ahead in the merge line");
+    expect(brief).toContain("Merge-queue conflicts");
+    expect(brief).toContain("ahead in the merge queue");
     // Nothing was linked automatically: no dependency between the two tickets (the sign-off card itself is a
     // dependency on a decision, never on the ticket ahead).
     expect(await c.db.select().from(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, mine.id), eq(ticketDependencies.blockerTicketId, ahead.id)))).toHaveLength(0);
@@ -162,23 +169,58 @@ describe("different parts of one file: no warning (BOS-1411)", () => {
     const [card] = await c.cards(mine.id, "open");
     expect(card!.question).not.toContain("Conflicts with");
     expect((card!.context as { conflictsBecause?: string }).conflictsBecause).toBeUndefined();
-    expect(await c.briefMarkdown()).not.toContain("Merge-line conflicts");
+    expect(await c.briefMarkdown()).not.toContain("Merge-queue conflicts");
   });
 });
 
-describe("marking urgent warns too (BOS-1411)", () => {
+describe("a ticket waiting behind this one is named behind (BOS-4662)", () => {
+  it("a same-files or waits-on hold behind this ticket is not called ahead", async () => {
+    const c = await setup();
+    const mine = await c.approvedInLine("The signed ticket", { risk: "high" });
+    const behind = await c.approvedInLine("Waiting behind", { risk: "high" });
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: behind.id, blockerTicketId: mine.id, until: "merged" });
+    c.conflictsWith.add(behind.id);
+    const found = await c.review.mergeLineClashes(mine.id);
+    expect(found).toHaveLength(1);
+    expect(found[0]!.order).toBe("behind");
+    const r = await c.review.submit(mine.id, { verdict: "approved", reviewer: "Sam", reviewerAgentId: c.senior.id });
+    expect(r.outcome).toBe("owner_review");
+    const [card] = await c.cards(mine.id, "open");
+    expect(card!.question).toContain("waiting behind this ticket in the merge queue");
+    expect(card!.question).not.toContain("ahead in the merge queue");
+    expect(card!.question).not.toContain("need signing again");
+    const brief = await c.briefMarkdown();
+    expect(brief).toContain("Merge-queue conflicts");
+    expect(brief).toContain("waiting behind this ticket in the merge queue");
+  });
+
+  it("a waits-on link and urgent order decide which one is ahead", async () => {
+    const c = await setup();
+    const other = await c.approvedInLine("Waited on", { risk: "high" });
+    const mine = await c.approvedInLine("Mine waiting on it", { risk: "high" });
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: mine.id, blockerTicketId: other.id, until: "merged" });
+    c.conflictsWith.add(other.id);
+    expect((await c.review.mergeLineClashes(mine.id))[0]!.order).toBe("ahead");
+    await c.db.delete(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, mine.id));
+    await c.db.update(tickets).set({ urgent: true }).where(eq(tickets.id, mine.id));
+    expect((await c.review.mergeLineClashes(mine.id))[0]!.order).toBe("behind");
+  });
+});
+
+describe("marking urgent warns too (BOS-1411, BOS-4662)", () => {
   it("update_ticket urgent says the same line, and links nothing", async () => {
     const c = await setup();
-    const ahead = await c.approvedInLine("Ahead", { risk: "high" });
+    const other = await c.approvedInLine("Not urgent", { risk: "high" });
     const mine = await c.approvedInLine("Mine", { risk: "high" });
-    c.conflictsWith.add(ahead.id);
+    c.conflictsWith.add(other.id);
     expect(await c.review.mergeLineClashes(mine.id)).toHaveLength(1);
     const client = await c.mcp(c.ceo.id);
     const res = textOf(await client.callTool({ name: "update_ticket", arguments: { ticketId: mine.id, urgent: true, reason: "It fixes a live problem and should go first" } }));
     expect(res).toContain("updated");
     expect(res).toContain("Conflicts with");
-    expect(res).toContain("ahead in the merge line");
-    expect(await c.db.select().from(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, mine.id), eq(ticketDependencies.blockerTicketId, ahead.id)))).toHaveLength(0);
+    expect(res).toContain("waiting behind this ticket in the merge queue");
+    expect(res).not.toContain("ahead in the merge queue");
+    expect(await c.db.select().from(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, mine.id), eq(ticketDependencies.blockerTicketId, other.id)))).toHaveLength(0);
   });
 });
 

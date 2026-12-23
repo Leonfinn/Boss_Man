@@ -8,9 +8,9 @@
 //
 // Nothing here links tickets, holds a card or changes a merge. The words a note ends with are waits-on advice
 // (the same suggestion the CEO would make by hand), so the two warnings and the tools tell one story.
-import { and, desc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { activity, tickets } from "../db/schema.js";
+import { activity, ticketDependencies, tickets } from "../db/schema.js";
 import { sharedWithOpenTickets, type BranchOverlap } from "./branch-overlaps.js";
 import { MERGE_LINE_KIND } from "./merge-line.js";
 
@@ -94,14 +94,29 @@ export function planOverlapNote(overlaps: PlanOverlap[]): string {
   return `Plan overlap: this plan's files (${files}) are also being changed by ${named.join(", ")}${more}. Nothing has been linked. If they should land first, add a waits-on link with update_ticket waitsOn (until merged), and agree the order with the CEO.`;
 }
 
-/** "Conflicts with BOS-12, which is ahead in the merge line. If you sign now, it'll likely need signing again after BOS-12 lands." */
-export function conflictNote(conflicts: Array<{ ref: string | null; title: string }>): string {
+/**
+ * BOS-4662: the line on the owner's sign-off card, the CEO's brief and the mark-urgent note. A conflict with a ticket
+ * ahead in the merge queue warns that signing now will likely need signing again; one with a ticket waiting behind this
+ * one (a same-files hold, a waits-on link, or a lower priority) says signing now is the right order.
+ */
+export function conflictNote(conflicts: Array<{ ref: string | null; title: string; order?: "ahead" | "behind" }>): string {
   if (!conflicts.length) return "";
-  const names = conflicts.map((c) => c.ref ?? `"${c.title}"`);
-  const list = names.length === 1 ? names[0] : names.length === 2 ? `${names[0]} and ${names[1]}` : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
-  const it = names.length === 1 ? "it" : "they";
-  const them = names.length === 1 ? names[0] : "them";
-  return `Conflicts with ${list}, which ${names.length === 1 ? "is" : "are"} ahead in the merge line. If you sign now, ${it}'ll likely need signing again after ${them} land${names.length === 1 ? "s" : ""}.`;
+  const listOf = (group: typeof conflicts) => {
+    const names = group.map((c) => c.ref ?? `"${c.title}"`);
+    return names.length === 1 ? names[0]! : names.length === 2 ? `${names[0]} and ${names[1]}` : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+  };
+  const ahead = conflicts.filter((c) => c.order !== "behind");
+  const behind = conflicts.filter((c) => c.order === "behind");
+  const parts: string[] = [];
+  if (ahead.length) {
+    const one = ahead.length === 1;
+    parts.push(`Conflicts with ${listOf(ahead)}, which ${one ? "is" : "are"} ahead in the merge queue. If you sign now, ${one ? "it" : "they"}'ll likely need signing again after ${one ? `${listOf(ahead)} lands` : "they land"}.`);
+  }
+  if (behind.length) {
+    const one = behind.length === 1;
+    parts.push(`Conflicts with ${listOf(behind)}, which ${one ? "is" : "are"} waiting behind this ticket in the merge queue. Signing now is the right order: ${one ? "it merges" : "they merge"} after this one.`);
+  }
+  return parts.join(" ");
 }
 
 /** The server's last row for the ticket: is it in the merge line (approved and not merged or left)? */
@@ -144,17 +159,17 @@ export async function remergePending(db: Db, ticketId: string, mergedAt: Date | 
  * waiting for a train seat, ones held for the owner's sign-off, and approved work blocked on a waits-on link
  * (in review or blocked; the line's own last row says whether it is still in).
  */
-export async function mergeLineApproved(db: Db, projectId: string, excludeId: string): Promise<Array<{ id: string; branch: string; number: number | null }>> {
+export async function mergeLineApproved(db: Db, projectId: string, excludeId: string): Promise<Array<{ id: string; branch: string; number: number | null; at: Date; urgent: boolean | null; fixesLive: string | null; state: string; mergeCommit: string | null; mergedAt: Date | null }>> {
   const rows = await db
-    .select({ id: tickets.id, branch: tickets.branch, number: tickets.number, state: tickets.systemState })
+    .select({ id: tickets.id, branch: tickets.branch, number: tickets.number, state: tickets.systemState, urgent: tickets.urgent, fixesLive: tickets.fixesLive, mergeCommit: tickets.mergeCommit, mergedAt: tickets.mergedAt })
     .from(tickets)
     // watching: no (DR-080): a watching ticket's branch has merged, so it can't conflict in the merge line.
     .where(and(eq(tickets.projectId, projectId), ne(tickets.id, excludeId), inArray(tickets.systemState, ["review", "blocked"]), isNotNull(tickets.branch)));
-  const out: Array<{ id: string; branch: string; number: number | null; at: Date }> = [];
+  const out: Array<{ id: string; branch: string; number: number | null; at: Date; urgent: boolean | null; fixesLive: string | null; state: string; mergeCommit: string | null; mergedAt: Date | null }> = [];
   for (const r of rows) {
     if (!r.branch) continue;
     const line = await inMergeLine(db, r.id);
-    if (line.inLine && line.approvedAt) out.push({ id: r.id, branch: r.branch, number: r.number, at: line.approvedAt });
+    if (line.inLine && line.approvedAt) out.push({ ...r, branch: r.branch, at: line.approvedAt });
   }
-  return out.sort((a, b) => a.at.getTime() - b.at.getTime()).map(({ id, branch, number }) => ({ id, branch, number }));
+  return out.sort((a, b) => a.at.getTime() - b.at.getTime());
 }
