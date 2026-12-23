@@ -4,7 +4,7 @@
 // for CI_TOKEN_PAUSE_MS, makes no call with either token meanwhile, and raises one card to the owner. The pause is a row in
 // `settings` (kept across restarts and the blue/green swap), never memory. ci-publish.ts reads it through CiPauseGate.
 import { usesGithubCi } from "@boss-man/shared";
-import { and, eq, gte, isNull, sql } from "drizzle-orm";
+import { and, eq, gte, isNull, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, decisions, projects, secretGrants, secrets, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -20,7 +20,7 @@ import { SCREEN_DIFFERENT_OPTION } from "./steps.js";
 export const CI_TOKEN_PAUSE_MS = 6 * 60 * 60_000;
 
 const rowKey = (companyId: string) => `ci_token_pause:${companyId}`;
-/** One card per refusal episode: the episode starts at the first refusal and ends when a new token is granted. */
+/** One open card per refusal episode: the episode starts at the first refusal and ends when a new token is granted. */
 export const ciPauseCardKey = (companyId: string, episodeAt: string) => `owner-todo:ci-token-paused:${companyId}:${episodeAt}`;
 
 type PauseRow = { episodeAt: string; until: string; said: string; status?: number; at: string };
@@ -46,9 +46,9 @@ const PAT_DOC = "https://docs.github.com/en/authentication/keeping-your-account-
 const utc = (d: Date) => `${d.toISOString().slice(0, 16).replace("T", " ")} UTC`;
 
 /**
- * The owner's one card for a refusal episode, raised once (the key holds the episode's start, and a card keeps its key after
- * it is answered), in plain words: what GitHub said, what stops, what the owner can do. Returns false when it was already
- * raised or can't be. Never throws: a card problem must not stop a merge or the main-CI watcher.
+ * The owner's card for a refusal episode, one per key (the key holds the episode's start, and an answered card keeps it until
+ * pauseCiToken frees it), in plain words: what GitHub said, what stops, what the owner can do. Returns false when it was
+ * already raised or can't be. Never throws: a card problem must not stop a merge or the main-CI watcher.
  */
 export async function raiseCiPauseCard(db: Db, companyId: string, pause: { said: string; until: Date; episodeAt: string }): Promise<boolean> {
   try {
@@ -73,7 +73,8 @@ export async function raiseCiPauseCard(db: Db, companyId: string, pause: { said:
 
 /**
  * GitHub refused the second account's token as suspended, blocked or revoked: no more calls with it (nor with the owner's) for
- * CI_TOKEN_PAUSE_MS. A refusal after the pause ran out starts another one in the same episode, so the owner's card is the same one.
+ * CI_TOKEN_PAUSE_MS. A refusal after the pause ran out starts another one in the same episode: an open card stays the only one,
+ * and a closed card is followed by a new one.
  */
 export async function pauseCiToken(db: Db, companyId: string, refusal: ActionsRefusal, now: Date = new Date()): Promise<void> {
   const said = saidOf(refusal.said);
@@ -82,7 +83,12 @@ export async function pauseCiToken(db: Db, companyId: string, refusal: ActionsRe
   // The first writer's row stands (insert if absent, then read what is there): two refusals at the same moment (the gate's cancel and
   // the main-CI watcher) share one episode, so one card, and the grant that closes it closes the only one.
   await db.insert(settings).values({ key: rowKey(companyId), value: fresh }).onConflictDoNothing();
-  const episodeAt = (await readRow(db, companyId))?.episodeAt ?? fresh.episodeAt;
+  const stored = (await readRow(db, companyId)) ?? fresh;
+  const episodeAt = stored.episodeAt;
+  // An answered card keeps its key, which would block the raise below: free it, so a token still refused is asked about again.
+  if (new Date(stored.until).getTime() <= now.getTime()) {
+    await db.update(decisions).set({ dedupeKey: null }).where(and(eq(decisions.dedupeKey, ciPauseCardKey(companyId, episodeAt)), ne(decisions.status, "open")));
+  }
   const value: PauseRow = { ...fresh, episodeAt };
   await db.insert(settings).values({ key: rowKey(companyId), value }).onConflictDoUpdate({ target: settings.key, set: { value } });
   await raiseCiPauseCard(db, companyId, { said, until, episodeAt });
