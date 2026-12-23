@@ -705,6 +705,7 @@ async function answeredCiSweepReasons(db: ReviewCtx["db"], companyId: string, re
         sql`${decisions.answeredAt} >= ${new Date(now.getTime() - CI_BRANCH_ALERT_QUIET_MS).toISOString()}`,
       ),
     );
+  // not state: a local built fresh from the database rows on each call.
   const out = new Set<CiSweepReason>();
   for (const r of rows) {
     const reasons = (r.context as { ciBranchSweep?: { reasons?: unknown } } | null)?.ciBranchSweep?.reasons;
