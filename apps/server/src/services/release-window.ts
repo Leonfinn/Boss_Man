@@ -21,7 +21,7 @@ import { parseRepoUrl, type GitHostKind } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { projects, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import type { GitHostConfig, WorkflowRun, gitHostService } from "./git-hosts.js";
+import { REHEARSAL_RUN_NAME, type GitHostConfig, type WorkflowRun, type gitHostService } from "./git-hosts.js";
 
 /** Where the record line lives, as scripts/release-docs-gate.sh reads it. */
 export const CHANGELOG_PATH = "CHANGELOG.md";
@@ -86,7 +86,8 @@ export function stepWindow(prev: ReleaseWindowState | null, input: { record: str
   }
   if (open && !opened) {
     const since = Date.parse(open.openedAt);
-    const after = (input.runs ?? []).filter((r) => Date.parse(r.createdAt) >= since);
+    // A rehearsal (BOS-4148) runs from the Release's file but releases nothing, so it neither closes nor extends the window.
+    const after = (input.runs ?? []).filter((r) => r.name !== REHEARSAL_RUN_NAME && Date.parse(r.createdAt) >= since);
     const ended = after.filter((r) => r.status === "completed").sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt))[0];
     const going = after.find((r) => r.status !== "completed");
     if (ended) {
@@ -184,7 +185,8 @@ export function releaseWindowService(
     const text = await deps.gitHosts.fileText(cfg, token, CHANGELOG_PATH, p.defaultBranch).catch(() => null);
     // Unreadable: undefined, so nothing opens or re-bases on a failed read. A readable file with no single line: null.
     const rec = text === null ? undefined : docsRecordOf(text);
-    const runs = prev?.open ?await deps.gitHosts.runsOfWorkflow(cfg, token, RELEASE_WORKFLOW_FILE, p.defaultBranch, 10).catch(() => null) : null;
+    // 100, the most one page holds: a day of pushes can put dozens of rehearsals in front of the real run.
+    const runs = prev?.open ? await deps.gitHosts.runsOfWorkflow(cfg, token, RELEASE_WORKFLOW_FILE, p.defaultBranch, 100).catch(() => null) : null;
     const step = stepWindow(prev, { record: rec, runs, now: now() });
     await db.insert(settings).values({ key: releaseWindowKey(p.id), value: step.state }).onConflictDoUpdate({ target: settings.key, set: { value: step.state } });
     if (step.opened) {

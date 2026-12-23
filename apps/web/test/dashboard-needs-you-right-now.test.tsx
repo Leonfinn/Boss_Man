@@ -93,6 +93,7 @@ describe("Needs you", () => {
 
   it("names the button by kind", () => {
     expect(needsKind(card(1, { kind: "signoff" }))).toEqual({ tag: "Sign-off", button: "Sign off" });
+    expect(needsKind(card(1, { kind: "signoff", options: ["Approve", "Send it back"] }))).toEqual({ tag: "Sign-off", button: "Approve" });
     expect(needsKind(card(1, { options: ["Approve plan", "Change"] }))).toEqual({ tag: "Review", button: "Review" });
     expect(needsKind(card(1))).toEqual({ tag: "Card", button: "Answer" });
   });

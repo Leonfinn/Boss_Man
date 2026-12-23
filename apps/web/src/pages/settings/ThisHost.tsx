@@ -2,7 +2,7 @@ import { Fragment, useState } from "react";
 import { api } from "../../api";
 import { usePoll } from "../../hooks";
 import { when } from "../Runs";
-import { isFailingCheck, NORMALLY_EMPTY_FACTS, OWNER_FACT_LABELS, STOPPED_CONTAINERS_KEY, problemText, stagingFaultLine, stoppedContainerNames, warningAdvice, type HostFactsView } from "../../host-facts-display";
+import { factDisplayValue, isFailingCheck, NORMALLY_EMPTY_FACTS, OWNER_FACT_LABELS, STOPPED_CONTAINERS_KEY, problemText, stagingFaultLine, stoppedAddonLine, stoppedContainerNames, warningAdvice, type HostFactsView } from "../../host-facts-display";
 import { Section, useAction } from "./shared";
 
 type Health = { role: "leader" | "standby" | "single"; version: string; commit: string; colour: "blue" | "green" | null; startedAt: string };
@@ -29,8 +29,10 @@ const readHostFactsOpen = () => {
   }
 };
 
-/** An add-on state saying it is not up (host-deployer.sh's states: running, stopped, needs_login, not installed). */
+/** An add-on state saying it is not up (host-report.sh's states: running, taken_down, stopped, needs_login, not_set_up). */
 const ADDON_RUNNING = "running";
+/** BOS-4485: taken down on purpose is not a warning (set up before, containers gone). `stopped` still is (a crash). */
+const ADDON_TAKEN_DOWN = "taken_down";
 /** An add-on's name as the owner knows it (BOS-986), for the "isn't running" line. */
 const ADDON_NAME: Record<string, string> = { tailscale: "private-network", ntfy: "phone-notification", penpot: "design-tool" };
 
@@ -38,14 +40,15 @@ const ADDON_NAME: Record<string, string> = { tailscale: "private-network", ntfy:
  * What is wrong with the reported facts, for the folded header, so folding never hides a problem (BOS-924):
  * a fact a card needs that is missing, a check that is failing, or an add-on that isn't running.
  */
-function reportedProblems(d: HostFactsView): { missing: string[]; failing: string[]; addonsDown: string[] } {
+export function reportedProblems(d: HostFactsView): { missing: string[]; failing: string[]; addonsDown: string[] } {
   const missing: string[] = [];
   const failing: string[] = [];
   const addonsDown: string[] = [];
   for (const [k, f] of Object.entries(d.facts)) {
     const v = f.value.trim();
+    const lv = v.toLowerCase();
     if (!v) { if (!NORMALLY_EMPTY_FACTS.has(k) && !missing.includes(k)) missing.push(k); }
-    else if (k.startsWith("addon.") && v.toLowerCase() !== ADDON_RUNNING) addonsDown.push(k.slice("addon.".length));
+    else if (k.startsWith("addon.") && lv !== ADDON_RUNNING && lv !== ADDON_TAKEN_DOWN) addonsDown.push(k.slice("addon.".length));
     else if (isFailingCheck(k, v)) failing.push(k);
   }
   for (const k of d.ownerFacts) if (!d.facts[k]?.value.trim() && !missing.includes(k)) missing.push(k);
@@ -59,6 +62,17 @@ function problemLine(p: { missing: string[]; failing: string[]; addonsDown: stri
   if (p.failing.length) bits.push(`${p.failing.length} check${p.failing.length === 1 ? "" : "s"} failing`);
   if (p.addonsDown.length) bits.push(`${p.addonsDown.length} add-on${p.addonsDown.length === 1 ? "" : "s"} not running`);
   return bits.length ? bits.join(" · ") : null;
+}
+
+/** BOS-4485: the quiet stopped-add-ons line, real component of Settings → This host so a render test can measure it. */
+export function StoppedAddonsLine({ d }: { d: HostFactsView }) {
+  const line = stoppedAddonLine(d);
+  if (!line) return null;
+  return (
+    <p className="muted" data-testid="stopped-addons" style={{ fontSize: 14 }}>
+      {line}
+    </p>
+  );
 }
 
 /** BOS-2674: the three plain lines under a warning: does it matter, what Boss Man is doing, does the owner need to act. */
@@ -140,6 +154,7 @@ export function ThisHost() {
           {stagingLine}
         </p>
       )}
+      <StoppedAddonsLine d={d} />
       {keys.length > 0 && (
         <div className="host-facts">
           <button type="button" className="host-facts-toggle" aria-expanded={open} aria-controls="host-facts-body" onClick={toggle}>
@@ -185,7 +200,7 @@ export function ThisHost() {
                   <Fragment key={k}>
                     <dt className="mono">{k}</dt>
                     <dd>
-                      <span className="mono host-fact-value">{f.value}</span> <span className="muted">({f.source === "host" ? "reported by the host" : "confirmed by you"})</span>
+                      <span className="mono host-fact-value">{factDisplayValue(k, f.value)}</span> <span className="muted">({f.source === "host" ? "reported by the host" : "confirmed by you"})</span>
                       {f.conflict && (
                         <span className="error" role="alert">
                           {" "}
