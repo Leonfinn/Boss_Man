@@ -14,7 +14,8 @@
 // shortcut: a script file the command runs (`bash x.sh`, `python x.py`) isn't read: Boss Man judges
 // the command text, not the runner's files. Code inside an interpreter one-liner is matched against
 // a word list, which a deliberate attacker can beat; closing both needs a sandbox on the runner.
-// The same goes for SQL and sed scripts: their words are matched, not run.
+// The same goes for SQL: its words are matched, not run. A sed script on the command line is read by sed's grammar
+// (sedReadsPlain); one in a file (sed -f) isn't read.
 
 import { envPrints, isEnvironFile, mayShowEnvironment, showsEnvironment, type Redirect as EnvRedirect } from "./env-print.js";
 
@@ -126,6 +127,11 @@ type Word = {
   many: boolean;
   /** Has quotes or escapes in it. */
   quoted: boolean;
+  /**
+   * Where the shell puts in a value ($x, $( ), backticks, $'…'), as [start, end) counted back from the END of `text`, so
+   * they still hold when an option's joined value is cut off its front (-es/a/b/). Read by sedText (BOS-4601).
+   */
+  holes?: Array<[number, number]>;
 };
 
 /**
@@ -145,6 +151,8 @@ const WIPES = new Set("shred truncate wipefs dd mke2fs mkswap blkdiscard sfdisk"
 const DELETES = new Set(["rm", "rmdir", "unlink"]);
 // Paths a program reads its input stream through: `bash /dev/stdin <<< …`, `source /dev/fd/0` (BOS-393).
 const STREAM_PATH = /^(-|\/dev\/stdin|\/dev\/fd\/\d+|\/proc\/(self|\d+)\/fd\/\d+)$/;
+/** What follows the `$` of an expansion with no brackets: a name, one digit or a special parameter. */
+const SHELL_NAME = /[A-Za-z_]\w*|[\d@*#?$!-]/y;
 /** <( ) or >( ): a file whose contents a command makes when it runs. */
 const PROC_SUB = /^[<>]\(/;
 // A cd anywhere in the command moves where a relative path points.
@@ -223,6 +231,15 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
     const open: Array<"(" | "case"> = [];
     const heredocs: Array<{ delim: string; strip: boolean; expand: boolean; cmd: Cmd }> = [];
 
+    // Expansions in the current word, from its start; endWord turns them into Word.holes.
+    let holes: Array<[number, number]> = [];
+    // `$` at s[at], about to be added to the word: a hole when a name or a special parameter follows, else a plain `$`.
+    const nameHole = (at: number) => {
+      SHELL_NAME.lastIndex = at + 1;
+      const name = SHELL_NAME.exec(s)?.[0];
+      if (name) holes.push([word.length, word.length + 1 + name.length]);
+    };
+
     // An unquoted expansion; $'…' is quoted, so it isn't split.
     const expansion = (splits = true) => {
       if (!started) lead = true;
@@ -239,6 +256,11 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
         if (/[*?]/.test(word) || (open >= 0 && word.indexOf("]", open + 1) >= 0)) dynamic = many = true;
       }
       const w: Word = { text: word, dynamic, lead, split, many, quoted };
+      if (holes.length) {
+        const len = word.length;
+        w.holes = holes.map(([from, to]) => [len - from, len - to]);
+        holes = [];
+      }
       if (redirect === "here") cmd.stdin.push(w);
       else if (redirect === "file") {
         // A redirect's target isn't one of the command's words; `< <(…)` feeds the command what <( ) makes (BOS-393).
@@ -337,6 +359,8 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
               if (d === "`" || s[j + 1] === "(") run(d === "`" ? inner.replace(/\\([`$\\])/g, "$1") : inner, depth + 1);
               else expandIn(inner, depth);
             }
+            if (end > j) holes.push([word.length, word.length + end + 1 - j]);
+            else nameHole(j);
             word += s.slice(j, end + 1);
             j = end;
           } else word += d;
@@ -351,6 +375,7 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
           let j = i + 2;
           for (; j < s.length && s[j] !== "'"; j++) if (s[j] === "\\") j++;
           if (j >= s.length) unparsed = true;
+          holes.push([word.length, word.length + j + 1 - i]);
           word += s.slice(i, j + 1);
           expansion(false);
           quoted = true;
@@ -364,10 +389,12 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
           const inner = s.slice(i + 2, end);
           if (n === "(") run(s[i + 2] === "(" ? inner.slice(1, -1) : inner, depth + 1);
           else expandIn(inner, depth);
+          holes.push([word.length, word.length + end + 1 - i]);
           word += s.slice(i, end + 1);
           expansion();
           i = end;
         } else {
+          nameHole(i);
           word += c;
           expansion();
         }
@@ -378,6 +405,7 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
           break;
         }
         run(s.slice(i + 1, end).replace(/\\([`$\\])/g, "$1"), depth + 1);
+        holes.push([word.length, word.length + end + 1 - i]);
         word += s.slice(i, end + 1);
         expansion();
         i = end;
@@ -1294,11 +1322,138 @@ const SED_EXEC_FLAGS = /[gpiImMw\d]*e[gpiImM\d]*(?:\s|;|}|$)/y;
 const SED_WRITES_CMD = /(^|[;{}!\d$/,])[^\S\r\n\u2028\u2029]*[wW](?=\s|\/|$)/m;
 const SED_WRITES_FLAGS = /[gpiImMe\d]*[wW]/y;
 
+/** Stands in a sed script for a value the shell puts there when it runs. Never a character of a real script. */
+const HOLE = String.fromCharCode(0xffff);
+const ANSI_C: Record<string, string> = { a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v" };
+
+/** The text of bash's $'…': `sed $'s/\t/ /g'` is an everyday edit, and $'\x65 id' is sed's `e id`. Bash cuts it at a NUL. */
+function ansiC(body: string): string {
+  const text = body.replace(/\\(?:x([\da-fA-F]{1,2})|u([\da-fA-F]{1,4})|U([\da-fA-F]{1,8})|([0-7]{1,3})|c([\s\S])|([\s\S]))/g, (all, x, u, U, oct, ctrl, ch) => {
+    if (ctrl) return String.fromCharCode(ctrl.charCodeAt(0) & 31);
+    if (ch) return ANSI_C[ch] ?? (/[\\'"?]/.test(ch) ? ch : all);
+    const code = oct ? parseInt(oct, 8) & 255 : parseInt(x ?? u ?? U, 16);
+    return code <= 0x10ffff ? String.fromCodePoint(code) : HOLE;
+  });
+  const nul = text.indexOf("\0");
+  return nul < 0 ? text : text.slice(0, nul);
+}
+
+/** A sed script as sed gets it, with HOLE where the shell puts in a value only known when it runs. */
+function sedText(w: Word): string {
+  const t = w.text;
+  let out = "";
+  let at = 0;
+  for (const [from, to] of w.holes ?? []) {
+    const start = t.length - from;
+    const end = t.length - to;
+    if (start < at) continue; // cut off with the option it was joined to
+    out += t.slice(at, start) + (t.startsWith("$'", start) ? ansiC(t.slice(start + 2, end - 1)) : HOLE);
+    at = end;
+  }
+  return out + t.slice(at);
+}
+
 /**
- * A sed script that runs a shell command: GNU sed's `e` command (`1e rm -rf x`) or the `e` flag of `s`
- * (s/x/rm -rf y/e). Matched on the text, so a lone ` e ` in replacement text asks needlessly.
+ * True when a sed script reads, from start to end, as commands that can't run a program (BOS-4601). It follows GNU sed's
+ * grammar instead of looking for shapes of `e`, because sed takes nearly anything around one: `eid`, `e/bin/id`, `/x/Ie id`,
+ * `1s/a/id/e`, `s/a/id/ e`, `s/a/id/e#`, `sqaqidqe`. Anything it can't read is false, so a script sed itself would refuse
+ * also asks. One pass: each character is read once.
+ *
+ * A HOLE is taken as part of an address, a pattern, a text or a file name ("${A},${B}p", "s/$x/y/"). Where only the
+ * hole could name the command or the flags of `s` ("$SCRIPT", "s/a/b/$FLAGS"), the script can't be read.
  */
-export const sedExecs = (script: string): boolean => SED_EXEC_CMD.test(script) || hasSedSubstFlag(script, SED_EXEC_FLAGS);
+function sedReadsPlain(s: string): boolean {
+  const n = s.length;
+  let i = 0;
+  // A bracket class such as [: with no :] after it; looked for once, so repeats stay linear.
+  const unclosed = new Set<string>();
+  // Moves past the next `delim`. In a pattern, a delimiter inside [ ] doesn't end it.
+  const skipPart = (delim: string, pattern: boolean): boolean => {
+    while (i < n) {
+      const c = s[i++]!;
+      if (c === delim) return true;
+      if (c === "\n") return false;
+      if (c === "\\") i++;
+      else if (c === "[" && pattern) {
+        if (s[i] === "^") i++;
+        if (s[i] === "]") i++;
+        while (i < n && s[i] !== "]") {
+          if (s[i] === "\n") return false;
+          const kind = s[i + 1] ?? "";
+          if (s[i] === "[" && /[:.=]/.test(kind) && !unclosed.has(kind)) {
+            const close = s.indexOf(kind + "]", i + 2);
+            if (close < 0) unclosed.add(kind);
+            else i = close + 1;
+          }
+          i++;
+        }
+        i++;
+      }
+    }
+    return false;
+  };
+  const skip = (chars: RegExp) => {
+    while (i < n && chars.test(s[i]!)) i++;
+  };
+  const restOfLine = () => {
+    const nl = s.indexOf("\n", i);
+    i = nl < 0 ? n : nl;
+  };
+  const commandEnds = (): boolean => {
+    skip(/[ \t]/);
+    return i >= n || /[;\n}#]/.test(s[i]!) || (s[i] === "\r" && s[i + 1] === "\n");
+  };
+  // A hole seen since the last command: fine as an address, not as the command itself.
+  let hole = false;
+  while (i < n) {
+    const c = s[i++]!;
+    if (c === HOLE) hole = true;
+    else if (/[;\n}#]/.test(c)) {
+      if (hole) return false;
+      if (c === "#") restOfLine();
+    } else if (/[\s\d{!,~+$IM]/.test(c)) continue; // between commands, or part of an address
+    else if (c === "/" || c === "\\") {
+      const delim = c === "/" ? c : s[i++];
+      if (!delim || !SED_DELIM.test(delim) || !skipPart(delim, true)) return false;
+    } else {
+      hole = false;
+      if (c === "s" || c === "y") {
+        const delim = s[i++];
+        if (!delim || !SED_DELIM.test(delim) || !skipPart(delim, c === "s") || !skipPart(delim, false)) return false;
+        if (c === "s") {
+          skip(/[gpiImM\d \t]/);
+          if (s[i] === "w") restOfLine();
+        }
+        if (!commandEnds()) return false;
+      } else if (/[aic]/.test(c)) {
+        // Text up to the end of the line; a backslash carries it onto the next.
+        while (i < n && s[i] !== "\n") i += s[i] === "\\" ? 2 : 1;
+      } else if (/[rRwW]/.test(c)) restOfLine();
+      else {
+        if (/[:btTv]/.test(c)) {
+          skip(/[ \t]/);
+          skip(/[^\s;}]/);
+        } else if (/[lLqQ]/.test(c)) skip(/[ \t\d]/);
+        else if (!/[=dDFgGhHnNpPxz]/.test(c)) return false; // `e`, or not a sed command
+        if (!commandEnds()) return false;
+      }
+    }
+  }
+  return !hole;
+}
+/** Holds the place of a `sed -f FILE` script, which the judge doesn't read. */
+const UNSEEN_SED_FILE: Word = { text: "", dynamic: false, lead: false, split: false, many: false, quoted: false };
+// sed takes any one-byte character but a newline; a backslash is left to the owner.
+const SED_DELIM = /^[\0-\t\x0b-[\]-\x7f]$/;
+
+/**
+ * The text patterns from before the reader: they stay beside it so nothing they stopped is let through. They also ask,
+ * needlessly, for a lone ` e ` in replacement text.
+ */
+const sedExecsText = (script: string): boolean => SED_EXEC_CMD.test(script) || hasSedSubstFlag(script, SED_EXEC_FLAGS);
+
+/** A sed script that runs a shell command, or that can't be read as one that doesn't. */
+export const sedExecs = (script: string): boolean => sedExecsText(script) || !sedReadsPlain(script);
 
 /**
  * A sed script that can write a file: the `w` / `W` command or the `w` flag of `s` (`s/a/b/w FILE` creates FILE even
@@ -2274,6 +2429,7 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
               } else if (longOf(t, ["file"])) {
                 scriptGiven = true;
                 fileScript = true;
+                scripts.push(UNSEEN_SED_FILE);
                 const v = value();
                 if (v && (PROC_SUB.test(v.text) || STREAM_PATH.test(v.text))) return destroys("runs a sed script made when it runs");
               } else if (longOf(t, ["line-length"]) && eq < 0) i++;
@@ -2287,7 +2443,11 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
                 if (c === "e" || c === "f" || c === "l") {
                   const v = j + 1 < t.length ? { ...a, text: t.slice(j + 1) } : args[++i];
                   if (c !== "l") scriptGiven = true;
-                  if (c === "f") fileScript = true;
+                  // The file's own lines come between the -e ones, so text left open by `-e 'a\'` ends there.
+                  if (c === "f") {
+                    fileScript = true;
+                    scripts.push(UNSEEN_SED_FILE);
+                  }
                   if (c === "e" && v) scripts.push(v);
                   if (c === "f" && v && (PROC_SUB.test(v.text) || STREAM_PATH.test(v.text))) return destroys("runs a sed script made when it runs");
                   break;
@@ -2296,7 +2456,9 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
             }
           }
           if (!scriptGiven && operands.length) scripts.push(operands.shift()!);
-          if (scripts.some((s) => sedExecs(s.text))) return destroys("runs a shell command from a sed script (sed e)");
+          // sed reads several -e as lines of one script (`-e 'a\' -e 'some text'`), so they are read together too.
+          if (scripts.some((s) => sedExecsText(s.text))) return destroys("runs a shell command from a sed script (sed e)");
+          if (!sedReadsPlain(scripts.map(sedText).join("\n"))) return destroys("runs a sed script that may run a shell command (sed e)");
           // `sed -i '<script>' /dev/null` (or no file) changes nothing unless the script writes (w/W) or runs (e, checked
           // above) or comes from a file (-f), so the rest of the command is judged on its own (BOS-680).
           const nothingToEdit = !wrapped && !bulk && !fileScript && !scripts.some((s) => sedWrites(s.text)) && operands.every((o) => o.text === "/dev/null" && !o.dynamic);
