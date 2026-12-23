@@ -10,7 +10,7 @@ import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
 import type { AlertInput } from "./alert-ladder.js";
-import { PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
+import { PREFLIGHT_DEFERRED_KIND, PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 /** A GitHub CI pre-flight "started" row with no result after this long is treated as lost, not as a wait. */
 const PREFLIGHT_MAX_WAIT_MS = 3 * 60 * 60_000;
 import { activity, agents, checkJobs, checkResults, companies, decisions, engagements, fundingSources, quotaSamples, notifications, reviewHolds, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../db/schema.js";
@@ -507,13 +507,13 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         const position = j.state === "queued" ? queuedAll.filter((q) => q.queuedAt.getTime() < j.queuedAt.getTime()).length + 1 : undefined;
         checks.set(j.ticketId, [...(checks.get(j.ticketId) ?? []), { from: j.queuedAt, to: live ? null : (j.endedAt ?? j.queuedAt), ...(position ? { position } : {}) }]);
       }
-      // BOS-1836: GitHub's CI before review (ci-preflight.ts). Its "started" row is a wait until a result row for the same head
-      // follows; a start with no result for PREFLIGHT_MAX_WAIT_MS counts as lost (a restart that recover() missed), so it can't hide a stall.
+      // BOS-1836: GitHub's CI before review (ci-preflight.ts). Its "started" row is a wait until a result (or deferral) row for
+      // the same head follows; a start with no result for PREFLIGHT_MAX_WAIT_MS counts as lost (a restart that recover() missed), so it can't hide a stall.
       const pre = await db
         .select({ ticketId: checkResults.ticketId, sha: checkResults.sha, kind: checkResults.kind, at: checkResults.at })
         .from(checkResults)
         .innerJoin(tickets, eq(tickets.id, checkResults.ticketId))
-        .where(and(inArray(checkResults.ticketId, inProgress), inArray(checkResults.kind, [PREFLIGHT_STARTED_KIND, PREFLIGHT_KIND, PREFLIGHT_NA_KIND]), gte(checkResults.at, tickets.stateChangedAt)))
+        .where(and(inArray(checkResults.ticketId, inProgress), inArray(checkResults.kind, [PREFLIGHT_STARTED_KIND, PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_DEFERRED_KIND]), gte(checkResults.at, tickets.stateChangedAt)))
         .orderBy(asc(checkResults.at));
       const started = new Map<string, { sha: string | null; at: Date }>();
       for (const r of pre) {

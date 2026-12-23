@@ -15,7 +15,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, checkJobs, checkResults, companies, decisions, notifications, projects, runners, settings, tickets, wakes } from "../src/db/schema.js";
 import { CHECK_QUEUE_MODE_KEY } from "../src/services/check-queue.js";
-import { PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND, PREFLIGHT_WAITING_KIND, ciPreflightService } from "../src/services/ci-preflight.js";
+import { PREFLIGHT_DEFERRED_KIND, PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND, PREFLIGHT_WAITING_KIND, ciPreflightService } from "../src/services/ci-preflight.js";
 import { preflightContext } from "../src/services/ci-preflight-context.js";
 import { ensurePauseHold, pendingPreflight } from "../src/services/review-holds.js";
 import { reviewHolds } from "../src/db/schema.js";
@@ -323,6 +323,21 @@ describe("GitHub CI before review with the project's setting (BOS-4243)", () => 
     await s.svc.recover();
     expect(s.publish).not.toHaveBeenCalled();
     expect(await s.db.select().from(checkResults).where(and(eq(checkResults.ticketId, s.ticket), eq(checkResults.kind, PREFLIGHT_KIND)))).toEqual([]);
+  });
+
+  it("a ticket deferred for an open merge-check fix is released when the project leaves every merge", async () => {
+    const s = await preflight("every_merge");
+    await s.db.update(tickets).set({ systemState: "review", checkHoldAt: new Date() }).where(eq(tickets.id, s.ticket));
+    // Held from start() for an open fix: a deferral row with no started or waiting row.
+    await s.db.insert(checkResults).values({ companyId: s.co, ticketId: s.ticket, sha: "headcommit1", kind: PREFLIGHT_DEFERRED_KIND, passed: false, detail: `${s.agent}||fix|${Date.now()}|Waits on BOS-4230` });
+    await s.db.update(projects).set({ githubCi: "before_release" }).where(eq(projects.id, s.project));
+    expect(await s.svc.releaseProject(s.project, 'This project\'s GitHub CI setting is "Before a release only".')).toEqual([s.ticket]);
+    expect(await s.db.select().from(checkResults).where(and(eq(checkResults.ticketId, s.ticket), eq(checkResults.kind, PREFLIGHT_NA_KIND)))).toEqual([expect.objectContaining({ sha: "headcommit1", passed: true })]);
+    expect(await s.svc.holdState(s.ticket, "headcommit1")).toEqual({ state: "passed" });
+    const now = Date.now();
+    expect(await s.svc.retryDeferred(new Date(now + 10 * 24 * 3_600_000))).toEqual({ started: 0 });
+    expect(s.publish).not.toHaveBeenCalled();
+    expect(await s.svc.releaseProject(s.project, "again")).toEqual([]);
   });
 
   it("a ticket that already has its answer, or belongs to another project, is not touched", async () => {

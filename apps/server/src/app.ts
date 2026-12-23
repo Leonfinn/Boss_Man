@@ -1818,6 +1818,13 @@ export async function buildApp(opts: AppOptions) {
     releaseHolds: (ticketId) => review.releaseHolds(ticketId),
     // BOS-4231: no GitHub run while a merge-check fix is open; the run starts by itself once it is merged and live.
     fixes: (ticketId) => openMergeFixRefs(db, ticketId),
+    // BOS-4231: a refused push still holding a ticket after two hours wakes the CEO once, with the host's own words.
+    wakeCeo: async (t, note) => {
+      const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, t.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt))).limit(1);
+      if (!ceo) return false;
+      await scheduler.notify(ceo.id, { reason: "decision", ticketId: t.id, priority: 3, note });
+      return true;
+    },
     // BOS-4243: the context (and the project's GitHub CI setting it reads first) lives in ci-preflight-context.ts, where a test drives it.
     // BOS-4245: it also counts each push and branch delete per hour and per token name.
     // BOS-4319: and waits while GitHub's rate-limit refusal for the repository is active.

@@ -4,14 +4,14 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import type { MergeResult, WorkspaceDiff } from "@boss-man/shared";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkJobs, checkResults, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
+import { activity, agents, checkJobs, checkResults, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
 import { CHECK_QUEUE_MODE_KEY } from "../src/services/check-queue.js";
 import { checkRequestService } from "../src/services/check-request.js";
 import { checkHoldService } from "../src/services/check-hold.js";
-import { DEFER_RETRY_MS, SUPERSEDED_DETAIL, ciPreflightService, hostRefusedPush, readsWorkflows } from "../src/services/ci-preflight.js";
+import { DEFER_ESCALATE_MS, DEFER_RETRY_MS, SUPERSEDED_DETAIL, ciPreflightService, hostRefusedPush, readsWorkflows } from "../src/services/ci-preflight.js";
 import { CI_IMAGES_PATHS, touchesGithubOnlyJobs } from "../src/services/ci-publish.js";
 import { GitHostError } from "../src/services/git-hosts.js";
-import { openMergeFixRefs } from "../src/services/review-holds.js";
+import { openMergeFixRefs, pendingPreflight } from "../src/services/review-holds.js";
 
 const shared = openPglite();
 afterAll(async () => (await shared).close());
@@ -600,35 +600,43 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
   });
 
   /** A ticket the agent handed in: in review, "Being checked", its quick check passed, GitHub's run started from the hand-in. */
-  async function held(o: { ci?: "passed" | "failed" | "refused"; fixes?: () => Promise<string[]> } = {}) {
+  async function held(o: { ci?: "passed" | "failed" | "refused"; fixes?: () => Promise<string[]>; wakeCeo?: (t: { id: string; companyId: string; title: string }, note: string) => Promise<boolean> | boolean } = {}) {
     const s = await setup({ files: [wf], ci: "passed" });
     // The sweep reads every ticket's deferral: start from none, so earlier tests' tickets are not retried here.
     await s.db.delete(checkResults);
     await s.db.update(tickets).set({ systemState: "review", checkHoldAt: new Date() }).where(eq(tickets.id, s.ticket));
     const opened: string[] = [];
+    const ceoNotes: string[] = [];
+    const ceoTickets: string[] = [];
     let ci = o.ci ?? "passed";
     let fixes = o.fixes ?? (async () => [] as string[]);
     const wakes: Array<{ agentId: string; note: string }> = [];
     // eslint-disable-next-line prefer-const -- the hold reads the service built after it
     let pf: ReturnType<typeof ciPreflightService>;
     const hold = checkHoldService(s.db, { openReviews: async (id) => void opened.push(id), wake: async (agentId, w) => void wakes.push({ agentId, note: w.note }), ci: (id, head) => pf.holdState(id, head) });
-    pf = ciPreflightService(s.db, {
-      hosts: hosts(ci) as never,
-      timing: FAST,
-      wake: (agentId, w) => void wakes.push({ agentId, note: w.note }),
-      settleHold: (id) => hold.settle(id),
-      fixes: () => fixes(),
-      context: async () => ({ target: { cfg, token: "x" }, prepare: async () => ({ status: "prepared", commit: "mergecommit1", tree: "t", targetSha: "mainhead1" }), publish: s.publish, unpublish: s.unpublish }),
-    });
+    const makePf = () =>
+      ciPreflightService(s.db, {
+        hosts: hosts(ci) as never,
+        timing: FAST,
+        wake: (agentId, w) => void wakes.push({ agentId, note: w.note }),
+        settleHold: (id) => hold.settle(id),
+        fixes: () => fixes(),
+        ...(o.wakeCeo
+          ? { wakeCeo: (t: { id: string; companyId: string; title: string }, note: string) => (ceoTickets.push(t.id), ceoNotes.push(note), o.wakeCeo!(t, note)) }
+          : {}),
+        context: async () => ({ target: { cfg, token: "x" }, prepare: async () => ({ status: "prepared", commit: "mergecommit1", tree: "t", targetSha: "mainhead1" }), publish: s.publish, unpublish: s.unpublish }),
+      });
+    pf = makePf();
     const [t] = await s.db.select().from(tickets).where(eq(tickets.id, s.ticket));
     const rows = async (kind: string) => (await s.db.select().from(checkResults).where(and(eq(checkResults.ticketId, s.ticket), eq(checkResults.kind, kind))));
     const state = async () => (await s.db.select().from(tickets).where(eq(tickets.id, s.ticket)))[0]!;
-    return { s, pf, hold, t: t!, opened, wakes, rows, state, setFixes: (f: () => Promise<string[]>) => (fixes = f), setCi: (c: typeof ci) => (ci = c) };
+    return { s, pf, hold, t: t!, opened, wakes, ceoNotes, ceoTickets, rows, state, setFixes: (f: () => Promise<string[]>) => (fixes = f), setCi: (c: typeof ci) => (ci = c), restart: () => makePf() };
   }
+  const SUSPENDED = "Couldn't push the merge commit to bossman-ci/x for the git host's CI: remote: Your account is suspended.";
 
   it("a push the git host refuses (suspended account) keeps the ticket in review, held, with no failure and no wake", async () => {
     const h = await held();
-    h.s.publish.mockRejectedValue(new Error("git push: remote: Your account is suspended. fatal: unable to access 'https://example.com/example-org/example-repo.git/': The requested URL returned error: 403"));
+    h.s.publish.mockRejectedValue(new Error("Couldn't push the merge commit to bossman-ci/x for the git host's CI: fatal: unable to access 'https://example.com/example-org/example-repo.git/': The requested URL returned error: 403. remote: Your account is suspended."));
     await h.pf.start(h.t, h.s.agent, h.s.d);
     await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
     expect(await h.rows("ci_preflight")).toEqual([]); // no result: nothing failed
@@ -650,13 +658,15 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
     expect(h.wakes).toEqual([]);
   });
 
-  it("a ticket that is not held (a request_check in the middle of the work) is told once that GitHub's run did not start", async () => {
+  it("a ticket that is not held (a request_check in the middle of the work) is told once that GitHub's run did not start, and that it starts in review", async () => {
     const h = await held();
     await h.s.db.update(tickets).set({ systemState: "in_progress", checkHoldAt: null }).where(eq(tickets.id, h.s.ticket));
     h.s.publish.mockRejectedValue(new Error("remote: Your account is suspended."));
     await h.pf.start(h.t, h.s.agent, h.s.d);
     await vi.waitFor(() => expect(h.wakes).toHaveLength(1), { timeout: 5000 });
     expect(h.wakes[0]!.note).toMatch(/not started[\s\S]*suspended/);
+    expect(h.wakes[0]!.note).toMatch(/When you move the ticket to review/);
+    expect(h.wakes[0]!.note).not.toMatch(/nothing to do/);
     expect((await h.state()).systemState).toBe("in_progress");
   });
 
@@ -703,12 +713,98 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
   });
 
   it("a push that fails for the runner's own reasons (not the host refusing) is still a failure", async () => {
+    for (const message of [
+      "push failed",
+      "Not pushed to GitHub: the secrets scan found something in the branch.\nBLOCKED apps/server/src/auth.ts:403",
+      "Not pushed to GitHub: the secrets scan found something in the branch.\nBLOCKED routes/forbidden.ts:12",
+      "Couldn't push the merge commit to bossman-ci/x for the git host's CI: Not pushed to GitHub: secrets scan at auth.ts:401",
+      "EACCES: permission denied, mkdir '/tmp/x'",
+      "timed out",
+    ]) {
+      const h = await held();
+      h.s.publish.mockRejectedValue(new Error(message));
+      await h.pf.start(h.t, h.s.agent, h.s.d);
+      await vi.waitFor(async () => expect((await h.state()).systemState).toBe("in_progress"), { timeout: 5000 });
+      expect(await h.rows("ci_preflight_deferred")).toEqual([]);
+      expect(h.wakes).toHaveLength(1);
+      expect(h.wakes[0]!.note).toMatch(/GitHub's CI jobs before review did not/);
+      await h.s.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, h.s.ticket));
+    }
+  });
+
+  it("a deferred run is not retried for an old commit while a newer commit's quick check has not passed", async () => {
     const h = await held();
-    h.s.publish.mockRejectedValue(new Error("push failed"));
+    h.s.publish.mockRejectedValueOnce(new Error(SUSPENDED));
     await h.pf.start(h.t, h.s.agent, h.s.d);
-    await vi.waitFor(async () => expect((await h.state()).systemState).toBe("in_progress"), { timeout: 5000 });
-    expect(await h.rows("ci_preflight_deferred")).toEqual([]);
-    expect(h.wakes).toHaveLength(1);
+    await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
+    const refusedAt = (await h.rows("ci_preflight_deferred"))[0]!.at.getTime();
+    const [t] = await h.s.db.select().from(tickets).where(eq(tickets.id, h.s.ticket));
+    await h.s.db.insert(checkJobs).values({ companyId: h.s.co, projectId: t!.projectId, ticketId: h.s.ticket, kind: "pre_review", scope: "quick", commit: "headcommit2", tree: "tree-headcommit2", state: "queued", queuedAt: new Date(Date.now() + 5000) } as never);
+    expect(await h.pf.retryDeferred(new Date(refusedAt + DEFER_RETRY_MS + 60_000))).toEqual({ started: 0 });
+    expect(h.s.publish).toHaveBeenCalledTimes(1);
+    expect(await h.pf.holdState(h.s.ticket, "headcommit1")).toMatchObject({ state: "deferred" });
+    await h.s.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, h.s.ticket));
+  });
+
+  it("a deferral ends the started run for pendingPreflight, so a held ticket's approval is not held for a run that is not going", async () => {
+    const h = await held();
+    h.s.publish.mockRejectedValueOnce(new Error(SUSPENDED));
+    await h.pf.start(h.t, h.s.agent, h.s.d);
+    await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
+    expect(await pendingPreflight(h.s.db, h.s.ticket)).toBeNull();
+    expect(await h.hold.settle(h.s.ticket)).toBe("waiting");
+    await h.s.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, h.s.ticket));
+  });
+
+  it("a refusal still holding after two hours wakes the CEO once with the host's words, and later sweeps do not wake again", async () => {
+    const h = await held({ wakeCeo: () => true });
+    h.s.publish.mockRejectedValue(new Error(SUSPENDED));
+    await h.pf.start(h.t, h.s.agent, h.s.d);
+    await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
+    const deferral = (await h.rows("ci_preflight_deferred"))[0]!;
+    // A minute in: neither the retry wait nor the ceiling has passed, so nothing is pushed again and the CEO is not told.
+    await h.pf.retryDeferred(new Date(deferral.at.getTime() + 60_000));
+    expect(h.s.publish).toHaveBeenCalledTimes(1);
+    expect(h.ceoNotes).toEqual([]);
+    const late = new Date(deferral.at.getTime() + DEFER_ESCALATE_MS + 60_000);
+    await h.pf.retryDeferred(late);
+    expect(h.ceoTickets).toEqual([h.s.ticket]);
+    expect(h.ceoNotes).toHaveLength(1);
+    expect(h.ceoNotes[0]).toMatch(/suspended/);
+    // Let the retry that ran with the escalation reject and end, then sweep again: the CEO is not told twice.
+    await vi.waitFor(() => expect(h.s.publish).toHaveBeenCalledTimes(2), { timeout: 5000 });
+    await vi.waitFor(async () => expect((await h.rows("ci_preflight_deferred"))[0]!.at.getTime()).toBeGreaterThan(deferral.at.getTime()), { timeout: 5000 });
+    expect((await h.state()).systemState).toBe("review");
+    const said = (await h.s.db.select().from(activity).where(and(eq(activity.ticketId, h.s.ticket), eq(activity.kind, "ci_preflight")))).map((r) => r.summary).join("\n");
+    expect(said).toMatch(/CEO was told[\s\S]*suspended/);
+    expect(await h.rows("ci_preflight_escalated")).toHaveLength(1);
+    // GitHub is back: a later sweep tries again (no second CEO wake), gets through, and the ticket says it is working again.
+    h.s.publish.mockResolvedValue({ status: "published", branch: "bossman-ci/x", commit: "mergecommit1", hasWorkflows: true });
+    expect(await h.pf.retryDeferred(new Date(late.getTime() + 60_000))).toEqual({ started: 1 });
+    expect(h.ceoNotes).toHaveLength(1);
+    await vi.waitFor(() => expect(h.opened).toEqual([h.s.ticket]), { timeout: 5000 });
+    expect(await h.rows("ci_preflight")).toMatchObject([{ passed: true }]);
+    expect(await h.rows("ci_preflight_recovered")).toHaveLength(1);
+    const after = (await h.s.db.select().from(activity).where(and(eq(activity.ticketId, h.s.ticket), eq(activity.kind, "ci_preflight")))).map((r) => r.summary).join("\n");
+    expect(after).toMatch(/worked again/);
+    expect(after).toMatch(/the refusal the CEO was told about is over/);
+    await h.s.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, h.s.ticket));
+  });
+
+  it("a restart partway through a hold keeps the deferral; recover does not relaunch it and the retry starts it once the wait passes", async () => {
+    const h = await held();
+    h.s.publish.mockRejectedValueOnce(new Error(SUSPENDED));
+    await h.pf.start(h.t, h.s.agent, h.s.d);
+    await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
+    const refusedAt = (await h.rows("ci_preflight_deferred"))[0]!.at.getTime();
+    const restarted = h.restart();
+    expect(await restarted.recover()).toMatchObject({ launched: 0 });
+    expect(h.s.publish).toHaveBeenCalledTimes(1);
+    expect(await restarted.holdState(h.s.ticket, "headcommit1")).toMatchObject({ state: "deferred", detail: expect.stringMatching(/suspended/) });
+    expect(await restarted.retryDeferred(new Date(refusedAt + DEFER_RETRY_MS - 60_000))).toEqual({ started: 0 });
+    expect(await restarted.retryDeferred(new Date(refusedAt + DEFER_RETRY_MS + 60_000))).toEqual({ started: 1 });
+    await vi.waitFor(() => expect(h.opened).toEqual([h.s.ticket]), { timeout: 5000 });
+    expect(await h.rows("ci_preflight")).toMatchObject([{ passed: true }]);
   });
 
   it("while a merge-check fix is open the run is not started and the quick-check pass is kept; it starts by itself once the fix is live", async () => {
@@ -753,8 +849,8 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
   });
 
   it("hostRefusedPush reads the host's refusal, not an error of the runner's own", () => {
-    for (const m of ["remote: Your account is suspended.", "The requested URL returned error: 403", "HTTP 401 Unauthorized", "fatal: Authentication failed for 'https://example.com/x.git'", "Could not resolve host: example.com", "Connection timed out"]) expect(hostRefusedPush(m)).toBe(true);
-    for (const m of ["push failed", "The runner answered the CI publish with \"conflicts\"", "Not pushed to GitHub: the owner's private-details list couldn't be read", ""]) expect(hostRefusedPush(m)).toBe(false);
+    for (const m of ["remote: Your account is suspended.", "The requested URL returned error: 403", "HTTP 401 Unauthorized", "fatal: Authentication failed for 'https://example.com/x.git'", "Could not resolve host: example.com", "Connection timed out", "Couldn't push the merge commit to bossman-ci/x for the git host's CI: remote: Your account is suspended.", "Couldn't push the merge commit to bossman-ci/x for the git host's CI: fatal: unable to access 'https://example.com/x.git': The requested URL returned error: 403"]) expect(hostRefusedPush(m)).toBe(true);
+    for (const m of ["push failed", "The runner answered the CI publish with \"conflicts\"", "Not pushed to GitHub: the owner's private-details list couldn't be read", "Not pushed to GitHub: the secrets scan found something in the branch.\nBLOCKED apps/server/src/auth.ts:403", "Not pushed to GitHub: the secrets scan found something in the branch.\nBLOCKED routes/forbidden.ts:12", "EACCES: permission denied, mkdir '/tmp/x'", "timed out", ""]) expect(hostRefusedPush(m)).toBe(false);
   });
 });
 
