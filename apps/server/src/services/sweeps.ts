@@ -337,6 +337,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       if (dep.blockerTicketId) {
         const b = blockers.get(dep.blockerTicketId);
         if (!b || b.t.systemState === "done") continue;
+        // BOS-4588: a blocker parked in Backlog with a stored re-check date still ahead is waiting on purpose, not stalled.
+        if (b.t.systemState === "backlog" && b.t.blockedUntil && b.t.blockedUntil.getTime() > t.getTime()) continue;
         // BOS-4275: a blocker in review with an open merge card or owner sign-off card is waiting on that, not stalled.
         if (b.t.systemState === "review" && mergeOrSignoffCard.has(b.t.id)) continue;
         // BOS-3862: an after-merge check waits by design on the build ticket it checks, until that merges. The build's own waits-on chain is still watched.

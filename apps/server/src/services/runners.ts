@@ -49,6 +49,12 @@ export type CommandSender = (command: RunnerCommand) => boolean;
 
 export type PermissionHook = (runner: Runner, event: Extract<RunnerEvent, { type: "run.permission_request" }>) => Promise<unknown>;
 
+/**
+ * What a stored Google agy reading means for the cards. `lapsed`: the runner went from signed in to signed out unasked (BOS-3379).
+ * `stopped`: the runner isn't starting agy, and why; `wasStopped`: the reading before this one said so too (BOS-4616).
+ */
+export type GoogleReading = { signedIn: boolean | "unknown"; lapsed?: boolean; stopped?: { reason: string; sure: boolean }; wasStopped?: boolean; ownerSignedOut?: boolean };
+
 /** How long after a runner connects its queued runs are still starting up. */
 export const RUNNER_SETTLE_MS = 10 * 60_000;
 
@@ -56,7 +62,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
   let onPermission: PermissionHook | null = null;
   let onCostAlert: ((alert: { companyId: string; question: string }) => Promise<unknown>) | null = null;
   let onUnpricedAlert: ((finding: UnpricedFinding) => Promise<unknown>) | null = null;
-  let onGoogleSignin: ((companyId: string, signedIn: boolean | "unknown", lapsed: boolean) => Promise<unknown>) | null = null;
+  let onGoogleSignin: ((companyId: string, reading: GoogleReading) => Promise<unknown>) | null = null;
   const listeners: Array<(runner: Runner, event: RunnerEvent) => void> = [];
   // Runs before listeners and is awaited, for cheap bookkeeping a reader must see straight after the event (BOS-217).
   const syncHooks: Array<(runner: Runner, event: RunnerEvent) => Promise<unknown>> = [];
@@ -481,7 +487,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       case "runner.antigravity": {
         // BOS-3379: the sign-in state and what is left; the lapse card (or its closing) follows after commit (app.ts).
         const r = await funding.recordAntigravity(runner.id, event, tx);
-        return r && onGoogleSignin ? [async () => onGoogleSignin?.(runner.companyId, event.signedIn, r.lapsed)] : [];
+        return r && onGoogleSignin ? [async () => onGoogleSignin?.(runner.companyId, { signedIn: event.signedIn, lapsed: r.lapsed, wasStopped: r.wasStopped, stopped: event.stopped, ownerSignedOut: event.ownerSignedOut })] : [];
       }
       case "run.permission_request":
         // Kept out of the transaction: it may send a verdict over the socket and wake the CEO. Its
@@ -855,8 +861,8 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     setUnpricedAlertHook(hook: (finding: UnpricedFinding) => Promise<unknown>) {
       onUnpricedAlert = hook;
     },
-    /** BOS-3379: a Google agy reading after it is stored; `lapsed` says the runner went from signed in to signed out unasked. */
-    setGoogleSigninHook(hook: (companyId: string, signedIn: boolean | "unknown", lapsed: boolean) => Promise<unknown>) {
+    /** BOS-3379: a Google agy reading after it is stored. */
+    setGoogleSigninHook(hook: (companyId: string, reading: GoogleReading) => Promise<unknown>) {
       onGoogleSignin = hook;
     },
     setPermissionHook(hook: PermissionHook) {

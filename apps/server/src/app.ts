@@ -7,10 +7,10 @@ import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lte, ne, or, sql }
 import { HOST_WARNING_REASON } from "./services/alert-kinds.js";
 import { readFileSync } from "node:fs";
 import { z, ZodError } from "zod";
-import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES, presetToggles } from "@boss-man/shared";
+import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES } from "@boss-man/shared";
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
-import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, windowLabel, AGY_CODE_MAX, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, type RunnerCommand } from "@boss-man/shared";
+import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, type RunnerCommand } from "@boss-man/shared";
 import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret, usesGithubCi } from "@boss-man/shared";
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
 import type { MasterKey } from "./crypto.js";
@@ -29,13 +29,13 @@ import { githubRateLimitService, parseGitPushRateLimitUntil, type GithubRateLimi
 import { setupService } from "./services/setup.js";
 import { starterJobsService } from "./services/starter-jobs.js";
 import { recommendedSetupService } from "./services/recommended-setup.js";
-import { mergeToggles, presetChangeLine } from "./services/purpose.js";
+import { mergeToggles, purposeWrite } from "./services/purpose.js";
 import { secretGrants, secrets as secretsTable, watchdogActions, checkWorkers } from "./db/schema.js";
-import { RunnerGone, runnersService, RunnerTimeout } from "./services/runners.js";
+import { RunnerGone, runnersService, RunnerTimeout, type GoogleReading } from "./services/runners.js";
 import { connectionSummary } from "./services/runner-connections.js";
 import { allowsPrivate, type HostLookup, LauncherError, launcherService, type LauncherOptions } from "./services/launcher.js";
 import { watchCiTokenGrant } from "./services/ci-identity-card.js";
-import { AnswerError, UPDATE_RUNNERS, clearOwnerTodo, decisionsService, setDecisionSettledListener, setOwnerTodoFacts } from "./services/decisions.js";
+import { APPROVE_MERGE, APPROVE_WORK, AnswerError, UPDATE_RUNNERS, clearOwnerTodo, decisionsService, setDecisionSettledListener, setOwnerTodoFacts } from "./services/decisions.js";
 import { githubWatchService, WATCH_TOKEN_ENV } from "./services/github-watch.js";
 import { markOwnerOpened, recentClosedNotices } from "./services/closed-notice.js";
 import { checkHoldWait, getHold, maintenanceService } from "./services/maintenance.js";
@@ -80,6 +80,7 @@ import { failureRecorded, joinMainCiFailure, logFailureKey, noteCheckFailure } f
 import { isMainRerun } from "./services/main-rerun.js";
 import { mainFaultFor } from "./services/main-rot.js";
 import { alertClearing } from "./services/alert-clearing.js";
+import { ceoCanAct, googleStoppedText, stuckCeo } from "./services/google-stopped-card.js";
 import { recheckDeadlines, runnerRebuilt, securityAlertChanged, ticketStateChanged } from "./services/stale-requests.js";
 import { closeInvalidCards } from "./services/card-validity.js";
 import { WatchdogError, watchdogService } from "./services/watchdog.js";
@@ -452,7 +453,7 @@ export async function buildApp(opts: AppOptions) {
   let checkWake: ((agentId: string, w: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<unknown>) | undefined;
   let checkHold: ReturnType<typeof checkHoldService> | undefined;
   // BOS-2284: set where the GitHub-CI pre-flight is built (below); the check that ended starts or drops the run that waited for it.
-  let ciPreflightLate: { onQuickEnded: (job: { kind: string; ticketId: string }) => Promise<void>; holdState: (ticketId: string, head: string) => Promise<PreflightHoldState> } | undefined;
+  let ciPreflightLate: { onQuickEnded: (job: { kind: string; ticketId: string }) => Promise<void>; holdState: (ticketId: string, head: string) => Promise<PreflightHoldState>; isRunning: (ticketId: string) => boolean } | undefined;
   // BOS-1093: a set private-details list that can't be read says so once, in the log and to the owner, and the scan runs its secret rules only.
   const scanListWarning: ScanListWarning = {
     log: (m) => app.log.warn(m),
@@ -1002,9 +1003,39 @@ export async function buildApp(opts: AppOptions) {
   // BOS-3379 round 3: the card is raised only for a lapse (`lapsed`: this runner went from signed in to signed out without
   // the owner's Sign out, decided as the reading is stored). The first sign-in's "not signed in" readings and the owner's
   // own Sign out raise nothing.
-  async function googleSignin(companyId: string, signedIn: boolean | "unknown", lapsed = false) {
+  async function googleSignin(companyId: string, { signedIn, lapsed = false, stopped, wasStopped = false, ownerSignedOut = false }: GoogleReading) {
     const [source] = await db.select().from(fundingSources).where(eq(fundingSources.provider, "google")).limit(1);
     if (!source) return;
+    // BOS-4616: the runner isn't starting agy. One card for the CEO, who can move the agents to another model, or for the owner while
+    // the CEO can't act (google-stopped-card.ts): at once when agy was seen to answer other programs, otherwise at the second reading
+    // in a row, since one busy moment passes by itself. None while no agent here is on Google, or after the owner's own Sign out.
+    // Every reading asks again who can act: the owner is told once the CEO gets stuck, and the CEO once it is free again.
+    const stoppedKey = `google-agy-stopped:${companyId}`;
+    const stoppedOwnerKey = `google-agy-stopped-owner:${companyId}`;
+    if (stopped) {
+      if (ownerSignedOut || !(stopped.sure || wasStopped)) return;
+      const waiting = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.fundingSourceId, source.id), isNull(agents.retiredAt)));
+      if (!waiting.length) return;
+      const stuck = await stuckCeo(db, companyId, (id) => scheduler.ceoCanRun(id));
+      const raised = await alerts.raise({
+        companyId,
+        kind: stuck ? "google_agy_stopped_owner" : "google_agy_stopped",
+        from: stuck ? "owner" : "ceo",
+        ...(stuck ? { why: "Google agents are stopped and the CEO can't act on it" } : {}),
+        about: waiting.map((a) => a.id),
+        question: googleStoppedText(stopped.reason, waiting.map((a) => a.name), stuck),
+        dedupeKey: stuck ? stoppedOwnerKey : stoppedKey,
+        clearWhen: [{ kind: "googleAgyStarts", companyId }, ...(stuck ? [{ kind: "ceoCanAct" as const, companyId }] : [])],
+        context: { type: "question" },
+      });
+      if (raised) await notes.syncDecisions();
+      return;
+    }
+    if (wasStopped) {
+      await clearing.check().then((closed) => (closed ? notes.syncDecisions() : null));
+      // An answered card keeps its key; let it go, so the next stop makes a new card.
+      await db.update(decisions).set({ dedupeKey: null }).where(and(inArray(decisions.dedupeKey, [stoppedKey, stoppedOwnerKey]), ne(decisions.status, "open")));
+    }
     if (signedIn === true) {
       await clearing.check().then((closed) => (closed ? notes.syncDecisions() : null));
       await scheduler.tick();
@@ -1025,9 +1056,9 @@ export async function buildApp(opts: AppOptions) {
   }
   // A signed-in reading's closing and scheduler pass is not awaited, so the event stream never waits on it; a lapse card is
   // (one insert), so it is there once the reading is stored. A failure is logged, never retried as a bad event.
-  runners.setGoogleSigninHook(async (companyId, signedIn, lapsed) => {
-    const done = googleSignin(companyId, signedIn, lapsed).catch((err) => app.log.error({ err, companyId }, "Google sign-in reading failed"));
-    if (signedIn !== true) await done;
+  runners.setGoogleSigninHook(async (companyId, reading) => {
+    const done = googleSignin(companyId, reading).catch((err) => app.log.error({ err, companyId }, "Google sign-in reading failed"));
+    if (reading.signedIn !== true) await done;
   });
   // A run the runner's hello left out was closed by the server: resume it like an interrupted one (BOS-583, BOS-574).
   runners.onLost((runId) =>
@@ -1089,7 +1120,8 @@ export async function buildApp(opts: AppOptions) {
           // The same run error again and again means the agent is going round in circles (R50).
           if (!event.error || event.interrupted) return;
           // BOS-3379: agy signed out is not the agent going round in circles; its own card and hold cover it.
-          if (event.error.includes(AGY_SIGNIN_NEEDED)) return;
+          // Nor is a runner that isn't starting agy (BOS-4616).
+          if (event.error.includes(AGY_SIGNIN_NEEDED) || event.error.startsWith(AGY_RUN_STOPPED)) return;
           const [run] = await db.select().from(runsTable).where(eq(runsTable.id, event.runId));
           if (run) await loops.failure({ companyId: run.companyId, ticketId: run.ticketId, agentId: run.agentId, runId: run.id, text: event.error, what: "An agent run" });
           // A run the account refused for a usage limit goes back in the queue, held to the real reset, once per window (BOS-1438).
@@ -1127,6 +1159,7 @@ export async function buildApp(opts: AppOptions) {
     release: (ticketId) => decisionsSvc.release(ticketId),
     serverCalm: (rule) => health?.calmReason(rule) ?? null,
     freeSlots: (companyId) => scheduler.freeSlots(companyId),
+    ceoCanAct: (companyId) => ceoCanAct(db, companyId, (id) => scheduler.ceoCanRun(id)),
     landingTurnHeld: async (companyId, ticketId) => (await review.landingTurnStatus(companyId)).some((s) => s.holder?.ticketId === ticketId),
     liveCommit: () => process.env.BOSSMAN_COMMIT || null,
     // DR-085: an overdue update wait's fault closes when that wait is over; `currentUpdateWaits` is defined further down.
@@ -1187,9 +1220,9 @@ export async function buildApp(opts: AppOptions) {
     // The merge line jam alert (BOS-766) reads the same view the Merge queue screen does; `mergeQueue` is
     // built below, so this resolves it per pass.
     mergeJam: () => mergeJam.run(),
-    // BOS-4242: only a delete pass a merge queued is run here, once its 10-minute window opens; idle minutes make no GitHub
-    // call. The pass is started without awaiting it (as the idle timer below does), so a slow or rate-limited GitHub call
-    // cannot hold the minute sweep or a blue/green demotion waiting for background passes to finish.
+    // BOS-4242/BOS-4308: only a delete pass a merge queued is run here, once its 30-minute window opens (at most 5 deletes per
+    // pass, <= 10/hour); idle minutes make no GitHub call. The pass is started without awaiting it (as the idle timer below does),
+    // so a slow or rate-limited GitHub call cannot hold the minute sweep or a blue/green demotion waiting for background passes to finish.
     ciBranchSweep: () => {
       void review.ciBranchPending()?.catch(() => undefined);
       return Promise.resolve(undefined);
@@ -1570,6 +1603,9 @@ export async function buildApp(opts: AppOptions) {
     onLive: (ticketId) => feedback.syncFeaturesOf([ticketId]),
     recordGithubCall: (event) => githubCalls.record(event),
     githubRateLimit,
+    alert: (input) => alerts.raise(input),
+    preflightActive: (ticketId) => ciPreflightLate?.isRunning(ticketId) ?? false,
+    now: opts.now,
     log: (m) => app.log.warn(m),
   });
   review.setWakeHook((agentId, w) => scheduler.notify(agentId, w));
@@ -1936,10 +1972,10 @@ export async function buildApp(opts: AppOptions) {
   const stopReleaseWatch = releaseWatch.start();
   app.addHook("onClose", async () => stopReleaseWatch());
   // BOS-1749: bossman-ci/* branches the gate's own cleanup missed (a restart mid-check, a refused delete) are deleted from GitHub.
-  // BOS-4242: through the one throttled pass, so a merge can bring it forward and a queued pass runs on the minute sweep, never
-  // more than once in 10 minutes. This idle timer stays the 30-minute leftover schedule: first 5 minutes after start (so old
-  // leftovers go without anyone asking), then every 30 minutes; branches under 6 hours old with no ticket, and branches of
-  // tickets still open, stay.
+  // BOS-4242/BOS-4308: through the one throttled pass (at most 5 deletes per 30-minute pass, <= 10/hour, routed through BOS-4241's
+  // hourly write limiter, raising a CEO alert card if > 25 branches or > 5 consecutive delete failures are seen). This idle timer
+  // stays the 30-minute leftover schedule: first 5 minutes after start, then every 30 minutes; branches under 6 hours old with no
+  // ticket, active CI waits or pre-review runs, and branches of tickets still open, stay.
   const sweepCi = () => void review.ciBranchIdle()?.catch(() => undefined);
   const ciSweepFirst = setTimeout(sweepCi, 5 * 60_000);
   const ciSweepEvery = setInterval(sweepCi, 30 * 60_000);
@@ -2168,13 +2204,17 @@ export async function buildApp(opts: AppOptions) {
     const CompanyInput = z.object({
       name: z.string().trim().min(1).max(80),
       mission: z.string().max(2000).optional(),
+      // BOS-3864: the create-company flow asks for the purpose up front (it can be skipped), so it is stored here the
+      // same way PATCH /api/companies stores a later pick.
+      purpose: z.enum(PURPOSE_IDS).optional(),
       ceo: z.object({ name: z.string().trim().min(1).max(80).default("CEO"), agentKind: z.string().min(1).default("claude"), model: z.string().optional() }).default({ name: "CEO", agentKind: "claude" }),
     });
 
     owner.post("/api/companies", async (req, reply) => {
       const body = CompanyInput.parse(req.body);
+      const purposePicked = body.purpose ? purposeWrite(body.purpose, await checkQueueSvc.train(), null) : null;
       const result = await db.transaction(async (tx) => {
-        const [company] = await tx.insert(companies).values({ name: body.name, mission: body.mission, ticketPrefix: defaultTicketPrefix(body.name) }).returning();
+        const [company] = await tx.insert(companies).values({ name: body.name, mission: body.mission, ticketPrefix: defaultTicketPrefix(body.name), ...(body.purpose && purposePicked ? { purpose: body.purpose, purposeToggles: purposePicked.purposeToggles } : {}) }).returning();
         const [ceo] = await tx
           .insert(agents)
           .values({ companyId: company!.id, name: body.ceo.name, role: "ceo", agentKind: body.ceo.agentKind, model: body.ceo.model, instructions: CEO_TEMPLATE.instructions })
@@ -2183,6 +2223,8 @@ export async function buildApp(opts: AppOptions) {
         await tx.insert(agents).values({ companyId: company!.id, name: "Wiki Maintainer", role: "worker", agentKind: "claude", paused: true, duty: "wiki" });
         return { company: company!, ceo: ceo! };
       });
+      // BOS-3864: a purpose given on create leaves the same activity record as one picked later.
+      if (purposePicked?.change) await record(db, { companyId: result.company.id, kind: "settings", ...purposePicked.change });
       // With the launcher, a new company's runner starts by itself (R55); a failure is the owner's to see.
       if (launch.enabled)
         void launch.start(result.company.id).catch((err) =>
@@ -2199,14 +2241,16 @@ export async function buildApp(opts: AppOptions) {
         // Each toggle can be changed on its own and is kept as the owner left it.
         purposeToggles: z.object(Object.fromEntries(PURPOSE_TOGGLES.map((k) => [k, z.union([z.boolean(), z.array(z.string().max(80)).max(20)]).optional()]))).strict(), nudgesPerHour: z.number().int().min(1).max(1000), adviceTimeoutMinutes: z.number().int().min(5).max(1440), maxRunMinutes: z.number().int().min(1).max(10_080).nullable(), permissionJudge: z.enum(PERMISSION_JUDGE_MODES), autoTempCleanup: z.boolean(), fenceMode: z.enum(FENCE_MODES), diskCapGb: z.number().positive().max(100_000).nullable(), holdStartsMergesWaiting: z.number().int().min(1).max(1000).nullable(), holdStartsQuickChecksQueued: z.number().int().min(1).max(1000).nullable(), holdStartsOwnerWaiting: z.number().int().min(1).max(1000).nullable(), ticketPrefix: z.string().trim().toUpperCase().regex(TICKET_PREFIX, "1 to 10 letters or digits") }).partial().parse(req.body);
       const { diskCapGb, purpose, purposeToggles, ...rest } = b;
+      const [before] = await db.select({ fenceMode: companies.fenceMode, permissionJudge: companies.permissionJudge, maxRunMinutes: companies.maxRunMinutes, purpose: companies.purpose, purposeToggles: companies.purposeToggles }).from(companies).where(eq(companies.id, id));
       // BOS-3256: a picked purpose fills the whole toggle list from the preset; sending toggles alone changes only those
       // keys. Picking a purpose clears anything the owner set before, which the screen has already shown them.
-      const purposePatch =
-        purpose !== undefined
-          ? { purpose, purposeToggles: { ...presetToggles(purpose), mergeTrain: await checkQueueSvc.train() } } // BOS-3941: the merge train is a server-wide switch a purpose doesn't change, so the stored flag keeps what is really on
-          : purposeToggles !== undefined
-            ? { purposeToggles: mergeToggles((await db.select({ t: companies.purposeToggles }).from(companies).where(eq(companies.id, id)))[0]?.t ?? null, purposeToggles) }
-            : {};
+      // BOS-3864: the same helper stores and records a purpose given on create, with the real merge-train switch (BOS-3941).
+      const purposePicked = purpose !== undefined ? purposeWrite(purpose, await checkQueueSvc.train(), before ?? null) : null;
+      const purposePatch = purposePicked
+        ? { purpose, purposeToggles: purposePicked.purposeToggles }
+        : purposeToggles !== undefined
+          ? { purposeToggles: mergeToggles(before?.purposeToggles ?? null, purposeToggles) }
+          : {};
       // Enforce changes what an agent can do without asking (BOS-325): not selectable until BOS-323 has closed the git gap.
       if (b.fenceMode === "enforce" && !FENCE_ENFORCE_AVAILABLE) return reply.code(400).send({ error: "fence_enforce_locked", message: "Enforce isn't available yet: it waits for the fix that stops a fenced agent running programs outside the fence." });
       if (b.fenceMode && b.fenceMode !== "off") {
@@ -2233,11 +2277,10 @@ export async function buildApp(opts: AppOptions) {
         }
       }
       const patch = { ...rest, ...purposePatch, ...(diskCapGb !== undefined ? { diskCapBytes: diskCapGb === null ? null : Math.round(diskCapGb * 1024 ** 3) } : {}), ...(chosenAt ? { fenceModeChosenAt: chosenAt, fenceOffFingerprint: null } : {}) };
-      const [before] = await db.select({ fenceMode: companies.fenceMode, permissionJudge: companies.permissionJudge, maxRunMinutes: companies.maxRunMinutes, purpose: companies.purpose, purposeToggles: companies.purposeToggles }).from(companies).where(eq(companies.id, id));
       const [c] = await db.update(companies).set(patch).where(eq(companies.id, id)).returning();
       if (!c) return reply.code(404).send({ error: "not_found" });
       // Picking or changing the purpose fills the toggles, so record the purpose and what it turned on or off.
-      if (purpose !== undefined && purpose !== before?.purpose) await record(db, { companyId: id, kind: "settings", summary: presetChangeLine(purpose, before?.purposeToggles, before?.purpose, await checkQueueSvc.train()), detail: { purpose } });
+      if (purposePicked?.change) await record(db, { companyId: id, kind: "settings", ...purposePicked.change });
       // BOS-3264: a company that has just picked its purpose gets the starter regular jobs of the roles it already has.
       if (purpose !== undefined && !before?.purpose) await starterJobs.ensure(id).catch((e) => app.log.warn(`Starter regular jobs for ${id}: ${e instanceof Error ? e.message : String(e)}`));
       if (purposeToggles !== undefined && purpose === undefined) await record(db, { companyId: id, kind: "settings", summary: `Owner changed purpose toggles: ${Object.keys(purposeToggles).join(", ")}`, detail: { purposeToggles } });
@@ -2700,7 +2743,7 @@ export async function buildApp(opts: AppOptions) {
       if (!parsed.success) return reply.code(400).send({ error: "invalid_request", message: "Paste the code Google showed you (it can't be empty)." });
       const { code, companyId } = parsed.data;
       const out = await googleAsk<{ signedIn: boolean | "unknown" }>(reply, id, { companyId }, (requestId) => ({ type: "antigravity.signin.code", requestId, code }), 3 * 60_000, true);
-      if (out && typeof out === "object" && "signedIn" in out && out.signedIn === true) void googleSignin(out.companyId, true).catch(() => {});
+      if (out && typeof out === "object" && "signedIn" in out && out.signedIn === true) void googleSignin(out.companyId, { signedIn: true }).catch(() => {});
       return out;
     });
     owner.post("/api/funding-sources/:id/google/signout", async (req, reply) => {
@@ -3614,7 +3657,7 @@ export async function buildApp(opts: AppOptions) {
       if (!t) return reply.code(404).send({ error: "not_found" });
       if (t.systemState !== "review") return reply.code(409).send({ error: "review", message: "This ticket isn't in review, so there's nothing to approve." });
       const [signoff] = await db
-        .select({ id: decisions.id, question: decisions.question })
+        .select({ id: decisions.id, question: decisions.question, options: decisions.options })
         .from(decisions)
         .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'risk_review'`, sql`${decisions.context}->>'ticketId' = ${id}`))
         .limit(1);
@@ -3624,8 +3667,10 @@ export async function buildApp(opts: AppOptions) {
         // markDone when there is nothing to merge (no repo, or no code), so it finishes in the same press.
         const [row] = await db.select({ noCode: tickets.noCode, repoUrl: projects.repoUrl }).from(tickets).innerJoin(projects, eq(projects.id, tickets.projectId)).where(eq(tickets.id, id));
         const markDone = !row?.repoUrl || !!row?.noCode;
+        // BOS-4017: a project with no code repo has "Approve", not "Approve and merge"; send whichever the card offers.
+        const approve = (signoff.options as string[]).includes(APPROVE_MERGE) ? APPROVE_MERGE : APPROVE_WORK;
         try {
-          const r = await decisionsSvc.answer(signoff.id, "Approve and merge", { by: await ownerName(req), merge: { markDone } });
+          const r = await decisionsSvc.answer(signoff.id, approve, { by: await ownerName(req), merge: { markDone } });
           // null means another press or the CEO settled it first: the merge below still runs once, safely.
           signoffAnswered = r !== null;
         } catch (err) {
