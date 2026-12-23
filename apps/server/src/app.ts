@@ -1135,6 +1135,8 @@ export async function buildApp(opts: AppOptions) {
     log: (message) => app.log.error(message),
   });
   const sweeps = sweepService(db, {
+    // BOS-4470: the trial merge that decides a same-files hold (no-reviewer cards) and the go-live re-test of today's holds.
+    trialRunners: runners,
     // BOS-2160: a background step that throws is logged (the error buffer reads app.log.error) and, if it keeps failing, raises one owner card.
     log: (message) => app.log.error(message),
     // BOS-2555: the owner's feed flag when a card answer's result never reached them.
