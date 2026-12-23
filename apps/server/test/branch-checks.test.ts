@@ -254,6 +254,19 @@ describe("a project that does not use GitHub CI (BOS-4625)", () => {
     });
   }
 
+  for (const githubCi of ["before_release", "off"] as const) {
+    it(`${githubCi}: an open pull request still reads the pushed ticket branch`, async () => {
+      const x = (ctx = await setup("github", { githubCi }));
+      x.host.state.checks.body = { check_runs: [ghRun("build", "completed", "success", 1)] };
+      await x.db.update(tickets).set({ pullRequestNumber: 12 }).where(eq(tickets.id, x.ticketId));
+      const board = (await x.req("GET", `/api/projects/${x.project.id}/board`)).json() as { columns: { tickets: { id: string; build: { state: string } | null }[] }[] };
+      expect(board.columns.flatMap((c) => c.tickets).find((t) => t.id === x.ticketId)?.build).toMatchObject({ state: "passed" });
+      expect(x.host.state.branchReads).toContain("/branches/feature-x");
+      expect((await x.req("GET", `/api/tickets/${x.ticketId}/ci`)).json().ci).toMatchObject({ state: "passed", sha: SHA });
+      expect(x.host.state.calls).toBeGreaterThan(0);
+    });
+  }
+
   it("gitea keeps reading even with a stored GitHub CI setting", async () => {
     const x = (ctx = await setup("gitea", { githubCi: "off" }));
     x.host.state.checks.body = { statuses: [giteaStatus("build", "success", 1)] };

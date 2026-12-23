@@ -148,8 +148,10 @@ export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, tick
   const { deps, ticketWithRepo } = ctx;
   const { t, repoUrl, gitHost, gitApiBase, githubCi } = await ticketWithRepo(ticketId, companyId);
   if (!t.branch || t.mergeCommit || t.systemState === "done" || !deps.gitHosts) return null;
-  // BOS-4625: no bossman-ci branch is pushed and the ticket branch is never pushed either, so there is nothing to read.
-  if (gitHost === "github" && !usesGithubCi(githubCi)) return null;
+  // BOS-4625: with no pull request open, no bossman-ci branch is pushed and the ticket branch is never pushed either, so
+  // there is nothing to read. A project that delivers by pull request does push the ticket branch when it opens one, so
+  // keep reading the checks while the pull request waits.
+  if (gitHost === "github" && !usesGithubCi(githubCi) && !t.pullRequestNumber) return null;
   const a = repoUrl ? parseRepoUrl(repoUrl) : null;
   const token = await deps.gitToken?.(t.companyId);
   if (!a || (gitHost !== "github" && gitHost !== "gitea") || !gitApiBase || !token) return null;
