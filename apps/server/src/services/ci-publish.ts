@@ -4,7 +4,7 @@
 import type { MergeResult } from "@boss-man/shared";
 import type { SlowJob } from "./ci-flake.js";
 import type { GithubTokenName } from "./github-write-limiter.js";
-import { actionsRefusalKind, GitHostError, type CancelAnswer, type CiRun, type CiStatus, type GitHostConfig, type gitHostService, type RerunAnswer } from "./git-hosts.js";
+import { actionsRefusalKind, GitHostError, saidOf, type CancelAnswer, type CiRun, type CiStatus, type GitHostConfig, type gitHostService, type RerunAnswer } from "./git-hosts.js";
 
 /** BOS-1070: how the gate waits for CI. Tests pass shorter ones through deps.ciTiming. */
 export const CI_TIMING = {
@@ -141,6 +141,8 @@ export type CiTarget = {
    */
   ownerTokenNeverWrites?: boolean;
 };
+/** BOS-4254: whether a second account is set up here: its token re-runs, cancels and (in the runner) pushes. */
+export const usesSecondAccount = (target: CiTarget): boolean => !!target.actionsToken && target.actionsToken !== target.token;
 
 /** BOS-4238: GitHub's answer to the second account's token, as a refusal: its status (when it gave one) and own words. */
 export type ActionsRefusal = { status?: number; said: string; /** BOS-4319: rate-limit refusal; never fall back to the other token. */ rateLimited?: boolean };
@@ -158,6 +160,39 @@ export type CiPauseGate = { active(): Promise<CiPauseState | null>; mark(refusal
 /** BOS-4238: how a paused answer starts, wherever it is said (ticket notes, the flake retry's refusal, the main-CI note). */
 export const CI_PAUSED = "GitHub CI is paused";
 export const pausedWhy = (said: string) => `${CI_PAUSED}: GitHub refused the second account's token (${said}), so Boss Man made no call with it and none with the owner's token`;
+
+/**
+ * BOS-4254: the start of the runner's error when its push of the merge copy fails (apps/runner workspace.ts), followed by git's own
+ * words. Only text that starts like this is read as a push refusal, so Boss Man's own "Not pushed to GitHub: the secrets scan found
+ * something..." (which can quote branch content) never matches.
+ */
+const PUSH_FAILED = /^Couldn't push the merge commit to \S+ for the git host's CI:\s*([\s\S]*)$/;
+/** GitHub answering about what was pushed (a large file, secret scanning, workflow scope), never about the login. */
+const PUSH_CONTENT_REFUSED = /\[remote rejected\]|refusing to allow|\bGH0\d\d\b|exceeds GitHub's file size limit/i;
+// Branch content (file, repo and branch names) is quoted in git's words, so the account or token must be the subject of its line.
+const ACCOUNT_REFUSED = /^remote:\s*(?:error:\s*)?(?:sorry[.,]\s*)?(?:(?:your|this|the)\s+)?(?:(?:github|user|personal access|access)\s+)?(?:account|user|token)\s+(?:(?:is|was|has)\s+)?(?:been\s+)?(?:temporarily\s+|permanently\s+)?(?:suspended|blocked|disabled|revoked|flagged|locked)\b/i;
+const LOGIN_REFUSED = /^(?:fatal:\s*Authentication failed|remote:\s*(?:Invalid username or (?:password|token)|Bad credentials))|\breturned error:\s*401\b/i;
+/**
+ * BOS-4254: GitHub's refusal of the account behind a failed push, read line by line from the runner's error text, or null when the
+ * text is not a failed push, is about the pushed content, or says nothing about a refused login. An account line reads as git's own
+ * `returned error: NNN` status, or 403 when our records cut the text before it (12 Dec); a refused login reads as 401. A
+ * plain "Permission to ... denied" 403 is neither.
+ */
+export function pushRefusalOf(message: string): ActionsRefusal | null {
+  const m = PUSH_FAILED.exec(message.trimStart());
+  if (!m || PUSH_CONTENT_REFUSED.test(m[1]!)) return null;
+  const lines = m[1]!.split(/[\r\n]+/).map((l) => l.trim());
+  const about = lines.findIndex((l) => ACCOUNT_REFUSED.test(l));
+  if (about >= 0) return { status: Number(/returned error:\s*(\d{3})\b/.exec(m[1]!)?.[1] ?? 403), said: saidOf(lines.slice(about).join("\n")) };
+  const login = lines.findIndex((l) => LOGIN_REFUSED.test(l));
+  return login >= 0 ? { status: 401, said: saidOf(lines.slice(login).join("\n")) } : null;
+}
+/** BOS-4254: the refusal behind a failed push when GitHub turned the second account away as suspended, blocked or revoked ("stopped"); null for any other failure. */
+export const stoppedPushRefusal = (target: CiTarget, err: unknown): ActionsRefusal | null => {
+  if (!usesSecondAccount(target) || !(err instanceof Error)) return null;
+  const refusal = pushRefusalOf(err.message);
+  return refusal && actionsRefusalKind(refusal.status, refusal.said) === "stopped" ? refusal : null;
+};
 
 /**
  * BOS-2345: runs an Actions write with the second account's token when there is one, and once more with GIT_TOKEN when
@@ -358,7 +393,8 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
   if (deps.passedTrees?.has(prep.tree)) return { kind: "passed", reused: true };
   // BOS-4238: the second account's token was refused as suspended, blocked or revoked and is paused: no push (the runner pushes
   // with that same token) and no call to GitHub. The merge waits, and says why.
-  const held = deps.target.actionsToken && deps.target.actionsToken !== deps.target.token ? await deps.target.pause?.active().catch(() => null) : null;
+  const second = usesSecondAccount(deps.target);
+  const held = second ? await deps.target.pause?.active().catch(() => null) : null;
   if (held) return { kind: "paused", said: held.said };
   // Asked on the target's head before anything is pushed, so a token that can't read Actions runs costs no CI run.
   const probe = await readCi(deps.hosts, deps.target, prep.targetSha, stop, deps.timing);
@@ -369,13 +405,19 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
     pub = await deps.publish(prep.commit);
   } catch (err) {
     if (stop.stopped) return { kind: "stopped" };
-    throw err;
+    // BOS-4254: GitHub refused the push itself as the second account being suspended, blocked or revoked: the same pause as a refused
+    // re-run, so the owner hears at the first refused push. Anything else (a retryable transport fault, a non-fast-forward, a missing
+    // permission, the secrets scan) is thrown unchanged. A pause that can't be stored still stops here (as in withActionsToken).
+    const refusal = stoppedPushRefusal(deps.target, err);
+    if (!refusal) throw err;
+    await deps.target.pause?.mark(refusal).catch(() => undefined);
+    return { kind: "paused", said: refusal.said };
   }
   if (stop.stopped) return { kind: "stopped" };
   if (pub.status !== "published") throw new CiPublishError(`The runner answered the CI publish with "${pub.status}"; nothing was merged.`);
   // BOS-4238: the runner pushed with the second account's token and GitHub took it, so an earlier pause that ran out (the account
   // reinstated after an appeal, with no new token) is over: its card closes and its row goes, so a later refusal is a new episode.
-  if (deps.target.actionsToken && deps.target.actionsToken !== deps.target.token) await deps.target.pause?.recovered?.().catch(() => undefined);
+  if (second) await deps.target.pause?.recovered?.().catch(() => undefined);
   if (!pub.hasWorkflows) return { kind: "no_workflows" };
   // BOS-2300: the pre-review push may be a rebuilt commit (main's workflows); GitHub's run is on the commit pushed.
   const pushed = pub.commit || prep.commit;
