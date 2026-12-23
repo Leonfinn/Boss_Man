@@ -16,6 +16,8 @@
 // a word list, which a deliberate attacker can beat; closing both needs a sandbox on the runner.
 // The same goes for SQL and sed scripts: their words are matched, not run.
 
+import { envPrints, isEnvironFile, mayShowEnvironment, showsEnvironment, type Redirect as EnvRedirect } from "./env-print.js";
+
 export type Risk = {
   kind: "destroys" | "pushes";
   /** Why, in a few plain words. */
@@ -59,8 +61,11 @@ type Word = {
  * named: the command began with `function` or `coproc`, so `NAME { … }` is a body, not a program and its arguments.
  * procIn: its input is redirected from <( ) (`bash < <(curl …)`), so what it reads is made when it runs (BOS-393).
  * elsewhere: it runs inside a container or on another machine, so a relative path isn't the agent's checkout (BOS-393).
+ * redirs, next, keyword, pattern: read by env-print.ts (BOS-4569). Its redirects, the command it pipes into, whether a shell
+ *   keyword came first (`{ cut …`), and whether it is no command but the pattern of a `case` (`env)`).
+ * guess: one of the positions tried because which word is the program can't be told (docker exec, bwrap).
  */
-type Cmd = { words: Word[]; stdin: Word[]; piped: boolean; nested: boolean; named?: boolean; procIn?: boolean; elsewhere?: boolean };
+type Cmd = { words: Word[]; stdin: Word[]; piped: boolean; nested: boolean; named?: boolean; procIn?: boolean; elsewhere?: boolean; redirs?: Array<EnvRedirect & { target: Word }>; next?: Cmd; keyword?: boolean; pattern?: boolean; guess?: "container" | "sandbox" };
 
 const MAX_DEPTH = 6;
 const KEYWORDS = new Set("if then else elif fi do done while until for case esac select ! { } coproc function".split(" "));
@@ -117,9 +122,13 @@ function matchTick(s: string, i: number): number {
   return -1;
 }
 
-/** Reads a shell command into the commands it runs. Commands inside $( ), backticks, <( ) and ${ } are read too. */
-function parse(src: string): { cmds: Cmd[]; unparsed: boolean } {
+/**
+ * Reads a shell command into the commands it runs. Commands inside $( ), backticks, <( ) and ${ } are read too.
+ * `loose`: redirects with no program of their own, `$(< file)` and `done < file`.
+ */
+function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
   const cmds: Cmd[] = [];
+  const loose: Cmd[] = [];
   let unparsed = false;
 
   function run(s: string, depth: number) {
@@ -138,6 +147,9 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean } {
     let brace = false;
     let glob = false;
     let redirect: null | "file" | "here" = null;
+    let redirectAs: { fd: number | null; op: string } = { fd: null, op: ">" };
+    // Open "(" and `case`, innermost last: a ")" straight inside a `case` ends a pattern, not a subshell.
+    const open: Array<"(" | "case"> = [];
     const heredocs: Array<{ delim: string; strip: boolean; expand: boolean; cmd: Cmd }> = [];
 
     // An unquoted expansion; $'…' is quoted, so it isn't split.
@@ -157,17 +169,34 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean } {
       else if (redirect === "file") {
         // A redirect's target isn't one of the command's words; `< <(…)` feeds the command what <( ) makes (BOS-393).
         if (word.startsWith("<(")) cmd.procIn = true;
+        (cmd.redirs ??= []).push({ ...redirectAs, target: w });
       } else if (cmd.words.length === 0 && !quoted && KEYWORDS.has(word)) {
+        cmd.keyword = true;
         if (word === "function" || word === "coproc") cmd.named = true;
+        else if (word === "case") open.push("case");
+        else if (word === "esac" && open.at(-1) === "case") open.pop();
       } else cmd.words.push(w);
       redirect = null;
       word = "";
       started = dynamic = lead = split = quoted = brace = glob = false;
     };
-    const endCmd = (piped: boolean) => {
+    // The last command that ended in a "|".
+    let from: Cmd | null = null;
+    const endCmd = (piped: boolean, pattern = false, lineBreak = false) => {
       endWord();
       if (cmd.words.length) cmds.push(cmd);
+      else if (cmd.redirs) loose.push(cmd);
+      // `env|set)` in a `case`: each word before the ")" is part of the pattern.
+      if (pattern) {
+        cmd.pattern = true;
+        for (let i = cmds.length - 1; i > 0 && cmds[i - 1]!.next === cmds[i]; i--) cmds[i - 1]!.pattern = true;
+      }
+      const last = cmd;
       cmd = newCmd(piped);
+      if (piped) last.next = cmd;
+      // A line break straight after "|": the program piped into is on the next line.
+      else if (lineBreak && last.piped && !last.words.length && !last.keyword && !last.redirs && from?.next === last) from.next = cmd;
+      if (piped) from = last;
     };
     // The body of a "here document": text between the line after << WORD and a line holding only WORD.
     const readHeredocs = (i: number): number => {
@@ -294,7 +323,8 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean } {
       } else if (c === " " || c === "\t") endWord();
       else if (c === "<" || c === ">" || (c === "&" && s[i + 1] === ">")) {
         // A number right before a redirect (2>) is the stream it redirects, not a word.
-        if (started && !quoted && /^\d+$/.test(word)) word = "", started = false;
+        let fd: number | null = null;
+        if (started && !quoted && /^\d+$/.test(word)) fd = Number(word), word = "", started = false;
         else endWord();
         if (s.startsWith("<<<", i)) {
           i += 2;
@@ -323,6 +353,7 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean } {
           i--;
           heredocs.push({ delim, strip, expand, cmd });
         } else {
+          redirectAs = { fd, op: c };
           if (c === "&") i++;
           else if (c === ">" && /[>|&]/.test(s[i + 1] ?? "")) i++;
           else if (c === "<" && /[&>]/.test(s[i + 1] ?? "")) i++;
@@ -335,7 +366,9 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean } {
           piped = true;
           if (s[i + 1] === "&") i++;
         }
-        endCmd(piped);
+        endCmd(piped, c === ")" && open.at(-1) === "case", c === "\n");
+        if (c === "(") open.push("(");
+        else if (c === ")" && open.at(-1) === "(") open.pop();
         if (c === "\n" && heredocs.length) i = readHeredocs(i + 1);
       } else {
         if (c === "{") brace = true;
@@ -367,7 +400,7 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean } {
   }
 
   run(src, 0);
-  return { cmds, unparsed };
+  return { cmds, unparsed, loose };
 }
 
 const plainWords = (texts: string[]): Word[] => texts.map((text) => ({ text, dynamic: false, lead: false, split: false, many: false, quoted: false }));
@@ -508,6 +541,8 @@ const WRAPPERS: Record<string, string[]> = {
 };
 // Wrappers whose first word after their options is a value (a CPU mask, a priority), not the program.
 const WRAPPERS_WITH_VALUE = new Set(["taskset", "chrt"]);
+// Others whose words are another command, judged on its own: env-print.ts doesn't take those words for files read here.
+const RUNS_ITS_WORDS = new Set("command env timeout watch chroot eval ssh trap su runuser flock script bwrap docker podman kubectl npx".split(" "));
 // Programs given a shell command as an option's value (su -c, flock -c, script -qc, npx -c), and what they run without one.
 const SCRIPT_OPTION: Record<string, (args: Word[]) => Word[]> = {
   su: () => [],
@@ -941,15 +976,32 @@ function isOnlyBenignInlineCode(prog: string, text: string): boolean {
 // BOS-4419: inline-code variants from the BOS-4329 reviews that hide execution, secret reads or outside writes from the
 // word lists. Each check is by kind (computed names, built-in modules, process env, write targets), not by exact string.
 // A computed member index that concatenates string literals hides an API name: fs["r"+"m"+"Sync"], globalThis["ev"+"al"],
-// os.__dict__["sys"+"tem"], process["e"+"nv"], module["_"+"load"].
-const HIDDEN_COMPUTED_MEMBER = /(?:\b(?:fs|os|globalThis|module|process)\b|require\s*\(\s*['"](?:node:)?(?:fs|os|module)['"]\s*\)|\bimport\s*\(\s*['"](?:node:)?(?:fs|os|module)['"]\s*\))(?:\s*\.\s*[A-Za-z_$][\w$]*)*\s*\[\s*(?:'[^'\r\n]*'|"[^"\r\n]*")\s*(?:\+\s*(?:'[^'\r\n]*'|"[^"\r\n]*")\s*)+\]/;
+// os.__dict__["sys"+"tem"], process["e"+"nv"], module["_"+"load"]. BOS-4535: on any object, since an alias or a call can
+// stand for each of those (g["pro"+"cess"], vars(os)["envi"+"ron"]) and honest code has no reason to split a name.
+const HIDDEN_COMPUTED_MEMBER = /[\w$)\]]\s*(?:\?\.\s*)?\[\s*(?:'[^'\r\n]*'|"[^"\r\n]*")\s*(?:\+\s*(?:'[^'\r\n]*'|"[^"\r\n]*")\s*)+\]/;
+// BOS-4535: an escape that spells a name character (JS allows a backslash-u escape inside an identifier).
+const NAME_ESCAPE = /(?<!\\)\\+(?:u\{0*([0-9a-f]{2})\}|u00([0-9a-f]{2})|x([0-9a-f]{2}))/gi;
+
+/**
+ * Inline code with escaped name characters written out, so the word lists see the name that runs. Other escapes (a tick mark,
+ * a colour code, a quote) stay as they are. Any number of backslashes counts: an unquoted heredoc is read before the
+ * shell halves them.
+ */
+function decodeNameEscapes(code: string): string {
+  return code.replace(NAME_ESCAPE, (all, a?: string, b?: string, c?: string) => {
+    const ch = String.fromCharCode(parseInt((a ?? b ?? c)!, 16));
+    return /[\w$]/.test(ch) ? ch : all;
+  });
+}
 // vm and module built-ins run code or load modules the word list misses; .constructor reaches Function without the word.
 const HIDDEN_JS_BUILTIN = /\brequire\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)|\bfrom\s+['"](?:node:)?(?:vm|module)['"]|\bimport\s+['"](?:node:)?(?:vm|module)['"]|\bimport\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)|\bgetBuiltinModule\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)|\b(?:runInNewContext|runInThisContext)\b|\.\s*constructor\b/;
 // Reading process without process.env: env destructuring, any computed index on process, or an env-named key beside process.
 const HIDDEN_PROCESS_ENV = /\{[^{}\r\n]*\benv\b[^{}\r\n]*\}\s*=\s*(?:globalThis\s*\.\s*)?process\b|\bprocess\s*\[|\bprocess\b[^;\r\n]{0,2000}?['"]env['"]/;
 
 // BOS-4526: the bare word process anywhere except as the start of a safe named field (process.version, process.argv, ...).
-const PROCESS_AS_VALUE = /(?<![\w$.])process\b(?!\s*\.\s*(?:version|versions|platform|arch|argv|cwd|exit|exitCode|pid|uptime|hrtime|memoryUsage|stdout|stderr|nextTick|emitWarning)\b)/;
+// BOS-4535: also as a property (this.process, g.process), since any name can stand for the global object. A call of a
+// process() method (postcss().process(css)) is a library's own: the global process can't be called.
+const PROCESS_AS_VALUE = /(?<![\w$])process\b(?!\s*\.\s*(?:version|versions|platform|arch|argv|cwd|exit|exitCode|pid|uptime|hrtime|memoryUsage|stdout|stderr|nextTick|emitWarning)\b)(?!(?<=\.\s*process)\s*\()/;
 // Reflect reads and property descriptors read a named field of any object, including process, from a computed name.
 const REFLECT_READ = /\bReflect\s*\.\s*(?:get|ownKeys|getOwnPropertyDescriptors?)\b|\bgetOwnPropertyDescriptors?\b|\bgetOwnPropertyNames\b/;
 
@@ -966,8 +1018,7 @@ function hasHiddenInlineSecretRead(code: string, prog = ""): boolean {
   if (/^(?:node|nodejs|bun|deno)$/.test(prog)) {
     // BOS-4526: process passed on as a value (alias, argument, spread) or read by Reflect/descriptor reaches env without
     // the word. Only a named safe field of process is allowed.
-    const bare = code.replace(/\b(?:globalThis|global)\s*\.\s*(?=process\b)/g, "");
-    if (PROCESS_AS_VALUE.test(bare)) return true;
+    if (PROCESS_AS_VALUE.test(code)) return true;
     if (REFLECT_READ.test(code)) return true;
   }
   // Python: environ/getenv through an alias of os (import os as o; from os import environ as e).
@@ -1212,10 +1263,31 @@ function inPlaceSwitches(args: Word[], joined: string, valued = "", codeLetters 
  * A command Boss Man can't read (unbalanced quotes, nesting too deep, an error) counts as destroying.
  */
 export function commandRisks(command: string | string[]): Risk[] {
+  return readCommand(command).risks;
+}
+
+/**
+ * True when a shell command puts environment values on show (BOS-4569, env-print.ts): `env`, `printenv GIT_TOKEN`, `export -p`,
+ * `cat /proc/self/environ`. False for a command Boss Man can't read: that one goes to a card already.
+ */
+export function printsEnvironment(command: string | string[]): boolean {
+  return mayShowEnvironment(typeof command === "string" ? command : command.join(" ")) && readCommand(command).printsEnv;
+}
+
+function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: boolean } {
   const risks: Risk[] = [];
+  let printsEnv = false;
+  let unread = false;
   try {
     const whole = typeof command === "string" ? command : command.join(" ");
-    const top = typeof command === "string" ? parse(command) : { cmds: [{ words: plainWords(command), stdin: [], piped: false, nested: false }], unparsed: false };
+    const top = typeof command === "string" ? parse(command) : { cmds: [{ words: plainWords(command), stdin: [], piped: false, nested: false }], unparsed: false, loose: [] };
+    unread = top.unparsed;
+    const inProc = /\bcd\s+(?:--\s+)?\/+proc\b/.test(whole.replace(/['"\\]/g, ""));
+    // `$(< /proc/self/environ)` and `done < /proc/self/environ` have no program to judge.
+    const looseReads = (cmds: Cmd[]) => {
+      if (cmds.some((c) => c.redirs!.some((r) => r.op === "<" && isEnvironFile(r.target, inProc)))) printsEnv = true;
+    };
+    looseReads(top.loose);
     // BOS-1454 / BOS-4027: false when the command could change $BOSSMAN_SCRATCH, $TMPDIR or $IFS, or can't be read.
     const kept = top.unparsed ? { roots: false, scratch: false } : rootsKept(whole);
     let roots = kept.roots;
@@ -1256,6 +1328,8 @@ export function commandRisks(command: string | string[]): Risk[] {
       if (depth > MAX_DEPTH) return add("destroys", "commands nested too deeply to read", [], false);
       const p = parse(script);
       if (p.unparsed) add("destroys", "Boss Man couldn't read a script it runs", plainWords([script]), false);
+      if (p.unparsed) unread = true;
+      looseReads(p.loose);
       collectEnv(p.cmds);
       checkRootAssigns(p.cmds);
       for (const c of p.cmds) judge({ ...c, nested: true, elsewhere }, depth, false);
@@ -1280,6 +1354,8 @@ export function commandRisks(command: string | string[]): Risk[] {
         if (named && w.length > 2 && !w[1]!.quoted && w[1]!.text === "{") w = w.slice(2);
         named = false;
         const first = w[0];
+        // `f=/proc/self/environ; cat "$f"`: the file is named here, so this is where it is seen.
+        if (envPrefix.some((x) => isEnvironFile(x, false))) printsEnv = true;
         if (!first) return;
         const all = w;
         const plain = !cmd.nested && !wrapped && !bulk && all.every((x) => !x.dynamic && !x.quoted);
@@ -1289,6 +1365,13 @@ export function commandRisks(command: string | string[]): Risk[] {
         if (first.dynamic && !trustedScratchProgram) return destroys("runs a program whose name is only known when it runs");
         const prog = first.text.split("/").pop()!;
         const args = w.slice(1);
+        // BOS-4569. In a container every position is tried, and a word such as a service named `env` would be taken for the program.
+        if (!cmd.pattern && cmd.guess !== "container") {
+          // xargs runs another program but reads its own input (-a FILE, < FILE).
+          const own = prog === "xargs" ? args.slice(0, args.length - afterOptions(args, WRAPPERS["xargs"]).length) : args;
+          const runsAnother = prog !== "xargs" && (Object.hasOwn(WRAPPERS, prog) || WRAPPERS_WITH_VALUE.has(prog) || RUNS_ITS_WORDS.has(prog));
+          if (showsEnvironment(prog, own, cmd, { inProc, runsAnother, builtins: !cmd.guess })) printsEnv = true;
+        }
 
         // What a shell or `source` reads when its script comes from the input stream: a here-doc or here-string
         // is read like any script; a pipe or < <( ) gives code made when it runs, so it goes to the owner (BOS-393).
@@ -1324,7 +1407,7 @@ export function commandRisks(command: string | string[]): Risk[] {
           words.forEach((x, i) => {
             // After `--` no word is an option's value: `kubectl exec p -- $X` runs $X (BOS-4034).
             if (x.dynamic && (i === 0 || (words[i - 1]!.text.startsWith("-") && words[i - 1]!.text !== "--"))) return;
-            judge({ ...cmd, words: words.slice(i), nested: true, elsewhere: true }, depth + 1, bulk);
+            judge({ ...cmd, words: words.slice(i), nested: true, elsewhere: true, guess: "container" }, depth + 1, bulk);
           });
         };
         // docker/podman compose and the standalone docker-compose/podman-compose, given the words after `compose`
@@ -1354,7 +1437,7 @@ export function commandRisks(command: string | string[]): Risk[] {
           rest.forEach((x, i) => {
             // After `--` no word is an option's value: `bwrap --ro-bind / / -- $X` runs $X (BOS-4034).
             if (x.text.startsWith("-") || (x.dynamic && i > 0 && rest[i - 1]!.text.startsWith("-") && rest[i - 1]!.text !== "--")) return;
-            judge({ ...cmd, words: rest.slice(i), nested: true, elsewhere: true }, depth + 1, bulk);
+            judge({ ...cmd, words: rest.slice(i), nested: true, elsewhere: true, guess: cmd.guess ?? "sandbox" }, depth + 1, bulk);
           });
           return;
         }
@@ -1383,9 +1466,15 @@ export function commandRisks(command: string | string[]): Risk[] {
           if (split >= 0) {
             const a = args[split]!;
             const text = a.text.includes("=") ? a.text.slice(a.text.indexOf("=") + 1) : args[split + 1]?.text ?? "";
-            return readScript([text, ...args.slice(split + 2).map((x) => x.text)].join(" "), depth + 1, cmd.elsewhere);
+            // Read as `env <text>`: what -S holds can be assignments or options only, and then env prints (BOS-4569).
+            return readScript(["env", text, ...args.slice(split + 2).map((x) => x.text)].join(" "), depth + 1, cmd.elsewhere);
           }
           w = afterOptions(args, ["-u", "--unset", "-C", "--chdir"]);
+          const own = args.slice(0, args.length - w.length);
+          // -Sprintenv, -vSprintenv: the text joined to the option.
+          const joined = own.findIndex((a) => /^-[iv0]*S./.test(a.text));
+          if (joined >= 0) return readScript(["env", own[joined]!.text.replace(/^-[iv0]*S/, ""), ...args.slice(joined + 1).map((x) => x.text)].join(" "), depth + 1, cmd.elsewhere);
+          if (!cmd.pattern && cmd.guess !== "container" && w.every((x) => /^[A-Za-z_]\w*\+?=/.test(x.text)) && envPrints(own, cmd)) printsEnv = true;
           wrapped = true;
           continue;
         }
@@ -2120,7 +2209,7 @@ export function commandRisks(command: string | string[]): Risk[] {
           const code = isInline ? args : cmd.stdin;
           const hasDynamic = code.some((a) => a.dynamic);
           // Code built from variables may come from elsewhere in the command, so read all of it; a pipe gives no code to read.
-          const text = hasDynamic || (!isInline && !cmd.stdin.length) ? flat : code.map((a) => a.text).join(" ");
+          const text = decodeNameEscapes(hasDynamic || (!isInline && !cmd.stdin.length) ? flat : code.map((a) => a.text).join(" "));
           if (!isInline && !cmd.stdin.length && !cmd.piped) return;
           // BOS-4329: inline pushes, branch deletes, secret/env reads, dynamic code operands and dynamic JS require/import
           // stay owner-only even when no other CODE_DELETES/CODE_HIDDEN word appears.
@@ -2135,7 +2224,7 @@ export function commandRisks(command: string | string[]): Risk[] {
             const loaderFlag = NON_INLINE_LOADER.find(([p]) => p.test(prog))?.[1];
             const hasLoaderFlag = !!loaderFlag && opts.some((a) => loaderFlag.test(a.text));
             const canBeBenignInline = !cmd.elsewhere && !hasDynamic && !hasLoaderFlag && (isInline || (!cmd.piped && cmd.stdin.length > 0));
-            const scriptText = isInline ? inlineCodeText(prog, args) : text;
+            const scriptText = isInline ? decodeNameEscapes(inlineCodeText(prog, args)) : text;
             if (canBeBenignInline && isOnlyBenignInlineCode(prog, scriptText)) {
               return destroys(`${UNCHECKED_INLINE_WHY_PREFIX}${prog}${UNCHECKED_INLINE_WHY_SUFFIX}`);
             }
@@ -2149,7 +2238,8 @@ export function commandRisks(command: string | string[]): Risk[] {
 
     for (const c of top.cmds) judge(c, 0, false);
   } catch {
+    unread = true;
     risks.push({ kind: "destroys", why: "Boss Man couldn't read this command", text: String(command), plain: false });
   }
-  return risks;
+  return { risks, printsEnv: printsEnv && !unread };
 }

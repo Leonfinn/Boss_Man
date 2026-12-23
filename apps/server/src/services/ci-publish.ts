@@ -4,7 +4,7 @@
 import type { MergeResult } from "@boss-man/shared";
 import type { SlowJob } from "./ci-flake.js";
 import type { GithubTokenName } from "./github-write-limiter.js";
-import { actionsRefusalKind, GitHostError, saidOf, type CiRun, type CiStatus, type GitHostConfig, type gitHostService, type RerunAnswer } from "./git-hosts.js";
+import { actionsRefusalKind, GitHostError, saidOf, type CancelAnswer, type CiRun, type CiStatus, type GitHostConfig, type gitHostService, type RerunAnswer } from "./git-hosts.js";
 
 /** BOS-1070: how the gate waits for CI. Tests pass shorter ones through deps.ciTiming. */
 export const CI_TIMING = {
@@ -149,7 +149,14 @@ export type ActionsRefusal = { status?: number; said: string; /** BOS-4319: rate
 /** BOS-4238: the second account's token is paused until `until`, after GitHub refused it with `said`. */
 export type CiPauseState = { said: string; until: Date; status?: number };
 /** BOS-4238: the stored pause, as ci-publish.ts sees it (the database stays out of this file). */
-export type CiPauseGate = { active(): Promise<CiPauseState | null>; mark(refusal: ActionsRefusal): Promise<void>; /** The second account's token worked: an earlier pause is over (its card and holds close). */ recovered?(): Promise<void> };
+export type CiPauseGate = { active(): Promise<CiPauseState | null>; mark(refusal: ActionsRefusal): Promise<void>; /** The second account's token worked: an earlier pause is over (its card and holds close). */ recovered?(): Promise<void>;
+  /**
+   * BOS-4265: the second account's token was refused for a reason that is not read as "stopped", and the owner's GIT_TOKEN is
+   * about to be used instead. Records GitHub's status and words (`null`: none were kept) so a wrongly read suspension is found
+   * and fixed from what GitHub really said. `what` names the call ("re-run", "cancel"). Never changes what happens next.
+   */
+  fellBack?(refusal: ActionsRefusal | null, what: string): Promise<void>;
+};
 /** BOS-4238: how a paused answer starts, wherever it is said (ticket notes, the flake retry's refusal, the main-CI note). */
 export const CI_PAUSED = "GitHub CI is paused";
 export const pausedWhy = (said: string) => `${CI_PAUSED}: GitHub refused the second account's token (${said}), so Boss Man made no call with it and none with the owner's token`;
@@ -210,6 +217,7 @@ export async function withActionsToken<R>(
   call: (token: string, tokenName: GithubTokenName) => Promise<R>,
   ok: (r: R) => boolean,
   refusal: (r: R) => ActionsRefusal | null,
+  what = "make an Actions write",
 ): Promise<ActionsResult<R>> {
   const ci = target.actionsToken && target.actionsToken !== target.token ? target.actionsToken : null;
   if (!ci) return target.ownerTokenNeverWrites ? { skipped: { why: OWNER_TOKEN_SKIP } } : { got: await call(target.token, "GIT_TOKEN") };
@@ -234,6 +242,13 @@ export async function withActionsToken<R>(
   }
   // BOS-4255: a refusal about permission (or one this can't read) ends here on a target that never writes with the owner's token.
   if (target.ownerTokenNeverWrites) return { got: first, secondOnly: true };
+  // BOS-4265: the owner's token is about to be used after a failure that was not read as a suspension: put GitHub's words on
+  // record first. A recording problem is swallowed; it never stops the call.
+  try {
+    await target.pause?.fellBack?.(why, what);
+  } catch {
+    // Not recorded: the call goes on.
+  }
   return { got: await call(target.token, "GIT_TOKEN"), first };
 }
 
@@ -242,11 +257,18 @@ const rerunRefusalOf = (r: RerunAnswer): ActionsRefusal | null =>
   r.ok ? null : r.status !== undefined || r.rateLimited ? { status: r.status, said: r.said ?? r.why, ...(r.rateLimited ? { rateLimited: true } : {}) } : null;
 
 /**
+ * BOS-4238: the refusal inside a CancelAnswer. One with words but no status (the runs could not be read) keeps them for the
+ * fall back record (BOS-4265); with no status it is never read as a suspension.
+ */
+export const cancelRefusalOf = (r: CancelAnswer): ActionsRefusal | null =>
+  r.status !== undefined || r.rateLimited || r.refused ? { status: r.status, said: r.said ?? r.refused ?? "", ...(r.rateLimited ? { rateLimited: true } : {}) } : null;
+
+/**
  * BOS-2345: rerun-failed-jobs with the Actions token. A refusal names each token tried, by its secret's name (never its
  * value), with GitHub's own status and message, the second account's first. BOS-4238: a paused answer (`paused: true`) says so.
  */
 export async function rerunFailedJobsWith(hosts: Required<Pick<Hosts, "rerunFailedJobs">>, target: CiTarget, runId: number, signal?: AbortSignal): Promise<RerunAnswer> {
-  const r = await withActionsToken(target, (token, tokenName) => hosts.rerunFailedJobs({ ...target.cfg, tokenName }, token, runId, { tokenName, companyId: target.companyId, projectId: target.projectId, ...(signal ? { signal } : {}) }), (a) => a.ok, rerunRefusalOf);
+  const r = await withActionsToken(target, (token, tokenName) => hosts.rerunFailedJobs({ ...target.cfg, tokenName }, token, runId, { tokenName, companyId: target.companyId, projectId: target.projectId, ...(signal ? { signal } : {}) }), (a) => a.ok, rerunRefusalOf, "re-run failed jobs");
   return answerOf(r);
 }
 
@@ -258,7 +280,7 @@ export async function rerunRunWith(hosts: Pick<Hosts, "rerunRun" | "rerunRunAnsw
     if (hosts.rerunRunAnswer) return hosts.rerunRunAnswer(cfg, token, runId, meta);
     return (await hosts.rerunRun(cfg, token, runId, meta)) ? { ok: true } : { ok: false, why: "GitHub refused the re-run" };
   };
-  return answerOf(await withActionsToken(target, ask, (a) => a.ok, rerunRefusalOf));
+  return answerOf(await withActionsToken(target, ask, (a) => a.ok, rerunRefusalOf, "re-run"));
 }
 
 function answerOf(r: ActionsResult<RerunAnswer>): RerunAnswer {

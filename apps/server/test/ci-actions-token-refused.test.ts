@@ -3,7 +3,7 @@
 // falls back. GitHub's real wording for a suspended account is not yet confirmed from a real refusal: every message below is
 // MADE UP for the test, and a 401 is the one status that always counts.
 import { describe, expect, it } from "vitest";
-import { publishAndWait, pushRefusalOf, rerunRunWith, withActionsToken, type ActionsRefusal, type CiPauseGate, type CiPauseState, type CiTarget, type PublishDeps } from "../src/services/ci-publish.js";
+import { cancelRefusalOf, publishAndWait, pushRefusalOf, rerunRunWith, withActionsToken, type ActionsRefusal, type CiPauseGate, type CiPauseState, type CiTarget, type PublishDeps } from "../src/services/ci-publish.js";
 import { actionsRefusalKind, gitHostService, type CancelAnswer, type CiRun, type CiStatus, type GitHostConfig, type RerunAnswer } from "../src/services/git-hosts.js";
 
 const cfg: GitHostConfig = { kind: "github", apiBase: "https://api.example.com", owner: "acme", repo: "app" };
@@ -40,11 +40,16 @@ function fakeGitHub(ciRefusal: Refusal, state: CiStatus) {
   return { hosts, calls, tokensUsed: () => calls.map((c) => c.token) };
 }
 
-function fakeGate(initial: CiPauseState | null = null, opts: { markThrows?: boolean } = {}) {
+function fakeGate(initial: CiPauseState | null = null, opts: { markThrows?: boolean; fellBackThrows?: boolean } = {}) {
   let state = initial;
   const marks: ActionsRefusal[] = [];
   const events: string[] = [];
+  const fallbacks: Array<{ refusal: ActionsRefusal | null; what: string }> = [];
   const gate: CiPauseGate = {
+    fellBack: async (refusal, what) => {
+      fallbacks.push({ refusal, what });
+      if (opts.fellBackThrows) throw new Error("activity log is down");
+    },
     active: async () => state,
     mark: async (r) => {
       marks.push(r);
@@ -53,7 +58,7 @@ function fakeGate(initial: CiPauseState | null = null, opts: { markThrows?: bool
     },
     recovered: async () => void events.push("recovered"),
   };
-  return { gate, marks, events };
+  return { gate, marks, events, fallbacks };
 }
 
 async function wait(target: CiTarget, hosts: PublishDeps["hosts"], extra: Partial<PublishDeps> = {}) {
@@ -348,6 +353,75 @@ describe("BOS-4238: a host that keeps no status (the boolean rerunRun) keeps the
   });
 });
 
+// BOS-4265: when the owner's token is used after a refusal that was not read as a suspension, GitHub's status and words are recorded.
+describe("BOS-4265: the fall back puts GitHub's refusal on record", () => {
+  it("a 404 from the second account, then GIT_TOKEN: one record with the status and words, and GIT_TOKEN is used as before", async () => {
+    const gh = fakeGitHub({ status: 404, said: "Not Found" }, failed);
+    const g = fakeGate();
+    const r = await wait({ cfg, token: "main-token", actionsToken: "ci-token", pause: g.gate }, gh.hosts as never);
+    expect(gh.tokensUsed()).toEqual(["ci-token", "main-token"]);
+    expect(r.outcome.kind).toBe("passed");
+    expect(g.fallbacks).toEqual([{ refusal: { status: 404, said: "Not Found" }, what: "re-run failed jobs" }]);
+  });
+
+  it("a 403 about the permission is recorded, and the whole-run re-run says it is a re-run", async () => {
+    const gh = fakeGitHub(NO_PERMISSION, cancelled);
+    const g = fakeGate();
+    await wait({ cfg, token: "main-token", actionsToken: "ci-token", pause: g.gate }, gh.hosts as never);
+    expect(g.fallbacks).toEqual([{ refusal: NO_PERMISSION, what: "re-run" }]);
+  });
+
+  it("a 403 that says suspended pauses and records no fall back: GIT_TOKEN is never used", async () => {
+    const gh = fakeGitHub(SUSPENDED, failed);
+    const g = fakeGate();
+    await wait({ cfg, token: "main-token", actionsToken: "ci-token", pause: g.gate }, gh.hosts as never);
+    expect(g.fallbacks).toEqual([]);
+    expect(gh.tokensUsed()).toEqual(["ci-token"]);
+  });
+
+  it("nothing is recorded when the second account's token worked, or when there is no second account's token", async () => {
+    const ok = fakeGate();
+    await wait({ cfg, token: "main-token", actionsToken: "ci-token", pause: ok.gate }, fakeGitHub(null, failed).hosts as never);
+    const none = fakeGate();
+    await wait({ cfg, token: "main-token", pause: none.gate }, fakeGitHub(null, failed).hosts as never);
+    expect(ok.fallbacks).toEqual([]);
+    expect(none.fallbacks).toEqual([]);
+  });
+
+  it("a refusal with no status (a host that keeps none) is recorded with no words", async () => {
+    const hosts = { rerunRun: async (_c: GitHostConfig, token: string) => token === "main-token" };
+    const g = fakeGate();
+    await rerunRunWith(hosts, { cfg, token: "main-token", actionsToken: "ci-token", pause: g.gate }, 7);
+    expect(g.fallbacks).toEqual([{ refusal: null, what: "re-run" }]);
+  });
+
+  it("a record that fails (the activity log is down) does not stop the call: GIT_TOKEN's answer is returned", async () => {
+    const gh = fakeGitHub({ status: 404, said: "Not Found" }, failed);
+    const g = fakeGate(null, { fellBackThrows: true });
+    const r = await wait({ cfg, token: "main-token", actionsToken: "ci-token", pause: g.gate }, gh.hosts as never);
+    expect(g.fallbacks).toHaveLength(1);
+    expect(gh.tokensUsed()).toEqual(["ci-token", "main-token"]);
+    expect(r.outcome.kind).toBe("passed");
+  });
+
+  it("a record that throws before it returns a promise does not stop the call either", async () => {
+    const gate: CiPauseGate = { active: async () => null, mark: async () => {}, fellBack: () => { throw new Error("sync failure"); } };
+    const used: string[] = [];
+    const r = await withActionsToken({ cfg, token: "main-token", actionsToken: "ci-token", pause: gate }, async (t) => (used.push(t), t === "main-token"), Boolean, () => ({ status: 404, said: "Not Found" }));
+    expect(used).toEqual(["ci-token", "main-token"]);
+    expect(r.got).toBe(true);
+  });
+
+  it("a target whose owner token never writes (pre-review) makes no fall back, so records none", async () => {
+    const g = fakeGate();
+    const used: string[] = [];
+    const r = await withActionsToken({ cfg, token: "main-token", actionsToken: "ci-token", pause: g.gate, ownerTokenNeverWrites: true }, async (t) => (used.push(t), false), Boolean, () => ({ status: 404, said: "Not Found" }));
+    expect(used).toEqual(["ci-token"]);
+    expect(r.secondOnly).toBe(true);
+    expect(g.fallbacks).toHaveLength(0);
+  });
+});
+
 describe("BOS-4238: through the real GitHub client (a stubbed network)", () => {
   const mainToken = `ghp_${"A".repeat(36)}`;
   const ciToken = `ghp_${"B".repeat(36)}`;
@@ -391,5 +465,21 @@ describe("BOS-4238: through the real GitHub client (a stubbed network)", () => {
     const r = await withActionsToken({ cfg, token: mainToken, actionsToken: ciToken, pause: fakeGate().gate }, cancel, (a) => a.still === 0, (a) => (a.status !== undefined ? { status: a.status, said: a.said ?? a.refused ?? "" } : null));
     expect(asked.some((a) => a.startsWith("main "))).toBe(true);
     expect(r.paused).toBeUndefined();
+  });
+
+  it("BOS-4265: a cancel that could not read the runs keeps those words for the record and is not read as a suspension", async () => {
+    const hosts = gitHostService({
+      fetch: (async (_url: string, init: RequestInit) => {
+        if (String((init.headers as Record<string, string>).authorization) === `Bearer ${ciToken}`) throw new TypeError("fetch failed");
+        return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+      }) as typeof fetch,
+    });
+    const g = fakeGate();
+    const cancel = (token: string): Promise<CancelAnswer> => hosts.cancelRuns(cfg, token, "abc");
+    const r = await withActionsToken({ cfg, token: mainToken, actionsToken: ciToken, pause: g.gate }, cancel, (a) => a.still === 0, cancelRefusalOf, "cancel");
+    expect(g.fallbacks).toEqual([{ refusal: { status: undefined, said: "couldn't read the runs on abc (no answer)" }, what: "cancel" }]);
+    expect(r.paused).toBeUndefined();
+    expect(g.marks).toHaveLength(0);
+    expect(r.got?.still).toBe(0);
   });
 });
