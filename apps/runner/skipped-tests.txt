@@ -1,6 +1,7 @@
 # Test files that may skip at the merge gate, each with the reason (BOS-1729). scripts/check-no-skips.mjs fails the gate when a test
 # skips in a file not listed here. Format: `path relative to apps/runner | reason`. Listing a file is a decision: a test that skips
 # quietly here may run, and fail, on GitHub, so prefer fixing what makes it skip.
+test/agent-history.test.ts | one test (the fenced removal) needs the Landlock sandbox; one (an unsearchable home) can't be set up as root
 test/canary.test.ts | needs the Claude adapter binary and CLAUDE_CODE_EXECUTABLE, an OpenCode binary, and a sandbox (Landlock) on the host
 test/check-job-cleanup.test.ts | needs the Landlock sandbox (kernel support), which a host or container may lack
 test/check-job-fence.test.ts | needs the Landlock sandbox

@@ -1,10 +1,13 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { DEFAULT_HISTORY_DAYS, historyDaysFrom, pruneAgentHistory } from "../src/agent-history.js";
+import { DEFAULT_HISTORY_DAYS, fencedRemover, historyDaysFrom, pruneAgentHistory } from "../src/agent-history.js";
+import { levelFor, probeLandlock } from "../src/fence.js";
 import { diskUsage } from "../src/workspace.js";
+
+const fenceLive = levelFor(probeLandlock().abi).level !== "unavailable";
 
 // BOS-3475. Made-up agent ids and transcripts in a temp folder; ages are set with utimes, so nothing here waits.
 const DAY = 86_400_000;
@@ -12,6 +15,7 @@ const DAY = 86_400_000;
 const NOW = Date.now();
 const A1 = "11111111-1111-4111-8111-111111111111";
 const A2 = "22222222-2222-4222-8222-222222222222";
+const A3 = "44444444-4444-4444-8444-444444444444";
 const SESSION = "33333333-3333-4333-8333-333333333333";
 
 function put(file: string, ageDays: number, bytes = 100) {
@@ -116,6 +120,74 @@ describe("agent history clean-up (BOS-3475)", () => {
     expect(existsSync(path.join(outside, "p", "precious.jsonl"))).toBe(true);
     rmSync(root, { recursive: true });
     rmSync(outside, { recursive: true });
+  });
+
+  // Security round 2, must-fix 1: a process an agent left behind swaps its project folder for a link to another agent's
+  // project after the walk looked at it. The swap is made inside liveAgentIds, the last thing the clean-up calls before a
+  // removal, so it lands at the worst moment every time, not by luck of timing.
+  it.skipIf(!fenceLive)("can't be led by a swapped-in link to delete another agent's files: the removal is fenced to the home", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "bm-history-"));
+    const mine = path.join(root, A1, ".claude", "projects", "p");
+    const theirs = path.join(root, A2, ".claude", "projects", "p");
+    put(path.join(mine, "old.jsonl"), 30);
+    put(path.join(theirs, "old.jsonl"), 30); // the other agent's: same name, and live, so the clean-up never means to touch it
+    // Call 1 is the check as the pass reaches A1's home (it sorts first); call 2 is the re-check just before the removal.
+    let calls = 0;
+    let swapped = false;
+    const live = () => {
+      if (++calls === 2) {
+        renameSync(mine, `${mine}-decoy`);
+        symlinkSync(theirs, mine);
+        swapped = true;
+      }
+      return [A2];
+    };
+    const logs: string[] = [];
+    const r = await pruneAgentHistory({ agentsRoot: root, keepDays: 14, now: NOW, liveAgentIds: live, remove: fencedRemover(), log: (m) => logs.push(m) });
+    expect(swapped).toBe(true);
+    expect(existsSync(path.join(theirs, "old.jsonl"))).toBe(true);
+    expect(r.removed).toBe(0);
+    expect(logs.join("\n")).toMatch(/couldn't remove everything in agent 11111111-1111-4111-8111-111111111111's home/);
+    rmSync(root, { recursive: true });
+  });
+
+  it.skipIf(!fenceLive)("the fenced removal still removes an old session inside the home", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "bm-history-"));
+    const project = path.join(root, A1, ".claude", "projects", "p");
+    put(path.join(project, `${SESSION}.jsonl`), 30);
+    put(path.join(project, SESSION, "tool-results", "x.txt"), 30);
+    age(path.join(project, SESSION, "tool-results"), 30);
+    age(path.join(project, SESSION), 30);
+    put(path.join(project, "recent.jsonl"), 1);
+    const r = await pruneAgentHistory({ agentsRoot: root, keepDays: 14, now: NOW, remove: fencedRemover() });
+    expect(r).toMatchObject({ agents: 1, removed: 2 });
+    expect(existsSync(path.join(project, `${SESSION}.jsonl`))).toBe(false);
+    expect(existsSync(path.join(project, SESSION))).toBe(false);
+    expect(existsSync(path.join(project, "recent.jsonl"))).toBe(true);
+    rmSync(root, { recursive: true });
+  });
+
+  // Security round 2, must-fix 2: one home the runner can't search (an agent can chmod its own folders) used to throw out of
+  // the whole pass, so every other home went uncleaned. Root ignores the mode bits, so this can't be set up as root.
+  it.skipIf(process.getuid?.() === 0)("a home that can't be read is skipped and logged, and the other homes are still cleaned", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "bm-history-"));
+    // A1 sorts first, so the broken home comes before the good ones.
+    const broken = path.join(root, A1, ".claude", "projects");
+    put(path.join(broken, "p", "old.jsonl"), 30);
+    put(path.join(root, A2, ".claude", "projects", "p", "old.jsonl"), 30);
+    put(path.join(root, A3, ".claude", "projects", "p", "old.jsonl"), 30);
+    chmodSync(broken, 0o600); // listable, but nothing in it can be looked at: lstat throws EACCES
+    const logs: string[] = [];
+    try {
+      const r = await pruneAgentHistory({ agentsRoot: root, keepDays: 14, now: NOW, log: (m) => logs.push(m) });
+      expect(r).toMatchObject({ agents: 2, removed: 2 });
+      expect(existsSync(path.join(root, A2, ".claude", "projects", "p", "old.jsonl"))).toBe(false);
+      expect(existsSync(path.join(root, A3, ".claude", "projects", "p", "old.jsonl"))).toBe(false);
+      expect(logs.join("\n")).toMatch(/skipped agent 11111111-1111-4111-8111-111111111111: .*EACCES/);
+    } finally {
+      chmodSync(broken, 0o700);
+      rmSync(root, { recursive: true });
+    }
   });
 
   it("does nothing when turned off or when there is no agents folder", async () => {

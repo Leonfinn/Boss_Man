@@ -10,9 +10,18 @@
 //   file modified inside the keep-for window stays whole (its transcript and its folder of tool results go together or not at all).
 // - Nothing is followed through a link: agent homes are the agent's (BOS-321 treats agents as untrusted), so every folder on
 //   the way down is looked at with lstat and must be a real folder, and a file must be a real file.
+// - That look is only a first sort: a process an agent leaves behind can swap a folder for a link after it (security round 2,
+//   must-fix 1). So on a fenced runner the removal itself runs in a child held by the Landlock fence to that one agent's home
+//   (fencedRemover): whatever a link in the path points at, the kernel refuses to delete anything outside the home. An agent
+//   can at worst make the clean-up delete its own old files, which it could already do itself. On a runner with no fence the
+//   agents run as the runner's user with no fence at all, so an in-process removal reaches nothing they couldn't already.
+// - One home that can't be read (or throws for any other reason) is logged and skipped; the pass goes on to the next home
+//   (security round 2, must-fix 2).
 // - A run that reopens a session whose transcript is gone starts a fresh one (session-manager.ts); only the earlier conversation is lost.
+import { execFile } from "node:child_process";
 import { lstatSync, readdirSync, rmSync } from "node:fs";
 import path from "node:path";
+import { type FenceRules, fencedCommand } from "./fence.js";
 
 export const DEFAULT_HISTORY_DAYS = 14;
 const DAY = 86_400_000;
@@ -34,9 +43,50 @@ export interface AgentHistoryOptions {
   keepDays: number;
   /** Agents with a run live right now: their homes are skipped. */
   liveAgentIds?: () => Iterable<string>;
+  /** Removes paths inside one agent's home. Default: in-process (unfenced runner, tests); a fenced runner passes fencedRemover(). */
+  remove?: Remover;
   now?: number;
   log?: (m: string) => void;
 }
+
+/** Removes `targets` (all inside `home`); resolves with an error message for the log, or null. Never rejects. */
+export type Remover = (home: string, targets: string[]) => Promise<string | null>;
+
+export const inProcessRemover: Remover = async (_home, targets) => {
+  const errors: string[] = [];
+  for (const t of targets) {
+    try {
+      rmSync(t, { recursive: true, force: true });
+    } catch (err) {
+      errors.push(String((err as Error)?.message ?? err));
+    }
+  }
+  return errors.length ? errors.join("; ") : null;
+};
+
+/** What the removal child may touch: run rm, and write (delete) only beneath the one agent's home. */
+export function removalRules(home: string): FenceRules {
+  return { ro: ["/usr", "/bin", "/lib", "/lib64", "/etc"], rw: [path.resolve(home)], roFiles: [], rwFiles: ["/dev/null"] };
+}
+
+/**
+ * The removal for a fenced runner (security round 2, must-fix 1): `rm -rf` in a child the Landlock helper fences to the home.
+ * The rule is pinned to the home folder as it is when the child starts (the agents' root isn't writable by any agent, so the
+ * home itself can't be swapped); a link anywhere below it can't carry the delete outside, the kernel refuses it.
+ * `--one-file-system` keeps rm off anything mounted into the home. `bin` is for the tests.
+ */
+export function fencedRemover(bin = "rm"): Remover {
+  return (home, targets) =>
+    new Promise((resolve) => {
+      const cmd = fencedCommand(removalRules(home), bin, ["-rf", "--one-file-system", "--", ...targets]);
+      execFile(cmd.bin, cmd.args, { timeout: 10 * 60_000, killSignal: "SIGKILL", encoding: "utf8", env: { PATH: "/usr/bin:/bin" } }, (err, _out, stderr) => {
+        resolve(err ? (stderr || "").trim().split("\n").slice(-3).join(" ") || err.message : null);
+      });
+    });
+}
+
+/** Paths per removal child: well under the kernel's argument limit even with long session paths. */
+const BATCH = 200;
 
 export interface AgentHistoryResult {
   agents: number;
@@ -102,36 +152,51 @@ export async function pruneAgentHistory(opts: AgentHistoryOptions): Promise<Agen
   // Read again right before every removal, not once for the pass: the walk lets other work run between projects, and a run
   // may start for this agent meanwhile (review round 1, must-fix 2). The session manager counts a run from run.start, setup included.
   const isLive = (agent: string) => new Set(opts.liveAgentIds?.() ?? []).has(agent);
-  for (const agent of names(opts.agentsRoot)) {
+  const remove = opts.remove ?? inProcessRemover;
+  for (const agent of names(opts.agentsRoot).sort()) {
     if (!UUID.test(agent) || isLive(agent)) continue;
-    // Every folder from the agents' root down must be a real folder, not a link to somewhere else.
     const home = path.join(opts.agentsRoot, agent);
+    // One home that can't be read, or throws for any reason, is skipped; the others are still cleaned (security round 2, must-fix 2).
+    try {
+      if (await pruneHome(agent, home)) result.agents++;
+    } catch (err) {
+      opts.log?.(`Agent history clean-up: skipped agent ${agent}: ${String((err as Error)?.message ?? err).slice(0, 200)}`);
+    }
+  }
+
+  /** Cleans one home; true if anything went. */
+  async function pruneHome(agent: string, home: string): Promise<boolean> {
+    // Every folder from the agents' root down must be a real folder, not a link to somewhere else.
     const projects = path.join(home, ".claude", "projects");
-    if (![home, path.join(home, ".claude"), projects].every(realDir)) continue;
+    if (![home, path.join(home, ".claude"), projects].every(realDir)) return false;
     let touched = false;
     for (const project of names(projects)) {
       const dir = path.join(projects, project);
       if (!realDir(dir)) continue;
+      // Old sessions in batches of whole sessions, so a session's transcript and folder always go in the same removal.
+      const batches: { path: string; bytes: number }[][] = [];
       for (const targets of sessionsIn(dir).values()) {
         if (Math.max(...targets.map(newestMtime)) >= cutoff) continue;
-        if (isLive(agent)) break; // a run started for this agent: leave the rest of its home alone
-        for (const target of targets) {
-          const bytes = sizeOf(target);
-          try {
-            rmSync(target, { recursive: true, force: true });
-          } catch (err) {
-            opts.log?.(`Agent history clean-up: couldn't remove ${target}: ${String((err as Error)?.message ?? err).slice(0, 200)}`);
-            continue;
-          }
+        const last = batches.at(-1);
+        const batch = last && last.length + targets.length <= BATCH ? last : (batches.push([]), batches.at(-1)!);
+        for (const t of targets) batch.push({ path: t, bytes: sizeOf(t) });
+      }
+      for (const batch of batches) {
+        if (isLive(agent)) return touched; // a run started for this agent: leave the rest of its home alone
+        const error = await remove(home, batch.map((t) => t.path));
+        if (error) opts.log?.(`Agent history clean-up: couldn't remove everything in agent ${agent}'s home: ${error.slice(0, 300)}`);
+        // Count what is gone, whatever the remover said: a refused or half-done removal counts only what it removed.
+        for (const t of batch) {
+          if (lstatSync(t.path, { throwIfNoEntry: false })) continue;
           result.removed++;
-          result.bytes += bytes;
+          result.bytes += t.bytes;
           touched = true;
         }
       }
       // Don't hold the runner for a long walk: let anything else waiting go between projects.
       await new Promise<void>((r) => setImmediate(r));
     }
-    if (touched) result.agents++;
+    return touched;
   }
   if (result.removed) opts.log?.(`Agent history clean-up: removed ${result.removed} Claude transcript${result.removed === 1 ? "" : "s"} untouched for ${opts.keepDays} days from ${result.agents} agent home${result.agents === 1 ? "" : "s"}, ${(result.bytes / 1024 ** 2).toFixed(0)} MB`);
   return result;

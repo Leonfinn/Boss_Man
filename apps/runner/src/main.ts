@@ -17,7 +17,7 @@ import { DiskGuard, levelsFromEnv } from "./disk-guard.js";
 import { folderMeter, folderPaths } from "./disk-folders.js";
 import { JOURNAL_MAX_BYTES, Journal } from "./journal.js";
 import type { OpencodeDatabaseReport } from "@boss-man/shared";
-import { historyDaysFrom, pruneAgentHistory } from "./agent-history.js";
+import { fencedRemover, historyDaysFrom, pruneAgentHistory } from "./agent-history.js";
 import { DEFAULT_VACUUM_TIMEOUT_MS, inspectOpencodeDatabases, keepDaysFrom, maxDbBytesFrom, opencodeDataHomes, pruneOpencodeSessions, type OpencodePruneFailureState } from "./opencode-prune.js";
 import { RunnerConnection } from "./connection.js";
 import { hostBootAt, markStopped, previousExit } from "./restart-info.js";
@@ -269,7 +269,9 @@ const historyKeepDays = historyDaysFrom(env.BOSSMAN_AGENT_HISTORY_DAYS, log);
 const pruneHistory = async () => {
   if (historyKeepDays <= 0) return;
   try {
-    await pruneAgentHistory({ agentsRoot: path.join(dataDir, "agents"), keepDays: historyKeepDays, liveAgentIds: () => sessions.liveAgentIds(), log });
+    // Fenced runner: each removal runs in a child the fence holds to that one agent's home (security round 2).
+    const remove = sandbox.level !== "unavailable" ? fencedRemover() : undefined;
+    await pruneAgentHistory({ agentsRoot: path.join(dataDir, "agents"), keepDays: historyKeepDays, liveAgentIds: () => sessions.liveAgentIds(), remove, log });
   } catch (err) {
     log(`Agent history clean-up failed: ${(err as Error).message}`);
   }
