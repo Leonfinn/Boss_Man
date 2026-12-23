@@ -30,6 +30,7 @@ import {
 import type { Db } from "../db/client.js";
 import { isUnpricedCheck, NO_LIST_PRICE_CHECK, pricedCoverage } from "./cost-check.js";
 import { notRecorded, servedBy } from "./served-account.js";
+import { weeklyShares } from "./plan-share.js";
 import { majorAt, opencodeTransitions, type OpencodeTransition } from "./opencode-version.js";
 import { endUsedUpOnReading } from "./account-used-up.js";
 import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runners, runs, secretGrants, settings, tickets } from "../db/schema.js";
@@ -291,6 +292,18 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
 
   /** How long a provider's own usage figure is served before it is read again, the same 5 minutes as Synthetic's. */
   const PROVIDER_USAGE_REFRESH_MS = PROVIDER_QUOTA_REFRESH_MS;
+
+  /** The split between companies, or none when it can't be read: it must not take the card's balances and limits down with it. */
+  async function weekByCompany(source: FundingRow, at: Date) {
+    try {
+      return await weeklyShares(db, source, at);
+    } catch (err) {
+      // drizzle's own message holds the whole query; the reason is its cause.
+      const why = err instanceof Error && err.cause instanceof Error ? err.cause : err;
+      console.warn(`Funding: the week by company could not be read for source ${source.id}: ${why instanceof Error ? why.message : String(why)}`);
+      return [];
+    }
+  }
 
   /**
    * The secret that holds this source's provider key: the one attached to the source, else the company
@@ -770,6 +783,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         notRecorded: await notRecordedRuns(id, usageWindow(now, timeZone).start, now),
         weeks: await this.weeklyHistory(id, now),
         byCompany: await this.byCompany(id, now, 7, timeZone),
+        /** Each company's part of the plan's own weekly reading (BOS-4674), for the weekly limits shown above it. */
+        weeklyShares: source.kind === "subscription" ? (await weekByCompany(source, now)).filter((w) => quota.some((q) => q.window === w.window)) : [],
         whoUsedIt: await this.whoUsedIt(id, now, 7, 5, timeZone),
         unpricedRuns: await this.unpricedRuns(id, now, 7, timeZone),
         /**

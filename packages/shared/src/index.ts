@@ -39,6 +39,7 @@ export * from "./checks.js";
 export * from "./check-memory.js";
 export * from "./check-log.js";
 export * from "./funding.js";
+export * from "./plan-share.js";
 export * from "./speakers.js";
 export * from "./review-policy.js";
 export * from "./explain.js";
