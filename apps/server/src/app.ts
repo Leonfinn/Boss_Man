@@ -452,7 +452,7 @@ export async function buildApp(opts: AppOptions) {
   let checkWake: ((agentId: string, w: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<unknown>) | undefined;
   let checkHold: ReturnType<typeof checkHoldService> | undefined;
   // BOS-2284: set where the GitHub-CI pre-flight is built (below); the check that ended starts or drops the run that waited for it.
-  let ciPreflightLate: { onQuickEnded: (job: { kind: string; ticketId: string }) => Promise<void>; holdState: (ticketId: string, head: string) => Promise<PreflightHoldState> } | undefined;
+  let ciPreflightLate: { onQuickEnded: (job: { kind: string; ticketId: string }) => Promise<void>; holdState: (ticketId: string, head: string) => Promise<PreflightHoldState>; isRunning: (ticketId: string) => boolean } | undefined;
   // BOS-1093: a set private-details list that can't be read says so once, in the log and to the owner, and the scan runs its secret rules only.
   const scanListWarning: ScanListWarning = {
     log: (m) => app.log.warn(m),
@@ -1114,9 +1114,9 @@ export async function buildApp(opts: AppOptions) {
     // The merge line jam alert (BOS-766) reads the same view the Merge queue screen does; `mergeQueue` is
     // built below, so this resolves it per pass.
     mergeJam: () => mergeJam.run(),
-    // BOS-4242: only a delete pass a merge queued is run here, once its 10-minute window opens; idle minutes make no GitHub
-    // call. The pass is started without awaiting it (as the idle timer below does), so a slow or rate-limited GitHub call
-    // cannot hold the minute sweep or a blue/green demotion waiting for background passes to finish.
+    // BOS-4242/BOS-4308: only a delete pass a merge queued is run here, once its 30-minute window opens (at most 5 deletes per
+    // pass, <= 10/hour); idle minutes make no GitHub call. The pass is started without awaiting it (as the idle timer below does),
+    // so a slow or rate-limited GitHub call cannot hold the minute sweep or a blue/green demotion waiting for background passes to finish.
     ciBranchSweep: () => {
       void review.ciBranchPending()?.catch(() => undefined);
       return Promise.resolve(undefined);
@@ -1496,6 +1496,9 @@ export async function buildApp(opts: AppOptions) {
     onLive: (ticketId) => feedback.syncFeaturesOf([ticketId]),
     recordGithubCall: (event) => githubCalls.record(event),
     githubRateLimit,
+    alert: (input) => alerts.raise(input),
+    preflightActive: (ticketId) => ciPreflightLate?.isRunning(ticketId) ?? false,
+    now: opts.now,
     log: (m) => app.log.warn(m),
   });
   review.setWakeHook((agentId, w) => scheduler.notify(agentId, w));
@@ -1862,10 +1865,10 @@ export async function buildApp(opts: AppOptions) {
   const stopReleaseWatch = releaseWatch.start();
   app.addHook("onClose", async () => stopReleaseWatch());
   // BOS-1749: bossman-ci/* branches the gate's own cleanup missed (a restart mid-check, a refused delete) are deleted from GitHub.
-  // BOS-4242: through the one throttled pass, so a merge can bring it forward and a queued pass runs on the minute sweep, never
-  // more than once in 10 minutes. This idle timer stays the 30-minute leftover schedule: first 5 minutes after start (so old
-  // leftovers go without anyone asking), then every 30 minutes; branches under 6 hours old with no ticket, and branches of
-  // tickets still open, stay.
+  // BOS-4242/BOS-4308: through the one throttled pass (at most 5 deletes per 30-minute pass, <= 10/hour, routed through BOS-4241's
+  // hourly write limiter, raising a CEO alert card if > 25 branches or > 5 consecutive delete failures are seen). This idle timer
+  // stays the 30-minute leftover schedule: first 5 minutes after start, then every 30 minutes; branches under 6 hours old with no
+  // ticket, active CI waits or pre-review runs, and branches of tickets still open, stay.
   const sweepCi = () => void review.ciBranchIdle()?.catch(() => undefined);
   const ciSweepFirst = setTimeout(sweepCi, 5 * 60_000);
   const ciSweepEvery = setInterval(sweepCi, 30 * 60_000);
