@@ -1589,6 +1589,93 @@ describe("$BOSSMAN_SCRATCH as program word and as tar -C value (BOS-4027)", () =
   });
 });
 
+describe("$BOSSMAN_SCRATCH as a find path (BOS-4667)", () => {
+  // The literal-path forms (scratch folder written out; a made-up path) were already allowed before BOS-4667.
+  it.each([
+    "find /srv/scratch/0b7e1c2a-1111-4222-8333-444455556666 -type f -name 'sta3526*' -exec sha256sum {} +",
+    "find /srv/scratch/0b7e1c2a-1111-4222-8333-444455556666/new /srv/scratch/0b7e1c2a-1111-4222-8333-444455556666/final -type f -exec sha256sum {} +",
+    "find /srv/scratch/0b7e1c2a-1111-4222-8333-444455556666 /srv/runs/9f8e7d6c-1111-4222-8333-444455556666 -name 'sta3363*' -not -path '*/node_modules/*'",
+  ])("lets the literal form %j through", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  // Each raised a destructive-guard owner card ("find with an option only known when it runs") before BOS-4667.
+  it.each([
+    `find "$BOSSMAN_SCRATCH" -type f -name 'sta3526*' -exec sha256sum {} +`,
+    `find "$BOSSMAN_SCRATCH/new" "$BOSSMAN_SCRATCH/final" -type f -exec sha256sum {} +`,
+    `find "$BOSSMAN_SCRATCH" /srv/runs/9f8e7d6c-1111-4222-8333-444455556666 -name 'sta3363*' -not -path '*/node_modules/*'`,
+    "find $BOSSMAN_SCRATCH -name x",
+    "find $BOSSMAN_SCRATCH/ -type f",
+    "find $BOSSMAN_SCRATCH/a/b.c -type f",
+    "find ${BOSSMAN_SCRATCH} -name x",
+    '"find" "${BOSSMAN_SCRATCH}/new" -name x',
+    "find ${BOSSMAN_SCRATCH:-/tmp} -name x",
+    "find ${BOSSMAN_SCRATCH:-/tmp}/new -name x",
+    "find . -newer $BOSSMAN_SCRATCH/stamp",
+    `cd /srv/x && find "$BOSSMAN_SCRATCH" -name x | sort`,
+    `find "$BOSSMAN_SCRATCH" -name x -exec grep -l y {} +`,
+    `bash -c 'find "$BOSSMAN_SCRATCH" -type f'`,
+    `timeout 30 find "$BOSSMAN_SCRATCH" -type f`,
+    `TMPDIR=$BOSSMAN_SCRATCH/t; find "$BOSSMAN_SCRATCH" -type f`,
+  ])("lets %j through without a destructive-guard card", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  it("lets the argv bash -lc form through", () => {
+    const argv = ["bash", "-lc", `find "$BOSSMAN_SCRATCH" -type f -exec sha256sum {} +`];
+    expect(commandRisks(argv)).toEqual([]);
+    expect(evaluatePermission({ title: argv.join(" "), kind: "execute", rawInput: { command: argv } }, []).outcome).toBe("allow");
+  });
+
+  it.each([
+    // Still destructive, whatever the path
+    `find "$BOSSMAN_SCRATCH" -delete`,
+    `find "$BOSSMAN_SCRATCH" -exec rm {} +`,
+    `find "$BOSSMAN_SCRATCH" -execdir shred {} +`,
+    `find "$BOSSMAN_SCRATCH" -exec $X {} +`,
+    `find "$BOSSMAN_SCRATCH" $X`,
+    `find "$BOSSMAN_SCRATCH" -name x "$X"`,
+    // Other variables stay as they were
+    `find "$S" -name x`,
+    `find "$TMPDIR" -name x`,
+    `find "$TMPDIR/x" -name x`,
+    `find "$HOME" -name x`,
+    `find "$BOSSMAN_SCRATCH2" -name x`,
+    `find "$bossman_scratch" -name x`,
+    // Unsafe shapes
+    `find "$BOSSMAN_SCRATCH/.." -name x`,
+    `find "$BOSSMAN_SCRATCH/../x" -name x`,
+    `find "$BOSSMAN_SCRATCH/a/../b" -name x`,
+    `find "$BOSSMAN_SCRATCH"x -name y`,
+    `find "$BOSSMAN_SCRATCH""-delete"`,
+    "find $BOSSMAN_SCRATCH/* -name x",
+    "find $BOSSMAN_SCRATCH/{a,b} -name x",
+    "find $BOSSMAN_SCRATCH/$X -name x",
+    "find ${BOSSMAN_SCRATCH:-$HOME} -name x",
+    "find ${BOSSMAN_SCRATCH:-rel} -name x",
+    "find ${BOSSMAN_SCRATCH:=/tmp} -name x",
+    "find ${BOSSMAN_SCRATCH:-/tmp/..} -name x",
+    "find ${BOSSMAN_SCRATCH:--delete} -name x",
+    // Reassignment, IFS, escapes, container or remote
+    "BOSSMAN_SCRATCH=-delete; find $BOSSMAN_SCRATCH",
+    'BOSSMAN_SCRATCH="/tmp/a -delete "; find $BOSSMAN_SCRATCH',
+    "BOSSMAN_SCRATCH=/tmp/x find $BOSSMAN_SCRATCH -name x",
+    "export BOSSMAN_SCRATCH=-delete; find $BOSSMAN_SCRATCH",
+    "unset BOSSMAN_SCRATCH; find . $BOSSMAN_SCRATCH",
+    "read BOSSMAN_SCRATCH; find $BOSSMAN_SCRATCH",
+    "IFS=/; find $BOSSMAN_SCRATCH -name x",
+    `find $'\\x2e' "$BOSSMAN_SCRATCH" -name x`,
+    `docker exec c find "$BOSSMAN_SCRATCH" -name x -delete`,
+    `docker exec c find "$BOSSMAN_SCRATCH" -name x`,
+    `ssh host 'find "$BOSSMAN_SCRATCH" -name x'`,
+  ])("still sends %j to the owner", (c) => {
+    expect(destroys(c), c).toBe(true);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+});
+
 describe("inline interpreter probes route to CEO / $BOSSMAN_SCRATCH refusal while real owner-tier actions stay with owner (BOS-4329)", () => {
   const HOL_826 = `node --input-type=module -e 'import { chromium } from "@playwright/test"; import http from "node:http"; import fs from "node:fs"; const dir = "/home/node/workspaces/reviews/abc123"; const srv = http.createServer((req, res) => res.end(fs.readFileSync(dir + "/index.html"))); srv.listen(0, "127.0.0.1", async () => { const { port } = srv.address(); const b = await chromium.launch(); const page = await b.newPage(); await page.goto(\`http://127.0.0.1:\${port}/\`); console.log(await page.$eval("h1", e => e.textContent), await page.$$eval("li", els => els.length)); await b.close(); srv.close(); });'`;
 
