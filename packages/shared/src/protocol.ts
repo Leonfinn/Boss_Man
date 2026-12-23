@@ -298,7 +298,7 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     fence: z.boolean().optional(),
   }),
   /** The ticket is finished with its worktree: save any uncommitted work and free it (R38). */
-  // keepScratch (BOS-3938): a merged ticket's copy is freed but its scratch stays for its watch; absent from an older server, and ignored by an older runner (which then drops the scratch 6 hours after the release, as before).
+  // keepScratch (BOS-3938): a merged ticket's copy is freed but its scratch stays for its watch; absent from an older server. An older runner ignores it and drops scratch quiet for 6 hours during the release itself, so the server sends it (and frees merged copies at all) only to a runner whose disk report carries storeBytes.
   z.object({ type: z.literal("workspace.release"), projectId: Uuid, ticketId: Uuid, keepScratch: z.boolean().optional() }),
   /**
    * Asks for the ticket's changes against its base (R39). Answered with a reply, not an event. With

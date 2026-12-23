@@ -37,11 +37,14 @@ async function setup(diskLimits: { releaseMerged?: boolean } = {}) {
     space: { freeBytes: number; totalBytes: number; holding?: boolean } = { freeBytes: 0, totalBytes: 0 },
     folders?: Extract<RunnerEvent, { type: "runner.disk" }>["folders"],
     opencodeDatabases?: Extract<RunnerEvent, { type: "runner.disk" }>["opencodeDatabases"],
+    storeBytes?: number,
   ) => {
     const event: RunnerEvent = {
       type: "runner.disk",
       // An old runner sends no free-space figures at all (totalBytes 0 here is left out).
       ...(space.totalBytes > 0 ? space : {}),
+      // Only a runner built with BOS-3938 sends storeBytes (and honours keepScratch).
+      ...(storeBytes !== undefined ? { storeBytes } : {}),
       ...(folders ? { folders } : {}),
       ...(opencodeDatabases ? { opencodeDatabases } : {}),
       usedBytes: tickets.reduce((a, t) => a + t.bytes, 0) + extra,
@@ -52,8 +55,10 @@ async function setup(diskLimits: { releaseMerged?: boolean } = {}) {
     await built.runners.ingest(runnerRow!, { seq: ++seq, at: clock.toISOString(), event });
     await new Promise((r) => setTimeout(r, 50));
   };
+  // A report from a runner built with BOS-3938 (it sends storeBytes).
+  const reportNew = (tickets: Array<{ ticketId: string; bytes: number }>) => report(tickets, 0, undefined, undefined, undefined, 500);
   const advance = (ms: number) => (clock = new Date(clock.getTime() + ms));
-  return { ...built, db, close, req, company, project, runnerRow: runnerRow!, sent, ticket, report, advance };
+  return { ...built, db, close, req, company, project, runnerRow: runnerRow!, sent, ticket, report, reportNew, advance };
 }
 
 describe("workspace clean-up and disk caps (R54)", () => {
@@ -89,12 +94,27 @@ describe("workspace clean-up and disk caps (R54)", () => {
 
     // One hour after the merge: too soon, nothing is freed.
     c.advance(3_600_000);
-    await c.report(all);
+    await c.reportNew(all);
     expect(c.sent).toEqual([]);
 
     // Past the quiet spell: only the merged ticket with no run is freed, and its scratch is kept.
     c.advance(6 * 3_600_000);
-    await c.report(all);
+    await c.reportNew(all);
+    expect(c.sent).toEqual([{ type: "workspace.release", projectId: c.project.id, ticketId: merged.id, keepScratch: true }]);
+  });
+
+  // Rod's must-fix 1: a runner not yet rebuilt ignores keepScratch and would drop a quiet ticket's scratch during the
+  // release, so its report (no storeBytes) frees no merged copy. The done-a-week release is unchanged.
+  it("frees no merged copy on a report from a runner not yet rebuilt (no storeBytes)", async () => {
+    const c = (ctx = await setup());
+    const merged = await c.ticket("Merged and watching");
+    const mergedAt = new Date("2026-10-16T08:00:00Z");
+    await c.db.update(tickets).set({ mergedAt, systemState: "watching", lastActivityAt: mergedAt }).where(eq(tickets.id, merged.id));
+    c.advance(12 * 3_600_000);
+    await c.report([{ ticketId: merged.id, bytes: 1000 }]);
+    expect(c.sent).toEqual([]);
+    // The same ticket on a rebuilt runner's report is freed.
+    await c.reportNew([{ ticketId: merged.id, bytes: 1000 }]);
     expect(c.sent).toEqual([{ type: "workspace.release", projectId: c.project.id, ticketId: merged.id, keepScratch: true }]);
   });
 
@@ -104,7 +124,7 @@ describe("workspace clean-up and disk caps (R54)", () => {
     const mergedAt = new Date("2026-10-16T08:00:00Z");
     await c.db.update(tickets).set({ mergedAt, systemState: "watching", lastActivityAt: mergedAt }).where(eq(tickets.id, merged.id));
     c.advance(12 * 3_600_000);
-    await c.report([{ ticketId: merged.id, bytes: 1000 }]);
+    await c.reportNew([{ ticketId: merged.id, bytes: 1000 }]);
     expect(c.sent).toEqual([]);
   });
 

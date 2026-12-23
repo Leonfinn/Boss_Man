@@ -235,6 +235,8 @@ services:
       NODE_OPTIONS: --max-old-space-size=${BOSSMAN_SERVER_HEAP_MB:-1536}
       # The stall profiler (BOS-602): 0 turns it off. Empty = on (the server checks only for "0").
       BOSSMAN_STALL_PROFILE: ${BOSSMAN_STALL_PROFILE:-}
+      # Freeing a merged ticket's working copy (BOS-3938): 0 keeps it until 7 days after done. Empty = on.
+      BOSSMAN_RELEASE_MERGED_WORKSPACES: ${BOSSMAN_RELEASE_MERGED_WORKSPACES:-}
       BOSSMAN_DB_POOL_MAX: ${BOSSMAN_DB_POOL_MAX:-}
       BOSSMAN_DB_CONNECT_TIMEOUT_MS: ${BOSSMAN_DB_CONNECT_TIMEOUT_MS:-}
       BOSSMAN_DB_IDLE_TIMEOUT_MS: ${BOSSMAN_DB_IDLE_TIMEOUT_MS:-}

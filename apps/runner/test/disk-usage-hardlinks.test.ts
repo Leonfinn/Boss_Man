@@ -177,20 +177,22 @@ describe("diskUsage counts a hard-linked file once (BOS-3938)", () => {
     expect(b).toBeLessThan(shared); // the package files were already counted with the store
   });
 
-  it("a ticket's freed figure leaves out a file another folder still links to", async () => {
-    const { storeFiles, ticketDirs } = layout();
+  it("a ticket walked after the store holds only its own files, while alone it still shows the shared ones once", async () => {
+    const { store, storeFiles, ticketDirs } = layout();
     const own = allocBytes(path.join(ticketDirs[0]!, "own.txt"));
     const shared = sumAlloc(storeFiles);
-    const freed = await diskUsage(ticketDirs[0]!, { freed: true });
+    const seen = new Set<string>();
+    await diskUsage(store, seen);
+    const afterStore = await diskUsage(ticketDirs[0]!, seen);
     const plain = await diskUsage(ticketDirs[0]!);
-    expect(freed).toBeGreaterThanOrEqual(own);
-    expect(freed).toBeLessThan(shared); // its own file and directory entries only
+    expect(afterStore).toBeGreaterThanOrEqual(own);
+    expect(afterStore).toBeLessThan(shared); // its own file and directory entries only
     // The plain walk of the same folder still shows the shared files once: what the folder holds, not what deleting it returns.
     expect(plain).toBeGreaterThanOrEqual(shared);
-    expect(freed).toBeLessThan(plain / 2);
+    expect(afterStore).toBeLessThan(plain / 2);
   });
 
-  it("a freed figure counts a file whose every name is inside the folder", async () => {
+  it("a file linked twice inside one folder counts once", async () => {
     const dir = tmp("bm-usage-inner-");
     const files = Array.from({ length: SHARED_FILES }, (_, i) => {
       const one = path.join(dir, `one-${i}`);
@@ -199,9 +201,9 @@ describe("diskUsage counts a hard-linked file once (BOS-3938)", () => {
       return one;
     });
     const expected = sumAlloc(files);
-    const freed = await diskUsage(dir, { freed: true });
-    expect(freed).toBeGreaterThanOrEqual(expected);
-    expect(freed).toBeLessThan(2 * expected); // once, not twice
+    const total = await diskUsage(dir);
+    expect(total).toBeGreaterThanOrEqual(expected);
+    expect(total).toBeLessThan(2 * expected); // once, not twice
   });
 
   it("a folder with no hard links is counted as before", async () => {
@@ -216,11 +218,8 @@ describe("diskUsage counts a hard-linked file once (BOS-3938)", () => {
     }
     const expected = sumAlloc(files);
     const plain = await diskUsage(dir);
-    const freed = await diskUsage(dir, { freed: true });
     expect(plain).toBeGreaterThanOrEqual(expected);
-    expect(freed).toBeGreaterThanOrEqual(expected);
     expect(plain).toBeLessThan(2 * expected);
-    expect(freed).toBeLessThan(2 * expected);
   });
 });
 
@@ -374,21 +373,22 @@ describe("two checkouts share installed packages via pnpm's store (BOS-3938)", (
     expect(binA.ino).toBe(binB.ino);
     expect(binA.nlink).toBeGreaterThanOrEqual(3);
 
-    const freedFirst = await diskUsage(first, { freed: true });
-    const freedSecond = await diskUsage(second, { freed: true });
     const seen = new Set<string>();
     const firstWithShared = await diskUsage(first, { seen });
     const addedBySecond = await diskUsage(second, { seen });
     const secondWithShared = await diskUsage(second);
     expect(firstWithShared).toBeGreaterThan(0);
     expect(addedBySecond).toBeLessThan(secondWithShared / 2);
-    expect(freedFirst).toBeLessThan(firstWithShared / 2);
-    expect(freedSecond).toBeLessThan(secondWithShared / 2);
 
-    // Typecheck and a test run both work in both checkouts against the shared package.
-    for (const dir of [first, second]) {
-      execFileSync(process.execPath, [tscBin, "--noEmit", "-p", path.join(dir, "tsconfig.json")], { cwd: dir, encoding: "utf8" });
-      execFileSync(process.execPath, ["--test", path.join(dir, "smoke.test.mjs")], { cwd: dir, encoding: "utf8" });
-    }
-  }, 30_000);
+    // Typecheck and a test run both work in both checkouts against the shared package. One tsc program over both
+    // checkouts (each file resolves shared-pkg from its own node_modules) and one node --test over both files: the
+    // same proof as one run per checkout, at half the process starts, which are most of this test's time.
+    const both = path.join(workRoot, "tsconfig.both.json");
+    writeFileSync(both, JSON.stringify({ extends: "./tickets/ticket-a/tsconfig.json", include: ["tickets/ticket-a/check.ts", "tickets/ticket-b/check.ts"] }));
+    execFileSync(process.execPath, [tscBin, "--noEmit", "-p", both], { cwd: workRoot, encoding: "utf8" });
+    execFileSync(process.execPath, ["--test", path.join(first, "smoke.test.mjs"), path.join(second, "smoke.test.mjs")], { cwd: workRoot, encoding: "utf8" });
+    // test-lines-ok: a whole-test timeout, not a speed assertion. Two pnpm installs and a tsc start take about 10 s
+    // here and 31 to 38 s on one busy CPU (squeeze, 22 Dec); 120 s fits GitHub's slower machines and still stops a
+    // hung install. What the test proves is the shared inodes and the counts above, never its speed.
+  }, 120_000);
 });

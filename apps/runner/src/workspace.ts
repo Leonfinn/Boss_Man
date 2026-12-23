@@ -201,18 +201,15 @@ function copyProject(dir: string): string | null {
  * one file used by 170 checkouts is 170 names for one block run. Adding up every name reported ~1 GB per ticket
  * and 152 GB in all. The ids are bigint, so a large inode number is never rounded into another file's.
  *
- *  - Default ("unique", like `du`): each file counts once however many of its names are under `target`. Pass a
- *    `Set<string>` (or `{ seen }`) to share one count across several calls: a shared file is counted in the first
- *    call that meets it (the store or first copy) and not again in the others, so the calls add up to the real use.
- *  - `{ freed: true }`: only what deleting `target` would give back: a file counts only when every one of its names
- *    is under `target`. A package file the store (or another ticket) still links to is not the ticket's cost.
+ * Each file counts once however many of its names are under `target`, like `du`. Pass a `Set<string>` (or `{ seen }`)
+ * to share one count across several calls: a shared file is counted in the first call that meets it and not again in
+ * the others, so the calls add up to the real use. housekeeping() walks the pnpm stores first with one shared set, so
+ * a ticket's figure then leaves out the package files the store holds (what freeing the copy would give back).
  */
-export async function diskUsage(target: string, seenOrOpts?: Set<string> | { freed?: boolean; seen?: Set<string> }): Promise<number> {
+export async function diskUsage(target: string, seenOrOpts?: Set<string> | { seen?: Set<string> }): Promise<number> {
   const opts = seenOrOpts instanceof Set ? { seen: seenOrOpts } : (seenOrOpts ?? {});
   let total = 0;
   const seen = opts.seen ?? new Set<string>();
-  // freed: a file with several names, how many of them were found under the target against how many exist.
-  const names = new Map<string, { bytes: number; found: bigint; links: bigint }>();
   const walk = async (p: string): Promise<void> => {
     const st = await lstat(p, { bigint: true }).catch(() => null);
     if (!st) return;
@@ -226,19 +223,12 @@ export async function diskUsage(target: string, seenOrOpts?: Set<string> | { fre
     }
     if (st.nlink > 1n && st.ino > 0n) {
       const key = `${st.dev}:${st.ino}`;
-      if (opts.freed) {
-        const e = names.get(key) ?? { bytes, found: 0n, links: st.nlink };
-        e.found += 1n;
-        names.set(key, e);
-        return;
-      }
       if (seen.has(key)) return;
       seen.add(key);
     }
     total += bytes;
   };
   await walk(target);
-  for (const e of names.values()) if (e.found >= e.links) total += e.bytes;
   return total;
 }
 

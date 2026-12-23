@@ -41,8 +41,11 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
       const byId = new Map(known.map((t) => [t.id, t]));
       const cutoff = now().getTime() - limits.retentionDays * 86_400_000;
       const mergedCutoff = now().getTime() - limits.mergedGraceMs;
-      // BOS-3938: tickets with a run still going keep their copy, whatever else is true of them.
-      const mergedIds = limits.releaseMerged ? known.filter((t) => t.companyId === runner.companyId && t.mergedAt && t.mergedAt.getTime() < mergedCutoff && t.lastActivityAt.getTime() < mergedCutoff && (t.state === "done" || t.state === "watching")).map((t) => t.id) : [];
+      // BOS-3938: tickets with a run still going keep their copy, whatever else is true of them. Only a runner that sends
+      // storeBytes (built with BOS-3938) honours keepScratch; an older one would drop a quiet ticket's scratch during the
+      // release itself, so a report without it frees no merged copy.
+      const runnerKeepsScratch = report.storeBytes !== undefined;
+      const mergedIds = limits.releaseMerged && runnerKeepsScratch ? known.filter((t) => t.companyId === runner.companyId && t.mergedAt && t.mergedAt.getTime() < mergedCutoff && t.lastActivityAt.getTime() < mergedCutoff && (t.state === "done" || t.state === "watching")).map((t) => t.id) : [];
       const busy = mergedIds.length ? new Set((await db.select({ ticketId: runs.ticketId }).from(runs).where(and(inArray(runs.ticketId, mergedIds), isNull(runs.endedAt)))).map((r) => r.ticketId)) : new Set<string | null>();
       const mergedFree = new Set(mergedIds.filter((id) => !busy.has(id)));
       const released: string[] = [];
