@@ -66,14 +66,13 @@ describe("figuresCardReading", () => {
     const [run] = await db().insert(runs).values({ companyId: s.appCo.id, agentId: s.ada.id, ticketId: s.ticket.id, fundingSourceId: s.api.id, startedAt: AT, inputTokens: 100 }).returning();
     await db().insert(costEvents).values({ runId: run!.id, companyId: s.appCo.id, agentId: s.ada.id, fundingSourceId: s.api.id, costMicros: 500_000, occurredAt: AT });
     await db().insert(costEvents).values({ companyId: s.appCo.id, fundingSourceId: s.api.id, costMicros: 250_000, occurredAt: AT });
+    // Another company's hand-posted cost on the same shared source must not enter our leftover.
+    await db().insert(costEvents).values({ companyId: s.otherCo.id, fundingSourceId: s.api.id, costMicros: 9_000_000, occurredAt: AT });
 
-    const f = fundingOf();
-    const b = whoUsedItBreakdown(await f.whoUsedIt(s.api.id, NOW, 7, 5, "UTC"), "agents");
-    expect(b.remainder).toBe(250_000);
-    const line = await figuresCardReading(db(), f, s.appCo.id, { card: "funding-who-used-it", source: "Shared API", by: "agents" }, { now: NOW, timeZone: "UTC" });
+    const line = await figuresCardReading(db(), fundingOf(), s.appCo.id, { card: "funding-who-used-it", source: "Shared API", by: "agents" }, { now: NOW, timeZone: "UTC" });
     expect(figuresReadingProblem(line)).toBeNull();
-    expect(line.endsWith(readingTail(b, dollar))).toBe(true);
     expect(line).toContain("$0.50 + $0.25 = $0.75, leftover 33%");
+    expect(line).not.toContain("$9.00");
   });
 
   it("collapses other companies into one Other companies part on by-company", async () => {
@@ -120,10 +119,20 @@ describe("figuresCardReading", () => {
     const whoB = whoUsedItBreakdown(await f.whoUsedIt(s.plan.id, NOW, 7, 5, "UTC"), "agents");
     const whoLine = await figuresCardReading(db(), f, s.appCo.id, { card: "funding-who-used-it", source: "Shared plan", by: "agents" }, { now: NOW, timeZone: "UTC" });
     expect(whoLine.endsWith(readingTail(whoB, tokenText))).toBe(true);
+    const [run] = await db().insert(runs).values({ companyId: s.appCo.id, agentId: s.ada.id, ticketId: s.ticket.id, fundingSourceId: s.api.id, startedAt: AT, inputTokens: 100 }).returning();
+    await db().insert(costEvents).values({ runId: run!.id, companyId: s.appCo.id, agentId: s.ada.id, fundingSourceId: s.api.id, costMicros: 500_000, occurredAt: AT });
+    await db().insert(costEvents).values({ companyId: s.appCo.id, fundingSourceId: s.api.id, costMicros: 250_000, occurredAt: AT });
+    const apiB = whoUsedItBreakdown(await f.whoUsedIt(s.api.id, NOW, 7, 5, "UTC"), "agents");
+    expect(apiB.remainder).toBe(250_000);
+    const apiLine = await figuresCardReading(db(), f, s.appCo.id, { card: "funding-who-used-it", source: "Shared API", by: "agents" }, { now: NOW, timeZone: "UTC" });
+    expect(apiLine.endsWith(readingTail(apiB, dollar))).toBe(true);
+    expect(apiLine).toContain("$0.50 + $0.25 = $0.75, leftover 33%");
   });
 
   it("asks which source when there is more than one, and refuses bad card options", async () => {
     const s = await setup();
+    await db().insert(runs).values({ companyId: s.appCo.id, fundingSourceId: s.plan.id, startedAt: AT, inputTokens: 10 });
+    await db().insert(runs).values({ companyId: s.appCo.id, fundingSourceId: s.api.id, startedAt: AT, inputTokens: 10 });
     await expect(figuresCardReading(db(), fundingOf(), s.appCo.id, { card: "funding-tokens" }, { now: NOW, timeZone: "UTC" })).rejects.toThrow(/Shared plan/);
     await expect(figuresCardReading(db(), fundingOf(), s.appCo.id, { card: "funding-tokens", source: "Nope" }, { now: NOW, timeZone: "UTC" })).rejects.toBeInstanceOf(FiguresReadingError);
     await expect(figuresCardReading(db(), fundingOf(), s.appCo.id, { card: "funding-tokens", source: "Shared plan", by: "agents" }, { now: NOW, timeZone: "UTC" })).rejects.toThrow(/by applies only/);

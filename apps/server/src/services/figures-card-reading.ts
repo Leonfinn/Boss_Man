@@ -192,15 +192,29 @@ function spendRows(rows: SpendReportRow[], by: "agent" | "feature" | "project"):
 
 const sourceName = (name: string) => name.replace(/\s+/g, " ").trim().slice(0, 60);
 
-async function fundingSource(funding: FiguresReadingDeps, wanted: string | undefined) {
-  const sources = await funding.list();
+/** Funding sources this company actually used: runs charged to it, or cost rows charged to it. */
+async function companySourceIds(db: Db, companyId: string): Promise<Set<string>> {
+  const runRows = await db
+    .selectDistinct({ id: runs.fundingSourceId })
+    .from(runs)
+    .leftJoin(engagements, eq(engagements.id, runs.engagementId))
+    .where(and(isNotNull(runs.fundingSourceId), sql`coalesce(${engagements.requesterCompanyId}, ${runs.companyId}) = ${companyId}`));
+  const costRows = await db
+    .selectDistinct({ id: costEvents.fundingSourceId })
+    .from(costEvents)
+    .where(sql`coalesce(${costEvents.chargedCompanyId}, ${costEvents.companyId}) = ${companyId}`);
+  return new Set([...runRows.map((r) => r.id!), ...costRows.map((r) => r.id)]);
+}
+
+async function fundingSource(funding: FiguresReadingDeps, wanted: string | undefined, allowed: ReadonlySet<string>) {
+  const sources = (await funding.list()).filter((s) => allowed.has(s.id));
   if (wanted) {
     const found = sources.find((s) => s.id === wanted || s.name.toLowerCase() === wanted.trim().toLowerCase());
     if (!found) throw new FiguresReadingError(`No funding source called "${wanted}" on this server.`);
     return found;
   }
   if (sources.length === 1) return sources[0]!;
-  if (!sources.length) throw new FiguresReadingError("There are no funding sources on this server.");
+  if (!sources.length) throw new FiguresReadingError("There are no funding sources your company has used.");
   throw new FiguresReadingError(`Name the funding source: ${sources.map((s) => `"${s.name}"`).join(", ")}.`);
 }
 
@@ -243,7 +257,7 @@ export async function figuresCardReading(
     return reading(`Spend page by ${split}, last ${period} days`, b, usd);
   }
 
-  const source = await fundingSource(funding, input.source);
+  const source = await fundingSource(funding, input.source, await companySourceIds(db, companyId));
   const label = sourceName(source.name);
 
   if (card === "funding-tokens") {

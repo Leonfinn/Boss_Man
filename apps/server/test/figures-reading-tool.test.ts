@@ -33,8 +33,11 @@ async function setup() {
   const [project] = await db.insert(projects).values({ companyId: appCo.company.id, name: "Site", repoUrl: "https://github.com/example/site.git" }).returning();
   const [fundingTicket] = await db.insert(tickets).values({ companyId: appCo.company.id, projectId: project!.id, title: "Fix Funding card", systemState: "in_progress", assigneeAgentId: worker!.id, branch: "bossman/funding", diffFiles: ["apps/server/src/services/funding.ts"] }).returning();
   const [plan] = await db.insert(fundingSources).values({ name: "Shared plan", kind: "subscription", provider: "anthropic" }).returning();
+  const [api] = await db.insert(fundingSources).values({ name: "Shared API", kind: "api_payg", provider: "ollama" }).returning();
+  const [otherOnly] = await db.insert(fundingSources).values({ name: "Other only", kind: "subscription", provider: "anthropic" }).returning();
   await db.insert(runs).values({ companyId: appCo.company.id, fundingSourceId: plan!.id, startedAt: AT, inputTokens: 425 });
   await db.insert(runs).values({ companyId: otherCo.company.id, fundingSourceId: plan!.id, startedAt: AT, inputTokens: 1_000 });
+  await db.insert(runs).values({ companyId: otherCo.company.id, fundingSourceId: otherOnly!.id, startedAt: AT, inputTokens: 777 });
   const reg = (await req("POST", `/api/companies/${appCo.company.id}/runner`)).json() as { runnerId: string };
   const diffFiles = new Map<string, string[]>([[fundingTicket!.id, ["apps/server/src/services/funding.ts"]]]);
   const setDiff = (ticketId: string, files: string[]) => diffFiles.set(ticketId, files);
@@ -67,7 +70,7 @@ async function setup() {
     clients.push(c);
     return c;
   };
-  return { ...built, db, close, appCo, otherCo, analyst: analyst!, worker: worker!, nobody: nobody!, fundingTicket: fundingTicket!, plan: plan!, setDiff, mcp };
+  return { ...built, db, close, appCo, otherCo, analyst: analyst!, worker: worker!, nobody: nobody!, fundingTicket: fundingTicket!, plan: plan!, api: api!, otherOnly: otherOnly!, setDiff, mcp };
 }
 
 beforeEach(async () => {
@@ -125,6 +128,22 @@ describe("figures_reading tool", () => {
     expect(spendOk.isError).not.toBe(true);
     const fundingDenied = await dev.callTool({ name: "figures_reading", arguments: { card: "funding-tokens", source: "Shared plan" } });
     expect(fundingDenied.isError).toBe(true);
+  });
+
+  it("only allows funding sources our company has used, and answers other sources as not found", async () => {
+    await ctx.db.insert(runs).values({ companyId: ctx.appCo.company.id, fundingSourceId: ctx.api.id, startedAt: AT, inputTokens: 5 });
+    const ceo = await ctx.mcp(ctx.appCo.company.id, ctx.appCo.ceo.id);
+    const noSource = await ceo.callTool({ name: "figures_reading", arguments: { card: "funding-tokens" } });
+    expect(noSource.isError).toBe(true);
+    expect(textOf(noSource)).toContain('"Shared plan"');
+    expect(textOf(noSource)).toContain('"Shared API"');
+    expect(textOf(noSource)).not.toContain("Other only");
+
+    const otherSource = await ceo.callTool({ name: "figures_reading", arguments: { card: "funding-by-company", source: "Other only" } });
+    expect(otherSource.isError).toBe(true);
+    expect(textOf(otherSource)).toContain('No funding source called "Other only"');
+    expect(textOf(otherSource)).not.toContain("777 tokens");
+    expect(textOf(otherSource)).not.toContain("Other Co");
   });
 
   it("gives a line the move to review accepts, and the refusal names the tool", async () => {
