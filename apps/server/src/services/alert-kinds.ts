@@ -371,7 +371,8 @@ export const ALERT_KINDS = {
   // app.ts (BOS-4616): the runner isn't starting Google's agy (it no longer keeps other programs from its sign-in, or that
   // couldn't be confirmed twice running), so Google agents wait. The owner can't fix it and no sign-in helps; the CEO can move
   // the agents to another model. Stops at the CEO; one card per company, closed by itself (googleAgyStarts). The `_owner` row is
-  // used instead while the CEO can't act, and also closes once it can (ceoCanAct).
+  // used instead while the CEO can't act, and also closes once it can (ceoCanAct); one card per stop, opened again if the CEO
+  // gets stuck again (BOS-4653, google-stopped-card.ts).
   google_agy_stopped: {
     topRung: "ceo",
   },

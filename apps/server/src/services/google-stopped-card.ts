@@ -1,14 +1,27 @@
 // BOS-4616: who hears that the runner isn't starting Google's agy, and in what words. The CEO does, since it can move the
 // agents to another model. When the CEO can't act (it is on Google itself, so the same stop holds it; or it is paused, missing
 // or out of usage) a card to it would wait unread until the stop ends, so the owner gets one they can act on instead.
-import { and, eq, isNull } from "drizzle-orm";
+//
+// BOS-4653: the owner gets one card and one notice per stop. The card closes while the CEO can work and is opened again if the
+// CEO gets stuck again; its dedupe key stays with it until the stop is over (alert-clearing.ts check, releaseStoppedCards), so
+// the next stop makes a new card. While it is open its words follow what is true now (refreshOwnerCards).
+import { and, eq, inArray, isNull, like, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, companies, fundingSources } from "../db/schema.js";
+import { agents, companies, decisions, fundingSources, runners } from "../db/schema.js";
+import { record } from "./activity.js";
+import { mergeContext } from "./decision-context.js";
 
-export type StuckCeo = { name: string | null; why: "google" | "paused" | "missing" | "cannot_run" };
+const OWNER_KEY = "google-agy-stopped-owner:";
+export const stoppedKey = (companyId: string) => `google-agy-stopped:${companyId}`;
+export const stoppedOwnerKey = (companyId: string) => `${OWNER_KEY}${companyId}`;
+
+type CanRun = (companyId: string) => Promise<boolean>;
+
+/** Everything that keeps the CEO from acting, so the card can give the step for each. `name` null: the company has no CEO. */
+export type StuckCeo = { name: string | null; google: boolean; paused: boolean; cannotRun: boolean };
 
 /** Why the company's CEO can't act on a card now, or null when it can. In a paused company nobody works, so its cards wait with it. */
-export async function stuckCeo(db: Db, companyId: string, ceoCanRun: (companyId: string) => Promise<boolean>): Promise<StuckCeo | null> {
+export async function stuckCeo(db: Db, companyId: string, ceoCanRun: CanRun): Promise<StuckCeo | null> {
   const [company] = await db.select({ paused: companies.paused }).from(companies).where(eq(companies.id, companyId));
   if (!company || company.paused) return null;
   const [ceo] = await db
@@ -16,17 +29,26 @@ export async function stuckCeo(db: Db, companyId: string, ceoCanRun: (companyId:
     .from(agents)
     .leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
     .where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
-  if (!ceo) return { name: null, why: "missing" };
+  if (!ceo) return { name: null, google: false, paused: false, cannotRun: false };
   const cannotRun = !(await ceoCanRun(companyId));
-  if (cannotRun && ceo.provider === "google") return { name: ceo.name, why: "google" };
-  if (ceo.paused) return { name: ceo.name, why: "paused" };
-  return cannotRun ? { name: ceo.name, why: "cannot_run" } : null;
+  if (!cannotRun && !ceo.paused) return null;
+  return { name: ceo.name, google: cannotRun && ceo.provider === "google", paused: ceo.paused, cannotRun };
 }
 
 /** Closes the owner's card: the CEO can deal with it from here. Not while the company is paused, when nobody works. */
-export async function ceoCanAct(db: Db, companyId: string, ceoCanRun: (companyId: string) => Promise<boolean>): Promise<boolean> {
+export async function ceoCanAct(db: Db, companyId: string, ceoCanRun: CanRun): Promise<boolean> {
   const [company] = await db.select({ paused: companies.paused }).from(companies).where(eq(companies.id, companyId));
   return !!company && !company.paused && !(await stuckCeo(db, companyId, ceoCanRun));
+}
+
+/** The company's agents set to run on Google: the ones a stop keeps waiting. */
+export async function googleAgents(db: Db, companyId: string): Promise<Array<{ id: string; name: string }>> {
+  return db
+    .select({ id: agents.id, name: agents.name })
+    .from(agents)
+    .innerJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
+    .where(and(eq(agents.companyId, companyId), eq(fundingSources.provider, "google"), isNull(agents.retiredAt)))
+    .orderBy(agents.name);
 }
 
 /** The owner's steps, by the names on the Agents page. */
@@ -37,10 +59,62 @@ const moveSteps = (name: string | null) =>
 export function googleStoppedText(reason: string, waiting: string[], stuck: StuckCeo | null): string {
   const start = `${reason} Waiting here: ${waiting.join(", ")}. Signing in to Google again doesn't help.`;
   const end = "This card closes by itself once the runner starts Google's tool again";
-  if (!stuck) return `${start} If their work can't wait, move them to another model. ${end}.`;
-  if (stuck.why === "google") {
-    return `${start} Your CEO, ${stuck.name}, is one of them, so it can't deal with this and you are told instead. To get work going again, move the CEO off Google: ${moveSteps(stuck.name)}. The CEO can then move the others. ${end}, or once the CEO can work.`;
+  if (!stuck) return `${start} If their work can't wait, move them to another model. ${end}, or once no agent here is on Google.`;
+  const ownerEnd = `${end}, once no agent here is on Google, or once the CEO can work.`;
+  const { name } = stuck;
+  if (stuck.google) {
+    const both = stuck.paused ? ` Then, on the same page, press Start on ${name}'s row, since it is paused too.` : "";
+    const others = waiting.length > 1 ? " The CEO can then move the others." : "";
+    return `${start} Your CEO, ${name}, is one of them${stuck.paused ? " and is paused too" : ""}, so it can't deal with this and you are told instead. To get work going again, move the CEO off Google: ${moveSteps(name)}.${both}${others} ${ownerEnd}`;
   }
-  const why = stuck.why === "missing" ? "This company has no CEO" : stuck.why === "paused" ? `Your CEO, ${stuck.name}, is paused` : `Your CEO, ${stuck.name}, can't run right now either (its usage or sign-in)`;
-  return `${start} ${why}, so you are told instead. If their work can't wait, move each one to another model: ${moveSteps(null)}. ${end}, or once the CEO can work.`;
+  const cannotRun = "can't run right now either (its usage or sign-in)";
+  const why = name === null ? "This company has no CEO" : `Your CEO, ${name}, ${stuck.paused ? `is paused${stuck.cannotRun ? ` and ${cannotRun}` : ""}` : cannotRun}`;
+  const resume = stuck.paused && !stuck.cannotRun ? ` To let the CEO deal with it, press Start on ${name}'s row on the Agents page.` : "";
+  return `${start} ${why}, so you are told instead.${resume} If their work can't wait${resume ? " for that" : ""}, move each one to another model: ${moveSteps(null)}. ${ownerEnd}`;
+}
+
+const reword = async (db: Db, id: string, was: string, question: string) => {
+  if (was !== question) await db.update(decisions).set({ question }).where(and(eq(decisions.id, id), eq(decisions.status, "open")));
+};
+
+/**
+ * The owner's card of the stop that is on, if it has one: reworded while open, opened again when Boss Man closed it because the
+ * CEO could work, left alone once answered. The row keeps its notice, so the owner isn't told twice. False: this stop has no card yet.
+ */
+export async function ownerCardAgain(db: Db, companyId: string, question: string): Promise<boolean> {
+  const [card] = await db.select({ id: decisions.id, status: decisions.status, question: decisions.question }).from(decisions).where(eq(decisions.dedupeKey, stoppedOwnerKey(companyId))).limit(1);
+  if (!card) return false;
+  if (card.status === "open") await reword(db, card.id, card.question, question);
+  if (card.status === "withdrawn") {
+    const [back] = await db
+      .update(decisions)
+      .set({ status: "open", answeredAt: null, question, context: sql`${mergeContext({})} - 'withdrawn'` })
+      .where(and(eq(decisions.id, card.id), eq(decisions.status, "withdrawn"), sql`${decisions.context}->'withdrawn'->>'by' = 'system'`))
+      .returning({ id: decisions.id });
+    if (back) await record(db, { companyId, kind: "decision_reopened", summary: `Boss Man opened "${question.slice(0, 120)}" again: the CEO can't deal with it after all` });
+  }
+  return true;
+}
+
+/** Rewords every open owner card whose facts changed (the CEO was moved off Google, started or paused; an agent moved). No notice. */
+export async function refreshOwnerCards(db: Db, ceoCanRun: CanRun): Promise<void> {
+  const open = await db
+    .select({ id: decisions.id, companyId: decisions.companyId, question: decisions.question, stop: runners.agyStopReason })
+    .from(decisions)
+    .innerJoin(runners, eq(runners.companyId, decisions.companyId))
+    .where(and(eq(decisions.status, "open"), like(decisions.dedupeKey, `${OWNER_KEY}%`)));
+  for (const card of open) {
+    if (!card.stop) continue;
+    const waiting = await googleAgents(db, card.companyId);
+    const stuck = await stuckCeo(db, card.companyId, ceoCanRun);
+    if (stuck && waiting.length) await reword(db, card.id, card.question, googleStoppedText(card.stop, waiting.map((a) => a.name), stuck));
+  }
+}
+
+/** A stop is over (or a new one begins): its closed and answered cards let go of their keys, so the next stop makes a new card. */
+export async function releaseStoppedCards(db: Db, companyId: string): Promise<void> {
+  await db
+    .update(decisions)
+    .set({ dedupeKey: null })
+    .where(and(inArray(decisions.dedupeKey, [stoppedKey(companyId), stoppedOwnerKey(companyId)]), ne(decisions.status, "open")));
 }

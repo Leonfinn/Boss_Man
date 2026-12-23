@@ -417,6 +417,147 @@ describe("a runner that isn't starting agy", () => {
     expect(forOwner!.question).not.toContain("is one of them");
   });
 
+  // BOS-4653, Freddy's simulation on BOS-4616: a CEO going in and out of its usage limit gave the owner a card and a notice each time.
+  /** The CEO on a Claude account that is used up, or has room again. */
+  const claudeCeo = async (c: NonNullable<typeof ctx>) => {
+    const claude = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    await ceoIs(c, { name: "Morgan", agentKind: "claude_code", fundingSourceId: claude.id });
+    return (usedUp: boolean) =>
+      c.db
+        .update(fundingSources)
+        .set(usedUp ? { usedUpSince: new Date(), usedUpUntil: new Date(Date.now() + 3_600_000), usedUpResetKnown: true } : { usedUpSince: null, usedUpUntil: null, usedUpResetKnown: false })
+        .where(eq(fundingSources.id, claude.id));
+  };
+  const ownerCards = async (c: NonNullable<typeof ctx>) => (await cards(c)).filter((d) => d.tier === "owner");
+  const notices = async (c: NonNullable<typeof ctx>) => {
+    let n = 0;
+    for (const d of await ownerCards(c)) n += await told(c, d.id);
+    return n;
+  };
+
+  it("one stop, the CEO in and out of its limit 15 times: one card and one notice for the owner; the next stop gives new ones", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.agentOn(g.id, "gemini-3-pro");
+    const limit = await claudeCeo(c);
+    for (let i = 0; i < 15; i++) {
+      await limit(true);
+      await stopped(c, OPEN, true);
+      expect((await ownerCards(c)).filter((d) => d.status === "open")).toHaveLength(1);
+      await limit(false);
+      await c.alerts.sweep();
+      expect((await ownerCards(c)).filter((d) => d.status === "open")).toHaveLength(0);
+      await stopped(c, OPEN, true); // the CEO's turn: it has its own card
+    }
+    expect((await cards(c)).filter((d) => d.tier === "ceo")).toHaveLength(1);
+    expect(await ownerCards(c)).toHaveLength(1);
+    expect(await notices(c)).toBe(1);
+
+    // Now it stays stuck: the same card is open again, and stays open, with nothing left of its closing.
+    await limit(true);
+    await stopped(c, OPEN, true);
+    await c.alerts.sweep();
+    await stopped(c, OPEN, true);
+    const [first] = await ownerCards(c);
+    expect(first).toMatchObject({ status: "open", answeredAt: null });
+    expect(first!.context).not.toHaveProperty("withdrawn");
+    expect(await ownerCards(c)).toHaveLength(1);
+    expect(await notices(c)).toBe(1);
+
+    // Google's tool starts again, then stops again: a new card, and the owner is told again.
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    expect(await closed(c, first!.id)).toBe("withdrawn");
+    await stopped(c, OPEN, true);
+    const after = await ownerCards(c);
+    expect(after).toHaveLength(2);
+    expect(after.filter((d) => d.status === "open").map((d) => d.id)).not.toContain(first!.id);
+    expect(after.filter((d) => d.status === "open")).toHaveLength(1);
+    expect(await notices(c)).toBe(2);
+  });
+
+  it("a stop that ended while the owner's card was closed doesn't bring that card back in the next one", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.agentOn(g.id, "gemini-3-pro");
+    const limit = await claudeCeo(c);
+    await limit(true);
+    await stopped(c, OPEN, true);
+    await limit(false);
+    await c.alerts.sweep();
+    // The runner's record says the stop is over, but the server went down before it handled that.
+    await c.db.update(runners).set({ agyStopReason: null }).where(eq(runners.companyId, c.company.id));
+    await limit(true);
+    await stopped(c, OPEN, true);
+    const made = await ownerCards(c);
+    expect(made.map((d) => d.status).sort()).toEqual(["open", "withdrawn"]);
+    expect(await notices(c)).toBe(2);
+  });
+
+  it("a card the owner answered stays answered for the rest of the stop, whatever the CEO does", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.agentOn(g.id, "gemini-3-pro");
+    const limit = await claudeCeo(c);
+    await limit(true);
+    await stopped(c, OPEN, true);
+    const [card] = await ownerCards(c);
+    await c.db.update(decisions).set({ status: "answered" }).where(eq(decisions.id, card!.id));
+    await limit(false);
+    await c.alerts.sweep();
+    await limit(true);
+    await stopped(c, OPEN, true);
+    expect((await ownerCards(c)).map((d) => d.status)).toEqual(["answered"]);
+  });
+
+  it("a CEO both paused and on Google: the card has the steps for both, and drops each once it is done, with no second notice", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.agentOn(g.id, "gemini-3-pro");
+    await ceoIs(c, { name: "Morgan", paused: true, agentKind: "antigravity", fundingSourceId: g.id, model: "gemini-3-pro" });
+    await stopped(c, OPEN, true);
+    const [card] = await ownerCards(c);
+    expect(card!.question).toContain("Your CEO, Morgan, is one of them and is paused too");
+    expect(card!.question).toContain("press Edit Morgan, choose an Agent other than Antigravity (Google)");
+    expect(card!.question).toContain("press Start on Morgan's row");
+
+    // Moved off Google, still paused. The once-a-minute sweep rewrites the card; it doesn't wait for the runner's next reading.
+    await ceoIs(c, { agentKind: "claude_code", fundingSourceId: null, model: null });
+    await c.alerts.sweep();
+    const [moved] = await ownerCards(c);
+    expect(moved).toMatchObject({ id: card!.id, status: "open" });
+    expect(moved!.question).toContain("Your CEO, Morgan, is paused");
+    expect(moved!.question).toContain("press Start on Morgan's row");
+    expect(moved!.question).not.toContain("is one of them");
+    expect(moved!.question).not.toContain("Edit Morgan");
+    expect(moved!.question).toContain("Waiting here: Agent gemini-3-pro.");
+    await stopped(c, OPEN, true);
+    expect(await ownerCards(c)).toHaveLength(1);
+    expect(await notices(c)).toBe(1);
+
+    // Started: the CEO can deal with it, so the owner's card goes.
+    await ceoIs(c, { paused: false });
+    await c.alerts.sweep();
+    expect((await ownerCards(c)).map((d) => d.status)).toEqual(["withdrawn"]);
+  });
+
+  it("the other way round: a paused CEO on Google that is started first is asked only to move", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await ceoIs(c, { name: "Morgan", paused: true, agentKind: "antigravity", fundingSourceId: g.id, model: "gemini-3-pro" });
+    await stopped(c, OPEN, true);
+    await ceoIs(c, { paused: false });
+    await c.alerts.sweep();
+    const [card] = await ownerCards(c);
+    expect(card).toMatchObject({ status: "open" });
+    expect(card!.question).toContain("press Edit Morgan");
+    expect(card!.question).not.toContain("press Start");
+    // Only the CEO is on Google, so there is nobody else to move; moved while paused again, the card has nothing left to say.
+    expect(card!.question).not.toContain("move the others");
+    await ceoIs(c, { paused: true, agentKind: "claude_code", fundingSourceId: null, model: null });
+    await c.alerts.sweep();
+    expect((await ownerCards(c)).map((d) => d.status)).toEqual(["withdrawn"]);
+  });
+
   it("no card when nobody works on the Google source, or after the owner's own Sign out", async () => {
     const c = (ctx = await setup());
     const g = await c.google();

@@ -80,7 +80,7 @@ import { failureRecorded, joinMainCiFailure, logFailureKey, noteCheckFailure } f
 import { isMainRerun } from "./services/main-rerun.js";
 import { mainFaultFor } from "./services/main-rot.js";
 import { alertClearing } from "./services/alert-clearing.js";
-import { ceoCanAct, googleStoppedText, stuckCeo } from "./services/google-stopped-card.js";
+import { ceoCanAct, googleAgents, googleStoppedText, ownerCardAgain, refreshOwnerCards, releaseStoppedCards, stoppedKey, stoppedOwnerKey, stuckCeo } from "./services/google-stopped-card.js";
 import { recheckDeadlines, runnerRebuilt, securityAlertChanged, ticketStateChanged } from "./services/stale-requests.js";
 import { closeInvalidCards } from "./services/card-validity.js";
 import { WatchdogError, watchdogService } from "./services/watchdog.js";
@@ -937,21 +937,24 @@ export async function buildApp(opts: AppOptions) {
     // the CEO can't act (google-stopped-card.ts): at once when agy was seen to answer other programs, otherwise at the second reading
     // in a row, since one busy moment passes by itself. None while no agent here is on Google, or after the owner's own Sign out.
     // Every reading asks again who can act: the owner is told once the CEO gets stuck, and the CEO once it is free again.
-    const stoppedKey = `google-agy-stopped:${companyId}`;
-    const stoppedOwnerKey = `google-agy-stopped-owner:${companyId}`;
+    // BOS-4653: the owner has one card per stop, opened again and reworded rather than raised again.
     if (stopped) {
+      // A stop's first reading lets go of the last stop's cards too, in case the server was down when that one ended.
+      if (!wasStopped) await releaseStoppedCards(db, companyId);
       if (ownerSignedOut || !(stopped.sure || wasStopped)) return;
-      const waiting = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.fundingSourceId, source.id), isNull(agents.retiredAt)));
+      const waiting = await googleAgents(db, companyId);
       if (!waiting.length) return;
       const stuck = await stuckCeo(db, companyId, (id) => scheduler.ceoCanRun(id));
+      const question = googleStoppedText(stopped.reason, waiting.map((a) => a.name), stuck);
+      if (stuck && (await ownerCardAgain(db, companyId, question))) return;
       const raised = await alerts.raise({
         companyId,
         kind: stuck ? "google_agy_stopped_owner" : "google_agy_stopped",
         from: stuck ? "owner" : "ceo",
         ...(stuck ? { why: "Google agents are stopped and the CEO can't act on it" } : {}),
         about: waiting.map((a) => a.id),
-        question: googleStoppedText(stopped.reason, waiting.map((a) => a.name), stuck),
-        dedupeKey: stuck ? stoppedOwnerKey : stoppedKey,
+        question,
+        dedupeKey: stuck ? stoppedOwnerKey(companyId) : stoppedKey(companyId),
         clearWhen: [{ kind: "googleAgyStarts", companyId }, ...(stuck ? [{ kind: "ceoCanAct" as const, companyId }] : [])],
         context: { type: "question" },
       });
@@ -960,8 +963,7 @@ export async function buildApp(opts: AppOptions) {
     }
     if (wasStopped) {
       await clearing.check().then((closed) => (closed ? notes.syncDecisions() : null));
-      // An answered card keeps its key; let it go, so the next stop makes a new card.
-      await db.update(decisions).set({ dedupeKey: null }).where(and(inArray(decisions.dedupeKey, [stoppedKey, stoppedOwnerKey]), ne(decisions.status, "open")));
+      await releaseStoppedCards(db, companyId);
     }
     if (signedIn === true) {
       await clearing.check().then((closed) => (closed ? notes.syncDecisions() : null));
@@ -1350,6 +1352,8 @@ export async function buildApp(opts: AppOptions) {
     clearExpired: async () => {
       const n = await clearing.check();
       if (n) await notes.syncDecisions();
+      // BOS-4653: a card still open says what is true now, without waiting for the runner's next reading.
+      await refreshOwnerCards(db, (id) => scheduler.ceoCanRun(id)).catch((err) => app.log.error({ err }, "rewording the stopped Google agents' cards failed"));
       return n;
     },
     now: opts.now,

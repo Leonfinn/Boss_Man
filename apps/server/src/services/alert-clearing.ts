@@ -29,6 +29,7 @@ import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stu
 import { lineClearReason } from "./stuck-line-rules.js";
 import { fundingFigureVerdict } from "./stuck-ledger-funding.js";
 import { folderFlag } from "./folder-ceilings.js";
+import { googleAgents } from "./google-stopped-card.js";
 import type { ActiveWait } from "./update-waits.js";
 
 /** One machine-checkable reason a card can go: a fixed shape, never free text. */
@@ -505,7 +506,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         if (!s) return "the Google subscription was removed";
         const [r] = await db.select({ stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, c.companyId));
         if (!r) return "the company's runner was removed";
-        return r.stop ? null : "the company's runner no longer holds Google agents back";
+        if (!r.stop) return "the company's runner no longer holds Google agents back";
+        return (await googleAgents(db, c.companyId)).length ? null : "no agent here works on Google any more";
       }
       case "ceoCanAct":
         return (await deps.ceoCanAct?.(c.companyId)) ? "the CEO can work again and deals with it from here" : null;
@@ -602,15 +604,20 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       // The conditions are alternatives: the card goes as soon as any one is true (a stalled run whose
       // run stirred, or whose ticket finished). Every true one is named in the reason.
       const reasons: string[] = [];
+      // BOS-4653: a CEO that can work again may be stuck again in minutes, with the cause still there. Such a card keeps its
+      // dedupe key, so it is opened again (google-stopped-card.ts ownerCardAgain) instead of a new one, with a new notice.
+      let causeGone = false;
       for (const c of clearWhen) {
         const reason = await reasonIfCleared(c, row, addonFacts);
-        if (reason) reasons.push(reason);
+        if (!reason) continue;
+        reasons.push(reason);
+        if (c.kind !== "ceoCanAct") causeGone = true;
       }
       if (!reasons.length) continue;
       const note = [...new Set(reasons)].join(", and ");
       const [done] = await db
         .update(decisions)
-        .set({ status: "withdrawn", answeredAt: t, dedupeKey: null, context: mergeContext({ withdrawn: { by: "system", note, at: t.toISOString() } }) })
+        .set({ status: "withdrawn", answeredAt: t, ...(causeGone ? { dedupeKey: null } : {}), context: mergeContext({ withdrawn: { by: "system", note, at: t.toISOString() } }) })
         .where(and(eq(decisions.id, row.id), eq(decisions.status, "open")))
         .returning({ id: decisions.id, question: decisions.question });
       if (!done) continue;
