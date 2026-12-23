@@ -3477,6 +3477,7 @@ export async function buildApp(opts: AppOptions) {
             z.object({ action: z.literal("deliver"), summary: Msg, refs: z.array(z.string().max(500)).max(20).optional() }),
             z.object({ action: z.literal("sign_off"), message: Msg.optional() }),
             z.object({ action: z.literal("request_revision"), message: Msg }),
+            z.object({ action: z.literal("quiet"), quietUntil: z.string().min(1).max(40), message: Msg.optional() }),
           ]),
         )
         .parse(req.body);

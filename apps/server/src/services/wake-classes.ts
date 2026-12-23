@@ -96,6 +96,9 @@ const WAKE_TABLE = {
   "urgent idle": "scheduled",
   "idle slot": "scheduled",
   "idle agents": "scheduled",
+  // BOS-4301: the daily idle-engagement check woke the CEO with one list of open engagements nobody has touched for 3 days.
+  // Boss Man's own clock, so it is never dropped; it starts no work of its own.
+  "idle engagements": "scheduled",
   // BOS-2997: a Backlog ticket's re-check date passed; its assignee (or the CEO) decides. Boss Man moves nothing.
   "backlog re-check": "scheduled",
   // BOS-3263: a regular job's next time came; Boss Man reopened the ticket and its assignee does the round.
@@ -274,6 +277,7 @@ const CEO_TREATMENT = {
   "urgent idle": "clock",
   "idle slot": "clock",
   "idle agents": "clock",
+  "idle engagements": "clock",
   "backlog re-check": "clock",
   "regular job due": "clock",
   "spare capacity": "clock",
