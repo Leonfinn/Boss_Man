@@ -166,6 +166,10 @@ describe("BOS-4286 rule 1: stale-blocker alerts are CEO-only, never on the owner
     const [card] = await c.db.select().from(decisions).where(eq(decisions.kind, "stale_blocker"));
     expect(card!.options).toEqual([CHASE, REASSIGN, LEAVE_IT, DROP]);
 
+    // Only the CEO sees the card, so raising it wakes the CEO, naming it.
+    const ceoWakes = await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id));
+    expect(ceoWakes.map((w) => w.note ?? "").join("\n")).toContain(card!.id);
+
     // 1. CEO answers "Leave it" -> closes card, restarts stale clock, wakes nobody, keeps dependency.
     let mcp = await c.ceoMcp();
     try {
@@ -212,6 +216,22 @@ describe("BOS-4286 rule 1: stale-blocker alerts are CEO-only, never on the owner
     } finally {
       await mcp.close();
     }
+
+    // A withdrawal sticks: nothing comes back until the blocker has been quiet for a day again.
+    expect((await c.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+    c.advance(25 * HOUR);
+    expect((await c.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+  });
+
+  it("offers no Chase on the owner's own blocker ticket, where it would reach nobody", async () => {
+    const c = (ctx = await setup());
+    const { blocker } = await makeBlockedPair(c);
+    await c.db.update(tickets).set({ assigneeAgentId: null, assignedToOwner: true }).where(eq(tickets.id, blocker.id));
+    c.advance(25 * HOUR);
+    await c.sweep();
+    const [card] = await c.db.select().from(decisions).where(eq(decisions.kind, "stale_blocker"));
+    expect(card!.options).toEqual([REASSIGN, LEAVE_IT, DROP]);
+    expect(card!.recommendedOption).toBe(LEAVE_IT);
   });
 });
 
@@ -226,7 +246,7 @@ describe("BOS-4286 rule 2: no stale-blocker alert for approved blockers held onl
     expect((await c.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
   });
 
-  it("suppresses stale-blocker alerts when an approved blocker recorded a git_transport/gate_fault attempt failure since approval (even without a check_stuck or pause card)", async () => {
+  it.each(["restart", "lock_timeout", "git_transport"])("raises the alert when an approved blocker only has a past %s failure and nothing open holds it", async (reason) => {
     const c = (ctx = await setup());
     const { blocker } = await makeBlockedPair(c);
     await approveBlocker(c, blocker.id);
@@ -234,12 +254,12 @@ describe("BOS-4286 rule 2: no stale-blocker alert for approved blockers held onl
       companyId: c.company.id,
       ticketId: blocker.id,
       kind: MERGE_LINE_KIND,
-      summary: "Merge queue: merge attempt failed (git_transport): account is suspended",
-      detail: { event: "attempt_failed", reason: "git_transport", note: "account is suspended" },
+      summary: `Merge queue: merge attempt failed (${reason})`,
+      detail: { event: "attempt_failed", reason },
       at: c.clock(),
     });
     c.advance(25 * HOUR);
-    expect((await c.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+    expect((await c.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
   });
 
   it("suppresses stale-blocker alerts when an approved blocker is held by a shared gate fault card or an active merge pause", async () => {
@@ -432,6 +452,7 @@ describe("BOS-4286 rule 4: one-off queue clean-up closes open stale-blocker aler
   it("closes legacy stale-blocker alerts and done-ticket report cards, records reasons in the audit list, keeps owner cards, and runs once", async () => {
     const c = (ctx = await setup());
     const { blocker, waiting } = await makeBlockedPair(c);
+    c.advance(25 * HOUR);
 
     // 1. Open legacy stale-blocker card (no ladder, as on 14 Dec).
     const [legacyStale] = await c.db
@@ -518,5 +539,8 @@ describe("BOS-4286 rule 4: one-off queue clean-up closes open stale-blocker aler
     const second = await cleanupOwnerDecisionsQueueOnce(c.db, (m) => logs.push(m), { now: c.clock });
     expect(second).toEqual({ applied: false, staleBlockers: 0, reportCards: 0 });
     expect((await c.db.select().from(decisions).where(eq(decisions.id, futureReportId!)))[0]!.status).toBe("open");
+
+    // The blocker has been idle over a day, but the card the clean-up just closed does not come straight back.
+    expect((await c.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
   });
 });

@@ -902,7 +902,7 @@ describe("stale blockers (R21)", () => {
     await ctx.req("POST", `/api/decisions/${row!.id}/answer`, { answer: "Drop dependency" });
     const [t] = await ctx.db.select().from(tickets).where(eq(tickets.id, tls.id));
     expect(t!.systemState).toBe("ready");
-    expect(await ctx.db.select().from(wakes)).toEqual([expect.objectContaining({ agentId: ctx.worker.id, ticketId: tls.id, reason: "unblocked" })]);
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.reason, "unblocked"))).toEqual([expect.objectContaining({ agentId: ctx.worker.id, ticketId: tls.id })]);
   });
 
   it("withdraws the row once the blocked ticket is done, and flags only the live pairs (BOS-409)", async () => {

@@ -1773,14 +1773,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       for (const id of blockedIds) await releaseIfFree(id);
       return;
     }
-    if (answer === LEAVE_IT || answer === LET_CEO_DECIDE) {
-      // BOS-4286: the CEO chose to leave the blocker alone (no wake, no reassignment, keep the dependency).
-      // Restart the ticket's stale clock so the next sweep does not immediately raise the same alert again.
-      if (ctx.blockerTicketId) {
-        await db.update(tickets).set({ lastActivityAt: now() }).where(eq(tickets.id, ctx.blockerTicketId));
-      }
-      return;
-    }
+    // BOS-4286: nothing to do; the sweep restarts the stale clock from the answered card.
+    if (answer === LEAVE_IT || answer === LET_CEO_DECIDE) return;
     // BOS-4056: a grouped card names every ticket the blocker holds, so its wake says what is waiting in all of them.
     const waiting = blockedIds.length === 1 ? `"${blocked?.title ?? "Another ticket"}"` : `${blockedIds.length} tickets`;
     if (ctx.blockerTicketId) {
@@ -1940,7 +1934,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     if (!moved) return null;
     const [blocker] = ctx.blockerTicketId ? await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, ctx.blockerTicketId)) : [];
     await record(db, { companyId: d.companyId, ticketId: ladder.ticketId, kind: "decision_answered", summary: `The owner handed "${d.question}" to the CEO to decide`, at: now() });
-    await tellCeo(d.companyId, `${untrusted("Boss Man decision", d.question)}\nThe owner asked you to settle this ${blocker ? `(the blocking ticket is "${blocker.title}")` : ""}. Answer decision ${d.id} with Chase, Reassign (give assigneeAgentId) or Drop dependency.`);
+    await tellCeo(d.companyId, `${untrusted("Boss Man decision", d.question)}\nThe owner asked you to settle this ${blocker ? `(the blocking ticket is "${blocker.title}")` : ""}. Answer decision ${d.id} with Chase, Reassign (give assigneeAgentId), Drop dependency or Leave it.`);
     return { id: d.id, answer: LET_CEO_DECIDE, delivered: null as boolean | null, endedHere: false };
   }
 

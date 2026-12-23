@@ -6,7 +6,7 @@
 // - stalled reviews: a review whose reviewer was woken but never gave a verdict.
 // Rows that no longer apply are withdrawn, so the queue only shows live problems.
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { ageWords, describeRecurSchedule, failedAfterMerge, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, readCriteria, unreportedAfterMerge, ticketRef } from "@boss-man/shared";
+import { ageWords, describeRecurSchedule, failedAfterMerge, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, readCriteria, unreportedAfterMerge, ticketRef, untrusted } from "@boss-man/shared";
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { releaseLeftOverlapHolds, settleHeldBeforeReview } from "./overlap-hold.js";
@@ -50,7 +50,8 @@ import { CARRY_ON_NOTE, IDLE_AGENTS_REASON, IDLE_SLOT_REASON, MISSED_REASON, NOT
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { PLAN_GRACE_MS, planHoldsAlerts } from "./ceo-plan.js";
 import { GIT_RETRY_NOTE } from "./git-transport-fault.js";
-import { checkPassedSince, lastAttemptCancelled, MERGE_LINE_KIND } from "./merge-line.js";
+import { checkPassedSince, lastAttemptCancelled } from "./merge-line.js";
+import { STALE_BLOCKER_CLEANUP_NOTE } from "./queue-cleanup.js";
 import { BANNER_FAULT_KINDS } from "./line-faults.js";
 import { waitingForSeat } from "./merge-train.js";
 import type { LineFound } from "./stuck-line-rules.js";
@@ -266,15 +267,13 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     return unreportedAfterMerge(criteria, b.stateNote).length > 0 && !failedAfterMerge(criteria, b.stateNote).length;
   };
 
-  /** Merge-queue attempt failure reasons caused by a gate, transport or host fault rather than a code problem (BOS-4286). */
-  const GATE_FAULT_REASONS = new Set(["git_transport", "git_transport_retried", "gate_fault", "lock_timeout", "restart"]);
   /** Company-level stuck-work fault kinds that mean merges are blocked by a shared gate fault (BOS-4286). */
   const SHARED_GATE_FAULT_KINDS = [...BANNER_FAULT_KINDS, "merge-failures"] as const;
 
   /**
    * BOS-4286: approved blockers in review that are held only by an active merge pause, a shared gate fault,
-   * or a merge-gate push refusal / transport fault (works on today's origin/main without BOS-4238/BOS-4254).
-   * Batched into O(1) queries so the sweep stays constant-query per live dependency count (BOS-409).
+   * or an open merge card (a refused push raises one). Only what is open now counts: a past failed attempt with
+   * nothing open is a stall. Batched into O(1) queries so the sweep stays constant-query per live dependency count (BOS-409).
    */
   async function approvedHeldByGateOrPause(reviewBlockers: Array<{ id: string; companyId: string }>, t: Date): Promise<Set<string>> {
     if (!reviewBlockers.length) return new Set();
@@ -286,15 +285,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       if (list) list.push(r);
       else byTicket.set(r.ticketId, [r]);
     }
-    const approvedAt = new Map<string, Date>();
-    for (const [id, rows] of byTicket) {
+    const approvedIds = [...byTicket].flatMap(([id, rows]) => {
       const round = Math.max(...rows.map((r) => r.round));
-      const latest = rows.filter((r) => r.round === round);
-      if (!latest.length || evaluate(latest) !== "passed") continue;
-      const decided = latest.reduce<Date | null>((m, r) => (r.decidedAt && (!m || r.decidedAt > m) ? r.decidedAt : m), null);
-      approvedAt.set(id, decided ?? new Date(0));
-    }
-    const approvedIds = [...approvedAt.keys()];
+      return evaluate(rows.filter((r) => r.round === round)) === "passed" ? [id] : [];
+    });
     if (!approvedIds.length) return new Set();
 
     const openSignoffs = new Set(
@@ -363,33 +357,13 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'check_stuck'`, inArray(sql`${decisions.context}->>'ticketId'`, candidates))))
         .map((r) => r.ticketId),
     );
-    const attemptRows = await db
-      .select({ ticketId: activity.ticketId, at: activity.at, reason: sql<string | null>`${activity.detail}->>'reason'` })
-      .from(activity)
-      .where(and(inArray(activity.ticketId, candidates), eq(activity.kind, MERGE_LINE_KIND), sql`${activity.detail}->>'event' = 'attempt_failed'`))
-      .orderBy(desc(activity.at));
-    const latestFailReason = new Map<string, string>();
-    for (const r of attemptRows) {
-      if (!r.ticketId || !r.reason || latestFailReason.has(r.ticketId)) continue;
-      const since = approvedAt.get(r.ticketId);
-      if (since && r.at < since) continue;
-      latestFailReason.set(r.ticketId, r.reason);
-    }
 
-    const suppressed = new Set<string>();
-    for (const id of candidates) {
-      const cid = companyByTicket.get(id)!;
-      if (
-        pausedCompanies.has(cid) ||
-        faultOrPauseCompanies.has(cid) ||
-        systemDecisionHeld.has(id) ||
-        checkStuckTickets.has(id) ||
-        GATE_FAULT_REASONS.has(latestFailReason.get(id) ?? "")
-      ) {
-        suppressed.add(id);
-      }
-    }
-    return suppressed;
+    return new Set(
+      candidates.filter((id) => {
+        const cid = companyByTicket.get(id)!;
+        return pausedCompanies.has(cid) || faultOrPauseCompanies.has(cid) || systemDecisionHeld.has(id) || checkStuckTickets.has(id);
+      }),
+    );
   }
 
   async function staleBlockers(t: Date) {
@@ -458,13 +432,26 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         : []
       ).map((r) => [r.id, r.at]),
     );
-    const engAnswered = new Map(
-      (engagementIds.length
+    // BOS-4286: a card the CEO answered or withdrew (or the one-off clean-up closed) restarts its blocker's clock.
+    const blockerKey = sql<string>`coalesce(${decisions.context}->>'blockerTicketId', ${decisions.context}->>'blockerEngagementId')`;
+    const blockerIds = [...ticketIds, ...engagementIds];
+    const settledAt = new Map(
+      (blockerIds.length
         ? await db
-            .select({ id: sql<string>`${decisions.context}->>'blockerEngagementId'`, at: max(decisions.answeredAt) })
+            .select({ id: blockerKey, at: max(decisions.answeredAt) })
             .from(decisions)
-            .where(and(eq(decisions.kind, "stale_blocker"), eq(decisions.status, "answered"), inArray(sql`${decisions.context}->>'blockerEngagementId'`, engagementIds)))
-            .groupBy(sql`${decisions.context}->>'blockerEngagementId'`)
+            .where(
+              and(
+                eq(decisions.kind, "stale_blocker"),
+                inArray(blockerKey, blockerIds),
+                or(
+                  eq(decisions.status, "answered"),
+                  sql`${decisions.context}->'withdrawn'->>'by' = 'ceo'`,
+                  sql`${decisions.context}->'withdrawn'->>'note' = ${STALE_BLOCKER_CLEANUP_NOTE}`,
+                ),
+              ),
+            )
+            .groupBy(blockerKey)
         : []
       ).flatMap((r) => (r.id && r.at ? [[r.id, r.at] as const] : [])),
     );
@@ -509,7 +496,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           release.push(dep.id);
           continue;
         }
-        const idle = t.getTime() - later(b.t.lastActivityAt, runActivity.get(b.t.id))!.getTime();
+        const idle = t.getTime() - later(later(b.t.lastActivityAt, runActivity.get(b.t.id)), settledAt.get(b.t.id))!.getTime();
         if (idle < limits.staleAfterMs) continue;
         const key = `ticket:${b.t.id}`;
         const one = stale.get(key);
@@ -518,22 +505,24 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           one.titles.push(blocked.title);
           continue;
         }
-        const who = b.assignee ? `assigned to ${b.assignee}` : b.t.assignedToOwner ? "assigned to you" : "unassigned";
+        const who = b.assignee ? `assigned to ${b.assignee}` : b.t.assignedToOwner ? "assigned to the owner" : "unassigned";
+        // The CEO answers these, and Chase wakes agents only, so it reaches nobody on the owner's own ticket.
+        const ownerHeld = !b.assignee && b.t.assignedToOwner;
         stale.set(key, {
           kind: "ticket",
           header: `"${b.t.title}" (${who}) has blocked`,
           titles: [blocked.title],
           idle,
-          options: [CHASE, REASSIGN, LEAVE_IT, DROP],
-          // Nobody to chase means it needs an owner.
-          recommended: b.t.assigneeAgentId || b.t.assignedToOwner ? CHASE : REASSIGN,
+          options: ownerHeld ? [REASSIGN, LEAVE_IT, DROP] : [CHASE, REASSIGN, LEAVE_IT, DROP],
+          // Nobody to chase means it needs an agent.
+          recommended: ownerHeld ? LEAVE_IT : b.t.assigneeAgentId ? CHASE : REASSIGN,
           companyId: blocked.companyId,
           ctx: { ...ctx, blockedTicketIds: [blocked.id] },
         });
       } else if (dep.blockerEngagementId) {
         const e = blockerEngagements.get(dep.blockerEngagementId);
         if (!e || e.status === "signed_off") continue;
-        const idle = t.getTime() - later(later(e.createdAt, msgActivity.get(e.id)), engAnswered.get(e.id))!.getTime();
+        const idle = t.getTime() - later(later(e.createdAt, msgActivity.get(e.id)), settledAt.get(e.id))!.getTime();
         if (idle < limits.staleAfterMs) continue;
         const key = `engagement:${e.id}`;
         const one = stale.get(key);
@@ -591,14 +580,22 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         await db.update(decisions).set({ tier: "ceo", question: e.question, options: e.options, recommendedOption: e.recommended, context: { ...e.ctx, ladder } }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
       }
     }
+    const toTell = new Map<string, string[]>();
     for (const [key, e] of fresh) {
-      const rows = await db
+      const [row] = await db
         .insert(decisions)
         .values({ companyId: e.companyId, kind: "stale_blocker", question: e.question, options: e.options, recommendedOption: e.recommended, dedupeKey: key, tier: "ceo", context: e.ctx })
         .onConflictDoNothing()
         .returning({ id: decisions.id });
-      if (rows.length) liveKeys.add(key);
-      raised += rows.length;
+      if (!row) continue;
+      liveKeys.add(key);
+      raised += 1;
+      toTell.set(e.companyId, [...(toTell.get(e.companyId) ?? []), `Decision ${row.id}: ${untrusted("Boss Man decision", e.question)}`]);
+    }
+    // One wake per company per sweep: these cards reach nobody else.
+    for (const [companyId, lines] of toTell) {
+      const more = lines.length > 8 ? `\n${lines.length - 8} more are in the decisions list.` : "";
+      await tellCeo(companyId, `${lines.length === 1 ? "A stale-blocker alert is" : `${lines.length} stale-blocker alerts are`} waiting for you; only you see ${lines.length === 1 ? "it" : "them"}. Answer with one of the card's options, or withdraw it.\n${lines.slice(0, 8).join("\n")}${more}`);
     }
     return { open: liveKeys.size, raised };
   }
