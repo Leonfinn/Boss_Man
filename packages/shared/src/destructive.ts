@@ -511,6 +511,19 @@ function safeScratchPath(text: string, allowTrailingSlash = false): boolean {
   return true;
 }
 
+/** BOS-4667: `$BOSSMAN_SCRATCH` bare or with a plain sub-path (also `${…}` and `${…:-/abs}`), for find's paths. */
+const SCRATCH_ROOT_OR_PATH = new RegExp(`^(?:\\$BOSSMAN_SCRATCH(?![\\w])|\\$\\{BOSSMAN_SCRATCH(?::-(/${PLAIN_PATH}))?\\})(/${PLAIN_PATH})?$`);
+
+/**
+ * True when a word is the scratch folder itself or a path under it with no `..` segment (BOS-4667). The runner sets
+ * BOSSMAN_SCRATCH to an absolute path, so the word starts with `/` and can't become a find test or action such as -delete.
+ */
+function scratchRootOrPath(text: string): boolean {
+  const m = SCRATCH_ROOT_OR_PATH.exec(text);
+  if (!m) return false;
+  return !(m[1] ?? "").split("/").includes("..") && !(m[2] ?? "").split("/").includes("..");
+}
+
 /**
  * False when the command could change BOSSMAN_SCRATCH, TMPDIR or IFS before the words that use them are expanded, so
  * `$TMPDIR/x` or `$BOSSMAN_SCRATCH/x` could mean something else or split on a hyphen in a ticket UUID. Read on the
@@ -1800,7 +1813,10 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
             // A single word after -name and the like is only that test's value: find . -name "$PAT".
             const a = args[i]!;
             const value = i > 0 && FIND_VALUED.has(args[i - 1]!.text) && !a.split && !a.many;
-            if (mayBeOption(a) && !value) return destroys("find with an option only known when it runs");
+            // BOS-4667: "$BOSSMAN_SCRATCH" or $BOSSMAN_SCRATCH/<path> expands to one absolute path with no spaces (the
+            // runner sets it, and `scratch` guarantees it wasn't changed or IFS-split), so it is a path, never an option.
+            const scratchPath = scratch && !cmd.elsewhere && !a.many && scratchRootOrPath(a.text);
+            if (mayBeOption(a) && !value && !scratchPath) return destroys("find with an option only known when it runs");
             if (/^-(exec|execdir|ok|okdir)$/.test(t)) {
               const end = args.findIndex((a, j) => j > i && (a.text === ";" || a.text === "+"));
               judge({ ...cmd, words: args.slice(i + 1, end < 0 ? args.length : end) }, depth, true);
