@@ -422,8 +422,9 @@ describe("owner setup cards (DR-011)", () => {
     const { companyId, projectId } = await withReleaseManager(c);
     const step = "Settings → Funding → Add funding source";
     // Two tickets with the same step, only one of them marked: one card, one step, still read back.
-    await doneTicket(c, projectId, { title: "Unmarked", mergeCommit: B, ownerSetup: step, at: new Date("2026-11-03T12:00:00Z") });
-    await doneTicket(c, projectId, { title: "Marked", mergeCommit: B, ownerSetup: `[reread runner memory cap removed] ${step}`, at: new Date("2026-11-03T12:01:00Z") });
+    const at = Date.now() - 3_600_000;
+    await doneTicket(c, projectId, { title: "Unmarked", mergeCommit: B, ownerSetup: step, at: new Date(at) });
+    await doneTicket(c, projectId, { title: "Marked", mergeCommit: B, ownerSetup: `[reread runner memory cap removed] ${step}`, at: new Date(at + 60_000) });
     await c.releaseLog.note(companyId, A);
     await c.releaseLog.note(companyId, B);
     await c.releaseLog.releaseManagerWakes("deployed");
@@ -437,7 +438,7 @@ describe("owner setup cards (DR-011)", () => {
   it("BOS-4235: a marked runner-update step still gets no setup card", async () => {
     const c = (ctx = await setupApp());
     const { companyId, projectId } = await withReleaseManager(c);
-    await doneTicket(c, projectId, { title: "Runners only", mergeCommit: B, ownerSetup: "[reread runner memory cap removed] Build and update runners", at: new Date("2026-11-03T12:00:00Z") });
+    await doneTicket(c, projectId, { title: "Runners only", mergeCommit: B, ownerSetup: "[reread runner memory cap removed] Build and update runners", at: new Date(Date.now() - 3_600_000) });
     await c.releaseLog.note(companyId, A);
     await c.releaseLog.note(companyId, B);
     await c.releaseLog.releaseManagerWakes("deployed");
