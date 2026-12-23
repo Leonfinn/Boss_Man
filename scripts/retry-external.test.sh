@@ -217,7 +217,7 @@ if grep -q 'retry-external.sh' "$pub"; then
 fi
 # The scripts the workflows run: every outside call goes through retry-external.sh ($RETRY), or is marked
 # "# retry-checked" where the script classifies each failure itself.
-for s in publish-images.sh release-pick.sh release-docs-gate.sh release-create.sh; do
+for s in publish-images.sh release-pick.sh release-docs-gate.sh release-create.sh release-publish.sh; do
   bare="$(grep -nE "$outside" "$here/$s" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -vE 'RETRY|retry-external' | grep -v '# retry-checked' || true)"
   [ -z "$bare" ] || fail "scripts/$s makes an outside call without retry-external.sh: $bare"
 done

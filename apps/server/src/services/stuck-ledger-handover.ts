@@ -12,10 +12,10 @@
  *
  * This file imports only TYPES from stuck-ledger.ts (no runtime cycle).
  */
-import { and, desc, eq, gt, gte, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, agents, decisions, reviewRequests, runs, ticketReviews, tickets } from "../db/schema.js";
-import { APPROVE_MERGE } from "./decisions.js";
+import { APPROVE_MERGE, APPROVE_WORK } from "./decisions.js";
 import { openBlockers } from "./ticket-links.js";
 import type { ExpectRule } from "./stuck-ledger.js";
 
@@ -238,12 +238,12 @@ async function reviewStarts(db: Db, at: Date): Promise<StartInput[]> {
   return out;
 }
 
-/** "signed-off-not-in-review" starts: each "Approve and merge" answer on a risk-review card in the look-back, from when it was answered. */
+/** "signed-off-not-in-review" starts: each "Approve and merge" (or "Approve" with no code repo) answer on a risk-review card in the look-back, from when it was answered. */
 async function signoffStarts(db: Db, at: Date): Promise<StartInput[]> {
   const cards = await db
     .select({ companyId: decisions.companyId, at: decisions.answeredAt, ticketId: sql<string | null>`${decisions.context}->>'ticketId'` })
     .from(decisions)
-    .where(and(eq(decisions.status, "answered"), eq(decisions.answer, APPROVE_MERGE), sql`${decisions.context}->>'type' = 'risk_review'`, gte(decisions.answeredAt, new Date(at.getTime() - LOOKBACK_MS))));
+    .where(and(eq(decisions.status, "answered"), inArray(decisions.answer, [APPROVE_MERGE, APPROVE_WORK]), sql`${decisions.context}->>'type' = 'risk_review'`, gte(decisions.answeredAt, new Date(at.getTime() - LOOKBACK_MS))));
   return cards.filter((c) => c.at && c.ticketId).map((c) => ({ companyId: c.companyId, kind: "signed-off-not-in-review" as const, subject: c.ticketId!, ref: {}, startedAt: c.at! }));
 }
 

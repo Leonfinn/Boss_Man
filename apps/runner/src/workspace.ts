@@ -42,6 +42,9 @@ import { checkSignoffCovers, type SignoffCover } from "./signoff-covers.js";
 
 const run = promisify(execFile);
 
+/** BOS-4472: the file the runner leaves in a kept scratch that belongs to a run with no checkout (see openNoCheckoutScratch). */
+export const NO_CHECKOUT_SCRATCH_MARK = ".no-checkout";
+
 const VERIFY_KILL_GRACE_MS = 2000;
 /** A review copy's install (BOS-693): seconds from a warm store; a cold one on a slow link can take a few minutes. */
 export const REVIEW_INSTALL_TIMEOUT_MS = 5 * 60_000;
@@ -332,6 +335,22 @@ export class Workspaces {
   ticketDir = (ticketId: string) => path.join(this.root, "tickets", ticketId);
   /** A ticket's kept scratch (BOSSMAN_SCRATCH): proofs and check logs that outlive the runner and /tmp. */
   scratchDir = (ticketId: string) => path.join(this.root, "scratch", ticketId);
+  /**
+   * BOS-4472: makes the kept scratch of a run that has no checkout (a ticket in a project with no repo, or a run with
+   * no ticket, named by its agent's id) and marks it. A repo ticket's scratch goes a few hours after its checkout is
+   * released; this one has no checkout to release, so the mark keeps it to the week after its last write, which this
+   * also resets: a run starting in it keeps it alive. Returns the folder.
+   */
+  openNoCheckoutScratch(id: string): string {
+    if (!UUID.test(id)) throw new Error("the scratch name isn't an id");
+    const dir = this.scratchDir(id);
+    mkdirSync(dir, { recursive: true });
+    const mark = path.join(dir, NO_CHECKOUT_SCRATCH_MARK);
+    if (!existsSync(mark)) writeFileSync(mark, "");
+    const now = new Date();
+    utimesSync(dir, now, now);
+    return dir;
+  }
   reviewDir = (ticketId: string) => path.join(this.root, "reviews", ticketId);
   patchFile = (ticketId: string) => path.join(this.root, "patches", `${ticketId}.patch`);
 
@@ -2729,7 +2748,8 @@ export class Workspaces {
       // Only a per-ticket folder is ever touched: nothing here can reach another folder of the volume.
       if (!UUID.test(ticketId)) continue;
       const dir = path.join(scratchRoot, ticketId);
-      const released = !existsSync(this.ticketDir(ticketId)) && !existsSync(path.join(this.root, "reviews", ticketId));
+      // A no-checkout scratch (BOS-4472) is never "released": it has no checkout, so only the week without a write ends it.
+      const released = !existsSync(this.ticketDir(ticketId)) && !existsSync(path.join(this.root, "reviews", ticketId)) && !existsSync(path.join(dir, NO_CHECKOUT_SCRATCH_MARK));
       const age = now - (statSync(dir, { throwIfNoEntry: false })?.mtimeMs ?? now);
       if ((released && age > RELEASED_SCRATCH_KEEP_MS) || age > SCRATCH_KEEP_MS) {
         rmSync(dir, { recursive: true, force: true });

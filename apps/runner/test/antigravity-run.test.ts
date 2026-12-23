@@ -22,7 +22,7 @@ afterEach(() => rmSync(dir, { recursive: true, force: true }));
 // The run's agy folder, worked out by hand: Antigravity.runDir() would make it again.
 const runFolder = () => path.join(dir, "antigravity", "runs", RUN);
 
-async function run(opts: { signedIn: boolean; bin?: string; agentKind?: string }) {
+async function run(opts: { signedIn: boolean; bin?: string; agentKind?: string; granted?: Record<string, string>; mcpServers?: unknown[] }) {
   const agy = new Antigravity({ root: path.join(dir, "antigravity"), binOverride: opts.bin ?? FAKE, emit: () => {} });
   if (opts.signedIn) {
     mkdirSync(agy.store(), { recursive: true });
@@ -37,13 +37,13 @@ async function run(opts: { signedIn: boolean; bin?: string; agentKind?: string }
     baseEnv: { PATH: process.env.PATH },
     antigravity: agy,
     adapterBins: { claude: FAKE },
-    resolveEnv: async () => ({ FAKE_AGY_REPORT: reportFile }),
+    resolveEnv: async () => ({ FAKE_AGY_REPORT: reportFile, ...opts.granted }),
     emit: (e) => {
       events.push(e);
       if (e.type === "run.ended") done();
     },
   });
-  manager.handle({ type: "run.start", runId: RUN, agentId: "a1", agentKind: opts.agentKind ?? "antigravity", model: "gemini-3-flash", cwd: path.join(dir, "ws"), prompt: "hi", mcpToken: TOKEN, mcpServers: [] } as never);
+  manager.handle({ type: "run.start", runId: RUN, agentId: "a1", agentKind: opts.agentKind ?? "antigravity", model: "gemini-3-flash", cwd: path.join(dir, "ws"), prompt: "hi", mcpToken: TOKEN, mcpServers: opts.mcpServers ?? [] } as never);
   await ended;
   manager.shutdown();
   const lines = existsSync(reportFile) ? readFileSync(reportFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>) : [];
@@ -66,6 +66,21 @@ describe("a Google run through the session manager", () => {
     // The run's own folder (and the token in its config) is gone once the run ends; the sign-in is kept.
     expect(existsSync(runDir)).toBe(false);
     expect(existsSync(path.join(agy.store(), "signed-in"))).toBe(true);
+  });
+
+  // BOS-4439. What this proves is the runner's side only: agy's own start-up environment holds no tool-server login (a command agy
+  // runs inherits that environment), and the tool server's header is in agy's config file. What is still open for Antigravity is
+  // that config file: it holds the login while the run goes, inside the fence, so a command can read it. Closing that needs a real
+  // agy (BOS-4451 shows whether agy reads the file only at start); until then the first line of the test below states the open item.
+  it("leaves a tool server's login out of agy's start-up environment; its header is only in agy's config file (open: that file, BOS-4451)", async () => {
+    const LOGIN = ["agy", "tool", "login", "dummy", "0004"].join("-");
+    const server = { name: "crawl", url: "http://lan/crawl", transport: "http", headerName: "Authorization", headerValue: "Bearer {secret}", secretEnv: "AGY_CRAWL_TOKEN" };
+    const { lines, end } = await run({ signedIn: true, granted: { AGY_CRAWL_TOKEN: LOGIN, OWNER_OTHER_SERVICE_KEY: "other" }, mcpServers: [server] });
+    expect(end.error ?? null).toBeNull();
+    const start = lines.find((l) => Array.isArray(l.args))!;
+    expect(start.envNames).not.toContain("AGY_CRAWL_TOKEN");
+    expect(start.envNames).toContain("OWNER_OTHER_SERVICE_KEY");
+    expect((start.config as { mcpServers: Record<string, { headers: Record<string, string> }> }).mcpServers.crawl!.headers.Authorization).toBe(`Bearer ${LOGIN}`);
   });
 
   it("works on its own copy of the sign-in: its history and any sign-in it writes never reach the shared folder (security round 1, B1)", async () => {
