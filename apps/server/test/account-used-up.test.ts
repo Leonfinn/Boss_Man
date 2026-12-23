@@ -436,6 +436,44 @@ describe("a used-up account (BOS-3701)", () => {
     expect((await read()).usedUpUntil!.getTime()).toBe(c.clock.t.getTime() + 2 * 60 * MIN);
   });
 
+  it("2f. 24 hours of limit errors with no reset time start at most 6 runs on the account, and a clean run then ends the hold (BOS-4630)", async () => {
+    const c = (ctx = await setup());
+    await firstRefusal(c, "Claude Max: You've hit your weekly limit");
+    for (const a of [c.rex, c.rod]) await c.scheduler.wake({ agentId: a.id, reason: "nudge", note: "carry on" });
+    const onAccount = async () => (await c.db.select().from(runs).where(eq(runs.fundingSourceId, c.source.id))).length;
+    const nextTry = async () => (await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id)))[0]!.usedUpUntil!;
+    const ended = new Set<string>(c.commands.map((cmd) => cmd.runId));
+    await c.tick();
+    // For a day, a pass a minute before each next try (nothing may start) and one at it (one try starts); every try is
+    // refused at once, as BOS-3702's monthly limit did.
+    for (let at = await nextTry(); at.getTime() < START.getTime() + 24 * 60 * MIN; at = await nextTry()) {
+      const startedBefore = c.commands.length;
+      c.clock.t = new Date(at.getTime() - MIN);
+      await c.tick();
+      expect(c.commands.length).toBe(startedBefore);
+      c.clock.t = at;
+      await c.tick();
+      const fresh = c.commands.filter((cmd) => !ended.has(cmd.runId));
+      expect(fresh).toHaveLength(1);
+      ended.add(fresh[0]!.runId);
+      await c.endRun(fresh[0]!.runId, "Claude Max: You've hit your weekly limit");
+      await waitUntil("the refusal to be recorded", async () => (await c.db.select().from(runs).where(eq(runs.id, fresh[0]!.runId)))[0]!.endedAt !== null);
+    }
+    // The first refusal plus tries at 30 min, 1.5 h, 3.5 h, 7.5 h and 15.5 h: 6, where the fixed 30-minute gap started 49.
+    expect(await onAccount()).toBeLessThanOrEqual(6);
+    expect(await onAccount()).toBeGreaterThanOrEqual(5);
+    expect(await c.accountCards()).toHaveLength(1); // still one alert for the period
+
+    // The next try (27.5 h in) runs cleanly: the hold ends as before.
+    const src = (await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id)))[0]!;
+    c.clock.t = new Date(src.usedUpUntil!.getTime());
+    await c.tick();
+    const probe = c.commands.at(-1)!;
+    expect(ended.has(probe.runId)).toBe(false);
+    await c.endRun(probe.runId, null);
+    await waitUntil("the hold to end", async () => (await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id)))[0]!.usedUpSince === null);
+  });
+
   it("2d. with two ranked accounts and no reset time given, probes the first account after 30 minutes even while the fallback is free (BOS-4283)", async () => {
     const c = (ctx = await setup({ secondAccount: true }));
     await c.db.update(fundingSources).set({ name: "Plan Alpha" }).where(eq(fundingSources.id, c.source.id));
