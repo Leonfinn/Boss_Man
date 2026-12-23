@@ -146,8 +146,10 @@ export class NoCiCopy extends Error {
  */
 export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, ciCopy = false): Promise<(CommitChecks & { sha: string; copy?: string }) | null> {
   const { deps, ticketWithRepo } = ctx;
-  const { t, repoUrl, gitHost, gitApiBase } = await ticketWithRepo(ticketId, companyId);
+  const { t, repoUrl, gitHost, gitApiBase, githubCi } = await ticketWithRepo(ticketId, companyId);
   if (!t.branch || t.mergeCommit || t.systemState === "done" || !deps.gitHosts) return null;
+  // BOS-4625: no bossman-ci branch is pushed and the ticket branch is never pushed either, so there is nothing to read.
+  if (gitHost === "github" && !usesGithubCi(githubCi)) return null;
   const a = repoUrl ? parseRepoUrl(repoUrl) : null;
   const token = await deps.gitToken?.(t.companyId);
   if (!a || (gitHost !== "github" && gitHost !== "gitea") || !gitApiBase || !token) return null;
@@ -221,8 +223,10 @@ export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketI
 export async function imagesJobLines(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<string[] | null> {
   try {
     const { deps, ticketWithRepo, db } = ctx;
-    const { t, repoUrl, gitHost, gitApiBase } = await ticketWithRepo(ticketId, companyId);
+    const { t, repoUrl, gitHost, gitApiBase, githubCi } = await ticketWithRepo(ticketId, companyId);
     if (!t.branch || t.mergeCommit || t.systemState === "done" || !deps.gitHosts || gitHost !== "github" || !gitApiBase) return null;
+    // BOS-4625: no bossman-ci/<ticket> run exists when the project does not use GitHub CI.
+    if (!usesGithubCi(githubCi)) return null;
     const a = repoUrl ? parseRepoUrl(repoUrl) : null;
     const token = await deps.gitToken?.(t.companyId);
     if (!a || !token) return null;
