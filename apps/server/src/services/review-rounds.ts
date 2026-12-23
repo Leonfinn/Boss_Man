@@ -384,6 +384,8 @@ export async function settle(this: ReviewSelf, ctx: ReviewCtx, t: typeof tickets
  * BOS-4575: a changes-requested verdict is written before settle() moves the ticket, so a restart or a failed
  * send-back can leave it in review for good, with no card and no send-back. Past a short grace, send it back the
  * same way settle() would; a ticket held by an open card (a review-loop escalation) is left to that card.
+ * A resubmitted ticket whose new round has not opened yet (Being checked, held before review, or moved to review
+ * since the verdict) still shows the old failed round and is not stuck: its reviews open on their own.
  */
 export async function sweepStuckChangesRequested(this: ReviewSelf, ctx: ReviewCtx, now: Date, graceMs = 10 * 60_000): Promise<number> {
   const { db } = ctx;
@@ -394,6 +396,8 @@ export async function sweepStuckChangesRequested(this: ReviewSelf, ctx: ReviewCt
     .where(and(eq(tickets.systemState, "review"), eq(companies.paused, false)));
   let sent = 0;
   for (const { t } of candidates) {
+    // BOS-1906 / BOS-3884: Being checked or held before review keeps the old round until the reviews reopen.
+    if (t.checkHoldAt || t.reviewHeldAt) continue;
     const rows = await latestRows(db, t.id);
     const failed = rows.filter((r) => r.status === "changes_requested");
     if (!failed.length) continue;
@@ -401,6 +405,8 @@ export async function sweepStuckChangesRequested(this: ReviewSelf, ctx: ReviewCt
     if (activeRows(rows).some((r) => !!r.reviewerAgentId)) continue;
     const since = Math.max(...failed.map((r) => (r.decidedAt ?? r.createdAt).getTime()));
     if (now.getTime() - since < graceMs) continue;
+    // BOS-1958: moved to review after the verdict, so a fresh round is on its way (between the move and requestReviews).
+    if (t.stateChangedAt.getTime() > since) continue;
     const [held] = await db
       .select({ id: decisions.id })
       .from(ticketDependencies)

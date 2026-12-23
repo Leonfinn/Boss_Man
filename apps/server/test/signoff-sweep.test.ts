@@ -688,6 +688,65 @@ describe('no "no agent can review" card while a review asks for changes (BOS-457
     expect(await c.cards(fresh.id, "open")).toHaveLength(0);
   });
 
+  it("leaves a resubmitted ticket Being checked alone though the old round's verdict is past the grace (BOS-1906)", async () => {
+    const c = await setup();
+    const t = await mkReviewTicket(c, "Being checked after a resubmit");
+    const r = await c.row(t.id);
+    await c.db.insert(reviewRequests).values({ ticketId: t.id, kind: "security", reviewerAgentId: c.senior.id, round: 1, seq: 0, status: "changes_requested", head: "b".repeat(40), decidedAt: new Date(Date.now() - 20 * 60_000) });
+    await c.db.update(tickets).set({ checkHoldAt: new Date() }).where(eq(tickets.id, t.id));
+    await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: r.projectId, ticketId: t.id, kind: "pre_review", scope: "quick", commit: "b".repeat(40), tree: "tree-1", state: "queued" });
+    await c.sweeps.run();
+    expect((await c.row(t.id)).systemState).toBe("review");
+    const rows = await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id));
+    expect(rows.map((x) => x.status)).toEqual(["changes_requested"]);
+  });
+
+  it("leaves a resubmitted ticket held before review on the same files alone (BOS-2968, BOS-3884)", async () => {
+    const c = await setup();
+    const t = await mkReviewTicket(c, "Held before review after a resubmit");
+    const r = await c.row(t.id);
+    const blocker = (await c.req("POST", `/api/projects/${r.projectId}/tickets`, { title: "Ahead in the merge queue", assigneeAgentId: c.worker.id, risk: "medium" })).json() as { id: string };
+    await c.db.insert(reviewRequests).values({ ticketId: t.id, kind: "security", reviewerAgentId: c.senior.id, round: 1, seq: 0, status: "changes_requested", head: "b".repeat(40), decidedAt: new Date(Date.now() - 20 * 60_000) });
+    await c.db.update(tickets).set({ reviewHeldAt: new Date() }).where(eq(tickets.id, t.id));
+    await c.db.insert(activity).values([
+      { companyId: c.company.id, ticketId: t.id, kind: "overlap_hold", summary: "Held before review", detail: { blockerIds: [blocker.id] } },
+      { companyId: c.company.id, ticketId: blocker.id, kind: "merge_line", summary: "Approved", detail: { event: "approved" } },
+    ]);
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerTicketId: blocker.id });
+    await c.sweeps.run();
+    const after = await c.row(t.id);
+    expect(after.systemState).toBe("review");
+    expect(after.reviewHeldAt).not.toBeNull();
+    const rows = await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id));
+    expect(rows.map((x) => x.status)).toEqual(["changes_requested"]);
+  });
+
+  it("leaves a ticket moved back to review after the verdict alone while the new round has not opened (BOS-1958)", async () => {
+    const c = await setup();
+    const t = await mkReviewTicket(c, "Moved back to review after the verdict");
+    await c.db.insert(reviewRequests).values({ ticketId: t.id, kind: "security", reviewerAgentId: c.senior.id, round: 1, seq: 0, status: "changes_requested", head: "b".repeat(40), decidedAt: new Date(Date.now() - 20 * 60_000) });
+    await c.db.update(tickets).set({ stateChangedAt: new Date(Date.now() - 5 * 60_000) }).where(eq(tickets.id, t.id));
+    await c.sweeps.run();
+    expect((await c.row(t.id)).systemState).toBe("review");
+    const rows = await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id));
+    expect(rows.map((x) => x.status)).toEqual(["changes_requested"]);
+  });
+
+  it("still sends back a genuinely stuck ticket after a server restart (a freshly built app)", async () => {
+    const c = await setup();
+    const t = await mkReviewTicket(c, "Stuck through a restart");
+    const at = new Date(Date.now() - 20 * 60_000);
+    await c.db.insert(reviewRequests).values({ ticketId: t.id, kind: "security", reviewerAgentId: c.senior.id, round: 1, seq: 0, status: "changes_requested", head: "b".repeat(40), decidedAt: at });
+    await c.db.update(tickets).set({ stateChangedAt: new Date(at.getTime() - 60_000) }).where(eq(tickets.id, t.id));
+    // The restart: this app closes and a new one starts on the same database, as a server update does.
+    await c.app.close();
+    const again = await buildApp({ db: c.db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
+    const closeOld = ctx!.close;
+    ctx = { close: async () => { await again.app.close(); await closeOld(); } };
+    await again.sweeps.run();
+    expect((await c.row(t.id)).systemState).toBe("in_progress");
+  });
+
   it("still raises the card when a review truly has no agent to take it", async () => {
     const c = await setup();
     const t = await mkReviewTicket(c, "Nobody can take it");
