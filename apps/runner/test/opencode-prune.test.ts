@@ -853,6 +853,39 @@ describe("OpenCode session prune (BOS-616)", () => {
     expect(vacLogs.join("\n")).toMatch(/yielded to a waiting OpenCode run/);
   });
 
+  it("returns freed pages one incremental_vacuum step per slice by default (BOS-4644)", async () => {
+    const { root, bin, stateDir } = setup();
+    const home = dataHome(root, "vac-one-step", { ses_recent: 1 });
+    const file = path.join(home, "opencode", "opencode.db");
+    {
+      const db = new DatabaseSync(file);
+      db.exec("pragma auto_vacuum = 2; vacuum; pragma journal_mode = wal; create table junk (id integer primary key, data text)");
+      const ins = db.prepare("insert into junk (id, data) values (?, ?)");
+      db.exec("begin");
+      for (let i = 0; i < 1500; i++) ins.run(i, "y".repeat(4096));
+      db.exec("commit");
+      db.exec("delete from junk");
+      db.close();
+    }
+    const freelistBefore = Number(one(file, "pragma freelist_count"));
+    expect(freelistBefore).toBeGreaterThan(1000);
+    const r = await pruneOpencodeSessions({
+      keepDays: 3,
+      dataHomes: [home],
+      stateDir,
+      stepPages: 100,
+      maxSteps: 20,
+      whileDatabaseIdle: (_agentId, fn) => fn({ shouldYield: () => Number(one(file, "pragma freelist_count")) < freelistBefore }),
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+    });
+    const freelistAfter = Number(one(file, "pragma freelist_count"));
+    expect(r).toMatchObject({ databases: 1, deleted: 0, failed: 0, deferred: 1, deferredDataHomes: [home] });
+    expect(freelistBefore - freelistAfter).toBeGreaterThan(0);
+    expect(freelistBefore - freelistAfter).toBeLessThanOrEqual(2 * 100); // one step was freed, not eight
+  });
+
   it("skips whileDatabaseIdle on an already-clean database with nothing to delete or reclaim (BOS-4515)", async () => {
     const { root, bin, stateDir } = setup();
     const clean = dataHome(root, "clean", { ses_new: 0.5 });
