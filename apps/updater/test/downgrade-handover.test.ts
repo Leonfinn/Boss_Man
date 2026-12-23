@@ -13,6 +13,8 @@ import { sha } from "./helpers.js";
 
 const KEY = "k".repeat(40);
 afterEach(closeAll);
+/** For what follows a real request or timer: vi.waitFor's own 1 s is too short on a busy machine. */
+const SOON = { timeout: 10_000 };
 
 /** The release the standby colour was made for: 0.1.0, server digest sha("5"), the commit the old colour reports. */
 const OLD_REL = () => {
@@ -81,14 +83,26 @@ describe("test 11: the updater hands over to the next updater", () => {
   const UPDATER = "ghcr.io/leonfinn/boss-man-updater@sha256:" + "9".repeat(64);
 
   async function start(over: { release?: object; cfg?: Record<string, string> } = {}) {
-    const s = await setup(over);
+    // The wait for the new updater's call is a real timer. The call here is a real request, so a busy machine can take over
+    // the 1 s of swapConfig to deliver it (BOS-4698). Tests in which no call is accepted wait it out, so they ask for 1 s.
+    const s = await setup({ ...over, cfg: { UPDATER_HANDOVER_CALL_SECONDS: "20", ...over.cfg } });
     const selfName = s.cfg.swap.selfName;
     s.daemon.addPlain(selfName, { "boss-man.install": "test" }, UPDATER);
     s.daemon.find(selfName)!.networks["test_updater"] = [...new Set([selfName, s.cfg.swap.selfAlias])];
     const exited: number[] = [];
     const u = createServer(s.deps, KEY, Promise.resolve(), (c) => void exited.push(c));
     await new Promise<void>((r) => u.server.listen(0, "127.0.0.1", r));
-    closers.push(() => new Promise<void>((r) => u.server.close(() => r())));
+    let closed = false;
+    closers.push(() => {
+      closed = true;
+      return new Promise<void>((r) => u.server.close(() => r()));
+    });
+    // A test cut off by its time limit leaves its move running, and the move's call then meets a closed server. Nobody waits
+    // for that call any more, and its ECONNRESET would be reported against the next test (BOS-4698). A call that fails while
+    // the server is up is still an error.
+    const unlessClosed = (fail: (e: Error) => void) => (e: Error) => {
+      if (!closed) fail(e);
+    };
     const port = (u.server.address() as AddressInfo).port;
     const post = (digest: unknown, key = KEY) =>
       new Promise<number>((resolve, reject) => {
@@ -97,10 +111,10 @@ describe("test 11: the updater hands over to the next updater", () => {
           res.resume();
           res.on("end", () => resolve(res.statusCode ?? 0));
         });
-        req.on("error", reject);
+        req.on("error", unlessClosed(reject));
         req.end(body);
       });
-    return { ...s, exited, post, port };
+    return { ...s, exited, post, port, unlessClosed };
   }
 
   test("the new updater calls in: names are swapped, the old one will not restart and exits, the result is recorded", async () => {
@@ -110,8 +124,8 @@ describe("test 11: the updater hands over to the next updater", () => {
       if (name === "updater-next") void s.post(sha("4")).then((c) => (status = c));
     };
     await runMove(s.deps, { version: "0.2.0", serverDigest: sha("7") });
-    await vi.waitFor(() => expect(s.exited).toEqual([0]));
-    expect(status).toBe(200);
+    await vi.waitFor(() => expect(s.exited).toEqual([0]), SOON);
+    await vi.waitFor(() => expect(status).toBe(200), SOON);
     const next = s.daemon.find("updater")!;
     expect(next.image).toBe(`ghcr.io/leonfinn/boss-man-updater@${sha("4")}`);
     expect(next.restart).toBe("unless-stopped");
@@ -141,7 +155,7 @@ describe("test 11: the updater hands over to the next updater", () => {
   });
 
   test("the new updater never calls in: it is removed, the old one keeps running, and 'Updater update failed' is recorded", async () => {
-    const s = await start();
+    const s = await start({ cfg: { UPDATER_HANDOVER_CALL_SECONDS: "1" } });
     await runMove(s.deps, { version: "0.2.0", serverDigest: sha("7") });
     expect(s.daemon.find("updater-next")).toBeUndefined();
     expect(s.daemon.find("updater")).toMatchObject({ running: true, restart: "unless-stopped" });
@@ -169,7 +183,7 @@ describe("test 11: the updater hands over to the next updater", () => {
     s.daemon.onStart = (name) => void (name === "updater-next" && s.post(sha("4")).then((c) => (status = c)));
     s.daemon.failCall = (c) => (c.path.endsWith("/update") && s.daemon.find("updater-next") && (c.body as { RestartPolicy?: { Name: string } })?.RestartPolicy?.Name === "no" ? { status: 500, body: Buffer.from('{"message":"daemon error"}') } : undefined);
     await runMove(s.deps, { version: "0.2.0", serverDigest: sha("7") });
-    await vi.waitFor(() => expect(status).toBe(500));
+    await vi.waitFor(() => expect(status).toBe(500), SOON);
     expect(s.daemon.find("updater-next")).toBeUndefined();
     expect(s.daemon.find("updater")).toMatchObject({ running: true, restart: "unless-stopped" });
     expect(s.exited).toEqual([]);
@@ -178,7 +192,7 @@ describe("test 11: the updater hands over to the next updater", () => {
   });
 
   test("a hand-over call is refused when none is expected, with a wrong digest or without the key", async () => {
-    const s = await start();
+    const s = await start({ cfg: { UPDATER_HANDOVER_CALL_SECONDS: "1" } });
     expect(await s.post(sha("4"))).toBe(409);
     expect(await s.post(sha("4"), "wrong")).toBe(401);
     s.daemon.onStart = (name) => void (name === "updater-next" && s.post(sha("3")).then((c) => expect(c).toBe(409)));
@@ -198,7 +212,7 @@ describe("test 11: the updater hands over to the next updater", () => {
     const s = await start({ release: rel({ installLayout: 2 }) });
     s.daemon.onStart = (name) => void (name === "updater-next" && s.post(sha("4")));
     await runMove(s.deps, { version: "0.2.0", serverDigest: sha("7") });
-    await vi.waitFor(() => expect(s.exited).toEqual([0]));
+    await vi.waitFor(() => expect(s.exited).toEqual([0]), SOON);
     expect(s.state.get()).toMatchObject({ stage: "idle", pending: { version: "0.2.0", serverDigest: sha("7") } });
     // No backup, migration or colour yet.
     expect(s.daemon.calls.some((c) => c.path.includes("/exec") || c.path.includes("create?name=server-") || c.path.includes("migrate"))).toBe(false);
@@ -217,10 +231,13 @@ describe("test 11: the updater hands over to the next updater", () => {
         disconnectedAtResponse = s.daemon.calls.some((c) => c.path === "/networks/test_updater/disconnect");
         res.resume();
       });
+      req.on("error", s.unlessClosed((e) => {
+        throw e;
+      }));
       req.end(body);
     };
     await runMove(s.deps, { version: "0.2.0", serverDigest: sha("7") });
-    await vi.waitFor(() => expect(s.exited).toEqual([0]));
+    await vi.waitFor(() => expect(s.exited).toEqual([0]), SOON);
     expect(disconnectedAtResponse).toBe(false);
     // After the response is sent, the alias is still attached before exit.
     expect(s.daemon.calls.some((c) => c.path === "/networks/test_updater/disconnect")).toBe(true);
@@ -240,7 +257,7 @@ describe("test 11: the updater hands over to the next updater", () => {
       return undefined;
     };
     await runMove(s.deps, { version: "0.2.0", serverDigest: sha("7") });
-    await vi.waitFor(() => expect(s.exited).toEqual([0]));
+    await vi.waitFor(() => expect(s.exited).toEqual([0]), SOON);
     expect(failedOnce).toBe(true);
     expect(s.daemon.calls.filter(isSelfConnect)).toHaveLength(2);
     expect(s.daemon.find("acme-updater")!.networks["test_updater"]).toEqual(["acme-updater", "updater"]);
@@ -262,7 +279,7 @@ describe("test 11: the updater hands over to the next updater", () => {
     };
     s.daemon.failCall = (c) => (isSelfConnect(c) ? { status: 500, body: Buffer.from('{"message":"daemon unavailable"}') } : undefined);
     await runMove(s.deps, { version: "0.2.0", serverDigest: sha("7") });
-    await vi.waitFor(() => expect(s.exited).toEqual([0]));
+    await vi.waitFor(() => expect(s.exited).toEqual([0]), SOON);
     // Old updater retried 3 times, left acme-updater off selfNetwork, and never wrote state.json after sending 200.
     expect(s.daemon.calls.filter(isSelfConnect)).toHaveLength(3);
     expect(s.daemon.find("acme-updater")!.networks["test_updater"]).toBeUndefined();
