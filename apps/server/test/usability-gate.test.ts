@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { AGENT_TEMPLATES, OUTGOING_LINE, PERMISSION_DETAIL_MAX, REAL_USE_ASK, PLAN_REAL_USE_CUT, PLAN_REAL_USE_MISSING,SENIOR_DEV_TEMPLATE, USABILITY_CRITERION, type RunnerCommand, type WorkspaceDiff } from "@boss-man/shared";
+import { AGENT_TEMPLATES, cutPermissionDetail, OUTGOING_LINE, REAL_USE_ASK, PLAN_REAL_USE_MISSING,SENIOR_DEV_TEMPLATE, USABILITY_CRITERION, type RunnerCommand, type WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, decisions, features, reviewRequests, runs, tickets } from "../src/db/schema.js";
@@ -212,11 +212,14 @@ describe("plans and review texts carry the gate", () => {
     // BOS-4617: a heading with no colon is a walk-through.
     const headed = await c.raw({ featureId: c.feature.id, planFirst: true });
     expect((await card(headed.id, `Build it.\n\n## Real use\n\n${WALK.replace("Real use: ", "- ")}`)).question).not.toContain(PLAN_REAL_USE_MISSING);
-    // BOS-4617: the runner cuts a long plan, so the card can't say its end has no walk-through.
-    const long = await c.raw({ featureId: c.feature.id, planFirst: true });
-    const cut = (await card(long.id, "Build it. ".repeat(3_000).slice(0, PERMISSION_DETAIL_MAX - PREAMBLE.length))).question;
-    expect(cut).toContain(PLAN_REAL_USE_CUT);
-    expect(cut).not.toContain(PLAN_REAL_USE_MISSING);
+    // BOS-4617: a plan too long to send whole keeps its closing walk-through, and one with none is still told.
+    const long = "Build it.\n".repeat(3_000);
+    const sent = async (end: string) => {
+      const t = await c.raw({ featureId: c.feature.id, planFirst: true });
+      return (await card(t.id, cutPermissionDetail(`${PREAMBLE}${long}${end}`).slice(PREAMBLE.length))).question;
+    };
+    expect(await sent(`\n## Real use\n\n${WALK.replace("Real use: ", "- ")}`)).not.toContain(PLAN_REAL_USE_MISSING);
+    expect(await sent("")).toContain(PLAN_REAL_USE_MISSING);
   });
 
   it("the review wake's guidance names the lifecycle and the fail rule, for every company", () => {

@@ -13,8 +13,16 @@ export const HEARTBEAT_MS = 15_000;
 
 const Uuid = z.string().uuid();
 
-/** The most of a permission request's detail (a plan) the runner sends; it cuts at this length. */
+/** The most of a permission request's detail (a plan) the runner sends. */
 export const PERMISSION_DETAIL_MAX = 20_000;
+const DETAIL_TAIL = 6_000;
+const DETAIL_CUT_MARK = "\n\n[… the middle was cut to fit …]\n\n";
+
+/** A long plan loses its middle, not its end: the walk-through the card checks for sits there (BOS-4617). */
+export function cutPermissionDetail(text: string): string {
+  if (text.length <= PERMISSION_DETAIL_MAX) return text;
+  return text.slice(0, PERMISSION_DETAIL_MAX - DETAIL_TAIL - DETAIL_CUT_MARK.length) + DETAIL_CUT_MARK + text.slice(-DETAIL_TAIL);
+}
 
 /** One window of Google's Antigravity allowance on the wire (BOS-3379); `resetsAt` is ISO or null. */
 const AgyWindowWire = z.object({

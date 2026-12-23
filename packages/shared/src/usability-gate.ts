@@ -139,9 +139,6 @@ export const PLAN_REAL_USE_REFUSAL = `This ticket carries the usability gate, so
 /** The line a plan card gets when a gated ticket's plan has no walk-through (ExitPlanMode can't be refused cleanly). */
 export const PLAN_REAL_USE_MISSING = `This plan has no "${REAL_USE_LABEL}" walk-through (day 1, after routine updates and restarts, a week on). Send it back with Keep planning unless it plainly needs none.`;
 
-/** The line instead, when the plan arrived cut short: its walk-through sits at the end, so it can't be called missing. */
-export const PLAN_REAL_USE_CUT = `This plan is too long to show whole and its end is cut off, so its "${REAL_USE_LABEL}" walk-through could not be checked. Send it back with Keep planning and ask for a shorter plan.`;
-
 /** Told to whoever's write added the criterion. */
 export const USABILITY_ADDED_NOTE = `Usability gate added as its last acceptance criterion (built in for feature tickets and tickets with owner setup steps): report it pass or fail at review like the others, and a reviewer can't approve without a "${REAL_USE_LABEL}" walk-through.`;
 

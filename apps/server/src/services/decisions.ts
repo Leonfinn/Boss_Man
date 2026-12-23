@@ -66,8 +66,6 @@ import {
   type RunnerEvent,
   untrusted,
   PLAN_REAL_USE_MISSING,
-  PLAN_REAL_USE_CUT,
-  PERMISSION_DETAIL_MAX,
   PLAN_OUTCOME_APPROVER_CHECK,
   planSummaryCheck,
   realUseWalkthrough,
@@ -2053,7 +2051,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         companyId: runner.companyId,
         kind: "approval",
         // BOS-1571 & BOS-4428: a gated ticket's plan without a real-use walk-through, or an outcome that only reports a problem, says so on the card itself.
-        question: t ? `Approve ${agent?.name ?? "An agent"}'s plan for "${t.title}"?${amendsText(t.planApprovedAt)}${usabilityGated(t) && !realUseWalkthrough(plan) ? `\n\n${(plan?.length ?? 0) >= PERMISSION_DETAIL_MAX ? PLAN_REAL_USE_CUT : PLAN_REAL_USE_MISSING}` : ""}${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}` : `${agent?.name ?? "An agent"} has a plan and wants to start building. Approve it?${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}`,
+        question: t ? `Approve ${agent?.name ?? "An agent"}'s plan for "${t.title}"?${amendsText(t.planApprovedAt)}${usabilityGated(t) && !realUseWalkthrough(plan) ? `\n\n${PLAN_REAL_USE_MISSING}` : ""}${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}` : `${agent?.name ?? "An agent"} has a plan and wants to start building. Approve it?${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}`,
         options: [APPROVE_PLAN, KEEP_PLANNING],
         recommendedOption: APPROVE_PLAN,
         raisedByAgentId: run?.agentId ?? null,
