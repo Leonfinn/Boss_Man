@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { commandRisks, isUncheckedInlineRisk, matchesDestructive } from "../src/destructive.js";
+import { charactersReread, commandRisks, isUncheckedInlineRisk, matchesDestructive, MAX_REREAD_CHARS } from "../src/destructive.js";
 import { ENV_PRINT_HINT, ENV_PRINT_RULE } from "../src/env-print.js";
 import { evaluatePermission, INLINE_CODE_RULE, recommendedVerdict } from "../src/policy.js";
 
@@ -2329,7 +2329,7 @@ describe("tsx and ts-node inline code is judged like node while script files sta
     `npx --cache env`,
     `npx --prefix env`,
     `npm exec --loglevel env`,
-    // The words after -c are read as a script for every runner, as on main.
+    // The word after -c is read as a script, as on main.
     `npx -c 'printenv GITHUB_TOKEN'`,
     `bun x -c 'printenv GITHUB_TOKEN'`,
     // The other reading, where -p does take the next word (580cf7f6d refused this one too).
@@ -2380,6 +2380,61 @@ describe("tsx and ts-node inline code is judged like node while script files sta
     expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
   });
 
+  // Round 5 (Freddy): a `--` after `dlx` belongs to the program. e73365de8 dropped it and allowed each of these but the last
+  // two. Main asks about all but three: the `-p git` one, the pnpx one (it doesn't know pnpx, which is `pnpm dlx`) and the last.
+  it.each([
+    `pnpm dlx git checkout -- src/a.ts`,
+    `yarn dlx git checkout -- src/a.ts`,
+    `pnpm dlx -p git git checkout -- src/a.ts`,
+    `pnpm dlx kubectl exec pod -i -- $X`,
+    `yarn dlx kubectl exec pod -i -- $X`,
+    `pnpx git checkout -- src/a.ts`,
+    `pnpm dlx rimraf -- /etc/x`,
+    // A `--` right after the program may be the runner's own, so that reading counts too.
+    `pnpm dlx tsx -- -e 'console.log(process.env.GITHUB_TOKEN)'`,
+  ])("keeps the -- of %j and asks", (c) => {
+    expect(commandRisks(c).length, c).toBeGreaterThan(0);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  // Round 5 (Freddy): with -c first there is no program, only a script. e73365de8 took the script's last path part for the
+  // program (`src/env` for env) and refused each of these; main allows them.
+  it.each([
+    `npx -c 'tsx src/cli.ts test/env'`,
+    `npx -c 'eslint@9 src/env'`,
+    `npx -c 'eslint src/env'`,
+    `npx -c 'vitest run test/env@2'`,
+    `npx -c 'vitest run test/env'`,
+    `npx --call 'eslint src/env'`,
+    `npx --call='eslint src/env' src/env`,
+    `npx -p eslint -c 'eslint src/env'`,
+    `npx --cache /tmp/npm-cache -c 'eslint src/env'`,
+    `npm exec -c 'tsc --noEmit -p config/env'`,
+    `bun x -c 'ls /usr/bin/env'`,
+    `npx -c 'echo see docs/set'`,
+  ])("reads only the script of %j, so it gets no card", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  it.each([
+    [`npx -c 'env'`, "deny"],
+    [`npx -c 'rimraf /etc/x'`, "owner"],
+    [`npx -p rimraf -c 'rimraf /etc/x'`, "owner"],
+    [`npm exec -c "$X"`, "owner"],
+    [`npx cat /proc/self/environ -c true`, "deny"],
+    // bunx has no -c, so only its program counts, as on main.
+    [`bunx -c env`, "deny"],
+    [`bunx eslint . -c "$CONFIG"`, "allow"],
+    // pnpx is `pnpm dlx`, whose -c only means "in a shell", so the word after it is a program unless it holds a whole command.
+    [`pnpx -c bash -c env`, "deny"],
+    [`pnpx -c node -e "$X"`, "owner"],
+    [`pnpx -c eslint src/env`, "allow"],
+    [`pnpx -c 'eslint src/env'`, "allow"],
+  ] as const)("still reads the script and the program: %j is %s", (c, outcome) => {
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe(outcome);
+  });
+
   it.each([
     `yarn --otp node exec rm -rf /etc/x`,
     `yarn --otp node exec git push origin main`,
@@ -2426,12 +2481,18 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     ["ts-node -p repeated", "ts-node " + "-p ".repeat(33_400) + "-e 1", "allow", 0],
     ["pnpm options repeated", "pnpm " + "--silent ".repeat(11_200) + "tsx src/main.ts", "allow", 0],
     ["yarn --x node exec repeated", "yarn --x node exec ".repeat(5_300) + "true", "owner", 2],
-    // Two readings at every link, so the number of ways to read it doubles: the cap on readings holds. Each reading made
+    // Two readings at every link, so the number of ways to read it doubles: the cap on readings holds. A reading made
     // before the cap reports its own chain as too long, hence the count.
-    ["npx --cache npx repeated", "npx --cache npx ".repeat(6_300) + "true", "owner", 4],
-    ["npx --cache npx npx repeated", "npx --cache npx npx ".repeat(5_000) + "true", "owner", 4],
-    // A -c script is read again at every link too.
-    ["npx -c npx repeated", "npx -c npx ".repeat(9_000) + "true", "owner", 1],
+    ["npx --cache npx repeated", "npx --cache npx ".repeat(6_300) + "true", "owner", 3],
+    ["npx --cache npx npx repeated", "npx --cache npx npx ".repeat(5_000) + "true", "owner", 2],
+    // With -c first only the script is read (the word `npx`), as on main.
+    ["npx -c npx repeated", "npx -c npx ".repeat(9_000) + "true", "allow", 0],
+    // One long quoted word at the end of a chain: every reading of the chain ends in it (Freddy, round 5).
+    ["npx chain, python3 open(", `${"npx --cache npx ".repeat(11)}python3 -c '${"open(".repeat(20_000)}'`, "owner", 1],
+    ["npx chain, node rename(", `${"npx --cache npx ".repeat(11)}node -e '${"rename(".repeat(14_300)}'`, "owner", 3],
+    // The -c script of python3 was read again from every npx in front of it (over 10 s, on main too).
+    ["docker exec, npx chain, python3 open(", `docker exec c ${"npx --cache npx ".repeat(60)}python3 -c '${"open(".repeat(20_000)}'`, "owner", 1],
+    ["pnpm dlx chain, python3 open(", `${"pnpm dlx -p pnpm dlx ".repeat(6)}python3 -c '${"open(".repeat(20_000)}'`, "owner", 1],
     ["docker exec, runners repeated", "docker exec c " + "npx --cache npx pnpm dlx -p ".repeat(3_600) + "true", "owner", 1],
     ["sed s/ repeated", `sed '${"s/".repeat(50_000)}'`, "allow", 0],
     ["sed newlines repeated", `sed '${"\n".repeat(100_000)}'`, "allow", 0],
@@ -2451,7 +2512,33 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     expect(["allow", "deny"]).toContain(recommendedVerdict(exec(cmd)));
   });
 
-  it("still refuses what the first reading refuses once the limit on re-read words is used up (BOS-4568)", () => {
+  // Freddy's round 5 command: about 2,000 readings of the last word before each reading was judged once and the limit
+  // counted characters (536 s at 100,000 characters). The judge asks at both sizes.
+  it.each([2_000, 100_000])("reads a %i-character word behind 11 package runners again no more than the limit allows (BOS-4568)", (chars) => {
+    const c = `${"npx --cache npx ".repeat(11)}python3 -c '${"open(".repeat(chars / 5)}'`;
+    expect(MAX_REREAD_CHARS).toBe(200_000);
+    expect(charactersReread(c)).toBeGreaterThan(chars);
+    expect(charactersReread(c)).toBeLessThanOrEqual(MAX_REREAD_CHARS);
+    // 11 links have 21 places to start reading from, so far fewer readings than the limit allows for a short command.
+    expect(charactersReread(c)).toBeLessThanOrEqual(40 * c.length);
+    expect(evaluatePermission(exec(c), []).outcome).toBe("owner");
+  });
+
+  it("asks when one word is too long to read again (BOS-4568)", () => {
+    const c = `npx --cache x eslint '${"a".repeat(MAX_REREAD_CHARS)}'`;
+    expect(charactersReread(c)).toBe(0);
+    expect(commandRisks(c).map((r) => r.why)).toEqual(["commands nested too deeply to read"]);
+    expect(evaluatePermission(exec(c), []).outcome).toBe("owner");
+  });
+
+  it("reads no more than the limit when each program is a script that starts another (BOS-4568)", () => {
+    let script = `python3 -c "${"open(".repeat(10_000)}"`;
+    for (let i = 0; i < 4; i++) script = `npx bash -c '${script.replace(/'/g, `'\\''`)}'`;
+    expect(charactersReread(script)).toBeLessThanOrEqual(MAX_REREAD_CHARS);
+    expect(evaluatePermission(exec(script), []).outcome).toBe("owner");
+  });
+
+  it("still refuses what the first reading refuses once the limit on re-read characters is used up (BOS-4568)", () => {
     const filler = "npx --cache npx ".repeat(6_300) + "true; ";
     for (const c of ["bunx --cache env", "npx -p x env", "bun x --cache env"]) {
       expect(evaluatePermission(exec(filler + c), []).outcome, c).toBe("deny");
