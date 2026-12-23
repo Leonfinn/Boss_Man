@@ -509,7 +509,7 @@ export function ServerCopies({ b, movedAway }: { b: Extract<BlueGreen, { enabled
     <>
       <dt>Server copies</dt>
       <dd>
-        Two server copies: on. This page comes from the live copy <span className={`tag ${b.self}`}>{b.self}</span>
+        Two server copies: on. This page comes from the {movedAway ? "moved-away" : "live"} copy <span className={`tag ${b.self}`}>{b.self}</span>
       </dd>
       {b.colours.map((c) => (
         <CopyRow key={c.colour} c={c} movedAway={movedAway && c.colour === b.self} />

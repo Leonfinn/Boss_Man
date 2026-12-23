@@ -446,7 +446,11 @@ export async function buildApp(opts: AppOptions) {
     const write = req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS";
     // Check bundles (BOS-1436) live in the leader's folder only, so a standby refuses their downloads too.
     const blocked = path.startsWith("/api/runner/") || path.startsWith("/api/check-worker/") || path.startsWith("/api/check-bundles/") || path === "/mcp" || (write && path.startsWith("/api/") && !STANDBY_WRITES.has(path));
-    if (blocked) return reply.code(503).header("retry-after", "2").send({ error: "standby", message: "Boss Man is switching to its new copy. Try again in a moment." });
+    if (!blocked) return;
+    // A moved-away copy (BOS-4041) is not switching over, so "try again" would be wrong there.
+    const why = leader.standbyReason();
+    const message = why ? `${why.charAt(0).toUpperCase()}${why.slice(1)}.` : "Boss Man is switching to its new copy. Try again in a moment.";
+    return reply.code(503).header("retry-after", "2").send({ error: "standby", message });
   });
   // The server-owned check queue (DR-003, BOS-316), always on since BOS-1503; wake is filled in once the scheduler exists.
   let checkWake: ((agentId: string, w: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<unknown>) | undefined;

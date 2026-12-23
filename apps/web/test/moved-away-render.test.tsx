@@ -116,6 +116,8 @@ describe.skipIf(!browser)("Settings → Server: a copy held back after a move, i
         expect(got.text).toContain("Moved-away copy");
         expect(got.text).not.toContain("Spare copy");
         expect(got.text).not.toContain("ready for an update");
+        expect(got.text).toContain("This page comes from the moved-away copy");
+        expect(got.text).not.toContain("from the live copy");
         expect(got.note).toContain("held back on purpose");
         expect(got.note).toContain('"Clearing the mark" in the move guide');
         expect(got.note).not.toContain("Start the live copy on the host");
@@ -141,6 +143,7 @@ describe.skipIf(!browser)("Settings → Server: a copy held back after a move, i
       const got = await p.evaluate(readCopies);
       expect(got.text).toContain("Spare copy");
       expect(got.text).not.toContain("Moved-away copy");
+      expect(got.text).toContain("This page comes from the live copy");
       expect(got.note).toContain("Start the live copy on the host");
     } finally {
       await p.close();
