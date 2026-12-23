@@ -1090,22 +1090,26 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * runner (what the scheduler holds a company's Google work on) and the owner-wide source shows "signed in" while
      * any runner is. Funding sources are the owner's, not a company's: there is one Google source for every company.
      */
-    async recordAntigravity(runnerId: string, reading: { signedIn: boolean | "unknown"; windows: Array<{ group: string; window: string; remainingFraction: number; resetsAt: string | null }>; readAt: string; ownerSignedOut?: boolean }, tx: Db = db) {
+    async recordAntigravity(runnerId: string, reading: { signedIn: boolean | "unknown"; windows: Array<{ group: string; window: string; remainingFraction: number; resetsAt: string | null }>; readAt: string; ownerSignedOut?: boolean; stopped?: { reason: string; sure: boolean } }, tx: Db = db) {
       const [source] = await tx.select().from(fundingSources).where(eq(fundingSources.provider, "google")).limit(1);
       if (!source) return null;
       const readAt = new Date(reading.readAt);
       const at = Number.isNaN(readAt.getTime()) ? new Date() : readAt;
-      const state = reading.signedIn === true ? "signed_in" : reading.signedIn === false ? "signed_out" : "unknown";
       // A lapse is this runner going from signed in to signed out without the owner's Sign out. Not one: the first
       // sign-in (its timer reads "not signed in" before the code is pasted), a second reading after a lapse, and the
       // owner's own Sign out. "unknown" (a reading that failed) between signed in and signed out still counts when
       // Google's allowance was ever read, which only a signed-in agy gives.
-      const [prev] = await tx.select({ state: runners.agySigninState }).from(runners).where(eq(runners.id, runnerId));
+      const [prev] = await tx.select({ state: runners.agySigninState, stop: runners.agyStopReason }).from(runners).where(eq(runners.id, runnerId));
+      // BOS-4616: a runner that isn't starting agy didn't ask about the sign-in, so its last answer stands beside the reason.
+      const stop = reading.stopped?.reason ?? null;
+      const state = stop ? (prev?.state ?? "unknown") : reading.signedIn === true ? "signed_in" : reading.signedIn === false ? "signed_out" : "unknown";
       const wasIn = prev?.state === "signed_in" || (prev?.state === "unknown" && (await tx.select({ id: quotaSamples.id }).from(quotaSamples).where(eq(quotaSamples.fundingSourceId, source.id)).limit(1)).length > 0);
       const lapsed = reading.signedIn === false && reading.ownerSignedOut !== true && wasIn;
-      await tx.update(runners).set({ agySigninState: state, agySigninCheckedAt: at }).where(eq(runners.id, runnerId));
-      const [elsewhere] = state === "signed_in" ? [] : await tx.select({ id: runners.id }).from(runners).where(and(eq(runners.agySigninState, "signed_in"), sql`${runners.id} <> ${runnerId}`)).limit(1);
-      await tx.update(fundingSources).set({ signinState: elsewhere ? "signed_in" : state, signinCheckedAt: at }).where(eq(fundingSources.id, source.id));
+      await tx.update(runners).set({ agySigninState: state, agySigninCheckedAt: at, agyStopReason: stop }).where(eq(runners.id, runnerId));
+      // The owner-wide card shows the best runner: one that is signed in and starts agy, before one that is signed in and doesn't.
+      const others = state === "signed_in" && !stop ? [] : await tx.select({ stop: runners.agyStopReason }).from(runners).where(and(eq(runners.agySigninState, "signed_in"), sql`${runners.id} <> ${runnerId}`));
+      const elsewhere = others.find((r) => !r.stop) ?? (state === "signed_in" ? undefined : others[0]);
+      await tx.update(fundingSources).set({ signinState: elsewhere ? "signed_in" : state, signinCheckedAt: at, signinStopReason: elsewhere ? elsewhere.stop : stop }).where(eq(fundingSources.id, source.id));
       if (reading.signedIn === true && reading.windows.length) {
         const samples: QuotaSample[] = reading.windows.map((w) => ({
           provider: "google",
@@ -1117,7 +1121,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         }));
         await this.recordQuota(source.id, samples, at, tx);
       }
-      return { source, before: source.signinState, after: state, lapsed };
+      return { source, before: source.signinState, after: state, lapsed, wasStopped: !!prev?.stop };
     },
 
     /** Raw adapter payloads straight from the runner. */

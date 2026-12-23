@@ -424,6 +424,8 @@ export type FundingSource = {
   /** A Google subscription only (BOS-3379): what Google's agy on the runner last said, and when. */
   signinState?: "signed_in" | "signed_out" | "unknown" | null;
   signinCheckedAt?: string | null;
+  /** Why the runner isn't starting Google's agy at all, whatever the sign-in state (BOS-4616). */
+  signinStopReason?: string | null;
 };
 /**
  * A run's tokens, all four kinds (BOS-3425). `total` is the sum of the four; a card's token figure is this total,

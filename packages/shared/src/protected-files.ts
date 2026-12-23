@@ -28,8 +28,11 @@ const SHELL_STARTUP_BASENAMES = new Set([
   ".kshrc",
 ]);
 
-const MAX_SCAN_LENGTH = 50_000;
+/** Longer than Linux lets one argument be (128 KiB), so a command that can run is always read, not guessed from its words. */
+const MAX_SCAN_LENGTH = 200_000;
 const MAX_SCAN_DEPTH = 4;
+/** Characters of file paths one request may have resolved. Ordinary commands use a few thousand; past this the command is judged by the words in it (mentionsProtected), so a long one can't keep the server busy. */
+const MAX_PATH_WORK = 2_000_000;
 const META = new Set([" ", "\t", "\n", ";", "&", "|", "(", ")", "<", ">"]);
 const WRAPPERS = new Set(["env", "sudo", "nohup", "command", "builtin", "nice", "time", "timeout", "stdbuf", "setsid", "ionice"]);
 const RESERVED = new Set(["if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "{", "}"]);
@@ -169,25 +172,53 @@ export function isProtectedPath(rawPath: string): boolean {
   return false;
 }
 
+/** What one request has cost so far; `unread` once part of it was left unread (too deep, or too much path work). */
+interface Budget {
+  pathWork: number;
+  unread: boolean;
+}
+
+/** The folder a command runs in (after an earlier `cd`, null when not known) and the request's budget. */
+interface At {
+  dir: string | null;
+  budget: Budget;
+}
+
+/** Drops trailing slashes. Not a regex: `/\/+$/` on a long run of slashes takes time with the square of its length. */
+function dropTrailingSlashes(p: string): string {
+  let end = p.length;
+  while (end > 0 && p[end - 1] === "/") end--;
+  return p.slice(0, end);
+}
+
+/** Counts `chars` against the budget; false (and marked unread) once it is spent. */
+function spend(budget: Budget, chars: number): boolean {
+  budget.pathWork += chars;
+  if (budget.pathWork <= MAX_PATH_WORK) return true;
+  budget.unread = true;
+  return false;
+}
+
 /** Joins an optional base directory (from an earlier `cd`) with a relative candidate path. */
 function joinIfRelative(baseDir: string | null, candidate: string): string {
   if (!baseDir || !candidate) return candidate;
   if (candidate.startsWith("/") || candidate.startsWith("~") || candidate.startsWith("$")) return candidate;
-  return `${baseDir.replace(/\/+$/, "")}/${candidate}`;
+  return `${dropTrailingSlashes(baseDir)}/${candidate}`;
 }
 
-function candidateMatchesProtected(candidate: string, currentDir: string | null): boolean {
-  if (!candidate || NO_FILE_TARGET.test(candidate)) return false;
+function candidateMatchesProtected(candidate: string, at: At): boolean {
+  if (!candidate || !spend(at.budget, candidate.length + (at.dir?.length ?? 0))) return false;
+  if (NO_FILE_TARGET.test(candidate)) return false;
   if (isProtectedPath(candidate)) return true;
-  if (currentDir) {
-    const joined = joinIfRelative(currentDir, candidate);
+  if (at.dir) {
+    const joined = joinIfRelative(at.dir, candidate);
     if (joined !== candidate && isProtectedPath(joined)) return true;
   }
   return false;
 }
 
 function basenameOf(p: string): string {
-  const clean = p.replace(/\\/g, "/").replace(/\/+$/, "");
+  const clean = dropTrailingSlashes(p.replace(/\\/g, "/"));
   const slash = clean.lastIndexOf("/");
   return slash < 0 ? clean : clean.slice(slash + 1);
 }
@@ -199,6 +230,11 @@ function basenameOf(p: string): string {
 interface ScannedCmd {
   words: string[];
   redirs: Array<{ fd: number | null; target: string }>;
+}
+
+interface Scan {
+  cmds: ScannedCmd[];
+  budget: Budget;
 }
 
 function matchCloseParen(src: string, open: number): number {
@@ -247,7 +283,7 @@ function decodeAnsiC(s: string): string {
   return out;
 }
 
-function scanSubst(src: string, j: number, depth: number, out: ScannedCmd[]): { end: number; text: string } | null {
+function scanSubst(src: string, j: number, depth: number, out: Scan): { end: number; text: string } | null {
   if (src[j] === "`") {
     let e = j + 1;
     while (e < src.length && src[e] !== "`") e += src[e] === "\\" ? 2 : 1;
@@ -263,7 +299,7 @@ function scanSubst(src: string, j: number, depth: number, out: ScannedCmd[]): { 
   return null;
 }
 
-function readShellWord(src: string, i: number, depth: number, out: ScannedCmd[]): [string, number] {
+function readShellWord(src: string, i: number, depth: number, out: Scan): [string, number] {
   let text = "";
   let j = i;
   while (j < src.length) {
@@ -327,7 +363,7 @@ function readShellWord(src: string, i: number, depth: number, out: ScannedCmd[])
   return [text, j];
 }
 
-function readShellTarget(src: string, i: number, depth: number, out: ScannedCmd[]): [string, number] {
+function readShellTarget(src: string, i: number, depth: number, out: Scan): [string, number] {
   let j = i;
   while (src[j] === " " || src[j] === "\t") j++;
   if (j >= src.length || META.has(src[j]!)) return ["", j];
@@ -346,13 +382,17 @@ function skipShellHeredoc(src: string, from: number, h: { delim: string; strip: 
   return src.length;
 }
 
-function scanShell(src: string, depth: number, out: ScannedCmd[]): void {
-  if (depth > MAX_SCAN_DEPTH || !src) return;
+function scanShell(src: string, depth: number, out: Scan): void {
+  if (!src) return;
+  if (depth > MAX_SCAN_DEPTH) {
+    out.budget.unread = true;
+    return;
+  }
   let cur: ScannedCmd = { words: [], redirs: [] };
-  out.push(cur);
+  out.cmds.push(cur);
   const fresh = () => {
     cur = { words: [], redirs: [] };
-    out.push(cur);
+    out.cmds.push(cur);
   };
   const pending: Array<{ delim: string; strip: boolean }> = [];
   const redirectAt = (from: number, fd: number | null): number => {
@@ -442,7 +482,7 @@ const progBase = (w: string) => (w.replace(/^\\/, "").split("/").pop() ?? "").to
 
 function unwrapHead(words: string[]): { name: string; args: string[] } {
   let k = 0;
-  for (let guard = 0; k < words.length && guard < 16; guard++) {
+  while (k < words.length) {
     const w = words[k]!;
     if (/^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/.test(w) || RESERVED.has(w)) {
       k++;
@@ -451,7 +491,11 @@ function unwrapHead(words: string[]): { name: string; args: string[] } {
     const n = progBase(w);
     if (!WRAPPERS.has(n)) break;
     k++;
-    while (k < words.length && words[k]!.startsWith("-")) k++;
+    if (words[k]?.startsWith("-")) {
+      // An option may take its value as the next word (`nice -n 5 cp …`), so go to the first program checked below; with none, there is nothing to check.
+      while (k < words.length && !CHECKED_PROGS.has(progBase(words[k]!))) k++;
+      break;
+    }
     if (n === "timeout" && k < words.length) k++;
     if (n === "env") while (k < words.length && /^[A-Za-z_]\w*=/.test(words[k]!)) k++;
   }
@@ -537,9 +581,11 @@ function isGitConfigWrite(args: string[]): boolean {
 const COPY_MOVE_PROGS = new Set(["cp", "mv", "install", "ln", "rsync"]);
 const DIRECT_MODIFY_PROGS = new Set(["tee", "touch", "truncate", "chmod", "chown", "unlink", "rm", "rmdir", "shred", "patch"]);
 const INTERPRETER_PROGS = new Set(["node", "nodejs", "bun", "deno", "python", "python3", "perl", "ruby", "php", "lua"]);
-const INTERP_WRITE_HINT = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|copyFileSync|copyFile|cpSync|renameSync|rename|unlinkSync|unlink|rmSync|symlinkSync|symlink|chmodSync|chmod|truncateSync|write_text|write_bytes|file_put_contents|fwrite|open)\b/i;
+/** Every program checkCmds reads the arguments of. */
+const CHECKED_PROGS = new Set([...COPY_MOVE_PROGS, ...DIRECT_MODIFY_PROGS, ...INTERPRETER_PROGS, ...SHELLS, "dd", "sed", "tar", "unzip", "git", "eval"]);
+const INTERP_WRITE_HINT =/\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|copyFileSync|copyFile|cpSync|renameSync|rename|unlinkSync|unlink|rmSync|symlinkSync|symlink|chmodSync|chmod|truncateSync|write_text|write_bytes|file_put_contents|fwrite|open)\b/i;
 
-function checkCopyMoveTargets(name: string, args: string[], currentDir: string | null): boolean {
+function checkCopyMoveTargets(name: string, args: string[], currentDir: At): boolean {
   let targetDir: string | null = null;
   const operands: string[] = [];
   let ended = false;
@@ -566,8 +612,9 @@ function checkCopyMoveTargets(name: string, args: string[], currentDir: string |
 
   if (targetDir) {
     if (candidateMatchesProtected(targetDir, currentDir)) return true;
+    const folder = dropTrailingSlashes(targetDir);
     for (const src of operands) {
-      const combined = `${targetDir.replace(/\/+$/, "")}/${basenameOf(src)}`;
+      const combined = `${folder}/${basenameOf(src)}`;
       if (candidateMatchesProtected(combined, currentDir)) return true;
     }
     // `mv` also modifies its source paths.
@@ -579,18 +626,20 @@ function checkCopyMoveTargets(name: string, args: string[], currentDir: string |
   const dest = operands[operands.length - 1]!;
   if (candidateMatchesProtected(dest, currentDir)) return true;
   // Handle copying/moving a protected-named file into a directory (e.g. `cp /tmp/.bashrc ~`, `cp /tmp/settings.json ~/.claude`).
+  const folder = dropTrailingSlashes(dest);
   for (let i = 0; i < operands.length - 1; i++) {
     const src = operands[i]!;
-    const combined = `${dest.replace(/\/+$/, "")}/${basenameOf(src)}`;
+    const combined = `${folder}/${basenameOf(src)}`;
     if (candidateMatchesProtected(combined, currentDir)) return true;
     if (name === "mv" && candidateMatchesProtected(src, currentDir)) return true;
   }
   return false;
 }
 
-function checkCmds(cmds: ScannedCmd[], depth: number, inheritedDir: string | null): boolean {
-  let currentDir = inheritedDir;
+function checkCmds(cmds: ScannedCmd[], depth: number, inherited: At): boolean {
+  const currentDir: At = { ...inherited };
   for (const cmd of cmds) {
+    if (currentDir.budget.pathWork > MAX_PATH_WORK) return false; // shellWritesProtectedFile judges it by its words instead
     // 1. Check all output redirects on this command.
     for (const r of cmd.redirs) {
       if (candidateMatchesProtected(r.target, currentDir)) return true;
@@ -602,9 +651,9 @@ function checkCmds(cmds: ScannedCmd[], depth: number, inheritedDir: string | nul
     // Track `cd` / `pushd` so `cd ~/.claude && echo '{}' > settings.json` is caught too.
     if (name === "cd" || name === "pushd") {
       const target = args.find((a) => !a.startsWith("-") || a === "-");
-      if (!target) currentDir = "~";
-      else if (target === "-") currentDir = null;
-      else currentDir = joinIfRelative(currentDir, target);
+      if (!target) currentDir.dir = "~";
+      else if (target === "-") currentDir.dir = null;
+      else if (spend(currentDir.budget, target.length + (currentDir.dir?.length ?? 0))) currentDir.dir = joinIfRelative(currentDir.dir, target);
       continue;
     }
 
@@ -649,7 +698,7 @@ function checkCmds(cmds: ScannedCmd[], depth: number, inheritedDir: string | nul
     }
 
     // 5. `sed -i` / `perl -i`.
-    if (name === "sed" && args.some((a) => /^(?:-[a-zA-Z]*i|--in-place(?:=.*)?)$/.test(a))) {
+    if (name === "sed" && args.some((a) => /^(?:-[a-dg-hj-zA-Z]*i|--in-place)/.test(a))) {
       for (const a of args) {
         if (!a.startsWith("-") && candidateMatchesProtected(a, currentDir)) return true;
       }
@@ -690,19 +739,17 @@ function checkCmds(cmds: ScannedCmd[], depth: number, inheritedDir: string | nul
     }
 
     // 9. Nested shell (`sh -c`, `bash -lc`, `eval`).
-    if (depth < MAX_SCAN_DEPTH) {
-      let script: string | undefined;
-      if (SHELLS.has(name)) {
-        const idx = args.findIndex((a) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a));
-        if (idx >= 0) script = args[idx + 1];
-      } else if (name === "eval") {
-        script = args.join(" ");
-      }
-      if (script !== undefined) {
-        const nested: ScannedCmd[] = [];
-        scanShell(script, depth + 1, nested);
-        if (checkCmds(nested, depth + 1, currentDir)) return true;
-      }
+    let script: string | undefined;
+    if (SHELLS.has(name)) {
+      const idx = args.findIndex((a) => /^-[a-zA-Z]+$/.test(a) && a.includes("c"));
+      if (idx >= 0) script = args[idx + 1];
+    } else if (name === "eval") {
+      script = args.join(" ");
+    }
+    if (script !== undefined) {
+      const nested: Scan = { cmds: [], budget: currentDir.budget };
+      scanShell(script, depth + 1, nested);
+      if (checkCmds(nested.cmds, depth + 1, currentDir)) return true;
     }
   }
   return false;
@@ -786,16 +833,14 @@ function toolWriteTargets(info: PermissionInfo): string[] {
   return targets;
 }
 
-const OVERLONG_PROTECTED_HINTS = [
+/** Words that name a Protected file, for a command too long or too nested to read. ".git" and "config"/"hooks" are looked for apart, since a cd can split them. */
+const PROTECTED_HINTS = [
   ".claude",
   ".codex",
   "opencode.json",
   ".opencode",
-  ".config/opencode",
-  ".git/config",
-  ".git/hooks",
+  ".config",
   ".gitconfig",
-  ".config/git",
   ".bashrc",
   ".bash_profile",
   ".bash_login",
@@ -810,27 +855,29 @@ const OVERLONG_PROTECTED_HINTS = [
   ".kshrc",
   ".gemini",
   ".mcp.json",
-  "/etc/claude-code",
-  "/etc/codex",
-  "git config",
+  "/etc",
+  "claude_config_dir",
+  "codex_home",
+  "xdg_config_home",
 ] as const;
+
+/** Fail-closed answer for a command that wasn't fully read: does it name a Protected file at all, quotes and backslashes aside? Linear. */
+function mentionsProtected(command: string): boolean {
+  const lower = command.toLowerCase().replace(/["'\\]/g, "");
+  if (PROTECTED_HINTS.some((hint) => lower.includes(hint))) return true;
+  return lower.includes("git") && (lower.includes("config") || lower.includes("hooks"));
+}
 
 /** True when a shell command string or argv array writes or modifies any Protected file. */
 export function shellWritesProtectedFile(command: string | string[]): boolean {
-  if (Array.isArray(command)) {
-    if (command.length === 0) return false;
-    const cmd: ScannedCmd = { words: command, redirs: [] };
-    return checkCmds([cmd], 0, null);
-  }
-  if (!command) return false;
-  if (command.length > MAX_SCAN_LENGTH) {
-    // Fail-closed for oversized commands mentioning any Protected path/config name (O(n) substring check).
-    const lower = command.toLowerCase();
-    return OVERLONG_PROTECTED_HINTS.some((hint) => lower.includes(hint));
-  }
-  const cmds: ScannedCmd[] = [];
-  scanShell(command, 0, cmds);
-  return checkCmds(cmds, 0, null);
+  if (command.length === 0) return false;
+  const budget: Budget = { pathWork: 0, unread: false };
+  const scan: Scan = { cmds: [], budget };
+  if (Array.isArray(command)) scan.cmds.push({ words: command, redirs: [] });
+  else if (command.length > MAX_SCAN_LENGTH) budget.unread = true;
+  else scanShell(command, 0, scan);
+  // Commands read before the limit still count, so nothing readable is missed; the rest is judged by its words.
+  return checkCmds(scan.cmds, 0, { dir: null, budget }) || (budget.unread && mentionsProtected(Array.isArray(command) ? command.join(" ") : command));
 }
 
 /**

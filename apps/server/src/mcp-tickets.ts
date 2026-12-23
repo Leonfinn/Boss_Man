@@ -41,7 +41,7 @@ import { subscribeTicket, unsubscribeTicket } from "./services/event-subscriptio
 import { checkTicketDoneRefusal, closableChecks, holdableUnreported, longWatchNote, moveWatchToChecks, noteSkippedFollowUps, openCheckersOf, openLongWatchChecks, retieCheckLinks, retieChecks, retiedCheckNote, retiedNote, tiedCriteria, unreportedUntied } from "./services/after-merge-check-tickets.js";
 import { CARD_CITE_REFUSAL, asksOutsideServiceResult, hostFactRefusal, noCriteriaOutsideServiceRefusal, outsideServiceEvidenceRefusal, ownerTextReceiptRefusal, ownSiteHosts, pageShotRefusal, submitReply, uncitedCardPasses } from "./services/host-fact-gate.js";
 import { READBACK_MAX_MS, startReadback } from "./services/stuck-ledger.js";
-import { addTicketDependency, blockedHolds, doneLinkRefusal, openBlockers, openCardIds, openOwnerOnlyCard } from "./services/ticket-links.js";
+import { addTicketDependency, blockedHolds, checkWaitsOnBuildMerge, doneLinkRefusal, openBlockers, openCardIds, openOwnerOnlyCard } from "./services/ticket-links.js";
 import { MERGED_BLOCKED_REFUSAL, mergedOrChecksMerged, WATCHING_REFUSAL, watchingRule } from "./services/watching-state.js";
 import { noteBlockedPark, refusalForNamedAgent, refusalForNamedTicket } from "./services/blocked-who-acts.js";
 import { linkParkedWaits, undoParkedLinks, type ParkLinks } from "./services/park-waits.js";
@@ -220,7 +220,7 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
         checksCriterion: z
           .object({ ticket: z.string().uuid(), criterion: z.number().int().min(1).max(10) })
           .optional()
-          .describe("Make this the check for one after-merge criterion of another ticket (its id, and the criterion's number in its list), when that criterion needs a later event. That ticket's assignee, the CEO or a manager may do it. That ticket then waits on this one until done; when this one is done, its pass or fail (fail if any of its own criteria failed, pass if all passed) is written on that criterion and that ticket's assignee is woken. Without acceptanceCriteria this ticket gets that criterion's text as its own."),
+          .describe("Make this the check for one after-merge criterion of another ticket (its id, and the criterion's number in its list), when that criterion needs a later event. That ticket's assignee, the CEO or a manager may do it. If that ticket has merged, it waits on this one until done; if not, this check waits on its merge. When this one is done, its pass or fail (fail if any of its own criteria failed, pass if all passed) is written on that criterion and that ticket's assignee is woken. Without acceptanceCriteria this ticket gets that criterion's text as its own."),
       },
     },
     async ({ title, body: bodyGiven, project, size, engagementId, risk, planFirst, feature, parent, assignee, exceptionReason, waitsOn: waitsOnGiven, waitsOnUntil, waitsOnUntilReason, acceptanceCriteria: criteriaGiven, noCode, ownerSetup, ownerSetupWhy, ownerSetupIfSkipped, lintOverride, fixesLive, checksCriterion, notDuplicateOf, notDuplicateReason, ...rest }) => {
@@ -232,8 +232,8 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
         return text(`No new ticket was created: ${ticketRef(existing.prefix, existing.number) ?? existing.id} (${existing.id}) "${existing.title}" (${existing.state}) already covers this. Work on that ticket instead.`);
       }
       const body = notDuplicateReason?.trim() ? `${bodyGiven ? `${bodyGiven}\n\n` : ""}**Not a duplicate (said when created):** ${notDuplicateReason.trim()}` : bodyGiven;
-      // BOS-1794: a check split out of a merged ticket's after-merge criterion, linked so it reports back when it closes.
-      let checked: { id: string; text: string } | null = null;
+      // BOS-1794: a check split out of a ticket's after-merge criterion, linked so it reports back when it closes.
+      let checked: { id: string; text: string; waitsOnMerge: boolean } | null = null;
       if (checksCriterion) {
         const [target] = await db.select().from(tickets).where(and(eq(tickets.id, checksCriterion.ticket), eq(tickets.companyId, scope.companyId)));
         if (!target) return fail(`No ticket ${checksCriterion.ticket} in your company for checksCriterion.`);
@@ -243,7 +243,7 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
         const c = readCriteria(target.acceptanceCriteria)[checksCriterion.criterion - 1];
         if (!c) return fail(`That ticket has no criterion ${checksCriterion.criterion}.`);
         if (!isAfterMerge(c)) return fail(`Criterion ${checksCriterion.criterion} of that ticket ("${criterionText(c)}") is checked before merge, in review; only an after-merge criterion can be split out to a check ticket.`);
-        checked = { id: target.id, text: criterionText(c) };
+        checked = { id: target.id, text: criterionText(c), waitsOnMerge: await checkWaitsOnBuildMerge(db, target) };
       }
       const acceptanceCriteria = criteriaGiven?.length || !checked ? criteriaGiven : [checked.text];
       // BOS-3695: the settled-facts lint over the ticket's own words (title, body), not only owner cards and plans.
@@ -352,10 +352,23 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
         if (await isManager()) await setLiveFixTrusted(db, t!.id, "manager");
         if (!noCodeSet) await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: t!.id, trigger: "fixesLive" });
       }
+      const isUnmergedOwnCheck = Boolean(checked?.waitsOnMerge && parentTask?.id === checked.id);
       // Held through moveTicket (DR-047 point 5, BOS-922): the column and the history line follow, not a blocked insert.
-      if (parentTask) await work.waitOnSubtask(parentTask, t!.id, scope.agentId);
-      // The checked ticket waits on its check until done (a sub-task link already does that), so it is held in Blocked and woken.
-      if (checked && parentTask?.id !== checked.id) await work.addDependency(checked.id, { ticketId: t!.id, until: "done", untilReason: "The checked ticket closes only when its check reports." }, scope.agentId);
+      // BOS-4565: a check ticket created as a sub-task of its own unmerged build must not block the build before merge;
+      // the check waits on the build's merge below instead.
+      if (parentTask && !isUnmergedOwnCheck) await work.waitOnSubtask(parentTask, t!.id, scope.agentId);
+      // BOS-4565: a build that will get a merge commit and has none yet: the check waits on its merge, so the check never
+      // holds the build's merge or blocks adding waitsOn. Otherwise (merged, noCode, no repo: checkWaitsOnBuildMerge) the
+      // build waits on its check until done (a sub-task link already does that); mergeWaits ignores that link.
+      if (checked) {
+        if (!checked.waitsOnMerge) {
+          if (parentTask?.id !== checked.id) {
+            await work.addDependency(checked.id, { ticketId: t!.id, until: "done", untilReason: "The checked ticket closes only when its check reports." }, scope.agentId);
+          }
+        } else if (!waitsOn.includes(checked.id)) {
+          await work.addDependency(t!.id, { ticketId: checked.id, until: "merged" }, scope.agentId);
+        }
+      }
       for (const id of waitsOn) await work.addDependency(t!.id, { ticketId: id, until: waitsOnUntil ?? "merged", untilReason: waitsOnUntilReason }, scope.agentId);
       // Held only while something still blocks it: a blocker already merged (until merged) holds nothing (BOS-1458).
       // BOS-3886: a check ticket (checksCriterion) waits in Backlog with its link; the release sweep moves it on.
@@ -367,7 +380,9 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
       if (to) await work.updateTicket(t!.id, { assigneeAgentId: to.id, byAgentId: scope.agentId });
       // A code ticket nobody can pick up cleanly gets a nudge, but it is still created (BOS-595).
       const thin = noCodeSet ? "" : thinTicketWarning(body, assignee);
-      const checkNote = checked ? ` It is the check for criterion ${checksCriterion!.criterion} of ticket ${checked.id}, which now waits on it until done; when it is done, its pass or fail is recorded on that criterion and that ticket's assignee is woken.${to ? "" : " Ask your CEO to assign it."}` : "";
+      const checkNote = checked
+        ? ` It is the check for criterion ${checksCriterion!.criterion} of ticket ${checked.id}${checked.waitsOnMerge ? " and waits for that ticket to merge" : ", which now waits on it until done"}; when it is done, its pass or fail is recorded on that criterion and that ticket's assignee is woken.${to ? "" : " Ask your CEO to assign it."}`
+        : "";
       return text(`Created ticket ${t!.id} in ${p.name}${assignee ? `, assigned to ${assignee}` : ""}.${checkNote}${gateAdded ? ` ${USABILITY_ADDED_NOTE}` : ""}${await wipQueuedNote(db, t!.id)}${criteriaWarning(acceptanceCriteria)}${await stagingWarning(db, scope.companyId, stagingTexts(acceptanceCriteria, body))}${thin}${unlinkedOrderWarning([title, body], new Set(blockers.flatMap((b) => (b.number === null ? [] : [b.number]))))}`);
     },
   );

@@ -268,6 +268,65 @@ describe("Protected-file CEO-first policy guard (BOS-4417)", () => {
     expect(tLarge / Math.max(tSmall, 5_000)).toBeLessThan(25);
   });
 
+  // The same promise BOS-4567 makes for the other checks: one long command can't keep the server busy. No clock is
+  // read: each of these blows past vitest's timeout if a scan that grows with the square of the length comes back.
+  it.each([
+    ["cp, long slash run as target", `cp ${"a ".repeat(25_000)}${"/".repeat(50_000)}b`],
+    ["cp -t, long slash run as target", `cp -t ${"/".repeat(50_000)}b ${"a ".repeat(25_000)}`],
+    ["mv, long plain target", `mv ${"a ".repeat(25_000)}${"b/".repeat(25_000)}c`],
+    ["touch, slash run", `touch ${"/".repeat(100_000)}a`],
+    ["cd repeated", "cd a;".repeat(20_000)],
+    ["cd then touch repeated", "cd a;touch b;".repeat(7_700)],
+    ["cd long, then many touches", `cd ${"b/".repeat(25_000)};touch ${"a ".repeat(25_000)}`],
+    ["cd slash run, then many touches", `cd ${"/".repeat(50_000)}b;touch ${"a ".repeat(25_000)}`],
+    ["unclosed $( repeated", `echo ${"$(a ".repeat(25_000)}`],
+    ["closed nested $(", `echo ${"$(a ".repeat(20_000)}${")".repeat(20_000)}`],
+    ["backticks repeated", `echo ${"`a` ".repeat(25_000)}`],
+    ["heredoc starts repeated", `cat ${"<<A ".repeat(25_000)}\nx`],
+    ["bash -cccc1", `bash -${"c".repeat(100_000)}1`],
+    ["wrappers with options repeated", "nice -n 5 ".repeat(10_000)],
+    ["assignments repeated", "a=1 ".repeat(25_000)],
+  ])("stays quick on a 100,000-character command (%s)", (_label, cmd) => {
+    expect(cmd.length).toBeGreaterThanOrEqual(100_000);
+    expect(shellWritesProtectedFile(cmd)).toBe(false);
+    expect(shellWritesProtectedFile(["bash", "-c", cmd])).toBe(false);
+  });
+
+  it("still catches a Protected write in a command too long or too nested to read", () => {
+    for (const cmd of [
+      `cp ${"a ".repeat(25_000)}${"/".repeat(50_000)}etc/codex`,
+      `cp ${"a ".repeat(25_000)}${"b/../".repeat(10_000)}.git/hooks`,
+      `cp ${"a ".repeat(25_000)} .bashrc ${"./".repeat(25_000)}`,
+      `${"cd a;cd ..;".repeat(9_000)}cd .git; touch hooks/pre-commit`,
+      `cd ${"./".repeat(25_000)}.git/hooks; touch ${"a ".repeat(25_000)}`,
+      `echo ${"a".repeat(210_000)}; echo x > ~/.cla"ude"/settings.json`,
+      `echo ${"a".repeat(210_000)}; cd .git && echo x > config`,
+      "echo $(echo $(echo $(echo $(echo $(echo $(cp /tmp/x ~/.bashrc))))))",
+      'cp /tmp/x $CODEX_HOME/config.toml; echo $(echo $(echo $(echo $(echo $(echo hi)))))',
+      "echo $(echo $(echo $(echo $(echo $(echo $(touch $CLAUDE_CONFIG_DIR/settings.json))))))",
+    ]) {
+      expect(shellWritesProtectedFile(cmd), cmd.slice(-80)).toBe(true);
+    }
+    // Deep nesting that names no Protected file raises no card.
+    expect(shellWritesProtectedFile("echo $(echo $(echo $(echo $(echo $(echo $(touch /tmp/a))))))")).toBe(false);
+  });
+
+  it("catches sed -i with a backup suffix, and cp behind options that take a value or many assignments", () => {
+    for (const cmd of [
+      "sed -i.bak 's/a/b/' ~/.bashrc",
+      "sed -ni.bak p .git/config",
+      "nice -n 5 cp /tmp/x ~/.bashrc",
+      "env -u FOO cp /tmp/x ~/.codex/config.toml",
+      "timeout -s KILL 5 cp /tmp/x .git/hooks/pre-commit",
+      `${"a=1 ".repeat(20)}cp /tmp/x ~/.bashrc`,
+    ]) {
+      expect(shellWritesProtectedFile(cmd), cmd).toBe(true);
+    }
+    for (const cmd of ["sed -e 's/i/b/' ~/.bashrc", "sed -n p .git/config", "nice -n 5 cat ~/.bashrc", "timeout 5 git status", "env -u FOO node build.js"]) {
+      expect(shellWritesProtectedFile(cmd), cmd).toBe(false);
+    }
+  });
+
   it("judgeWithoutCommand also denies Protected file changes outside .claude", () => {
     expect(judgePermission("Kit wants to change a file. Change the file .codex/config.toml.", null).verdict).toBe("deny");
     expect(judgePermission("Kit wants to change a file. Change the file opencode.json.", null).verdict).toBe("deny");

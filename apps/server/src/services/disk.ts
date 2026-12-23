@@ -136,6 +136,11 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
             const listed = overCap
               .slice(0, 5)
               .map((d) => `${nameOf(d.agentId)} (${gb(d.bytes)}, ${d.sessions} sessions, oldest ${ageDays(d.oldestSessionAgeMs)})`);
+            // A database with no agent is the runner's own, shared by every agent without one: its clean-up holds all of them.
+            const waits = [
+              overCap.some((d) => d.agentId) && "for an agent's own database it waits for the agent's run to finish, and if the agent stays busy it briefly holds that agent's new runs for one bounded clean-up",
+              overCap.some((d) => !d.agentId) && "for the runner's database, which is shared, it waits for the OpenCode runs of every agent using it to finish, and if they stay busy it briefly holds all of those agents' new OpenCode runs for one bounded clean-up",
+            ].filter(Boolean);
             const rows = await db
               .insert(decisions)
               .values({
@@ -145,7 +150,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
                 question:
                   `${company.name} has ${overCap.length === 1 ? "an OpenCode history database" : `${overCap.length} OpenCode history databases`} over the ${gb(OPENCODE_DB_MAX_BYTES)} cap: ${listed.join(", ")}` +
                   ` (${gb(totalBytes)} across ${report.opencodeDatabases.length} database${report.opencodeDatabases.length === 1 ? "" : "s"} in all).` +
-                  ` This is a warning: nothing is stopped by it. The runner's hourly clean-up trims the oldest sessions on its own: it waits for the agent's run to finish, and if the agent stays busy it briefly holds that agent's new runs for one bounded clean-up (you get a separate warning if that fails). If a database stays over ${gb(OPENCODE_DB_MAX_BYTES)}, check free disk space under Settings → Server and runner → Updates → Server health and runner status under Settings → Server and runner → Runner.`,
+                  ` This is a warning: nothing is stopped by it. The runner's hourly clean-up trims the oldest sessions on its own: ${waits.join("; ")} (you get a separate warning if that fails). If a database stays over ${gb(OPENCODE_DB_MAX_BYTES)}, check free disk space under Settings → Server and runner → Updates → Server health and runner status under Settings → Server and runner → Runner.`,
                 options: ["Got it"],
                 recommendedOption: "Got it",
                 dedupeKey: `opencode-db-cap:${runner.companyId}:${at.toISOString().slice(0, 10)}`,
