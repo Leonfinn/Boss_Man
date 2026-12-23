@@ -21,7 +21,7 @@ type OpencodePruneFailureStep = "reclaim" | "remove" | "unknown";
 function pruneFailureStep(lastFailure: string | undefined): OpencodePruneFailureStep {
   if (!lastFailure) return "unknown";
   if (/^(?:couldn't reclaim space\b|VACUUM killed after |not enough free disk for VACUUM\b)/.test(lastFailure)) return "reclaim";
-  if (/^(?:couldn't list sessions\b|couldn't delete |unexpected output listing sessions\b|backup failed or not enough free disk\b|database path is not a regular file or real folder\b)/.test(lastFailure)) return "remove";
+  if (/^(?:couldn't list sessions\b|couldn't delete |unexpected output listing sessions\b|backup failed or not enough free disk\b|database path is not a regular file or real folder\b|agent kept running\b)/.test(lastFailure)) return "remove";
   return "unknown";
 }
 
@@ -179,7 +179,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
             const failedStep = steps.size === 1 ? [...steps][0] : "unknown";
             const effect =
               failedStep === "reclaim"
-                ? "runs carry on; old OpenCode sessions are still being removed on those database(s), but free space is not being given back to the disk until the error clears."
+                ? "runs carry on; removing old OpenCode sessions by age is not affected on those database(s), but free space is not being given back to the disk until the error clears."
                 : failedStep === "remove"
                   ? "runs carry on, but old OpenCode sessions are not being removed on those database(s) until the error clears."
                   : "runs carry on, but the clean-up is not finishing on those database(s) until the error clears.";

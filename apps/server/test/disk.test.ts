@@ -241,26 +241,32 @@ describe("workspace clean-up and disk caps (R54)", () => {
       const question = await failCard({ agentId, lastFailure });
       expect(question).toContain(lastFailure);
       expect(question).not.toContain("not being removed");
-      expect(question).toContain("old OpenCode sessions are still being removed");
+      expect(question).toContain("removing old OpenCode sessions by age is not affected");
       expect(question).toContain("free space is not being given back to the disk");
     }
 
     // Removal itself failed: the card still says old sessions are not being removed.
-    const removalQuestion = await failCard({ agentId, lastFailure: "couldn't delete ses_abc: disk I/O error" });
-    expect(removalQuestion).toContain("old OpenCode sessions are not being removed");
-    expect(removalQuestion).not.toContain("still being removed");
+    for (const lastFailure of [
+      "couldn't delete ses_abc: disk I/O error",
+      "couldn't list sessions: Error: database disk image is malformed",
+      "agent kept running; clean-up could not start after repeated deferrals",
+    ]) {
+      const removalQuestion = await failCard({ agentId, lastFailure });
+      expect(removalQuestion).toContain("old OpenCode sessions are not being removed");
+      expect(removalQuestion).not.toContain("not affected");
+    }
 
     // No stated step, or a mix of steps: wording true whether removal or space return failed.
     const unknownQuestion = await failCard({ agentId, lastFailure: "database is locked" });
     expect(unknownQuestion).not.toContain("not being removed");
-    expect(unknownQuestion).not.toContain("still being removed");
+    expect(unknownQuestion).not.toContain("not affected");
     expect(unknownQuestion).toContain("the clean-up is not finishing");
     const mixedQuestion = await failCard(
       { agentId, lastFailure: "VACUUM killed after 60 s" },
       { agentId: otherAgentId, lastFailure: "couldn't delete ses_abc: disk I/O error" },
     );
     expect(mixedQuestion).not.toContain("not being removed");
-    expect(mixedQuestion).not.toContain("still being removed");
+    expect(mixedQuestion).not.toContain("not affected");
     expect(mixedQuestion).toContain("the clean-up is not finishing");
   });
 
