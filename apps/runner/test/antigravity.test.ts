@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Antigravity, type AgyReading } from "../src/antigravity.js";
 import type { AgyPin } from "../src/agy-pin.js";
 import { antigravityServers } from "../src/session-manager.js";
+import { agyInMode } from "./agy-modes.js";
 
 // BOS-3379: Google's agy on the runner, with a stand-in agy (test/fake-agy.mjs) that speaks what real agy 1.5.23 does.
 const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-agy.mjs");
@@ -242,6 +243,70 @@ describe("the usage reading", () => {
     while (!readings.length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
     a.stopTimer();
     expect(readings).toHaveLength(1);
+  });
+});
+
+// BOS-4616: no agy with the owner's sign-in starts until this program file was seen to keep other programs out of its local server.
+describe("the check of agy's local server before every start", () => {
+  const checks = () => logs.filter((l) => l.includes("local server check"));
+  const lines = (a: Antigravity) => report(a).split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+  const signedIn = (a: Antigravity) => {
+    mkdirSync(a.store(), { recursive: true });
+    writeFileSync(path.join(a.store(), "signed-in"), "x");
+  };
+
+  it("gives sign-in, usage, model list and sign-out each a token of its own, after one check", async () => {
+    const a = make({ binOverride: agyInMode(dir, "enforces") });
+    await a.startSignIn();
+    await a.submitCode(CODE);
+    await a.probeModels();
+    await a.signOut();
+    const hashes = lines(a).flatMap((l) => ("tokenHash" in l ? [l.tokenHash] : []));
+    expect(hashes.length).toBeGreaterThanOrEqual(5); // login, usage, models, logout, usage
+    expect(hashes).not.toContain(null);
+    expect(new Set(hashes).size).toBe(hashes.length);
+    expect(checks()).toEqual([expect.stringMatching(/: enforced$/)]);
+  });
+
+  it("starts nothing on an agy that ignores the token, and says why; signing out still works", async () => {
+    const a = make({ binOverride: agyInMode(dir, "ignores") });
+    signedIn(a);
+    await expect(a.startSignIn()).rejects.toThrow(/^The Google sign-in didn't start because .* no longer keeps other programs on this machine away/);
+    await expect(a.probeModels()).rejects.toThrow(/^Google's model list wasn't read because/);
+    const r = await a.read();
+    expect(r).toMatchObject({ signedIn: "unknown", windows: [] });
+    expect(r.error).toMatch(/^The Google sign-in wasn't read because .*Other agents are not affected\.$/);
+    expect(lines(a)).toEqual([]); // no agy was started in the owner's agy home
+    expect(checks()).toHaveLength(1); // remembered: the same program is not asked again
+    expect(await a.signOut()).toEqual({ signedIn: false });
+    expect(existsSync(path.join(a.store(), "signed-in"))).toBe(false);
+    expect(readings.at(-1)).toMatchObject({ signedIn: false, ownerSignedOut: true });
+  });
+
+  it("checks again after a restart and when the program file changes under the same path", async () => {
+    const binOverride = agyInMode(dir, "enforces");
+    const a = make({ binOverride });
+    expect(await a.blocked("x")).toBeNull();
+    agyInMode(dir, "ignores"); // same path, same pinned version, other content
+    expect(await a.blocked("x")).toMatch(/no longer keeps/);
+    expect(checks()).toHaveLength(2);
+    agyInMode(dir, "enforces");
+    expect(await make({ binOverride }).blocked("x")).toBeNull(); // a new runner process remembers nothing
+    expect(checks()).toHaveLength(3);
+  });
+
+  it("never remembers a 'couldn't tell': the next start asks again and recovers", async () => {
+    // One program file throughout, which reads how to behave at each start.
+    const how = path.join(dir, "how.txt");
+    const bin = path.join(dir, "agy-varies.mjs");
+    writeFileSync(bin, `#!${process.execPath}\nimport { readFileSync } from "node:fs";\nprocess.env.FAKE_AGY_SERVER = readFileSync(${JSON.stringify(how)}, "utf8");\nawait import(${JSON.stringify(FAKE)});\n`, { mode: 0o755 });
+    // Long enough for a slow machine to answer once the server does; a silent one uses it up twice.
+    const a = make({ binOverride: bin, serverCheckTimeoutMs: 8_000 });
+    writeFileSync(how, "silent");
+    expect(await a.blocked("This Google run didn't start")).toMatch(/^This Google run didn't start because Boss Man couldn't confirm that .*It is checked again next time/);
+    writeFileSync(how, "enforces");
+    expect(await a.blocked("x")).toBeNull();
+    expect(checks()).toHaveLength(2);
   });
 });
 

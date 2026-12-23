@@ -13,7 +13,9 @@
  * - reads `agy usage` every 10 minutes (it spends no allowance) and reports signed in / out and what is left;
  * - sets up a Google run: its own `--gemini-dir` in the run's temp folder with Boss Man's tool server in agy's own
  *   `config/mcp_config.json` (agy reads it there; BOS-3379 spike) and a private copy of the sign-in file only; the
- *   shared sign-in folder (which also holds agy's history) is never granted to a run.
+ *   shared sign-in folder (which also holds agy's history) is never granted to a run;
+ * - gives every agy process its own token for agy's local server, and starts none with the owner's sign-in until this very
+ *   program file has been seen to refuse callers without it (BOS-4616, agy-server-check.ts). Signing out is the one exception.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -21,6 +23,8 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, renameSync
 import path from "node:path";
 import { parseAgyUsage, type AgyUsage } from "@boss-man/shared";
 import { AGY_PIN, agyPlatform, type AgyPin, type AgyPlatform } from "./agy-pin.js";
+import { AGY_SERVER_ENV_NAME, agyStopText, checkAgyProgram, checkAgyServer, fileHash, hideAgyToken, newAgyServerToken, readFileCall, type AgyVerdict } from "./agy-server-check.js";
+import type { FenceLevel } from "./fence.js";
 
 export type AgyReading = {
   type: "runner.antigravity";
@@ -61,6 +65,10 @@ export type AntigravityOpts = {
   signInTimeoutMs?: number;
   /** How long one `agy usage` may take (default 60 s). */
   usageTimeoutMs?: number;
+  /** What this host can fence with; the check of agy's local server runs its throwaway agy inside the fence. */
+  fence?: FenceLevel;
+  /** How long one check of agy's local server waits for a clear answer (default 30 s; the program check tries twice). */
+  serverCheckTimeoutMs?: number;
 };
 
 /** agy prints Google's sign-in link; the first https link in its output is it. */
@@ -79,6 +87,10 @@ export class Antigravity {
   private probedAt = 0;
   /** Set by the owner's Sign out, cleared once agy says signed in again; lost on a restart, when the server's own record answers. */
   private ownerSignedOut = false;
+  /** What each agy program file (by SHA-256 of its content) was seen to do. In memory, so a restart checks again; "couldn't tell" is never kept. */
+  private readonly verdicts = new Map<string, AgyVerdict>();
+  private checkedHash: string | null = null;
+  private checking: Promise<AgyVerdict> | null = null;
   readonly pin: AgyPin;
 
   constructor(private readonly opts: AntigravityOpts) {
@@ -103,12 +115,56 @@ export class Antigravity {
     return this.installed() ? this.pin.version : null;
   }
 
-  /** The environment every agy process gets: its own home, nothing from the run's secrets, and no self-update. */
+  /** Null when this agy keeps other programs out of its local server; otherwise the plain reason `what` was stopped. */
+  async blocked(what: string): Promise<string | null> {
+    const v = await this.checkEnforced();
+    return v.state === "enforced" ? null : agyStopText(what, this.pin.version, v);
+  }
+
+  /** The program check, shared by callers that arrive together. */
+  private checkEnforced(): Promise<AgyVerdict> {
+    this.checking ??= this.doCheck().finally(() => (this.checking = null));
+    return this.checking;
+  }
+
+  private async doCheck(): Promise<AgyVerdict> {
+    let verdict: AgyVerdict = { state: "unknown", reason: "it was not checked" };
+    try {
+      const hash = await fileHash(this.binPath());
+      this.checkedHash = hash;
+      const known = this.verdicts.get(hash);
+      if (known) return known;
+      // A second try, since a busy machine can be slow to open the ports.
+      for (let i = 0; i < 2 && verdict.state === "unknown"; i++) {
+        verdict = await checkAgyProgram(this.binPath(), path.join(this.opts.root, "check"), (home) => this.env(home), { timeoutMs: this.opts.serverCheckTimeoutMs ?? 30_000, fence: this.opts.fence });
+      }
+      if (verdict.state !== "unknown") this.verdicts.set(hash, verdict);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      verdict = { state: "unknown", reason: `the check couldn't run${code ? ` (${code})` : ""}` };
+    }
+    this.opts.log?.(`agy ${this.pin.version} local server check: ${verdict.state}${verdict.state === "unknown" ? ` (${verdict.reason})` : ""}`);
+    return verdict;
+  }
+
+  /**
+   * The same question put to a run's own agy once its session (and so its ports) is open and before any prompt: it reads a
+   * harmless file of ours, never the sign-in. Null when it refuses; otherwise the reason, and the caller must end that agy.
+   */
+  async checkRun(pid: number, runDir: string, running: () => boolean): Promise<string | null> {
+    const file = path.join(runDir, "server-check.txt");
+    writeFileSync(file, "Boss Man reads this file to check that agy's local server refuses it.\n", { mode: 0o600 });
+    const v = await checkAgyServer(pid, [readFileCall(file), readFileCall(file, newAgyServerToken())], { timeoutMs: this.opts.serverCheckTimeoutMs ?? 30_000, running });
+    if (v.state === "open" && this.checkedHash) this.verdicts.set(this.checkedHash, v);
+    return v.state === "enforced" ? null : agyStopText("This Google run didn't start", this.pin.version, v);
+  }
+
+  /** The environment every agy process gets: its own home, nothing from the run's secrets, no self-update, and a new local-server token. */
   env(home = this.home()): NodeJS.ProcessEnv {
     const base = this.opts.baseEnv ?? process.env;
     const env: NodeJS.ProcessEnv = {};
     for (const k of PASS_ENV) if (base[k] !== undefined) env[k] = base[k];
-    return { ...env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+    return { ...env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), AGY_CLI_DISABLE_AUTO_UPDATE: "true", [AGY_SERVER_ENV_NAME]: newAgyServerToken() };
   }
 
   private ensureHome() {
@@ -171,8 +227,8 @@ export class Antigravity {
       let stderr = "";
       const child = spawn(bin, args, { env, cwd, stdio: ["ignore", "pipe", "pipe"] });
       const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
-      child.stdout?.on("data", (d) => (stdout = (stdout + String(d)).slice(-64_000)));
-      child.stderr?.on("data", (d) => (stderr = (stderr + String(d)).slice(-8_000)));
+      child.stdout?.on("data", (d) => (stdout = hideAgyToken(stdout + String(d), env).slice(-64_000)));
+      child.stderr?.on("data", (d) => (stderr = hideAgyToken(stderr + String(d), env).slice(-8_000)));
       child.on("error", (err) => {
         clearTimeout(timer);
         resolve({ code: -1, stdout, stderr: String(err.message) });
@@ -190,6 +246,8 @@ export class Antigravity {
    */
   async startSignIn(): Promise<{ url: string; expiresAt: string }> {
     await this.install();
+    const blocked = await this.blocked("The Google sign-in didn't start");
+    if (blocked) throw new Error(blocked);
     this.ensureHome();
     this.stopSignIn();
     const child = spawn(this.binPath(), ["acp", "--login"], { env: this.env(), cwd: this.home(), stdio: ["pipe", "pipe", "pipe"] });
@@ -276,7 +334,10 @@ export class Antigravity {
       const out = await ask("logout", {});
       if (out.error) throw new Error(`agy refused to sign out: ${String(out.error.message ?? "no reason").slice(0, 200)}`);
     });
-    const reading = await this.read();
+    // Signing out always works, also on an agy that failed the check (it opens no port for this, and it is the way to take the
+    // sign-in off this machine). Only the reading afterwards needs a checked agy; without one, agy's own "ok" is the answer.
+    const passed = this.checkedHash !== null && this.verdicts.get(this.checkedHash)?.state === "enforced";
+    const reading = passed ? await this.read() : this.report({ signedIn: false });
     return { signedIn: reading.signedIn };
   }
 
@@ -286,6 +347,8 @@ export class Antigravity {
    */
   async probeModels(): Promise<Array<{ value: string; name: string; description?: string | null }>> {
     if (!this.installed()) return [];
+    const blocked = await this.blocked("Google's model list wasn't read");
+    if (blocked) throw new Error(blocked);
     const models = await this.acp(async (ask) => {
       await ask("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
       const s = await ask("session/new", { cwd: this.home(), mcpServers: [] });
@@ -303,13 +366,14 @@ export class Antigravity {
   /** One short ACP conversation with agy in its own home; the process is ended when `fn` returns. */
   private async acp<T>(fn: (ask: (method: string, params: unknown) => Promise<{ result?: unknown; error?: { message?: string } }>) => Promise<T>): Promise<T> {
     this.ensureHome();
-    const child = spawn(this.binPath(), ["acp"], { env: this.env(), cwd: this.home(), stdio: ["pipe", "pipe", "pipe"] });
+    const env = this.env();
+    const child = spawn(this.binPath(), ["acp"], { env, cwd: this.home(), stdio: ["pipe", "pipe", "pipe"] });
     // EPIPE from a closed agy input is answered by the 30 s timeout below, never by ending the runner.
     child.stdin?.on("error", () => {});
     const replies = new Map<number, (m: { result?: unknown; error?: { message?: string } }) => void>();
     let buf = "";
     child.stdout?.on("data", (d) => {
-      buf += String(d);
+      buf = hideAgyToken(buf + String(d), env);
       let i;
       while ((i = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, i);
@@ -348,14 +412,15 @@ export class Antigravity {
   }
 
   private async doRead(): Promise<AgyReading> {
+    if (!this.installed()) return this.report({ signedIn: false });
+    const blocked = await this.blocked("The Google sign-in wasn't read");
+    if (blocked) return this.report({ signedIn: "unknown", error: blocked });
+    this.ensureHome();
+    return this.report(parseAgyUsage(await this.run(this.binPath(), ["usage", "--output-format", "json"], this.env(), this.opts.usageTimeoutMs ?? 60_000, this.home())));
+  }
+
+  private report(usage: AgyUsage): AgyReading {
     const readAt = new Date().toISOString();
-    let usage: AgyUsage;
-    if (!this.installed()) usage = { signedIn: false };
-    else {
-      this.ensureHome();
-      const r = await this.run(this.binPath(), ["usage", "--output-format", "json"], this.env(), this.opts.usageTimeoutMs ?? 60_000, this.home());
-      usage = parseAgyUsage(r);
-    }
     const reading: AgyReading = {
       type: "runner.antigravity",
       version: this.version(),
@@ -392,9 +457,9 @@ export class Antigravity {
     this.timer = null;
   }
 
-  /** Clears every Google run folder: at start-up none is live, and a leftover holds an old run's token. */
+  /** Clears every Google run and check folder: at start-up none is live, and a leftover run folder holds an old run's token. */
   clearRunDirs() {
-    rmSync(path.join(this.opts.root, "runs"), { recursive: true, force: true });
+    for (const d of ["runs", "check"]) rmSync(path.join(this.opts.root, d), { recursive: true, force: true });
   }
 
   /** A Google run's own agy folder, `<root>/runs/<runId>` (0700, a leftover of the same run cleared first). */

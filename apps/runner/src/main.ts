@@ -139,6 +139,7 @@ function claudePackAdapterVersion(): string | undefined {
 // Settings → Funding; after that it is read every 10 minutes. A run folder left by a crash holds an old run token: cleared.
 const antigravity = new Antigravity({
   root: path.join(dataDir, "antigravity"),
+  fence: sandbox.level,
   emit: (reading) => connection.emit(reading),
   emitModels: (models) => connection.emit({ type: "runner.models", agentKind: "antigravity", models }),
   // BOS-3995: agy is installed by the first Google sign-in, after hello. Send the tool-version list again so the
