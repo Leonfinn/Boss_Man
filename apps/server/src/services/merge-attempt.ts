@@ -597,13 +597,14 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     await db.update(tickets).set({ mergeCommit: m.commit, lastActivityAt: new Date() }).where(eq(tickets.id, c.ticketId));
     // BOS-2653: each of a rider's merges is kept too, with the files this merge changed.
     if (m.commit) await recordTicketMerge(db, { companyId: t.companyId, ticketId: c.ticketId, commit: m.commit, at: new Date(), files: changed?.files.map((f) => f.path) });
-    await announceMerged(c.ticketId);
     // A fix riding along on this merge is just as live (BOS-639).
     const [rider] = await db.select().from(tickets).where(eq(tickets.id, c.ticketId));
     if (rider) await tellCeoLiveFix(rider, m.commit).catch(() => undefined);
     if (rider) await pagePriorityMerge(rider).catch(() => undefined);
+    // BOS-4612: record the rider's merge and close it before releasing the tickets held behind it.
     if (rider) await lineEvent(db, rider, { event: "merged", commit: m.commit });
     await deps.work.updateTicket(c.ticketId, { state: "done", outcome: "completed", overLimit: true });
+    await announceMerged(c.ticketId);
   }
   // Merge train: a check that failed once and passed its re-run lands, but says so (Brains' build point 1).
   return { ...mine, delivered: mine.delivered, ...(askCiBranchPass ? { ciBranchPass: true } : {}), detail: flakyCheck && mine.detail && typeof mine.detail === "object" ? { ...(mine.detail as object), flaky: `The merge check \`${flakyCheck}\` failed once and passed when run again on the same tree: a flaky test.` } : mine.detail };

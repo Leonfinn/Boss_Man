@@ -3065,11 +3065,13 @@ export function schedulerService(
       for (const s of stamped) {
         const [w] = await db.select({ id: tickets.id, title: tickets.title, state: tickets.systemState, assigneeAgentId: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, s.blockedId));
         if (!w?.assigneeAgentId || w.state === "done") continue;
+        // BOS-4612: a ticket already done released its until-done links in onTicketDone; don't wake them a second time.
+        if (blocker?.state === "done") continue;
         await this.notify(w.assigneeAgentId, {
           ticketId: w.id,
           reason: "unblocked",
           causedByRunId,
-          note: `"${blocker?.title ?? "A ticket"}", which "${w.title}" waits on until done, has merged. It is ${blocker?.state === "done" ? "done" : "not done yet"}, and a merged ticket can stay open a long time (for example an after-merge watch). ${s.reason ? `The reason given for waiting until done: ${s.reason}. ` : ""}This is the only time you are asked: if "${w.title}" only needed the merge, change the link to merged (update_ticket waitsOn add with until "merged") and it is released; if it needs done, leave it. Boss Man does not ask again.`,
+          note: `"${blocker?.title ?? "A ticket"}", which "${w.title}" waits on until done, has merged. It is not done yet, and a merged ticket can stay open a long time (for example an after-merge watch). ${s.reason ? `The reason given for waiting until done: ${s.reason}. ` : ""}This is the only time you are asked: if "${w.title}" only needed the merge, change the link to merged (update_ticket waitsOn add with until "merged") and it is released; if it needs done, leave it. Boss Man does not ask again.`,
         });
         woken++;
       }
@@ -3118,7 +3120,7 @@ export function schedulerService(
         if (runner) deps.runners.send(runner.id, { type: "run.message", runId: r.id, text: FINISHED_TICKET_MESSAGE, interrupt: false });
       }
       // A ticket finishing may make "waiting on it" notes and cards out of date (BOS-123).
-      const [finished] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));
+      const [finished] = await db.select({ companyId: tickets.companyId, mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, ticketId));
       if (finished) await ownerActed(db, { companyId: finished.companyId, ticketIds: [ticketId], reason: "a ticket it waited on finished", skipOverlapHeld: true, rootEvent: "done", now: now(), wake: (input) => this.notify(input.agentId, input) });
       // BOS-1794: a check ticket writes its result on the criterion it was split out for before the parent is released,
       // so the parent's "unblocked" note already reads the recorded verdict.
@@ -3133,7 +3135,11 @@ export function schedulerService(
       // plain "Got it" card naming the ticket and the page it wrote. Independent of the chat wake above.
       await raiseReportCard(db, ticketId, now()).catch(() => []);
       const dependents = await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(eq(ticketDependencies.blockerTicketId, ticketId));
-      for (const { id } of dependents) await this.releaseIfUnblocked(id, causedByRunId);
+      for (const { id } of dependents) {
+        // BOS-4612: a merged ticket moves to done before its release runs, so post the same-files lift line here too.
+        if (finished?.mergeCommit) await noteOverlapBlockerMerged(db, id, ticketId, now());
+        await this.releaseIfUnblocked(id, causedByRunId);
+      }
       // DR-085 (BOS-3245): as in onTicketMerged, from the stored done time.
       if (dependents.length) await startForBlockers(db, { blockerIds: [ticketId] }).catch(() => 0);
       // BOS-3249 (design 4G): a done ticket may be the last of its feature; the ledger books its "not released" deadline.

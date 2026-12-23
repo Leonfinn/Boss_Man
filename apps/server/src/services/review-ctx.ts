@@ -408,12 +408,13 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
       .where(eq(tickets.id, t.id));
     // BOS-2653: kept beside every earlier merge of this ticket, which the line above overwrites on a second merge.
     if (commit) await recordTicketMerge(db, { companyId: t.companyId, ticketId: t.id, commit, at: mergedAt, files });
-    await announceMerged(t.id);
     if (carry) t = { ...t, acceptanceCriteria: carry.criteria, stateNote: carry.note };
     // BOS-4460: open long-watch and event-watch check tickets when the build merges, not at creation (BOS-3016:
     // also covers criteria carried over as after merge on this merge). The merge has landed, so a failure here
     // must not undo it: the criterion then stays on the ticket as before.
     if (commit) await openLongWatchChecks(db, deps.work, t.id, { byAgentId: null, onMerge: true }).catch(() => undefined);
+    // BOS-4612: record the merge and move the ticket on before releasing dependents. Releasing them can wait on
+    // runner work for each held ticket; the merge record and ticket state must not stay "merging" behind that.
     await lineEvent(db, t, { event: "merged", commit });
     if (commit) await tellCeoLiveFix(t, commit).catch(() => undefined);
     if (commit) await pagePriorityMerge(t).catch(() => undefined);
@@ -457,7 +458,10 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   /** After a real merge: close the ticket, or send it back to show the checks only a live host can settle. */
   async function closeAfterMerge(t: typeof tickets.$inferSelect, commit: string | null, causedByRunId?: string | null, files?: string[], at?: Date) {
     const r = await finishMerged(t, commit, files, at);
-    if (!r.detail.afterMerge) return { outcome: "merged" as const, delivered: null, detail: r.detail };
+    if (!r.detail.afterMerge) {
+      await announceMerged(t.id);
+      return { outcome: "merged" as const, delivered: null, detail: r.detail };
+    }
     const merged = commit ? `Merged as ${commit.slice(0, 12)}. ` : "Merged. ";
     // The branch is merged, so its working copy would be released (and checking on it would need a fresh
     // clone): it's kept for this pass so the agent can show the live result where it was.
@@ -478,10 +482,12 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
       // A mark from an earlier merge of this ticket (BOS-1345) doesn't cover this one: this merge is judged as new.
       await db.update(tickets).set({ goLiveWait: waitsFor, goLiveWaitSince: new Date(), liveMarkedAt: null, liveEvidence: null }).where(eq(tickets.id, t.id));
       await record(db, { companyId: t.companyId, ticketId: t.id, kind: "go_live_wait", summary: `Merged as ${commit!.slice(0, 12)}; ${goLiveWaitWords(waitsFor)}. The after-merge checks (${quoted(r.detail.afterMerge!)}) start when it is live; the assignee is woken then.` });
+      await announceMerged(t.id);
       if (carried.length) await tellCeo(t, "after merge carried", `"${t.title}" merged with ${quoted(carried)} still at fail. It stays open as after-merge ${carried.length > 1 ? "checks" : "check"} and starts when the change is live (${goLiveWaitWords(waitsFor)}). Nothing to do unless it stalls.`).catch(() => undefined);
       return { outcome: "merged" as const, delivered: null, detail: { ...r.detail, commit, goLiveWait: waitsFor } };
     }
     const carriedWhy = carried.length ? ` ${quoted(carried)} ${carried.length > 1 ? "were" : "was"} still at fail when it merged, so ${carried.length > 1 ? "they stay" : "it stays"} on this ticket as after-merge ${carried.length > 1 ? "checks" : "check"}, not a separate ticket.` : "";
+    await announceMerged(t.id);
     const delivered = await tellAgent(
       { ...t, systemState: "in_progress" },
       `${merged}The work is live, so these checks can only be made now: ${quoted(r.detail.afterMerge!)}.${carriedWhy} Report pass or fail for each and move the ticket to done. If only the owner can check one, put a card in front of them (raise_decision with blocksTicketId): answering it records their answer as that check's pass or fail, so you can close the ticket once they have. If a check fails on the live work, report it as fail and move the ticket to done: Boss Man opens the follow-up ticket for it, assigned to you, so don't make one by hand.`,
