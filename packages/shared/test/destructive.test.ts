@@ -2237,6 +2237,8 @@ describe("tsx and ts-node inline code is judged like node while script files sta
     // The words after -c are read as a script for every runner, as on main.
     `npx -c 'printenv GITHUB_TOKEN'`,
     `bun x -c 'printenv GITHUB_TOKEN'`,
+    // The other reading, where -p does take the next word (580cf7f6d refused this one too).
+    `bunx -p x env`,
   ])("refuses %j, whose switch comes right before a program that prints the environment", (c) => {
     expect(evaluatePermission(exec(c), []).outcome, c).toBe("deny");
   });
@@ -2245,6 +2247,7 @@ describe("tsx and ts-node inline code is judged like node while script files sta
     `pnpm dlx -p rimraf /etc/x`,
     `pnpm dlx -p rimraf@5 /etc/x`,
     `pnpm dlx --allow-build rimraf /etc/x`,
+    `pnpm dlx -p node -e 'console.log(process.env)'`,
     `pnpm dlx -p tsx@4 -e 'console.log(process.env.GITHUB_TOKEN)'`,
     `pnpx -p rimraf /etc/x`,
     `bunx --registry rimraf /etc/x`,
