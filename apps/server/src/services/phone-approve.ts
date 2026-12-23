@@ -8,7 +8,7 @@
 // and pins the card's text with decision_rev (rule 5). A tap claims it, answers with the stored option
 // and finishes or releases it (rule 6), and every tap on a real token gets a reply push (rule 4).
 import { createHash, randomBytes } from "node:crypto";
-import { optionNeeds, type OptionNeedFlags } from "@boss-man/shared";
+import { optionNeeds, recommendedWhyLine, type OptionNeedFlags } from "@boss-man/shared";
 import { and, count, eq, gt, isNull, lt, lte, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { approveTokens, decisions, owners, phoneActionHits, ticketDependencies } from "../db/schema.js";
@@ -53,6 +53,8 @@ export function cleanSummary(s: string): string | null {
 type Decision = typeof decisions.$inferSelect;
 type Ctx = Record<string, unknown>;
 const ctxOf = (d: Decision): Ctx => (d.context && typeof d.context === "object" && !Array.isArray(d.context) ? (d.context as Ctx) : {});
+/** BOS-3849: "Why: …" for the card's recommended answer, the same words the Decisions page and the Dashboard show; null when it has none. */
+const whyLineOf = (d: Decision) => recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
 const summaryOf = (d: Decision) => {
   const s = ctxOf(d).approveSummary;
   return typeof s === "string" ? s : null;
@@ -128,7 +130,10 @@ function canonical(v: unknown): string {
  */
 export function decisionRev(d: Decision): string {
   const ctx = ctxOf(d);
-  const fields = [d.question, d.options, d.recommendedOption, summaryOf(d), d.kind, ctx.type ?? null, d.raisedByAgentId, ...RULE1_KEYS.map((k) => [k, Object.hasOwn(ctx, k), ctx[k] ?? null])];
+  // BOS-3849: the Why line is part of what the owner approves on. A card with no reason adds nothing, so its hash (and every
+  // token already out for it) is the same as before this field existed.
+  const why = whyLineOf(d);
+  const fields = [d.question, d.options, d.recommendedOption, summaryOf(d), d.kind, ctx.type ?? null, d.raisedByAgentId, ...RULE1_KEYS.map((k) => [k, Object.hasOwn(ctx, k), ctx[k] ?? null]), ...(why ? [["why", why]] : [])];
   return createHash("sha256").update(canonical(fields)).digest("hex");
 }
 
@@ -145,7 +150,9 @@ export const PUSH_BODY_MAX = 3500;
  * for it whole, so the owner can't tap a button without seeing the summary and option it sends (BOS-943).
  */
 export function approveMessage(d: Decision): string {
-  const approve = `Approve = ${plainText(summaryOf(d) ?? "")} ('${plainText(d.recommendedOption)}')`;
+  // BOS-3849: the Why line sits in the Approve block, so it is never cut either (160 characters at most).
+  const why = whyLineOf(d);
+  const approve = `Approve = ${plainText(summaryOf(d) ?? "")} ('${plainText(d.recommendedOption)}')${why ? `\n${plainText(why)}` : ""}`;
   const room = PUSH_BODY_MAX - new TextEncoder().encode(`\n\n${approve}`).length;
   return `${fitBytes(plainText(d.question).trim(), room)}\n\n${approve}`;
 }
