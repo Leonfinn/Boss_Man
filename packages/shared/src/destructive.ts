@@ -16,7 +16,8 @@
 // a word list, which a deliberate attacker can beat; closing both needs a sandbox on the runner.
 // The same goes for SQL and sed scripts: their words are matched, not run.
 
-import { envPrints, isEnvironFile, mayShowEnvironment, showsEnvironment, type Redirect as EnvRedirect } from "./env-print.js";
+import { containerProgram } from "./env-print-more.js";
+import { envPrints, findsEnviron, isEnvironFile, isSystemProgram, mayShowEnvironment, showsEnvironment, type Redirect as EnvRedirect } from "./env-print.js";
 
 export type Risk = {
   kind: "destroys" | "pushes";
@@ -55,6 +56,8 @@ type Word = {
   many: boolean;
   /** Has quotes or escapes in it. */
   quoted: boolean;
+  /** The `$NAME` and `${NAME…}` it expands, as written (read by env-print.ts, BOS-4614). */
+  reads?: string;
 };
 
 /**
@@ -64,8 +67,10 @@ type Word = {
  * redirs, next, keyword, pattern: read by env-print.ts (BOS-4569). Its redirects, the command it pipes into, whether a shell
  *   keyword came first (`{ cut …`), and whether it is no command but the pattern of a `case` (`env)`).
  * guess: one of the positions tried because which word is the program can't be told (docker exec, bwrap).
+ * readBy: the command that reads what this one prints, through <( ) (`curl -K <(printf …)`, BOS-4614).
+ * fed: an xargs judged with the file a find gives it. It isn't followed further, so a chain of them stays cheap (BOS-4614).
  */
-type Cmd = { words: Word[]; stdin: Word[]; piped: boolean; nested: boolean; named?: boolean; procIn?: boolean; elsewhere?: boolean; redirs?: Array<EnvRedirect & { target: Word }>; next?: Cmd; keyword?: boolean; pattern?: boolean; guess?: "container" | "sandbox" };
+type Cmd = { words: Word[]; stdin: Word[]; piped: boolean; nested: boolean; named?: boolean; procIn?: boolean; elsewhere?: boolean; redirs?: Array<EnvRedirect & { target: Word }>; next?: Cmd; keyword?: boolean; pattern?: boolean; guess?: "container" | "sandbox"; fed?: boolean; readBy?: Cmd };
 
 const MAX_DEPTH = 6;
 const KEYWORDS = new Set("if then else elif fi do done while until for case esac select ! { } coproc function".split(" "));
@@ -146,6 +151,13 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
     let quoted = false;
     let brace = false;
     let glob = false;
+    let reads = "";
+    // The `$NAME` or `${NAME…}` that starts at i; `end` is the last character of the second kind.
+    const noteRead = (i: number, end: number) => {
+      const name = /\w*/y;
+      name.lastIndex = i + 1;
+      reads += end > i ? s.slice(i, end + 1) : `$${name.exec(s)![0]} `;
+    };
     let redirect: null | "file" | "here" = null;
     let redirectAs: { fd: number | null; op: string } = { fd: null, op: ">" };
     // Open "(" and `case`, innermost last: a ")" straight inside a `case` ends a pattern, not a subshell.
@@ -164,7 +176,7 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
       if (brace && /\{[^{}]*(,|\.\.)[^{}]*\}/.test(word)) dynamic = many = true;
       // [ on its own (the test command) isn't a pattern; [ab] is.
       if (glob && /[*?]|\[.*\]/.test(word)) dynamic = many = true;
-      const w: Word = { text: word, dynamic, lead, split, many, quoted };
+      const w: Word = { text: word, dynamic, lead, split, many, quoted, ...(reads && { reads }) };
       if (redirect === "here") cmd.stdin.push(w);
       else if (redirect === "file") {
         // A redirect's target isn't one of the command's words; `< <(…)` feeds the command what <( ) makes (BOS-393).
@@ -177,7 +189,7 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
         else if (word === "esac" && open.at(-1) === "case") open.pop();
       } else cmd.words.push(w);
       redirect = null;
-      word = "";
+      word = reads = "";
       started = dynamic = lead = split = quoted = brace = glob = false;
     };
     // The last command that ended in a "|".
@@ -217,7 +229,7 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
         // Unless its WORD is quoted, the shell expands $( ) and backticks inside the body.
         const expands = h.expand && /[$`]/.test(body);
         if (expands) expandIn(body, depth);
-        h.cmd.stdin.push({ text: body, dynamic: expands, lead: false, split: false, many: false, quoted: false });
+        h.cmd.stdin.push({ text: body, dynamic: expands, lead: false, split: false, many: false, quoted: false, ...(expands && { reads: body.replace(/\\[^]/g, "") }) });
       }
       return i - 1;
     };
@@ -258,6 +270,7 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
               j = s.length;
               break;
             }
+            if (d === "$" && s[j + 1] !== "(") noteRead(j, end);
             if (end > j) {
               const inner = s.slice(j + (d === "`" ? 1 : 2), end);
               if (d === "`" || s[j + 1] === "(") run(d === "`" ? inner.replace(/\\([`$\\])/g, "$1") : inner, depth + 1);
@@ -289,11 +302,15 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
           }
           const inner = s.slice(i + 2, end);
           if (n === "(") run(s[i + 2] === "(" ? inner.slice(1, -1) : inner, depth + 1);
-          else expandIn(inner, depth);
+          else {
+            noteRead(i, end);
+            expandIn(inner, depth);
+          }
           word += s.slice(i, end + 1);
           expansion();
           i = end;
         } else {
+          noteRead(i, i);
           word += c;
           expansion();
         }
@@ -313,7 +330,9 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
           unparsed = true;
           break;
         }
+        const before = cmds.length;
         run(s.slice(i + 2, end), depth + 1);
+        if (c === "<") for (let k = before; k < cmds.length; k++) cmds[k]!.readBy ??= cmd;
         word += s.slice(i, end + 1);
         expansion();
         i = end;
@@ -512,6 +531,7 @@ const WRAPPERS: Record<string, string[]> = {
   nice: ["-n", "--adjustment"],
   nohup: [],
   chronic: [],
+  unbuffer: [],
   time: ["-f", "-o", "--format", "--output"],
   stdbuf: ["-i", "-o", "-e"],
   ionice: ["-c", "-n", "-t"],
@@ -1282,10 +1302,41 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
     const whole = typeof command === "string" ? command : command.join(" ");
     const top = typeof command === "string" ? parse(command) : { cmds: [{ words: plainWords(command), stdin: [], piped: false, nested: false }], unparsed: false, loose: [] };
     unread = top.unparsed;
-    const inProc = /\bcd\s+(?:--\s+)?\/+proc\b/.test(whole.replace(/['"\\]/g, ""));
+    // BOS-4614. Variables the command itself sets. `own`: every value is written out in the command, so showing it gives nothing
+    // away. `paths`: a short value that can lead to /proc/<process>/environ, so `f=/proc/self; cat $f/environ` can be followed.
+    const own = new Map<string, boolean>();
+    const paths = new Map<string, string>();
+    const follow = (text: string) => (paths.size ? text.replace(/\$(?:\{(\w+)\}|(\w+))/g, (all, a, b) => paths.get(a ?? b) ?? all) : text);
+    const followed = (w: Word): Word => (paths.size && w.dynamic ? { ...w, text: follow(w.text) } : w);
+    const collectVars = (cmds: Cmd[]) => {
+      const set = (name: string, value: string, written: boolean) => {
+        own.set(name, written && own.get(name) !== false);
+        const path = follow(value);
+        if (path.length <= 64 && /proc|environ/.test(path) && !/[$`]/.test(path)) paths.set(name, path);
+      };
+      for (const c of cmds) {
+        const ws = c.words;
+        // `for f in a b`
+        if (c.keyword && ws[1]?.text === "in") {
+          for (const v of ws.slice(2)) set(ws[0]!.text, v.text, !/[$`]/.test(v.text));
+          continue;
+        }
+        const start = /^(export|declare|typeset|readonly|local)$/.test(ws[0]?.text ?? "") ? 1 : 0;
+        const assigns = ws.slice(start).filter((w) => /^[A-Za-z_]\w*\+?=/.test(w.text));
+        // `GIT_TOKEN=x program` sets it for that program only.
+        if (!start && assigns.length !== ws.length) continue;
+        for (const w of assigns) {
+          const eq = w.text.indexOf("=");
+          const value = w.text.slice(eq + 1);
+          set(w.text.slice(0, eq).replace("+", ""), value, !w.dynamic || /^\$\(\([^()]*\)\)$/.test(value));
+        }
+      }
+    };
+    collectVars(top.cmds);
+    const inProc = /(?:\b(?:cd|pushd)\s+(?:-\S*\s+){0,4}|\s(?:-C|-D|--chdir)[\s=]*)\/[./]*proc\b/.test(follow(whole.replace(/['"\\]/g, "")));
     // `$(< /proc/self/environ)` and `done < /proc/self/environ` have no program to judge.
     const looseReads = (cmds: Cmd[]) => {
-      if (cmds.some((c) => c.redirs!.some((r) => r.op === "<" && isEnvironFile(r.target, inProc)))) printsEnv = true;
+      if (cmds.some((c) => c.redirs!.some((r) => r.op === "<" && isEnvironFile(followed(r.target), inProc)))) printsEnv = true;
     };
     looseReads(top.loose);
     // BOS-1454 / BOS-4027: false when the command could change $BOSSMAN_SCRATCH, $TMPDIR or $IFS, or can't be read.
@@ -1329,6 +1380,7 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
       const p = parse(script);
       if (p.unparsed) add("destroys", "Boss Man couldn't read a script it runs", plainWords([script]), false);
       if (p.unparsed) unread = true;
+      collectVars(p.cmds);
       looseReads(p.loose);
       collectEnv(p.cmds);
       checkRootAssigns(p.cmds);
@@ -1368,10 +1420,33 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
         // BOS-4569. In a container every position is tried, and a word such as a service named `env` would be taken for the program.
         if (!cmd.pattern && cmd.guess !== "container") {
           // xargs runs another program but reads its own input (-a FILE, < FILE).
-          const own = prog === "xargs" ? args.slice(0, args.length - afterOptions(args, WRAPPERS["xargs"]).length) : args;
+          const its = prog === "xargs" ? args.slice(0, args.length - afterOptions(args, WRAPPERS["xargs"]).length) : args;
           const runsAnother = prog !== "xargs" && (Object.hasOwn(WRAPPERS, prog) || WRAPPERS_WITH_VALUE.has(prog) || RUNS_ITS_WORDS.has(prog));
-          if (showsEnvironment(prog, own, cmd, { inProc, runsAnother, builtins: !cmd.guess })) printsEnv = true;
+          const at = {
+            inProc,
+            runsAnother,
+            // The shell's own commands (set, export) have no path.
+            builtins: !cmd.guess && !first.text.includes("/"),
+            system: isSystemProgram(first.text),
+            // The code in the command, or in a here-document when there is none.
+            code: () => {
+              const given = inlineCodeOperands(prog, args);
+              return (given.length || prog.endsWith("awk") ? given : cmd.stdin).map((x) => x.text).join("\n");
+            },
+            own: (name: string) => own.get(name) === true,
+          };
+          const seen = paths.size ? { ...cmd, redirs: cmd.redirs?.map((r) => ({ ...r, target: followed(r.target) })) } : cmd;
+          if (showsEnvironment(prog, paths.size ? its.map(followed) : its, seen, at)) printsEnv = true;
         }
+        // BOS-4614. The program a container runs, found by the tool's own options. Asked only whether it prints the environment:
+        // `inside`, below, judges the rest of it.
+        const showsInside = (kind: Parameters<typeof containerProgram>[0], words: Word[]) => {
+          const program = containerProgram(kind, words);
+          if (!program.length || cmd.guess === "container" || printsEnv || depth >= MAX_DEPTH) return;
+          const before = risks.length;
+          judge({ ...cmd, words: program, nested: true, elsewhere: true, guess: undefined }, depth + 1, bulk);
+          risks.length = before;
+        };
 
         // What a shell or `source` reads when its script comes from the input stream: a here-doc or here-string
         // is read like any script; a pipe or < <( ) gives code made when it runs, so it goes to the owner (BOS-393).
@@ -1420,7 +1495,9 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           if (verb?.text === "rm") destroys(`removes containers (${name} rm)`);
           if (verb?.text === "down" && cw.slice(1).some((o) => shortHas(o.text, "v") || longOf(o.text, ["volumes", "rmi"]) || mayBeOption(o))) destroys(`deletes the project's volumes or images (${name} down)`);
           const runAt = words.findIndex((x) => x.text === "exec" || x.text === "run");
-          if (runAt >= 0) inside(words.slice(runAt + 1));
+          if (runAt < 0) return;
+          showsInside(words[runAt]!.text === "run" ? "run" : "exec", words.slice(runAt + 1));
+          inside(words.slice(runAt + 1));
         };
 
         if (prog === "entr" && args.some((a) => /^-[a-zA-Z]*s/.test(a.text))) {
@@ -1474,7 +1551,7 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           // -Sprintenv, -vSprintenv: the text joined to the option.
           const joined = own.findIndex((a) => /^-[iv0]*S./.test(a.text));
           if (joined >= 0) return readScript(["env", own[joined]!.text.replace(/^-[iv0]*S/, ""), ...args.slice(joined + 1).map((x) => x.text)].join(" "), depth + 1, cmd.elsewhere);
-          if (!cmd.pattern && cmd.guess !== "container" && w.every((x) => /^[A-Za-z_]\w*\+?=/.test(x.text)) && envPrints(own, cmd)) printsEnv = true;
+          if (!cmd.pattern && cmd.guess !== "container" && isSystemProgram(first.text) && w.every((x) => /^[A-Za-z_]\w*\+?=/.test(x.text)) && envPrints(own, cmd)) printsEnv = true;
           wrapped = true;
           continue;
         }
@@ -1612,6 +1689,15 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
         if (DELETES.has(prog)) return bulk ? destroys("deletes every file fed to it (xargs, find -exec)") : undefined;
         if (WIPES.has(prog) || /^mkfs(\.|$)/.test(prog)) return destroys(`wipes or overwrites data (${prog})`);
         if (prog === "find") {
+          // `find /proc/self -name environ -exec cat {} +`, and the same through xargs: `{}` is the file (BOS-4614).
+          const environ = args[0] && findsEnviron(args.map(followed), inProc) ? { ...args[0], text: "/proc/self/environ" } : undefined;
+          const fed = !cmd.fed && cmd.next?.words[0]?.text === "xargs" ? cmd.next : undefined;
+          if (environ && fed) {
+            const swap = fed.words.some((x) => x.text === "{}");
+            const before = risks.length;
+            judge({ ...fed, fed: true, words: swap ? fed.words.map((x) => (x.text === "{}" ? environ : x)) : [...fed.words, environ] }, depth, true);
+            risks.length = before; // the xargs command itself is judged on its own turn
+          }
           for (let i = 0; i < args.length; i++) {
             const t = args[i]!.text;
             if (t === "-delete") return destroys("deletes what it finds (find -delete)");
@@ -1622,7 +1708,8 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
             if (mayBeOption(a) && !value) return destroys("find with an option only known when it runs");
             if (/^-(exec|execdir|ok|okdir)$/.test(t)) {
               const end = args.findIndex((a, j) => j > i && (a.text === ";" || a.text === "+"));
-              judge({ ...cmd, words: args.slice(i + 1, end < 0 ? args.length : end) }, depth, true);
+              const run = args.slice(i + 1, end < 0 ? args.length : end);
+              judge({ ...cmd, words: environ ? run.map((x) => (x.text === "{}" ? environ : x)) : run }, depth, true);
               i = end < 0 ? args.length : end;
             }
           }
@@ -1816,7 +1903,9 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           if (a === "compose") return compose(rest.slice(1), `${prog} compose`);
           // docker exec/run and docker container exec/run: see `inside` above.
           const runAt = a === "exec" || a === "run" ? 0 : a === "container" ? rest.findIndex((x, i) => i > 0 && (x.text === "exec" || x.text === "run")) : -1;
-          if (runAt >= 0) inside(rest.slice(runAt + 1));
+          if (runAt < 0) return;
+          showsInside(rest[runAt]!.text === "run" ? "run" : "exec", rest.slice(runAt + 1));
+          inside(rest.slice(runAt + 1));
           return;
         }
         if (prog === "docker-compose" || prog === "podman-compose") return compose(args, prog);
@@ -1832,9 +1921,12 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           if (verb === "replace" && args.some((a) => longOf(a.text, ["force"]))) return destroys("deletes and recreates a resource (kubectl replace --force)");
           // kubectl exec runs a command in a pod: see `inside` above. So do the other verbs that take a command after
           // `--` (debug, run, create job): the words from the first `--` on are judged the same way (BOS-4034).
-          if (at >= 0) inside(args.slice(at + 1));
-          else {
+          if (at >= 0) {
+            showsInside("kube", args.slice(at + 1));
+            inside(args.slice(at + 1));
+          } else {
             const dash = args.findIndex((a) => a.text === "--");
+            if (dash >= 0) showsInside("attach", args.slice(dash));
             if (dash >= 0) inside(args.slice(dash));
           }
           return;
@@ -1844,13 +1936,17 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
         if (Object.hasOwn(EXEC_TOOLS, prog)) {
           if (afterOptions(args, EXEC_TOOLS[prog])[0]?.dynamic) return destroys(`runs a ${prog} command only known when it runs`);
           const at = args.findIndex((a) => a.text === "exec");
-          if (at >= 0) inside(args.slice(at + 1));
+          if (at >= 0) {
+            showsInside("lxc", args.slice(at + 1));
+            inside(args.slice(at + 1));
+          }
           return;
         }
         if (prog === "lxc-attach" || prog === "lxc-execute") {
           // `--` is optional when the command has no options of its own (`lxc-attach -n c $X`), so without it the
           // whole argument list is judged the same way (-n's value is passed over like any option's value).
           const dash = args.findIndex((a) => a.text === "--");
+          showsInside("attach", dash >= 0 ? args.slice(dash) : args);
           inside(dash >= 0 ? args.slice(dash) : args);
           return;
         }

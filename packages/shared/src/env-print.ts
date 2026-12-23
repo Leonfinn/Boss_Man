@@ -1,3 +1,5 @@
+import { codeShowsEnvironment, isSecretName, jqProgram, makePrintsDatabase, psShowsEnvironment, readsSecret, type EnvWord } from "./env-print-more.js";
+
 /**
  * BOS-4569. `env`, `printenv`, `export -p`, `declare -x`, a bare `set` and `/proc/self/environ` print every environment value,
  * passwords and tokens included, into the agent's transcript. Such a command is refused at once, with one fixed hint and no card.
@@ -6,22 +8,28 @@
  * A command is left alone when what comes out holds names only (`env | cut -d= -f1`), only a count or a yes/no (`env | grep -q X`),
  * or nothing (`> /dev/null`). A filter this file doesn't know is taken to print values.
  *
- * Accepted limits: `echo $NAME`, `ps e`, a script file that prints its environment, and a path put together while the command runs.
+ * BOS-4614 added `echo $GIT_TOKEN`, `ps e`, `make -p`, awk/jq/perl/ruby code and programs run inside containers (env-print-more.ts).
+ * A script of the project's own that shares a name with one of these (`./env`, `scripts/set`) is not one of them.
+ *
+ * Still not covered, and accepted (BOS-4614):
+ * - a script file that prints its own environment: Boss Man judges the command, not the files it runs;
+ * - a path worked out only when the command runs: `cat "$(some-program)"`, or a file name passed on by another program.
  */
 export const ENV_PRINT_RULE = "A command that prints environment values is refused";
+// `env | cut -d= -f1` is not named here: a value of several lines, such as a PEM key, has lines with no "=", and cut prints those whole.
 export const ENV_PRINT_HINT =
-  "Boss Man refused this command because it prints environment values, which can include passwords and tokens. List the names only with `env | cut -d= -f1`, or read one harmless variable by name, such as `printenv PATH`. Running a program with `env X=1 program` still works. This request was refused at once and no one was asked.";
+  "Boss Man refused this command because it prints environment values, which can include passwords and tokens. List the names only with `env -0 | cut -z -d= -f1 | tr '\\0' '\\n'`, check that one is set with `echo ${GIT_TOKEN:+set}`, or read one harmless variable by name, such as `printenv PATH`. Running a program with `env X=1 program` still works. This request was refused at once and no one was asked.";
 
 /** The parts of destructive.ts's Word and Cmd this file reads. */
-type Word = { text: string; dynamic: boolean; many: boolean };
+type Word = EnvWord;
 export type Redirect = { fd: number | null; op: string; target: Word };
-type Stage = { words: Word[]; redirs?: Redirect[]; next?: Stage; keyword?: boolean };
+type Stage = { words: Word[]; stdin?: Word[]; redirs?: Redirect[]; next?: Stage; readBy?: Stage; keyword?: boolean };
 
 /** A cheap look before the command is parsed: none of these letters in it, once quotes and escapes are out, means nothing to find. */
-export const mayShowEnvironment = (text: string) => /env|export|declare|typeset|set|proc/.test(text.replace(/['"\\\n]/g, ""));
-
-const SECRET_NAME =
-  /TOKEN|SECRET|PASS|CREDENTIAL|CREDS?(?:_|$)|KEY|AUTH(?!OR)|COOKIE|PRIVATE|_PAT(?:_|$)|_PW(?:_|$)|(?:DATABASE|DB|PG|POSTGRES|POSTGRESQL|MYSQL|REDIS|MONGO|MONGODB|AMQP)_?(?:URL|URI)|_DSN|^DSN$|(?<!NO_)PROXY|WEBHOOK|CONFIG_CONTENT|GIT_CONFIG_VALUE|CONNECTION_STRING/i;
+export const mayShowEnvironment = (text: string) => {
+  const t = text.replace(/['"\\\n]/g, "");
+  return /env|ENV|export|declare|typeset|readonly|set|proc|ps\s|make/.test(t) || (/echo|printf|cat/.test(t) && /\$/.test(t) && (/\$\{!/.test(t) || isSecretName(t)));
+};
 
 /** /proc/<any process>/environ, however it is spelled; `inProc`: the command changed into /proc first, so a bare `environ` counts. */
 export function isEnvironFile(w: Word, inProc: boolean): boolean {
@@ -44,6 +52,15 @@ export function isEnvironFile(w: Word, inProc: boolean): boolean {
   return reached.includes(ENVIRON.length);
 }
 const ENVIRON = "environ";
+
+/** True when a `find` with these words can come across /proc/<process>/environ: it starts in /proc and no name test rules the file out. */
+export function findsEnviron(args: Word[], inProc: boolean): boolean {
+  const first = args.findIndex((a) => /^[-(!]/.test(a.text) && !/^-(?:[HLP]|O\d)$/.test(a.text));
+  const roots = args.slice(0, first < 0 ? args.length : first);
+  if (!roots.some((a) => /(?:^|\/)proc(?:\/|$)/.test(a.text) || (inProc && !a.text.startsWith("/"))) && !(inProc && !roots.length)) return false;
+  const named = args.filter((_, i) => i > 0 && /^-(?:i?name|i?path|i?wholename|i?regex)$/.test(args[i - 1]!.text));
+  return !named.length || named.some((a) => isEnvironFile({ text: `/proc/${a.text.toLowerCase().replace(/\.\*/g, "*")}`, dynamic: false, many: true }, false));
+}
 
 // Programs that only name the file, or say something about it other than its text.
 const NAME_ONLY = new Set("echo printf true false : test [ [[ ls stat file du find git gh which type readlink realpath dirname basename chmod chown".split(" "));
@@ -179,24 +196,63 @@ function valuesHidden(source: Stage, one: boolean): boolean {
   return false;
 }
 
-const secretName = (w: Word) => w.dynamic || SECRET_NAME.test(w.text);
+/**
+ * True when a program uses the value it is fed and shows nothing of it: `… | docker login --password-stdin`, and curl reading its
+ * settings, a header or the data it sends (`… | curl -K -`, `curl -H @<(…)`), which keeps a token off the process list.
+ */
+function usesQuietly(stage: Stage | undefined): boolean {
+  const [first, ...args] = stage?.words ?? [];
+  if (!first || stage!.keyword) return false;
+  const has = (re: RegExp) => args.some((a) => re.test(a.text));
+  if (/^(?:docker|podman|nerdctl|helm|gh|glab)$/.test(first.text)) return has(/^login$/) && has(/^--(?:password-stdin|with-token|stdin)$/);
+  // -v and --trace show what is sent.
+  if (first.text !== "curl" || has(/^(?:-[a-zA-Z#]*v[a-zA-Z#]*|--verbose|--trace.*)$/)) return false;
+  return args.some((a, i) => {
+    const before = i ? args[i - 1]!.text : "";
+    return (/^(?:-[a-zA-Z#]*K|--config)$/.test(before) && /^(?:-$|<\()/.test(a.text)) || (/^(?:-[a-zA-Z#]*[Hd]|--header|--data(?:-\w+)?|--json)$/.test(before) && /^@(?:-$|<\()/.test(a.text));
+  });
+}
+/** False when the one named value `source` prints can be seen. */
+const valueHidden = (source: Stage) => (onlyPiped(source) && usesQuietly(source.next ?? source.readBy)) || valuesHidden(source, true);
+
+const secretName = (w: Word) => w.dynamic || isSecretName(w.text);
+
+/** False for a script of the project's own, `./env` or `scripts/printenv`: only a bare name or a system folder's program is the real one. */
+export const isSystemProgram = (path: string) => !path.includes("/") || /(?:^\/(?:.*\/)?|(?:^|\/)usr\/)s?bin\/[^/]+$/.test(path);
 
 /**
  * True when this program, given these words, puts environment values on show. `cmd` holds its redirects and what it pipes into.
- * `runsAnother`: it is a wrapper (sudo, timeout, ssh) whose program is asked about on its own.
+ * `runsAnother`: it is a wrapper (sudo, timeout, ssh) whose program is asked about on its own. `system`: it is the system's
+ * program of that name (isSystemProgram). `code`: the code in the command that it runs. `own`: see readsSecret.
  */
-export function showsEnvironment(prog: string, args: Word[], cmd: Stage, at: { inProc: boolean; runsAnother: boolean; builtins: boolean }): boolean {
+export function showsEnvironment(
+  prog: string,
+  args: Word[],
+  cmd: Stage,
+  at: { inProc: boolean; runsAnother: boolean; builtins: boolean; system: boolean; code: () => string; own: (name: string) => boolean },
+): boolean {
   const options = args.filter((a) => /^[-+]./.test(a.text)).map((a) => a.text);
   const names = args.filter((a) => !/^[-+]./.test(a.text));
-  if (prog === "printenv") {
-    if (options.some((o) => /^--(?:help|version)$/.test(o))) return false;
-    if (!names.length) return !valuesHidden(cmd, false);
-    return names.some(secretName) && !valuesHidden(cmd, true);
+  if (at.system) {
+    if (prog === "printenv") {
+      if (options.some((o) => /^--(?:help|version)$/.test(o))) return false;
+      if (!names.length) return !valuesHidden(cmd, false);
+      return names.some(secretName) && !valueHidden(cmd);
+    }
+    if (prog === "echo" || prog === "printf") return args.some((a) => readsSecret(a.reads, at.own)) && !valueHidden(cmd);
+    // `cat <<< "$GIT_TOKEN"`, and a here-document with it in.
+    if (prog === "cat" && !names.length && cmd.stdin?.some((a) => readsSecret(a.reads, at.own))) return !valueHidden(cmd);
+    if (prog === "ps") return psShowsEnvironment(args) && !valuesHidden(cmd, true);
+    if (prog === "make" || prog === "gmake") return makePrintsDatabase(args) && !valuesHidden(cmd, true);
+    const code = /^(?:jq|gojq|jaq)$/.test(prog) ? (jqProgram(args)?.text ?? "") : at.code();
+    if (code && codeShowsEnvironment(prog, code)) return !valuesHidden(cmd, true);
   }
   if (at.builtins) {
     const flags = options.filter((o) => !o.startsWith("--")).join("");
     if (prog === "set") return !args.length && !valuesHidden(cmd, false);
     if (prog === "export" && !names.length) return !flags.includes("f") && !valuesHidden(cmd, false);
+    // Lists the read-only variables with their values; -f lists functions, -a and -A arrays.
+    if (prog === "readonly") return !names.length && !/[faA]/.test(flags) && !valuesHidden(cmd, false);
     if (prog === "declare" || prog === "typeset") {
       // -f and -F list functions; -a, -A, -i, -n, -r and -I list a kind of variable the environment isn't made of.
       if (!names.length) return !/[fF]/.test(flags) && (!/[aAinrI]/.test(flags) || flags.includes("x")) && !valuesHidden(cmd, false);
