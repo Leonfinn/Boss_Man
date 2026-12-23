@@ -1382,6 +1382,25 @@ export const reviewRequests = pgTable(
 );
 
 /**
+ * BOS-4656: the base and head a reviewer's first `review diff` page read, so every later page (offset or path) is
+ * guaranteed to come from that exact diff. If the branch moved or the base can no longer be read, the page is refused
+ * and the reviewer starts again from page 1, which replaces this row. staleBase keeps BOS-2986's warning on later pages.
+ */
+export const reviewDiffPins = pgTable(
+  "review_diff_pins",
+  {
+    id: id(),
+    ticketId: uuid("ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
+    reviewerAgentId: uuid("reviewer_agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+    baseCommit: text("base_commit").notNull(),
+    head: text("head").notNull(),
+    staleBase: text("stale_base"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("review_diff_pins_slot").on(t.ticketId, t.reviewerAgentId)],
+);
+
+/**
  * A reviewer's "passed, but hold the merge" (BOS-808). The review itself stays approved; nothing merges while a hold
  * is open. Kept apart from ticket_dependencies so a held ticket is never shown as "Blocked by" nor released by the
  * blocker sweep. One open hold per ticket.

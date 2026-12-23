@@ -302,7 +302,9 @@ export const RunnerCommand = z.discriminatedUnion("type", [
    * started shows only its own changes (BOS-694). Without it, or when origin can't be reached, the
    * recorded base stands.
    */
-  z.object({ type: z.literal("workspace.diff"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, range: z.enum(["base", "last_turn"]).optional(), baseRef: z.string().min(1).max(200).optional() }),
+  // BOS-4656: a later page of a long review diff sends the base and head page 1 used. The runner then diffs exactly
+  // that pair, without fetching or recomputing the merge-base, and refuses if the branch moved or the base is gone.
+  z.object({ type: z.literal("workspace.diff"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, range: z.enum(["base", "last_turn"]).optional(), baseRef: z.string().min(1).max(200).optional(), pinnedBase: CommitId.optional(), pinnedHead: CommitId.optional() }),
   /** BOS-3150: the ticket's branch head only (the `head` workspace.diff reports), with no fetch, lock or diff; answered with { head }. Sent only to runners with the "branch-head" feature. */
   z.object({ type: z.literal("workspace.head"), requestId: z.string(), projectId: Uuid, ticketId: Uuid }),
   /** Reads one file of a ticket's work: its worktree if it has one here, else its branch (R77). */
