@@ -37,6 +37,14 @@ export class RunnerGone extends Error {
   }
 }
 
+/** BOS-4495: the runner did not answer within the wait (a silent runner, not an error reply about one request). */
+export class RunnerTimeout extends Error {
+  constructor(message = "The runner didn't answer in time.") {
+    super(message);
+    this.name = "RunnerTimeout";
+  }
+}
+
 export type CommandSender = (command: RunnerCommand) => boolean;
 
 export type PermissionHook = (runner: Runner, event: Extract<RunnerEvent, { type: "run.permission_request" }>) => Promise<unknown>;
@@ -787,7 +795,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       return new Promise<T>((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(requestId);
-          reject(new Error("The runner didn't answer in time."));
+          reject(new RunnerTimeout());
         }, timeoutMs);
         pending.set(requestId, { resolve: resolve as (d: unknown) => void, reject, timer, runnerId });
         if (!connected.get(runnerId)?.(build(requestId))) {

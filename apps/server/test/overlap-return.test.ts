@@ -10,7 +10,7 @@ import { activity, checkJobs, ticketMessages, tickets, wakes } from "../src/db/s
 import { lineEvent } from "../src/services/merge-line.js";
 import { OVERLAP_HOLD_KIND } from "../src/services/overlap-hold.js";
 import { MERGE_WAIT_MS } from "../src/services/review-common.js";
-import { cleanVerdictOf, OVERLAP_DECLINED_KIND, OVERLAP_RETURN_KIND, oneAtATime, returnHeldToReview } from "../src/services/overlap-return.js";
+import { cleanVerdictOf, OVERLAP_DECLINED_KIND, OVERLAP_RETURN_KIND, oneAtATime, returnHeldToReview, TRIP_IDLE_CLEAR_MS } from "../src/services/overlap-return.js";
 import { settleHeldBeforeReview } from "../src/services/overlap-hold.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -119,18 +119,19 @@ describe("BOS-4495: every release that does not return the ticket says why", () 
   };
   const declined = async (id: string) => (await ctx.db.select().from(activity).where(and(eq(activity.ticketId, id), eq(activity.kind, OVERLAP_DECLINED_KIND)))).map((r) => (r.detail as { why: string }).why);
 
-  it("a changed head, an unreadable head, a failed check, no check, a clash and a lost answer each leave one row naming the cause", async () => {
+  it("a changed head, an unreadable head, a failed check, no check, a clash, a failed try and a lost answer each leave one row naming the cause", async () => {
     const { b } = await released();
     expect(await returnHeldToReview(ctx.db, b.id, deps({ head: async () => null }))).toBe(false);
     expect(await returnHeldToReview(ctx.db, b.id, deps({ head: async () => "2222222bbbbbbb" }))).toBe(false);
     expect(await returnHeldToReview(ctx.db, b.id, deps({ cleanWithMain: async () => false }))).toBe(false);
     expect(await returnHeldToReview(ctx.db, b.id, deps({ cleanWithMain: async () => ({ clean: false, why: "no_answer", detail: "no reply within the wait" }) }))).toBe(false);
+    expect(await returnHeldToReview(ctx.db, b.id, deps({ cleanWithMain: async () => ({ clean: false, why: "try_failed", detail: "The runner lost the workspace." }) }))).toBe(false);
     expect(await returnHeldToReview(ctx.db, b.id, deps({ cleanWithMain: async () => { throw new Error("runner gone"); } }))).toBe(false);
     await ctx.db.update(checkJobs).set({ state: "failed" }).where(eq(checkJobs.ticketId, b.id));
     expect(await returnHeldToReview(ctx.db, b.id, deps())).toBe(false);
     await ctx.db.delete(checkJobs).where(eq(checkJobs.ticketId, b.id));
     expect(await returnHeldToReview(ctx.db, b.id, deps())).toBe(false);
-    expect(await declined(b.id)).toEqual(["head_unreadable", "new_head", "clash", "no_answer", "error", "no_passing_check", "no_passing_check"]);
+    expect(await declined(b.id)).toEqual(["head_unreadable", "new_head", "clash", "no_answer", "try_failed", "error", "no_passing_check", "no_passing_check"]);
     const [row1] = await ctx.db.select().from(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, OVERLAP_DECLINED_KIND)));
     expect(row1!.summary).toContain("branch head could not be read");
   });
@@ -159,11 +160,12 @@ describe("BOS-4495: every release that does not return the ticket says why", () 
     expect(await declined(b.id)).toEqual([]);
   });
 
-  it("cleanVerdictOf: only an answer that names a problem in the branch is a clash; no answer and a moved main are not", () => {
+  it("cleanVerdictOf: only an answer that names a problem in the branch is a clash; a moved main or other reply is a failed try, and only no reply is no_answer", () => {
     expect(cleanVerdictOf({ status: "prepared" })).toEqual({ clean: true });
     expect(cleanVerdictOf({ status: "conflicts" })).toMatchObject({ clean: false, why: "clash" });
     expect(cleanVerdictOf({ status: "migration_journal" })).toMatchObject({ clean: false, why: "clash" });
-    expect(cleanVerdictOf({ status: "main_moved" })).toMatchObject({ clean: false, why: "no_answer" });
+    expect(cleanVerdictOf({ status: "main_moved" })).toMatchObject({ clean: false, why: "try_failed" });
+    expect(cleanVerdictOf({ status: "already_merged" })).toMatchObject({ clean: false, why: "try_failed" });
     expect(cleanVerdictOf(null)).toMatchObject({ clean: false, why: "no_answer" });
   });
 });
@@ -211,18 +213,29 @@ describe("BOS-4495: ten held branches released at once all go back to review, on
       expect(await unblocked(b.id)).toEqual([]);
     }
 
-    // A runner whose try fails (the real wait for no reply at all is 10 minutes, so the failure is a reply that says so): the
-    // ticket is woken as before, and the record says no answer, not a clash.
+    // A runner whose try fails with an error reply about this one ticket: it is not a silent runner, so the record says
+    // try_failed and the queue is not tripped: the next held branch is still asked and goes back to review.
     answer = "error";
-    const c = await mk("Held branch silent", { systemState: "blocked", branch: "bossman/held-silent" });
+    const c = await mk("Held branch error reply", { systemState: "blocked", branch: "bossman/held-error" });
     await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: c.id, kind: OVERLAP_HOLD_KIND, summary: "held", detail: { blockerIds: [a.id], files: ["x"] } });
     await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: c.id, blockerTicketId: a.id, until: "merged", actor: { type: "system" }, now: () => new Date() });
     await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: c.id, kind: "pre_review", scope: "quick", commit: HEAD, tree: "tree-1", state: "passed" });
     expect(await ctx.scheduler.releaseIfUnblocked(c.id)).toBe(true);
+    expect(tries).toBe(11);
     expect((await row(c.id)).systemState).toBe("ready");
     expect(await unblocked(c.id)).toHaveLength(1);
     const why = (await ctx.db.select().from(activity).where(and(eq(activity.ticketId, c.id), eq(activity.kind, OVERLAP_DECLINED_KIND)))).map((r) => (r.detail as { why: string }).why);
-    expect(why).toEqual(["no_answer"]);
+    expect(why).toEqual(["try_failed"]);
+
+    answer = "prepared";
+    const d = await mk("Held branch after error", { systemState: "blocked", branch: "bossman/held-after-error" });
+    await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: d.id, kind: OVERLAP_HOLD_KIND, summary: "held", detail: { blockerIds: [a.id], files: ["x"] } });
+    await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: d.id, blockerTicketId: a.id, until: "merged", actor: { type: "system" }, now: () => new Date() });
+    await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: d.id, kind: "pre_review", scope: "quick", commit: HEAD, tree: "tree-1", state: "passed" });
+    expect(await ctx.scheduler.releaseIfUnblocked(d.id)).toBe(true);
+    expect(tries).toBe(12);
+    expect((await row(d.id)).systemState).toBe("review");
+    expect(await unblocked(d.id)).toEqual([]);
   });
 });
 
@@ -248,6 +261,35 @@ describe("BOS-4495: clean-with-main tries run one at a time", () => {
     expect(order).toEqual(Array.from({ length: 20 }, (_, i) => i));
     expect(results[3]).toBe(-1);
     expect(results[19]).toBe(19);
+  });
+
+  it("a tripped queue stays tripped after it drains, short-circuits the next try, clears on reconnect, and probes again after the idle window", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const one = oneAtATime({ clearAfterMs: 1000 });
+      let calls = 0;
+      const noAnswer = (r: { ok: boolean }) => !r.ok;
+      const run = () => one(async () => { calls++; return { ok: false }; }, { noAnswer, whenTripped: () => ({ ok: false }) });
+      await run();
+      expect(one.tripped()).toBe(true);
+      expect(one.pending()).toBe(0);
+      // The queue is empty now, but the trip outlasts it: a release right after is not sent to the runner.
+      await run();
+      expect(calls).toBe(1);
+      expect(one.tripped()).toBe(true);
+      // A reconnect clears it straight away.
+      one.clearTrip();
+      await run();
+      expect(calls).toBe(2);
+      expect(one.tripped()).toBe(true); // answered with noAnswer again
+      // Idle for the window: the trip clears by itself and the next try probes the runner.
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(one.tripped()).toBe(false);
+      await run();
+      expect(calls).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -452,6 +494,155 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
     expect(adoptPeak).toBe(1);
     expect((await row(b1.id)).systemState).toBe("review");
     expect((await row(b2.id)).systemState).toBe("review");
+  });
+
+  it("a silent runner that supports migration adoption trips the queue on a timed-out adopt try: 5 held branches released together cost one wait, not six", async () => {
+    await ctx.req("PATCH", `/api/projects/${ctx.project.id}`, { repoUrl: "https://github.com/example/a.git" });
+    const reg = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/runner`, {})).json() as { runnerId: string };
+    let adopts = 0;
+    let merges = 0;
+    let onFirstAdopt: (() => void) | null = null;
+    const firstAdopt = new Promise<void>((r) => { onFirstAdopt = r; });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      ctx.runners.connect(reg.runnerId, (c) => {
+        if (c.type === "workspace.diff") queueMicrotask(() => diffReply(c.requestId));
+        if (c.type === "workspace.adoptMerge") {
+          adopts++;
+          onFirstAdopt?.();
+        }
+        if (c.type === "workspace.merge") merges++;
+        return true;
+      }, ["migration-adopt"]);
+      const a = await mk("Blocker", { assigneeAgentId: null });
+      await ctx.db.update(tickets).set({ systemState: "review", mergeCommit: "abc1234", mergedAt: new Date() }).where(eq(tickets.id, a.id));
+      const held5 = await Promise.all(Array.from({ length: 5 }, (_, i) => heldInReview(a.id, `Adopt silent together ${i}`)));
+      const releases = Promise.all(held5.map((b) => ctx.scheduler.releaseIfUnblocked(b.id)));
+      await firstAdopt;
+      for (let i = 0; i < 100; i++) await new Promise((r) => setImmediate(r));
+      await vi.advanceTimersByTimeAsync(MERGE_WAIT_MS + 1000);
+      expect(await releases).toEqual([true, true, true, true, true]);
+      expect(adopts).toBe(1);
+      expect(merges).toBe(0);
+      for (const b of held5) {
+        expect((await row(b.id)).systemState).toBe("ready");
+        expect(await unblocked(b.id)).toHaveLength(1);
+        const declined = (await ctx.db.select().from(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, OVERLAP_DECLINED_KIND)))).map((r) => (r.detail as { why: string }).why);
+        expect(declined).toEqual(["no_answer"]);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the same silent migration-adopt runner with 5 held branches released one after another costs one wait: the trip outlasts an empty queue", async () => {
+    await ctx.req("PATCH", `/api/projects/${ctx.project.id}`, { repoUrl: "https://github.com/example/a.git" });
+    const reg = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/runner`, {})).json() as { runnerId: string };
+    let adopts = 0;
+    let merges = 0;
+    let onFirstAdopt: (() => void) | null = null;
+    const firstAdopt = new Promise<void>((r) => { onFirstAdopt = r; });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      ctx.runners.connect(reg.runnerId, (c) => {
+        if (c.type === "workspace.diff") queueMicrotask(() => diffReply(c.requestId));
+        if (c.type === "workspace.adoptMerge") {
+          adopts++;
+          onFirstAdopt?.();
+        }
+        if (c.type === "workspace.merge") merges++;
+        return true;
+      }, ["migration-adopt"]);
+      const a = await mk("Blocker", { assigneeAgentId: null });
+      await ctx.db.update(tickets).set({ systemState: "review", mergeCommit: "abc1234", mergedAt: new Date() }).where(eq(tickets.id, a.id));
+      const held5 = [];
+      for (let i = 0; i < 5; i++) held5.push(await heldInReview(a.id, `Adopt silent serial ${i}`));
+      const results: boolean[] = [];
+      const run = (async () => {
+        for (const b of held5) results.push(await ctx.scheduler.releaseIfUnblocked(b.id));
+      })();
+      await firstAdopt;
+      for (let i = 0; i < 100; i++) await new Promise((r) => setImmediate(r));
+      await vi.advanceTimersByTimeAsync(MERGE_WAIT_MS + 1000);
+      await run;
+      expect(results).toEqual([true, true, true, true, true]);
+      expect(adopts).toBe(1);
+      expect(merges).toBe(0);
+      for (const b of held5) {
+        expect((await row(b.id)).systemState).toBe("ready");
+        expect(await unblocked(b.id)).toHaveLength(1);
+        const declined = (await ctx.db.select().from(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, OVERLAP_DECLINED_KIND)))).map((r) => (r.detail as { why: string }).why);
+        expect(declined).toEqual(["no_answer"]);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a reconnect clears the trip, and after the idle window a recovered runner is probed again", async () => {
+    await ctx.req("PATCH", `/api/projects/${ctx.project.id}`, { repoUrl: "https://github.com/example/a.git" });
+    const reg = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/runner`, {})).json() as { runnerId: string };
+    type SendHandler = Parameters<typeof ctx.runners.connect>[1];
+    let silent = true;
+    let adopts = 0;
+    let merges = 0;
+    const handler: SendHandler = (c) => {
+      if (c.type === "workspace.diff") queueMicrotask(() => diffReply(c.requestId));
+      if (c.type === "workspace.adoptMerge") {
+        adopts++;
+        if (!silent) queueMicrotask(() => ctx.runners.resolveReply({ requestId: c.requestId, ok: true, data: { status: "none" } }));
+      }
+      if (c.type === "workspace.merge") {
+        merges++;
+        if (!silent) queueMicrotask(() => mergeReply(c.requestId));
+      }
+      return true;
+    };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      ctx.runners.connect(reg.runnerId, handler, ["migration-adopt"]);
+      const a = await mk("Blocker", { assigneeAgentId: null });
+      await ctx.db.update(tickets).set({ systemState: "review", mergeCommit: "abc1234", mergedAt: new Date() }).where(eq(tickets.id, a.id));
+      const b1 = await heldInReview(a.id, "Recover one");
+      const p1 = ctx.scheduler.releaseIfUnblocked(b1.id);
+      for (let i = 0; i < 100; i++) await new Promise((r) => setImmediate(r));
+      await vi.advanceTimersByTimeAsync(MERGE_WAIT_MS + 1000);
+      expect(await p1).toBe(true);
+      expect((await row(b1.id)).systemState).toBe("ready");
+      expect(adopts).toBe(1);
+      expect(merges).toBe(0);
+
+      // The runner is answering again and reconnects: the trip clears, so the next release is asked and returns to review.
+      silent = false;
+      ctx.runners.connect(reg.runnerId, handler, ["migration-adopt"]);
+      const b2 = await heldInReview(a.id, "Recover two");
+      expect(await ctx.scheduler.releaseIfUnblocked(b2.id)).toBe(true);
+      expect(adopts).toBe(2);
+      expect(merges).toBe(1);
+      expect((await row(b2.id)).systemState).toBe("review");
+      expect(await unblocked(b2.id)).toEqual([]);
+
+      // Silence it again (trip), then let the idle window clear the trip: the next try probes the recovered runner and answers.
+      silent = true;
+      const b3 = await heldInReview(a.id, "Recover three");
+      const p3 = ctx.scheduler.releaseIfUnblocked(b3.id);
+      for (let i = 0; i < 100; i++) await new Promise((r) => setImmediate(r));
+      await vi.advanceTimersByTimeAsync(MERGE_WAIT_MS + 1000);
+      expect(await p3).toBe(true);
+      expect((await row(b3.id)).systemState).toBe("ready");
+      expect(adopts).toBe(3);
+      expect(merges).toBe(1);
+      silent = false;
+      await vi.advanceTimersByTimeAsync(TRIP_IDLE_CLEAR_MS + 1000);
+      const b4 = await heldInReview(a.id, "Recover four");
+      expect(await ctx.scheduler.releaseIfUnblocked(b4.id)).toBe(true);
+      expect(adopts).toBe(4);
+      expect(merges).toBe(2);
+      expect((await row(b4.id)).systemState).toBe("review");
+      expect(await unblocked(b4.id)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("replays the 21 Dec merge_line_records burst: every released ticket returns or records why, and every queued try runs", async () => {

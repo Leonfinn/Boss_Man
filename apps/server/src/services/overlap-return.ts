@@ -42,7 +42,8 @@ export const DECLINED_WHY = {
   no_passing_check: "it has no quick check before review on record, or the last one did not pass",
   new_head: "the branch head moved since its last passing quick check",
   clash: "the branch does not merge cleanly with main",
-  no_answer: "the runner gave no answer to the clean-with-main try",
+  no_answer: "the runner gave no answer to the clean-with-main try (timeout or offline)",
+  try_failed: "the clean-with-main try failed or gave no verdict (about this ticket only)",
   no_runner: "no runner or project was found to try the merge with main",
   move_lost: "the move to review was refused or lost (the ticket changed meanwhile)",
   error: "an error stopped the return",
@@ -50,61 +51,99 @@ export const DECLINED_WHY = {
 export type DeclinedWhy = keyof typeof DECLINED_WHY;
 
 /** BOS-4495: the answer to the clean-with-main try. A plain boolean still works (true is clean, false is a clash). */
-export type CleanVerdict = { clean: true } | { clean: false; why: "clash" | "no_answer" | "no_runner"; detail?: string };
+export type CleanVerdict = { clean: true } | { clean: false; why: "clash" | "no_answer" | "try_failed" | "no_runner"; detail?: string };
 
 export type OneAtATimeOptions<T> = {
-  /** BOS-4495: a result that means the runner gave no answer (a timeout or an error reply, not a verdict on the branch). */
+  /**
+   * BOS-4495: a result that means the runner itself gave no answer (a timeout, or offline/disconnected), not an error reply
+   * or a verdict about one ticket (a lost workspace, main moved, already merged). Only a silent runner trips the queue.
+   */
   noAnswer?: (result: T) => boolean;
   /** BOS-4495: what a try queued behind a no-answer try returns at once, instead of waiting out its own full timeout. */
   whenTripped?: () => T;
 };
 
 /**
- * BOS-4495: runs the clean-with-main tries one after another. Two merges a minute apart lifted about 20 holds, and 20
- * `workspace.merge` prepare requests at once on one runner ran out their 10-minute wait together, which read as "does not
- * merge cleanly" and woke every author. One at a time, each try has the runner to itself for its own full wait. A try that
- * throws never stops the ones behind it.
- *
- * BOS-4495 review (infra): a connected runner that never answers must not make every queued try wait its full 10 minutes
- * in turn (20 releases would take 200 minutes). When one try gets no answer, the tries already queued behind it on this
- * runner decline at once as no_answer, so a batch costs about one wait. The trip clears when the queue drains, so a later
- * release asks a recovered runner again.
+ * BOS-4495: once a try gets no answer, the queue turns the rest of the batch away as no_answer without asking the runner.
+ * The trip must outlast an empty queue: tickets released one after another are the same batch of trouble. It clears when a
+ * try gets a real answer, when the runner reconnects (clearTrip), or after this much idle time, when the next try probes a
+ * possibly recovered runner again. One wait per batch, and a recovered runner is reused.
  */
-export function oneAtATime() {
+export const TRIP_IDLE_CLEAR_MS = 10 * 60_000;
+
+/**
+ * BOS-4495: runs the clean-with-main and migration-adopt tries one after another. Two merges a minute apart lifted about
+ * 20 holds, and 20 `workspace.merge` prepare requests at once on one runner ran out their 10-minute wait together, which
+ * read as "does not merge cleanly" and woke every author. One at a time, each try has the runner to itself for its own
+ * full wait. A try that throws never stops the ones behind it.
+ *
+ * BOS-4495 review (infra/security): a connected runner that never answers must not make every queued try wait its full wait
+ * in turn, and the trip must not be forgotten when the queue empties between tickets. Only a real timeout or an
+ * offline/disconnected runner trips it; one ticket's error reply does not. See TRIP_IDLE_CLEAR_MS for when it clears.
+ */
+export function oneAtATime(opts: { clearAfterMs?: number } = {}) {
   // lost on restart, harmless because a restart drops every pending try and the next release asks again
   let tail: Promise<unknown> = Promise.resolve();
   let pending = 0;
   let tripped = false;
-  const queue = <T>(work: () => Promise<T>, opts?: OneAtATimeOptions<T>): Promise<T> => {
+  let clearTimer: ReturnType<typeof setTimeout> | null = null;
+  const cancelClear = () => {
+    if (clearTimer) {
+      clearTimeout(clearTimer);
+      clearTimer = null;
+    }
+  };
+  const clearTrip = () => {
+    tripped = false;
+    cancelClear();
+  };
+  const scheduleClear = () => {
+    if (clearTimer || !tripped || pending > 0) return;
+    clearTimer = setTimeout(() => {
+      clearTimer = null;
+      // only once nothing is queued: a queue still draining stays tripped for the tries behind it
+      if (pending === 0) tripped = false;
+      else scheduleClear();
+    }, opts.clearAfterMs ?? TRIP_IDLE_CLEAR_MS);
+    clearTimer.unref?.();
+  };
+  const trip = () => {
+    tripped = true;
+    cancelClear();
+    scheduleClear();
+  };
+  const queue = <T>(work: () => Promise<T>, o?: OneAtATimeOptions<T>): Promise<T> => {
     pending++;
     const counted = async () => {
       try {
-        if (tripped && opts?.whenTripped) return opts.whenTripped();
+        if (tripped && o?.whenTripped) return o.whenTripped();
         const result = await work();
-        if (!tripped && opts?.noAnswer?.(result)) tripped = true;
+        if (o?.noAnswer?.(result)) trip();
+        else if (tripped) clearTrip(); // the runner answered, so it is no longer silent
         return result;
       } finally {
         pending--;
-        if (pending === 0) tripped = false;
+        if (pending === 0 && tripped) scheduleClear();
       }
     };
     const run = tail.then(counted, counted);
     tail = run.catch(() => undefined);
     return run;
   };
-  return Object.assign(queue, { pending: () => pending, tripped: () => tripped });
+  return Object.assign(queue, { pending: () => pending, tripped: () => tripped, clearTrip, canDrop: () => pending === 0 && !tripped });
 }
 
 /**
  * BOS-4495: what the runner's "prepare" answer says about merging with main. Only an answer that names a problem in the
- * branch itself (a clash, a journal problem, uncommitted files) is a clash; no answer, or a main that moved while it tried,
- * is "no_answer", which is told apart in the record and is not read as the branch's fault.
+ * branch itself (a clash, a journal problem, uncommitted files) is a clash. No reply at all is "no_answer" (a silent
+ * runner); any other reply, or an error reply, is "try_failed": it is about this ticket, not the runner, so it never trips
+ * the batch.
  */
 export function cleanVerdictOf(r: { status: string } | null): CleanVerdict {
   if (!r) return { clean: false, why: "no_answer", detail: "no reply within the wait" };
   if (r.status === "prepared") return { clean: true };
   if (r.status === "conflicts" || r.status === "migration_journal" || r.status === "uncommitted") return { clean: false, why: "clash", detail: r.status };
-  return { clean: false, why: "no_answer", detail: r.status };
+  return { clean: false, why: "try_failed", detail: r.status };
 }
 
 export type OverlapReturnDeps = {
