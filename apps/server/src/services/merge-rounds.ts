@@ -23,6 +23,7 @@ import { mainCiFailures } from "./main-ci.js";
 import { mainGainedFilesSince } from "./main-rot.js";
 import { failingTestFiles, mainTouchesTests } from "./main-rerun.js";
 import { mergeHolds } from "./review-holds.js";
+import { gateFaultPlace, gatePushSucceeded } from "./gate-fault-hold.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
@@ -132,6 +133,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     const exec = () => (githubRepoName && deps.githubWrites ? deps.githubWrites.runPush({ repo: githubRepoName, token: "GIT_TOKEN", kind: "push" }, run) : run());
     try {
       const res = await exec();
+      // BOS-4262: the push went through, so a gate fault raised for this kind of push is over.
+      if (res.status === "merged" || res.status === "pushed") await gatePushSucceeded(db, { companyId: t.companyId, projectId: t.projectId, ticketId, push: res.status === "merged" ? "main" : "pr", now: ctx.now?.() ?? new Date() }).catch(() => 0);
       if (gitHost === "github" && (res.status === "merged" || res.status === "pushed")) {
         await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN", kind: "push", result: "ok" })).catch(() => undefined);
       }
@@ -694,8 +697,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       train.seedClocks({ busySince: busy?.getTime() ?? null, lastLandingAt: landed?.getTime() ?? null });
     }
     const pl = await queue.place(ticketId);
+    // BOS-4262: a ticket held on a shared gate fault keeps the place it had.
+    const kept = await gateFaultPlace(db, ticketId);
     // BOS-1403 tiers: urgent/fix 0, ordinary 1, background lane 2; a ticket at the front of the line counts as 0.
-    const at = { priority: pl.front ? 0 : checkPrio, place: (pl.at ?? new Date()).getTime() };
+    const at = { priority: pl.front ? 0 : checkPrio, place: (kept && (!pl.at || kept < pl.at) ? kept : (pl.at ?? new Date())).getTime() };
     const pause = () => new Promise((resolve) => setTimeout(resolve, CHECK_JOB_POLL_MS));
     const seatOf = () => {
       const p = train.place(ticketId);

@@ -248,6 +248,18 @@ export async function leftLineSince(db: Db, ticketId: string, since: Date): Prom
   return !!row;
 }
 
+/** BOS-4262: when the ticket entered the merge queue: its first "attempt" row since it last left. */
+export async function queueEnteredAt(db: Db, ticketId: string): Promise<Date | null> {
+  const rows = await db
+    .select({ at: activity.at, event: sql<string>`${activity.detail}->>'event'` })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), inArray(sql`${activity.detail}->>'event'`, ["attempt", "left"])))
+    .orderBy(activity.at);
+  let entered: Date | null = null;
+  for (const r of rows) entered = r.event === "left" ? null : (entered ?? r.at);
+  return entered;
+}
+
 /**
  * BOS-4223: true when the merge attempt was stopped (cancel_merge: a "left" row with to "cancelled") at or after `since`. A
  * stopped attempt's merge check has nobody to reuse it (the ticket stays in review, but no new landing starts until a retry), so

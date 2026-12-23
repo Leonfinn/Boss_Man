@@ -27,7 +27,7 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import type { MergeAttempt } from "./merge-attempt.js";
 import { ciFailureKey } from "./check-failure-key.js";
-import { clearProjectGateFaults, GATE_PUSH_OK_KIND, openProjectGateFault } from "./gate-fault-hold.js";
+import { gatePushSucceeded, standingProjectGateFault } from "./gate-fault-hold.js";
 
 export type Early = { status: "early"; result: LandOnceResult };
 
@@ -187,7 +187,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         // BOS-1664: the runner scans before this push with the owner's list too (a runner without "ci-publish-scan" drops the field).
         // BOS-4241: pushes go through the one hourly GitHub write limiter; over the cap they wait and report "waiting for GitHub budget, next slot at HH:MM UTC".
         publish: async (commit) => {
-          const openFault = await openProjectGateFault(db, t.companyId, t.projectId);
+          const openFault = await standingProjectGateFault(db, t.companyId, t.projectId);
           if (openFault && openFault.id !== opts?.gateFaultProbe) await refuseIfHeld(ticketId);
           const scanList = await scanListWarning.forScan();
           const ciTokenName = target.actionsToken ? "GIT_CI_TOKEN" : "GIT_TOKEN";
@@ -227,11 +227,8 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
             );
             if (res.status === "published" && res.hasWorkflows) {
               await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: ciTokenName, kind: "push", result: "ok" })).catch(() => undefined);
-            }
-            if (res.status === "published") {
-              const at = now?.() ?? new Date();
-              await record(db, { companyId: t.companyId, ticketId, kind: GATE_PUSH_OK_KIND, summary: "Published merge commit for GitHub CI.", detail: { projectId: t.projectId }, at }).catch(() => undefined);
-              const cleared = await clearProjectGateFaults(db, t.companyId, t.projectId, "A CI push succeeded, so the git host is accepting pushes again.", at).catch(() => 0);
+              // BOS-4262: only a publish that really pushed proves anything, and only about the CI branch.
+              const cleared = await gatePushSucceeded(db, { companyId: t.companyId, projectId: t.projectId, ticketId, push: "ci", now: now?.() ?? new Date() }).catch(() => 0);
               if (cleared > 0) void this.releaseHolds().catch(() => undefined);
             }
             return res;

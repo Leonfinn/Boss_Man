@@ -15,7 +15,7 @@ import { record } from "./activity.js";
 import { leftLineSince, lineEvent, recordCancelled, type FailReason } from "./merge-line.js";
 import { recordFailedAttempt } from "./merge-failures.js";
 import { mainMoved } from "./merge-train.js";
-import { clearProjectGateFaults, dueGateFaultProbes } from "./gate-fault-hold.js";
+import { clearProjectGateFaults, dueGateFaultProbes, noteGateFaultProbe } from "./gate-fault-hold.js";
 import { endHolds, openHold, releaseReadyHolds } from "./review-holds.js";
 import { carriedTitles } from "./merge-queue.js";
 import { INFRA_RETRY_ATTEMPTS, INFRA_RETRY_BASE_MS, isSignoffPending, landingText, LOCK_RETRY_ATTEMPTS, LOCK_RETRY_BASE_MS, LOCK_RETRY_TEXT, MERGE_ACTIVITY_MS, ReviewError, ReviewHeldError, SETTLE_FREE_TRIES, SignoffPendingError, type LandingStatus, type LandOptions } from "./review-common.js";
@@ -294,15 +294,13 @@ export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, r
         attempt--;
         continue;
       }
+      // BOS-4262: the probe's own hold ends with the landing that went through.
+      if ((r.outcome === "merged" || r.outcome === "pull_request") && opts?.gateFaultProbe) await endHolds(db, ticketId, "Boss Man").catch(() => undefined);
+      if ((r.outcome === "merged" || r.outcome === "pull_request") && lineRow) await clearUnmadeGateFaults(ctx, ticketId, lineRow, r.outcome).catch(() => undefined);
+      if (r.outcome === "pull_request") void this.releaseHolds().catch(() => undefined);
       if (r.outcome === "merged") {
-        // BOS-4262: a successful merge push proves the git host is accepting pushes again; close any probe hold on this
-        // ticket and withdraw open shared-gate-fault cards for this project before releasing the remaining held tickets.
-        if (opts?.gateFaultProbe) await endHolds(db, ticketId, "Boss Man").catch(() => undefined);
-        if (lineRow) {
-          await clearProjectGateFaults(db, lineRow.companyId, lineRow.projectId, "A merge push succeeded, so the git host is accepting pushes again.", ctx.now?.() ?? new Date()).catch(() => undefined);
-          // BOS-1515 (B2): main moved, so tickets waiting in this project's merge train try a merge on main again.
-          mainMoved(lineRow.projectId);
-        }
+        // BOS-1515 (B2): main moved, so tickets waiting in this project's merge train try a merge on main again.
+        if (lineRow) mainMoved(lineRow.projectId);
         void this.retryHeldBy(ticketId).catch(() => undefined);
         // Approved work held on this ticket goes on once it is live too (BOS-1173); the sweep catches a later go-live.
         void this.releaseHolds().catch(() => undefined);
@@ -399,6 +397,22 @@ export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, r
 }
 
 /**
+ * BOS-4262: a push ends only a gate fault of its own kind (merge-rounds.ts, merge-ci-step.ts). A landing that went through
+ * also ends a runner-machine fault, and one for a push this project doesn't make, which nothing else could ever prove.
+ */
+async function clearUnmadeGateFaults(ctx: ReviewCtx, ticketId: string, row: { companyId: string; projectId: string }, outcome: "merged" | "pull_request"): Promise<void> {
+  const { db, ticketWithRepo, waitForCi, now } = ctx;
+  const repo = await ticketWithRepo(ticketId);
+  const publishes = outcome === "merged" && repo.gitHost === "github" && usesGithubCi(repo.githubCi) && (await waitForCi());
+  await clearProjectGateFaults(db, row.companyId, row.projectId, {
+    reason: "A merge went through, so what stopped the merge queue no longer does.",
+    now: now?.() ?? new Date(),
+    by: ticketId,
+    only: (f) => f.push === null || (f.push === "ci" && !publishes) || (outcome === "pull_request" ? f.push === "main" : f.push === "pr"),
+  });
+}
+
+/**
  * BOS-1860's one retry after a push/fetch failure to the git host, the wait before it: an attempt_failed row that raises no
  * alert, a line on the ticket, the "retrying" note and phase, and INFRA_RETRY_BASE_MS with the landing's heartbeat. land()
  * then runs the whole landing again; the merge train (BOS-3192, merge-rounds.ts gitOnce) repeats only the call that failed,
@@ -435,8 +449,8 @@ export async function releaseHolds(this: ReviewSelf, ctx: ReviewCtx, ticketId?: 
   const { db, deps, landings, landingStale, now } = ctx;
   if (deps.isLeader && !deps.isLeader()) return [];
   const started = await releaseReadyHolds(db, (id) => this.startLanding(id, "Boss Man (what this merge waited on is merged and live)"), ticketId);
-  // BOS-4262: probe any open shared-gate-fault card that is due, using only the oldest eligible held ticket so the
-  // merge queue resumes automatically once pushes succeed again with no owner step.
+  // BOS-4262: probe each standing shared-gate-fault card that is due with one held ticket, a different one each time, so
+  // one ticket's own refusal can't keep the merge queue paused and it resumes with no owner step.
   if (!ticketId) {
     const probes = await dueGateFaultProbes(db, now?.() ?? new Date());
     for (const p of probes) {
@@ -444,6 +458,7 @@ export async function releaseHolds(this: ReviewSelf, ctx: ReviewCtx, ticketId?: 
         if (landings.get(id)?.state === "running" && !(await landingStale(id))) break;
         const ok = await this.startLanding(id, "Boss Man (probing whether git pushes work again)", null, { gateFaultProbe: p.cardId }).then(() => true, () => false);
         if (ok) {
+          await noteGateFaultProbe(db, p.cardId, id);
           started.push(id);
           break;
         }

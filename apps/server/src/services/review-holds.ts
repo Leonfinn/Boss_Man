@@ -2,7 +2,7 @@
 // approved (so nothing re-asks for a review); the hold is a separate fact that every path into a merge checks,
 // that the sweeps and the watchdog skip, and that the board shows as "Held". It ends by release (the normal
 // approve path runs next) or cancel (the reviewer's pass is withdrawn and the work is reviewed again).
-import { and, asc, desc, eq, inArray, isNotNull, isNull, ne } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { deploysNothing, ticketRef, touchesRunnerCode } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, checkJobs, checkResults, companies, decisions, projects, reviewHolds, reviewHoldWaits, reviewRequests, ticketDependencies, tickets } from "../db/schema.js";
@@ -10,7 +10,7 @@ import { record } from "./activity.js";
 import { PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { CI_TIMING } from "./ci-publish.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
-import { openProjectGateFault } from "./gate-fault-hold.js";
+import { inQueueOrder, STANDING_GATE_FAULT, standingProjectGateFault } from "./gate-fault-hold.js";
 import { mainCiFailures } from "./main-ci.js";
 import { releaseWindowHold } from "./release-window.js";
 import { openSignoffCard } from "./signoff.js";
@@ -99,8 +99,8 @@ async function waitsOf(db: Db, holdId: string): Promise<WaitRow[]> {
       // The same test the release uses (releaseReadyHolds), so the view and the release can't disagree.
       out.push({ kind: "ticket", id: r.blockerTicketId, label: (t && ticketRef(t.prefix, t.number)) || t?.title || r.blockerTicketId, closed: await ticketInForce(db, r.blockerTicketId) });
     } else if (r.blockerDecisionId) {
-      const [d] = await db.select({ status: decisions.status, question: decisions.question }).from(decisions).where(eq(decisions.id, r.blockerDecisionId));
-      out.push({ kind: "decision", id: r.blockerDecisionId, label: d ? `decision "${d.question.slice(0, 40)}"` : "a decision", closed: !d || d.status !== "open" });
+      const [d] = await db.select({ status: decisions.status, question: decisions.question, standing: sql<boolean>`coalesce(${STANDING_GATE_FAULT}, false)` }).from(decisions).where(eq(decisions.id, r.blockerDecisionId));
+      out.push({ kind: "decision", id: r.blockerDecisionId, label: d ? `decision "${d.question.slice(0, 40)}"` : "a decision", closed: !d || (d.status !== "open" && !d.standing) });
     }
   }
   return out;
@@ -292,7 +292,7 @@ export type MergeHold =
   | { kind: "check"; id: string; commit: string; github?: boolean }
   | { kind: "waits"; ids: string[] }
   /** BOS-4262: a project-wide gate fault (e.g. refused push) holds the merge queue under one shared-fault card. */
-  | { kind: "gate_fault"; id: string; key: string }
+  | { kind: "gate_fault"; id: string }
   /** BOS-3211: the project's release window is open and the ticket changes workflow files. */
   | { kind: "release_window"; label: string; closesBy: string };
 
@@ -324,8 +324,8 @@ export async function mergeHolds(db: Db, ticketId: string, opts?: { bypassFaultC
   if (t) {
     const ids = await mergeWaits(db, t);
     if (ids.length) out.push({ kind: "waits", ids });
-    const fault = await openProjectGateFault(db, t.companyId, t.projectId);
-    if (fault && fault.id !== opts?.bypassFaultCardId) out.push({ kind: "gate_fault", id: fault.id, key: fault.key });
+    const fault = await standingProjectGateFault(db, t.companyId, t.projectId);
+    if (fault && fault.id !== opts?.bypassFaultCardId) out.push({ kind: "gate_fault", id: fault.id });
   }
   const window = await releaseWindowHold(db, ticketId);
   if (window) out.push({ kind: "release_window", label: window.label, closesBy: window.closesBy });
@@ -381,8 +381,8 @@ export async function clearPauseDates(db: Db, companyId?: string, projectId?: st
 
 /**
  * BOS-3247: puts an approved ticket in "Passed, held" on a stuck-work fault's card instead of sending it back. Boss Man's own
- * hold, with no reviewer: it ends when the card is no longer open (closed by its cause going, answered, or "Not a fault"), and
- * releaseReadyHolds then starts the merge again on the unchanged head. A reviewer's open hold already holds every merge path and
+ * hold, with no reviewer: it ends when the card is no longer open (closed by its cause going, answered, or "Not a fault"; a
+ * standing gate-fault card ends it only when a push clears it), and releaseReadyHolds then starts the merge again on the unchanged head. A reviewer's open hold already holds every merge path and
  * is left alone. Returns whether the wait was new.
  */
 export async function ensureFaultHold(db: Db, ticketId: string, decisionId: string, reason: string): Promise<{ hold: ReviewHold; added: boolean }> {
@@ -445,13 +445,15 @@ async function autoReleases(db: Db, h: ReviewHold): Promise<{ auto: boolean; tic
  * sign-off stand. Claimed with a conditional close, so two passes never start two merges. Returns the tickets started.
  */
 export async function releaseReadyHolds(db: Db, start: (ticketId: string) => Promise<unknown>, ticketId?: string): Promise<string[]> {
-  const open = await db.select().from(reviewHolds).where(and(eq(reviewHolds.status, "open"), ticketId ? eq(reviewHolds.ticketId, ticketId) : undefined)).orderBy(asc(reviewHolds.createdAt), asc(reviewHolds.id));
+  const byAge = await db.select().from(reviewHolds).where(and(eq(reviewHolds.status, "open"), ticketId ? eq(reviewHolds.ticketId, ticketId) : undefined)).orderBy(asc(reviewHolds.createdAt), asc(reviewHolds.id));
+  const open = await inQueueOrder(db, byAge);
   const started: string[] = [];
   for (const h of open) {
     const a = await autoReleases(db, h);
     if (!a.auto) continue;
     if (a.decisionWaits.length) {
-      const openCards = await db.select({ id: decisions.id }).from(decisions).where(and(inArray(decisions.id, a.decisionWaits), eq(decisions.status, "open")));
+      // BOS-4262: a gate-fault card holds until a push clears it, whether or not someone answered it.
+      const openCards = await db.select({ id: decisions.id }).from(decisions).where(and(inArray(decisions.id, a.decisionWaits), or(eq(decisions.status, "open"), STANDING_GATE_FAULT)));
       if (openCards.length) continue;
     }
     // Boss Man's own hold is ready when what it waits on now is (systemHoldWaits, BOS-1694). A reviewer's hold waits

@@ -123,8 +123,8 @@ export type ClearWhen =
   /** DR-085 (BOS-3247), the merge and check line's faults (stuck-line-rules.ts lineClearReason): */
   /** no check has failed with that key for 30 minutes (shared-check-failure). */
   | { kind: "checkFailureQuiet"; companyId: string; key: string }
-  /** BOS-4262: a push to the git host succeeded in this project after the card was raised (shared-gate-fault). */
-  | { kind: "gateFaultCleared"; companyId: string; projectId: string; key: string }
+  /** BOS-4262: a push of the refused kind (`push`; anything landing when null) went through after the card was raised (shared-gate-fault). */
+  | { kind: "gateFaultCleared"; companyId: string; projectId: string; key: string; push: string | null }
   /** the stall (empty seat or thrash) no longer stands on that project's merge train (merge-line-stalled). */
   | { kind: "mergeStallGone"; projectId: string; cause: string }
   /** the queued check that sat behind a free slot is running or finished (idle-check-slot). */
@@ -268,7 +268,7 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         if (typeof c.companyId === "string" && typeof c.key === "string") out.push({ kind: "checkFailureQuiet", companyId: c.companyId, key: c.key });
         break;
       case "gateFaultCleared":
-        if (typeof c.companyId === "string" && typeof c.projectId === "string" && typeof c.key === "string") out.push({ kind: "gateFaultCleared", companyId: c.companyId, projectId: c.projectId, key: c.key });
+        if (typeof c.companyId === "string" && typeof c.projectId === "string" && typeof c.key === "string") out.push({ kind: "gateFaultCleared", companyId: c.companyId, projectId: c.projectId, key: c.key, push: typeof c.push === "string" ? c.push : null });
         break;
       case "mergeStallGone":
         if (typeof c.projectId === "string" && typeof c.cause === "string") out.push({ kind: "mergeStallGone", projectId: c.projectId, cause: c.cause });

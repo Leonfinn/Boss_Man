@@ -10,7 +10,7 @@ import { moveTicket } from "./ticket-moves.js";
 import { addTicketDependency } from "./ticket-links.js";
 import type { LineFound } from "./stuck-line-rules.js";
 import { noteCheckFailure, type FailureKey, type FailureSource } from "./check-failure-key.js";
-import { gateFaultKey } from "./gate-fault-hold.js";
+import { gateFaultKey, noteGateFaultRefusal, refusalIsTicketsOwn, standingProjectGateFault } from "./gate-fault-hold.js";
 import { openLongWatchChecks } from "./after-merge-check-tickets.js";
 import type { runnersService } from "./runners.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE } from "./git-transport-fault.js";
@@ -821,13 +821,13 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
    * BOS-4262: puts a ticket in "Passed, held" on an already-open shared-gate-fault card so it waits safely
    * without attempting a push or losing its reviews.
    */
-  async function holdOnGateFaultCard(ticketId: string, cardId: string, key: string): Promise<ReviewHeldError> {
+  async function holdOnGateFaultCard(ticketId: string, cardId: string): Promise<ReviewHeldError> {
     const [t] = await db.select({ id: tickets.id, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));
     if (t) {
       const { added } = await ensureFaultHold(db, t.id, cardId, "The merge queue is paused for a shared gate fault (not caused by this branch); it merges by itself once pushes succeed again.");
       if (added) {
-        await lineEvent(db, t, { event: "hold_started", hold: "card", decisionId: cardId, note: `shared gate fault (${key.slice(0, 120)})` });
-        await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_hold_started", summary: `Approved and held: the merge queue is paused under a shared gate-fault card (${key.slice(0, 120)}) that is not caused by this branch. Reviews stand and the merge resumes automatically once pushes succeed again. Nothing to do.` });
+        await lineEvent(db, t, { event: "hold_started", hold: "card", decisionId: cardId, note: "shared gate fault" });
+        await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_hold_started", summary: "Approved and held: the merge queue is paused under a shared gate-fault card that is not caused by this branch. Reviews stand and the merge resumes automatically once pushes succeed again. Nothing to do." });
       }
     }
     return new ReviewHeldError(`The merge queue is paused because of a shared gate fault not caused by this branch. The ticket stays approved in "Passed, held" and merges by itself once pushes succeed again; leave it in review.`);
@@ -850,25 +850,32 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
         .where(eq(tickets.id, ticketId));
       if (!row) return null;
       const { t, projectName } = row;
-      const scopedKey = `${match.key}:${t.projectId}`;
+      const standing = await standingProjectGateFault(db, t.companyId, t.projectId);
+      if (standing) {
+        await noteGateFaultRefusal(db, standing.id, t.id, match.push);
+        return holdOnGateFaultCard(t.id, standing.id);
+      }
+      if (await refusalIsTicketsOwn(db, t.companyId, t.projectId, t.id, match.push, now())) return null;
       const words =
         match.category === "push_refused"
-          ? `The git host refused a merge push in "${projectName}" (${match.summary}). Because this refusal is not caused by any single branch, Boss Man paused the merge queue for "${projectName}" under this one card and held approved tickets in "Passed, held" with their reviews intact. Boss Man probes every 5 minutes and will close this card and resume merging automatically once pushes succeed again.`
-          : `A runner machine fault stopped a merge in "${projectName}" (${match.summary}). Boss Man paused the merge queue for "${projectName}" under this one card and held approved tickets in "Passed, held" with their reviews intact. Boss Man probes every 5 minutes and will close this card and resume merging automatically once merges succeed again.`;
+          ? `The git host refused a merge push in "${projectName}" (${match.summary}). Because this refusal is not caused by any single branch, Boss Man paused the merge queue for "${projectName}" under this one card and held approved tickets in "Passed, held" with their reviews intact. Boss Man probes every 5 minutes and will close this card and resume merging automatically once a push goes through. Marking it "Got it" does not restart the queue.`
+          : `A runner machine fault stopped a merge in "${projectName}" (${match.summary}). Boss Man paused the merge queue for "${projectName}" under this one card and held approved tickets in "Passed, held" with their reviews intact. Boss Man probes every 5 minutes and will close this card and resume merging automatically once a merge goes through. Marking it "Got it" does not restart the queue.`;
+      // No ticketId: the card is the project's, so the first ticket closing must not take it down.
       const card = await deps.fault("shared-gate-fault", {
         companyId: t.companyId,
         subject: t.projectId,
-        ticketId: t.id,
         ref: {
-          key: scopedKey,
+          key: `shared-gate-fault:${t.projectId}`,
           projectId: t.projectId,
           category: match.category,
+          push: match.push,
           toOwner: match.category === "push_refused",
           words,
         },
       });
       if (!card) return null;
-      return holdOnGateFaultCard(t.id, card.id, match.key);
+      await noteGateFaultRefusal(db, card.id, t.id, match.push);
+      return holdOnGateFaultCard(t.id, card.id);
     } catch (err) {
       console.warn(`shared gate fault for ${ticketId}: ${err instanceof Error ? err.message : String(err)}`);
       return null;
@@ -898,7 +905,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
         const waiting = await holdForWaits(ticketId, o.beforePush ? { beforePush: true } : {});
         if (waiting) throw waiting;
       }
-      if (isSystem && gateFault) throw await holdOnGateFaultCard(ticketId, gateFault.id, gateFault.key);
+      if (isSystem && gateFault) throw await holdOnGateFaultCard(ticketId, gateFault.id);
       if (isSystem && holds.some((x) => x.kind === "release_window")) {
         const w = await holdForWindow(ticketId);
         if (w) throw w;
@@ -917,10 +924,10 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
       throw cardHeld(first.id);
     }
     if (first.kind === "check") throw await holdForCheck(ticketId, first.commit, !!first.github);
-    if (first.kind === "gate_fault") throw await holdOnGateFaultCard(ticketId, first.id, first.key);
+    if (first.kind === "gate_fault") throw await holdOnGateFaultCard(ticketId, first.id);
     const waiting = await holdForWaits(ticketId, o.beforePush ? { beforePush: true } : {});
     if (waiting) throw waiting;
-    if (gateFault) throw await holdOnGateFaultCard(ticketId, gateFault.id, gateFault.key);
+    if (gateFault) throw await holdOnGateFaultCard(ticketId, gateFault.id);
     const window = await holdForWindow(ticketId);
     if (window) throw window;
   }

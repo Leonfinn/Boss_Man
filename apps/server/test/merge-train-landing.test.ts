@@ -4,7 +4,7 @@
 // runner too, passing or failing queued jobs by the tickets in their tree.
 import { randomBytes } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 
 vi.hoisted(() => {
   process.env.BOSSMAN_CHECK_JOB_POLL_MS = "15";
@@ -16,11 +16,14 @@ import { buildApp } from "../src/app.js";
 import { createLeader } from "../src/leader.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
-import { activity, checkJobs, projects, reviewRequests, settings, tickets } from "../src/db/schema.js";
+import { activity, checkJobs, decisions, projects, reviewRequests, settings, tickets } from "../src/db/schema.js";
+import { GATE_FAULT_PROBE_MS } from "../src/services/gate-fault-hold.js";
+import { holdView } from "../src/services/review-holds.js";
 import { checkQueue } from "../src/services/check-queue.js";
 import { resetTrains, trainFor } from "../src/services/merge-train.js";
 import { DEC16_LINE } from "./fixtures/merge-line-15-16-dec.js";
 import { DEC21_INCIDENT } from "./fixtures/merge-line-21-dec.js";
+import { REPLAY_ROWS } from "./fixtures/merge-line-21-22-dec.js";
 
 let shared: Awaited<ReturnType<typeof sharedDatabase>>;
 let app: ReturnType<typeof buildApp> | undefined;
@@ -60,6 +63,10 @@ function fakeGit() {
     clashUnknown: false,
     /** BOS-1604: tickets whose next finish pushes but whose answer is lost. */
     cutOff: new Set<string>(),
+    /** BOS-4262: while set, every push after the first `refuseFrom` is refused with these words. */
+    refuse: null as string | null,
+    refuseFrom: 0,
+    refused: [] as string[],
     clashesOnMain: (ticket: string) => g.clashes.some(([x, y]) => (x === ticket && g.has(g.main).includes(y)) || (y === ticket && g.has(g.main).includes(x))),
     treeOf: (has: string[]) => `tree:${[...has].sort().join(",")}`,
     has: (c: string) => commits.get(c)?.has ?? [],
@@ -147,6 +154,12 @@ async function setup(opts: { train?: boolean; features?: string[]; slots?: numbe
           const x = c as unknown as { ticketId: string; phase?: string; tree?: string; commit?: string; base?: string; expectBase?: string };
           const who = names.get(x.ticketId)!;
           git.seen.push({ phase: x.phase ?? "", ticket: who, ...(x.base ? { base: x.base } : {}), ...(x.expectBase ? { expectBase: x.expectBase } : {}) });
+          const refusal = x.phase === "finish" && git.pushes.length >= git.refuseFrom ? git.refuse : null;
+          if (refusal) {
+            git.refused.push(who);
+            queueMicrotask(() => b.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: false, error: refusal }));
+            return true;
+          }
           const out = x.phase === "prepare" ? git.prepare(who, x.base) : git.finish(who, x.commit!, x.tree!, x.expectBase);
           // BOS-1604: the push happened, but the answer never comes back (the runner was updated mid-merge).
           if (x.phase === "finish" && git.cutOff.delete(who)) queueMicrotask(() => b.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: false, error: "The runner restarted." }));
@@ -256,6 +269,7 @@ async function setup(opts: { train?: boolean; features?: string[]; slots?: numbe
     },
     companyId: company.id,
     workerId: worker.id,
+    req,
   };
 }
 
@@ -1017,4 +1031,155 @@ describe("merge train landings: a landing that no longer holds its place (BOS-43
     expect(said.some((r) => r.summary.includes("lost its place"))).toBe(false);
     tr.leave(a, "newer");
   }, 30_000);
+});
+
+const REFUSED = "Couldn't push the merge to main: remote: Permission to example/customer-app.git denied to bossman-bot.\nfatal: unable to access 'https://github.com/example/customer-app.git/': The requested URL returned error: 403";
+
+type Harness = Awaited<ReturnType<typeof setup>>;
+
+/** Ages the standing fault card's last probe so the next release pass probes, without waiting five minutes. */
+async function probeDue(c: Harness) {
+  const at = new Date(Date.now() - GATE_FAULT_PROBE_MS - 1000).toISOString();
+  await c.db.execute(sql`update decisions set context = jsonb_set(context, '{fault,lastProbeAt}', to_jsonb(${at}::text)) where context->'fault'->>'kind' = 'shared-gate-fault'`);
+}
+
+const cardsOf = async (c: Harness) => (await c.db.select().from(decisions)).filter((d) => (d.context as { fault?: { kind?: string } }).fault?.kind === "shared-gate-fault");
+const mergeStuckOf = async (c: Harness) => (await c.db.select().from(decisions)).filter((d) => d.dedupeKey?.startsWith("merge-stuck:"));
+const allHeld = async (c: Harness, ids: string[]) => {
+  for (const id of ids) if (!(await holdView(c.db, id))) return false;
+  return true;
+};
+const idle = (c: Harness) => c.waitFor(() => c.review.runningMerges().length === 0, 15_000);
+
+describe("a refused push with tickets already waiting in the merge queue (BOS-4262)", () => {
+  // A refused probe moves on to the next ticket, so that one lands first; the others keep their places.
+  for (const [slots, refusedProbes, order] of [1, 3, 5].flatMap((n) => [[n, 0, "ABCDEF"], [n, 1, "BACDEF"]] as const)) {
+    it(`${slots} check slot${slots > 1 ? "s" : ""}, ${refusedProbes} refused probe: the first refusal holds all six under one card, and they land in the order ${order} once pushes work`, async () => {
+      const c = await setup({ slots });
+      const ids: string[] = [];
+      for (const l of ["A", "B", "C", "D", "E", "F"]) ids.push(await c.ticket(l));
+      c.git.refuse = REFUSED;
+      // All six are in the merge queue before any push is tried: one seat (with a queued check) per slot, the rest waiting.
+      const seated = Math.min(slots, ids.length);
+      await approveInOrder(c, ids.slice(0, seated));
+      for (const id of ids.slice(seated)) {
+        await c.approve(id);
+        expect(await c.waitFor(async () => (await c.events(id, "hold_started")).some((e) => e.hold === "train"))).toBe(true);
+      }
+      expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === seated)).toBe(true);
+      const stop = c.runJobs(() => false);
+      expect(await c.waitFor(() => allHeld(c, ids), 15_000)).toBe(true);
+      expect(await idle(c)).toBe(true);
+      expect(c.git.refused).toEqual(["A"]);
+      expect(c.git.pushes).toEqual([]);
+      expect(await cardsOf(c)).toHaveLength(1);
+      expect(await mergeStuckOf(c)).toHaveLength(0);
+      for (const id of ids) expect((await c.db.select().from(tickets).where(eq(tickets.id, id)))[0]!.systemState).toBe("review");
+
+      const checks = () => [...c.runs.values()].reduce((n, r) => n + r, 0);
+      const jobs = async () => (await c.db.select().from(checkJobs)).length;
+      for (let n = 0; n < refusedProbes; n++) {
+        const before = { checks: checks(), jobs: await jobs() };
+        await probeDue(c);
+        await c.review.releaseHolds();
+        expect(await c.waitFor(() => c.git.refused.length === 2, 15_000)).toBe(true);
+        expect(await idle(c)).toBe(true);
+        expect(await c.waitFor(() => allHeld(c, ids), 15_000)).toBe(true);
+        expect(c.git.refused).toEqual(["A", "A"]);
+        // A probe reuses the passing check: it costs one push.
+        expect({ checks: checks(), jobs: await jobs() }).toEqual(before);
+        expect(await cardsOf(c)).toHaveLength(1);
+      }
+
+      c.git.refuse = null;
+      await probeDue(c);
+      await c.review.releaseHolds();
+      expect(await c.waitFor(() => c.git.pushes.length === 6, 20_000)).toBe(true);
+      stop();
+      expect(c.git.pushes.map((p) => p.ticket).join("")).toBe(order);
+      expect((await cardsOf(c))[0]!.status).toBe("withdrawn");
+      expect(await mergeStuckOf(c)).toHaveLength(0);
+    }, 90_000);
+  }
+
+  // The 21-22 Dec fixture's tickets in the order they entered the merge queue: its opening burst waits together, the rest
+  // arrive while pushes are refused. Pre-review checks are queued alongside, and the test is the check runner. The whole 24 h
+  // runs at 5 slots (the live setting); 1 and 3 slots take its first 24 arrivals, to keep the file's run time down.
+  for (const [slots, take] of [[1, 24], [3, 24], [5, Infinity]] as const) {
+    it(`live merge queue arrivals with pushes refused part-way, ${slots} check slot${slots > 1 ? "s" : ""}, ${take === Infinity ? "the whole 24 h" : `the first ${take}`}: one card, every queued check starts, no merge check waits behind a later-queued pre-review check, and all land in order`, async () => {
+      const day = [...new Set(REPLAY_ROWS.filter((r) => r.event === "attempt").map((r) => r.who))];
+      expect(day.length).toBeGreaterThan(30);
+      const arrivals = day.slice(0, take);
+      const burst = REPLAY_ROWS.filter((r) => r.event === "attempt" && r.at.startsWith("2026-12-21T13:14")).length;
+      expect(burst).toBeGreaterThanOrEqual(8);
+      const c = await setup({ slots });
+      const ids: string[] = [];
+      for (const who of arrivals) ids.push(await c.ticket(who));
+      const [row] = await c.db.select().from(tickets).where(eq(tickets.id, ids[0]!));
+      const queue = checkQueue(c.db);
+      let preReviews = 0;
+      const preReview = async () => {
+        const id = await c.ticket(`pre${++preReviews}`);
+        await queue.enqueue({ companyId: row!.companyId, projectId: row!.projectId, ticketId: id, kind: "pre_review", scope: "quick", commit: `c${preReviews}`, tree: `tree:pre${preReviews}`, priority: 1 });
+      };
+
+      const violations: string[] = [];
+      const started = new Set<string>();
+      let stopped = false;
+      loops.push(() => (stopped = true));
+      const checkRunner = async () => {
+        while (!stopped) {
+          await queue.claimNext(null, new Date(), c.companyId);
+          const live = await c.db.select().from(checkJobs).where(inArray(checkJobs.state, ["queued", "running"]));
+          const running = live.filter((j) => j.state === "running");
+          for (const p of running.filter((j) => j.kind === "pre_review" && !started.has(j.id))) {
+            // A free slot kept for quick checks is the one case a later pre-review check may start first.
+            const reserved = slots >= 2 && running.filter((j) => j.kind === "merge").length >= slots - 1;
+            if (!reserved && live.some((m) => m.kind === "merge" && m.state === "queued" && m.queuedAt < p.queuedAt)) violations.push(p.id);
+          }
+          for (const j of running) {
+            started.add(j.id);
+            await c.db.update(checkJobs).set({ state: "passed", exitCode: 0, logTail: "ok", endedAt: new Date() }).where(and(eq(checkJobs.id, j.id), eq(checkJobs.state, "running")));
+          }
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      };
+
+      c.git.refuse = REFUSED;
+      c.git.refuseFrom = 5;
+      const approveAll = async (from: number, to: number) => {
+        for (let i = from; i < to; i++) {
+          // A ticket approved while the queue is paused is answered at once (200, held); one that joins the queue with 202.
+          const res = await c.req("POST", `/api/tickets/${ids[i]}/review`, { verdict: "approved" });
+          expect([200, 202], res.body).toContain(res.statusCode);
+          expect(await c.waitFor(async () => (await holdView(c.db, ids[i]!)) !== null || (await c.events(ids[i]!, "hold_started")).length > 0 || c.git.seen.some((s) => s.ticket === arrivals[i]), 15_000)).toBe(true);
+          if (i % 4 === 0) await preReview();
+        }
+      };
+      await approveAll(0, burst);
+      void checkRunner();
+      expect(await c.waitFor(() => c.git.refused.length === 1, 30_000)).toBe(true);
+      expect(await c.waitFor(() => allHeld(c, ids.slice(5, burst)), 30_000)).toBe(true);
+      await approveAll(burst, ids.length);
+      expect(await c.waitFor(() => allHeld(c, ids.slice(5)), 30_000)).toBe(true);
+      expect(await idle(c)).toBe(true);
+      expect(c.git.refused).toHaveLength(1);
+      expect(await cardsOf(c)).toHaveLength(1);
+
+      c.git.refuse = null;
+      await probeDue(c);
+      await c.review.releaseHolds();
+      expect(await c.waitFor(() => c.git.pushes.length === arrivals.length, 300_000)).toBe(true);
+      expect(await c.waitFor(async () => (await c.db.select().from(checkJobs).where(inArray(checkJobs.state, ["queued", "running"]))).length === 0, 15_000)).toBe(true);
+      stopped = true;
+      expect(c.git.pushes.map((p) => p.ticket)).toEqual(arrivals);
+      expect(violations).toEqual([]);
+      const jobs = await c.db.select().from(checkJobs);
+      expect(jobs.filter((j) => j.state !== "cancelled" && !started.has(j.id))).toEqual([]);
+      expect(jobs.filter((j) => j.kind === "pre_review").length).toBe(preReviews);
+      expect((await cardsOf(c)).map((d) => d.status)).toEqual(["withdrawn"]);
+      expect(await mergeStuckOf(c)).toHaveLength(0);
+      // 50 s for the whole day here; the limit only catches a hang on a machine five times slower.
+    }, 400_000);
+  }
 });

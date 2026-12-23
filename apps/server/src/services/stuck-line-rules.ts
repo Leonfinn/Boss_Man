@@ -485,7 +485,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     actByMin: 60,
     fixer: "infra",
     key: (row, ref) => str(ref.key) ?? `shared-gate-fault:${row.subject}`,
-    clearWhen: (row, ref) => ({ kind: "gateFaultCleared", companyId: row.companyId, projectId: str(ref.projectId) ?? row.subject, key: str(ref.key) ?? `shared-gate-fault:${row.subject}` }),
+    clearWhen: (row, ref) => ({ kind: "gateFaultCleared", companyId: row.companyId, projectId: str(ref.projectId) ?? row.subject, key: str(ref.key) ?? `shared-gate-fault:${row.subject}`, push: str(ref.push) ?? null }),
     owner: async () => true,
     fallback: "The merge queue is paused because a gate fault stopped pushes to the git host.",
   }),
@@ -603,17 +603,20 @@ export async function lineClearReason(
     }
     case "gateFaultCleared": {
       const since = deps.cardCreatedAt ?? new Date(0);
-      const [merged] = await db
-        .select({ id: activity.id })
-        .from(activity)
-        .innerJoin(tickets, eq(tickets.id, activity.ticketId))
-        .where(and(eq(activity.companyId, c.companyId), eq(tickets.projectId, c.projectId), eq(activity.kind, MERGE_LINE_KIND), sql`${activity.detail}->>'event' = 'merged'`, gt(activity.at, since)))
-        .limit(1);
-      if (merged) return "a merge push succeeded, so the git host is accepting pushes again";
+      // A refused push is over only when that kind of push goes through; a runner-machine fault, when anything lands.
+      if (!c.push) {
+        const [merged] = await db
+          .select({ id: activity.id })
+          .from(activity)
+          .innerJoin(tickets, eq(tickets.id, activity.ticketId))
+          .where(and(eq(activity.companyId, c.companyId), eq(tickets.projectId, c.projectId), eq(activity.kind, MERGE_LINE_KIND), sql`${activity.detail}->>'event' = 'merged'`, gt(activity.at, since)))
+          .limit(1);
+        if (merged) return "a merge went through, so the merge queue can resume";
+      }
       const [pushed] = await db
         .select({ id: activity.id })
         .from(activity)
-        .where(and(eq(activity.companyId, c.companyId), eq(activity.kind, GATE_PUSH_OK_KIND), sql`${activity.detail}->>'projectId' = ${c.projectId}`, gt(activity.at, since)))
+        .where(and(eq(activity.companyId, c.companyId), eq(activity.kind, GATE_PUSH_OK_KIND), sql`${activity.detail}->>'projectId' = ${c.projectId}`, c.push ? sql`${activity.detail}->>'push' = ${c.push}` : undefined, gt(activity.at, since)))
         .limit(1);
       return pushed ? "a push to the git host succeeded, so the merge queue can resume" : null;
     }

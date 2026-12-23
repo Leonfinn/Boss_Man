@@ -228,7 +228,7 @@ function fakeGitHub() {
  * own check result (verifyRed; holdVerify keeps it running until release). Since BOS-1503 every merge with checks is a
  * queued job. The tests in "with the server check queue" end their jobs by hand (finishJob) and leave it off.
  */
-async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRed?: boolean; workflows?: boolean; switchOn?: boolean; finishes?: unknown[]; prepares?: unknown[]; prepare?: (c: Extract<RunnerCommand, { type: "workspace.merge" }>) => unknown; changed?: string[]; noCiToken?: boolean; queue?: boolean; takes?: boolean; afterGatePassMs?: number; publishBranch?: boolean; now?: () => Date } = {}) {
+async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRed?: boolean; workflows?: boolean; switchOn?: boolean; finishes?: unknown[]; prepares?: unknown[]; prepare?: (c: Extract<RunnerCommand, { type: "workspace.merge" }>) => unknown; changed?: string[]; noCiToken?: boolean; queue?: boolean; takes?: boolean; afterGatePassMs?: number; publishBranch?: boolean; now?: () => Date; refuse?: { publish?: string | null; finish?: string | null } } = {}) {
   const gh = fakeGitHub();
   const { db, close } = await openPglite();
   // In charge until a test hands over (BOS-1752): `lead.on = false` plays the blue/green switch on this copy.
@@ -280,7 +280,10 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
         else queueMicrotask(answer);
       }
       if (c.type === "workspace.merge") {
-        if (c.phase === "prepare" && opts.prepare) {
+        // BOS-4262: the git host refusing the CI branch push (publish) or the merge to main (finish).
+        const refusal = c.phase === "publish" ? opts.refuse?.publish : c.phase === "finish" ? opts.refuse?.finish : null;
+        if (refusal) queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: false, error: refusal }));
+        else if (c.phase === "prepare" && opts.prepare) {
           const a = opts.prepare(c) as { runnerError?: string } | null;
           // BOS-2119: a runner that fails the request (the merge attempt throws).
           if (a && typeof a === "object" && a.runnerError) queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: false, error: a.runnerError }));
@@ -2633,5 +2636,70 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     // No publish step: the queued check's merge goes ahead without waiting for CI.
     expect(c.merges()).toEqual(["prepare", "finish"]);
     expect((await c.events()).some((e) => /runner is too old/.test(e))).toBe(true);
+  });
+});
+
+describe("a refused push with GitHub CI on (BOS-4262)", () => {
+  const DENIED = "remote: Permission to leon/site.git denied to bossman-bot.";
+  const WAIT = { timeout: 20_000 };
+  async function twoApproved(c: Awaited<ReturnType<typeof setup>>) {
+    const second = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Add an export", assigneeAgentId: c.worker.id, state: "review" })).json() as { id: string };
+    await c.db.update(tickets).set({ branch: `bossman/${second.id}` }).where(eq(tickets.id, second.id));
+    const ids = [c.ticket.id, second.id];
+    for (const id of ids) expect((await approveAndWait(c.req, id)).json()).toMatchObject({ outcome: "held" });
+    return ids;
+  }
+  const cards = async (c: Awaited<ReturnType<typeof setup>>) => (await c.db.select().from(decisions)).filter((d) => (d.context as { fault?: { kind?: string } }).fault?.kind === "shared-gate-fault");
+  const probe = async (c: Awaited<ReturnType<typeof setup>>, id: string) => {
+    await c.db.execute(sql`update decisions set context = jsonb_set(context, '{fault,lastProbeAt}', to_jsonb(${new Date(Date.now() - 3_600_000).toISOString()}::text)) where context->'fault'->>'kind' = 'shared-gate-fault'`);
+    await c.review.releaseHolds();
+    await vi.waitFor(async () => expect((await c.req("GET", `/api/tickets/${id}/landing`)).json().landing?.state).toBe("finished"), WAIT);
+  };
+  const merged = (c: Awaited<ReturnType<typeof setup>>, ids: string[]) =>
+    vi.waitFor(async () => {
+      for (const id of ids) expect((await c.db.select().from(tickets).where(eq(tickets.id, id)))[0]!.mergeCommit).toBe(FINAL);
+    }, WAIT);
+
+  for (const workflows of [true, false]) {
+    it(`main refused: a CI branch push that goes through${workflows ? "" : " (no CI workflows)"} does not lift the pause`, async () => {
+      const refuse: { finish: string | null } = { finish: `Couldn't push the merge to main: ${DENIED}` };
+      // Each ticket has its own tree, so the second one cannot reuse the first one's CI pass and must push its CI branch.
+      const prepare = (m: { ticketId: string }) => ({ status: "prepared", commit: fakeSha(`m-${m.ticketId}`), tree: fakeSha(`t-${m.ticketId}`), targetSha: MAIN });
+      const c = (ctx = await setup({ queue: true, workflows, refuse, prepare }));
+      const ids = await twoApproved(c);
+      expect((await cards(c)).map((d) => [d.status, (d.context as { fault: { push?: string } }).fault.push])).toEqual([["open", "main"]]);
+
+      // The probes take each ticket in turn; the second one's CI branch push goes through and main is still refused.
+      const published = () => c.sent.filter((m) => m.type === "workspace.merge" && m.ticketId === ids[1] && m.phase === "publish").length;
+      await probe(c, ids[0]!);
+      expect(published()).toBe(0);
+      await probe(c, ids[1]!);
+      expect(published()).toBeGreaterThan(0);
+      expect((await cards(c)).map((d) => d.status)).toEqual(["open"]);
+      for (const id of ids) expect(await holdView(c.db, id)).not.toBeNull();
+
+      refuse.finish = null;
+      await probe(c, ids[0]!);
+      await merged(c, ids);
+      expect((await cards(c)).map((d) => d.status)).toEqual(["withdrawn"]);
+    });
+  }
+
+  it("a refused CI branch push holds the merge queue under one card and resumes once a CI branch push goes through", async () => {
+    const refuse: { publish: string | null } = { publish: `Couldn't push the merge commit to bossman-ci/x: ${DENIED}` };
+    const c = (ctx = await setup({ queue: true, refuse }));
+    const ids = await twoApproved(c);
+    expect((await cards(c)).map((d) => [d.status, (d.context as { fault: { push?: string } }).fault.push])).toEqual([["open", "ci"]]);
+    // The second ticket is held before anything of it is pushed.
+    expect(c.sent.filter((m) => m.type === "workspace.merge" && m.ticketId === ids[1] && m.phase === "publish")).toEqual([]);
+    expect(c.merges()).not.toContain("finish");
+
+    await probe(c, ids[0]!);
+    expect((await cards(c)).map((d) => d.status)).toEqual(["open"]);
+
+    refuse.publish = null;
+    await probe(c, ids[1]!);
+    await merged(c, ids);
+    expect((await cards(c)).map((d) => d.status)).toEqual(["withdrawn"]);
   });
 });

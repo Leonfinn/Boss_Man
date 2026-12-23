@@ -7,7 +7,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { SENIOR_DEV_TEMPLATE, type RunnerCommand, type WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, decisions, reviewHolds, reviewRequests, tickets } from "../src/db/schema.js";
+import { agents, decisions, projects, reviewHolds, reviewRequests, tickets } from "../src/db/schema.js";
 import { GATE_FAULT_PROBE_MS, gateFaultKey } from "../src/services/gate-fault-hold.js";
 import { holdView } from "../src/services/review-holds.js";
 
@@ -28,6 +28,42 @@ const WORKFLOW_SCOPE =
 const SECRETS_SCAN = "Couldn't push the merge to main: secrets scan found something in src/config.ts";
 const TRANSPORT_BLIP =
   "Couldn't push the merge to main: fatal: unable to access 'https://github.com/example/repo.git/': Could not resolve host: github.com";
+const DISK_FULL = "Command failed: Error: ENOSPC: no space left on device, write";
+const UNKNOWN_REFUSAL =
+  "Couldn't push the merge to main: remote: error: a commit message is longer than this repository allows\n ! [remote rejected] main -> main (custom rule)";
+
+/** One ticket's own error, or wording Boss Man does not know: none of these may stop the merge queue. */
+const ONE_TICKETS_OWN = [
+  UNKNOWN_REFUSAL,
+  "EACCES: permission denied, open '/ws/t1/src/a.ts'",
+  "error: unable to unlink old 'src/billing.ts': Permission denied",
+  "GitHub said HTTP 422: A pull request already exists for example:bossman/t1.",
+  "EROFS: read-only file system, open '/ws/t1/.git/index.lock'",
+  'duplicate key value violates unique constraint "billing_entries_pkey"',
+  "Couldn't push the merge to main: remote: error: GH007: Your push would publish a private email address.",
+  "Couldn't push the merge to main: remote: error: GH008: Your push referenced unknown Git LFS objects.",
+  "Couldn't push the merge to main: remote: fatal: pack exceeds maximum allowed size\nerror: failed to push some refs",
+  "Couldn't push the merge to main: error: remote unpack failed: index-pack failed",
+  "Couldn't push the merge to main: remote: fatal: write error: No space left on device",
+  'Couldn\'t read the branch of "Billing page" on the host: fatal: bad revision',
+  'Couldn\'t read the branch of "Fix the ENOSPC alert" on the host: fatal: bad revision',
+  "git merge-tree failed: CONFLICT (content): Merge conflict in src/read-only.ts",
+];
+
+// The git host calls a pull request landing makes: none open yet, one opened, then merged. No real host or token is involved.
+const prFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+  const url = String(input instanceof Request ? input.url : input);
+  const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+  const answer = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const pr = { number: 5, html_url: "https://github.com/example/site/pull/5", state: "open", merged: false, merged_at: null };
+  if (method === "GET" && url.includes("/pulls?")) return answer(200, []);
+  if (method === "POST" && /\/pulls$/.test(url)) return answer(201, pr);
+  if (method === "GET" && /\/pulls\/5$/.test(url)) return answer(200, pr);
+  if (method === "PUT" && /\/pulls\/5\/merge$/.test(url)) return answer(200, { merged: true, sha: MERGE });
+  return answer(404, { message: `unexpected ${method} ${url}` });
+}) as typeof globalThis.fetch;
+
+const WAIT = { timeout: 20_000 };
 
 type SetupCtx = Awaited<ReturnType<typeof setup>>;
 let ctx: SetupCtx | undefined;
@@ -38,7 +74,7 @@ afterEach(async () => {
 });
 
 async function setup() {
-  let clock = new Date("2026-12-13T10:00:00Z");
+  let clock = new Date();
   const { db, close } = await openPglite();
   const master = { version: 1, key: randomBytes(32) };
   const makeApp = () =>
@@ -50,6 +86,7 @@ async function setup() {
       limits: { quickBatchMs: 0 },
       workspaceRoot: "/ws",
       now: () => clock,
+      fetch: prFetch,
     });
   let built = await makeApp();
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
@@ -65,9 +102,10 @@ async function setup() {
   const reviewer = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Reviewer" })).json() as { id: string };
   await db.update(agents).set({ template: SENIOR_DEV_TEMPLATE }).where(eq(agents.id, reviewer.id));
 
-  /** Fake git host state: when `refuseError` is non-null, every push fails with that error; otherwise it merges. */
+  /** Fake git host state: a non-null `refuseError` fails every push (or only ticket `refuseOnly`'s); otherwise it merges. */
   const host = {
     refuseError: PUSH_REFUSED_TOKEN as string | null,
+    refuseOnly: null as string | null,
     pushAttempts: [] as string[],
     mergedOrder: [] as string[],
   };
@@ -92,14 +130,14 @@ async function setup() {
         if (c.type === "workspace.carried") reply({ ok: true, data: { carried: [] } });
         if (c.type === "workspace.migrations") reply({ ok: true, data: { needed: false, reason: "none" } });
         if (c.type === "workspace.covers") reply({ ok: true, data: { covers: false, reason: "new code", newCommits: 0, handMerges: 0 } });
-        if (c.type === "workspace.merge") {
+        if (c.type === "workspace.merge" || c.type === "workspace.push") {
           const tid = (c as unknown as { ticketId: string }).ticketId;
           host.pushAttempts.push(tid);
-          if (host.refuseError) {
+          if (host.refuseError && (!host.refuseOnly || host.refuseOnly === tid)) {
             reply({ ok: false, error: host.refuseError });
           } else {
             host.mergedOrder.push(tid);
-            reply({ ok: true, data: { status: "merged", commit: MERGE } });
+            reply({ ok: true, data: c.type === "workspace.push" ? { status: "pushed", branch: `bossman/${tid}`, commit: HEAD } : { status: "merged", commit: MERGE } });
           }
         }
         return true;
@@ -142,6 +180,21 @@ async function setup() {
     attachRunner(built);
   };
 
+  const probe = async () => {
+    advance(GATE_FAULT_PROBE_MS + 1000);
+    await built.review.releaseHolds();
+  };
+  const landed = (id: string) => vi.waitFor(async () => expect((await built.review.landing(id))?.state).toBe("finished"), WAIT);
+  const merged = (...ids: string[]) =>
+    vi.waitFor(async () => {
+      for (const id of ids) expect((await row(id)).mergeCommit).toBe(MERGE);
+    }, WAIT);
+  const asPullRequest = async () => {
+    await db.update(projects).set({ landing: "pull_request", gitHost: "github", gitApiBase: "https://api.github.com" }).where(eq(projects.id, project.id));
+    const { secret } = (await req("POST", "/api/secrets", { name: "Git token", kind: "generic", value: "not-a-real-token" })).json() as { secret: { id: string } };
+    await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
+  };
+
   return {
     db,
     get built() {
@@ -157,6 +210,11 @@ async function setup() {
     mergeStuckCards,
     advance,
     restart,
+    req,
+    probe,
+    landed,
+    merged,
+    asPullRequest,
     close: async () => {
       await built.app.close();
       await close();
@@ -192,6 +250,10 @@ describe("gateFaultKey classifier (BOS-4262)", () => {
     expect(gateFaultKey(WORKFLOW_SCOPE)).toBeNull();
     expect(gateFaultKey(SECRETS_SCAN)).toBeNull();
     expect(gateFaultKey(TRANSPORT_BLIP)).toBeNull();
+  });
+
+  it("leaves one ticket's own error, and any wording it does not know, on that ticket", () => {
+    expect(ONE_TICKETS_OWN.filter((m) => gateFaultKey(m) !== null)).toEqual([]);
   });
 });
 
@@ -234,10 +296,7 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
     await ctx.built.review.releaseHolds();
 
     // Wait for A (the probe) and then B and C (released in order) to finish merging.
-    const c1 = ctx;
-    await vi.waitFor(async () => {
-      for (const id of [a, b, c]) expect((await c1.row(id)).mergeCommit).toBe(MERGE);
-    });
+    await ctx.merged(a, b, c);
 
     // The fault card closed automatically and all 3 tickets merged in queue order.
     const afterCards = await ctx.faultCards();
@@ -249,7 +308,7 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
     expect(openHolds).toHaveLength(0);
   });
 
-  it("while the host still refuses pushes, a due probe tries only the first held ticket, folds into the same card, and leaves later tickets untouched", async () => {
+  it("while the host still refuses pushes, each due probe tries one held ticket, the next one each time, under the same card", async () => {
     ctx = await setup();
     const a = await ctx.ticket("Ticket A");
     const b = await ctx.ticket("Ticket B");
@@ -260,17 +319,14 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
     expect(await ctx.approve(c)).toMatchObject({ outcome: "held" });
     expect(ctx.host.pushAttempts).toEqual([a]);
 
-    // Advance past the probe interval while the host is still refusing pushes.
-    ctx.advance(GATE_FAULT_PROBE_MS + 1000);
-    await ctx.built.review.releaseHolds();
-    const c2 = ctx;
-    await vi.waitFor(async () => {
-      const l = await c2.built.review.landing(a);
-      expect(l?.state).toBe("finished");
-    });
-
-    // Only A was probed; B and C still had zero push attempts; still exactly 1 open fault card and 0 merge-stuck cards.
+    await ctx.probe();
+    await ctx.landed(a);
     expect(ctx.host.pushAttempts).toEqual([a, a]);
+    await ctx.probe();
+    await ctx.landed(b);
+
+    // One push per probe; still exactly 1 open fault card and 0 merge-stuck cards.
+    expect(ctx.host.pushAttempts).toEqual([a, a, b]);
     const cards = await ctx.faultCards();
     expect(cards).toHaveLength(1);
     expect(cards[0]!.status).toBe("open");
@@ -315,12 +371,89 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
     ctx.advance(GATE_FAULT_PROBE_MS);
     await ctx.built.review.releaseHolds();
 
-    const c3 = ctx;
-    await vi.waitFor(async () => {
-      expect((await c3.row(a)).mergeCommit).toBe(MERGE);
-      expect((await c3.row(b)).mergeCommit).toBe(MERGE);
-    });
+    await ctx.merged(a, b);
     expect(ctx.host.mergedOrder).toEqual([a, b]);
     expect((await ctx.faultCards())[0]!.status).toBe("withdrawn");
+  });
+
+  for (const [what, error] of [
+    ["a refused push", PUSH_REFUSED_TOKEN],
+    ["a runner machine fault", DISK_FULL],
+  ] as const) {
+    it(`answering the card "Got it" for ${what} keeps the merge queue paused and raises no second card`, async () => {
+      ctx = await setup();
+      ctx.host.refuseError = error;
+      const a = await ctx.ticket("Ticket A");
+      const b = await ctx.ticket("Ticket B");
+      expect(await ctx.approve(a)).toMatchObject({ outcome: "held" });
+
+      const [card] = await ctx.faultCards();
+      expect((await ctx.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+      await ctx.built.sweeps.run();
+      expect(await ctx.approve(b)).toMatchObject({ outcome: "held" });
+      expect(ctx.host.pushAttempts).toEqual([a]);
+
+      await ctx.probe();
+      await ctx.landed(a);
+      expect(ctx.host.pushAttempts).toEqual([a, a]);
+      expect(await ctx.faultCards()).toHaveLength(1);
+      expect(await ctx.mergeStuckCards()).toHaveLength(0);
+
+      ctx.host.refuseError = null;
+      await ctx.probe();
+      await ctx.merged(a, b);
+      expect(await ctx.faultCards()).toHaveLength(1);
+    });
+  }
+
+  it("a refusal worded no way Boss Man knows stays on its own ticket: the others merge with no owner step", async () => {
+    ctx = await setup();
+    const a = await ctx.ticket("Ticket A");
+    const b = await ctx.ticket("Ticket B");
+    const c = await ctx.ticket("Ticket C");
+    ctx.host.refuseError = UNKNOWN_REFUSAL;
+    ctx.host.refuseOnly = a;
+
+    await ctx.approve(a).catch(() => undefined);
+    expect(await ctx.approve(b)).toMatchObject({ outcome: "merged" });
+    expect(await ctx.approve(c)).toMatchObject({ outcome: "merged" });
+    expect(await ctx.faultCards()).toHaveLength(0);
+    expect((await ctx.mergeStuckCards()).map((d) => d.dedupeKey)).toEqual([expect.stringContaining(a)]);
+  });
+
+  it("a host-worded refusal that is only one ticket's cannot keep the merge queue paused: the next probe takes another ticket", async () => {
+    ctx = await setup();
+    const a = await ctx.ticket("Ticket A");
+    const b = await ctx.ticket("Ticket B");
+    const c = await ctx.ticket("Ticket C");
+    ctx.host.refuseOnly = a;
+    for (const id of [a, b, c]) expect(await ctx.approve(id)).toMatchObject({ outcome: "held" });
+
+    await ctx.probe();
+    await ctx.landed(a);
+    await ctx.probe();
+    await ctx.merged(b, c);
+    const c4 = ctx;
+    await vi.waitFor(async () => expect((await c4.mergeStuckCards()).map((d) => d.dedupeKey)).toEqual([expect.stringContaining(a)]), WAIT);
+    expect((await ctx.faultCards()).map((d) => d.status)).toEqual(["withdrawn"]);
+    expect((await ctx.row(a)).systemState).toBe("review");
+  });
+
+  it("a project that lands by pull request resumes once the branch push goes through", async () => {
+    ctx = await setup();
+    await ctx.asPullRequest();
+    const a = await ctx.ticket("Ticket A");
+    const b = await ctx.ticket("Ticket B");
+    ctx.host.refuseError = `Couldn't push bossman/${a}: remote: Permission to example/site.git denied to bossman-bot.`;
+
+    expect(await ctx.approve(a)).toMatchObject({ outcome: "held" });
+    expect(await ctx.approve(b)).toMatchObject({ outcome: "held" });
+    expect(await ctx.faultCards()).toHaveLength(1);
+
+    ctx.host.refuseError = null;
+    await ctx.probe();
+    await ctx.merged(a, b);
+    expect((await ctx.faultCards())[0]!.status).toBe("withdrawn");
+    expect(await ctx.mergeStuckCards()).toHaveLength(0);
   });
 });
