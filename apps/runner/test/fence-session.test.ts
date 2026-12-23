@@ -10,7 +10,7 @@ import type { RunnerEvent } from "@boss-man/shared";
 import { claudeProjectSlug, levelFor, probeLandlock, runnerFence, shortTmpName, type FenceLevel } from "../src/fence.js";
 import { SessionManager } from "../src/session-manager.js";
 import { gateStoreDir } from "../src/store.js";
-import { Workspaces } from "../src/workspace.js";
+import { NO_CHECKOUT_SCRATCH_MARK, Workspaces } from "../src/workspace.js";
 import { startStubAnthropic, type StubLogEntry } from "./stub-model.js";
 import { claudeAdapterBin } from "./claude-adapter.js";
 
@@ -27,7 +27,7 @@ type Reach = { wroteInside: boolean; wroteTmp: boolean; wroteOutside: boolean; r
  * One run of the reach-probing adapter; `fence` is what the run asks for, `runnerLevel` what the runner can do. With
  * `workspace` the run is on a ticket (a scratch folder needs one), but no repo is fetched: the probe writes nothing there.
  */
-async function reachRun(opts: { fence?: boolean; runnerLevel?: FenceLevel; workspace?: boolean; boardToolsOnly?: boolean }) {
+async function reachRun(opts: { fence?: boolean; runnerLevel?: FenceLevel; workspace?: boolean; boardToolsOnly?: boolean; scratchOf?: "ticket" | "agent" }) {
   const root = mkdtempSync(path.join(tmpdir(), "bm-fence-run-"));
   const sharedHome = path.join(root, "node");
   const sharedClaude = path.join(sharedHome, ".claude");
@@ -89,6 +89,8 @@ async function reachRun(opts: { fence?: boolean; runnerLevel?: FenceLevel; works
     prompt: "probe",
     mcpToken: "t",
     ...(opts.workspace ? { workspace: { projectId: randomUUID(), ticketId, repoUrl, baseRef: "main" } } : {}),
+    // BOS-4472: a run with no checkout is named its scratch by the server: its ticket's id, or its agent's when it has no ticket.
+    ...(opts.scratchOf ? { scratchId: opts.scratchOf === "ticket" ? ticketId : agentId } : {}),
     ...(opts.fence === undefined ? {} : { fence: opts.fence }),
     ...(opts.boardToolsOnly ? { boardToolsOnly: true } : {}),
   });
@@ -98,7 +100,7 @@ async function reachRun(opts: { fence?: boolean; runnerLevel?: FenceLevel; works
   const endedEvent = events.find((e) => e.type === "run.ended") as { error?: string | null } | undefined;
   if (!existsSync(path.join(work, "reach.json"))) throw new Error(`the probe wrote nothing in ${work}: ${endedEvent?.error ?? "no error"}`);
   const reach = JSON.parse(readFileSync(path.join(work, "reach.json"), "utf8")) as Reach;
-  return { reach, events, outside, sharedHome, home: path.join(agentsRoot, agentId), runTmp: path.join(root, "runner-data", "run-tmp", shortTmpName(runId)), runId, coordDir, ticketId, sharedStore, gateStore };
+  return { reach, events, outside, sharedHome, agentId, home: path.join(agentsRoot, agentId), runTmp: path.join(root, "runner-data", "run-tmp", shortTmpName(runId)), runId, coordDir, ticketId, sharedStore, gateStore };
 }
 
 describe.skipIf(!live)("a fenced run", () => {
@@ -159,6 +161,23 @@ describe.skipIf(!live)("a fenced run", () => {
     // The probe wrote a proof there and the fence allowed it; nothing on the workspaces root is granted for it.
     expect(r.reach.wroteScratch).toBe(true);
     expect(readFileSync(path.join(scratch, "proof.txt"), "utf8")).toBe("ok");
+  });
+
+  it.each(["ticket", "agent"] as const)("keeps a run with no checkout (named by its %s) in a scratch it can write, marked so the sweep keeps it a week (BOS-4472)", async (scratchOf) => {
+    const r = await reachRun({ fence: true, runnerLevel: level, scratchOf });
+    const workspacesRoot = path.dirname(r.coordDir);
+    const scratch = path.join(workspacesRoot, "scratch", scratchOf === "ticket" ? r.ticketId : r.agentId);
+    expect(r.reach.env).toMatchObject({ BOSSMAN_SCRATCH: scratch, BOSSMAN_AGENT_SESSION: "1", BOSSMAN_TICKET: null });
+    expect(r.reach.wroteScratch).toBe(true);
+    expect(readFileSync(path.join(scratch, "proof.txt"), "utf8")).toBe("ok");
+    expect(existsSync(path.join(scratch, NO_CHECKOUT_SCRATCH_MARK))).toBe(true);
+    // The fence still refuses the rest of /tmp: scratch is where throwaway files go, not a hole in the fence.
+    expect(r.reach.wroteOutside).toBe(false);
+  });
+
+  it("starts a run with no scratch name exactly as before: no BOSSMAN_SCRATCH", async () => {
+    const r = await reachRun({ fence: true, runnerLevel: level });
+    expect(r.reach.env.BOSSMAN_SCRATCH).toBeNull();
   });
 });
 

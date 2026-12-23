@@ -693,7 +693,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
   const titleRef = useRef<HTMLAnchorElement>(null);
   const noteRef = useRef<HTMLSpanElement>(null);
   const waitsRef = useRef<HTMLSpanElement>(null);
-  const noteText = t.ownerQuestion ? `Waiting on your decision: ${t.ownerQuestion}` : t.noReviewer ? "No agent can review this. Open it to approve or send it back." : `${t.approvedBy ? `${t.approvedBy} approved.` : "Approved."} Needs your sign-off to merge.`;
+  const noteText = t.ownerQuestion ? `Waiting on your decision: ${t.ownerQuestion}` : t.noReviewer ? "No agent can review this. Open it to approve or send it back." : t.noRepo ? `${t.approvedBy ? `${t.approvedBy} approved.` : "Approved."} Needs your approval to finish it.` : `${t.approvedBy ? `${t.approvedBy} approved.` : "Approved."} Needs your sign-off to merge.`;
   const blockers = t.blockedBy.filter((b) => b.ticketId);
   const refOf = (b: (typeof blockers)[number]) => {
     const n = b.ticketNumber ?? numberOf(b.ticketId!);
