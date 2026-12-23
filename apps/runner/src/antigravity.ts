@@ -427,6 +427,9 @@ export class Antigravity {
     const mcpServers = Object.fromEntries(servers.map((s) => [s.name, { serverUrl: s.url, headers: Object.fromEntries(s.headers.map((h) => [h.name, h.value])), disabled: false }]));
     writeFileSync(path.join(gemini, "config", "mcp_config.json"), JSON.stringify({ mcpServers }), { mode: 0o600 });
     this.copySignIn(path.join(gemini, "antigravity-cli"));
+    // BOS-4549: the one part of agy's folder a command may use (artifacts, long command output), made before the command fence grants it.
+    mkdirSync(path.join(gemini, "antigravity-cli", "brain"), { recursive: true, mode: 0o700 });
+    // Never --dangerously-skip-permissions: it turns off agy's own block on its sign-in file (BOS-4451). A test pins these arguments.
     return { args: ["acp", "--gemini-dir", gemini], readWrite: [], readOnly: [path.dirname(this.binPath())] };
   }
 

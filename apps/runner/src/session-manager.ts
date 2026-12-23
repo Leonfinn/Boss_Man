@@ -13,7 +13,9 @@ import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods,
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
 import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
-import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv } from "./command-env.js";
+import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv, toolLoginNames } from "./command-env.js";
+import { writeAgyCommandFence } from "./agy-command-fence.js";
+import { agyPermissionGuard } from "./agy-permission-guard.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
@@ -1347,7 +1349,7 @@ export class SessionManager {
    * agentsRoot, a temp folder for this run, the project's shared Claude memory linked in, and
    * the command that starts the adapter inside the fence. Changes env in place.
    */
-  private fenceRun(cmd: StartCommand, env: NodeJS.ProcessEnv, bin: string, args: string[], skillsDir: string | null, extra?: { readWrite: string[]; readOnly: string[] }) {
+  private fenceRun(cmd: StartCommand, env: NodeJS.ProcessEnv, bin: string, args: string[], skillsDir: string | null, extra?: { readWrite: string[]; readOnly: string[]; agy?: { dir: string; binDir: string } }) {
     const fence = this.opts.fence!;
     const base = this.opts.baseEnv ?? process.env;
     if (!/^[0-9a-f-]{36}$/i.test(cmd.agentId) || !/^[0-9a-f-]{36}$/i.test(cmd.runId)) throw new Error("the agent or run id isn't a UUID");
@@ -1436,6 +1438,11 @@ export class SessionManager {
     // BOS-3379: a Google run is granted its own agy folder (with its private copy of the sign-in), never the shared one.
     if (extra) readWrite.push(...extra.readWrite);
     const rules = fenceProfile({ cwd: cmd.cwd, home, tmp, repo, readOnly, readWrite });
+    // BOS-4549: a Google run's commands get a fence of their own inside this one, without the run's agy folder (agy-command-fence.ts).
+    if (extra?.agy) {
+      const inner = writeAgyCommandFence({ outer: rules, agyDir: extra.agy.dir, binDir: extra.agy.binDir, stripNames: toolLoginNames(cmd.mcpServers) });
+      env.PATH = env.PATH ? `${inner.dir}:${env.PATH}` : inner.dir;
+    }
     return { command: fencedCommand(rules, bin, args), tmp };
   }
 
@@ -1602,7 +1609,7 @@ export class SessionManager {
     let bin: string;
     // BOS-3379: a Google run's own agy folder (its tool-server config and its copy of the sign-in), removed when it ends.
     let agyDir: string | null = null;
-    let agyGrant: { readWrite: string[]; readOnly: string[] } | undefined;
+    let agyGrant: { readWrite: string[]; readOnly: string[]; agy: { dir: string; binDir: string } } | undefined;
     let launchArgs = adapterArgs(cmd.agentKind);
     const dropAgy = () => agyDir && rmSync(agyDir, { recursive: true, force: true });
     try {
@@ -1615,7 +1622,7 @@ export class SessionManager {
         // agy reads its tool servers from its own config file, not from session/new (it advertises no MCP capability).
         const set = agy.launch(agyDir, antigravityServers(this.opts.mcpUrl, cmd, secrets, (m) => emit({ type: "runner.log", level: "warn", message: m })));
         launchArgs = set.args;
-        agyGrant = { readWrite: [agyDir, ...set.readWrite], readOnly: set.readOnly };
+        agyGrant = { readWrite: [agyDir, ...set.readWrite], readOnly: set.readOnly, agy: { dir: agyDir, binDir: path.dirname(bin) } };
       } else bin = this.opts.adapterBins?.[cmd.agentKind] ?? defaultBin(cmd.agentKind);
     } catch (err) {
       dropSkills();
@@ -1645,10 +1652,14 @@ export class SessionManager {
             type: "run.ended",
             runId: cmd.runId,
             stopReason: null,
-            error: withDetails(
-              "This run didn't start because the agent's private folder couldn't be prepared. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help.",
-              String((err as Error)?.message ?? err).slice(0, 500),
-            ),
+            // BOS-4549: a Google run whose commands can't be given their own fence never starts with the old, shared one.
+            error:
+              err instanceof CommandEnvError
+                ? `This run was not started: ${err.message}.`
+                : withDetails(
+                    "This run didn't start because the agent's private folder couldn't be prepared. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help.",
+                    String((err as Error)?.message ?? err).slice(0, 500),
+                  ),
           });
           return;
         }
@@ -1750,6 +1761,16 @@ export class SessionManager {
       const detail = (textOf(req.toolCall.content) || seen?.text || planOf(rawInput) || "").slice(0, 20_000);
       const offeredMeta = (req._meta as Record<string, unknown> | null | undefined)?.[OFFERED_KINDS_META];
       const offeredKinds = Array.isArray(offeredMeta) ? offeredMeta.map(String) : req.options.map((o) => o.kind as string);
+      // BOS-4549: on a Google run, run_workflow and a tool naming the run's agy folder (its sign-in copy, its tool-server logins)
+      // are refused here, before the request is sent: no company rule, approval or card ever sees it (agy-permission-guard.ts).
+      if (agyDir) {
+        const guard = agyPermissionGuard({ title: req.toolCall.title, kind: req.toolCall.kind, rawInput, locations: req.toolCall.locations }, { agyDir, cwd: cmd.cwd, home: env.HOME });
+        if (guard.refuse) {
+          emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: ${(req.toolCall.title ?? req.toolCall.kind ?? "a tool").slice(0, 120)} was refused: ${guard.reason}.` });
+          const reject = pick("reject_once") ?? pick("reject_always");
+          return reject ? { outcome: { outcome: "selected", optionId: reject.optionId } } : { outcome: { outcome: "cancelled" } };
+        }
+      }
       // Register for the verdict before announcing the request, so a fast verdict can't be lost.
       const verdict = new Promise<RequestPermissionResponse>((resolve) => {
         const settle = (v: "allow" | "deny") => {
