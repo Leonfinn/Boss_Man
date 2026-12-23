@@ -216,4 +216,28 @@ describe("workspace clean-up and disk caps (R54)", () => {
       ],
     });
   });
+
+  it("says whose new runs the OpenCode clean-up holds: the agent's for its own database, every sharer's for the runner's", async () => {
+    const c = (ctx = await setup());
+    const over = (agentId: string | null) => ({ agentId, bytes: 12 * GB, sessions: 300, oldestSessionAgeMs: 4 * DAY, consecutiveFailures: 0 });
+    const card = async (...databases: ReturnType<typeof over>[]) => {
+      c.advance(DAY);
+      await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases);
+      return (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).at(-1)!.question;
+    };
+    const own = "holds that agent's new runs";
+    const shared = "holds all of those agents' new OpenCode runs";
+
+    const sharedOnly = await card(over(null));
+    expect(sharedOnly).toContain(shared);
+    expect(sharedOnly).not.toContain(own);
+
+    const ownOnly = await card(over(randomUUID()));
+    expect(ownOnly).toContain(own);
+    expect(ownOnly).not.toContain(shared);
+
+    const both = await card(over(randomUUID()), over(null));
+    expect(both).toContain(own);
+    expect(both).toContain(shared);
+  });
 });
