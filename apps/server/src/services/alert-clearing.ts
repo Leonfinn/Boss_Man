@@ -34,6 +34,11 @@ import type { ActiveWait } from "./update-waits.js";
 /** One machine-checkable reason a card can go: a fixed shape, never free text. */
 export type ClearWhen =
   | { kind: "runActive"; runId: string }
+  /**
+   * A silent-run card (BOS-4652): the run ended, or posted on its ticket after the card was raised.
+   * Unlike runActive this ignores lastEventAt, so a busy run that still has not posted keeps its card.
+   */
+  | { kind: "runPostedOrEnded"; runId: string }
   | { kind: "agentRanOk"; agentId: string }
   | { kind: "ticketDone"; ticketId: string }
   | { kind: "ticketLeft"; ticketId: string; state: string }
@@ -156,6 +161,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
     switch (c.kind) {
       case "runActive":
         if (typeof c.runId === "string") out.push({ kind: "runActive", runId: c.runId });
+        break;
+      case "runPostedOrEnded":
+        if (typeof c.runId === "string") out.push({ kind: "runPostedOrEnded", runId: c.runId });
         break;
       case "agentRanOk":
         if (typeof c.agentId === "string") out.push({ kind: "agentRanOk", agentId: c.agentId });
@@ -357,6 +365,13 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         if (!r) return "the run is no longer on record";
         if (r.endedAt) return `the run ended${(r.outcome ?? "").match(/^(error:|lost:|interrupted)/) ? "" : " normally"} at ${hhmm(r.endedAt)}`;
         if (r.lastEventAt && r.lastEventAt.getTime() > card.createdAt.getTime()) return "the run is active again";
+        return null;
+      }
+      case "runPostedOrEnded": {
+        const [r] = await db.select({ endedAt: runs.endedAt, lastPostAt: runs.lastPostAt, outcome: runs.outcome }).from(runs).where(eq(runs.id, c.runId));
+        if (!r) return "the run is no longer on record";
+        if (r.endedAt) return `the run ended${(r.outcome ?? "").match(/^(error:|lost:|interrupted)/) ? "" : " normally"} at ${hhmm(r.endedAt)}`;
+        if (r.lastPostAt && r.lastPostAt.getTime() > card.createdAt.getTime()) return `the agent posted on the ticket at ${hhmm(r.lastPostAt)}`;
         return null;
       }
       case "agentRanOk": {
