@@ -74,7 +74,7 @@ export async function probeModels(
   const mark = newRunMark();
   env[RUN_MARK_ENV] = mark;
   // BOS-4449: the probe's adapter holds the login too, so on a hardened runner it starts the same way as a run's.
-  let launch: { bin: string; args: string[] };
+  let launch: { bin: string; args: string[]; env?: Record<string, string> };
   try {
     launch = adapterCommand(agentKind, opts.adapterBin ?? defaultBin(agentKind), adapterArgs(agentKind), opts.programLaunch === undefined ? programLaunchFromEnv() : opts.programLaunch);
   } catch (err) {
@@ -82,6 +82,8 @@ export async function probeModels(
     rmSync(home, { recursive: true, force: true });
     throw err;
   }
+  // Codex's adapter starts Codex's native program directly (CODEX_PATH), never a second Node the debugger signal opens.
+  if (launch.env) Object.assign(env, launch.env);
   const child = spawn(launch.bin, launch.args, { env, cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
   let stderr = "";
   child.stderr?.on("data", (d) => (stderr = (stderr + String(d)).slice(-2000)));

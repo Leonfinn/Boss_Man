@@ -226,7 +226,38 @@ describe("the claude program is execute-only (BOS-4449, DR-098)", () => {
     mkdirSync(packPaths(dir).nodeModules, { recursive: true });
     npmLayout(dir);
     markReady(dir, { version: "2.1.316", hash: HASH });
-    await expect(installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode([], { canary: false }) })).rejects.toThrow(/canary failed after its claude program was made execute-only/);
+    await expect(installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode([], { canary: false }) })).rejects.toThrow(/canary failed with its claude program execute-only/);
+  });
+
+  // Round 1 (Rod, Dougal and Freddy): the mode was the only record, and it is set before the canary, so after a failed canary
+  // the next installer run (a retry, a restart, the next Build and update runners) found 0111 and reported the pack ready.
+  it("after a failed canary on an existing pack, every retry runs the canary again: a failing one throws again, a passing one ends it", async () => {
+    const r = root();
+    const dir = packDirFor(r, HASH);
+    mkdirSync(packPaths(dir).nodeModules, { recursive: true });
+    const exe = npmLayout(dir);
+    markReady(dir, { version: "2.1.316", hash: HASH });
+    await expect(installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode([], { canary: false }) })).rejects.toThrow(/canary failed/);
+    expect(modeOf(exe)).toBe(0o111); // the mode stuck: only the record below says the canary passed
+    const seen: number[] = [];
+    await expect(installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode(seen, { canary: false }) })).rejects.toThrow(/canary failed/);
+    expect(seen).toEqual([0o111]);
+    const pass = await installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode(seen) });
+    expect(pass).toMatchObject({ installed: false, modeApplied: false });
+    expect(seen).toEqual([0o111, 0o111]);
+    expect(existsSync(packPaths(dir).executeOnlyCanary)).toBe(true);
+    seen.length = 0;
+    await installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode(seen) });
+    expect(seen).toEqual([]); // passed once with the program execute-only: a later run is cheap again
+  });
+
+  it("a fresh install whose canary failed leaves no record that it passed", async () => {
+    const r = root();
+    await expect(installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode([], { canary: false }) })).rejects.toThrow(/canary failed/);
+    expect(existsSync(packPaths(packDirFor(r, HASH)).executeOnlyCanary)).toBe(false);
+    const fresh = root();
+    await installPack({ root: fresh, hash: HASH, version: "2.1.316", steps: stepsSeeingMode([]) });
+    expect(existsSync(packPaths(packDirFor(fresh, HASH)).executeOnlyCanary)).toBe(true);
   });
 
   it("never changes a file outside the pack: a claude link leading out is refused", () => {

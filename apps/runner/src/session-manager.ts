@@ -19,7 +19,7 @@ import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js"
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
 import { NO_OPENCODE_TOKENS, opencodeDataHomeOf, opencodeRunUsage, opencodeTokenDelta, readOpencodeSessionTokens, type OpencodeTokens } from "./opencode-usage.js";
 import { takeOomRefusal, withoutCoreDumps } from "./no-core.js";
-import { adapterCommand, programLaunchFromEnv, type ProgramLaunch } from "./program-launch.js";
+import { adapterCommand, programLaunchFromEnv, programProcessNames, type ProgramLaunch } from "./program-launch.js";
 import { checkRunPrograms, type ProcSource } from "./program-check.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
 import { oomKilledMessage as OOM_KILLED_MESSAGE } from "./run-mem-guard.js";
@@ -887,7 +887,7 @@ export class SessionManager {
    * also the program it started. A failure ends the run with the plain message and returns false. Google's agy is downloaded
    * by the runner as a readable file until BOS-4451, so its failure is logged once and the run goes on.
    */
-  private async checkPrograms(cmd: StartCommand, child: ChildProcess, program: boolean, finish: (stopReason: string | null, error: string | null) => void): Promise<boolean> {
+  private async checkPrograms(cmd: StartCommand, child: ChildProcess, env: NodeJS.ProcessEnv, program: boolean, finish: (stopReason: string | null, error: string | null) => void): Promise<boolean> {
     const setting = this.opts.programCheck;
     if (setting === false || (setting === undefined && !this.programLaunch)) return true;
     if (!child.pid || !this.runs.has(cmd.runId)) return true;
@@ -895,12 +895,18 @@ export class SessionManager {
     const r = await checkRunPrograms({
       adapterPid: child.pid,
       program: agentProgram(cmd.agentKind),
-      programStartsChild: program && (cmd.agentKind === "claude" || cmd.agentKind === "codex"),
+      // The program is found by its process name, so a fork, a tool server or a slow git is never taken for it (round 1).
+      programNames: program ? programProcessNames(cmd.agentKind, env) : [],
       secretNames: modelLoginNames(cmd.agentKind),
       ...(tuning.proc ? { proc: tuning.proc } : {}),
       ...(tuning.waitMs !== undefined ? { waitMs: tuning.waitMs } : {}),
     });
-    if (r.ok) return true;
+    if (r.ok) {
+      // Not the program: a project's local tool server, a hook or a helper holding a login name. Logged, names only; taking the
+      // login out of those processes is not this check's job (program-check.ts), so the run goes on.
+      if (r.readableWithLogin.length) this.opts.log?.(`run ${cmd.runId}: processes the agent program started can be read by its commands and hold a login name (${r.readableWithLogin.join("; ").slice(0, 300)})`);
+      return true;
+    }
     if (cmd.agentKind === "antigravity") {
       if (!this.agyCheckWarned) {
         this.agyCheckWarned = true;
@@ -1473,6 +1479,8 @@ export class SessionManager {
       skillsDir,
       real(onPath(bin)) && path.dirname(real(onPath(bin))!),
       real(base.CLAUDE_CODE_EXECUTABLE) && path.dirname(real(base.CLAUDE_CODE_EXECUTABLE)!),
+      // BOS-4449: Codex's native program, which its adapter starts directly on a hardened runner (under /usr in the image).
+      real(env.CODEX_PATH) && path.dirname(real(env.CODEX_PATH)!),
       // The Claude pack (DR-050): the adapter and Claude Code live here, mounted read-only into the
       // container. Granted read-only, so an agent can't change the binary it runs (BOS-972).
       real(base.BOSSMAN_CLAUDE_PACK),
@@ -1667,8 +1675,11 @@ export class SessionManager {
         launchArgs = set.args;
         agyGrant = { readWrite: [agyDir, ...set.readWrite], readOnly: set.readOnly };
       } else {
-        // BOS-4449: on a hardened runner the adapter starts through the private execute-only Node, OpenCode from its fixed path.
-        ({ bin, args: launchArgs } = adapterCommand(cmd.agentKind, this.opts.adapterBins?.[cmd.agentKind] ?? defaultBin(cmd.agentKind), launchArgs, this.programLaunch));
+        // BOS-4449: on a hardened runner the adapter starts through the private execute-only Node, OpenCode from its fixed path,
+        // and Codex's adapter is pointed at Codex's native program (CODEX_PATH), set last so a granted secret can't change it.
+        const set = adapterCommand(cmd.agentKind, this.opts.adapterBins?.[cmd.agentKind] ?? defaultBin(cmd.agentKind), launchArgs, this.programLaunch);
+        ({ bin, args: launchArgs } = set);
+        if (set.env) Object.assign(env, set.env);
       }
     } catch (err) {
       dropSkills();
@@ -2070,7 +2081,7 @@ export class SessionManager {
       }
       // BOS-4449: the adapter answered, so it is running (the wrapper and the fence helper have exec'd into it). Checked now,
       // before the session opens and any tool server or start-up hook of the program runs; the program itself is checked below.
-      if (!(await this.checkPrograms(cmd, child, false, finish))) return;
+      if (!(await this.checkPrograms(cmd, child, env, false, finish))) return;
       this.setupReport(cmd.runId, "tools check");
 
       const mcpServers: McpServer[] = [{ type: "http", name: "bossman", url: this.opts.mcpUrl, headers: [{ name: "Authorization", value: `Bearer ${cmd.mcpToken}` }] }];
@@ -2189,7 +2200,7 @@ export class SessionManager {
       if (cmd.agentKind === "claude") dropMcp();
       state.sessionId = session.sessionId;
       // BOS-4449: the program has started (Claude Code and Codex start theirs by session/new): checked before it gets any work.
-      if (!(await this.checkPrograms(cmd, child, true, finish))) return;
+      if (!(await this.checkPrograms(cmd, child, env, true, finish))) return;
       if (session.resumed) {
         const earlier = this.sessionCosts.get(session.sessionId);
         if (earlier === undefined) costBaselineNeeded = true;

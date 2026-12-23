@@ -17,6 +17,10 @@
 // Limits: a process that clears its environment (env -i) and whose parent is gone before the next listing is found only while
 // it stays in the started program's group; a program that replaces its environment on exec keeps the mark it was started
 // with only if it passes it on. The method is the one that worked in BOS-4046's trial on OpenCode 1.19.3 and 2.5.0 (p1-p4, p6).
+// Since BOS-4449 an agent program (and the private Node) starts from an execute-only file, and the kernel then refuses its
+// /proc/<pid>/environ to the runner too, so rule 2 can't see the mark on it. A protected program started in a session of its
+// own whose parent is gone (`setsid opencode serve &` from a shell that then exits) is found by none of the three rules, the
+// same way `env -i setsid` already escapes: no new way out, and DR-098 section 10 lists it (Rod, BOS-4449 round 1).
 import { randomUUID } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 

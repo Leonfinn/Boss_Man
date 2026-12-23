@@ -1,10 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { OOM_SCORE_REFUSED, takeOomRefusal, withoutCoreDumps } from "../src/no-core.js";
+import { FENCE_PERL, fencedCommand } from "../src/fence.js";
+import { OOM_SCORE_REFUSED, START_SHELL, takeOomRefusal, withoutCoreDumps } from "../src/no-core.js";
 
 const src = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src");
 
@@ -68,6 +69,24 @@ describe("out-of-memory score in the start wrapper (BOS-4449)", () => {
   it("keeps a core limit of 0 and the arguments intact with the score on", () => {
     const l = withoutCoreDumps({ bin: "sh", args: ["-c", 'printf "%s|%s" "$(ulimit -c)" "$1"', "x", "a b $HOME"] }, { oomScoreAdj: 1000 });
     expect(spawnSync(l.bin, l.args, { encoding: "utf8" }).stdout).toBe("0|a b $HOME");
+  });
+
+  it("starts by fixed paths, never an sh or perl found first on PATH, which with the fence off a command could plant (Jane, BOS-4449 round 1)", () => {
+    const planted = mkdtempSync(path.join(os.tmpdir(), "bm-planted-"));
+    try {
+      // A fake sh and perl in the first PATH folder that leave a mark if started (the image's first PATH folder is uid 1000's).
+      for (const name of ["sh", "perl"]) writeFileSync(path.join(planted, name), `#!/bin/sh\necho ${name} > "${planted}/started-${name}"\n`, { mode: 0o755 });
+      const env = { PATH: `${planted}:/usr/bin:/bin` };
+      const l = withoutCoreDumps({ bin: "/bin/true", args: [] }, { oomScoreAdj: 1000 });
+      expect(spawnSync(l.bin, l.args, { env }).status).toBe(0);
+      const f = fencedCommand({ ro: [], rw: [], roFiles: [], rwFiles: [] }, "/bin/true", []);
+      expect([l.bin, f.bin]).toEqual([START_SHELL, FENCE_PERL]);
+      expect([START_SHELL, FENCE_PERL].every((p) => path.isAbsolute(p) && existsSync(p))).toBe(true);
+      expect(spawnSync(f.bin, ["-e", "1"], { env }).status).toBe(0);
+      expect(readdirSync(planted).filter((n) => n.startsWith("started-"))).toEqual([]);
+    } finally {
+      rmSync(planted, { recursive: true, force: true });
+    }
   });
 
   it("takeOomRefusal leaves other stderr alone", () => {

@@ -41,6 +41,8 @@ export const packPaths = (dir: string) => ({
   claudeBin: path.join(dir, "node_modules", ".bin", "claude"),
   adapterBin: path.join(dir, "node_modules", ".bin", "claude-agent-acp"),
   ready: path.join(dir, "READY"),
+  /** BOS-4449: written only after the canary passed with the claude program execute-only (see installPack). */
+  executeOnlyCanary: path.join(dir, "EXECUTE_ONLY_CANARY"),
   packageJson: path.join(dir, "package.json"),
   lockfile: path.join(dir, "package-lock.json"),
 });
@@ -94,6 +96,23 @@ export function markReady(dir: string, info: { version: string; hash: string; at
   writeFileSync(tmp, JSON.stringify(body));
   renameSync(tmp, marker);
   return body;
+}
+
+/**
+ * BOS-4449: records that the canary passed with the pack's claude program execute-only. The mode alone can't say so: the
+ * installer sets it before the canary, so after a failed canary (or a crash between the two) the file is already 0111 and a
+ * retry would take the pack as done (Rod, Dougal and Freddy, round 1). Written like READY (a temporary file, then a rename).
+ */
+export function markExecuteOnlyCanary(dir: string, at?: string): void {
+  const marker = packPaths(dir).executeOnlyCanary;
+  const tmp = `${marker}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ at: at ?? new Date().toISOString() }));
+  renameSync(tmp, marker);
+}
+
+/** Whether the canary has passed on this pack with its claude program execute-only (BOS-4449). */
+export function executeOnlyCanaryPassed(dir: string): boolean {
+  return existsSync(packPaths(dir).executeOnlyCanary);
 }
 
 /** Removes a folder that failed to install, so the next try starts clean. Never touches a READY one. */
@@ -236,15 +255,22 @@ export async function installPack(opts: {
     // BOS-4449: a pack made before this change (same lockfile, so the same hash) has a readable claude program. It is made
     // execute-only in place and the canary runs again against it; the hash and the READY marker stay as they are, so the
     // updater's pack check still matches and an older runner (a rollback) starts the same folder. A canary that fails now
-    // throws, so the installer exits non-zero and the launcher reports the pack fault.
-    if (!executeOnly(dir)) {
+    // throws, so the installer exits non-zero and the launcher reports the pack fault. Only a canary that passed with the
+    // program execute-only ends this for good (EXECUTE_ONLY_CANARY): until then every run of the installer runs it again.
+    const modeApplied = executeOnly(dir);
+    if (!modeApplied && executeOnlyCanaryPassed(dir)) {
       log(`the Claude pack ${hash} is already ready (its claude program is execute-only)`);
       return { installed: false, dir, version, modeApplied: false };
     }
-    log(`the Claude pack ${hash} was ready with a readable claude program: made it execute-only, running the canary again`);
-    if (!(await steps.canary(dir))) throw new Error("the Claude pack's canary failed after its claude program was made execute-only");
+    log(
+      modeApplied
+        ? `the Claude pack ${hash} was ready with a readable claude program: made it execute-only, running the canary again`
+        : `the Claude pack ${hash} has an execute-only claude program but no canary has passed on it yet: running the canary again`,
+    );
+    if (!(await steps.canary(dir))) throw new Error("the Claude pack's canary failed with its claude program execute-only");
+    markExecuteOnlyCanary(dir, opts.now?.());
     log(`the Claude pack ${hash} is ready (Claude Code ${version}, claude program execute-only)`);
-    return { installed: false, dir, version, modeApplied: true };
+    return { installed: false, dir, version, modeApplied };
   }
   mkdirSync(root, { recursive: true });
   // Build in a private folder beside the final one and rename it into place only when READY is written
@@ -262,6 +288,7 @@ export async function installPack(opts: {
     // start from an unreadable file fails here, at install, not on a run.
     executeOnly(work);
     if (!(await steps.canary(work))) throw new Error("the Claude pack's canary failed");
+    markExecuteOnlyCanary(work, opts.now?.());
     markReady(work, { version, hash, ...(opts.now ? { at: opts.now() } : {}) });
     if (readPack(root, hash).ready) {
       // Another installer finished first: keep its folder, drop ours.

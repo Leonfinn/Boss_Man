@@ -5,7 +5,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { HARDENED_ENV, HARDENED_ROOT, OPENCODE_PROGRAM, PRIVATE_NODE } from "../src/program-launch.js";
+import { CODEX_PROGRAM, HARDENED_ENV, HARDENED_ROOT, OPENCODE_PROGRAM, PRIVATE_NODE } from "../src/program-launch.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const dockerfile = readFileSync(path.join(here, "..", "Dockerfile"), "utf8");
@@ -40,7 +40,11 @@ describe("the runner image's hardened agent programs (BOS-4449)", () => {
     const step = steps.find((s) => s.includes("pnpm install --frozen-lockfile"))!;
     expect(step).toContain("amd64) t=x86_64-unknown-linux-musl;; arm64) t=aarch64-unknown-linux-musl;;");
     expect(step).toContain('vendor/"$t"/bin/*');
-    expect(step).toMatch(/test -n "\$\(find node_modules\/\.pnpm -path "\*\/@openai\/codex\/vendor\/\$t\/bin\/codex" -perm 0111\)" \|\| \{ .* exit 1; \}/);
+    expect(step).toContain(`cx="$(find node_modules/.pnpm -path "*/@openai/codex/vendor/$t/bin/codex" -perm 0111)"`);
+    expect(step).toMatch(/test -n "\$cx" \|\| \{ [^}]* exit 1; \}/);
+    // Exactly one, linked (root's, in the root-owned folder) where the runner points codex-acp at it (CODEX_PATH).
+    expect(step).toMatch(/test "\$\(printf '%s\\n' "\$cx" \| wc -l\)" = 1 \|\| \{ [^}]* exit 1; \}/);
+    expect(step).toContain(`ln -s "$PWD/$cx" ${CODEX_PROGRAM};`);
     // The runner's install is root's: a file another user owns fails the build.
     expect(step).toMatch(/find \. -xdev ! -user root/);
   });

@@ -152,6 +152,8 @@ ENV BOSSMAN_HARDENED_PROGRAMS=${WITH_HARNESS}
 # helper and the command shell wrapper live here, so no command can rename a folder above them and put a fake in its place.
 # The runner reads it and writes nothing in it. Installed as root; Codex's native programs (vendor/<target>/bin: codex and
 # its helpers, and the rg it runs) are made 0111 in the same step, and the step fails if none match this architecture.
+# /usr/local/lib/bossman/codex is a root-owned link to Codex's native program: codex-acp starts it directly (CODEX_PATH), not
+# through Codex's own Node launcher, a second Node that SIGUSR1 would open a debugger in (Jane, BOS-4449 round 1).
 WORKDIR /usr/local/lib/bossman/app
 COPY pnpm-workspace.yaml package.json pnpm-lock.yaml ./
 COPY packages/shared/package.json packages/shared/
@@ -167,7 +169,10 @@ RUN --mount=type=secret,id=extra_ca,required=false \
       for f in node_modules/.pnpm/@openai+codex@*-linux-*/node_modules/@openai/codex/vendor/"$t"/bin/* node_modules/.pnpm/@openai+codex@*-linux-*/node_modules/@openai/codex/vendor/"$t"/codex-path/*; do \
         if test -f "$f" && ! test -L "$f"; then chmod 0111 "$f"; n=$((n + 1)); fi; \
       done; \
-      test -n "$(find node_modules/.pnpm -path "*/@openai/codex/vendor/$t/bin/codex" -perm 0111)" || { echo "BOS-4449: no Codex program for $t was made execute-only ($n files)" >&2; exit 1; }; \
+      cx="$(find node_modules/.pnpm -path "*/@openai/codex/vendor/$t/bin/codex" -perm 0111)"; \
+      test -n "$cx" || { echo "BOS-4449: no Codex program for $t was made execute-only ($n files)" >&2; exit 1; }; \
+      test "$(printf '%s\n' "$cx" | wc -l)" = 1 || { echo "BOS-4449: more than one Codex program for $t: $cx" >&2; exit 1; }; \
+      ln -s "$PWD/$cx" /usr/local/lib/bossman/codex; \
       echo "BOS-4449: $n Codex programs made execute-only for $t"; \
     fi; \
     test "$(find . -xdev ! -user root | head -1)" = "" || { echo "BOS-4449: the runner's install has files not owned by root" >&2; exit 1; }

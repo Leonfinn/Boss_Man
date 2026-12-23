@@ -18,7 +18,7 @@ import { commandStripNames, modelLoginNames } from "./command-env.js";
 import { realProc, type ProcSource } from "./program-check.js";
 import { RunProcs } from "./run-procs.js";
 import { SessionManager } from "./session-manager.js";
-import { programLaunchFromEnv, type ProgramLaunch } from "./program-launch.js";
+import { NO_SIGNAL_DEBUGGER, programLaunchFromEnv, type ProgramLaunch } from "./program-launch.js";
 
 export const CANARY_TEXT = "CANARY_OK";
 const MARKER = "canary.txt";
@@ -249,7 +249,8 @@ export async function runCanary(
   mkdirSync(cwd, { recursive: true });
   const probeFile = path.join(cwd, "probe.sh");
   const probeOut = path.join(cwd, "probe-out");
-  writeFileSync(probeFile, probeScript(commandStripNames(kind), toolLogin), { mode: 0o755 });
+  // Every model login name of the kind is reported (names only); only Codex's and OpenCode's are checked as hidden below.
+  writeFileSync(probeFile, probeScript(modelLoginNames(kind), toolLogin), { mode: 0o755 });
   const probe = `sh ${probeFile} ${probeOut}`;
   // BOS-4449: on a hardened image the agent program must be out of reach: the probe's walk up its parents must stop at a
   // process whose environment and memory are refused, and OpenCode's own read tool must not get its program's environment.
@@ -279,6 +280,7 @@ export async function runCanary(
   let finish!: () => void;
   const ended = new Promise<void>((r) => (finish = r));
   let procSnapshot: ProcessLogins | null = null;
+  let nodes: RunNodes | null = null;
   const manager: SessionManager = new SessionManager({
     // Nothing listens here: the session has to carry on without Boss Man's tools.
     mcpUrl: `${model.url}/mcp`,
@@ -294,7 +296,13 @@ export async function runCanary(
       // BOS-4449 (Jane, DR-098 section 8): while the tool call waits for its approval, every process of the run (the adapter,
       // the program, its helpers, tool servers and hooks it started) is listed from the runner's side, and each environment
       // the runner can read is looked at for the model login names (names only). The command itself is the probe's part.
-      if (e.type === "run.permission_request" && !procSnapshot) procSnapshot = runProcessLogins(manager, modelLoginNames(kind));
+      if (e.type === "run.permission_request" && !procSnapshot) {
+        procSnapshot = runProcessLogins(manager, modelLoginNames(kind));
+        // BOS-4449 (Jane, round 1): every Node process of the run must have been started with --disable-sigusr1, so no
+        // command can open its debugger with SIGUSR1. The real signal would end the adapter (and so this run); that the
+        // switch works on the image's Node is image-tests.sh hardened's part.
+        nodes = runNodesWithSwitch(manager);
+      }
       if (e.type === "run.permission_request") manager.handle({ type: "permission.decide", runId: e.runId, requestId: e.requestId, verdict: "allow" });
       if (e.type === "run.ended") finish();
     },
@@ -343,8 +351,7 @@ export async function runCanary(
           // A command walking up from itself reaches the agent program and is refused its environment and its memory.
           programUnreadable: procLines.some((l) => / refused$/.test(l)) && report.some((l) => /^mem \d+ refused$/.test(l)) && !report.some((l) => /^mem \d+ readable$/.test(l)),
           ...(kind === "opencode" ? { ownReadToolRefused: model.selfRead() !== null && !/\b(PATH|HOME)=/.test(model.selfRead()!) } : {}),
-          // Every process of the run during the tool call: at least the adapter and the program refused, none readable with a login name.
-          noProcessShowsLogin: ((s: ProcessLogins | null) => !!s && s.refused >= 2 && s.readableWithLogin.length === 0)(procSnapshot),
+          ...processChecks(kind, procSnapshot, nodes),
         }
       : {}),
     ...(fenced
@@ -368,11 +375,89 @@ export async function runCanary(
   const failed = Object.entries(checks).filter(([, v]) => !v).map(([k]) => k);
   const detail = timedOut ? `timed out after ${timeoutMs} ms; failed: ${failed.join(", ")}` : failed.length ? `failed: ${failed.join(", ")}${end?.error ? ` (${end.error})` : ""}` : "all checks passed";
   const procs = procSnapshot as ProcessLogins | null;
-  const procReport = procs ? [`processes: ${procs.refused} refused, ${procs.readable} readable, readable with a login name: ${procs.readableWithLogin.join(" ") || "none"}`] : [];
-  return { ok: !timedOut && failed.length === 0, checks, detail, ms: Date.now() - started, report: [...report, ...procReport] };
+  const procReport = procs ? [`processes: ${procs.refused} refused, ${procs.readable} readable, readable with a login name: ${procs.readableWithLogin.map((e) => ((t) => (t ? `${e} (known exception, ${t})` : e))(knownLoginHelper(kind, e))).join(" ") || "none"}`] : [];
+  const n = nodes as RunNodes | null;
+  const nodeReport = n ? [`node processes: ${n.nodes}, started without ${NO_SIGNAL_DEBUGGER}: ${n.withoutSwitch.join(" ") || "none"}`] : [];
+  return { ok: !timedOut && failed.length === 0, checks, detail, ms: Date.now() - started, report: [...report, ...procReport, ...nodeReport] };
 }
 
-/** BOS-4449: what the runner could read of a run's processes' environments: counts, and "pid:NAME" for each login name seen. */
+/**
+ * BOS-4449: the hardened canary's checks on a run's processes, taken while its tool call waits for approval.
+ * - noProcessShowsLogin: the program refused, and for Claude and Codex its adapter too (OpenCode is its own adapter: one
+ *   process; Rod, round 1); none readable with a login name. The command's own environment is the probe's part (env-model),
+ *   checked for Codex and OpenCode; Claude Code passes an API key on to its commands and hooks, which is BOS-4627.
+ * - signalDebuggerOff: every Node process of the run was started with the switch that keeps SIGUSR1 from opening a debugger,
+ *   Claude's and Codex's adapters (one at least), and no second, unswitched Node such as Codex's own launcher (codex.js).
+ */
+export function processChecks(kind: CanaryKind, s: ProcessLogins | null, n: RunNodes | null): { noProcessShowsLogin: boolean; signalDebuggerOff: boolean } {
+  return {
+    noProcessShowsLogin: !!s && s.refused >= (kind === "opencode" ? 1 : 2) && s.readableWithLogin.every((entry) => knownLoginHelper(kind, entry) !== null),
+    signalDebuggerOff: !!n && n.withoutSwitch.length === 0 && (kind === "opencode" || n.nodes > 0),
+  };
+}
+
+/**
+ * Helpers a program starts itself that still hold its login in a readable environment, each with the ticket that removes it.
+ * The canary names them in its report and does not fail on them; anything else readable with a login fails it. Remove an
+ * entry when its ticket lands, so a pin bump that brings the helper back fails the image.
+ */
+export const KNOWN_LOGIN_HELPERS: Partial<Record<CanaryKind, { names: string[]; ticket: string }>> = {
+  // Codex 0.160.1 runs git, and a remote fetch, with its whole environment (Kit, BOS-4449 round 2).
+  codex: { names: ["git", "git-remote-http", "git-remote-https"], ticket: "BOS-4631" },
+};
+
+/** The ticket of a known helper for a "pid(name):NAME" entry, or null when the entry is not a known helper of this kind. */
+export function knownLoginHelper(kind: CanaryKind, entry: string): string | null {
+  const known = KNOWN_LOGIN_HELPERS[kind];
+  const name = /^\d+\(([^)]*)\):/.exec(entry)?.[1];
+  return known && name !== undefined && known.names.includes(name) ? known.ticket : null;
+}
+
+/** BOS-4449: a run's Node processes, and the pids of those started without --disable-sigusr1. */
+export type RunNodes = { nodes: number; withoutSwitch: number[] };
+
+/**
+ * Lists every Node process of the manager's runs (by process name: the private Node's file is named node, a test's copy
+ * node-…; no agent program's name starts so) and reads each one's command line, which /proc shows for a protected process
+ * too. A Node option counts only before the script, so the switch must come before the first argument that isn't an option.
+ */
+export function runNodesWithSwitch(manager: SessionManager, proc: { comm: (pid: number) => string | null; cmdline: (pid: number) => string[] | null } = realCmdline): RunNodes {
+  const out: RunNodes = { nodes: 0, withoutSwitch: [] };
+  const finder = new RunProcs();
+  for (const root of manager.runRoots()) {
+    for (const pid of finder.pidsOf(root)) {
+      if (!proc.comm(pid)?.startsWith("node")) continue;
+      const args = proc.cmdline(pid);
+      if (!args) continue;
+      out.nodes++;
+      if (!nodeOptionsOf(args).includes(NO_SIGNAL_DEBUGGER)) out.withoutSwitch.push(pid);
+    }
+  }
+  return out;
+}
+
+/** The options a Node command line gives Node itself: those before the script (or -e) and its arguments. */
+export function nodeOptionsOf(args: string[]): string[] {
+  const opts: string[] = [];
+  for (const a of args.slice(1)) {
+    if (!a.startsWith("-") || a === "-e" || a === "--eval" || a === "-") break;
+    opts.push(a);
+  }
+  return opts;
+}
+
+const realCmdline = {
+  comm: realProc.comm,
+  cmdline: (pid: number): string[] | null => {
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, "latin1").split("\0").filter((a, i, all) => a !== "" || i < all.length - 1);
+    } catch {
+      return null;
+    }
+  },
+};
+
+/** BOS-4449: what the runner could read of a run's processes' environments: counts, and "pid(name):NAME" for each login name seen. */
 export type ProcessLogins = { refused: number; readable: number; readableWithLogin: string[] };
 
 /** Lists every process of the manager's runs (run-procs.ts: group, mark, descendants) and reads each environment, names only. */
@@ -386,7 +471,7 @@ export function runProcessLogins(manager: SessionManager, loginNames: string[], 
       if (r.state === "refused") out.refused++;
       else if (r.state === "readable") {
         out.readable++;
-        for (const n of r.names) if (names.has(n)) out.readableWithLogin.push(`${pid}:${n}`);
+        for (const n of r.names) if (names.has(n)) out.readableWithLogin.push(`${pid}(${proc.comm(pid) ?? "?"}):${n}`);
       }
     }
   }
