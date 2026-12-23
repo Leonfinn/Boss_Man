@@ -24,7 +24,7 @@ import { passedReviewTickets, REVIEW_REASON, reviewWaits } from "./review-kinds.
 import { PHASE_LABEL, type MergePhase } from "./merge-queue.js";
 import { goLiveNote, openUpdateCards } from "./go-live-note.js";
 import { reviewTicketWriteRefusal } from "./skill-proposals.js";
-import { addTicketDependency, doneLinkRefusal, linkFinished, openBlockers, remergingBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
+import { addTicketDependency, checkWaitsOnBuildMerge, doneLinkRefusal, linkFinished, openBlockers, remergingBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
 import { moveTicket, staleVersionMessage } from "./ticket-moves.js";
 import { derivedSignoff } from "./signoff.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
@@ -1076,7 +1076,17 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (reparent) {
         // The old parent no longer waits on it; the new one does while it is open.
         if (t.parentTicketId) await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, t.parentTicketId), eq(ticketDependencies.blockerTicketId, t.id)));
-        if (parent && updated!.systemState !== "done") await this.waitOnSubtask(parent, t.id, actor);
+        if (parent && updated!.systemState !== "done") {
+          // BOS-4565: reparenting a check ticket under its own unmerged build must not block the build before merge;
+          // replace any build -> check wait with check -> build (until merged). Only for a build that will get a merge
+          // commit (checkWaitsOnBuildMerge): a noCode or no-repo build never does, so it keeps the sub-task wait.
+          if (updated!.checksTicketId === parent.id && (await checkWaitsOnBuildMerge(db, parent))) {
+            await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, parent.id), eq(ticketDependencies.blockerTicketId, t.id)));
+            await this.addDependency(t.id, { ticketId: parent.id, until: "merged" }, actor);
+          } else {
+            await this.waitOnSubtask(parent, t.id, actor);
+          }
+        }
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "parent", summary: parent ? `Now a sub-task of "${parent.title}"` : "No longer a sub-task", at: now() });
       }
       // BOS-2682: the reason for joining a released (baselined) feature is kept on the ticket.
