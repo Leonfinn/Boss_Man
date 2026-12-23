@@ -177,8 +177,12 @@ describe("a ticket waiting behind this one is named behind (BOS-4662)", () => {
   it("a same-files or waits-on hold behind this ticket is not called ahead", async () => {
     const c = await setup();
     const mine = await c.approvedInLine("The signed ticket", { risk: "high" });
+    const middle = await c.approvedInLine("Middle of the chain", { risk: "high" });
     const behind = await c.approvedInLine("Waiting behind", { risk: "high" });
-    await c.db.insert(ticketDependencies).values({ blockedTicketId: behind.id, blockerTicketId: mine.id, until: "merged" });
+    await c.db.insert(ticketDependencies).values([
+      { blockedTicketId: middle.id, blockerTicketId: mine.id, until: "merged" },
+      { blockedTicketId: behind.id, blockerTicketId: middle.id, until: "merged" },
+    ]);
     c.conflictsWith.add(behind.id);
     const found = await c.review.mergeLineClashes(mine.id);
     expect(found).toHaveLength(1);
@@ -192,6 +196,21 @@ describe("a ticket waiting behind this one is named behind (BOS-4662)", () => {
     const brief = await c.briefMarkdown();
     expect(brief).toContain("Merge-queue conflicts");
     expect(brief).toContain("waiting behind this ticket in the merge queue");
+  });
+
+  it("with ahead and behind conflicts, the sign-again warning names only the ticket ahead", async () => {
+    const c = await setup();
+    const ahead = await c.approvedInLine("First in line", { risk: "high" });
+    const mine = await c.approvedInLine("Being signed", { risk: "high" });
+    const behind = await c.approvedInLine("Behind it", { risk: "high" });
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: behind.id, blockerTicketId: mine.id, until: "merged" });
+    c.conflictsWith.add(ahead.id);
+    c.conflictsWith.add(behind.id);
+    const r = await c.review.submit(mine.id, { verdict: "approved", reviewer: "Sam", reviewerAgentId: c.senior.id });
+    expect(r.outcome).toBe("owner_review");
+    const [card] = await c.cards(mine.id, "open");
+    const note = (card!.context as { conflictsBecause?: string }).conflictsBecause ?? "";
+    expect(note).toMatch(/^Conflicts with [^,]+, which is ahead in the merge queue\. If you sign now, it'll likely need signing again after [^ ]+ lands\. Conflicts with [^,]+, which is waiting behind this ticket in the merge queue\./);
   });
 
   it("a waits-on link and urgent order decide which one is ahead", async () => {

@@ -3,7 +3,7 @@
 // pull request upkeep, the bossman-ci branch sweep and the merge settings' setters. Each is a review service method moved
 // out whole: it takes the service as `this` (so calls to other methods go through the assembled object, where tests spy
 // on them) and the shared context as `ctx`. review.ts keeps one delegate line per method.
-import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { branchCommitFor, imagesJobLines as imagesJobLines_ } from "./images-job.js";
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { isGateMergeOf, MAIN_LOG_MAX, mergeMessageTicket, wakeCeoIfLiveUnplaced } from "./missed-merges.js";
@@ -554,33 +554,47 @@ export async function mergeLineClashes(this: ReviewSelf, ctx: ReviewCtx, ticketI
     const rows = await db.select({ id: tickets.id, title: tickets.title, number: tickets.number }).from(tickets).where(inArray(tickets.id, (r?.conflicts ?? []).map((x) => x.ticketId)));
     const info = new Map(rows.map((x) => [x.id, { title: x.title, ref: ticketRef(c?.prefix, x.number) }]));
     // BOS-4662: which lands first. A same-files hold and a waits-on link are both dependency rows; an urgent (or live-fix)
-    // ticket goes first; otherwise the older approval keeps its place. A ticket waiting on this one is behind, not ahead.
-    const otherIds = others.map((o) => o.id);
-    const links = await db
-      .select({ blocked: ticketDependencies.blockedTicketId, blocker: ticketDependencies.blockerTicketId, until: ticketDependencies.until })
-      .from(ticketDependencies)
-      .where(
-        or(
-          and(eq(ticketDependencies.blockedTicketId, t.id), inArray(ticketDependencies.blockerTicketId, otherIds)),
-          and(eq(ticketDependencies.blockerTicketId, t.id), inArray(ticketDependencies.blockedTicketId, otherIds)),
-        ),
-      );
-    const mineWaits = new Set<string>();
-    const waitsOnMine = new Set<string>();
-    for (const l of links) {
-      if (!l.blocker) continue;
-      if (l.blocked === t.id) {
-        const o = byId.get(l.blocker);
-        if (!o) continue;
-        if (l.until === "merged" && o.mergeCommit && o.state !== "done" && !(await remergePending(db, o.id, o.mergedAt))) continue;
-        mineWaits.add(o.id);
-      } else {
-        const o = byId.get(l.blocked);
-        if (!o) continue;
-        if (l.until === "merged" && t.mergeCommit && t.systemState !== "done" && !(await remergePending(db, t.id, t.mergedAt))) continue;
-        waitsOnMine.add(o.id);
+    // ticket goes first; otherwise the older approval keeps its place. A ticket waiting on this one, directly or through
+    // another ticket, is behind, not ahead.
+    const blockerFacts = new Map<string, { state: string | null; mergeCommit: string | null; mergedAt: Date | null }>();
+    const blockerFinished = async (blockerId: string, until: string): Promise<boolean> => {
+      let b = blockerFacts.get(blockerId);
+      if (!b) {
+        const [row] = await db.select({ state: tickets.systemState, mergeCommit: tickets.mergeCommit, mergedAt: tickets.mergedAt }).from(tickets).where(eq(tickets.id, blockerId));
+        b = row ?? { state: null, mergeCommit: null, mergedAt: null };
+        blockerFacts.set(blockerId, b);
       }
-    }
+      if (!b.state || b.state === "done") return true;
+      return until === "merged" && !!b.mergeCommit && !(await remergePending(db, blockerId, b.mergedAt));
+    };
+    const reach = async (direction: "blockers" | "blocked"): Promise<Set<string>> => {
+      const seen = new Set<string>([t.id]);
+      let frontier = [t.id];
+      while (frontier.length) {
+        const links =
+          direction === "blockers"
+            ? await db
+                .select({ next: ticketDependencies.blockerTicketId, blocker: ticketDependencies.blockerTicketId, until: ticketDependencies.until })
+                .from(ticketDependencies)
+                .where(inArray(ticketDependencies.blockedTicketId, frontier))
+            : await db
+                .select({ next: ticketDependencies.blockedTicketId, blocker: ticketDependencies.blockerTicketId, until: ticketDependencies.until })
+                .from(ticketDependencies)
+                .where(inArray(ticketDependencies.blockerTicketId, frontier));
+        const next: string[] = [];
+        for (const l of links) {
+          if (!l.next || !l.blocker || seen.has(l.next)) continue;
+          if (await blockerFinished(l.blocker, l.until)) continue;
+          seen.add(l.next);
+          next.push(l.next);
+        }
+        frontier = next;
+      }
+      seen.delete(t.id);
+      return seen;
+    };
+    const mineWaits = await reach("blockers");
+    const waitsOnMine = await reach("blocked");
     const priority = (x: { urgent: boolean | null; fixesLive: string | null }) => !!x.urgent || !!x.fixesLive?.trim();
     const mineAt = (await inMergeLine(db, t.id)).approvedAt;
     const orderOf = (o: (typeof others)[number]): "ahead" | "behind" => {
