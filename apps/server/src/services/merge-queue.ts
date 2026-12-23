@@ -15,7 +15,7 @@ import { GITHUB_WAIT_LABEL, holdView, mergeHolds } from "./review-holds.js";
 import { holdsMergeSql } from "./ticket-links.js";
 import { clashWords } from "./merge-line.js";
 import { ciWaitRestartsFor, type CiRestart, type CiRestartHistory } from "./ci-wait-restarts.js";
-import { mergeLineHealth, startBrakeOff, type StartBrakeOff, type HeldBehindFix, type HeldFix, type MergeLineHealth } from "./merge-line-health.js";
+import { mergeLineHealth, type StartBrakeOff, type HeldBehindFix, type HeldFix, type MergeLineHealth } from "./merge-line-health.js";
 import { openLineFaults } from "./line-faults.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { goLiveWaitWords } from "@boss-man/shared";
@@ -806,7 +806,7 @@ export function mergeQueueService(
     },
     async get(companyId: string): Promise<MergeQueueView> {
       const t = now();
-      const [company] = await db.select({ prefix: companies.ticketPrefix, brakeLimit: companies.holdStartsMergesWaiting }).from(companies).where(eq(companies.id, companyId));
+      const [company] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, companyId));
       const prefix = company?.prefix ?? null;
 
       const { live, slotOf, restarted, checkStart, ciWait, ciBudgetWait, turnWait, ranOnOf } = await liveMerges(companyId);
@@ -1257,9 +1257,9 @@ export function mergeQueueService(
       const clearTickets = clearAt === null ? [] : [...mergeRunning.map((r) => r.ticketId), ...waiting.filter((w) => w.actor === "system" && !w.decisionId && (w.state === "waiting_for_check_capacity" || w.state === "waiting_for_seat" || w.state === "waiting_for_slot")).map((w) => w.ticketId), ...ciWait.keys()].map((ticketId) => ({ ticketId, ref: refOfId(ticketId) }));
       const estimateUnreliable = clearAt !== null && deps.estimates ? estimateAccuracy(await deps.estimates(companyId).catch(() => ({ open: null, settled: [] }))).unreliable : null;
       const line = mergeLineHealth({ running, waiting, recent: recentRows, slots }, { now: t, emptySeatSince, workerReady, heldBehindFix, pause, clearAt, covered: clearAt === null ? undefined : clearTickets.length, estimateUnreliable, faults });
-      // R47: only read the landings when there is no limit, so a company with the brake on pays nothing.
-      const landed = company?.brakeLimit == null ? (await mergeQueueQueries.landedSince(db, companyId, new Date(t.getTime() - 24 * 3_600_000))).map((r) => r.at.getTime()) : [];
-      const brakeOff = startBrakeOff({ brakeLimit: company?.brakeLimit ?? null, waiting, landed, now: t });
+      // BOS-4466: the merges-waiting start brake is replaced by the work-in-hand limit, which has no "off" (the owner cannot set no limit), so
+      // R47's "brake off" banner has nothing to say. `startBrakeOff` in merge-line-health.ts stays for the page's old field.
+      const brakeOff: StartBrakeOff | null = null;
       return {
         companyId,
         startBrakeOff: brakeOff,

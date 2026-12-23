@@ -227,25 +227,24 @@ describe("rule 1 and 2 hand-offs reach the Scrum Master (BOS-659)", () => {
     expect((await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.ticketId, released.id))).map((f) => f.rule)).toEqual(["unstarted"]);
   });
 
-  it("rule 2 (BOS-4003): merge-queue start hold keeps unstarted quiet and avoids a wasted fixed-step wake until the line clears", async () => {
+  it("rule 2 (BOS-4003, BOS-4466): the work-in-hand hold keeps unstarted quiet and avoids a wasted fixed-step wake until a ticket merges", async () => {
     await ctx.switchOn({ fixedSteps: true });
-    await ctx.db.update(companies).set({ holdStartsMergesWaiting: 2 }).where(eq(companies.id, ctx.companyId));
-    // Two approved tickets waiting to merge meet the limit of 2.
+    // Four started tickets in review (approved, waiting to merge) meet the work-in-hand limit of 4 for the agent.
     const approvedIds: string[] = [];
-    for (let i = 0; i < 2; i++) {
+    for (let i = 0; i < 4; i++) {
       const m = await ctx.ticket({ title: `Approved ${i}`, systemState: "review", stateChangedAt: ctx.ago(5) });
       await ctx.db.insert(reviewRequests).values({ ticketId: m.id, kind: "code", round: 1, status: "approved" });
       approvedIds.push(m.id);
     }
     const blocker = await ctx.ticket({ title: "Blocker", systemState: "done", stateChangedAt: ctx.ago(30) });
-    // Live BOS-3913 shape: unblocked, in Ready with wipHeldAt set by the merge-queue hold.
-    const released = await ctx.ticket({ title: "Held by merge queue", stateChangedAt: ctx.ago(30), wipHeldAt: ctx.ago(25) });
+    // Live BOS-3913 shape: unblocked, in Ready with wipHeldAt set by the hold.
+    const released = await ctx.ticket({ title: "Held by work in hand", stateChangedAt: ctx.ago(30), wipHeldAt: ctx.ago(25) });
     await ctx.db.insert(ticketDependencies).values({ blockedTicketId: released.id, blockerTicketId: blocker.id });
     await ctx.watchdog.run();
     expect(await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.ticketId, released.id))).toHaveLength(0);
     expect(await ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, released.id), eq(wakes.reason, WATCHDOG_REWAKE_REASON)))).toHaveLength(0);
-    // Once the merge queue drops below the limit, the watchdog wakes the assignee if it still hasn't started.
-    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, approvedIds[0]!));
+    // Once one merges (merged_at is set), the agent is under the limit and the watchdog wakes the assignee if it still hasn't started.
+    await ctx.db.update(tickets).set({ systemState: "done", mergedAt: new Date() }).where(eq(tickets.id, approvedIds[0]!));
     await ctx.watchdog.run();
     expect((await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.ticketId, released.id))).map((f) => f.rule)).toEqual(["unstarted"]);
     expect(await ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, released.id), eq(wakes.reason, WATCHDOG_REWAKE_REASON)))).toHaveLength(1);

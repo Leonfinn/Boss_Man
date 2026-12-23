@@ -110,6 +110,8 @@ describe("start on the wake is held at the limit (default 2)", () => {
   it("'No limit' never holds", async () => {
     const c = (ctx = await setup());
     await c.setLimits({ agent: null });
+    // BOS-4466: "No limit" is only for tickets in progress; the work-in-hand limit has no "off", so the owner raises it for this test.
+    await c.db.insert(settings).values({ key: "work_in_hand_limits", value: { agent: 50, company: 1000, kept: 3 } });
     await holding(c, 5);
     const t = await c.ticket("ready");
     const r = await moveTicket(c.db, t.id, "in_progress", { internal: true, overLimit: true });
@@ -149,14 +151,25 @@ describe("never block finishing; urgent may go over", () => {
     expect(r.ticket.systemState).toBe("in_progress");
   });
 
-  it("an urgent ticket starts one over the limit and the history says so", async () => {
+  it("an urgent ticket the owner marked starts one over the limit and the history says so", async () => {
     const c = (ctx = await setup());
     await holding(c, 2);
-    const t = await c.ticket("ready", { urgent: true });
+    // BOS-4466: only the owner's or the CEO's mark passes; the owner's route stamps it.
+    const t = await c.ticket("ready");
+    expect((await c.req("PATCH", `/api/tickets/${t.id}`, { urgent: true })).statusCode).toBe(200);
     const r = await moveTicket(c.db, t.id, "in_progress", { internal: true, overLimit: true });
     expect(r.urgentOver).toBe(true);
     expect(r.ticket.systemState).toBe("in_progress");
-    expect(await c.history(t.id)).toEqual([expect.stringContaining("urgent: started over the WIP limit")]);
+    expect(await c.history(t.id)).toEqual([expect.stringContaining("kept place: started over the usual work limit")]);
+  });
+
+  it("an urgent mark an agent wrote itself passes no limit (BOS-4466)", async () => {
+    const c = (ctx = await setup());
+    await holding(c, 2);
+    const t = await c.ticket("ready", { urgent: true }); // written straight to the row: no owner or CEO stamp
+    const r = await moveTicket(c.db, t.id, "in_progress", { internal: true, overLimit: true });
+    expect(r.held).toMatch(HELD);
+    expect(r.ticket.systemState).toBe("ready");
   });
 
   it("an agent already over the limit is not bounced: its tickets stay in progress, and nothing new starts", async () => {
