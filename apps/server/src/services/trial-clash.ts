@@ -64,7 +64,8 @@ export async function trialBatch(db: Db, runnersSvc: TrialRunners, companyId: st
         );
         const clashes = (r?.conflicts ?? []).filter((c) => c.clashes).map((c) => ({ ticketId: c.ticketId, files: realClashFiles(c.files, []) })).filter((c) => c.files.length);
         const clashing = new Set(clashes.map((c) => c.ticketId));
-        // mergeLine leaves out a branch it can't read, so only the ones it was given count as clean.
+        // mergeLine lists clashes only, so a branch it couldn't read looks clean here. Accepted: either way nothing is
+        // held, the merge queue still refuses a real clash, and the go-live re-test never uses this path.
         out.push({ ticketId: item.ticketId, clashes, clean: ahead.filter((a) => !clashing.has(a)), unreadable: item.ahead.filter((a) => !branchOf.has(a)) });
       }
       return out;

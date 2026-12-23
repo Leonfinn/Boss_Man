@@ -4,7 +4,7 @@
 // the held branch has with main alone is not blamed on the one ahead, and migration bookkeeping never counts.
 // It moves no ref, pushes nothing and fetches at most once per pass.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -70,7 +70,7 @@ async function origin(files: Record<string, string>) {
 }
 
 describe("trial merge on the runner (BOS-4470)", () => {
-  it("two tickets changing different lines of one file: clean, so nothing is held", async () => {
+  it("two tickets changing different lines of one file: clean, so nothing is held, and both then really merge", async () => {
     const o = await origin({ "src/app.ts": TEN });
     await o.commit(A, { "src/app.ts": line(1, "TOP-BY-A") });
     await o.commit(B, { "src/app.ts": line(10, "BOTTOM-BY-B") });
@@ -78,6 +78,14 @@ describe("trial merge on the runner (BOS-4470)", () => {
     expect(r.done).toBe(true);
     expect(r.items[0]).toMatchObject({ ticketId: B, mainClash: [], ahead: [{ ticketId: A, result: "clean", files: [] }] });
     expect(r.items[0]!.head).toMatch(/^[0-9a-f]{40}$/);
+    // The trial's "clean" is what the real merges do: A lands on main, then B on top of it, and both edits are there.
+    const main = tmp("bm-main-");
+    git(main, "clone", "-q", o.bare, ".");
+    for (const t of [A, B]) {
+      git(main, "fetch", "-q", o.ws.repoDir(project), `refs/heads/bossman/${t}`);
+      git(main, "merge", "-q", "--no-ff", "-m", `Merge ${t}`, "FETCH_HEAD");
+    }
+    expect(readFileSync(path.join(main, "src/app.ts"), "utf8")).toBe("TOP-BY-A\n2\n3\n4\n5\n6\n7\n8\n9\nBOTTOM-BY-B\n");
   });
 
   it("the same line changed on both sides: a real clash that names the file", async () => {
