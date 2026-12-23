@@ -1,6 +1,7 @@
 // BOS-4470: a ticket held before review names the ticket and the file it clashes with on its Board card. The server sends the
 // file's full path; the tag shows the file's own name (the part that says which file) and keeps the path in its tooltip.
-// Real browser, real styles.css: on the narrowest card the whole tag must be readable, so it wraps and is never cut off.
+// The real app with its real styles.css, served by Vite and measured in Playwright's Chromium (launched by real-page.ts): on the
+// narrowest card the whole tag must be readable, so it wraps and is never cut off.
 import { afterAll, describe, expect, it } from "vitest";
 import { heldTitle, heldWords } from "../src/pages/Board";
 import { contentEdgeProblems } from "./content-edge";
