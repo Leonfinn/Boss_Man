@@ -120,6 +120,21 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 3cff2aa76d31a124fc43a0f6b9e93f3bcc2bdf35 -->
 
+## 23 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- New company: **+ New company** in the company list now opens a proper form, with a full-width box for the name and the four purposes to pick from. The company then opens on its own first screen. That asks what pays for the CEO, then offers the starter team for you to approve, and only then asks for a first project. You can leave the purpose out: the first screen then starts with "Pick what this company is for". Before, the form was one small text box, and you had to find the purpose in Settings yourself.
+- Settings → Company → Recommended setup: a company with no purpose now sees one line asking you to pick one, not a long list of changes to apply. When an **Apply** button can't be pressed, the reason is now beside it.
+- Agents that use Claude Code, Codex or OpenCode: the commands an agent runs no longer get the login of a tool server. On Codex and OpenCode, they no longer get the login of the agent's model either. The tools and the models work as before. This takes effect after you update the runners.
+- Projects with no code: when finished work needs your approval, the card now asks "Approve this work?" and its button says **Approve**. Before, it asked you to merge, when there was nothing to merge. A card that was already open before you updated keeps its old wording.
+- Settings → Server and runner → This server → This host: if you stopped the design tool add-on (Penpot) on purpose, it now says "stopped on purpose" and shows the command to start it again. It is no longer shown as a warning. If the add-on crashes, you still get the warning.
+- Tool servers that read web pages: the add-ons guide now explains why such a server needs its own fence to keep it off your home network. The example file `deploy/tool-servers.yml` shows how to set one up. Nobody has confirmed the example on a real host yet. A tool server you already run is not changed.
+- New versions of Boss Man: the steps that publish a version are now rehearsed every day, and each time those steps change, without publishing anything. A fault in them can then be found and fixed before the weekly version is due. There is nothing for you to do.
+- Decisions: when a change is live and needs a step from you, its **Ready to use** card now shows two lines above the steps: **Why**, which says what the step changes for you, and **If you skip it**, which says what happens if you don't do it. Before, the card showed only its heading and the steps.
+- Agents' commands: the usual commands that print all of an agent's environment settings, which can include passwords and tokens, are now refused at once. Examples are `env`, `printenv` and `export -p`. Before, these commands could run without asking you. Not every way of printing the settings is caught yet. The agent is told why and what to use instead: `env | cut -d= -f1` lists only the names, and `printenv PATH` reads one harmless setting. You get no card about it.
+- Agents that use Google (Antigravity): while one is working, other agents' commands on the same runner can no longer ask Google's tool for its copy of your Google sign-in or its tool server logins. Boss Man checks this protection before each Google run. If a later version of Google's tool drops it, or the check gets no clear answer, the run does not start and its error says why. When Google agents are being held for this, Settings → Funding shows the reason and says that signing in again doesn't help. Other agents carry on. This takes effect after you update the runners.
+
 ## 22 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).
@@ -139,7 +154,6 @@ Remember to put an empty line after any line you add outside this comment, so th
 - Agents that use OpenCode 1.x: a run's tokens now include every model call it made, including calls by its sub-agents and calls made before a failure. Before, only the last call of each turn was counted, so expect higher, truer figures for these agents from now on. The one short call that names a new session is still not counted. This takes effect after you update the runners.
 - Install guides: the commands no longer have gaps such as `<host-ip>` to fill in, which failed when pasted as they were. The settings command in the guide to building from source now finds the machine's own address, and the next step shows you how to check it.
 - TrueNAS install guide, ready-made images: it now installs Boss Man as an app on TrueNAS's own **Apps** screen, and you use the shell only to prepare the file you paste there. Nobody has confirmed these steps on a real TrueNAS machine yet, and the guide says so.
-- Settings → Server and runner → This server → This host: if you stopped the design tool add-on (Penpot) on purpose, it now says "stopped on purpose" and shows the command to start it again. It is no longer shown as a warning. If the add-on crashes, you still get the warning.
 
 ## 21 December 2026
 
