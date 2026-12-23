@@ -164,16 +164,28 @@ describe("check queue", () => {
     expect(await s.q.spareSlots(s.companyId, 5, T(1))).toBe(0);
     expect(await s.q.claimNext(null, T(1))).toEqual([]);
     await s.db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
-    expect(await s.q.spareSlots(s.companyId, 5, T(1))).toBe(5);
+    // With 2+ slots the kept quick-check slot is not spare capacity for another merge (BOS-4202).
+    expect(await s.q.spareSlots(s.companyId, 5, T(1))).toBe(4);
     const merges = [] as string[];
     for (let i = 0; i < 5; i++) merges.push((await s.req({ tree: `m${i}` })).job.id);
     // Right after the hold lifts and with no quick check waiting, four full merge checks start and the fifth waits:
     // one slot is left free for an incoming quick check.
     expect((await s.q.claimNext(null, T(2))).map((j) => j.id)).toEqual(merges.slice(0, 4));
+    expect(await s.q.spareSlots(s.companyId, 5, T(2))).toBe(0);
     const [left] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, merges[4]!));
     expect(left!.state).toBe("queued");
     const quick = (await s.req({ tree: "q1", kind: "pre_review", scope: "quick" })).job;
     expect((await s.q.claimNext(null, T(3))).map((j) => j.id)).toEqual([quick.id]);
+    await s.close();
+  });
+
+  it("BOS-4581 (Rex): spareSlots does not count the kept quick-check slot: 5 slots with 4 merge checks running and nothing queued is 0 spare", async () => {
+    const s = await setup();
+    await s.db.insert(settings).values({ key: CHECK_SLOTS_KEY, value: 5 });
+    const merges = [] as string[];
+    for (let i = 0; i < 4; i++) merges.push((await s.req({ tree: `m${i}` })).job.id);
+    expect((await s.q.claimNext(null, T(1))).map((j) => j.id)).toEqual(merges);
+    expect(await s.q.spareSlots(s.companyId, 5, T(1))).toBe(0);
     await s.close();
   });
 

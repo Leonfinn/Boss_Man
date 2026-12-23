@@ -175,6 +175,29 @@ describe("dispatch with the owner's split (BOS-1602)", () => {
     expect(s.toWorker).toEqual([m]);
   });
 
+  it("BOS-4581 (Jane): a lone 2-slot runner with 1 slot kept for merges leaves the other slot for a quick check when no merge is running", async () => {
+    const s = await setup({ runnerSlots: 2, runnerPolicy: kept(1) });
+    const m1 = await s.req("merge");
+    const m2 = await s.req("merge");
+    await s.pump();
+    expect(s.toRunner).toEqual([m1]);
+    const q = await s.req("pre_review");
+    await s.pump();
+    expect(s.toRunner).toEqual([m1, q]);
+    expect((await s.db.select().from(checkJobs).where(eq(checkJobs.id, m2)))[0]!.state).toBe("queued");
+  });
+
+  it("BOS-4581 (Jane): a lone 3-slot runner with 2 kept for merges fills only the kept slots and keeps the either slot for a quick check", async () => {
+    const s = await setup({ runnerSlots: 3, runnerPolicy: kept(2) });
+    const m = [await s.req("merge"), await s.req("merge"), await s.req("merge")];
+    await s.pump();
+    expect(s.toRunner).toEqual([m[0], m[1]]);
+    const q = await s.req("pre_review");
+    await s.pump();
+    expect(s.toRunner).toEqual([m[0], m[1], q]);
+    expect((await s.db.select().from(checkJobs).where(eq(checkJobs.id, m[2]!)))[0]!.state).toBe("queued");
+  });
+
   it("BOS-4581 (Jane): with 1 runner slot and a merge-only worker that cannot get the code, the runner still starts the merge", async () => {
     const s = await setup({
       runnerSlots: 1,

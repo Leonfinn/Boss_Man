@@ -405,6 +405,33 @@ describe("check workers: scheduling (BOS-1435)", () => {
     expect(await s.job(m2.id)).toMatchObject({ state: "queued" });
   });
 
+  it("BOS-4581 (Jane): with 1 runner slot and a shared 1-slot worker kept full by another company, this company's first merge starts on its idle runner", async () => {
+    const s = await setup({ runnerSlots: 1 });
+    const other = await s.company("Other");
+    const w = await s.worker({ slots: 1, reported: 1, companyIds: [s.co.id, other.id] });
+    const [bt] = await s.db.insert(tickets).values({ companyId: other.id, projectId: other.projectId, title: "B1", number: 901 }).returning();
+    await s.db.insert(checkJobs).values({
+      companyId: other.id,
+      projectId: other.projectId,
+      ticketId: bt!.id,
+      kind: "pre_review",
+      scope: "quick",
+      commit: "b0",
+      tree: "bt0",
+      state: "running",
+      workerId: w.id,
+      startedAt: new Date(),
+      lastOutputAt: new Date(),
+    });
+    const m1 = await s.req(s.co, { kind: "merge", scope: "full" });
+    await s.d.pump();
+    expect(await s.job(m1.id)).toMatchObject({ state: "running", runnerId: s.co.runnerId, workerId: null });
+    // Once this company has a merge running, its second merge waits for a slot that can run it.
+    const m2 = await s.req(s.co, { kind: "merge", scope: "full" });
+    await s.d.pump();
+    expect(await s.job(m2.id)).toMatchObject({ state: "queued" });
+  });
+
   it("BOS-4581 (Rex): a merge held by the kept slot survives a restart (worker offline then reconnected) and starts once a slot frees", async () => {
     const s = await setup({ runnerSlots: 1 });
     const w = await s.worker({ slots: 1, reported: 1 });

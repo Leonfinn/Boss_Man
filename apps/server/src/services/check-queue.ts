@@ -731,6 +731,19 @@ export function checkQueue(db: Db) {
       }
     }
     const totalSlots = machines.reduce((n, m) => n + m.limit, 0);
+    // BOS-4581 (Jane): this company's running merges on any machine, so the kept-slot reserve never holds its first merge.
+    // A shared worker can be kept full by another company; without this, this company's runner could sit idle with no alarm.
+    let companyMergeRunning = 0;
+    if (companyId) {
+      const [cm] = await tx
+        .select({ n: sql<number>`count(*)::int` })
+        .from(checkJobs)
+        .where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.state, "running"), eq(checkJobs.kind, "merge")));
+      companyMergeRunning = cm?.n ?? 0;
+    } else {
+      companyMergeRunning = use.merge;
+    }
+    let claimedMerges = 0;
     const quickCapacity = machines.reduce((n, m) => n + freeQuickSlots(m.limit, m.policy, { merge: 0, check: 0, longCheck: 0 }), 0);
     const useOf = (m: SlotMachine) => (m.key === currentKey ? use : (otherUse.get(m.key) ?? { merge: 0, check: 0, longCheck: 0 }));
     const freeQuick = () => machines.reduce((n, m) => n + freeQuickSlots(m.limit, m.policy, useOf(m)), 0);
@@ -749,9 +762,13 @@ export function checkQueue(db: Db) {
     };
     const quickSlotKept = (j: CheckJob) => {
       if (j.kind !== "merge" || j.fixesMain || totalSlots < 2 || quickCapacity < 1) return false;
-      // BOS-4581 (Jane): a lone quick-capable slot may hold a merge only when another ready machine can really take it;
-      // otherwise the runner with 1 slot plus a merge-only worker that can't get the code (or is avoided) would deadlock.
-      if (quickCapacity < 2 && !otherCanTake(j)) return false;
+      // BOS-4581 (Jane): a lone quick-capable slot on a machine with no merge-only slot may hold a merge only when another
+      // ready machine can really take it; otherwise the runner with 1 slot plus a merge-only worker that can't get the code
+      // (or is avoided) would deadlock. A machine with a kept merge slot already has somewhere for its merges to run.
+      if (quickCapacity < 2 && slotShape(limit, policy).mergeOnly === 0 && !otherCanTake(j)) return false;
+      // BOS-4581 (Jane): never hold a company's first merge (count its running merges plus those claimed in this pass).
+      // A shared worker kept busy by another company must not leave this company's runner idle with no alarm.
+      if (companyMergeRunning + claimedMerges === 0) return false;
       return quickWaits ? longQuickUsed() >= quickCapacity - 1 : freeQuick() <= 1;
     };
     // BOS-3654: under the window's hold, only `runnerQuick` quick checks at once (candidates are quick ones only: longHeld).
@@ -770,8 +787,10 @@ export function checkQueue(db: Db) {
         .returning();
       if (!row) continue;
       claimed.push(row);
-      if (row.kind === "merge") use.merge++;
-      else {
+      if (row.kind === "merge") {
+        use.merge++;
+        claimedMerges++;
+      } else {
         use.check++;
         if (row.scope === "full") use.longCheck++;
       }
@@ -1185,7 +1204,8 @@ export function checkQueue(db: Db) {
    * train lets that many more members past its unproven cap (see MergeTrain.spare), since an idle slot costs nothing to use.
    * 7 Dec 10:00: two seated members waited on GitHub, three tickets waited for a seat, and most check slots were idle.
    * BOS-4581: while a deploy/update hold pauses check starts, no slot is spare capacity that can run a check, so none bypasses
-   * the train's unproven cap.
+   * the train's unproven cap. With 2+ slots one slot is kept open for incoming quick checks (see `admits`), so it is not spare
+   * capacity for another unproven merge either (BOS-4202): the merge queue must not seat a member whose check cannot start.
    */
   async function spareSlots(companyId: string, capacity: number, now = new Date()): Promise<number> {
     if ((await softHold(db, now)).on) return 0;
@@ -1194,7 +1214,8 @@ export function checkQueue(db: Db) {
       .from(checkJobs)
       .where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.state, "running")));
     const queued = (await servable(now, capacity >= 2)).filter((j) => j.companyId === companyId).length;
-    return Math.max(0, capacity - (r?.n ?? 0) - queued);
+    const kept = capacity >= 2 ? 1 : 0;
+    return Math.max(0, capacity - (r?.n ?? 0) - queued - kept);
   }
 
   /** BOS-1803: minutes a background-lane wait yields to newer ordinary work (0 = always yields). */
