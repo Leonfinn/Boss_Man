@@ -77,10 +77,12 @@ function wordsAt(s: string): WordAt[] {
  * plus ": pass", the "fails" it restated outvoted the pass, and Boss Man opened a follow-up for a check that passed.
  * So each verdict word the criterion holds is taken out of the sentence once (same word, any case) before the sentence
  * is read; a bare restatement then reads as not reported, and the author's own pass or fail still counts.
- * BOS-4665: a restatement with an inflection of the criterion's own word ("failing" for the criterion's "fails",
- * "the next seated member failing while waiting") is the same restatement, so it is first mapped to the criterion's
- * own word when the words on both sides match in place. A real report ("two GitHub runs were failing on a guard",
- * ": fail") does not sit in the criterion's own phrase and still reads as the author's verdict.
+ * BOS-4665: a restatement with a present-participle inflection of the criterion's own word ("failing" for the
+ * criterion's "fails", "the next seated member failing while waiting") is the same restatement, but only when the
+ * sentence has no other verdict word of its own: a real observation ("one GitHub run failed on a guard", "one run
+ * failing on a guard, the rest passed") keeps its fail word. Past-tense "failed"/"passed" is never mapped onto the
+ * criterion's word, because that is how a real report is normally written. A verdict explicitly appended after a
+ * colon (": fail", ": pass") is the author's and still counts.
  */
 function withoutOwnWords(sentence: string, criterion: string): string {
   const own = new Map<string, number>();
@@ -98,21 +100,43 @@ function withoutOwnWords(sentence: string, criterion: string): string {
   });
   if (!own.size) return sentence;
   const sWords = wordsAt(sentence);
-  const replacements: Array<{ start: number; end: number; word: string }> = [];
+  const left = new Map(own);
+  const leftovers: Array<{ at: number; w: WordAt }> = [];
   sWords.forEach((w, i) => {
     if (!VERDICT_TOKEN.test(w.word)) return;
-    const base = verdictBase(w.word);
-    const prev = sWords[i - 1]?.word ?? null;
-    const next = sWords[i + 1]?.word ?? null;
-    const match = ownWords.find((c) => c.base === base && c.prev === prev && c.next === next);
-    if (match && match.word !== w.word) replacements.push({ start: w.start, end: w.end, word: match.word });
+    const n = left.get(w.word) ?? 0;
+    if (n > 0) {
+      left.set(w.word, n - 1);
+      return;
+    }
+    leftovers.push({ at: i, w });
   });
+  const replacements: Array<{ start: number; end: number; word: string }> = [];
+  let allRestated = true;
+  for (const { at, w } of leftovers) {
+    if (/:\s*$/.test(sentence.slice(0, w.start))) continue;
+    if (!w.word.endsWith("ing")) {
+      allRestated = false;
+      continue;
+    }
+    const base = verdictBase(w.word);
+    const prev = sWords[at - 1]?.word ?? null;
+    const next = sWords[at + 1]?.word ?? null;
+    const match = ownWords.find((c) => c.base === base && c.prev === prev && c.next === next);
+    if (!match) {
+      allRestated = false;
+      continue;
+    }
+    if (match.word !== w.word) replacements.push({ start: w.start, end: w.end, word: match.word });
+  }
   let out = sentence;
-  for (const r of replacements.reverse()) out = out.slice(0, r.start) + r.word + out.slice(r.end);
+  if (allRestated) {
+    for (const r of replacements.reverse()) out = out.slice(0, r.start) + r.word + out.slice(r.end);
+  }
   return out.replace(VERDICT_WORDS, (w) => {
-    const left = own.get(w.toLowerCase()) ?? 0;
-    if (!left) return w;
-    own.set(w.toLowerCase(), left - 1);
+    const l = own.get(w.toLowerCase()) ?? 0;
+    if (!l) return w;
+    own.set(w.toLowerCase(), l - 1);
     return " ";
   });
 }
