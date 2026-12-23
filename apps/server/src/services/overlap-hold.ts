@@ -226,6 +226,21 @@ async function noteLandsFirst(db: Db, t: { id: string; companyId: string }, me: 
   await record(db, { companyId: t.companyId, ticketId: t.id, kind: LANDS_FIRST_KIND, summary: `${a.ref ?? a.title} lands first: its merge check was under way when ${me.ref ?? me.title} became due for review`, detail: { aheadId: a.ticketId, files: a.files }, at });
 }
 
+/**
+ * BOS-4657: the urgent tickets this one yielded to (overlapHold's "waits for urgent X to land first" rows). Not the
+ * BOS-3889 re-merge yields (remerge-pending.ts): those keep a sent-back ticket's place and are not about urgency.
+ */
+export async function urgentYieldBlockers(db: Db, ticketId: string): Promise<Set<string>> {
+  const rows = await db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, ticketId), eq(activity.kind, OVERLAP_HOLD_KIND), sql`${activity.detail}->>'yieldTo' = 'true'`));
+  const ids = new Set<string>();
+  for (const r of rows) {
+    const d = r.detail as { blockerIds?: unknown; remerge?: unknown } | null;
+    if (d?.remerge || !Array.isArray(d?.blockerIds)) continue;
+    for (const id of d.blockerIds) if (typeof id === "string") ids.add(id);
+  }
+  return ids;
+}
+
 /** The blockers named by the ticket's overlap-hold rows (it waited on them before review), newest rows first. */
 export async function overlapHoldBlockers(db: Db, ticketId: string): Promise<Set<string>> {
   const rows = await db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, ticketId), eq(activity.kind, OVERLAP_HOLD_KIND))).orderBy(desc(activity.at)).limit(20);

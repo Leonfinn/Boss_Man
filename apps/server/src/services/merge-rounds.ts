@@ -22,7 +22,8 @@ import { ciRedFix, fixFirstReason } from "./fix-first.js";
 import { mainCiFailures } from "./main-ci.js";
 import { mainGainedFilesSince } from "./main-rot.js";
 import { failingTestFiles, mainTouchesTests } from "./main-rerun.js";
-import { mergeHolds } from "./review-holds.js";
+import { mergeHolds, mergeWaits } from "./review-holds.js";
+import { urgentYieldBlockers } from "./overlap-hold.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
@@ -40,6 +41,20 @@ const CLAIM_READ_MS = CHECK_JOB_POLL_MS * 3;
  * to happen; if it does, the attempt ends with this reason (a gate_fault row and the merge card) instead of waiting for ever.
  */
 export const LOST_PLACE_TEXT = "This merge attempt lost its place in the merge queue without leaving it, so it was ended rather than left waiting; nothing was pushed. retry_merge starts a fresh attempt.";
+
+/** BOS-4657: why a running merge check was stopped for an approved urgent ticket with the same files. */
+export const URGENT_YIELD_STOP_TEXT = "An approved urgent ticket that changes the same files lands first, so this merge check was stopped at once instead of run to the end and thrown away. The ticket stays approved and merges by itself after that one.";
+
+/**
+ * BOS-4657: true while the ticket's merge waits on an urgent ticket it yielded to (an open link from overlapHold's yield).
+ * One activity read per poll; the links are read only when such a yield was ever recorded.
+ */
+async function yieldsToUrgentIn(db: Parameters<typeof mergeWaits>[0], ticketId: string): Promise<boolean> {
+  const urgent = await urgentYieldBlockers(db, ticketId);
+  if (!urgent.size) return false;
+  const [t] = await db.select({ id: tickets.id, projectId: tickets.projectId, fixesMergeCheck: tickets.fixesMergeCheck }).from(tickets).where(eq(tickets.id, ticketId));
+  return !!t && (await mergeWaits(db, t)).some((id) => urgent.has(id));
+}
 
 /**
  * BOS-3115: a train seat whose own GitHub run failed still waits on GitHub CI: the runs of the members ahead decide its fate.
@@ -431,6 +446,16 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           if (why !== "fix_first" && cur.state === "queued" && (await mergeHolds(db, ticketId)).length > 0) {
             await deps.cancelCheck?.(cur.id, "The merge is held, so its queued check was stopped.").catch(() => undefined);
             await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "the merge was held while the check waited" });
+            await refuseIfHeld(ticketId);
+          }
+          // BOS-4657: one exception to "a running check is left alone": this ticket now yields to an urgent same-files ticket
+          // (overlapHold adds that link mid-check only when the urgent one is itself approved in the merge line). The check
+          // can't land before the urgent merge moves main under it, so running it to the end, as on 23 Dec (65 minutes, then
+          // held, and the two checks stacked behind it restarted), only holds the slot. It stops now and the ticket waits
+          // in "Passed, held". A waits-on link a person added still waits for the push (heldBeforePush), as before.
+          if (why !== "fix_first" && cur.state === "running" && (await yieldsToUrgentIn(db, ticketId))) {
+            await deps.cancelCheck?.(cur.id, URGENT_YIELD_STOP_TEXT).catch(() => undefined);
+            await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "stopped at once: an approved urgent ticket that changes the same files lands first" });
             await refuseIfHeld(ticketId);
           }
           // Merge train: the base this tree was built on no longer holds. Leave the job to the next round (it replaces it).
