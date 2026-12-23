@@ -275,6 +275,40 @@ describe("R8: Projects paths name real projects and real panels (BOS-3680)", () 
     }
   });
 
+  it("passes the real project names other companies choose, with ordinary words after them", () => {
+    const names = ["Research and Development", "Acme, Inc", "Marketing page", "The Website", "Website (new)", "Development", "Boss Man Docs"];
+    for (const s of [
+      "Open Projects → Research and Development → Config and press Save.",
+      "Open Projects → Acme, Inc → Config and press Save.",
+      "Open Projects → Marketing page → Config and press Save.",
+      "Open Projects → The Website → Config and press Save.",
+      "Open Projects → Website (new) → Config and press Save.",
+      "Open Projects → Development to change the setting.",
+      "Open Projects → Development in Boss Man and press Save.",
+      "Open Projects → Boss Man Docs for the figures.",
+      "Open Projects → Marketing page shows the repo settings.",
+    ])
+      expect(r8p(s, names), s).toEqual([]);
+  });
+
+  it("passes the row form written with 'on the X row' (no brackets) and its Archive section", () => {
+    for (const s of [
+      "Open Projects → Edit settings on the Development row → Cost correction.",
+      "Open Projects → Edit settings → Archive this project.",
+      "Open Projects → Edit settings on the Development row → Archive this project.",
+      "Open Projects → Edit settings → Archived.",
+    ])
+      expect(r8p(s), s).toEqual([]);
+  });
+
+  it("passes a project's Kanban columns, and still refuses an unknown word there", () => {
+    for (const lane of ["Review", "Done", "In progress", "Being checked", "Passed, held", "Parked until", "Backlog", "Ready", "Blocked", "Watching", "Approved, merging", "Your review"])
+      expect(r8p(`Open Projects → Development → Kanban → ${lane}.`), lane).toEqual([]);
+    const [f, ...more] = r8p("Open Projects → Development → Kanban → Phantom lane.");
+    expect(more).toEqual([]);
+    expect(f?.problem).toContain('there is no "Phantom lane" under Projects → (the project) → Kanban');
+  });
+
   it("still sends a Settings page named under Projects to where it is", () => {
     expect(r8p("Open Projects → Secrets.")[0]?.problem).toMatch(/Secrets isn't under Projects: it is Settings → Secrets/);
   });

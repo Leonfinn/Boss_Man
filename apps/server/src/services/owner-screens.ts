@@ -147,7 +147,7 @@ function walkPaths(prose: string, problems: string[], projects?: readonly string
   const sectionNames = sections === OWNER_SECTIONS ? SECTION_NAMES : new Set(sectionsOf(Object.keys(sections), sections).map(norm));
   const hits: PlaceHit[] = [];
   for (const s of sentences(prose)) {
-    for (const chain of chainsIn(s.text, sectionNames)) {
+    for (const chain of chainsIn(s.text, sectionNames, projects)) {
       const place = walk(chain.parts, problems, projects, sections);
       if (place !== undefined) hits.push({ at: s.at + chain.end, place });
     }
@@ -157,13 +157,42 @@ function walkPaths(prose: string, problems: string[], projects?: readonly string
 
 /** What ends a path inside a part: "→ Updates: it should show…", "→ Server, and then…". */
 const BREAK = /[,;:(]|\s(?:and|then)\s/;
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * BOS-3680: the company's real project name that `raw` starts with, longest name first, and the words after it.
+ * Matched against the raw path text so a name with "and", a comma, a leading "The" or a trailing "page" stays
+ * whole, and ordinary words may follow it ("Development to change the setting").
+ */
+function projectIn(raw: string, projects?: readonly string[]): { name: string; rest: string } | null {
+  if (!projects?.length) return null;
+  for (const name of [...projects].sort((a, b) => b.length - a.length)) {
+    const body = name.trim().split(/\s+/).filter(Boolean).map(escapeRe).join(String.raw`\s+`);
+    if (!body) continue;
+    const m = new RegExp("^\\s*[*\"“”`]*" + body + "(?![\\p{L}\\p{N}])", "iu").exec(raw);
+    if (m) return { name, rest: raw.slice(m[0].length).replace(/^[\s*"“”`]+/, "").trim() };
+  }
+  return null;
+}
+
+/** BOS-3680: whether a normalised path part names one of the company's projects, with optional words after it. */
+function projectNamed(n: string, projects?: readonly string[]): boolean {
+  if (!projects?.length) return false;
+  return projects.some((p) => {
+    const k = norm(p);
+    return !!k && (n === k || n.startsWith(`${k} `));
+  });
+}
+
+/** BOS-3680: "Edit settings" (also with a bracketed remark or "on the Development row"). */
+const ROW_FORM_PATH = /^(?:edit|hide) settings(?: on (?:the )?.+? row)?(?=$|\s)/;
 
 /**
  * The paths in one sentence, each as its parts and where its last part starts. A sentence can hold several
  * ("Open Settings → Server and runner → Updates: it shows…, Settings → Reviews should…"): a part with a
  * comma, colon or "and" in it that isn't itself a name ends one path, and the name at its end starts the next.
  */
-function chainsIn(text: string, sectionNames: ReadonlySet<string> = SECTION_NAMES): Array<{ parts: string[]; end: number }> {
+function chainsIn(text: string, sectionNames: ReadonlySet<string> = SECTION_NAMES, projects?: readonly string[]): Array<{ parts: string[]; end: number }> {
   const segs: Array<{ text: string; at: number }> = [];
   let from = 0;
   for (const m of text.matchAll(new RegExp(ARROW.source, "g"))) {
@@ -181,10 +210,22 @@ function chainsIn(text: string, sectionNames: ReadonlySet<string> = SECTION_NAME
   cur = startAt(segs[0]!.text);
   for (let i = 1; i < segs.length; i++) {
     const seg = segs[i]!;
+    const last = i === segs.length - 1;
+    // BOS-3680: under Projects, match a real project name against the raw text before bare() and the BREAK split.
+    const atProjects = !!cur && cur.length === 1 && (norm(cur[0]!) === "projects" || norm(cur[0]!) === "project");
+    const proj = atProjects ? projectIn(seg.text, projects) : null;
+    if (proj) {
+      if (!last && !BREAK.test(proj.rest)) {
+        cur!.push(proj.name);
+        continue;
+      }
+      out.push({ parts: [...cur!, proj.name], end: seg.at });
+      cur = last ? null : startAt(seg.text);
+      continue;
+    }
     // BOS-3680: a closing remark in brackets ("Edit settings (on the Development row)") is not the end of the path.
     const noRemark = seg.text.replace(/\s*\([^()]*\)\s*$/, "");
     const whole = bare(noRemark);
-    const last = i === segs.length - 1;
     if (!last && (PLACES.has(norm(whole)) || screensOf(norm(whole)) || !BREAK.test(noRemark))) {
       cur?.push(whole);
       continue;
@@ -223,9 +264,9 @@ function walk(parts: string[], problems: string[], projects?: readonly string[],
       // BOS-3680: with the company's project names given, a part is a project only if it is one (a made-up name is
       // refused below, like any other unknown word). "Edit settings" opens the row's form. Without names (a caller that
       // has none), any word is taken as a project, as before.
-      const isProject = projects?.some((p) => norm(p) === n);
+      if (ROW_FORM_PATH.test(n)) { at = ROW_FORM; continue; }
+      const isProject = projectNamed(n, projects);
       const boardTab = OWNER_TABS.Board.find((t) => norm(t) === n);
-      if (!isProject && (n === "edit settings" || n === "hide settings")) { at = ROW_FORM; continue; }
       if (isProject || !projects?.length) {
         at = boardTab && !isProject ? tab(PROJECT, boardTab) : PROJECT;
         continue;
@@ -238,15 +279,19 @@ function walk(parts: string[], problems: string[], projects?: readonly string[],
       problems.push(`sends the owner to ${at.route} → ${raw}, but ${raw} isn't under ${at.route}: it is ${elsewhere.route}. Give the path as the app shows it`);
       return null;
     }
+    const secs = at.sectionKeys ? sectionsOf(at.sectionKeys, sections) : undefined;
+    // A listed section heading: the path goes on from the same place. It wins over a same-named button on another
+    // screen ("Done" is both a Kanban column and a ticket button, BOS-3680). Where the place lists its pages, any
+    // other word is not a page there (BOS-1649). Other places have no list, so their unknown words pass.
+    if (secs?.some((s) => norm(s) === n || norm(s).startsWith(`${n} `) || n.startsWith(`${norm(s)} `))) continue;
     const screens = screensOf(n);
     if (!screens) {
-      // A listed section heading: the path goes on from the same place. Where the place lists its pages, any other
-      // word is not a page there (BOS-1649). Other places have no list, so their unknown words pass.
-      const secs = at.sectionKeys ? sectionsOf(at.sectionKeys, sections) : undefined;
-      if ((!secs?.length && !at.closed) || secs?.some((s) => norm(s) === n || norm(s).startsWith(`${n} `) || n.startsWith(`${norm(s)} `))) continue;
-      const there = [...pagesOf(at, sections), ...(at.projects && projects?.length ? [`a project (${projects.join(", ")})`] : [])].join(", ") || "only its buttons and fields";
-      problems.push(`sends the owner to ${at.route} → ${raw}, but there is no "${raw}" under ${at.route}. What is there: ${there}. Give a path the app shows`);
-      return null;
+      if (secs?.length || at.closed) {
+        const there = [...pagesOf(at, sections), ...(at.projects && projects?.length ? [`a project (${projects.join(", ")})`] : [])].join(", ") || "only its buttons and fields";
+        problems.push(`sends the owner to ${at.route} → ${raw}, but there is no "${raw}" under ${at.route}. What is there: ${there}. Give a path the app shows`);
+        return null;
+      }
+      continue;
     }
     if (at.screen && !screens.has("Any screen") && !screens.has(at.screen)) {
       problems.push(`sends the owner to ${at.route} for "${raw}", which isn't there: it is on ${whereAll(screens)}. Give the path to that screen`);

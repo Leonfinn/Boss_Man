@@ -437,6 +437,64 @@ describe("OWNER_CONTROLS matches the web app", () => {
     expect(missing, `add each to OWNER_SECTIONS under its tab in packages/shared/src/owner-controls.ts: ${missing.join(" | ")}`).toEqual([]);
   });
 
+  // BOS-3680: each project surface checks against its own list, not the flat union. A heading the row form shows
+  // used to pass because the Config tab listed it, and template or conditional titles were skipped.
+  const sectionTitles = (src: string): string[] => {
+    const out: string[] = [];
+    const addTitleExpr = (expr: string) => {
+      if (expr.includes("`")) {
+        for (const t of expr.matchAll(/`([^`]*)`/g)) out.push(t[1]!.replace(/\$\{[^}]*\}/g, "").replace(/\s*\(\s*\)\s*$/, "").trim());
+      } else {
+        for (const t of expr.matchAll(/"([^"]+)"/g)) out.push(t[1]!);
+      }
+    };
+    for (const m of src.matchAll(/<Section\b[^>]*>/g)) {
+      const tag = m[0];
+      const lit = /\btitle="([^"]+)"/.exec(tag);
+      if (lit) { out.push(lit[1]!); continue; }
+      const start = tag.indexOf("title={");
+      if (start < 0) continue;
+      let depth = 0;
+      let end = start + "title=".length;
+      for (; end < tag.length; end++) {
+        if (tag[end] === "{") depth++;
+        else if (tag[end] === "}" && --depth === 0) break;
+      }
+      addTitleExpr(tag.slice(start + "title={".length, end));
+    }
+    for (const m of src.matchAll(/<h3[^>]*>([A-Z][^<{]+)<\/h3>/g)) out.push(m[1]!.trim());
+    for (const m of src.matchAll(/<summary>([A-Z][^<]+)<\/summary>/g)) {
+      const t = m[1]!.replace(/\s*\(\s*\{[^}]*\}.*$/s, "").replace(/\{.*$/s, "").trim();
+      if (t) out.push(t);
+    }
+    return out.filter(Boolean);
+  };
+
+  it("lists each project surface's own headings under that surface (BOS-3680)", () => {
+    const projectSrc = readFileSync(join(WEB, "pages/settings/Projects.tsx"), "utf8");
+    const projectChunks = chunks("pages/settings/Projects.tsx", projectSrc);
+    const part = (name: string) => projectChunks.find((c) => c.name === name)?.src ?? "";
+    const surfaces: Array<[keyof typeof OWNER_SECTIONS, string, string]> = [
+      ["Projects", "the Projects page", [part("ProjectsPage"), part("ProjectCard")].join("\n")],
+      ["Projects → Edit settings", "the project Edit settings row form", [part("ProjectCard"), part("ProjectRow"), part("CostRepairReadout"), part("ArchiveProject"), part("GithubWatch")].join("\n")],
+      ["Config", "the project Config tab", [part("ProjectRow"), part("ProjectBrief"), part("ArchiveProject")].join("\n")],
+    ];
+    const expected: Partial<Record<keyof typeof OWNER_SECTIONS, string[]>> = {
+      Projects: ["New project", "Projects", "Archived"],
+      "Projects → Edit settings": ["Cost correction", "Archive this project", "Archived"],
+      Config: ["Project brief", "Archive this project", "Archived"],
+    };
+    for (const [key, label, src] of surfaces) {
+      const shown = sectionTitles(src);
+      expect(shown.length, label).toBeGreaterThan(0);
+      // The scan found each real heading, so a missing list entry cannot pass silently.
+      for (const h of expected[key] ?? []) expect(shown, `${label} should show "${h}"`).toContain(h);
+      const listed = OWNER_SECTIONS[key] as readonly string[];
+      const missing = shown.filter((h) => !listed.includes(h));
+      expect(missing, `add each to OWNER_SECTIONS["${key}"] in packages/shared/src/owner-controls.ts: ${missing.join(" | ")}`).toEqual([]);
+    }
+  });
+
   it("knows every screen a step can name: the side menu, the Settings tabs and the project tabs", () => {
     expect([...OWNER_MENU]).toEqual(sidebar);
     expect([...OWNER_TABS.Settings]).toEqual(tabs);
