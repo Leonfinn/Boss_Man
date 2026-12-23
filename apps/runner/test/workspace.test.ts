@@ -1,19 +1,20 @@
 // R38 against a real local "remote" repo: worktree per ticket, pinned base, patch save and
 // restore, serialised creation, and credentials that never touch disk.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { ownerApprovedFiles, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS } from "@boss-man/shared";
 import { branchFor, gitAuthEnv, isClone, safeGitEnv, Workspaces } from "../src/workspace.js";
 
-// BOS-4051: a sparse file named soak.bin reads as fully written, so a test needs no 6 GiB of real disk. Every other file is as it is.
+// BOS-4051: an empty file named soak.bin reads as 6 GiB of used disk. A real large file, even a sparse one, would sit in the
+// temp folder that test files share, where the image canary test's `grep -r` loads it whole and ends the check for memory.
 vi.mock("node:fs/promises", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:fs/promises")>();
   const lstat = (async (p: Parameters<typeof real.lstat>[0], o?: { bigint: true }) => {
     const st = await real.lstat(p, o as never);
-    return String(p).endsWith("soak.bin") ? Object.create(st, { blocks: { value: BigInt(st.size) / 512n } }) : st;
+    return String(p).endsWith("soak.bin") ? Object.create(st, { blocks: { value: (6n * 1024n ** 3n) / 512n } }) : st;
   }) as typeof real.lstat;
   return { ...real, lstat };
 });
@@ -670,23 +671,20 @@ describe("kept scratch per ticket (BOS-592)", () => {
   });
 
   // BOS-4051: a live ticket's scratch over the 5 GiB ceiling is reported, never deleted: its proofs live there.
-  it("keeps a live ticket's 6 GiB scratch (a sparse file) and reports its size, so the agent can be warned", async () => {
+  it("keeps a live ticket's 6 GiB scratch and reports its size, so the agent can be warned", async () => {
     const r = remote();
     const root = mkdtempSync(path.join(tmpdir(), "bm-ws-root-"));
     const ws = new Workspaces(root);
     await ws.ensure({ projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" });
     const dir = ws.scratchDir(ids.a);
     mkdirSync(dir, { recursive: true });
-    // A 6 GiB sparse file, counted as if written (see the mock above).
-    const big = path.join(dir, "soak.bin");
+    const big = path.join(dir, "soak.bin"); // counted as 6 GiB (see the mock above)
     writeFileSync(big, "");
-    truncateSync(big, 6 * 1024 ** 3);
     const report = await ws.housekeeping();
     expect(report.removed).toEqual([]);
     expect(existsSync(big)).toBe(true);
     expect(report.scratch).toEqual([{ ticketId: ids.a, bytes: expect.any(Number) }]);
     expect(report.scratch![0]!.bytes).toBeGreaterThanOrEqual(6 * 1024 ** 3);
-    rmSync(root, { recursive: true, force: true });
   });
 
   it("moves a ticket's own /tmp leftovers into its scratch, once, without following links or overwriting a kept file", () => {
