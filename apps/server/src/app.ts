@@ -80,6 +80,7 @@ import { failureRecorded, joinMainCiFailure, logFailureKey, noteCheckFailure } f
 import { isMainRerun } from "./services/main-rerun.js";
 import { mainFaultFor } from "./services/main-rot.js";
 import { alertClearing } from "./services/alert-clearing.js";
+import { ceoCanAct, googleStoppedText, stuckCeo } from "./services/google-stopped-card.js";
 import { recheckDeadlines, runnerRebuilt, securityAlertChanged, ticketStateChanged } from "./services/stale-requests.js";
 import { closeInvalidCards } from "./services/card-validity.js";
 import { WatchdogError, watchdogService } from "./services/watchdog.js";
@@ -932,22 +933,26 @@ export async function buildApp(opts: AppOptions) {
   async function googleSignin(companyId: string, { signedIn, lapsed = false, stopped, wasStopped = false, ownerSignedOut = false }: GoogleReading) {
     const [source] = await db.select().from(fundingSources).where(eq(fundingSources.provider, "google")).limit(1);
     if (!source) return;
-    // BOS-4616: the runner isn't starting agy. One card for the CEO, who can move the agents to another model: at once when agy was
-    // seen to answer other programs, otherwise at the second reading in a row, since one busy moment passes by itself. None while no
-    // agent here is on Google, or after the owner's own Sign out.
+    // BOS-4616: the runner isn't starting agy. One card for the CEO, who can move the agents to another model, or for the owner while
+    // the CEO can't act (google-stopped-card.ts): at once when agy was seen to answer other programs, otherwise at the second reading
+    // in a row, since one busy moment passes by itself. None while no agent here is on Google, or after the owner's own Sign out.
+    // Every reading asks again who can act: the owner is told once the CEO gets stuck, and the CEO once it is free again.
     const stoppedKey = `google-agy-stopped:${companyId}`;
+    const stoppedOwnerKey = `google-agy-stopped-owner:${companyId}`;
     if (stopped) {
       if (ownerSignedOut || !(stopped.sure || wasStopped)) return;
       const waiting = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.fundingSourceId, source.id), isNull(agents.retiredAt)));
       if (!waiting.length) return;
+      const stuck = await stuckCeo(db, companyId, (id) => scheduler.ceoCanRun(id));
       const raised = await alerts.raise({
         companyId,
-        kind: "google_agy_stopped",
-        from: "ceo",
+        kind: stuck ? "google_agy_stopped_owner" : "google_agy_stopped",
+        from: stuck ? "owner" : "ceo",
+        ...(stuck ? { why: "Google agents are stopped and the CEO can't act on it" } : {}),
         about: waiting.map((a) => a.id),
-        question: `${stopped.reason} Waiting here: ${waiting.map((a) => a.name).join(", ")}. Signing in to Google again doesn't help. If their work can't wait, move them to another model. This card closes by itself once the runner starts Google's tool again.`,
-        dedupeKey: stoppedKey,
-        clearWhen: [{ kind: "googleAgyStarts", companyId }],
+        question: googleStoppedText(stopped.reason, waiting.map((a) => a.name), stuck),
+        dedupeKey: stuck ? stoppedOwnerKey : stoppedKey,
+        clearWhen: [{ kind: "googleAgyStarts", companyId }, ...(stuck ? [{ kind: "ceoCanAct" as const, companyId }] : [])],
         context: { type: "question" },
       });
       if (raised) await notes.syncDecisions();
@@ -955,8 +960,8 @@ export async function buildApp(opts: AppOptions) {
     }
     if (wasStopped) {
       await clearing.check().then((closed) => (closed ? notes.syncDecisions() : null));
-      // A card the CEO answered keeps its key; let it go, so the next stop makes a new card.
-      await db.update(decisions).set({ dedupeKey: null }).where(and(eq(decisions.dedupeKey, stoppedKey), ne(decisions.status, "open")));
+      // An answered card keeps its key; let it go, so the next stop makes a new card.
+      await db.update(decisions).set({ dedupeKey: null }).where(and(inArray(decisions.dedupeKey, [stoppedKey, stoppedOwnerKey]), ne(decisions.status, "open")));
     }
     if (signedIn === true) {
       await clearing.check().then((closed) => (closed ? notes.syncDecisions() : null));
@@ -1081,6 +1086,7 @@ export async function buildApp(opts: AppOptions) {
     release: (ticketId) => decisionsSvc.release(ticketId),
     serverCalm: (rule) => health?.calmReason(rule) ?? null,
     freeSlots: (companyId) => scheduler.freeSlots(companyId),
+    ceoCanAct: (companyId) => ceoCanAct(db, companyId, (id) => scheduler.ceoCanRun(id)),
     landingTurnHeld: async (companyId, ticketId) => (await review.landingTurnStatus(companyId)).some((s) => s.holder?.ticketId === ticketId),
     liveCommit: () => process.env.BOSSMAN_COMMIT || null,
     // DR-085: an overdue update wait's fault closes when that wait is over; `currentUpdateWaits` is defined further down.

@@ -8,7 +8,7 @@ import { and, eq, sql } from "drizzle-orm";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, decisions, fundingSources, quotaSamples, runners, wakes } from "../src/db/schema.js";
+import { agents, decisions, fundingSources, notifications, quotaSamples, runners, wakes } from "../src/db/schema.js";
 
 const CODE = "4/0-made-up-one-time-code";
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -348,6 +348,73 @@ describe("a runner that isn't starting agy", () => {
     await keyGone(c, first!.id);
     await stopped(c, OPEN, true);
     expect(await cards(c)).toHaveLength(2);
+  });
+
+  // Freddy's round 2 blocker: the same stop holds a CEO on Google, so its card waited unread and nobody was told.
+  const ceoIs = (c: NonNullable<typeof ctx>, set: Partial<typeof agents.$inferInsert>) => c.db.update(agents).set(set).where(and(eq(agents.companyId, c.company.id), eq(agents.role, "ceo")));
+  const told = async (c: NonNullable<typeof ctx>, id: string) => (await c.db.select().from(notifications).where(eq(notifications.decisionId, id))).length;
+
+  it("the CEO on Google: the owner is told, once, with the steps; the CEO takes over once it is moved off Google", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.agentOn(g.id, "gemini-3-pro");
+    await ceoIs(c, { name: "Morgan", agentKind: "antigravity", fundingSourceId: g.id, model: "gemini-3-pro" });
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    await stopped(c, OPEN, true);
+    await stopped(c, OPEN, true);
+    await c.alerts.sweep();
+    const made = await cards(c);
+    expect(made).toHaveLength(1);
+    expect(made[0]).toMatchObject({ tier: "owner", status: "open" });
+    expect(made[0]!.question).toContain("Your CEO, Morgan, is one of them");
+    expect(made[0]!.question).toContain("open the menu on Morgan's row and press Edit Morgan, choose an Agent other than Antigravity (Google), a Model and a Paid from account, then press Save");
+    expect(await told(c, made[0]!.id)).toBe(1);
+
+    // The owner moves the CEO: their card closes, and the next reading gives the CEO its own, for the agents still waiting.
+    await ceoIs(c, { agentKind: "claude_code", fundingSourceId: null, model: null });
+    await stopped(c, OPEN, true);
+    await c.alerts.sweep();
+    expect(await closed(c, made[0]!.id)).not.toBe("open");
+    await stopped(c, OPEN, true);
+    const open = (await cards(c)).filter((d) => d.status === "open");
+    expect(open.map((d) => d.tier)).toEqual(["ceo"]);
+    expect(open[0]!.question).not.toContain("Morgan");
+  });
+
+  it("the CEO on Google: the owner's card closes when the stop ends, and an answered one doesn't silence the next stop", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await ceoIs(c, { agentKind: "antigravity", fundingSourceId: g.id, model: "gemini-3-pro" });
+    await stopped(c, OPEN, true);
+    const [first] = await cards(c);
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    expect(await closed(c, first!.id)).not.toBe("open");
+    await stopped(c, OPEN, true);
+    const second = (await cards(c)).find((d) => d.status === "open")!;
+    await c.db.update(decisions).set({ status: "answered" }).where(eq(decisions.id, second.id));
+    await stopped(c, OPEN, true);
+    expect(await cards(c)).toHaveLength(2);
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    await keyGone(c, second.id);
+    await stopped(c, OPEN, true);
+    expect((await cards(c)).filter((d) => d.status === "open").map((d) => d.tier)).toEqual(["owner"]);
+  });
+
+  it("a paused CEO: the owner is told; a CEO that can work: the owner is not", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.agentOn(g.id, "gemini-3-pro");
+    await stopped(c, OPEN, true);
+    const [forCeo] = await cards(c);
+    expect(forCeo!.tier).toBe("ceo");
+    expect(await told(c, forCeo!.id)).toBe(0);
+    await c.db.delete(decisions).where(eq(decisions.id, forCeo!.id));
+    await ceoIs(c, { name: "Morgan", paused: true });
+    await stopped(c, OPEN, true);
+    const [forOwner] = await cards(c);
+    expect(forOwner!.tier).toBe("owner");
+    expect(forOwner!.question).toContain("Your CEO, Morgan, is paused");
+    expect(forOwner!.question).not.toContain("is one of them");
   });
 
   it("no card when nobody works on the Google source, or after the owner's own Sign out", async () => {
