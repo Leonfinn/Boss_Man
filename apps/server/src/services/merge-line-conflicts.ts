@@ -13,6 +13,7 @@ import type { Db } from "../db/client.js";
 import { activity, ticketDependencies, tickets } from "../db/schema.js";
 import { sharedWithOpenTickets, type BranchOverlap } from "./branch-overlaps.js";
 import { MERGE_LINE_KIND } from "./merge-line.js";
+import { ticketBlockerFinished } from "./ticket-links.js";
 
 type Ticket = typeof tickets.$inferSelect;
 
@@ -159,13 +160,28 @@ export async function remergePending(db: Db, ticketId: string, mergedAt: Date | 
  * waiting for a train seat, ones held for the owner's sign-off, and approved work blocked on a waits-on link
  * (in review or blocked; the line's own last row says whether it is still in).
  */
-export async function mergeLineApproved(db: Db, projectId: string, excludeId: string): Promise<Array<{ id: string; branch: string; number: number | null; at: Date; urgent: boolean | null; fixesLive: string | null; state: string; mergeCommit: string | null; mergedAt: Date | null }>> {
+export async function mergeLineApproved(
+  db: Db,
+  projectId: string,
+  excludeId: string,
+): Promise<Array<{ id: string; branch: string; number: number | null; at: Date; urgent: boolean | null; fixesLive: string | null; fixesMergeCheck: boolean; assigneeAgentId: string | null; state: string; mergeCommit: string | null; mergedAt: Date | null }>> {
   const rows = await db
-    .select({ id: tickets.id, branch: tickets.branch, number: tickets.number, state: tickets.systemState, urgent: tickets.urgent, fixesLive: tickets.fixesLive, mergeCommit: tickets.mergeCommit, mergedAt: tickets.mergedAt })
+    .select({
+      id: tickets.id,
+      branch: tickets.branch,
+      number: tickets.number,
+      state: tickets.systemState,
+      urgent: tickets.urgent,
+      fixesLive: tickets.fixesLive,
+      fixesMergeCheck: tickets.fixesMergeCheck,
+      assigneeAgentId: tickets.assigneeAgentId,
+      mergeCommit: tickets.mergeCommit,
+      mergedAt: tickets.mergedAt,
+    })
     .from(tickets)
     // watching: no (DR-080): a watching ticket's branch has merged, so it can't conflict in the merge line.
     .where(and(eq(tickets.projectId, projectId), ne(tickets.id, excludeId), inArray(tickets.systemState, ["review", "blocked"]), isNotNull(tickets.branch)));
-  const out: Array<{ id: string; branch: string; number: number | null; at: Date; urgent: boolean | null; fixesLive: string | null; state: string; mergeCommit: string | null; mergedAt: Date | null }> = [];
+  const out: Array<{ id: string; branch: string; number: number | null; at: Date; urgent: boolean | null; fixesLive: string | null; fixesMergeCheck: boolean; assigneeAgentId: string | null; state: string; mergeCommit: string | null; mergedAt: Date | null }> = [];
   for (const r of rows) {
     if (!r.branch) continue;
     const line = await inMergeLine(db, r.id);

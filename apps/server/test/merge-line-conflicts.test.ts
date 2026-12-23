@@ -10,10 +10,11 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, decisions, reviewRequests, runners, runs, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, checkJobs, decisions, reviewRequests, runners, runs, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { buildBrief } from "../src/services/brief.js";
 import { conflictNote, planFiles, planOverlapNote } from "../src/services/merge-line-conflicts.js";
+import { resetTrains, trainFor } from "../src/services/merge-train.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -70,10 +71,10 @@ async function setup() {
     return c;
   };
   /** A ticket in review, approved and sitting in the merge line (a merge_line "approved" row and no later row). */
-  const approvedInLine = async (title: string, o: { risk?: "high" | "medium" } = {}) => {
+  const approvedInLine = async (title: string, o: { risk?: "high" | "medium"; at?: Date } = {}) => {
     const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title, assigneeAgentId: worker.id, ...(o.risk ? { risk: o.risk } : {}) })).json() as { id: string };
     await db.update(tickets).set({ branch: `bossman/${t.id}`, systemState: "review" }).where(eq(tickets.id, t.id));
-    await db.insert(activity).values({ companyId: company.id, ticketId: t.id, kind: "merge_line", summary: "Merge line: approved by Sam", detail: { event: "approved", by: "Sam" } });
+    await db.insert(activity).values({ companyId: company.id, ticketId: t.id, kind: "merge_line", summary: "Merge line: approved by Sam", detail: { event: "approved", by: "Sam" }, ...(o.at ? { at: o.at } : {}) });
     return t;
   };
   const cards = (ticketId: string, status?: "open" | "answered" | "withdrawn") =>
@@ -223,6 +224,92 @@ describe("a ticket waiting behind this one is named behind (BOS-4662)", () => {
     await c.db.delete(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, mine.id));
     await c.db.update(tickets).set({ urgent: true }).where(eq(tickets.id, mine.id));
     expect((await c.review.mergeLineClashes(mine.id))[0]!.order).toBe("behind");
+  });
+});
+
+describe("merge-queue order matches the queue (BOS-4662 round 2)", () => {
+  it("with two sign-off cards open, the older approval waits behind this one, not ahead", async () => {
+    const c = await setup();
+    const earlier = await c.approvedInLine("Earlier approval", { risk: "high", at: new Date(Date.now() - 60_000) });
+    const mine = await c.approvedInLine("Being signed now", { risk: "high" });
+    const openCard = (ticketId: string) =>
+      c.db.insert(decisions).values({
+        companyId: c.company.id,
+        kind: "approval",
+        question: "Merge it?",
+        options: ["Approve and merge", "Send it back"],
+        recommendedOption: "Approve and merge",
+        tier: "owner",
+        context: { type: "risk_review", ticketId, reviewer: "Sam" },
+      });
+    await openCard(earlier.id);
+    await openCard(mine.id);
+    c.conflictsWith.add(earlier.id);
+    expect((await c.review.mergeLineClashes(mine.id))[0]!.order).toBe("behind");
+    const r = await c.review.submit(mine.id, { verdict: "approved", reviewer: "Sam", reviewerAgentId: c.senior.id });
+    expect(r.outcome).toBe("owner_review");
+    const [card] = await c.cards(mine.id, "open");
+    expect(card!.question).toContain("waiting behind this ticket in the merge queue");
+    expect(card!.question).not.toContain("ahead in the merge queue");
+    expect(card!.question).not.toContain("need signing again");
+  });
+
+  it("a ticket already running its merge check or seated cannot be overtaken by marking this one urgent", async () => {
+    const c = await setup();
+    const running = await c.approvedInLine("Already checking", { risk: "high", at: new Date(Date.now() - 60_000) });
+    const seated = await c.approvedInLine("Already seated", { risk: "high", at: new Date(Date.now() - 30_000) });
+    const mine = await c.approvedInLine("Urgent newcomer", { risk: "high" });
+    await c.db.update(tickets).set({ urgent: true }).where(eq(tickets.id, mine.id));
+    await c.db.insert(checkJobs).values({
+      companyId: c.company.id,
+      projectId: c.project.id,
+      ticketId: running.id,
+      kind: "merge",
+      scope: "full",
+      commit: "d".repeat(40),
+      tree: "t".repeat(40),
+      state: "running",
+      startedAt: new Date(),
+    });
+    const { train } = trainFor(c.project.id, 2);
+    train.join(seated.id, { priority: 1, place: Date.now() - 20_000 });
+    expect(train.seated(seated.id)).toBe(true);
+    c.conflictsWith.add(running.id);
+    c.conflictsWith.add(seated.id);
+    const found = await c.review.mergeLineClashes(mine.id);
+    expect(found.find((f) => f.ticketId === running.id)!.order).toBe("ahead");
+    expect(found.find((f) => f.ticketId === seated.id)!.order).toBe("ahead");
+    // The other way round: a merge already running is ahead of another ticket now marked urgent.
+    resetTrains();
+    await c.db.update(tickets).set({ urgent: true }).where(eq(tickets.id, running.id));
+    await c.db.update(tickets).set({ urgent: false }).where(eq(tickets.id, mine.id));
+    await c.db.delete(checkJobs).where(eq(checkJobs.ticketId, running.id));
+    await c.db.insert(checkJobs).values({
+      companyId: c.company.id,
+      projectId: c.project.id,
+      ticketId: mine.id,
+      kind: "merge",
+      scope: "full",
+      commit: "e".repeat(40),
+      tree: "u".repeat(40),
+      state: "running",
+      startedAt: new Date(),
+    });
+    c.conflictsWith.delete(seated.id);
+    expect((await c.review.mergeLineClashes(mine.id))[0]!.order).toBe("behind");
+  });
+
+  it("a live-fix mark alone does not jump the merge queue; a fix for the merge check does", async () => {
+    const c = await setup();
+    const older = await c.approvedInLine("Older approval", { risk: "high", at: new Date(Date.now() - 60_000) });
+    const liveFix = await c.approvedInLine("Live fix", { risk: "high" });
+    await c.db.update(tickets).set({ fixesLive: "server freezes as memory climbs" }).where(eq(tickets.id, liveFix.id));
+    c.conflictsWith.add(older.id);
+    expect((await c.review.mergeLineClashes(liveFix.id))[0]!.order).toBe("ahead");
+
+    const checkFix = await c.approvedInLine("Fix for the merge check", { risk: "high" });
+    await c.db.update(tickets).set({ fixesLive: null, fixesMergeCheck: true }).where(eq(tickets.id, checkFix.id));
+    expect((await c.review.mergeLineClashes(checkFix.id))[0]!.order).toBe("behind");
   });
 });
 
