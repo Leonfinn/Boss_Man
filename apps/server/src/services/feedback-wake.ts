@@ -57,7 +57,7 @@ export async function portalFeedbackWakeDeferral(db: Db, agentId: string, now: D
 
 function parseFeedbackWakeText(text: string | null | undefined): { entries: FeedbackWakeNote[]; total: number } {
   const entries: FeedbackWakeNote[] = [];
-  const seen = new Set<string>();
+  const seen = new Set<string>(); // shortcut: local to one call, gone when it returns, so nothing to lose on restart
   if (text) {
     for (const m of text.matchAll(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) \(via ([a-z0-9_-]+)\)/gi)) {
       if (seen.has(m[1]!)) continue;
