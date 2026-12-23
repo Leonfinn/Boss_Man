@@ -646,14 +646,18 @@ export function GoogleAccount({ source, startLink = null }: { source: FundingSou
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [state, setState] = useState(source.signinState ?? null);
+  // BOS-4616: the runner isn't starting Google's tool, and why. The sign-in state beside it stays what it last was.
+  const [stop, setStop] = useState(source.signinStopReason ?? null);
   // The company whose runner gave the link: the code goes back to that same agy (each company's runner signs in on its own).
   const [linkCompany, setLinkCompany] = useState<string | null>(null);
-  const call = async (what: string, path: string, body: object, done: (r: { signedIn?: boolean | "unknown"; url?: string; expiresAt?: string; companyId?: string }) => string | null) => {
+  type Reply = { signedIn?: boolean | "unknown"; stopped?: { reason: string }; url?: string; expiresAt?: string; companyId?: string };
+  const call = async (what: string, path: string, body: object, done: (r: Reply) => string | null) => {
     setBusy(what);
     setMessage(null);
     try {
-      const r = await api<{ signedIn?: boolean | "unknown"; url?: string; expiresAt?: string; companyId?: string }>(`/api/funding-sources/${source.id}/google/${path}`, { method: "POST", body });
-      if (r.signedIn !== undefined) setState(r.signedIn === true ? "signed_in" : r.signedIn === false ? "signed_out" : "unknown");
+      const r = await api<Reply>(`/api/funding-sources/${source.id}/google/${path}`, { method: "POST", body });
+      if (r.signedIn !== undefined) setStop(r.stopped?.reason ?? null);
+      if (r.signedIn !== undefined && !r.stopped) setState(r.signedIn === true ? "signed_in" : r.signedIn === false ? "signed_out" : "unknown");
       const text = done(r);
       if (text) setMessage({ ok: true, text });
     } catch (err) {
@@ -681,7 +685,9 @@ export function GoogleAccount({ source, startLink = null }: { source: FundingSou
       : state === "signed_out"
         ? "Not signed in: Google agents are waiting"
         : state === "unknown"
-          ? "Sign-in unknown: the runner couldn't read Google's answer"
+          ? stop
+            ? "Sign-in not checked"
+            : "Sign-in unknown: the runner couldn't read Google's answer"
           : "Not signed in yet";
   return (
     <div className="google-account" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -691,6 +697,13 @@ export function GoogleAccount({ source, startLink = null }: { source: FundingSou
         </span>
         {source.signinCheckedAt && <span className="muted" style={{ fontSize: 12 }}>Checked {when(source.signinCheckedAt)}</span>}
       </div>
+      {stop && (
+        <span className="card-warning" role="status">
+          <span>
+            {stop} <strong>Signing in again doesn't help.</strong>
+          </span>
+        </span>
+      )}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
         <button type="button" className="btn small" disabled={!!busy} onClick={() => void start()}>
           {busy === "start" ? "Starting…" : link ? "Get a new link" : "Sign in to Google"}
@@ -829,7 +842,7 @@ export function SourceCard({ s }: { s: FundingStatus }) {
       </div>
       {s.source.provider === "google" && <GoogleAccount source={s.source} />}
       <CardTokens s={s} />
-      {s.source.provider === "google" && s.source.signinState !== "signed_in" ? (
+      {s.source.provider === "google" && (s.source.signinState !== "signed_in" || s.source.signinStopReason) ? (
         // BOS-3379: with no current reading the allowance is unknown; an old figure or $0.00 would mislead.
         <span className="muted">Allowance unknown{s.source.signinCheckedAt ? ` since ${when(s.source.signinCheckedAt)}` : ""}: it shows here once the runner reads it while signed in.</span>
       ) : s.credit ? (

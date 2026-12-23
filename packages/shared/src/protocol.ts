@@ -128,6 +128,12 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     error: z.string().max(300).optional(),
     /** The owner pressed Sign out on this runner and hasn't signed in since: not signed in is expected, not a lapse. */
     ownerSignedOut: z.boolean().optional(),
+    /**
+     * BOS-4616: the runner is not starting agy at all, whatever its sign-in, and why, in the words the owner reads. `sure`: this
+     * agy was seen to answer other programs, so only a new version helps; false: it may pass by itself (couldn't be checked, or a
+     * new version is being installed). `signedIn` is then "unknown". Left out by a runner from before BOS-4616.
+     */
+    stopped: z.object({ reason: z.string().min(1).max(700), sure: z.boolean() }).optional(),
   }),
   // The models an agent kind offers, from its ACP session's model option (R60).
   z.object({

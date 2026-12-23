@@ -26,6 +26,8 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   account: "an alert marker per funding source",
   "quota-held": "an alert marker per funding source",
   "google-signin": "an alert marker per funding source (BOS-3379: the Google sign-in card); the sign-in itself stays in agy on the runner",
+  "google-agy-stopped": "a card dedupe key for a runner that isn't starting Google's agy, not a setting (BOS-4616)",
+  "google-agy-stopped-owner": "the owner's card dedupe key for the same stop, not a setting (BOS-4616)",
   "used-up": "an alert card's group key per funding source, not a setting (BOS-3701)",
   "used-up-owner": "an alert card's group key per funding source, not a setting (BOS-3701)",
   "no-serving-source-repair": "an alert card's group key per funding source, not a setting (BOS-3609)",

@@ -274,6 +274,8 @@ export const runners = pgTable("runners", {
    */
   agySigninState: text("agy_signin_state"),
   agySigninCheckedAt: timestamp("agy_signin_checked_at", { withTimezone: true }),
+  /** BOS-4616: why this runner is not starting Google's agy at all, whatever its sign-in; null while it does. The sign-in state above keeps its last real answer. */
+  agyStopReason: text("agy_stop_reason"),
   createdAt: createdAt(),
 });
 
@@ -1023,6 +1025,8 @@ export const fundingSources = pgTable("funding_sources", {
    */
   signinState: text("signin_state"),
   signinCheckedAt: timestamp("signin_checked_at", { withTimezone: true }),
+  /** BOS-4616, a Google subscription only: why no runner starts Google's agy; null while any signed-in runner does. */
+  signinStopReason: text("signin_stop_reason"),
   /**
    * BOS-3701: the provider refused a run on this source for a usage limit. New wakes for its agents wait until this
    * time (the reset the provider gave), or, when it gave none, until the next 30-minute probe. After it passes, the
