@@ -91,6 +91,23 @@ const idleUpdaterUpdated: Active = {
     updater: { stage: "idle", version: "0.9.0-beta.4", error: null, report: { level: "info", text: "The updater itself was updated to 0.9.0-beta.4.", acknowledged: false } },
   },
 };
+const idleEndOfRelease: Active = {
+  ...available,
+  available: null,
+  install: {
+    linked: true,
+    updater: {
+      stage: "idle",
+      version: "0.9.0-beta.4",
+      error: null,
+      report: {
+        level: "problem",
+        text: "Updated to 0.9.0-beta.4. The previous version is kept stopped, ready to go back to. Runner add-ons are on, but the runner image with them could not be prepared, so the runners use the plain image without the browser tools. The updater itself was updated to 0.9.0-beta.4.",
+        acknowledged: false,
+      },
+    },
+  },
+};
 
 const page = (v: Active) =>
   `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<ReleaseNoticeBody v={v} busy={false} set={() => {}} install={() => {}} dismiss={() => {}} />)}</main></body></html>`;
@@ -216,6 +233,18 @@ describe.skipIf(!browser)("idle updater notice (BOS-4610)", () => {
         expect(b.overflow).toBeLessThanOrEqual(1);
         const updatedShot = scratch ? (await import("node:path")).join(scratch, `bos4610-idle-updater-updated-${d.name}.png`) : null;
         if (updatedShot) await p.screenshot({ path: updatedShot, fullPage: true });
+
+        await p.setContent(page(idleEndOfRelease), { waitUntil: "load" });
+        const c = await p.evaluate(read);
+        expect(c.text).toContain("Updated to 0.9.0-beta.4.");
+        expect(c.text).toContain("Runner add-ons are on, but the runner image with them could not be prepared");
+        expect(c.text).toContain("The updater itself was updated to 0.9.0-beta.4.");
+        expect(c.buttons.map((x) => x.text)).toEqual(["Got it"]);
+        expect(c.buttons.every((x) => x.visible && x.fits)).toBe(true);
+        expect(c.inside).toBe(true);
+        expect(c.overflow).toBeLessThanOrEqual(1);
+        const endShot = scratch ? (await import("node:path")).join(scratch, `bos4610-idle-end-of-release-${d.name}.png`) : null;
+        if (endShot) await p.screenshot({ path: endShot, fullPage: true });
       } finally {
         await p.close();
       }
