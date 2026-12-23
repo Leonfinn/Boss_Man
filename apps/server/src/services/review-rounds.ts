@@ -607,9 +607,11 @@ export async function withdrawStaleSignoff(this: ReviewSelf, ctx: ReviewCtx, tic
 
 /** Moves the ticket back to in progress and gives the agent the review. */
 export async function sendBack(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, text: string, reviewer: string, causedByRunId?: string | null) {
-  const { deps, ticketWithRepo, tellAgent } = ctx;
+  const { db, deps, ticketWithRepo, tellAgent } = ctx;
   const { t } = await ticketWithRepo(ticketId);
   await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true });
+  // BOS-4575: a card for this ticket (owner sign-off or "no agent can review") is stale the moment it leaves review.
+  await supersedeSignoffs(db, ticketId, { by: "system", note: "The ticket went back to its assignee for changes.", at: new Date().toISOString() });
   return tellAgent({ ...t, systemState: "in_progress" }, text, "review", causedByRunId);
 }
 

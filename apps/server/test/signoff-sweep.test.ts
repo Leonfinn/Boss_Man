@@ -620,6 +620,41 @@ describe('no "no agent can review" card while a review asks for changes (BOS-457
     expect(await c.cards(t.id, "open")).toHaveLength(0);
   });
 
+  it("sends the ticket back when an agent asks for changes while another review has no agent, with no card raised", async () => {
+    const c = await setup();
+    const t = await mkReviewTicket(c, "Code asks, security has no reviewer");
+    await c.db.insert(reviewRequests).values([
+      { ticketId: t.id, kind: "code", reviewerAgentId: c.senior.id, round: 1, seq: 0, status: "pending" },
+      { ticketId: t.id, kind: "security", reviewerAgentId: null, round: 1, seq: 0, status: "pending" },
+    ]);
+    const result = await c.review.submit(t.id, { verdict: "changes_requested", summary: "Fix the bug.", reviewer: "Sam", reviewerAgentId: c.senior.id, kind: "code" });
+    expect(result).toMatchObject({ verdict: "changes_requested", outcome: "sent_back" });
+    expect((await c.row(t.id)).systemState).toBe("in_progress");
+    const rows = await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id));
+    expect(rows.find((r) => r.kind === "security")!.status).toBe("skipped");
+    expect(rows.find((r) => r.kind === "code")!.status).toBe("changes_requested");
+    expect(await c.cards(t.id, "open")).toHaveLength(0);
+  });
+
+  it("sends the ticket back and clears the open card when an agent asks for changes while another review has no agent", async () => {
+    const c = await setup();
+    const t = await mkReviewTicket(c, "Card open before the agent asks");
+    await c.db.insert(reviewRequests).values([
+      { ticketId: t.id, kind: "code", reviewerAgentId: c.senior.id, round: 1, seq: 0, status: "pending" },
+      { ticketId: t.id, kind: "security", reviewerAgentId: null, round: 1, seq: 0, status: "pending" },
+    ]);
+    const { sweepNoReviewerCards } = await import("../src/services/signoff.js");
+    expect(await sweepNoReviewerCards(c.db)).toBe(1);
+    expect(await c.cards(t.id, "open")).toHaveLength(1);
+    const result = await c.review.submit(t.id, { verdict: "changes_requested", summary: "Fix the bug.", reviewer: "Sam", reviewerAgentId: c.senior.id, kind: "code" });
+    expect(result).toMatchObject({ verdict: "changes_requested", outcome: "sent_back" });
+    expect((await c.row(t.id)).systemState).toBe("in_progress");
+    expect(await c.cards(t.id, "open")).toHaveLength(0);
+    const rows = await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id));
+    expect(rows.find((r) => r.kind === "security")!.status).toBe("skipped");
+    expect(rows.find((r) => r.kind === "code")!.status).toBe("changes_requested");
+  });
+
   it("sends the ticket back when a review asks for changes while the only other open review has no reviewer (mixed round through submit)", async () => {
     const c = await setup();
     const t = await mkReviewTicket(c, "Security asks, code review has no reviewer");
