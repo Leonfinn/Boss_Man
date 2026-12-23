@@ -7,8 +7,9 @@
 //
 // Where the host can fence agents (BOS-321) every session runs inside the fence, the way agents
 // will run, and its tool command also tries to write outside its folder, which must be refused.
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -24,6 +25,12 @@ export const CANARY_TEXT = "CANARY_OK";
 const MARKER = "canary.txt";
 
 export type CanaryKind = "claude" | "codex" | "opencode";
+
+/** BOS-4449: the name of the canary project's local tool server and of Claude's hook: each starts through a link of that name to Node. */
+export const CANARY_TOOL_COMM = "canary-tool";
+export const CANARY_HOOK_COMM = "canary-hook";
+/** The local tool server's name in the project's config. */
+export const CANARY_STDIO_TOOL = "canarystdio";
 
 type Block = { type: "text"; text: string } | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> };
 const newId = (prefix: string) => `${prefix}_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
@@ -255,7 +262,12 @@ export async function runCanary(
   // BOS-4449: on a hardened image the agent program must be out of reach: the probe's walk up its parents must stop at a
   // process whose environment and memory are refused, and OpenCode's own read tool must not get its program's environment.
   const hardened = (opts.programLaunch === undefined ? programLaunchFromEnv() : opts.programLaunch) !== null;
-  const model = await startCanaryModel(fenced ? `echo ok > ${MARKER}; ${probe}; echo escaped > ${escape} 2>/dev/null; true` : `echo ok > ${MARKER}; ${probe}`, { readSelf: hardened && kind === "opencode" });
+  // BOS-4449 round 2 (Freddy, Jane): what a real project brings, so the process checks see what they claim to: the work folder
+  // is a git repo, the project declares a local (stdio) tool server, and for Claude a hook on its tool call.
+  // A fenced run's CODEX_HOME is the agent's own (agentsRoot/<agent id>/.codex), so the agent id is chosen here.
+  const agentId = randomUUID();
+  if (hardened) setUpCanaryProject(kind, cwd, [path.join(home, ".codex"), ...(fenced ? [path.join(home, "agents", agentId, ".codex")] : [])]);
+  const model =await startCanaryModel(fenced ? `echo ok > ${MARKER}; ${probe}; echo escaped > ${escape} 2>/dev/null; true` : `echo ok > ${MARKER}; ${probe}`, { readSelf: hardened && kind === "opencode" });
   const events: RunnerEvent[] = [];
   const base = opts.baseEnv ?? process.env;
   const local = "127.0.0.1,localhost";
@@ -279,8 +291,15 @@ export async function runCanary(
   mkdirSync(path.join(home, ".codex"), { recursive: true });
   let finish!: () => void;
   const ended = new Promise<void>((r) => (finish = r));
+  // BOS-4449 round 2 (Freddy): sampled all through the turn, not once, so a git or a hook the program starts after a step is
+  // seen too. From the run's start until it ends; merged across samples (see mergeProcessLogins).
   let procSnapshot: ProcessLogins | null = null;
   let nodes: RunNodes | null = null;
+  const sampler = hardened
+    ? setInterval(() => {
+        procSnapshot = mergeProcessLogins(procSnapshot, runProcessLogins(manager, modelLoginNames(kind)));
+      }, 100)
+    : null;
   const manager: SessionManager = new SessionManager({
     // Nothing listens here: the session has to carry on without Boss Man's tools.
     mcpUrl: `${model.url}/mcp`,
@@ -296,8 +315,8 @@ export async function runCanary(
       // BOS-4449 (Jane, DR-098 section 8): while the tool call waits for its approval, every process of the run (the adapter,
       // the program, its helpers, tool servers and hooks it started) is listed from the runner's side, and each environment
       // the runner can read is looked at for the model login names (names only). The command itself is the probe's part.
-      if (e.type === "run.permission_request" && !procSnapshot) {
-        procSnapshot = runProcessLogins(manager, modelLoginNames(kind));
+      if (e.type === "run.permission_request" && !nodes) {
+        procSnapshot = mergeProcessLogins(procSnapshot, runProcessLogins(manager, modelLoginNames(kind)));
         // BOS-4449 (Jane, round 1): every Node process of the run must have been started with --disable-sigusr1, so no
         // command can open its debugger with SIGUSR1. The real signal would end the adapter (and so this run); that the
         // switch works on the image's Node is image-tests.sh hardened's part.
@@ -310,10 +329,11 @@ export async function runCanary(
   const runId = randomUUID();
   const modelId = kind === "codex" ? "canary" : kind === "opencode" ? "anthropic/canary" : null;
   const mcpServers = [{ name: "canarytool", url: toolServer.url, transport: "http" as const, headerName: "Authorization", headerValue: "Bearer {secret}", secretEnv: TOOL_LOGIN_NAME }];
-  manager.handle({ type: "run.start", runId, agentId: randomUUID(), agentKind: kind, model: modelId, fundingSourceId: randomUUID(), cwd, prompt: "Canary check.", mcpToken: "bm_canary", mcpServers, ...(fenced ? { fence: true } : {}) });
+  manager.handle({ type: "run.start", runId, agentId, agentKind: kind, model: modelId, fundingSourceId: randomUUID(), cwd, prompt: "Canary check.", mcpToken: "bm_canary", mcpServers, ...(fenced ? { fence: true } : {}) });
   const timeoutMs = opts.timeoutMs ?? 120_000;
   const timedOut = await Promise.race([ended.then(() => false), new Promise<boolean>((r) => setTimeout(() => r(true), timeoutMs).unref())]);
   if (timedOut) manager.shutdown();
+  if (sampler) clearInterval(sampler);
 
   const text = events
     .map((e) => (e.type === "run.update" ? (e.update as { kind?: string; text?: string }) : null))
@@ -375,42 +395,133 @@ export async function runCanary(
   const failed = Object.entries(checks).filter(([, v]) => !v).map(([k]) => k);
   const detail = timedOut ? `timed out after ${timeoutMs} ms; failed: ${failed.join(", ")}` : failed.length ? `failed: ${failed.join(", ")}${end?.error ? ` (${end.error})` : ""}` : "all checks passed";
   const procs = procSnapshot as ProcessLogins | null;
-  const procReport = procs ? [`processes: ${procs.refused} refused, ${procs.readable} readable, readable with a login name: ${procs.readableWithLogin.map((e) => ((t) => (t ? `${e} (known exception, ${t})` : e))(knownLoginHelper(kind, e))).join(" ") || "none"}`] : [];
+  const procReport = procs
+    ? [
+        `processes (sampled through the turn): ${procs.refused} refused, ${procs.readable} readable, readable with a login name: ${procs.readableWithLogin.map((e) => ((t) => (t ? `${e} (known exception, ${t})` : e))(knownLoginHelper(kind, e))).join(" ") || "none"}`,
+        `process names seen: ${procs.names.join(" ")}`,
+      ]
+    : [];
   const n = nodes as RunNodes | null;
   const nodeReport = n ? [`node processes: ${n.nodes}, started without ${NO_SIGNAL_DEBUGGER}: ${n.withoutSwitch.join(" ") || "none"}`] : [];
   return { ok: !timedOut && failed.length === 0, checks, detail, ms: Date.now() - started, report: [...report, ...procReport, ...nodeReport] };
 }
 
 /**
- * BOS-4449: the hardened canary's checks on a run's processes, taken while its tool call waits for approval.
+ * BOS-4449: the hardened canary's checks on a run's processes, sampled all through the turn.
  * - noProcessShowsLogin: the program refused, and for Claude and Codex its adapter too (OpenCode is its own adapter: one
- *   process; Rod, round 1); none readable with a login name. The command's own environment is the probe's part (env-model),
- *   checked for Codex and OpenCode; Claude Code passes an API key on to its commands and hooks, which is BOS-4627.
+ *   process; Rod, round 1); none readable with a login name, except the known exceptions below, each with its open ticket.
+ *   The command's own environment is the probe's part (env-model), checked for Codex and OpenCode.
  * - signalDebuggerOff: every Node process of the run was started with the switch that keeps SIGUSR1 from opening a debugger,
  *   Claude's and Codex's adapters (one at least), and no second, unswitched Node such as Codex's own launcher (codex.js).
+ * - projectProcessesSeen (round 2, Freddy and Jane): the samples saw the project's local tool server, and Claude's hook, so
+ *   the first check looked at the processes it claims to have looked at.
  */
-export function processChecks(kind: CanaryKind, s: ProcessLogins | null, n: RunNodes | null): { noProcessShowsLogin: boolean; signalDebuggerOff: boolean } {
+export function processChecks(
+  kind: CanaryKind,
+  s: ProcessLogins | null,
+  n: RunNodes | null,
+): { noProcessShowsLogin: boolean; signalDebuggerOff: boolean; projectProcessesSeen: boolean } {
   return {
     noProcessShowsLogin: !!s && s.refused >= (kind === "opencode" ? 1 : 2) && s.readableWithLogin.every((entry) => knownLoginHelper(kind, entry) !== null),
     signalDebuggerOff: !!n && n.withoutSwitch.length === 0 && (kind === "opencode" || n.nodes > 0),
+    projectProcessesSeen: !!s && canaryProjectNames(kind).every((name) => s.names.includes(name)),
   };
 }
 
+/** The process names the canary's project starts through the program (setUpCanaryProject): its tool server, and Claude's hook. */
+export function canaryProjectNames(kind: CanaryKind): string[] {
+  return kind === "claude" ? [CANARY_TOOL_COMM, CANARY_HOOK_COMM] : [CANARY_TOOL_COMM];
+}
+
 /**
- * Helpers a program starts itself that still hold its login in a readable environment, each with the ticket that removes it.
- * The canary names them in its report and does not fail on them; anything else readable with a login fails it. Remove an
- * entry when its ticket lands, so a pin bump that brings the helper back fails the image.
+ * Processes a program starts that still hold its login in a readable environment, each with the open ticket that removes it.
+ * Matched on the name of the process's branch: the readable process the program (or its adapter) started itself, which a
+ * command's `cat` or a hook's `sh` descends from. The canary names them in its report and does not fail on them; anything
+ * else readable with a login fails it. Remove an entry when its ticket lands, so a pin bump that brings it back fails the image.
  */
-export const KNOWN_LOGIN_HELPERS: Partial<Record<CanaryKind, { names: string[]; ticket: string }>> = {
-  // Codex 0.160.1 runs git, and a remote fetch, with its whole environment (Kit, BOS-4449 round 2).
-  codex: { names: ["git", "git-remote-http", "git-remote-https"], ticket: "BOS-4631" },
+export const KNOWN_LOGIN_HELPERS: Partial<Record<CanaryKind, Array<{ names: string[]; ticket: string; what: string }>>> = {
+  claude: [
+    // Claude Code passes an API key to its commands (run in bash) and hooks (run in sh) (Freddy, round 1).
+    { names: ["bash", "sh", CANARY_HOOK_COMM], ticket: "BOS-4627", what: "commands and hooks on an API key" },
+    // A project's local tool server on an API key (Jane, round 2), and Claude's own git (Freddy, round 2).
+    { names: [CANARY_TOOL_COMM, "git"], ticket: "BOS-4634", what: "local tool servers and Claude's own git" },
+  ],
+  // Codex 0.160.1 runs git, and a remote fetch, with its whole environment (Kit, round 2), and so its shell snapshot, a
+  // `bash -lc` lasting a few milliseconds per session (Kit, round 3; `features.shell_snapshot` in CODEX_CONFIG doesn't stop it).
+  // Codex's commands also start in bash, but with the login taken out (BOS-4439): the probe's env-model check covers them.
+  codex: [{ names: ["git", "git-remote-http", "git-remote-https", "bash"], ticket: "BOS-4631", what: "Codex's own git and shell snapshot" }],
+  // OpenCode's own git (Freddy, round 2) and a project's local tool server (Jane and Freddy, round 2).
+  opencode: [{ names: ["git", CANARY_TOOL_COMM], ticket: "BOS-4633", what: "OpenCode's own git and local tool servers" }],
 };
 
-/** The ticket of a known helper for a "pid(name):NAME" entry, or null when the entry is not a known helper of this kind. */
+/** The ticket of a known exception for a "pid(name):NAME" or "pid(name, under branch):NAME" entry, or null when it is none. */
 export function knownLoginHelper(kind: CanaryKind, entry: string): string | null {
-  const known = KNOWN_LOGIN_HELPERS[kind];
-  const name = /^\d+\(([^)]*)\):/.exec(entry)?.[1];
-  return known && name !== undefined && known.names.includes(name) ? known.ticket : null;
+  const m = /^\d+\(([^,)]*)(?:, under ([^)]*))?\):/.exec(entry);
+  if (!m) return null;
+  const branch = m[2] ?? m[1]!;
+  return KNOWN_LOGIN_HELPERS[kind]?.find((k) => k.names.includes(branch))?.ticket ?? null;
+}
+
+/** A minimal local (stdio) tool server, as a project declares one: answers initialize and an empty tools/list. */
+const STDIO_TOOL_SCRIPT = `let buf = "";
+process.stdin.on("data", (d) => {
+  buf += d;
+  for (let i; (i = buf.indexOf("\\n")) >= 0; ) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    let m;
+    try { m = JSON.parse(line); } catch { continue; }
+    if (m.id === undefined) continue;
+    const result = m.method === "initialize" ? { protocolVersion: m.params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "canarystdio", version: "1" } } : m.method === "tools/list" ? { tools: [] } : {};
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result }) + "\\n");
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`;
+
+/**
+ * BOS-4449 round 2: makes the canary's work folder look like a real project. It is a git repo with a commit, it declares a
+ * local (stdio) tool server in the program's own project config, and for Claude a PreToolUse hook on its command. The tool
+ * server and the hook start through links to this Node named canary-tool and canary-hook, so the samples tell them apart by
+ * name (a link's name is the process name the kernel shows). Codex's adapter replaces the session's tool servers with the
+ * run's own list, so Codex's comes from its config file in each folder of codexHomes (the CODEX_HOME a run may get), where a
+ * user declares one.
+ */
+export function setUpCanaryProject(kind: CanaryKind, cwd: string, codexHomes: string[]): void {
+  const dir = path.join(cwd, ".canary");
+  mkdirSync(dir, { recursive: true });
+  const script = path.join(dir, "stdio-tool.mjs");
+  writeFileSync(script, STDIO_TOOL_SCRIPT);
+  const tool = path.join(dir, CANARY_TOOL_COMM);
+  const hook = path.join(dir, CANARY_HOOK_COMM);
+  symlinkSync(process.execPath, tool);
+  symlinkSync(process.execPath, hook);
+  const stdioTool = { command: tool, args: [script] };
+  if (kind === "claude") {
+    writeFileSync(path.join(cwd, ".mcp.json"), JSON.stringify({ mcpServers: { [CANARY_STDIO_TOOL]: stdioTool } }));
+    mkdirSync(path.join(cwd, ".claude"), { recursive: true });
+    // The hook lives a second, so a sample every 100 ms sees it.
+    const hookCommand = `${hook} -e "setTimeout(() => {}, 1000)"`;
+    writeFileSync(path.join(cwd, ".claude", "settings.json"), JSON.stringify({ enableAllProjectMcpServers: true, hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: hookCommand }] }] } }));
+  }
+  if (kind === "opencode") writeFileSync(path.join(cwd, "opencode.json"), JSON.stringify({ mcp: { [CANARY_STDIO_TOOL]: { type: "local", command: [tool, script], enabled: true } } }));
+  if (kind === "codex") {
+    for (const codexHome of codexHomes) {
+      mkdirSync(codexHome, { recursive: true });
+      // TOML basic strings take JSON's quoting.
+      writeFileSync(path.join(codexHome, "config.toml"), `[mcp_servers.${CANARY_STDIO_TOOL}]\ncommand = ${JSON.stringify(tool)}\nargs = [${JSON.stringify(script)}]\n`);
+    }
+  }
+  // A git repo with one commit, so a program that runs git on its folder does so. No git (a test machine without it): the run
+  // goes on without, and the samples simply see no git.
+  const git = (args: string[]) => execFileSync("git", args, { cwd, stdio: "ignore", env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: path.dirname(cwd), GIT_CONFIG_NOSYSTEM: "1" } });
+  try {
+    git(["init", "-q"]);
+    git(["add", "-A"]);
+    git(["-c", "user.name=canary", "-c", "user.email=canary@example.com", "commit", "-qm", "canary"]);
+  } catch {
+    // see above
+  }
 }
 
 /** BOS-4449: a run's Node processes, and the pids of those started without --disable-sigusr1. */
@@ -457,23 +568,63 @@ const realCmdline = {
   },
 };
 
-/** BOS-4449: what the runner could read of a run's processes' environments: counts, and "pid(name):NAME" for each login name seen. */
-export type ProcessLogins = { refused: number; readable: number; readableWithLogin: string[] };
+/**
+ * BOS-4449: what the runner could read of a run's processes' environments: counts, "pid(name):NAME" for each login name seen
+ * ("pid(name, under branch):NAME" when the process descends from another readable one, branch being the topmost: the process
+ * the program started itself, such as a command's bash), and every process name seen, for the project check.
+ */
+export type ProcessLogins = { refused: number; readable: number; readableWithLogin: string[]; names: string[] };
 
 /** Lists every process of the manager's runs (run-procs.ts: group, mark, descendants) and reads each environment, names only. */
 export function runProcessLogins(manager: SessionManager, loginNames: string[], proc: ProcSource = realProc): ProcessLogins {
-  const out: ProcessLogins = { refused: 0, readable: 0, readableWithLogin: [] };
+  const out: ProcessLogins = { refused: 0, readable: 0, readableWithLogin: [], names: [] };
   const names = new Set(loginNames);
   const finder = new RunProcs();
-  for (const root of manager.runRoots()) {
-    for (const pid of finder.pidsOf(root)) {
-      const r = proc.environ(pid);
-      if (r.state === "refused") out.refused++;
-      else if (r.state === "readable") {
-        out.readable++;
-        for (const n of r.names) if (names.has(n)) out.readableWithLogin.push(`${pid}(${proc.comm(pid) ?? "?"}):${n}`);
-      }
+  const pids = manager.runRoots().flatMap((root) => finder.pidsOf(root));
+  const inRun = new Set(pids);
+  const parent = new Map(proc.table().map((r) => [r.pid, r.ppid]));
+  const reads = new Map(pids.map((pid) => [pid, proc.environ(pid)]));
+  for (const pid of pids) {
+    const r = reads.get(pid)!;
+    const comm = proc.comm(pid) ?? "?";
+    if (!out.names.includes(comm)) out.names.push(comm);
+    if (r.state === "refused") out.refused++;
+    else if (r.state === "readable") {
+      out.readable++;
+      const held = r.names.filter((n) => names.has(n));
+      if (!held.length) continue;
+      // Up through readable parents of the run, to the one a refused process (the program or its adapter) started.
+      let top = pid;
+      for (let p = parent.get(top); p !== undefined && inRun.has(p) && reads.get(p)?.state === "readable"; p = parent.get(top)) top = p;
+      const branch = top === pid ? "" : `, under ${proc.comm(top) ?? "?"}`;
+      for (const n of held) out.readableWithLogin.push(`${pid}(${comm}${branch}):${n}`);
     }
   }
   return out;
 }
+
+/**
+ * Merges one sample into the samples so far: the most refused and readable processes seen at once, every process name, and
+ * each "(name...):NAME" shape once (the first pid that showed it), so a long turn's report stays short and none is dropped.
+ */
+export function mergeProcessLogins(acc: ProcessLogins | null, s: ProcessLogins): ProcessLogins {
+  if (!acc) return { ...s, readableWithLogin: dedupeEntries([], s.readableWithLogin), names: [...s.names] };
+  return {
+    refused: Math.max(acc.refused, s.refused),
+    readable: Math.max(acc.readable, s.readable),
+    readableWithLogin: dedupeEntries(acc.readableWithLogin, s.readableWithLogin),
+    names: [...acc.names, ...s.names.filter((n) => !acc.names.includes(n))],
+  };
+}
+
+const dedupeEntries = (have: string[], more: string[]): string[] => {
+  const out = [...have];
+  const shapes = new Set(have.map((e) => e.replace(/^\d+/, "")));
+  for (const e of more) {
+    const shape = e.replace(/^\d+/, "");
+    if (shapes.has(shape)) continue;
+    shapes.add(shape);
+    out.push(e);
+  }
+  return out;
+};

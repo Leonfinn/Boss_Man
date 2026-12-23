@@ -171,22 +171,24 @@ test_hardened() {
     # ends it, which is fine: no login leaves it). Node opens a debugger within milliseconds; the watch is 3 s. The control,
     # without the switch, must open one, so a probe that sees nothing proves something. Each Node is signalled only once it
     # has written its ready file: earlier, SIGUSR1 ends any Node. The canary checks the real adapters were started with the
-    # switch (canary.ts runNodesWithSwitch).
+    # switch (canary.ts runNodesWithSwitch). A debugger is seen by Node'\''s own "Debugger listening" line on its error output,
+    # with --inspect-port=0 (any free port), as program-check.test.ts does: round 2 matched a port number and had it wrong.
     signal_opens() {
-      local ready p
+      local ready err p
       ready="$(mktemp)" && rm -f "$ready"
-      "$h/node-private/node" "$@" -e "require(\"fs\").writeFileSync(process.argv[1], \"\"); setTimeout(() => {}, 20000)" "$ready" &
+      err="$(mktemp)"
+      "$h/node-private/node" --inspect-port=0 "$@" -e "require(\"fs\").writeFileSync(process.argv[1], \"\"); setTimeout(() => {}, 20000)" "$ready" 2> "$err" &
       p=$!
       for _ in $(seq 100); do test -e "$ready" && break; sleep 0.1; done
       test -e "$ready" || bad "the private Node did not start"
       kill -USR1 "$p"
       for _ in $(seq 30); do
-        if awk '\''NR > 1 && $2 ~ /:2405$/ && $4 == "0A" { found = 1 } END { exit !found }'\'' /proc/net/tcp /proc/net/tcp6; then
-          kill "$p" 2> /dev/null; wait "$p" 2> /dev/null; rm -f "$ready"; return 0
+        if grep -q "Debugger listening" "$err"; then
+          kill "$p" 2> /dev/null; wait "$p" 2> /dev/null; rm -f "$ready" "$err"; return 0
         fi
         sleep 0.1
       done
-      kill "$p" 2> /dev/null; wait "$p" 2> /dev/null; rm -f "$ready"; return 1
+      kill "$p" 2> /dev/null; wait "$p" 2> /dev/null; rm -f "$ready" "$err"; return 1
     }
     signal_opens || bad "no debugger seen in the private Node without --disable-sigusr1 (the control), so the probe proves nothing"
     if signal_opens --disable-sigusr1; then bad "SIGUSR1 opened a debugger in the private Node started with --disable-sigusr1"; fi

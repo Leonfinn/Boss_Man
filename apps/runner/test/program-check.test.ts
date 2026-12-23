@@ -106,6 +106,24 @@ describe("the start-up check reads the running program's /proc, not a file mode"
     expect(r).toMatchObject({ ok: false, reason: expect.stringMatching(/no process named codex showed under the adapter/) });
   });
 
+  it("a fork of the program that exec's into git between the name read and the environment read is not taken for a readable program (Jane, round 2)", async () => {
+    // pid 11 is the protected program; pid 12 was its fork (named codex) when its name was read, and git by the environment read.
+    const reads = new Map<number, number>();
+    const execing: ProcSource = {
+      table: () => [
+        { pid: 11, ppid: 10, pgrp: 10, start: "1" },
+        { pid: 12, ppid: 11, pgrp: 10, start: "2" },
+      ],
+      comm: (pid) => {
+        reads.set(pid, (reads.get(pid) ?? 0) + 1);
+        return pid === 12 && reads.get(pid)! > 1 ? "git" : "codex";
+      },
+      environ: (pid) => (pid === 12 ? { state: "readable", names: ["OPENAI_API_KEY", "PATH"] } : { state: "refused" }),
+    };
+    const r = await checkRunPrograms({ adapterPid: 10, program: "Codex", programNames: ["codex"], secretNames: ["OPENAI_API_KEY"], waitMs: 200, pollMs: 50, proc: execing });
+    expect(r).toMatchObject({ ok: true, protectedPids: [10, 11], readableWithLogin: ["12 git: OPENAI_API_KEY"] });
+  });
+
   it("a readable process that isn't the program (a local tool server, a slow git) holding the login: the run goes on, and it is named for the log", async () => {
     const c = await startWithLogin(shXo, ["-c", `${sleepReadable} 30 & ${sleepXo} 30 & wait`]);
     await waitForChildNamed(c.pid!, "sleep-readable");
@@ -214,8 +232,23 @@ describe("adapters start through the private execute-only Node (BOS-4449)", () =
 });
 
 describe("a run is checked before it gets any work (BOS-4449)", () => {
-  async function run(opts: { program?: string; helper?: string; proc?: ProcSource; launch?: ProgramLaunch | null }) {
+  async function run(opts: { program?: string; helper?: string; proc?: ProcSource; launch?: ProgramLaunch | null; stopWhileChecking?: boolean }) {
     const events: RunnerEvent[] = [];
+    const runId = randomUUID();
+    // stopWhileChecking: the second check sees the program late (hidden until the Stop is sent), and the Stop is sent the
+    // first time the check finds it running, so it lands while the check is still waiting (Rod, round 2).
+    let stopped = false;
+    const late: ProcSource = {
+      ...realProc,
+      comm: (pid) => {
+        const c = realProc.comm(pid);
+        if (c !== "sleep-xo" || stopped) return c;
+        stopped = true;
+        m.handle({ type: "run.cancel", runId });
+        return "not-yet";
+      },
+    };
+    const proc = opts.stopWhileChecking ? late : opts.proc;
     const logs: string[] = [];
     const work = mkdtempSync(path.join(tmpdir(), "bm-xo-run-"));
     const prompted = path.join(work, "prompted");
@@ -239,9 +272,8 @@ describe("a run is checked before it gets any work (BOS-4449)", () => {
       log: (l) => logs.push(l),
       adapterBins: { claude: FAKE },
       programLaunch: opts.launch === undefined ? { privateNode, opencode: sleepXo } : opts.launch,
-      programCheck: { waitMs: 10_000, ...(opts.proc ? { proc: opts.proc } : {}) },
+      programCheck: { waitMs: 10_000, ...(proc ? { proc } : {}) },
     });
-    const runId = randomUUID();
     m.handle({ type: "run.start", runId, agentId: randomUUID(), agentKind: "claude", model: null, fundingSourceId: randomUUID(), cwd: work, prompt: "x", mcpToken: "bm_x" });
     await ended; // the test's own time limit ends a run that never does
     m.shutdown();
@@ -261,6 +293,12 @@ describe("a run is checked before it gets any work (BOS-4449)", () => {
     expect(r.end).toMatchObject({ stopReason: "end_turn", error: null });
     expect(r.prompted).toBe(true);
     expect(r.logs.join("\n")).toMatch(/sleep-readable: ANTHROPIC_API_KEY/);
+  });
+
+  it("a Stop pressed while the program check is still waiting ends the run, and the program never gets its prompt (Rod, round 2)", async () => {
+    const r = await run({ program: sleepXo, stopWhileChecking: true });
+    expect(r.end).toMatchObject({ stopReason: "cancelled", error: null });
+    expect(r.prompted).toBe(false);
   });
 
   it("a program started from a readable file stops the run before its prompt, with the plain message", async () => {

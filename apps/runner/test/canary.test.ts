@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { knownLoginHelper, nodeOptionsOf, processChecks, runCanary } from "../src/canary.js";
+import { CANARY_HOOK_COMM, CANARY_TOOL_COMM, knownLoginHelper, mergeProcessLogins, nodeOptionsOf, processChecks, runCanary } from "../src/canary.js";
 import { levelFor, probeLandlock } from "../src/fence.js";
 import { claudeAdapterBin } from "./claude-adapter.js";
 
@@ -89,16 +89,17 @@ describe("image canary (R52)", () => {
 });
 
 describe("the hardened canary's process checks, per agent kind (BOS-4449)", () => {
-  const procs = (refused: number, readableWithLogin: string[] = []) => ({ refused, readable: readableWithLogin.length, readableWithLogin });
+  const procs = (refused: number, readableWithLogin: string[] = [], names: string[] = [CANARY_TOOL_COMM, CANARY_HOOK_COMM]) => ({ refused, readable: readableWithLogin.length, readableWithLogin, names });
   const nodes = (n: number, withoutSwitch: number[] = []) => ({ nodes: n, withoutSwitch });
+  const allPass = { noProcessShowsLogin: true, signalDebuggerOff: true, projectProcessesSeen: true };
 
   it("OpenCode is its own adapter: one refused process passes (Rod, round 1: the canary wanted two and failed real OpenCode)", () => {
-    expect(processChecks("opencode", procs(1), nodes(0))).toEqual({ noProcessShowsLogin: true, signalDebuggerOff: true });
+    expect(processChecks("opencode", procs(1), nodes(0))).toEqual(allPass);
   });
 
   it("Claude and Codex need the adapter and the program refused, and the adapter started with the switch", () => {
     for (const kind of ["claude", "codex"] as const) {
-      expect(processChecks(kind, procs(2), nodes(1))).toEqual({ noProcessShowsLogin: true, signalDebuggerOff: true });
+      expect(processChecks(kind, procs(2), nodes(1))).toEqual(allPass);
       expect(processChecks(kind, procs(1), nodes(1)).noProcessShowsLogin).toBe(false);
       expect(processChecks(kind, procs(2), nodes(0)).signalDebuggerOff).toBe(false);
     }
@@ -107,14 +108,35 @@ describe("the hardened canary's process checks, per agent kind (BOS-4449)", () =
   it("fails on a readable process holding a login, an unswitched Node (Codex's own launcher), or no reading at all", () => {
     expect(processChecks("codex", procs(3, ["12(codex-helper):OPENAI_API_KEY"]), nodes(1)).noProcessShowsLogin).toBe(false);
     expect(processChecks("codex", procs(3), nodes(2, [13])).signalDebuggerOff).toBe(false);
-    expect(processChecks("claude", null, null)).toEqual({ noProcessShowsLogin: false, signalDebuggerOff: false });
+    expect(processChecks("claude", null, null)).toEqual({ noProcessShowsLogin: false, signalDebuggerOff: false, projectProcessesSeen: false });
   });
 
-  it("Codex's own git helpers are a named exception with their ticket, for Codex only", () => {
-    expect(processChecks("codex", procs(2, ["12(git):OPENAI_API_KEY", "13(git-remote-http):OPENAI_API_KEY"]), nodes(1)).noProcessShowsLogin).toBe(true);
+  it("fails when the samples never saw the project's tool server (or Claude's hook): the check would not have looked at them (Freddy, round 2)", () => {
+    expect(processChecks("opencode", procs(1, [], ["opencode"]), nodes(0)).projectProcessesSeen).toBe(false);
+    expect(processChecks("claude", procs(2, [], ["claude", CANARY_TOOL_COMM]), nodes(1)).projectProcessesSeen).toBe(false);
+    expect(processChecks("codex", procs(2, [], ["codex", CANARY_TOOL_COMM]), nodes(1)).projectProcessesSeen).toBe(true);
+  });
+
+  it("each known exception is named with its open ticket, matched on the process the program started (its branch)", () => {
+    expect(processChecks("codex", procs(2, ["12(git):OPENAI_API_KEY", "13(git-remote-http, under git):OPENAI_API_KEY"]), nodes(1)).noProcessShowsLogin).toBe(true);
     expect(knownLoginHelper("codex", "12(git):OPENAI_API_KEY")).toBe("BOS-4631");
-    expect(processChecks("opencode", procs(1, ["12(git):ANTHROPIC_API_KEY"]), nodes(0)).noProcessShowsLogin).toBe(false);
     expect(knownLoginHelper("codex", "12(gitx):OPENAI_API_KEY")).toBeNull();
+    expect(knownLoginHelper("codex", `12(${CANARY_TOOL_COMM}):OPENAI_API_KEY`)).toBeNull(); // Codex gives its tool servers no login
+    expect(knownLoginHelper("codex", "12(bash):OPENAI_API_KEY")).toBe("BOS-4631"); // its shell snapshot (round 3)
+    expect(knownLoginHelper("opencode", "12(git):OPENCODE_CONFIG_CONTENT")).toBe("BOS-4633");
+    expect(knownLoginHelper("opencode", `12(${CANARY_TOOL_COMM}):ANTHROPIC_API_KEY`)).toBe("BOS-4633");
+    expect(knownLoginHelper("opencode", "12(cat, under bash):ANTHROPIC_API_KEY")).toBeNull(); // OpenCode's commands hold none (BOS-4439)
+    expect(knownLoginHelper("claude", "12(cat, under bash):ANTHROPIC_API_KEY")).toBe("BOS-4627");
+    expect(knownLoginHelper("claude", `12(${CANARY_HOOK_COMM}, under sh):ANTHROPIC_API_KEY`)).toBe("BOS-4627");
+    expect(knownLoginHelper("claude", `12(${CANARY_TOOL_COMM}):ANTHROPIC_API_KEY`)).toBe("BOS-4634");
+    expect(knownLoginHelper("claude", "12(git):CLAUDE_CODE_OAUTH_TOKEN")).toBe("BOS-4634");
+    expect(knownLoginHelper("claude", "12(claude-helper):ANTHROPIC_API_KEY")).toBeNull();
+  });
+
+  it("samples merge: the most refused at once, every name, and each shape once", () => {
+    const a = { refused: 1, readable: 1, readableWithLogin: ["12(git):X"], names: ["node", "git"] };
+    const b = { refused: 2, readable: 0, readableWithLogin: ["40(git):X", "41(cat, under bash):X"], names: ["node", "claude"] };
+    expect(mergeProcessLogins(mergeProcessLogins(null, a), b)).toEqual({ refused: 2, readable: 1, readableWithLogin: ["12(git):X", "41(cat, under bash):X"], names: ["node", "git", "claude"] });
   });
 
   it("reads the switch only where Node takes it: before the script", () => {

@@ -901,6 +901,8 @@ export class SessionManager {
       ...(tuning.proc ? { proc: tuning.proc } : {}),
       ...(tuning.waitMs !== undefined ? { waitMs: tuning.waitMs } : {}),
     });
+    // Stopped, or ended, while the check waited (Rod, round 2): the run is over, and nothing after the check may run.
+    if (!this.runs.has(cmd.runId)) return false;
     if (r.ok) {
       // Not the program: a project's local tool server, a hook or a helper holding a login name. Logged, names only; taking the
       // login out of those processes is not this check's job (program-check.ts), so the run goes on.
@@ -2200,6 +2202,9 @@ export class SessionManager {
       if (cmd.agentKind === "claude") dropMcp();
       state.sessionId = session.sessionId;
       // BOS-4449: the program has started (Claude Code and Codex start theirs by session/new): checked before it gets any work.
+      // The session id is set first (the OpenCode prune leaves a live run's session alone), so a Stop now goes to cancel,
+      // not abort: until the prompt there is no turn to cancel, so a Stop ends the run (Rod, round 2: it was lost).
+      state.cancel = () => finish("cancelled", null);
       if (!(await this.checkPrograms(cmd, child, env, true, finish))) return;
       if (session.resumed) {
         const earlier = this.sessionCosts.get(session.sessionId);
@@ -2214,6 +2219,7 @@ export class SessionManager {
         if (!session.resumed) storeTokens = NO_OPENCODE_TOKENS;
         else storeTokens = this.sessionTokens.get(session.sessionId) ?? (await readStore());
       }
+      if (!this.runs.has(cmd.runId)) return; // stopped (or ended) during the check or the read above: no prompt
       state.cancel = () => void agent.notify(methods.agent.session.cancel, { sessionId: session.sessionId });
       // Steering (BOS-1016): claude-agent-acp and codex-acp advertise it; OpenCode doesn't, so its messages wait for the turn to end.
       // promptRequired makes the adapter hand an idle session's message back to us instead of starting a detached turn,

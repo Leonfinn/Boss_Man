@@ -8,8 +8,10 @@
 // process), never by "a second protected process": a fork of the adapter that has not exec'd yet is still a copy of the
 // protected adapter and would pass for it (Freddy and Rod, round 1). Anything else the program starts before it gets work (a
 // project's local tool server, a hook, a slow `git`) is not the program: a readable one holding a login name is reported to
-// the runner's log, never a reason to stop the run, because this ticket does not take logins out of those processes (the
-// tool server's own login is BOS-4439's; a project's own local server inherits the program's environment).
+// the runner's log, never a reason to stop the run, because this ticket does not take logins out of those processes. Each
+// such case has its open ticket (DR-098 section 10; the image canary's KNOWN_LOGIN_HELPERS): Claude's commands and hooks on
+// an API key, BOS-4627; Claude's local tool servers and own git, BOS-4634; Codex's own git and shell snapshot, BOS-4631;
+// OpenCode's own git and local tool servers, BOS-4633.
 //
 // What makes a read work: a program file the user can read (an image or pack from before this change, a pin that unpacks
 // itself to a readable file), a runner started as root (root reads every process's /proc), or a host with
@@ -133,9 +135,12 @@ export async function checkRunPrograms(opts: {
     let program: number | null = null;
     const others: string[] = [];
     for (const pid of kids) {
-      const comm = proc.comm(pid);
+      let comm = proc.comm(pid);
       if (comm === null) continue;
       const r = proc.environ(pid);
+      // Jane, round 2: a fork of the program that exec'd (say into git) between the two reads still had the program's name
+      // when it was read; it is not the program. Read again after a readable result, so a good run isn't stopped for it.
+      if (names.has(comm) && r.state === "readable") comm = proc.comm(pid) ?? comm;
       if (names.has(comm)) {
         if (r.state === "readable") return readable(`the agent program's process (pid ${pid}, ${comm}) let the runner read its environment${heldText(r.names, secret)}`);
         if (r.state === "refused") program ??= pid;
