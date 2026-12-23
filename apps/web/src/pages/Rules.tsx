@@ -54,7 +54,7 @@ function describeMatch(m: Match, agents: Agent[] = []) {
   if (m.destructive) parts.push("the command deletes or destroys data (Boss Man reads what each part runs, however it's written)");
   if (m.tempCleanupOnly) parts.push("its only deletes are of entries directly in /tmp");
   if (m.reservedTmpRemoval) parts.push("it removes one of Boss Man's own /tmp entries (a check slot, a skills folder)");
-  if (m.protectedFileWrite) parts.push("it writes to a file that holds an agent's permissions, hooks, git settings or shell start-up rules");
+  if (m.protectedFileWrite) parts.push("it changes a file that decides what an agent may do without asking, or a file that can run commands by itself");
   if (m.workingCopyOnly) parts.push("its deletes are plain paths in the agent's own working copy (or /tmp)");
   if (m.inlineCodeOnly) parts.push("it runs inline interpreter code with no outside deletes, pushes or secrets");
   if (m.safeOnly) parts.push("it is not a destructive or pushing command");
