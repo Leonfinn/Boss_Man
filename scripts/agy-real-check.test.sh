@@ -35,7 +35,10 @@ while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; http*) url=$1 ;; esac; 
 echo "$url" >>"$STUB_DIR/urls"
 case "$url" in *codeload*) cp "$STUB_DIR/repo.tgz" "$out" ;; *) cp "$STUB_DIR/agy.tgz" "$out" ;; esac
 EOF
-printf '#!/bin/sh\ncase "$1" in -r) echo 6.0.0 ;; *) echo aarch64 ;; esac\n' >"$t/bin/uname"
+cat >"$t/bin/uname" <<'EOF'
+#!/bin/sh
+case "$1" in -r) echo 6.0.0 ;; *) echo aarch64 ;; esac
+EOF
 printf '#!/bin/sh\necho 1000\n' >"$t/bin/id"
 printf '#!/bin/sh\nexit 0\n' >"$t/bin/npx"
 chmod +x "$t"/bin/*

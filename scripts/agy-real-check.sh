@@ -16,7 +16,7 @@ machine="not reached"
 agy_line="not reached"
 sha_line="not checked"
 tests_line="none ran"
-sandbox_line="not reached"
+sandbox_line="fence: not reached"
 failures=""
 work=""
 
@@ -58,6 +58,7 @@ if [ "$(id -u)" = 0 ]; then
   exec runuser -u node -- env HOME=/home/node bash "$0" "$@"
 fi
 
+stage="making a temporary folder"
 work=$(mktemp -d)
 mkdir "$work/repo" "$work/agy" "$work/home"
 
