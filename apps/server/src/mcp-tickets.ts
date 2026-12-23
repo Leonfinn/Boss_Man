@@ -786,15 +786,16 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       if (state === "watching" && !(await watchingRule(db, ticketId))) return fail(WATCHING_REFUSAL);
       if (watching_for?.trim()) {
         let [m] = await db.select({ mergeCommit: tickets.mergeCommit, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, goLiveWait: tickets.goLiveWait }).from(tickets).where(eq(tickets.id, ticketId));
+        const landed = (x: typeof m) => !!(x?.mergeCommit || (withCriteria.noCode && x?.mergedAt));
         // BOS-2967: a check ticket never merges; it watches on behalf of the build it checks, once that build is live,
         // and its watch ends from that build's go-live (the same rule event-check-end.ts applies to it).
-        if (!m?.mergeCommit && withCriteria.checksTicketId && withCriteria.checksCriterion) {
+        if (!landed(m) && withCriteria.checksTicketId && withCriteria.checksCriterion) {
           const [p] = await db.select({ mergeCommit: tickets.mergeCommit, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, goLiveWait: tickets.goLiveWait }).from(tickets).where(and(eq(tickets.id, withCriteria.checksTicketId), eq(tickets.companyId, scope.companyId)));
           if (!p?.mergeCommit) return fail("A watch on a check ticket starts once the ticket it checks has merged and is live. That ticket has not merged yet.");
           if (p.goLiveWait && !p.liveAt) return fail("The ticket this checks has merged but is not live yet. Set the watch once it is live; Boss Man wakes you at go-live.");
           m = p;
         }
-        if (!m?.mergeCommit) return fail("A watch is for a merged ticket whose after-merge checks wait for a later event. This ticket has not merged.");
+        if (!m || !landed(m)) return fail("A watch is for a merged ticket whose after-merge checks wait for a later event. This ticket has not merged.");
         // BOS-2863: a watch on an event (a named trigger, or words like "the next real update") ends EVENT_WATCH_DAYS after go-live
         // by default; an earlier date is fine, a later one (up to WATCH_MAX_DAYS) needs a one-line reason.
         if (watch_trigger || (eventWatchPhrase(watching_for) && !longWatchPhrase(watching_for))) {

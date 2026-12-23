@@ -9,7 +9,7 @@
 // Which tickets should be watching (the DR-080 table):
 // - merged (merge_commit set), not done, in Blocked or In progress, with an after-merge criterion not yet reported;
 // - a check ticket (checks_ticket_id) whose build is merged and not cancelled, in Ready, In progress or Blocked.
-import { and, asc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { failedAfterMerge, unreportedAfterMerge, type SystemState } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { projects, tickets, workflowColumns } from "../db/schema.js";
@@ -70,7 +70,7 @@ export async function watchingPlan(db: Db): Promise<WatchingPlan> {
   const merged = await db
     .select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, criteria: tickets.acceptanceCriteria, note: tickets.stateNote })
     .from(tickets)
-    .where(and(isNotNull(tickets.mergeCommit), inArray(tickets.systemState, MERGED_FROM), isNull(tickets.outcome)));
+    .where(and(or(isNotNull(tickets.mergeCommit), and(eq(tickets.noCode, true), isNotNull(tickets.mergedAt))), inArray(tickets.systemState, MERGED_FROM), isNull(tickets.outcome)));
   const build = sql`(select b.merge_commit is not null and b.outcome is distinct from 'cancelled' from ${tickets} b where b.id = ${tickets.checksTicketId})`;
   const checks = await db
     .select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState })
@@ -154,17 +154,20 @@ export const WATCHING_REFUSAL =
 
 const buildMerged = (checksTicketId: unknown) => sql`exists (select 1 from ${tickets} b where b.id = ${checksTicketId} and b.merge_commit is not null and b.outcome is distinct from 'cancelled')`;
 
+/** BOS-4626: a ticket whose approved work landed: a code merge, or a no-code ticket with mergedAt recorded. */
+const landedSql = sql`(${tickets.mergeCommit} is not null or (${tickets.noCode} = true and ${tickets.mergedAt} is not null))`;
+
 /** True for a merged ticket, or a check ticket whose build merged and was not cancelled: never Blocked (DR-080). */
 export async function mergedOrChecksMerged(db: Db, ticketId: string): Promise<boolean> {
-  const [t] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, ticketId), sql`(${tickets.mergeCommit} is not null or ${buildMerged(tickets.checksTicketId)})`));
+  const [t] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, ticketId), sql`(${landedSql} or ${buildMerged(tickets.checksTicketId)})`));
   return !!t;
 }
 
 /** The DR-080 rule for Watching: merged with an after-merge criterion unreported, or a check whose build merged. */
 export async function watchingRule(db: Db, ticketId: string): Promise<"merged" | "check" | null> {
-  const [t] = await db.select({ mergeCommit: tickets.mergeCommit, criteria: tickets.acceptanceCriteria, note: tickets.stateNote, checksTicketId: tickets.checksTicketId, built: sql<boolean>`${buildMerged(tickets.checksTicketId)}` }).from(tickets).where(eq(tickets.id, ticketId));
+  const [t] = await db.select({ mergeCommit: tickets.mergeCommit, mergedAt: tickets.mergedAt, noCode: tickets.noCode, criteria: tickets.acceptanceCriteria, note: tickets.stateNote, checksTicketId: tickets.checksTicketId, built: sql<boolean>`${buildMerged(tickets.checksTicketId)}` }).from(tickets).where(eq(tickets.id, ticketId));
   if (!t) return null;
-  if (t.mergeCommit) return unreportedAfterMerge(t.criteria, t.note).length ? "merged" : null;
+  if (t.mergeCommit || (t.noCode && t.mergedAt)) return unreportedAfterMerge(t.criteria, t.note).length ? "merged" : null;
   return t.checksTicketId && t.built ? "check" : null;
 }
 
@@ -199,7 +202,7 @@ export async function watchingViolations(db: Db, companyId?: string): Promise<st
       and(
         eq(tickets.systemState, "blocked"),
         companyId ? eq(tickets.companyId, companyId) : undefined,
-        sql`(${tickets.mergeCommit} is not null or ${buildMerged(tickets.checksTicketId)})`,
+        sql`(${landedSql} or ${buildMerged(tickets.checksTicketId)})`,
       ),
     );
   return rows.map((r) => r.id);

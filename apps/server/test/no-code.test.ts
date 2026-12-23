@@ -293,6 +293,20 @@ describe("a no-code ticket in review", () => {
     expect(await row(t.id)).toMatchObject({ systemState: "done", outcome: "completed" });
   });
 
+  // BOS-4626: a no-code ticket whose approved work landed has no commit, so mergedAt is its merge time and its watch
+  // has an end date on the Board and in the end sweep.
+  it("an approved no-code ticket with an after-merge criterion goes to Watching with mergedAt and an end date", async () => {
+    const text = "A week after go-live, the disk stays small";
+    const t = await ctx.ticket(ctx.withRepo.id, { noCode: true, systemState: "review", acceptanceCriteria: [{ text, after: "merge" }] });
+    expect((await approveAndWait(ctx.req, t.id)).statusCode).toBe(202);
+    const r = await row(t.id);
+    expect(r.systemState).toBe("watching");
+    expect(r.mergeCommit).toBeNull();
+    expect(r.mergedAt).toBeTruthy();
+    const card = (await ctx.work.board(ctx.withRepo.id)).columns.flatMap((c) => c.tickets).find((x) => x.id === t.id);
+    expect(card?.watchEndsAt).toBe(new Date(r.mergedAt!.getTime() + 14 * 86_400_000).toISOString());
+  });
+
   it("does not show a ticket that is already approved and landing, or has a pull request", async () => {
     const landing = await ctx.ticket(ctx.withRepo.id, { systemState: "review" });
     await ctx.db.insert(reviewRequests).values({ ticketId: landing.id, kind: "code", round: 1, status: "approved" });

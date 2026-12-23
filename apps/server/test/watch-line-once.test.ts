@@ -308,7 +308,8 @@ describe("BOS-2934: one watch, one entry", () => {
     const b = await c.build({ criteria: [BEFORE, PLAIN], at, liveDaysAgo: 0 });
     const k = await c.check(b.id, 2, PLAIN.text, { createdAt: at });
     const card = await c.card(k.id);
-    const expected = new Date(at.getTime() + 14 * DAY).toISOString();
+    // BOS-4626: an event watch ends 7 days after go-live on the Board too, not the old 14-day default.
+    const expected = new Date(at.getTime() + 7 * DAY).toISOString();
     expect(card.watchEndsAt).toBe(expected);
     expect((await c.card(b.id)).watchEndsAt).toBe(expected);
     // Not a check ticket and not merged: no watch date.

@@ -1,5 +1,6 @@
 // When an after-merge check can be made (BOS-1021): not at merge, but once the merged commit is live on the
 // server and, for runner code, once the runners are on an image built from it.
+import { criterionText, isAfterMerge, longWatchDays, readCriteria } from "./acceptance.js";
 
 /**
  * What "Build and update runners" builds from (BOS-1648): the Dockerfiles of the three images it builds (runner,
@@ -182,7 +183,7 @@ export const DURATION_WATCH_NOT_OBSERVED = "nothing reported by the end of the w
  * BOS-3415, where "the owner's paste of the readout is quoted on the ticket" was written "3 pass: not observed in 7 days"
  * over a card whose only answer timed out.
  */
-const OWNER_READING = /\b(?:owner(?:'s|s')?\s+(?:own\s+)?(?:paste|screenshot|screen\s?shot|photo|figures?|numbers?|readout|reading|measurements?)|paste[sd]?\b|screenshot|screen\s?shot|quoted on the ticket)\b/i;
+const OWNER_READING = /\b(?:owner(?:'s|s')?\s+(?:own\s+)?(?:paste|screenshot|screen\s?shot|photo|figures?|numbers?|counts?|readout|reading|measurements?)|paste[sd]?\b|screenshot|screen\s?shot|quoted on the ticket|figures?|numbers?|counts?|readouts?|measurements?|(?:is|stays?|remains?)\s+(?:low enough|under|below|above|at most|at least))\b/i;
 export function needsOwnerReading(text: string): boolean {
   return OWNER_READING.test(text);
 }
@@ -251,18 +252,57 @@ export type WatchEndTicket = {
   watchUntil?: Date | string | null;
   liveAt?: Date | string | null;
   mergedAt?: Date | string | null;
+  /** BOS-4626: the criteria let the Board use the same watch-end rule as the sweep (7-day event, 14-day duration floor). */
+  acceptanceCriteria?: unknown;
 };
 
+export type WatchEnd = { endsAt: Date | null; explicit: boolean };
+
+/** BOS-4626: a code merge (mergeCommit) or a no-code ticket whose approved work landed (mergedAt). */
+const landedWatch = (t: WatchEndTicket): boolean => !!(t.mergeCommit || t.mergedAt);
+
 /**
- * BOS-3949 / BOS-4030: the watch end the Board's Watching column uses (BOS-3119), shared by the Board payload (work.ts)
- * and the tickets tool (mcp.ts) so the two can't disagree. A merged ticket uses its own watchEndsAt; a split-out
- * check ticket whose build has merged uses its own watchUntil if set (matching eventCheckEndSweep), else its merged
- * build's watchEndsAt; anything else has no watch end (endsAt: null). `explicit` is true when the date came from a
- * recorded watchUntil, false when it fell back to the 14-day default or is null.
+ * BOS-4626: the real end of a watch, using the same rules as the end sweep: a duration criterion ends at the latest of
+ * its named length plus a day, 14 days after go-live and any recorded watchUntil; every other criterion ends 7 days
+ * after go-live or at the recorded watchUntil. Without criteria it falls back to watchEndsAt (the old 14-day default).
  */
-export function boardWatchEnd(t: WatchEndTicket, parent?: WatchEndTicket | null): { endsAt: Date | null; explicit: boolean } {
-  if (t.mergeCommit) return { endsAt: watchEndsAt(t), explicit: !!t.watchUntil };
-  if (!parent?.mergeCommit) return { endsAt: null, explicit: false };
-  if (t.watchUntil) return { endsAt: new Date(t.watchUntil), explicit: true };
-  return { endsAt: watchEndsAt(parent), explicit: !!parent.watchUntil };
+export function watchEndFor(t: WatchEndTicket, watchUntilOverride?: Date | string | null): WatchEnd {
+  const watchUntil = watchUntilOverride ?? t.watchUntil ?? null;
+  const criteria = readCriteria(t.acceptanceCriteria);
+  const after = criteria.filter(isAfterMerge);
+  const texts = (after.length ? after : criteria).map(criterionText);
+  if (!texts.length) return { endsAt: watchEndsAt({ ...t, watchUntil }), explicit: !!watchUntil };
+  const ends: Date[] = [];
+  for (const text of texts) {
+    const days = longWatchDays(text);
+    const e = days !== null ? durationWatchEndsAt({ watchUntil, liveAt: t.liveAt, mergedAt: t.mergedAt }, days) : eventWatchEndsAt({ watchUntil, liveAt: t.liveAt, mergedAt: t.mergedAt });
+    if (e) ends.push(e);
+  }
+  if (!ends.length) return { endsAt: watchUntil ? new Date(watchUntil) : null, explicit: !!watchUntil };
+  const endsAt = new Date(Math.max(...ends.map((d) => d.getTime())));
+  const eventDefault = !watchUntil && texts.every((text) => longWatchDays(text) === null);
+  return { endsAt, explicit: !!watchUntil || eventDefault };
+}
+
+/**
+ * BOS-3949 / BOS-4030 / BOS-4626: the watch end the Board's Watching column uses (BOS-3119), shared by the Board payload
+ * (work.ts) and the tickets tool (mcp.ts) so the two can't disagree with the end sweep. A landed ticket uses its own
+ * criteria-aware end; a split-out check ticket whose build has landed uses its own watchUntil if set, else its build's
+ * watch end, and ends with the last folded build that has merged and gone live (folded, from the server's look-up);
+ * anything else has no watch end (endsAt: null). `explicit` is true when the date came from a recorded watchUntil (or
+ * an event's 7-day default), false when it fell back to the 14-day duration default or is null.
+ */
+export function boardWatchEnd(t: WatchEndTicket, parent?: WatchEndTicket | null, folded?: ReadonlyArray<WatchEndTicket>): WatchEnd {
+  if (landedWatch(t)) return watchEndFor(t);
+  if (!parent || !landedWatch(parent)) return { endsAt: null, explicit: false };
+  const base = watchEndFor(parent, t.watchUntil ?? parent.watchUntil ?? null);
+  let endsAt = base.endsAt;
+  const explicit = !!t.watchUntil || !!parent.watchUntil || base.explicit;
+  for (const f of folded ?? []) {
+    if (!landedWatch(f)) continue;
+    const w = watchEndFor(f);
+    if (!w.endsAt) return { endsAt: null, explicit };
+    if (endsAt && w.endsAt.getTime() > endsAt.getTime()) endsAt = w.endsAt;
+  }
+  return { endsAt, explicit };
 }

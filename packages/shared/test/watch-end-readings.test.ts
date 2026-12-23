@@ -14,6 +14,9 @@ describe("BOS-4269: needsOwnerReading", () => {
       "The owner's figures for the month are quoted on the ticket",
       "The readout the owner pastes shows November's totals",
       "The owner's own readout shows the January figure",
+      // BOS-4626: a measured count or a figure the watch must see, not a fault that never came.
+      "A week after go-live, the stuck-work check's in-progress-no-run count stays at 3 or fewer",
+      "A week after the fixes are live, the disk growth per day is low enough that the disk does not fill within 60 days",
     ]) expect(needsOwnerReading(t), t).toBe(true);
   });
 

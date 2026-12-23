@@ -22,7 +22,7 @@
 // own and whose assignee reports. Since a criterion that only now gets an end may be weeks past its 7 days, nothing
 // closes with less than a day's notice: a criterion not yet warned about with less than a day left gets a day from the
 // warning (warnOnce).
-import { and, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import {
   DURATION_WATCH_NOT_OBSERVED,
   WATCH_DEFAULT_DAYS,
@@ -202,31 +202,53 @@ export async function eventCheckEndSweep(db: Db, deps: EventCheckDeps): Promise<
     // BOS-2962: every criterion but a duration watch ends; an old one the runner could never observe has its own line.
     // DR-080: a duration watch ends too, at its own length (durationWatchEndsAt), with its own line.
     const kind = watchKind(criterionText(criterion), check.createdAt);
-    // A real reading the assignee already wrote on the check is kept and the check is left to them to close.
     const own = readCriteria(check.acceptanceCriteria);
-    if (readVerdicts(own, check.stateNote).some((r) => r.verdict !== null)) continue;
+    const verdicts = readVerdicts(own, check.stateNote);
+    // A real reading the assignee already wrote on every criterion is kept and the check is left to them to close.
+    if (own.length && verdicts.every((r) => r.verdict !== null)) continue;
+    // A failed check goes back to its assignee's work, never closed passed here.
+    if (verdicts.some((r) => r.verdict === "fail")) continue;
     const from = parent.liveAt ?? parent.mergedAt;
-    const endOf = (b: { liveAt: Date | null; mergedAt: Date | null }, watchUntil: Date | null) =>
-      kind.kind === "duration" ? durationWatchEndsAt({ watchUntil, liveAt: b.liveAt, mergedAt: b.mergedAt }, kind.days) : eventWatchEndsAt({ watchUntil, liveAt: b.liveAt, mergedAt: b.mergedAt });
-    let ends = old && kind.kind !== "duration" ? (from ? await backfillEnd(db, check, from, now) : null) : endOf(parent, check.watchUntil);
+    const endOf = (b: { liveAt: Date | null; mergedAt: Date | null }, watchUntil: Date | null, k: WatchKind = kind) =>
+      k.kind === "duration" ? durationWatchEndsAt({ watchUntil, liveAt: b.liveAt, mergedAt: b.mergedAt }, k.days) : eventWatchEndsAt({ watchUntil, liveAt: b.liveAt, mergedAt: b.mergedAt });
+    const ownWatchUntil = check.watchUntil ?? parent.watchUntil;
+    let ownEnd = old && kind.kind !== "duration" ? (from ? await backfillEnd(db, check, from, now) : null) : endOf(parent, ownWatchUntil);
     // BOS-2855: a check other builds' criteria were folded into ends with the last of them, since each build's watch
-    // starts at its own go-live; one not live yet means no end yet.
+    // starts at its own go-live. BOS-4626: only a merged build waiting for go-live still holds the end; a build that has
+    // not merged (or was cancelled) can't be read, so it does not hold the check open and its criterion is never passed.
     const folded = await db
-      .select({ t: tickets })
+      .select({ ownCriterion: checkTicketLinks.ownCriterion, criterion: checkTicketLinks.criterion, b: tickets })
       .from(checkTicketLinks)
       .innerJoin(tickets, eq(tickets.id, checkTicketLinks.ticketId))
       .where(eq(checkTicketLinks.checkTicketId, check.id));
-    for (const { t: b } of folded) {
-      const e = b.mergeCommit && !(b.goLiveWait && !b.liveAt) ? endOf(b, null) : null;
-      ends = e && ends ? (e > ends ? e : ends) : null;
+    const unresolved = new Set<number>(); // own criterion numbers (1-based) whose work has not merged or gone live
+    let pendingGate = false;
+    const foldedEnds: Date[] = [];
+    for (const x of folded) {
+      const bCrit = readCriteria(x.b.acceptanceCriteria)[x.criterion - 1];
+      if (!x.b.mergeCommit || x.b.outcome === "cancelled" || !bCrit || !isAfterMerge(bCrit)) {
+        unresolved.add(x.ownCriterion);
+        continue;
+      }
+      if (x.b.goLiveWait && !x.b.liveAt) {
+        pendingGate = true;
+        continue;
+      }
+      const e = endOf(x.b, x.b.watchUntil, watchKind(criterionText(bCrit), check.createdAt));
+      if (e) foldedEnds.push(e);
+      else unresolved.add(x.ownCriterion);
     }
-    if (!ends) continue;
+    if (pendingGate) continue;
+    const ends = [ownEnd, ...foldedEnds].filter((d): d is Date => !!d);
+    if (!ends.length) continue;
+    const due = new Date(Math.max(...ends.map((d) => d.getTime())));
     // Outside the warning window neither warnOnce nor the end path reads any card, so keep the 60-second sweep off them.
-    if (ends.getTime() - now.getTime() > EVENT_WATCH_WARN_HOURS * HOUR) continue;
+    if (due.getTime() - now.getTime() > EVENT_WATCH_WARN_HOURS * HOUR) continue;
     const line = kind.kind === "duration" ? DURATION_WATCH_NOT_OBSERVED : !old ? EVENT_WATCH_NOT_OBSERVED : kind.kind === "blind" ? RUNNER_BLIND_CLOSED : OLD_WATCH_NOT_OBSERVED;
     const ref = ticketRef(prefix, check.number) ?? check.id.slice(0, 8);
-    // BOS-4269: a criterion that needs a positive reading (a paste, a screenshot, a figure), or whose owner card said it
-    // did not work, is never written as "pass: not observed". It stays not reported and someone is woken for the reading.
+    // BOS-4269: a criterion that needs a positive reading (a paste, a screenshot, a measured figure or count), or whose
+    // owner card said it did not work, is never written as "pass: not observed". It stays not reported and one alert wakes
+    // someone for the reading. BOS-4626: the same holds for a folded criterion whose work has not merged or gone live.
     const [checkFailed, parentFailed] = await Promise.all([failedOwnerCardCriteria(db, check.companyId, check.id), failedOwnerCardCriteria(db, check.companyId, parent.id)]);
     // The check's own criterion 1 (index 0) is criterion n of parent; folded criteria keep their own index in `own`.
     // Numbers are the check ticket's own criterion numbers, which is what its assignee reports.
@@ -237,18 +259,28 @@ export async function eventCheckEndSweep(db: Db, deps: EventCheckDeps): Promise<
       const answer = checkFailed.get(i);
       if (answer !== undefined) failed.set(i + 1, answer);
     }
-    const reading = failed.size > 0 || needsOwnerReading(criterionText(criterion));
-    const w = await warnOnce(db, deps, check, { ref, ends, now, numbers: [n], legacy: [n], line, reading });
+    const readingNumbers: number[] = [];
+    const unresolvedNumbers: number[] = [];
+    for (let i = 0; i < own.length; i++) {
+      if (verdicts[i]!.verdict !== null) continue;
+      if (failed.has(i + 1) || needsOwnerReading(criterionText(own[i]!))) readingNumbers.push(i + 1);
+      if (unresolved.has(i + 1)) unresolvedNumbers.push(i + 1);
+    }
+    const stopped = readingNumbers.length > 0 || unresolvedNumbers.length > 0;
+    const w = await warnOnce(db, deps, check, { ref, ends: due, now, numbers: [n], legacy: [n], line, reading: stopped });
     if (w.warned) warned++;
     if (w.ends.getTime() > now.getTime()) continue;
-    if (reading) {
-      await wakeNeedsReading(db, deps, check, ref, failed.size ? [...failed.keys()] : [1], failed, now);
+    if (stopped) {
+      const numbers = [...new Set([...readingNumbers, ...unresolvedNumbers])].sort((a, b) => a - b);
+      await wakeNeedsReading(db, deps, check, ref, numbers, failed, now, { unresolved: unresolvedNumbers });
       continue;
     }
     // Past its end and still unreported: the line is the check's result (criterion 1 of the check ticket is the event's own).
-    // BOS-2855: every criterion of the check (a folded one too) gets the line, so each build reads its own pass.
-    const lines = (own.length ? own : [null]).map((_, i) => `${i + 1} pass: ${line}`).join("\n");
-    await db.update(tickets).set({ stateNote: lines, stateNoteAt: now }).where(eq(tickets.id, check.id));
+    // BOS-2855: every unreported criterion of the check (a folded one too) gets the line, so each build reads its own pass.
+    const unreported = own.length ? own.map((_, i) => i).filter((i) => verdicts[i]!.verdict === null) : [0];
+    const lines = unreported.map((i) => `${i + 1} pass: ${line}`).join("\n");
+    const note = check.stateNote?.trim() ? appendLine(check.stateNote, lines) : lines;
+    await db.update(tickets).set({ stateNote: note, stateNoteAt: now }).where(eq(tickets.id, check.id));
     await record(db, { companyId: check.companyId, ticketId: check.id, kind: "after_merge_check", summary: `Event check ended: ${line}.`, detail: { key: `event-check-ended:${check.id}` }, at: now });
     await deps.close(check.id);
     closed++;
@@ -256,8 +288,22 @@ export async function eventCheckEndSweep(db: Db, deps: EventCheckDeps): Promise<
   return { warned, closed };
 }
 
+/**
+ * BOS-4626: a no-code ticket whose approved work landed before this change has no merge commit and no mergedAt, so its
+ * watch had no start or end. Mark those Watching rows landed from the time they entered Watching (idempotent).
+ */
+async function backfillNoCodeMergedAt(db: Db): Promise<number> {
+  const rows = await db
+    .update(tickets)
+    .set({ mergedAt: sql`${tickets.stateChangedAt}` })
+    .where(and(eq(tickets.noCode, true), eq(tickets.systemState, "watching"), isNull(tickets.mergeCommit), isNull(tickets.mergedAt), isNull(tickets.checksTicketId)))
+    .returning({ id: tickets.id });
+  return rows.length;
+}
+
 /** BOS-2934: the sweep step: assignees first (so the warnings reach someone), then the check tickets, then the builds. */
 export async function watchEndSweeps(db: Db, deps: EventCheckDeps) {
+  await backfillNoCodeMergedAt(db);
   const assigned = await fillCheckAssignees(db, deps);
   const checks = await eventCheckEndSweep(db, deps);
   const builds = await buildWatchSweep(db, deps);
@@ -305,7 +351,15 @@ export async function buildWatchSweep(db: Db, deps: EventCheckDeps): Promise<{ w
     .select({ t: tickets, prefix: companies.ticketPrefix })
     .from(tickets)
     .innerJoin(companies, eq(companies.id, tickets.companyId))
-    .where(and(isNull(tickets.checksTicketId), isNotNull(tickets.mergeCommit), isNull(tickets.goLiveWait), inArray(tickets.systemState, ["blocked", "in_progress", "watching"])));
+    .where(
+      and(
+        isNull(tickets.checksTicketId),
+        isNull(tickets.goLiveWait),
+        inArray(tickets.systemState, ["blocked", "in_progress", "watching"]),
+        // BOS-4626: a no-code ticket whose approved work landed has mergedAt and a watch end too.
+        or(isNotNull(tickets.mergeCommit), and(eq(tickets.noCode, true), isNotNull(tickets.mergedAt))),
+      ),
+    );
   let warned = 0;
   let ended = 0;
   let closed = 0;
@@ -389,15 +443,19 @@ export const WATCHED_CHECK_FAILED_REASON = "watched check failed";
  * "not reported": Boss Man records why and wakes the assignee to take the reading and report it, or the CEO when the
  * ticket is already done. Keyed so a later pass over the same ticket does not wake anyone again.
  */
-async function wakeNeedsReading(db: Db, deps: EventCheckDeps, t: typeof tickets.$inferSelect, ref: string, numbers: number[], failed: Map<number, string>, now: Date): Promise<void> {
+async function wakeNeedsReading(db: Db, deps: EventCheckDeps, t: typeof tickets.$inferSelect, ref: string, numbers: number[], failed: Map<number, string>, now: Date, opts: { unresolved?: readonly number[] } = {}): Promise<void> {
   const key = `watch-needs-reading:${t.id}:${numbers.join(",")}`;
   const [told] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, "after_merge_check"), sql`${activity.detail}->>'key' = ${key}`)).limit(1);
   if (told) return;
   const which = numbers.length > 1 ? `criteria ${numbers.join(" and ")}` : `criterion ${numbers[0]}`;
   const failedNumbers = numbers.filter((n) => failed.has(n));
-  const why = failedNumbers.length ? ` The owner card covering ${failedNumbers.length > 1 ? "these criteria" : "this criterion"} said it did not work ("${[...new Set(failedNumbers.map((n) => failed.get(n)!))].join("; ")}").` : "";
-  const line = `The watch on ${ref} ended with ${which} not reported.${why} Boss Man did not mark ${numbers.length > 1 ? "them" : "it"} as passed, because ${numbers.length > 1 ? "they need" : "it needs"} a real reading (a paste, a screenshot, a measured figure) rather than a fault that never came. Take the reading and report it: "${numbers[0]} pass: <what you saw>" or "${numbers[0]} fail: <why>".`;
-  await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `Watch ended on ${which}, which ${numbers.length > 1 ? "need" : "needs"} a real reading${failedNumbers.length ? " and whose owner card said it did not work" : ""}: left not reported, not a pass.`, detail: { key, criteria: numbers }, at: now });
+  const unresolved = new Set(opts.unresolved ?? []);
+  const notLiveNumbers = numbers.filter((n) => unresolved.has(n));
+  const whyFailed = failedNumbers.length ? ` The owner card covering ${failedNumbers.length > 1 ? "these criteria" : "this criterion"} said it did not work ("${[...new Set(failedNumbers.map((n) => failed.get(n)!))].join("; ")}").` : "";
+  const whyNotLive = notLiveNumbers.length ? ` ${notLiveNumbers.length > 1 ? "These criteria check" : "This criterion checks"} work that has not merged or gone live yet, so it could not be observed.` : "";
+  const needReading = numbers.some((n) => failed.has(n)) || numbers.some((n) => !unresolved.has(n));
+  const line = `The watch on ${ref} ended with ${which} not reported.${whyFailed}${whyNotLive} Boss Man did not mark ${numbers.length > 1 ? "them" : "it"} as passed, because ${needReading ? `${numbers.length > 1 ? "they need" : "it needs"} a real reading (a paste, a screenshot, a measured figure)` : "the work it checks is not live"}. Report it: "${numbers[0]} pass: <what you saw>" or "${numbers[0]} fail: <why>".`;
+  await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `Watch ended on ${which}, which ${numbers.length > 1 ? "were" : "was"} left not reported${failedNumbers.length ? " and whose owner card said it did not work" : ""}${notLiveNumbers.length ? " because the work had not merged or gone live" : ""}: not a pass.`, detail: { key, criteria: numbers }, at: now });
   if (t.assigneeAgentId) {
     await deps.notify(t.assigneeAgentId, { ticketId: t.id, reason: WATCH_NEEDS_READING_REASON, priority: 2, note: line }).catch(() => null);
     return;
