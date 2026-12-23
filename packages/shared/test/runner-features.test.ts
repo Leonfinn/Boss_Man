@@ -4,6 +4,7 @@ import { RUNNER_FEATURES } from "../src/protocol.js";
 
 // Pinned as RUNNER_FEATURES is on origin/main (89659cc50): 21 names, unchanged since the sweep at d6fbbdb51.
 // BOS-3379 adds "antigravity" (22): the runner can sign in to and run Google's agy.
+// BOS-4661 adds "diff-path" (23): workspace.diff can return one file's diff.
 const KNOWN_FEATURES = [
   "review-copy",
   "addons",
@@ -26,11 +27,12 @@ const KNOWN_FEATURES = [
   "ci-publish-main-workflows",
   "branch-head",
   "migration-adopt",
+  "diff-path",
   "antigravity",
 ] as const;
 
 describe("RUNNER_FEATURES", () => {
-  it("lists exactly the 22 capability names the server and runner agree on", () => {
+  it("lists exactly the 23 capability names the server and runner agree on", () => {
     expect(RUNNER_FEATURES).toEqual([...KNOWN_FEATURES]);
   });
 
