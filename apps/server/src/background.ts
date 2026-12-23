@@ -2,7 +2,10 @@
 // stopBackground() clears the timers and waits for passes already running, so a shutdown (or,
 // later, a demotion) never cuts a pass in half.
 // firstAfterMs: also run one pass this long after start, so a slow loop (daily) still runs on a server that restarts often.
-export type Loop = { name: string; everyMs: number; run: () => Promise<unknown>; firstAfterMs?: number };
+// beat: write a job heartbeat when a pass ends (BOS-3246, job-heartbeats.ts); `dueMs` overrides the default deadline of twice the interval.
+export type Loop = { name: string; everyMs: number; run: () => Promise<unknown>; firstAfterMs?: number; beat?: { dueMs?: number } };
+/** One pass of a loop that has `beat`: `ok` is false when the pass threw. `result` is what `run` returned. */
+export type PassEnd = { loop: Loop; ok: boolean; result: unknown; error?: unknown };
 
 /**
  * A timer loop that can never crash the process (BOS-4031): one pass at a time, `run()` never rejects,
@@ -44,7 +47,7 @@ export function safeLoop(opts: { name: string; everyMs: number; run: () => Promi
   return { run, stop: () => clearInterval(timer), drain: async () => void (await busy) };
 }
 
-export function createBackground(loops: Loop[], onError: (err: unknown, name: string) => void = () => {}) {
+export function createBackground(loops: Loop[], onError: (err: unknown, name: string) => void = () => {}, onPassEnd?: (end: PassEnd) => void | Promise<void>) {
   let timers: NodeJS.Timeout[] = [];
   let firsts: NodeJS.Timeout[] = [];
   // shortcut: passes in flight in this process; lost on restart, harmless because stopBackground() waits for them.
@@ -57,9 +60,19 @@ export function createBackground(loops: Loop[], onError: (err: unknown, name: st
   const pass = (l: Loop) => {
     if (running.has(l)) return;
     running.add(l);
+    // The one place every loop's pass ends, so the heartbeat is written here and not in each service. A throw from the hook
+    // itself is swallowed: a heartbeat must never be able to stop a loop.
+    const ended = (end: PassEnd) => (l.beat && onPassEnd ? Promise.resolve().then(() => onPassEnd(end)).catch(() => undefined) : undefined);
     const p: Promise<void> = l
       .run()
-      .then(() => undefined, (err) => onError(err, l.name))
+      .then(
+        (result) => ended({ loop: l, ok: true, result }),
+        async (error) => {
+          onError(error, l.name);
+          await ended({ loop: l, ok: false, result: undefined, error });
+        },
+      )
+      .then(() => undefined)
       .finally(() => {
         running.delete(l);
         inFlight.delete(p);

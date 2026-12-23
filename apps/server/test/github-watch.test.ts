@@ -360,7 +360,9 @@ describe("the setting", () => {
   it("only ever runs on the leader's timer", () => {
     // main.ts builds every loop in one list that startBackground() runs only while this server leads (leader.onPromote).
     const main = readFileSync(join(import.meta.dirname, "..", "src", "main.ts"), "utf8");
-    const loops = main.slice(main.indexOf("createBackground("), main.indexOf("// Background work follows leadership"));
+    // BOS-3246: the loops are one `bgLoops` list that createBackground() then runs.
+    const loops = main.slice(main.indexOf("const bgLoops"), main.indexOf("// Background work follows leadership"));
+    expect(loops).toContain("createBackground(");
     expect(loops).toContain('name: "github watch"');
     // The window is wide on purpose: main's takeover bookkeeping sits between onPromote and startBackground.
     expect(main).toMatch(/onPromote\([^)]*\)?[\s\S]{0,1000}startBackground\(\)/);

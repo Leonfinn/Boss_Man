@@ -5,7 +5,9 @@ import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { decisions } from "../db/schema.js";
 
-export type CardEnd = { result: "cancelled" | "not_sent" | "replaced"; message: string; by?: string };
+// BOS-3246: a cancel must say who pressed it ("owner" for the owner's own Cancel or card answer). The stuck-work ledger's
+// `update-cancelled-unattended` raises on a "cancelled" end whose `by` is anything else, so a new caller cannot leave it out.
+export type CardEnd = { result: "cancelled"; message: string; by: string } | { result: "not_sent" | "replaced"; message: string; by?: string };
 
 export async function stampCardEnd(db: Db, decisionId: string, end: CardEnd, at: Date = new Date()): Promise<void> {
   const value = JSON.stringify({ ...end, at: at.toISOString() });

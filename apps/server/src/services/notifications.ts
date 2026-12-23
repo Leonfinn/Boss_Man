@@ -202,6 +202,8 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
   };
   let approveHook: ApproveHook | null = null;
   let alertHook: AlertHook | null = null;
+  // shortcut: set once at start-up by app.ts, so a restart sets it again.
+  let pushSentHook: ((id: string | null, at: Date) => unknown) | null = null;
 
   /** After the card is saved and the phone push is done: hand it to the owner's other destinations. Never blocks, never throws. */
   async function toDestinations(s: NotifySettings, input: NotifyInput, row: { title: string; body: string | null; link: string; decisionId: string | null }, level: NotifyLevel) {
@@ -248,6 +250,15 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) throw new Error(`ntfy answered ${res.status}`);
+    // BOS-3246: ntfy answers a publish with the stored message ({ "id": ... }); the ledger reads it back from the topic later.
+    if (pushSentHook) {
+      try {
+        const sent = (await res.json()) as { id?: unknown } | null;
+        await pushSentHook(typeof sent?.id === "string" ? sent.id : null, now());
+      } catch {
+        // an answer that is not JSON (an older or unusual server) leaves nothing to read back; the push itself went out
+      }
+    }
   }
 
   /** The buttons on a decision push: Open always (with a public URL), Approve when phone-approve allows it. */
@@ -443,6 +454,11 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
 
     setAlertHook(hook: AlertHook) {
       alertHook = hook;
+    },
+
+    /** BOS-3246: told the id ntfy gave each accepted push, so the stuck-work ledger can read it back (push-loopback.ts). */
+    setPushSentHook(hook: (id: string | null, at: Date) => unknown) {
+      pushSentHook = hook;
     },
 
     /**
