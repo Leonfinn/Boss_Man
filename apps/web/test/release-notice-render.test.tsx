@@ -69,6 +69,28 @@ const quiet: Active = { ...available, available: null, couldntCheck: true };
 // BOS-2713: the install is under way; and a roll-back the owner has not read yet.
 const installing: Active = { ...available, install: { linked: true, updater: { stage: "soaking", version: "0.9.0-beta.4-with-a-rather-long-build-label", error: null, report: null } } };
 const rolledBack: Active = { ...available, install: { linked: true, updater: { stage: "rolled-back", version: "0.9.0-beta.4", error: null, report: { level: "problem", text: "The new version did not stay healthy, so Boss Man went back to 0.9.0-beta.3. Nothing was lost.", acknowledged: false } } } };
+// BOS-4610: the updater is idle again after updating itself, with an unread notice left by its self-update or network repair.
+const idleReconnect: Active = {
+  ...available,
+  available: null,
+  install: {
+    linked: true,
+    updater: {
+      stage: "idle",
+      version: "0.9.0-beta.4",
+      error: null,
+      report: { level: "problem", text: "The updater updated to 0.9.0-beta.4. Its network name didn't attach straight away; it reconnects by itself within 5 minutes. No action is needed.", acknowledged: false },
+    },
+  },
+};
+const idleUpdaterUpdated: Active = {
+  ...available,
+  available: null,
+  install: {
+    linked: true,
+    updater: { stage: "idle", version: "0.9.0-beta.4", error: null, report: { level: "info", text: "The updater itself was updated to 0.9.0-beta.4.", acknowledged: false } },
+  },
+};
 
 const page = (v: Active) =>
   `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<ReleaseNoticeBody v={v} busy={false} set={() => {}} install={() => {}} dismiss={() => {}} />)}</main></body></html>`;
@@ -155,6 +177,45 @@ describe.skipIf(!browser)("release notice in a real browser (BOS-2663)", () => {
         expect(got.text).toContain("Couldn't check");
         expect(got.inside).toBe(true);
         expect(got.overflow).toBeLessThanOrEqual(1);
+      } finally {
+        await p.close();
+      }
+    });
+  }
+});
+
+// BOS-4610: an unread updater notice shows while its stage is idle, on a desktop and a 380 px phone.
+const noticeDevices = [
+  { name: "desktop-1550", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 },
+  { name: "phone-380", viewport: { width: 380, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
+];
+
+describe.skipIf(!browser)("idle updater notice (BOS-4610)", () => {
+  for (const d of noticeDevices) {
+    it(`${d.name}: the unread reconnect notice and the updater-updated line fit, each with Got it`, async () => {
+      const p = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await p.setContent(page(idleReconnect), { waitUntil: "load" });
+        const a = await p.evaluate(read);
+        expect(a.text).toContain("The updater updated to 0.9.0-beta.4.");
+        expect(a.text).toContain("Its network name didn't attach straight away; it reconnects by itself within 5 minutes. No action is needed.");
+        expect(a.text).toContain("You run 0.9.0-beta.3");
+        expect(a.buttons.map((x) => x.text)).toEqual(["Got it"]);
+        expect(a.buttons.every((x) => x.visible && x.fits)).toBe(true);
+        expect(a.inside).toBe(true);
+        expect(a.overflow).toBeLessThanOrEqual(1);
+        const reconnectShot = scratch ? (await import("node:path")).join(scratch, `bos4610-idle-reconnect-${d.name}.png`) : null;
+        if (reconnectShot) await p.screenshot({ path: reconnectShot, fullPage: true });
+
+        await p.setContent(page(idleUpdaterUpdated), { waitUntil: "load" });
+        const b = await p.evaluate(read);
+        expect(b.text).toContain("The updater itself was updated to 0.9.0-beta.4.");
+        expect(b.buttons.map((x) => x.text)).toEqual(["Got it"]);
+        expect(b.buttons.every((x) => x.visible && x.fits)).toBe(true);
+        expect(b.inside).toBe(true);
+        expect(b.overflow).toBeLessThanOrEqual(1);
+        const updatedShot = scratch ? (await import("node:path")).join(scratch, `bos4610-idle-updater-updated-${d.name}.png`) : null;
+        if (updatedShot) await p.screenshot({ path: updatedShot, fullPage: true });
       } finally {
         await p.close();
       }
