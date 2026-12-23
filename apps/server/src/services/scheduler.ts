@@ -51,7 +51,7 @@ import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.
 import { briefSlug, findBrief, findWikiKeeper } from "./project-brief.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
-import { accountsFor, claimProbe, defaultLogin, defaultLoginFrom, holdOf, onDefaultLogin, PROBE_MS, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView, type HoldTarget } from "./account-used-up.js";
+import { accountsFor, claimProbe, defaultLogin, defaultLoginFrom, holdOf, onDefaultLogin, probeGapMs, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView, type HoldTarget } from "./account-used-up.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
@@ -2867,15 +2867,17 @@ export function schedulerService(
         // account (BOS-4283) or wait for the next probe when every account is unavailable.
         if (usedUpProbe) {
           const claimed = await claimProbe(db, usedUpProbe, t);
+          // BOS-4630: the same growing gap claimProbe wrote (30 min, then doubling up to 12 h).
+          const nextProbe = new Date(t.getTime() + probeGapMs(usedUpProbe.usedUpSince, t));
           if ("defaultOf" in usedUpProbe) {
             const c = passCompanies.get(usedUpProbe.defaultOf);
-            if (c) c.usedUpUntil = new Date(t.getTime() + PROBE_MS);
+            if (c) c.usedUpUntil = nextProbe;
           }
           if (claimed) {
             // A default login's probe runs on the company's token, recorded as no funding source.
             if (!("defaultOf" in usedUpProbe)) onSource = usedUpProbe.id;
           } else if (!usedUpFallback) {
-            await defer(usedUpReason(usedUpProbe.name, new Date(t.getTime() + PROBE_MS), false), new Date(t.getTime() + PROBE_MS));
+            await defer(usedUpReason(usedUpProbe.name, nextProbe, false), nextProbe);
             continue;
           }
         }

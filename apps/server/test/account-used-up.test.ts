@@ -12,7 +12,7 @@ import { openPglite } from "../src/db/client.js";
 import { agents, companies, decisions, failureSignatures, fundingSources, quotaSamples, reviewRequests, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { REVIEW_REASON } from "../src/services/scheduler.js";
 import { agentProcessExitedError, isAgentProcessExitedError } from "@boss-man/shared";
-import { parseLimitReset, PROBE_MS, recordUsedUp, spreadOffsetMs, SPREAD_MS, USED_UP_PREFIX, usedUpLimit, usedUpView, windowCapMs } from "../src/services/account-used-up.js";
+import { MAX_PROBE_MS, parseLimitReset, PROBE_MS, probeGapMs, recordUsedUp, spreadOffsetMs, SPREAD_MS, USED_UP_PREFIX, usedUpLimit, usedUpView, windowCapMs } from "../src/services/account-used-up.js";
 
 const START = new Date("2026-11-14T15:00:00Z"); // a Saturday
 const RESET = new Date("2026-11-16T15:00:00Z"); // Monday 15:00 UTC, as the refusal below states it
@@ -83,6 +83,35 @@ describe("windowCapMs: the longest reset a refusal's window allows", () => {
     expect(windowCapMs("the limit reached", "Session limit reached ∙ resets 3pm")).toBe(5 * 3_600_000);
     expect(windowCapMs("the weekly limit", "x")).toBe(7 * 24 * 3_600_000);
     expect(windowCapMs("the usage limit", "usage limit reached")).toBeNull();
+  });
+});
+
+describe("probeGapMs: the gap grows when no reset time is given (BOS-4630)", () => {
+  const HOUR = 60 * MIN;
+  it("tries at 30 min, 1 h, 2 h, 4 h, 8 h, then every 12 h when each try comes on time", () => {
+    let t = START.getTime();
+    const gaps: number[] = [];
+    for (let i = 0; i < 8; i++) {
+      const gap = probeGapMs(START, new Date(t));
+      gaps.push(gap / HOUR);
+      t += gap;
+    }
+    expect(gaps).toEqual([0.5, 1, 2, 4, 8, 12, 12, 12]);
+  });
+
+  it("a monthly limit with no reset time now costs 6 refused runs on day one and 2 a day after, not 48 a day", () => {
+    // The first refusal, then each try on the schedule; BOS-3702 counted 16 on Ollama in the 10-11 Dec period.
+    let t = START.getTime();
+    const tries = [t];
+    while (t < START.getTime() + 3 * 24 * HOUR) tries.push((t += probeGapMs(START, new Date(t))));
+    const inDay = (d: number) => tries.filter((x) => x >= START.getTime() + d * 24 * HOUR && x < START.getTime() + (d + 1) * 24 * HOUR).length;
+    expect([inDay(0), inDay(1), inDay(2)]).toEqual([6, 2, 2]);
+  });
+
+  it("starts at 30 minutes with no period start, and never goes past 12 hours", () => {
+    expect(probeGapMs(null, START)).toBe(PROBE_MS);
+    expect(probeGapMs(START, new Date(START.getTime() - HOUR))).toBe(PROBE_MS);
+    expect(probeGapMs(START, new Date(START.getTime() + 40 * 24 * HOUR))).toBe(MAX_PROBE_MS);
   });
 });
 
@@ -347,7 +376,7 @@ describe("a used-up account (BOS-3701)", () => {
     expect(card!.question).toContain("Claude Max is used up until Mon 16 Nov 15:00 UTC. No agents are waiting");
   });
 
-  it("2c. with no reset time given, one wake per account tries every 30 minutes, and a clean run ends the hold", async () => {
+  it("2c. with no reset time given, one wake per account tries after 30 minutes, and a clean run ends the hold", async () => {
     const c = (ctx = await setup());
     await firstRefusal(c, "Claude Max: You've hit your weekly limit");
     for (const a of [c.rex, c.rod]) await c.scheduler.wake({ agentId: a.id, reason: "nudge", note: "carry on" });
@@ -359,7 +388,8 @@ describe("a used-up account (BOS-3701)", () => {
     await c.tick();
     expect(c.commands).toHaveLength(2); // the probe: one wake, not one per agent
     const [src] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id));
-    expect(src!.usedUpUntil!.getTime()).toBe(c.clock.t.getTime() + PROBE_MS);
+    // BOS-4630: the next try waits the time since the period began plus 30 minutes (31 + 30), not a fixed 30.
+    expect(src!.usedUpUntil!.getTime()).toBe(c.clock.t.getTime() + PROBE_MS + MIN + PROBE_MS);
 
     // The probe works: the hold ends and the other wakes start within the spread. BOS-3730: not at the end of BOS-463's
     // made-up "full" hour from the refusal (START + 60 min), which held routine work until then before.
@@ -371,6 +401,39 @@ describe("a used-up account (BOS-3701)", () => {
     // The other two held wakes: the agent the probe didn't take, and the CEO's refused review, put back by BOS-1438.
     expect(c.commands).toHaveLength(4);
     expect(await heldUsedUp(c)).toHaveLength(0);
+  });
+
+  it("2e. with no reset time given, a refused probe doubles the gap to the next one, and the held wakes say when (BOS-4630)", async () => {
+    const c = (ctx = await setup());
+    await firstRefusal(c, "Claude Max: You've hit your weekly limit");
+    for (const a of [c.rex, c.rod]) await c.scheduler.wake({ agentId: a.id, reason: "nudge", note: "carry on" });
+    await c.tick();
+    expect(c.commands).toHaveLength(1);
+    const read = async () => (await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id)))[0]!;
+
+    // The first probe, 30 minutes in, is refused too: the next try is an hour after it, not 30 minutes.
+    c.clock.t = new Date(START.getTime() + PROBE_MS);
+    await c.tick();
+    expect(c.commands).toHaveLength(2);
+    const probeAt = c.clock.t.getTime();
+    await c.endRun(c.commands.at(-1)!.runId, "Claude Max: You've hit your weekly limit");
+    await waitUntil("the refused probe to be recorded", async () => (await read()).usedUpUntil!.getTime() > probeAt + PROBE_MS);
+    const src = await read();
+    expect(src.usedUpUntil!.getTime()).toBe(probeAt + 60 * MIN);
+    expect(src.usedUpSince!.getTime()).toBe(START.getTime()); // the same period: still one alert
+    expect(await c.accountCards()).toHaveLength(1);
+
+    // Half an hour on, where the old fixed gap would have tried again, nothing starts, and a held wake names the real time.
+    c.clock.t = new Date(probeAt + 30 * MIN + 1);
+    await c.tick();
+    expect(c.commands).toHaveLength(2);
+    expect((await heldUsedUp(c))[0]!.statusReason).toContain("Boss Man tries one run on it at Sat 14 Nov 16:30 UTC");
+
+    // At the hour the second probe goes, and claiming it moves the next one 2 hours on (1.5 h into the period + 30 min).
+    c.clock.t = new Date(probeAt + 60 * MIN);
+    await c.tick();
+    expect(c.commands).toHaveLength(3);
+    expect((await read()).usedUpUntil!.getTime()).toBe(c.clock.t.getTime() + 2 * 60 * MIN);
   });
 
   it("2d. with two ranked accounts and no reset time given, probes the first account after 30 minutes even while the fallback is free (BOS-4283)", async () => {
