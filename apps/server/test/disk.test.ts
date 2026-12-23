@@ -217,6 +217,53 @@ describe("workspace clean-up and disk caps (R54)", () => {
     });
   });
 
+  it("matches the clean-up warning to the step that failed: space return or session removal (BOS-4660)", async () => {
+    const c = (ctx = await setup());
+    const agentId = randomUUID();
+    const otherAgentId = randomUUID();
+    await c.db.insert(agents).values([
+      { id: agentId, companyId: c.company.id, name: "Busy Developer", role: "worker", agentKind: "opencode" },
+      { id: otherAgentId, companyId: c.company.id, name: "Other Developer", role: "worker", agentKind: "opencode" },
+    ]);
+    const failCard = async (...databases: Array<{ agentId: string; lastFailure: string }>) => {
+      c.advance(DAY);
+      const before = new Set((await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).map((r) => r.id));
+      await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases.map((d) => ({
+        agentId: d.agentId, bytes: 1 * GB, sessions: 10, oldestSessionAgeMs: 3 * DAY, consecutiveFailures: 2, lastFailure: d.lastFailure,
+      })));
+      const rows = await c.db.select().from(decisions).where(eq(decisions.kind, "question"));
+      const card = rows.find((r) => !before.has(r.id) && r.dedupeKey?.startsWith("opencode-prune-fail:"));
+      return card!.question;
+    };
+
+    // Only the space-return step failed: age-based removal still runs, only freeing space is skipped.
+    for (const lastFailure of ["couldn't reclaim space: SQLITE_BUSY", "VACUUM killed after 60 s", "not enough free disk for VACUUM (need 20.0 GB, have 5.0 GB)"]) {
+      const question = await failCard({ agentId, lastFailure });
+      expect(question).toContain(lastFailure);
+      expect(question).not.toContain("not being removed");
+      expect(question).toContain("old OpenCode sessions are still being removed");
+      expect(question).toContain("free space is not being given back to the disk");
+    }
+
+    // Removal itself failed: the card still says old sessions are not being removed.
+    const removalQuestion = await failCard({ agentId, lastFailure: "couldn't delete ses_abc: disk I/O error" });
+    expect(removalQuestion).toContain("old OpenCode sessions are not being removed");
+    expect(removalQuestion).not.toContain("still being removed");
+
+    // No stated step, or a mix of steps: wording true whether removal or space return failed.
+    const unknownQuestion = await failCard({ agentId, lastFailure: "database is locked" });
+    expect(unknownQuestion).not.toContain("not being removed");
+    expect(unknownQuestion).not.toContain("still being removed");
+    expect(unknownQuestion).toContain("the clean-up is not finishing");
+    const mixedQuestion = await failCard(
+      { agentId, lastFailure: "VACUUM killed after 60 s" },
+      { agentId: otherAgentId, lastFailure: "couldn't delete ses_abc: disk I/O error" },
+    );
+    expect(mixedQuestion).not.toContain("not being removed");
+    expect(mixedQuestion).not.toContain("still being removed");
+    expect(mixedQuestion).toContain("the clean-up is not finishing");
+  });
+
   it("says whose new runs the OpenCode clean-up holds: the agent's for its own database, every sharer's for the runner's", async () => {
     const c = (ctx = await setup());
     const over = (agentId: string | null) => ({ agentId, bytes: 12 * GB, sessions: 300, oldestSessionAgeMs: 4 * DAY, consecutiveFailures: 0 });

@@ -15,6 +15,16 @@ const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ageDays = (ms: number | null) => (ms === null ? "no sessions" : `${(ms / 86_400_000).toFixed(1)} days old`);
 
+type OpencodePruneFailureStep = "reclaim" | "remove" | "unknown";
+
+/** BOS-4660: the runner records the first failure reason per database; tell the space-return step from removal. */
+function pruneFailureStep(lastFailure: string | undefined): OpencodePruneFailureStep {
+  if (!lastFailure) return "unknown";
+  if (/^(?:couldn't reclaim space\b|VACUUM killed after |not enough free disk for VACUUM\b)/.test(lastFailure)) return "reclaim";
+  if (/^(?:couldn't list sessions\b|couldn't delete |unexpected output listing sessions\b|backup failed or not enough free disk\b|database path is not a regular file or real folder\b)/.test(lastFailure)) return "remove";
+  return "unknown";
+}
+
 export function diskService(db: Db, deps: { send: (runnerId: string, command: RunnerCommand) => boolean; limits?: Partial<DiskLimits>; now?: () => Date; dockerDf?: () => Promise<DockerDf | null> }) {
   const limits = { ...DEFAULT_DISK_LIMITS, ...deps.limits };
   const now = deps.now ?? (() => new Date());
@@ -165,6 +175,14 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
             const listed = failing
               .slice(0, 5)
               .map((d) => `${nameOf(d.agentId)} (${d.consecutiveFailures} passes in a row${d.lastFailure ? `: ${d.lastFailure}` : ""})`);
+            const steps = new Set(failing.map((d) => pruneFailureStep(d.lastFailure)));
+            const failedStep = steps.size === 1 ? [...steps][0] : "unknown";
+            const effect =
+              failedStep === "reclaim"
+                ? "runs carry on; old OpenCode sessions are still being removed on those database(s), but free space is not being given back to the disk until the error clears."
+                : failedStep === "remove"
+                  ? "runs carry on, but old OpenCode sessions are not being removed on those database(s) until the error clears."
+                  : "runs carry on, but the clean-up is not finishing on those database(s) until the error clears.";
             const rows = await db
               .insert(decisions)
               .values({
@@ -173,7 +191,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
                 tier: "owner",
                 question:
                   `${company.name}'s hourly OpenCode history clean-up has failed on consecutive passes for ${listed.join("; ")}.` +
-                  ` This is a warning: runs carry on, but old OpenCode sessions are not being removed on those database(s) until the error clears. Check free disk space under Settings → Server and runner → Updates → Server health and runner status under Settings → Server and runner → Runner.`,
+                  ` This is a warning: ${effect} Check free disk space under Settings → Server and runner → Updates → Server health and runner status under Settings → Server and runner → Runner.`,
                 options: ["Got it"],
                 recommendedOption: "Got it",
                 dedupeKey: `opencode-prune-fail:${runner.companyId}:${at.toISOString().slice(0, 10)}`,
