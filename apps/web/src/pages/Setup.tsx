@@ -100,10 +100,8 @@ export function CompanyStep({ company, onCreated }: { company: Company | undefin
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
   // The run time limit (BOS-3666): a new company starts with one so its first runaway run has a stop. The owner can
   // change it or clear it here; it is the same setting as Settings → Team and CEO → Run time limit.
-  const [mins, setMins] = useState(company?.maxRunMinutes != null ? String(company.maxRunMinutes) : "");
-  useEffect(() => {
-    setMins(company?.maxRunMinutes != null ? String(company.maxRunMinutes) : "");
-  }, [company?.id, company?.maxRunMinutes]);
+  const [typedMins, setMins] = useState<string | null>(null);
+  const mins = typedMins ?? (company?.maxRunMinutes != null ? String(company.maxRunMinutes) : "");
   const limitNote = mins.trim() === "" ? "Empty means no limit: an agent can keep going until you stop it." : "An agent still working after this many minutes is stopped, so a stuck agent can't keep going all night. You'll be asked whether to give it more time.";
   // The mission box is kept in this browser as it is typed (DR-045); it goes once the company is saved.
   const missionKey = `setup-mission/${company?.id ?? "new"}`;
