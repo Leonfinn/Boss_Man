@@ -61,6 +61,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   idea: "a portal rate counter, not a setting",
   mail: "a portal rate counter, not a setting",
   portal: "a portal rate counter, not a setting",
+  "ci-token-fallback": "a database lock name, not a setting (BOS-4598)",
   "spend-reconcile": "a card dedupe key, not a setting",
   "cost-out-of-band": "a card dedupe key, not a setting",
   fault: "a stuck-work fault card's group key, not a setting",
