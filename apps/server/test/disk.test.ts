@@ -222,8 +222,11 @@ describe("workspace clean-up and disk caps (R54)", () => {
     const over = (agentId: string | null) => ({ agentId, bytes: 12 * GB, sessions: 300, oldestSessionAgeMs: 4 * DAY, consecutiveFailures: 0 });
     const card = async (...databases: ReturnType<typeof over>[]) => {
       c.advance(DAY);
+      const capCards = async () =>
+        (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).filter((r) => r.dedupeKey?.startsWith("opencode-db-cap:"));
+      const before = new Set((await capCards()).map((r) => r.id));
       await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases);
-      return (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).at(-1)!.question;
+      return (await capCards()).find((r) => !before.has(r.id))!.question;
     };
     const own = "holds that agent's new runs";
     const shared = "holds all of those agents' new OpenCode runs";
