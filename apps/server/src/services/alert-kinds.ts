@@ -158,6 +158,10 @@ export const ALERT_KINDS = {
   github_calls_table_size: {
     topRung: "ceo",
   },
+  // branch-clashes.ts (BOS-4470): branch_clashes passed its 10 MB ceiling after the daily 90-day prune.
+  branch_clashes_table_size: {
+    topRung: "ceo",
+  },
   // github-rate-limit.ts (BOS-4319): GitHub answered a call with a rate-limit refusal; Boss Man holds calls to that repo until the named time.
   github_rate_limited: {
     topRung: "ceo",

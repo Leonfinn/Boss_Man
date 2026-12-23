@@ -12,6 +12,7 @@ import { evaluate, hasInconsistentApprovedHeads, latestRows } from "./review-kin
 import { effectivePolicy } from "./review-policy.js";
 import { addTicketDependency } from "./ticket-links.js";
 import { overlapHold } from "./overlap-hold.js";
+import type { TrialRunners } from "./trial-clash.js";
 import { record } from "./activity.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 
@@ -384,7 +385,7 @@ export function ownerReviewsPhrase(kinds: string[]): string | null {
  * 10-minute grace, so the moment between a move to review and its reviews opening raises nothing. The card closes when
  * the ticket leaves review. Returns the card's id, or null when none was needed.
  */
-export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new Date(), headOf?: (ticketId: string) => Promise<string | null>): Promise<string | null> {
+export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new Date(), headOf?: (ticketId: string) => Promise<string | null>, trial?: TrialRunners): Promise<string | null> {
   // BOS-3884: held before review (same files) has no review open on purpose, like "Being checked": not the owner's.
   if (t.systemState !== "review" || t.checkHoldAt || t.reviewHeldAt) return null;
   if (await openSignoffCard(db, t.id)) return null;
@@ -415,7 +416,7 @@ export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new D
     if (open || (await derivedSignoff(db, t)).state === "waiting") return null;
     // BOS-3893: no review is open, so the same-files hold (which runs just before reviews open) may still be due: run it before
     // any card. A ticket it parks in Blocked needs no owner card.
-    if ((await overlapHold(db, t.id, { now: () => now })).held) return null;
+    if ((await overlapHold(db, t.id, { now: () => now, trial })).held) return null;
   }
   // The runner is asked for the head only now, for a ticket that really gets a card, so the card follows the head rules.
   const head = headOf ? await headOf(t.id).catch(() => null) : null;
@@ -441,7 +442,7 @@ export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new D
 }
 
 /** BOS-2582 sweep: every ticket in review that no agent can review gets its card, once. Paused companies are left alone. */
-export async function sweepNoReviewerCards(db: Db, tellCeo?: (companyId: string, note: string) => Promise<unknown>, headOf?: (ticketId: string) => Promise<string | null>): Promise<number> {
+export async function sweepNoReviewerCards(db: Db, tellCeo?: (companyId: string, note: string) => Promise<unknown>, headOf?: (ticketId: string) => Promise<string | null>, trial?: TrialRunners): Promise<number> {
   const rows = await db
     .select({ t: tickets })
     .from(tickets)
@@ -449,7 +450,7 @@ export async function sweepNoReviewerCards(db: Db, tellCeo?: (companyId: string,
     .where(and(eq(tickets.systemState, "review"), eq(companies.paused, false)));
   let raised = 0;
   for (const { t } of rows) {
-    const id = await restoreNoReviewerCard(db, t, new Date(), headOf);
+    const id = await restoreNoReviewerCard(db, t, new Date(), headOf, trial);
     if (!id) continue;
     raised++;
     await tellCeo?.(t.companyId, `"${t.title}" (${t.id}) is in review and no agent can review it, so it waited on the owner with no card. Boss Man raised one (card ${id}); it is in the owner's Decisions. Nothing to do unless it stays unanswered.`).catch(() => undefined);

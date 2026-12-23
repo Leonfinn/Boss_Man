@@ -13,6 +13,7 @@ import { blockedSplit } from "../src/services/go-live-note.js";
 import { OVERLAP_HOLD_KIND, settleHeldBeforeReview } from "../src/services/overlap-hold.js";
 import { returnHeldToReview } from "../src/services/overlap-return.js";
 import { restoreNoReviewerCard } from "../src/services/signoff.js";
+import { clashOnSharedFiles, fakeTrialRunner } from "./helpers/trial-runner.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -31,7 +32,9 @@ async function setup() {
     const b = (await req("GET", `/api/projects/${project.id}/board`)).json() as { columns: Array<{ systemState: string; tickets: Card[] }> };
     return b.columns;
   };
-  return { ...built, db, close, co, dev, other, project, board };
+  // BOS-4470: only a real clash holds; here every shared file really clashes (the stand-in runner's trial merge).
+  const trial = await fakeTrialRunner(db, co.company.id, clashOnSharedFiles(db), built.runners as never);
+  return { ...built, db, close, co, dev, other, project, board, trial };
 }
 
 beforeEach(async () => {
@@ -84,7 +87,9 @@ describe("held before review stays in Review (BOS-3884)", () => {
     const held = await row(b.id);
     expect(held.systemState).toBe("review");
     expect(held.reviewHeldAt).not.toBeNull();
-    expect(held.stateNote).toBe(`Held before review: waits for ${ref(a.number)} to merge (same files). It stays in Review; its reviews open after that.`);
+    // BOS-4470: the note names the one ticket and the first file the trial merge found clashing.
+    const file = (await row(b.id)).diffFiles![0]!;
+    expect(held.stateNote).toBe(`Held: clashes with ${ref(a.number)} in ${file}. It stays in Review; its reviews open after ${ref(a.number)} merges.`);
     // The hold itself is kept: its waits-on link (BOS-3568) and no review round.
     expect((await links(b.id)).map((l) => [l.blockerTicketId, l.until])).toEqual([[a.id, "merged"]]);
     expect(await reviews(b.id)).toEqual([]);
@@ -92,7 +97,7 @@ describe("held before review stays in Review (BOS-3884)", () => {
     // The Board: in Review, "Held · waits on APP-n (same files)", and not the owner's (no "no reviewer" card either).
     const review = (await ctx.board()).find((c) => c.systemState === "review")!;
     const card = review.tickets.find((t) => t.id === b.id)!;
-    expect(card).toMatchObject({ reviewStage: "held_before_review", heldBeforeReview: `waits on ${ref(a.number)} (same files)`, waitingOnOwner: false, noReviewer: false });
+    expect(card).toMatchObject({ reviewStage: "held_before_review", heldBeforeReview: `clashes with ${ref(a.number)} in ${file}`, waitingOnOwner: false, noReviewer: false });
     const anHourOn = new Date(Date.now() + 3_600_000);
     expect(await restoreNoReviewerCard(ctx.db, await row(b.id), anHourOn)).toBeNull();
 

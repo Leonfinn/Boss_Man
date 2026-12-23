@@ -31,7 +31,8 @@ import { promisify } from "node:util";
 import { createStepWatch, stepLimitMs } from "./check-clock.js";
 import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
-import type { SecretScanResult } from "@boss-man/shared";
+import type { SecretScanResult, TrialMergeAhead, TrialMergeItem, TrialMergeResult } from "@boss-man/shared";
+import { realClashFiles, TRIAL_MERGE_BUDGET_MS, TRIAL_MERGE_FETCH_FRESH_MS, TRIAL_MERGE_FILES_MAX, TRIAL_MERGE_PATH_MAX } from "@boss-man/shared";
 import { GitConfigGuard, PlainGitError } from "./git-config-guard.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { CpuLanes, withCpuLane } from "./cpu-lanes.js";
@@ -386,6 +387,12 @@ export class Workspaces {
   /** How long every other upstream fetch may take (BOS-893); see FETCH_TIMEOUT_MS. */
   fetchTimeoutMs = FETCH_TIMEOUT_MS;
 
+  /** How long one workspace.trialMerge call may keep starting items under the repo lock (BOS-4470); tests shorten it. */
+  trialBudgetMs = TRIAL_MERGE_BUDGET_MS;
+
+  /** When each shared repo last fetched successfully, by repo folder (BOS-4470): a trial merge skips a fresh one. In memory: a restart costs one more fetch. */
+  private lastFetchAt = new Map<string, number>();
+
   /**
    * Where a fenced merge check lives (BOS-323), set at start-up when the runner can fence: its own
    * home, shared by every fenced check (caches, harness state), and the pnpm store it installs from.
@@ -489,6 +496,7 @@ export class Workspaces {
    */
   private async fetchOrigin(repo: string, auth: Record<string, string>, timeoutMs: number, tags = false) {
     await this.git(["fetch", "--quiet", "--prune", await this.remoteUrl(repo), "+refs/heads/*:refs/remotes/origin/*", ...(tags ? ["+refs/tags/*:refs/tags/*"] : [])], { cwd: repo, env: auth, timeoutMs });
+    this.lastFetchAt.set(repo, Date.now());
     // Every fetch keeps the agents' view current; a failure there never fails the caller (a merge, a check).
     await this.writeOriginView(repo).catch((err: unknown) => console.warn(`[runner] couldn't update ${repo}'s origin view (BOS-853): ${firstLine(err)}`));
   }
@@ -2414,6 +2422,114 @@ export class Workspaces {
         conflicts.push({ ticketId: b.ticketId, branch: b.branch, ahead, clashes: true, files });
       }
       return { conflicts };
+    });
+  }
+
+  /**
+   * The trial merge (BOS-4470, BOS-4433 section 5): for each held ticket B, the files it clashes in with main alone, and
+   * for each approved ticket A ahead of it, whether B really clashes with main once A is merged onto it (what the merge
+   * queue will build: A first, then B). If A can't merge onto main by itself, the pair A and B is tried instead.
+   * A real clash leaves out B's own clashes with main and migration bookkeeping (realClashFiles).
+   *
+   * Read-only, as mergeLineConflicts: merge-tree and commit-tree write only unreferenced objects, no ref moves, nothing
+   * is pushed, and no branch code runs (merge-tree runs no hooks, and merge drivers come from the runner's own config).
+   * Only exit codes and conflicted file names are read. One repo lock per call; after `trialBudgetMs` no new item starts
+   * (at least one always does, so every call makes progress) and the answer says `done: false`. A fetch happens only when
+   * the caller asks (a pass's first batch) and the repo's last fetch is older than TRIAL_MERGE_FETCH_FRESH_MS.
+   */
+  async trialMerge(projectId: string, target: string, items: Array<{ ticketId: string; ahead: Array<{ ticketId: string; branch: string }> }>, fetch: boolean, secrets: Record<string, string | undefined> = {}): Promise<TrialMergeResult> {
+    const auth = gitAuthEnv(secrets);
+    return this.withRepoLock(projectId, async () => {
+      const repo = this.repoDir(projectId);
+      if (!existsSync(path.join(repo, "HEAD"))) throw new Error("This runner has no copy of that project's repo.");
+      let fetched = false;
+      if (fetch && Date.now() - (this.lastFetchAt.get(repo) ?? 0) > TRIAL_MERGE_FETCH_FRESH_MS) {
+        await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
+        fetched = true;
+      }
+      const started = Date.now();
+      const g = (args: string[]) => this.gitCode(args, { cwd: repo });
+      const sha = async (ref: string) => {
+        const r = await g(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+        return r.code === 0 ? r.stdout.trim() : null;
+      };
+      const isAncestor = async (a: string, b: string) => (await g(["merge-base", "--is-ancestor", a, b])).code === 0;
+      // merge-tree's answer: 0 clean (first line the tree), 1 conflicts (the files follow the tree line), anything else unreadable.
+      const tryMerge = async (ours: string, theirs: string): Promise<{ code: 0; tree: string } | { code: 1; files: string[] } | null> => {
+        const r = await g(["merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs]);
+        const lines = r.stdout.split("\n");
+        if (r.code === 0) return { code: 0, tree: (lines[0] ?? "").trim() };
+        if (r.code === 1) return { code: 1, files: [...new Set(lines.slice(1).filter(Boolean))].slice(0, TRIAL_MERGE_FILES_MAX * 5) };
+        return null;
+      };
+      const who = { GIT_AUTHOR_NAME: "Boss Man", GIT_AUTHOR_EMAIL: "bossman@localhost", GIT_COMMITTER_NAME: "Boss Man", GIT_COMMITTER_EMAIL: "bossman@localhost" };
+      const main = await sha(`refs/remotes/origin/${target}`);
+      // Main with A merged onto it, by A's commit: shared across this call's items. null: A clashes with main by itself.
+      const withAhead = new Map<string, string | null | "unreadable">();
+      const mainPlus = async (a: string): Promise<string | null | "unreadable"> => {
+        const known = withAhead.get(a);
+        if (known !== undefined) return known;
+        let out: string | null | "unreadable" = "unreadable";
+        const t = await tryMerge(main!, a);
+        if (t?.code === 1) out = null;
+        else if (t?.code === 0 && /^[0-9a-f]{40,64}$/.test(t.tree)) {
+          const c = await this.gitCode(["commit-tree", t.tree, "-p", main!, "-p", a, "-m", "trial merge (BOS-4470), never referenced"], { cwd: repo, env: who });
+          if (c.code === 0) out = c.stdout.trim();
+        }
+        withAhead.set(a, out);
+        return out;
+      };
+      const done: TrialMergeItem[] = [];
+      for (const item of items) {
+        if (done.length > 0 && Date.now() - started > this.trialBudgetMs) return { items: done, done: false, fetched };
+        const answer: TrialMergeItem = { ticketId: item.ticketId, head: null, mainClash: [], ahead: [] };
+        try {
+          // A clone's branch reaches the shared repo only when it's synced (BOS-343), as for mergeLineConflicts.
+          const dir = this.ticketDir(item.ticketId);
+          if (isClone(dir)) await this.syncBranch(repo, dir, item.ticketId);
+          const mine = await sha(`refs/heads/${branchFor(item.ticketId)}`);
+          const onMain = main && mine ? await tryMerge(main, mine) : null;
+          if (!main || !mine || !onMain) {
+            done.push(answer);
+            continue;
+          }
+          answer.head = mine;
+          answer.mainClash = onMain.code === 1 ? onMain.files.slice(0, TRIAL_MERGE_FILES_MAX).map((f) => f.slice(0, TRIAL_MERGE_PATH_MAX)) : [];
+          const mainClashAll = onMain.code === 1 ? onMain.files : [];
+          for (const a of item.ahead) {
+            if (a.ticketId === item.ticketId || a.branch === branchFor(item.ticketId)) continue;
+            const result = (r: TrialMergeAhead["result"], files: string[] = []) => answer.ahead.push({ ticketId: a.ticketId, result: r, files });
+            const theirs = await sha(`refs/heads/${a.branch}`);
+            if (!theirs) {
+              result("unreadable");
+              continue;
+            }
+            // Already on main, or already inside B: merging it says nothing new.
+            if ((await isAncestor(theirs, main)) || (await isAncestor(theirs, mine))) {
+              result("clean");
+              continue;
+            }
+            const base = await mainPlus(theirs);
+            if (base === "unreadable") {
+              result("unreadable");
+              continue;
+            }
+            const tried = await tryMerge(base ?? theirs, mine);
+            if (!tried) result("unreadable");
+            else if (tried.code === 0) result("clean");
+            else {
+              const files = realClashFiles(tried.files, mainClashAll);
+              result(files.length ? "clash" : "clean", files);
+            }
+          }
+        } catch (err) {
+          console.warn(`[runner] trial merge of ${item.ticketId} couldn't be read: ${firstLine(err)}`);
+          answer.head = null;
+          answer.ahead = [];
+        }
+        done.push(answer);
+      }
+      return { items: done, done: true, fetched };
     });
   }
 
