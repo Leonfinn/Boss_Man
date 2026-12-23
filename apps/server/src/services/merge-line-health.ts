@@ -5,27 +5,27 @@
 // The Merge queue view carries the answer (`line`), and the Dashboard/Decisions banner and the jam notifier both read it,
 // so they can never disagree. Before this, any approved ticket that had waited an hour counted as "stuck", so a line
 // that landed every 15 to 30 minutes with 17 tickets behind 3 slots paged the owner.
-import { CHECK_CAP_FACTOR, figureText, slowEstimateClause, slowLineCounts, type EstimateUnreliable } from "@boss-man/shared";
+import { figureText, slowEstimateClause, slowLineCounts, type EstimateUnreliable } from "@boss-man/shared";
 import type { MergeQueueView, RunningNow } from "./merge-queue.js";
 import { PHASE_LABEL, waitedText } from "./merge-queue.js";
 import { faultFixText, type LineFault } from "./line-faults.js";
 import { DEFAULT_NO_OUTPUT_MINUTES } from "./check-queue.js";
 
-/** BOS-4671: a running merge check is overdue past this many times the longest recorded full one. */
-export const LONGEST_CHECK_FACTOR = 1.5;
+/** BOS-4671: a running merge check is late past this many times the typical full one on its machine. */
+export const LATE_CHECK_FACTOR = 1.5;
 
 /** Why a running row looks stuck: `forMin` is the silent or running time, `limitMin` what it went past. */
 export type CheckStall = { why: "silent" | "too_long" | "push"; forMin: number; limitMin: number };
 
 /**
  * Pure. Whether a running merge check looks stuck (BOS-4671); null while it is working. A long check that still writes
- * output is slow, not stuck, until it is well past every recorded one. Without records, only past the runner's hard cap.
+ * output is slow, not stuck. With no record of full checks on its machine there is no usual time, so none is called late
+ * (the runner's own time limit and the check-over-limit fault still cover a check that never ends).
  */
-export function mergeCheckStall(c: { elapsedMs: number; silentMs: number; longestMs: number | null; timeLimitMs: number }): CheckStall | null {
-  const silentLimit = DEFAULT_NO_OUTPUT_MINUTES * 60_000;
-  if (c.silentMs >= silentLimit) return { why: "silent", forMin: Math.round(c.silentMs / 60_000), limitMin: DEFAULT_NO_OUTPUT_MINUTES };
-  // Never "too long" inside the check's own time limit, however short the recorded ones were.
-  const limit = c.longestMs === null ? c.timeLimitMs * CHECK_CAP_FACTOR : Math.max(c.longestMs * LONGEST_CHECK_FACTOR, c.timeLimitMs);
+export function mergeCheckStall(c: { elapsedMs: number; silentMs: number; typicalMs: number | null }): CheckStall | null {
+  if (c.silentMs >= DEFAULT_NO_OUTPUT_MINUTES * 60_000) return { why: "silent", forMin: Math.round(c.silentMs / 60_000), limitMin: DEFAULT_NO_OUTPUT_MINUTES };
+  if (c.typicalMs === null) return null;
+  const limit = c.typicalMs * LATE_CHECK_FACTOR;
   return c.elapsedMs > limit ? { why: "too_long", forMin: Math.round(c.elapsedMs / 60_000), limitMin: Math.round(limit / 60_000) } : null;
 }
 
@@ -37,12 +37,12 @@ function stallWords(r: RunningNow): { title: string; reason: string } {
   if (r.stall?.why === "push") {
     return { title: `${refOf(r)} has been pushing to main for ${waitedText(r.stall.forMin)}`, reason: `The push of ${refOf(r)} to main is not finishing` };
   }
-  const past = r.stall ? `has run past ${waitedText(r.stall.limitMin)}, far longer than a merge check should take here` : "is taking far longer than a merge check should";
+  const past = r.stall ? `has run past ${waitedText(r.stall.limitMin)}, well over the usual time for a full check on that machine` : "is taking much longer than a merge check should";
   return { title: `${refOf(r)} has been ${r.phase === "merging" ? "merging" : "in its check"} for ${waitedText(r.minutes)}`, reason: `${refOf(r)} ${past}, and Boss Man is still ${doing}` };
 }
 
-/** Nothing landed for this long while mergeable work waits: stuck (the merge stall alarm's own limit, BOS-1515). */
-export const NO_LANDING_MIN = 45;
+/** BOS-4671: no check has held a slot for this long while tickets a slot would take wait: stuck (BOS-4499's figure). */
+export const EMPTY_MERGE_SLOT_MIN = 10;
 /** A seat empty this long with work waiting: stuck (the merge stall alarm's own limit). */
 export const EMPTY_SEAT_MIN = 3;
 /** Over capacity when the queue would take longer than this to clear at the current rate, or something has waited this long. */
@@ -141,8 +141,8 @@ export type HealthOpts = {
   pause?: LinePause | null;
   /** BOS-3247: the open stuck-work faults that mean merges are not moving (line-faults.ts). The banner's words come from the first. */
   faults?: LineFault[] | null;
-  /** BOS-4671: when a merge check last wrote output (epoch ms); null/absent when none has lately. A writing check means work is moving. */
-  checkOutputAt?: number | null;
+  /** BOS-4671: when a check slot was last busy (epoch ms; `now` while one is working); null/absent when that isn't known. */
+  busyAt?: number | null;
   /** BOS-2505: when the last ticket of the line is expected to land (epoch ms, from lineClearAt); null/absent when it can't be told yet. */
   clearAt?: number | null;
   /** BOS-3477: how many tickets clearAt covers (merge-queue.ts counts the ones lineClearAt used). */
@@ -185,9 +185,9 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
   // has it and whether they have started a run on it, or that nobody has picked it up yet. The checks below stay for what no
   // fault covers yet (a deadline not reached).
   const overLimit = running.filter((r) => r.overLimit);
-  // BOS-4671: a grown queue is slow, not stuck, while every running merge check is still working.
+  // BOS-4671: a grown queue, or a long gap since the last landing, is slow and not stuck while every running check works.
   const working = running.length > 0 && !overLimit.length;
-  const open = (opts.faults ?? []).filter((f) => !(working && f.kind === "queue-growing"));
+  const open = (opts.faults ?? []).filter((f) => !(working && (f.kind === "queue-growing" || f.kind === "no-landing")));
   if (open.length) {
     const f = open[0]!;
     return { state: "stuck", cause: "fault", title: upFirst(f.words.split(/(?<=[.!?])\s/)[0] ?? f.words).slice(0, 200), reason: f.words, fix: faultFixText(f), others: open.length - 1, ownerLevel: f.ownerLevel };
@@ -227,16 +227,18 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
       others: mergeable.length - 1,
     };
   }
-  // Nothing landed for a long time while mergeable work has waited as long. A fresh approval after a quiet night is not stuck.
+  // A slot left empty while tickets it would take wait. A fresh approval after a quiet night is not stuck. Rows that
+  // wait on main, an update, the runner or another ticket are left out: a free slot would not take them.
   // BOS-2361: merges waiting for another ticket's landing turn count here too: a turn held long with nothing landing is
   // this stall (they were left out, so a line where every merge waited on the holder read healthy).
   const turnWaiting = waiting.filter((w) => w.actor === "system" && !w.decisionId && w.state === "waiting_for_turn");
-  const stalled = mergeable.length + turnWaiting.length;
-  const stalledOldest = Math.max(oldestWait, ...turnWaiting.map((w) => w.minutes));
-  // BOS-4671: quiet means no landing and no merge check writing output, so a long check in progress is never "nothing merged".
-  const sinceOutputMin = opts.checkOutputAt == null ? Infinity : Math.round((nowMs - opts.checkOutputAt) / 60_000);
-  const quietMin = Math.min(sinceLandingMin ?? stalledOldest, sinceOutputMin);
-  if (stalled && quietMin >= NO_LANDING_MIN && stalledOldest >= NO_LANDING_MIN) {
+  const forSlot = [...mergeable.filter((w) => CAPACITY_STATES.has(w.state) || w.state === "checking"), ...turnWaiting];
+  const stalled = forSlot.length;
+  const stalledOldest = forSlot.reduce((m, w) => Math.max(m, w.minutes), 0);
+  // BOS-4671: empty since the later of the last landing and the last busy slot, never since the last landing alone.
+  const sinceBusyMin = opts.busyAt == null ? Infinity : Math.round((nowMs - opts.busyAt) / 60_000);
+  const quietMin = Math.min(sinceLandingMin ?? stalledOldest, sinceBusyMin);
+  if (stalled && quietMin >= EMPTY_MERGE_SLOT_MIN && stalledOldest >= EMPTY_MERGE_SLOT_MIN) {
     return {
       state: "stuck",
       cause: "no_landing",

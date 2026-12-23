@@ -3,7 +3,7 @@
 // Here: the median of recent GitHub waits (the merge line's ci_wait_ended rows), the estimated land time of the holder and
 // of each ticket in line behind it, and the one CEO alert when a turn has been held for more than twice that median.
 // The alert closes itself (DR-016, clearWhen landingTurnEnded) once the turn it names has ended.
-import { and, desc, eq, gte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, isNull, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs } from "../db/schema.js";
 import { MERGE_LINE_KIND } from "./merge-line.js";
@@ -45,31 +45,21 @@ export async function usualCiWait(db: Db, companyId: string, now: Date): Promise
   return { ms: median(waits)!, samples: waits.length };
 }
 
-/** The usual length of a passed merge check: the median of recent passed merge jobs' run time; null with too few. */
-export async function usualMergeCheck(db: Db, companyId: string, now: Date): Promise<{ ms: number; samples: number } | null> {
+/**
+ * The usual length of a passed merge check: the median of recent passed merge jobs' run time; null with too few.
+ * BOS-4671: with `fullOn`, only checks that really ran in full on that machine (workerId null is the company runner).
+ */
+export async function usualMergeCheck(db: Db, companyId: string, now: Date, scope?: string, fullOn?: { workerId: string | null }): Promise<{ ms: number; samples: number } | null> {
+  const machine = fullOn && (fullOn.workerId ? eq(checkJobs.workerId, fullOn.workerId) : isNull(checkJobs.workerId));
   const rows = await db
     .select({ started: checkJobs.startedAt, ended: checkJobs.endedAt })
     .from(checkJobs)
-    .where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "passed"), gte(checkJobs.endedAt, new Date(now.getTime() - CI_WAIT_WINDOW_MS))))
+    .where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "passed"), gte(checkJobs.endedAt, new Date(now.getTime() - CI_WAIT_WINDOW_MS)), scope ? eq(checkJobs.scope, scope) : undefined, fullOn ? eq(checkJobs.ranFull, true) : undefined, machine))
     .orderBy(desc(checkJobs.endedAt))
     .limit(CI_WAIT_SAMPLES);
   const runs = rows.flatMap((r) => (r.started && r.ended ? [r.ended.getTime() - r.started.getTime()] : [])).filter((n) => n > 0);
   if (runs.length < CI_WAIT_MIN_SAMPLES) return null;
   return { ms: median(runs)!, samples: runs.length };
-}
-
-/**
- * BOS-4671: the longest recent passed full merge check, from the records usualMergeCheck reads; null with too few.
- * Only full checks count, so a run of quick ones never makes the next full check look overdue.
- */
-export async function longestMergeCheck(db: Db, companyId: string, now: Date): Promise<{ ms: number; samples: number } | null> {
-  const rows = await db
-    .select({ started: checkJobs.startedAt, ended: checkJobs.endedAt })
-    .from(checkJobs)
-    .where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "passed"), eq(checkJobs.ranFull, true), gte(checkJobs.endedAt, new Date(now.getTime() - CI_WAIT_WINDOW_MS))));
-  const runs = rows.flatMap((r) => (r.started && r.ended ? [r.ended.getTime() - r.started.getTime()] : [])).filter((n) => n > 0);
-  if (runs.length < CI_WAIT_MIN_SAMPLES) return null;
-  return { ms: Math.max(...runs), samples: runs.length };
 }
 
 /** A check never counts as finishing sooner than this from now, even when it has run past the usual time. */

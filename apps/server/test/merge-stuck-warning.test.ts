@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { checkJobs, reviewRequests, tickets } from "../src/db/schema.js";
+import { checkJobs, checkWorkers, reviewRequests, tickets } from "../src/db/schema.js";
 import { lineOf, mergeJamService } from "../src/services/merge-jam.js";
 import { mergeLineHealth, type HealthInput } from "../src/services/merge-line-health.js";
 import { mergeQueueService, runningCheckJobs, type MergeQueueView } from "../src/services/merge-queue.js";
@@ -46,20 +46,20 @@ async function approved(c: Ctx, title: string, sinceMin: number) {
   return id;
 }
 
-type Job = { state: string; startMin: number; endMin?: number; outputMin?: number; ranFull?: boolean };
+type Job = { state: string; startMin: number; endMin?: number; outputMin?: number; ranFull?: boolean; workerId?: string };
 async function job(c: Ctx, ticketId: string, j: Job) {
   const sha = randomBytes(20).toString("hex");
   const [row] = await c.db
     .insert(checkJobs)
-    .values({ companyId: c.company.id, projectId: c.project.id, ticketId, kind: "merge", scope: "full", commit: sha, tree: sha, state: j.state, startedAt: at(j.startMin), endedAt: j.endMin === undefined ? null : at(j.endMin), lastOutputAt: j.outputMin === undefined ? null : at(j.outputMin), ranFull: j.ranFull ?? true })
+    .values({ companyId: c.company.id, projectId: c.project.id, ticketId, kind: "merge", scope: "full", commit: sha, tree: sha, state: j.state, startedAt: at(j.startMin), endedAt: j.endMin === undefined ? null : at(j.endMin), lastOutputAt: j.outputMin === undefined ? null : at(j.outputMin), ranFull: j.ranFull ?? true, workerId: j.workerId ?? null })
     .returning({ id: checkJobs.id });
   return row!.id;
 }
 
 /** Passed merge checks of the last days, each this many minutes long. */
-async function records(c: Ctx, minutes: number[], ranFull = true) {
+async function records(c: Ctx, minutes: number[], ranFull = true, workerId?: string) {
   const id = await ticket(c, "Earlier work", { systemState: "done" });
-  for (const [i, m] of minutes.entries()) await job(c, id, { state: "passed", startMin: -1000 - i * 200 - m, endMin: -1000 - i * 200, ranFull });
+  for (const [i, m] of minutes.entries()) await job(c, id, { state: "passed", startMin: -1000 - i * 200 - m, endMin: -1000 - i * 200, ranFull, workerId });
 }
 
 const landed = (c: Ctx, min: number) => ticket(c, "Landed", { systemState: "done", mergeCommit: "a".repeat(40), stateChangedAt: at(min) });
@@ -134,13 +134,13 @@ describe("a real problem still warns, naming the ticket or slot and the cause (B
     expect(await notified(c, view, 31)).toEqual([expect.objectContaining({ level: "flag", title: expect.stringContaining("Merges are stuck: The merge check of") })]);
   });
 
-  it("a check still writing but far past the longest recorded one", async () => {
+  it("a check still writing but well past the usual time", async () => {
     const c = (ctx = await setup());
     await records(c, [50, 55, 60]);
     await oneRunning(c, { outputMin: 99 });
     const view = await viewAt(c, 100);
-    expect(view.line).toMatchObject({ state: "stuck", cause: "check_too_long", title: expect.stringMatching(/has been in its check for 1 h 40 min$/), reason: expect.stringMatching(/far longer than a merge check should take here/) });
-    expect(view.running[0]).toMatchObject({ stall: { why: "too_long", limitMin: 90 } });
+    expect(view.line).toMatchObject({ state: "stuck", cause: "check_too_long", title: expect.stringMatching(/has been in its check for 1 h 40 min$/), reason: expect.stringMatching(/well over the usual time for a full check on that machine/) });
+    expect(view.running[0]).toMatchObject({ stall: { why: "too_long", limitMin: 83 } });
     expectAgreement(view, 100);
   });
 
@@ -160,6 +160,19 @@ describe("a real problem still warns, naming the ticket or slot and the cause (B
     expect(view.line).toMatchObject({ state: "stuck", cause: "empty_seat", title: "A place in the merge line has been empty for 8 min" });
     expectAgreement(view, 0);
   });
+
+  it("no check holding any slot for 10 minutes while a ticket waits, and not sooner", async () => {
+    const c = (ctx = await setup());
+    await approved(c, "Waiting", -30);
+    await landed(c, -90);
+    const free: Deps = { queueStatus: async () => ({ mode: "server", slots: 5, running: 0, waiting: 0 }), queueDetail: async () => ({ slots: 5, busy: [], mainRed: false, fixRef: null }) };
+    const last = await job(c, await ticket(c, "Sent back", { systemState: "in_progress" }), { state: "failed", startMin: -60, endMin: -8, outputMin: -8 });
+    expect((await viewAt(c, 0, free)).line.state).not.toBe("stuck");
+    await c.db.update(checkJobs).set({ endedAt: at(-12), lastOutputAt: at(-12) }).where(eq(checkJobs.id, last));
+    const view = await viewAt(c, 0, free);
+    expect(view.line).toMatchObject({ state: "stuck", cause: "no_landing", reason: expect.stringMatching(/no check is running/) });
+    expectAgreement(view, 0);
+  });
 });
 
 describe("the expected time comes from the recorded checks (BOS-4671)", () => {
@@ -170,20 +183,38 @@ describe("the expected time comes from the recorded checks (BOS-4671)", () => {
   }
   const start = async (c: Ctx) => job(c, await approved(c, "Checking", -30), { state: "running", startMin: 0 });
 
-  it("a slow machine whose full checks take about two hours is not flagged at two and a half", async () => {
+  it("a slow machine whose full checks take about two hours is late only past one and a half times that", async () => {
     const c = (ctx = await setup());
     await records(c, [100, 110, 120]);
     await start(c);
-    expect((await running(c, 170)).line.state).not.toBe("stuck");
-    expect((await running(c, 185)).line.state).toBe("stuck");
+    expect((await running(c, 160)).line.state).not.toBe("stuck");
+    expect((await running(c, 170)).line.state).toBe("stuck");
   });
 
-  it("a new install with no full-check record waits for the system's own hard stop; quick runs don't count", async () => {
+  it("leaves out jobs stored as full that ran only the quick check", async () => {
+    const c = (ctx = await setup());
+    await records(c, [100, 110, 120]);
+    await records(c, [4, 5, 6, 7, 8], false);
+    await start(c);
+    expect((await running(c, 160)).line.state).not.toBe("stuck");
+  });
+
+  it("a new install with no full-check record calls no writing check late, however long it takes", async () => {
     const c = (ctx = await setup());
     await records(c, [4, 5, 6], false);
     await start(c);
-    expect((await running(c, 170)).line.state).not.toBe("stuck");
-    expect((await running(c, 185)).line.state).toBe("stuck");
+    expect((await running(c, 600)).line.state).not.toBe("stuck");
+  });
+
+  it("judges each check by the machine it runs on", async () => {
+    const c = (ctx = await setup());
+    const [worker] = await c.db.insert(checkWorkers).values({ name: "Slow box", tokenHash: randomBytes(16).toString("hex"), companyIds: [c.company.id] }).returning({ id: checkWorkers.id });
+    await records(c, [20, 22, 24]);
+    await records(c, [100, 110, 120], true, worker!.id);
+    const id = await start(c);
+    expect((await running(c, 40)).line.state).toBe("stuck");
+    await c.db.update(checkJobs).set({ workerId: worker!.id }).where(eq(checkJobs.id, id));
+    expect((await running(c, 40)).line.state).not.toBe("stuck");
   });
 });
 
@@ -197,6 +228,18 @@ describe("a restart or runner swap in the middle of a check raises nothing by it
     expect(view.line.state).not.toBe("stuck");
     expect(view.waiting.filter((w) => w.stuck)).toEqual([]);
     expectAgreement(view, 0);
+  });
+
+  it("does not count silence or an empty slot from before the server started", async () => {
+    const c = (ctx = await setup());
+    await landed(c, -90);
+    await job(c, await approved(c, "Checking", -100), { state: "running", startMin: -80, outputMin: -30 });
+    await approved(c, "Behind", -90);
+    expect((await viewAt(c, 0, { listeningSince: at(-2) })).line.state).not.toBe("stuck");
+    expect((await viewAt(c, 0, { listeningSince: at(-25) })).line).toMatchObject({ state: "stuck", cause: "check_too_long" });
+    await c.db.delete(checkJobs);
+    expect((await viewAt(c, 0, { listeningSince: at(-2) })).line.state).not.toBe("stuck");
+    expect((await viewAt(c, 0, { listeningSince: at(-25) })).line).toMatchObject({ state: "stuck", cause: "no_landing" });
   });
 
   it("warns once the runner has stayed away and nothing has written for long", async () => {
@@ -216,14 +259,14 @@ describe("the verdict itself (BOS-4671)", () => {
   const input = (running: unknown[]): HealthInput => ({ running: running as never, waiting: [waitingRow] as never, recent: [{ result: "merged", at: at(-100).toISOString() }] as never, slots: 5 });
   const grown = { id: "f", kind: "queue-growing", words: "The queue has grown for an hour.", since: at(-60).toISOString(), ownerLevel: false, holder: null };
 
-  it("a grown queue does not turn the warning on while every running check is working", () => {
-    expect(mergeLineHealth(input([run(false)]), { now, checkOutputAt: now.getTime(), faults: [grown] }).state).not.toBe("stuck");
+  it("a grown queue or a long gap between landings does not turn the warning on while every running check is working", () => {
+    expect(mergeLineHealth(input([run(false)]), { now, busyAt: now.getTime(), faults: [grown, { ...grown, id: "n", kind: "no-landing" }] }).state).not.toBe("stuck");
     expect(mergeLineHealth(input([run(true)]), { now, faults: [grown] })).toMatchObject({ state: "stuck", cause: "fault" });
     expect(mergeLineHealth(input([]), { now, faults: [grown] })).toMatchObject({ state: "stuck", cause: "fault" });
   });
 
-  it("'nothing has merged' counts from the last check output, not only the last landing", () => {
-    expect(mergeLineHealth(input([]), { now, checkOutputAt: at(-5).getTime() }).state).not.toBe("stuck");
-    expect(mergeLineHealth(input([]), { now, checkOutputAt: at(-50).getTime() })).toMatchObject({ state: "stuck", cause: "no_landing" });
+  it("'nothing has merged' counts from when a slot was last busy, not only the last landing", () => {
+    expect(mergeLineHealth(input([]), { now, busyAt: at(-5).getTime() }).state).not.toBe("stuck");
+    expect(mergeLineHealth(input([]), { now, busyAt: at(-15).getTime() })).toMatchObject({ state: "stuck", cause: "no_landing" });
   });
 });

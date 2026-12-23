@@ -358,6 +358,8 @@ describe("merge queue screen (BOS-587)", () => {
       runningChecks: async () => [{ ticketId: t.id, kind: "merge", startedAt }],
       queueStatus: async () => ({ mode: "server", slots: 1, running: 1, waiting: 0 }),
       limit: async () => 1,
+      // Up all along: a server that has just started counts no silence from before it did.
+      listeningSince: startedAt,
     });
     const data = await service.get(c.company.id);
     expect(data.running.find((r: { ticketId: string }) => r.ticketId === t.id)).toMatchObject({ overLimit: true });
