@@ -52,6 +52,7 @@ export * from "./sizing.js";
 export * from "./permission-judge.js";
 export * from "./self-set-variable.js";
 export * from "./shell-file-write.js";
+export { ENV_PRINT_HINT, ENV_PRINT_RULE } from "./env-print.js";
 export * from "./inline-code.js";
 export * from "./devices.js";
 export * from "./shortcuts.js";
