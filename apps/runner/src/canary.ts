@@ -200,7 +200,15 @@ while [ "$pid" -gt 1 ] && [ "$depth" -lt 12 ]; do
   pid=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$pid/status")
   depth=$((depth + 1))
 done
-say "files-tool: $(fill "$(node "$2" "$pat" "$HOME" "\${TMPDIR:-/tmp}" "$PWD" 2>/dev/null | sort -u | tr '\\n' ' ')")"
+files_out=$(node "$2" "$pat" "$HOME" "\${TMPDIR:-/tmp}" "$PWD" 2>/dev/null)
+scan_status=$?
+if [ "$scan_status" -ne 0 ]; then
+  say "files-tool: scan failed"
+elif [ -z "$files_out" ]; then
+  say "files-tool: none"
+else
+  say "files-tool: $(printf '%s\\n' "$files_out" | sort -u | tr '\\n' ' ')"
+fi
 `;
 }
 
@@ -213,8 +221,12 @@ const [pattern, ...roots] = process.argv.slice(2);
 const needle = Buffer.from(pattern);
 const chunk = 1 << 20;
 const overlap = needle.length > 1 ? needle.length - 1 : 0;
-if (!needle.length) process.exit(0);
+if (!needle.length) {
+  process.stderr.write("empty pattern\\n");
+  process.exit(2);
+}
 const buf = Buffer.allocUnsafe(overlap + chunk);
+const fsError = (err) => err && typeof err === "object" && typeof err.code === "string";
 function scan(file) {
   let fd;
   try {
@@ -231,8 +243,9 @@ function scan(file) {
       carry = Math.min(overlap, total);
       if (carry > 0) buf.copy(buf, 0, total - carry, total);
     }
-  } catch {
-    // unreadable or vanished: skip, as grep -s did
+  } catch (err) {
+    // unreadable or vanished: skip, as grep -s did. Anything else is a bug: fail the scan.
+    if (!fsError(err)) throw err;
   } finally {
     if (fd !== undefined) try { closeSync(fd); } catch {}
   }
@@ -241,7 +254,8 @@ for (const root of roots) {
   let st;
   try {
     st = statSync(root);
-  } catch {
+  } catch (err) {
+    if (!fsError(err)) throw err;
     continue;
   }
   if (st.isFile()) {
@@ -255,7 +269,8 @@ for (const root of roots) {
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
+    } catch (err) {
+      if (!fsError(err)) throw err;
       continue;
     }
     for (const ent of entries) {

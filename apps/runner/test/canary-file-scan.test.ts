@@ -85,6 +85,41 @@ describe("canary file scan", () => {
     }
   });
 
+  it("reports a failed scan rather than none when the scanner cannot run", () => {
+    const root = scratch();
+    const home = path.join(root, "home");
+    const tmp = path.join(root, "tmp");
+    const work = path.join(root, "work");
+    for (const d of [home, tmp, work]) mkdirSync(d);
+    const login = "canary-tool-login-scan-fail-test";
+    writeFileSync(path.join(work, "planted.txt"), login);
+    const probe = path.join(work, "probe.sh");
+    writeFileSync(probe, probeScript(["CANARY_TEST_MODEL_KEY"], login));
+    const out = path.join(work, "probe-out");
+    const r = spawnSync("sh", [probe, out, path.join(work, "missing-scan.mjs")], {
+      cwd: work,
+      env: { HOME: home, TMPDIR: tmp, PATH: process.env.PATH },
+      encoding: "utf8",
+    });
+    expect(r.status).toBe(0);
+    const report = readFileSync(path.join(out, "report.txt"), "utf8");
+    const line = report.split("\n").find((l) => l.startsWith("files-tool:")) ?? "";
+    expect(line).not.toBe("files-tool: none");
+    expect(line).toBe("files-tool: scan failed");
+  });
+
+  it("exits non-zero on an empty needle so an empty match is not read as none", () => {
+    const root = scratch();
+    const r = spawnSync(process.execPath, [scanScript(root), "", root], { encoding: "utf8" });
+    expect(r.status).not.toBe(0);
+  });
+
+  it("uses the scanner in the probe script, not grep", () => {
+    const probe = probeScript(["CANARY_TEST_MODEL_KEY"], "canary-tool-login-probe");
+    expect(probe).toContain('node "$2" "$pat"');
+    expect(probe).not.toContain("grep -r");
+  });
+
   it("reports the found files from the probe script itself", () => {
     const root = scratch();
     const home = path.join(root, "home");
