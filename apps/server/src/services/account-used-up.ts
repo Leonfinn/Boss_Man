@@ -149,8 +149,12 @@ export function parseLimitReset(text: string, at: Date): Date | null {
   const sane = (ms: number) => (Number.isFinite(ms) && ms > now && ms - now <= MAX_AHEAD_MS ? new Date(ms) : null);
   const epoch = text.match(/\|(\d{10})\b/);
   if (epoch) return sane(Number(epoch[1]) * 1000);
-  const rel = text.match(/(?:resets?|try again)\s+in\s+(?:(\d+)\s*(?:hours?|hrs?|h)\b)?\s*(?:(\d+)\s*(?:minutes?|mins?|m)\b)?/i);
-  if (rel && (rel[1] || rel[2])) return sane(now + Number(rel[1] ?? 0) * 3_600_000 + Number(rel[2] ?? 0) * 60_000);
+  // BOS-4168: accept compact provider durations like "Resets in 145h33m36s" as well as spaced "2h 30m" / "45 minutes".
+  const rel = text.match(/(?:resets?|try again)\s+in\s+(?:(\d+)\s*(?:days?|d)(?![a-z]))?\s*(?:(\d+)\s*(?:hours?|hrs?|h)(?![a-z]))?\s*(?:(\d+)\s*(?:minutes?|mins?|m)(?![a-z]))?\s*(?:(\d+)\s*(?:seconds?|secs?|s)(?![a-z]))?/i);
+  if (rel && (rel[1] || rel[2] || rel[3] || rel[4])) {
+    const ms = Number(rel[1] ?? 0) * 86_400_000 + Number(rel[2] ?? 0) * 3_600_000 + Number(rel[3] ?? 0) * 60_000 + Number(rel[4] ?? 0) * 1_000;
+    return sane(now + ms);
+  }
   const abs = text.match(/resets?\s+(?:at\s+|on\s+)?(?:([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:,?\s*(\d{4}))?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([^)]+)\))?/i);
   if (!abs) return null;
   const [, mon, day, year, hourText, minText, ampm, zoneText] = abs;
@@ -457,4 +461,48 @@ export function accountUsedUp(
 /** The words a held line uses for the account and its reset. */
 export function heldWords(hold: UsedUpHold): string {
   return hold.known ? `${hold.source.name} is used up until ${resetWords(hold.resetAt)}` : `${hold.source.name} is used up (no reset time given; Boss Man tries it every 30 minutes)`;
+}
+
+/** BOS-4168: per-agent model quota hold fields on the `agents` table. */
+export type AgentModelLimitRow = Pick<
+  typeof agents.$inferSelect,
+  "model" | "modelLimitUntil" | "modelLimitSince" | "modelLimitResetKnown" | "modelLimitModel" | "modelLimitReason"
+>;
+
+export type AgentModelLimitView =
+  | { state: "free" }
+  | { state: "held"; until: Date; resetAt: Date; known: boolean; model: string | null; reason: string | null }
+  | { state: "probe"; model: string | null; reason: string | null };
+
+/** Where an agent's model-limit hold stands at `t` (pass the wake to apply the BOS-3701 spread after reset). */
+export function agentModelLimitView(a: AgentModelLimitRow, t: Date, wake?: { id: string; statusReason: string | null }): AgentModelLimitView {
+  const until = a.modelLimitUntil;
+  if (!until) return { state: "free" };
+  // If the agent was switched to a different model, the old model's quota hold no longer applies.
+  if (a.modelLimitModel != null && (a.model ?? null) !== a.modelLimitModel) return { state: "free" };
+  const model = a.modelLimitModel ?? a.model ?? null;
+  const reason = a.modelLimitReason ?? null;
+  if (t < until) return { state: "held", until, resetAt: until, known: a.modelLimitResetKnown, model, reason };
+  if (!a.modelLimitResetKnown && a.modelLimitSince) return { state: "probe", model, reason };
+  if (wake && isUsedUpReason(wake.statusReason)) {
+    const end = new Date(until.getTime() + spreadOffsetMs(wake.id));
+    if (t < end) return { state: "held", until: end, resetAt: until, known: true, model, reason };
+  }
+  return { state: "free" };
+}
+
+/** True while an agent cannot run on its current model because of a recorded provider quota/limit hold. */
+export function isAgentModelLimitHit(a: AgentModelLimitRow, t: Date): boolean {
+  return agentModelLimitView(a, t).state !== "free";
+}
+
+/**
+ * Held wake reason for a model-limit hold. Starts with USED_UP_PREFIX ("subscription used up:") so the ticket
+ * banner, watchdog, idle-slots alert, no-progress check and scheduler spread all treat it consistently with BOS-3701.
+ */
+export function modelLimitReason(model: string | null | undefined, resetAt: Date, known: boolean): string {
+  const label = model ? `${model} quota` : "model quota";
+  return known
+    ? `${USED_UP_PREFIX} waiting for ${label} to reset at ${resetWords(resetAt)}`
+    : `${USED_UP_PREFIX} waiting for ${label} to reset (no reset time given; Boss Man tries one run on it at ${resetWords(resetAt)})`;
 }

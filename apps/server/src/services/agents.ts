@@ -10,6 +10,7 @@ import type { Db } from "../db/client.js";
 import { agentAvatars, agentChanges, agents, ceoChapters, companies, costEvents, decisions, fundingSources, paAnswers, projects, runs, settings, skills, ticketImages, tickets, wakes } from "../db/schema.js";
 import { record as logActivity } from "./activity.js";
 import { closeCardBySystem } from "./card-validity.js";
+import { clearAgentModelLimit } from "./agent-model-limit.js";
 import { cantMoveSql, isWorkingRun, readWipLimits } from "./agent-wip.js";
 import { pictureType } from "./company-import.js";
 import { shrinkPicture } from "./picture-shrink.js";
@@ -989,7 +990,11 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       if (harnessOrProvider) await clearResumeSessions(agentId);
       for (const [col, field] of changed) await record(before, field, before[col], after![col], byAgentId);
       // BOS-3824: a setup change makes any open model-change card for this agent that was raised against the old one out of date.
-      if (changed.some(([col]) => col === "model" || col === "agentKind" || col === "fundingSourceId")) await closeStaleModelCards(after!, now());
+      // BOS-4168: changing model, harness or funding source also clears any old model-limit hold and releases held wakes.
+      if (changed.some(([col]) => col === "model" || col === "agentKind" || col === "fundingSourceId")) {
+        await clearAgentModelLimit(db, agentId);
+        await closeStaleModelCards(after!, now());
+      }
       if (changed.some(([col]) => col === "workingHours")) {
         const wh = after!.workingHours;
         const summary = wh
