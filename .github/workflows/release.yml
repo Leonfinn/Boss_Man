@@ -412,14 +412,15 @@ jobs:
 
   # BOS-2935: the runner image with the browser add-ons, built for the commit being released (never on a merge: it is large). The
   # same build, merge, signing and checks as publish.yml's other images; it only builds boss-man-runner-addons here.
-  # BOS-4148: not in a rehearsal. It is a large build with its own checks in publish.yml (which runs on every merge for the other
-  # images), and it may fail without stopping a release; a rehearsal then rehearses the release as it is without it.
+  # BOS-4570: a rehearsal builds and checks it too, and publish.yml then pushes and signs nothing. Anything but a real
+  # release ('0') rehearses.
   addons:
     needs: resolve
-    if: ${{ needs.resolve.outputs.skip == '' && needs.resolve.outputs.rehearsal != '1' }}
+    if: ${{ needs.resolve.outputs.skip == '' }}
     uses: ./.github/workflows/publish.yml
     with:
       sha: ${{ needs.resolve.outputs.sha }}
+      rehearsal: ${{ needs.resolve.outputs.rehearsal != '0' }}
     secrets: inherit
     # BOS-4154: a called workflow cannot ask for more than its caller grants, and GitHub checks that before it reads any `if:`.
     # publish.yml's report-failure job asks for actions: read and contents: write, so they are granted here or every run of this
@@ -455,7 +456,8 @@ jobs:
       GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
       GH_TOKEN: ${{ github.token }}
       # 1 only when the add-ons build and every check in it passed: scripts/publish-images.sh then lists the image in release.json.
-      RELEASE_ADDONS: ${{ needs.addons.result == 'success' && '1' || '0' }}
+      # Never in a rehearsal (BOS-4570): it pushed no add-ons image, so there is none to verify or list.
+      RELEASE_ADDONS: ${{ needs.resolve.outputs.rehearsal == '0' && needs.addons.result == 'success' && '1' || '0' }}
       # BOS-4148: 1 in a rehearsal (see the top of this file).
       REHEARSAL: ${{ needs.resolve.outputs.rehearsal }}
       NOT_READY: ${{ needs.resolve.outputs.not_ready }}
@@ -644,10 +646,16 @@ jobs:
         run: scripts/release-publish.sh rehearse
       - name: Say what the rehearsal proved
         if: ${{ env.REHEARSAL == '1' }}
+        env:
+          ADDONS_RESULT: ${{ needs.addons.result }}
         run: |
           set -euo pipefail
           # The line a person quotes before a Release card is raised (docs/25-published-images.md): the run's address, the
           # commit and the version it rehearsed. It is the last step, so it is there only when everything above passed.
+          # BOS-4570: this job goes on after a failed add-ons build, as a Release does, but the rehearsal has not passed.
+          if [ "$ADDONS_RESULT" != success ]; then
+            NOT_READY="${NOT_READY:+$NOT_READY; }the add-ons runner image build ended '$ADDONS_RESULT', so a Release would go without it"
+          fi
           if [ -n "$NOT_READY" ]; then
             line="Release rehearsal ran every step for commit $RELEASE_SHA, but a Release of it is not ready: $NOT_READY"
             echo "$line"

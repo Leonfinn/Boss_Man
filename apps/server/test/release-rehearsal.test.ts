@@ -112,13 +112,12 @@ describe("the steps are one list for both", () => {
   const skipsInRehearsal = (s: Step) => /REHEARSAL != '1'|rehearsal != '1'/.test(s.if ?? "");
   const onlyInRehearsal = (s: Step) => /REHEARSAL == '1'/.test(s.if ?? "");
 
-  it("skips in a rehearsal only the two steps that publish or warn about publishing, and the add-ons build", () => {
+  it("skips in a rehearsal only the two steps that publish or warn about publishing", () => {
     expect(all.filter(skipsInRehearsal).map((s) => s.name)).toEqual([
       "Say plainly when the release has no add-ons runner image",
       "Publish release.json as a pre-release (beta)",
     ]);
-    expect(wf.jobs.addons!.if).toContain("needs.resolve.outputs.rehearsal != '1'");
-    // The release job must go on without the add-ons job (it does not run in a rehearsal).
+    // The release job must go on without the add-ons image, as a real release does.
     expect(wf.jobs.release!.if).toContain("!cancelled()");
     expect(wf.jobs.release!.if).not.toContain("needs.addons.result == 'success'");
   });
@@ -304,13 +303,65 @@ describe("a rehearsal's steps, run", () => {
 
   it("never prints the PASSED line for a commit a Release is not ready for", () => {
     const dir = sandbox({});
-    const env = { ...decided, GITHUB_REPOSITORY: "acme/boss-man", GITHUB_SERVER_URL: "https://github.com", GITHUB_RUN_ID: "7" };
+    const env = { ...decided, GITHUB_REPOSITORY: "acme/boss-man", GITHUB_SERVER_URL: "https://github.com", GITHUB_RUN_ID: "7", ADDONS_RESULT: "success" };
+    const noAddons = runStep(dir, "Say what the rehearsal proved", { ...env, ADDONS_RESULT: "failure", NOT_READY: "" });
+    expect(noAddons.status, noAddons.out).toBe(0);
+    expect(noAddons.out).toContain("add-ons runner image build ended 'failure'");
+    expect(noAddons.out).not.toContain("PASSED");
     const notReady = runStep(dir, "Say what the rehearsal proved", { ...env, NOT_READY: "no docs check" });
     expect(notReady.status, notReady.out).toBe(0);
     expect(notReady.out).toContain("not ready: no docs check");
     expect(notReady.out).not.toContain("PASSED");
     const ready = runStep(dir, "Say what the rehearsal proved", { ...env, NOT_READY: "" });
     expect(ready.out).toContain(`Release rehearsal PASSED: version 0.1.0-beta.9, commit ${"0".repeat(40)}`);
+  });
+});
+
+describe("the add-ons runner image in a rehearsal", () => {
+  type Publish = {
+    on: { workflow_call: { inputs: Record<string, { type: string; default: unknown }> } };
+    concurrency: { group: string };
+    jobs: Record<string, Job>;
+  };
+  const publish = parse(read(".github/workflows/publish.yml")) as Publish;
+  const build = publish.jobs.build!.steps!.find((s) => s.name?.startsWith("Build, attach the SBOM"))!;
+
+  it("is built and checked in every rehearsal, and only a real release can push or list it", () => {
+    const addons = wf.jobs.addons as Job & { with: Record<string, string> };
+    expect(addons.if).not.toMatch(/rehearsal/);
+    expect(addons.with.rehearsal).toBe("${{ needs.resolve.outputs.rehearsal != '0' }}");
+    expect(wf.jobs.release!.env!.RELEASE_ADDONS).toContain("needs.resolve.outputs.rehearsal == '0' &&");
+    expect(publish.on.workflow_call.inputs.rehearsal).toMatchObject({ type: "boolean", default: false });
+    expect(publish.concurrency.group).toContain("inputs.rehearsal && 'rehearsal-'");
+  });
+
+  it("writes to a registry only in the job a rehearsal skips, or in the build that then does not push", () => {
+    expect(publish.jobs.merge!.if).toContain("!inputs.rehearsal");
+    const write = /imagetools create|docker push|push=true|publish-images\.sh" copy|cosign-sign\.sh" sign/;
+    const writers = ["settings", "build"].flatMap((j) => publish.jobs[j]!.steps!.filter((s) => write.test(s.run ?? "")));
+    expect(writers.map((s) => s.name)).toEqual([build.name]);
+    expect(build.env!.REHEARSAL).toBe("${{ inputs.rehearsal }}");
+  });
+
+  // The value is empty on a merge's own publish (no inputs), "false" for a real release and "true" for a rehearsal.
+  it.each([["true", false], ["false", true], ["", true]] as const)("with REHEARSAL='%s' pushes: %s", (rehearsal, pushes) => {
+    const dir = sandbox({
+      "scripts/publish-images.sh": ["echo apps/runner/Dockerfile"],
+      "publish-tools/scripts/push-image.sh": ['printf "%s\\n" "$@" > args', `echo '{"containerimage.digest":"sha256:abc"}' > meta.json`],
+    });
+    const r = spawnSync("bash", ["-c", build.run!], {
+      cwd: dir,
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, RUNNER_TEMP: dir, NAME: "boss-man-runner-addons", ARCH: "amd64", PRIMARY: "ghcr.io/me", TAG: "sha-0123456789ab", SHA: "0".repeat(40), REPO: "acme/boss-man", REHEARSAL: rehearsal },
+    });
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
+    const args = readFileSync(join(dir, "args"), "utf8");
+    expect(args).toContain("RUNNER_ADDONS=agent-browser,webkit");
+    expect(args).toContain("--sbom=true");
+    expect(args).toContain("--provenance=mode=max");
+    expect(args).toContain(pushes ? "push=true" : "push=false");
+    expect(args).not.toContain(pushes ? "push=false" : "push=true");
+    expect(args).not.toMatch(/^(--push|--tag|-t)$/m);
   });
 });
 

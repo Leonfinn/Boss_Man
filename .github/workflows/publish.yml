@@ -23,6 +23,12 @@ on:
         description: "The full commit sha to build the add-ons runner image from"
         required: true
         type: string
+      # BOS-4570: the Release rehearsal sets this. The image is built and checked, and nothing is pushed or signed.
+      rehearsal:
+        description: "Build and check the image, push nothing"
+        required: false
+        default: false
+        type: boolean
   workflow_run:
     workflows: [CI]
     types: [completed]
@@ -34,8 +40,10 @@ permissions: {}
 # a third arrives, so with one shared group a burst of merges silently dropped some commits' images. Tags are
 # sha-<12> only, so publishes of different commits never write the same tag and can run in parallel. Never cancel one
 # half way. The Release workflow has its own group.
+# A rehearsal's build has a group of its own (BOS-4570): in the commit's group it would make a real release wait, or cancel
+# the one already waiting.
 concurrency:
-  group: publish-images-${{ inputs.sha || github.event.workflow_run.head_sha }}
+  group: publish-images-${{ inputs.rehearsal && 'rehearsal-' || '' }}${{ inputs.sha || github.event.workflow_run.head_sha }}
   cancel-in-progress: false
 
 # Every job has a time limit (BOS-2097): without one a hung buildx push or cosign step would run for GitHub's 6-hour
@@ -182,6 +190,7 @@ jobs:
           # Both add-ons must be in it, or the image would be published under a name that promises them.
           docker run --rm --entrypoint cat boss-man-runner:ci /etc/bossman-addons | grep -q '^agent-browser@'
           docker run --rm --entrypoint cat boss-man-runner:ci /etc/bossman-addons | grep -q '^webkit@'
+          docker run --rm --entrypoint cat boss-man-runner:ci /NOTICE > /dev/null
           XFAIL_NO_ANTHROPIC=0 scripts/image-tests.sh no-anthropic canary
       - name: Build, attach the SBOM and provenance, and push by digest to the first registry
         env:
@@ -191,8 +200,12 @@ jobs:
           TAG: ${{ needs.settings.outputs.tag }}
           SHA: ${{ inputs.sha || github.event.workflow_run.head_sha }}
           REPO: ${{ github.repository }}
+          REHEARSAL: ${{ inputs.rehearsal }}
         run: |
           set -euo pipefail
+          output="type=image,name=$PRIMARY/$NAME,push-by-digest=true,name-canonical=true,push=true"
+          # BOS-4570: a rehearsal makes the same image, SBOM and provenance and leaves them in the builder.
+          [ "$REHEARSAL" != true ] || output="type=image,name=$PRIMARY/$NAME,push=false"
           df="$(scripts/publish-images.sh dockerfile "$NAME")"
           args=()
           case "$NAME" in
@@ -206,7 +219,7 @@ jobs:
             --label "org.opencontainers.image.revision=$SHA" \
             --label "org.opencontainers.image.licenses=LicenseRef-PolyForm-Shield-1.0.0" \
             --provenance=mode=max --sbom=true \
-            --output "type=image,name=$PRIMARY/$NAME,push-by-digest=true,name-canonical=true,push=true" \
+            --output "$output" \
             --metadata-file meta.json .
           mkdir -p digests
           jq -r '."containerimage.digest"' meta.json > "digests/$NAME-$ARCH"
@@ -219,6 +232,7 @@ jobs:
 
   merge:
     needs: [settings, build]
+    if: ${{ !inputs.rehearsal }} # everything here writes to a registry
     name: publish ${{ matrix.image }}
     strategy:
       fail-fast: false
