@@ -726,9 +726,10 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
     });
     await h.pf.start(h.t, h.s.agent, h.s.d);
     await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
+    const now = Date.now();
     for (let i = 0; i < 2; i++) {
       const before = h.s.publish.mock.calls.length;
-      await vi.waitFor(async () => expect((await h.pf.retryDeferred(new Date(Date.now() + DEFER_RETRY_MS * (i + 3)))).started).toBe(1), { timeout: 5000 });
+      await vi.waitFor(async () => expect((await h.pf.retryDeferred(new Date(now + DEFER_RETRY_MS * (i + 3)))).started).toBe(1), { timeout: 5000 });
       await vi.waitFor(() => expect(h.s.publish).toHaveBeenCalledTimes(before + 1), { timeout: 5000 });
       await vi.waitFor(async () => {
         const started = await h.rows("ci_preflight_started");
