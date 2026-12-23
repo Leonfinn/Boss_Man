@@ -94,6 +94,7 @@ const incomplete: FundingStatus = {
   ...base,
   source: { id: "s1", name: "Ollama", kind: "subscription", provider: "ollama" },
   incompleteSince: "2026-12-01T08:00:00.000Z",
+  incompleteUntil: "2026-12-02T08:00:00.000Z",
 } as unknown as FundingStatus;
 
 // A 2.x runner counts every call: no line at all.
@@ -101,15 +102,39 @@ const complete: FundingStatus = {
   ...base,
   source: { id: "s1", name: "Ollama", kind: "subscription", provider: "ollama" },
   incompleteSince: null,
+  incompleteUntil: null,
   titleCallLowSince: null,
+  titleCallLowUntil: null,
 } as unknown as FundingStatus;
 
-// BOS-4508: a 1.x run counted from OpenCode's own store: every model call is counted, only the title call is missing.
+// BOS-4508: 1.x runs counted from OpenCode's own store: every model call is counted, only the title call is missing.
 const titleLow: FundingStatus = {
   ...base,
   source: { id: "s1", name: "Ollama", kind: "subscription", provider: "ollama" },
   incompleteSince: null,
+  incompleteUntil: null,
   titleCallLowSince: "2026-12-04T08:00:00.000Z",
+  titleCallLowUntil: "2026-12-05T08:00:00.000Z",
+} as unknown as FundingStatus;
+
+// BOS-4508 review: in the week of the switch both notes show, each bounded to the runs it is about.
+const bothLow: FundingStatus = {
+  ...base,
+  source: { id: "s1", name: "Ollama", kind: "subscription", provider: "ollama" },
+  incompleteSince: "2026-12-01T08:00:00.000Z",
+  incompleteUntil: "2026-12-02T08:00:00.000Z",
+  titleCallLowSince: "2026-12-04T08:00:00.000Z",
+  titleCallLowUntil: "2026-12-05T08:00:00.000Z",
+} as unknown as FundingStatus;
+
+// BOS-4508 review: after a rollback the notes come in the other order: store-counted runs first, then last-call-only runs.
+const bothLowRollback: FundingStatus = {
+  ...base,
+  source: { id: "s1", name: "Ollama", kind: "subscription", provider: "ollama" },
+  titleCallLowSince: "2026-12-01T08:00:00.000Z",
+  titleCallLowUntil: "2026-12-02T08:00:00.000Z",
+  incompleteSince: "2026-12-04T08:00:00.000Z",
+  incompleteUntil: "2026-12-05T08:00:00.000Z",
 } as unknown as FundingStatus;
 
 const page = (s: FundingStatus) =>
@@ -121,12 +146,24 @@ const read = () => {
   const cardBox = card.getBoundingClientRect();
   const line = [...card.querySelectorAll("span")].find((s) => (s.textContent ?? "").includes("read low")) as HTMLElement | null;
   const r = line?.getBoundingClientRect();
+  const lowLines = [...card.querySelectorAll("span")]
+    .filter((s) => (s.textContent ?? "").includes("read low"))
+    .map((s) => {
+      const box = s.getBoundingClientRect();
+      return {
+        text: s.textContent ?? "",
+        visible: box.width > 0 && box.height > 0,
+        inside: box.left >= cardBox.left - 0.5 && box.right <= cardBox.right + 0.5,
+        height: box.height,
+      };
+    });
   return {
     text: card.innerText,
     lineText: line?.textContent ?? null,
     lineVisible: !!line && !!r && r.width > 0 && r.height > 0,
     inside: !!r && r.left >= cardBox.left - 0.5 && r.right <= cardBox.right + 0.5,
     height: r?.height ?? 0,
+    lowLines,
     overflow: card.scrollWidth - card.clientWidth,
   };
 };
@@ -171,7 +208,8 @@ for (const { name: engine, browser: b } of engines) {
           await p.setContent(page(titleLow), { waitUntil: "load" });
           const got = await p.evaluate(read);
           expect(got.lineText).toContain("title call");
-          expect(got.lineText).toMatch(/read low by one small title call per session/);
+          expect(got.lineText).toMatch(/normally read low only by that one small title call per session/);
+          expect(got.lineText).toContain("fell back to the last model call");
           expect(got.text).not.toContain("counts only the last model call");
           expect(got.lineVisible).toBe(true);
           expect(got.inside).toBe(true);
@@ -183,6 +221,41 @@ for (const { name: engine, browser: b } of engines) {
           await p.close();
         }
       });
+
+      for (const c of [
+        { name: "week of the switch", s: bothLow, shot: "both" },
+        { name: "rollback", s: bothLowRollback, shot: "both-rollback" },
+      ]) {
+        it(`${d.name}: ${c.name}: both notes show, each bounded to its own runs`, async () => {
+          const p = await b!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+          try {
+            await p.setContent(page(c.s), { waitUntil: "load" });
+            const got = await p.evaluate(read);
+            expect(got.lowLines).toHaveLength(2);
+            expect(got.lowLines[0]!.text).toContain("the small call OpenCode makes to name a new session");
+            expect(got.lowLines[0]!.text).toContain("recorded only the last model call");
+            expect(got.lowLines[1]!.text).toContain("were counted from OpenCode's own session store");
+            expect(got.lowLines[1]!.text).toContain("normally read low only by that one small title call per session");
+            expect(got.lowLines[1]!.text).toContain("fell back to the last model call");
+            expect(got.text).not.toContain("counts only the last model call");
+            const incompleteRange = /Some OpenCode 1\.x runs (.+?) recorded only the last model call/.exec(got.lowLines[0]!.text)?.[1] ?? "";
+            const titleRange = /Some OpenCode 1\.x runs (.+?) were counted from OpenCode's own session store/.exec(got.lowLines[1]!.text)?.[1] ?? "";
+            expect(incompleteRange, "the last-call note names a bounded range").toMatch(/^from .+ to .+$/);
+            expect(titleRange, "the title-call note names a bounded range").toMatch(/^from .+ to .+$/);
+            expect(incompleteRange, "the two notes cover different runs").not.toBe(titleRange);
+            for (const line of got.lowLines) {
+              expect(line.visible).toBe(true);
+              expect(line.inside).toBe(true);
+              expect(line.height).toBeGreaterThan(0);
+            }
+            expect(got.overflow).toBeLessThanOrEqual(1);
+            const path = await shotPath(`${engine}-${d.name}-${c.shot}`);
+            if (path) await p.screenshot({ path, fullPage: true });
+          } finally {
+            await p.close();
+          }
+        });
+      }
 
       it(`${d.name}: on a 2.x runner the card says nothing about reading low`, async () => {
         const p = await b!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
