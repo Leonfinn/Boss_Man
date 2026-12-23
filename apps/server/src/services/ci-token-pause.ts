@@ -128,6 +128,7 @@ async function openPushRefusalCards(db: Db, companyId?: string): Promise<PushRef
       ),
     );
   const out: PushRefusalCard[] = [];
+  // not state: a cache for this one call.
   const tokens = new Map<string, Date | null>();
   for (const r of rows) {
     const c = r.context as { ticketId?: unknown; output?: unknown };
