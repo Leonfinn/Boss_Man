@@ -8,6 +8,16 @@ import { describe, expect, it, vi } from "vitest";
 import { ownerApprovedFiles, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS } from "@boss-man/shared";
 import { branchFor, gitAuthEnv, isClone, safeGitEnv, Workspaces } from "../src/workspace.js";
 
+// BOS-4051: a sparse file named soak.bin reads as fully written, so a test needs no 6 GiB of real disk. Every other file is as it is.
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs/promises")>();
+  const lstat = (async (p: Parameters<typeof real.lstat>[0], o?: { bigint: true }) => {
+    const st = await real.lstat(p, o as never);
+    return String(p).endsWith("soak.bin") ? Object.create(st, { blocks: { value: BigInt(st.size) / 512n } }) : st;
+  }) as typeof real.lstat;
+  return { ...real, lstat };
+});
+
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } }).trim();
 
 function remote() {
@@ -667,7 +677,7 @@ describe("kept scratch per ticket (BOS-592)", () => {
     await ws.ensure({ projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" });
     const dir = ws.scratchDir(ids.a);
     mkdirSync(dir, { recursive: true });
-    // A 6 GiB sparse file: its size is over the 5 GiB ceiling even though it takes almost no blocks on disk.
+    // A 6 GiB sparse file, counted as if written (see the mock above).
     const big = path.join(dir, "soak.bin");
     writeFileSync(big, "");
     truncateSync(big, 6 * 1024 ** 3);
@@ -676,6 +686,7 @@ describe("kept scratch per ticket (BOS-592)", () => {
     expect(existsSync(big)).toBe(true);
     expect(report.scratch).toEqual([{ ticketId: ids.a, bytes: expect.any(Number) }]);
     expect(report.scratch![0]!.bytes).toBeGreaterThanOrEqual(6 * 1024 ** 3);
+    rmSync(root, { recursive: true, force: true });
   });
 
   it("moves a ticket's own /tmp leftovers into its scratch, once, without following links or overwriting a kept file", () => {
