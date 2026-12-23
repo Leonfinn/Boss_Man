@@ -19,7 +19,10 @@ import { STEP_TIMEOUT_MS } from "../src/services/sweep-step-guard.js";
 
 const HEAD = "1".repeat(40);
 const NEW_HEAD = "2".repeat(40);
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// Each pass stops at its 60 ms budget (plus the release already in flight), far under the 20 s sweep step timeout.
+// CI's shared runners are 2.5-5x slower, so they get 5 s: still catches a pass held up by a run of slow releases instead
+// of its budget.
+const LIMIT_MS = process.env.GITHUB_ACTIONS === "true" ? 5_000 : 1_000;
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 let clock: Date;
@@ -90,8 +93,8 @@ async function heldInReview(aId: string, title: string, over: Partial<typeof tic
   return b;
 }
 
-/** Registers and connects a stand-in runner: diff always answers the current head; merge answers `status` after `delay`. */
-async function standIn(opts: { status?: string; delay?: number } = {}) {
+/** Registers and connects a stand-in runner: diff always answers the current head; merge answers `status` after `delay`, or once `gate` settles. */
+async function standIn(opts: { status?: string; delay?: number; gate?: Promise<void>; onMergeRequest?: () => void } = {}) {
   const reg = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/runner`, {})).json() as { runnerId: string };
   const diff = (requestId: string, ticketId?: string) =>
     ctx.runners.resolveReply({
@@ -115,7 +118,10 @@ async function standIn(opts: { status?: string; delay?: number } = {}) {
           };
           ctx.runners.resolveReply({ requestId: c.requestId, ok: true, data: data as never });
         };
-        if (opts.delay) setTimeout(answer, opts.delay);
+        if (opts.gate) {
+          opts.onMergeRequest?.();
+          void opts.gate.then(answer);
+        } else if (opts.delay) setTimeout(answer, opts.delay);
         else queueMicrotask(answer);
       }
       return true;
@@ -258,13 +264,18 @@ describe("BOS-4542: late and overlapping releases", () => {
     const a = await mergedBlocker("First blocker");
     const c = await ctx.db.insert(tickets).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, title: "Second blocker", systemState: "review", assigneeAgentId: null }).returning();
     const second = c[0]!;
-    await standIn({ status: "prepared", delay: 15 });
+    let mergeRequested!: () => void;
+    const requested = new Promise<void>((r) => (mergeRequested = r));
+    let finishMerge!: () => void;
+    const gate = new Promise<void>((r) => (finishMerge = r));
+    await standIn({ status: "prepared", gate, onMergeRequest: () => mergeRequested() });
     const b = await heldInReview(a.id, "Re-held while releasing");
     const first = ctx.scheduler.releaseIfUnblocked(b.id);
-    await sleep(5);
+    await requested;
     // Re-held behind the newer ticket while the first release is still waiting on the runner.
     await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b.id, kind: OVERLAP_HOLD_KIND, summary: "held again", detail: { blockerIds: [second.id], files: ["x.ts"] } });
     await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b.id, blockerTicketId: second.id, until: "merged" });
+    finishMerge();
     await first;
     // The newer hold is not finished (the second blocker is still merging), so it must still stand.
     const after = await row(b.id);
@@ -292,7 +303,7 @@ describe("BOS-4542: a batch of slow releases is time-budgeted across sweep passe
     for (; passes < 100 && released < held.length; passes++) {
       const started = Date.now();
       const out = await settleHeldBeforeReview(ctx.db, release, () => new Date(), { budgetMs: 60 });
-      expect(Date.now() - started).toBeLessThan(STEP_TIMEOUT_MS);
+      expect(Date.now() - started).toBeLessThan(LIMIT_MS);
       released += out.released;
       if (out.released === 0) break;
     }
@@ -324,7 +335,7 @@ describe("BOS-4542: a batch of slow releases is time-budgeted across sweep passe
     for (; passes < 100 && removed < held.length; passes++) {
       const started = Date.now();
       const n = await releaseLeftOverlapHolds(ctx.db, release, () => new Date(), { budgetMs: 60 });
-      expect(Date.now() - started).toBeLessThan(STEP_TIMEOUT_MS);
+      expect(Date.now() - started).toBeLessThan(LIMIT_MS);
       removed += n;
       if (n === 0) break;
     }
