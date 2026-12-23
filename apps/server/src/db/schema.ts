@@ -274,6 +274,8 @@ export const runners = pgTable("runners", {
    */
   agySigninState: text("agy_signin_state"),
   agySigninCheckedAt: timestamp("agy_signin_checked_at", { withTimezone: true }),
+  /** BOS-4616: why this runner is not starting Google's agy at all, whatever its sign-in; null while it does. The sign-in state above keeps its last real answer. */
+  agyStopReason: text("agy_stop_reason"),
   createdAt: createdAt(),
 });
 
@@ -1012,6 +1014,8 @@ export const fundingSources = pgTable("funding_sources", {
   quotaOverage: quotaOverageMode("quota_overage").notNull().default("pause"),
   /** Window names (as the adapter reports them) that never trigger the hold. Empty means all of them can. */
   quotaDisabledWindows: jsonb("quota_disabled_windows").$type<string[]>().notNull().default([]),
+  /** DR-099: whether companies may borrow what others don't use of their shares; false is "Keep it until the reset". */
+  lendShares: boolean("lend_shares").notNull().default(true),
   /** The owner was told the current hold started; cleared when it lifts. */
   quotaHeldNotified: boolean("quota_held_notified").notNull().default(false),
   /** The owner was told credits are in use; cleared when overage stops. */
@@ -1023,6 +1027,8 @@ export const fundingSources = pgTable("funding_sources", {
    */
   signinState: text("signin_state"),
   signinCheckedAt: timestamp("signin_checked_at", { withTimezone: true }),
+  /** BOS-4616, a Google subscription only: why no runner starts Google's agy; null while any signed-in runner does. */
+  signinStopReason: text("signin_stop_reason"),
   /**
    * BOS-3701: the provider refused a run on this source for a usage limit. New wakes for its agents wait until this
    * time (the reset the provider gave), or, when it gave none, until the next 30-minute probe. After it passes, the
@@ -1039,6 +1045,29 @@ export const fundingSources = pgTable("funding_sources", {
   // BOS-3379: at most one Google source (Antigravity terms 6(c)). Not a partial unique index: the 'google' enum value can't be
   // named in the release that adds it (docs/10-migrations.md rule 5), so saves take funding.saveGoogle's lock instead.
 });
+
+/**
+ * DR-099: the percentage of a subscription's weekly allowance the owner gave each company. No row means no share, so a
+ * new company starts with none and a deleted company's share goes with it. services/funding-shares.ts keeps the total at
+ * 100 or less.
+ */
+export const fundingShares = pgTable(
+  "funding_shares",
+  {
+    fundingSourceId: uuid("funding_source_id")
+      .notNull()
+      .references(() => fundingSources.id, { onDelete: "cascade" }),
+    companyId: uuid("company_id")
+      .notNull()
+      .references(() => companies.id, { onDelete: "cascade" }),
+    percent: integer("percent").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.fundingSourceId, t.companyId] }),
+    index("funding_shares_company_idx").on(t.companyId),
+    check("funding_shares_percent", sql`${t.percent} between 0 and 100`),
+  ],
+);
 
 export const costBasis = pgEnum("cost_basis", ["list_estimate", "billed"]);
 

@@ -118,11 +118,26 @@ Check before committing: pnpm --filter @boss-man/site build (it stops on a headi
 Remember to put an empty line after any line you add outside this comment, so the comment's own closing marker still closes it.
 -->
 
-<!-- Docs checked up to 3cff2aa76d31a124fc43a0f6b9e93f3bcc2bdf35 -->
+<!-- Docs checked up to 5e5e9512f75636fe0d82b01221b38d5e82a62cc3 -->
+
+## 23 December 2026
+
+**In image 0.1.0-beta.7**
+
+- New company: **+ New company** in the company list now opens a proper form, with a full-width box for the name and the four purposes to pick from. The company then opens on its own first screen. That asks what pays for the CEO, then offers the starter team for you to approve, and only then asks for a first project. You can leave the purpose out: the first screen then starts with "Pick what this company is for". Before, the form was one small text box, and you had to find the purpose in Settings yourself.
+- Settings → Company → Recommended setup: a company with no purpose now sees one line asking you to pick one, not a long list of changes to apply. When an **Apply** button can't be pressed, the reason is now beside it.
+- Agents that use Claude Code, Codex or OpenCode: the commands an agent runs no longer get the login of a tool server. On Codex and OpenCode, they no longer get the login of the agent's model either. The tools and the models work as before. This takes effect after you update the runners.
+- Projects with no code: when finished work needs your approval, the card now asks "Approve this work?" and its button says **Approve**. Before, it asked you to merge, when there was nothing to merge. A card that was already open before you updated keeps its old wording.
+- Settings → Server and runner → This server → This host: if you stopped the design tool add-on (Penpot) on purpose, it now says "stopped on purpose" and shows the command to start it again. It is no longer shown as a warning. If the add-on crashes, you still get the warning.
+- Tool servers that read web pages: the add-ons guide now explains why such a server needs its own fence to keep it off your home network. The example file `deploy/tool-servers.yml` shows how to set one up. Nobody has confirmed the example on a real host yet. A tool server you already run is not changed.
+- New versions of Boss Man: the steps that publish a version are now rehearsed every day, and each time those steps change, without publishing anything. A fault in them can then be found and fixed before the weekly version is due. There is nothing for you to do.
+- Decisions: when a change is live and needs a step from you, its **Ready to use** card now shows two lines above the steps: **Why**, which says what the step changes for you, and **If you skip it**, which says what happens if you don't do it. Before, the card showed only its heading and the steps.
+- Agents' commands: the usual commands that print all of an agent's environment settings, which can include passwords and tokens, are now refused at once. Examples are `env`, `printenv` and `export -p`. Before, these commands could run without asking you. Not every way of printing the settings is caught yet. The agent is told why and what to use instead: `env | cut -d= -f1` lists only the names, and `printenv PATH` reads one harmless setting. You get no card about it.
+- Agents that use Google (Antigravity): while one is working, other agents' commands on the same runner can no longer ask Google's tool for its copy of your Google sign-in or its tool server logins. Boss Man checks this protection before each Google run. If a later version of Google's tool drops it, or the check gets no clear answer, the run does not start and its error says why. When Google agents are being held for this, Settings → Funding shows the reason and says that signing in again doesn't help. Other agents carry on. This takes effect after you update the runners.
 
 ## 22 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.7**
 
 - Ready-made images install: every container now keeps at most 30 MB of log, so logs can't fill the disk. A new install has the limit from the start. On an older install, the database, backup and proxy containers need one command, once. After you update, download the newer `docker-compose.images.yml` from the releases page into your install folder, then run this there: `docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy`. The other containers get the limit by themselves over your next updates. See "Container log limit" in `docs/35-install-from-images.md`.
 - Agents that use OpenCode: old sessions are now cleared out even for an agent that is always busy. After about 30 minutes without a gap between its runs, Boss Man lets the current run finish and holds the agent's next one while it cleans up. That next run can wait up to about 12 minutes: up to 10 for the current run to finish, then about 2 for the clean-up. A large history from an older version needs compacting once, and that one wait can be longer, up to about 35 minutes. If the current run doesn't finish within 10 minutes, the clean-up is put off and counts as failed. When it fails twice in a row, you get a warning that names the agent. This takes effect after you update the runners.
@@ -139,11 +154,10 @@ Remember to put an empty line after any line you add outside this comment, so th
 - Agents that use OpenCode 1.x: a run's tokens now include every model call it made, including calls by its sub-agents and calls made before a failure. Before, only the last call of each turn was counted, so expect higher, truer figures for these agents from now on. The one short call that names a new session is still not counted. This takes effect after you update the runners.
 - Install guides: the commands no longer have gaps such as `<host-ip>` to fill in, which failed when pasted as they were. The settings command in the guide to building from source now finds the machine's own address, and the next step shows you how to check it.
 - TrueNAS install guide, ready-made images: it now installs Boss Man as an app on TrueNAS's own **Apps** screen, and you use the shell only to prepare the file you paste there. Nobody has confirmed these steps on a real TrueNAS machine yet, and the guide says so.
-- Settings → Server and runner → This server → This host: if you stopped the design tool add-on (Penpot) on purpose, it now says "stopped on purpose" and shows the command to start it again. It is no longer shown as a warning. If the add-on crashes, you still get the warning.
 
 ## 21 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.7**
 
 - Settings → Projects: each project card now has its own **Archive** button when you open it. Before, it was only on the project's **Config** tab. A project with open tasks still can't be archived, and the card says so.
 - Plan cards: a card asking you to approve a plan now says what similar work cost lately, for example "Similar work cost about $4 to $11". The range comes from finished tasks of the same size in the last 30 days. It shows only when at least 3 of them have a recorded cost.
@@ -167,7 +181,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 20 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.7**
 
 - Licence: Boss Man is now under the PolyForm Shield licence 1.0.0 instead of Apache 2.0. It is still free to self-host: you can read and change the code, and use it for your own business or for paid work for your clients. What you can't do is offer Boss Man, or anything that competes with it, to other people. The website now says "free to self-host" and "source-available", and the FAQ has a new answer, **Can I use Boss Man at work, or for my clients?** Releases v0.1.0-beta.1 to v0.1.0-beta.4 stay under Apache 2.0.
 - Runner memory: Boss Man now plans 5 GB of a runner's memory for each check at once, up from 3 GB, matching what a check really uses. With the defaults (6 agents and 1 check) a runner gets 13 GB; a change reaches each runner the next time it restarts. Settings → Server and runner → **Limits and checks** and the install, runner and checks guides use the same figure. A plan of 16 GB for one company with the default settings still holds, and one runaway check is still stopped at 6.9 GB.
@@ -181,7 +195,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 19 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.7**
 
 - Chat: a reply to your chat message no longer gets lost when the agent's run is slow to start. Boss Man now waits for a slow start instead of giving up. If the run still cannot start, one line in the chat says which step it stopped at and that your message is kept, and Boss Man tries again by itself: at once, then after 5 and 15 minutes, then every 30 minutes, for up to 6 hours. If it fails twice in a row, you get one card about it. This takes full effect after you update the runners.
 - Merge queue: when a merge's GitHub CI run had to start again, its row now says so, for example "Attempt 4 (3 restarts)", with the time and reason of the latest restart. Earlier restarts are folded under "+2 earlier restarts", which you can open. The wait line also gives the total time since the merge took its place in the merge queue, beside the minutes of the current GitHub CI run. A merge whose run never restarted looks as before.
@@ -190,13 +204,13 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 18 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.7**
 
 - Settings: pages that hold part of the same subject now link to each other in a "See also" line near the top. The subjects are reviews, stalled runs and alerts, money, capacity, and updates. For example, **Reviews** links to the CEO's approvals on **Team and CEO**, the toggles on **Company** and the **Projects** page.
 
 ## 17 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.7**
 
 - GitHub CI: each GitHub project now has its own **GitHub CI** choice (**Projects** → **Edit settings**): **Every merge** (the default), **Before a release only** or **Off**. With the last two, merges and reviews never wait on GitHub, so a locked, suspended or rate-limited GitHub account no longer holds up your work. The ticket page says "GitHub CI was not used for this merge" and why. With **Before a release only**, every merge runs the project's full check instead, so it needs the full check command filled in. A release still needs a passing GitHub CI run on its commit.
 - GitHub: when GitHub refuses a call because Boss Man went over its rate limit, Boss Man now waits until the time GitHub names before it calls that repository again, with either token. It never re-sends a refused call with the other account's token. The CEO is told at the first refusal, and Settings → Server and runner → **Updates** → **Server health** shows "Waiting on GitHub" and until when. Calls that waited are sent once the time has passed.
@@ -212,7 +226,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 16 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.7**
 
 - Board: scrolling no longer stutters on a phone. The sideways scroll bar and the marks for work that is running no longer redraw the whole page at every step of a scroll.
 - Settings → Projects: the **Cost correction** panel opens straight away. Before, it could stop with "Boss Man took too long to answer".
@@ -224,7 +238,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 12 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.7**
 
 - Website: the one-command install in the Linux and Proxmox guides can be pasted as it is. It picks the newest release and fills in this machine's address by itself. Before, it could stop with a "not found" error, and the version with `<host-ip>` in it broke when pasted.
 - Settings → Projects: the **Cost correction** panel now shows on any project card you open with **Edit settings**, not only on the first one.

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { commandRisks, isUncheckedInlineRisk } from "../src/destructive.js";
+import { commandRisks, isUncheckedInlineRisk, matchesDestructive } from "../src/destructive.js";
 import { ENV_PRINT_HINT, ENV_PRINT_RULE } from "../src/env-print.js";
 import { evaluatePermission, INLINE_CODE_RULE, recommendedVerdict } from "../src/policy.js";
 
@@ -1975,6 +1975,10 @@ describe("tsx and ts-node inline code is judged like node while script files sta
     `-e 'new (Object.getPrototypeOf(async()=>{}).constructor)("console.log(1)")()'`,
     `-e 'require("fs").writeFileSync("/etc/x", "y")'`,
     `-e 'require("fs").renameSync("/home/node/other", "/tmp/x")'`,
+    // BOS-4567's linear scan: a call name before a newline whose `(` follows it, inside an unclosed outer call.
+    `-e 'fs.writeFileSync(a ?? fs.writeFileSync\n("/etc/passwd","x"))'`,
+    `-e 'f(rename(rename\n("/etc/a","/etc/b")))'`,
+    `-e 'mkdirSync(mkdirSync\n("/etc/b"))'`,
     `-e 'zx.$\`rm -rf /\`'`,
     `-e 'console.log(\`unclosed)'`,
     `-e 'eval(atob("YQ=="))'`,
@@ -2225,6 +2229,114 @@ describe("tsx and ts-node inline code is judged like node while script files sta
   ])("still allows %j", (c) => {
     expect(commandRisks(c), c).toEqual([]);
     expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+});
+
+describe("long-command linearity in evaluatePermission and commandRisks (BOS-4567)", () => {
+  // No wall-clock ratio assertions (which flake on busy runners): if any quadratic regex or scan
+  // returns, these 100,000-character commands blow past vitest's timeout.
+  it.each([
+    ["python3 open(", `python3 -c '${"open(".repeat(20_000)}'`, "allow", 0],
+    ["python3 Path(", `python3 -c '${"Path(".repeat(20_000)}'`, "allow", 0],
+    ["python3 Path('", `python3 -c '${"Path('".repeat(16_700)}'`, "allow", 0],
+    ["node rename(", `node -e '${"rename(".repeat(14_300)}'`, "allow", 0],
+    ["node mkdir(", `node -e '${"mkdir(".repeat(16_700)}'`, "allow", 0],
+    ["rm repeated", "rm ".repeat(33_400), "allow", 0],
+    ["find repeated", "find ".repeat(20_000), "allow", 0],
+    ["git push repeated", "git push ".repeat(11_200), "owner", 1],
+    ["glob [ repeated", "echo " + "[".repeat(100_000), "allow", 0],
+    ["env prefix repeated", "a=1 ".repeat(25_000) + "echo hi", "allow", 0],
+    ["node { env repeated", `node -e '{${" env".repeat(25_000)}'`, "allow", 0],
+    // The same scans under tsx and ts-node, and the option readers added for them and for pnpm/yarn (BOS-4568).
+    ["tsx rename(", `tsx -e '${"rename(".repeat(14_300)}'`, "allow", 0],
+    ["ts-node mkdir(", `ts-node -e '${"mkdir(".repeat(16_700)}'`, "allow", 0],
+    ["tsx { env repeated", `tsx -e '{${" env".repeat(25_000)}'`, "allow", 0],
+    ["tsx switches repeated", "tsx " + "--no-warnings ".repeat(7_200) + "src/main.ts", "allow", 0],
+    ["ts-node -p repeated", "ts-node " + "-p ".repeat(33_400) + "-e 1", "allow", 0],
+    ["pnpm options repeated", "pnpm " + "--silent ".repeat(11_200) + "tsx src/main.ts", "allow", 0],
+    ["yarn --x node exec repeated", "yarn --x node exec ".repeat(5_300) + "true", "owner", 1],
+    ["sed s/ repeated", `sed '${"s/".repeat(50_000)}'`, "allow", 0],
+    ["sed newlines repeated", `sed '${"\n".repeat(100_000)}'`, "allow", 0],
+    ["sed CR repeated", `sed '${"\r".repeat(100_000)}'`, "allow", 0],
+    ["cleanupScope find repeated", `rm -rf /tmp/a; echo ${"find ".repeat(20_000)}`, "allow", 1],
+    ["bwrap many args", "bwrap " + "a ".repeat(10_000), "owner", 1],
+    ["dataText > repeated", "echo " + ">".repeat(100_000), "allow", 0],
+    ["dataText '' repeated", "echo " + "'' ".repeat(33_400), "allow", 0],
+    ["segments << repeated", "echo " + "<<".repeat(50_000), "allow", 0],
+    ["plainPaths /a/../", "echo " + "/a".repeat(25_000) + "/..".repeat(25_000), "allow", 0],
+    ["rm flag -rrr…_", "echo rm -" + "r".repeat(100_000) + "_", "allow", 0],
+    ["rm flag -fff…_ after rm -rf", "rm -rf /tmp/a; echo rm -" + "f".repeat(100_000) + "_", "owner", 1],
+  ] as const)("stays linear on 100k-char input (%s)", (_label, cmd, expectedOutcome, expectedRisks) => {
+    expect(cmd.length).toBeGreaterThanOrEqual(20_000);
+    expect(commandRisks(cmd).length).toBe(expectedRisks);
+    expect(evaluatePermission(exec(cmd), []).outcome).toBe(expectedOutcome);
+    expect(["allow", "deny"]).toContain(recommendedVerdict(exec(cmd)));
+  });
+
+  it("stays linear on 800,000 chars of repeated ' -delete' with no newline (BOS-4567 review round 2)", () => {
+    // A backward newline search per `-delete` match took 11.7 s here; a linear scan takes milliseconds,
+    // so a quadratic return blows past vitest's timeout.
+    const cmd = "echo " + " -delete".repeat(100_000);
+    expect(matchesDestructive(cmd)).toBe(false);
+    expect(matchesDestructive("find ." + " -delete".repeat(100_000))).toBe(true);
+    expect(matchesDestructive("echo" + " -delete".repeat(50_000) + "\nfind ." + " -delete".repeat(50_000))).toBe(true);
+    expect(matchesDestructive("find .\necho" + " -delete".repeat(100_000))).toBe(false);
+  });
+
+  it("scales linearly in CPU time between 50,000 and 100,000 chars for repeated open( and Path(", () => {
+    const build = (token: string, len: number) => `python3 -c '${token.repeat(Math.ceil(len / token.length)).slice(0, len)}'`;
+    const cpuMicros = (cmd: string, reps = 3): number => {
+      const start = process.cpuUsage();
+      for (let i = 0; i < reps; i++) expect(evaluatePermission(exec(cmd), []).outcome).toBe("allow");
+      const diff = process.cpuUsage(start);
+      return diff.user + diff.system;
+    };
+    for (const token of ["open(", "Path("]) {
+      const cmd50k = build(token, 50_000);
+      const cmd100k = build(token, 100_000);
+      // Warm up JIT once before measuring.
+      evaluatePermission(exec(cmd50k), []);
+      const cpu50 = cpuMicros(cmd50k);
+      const cpu100 = cpuMicros(cmd100k);
+      // Linear 100k takes ~15-30 ms for 3 reps (~75-150 ms on a 5x slower runner), well below the
+      // 250 ms floor and 1 s ceiling; quadratic backtracking takes ~20+ s for 3 reps (~4x growth)
+      // and fails both the 1 s cap and the 3x ratio even on a 2.5-5x slower runner.
+      expect(cpu100, `${token}: 50k=${cpu50}us 100k=${cpu100}us`).toBeLessThan(1_000_000);
+      expect(cpu100, `${token}: 50k=${cpu50}us 100k=${cpu100}us`).toBeLessThanOrEqual(Math.max(cpu50 * 3, 250_000));
+    }
+  });
+
+  it("still catches nested Path() and open() outside writes, sed e/w flags, and DESTRUCTIVE forms", () => {
+    expect(evaluatePermission(exec(`python3 -c 'Path("Path("/etc/passwd").write_text("x")'`), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec(`python3 -c 'open("a", "r"); open("/etc/passwd", "w")'`), []).outcome).toBe("owner");
+    // Unclosed outer call before a newline with a second call whose name precedes the newline and `(` follows it (BOS-4567 reviews).
+    for (const cmd of [
+      "python3 -c 'print(open(open\n(\"/etc/passwd\",\"w\")))'",
+      "python3 -c 'x=[open(f, open\n(\"/etc/passwd\",\"w\").write(\"x\"))]'",
+      "node -e 'fs.writeFileSync(a ?? fs.writeFileSync\n(\"/etc/passwd\",\"x\"))'",
+      "node -e 'f(rename(rename\n(\"/etc/a\",\"/etc/b\")))'",
+      "python3 -c 'open(open\n(\"/etc/x\",\"w\"))'",
+      "node -e 'mkdirSync(mkdirSync\n(\"/etc/b\"))'",
+      "python3 -c 'os.rename(os.rename\n(\"/etc/a\",\"/etc/b\"))'",
+      "python3 -c 'Path(\"a\", Path\n(\"/etc/x\").write_text(\"y\"))'",
+    ]) {
+      expect(evaluatePermission(exec(cmd), []).outcome, cmd).toBe("owner");
+    }
+    expect(evaluatePermission(exec(`sed 's/a/b/e'`), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec(`sed -i 's/a/b/w /etc/x' /dev/null`), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec("sed ';\n  e id'"), []).outcome).toBe("owner");
+    expect(matchesDestructive("rm a -rf")).toBe(true);
+    expect(matchesDestructive("rm -rf /tmp/x")).toBe(true);
+    expect(matchesDestructive("rm a-rf")).toBe(false);
+    expect(matchesDestructive("find . -delete")).toBe(true);
+    expect(matchesDestructive("find . \\\n-delete")).toBe(true);
+    expect(matchesDestructive("find . -exec\nrm")).toBe(true);
+    expect(matchesDestructive("find .\n\n-delete")).toBe(false);
+    expect(matchesDestructive("find-delete")).toBe(false);
+    expect(matchesDestructive("git push origin --force")).toBe(true);
+    expect(matchesDestructive("git push\n--force")).toBe(true);
+    expect(matchesDestructive("git push origin\n--force")).toBe(false);
+    expect(matchesDestructive("git push origin main")).toBe(false);
   });
 });
 
