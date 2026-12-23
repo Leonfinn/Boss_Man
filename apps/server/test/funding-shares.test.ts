@@ -1,4 +1,4 @@
-import { cpSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -85,6 +85,15 @@ describe("a subscription's shares", () => {
     expect(await t.db.select().from(fundingShares)).toEqual([]);
   });
 
+  it("lets shares be cleared, not set, once a plan is no longer a subscription", async () => {
+    await save([[acme, 50]]);
+    await t.db.update(fundingSources).set({ kind: "api_payg" }).where(eq(fundingSources.id, plan));
+    expect((await save([[acme, 40]])).statusCode).toBe(400);
+    expect(await read()).toMatchObject({ total: 50 });
+    expect((await save([])).statusCode).toBe(200);
+    expect(await read()).toMatchObject({ total: 0, shares: [] });
+  });
+
   it("keeps one whole list when two saves arrive together", async () => {
     const both = await Promise.all([save([[acme, 80], [birch, 20]]), save([[birch, 70], [cedar, 30]])]);
     expect(both.map((r) => r.statusCode)).toEqual([200, 200]);
@@ -126,16 +135,17 @@ describe("the migration", () => {
     // Found by what it does, not by number: the merge gate may renumber it.
     const tag = readdirSync(migrationsFolder).find((f) => f.endsWith(".sql") && readFileSync(path.join(migrationsFolder, f), "utf8").includes(`CREATE TABLE "funding_shares"`))!.replace(/\.sql$/, "");
     const before = mkdtempSync(path.join(tmpdir(), "bm-mig-"));
-    cpSync(migrationsFolder, before, { recursive: true });
-    const journalFile = path.join(before, "meta/_journal.json");
-    const journal = JSON.parse(readFileSync(journalFile, "utf8")) as { entries: Array<{ tag: string }> };
-    const cut = journal.entries.findIndex((e) => e.tag === tag);
-    expect(cut).toBeGreaterThan(0);
-    journal.entries = journal.entries.slice(0, cut);
-    writeFileSync(journalFile, JSON.stringify(journal));
-
     const pg = new PGlite({ extensions: { vector } });
     try {
+      // Only what migrate reads: the snapshots beside the journal are most of the folder's size.
+      const journal = JSON.parse(readFileSync(path.join(migrationsFolder, "meta/_journal.json"), "utf8")) as { entries: Array<{ tag: string }> };
+      const cut = journal.entries.findIndex((e) => e.tag === tag);
+      expect(cut).toBeGreaterThan(0);
+      journal.entries = journal.entries.slice(0, cut);
+      mkdirSync(path.join(before, "meta"));
+      writeFileSync(path.join(before, "meta/_journal.json"), JSON.stringify(journal));
+      for (const e of journal.entries) copyFileSync(path.join(migrationsFolder, `${e.tag}.sql`), path.join(before, `${e.tag}.sql`));
+
       const db = drizzle(pg);
       await migrate(db, { migrationsFolder: before });
       const [c] = (await pg.query<{ id: string }>(`insert into companies (name) values ('Acme') returning id`)).rows;
@@ -150,6 +160,7 @@ describe("the migration", () => {
       expect((await pg.query(`select percent from funding_shares`)).rows).toEqual([{ percent: 60 }]);
     } finally {
       await pg.close();
+      rmSync(before, { recursive: true, force: true });
     }
-  });
+  }, 120_000); // It runs every migration from the first: about 2 s here, over 30 s on a slow, busy CPU. The limit only catches a hang.
 });

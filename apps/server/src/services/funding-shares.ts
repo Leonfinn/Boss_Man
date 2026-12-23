@@ -39,9 +39,10 @@ export async function saveFundingShares(db: Db, fundingSourceId: string, input: 
   if (over) return { problem: over };
   return db.transaction(async (tx) => {
     // Two saves at once take turns on the source's row, so the lists never mix and the total can't pass 100.
-    const [source] = await tx.select({ kind: fundingSources.kind }).from(fundingSources).where(eq(fundingSources.id, fundingSourceId)).for("update");
+    const [source] = await tx.select({ kind: fundingSources.kind }).from(fundingSources).where(eq(fundingSources.id, fundingSourceId)).for("no key update");
     if (!source) return "not_found";
-    if (source.kind !== "subscription") return { problem: "Only a subscription can be shared between companies: it is the one with a weekly allowance." };
+    // An empty list is always taken: shares saved before a plan changed kind can still be cleared.
+    if (ids.length && source.kind !== "subscription") return { problem: "Only a subscription can be shared between companies: it is the one with a weekly allowance." };
     // Held until the save is done, so a company deleted meanwhile is refused here instead of failing the insert.
     const found = ids.length ? await tx.select({ id: companies.id }).from(companies).where(inArray(companies.id, ids)).orderBy(asc(companies.id)).for("key share") : [];
     if (found.length < ids.length) return { problem: "One of these companies no longer exists. Reload the page and try again." };
