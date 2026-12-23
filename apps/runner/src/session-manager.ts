@@ -460,6 +460,7 @@ export function withoutGitCredentials(secrets: Record<string, string>): Record<s
 }
 
 const require = createRequire(import.meta.url);
+const CODEX_HOOK = new URL("./codex-untrusted-hook.mjs", import.meta.url).href;
 /** OpenCode is its own ACP agent: `opencode acp`, from the opencode-ai npm package (the Dockerfile puts it on PATH). */
 export const adapterArgs = (agentKind: string): string[] => (agentKind === "opencode" ? ["acp"] : []);
 /**
@@ -1283,7 +1284,15 @@ export class SessionManager {
       env.INITIAL_AGENT_MODE = "workspace-write";
       const existing = base.CODEX_CONFIG ? (JSON.parse(base.CODEX_CONFIG) as Record<string, unknown>) : {};
       // BOS-4439: Codex keeps its own model login in the commands it runs unless its shell environment policy says otherwise.
-      env.CODEX_CONFIG = JSON.stringify({ ...existing, ...(cmd.model ? { model: cmd.model } : {}), shell_environment_policy: codexShellPolicy(existing.shell_environment_policy) });
+      env.CODEX_CONFIG = JSON.stringify({
+        ...existing,
+        ...(cmd.model ? { model: cmd.model } : {}),
+        shell_environment_policy: codexShellPolicy(existing.shell_environment_policy),
+        // BOS-4629: a skill in the project can't have Codex add a tool server.
+        features: { ...(existing.features as Record<string, unknown> | undefined), skill_mcp_dependency_install: false },
+      });
+      // BOS-4629: the adapter otherwise drops an attached server when a config file already uses its name.
+      env.DISABLE_MCP_CONFIG_FILTERING = "true";
     }
     // shortcut: owner chat (boardToolsOnly) denies edit/bash/web but leaves OpenCode's read-only tools on, upgrade if they must go too.
     if (cmd.agentKind === "opencode") {
@@ -1617,6 +1626,11 @@ export class SessionManager {
         launchArgs = set.args;
         agyGrant = { readWrite: [agyDir, ...set.readWrite], readOnly: set.readOnly };
       } else bin = this.opts.adapterBins?.[cmd.agentKind] ?? defaultBin(cmd.agentKind);
+      // BOS-4629: the real Codex adapter starts behind the hook that stops it trusting the project folder.
+      if (cmd.agentKind === "codex" && !this.opts.adapterBins?.codex) {
+        launchArgs = ["--import", CODEX_HOOK, bin, ...launchArgs];
+        bin = process.execPath;
+      }
     } catch (err) {
       dropSkills();
       dropAgy();
