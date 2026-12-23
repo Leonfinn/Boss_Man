@@ -3,6 +3,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -29,10 +30,12 @@ let root: string;
 beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), "bm-prot-"));
 });
-afterEach(() => {
+// A Claude process that is still ending can write into root while it is deleted. The delete is asynchronous, since a
+// blocking one holds up the very event loop that ends that process, and its retries (up to 5.5 s a folder) get their own limit.
+afterEach(async () => {
   spawnSync("chmod", ["-R", "u+w", root], { stdio: "ignore" });
-  try { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* dying Claude subprocess may still flush tmpdir (canary.ts) */ }
-});
+  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
+}, 60_000);
 
 function initGitRepo(dir: string) {
   mkdirSync(dir, { recursive: true });
@@ -450,7 +453,7 @@ describe("mid-run runtime overrides and managed policy locks (BOS-4417)", () => 
     manager.handle({ type: "run.start", runId: randomUUID(), agentId: randomUUID(), agentKind: "claude", model: null, fundingSourceId: randomUUID(), cwd, prompt: "Run check.", mcpToken: "bm_canary" });
     await ended;
     manager.shutdown();
-    for (let i = 0; i < 50 && manager.processGroups().length; i++) await new Promise((r) => setTimeout(r, 100));
+    for (let i = 0; i < 300 && manager.processGroups().length; i++) await new Promise((r) => setTimeout(r, 100));
     await model.close();
 
     // Tracked .claude/settings.json stayed in the repo, AND Claude Code STILL asked Boss Man for permission!
