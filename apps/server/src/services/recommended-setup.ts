@@ -82,7 +82,9 @@ export function recommendedSetupService(db: Db, deps: RecommendedDeps) {
       {
         const team = await deps.setup.starterTeam(companyId);
         if (team && (!team.hired || applied.team)) {
-          push({ key: "team", kind: "team", title: "Hire the starter team", what: "Hires the roles below on the model your CEO already runs on, starts the Wiki Maintainer, and names the second reviewer for medium-risk work. No extra model or provider is switched on.", lines: team.roles.map((r) => `${r.name}: ${r.why}`), status: "todo", canApply: true });
+          const [ceo] = await db.select({ fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
+          const blockedBy = ceo?.fundingSourceId ? undefined : "Set what pays for the CEO first, so the starter team can run on the same account.";
+          push({ key: "team", kind: "team", title: "Hire the starter team", what: "Hires the roles below on the model your CEO already runs on, starts the Wiki Maintainer, and names the second reviewer for medium-risk work. No extra model or provider is switched on.", lines: team.roles.map((r) => `${r.name}: ${r.why}`), status: "todo", canApply: !blockedBy, ...(blockedBy ? { blockedBy } : {}) });
         }
       }
 
@@ -168,7 +170,7 @@ export function recommendedSetupService(db: Db, deps: RecommendedDeps) {
       const [c] = await db.select({ policy: companies.reviewPolicy }).from(companies).where(eq(companies.id, companyId));
       const before = await db.select({ id: agents.id, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
       const roles = (await deps.setup.starterTeam(companyId))?.roles ?? [];
-      const r = await deps.setup.hireStarterTeam(companyId, roles.map((x) => x.id));
+      const r = await deps.setup.hireStarterTeam(companyId, roles.map((x) => x.id), { starterJobs: false });
       if ("error" in r) throw new RecommendedError(r.error === "no_model" ? 409 : 400, r.error === "no_model" ? "Set what pays for the CEO first, so the starter team can run on the same account." : r.error === "no_purpose" ? "Pick the company's purpose first." : "The starter team could not be hired.");
       const after = await db.select({ id: agents.id, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
       const known = new Set(before.map((a) => a.id));
