@@ -2431,6 +2431,8 @@ export const activity = pgTable(
     index("activity_remerge_pending").on(t.ticketId, t.kind, t.at).where(sql`${t.kind} in ('remerge_pending', 'remerge_pending_ended')`),
     // BOS-3889: the yield links a clash send-back made, checked by every sweep pass (releaseStrandedRemergeYields).
     index("activity_remerge_yield").on(t.ticketId).where(sql`${t.kind} = 'overlap_hold' and ${t.detail}->>'remerge' = 'true'`),
+    // BOS-4548: the run repeat watch asks whether a live run was already marked, by the run id inside the detail.
+    index("activity_repeat_watch").on(t.companyId, sql`(${t.detail}->>'runId')`).where(sql`${t.kind} = 'run_repeat_watch'`),
   ],
 );
 

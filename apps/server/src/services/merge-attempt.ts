@@ -16,7 +16,7 @@ import { supersedeSignoffs } from "./decisions.js";
 import { ticketCheckPriority } from "./check-gate.js";
 import { SUPERSEDED_TEXT } from "./check-queue.js";
 import { record } from "./activity.js";
-import { leftLineSince, lineEvent, type CheckWay } from "./merge-line.js";
+import { leftLineSince, lineEvent, stoppedSince, type CheckWay } from "./merge-line.js";
 import { tellCeoLineHolderSentBack } from "./line-holder.js";
 import { logFailureKey } from "./check-failure-key.js";
 import { landingTurns } from "./landing-turn.js";
@@ -59,6 +59,8 @@ export type MergeAttempt = {
   touch: () => ReturnType<ReviewCtx["beatNow"]>;
   inReview: () => Promise<boolean>;
   leftReview: () => Promise<boolean>;
+  /** BOS-4223: this attempt was stopped (cancel_merge) since it began. */
+  stopped: () => Promise<boolean>;
   ask: <T>(build: (requestId: string) => Parameters<ReviewCtx["deps"]["runners"]["send"]>[1], timeoutMs: number) => Promise<T>;
   sendBack: (text: string, reason: string, what?: string, checkFailed?: string) => Promise<Awaited<ReturnType<ReviewCtx["tellAgent"]>>>;
   keepBounce: (text: string) => Promise<void>;
@@ -109,6 +111,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     return now?.state === "review";
   };
   const leftReview = async () => !(await inReview()) || (await leftLineSince(db, ticketId, begun));
+  const stopped = async () => stoppedSince(db, ticketId, begun).catch(() => false);
   if (!repoUrl) {
     await lineEvent(db, t, { event: "merged", commit: null });
     await deps.work.updateTicket(ticketId, { state: "done", outcome: "completed", overLimit: true });
@@ -441,7 +444,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   const checkPrio = await ticketCheckPriority(db, t); // BOS-1403: urgent/fixesMergeCheck 0, ordinary 1, background lane 2
   const serverChecks = landing !== "pull_request" && checks.length > 0;
 
-  const attempt: MergeAttempt = { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, ask, sendBack, keepBounce, whileActive, readDiff, changed, askMerge, checks, combinedCommand, named, kindOf, deepAdded, timedCheck, checkFailed, checkPrio, serverChecks, ci: null, flakyCheck: null };
+  const attempt: MergeAttempt = { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, stopped, ask, sendBack, keepBounce, whileActive, readDiff, changed, askMerge, checks, combinedCommand, named, kindOf, deepAdded, timedCheck, checkFailed, checkPrio, serverChecks, ci: null, flakyCheck: null };
   // BOS-1070: the GitHub CI step (merge-ci-step.ts) sets attempt.ci when this merge waits for GitHub CI.
   const ciParts = await ciStep.call(this, ctx, attempt);
   const { ci } = attempt;

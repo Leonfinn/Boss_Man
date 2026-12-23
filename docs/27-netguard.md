@@ -4,6 +4,7 @@
 
 - **A company's agents need one more service on your home network** (a NAS API, Home Assistant, a router): open Settings → Server and runner → This server → Network guard → **Extra addresses for a company** (BOS-3267), pick the company, type `host:port` (for example `192.168.1.50:8443`) and click **Add address**. It is live in about 15 seconds, for that company only, with no `.env` edit and no runner rebuild. Remove it from the same list to close it again.
 - **Every company needs the same address** (rare): add it to `.env` as `BOSSMAN_NETGUARD_ALLOW="host:port host:port"` (one line), then run `scripts/update-runner.sh --settings` from the checkout. The Network guard section lists it once it is live.
+- **You run a tool server that fetches web pages** (crawl4ai, scrapling): this guard does not cover it, and Boss Man only checks the address text of a call. Run it where it cannot reach your home network: see "A tool server that fetches pages is not covered" below and [`deploy/tool-servers.yml`](../deploy/tool-servers.yml).
 - **Turn the guard off:** see "Roll back" below.
 
 The rest of this page is how it works.
@@ -60,8 +61,27 @@ docker run --rm --cap-add NET_ADMIN --net container:<runner container name> -e N
 - Removing the guard container with `docker rm -f boss-man-netguard-<slug>` does **not** lift the rules: the table lives in the runner's network namespace and stays until the runner restarts. The launcher also starts a new guard within 5 s.
 - To go back to the code before this change, deploy the commit before it.
 
+## A tool server that fetches pages is not covered (BOS-4445)
+
+**The gap.** The guard above sits in the runner's network, so it binds what an agent opens from the runner. A tool server that fetches pages (crawl4ai, scrapling and the like) is a separate program that you run: it fetches from where it runs, with no guard on it. Boss Man only looks at the address text of a tool call (the host in the URL), and that cannot close the gap: a name that points at a private address, a redirect to one, or a DNS answer that changes between the check and the fetch all look fine as text. A hostile web page or ticket can tell an agent to fetch `http://<a name that points at your NAS>/` through such a server, and the server will, because nothing at its network stops it.
+
+**The fix is on the network, where the server runs.** [`deploy/tool-servers.yml`](../deploy/tool-servers.yml) is the optional example. It runs the tool server inside the network namespace of a small guard container (the same `boss-man-netguard` image, with `NETGUARD_MODE=tool-server`): the guard owns the network, loads the table, and the tool server starts only once the guard reports healthy. The table is the runner's table with two differences: it also accepts packets that belong to connections opened *to* the tool server (the runner calls it, and the replies leave through the same table), and it has no server address (nothing there calls the Boss Man server). The refused ranges are read from the same list in `apps/netguard/netguard.sh`, so the runner and the tool server cannot drift: 10/8, 172.16/12 (Docker's own networks, so not the Boss Man server or database either), 192.168/16, 100.64/10, 169.254/16 (the cloud metadata address 169.254.169.254 is inside it), the IPv6 equivalents and the rest of the list above. The check is on the address the connection really goes to, after the name is looked up and after every redirect. Public addresses and the DNS resolvers' port 53 stay open.
+
+- **Who it covers.** Only a tool server you move into that shape. Boss Man ships no tool server and starts none, so a tool server you already run is not changed until you move it; register it again under the guard's alias (`tool-server-example` in the example). No agent instruction changes, and it works on any Docker host with nftables (the same host check as the runner's guard: where the runner's guard cannot load, this one stays unhealthy and the tool server does not start).
+- **One thing at home on purpose.** Put `NETGUARD_EXTRA: "192.168.1.50:8443"` (your own address) in the guard service's environment. Only that address and port open.
+- **The registered address.** The runner's guard opens the tool server's host:port from Settings → Tools and deploys. Use the alias name; a name with no dot is read as a LAN-style name, which the guard trusts for a private address (see "A name re-pointed at a private address is dropped").
+- **Limits.** A Docker host that restarts both containers by itself (a reboot, a Docker restart) starts the tool server about a second before the guard's table is loaded (`depends_on` only orders `docker compose up`). The host's own public address is not blocked. Not yet confirmed on a real host.
+- **Check it** (on a Docker host, from the folder where you started the example, once it is up with `docker compose --profile tool-servers up -d`; the tool server's image must have `curl`). A refused address answers at once with exit code 7, whether or not a device is there; exit code 28 means it timed out, so the guard is not working. Each line is a different private range:
+  1. `docker compose --profile tool-servers exec tool-server-example curl -s -m 8 -o /dev/null http://192.168.1.1/; echo $?` prints 7.
+  2. `docker compose --profile tool-servers exec tool-server-example curl -s -m 8 -o /dev/null http://10.0.0.1/; echo $?` prints 7.
+  3. `docker compose --profile tool-servers exec tool-server-example curl -s -m 8 -o /dev/null http://169.254.169.254/; echo $?` prints 7 (the cloud metadata address).
+  4. `docker compose --profile tool-servers exec tool-server-example curl -s -m 8 -o /dev/null -w '%{http_code}\n' https://example.com/` prints 200 (a public address works).
+  Confirmed on: not yet (BOS-4445's real-host check is done after the change is merged).
+- **Roll back.** Put your tool server back in its old compose service and register its old address. Nothing else changed: the example is not started unless you add it.
+
 ## Known limits
 
+- A tool server that fetches pages is only guarded if you run it as in the section above; Boss Man does not start one for you.
 - If a host gives Docker networks global unicast IPv6 addresses (not ULA), services on them stay reachable over IPv6: only fc00::/7 and the other special ranges are blocked.
 - Tool servers and project git addresses from an imported company package are checked at import (flagged in the preview and refused unless the owner ticks "allow private addresses"); once allowed, the tick is kept per server or project so the guard doesn't drop it later (BOS-708). An existing project's git host keeps working after the deploy: the same `allow_private` migration trusts every project that already had a repo address.
 - Published host ports reached through a public address of the host are not blocked (only private ranges are).
