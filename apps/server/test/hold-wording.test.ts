@@ -62,7 +62,7 @@ describe("hold wording detection", () => {
     expect(holds[0]!.phrase).toContain("read-only until 18 Dec");
     expect(matchesHold("The wiki says read only until 18 December.", holds[0]!)).toBe(true);
     expect(matchesHold("The wiki says read-only until December 18th.", holds[0]!)).toBe(true);
-    expect(matchesHold("The wiki says read-only until 2026-12-18.", holds[0]!)).toBe(true);
+    expect(matchesHold("The wiki says read-only until 2026-12-18.", holds[0]!)).toBe(true); // test-clock-ok: spelling text, not a clock input
     expect(matchesHold("The wiki says read-only until 12/18.", holds[0]!)).toBe(true);
     expect(matchesHold("The wiki mentions read-only in another paragraph.", holds[0]!)).toBe(false);
     expect(matchesHold("The wiki says something about 18 December.", holds[0]!)).toBe(false);
