@@ -29,7 +29,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { createStepWatch, stepLimitMs } from "./check-clock.js";
-import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
+import { composeReviewDiff, createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
 import type { SecretScanResult } from "@boss-man/shared";
 import { GitConfigGuard, PlainGitError } from "./git-config-guard.js";
@@ -1215,7 +1215,7 @@ export class Workspaces {
     return { base: recorded, staleBase };
   }
 
-  async diff(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, maxBytes = 512 * 1024, baseRef?: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceDiff> {
+  async diff(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, maxBytes = 512 * 1024, baseRef?: string, secrets: Record<string, string | undefined> = {}, file?: string): Promise<WorkspaceDiff> {
     const repo = this.repoDir(spec.projectId);
     const dir = await this.reopen(spec);
     const recorded = await this.git(["config", "--get", `bossman.ticket-${spec.ticketId}.base`], { cwd: repo });
@@ -1272,10 +1272,23 @@ export class Workspaces {
             return { path: p.join("\t"), added: a === "-" ? 0 : Number(a), removed: r === "-" ? 0 : Number(r) };
           })
         : [];
-      const full = await this.git(["diff", "--cached", "--no-ext-diff", "--no-textconv", baseCommit], { cwd: dir, env, repo });
-      const truncated = Buffer.byteLength(full) > maxBytes;
+      const full = await this.git(["diff", "--cached", "--no-ext-diff", "--no-textconv", ...(file ? [baseCommit, "--", file] : [baseCommit])], { cwd: dir, env, repo });
+      const composed = composeReviewDiff(full, maxBytes);
+      const { truncated, cutFiles } = composed;
       const mergedInto = tip && head !== recorded ? await this.landedOn(repo, dir, head, tip) : null;
-      return { baseCommit, head, tree, commits, files, diff: truncated ? full.slice(0, maxBytes) : full, truncated, ...(unsynced ? { unsynced } : {}), ...(mergedInto ? { mergedInto } : {}), ...(staleBase ? { staleBase } : {}) };
+      return {
+        baseCommit,
+        head,
+        tree,
+        commits,
+        files,
+        diff: composed.diff,
+        truncated,
+        ...(cutFiles.length ? { cutFiles } : {}),
+        ...(unsynced ? { unsynced } : {}),
+        ...(mergedInto ? { mergedInto } : {}),
+        ...(staleBase ? { staleBase } : {}),
+      };
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
@@ -1384,8 +1397,17 @@ export class Workspaces {
         })
       : [];
     const full = await this.git(["diff", "--no-ext-diff", "--no-textconv", from.commit, to.commit], { cwd });
-    const truncated = Buffer.byteLength(full) > maxBytes;
-    return { baseCommit: from.commit, head: to.commit, commits: [], files, diff: truncated ? full.slice(0, maxBytes) : full, truncated, turn: { number: to.n, at: to.at } };
+    const composed = composeReviewDiff(full, maxBytes);
+    return {
+      baseCommit: from.commit,
+      head: to.commit,
+      commits: [],
+      files,
+      diff: composed.diff,
+      truncated: composed.truncated,
+      ...(composed.cutFiles.length ? { cutFiles: composed.cutFiles } : {}),
+      turn: { number: to.n, at: to.at },
+    };
   }
 
   /** Runs git and returns its exit code instead of throwing on a non-zero exit. */

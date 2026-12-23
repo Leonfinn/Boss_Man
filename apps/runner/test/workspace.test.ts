@@ -249,6 +249,44 @@ describe("git workspaces (R38)", () => {
     expect((await ws.diff(spec, 50)).truncated).toBe(true);
   });
 
+  // BOS-4661: a huge generated snapshot must not push hand-written source out of the 512 KiB diff.
+  it("puts hand-written files before generated ones, caps a big snapshot, and diffs one file by path", async () => {
+    const r = remote();
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    const w = await ws.ensure(spec);
+    const snapshot = "apps/server/drizzle/meta/0256_snapshot.json";
+    const source = "apps/server/src/feature.ts";
+    mkdirSync(path.join(w.path, "apps/server/drizzle/meta"), { recursive: true });
+    mkdirSync(path.join(w.path, "apps/server/src"), { recursive: true });
+    const bigLine = '  "table": ' + '"x"'.padEnd(200, "x") + ",";
+    writeFileSync(path.join(w.path, snapshot), `{\n${Array.from({ length: 4000 }, () => bigLine).join("\n")}\n}\n`);
+    const sourceText = "export const feature = 1;\nexport const other = 2;\n";
+    writeFileSync(path.join(w.path, source), sourceText);
+    git(w.path, "add", ".");
+    git(w.path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Add snapshot and source");
+
+    const d = await ws.diff(spec);
+    // The snapshot alone is over the old 512 KiB limit; the source still comes first and whole.
+    expect(Buffer.byteLength(sourceText)).toBeLessThan(512 * 1024);
+    expect(d.truncated).toBe(true);
+    expect(d.files.map((f) => f.path)).toEqual(expect.arrayContaining([snapshot, source]));
+    expect(d.diff).toContain("+export const other = 2;");
+    expect(d.diff.indexOf(`diff --git a/${source} b/${source}`)).toBeLessThan(d.diff.indexOf(`diff --git a/${snapshot} b/${snapshot}`));
+    expect(d.diff).toContain("[diff cut by the runner");
+    expect(d.diff).toContain(`tickets file "${snapshot}"`);
+    expect(d.cutFiles).toEqual([{ path: snapshot, reason: "generated" }]);
+
+    // Asking for one file by path returns just that file's changes, full.
+    const one = await ws.diff(spec, undefined, undefined, {}, source);
+    expect(one.truncated).toBe(false);
+    expect(one.diff).toContain("+export const feature = 1;");
+    expect(one.diff).not.toContain(snapshot);
+    const capped = await ws.diff(spec, undefined, undefined, {}, snapshot);
+    expect(capped.truncated).toBe(true);
+    expect(capped.diff).toContain("[diff cut by the runner");
+  });
+
   // BOS-1647: a push that landed but was never recorded shows in the diff as `mergedInto`, with the commit that brought the head in.
   it("says which commit on main brought the ticket's head in, and nothing for a branch not on main (BOS-1647)", async () => {
     const r = remote();

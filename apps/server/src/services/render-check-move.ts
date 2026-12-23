@@ -6,18 +6,35 @@ import { and, eq, min, sql } from "drizzle-orm";
 import type { WorkspaceDiff } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { projects, ticketImages, tickets, ticketTransitions } from "../db/schema.js";
-import { hasSeededMarker, layoutFiles, MARKER_PREFIX_BYTES, renderCheckRefusal, renderTestCandidates } from "./render-check-gate.js";
+import { hasSeededMarker, isLayoutCandidatePath, layoutFiles, MARKER_PREFIX_BYTES, renderCheckRefusal, renderTestCandidates } from "./render-check-gate.js";
+import { diffSections, sectionWasCut } from "./review-diff-page.js";
 
 type Reads = {
   diff(ticketId: string, companyId?: string): Promise<WorkspaceDiff>;
   readFile(ticketId: string, path: string, companyId?: string): Promise<{ text: string; truncated: boolean }>;
+  /** BOS-4661: one file's diff, for a changed screen file the runner cut out of the full diff. */
+  diffPath?(ticketId: string, path: string, companyId?: string): Promise<{ diff: string; truncated: boolean; cut?: boolean }>;
 };
+
+/** BOS-4661: read the changed screen files' diffs that the runner cut, so a big snapshot can't hide a page's JSX. */
+async function completeLayoutDiff(review: Reads, ticketId: string, companyId: string, d: WorkspaceDiff): Promise<WorkspaceDiff> {
+  if (!d.truncated || !review.diffPath) return d;
+  const secs = new Map(diffSections(d.diff).map((s) => [s.path, d.diff.slice(s.start, s.end)]));
+  const missing = d.files
+    .map((f) => f.path)
+    .filter((p) => isLayoutCandidatePath(p) && (!secs.has(p) || sectionWasCut(secs.get(p)!)));
+  if (!missing.length) return d;
+  const fetched = await Promise.all(missing.map((p) => review.diffPath!(ticketId, p, companyId).then((r) => (r.cut ? "" : r.diff), () => "")));
+  const extra = fetched.filter(Boolean).join("\n");
+  return extra ? { ...d, diff: `${d.diff}\n${extra}` } : d;
+}
 
 export async function renderCheckForMove(db: Db, review: Reads, input: { ticketId: string; companyId: string; noVisualChange?: string }): Promise<{ refusal?: string; skipped?: boolean; layout?: boolean }> {
   const [t] = await db.select({ url: projects.repoUrl, createdAt: tickets.createdAt }).from(tickets).innerJoin(projects, eq(projects.id, tickets.projectId)).where(and(eq(tickets.id, input.ticketId), eq(tickets.companyId, input.companyId)));
   if (!t?.url) return {};
-  const d = await review.diff(input.ticketId, input.companyId).catch(() => null);
-  if (!d) return { skipped: true };
+  const raw = await review.diff(input.ticketId, input.companyId).catch(() => null);
+  if (!raw) return { skipped: true };
+  const d = await completeLayoutDiff(review, input.ticketId, input.companyId, raw);
   const layout = layoutFiles(d);
   if (!layout.length) return {};
   if (input.noVisualChange?.trim()) return { layout: true };

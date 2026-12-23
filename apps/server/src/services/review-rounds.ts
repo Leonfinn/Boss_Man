@@ -6,7 +6,7 @@
 import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import { NEW_WORDS_REFUSAL, newWordsLine, newWordsProblem, touchesOwnerScreen } from "@boss-man/shared";
 import { OWNER_STEPS_MISSING, OWNER_STEPS_OK, OWNER_STEPS_WRONG, realUseWalkthrough, type OwnerStepFlag, REAL_USE_REFUSAL, NO_CODE_REAL_USE_REFUSAL, touchesInstallSurface, usabilityGated } from "@boss-man/shared";
-import { formatReviewComments, REVIEW_KINDS, riskOf, ruleFor, slotRef, type MigrationsResult, type ReviewComment, type ReviewSlot, type WorkspaceDiff } from "@boss-man/shared";
+import { formatReviewComments, outsideDiffNote, outsideDiffRefusal, REVIEW_KINDS, riskOf, ruleFor, slotRef, type MigrationsResult, type ReviewComment, type ReviewSlot, type WorkspaceDiff } from "@boss-man/shared";
 import { agents, decisions, reviewRequests, runners, ticketMessages, tickets } from "../db/schema.js";
 import { openHoldingCard } from "./ticket-links.js";
 import { serverIsGoLive } from "./go-live-wait.js";
@@ -25,6 +25,7 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { recordDiffFiles } from "./branch-overlaps.js";
 import { termsOnBranch } from "./branch-owner-terms.js";
+import { diffSectionForPath, diffSections, omittedHandWrittenFiles, sectionWasCut } from "./review-diff-page.js";
 
 /** The ticket's changes against its base, from the runner that holds its worktree. A review diff is measured from the merge-base with the project's current default branch (BOS-694); a last-turn diff is that turn only. */
 export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, range: "base" | "last_turn" = "base"): Promise<WorkspaceDiff> {
@@ -35,6 +36,40 @@ export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, c
   if (!runner) throw new ReviewError(409, "The company has no runner.");
   try {
     return await deps.runners.request<WorkspaceDiff>(runner.id, (requestId) => ({ type: "workspace.diff", requestId, projectId: t.projectId, ticketId, ...(range === "last_turn" ? { range } : { baseRef: defaultBranch }) }));
+  } catch (err) {
+    throw new ReviewError(409, (err as Error).message);
+  }
+}
+
+export type ReviewFileDiff = { diff: string; truncated: boolean; head: string | null; files: string[]; cut: boolean };
+
+/**
+ * BOS-4661: one changed file's diff for the review tool. A runner with "diff-path" diffs just that
+ * file; an older runner gets the full diff and the server slices it, saying plainly `cut` when the
+ * runner truncated before that file. Returns `cut: true` rather than claiming a changed file is absent.
+ */
+export async function diffPath(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, path: string, companyId?: string): Promise<ReviewFileDiff> {
+  const { db, deps, ticketWithRepo } = ctx;
+  const { t, repoUrl, defaultBranch } = await ticketWithRepo(ticketId, companyId);
+  if (!repoUrl) throw new ReviewError(422, "That ticket's project has no git repo, so there's no diff to review.");
+  const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
+  if (!runner) throw new ReviewError(409, "The company has no runner.");
+  try {
+    if (deps.runners.can(runner.id, "diff-path")) {
+      const d = await deps.runners.request<WorkspaceDiff>(runner.id, (requestId) => ({ type: "workspace.diff", requestId, projectId: t.projectId, ticketId, baseRef: defaultBranch, path }));
+      const files = d.files.map((f) => f.path);
+      const section = diffSectionForPath(d.diff, path);
+      // A generated cap carries its own note inside the section; a size cut without a marker is reported as cut.
+      const sizeCut = !!d.cutFiles?.some((c) => c.path === path) && !!section && !sectionWasCut(section);
+      return { diff: section ?? "", truncated: d.truncated, head: d.head || null, files, cut: (!section && files.includes(path)) || sizeCut };
+    }
+    const d = await this.diff(ticketId, companyId);
+    const files = d.files.map((f) => f.path);
+    if (!files.includes(path)) return { diff: "", truncated: d.truncated, head: d.head || null, files, cut: false };
+    const section = diffSectionForPath(d.diff, path);
+    const secs = diffSections(d.diff);
+    const partial = !!section && d.truncated && secs[secs.length - 1]?.path === path && !section.endsWith("\n");
+    return { diff: section ?? "", truncated: d.truncated, head: d.head || null, files, cut: !section || partial };
   } catch (err) {
     throw new ReviewError(409, (err as Error).message);
   }
@@ -311,6 +346,14 @@ export async function submit(
       // BOS-4503: never record an unstamped approval on a code branch when both submit-time head lookup and readHead are missing;
       // doing so poisons passedHead() and bounces the entire round back to in_progress at merge.
       throw new ReviewError(409, "Couldn't read the branch's current commit from the runner, so your approval wasn't recorded. Retry submitting your review (or read the diff again first).");
+    }
+    // BOS-4661: an approval that would pass the round must say how hand-written files were read when the
+    // review tool couldn't show them in full. Generated files (capped snapshots) alone don't trigger this.
+    const wouldPass = evaluate(rows.map((r) => (r.id === row.id ? { ...r, status: "approved" as const } : r))) === "passed";
+    if (input.reviewerAgentId && row.readHead && wouldPass) {
+      const d = await this.diff(ticketId).catch(() => null);
+      const missing = d ? omittedHandWrittenFiles(d) : [];
+      if (missing.length && !outsideDiffNote(input.summary)) throw new ReviewError(422, outsideDiffRefusal(missing));
     }
     await decide(db, row.id, { status: "approved", notes: input.summary?.trim() || null, head: approvedHead, readHead: approvedHead ?? row.readHead });
     // "Passed, hold merge": the pass stands, and every path into a merge now waits for the hold to end (BOS-808).

@@ -35,17 +35,23 @@ async function setup() {
   const project = (await req("POST", `/api/companies/${co.company.id}/projects`, { name: "Customer app" })).json() as { id: string };
   await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/example/customer-app.git" });
   const reg = (await req("POST", `/api/companies/${co.company.id}/runner`)).json() as { runnerId: string };
-  const runner = { diff: NEW_REASON, diffFails: false, files: { ...FILES } as Record<string, string> };
+  const runner = { diff: NEW_REASON, diffFails: false, byPath: {} as Record<string, WorkspaceDiff>, files: { ...FILES } as Record<string, string> };
   built.runners.connect(reg.runnerId, (c) => {
     if (c.type === "workspace.diff")
-      queueMicrotask(() => built.runners.resolveReply(runner.diffFails ? { requestId: c.requestId, ok: false, error: "no workspace or branch" } : { requestId: c.requestId, ok: true, data: runner.diff }));
+      queueMicrotask(() =>
+        built.runners.resolveReply(
+          runner.diffFails
+            ? { requestId: c.requestId, ok: false, error: "no workspace or branch" }
+            : { requestId: c.requestId, ok: true, data: c.path ? (runner.byPath[c.path] ?? { ...runner.diff, diff: "", truncated: true }) : runner.diff },
+        ),
+      );
     if (c.type === "workspace.file") {
       const text = runner.files[c.path];
       queueMicrotask(() => built.runners.resolveReply(text === undefined ? { requestId: c.requestId, ok: false, error: "no such file" } : { requestId: c.requestId, ok: true, data: { text, truncated: false, from: "branch" } }));
     }
     if (c.type === "workspace.migrations") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { needed: false, reason: "No other branch uses this ticket's migration numbers." } }));
     return true;
-  });
+  }, ["diff-path"]);
   const ticket = async () => (await db.insert(tickets).values({ companyId: co.company.id, projectId: project.id, title: "Plan due wake", systemState: "in_progress", assigneeAgentId: dev.id, branch: "bossman/x" }).returning())[0]!;
   return { ...built, db, close, base, co, dev, runner, ticket };
 }
@@ -101,6 +107,32 @@ describe("BOS-2522: the list guards at the move to review", () => {
     const row = await stateOf(t.id);
     expect(row.systemState).toBe("review");
     expect(row.stateNote).toContain("List-guard check overruled (author's reason): the reason is a log label, not a wake");
+  });
+
+  it("BOS-4661: still checks a server source file the runner left out after a large snapshot", async () => {
+    const t = await ctx.ticket();
+    const snapshot = "apps/server/drizzle/meta/0256_snapshot.json";
+    // Today's cut: the snapshot fills the diff and the source file after it is absent from the text.
+    ctx.runner.diff = {
+      ...BASE,
+      files: [
+        { path: snapshot, added: 9000, removed: 0 },
+        { path: SCHED, added: 1, removed: 0 },
+      ],
+      diff: `diff --git a/${snapshot} b/${snapshot}\n+  "snapshot": true\n`,
+      truncated: true,
+    };
+    // The runner can still fetch that one file's diff by path.
+    ctx.runner.byPath[SCHED] = {
+      ...BASE,
+      files: ctx.runner.diff.files,
+      diff: [`diff --git a/${SCHED} b/${SCHED}`, '+  await wake({ agentId, reason: "plan due" });'].join("\n"),
+      truncated: false,
+    };
+    const out = await toReview(t.id);
+    expect(out).toContain('list guard wake-classes');
+    expect(out).toContain('"plan due": "<class>",');
+    expect((await stateOf(t.id)).systemState).toBe("in_progress");
   });
 
   it("lets the move through when a list file or the diff can't be read", async () => {

@@ -1,8 +1,14 @@
 // One page of a ticket's diff for the review tool. A diff longer than a page is never cut silently:
 // the page ends on a whole line, and a closing note says how many files and lines are left, names them,
 // and gives the offset (or file path) that fetches the rest.
+//
+// BOS-4661: the runner may cut a big generated file or leave files past its size limit out of the
+// diff text. The first page names every file cut or left out (not only a line at the very end), and
+// asking for one changed file by path fetches its changes (or says plainly it was cut and how to read it).
+import { isGeneratedDiffPath, RUNNER_CUT_PREFIX, type WorkspaceDiff } from "@boss-man/shared";
 
 export const DIFF_PAGE_CHARS = 60_000;
+export const RUNNER_CUT_MARK = RUNNER_CUT_PREFIX;
 
 /**
  * BOS-2986: the warning that heads a review diff the runner couldn't measure from the default branch (BOS-2984's
@@ -19,14 +25,73 @@ export function diffFilesHeading(staleBase: string | undefined): string {
   return staleBase ? "Files changed since the recorded start (may include main's changes, not only this branch's):" : "Files:";
 }
 
-type Section = { path: string; start: number };
+type Section = { path: string; start: number; end: number };
 
-/** Where each file's part of a unified diff starts (a "diff --git a/x b/y" line). */
-function sections(diff: string): Section[] {
+/** Where each file's part of a unified diff starts and ends (a "diff --git a/x b/y" line). */
+export function diffSections(diff: string): Section[] {
   const out: Section[] = [];
   const re = /^diff --git a\/(.+?) b\/(.+)$/gm;
-  for (let m = re.exec(diff); m; m = re.exec(diff)) out.push({ path: m[2]!, start: m.index });
+  for (let m = re.exec(diff); m; m = re.exec(diff)) {
+    const prev = out[out.length - 1];
+    if (prev) prev.end = m.index;
+    out.push({ path: m[2]!, start: m.index, end: diff.length });
+  }
   return out;
+}
+
+/** A changed file's section text, or null when the diff text doesn't include it. */
+export function diffSectionForPath(diff: string, path: string): string | null {
+  const sec = diffSections(diff).find((s) => s.path === path);
+  return sec ? diff.slice(sec.start, sec.end) : null;
+}
+
+/** True when the text given for a file says the runner cut its diff (generated cap or size limit). */
+export function sectionWasCut(text: string): boolean {
+  return text.includes(RUNNER_CUT_PREFIX);
+}
+
+export type OmittedDiffFile = { path: string; why: "cut" | "left out"; generated: boolean };
+
+/**
+ * Files in the changed list that the diff text does not show in full, from the runner's `cutFiles`
+ * plus the text itself. Missing sections only count when the runner says the diff was truncated, so
+ * an ordinary short or malformed test diff is not called omitted.
+ */
+export function omittedDiffFiles(input: {
+  diff: string;
+  files?: readonly string[];
+  truncated?: boolean;
+  cutFiles?: WorkspaceDiff["cutFiles"];
+}): OmittedDiffFile[] {
+  const secs = diffSections(input.diff);
+  const byPath = new Map(secs.map((s) => [s.path, s]));
+  const explicit = new Set((input.cutFiles ?? []).map((c) => c.path));
+  const filePaths = new Set(input.files ?? []);
+  const paths = new Set<string>([...filePaths, ...secs.map((s) => s.path), ...explicit]);
+  const last = secs[secs.length - 1];
+  const out: OmittedDiffFile[] = [];
+  for (const p of paths) {
+    const sec = byPath.get(p);
+    const text = sec ? input.diff.slice(sec.start, sec.end) : "";
+    const cut = (sec && sectionWasCut(text)) || explicit.has(p);
+    const partialOldRunner = !!sec && input.truncated && sec === last && !text.endsWith("\n");
+    const leftOut = !sec && input.truncated && filePaths.has(p);
+    if (cut || partialOldRunner) out.push({ path: p, why: "cut", generated: isGeneratedDiffPath(p) });
+    else if (leftOut) out.push({ path: p, why: "left out", generated: isGeneratedDiffPath(p) });
+  }
+  return out;
+}
+
+/** Hand-written changed files that the review tool did not show in full. Empty when only generated files were cut. */
+export function omittedHandWrittenFiles(d: Pick<WorkspaceDiff, "files" | "diff" | "truncated" | "cutFiles">): string[] {
+  return omittedDiffFiles({ diff: d.diff, files: d.files.map((f) => f.path), truncated: d.truncated, cutFiles: d.cutFiles })
+    .filter((o) => !o.generated)
+    .map((o) => o.path);
+}
+
+/** How to read a file the runner could not show in the diff text. */
+export function howToReadFile(path: string): string {
+  return `read it with review diff path "${path}", or with tickets file "${path}" at the branch head (or with git in the review copy if the runner is older and can't fetch one file)`;
 }
 
 const lineCount = (s: string) => (s ? s.split("\n").length - (s.endsWith("\n") ? 1 : 0) : 0);
@@ -38,17 +103,24 @@ export interface DiffPageInput {
   /** Character offset into the diff (or into the one file's part) to start from; the cut note gives the next one. */
   offset?: number;
   limit?: number;
+  /** The branch's full changed file list, so page one can name files the runner left out of the text. */
+  files?: readonly string[];
+  /** The runner's truncated flag and cut files, for the same notice. */
+  truncated?: boolean;
+  cutFiles?: WorkspaceDiff["cutFiles"];
 }
 
-export function pageDiff({ diff, path, offset = 0, limit = DIFF_PAGE_CHARS }: DiffPageInput): { text: string; error?: string } {
-  const all = sections(diff);
+export function pageDiff({ diff, path, offset = 0, limit = DIFF_PAGE_CHARS, files, truncated, cutFiles }: DiffPageInput): { text: string; error?: string } {
+  const all = diffSections(diff);
   let body = diff;
   let scope = "the diff";
   let paths = all;
+  let sectionCut = false;
   if (path) {
     const i = all.findIndex((s) => s.path === path);
     if (i < 0) return { text: "", error: `No file ${path} in this diff. Files in it:\n${all.map((s) => s.path).join("\n") || "(none)"}` };
-    body = diff.slice(all[i]!.start, all[i + 1]?.start ?? diff.length);
+    body = diff.slice(all[i]!.start, all[i]!.end);
+    sectionCut = sectionWasCut(body);
     scope = path;
     paths = [];
   }
@@ -59,8 +131,18 @@ export function pageDiff({ diff, path, offset = 0, limit = DIFF_PAGE_CHARS }: Di
     if (nl > offset) end = nl + 1; // end on a whole line
   }
   const page = body.slice(offset, end);
+  const omitted = path ? [] : omittedDiffFiles({ diff, files, truncated, cutFiles });
+  const omittedNotice =
+    !path && offset === 0 && omitted.length
+      ? `\n[NOT ALL FILES SHOWN: the runner cut or left out ${omitted.length} file(s), so you have NOT seen them in full: ${omitted
+          .map((o) => `${o.path} (${o.why === "cut" ? "cut" : "left out"}; ${o.generated ? "generated" : "hand-written"})`)
+          .join(", ")}. For each one, ${howToReadFile("<path>")}.]\n`
+      : "";
   if (end >= body.length) {
-    return { text: offset === 0 ? page : `${page}\n[End of ${scope}: you have now read all of it.]` };
+    if (offset === 0) {
+      return { text: sectionCut ? `${omittedNotice}${page}\n[DIFF CUT: the runner cut this file's diff; it was NOT shown in full. Read the whole file with tickets file "${path}" at the branch head, or with git in the review copy.]` : `${omittedNotice}${page}` };
+    }
+    return { text: sectionCut ? `${omittedNotice}${page}\n[This file's diff was cut by the runner; you have NOT read all of it.]` : `${omittedNotice}${page}\n[End of ${scope}: you have now read all of it.]` };
   }
   const rest = body.slice(end);
   const arg = path ? `path "${path}" offset ${end}` : `offset ${end}`;
@@ -70,6 +152,6 @@ export function pageDiff({ diff, path, offset = 0, limit = DIFF_PAGE_CHARS }: Di
   const left = [...(inside ? [`${inside.path} (rest of this file)`] : []), ...notStarted];
   const filesNote = path ? "" : `, ${left.length} file(s) left: ${left.join(", ")}`;
   return {
-    text: `${page}\n[DIFF CUT HERE: characters ${offset}-${end} of ${body.length} of ${scope} shown; ${lineCount(rest)} line(s) not shown${filesNote}. You have NOT read it all. Call review action diff again with ${arg} for the next part, or with path set to one file to read just that file.]`,
+    text: `${omittedNotice}${page}\n[DIFF CUT HERE: characters ${offset}-${end} of ${body.length} of ${scope} shown; ${lineCount(rest)} line(s) not shown${filesNote}. You have NOT read it all. Call review action diff again with ${arg} for the next part, or with path set to one file to read just that file.]`,
   };
 }

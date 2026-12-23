@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { pageDiff } from "../src/services/review-diff-page.js";
+import { composeReviewDiff } from "@boss-man/shared";
+import { omittedDiffFiles, omittedHandWrittenFiles, pageDiff } from "../src/services/review-diff-page.js";
 
 const file = (p: string, n: number) => `diff --git a/${p} b/${p}\n--- a/${p}\n+++ b/${p}\n${Array.from({ length: n }, (_, i) => `+line ${i}`).join("\n")}\n`;
 
@@ -43,5 +44,60 @@ describe("pageDiff", () => {
   it("refuses an unknown file or a bad offset", () => {
     expect(pageDiff({ diff, path: "z.ts" }).error).toContain("a.ts");
     expect(pageDiff({ diff, offset: 999999 }).error).toContain("outside");
+  });
+});
+
+describe("BOS-4661: a big generated snapshot cannot hide hand-written source", () => {
+  const SNAP = "apps/server/drizzle/meta/0256_snapshot.json";
+  const SOURCE_A = "apps/server/src/feature.ts";
+  const SOURCE_B = "apps/web/src/pages/Board.tsx";
+  const bigSnapshot = `diff --git a/${SNAP} b/${SNAP}\n--- /dev/null\n+++ b/${SNAP}\n@@ -0,0 +1,4000 @@\n${Array.from({ length: 4000 }, (_, i) => `+  "row ${i}": "${"x".repeat(180)}",`).join("\n")}\n`;
+  const sourceA = `diff --git a/${SOURCE_A} b/${SOURCE_A}\n--- /dev/null\n+++ b/${SOURCE_A}\n@@ -0,0 +1,2 @@\n+export const a = 1;\n+export const b = 2;\n`;
+  const sourceB = `diff --git a/${SOURCE_B} b/${SOURCE_B}\n--- /dev/null\n+++ b/${SOURCE_B}\n@@ -0,0 +1,2 @@\n+export const Board = () => <div className="x">Board</div>;\n+export default Board;\n`;
+  // The full git diff puts the snapshot before the source files in path order, as on BOS-4616.
+  const full = bigSnapshot + sourceA + sourceB;
+  const files = [SNAP, SOURCE_A, SOURCE_B].map((path) => ({ path, added: 2, removed: 0 }));
+
+  it("hands written files first and capped generated last, showing every source file in full across the pages", () => {
+    const composed = composeReviewDiff(full);
+    const d = { files, diff: composed.diff, truncated: composed.truncated, cutFiles: composed.cutFiles };
+    expect(composed.truncated).toBe(true);
+    expect(omittedHandWrittenFiles(d)).toEqual([]);
+    expect(omittedDiffFiles({ diff: d.diff, files: files.map((f) => f.path), truncated: d.truncated, cutFiles: d.cutFiles })).toEqual([{ path: SNAP, why: "cut", generated: true }]);
+
+    let offset = 0;
+    let got = "";
+    for (let i = 0; i < 100; i++) {
+      const r = pageDiff({ diff: d.diff, offset, limit: 500, files: files.map((f) => f.path), truncated: d.truncated, cutFiles: d.cutFiles });
+      if (i === 0) expect(r.text).toContain(`NOT ALL FILES SHOWN`);
+      if (i === 0) expect(r.text).toContain(`${SNAP} (cut; generated)`);
+      const cut = r.text.indexOf("\n[DIFF CUT HERE");
+      if (cut < 0) {
+        got += r.text;
+        break;
+      }
+      got += r.text.slice(0, cut);
+      offset = Number(/with offset (\d+) for/.exec(r.text)![1]);
+    }
+    expect(got).toContain("+export const a = 1;");
+    expect(got).toContain("+export const b = 2;");
+    expect(got).toContain("+export const Board = () => <div className=\"x\">Board</div>;");
+    expect(got).toContain("[diff cut by the runner");
+  });
+
+  it("page one names a hand-written file the runner left out, not only the last line", () => {
+    // Today's runner cut: snapshot present (over the limit), hand-written files missing from the text.
+    const oldDiff = file("apps/server/drizzle/meta/0256_snapshot.json", 20) + file("apps/server/a.ts", 2);
+    const r = pageDiff({ diff: oldDiff, files: [SNAP, SOURCE_A], truncated: true, limit: 500 });
+    expect(r.text).toContain("NOT ALL FILES SHOWN");
+    expect(r.text).toContain(`${SOURCE_A} (left out; hand-written)`);
+    expect(omittedHandWrittenFiles({ files, diff: oldDiff, truncated: true })).toContain(SOURCE_A);
+  });
+
+  it("generated files alone left out do not trigger the hand-written warning", () => {
+    const onlySourceAndSnap = files.filter((f) => f.path !== SOURCE_B);
+    const r = pageDiff({ diff: sourceA, files: [SOURCE_A, SNAP], truncated: true });
+    expect(r.text).toContain(`${SNAP} (left out; generated)`);
+    expect(omittedHandWrittenFiles({ files: onlySourceAndSnap, diff: sourceA, truncated: true })).toEqual([]);
   });
 });

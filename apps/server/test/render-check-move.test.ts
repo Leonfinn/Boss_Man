@@ -43,15 +43,21 @@ async function setup() {
   await req("PATCH", `/api/projects/${withRepo.id}`, { repoUrl: "https://github.com/example/customer-app.git" });
   const noRepo = (await req("POST", `/api/companies/${co.company.id}/projects`, { name: "Notes" })).json() as { id: string };
   const reg = (await req("POST", `/api/companies/${co.company.id}/runner`)).json() as { runnerId: string };
-  const runner = { diff: LAYOUT, diffFails: false, testText: BROWSER_TEST as string | null };
+  const runner = { diff: LAYOUT, diffFails: false, byPath: {} as Record<string, WorkspaceDiff>, testText: BROWSER_TEST as string | null };
   built.runners.connect(reg.runnerId, (c) => {
     if (c.type === "workspace.diff")
-      queueMicrotask(() => built.runners.resolveReply(runner.diffFails ? { requestId: c.requestId, ok: false, error: "no workspace or branch" } : { requestId: c.requestId, ok: true, data: runner.diff }));
+      queueMicrotask(() =>
+        built.runners.resolveReply(
+          runner.diffFails
+            ? { requestId: c.requestId, ok: false, error: "no workspace or branch" }
+            : { requestId: c.requestId, ok: true, data: c.path ? (runner.byPath[c.path] ?? { ...runner.diff, diff: "", truncated: true }) : runner.diff },
+        ),
+      );
     if (c.type === "workspace.file")
       queueMicrotask(() => built.runners.resolveReply(runner.testText === null ? { requestId: c.requestId, ok: false, error: "no such file" } : { requestId: c.requestId, ok: true, data: { text: runner.testText, truncated: false, from: "branch" } }));
     if (c.type === "workspace.migrations") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { needed: false, reason: "No other branch uses this ticket's migration numbers." } }));
     return true;
-  });
+  }, ["diff-path"]);
   const ticket = async (projectId = withRepo.id) =>
     (await db.insert(tickets).values({ companyId: co.company.id, projectId, title: "Lane age on the board", systemState: "in_progress", assigneeAgentId: dev.id, branch: "bossman/x" }).returning())[0]!;
   const shot = (ticketId: string, caption: string, o: { bytes?: Buffer; byAgent?: boolean; createdAt?: Date } = {}) => {
@@ -120,6 +126,31 @@ describe("BOS-2511: a screen change at the move to review", () => {
     await ctx.shot(t.id, "Board after", { createdAt: new Date(Date.now() - 24 * 3600_000) });
     expect(await toReview(t.id)).toContain('Missing: "before" and "after" screenshots');
     expect((await stateOf(t.id)).systemState).toBe("in_progress");
+  });
+
+  it("BOS-4661: still checks a screen file the runner left out after a large snapshot", async () => {
+    const t = await ctx.ticket();
+    const snapshot = "apps/server/drizzle/meta/0256_snapshot.json";
+    ctx.runner.diff = {
+      ...BASE,
+      files: [
+        { path: snapshot, added: 9000, removed: 0 },
+        { path: BOARD, added: 1, removed: 0 },
+      ],
+      diff: `diff --git a/${snapshot} b/${snapshot}\n+  "snapshot": true\n`,
+      truncated: true,
+    };
+    const section = (lines: string[]) => ({ ...BASE, files: ctx.runner.diff.files, diff: [`diff --git a/${BOARD} b/${BOARD}`, ...lines].join("\n"), truncated: false });
+    // A layout edit is refused even though the snapshot filled the full diff.
+    ctx.runner.byPath[BOARD] = section(['+      <span className="mono state-age">{age}</span>']);
+    const refused = await toReview(t.id);
+    expect(refused).toContain("real-browser check before review");
+    expect(refused).toContain(BOARD);
+    expect((await stateOf(t.id)).systemState).toBe("in_progress");
+    // A handler-only edit in the same hidden file reads its lines and needs no render check.
+    ctx.runner.byPath[BOARD] = section(["+  const onOpen = () => setOpen(true);"]);
+    await toReview(t.id, { surfaces: "Board card" });
+    expect((await stateOf(t.id)).systemState).toBe("review");
   });
 
   it("moves with noVisualChange, keeping the reason in the state note", async () => {

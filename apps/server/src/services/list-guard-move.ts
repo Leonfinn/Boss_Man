@@ -6,17 +6,41 @@ import { and, eq } from "drizzle-orm";
 import type { WorkspaceDiff } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { projects, tickets } from "../db/schema.js";
-import { guardReads, listGuardRefusal } from "./list-guard-gate.js";
+import { guardReads, listGuardRefusal, wantsAddedLines } from "./list-guard-gate.js";
+import { diffSections, sectionWasCut } from "./review-diff-page.js";
 
 export type MoveReads = {
   diff(ticketId: string, companyId?: string): Promise<WorkspaceDiff>;
   readFile(ticketId: string, path: string, companyId?: string): Promise<{ text: string; truncated: boolean }>;
+  /** BOS-4661: one file's diff, for a changed source file the runner cut out of the full diff. */
+  diffPath?(ticketId: string, path: string, companyId?: string): Promise<{ diff: string; truncated: boolean; cut?: boolean }>;
 };
 
 /** The same reads with the diff asked of the runner once per move: the screen-change check and this one both use it. */
 export function diffOnce(review: MoveReads): MoveReads {
   let d: Promise<WorkspaceDiff> | undefined;
-  return { diff: (ticketId, companyId) => (d ??= review.diff(ticketId, companyId)), readFile: (ticketId, path, companyId) => review.readFile(ticketId, path, companyId) };
+  return {
+    diff: (ticketId, companyId) => (d ??= review.diff(ticketId, companyId)),
+    readFile: (ticketId, path, companyId) => review.readFile(ticketId, path, companyId),
+    ...(review.diffPath ? { diffPath: (ticketId: string, path: string, companyId?: string) => review.diffPath!(ticketId, path, companyId) } : {}),
+  };
+}
+
+/**
+ * BOS-4661: when the runner cut the full diff, fetch the diff of each changed server/web source file
+ * the rules need and were not given in full, so a big generated snapshot can't hide a source file
+ * from the guard. A runner that can't fetch one file leaves the old skip behaviour in the gate.
+ */
+export async function completeGuardDiff(review: MoveReads, ticketId: string, companyId: string, d: WorkspaceDiff): Promise<WorkspaceDiff> {
+  if (!d.truncated || !review.diffPath) return d;
+  const secs = new Map(diffSections(d.diff).map((s) => [s.path, d.diff.slice(s.start, s.end)]));
+  const missing = d.files
+    .map((f) => f.path)
+    .filter((p) => wantsAddedLines(p) && (!secs.has(p) || sectionWasCut(secs.get(p)!)));
+  if (!missing.length) return d;
+  const fetched = await Promise.all(missing.map((p) => review.diffPath!(ticketId, p, companyId).then((r) => (r.cut ? "" : r.diff), () => "")));
+  const extra = fetched.filter(Boolean).join("\n");
+  return extra ? { ...d, diff: `${d.diff}\n${extra}` } : d;
 }
 
 export const LIST_GUARD_WRONG_MIN = 10;
@@ -32,8 +56,9 @@ export async function listGuardForMove(db: Db, review: MoveReads, input: { ticke
   try {
     const [t] = await db.select({ url: projects.repoUrl }).from(tickets).innerJoin(projects, eq(projects.id, tickets.projectId)).where(and(eq(tickets.id, input.ticketId), eq(tickets.companyId, input.companyId)));
     if (!t?.url) return {};
-    const d = await review.diff(input.ticketId, input.companyId).catch(() => null);
-    if (!d) return { skipped: true };
+    const raw = await review.diff(input.ticketId, input.companyId).catch(() => null);
+    if (!raw) return { skipped: true };
+    const d = await completeGuardDiff(review, input.ticketId, input.companyId, raw);
     const plan = guardReads(d);
     const paths = [...plan.lists, ...plan.webFiles];
     if (!paths.length) return {};

@@ -24,6 +24,9 @@ export const MARKER_PREFIX_BYTES = 4096;
 
 const BY_PATH = new Set(["apps/web/src/styles.css", "apps/web/src/App.tsx"]);
 const SCREEN_TSX = /^apps\/web\/src\/(?:pages|components)\/.+\.tsx$/;
+
+/** Changed files whose lines the layout trigger reads (the move helper fetches each one's diff when the full diff was cut). */
+export const isLayoutCandidatePath = (path: string): boolean => BY_PATH.has(path) || SCREEN_TSX.test(path);
 const RENDER_TEST = /^apps\/web\/test\/(?:.+\/)?[^/]+-render\.test\.tsx?$/;
 /** A JSX tag (opening, closing or fragment) where an expression can start, or a className/style prop. `useState<string>` doesn't match: a letter comes before its `<`. */
 const JSX_LINE = /(?:^|[\s({>?:,=]|&&|\|\|)<\/?(?:[A-Za-z]|>)|\bclassName\s*=|\bstyle\s*=\s*\{/;
