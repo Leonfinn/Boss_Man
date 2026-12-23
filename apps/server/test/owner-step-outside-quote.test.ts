@@ -156,8 +156,8 @@ describe("R19d criterion 3: unopenable page (needs sign-in or browser fails)", (
   });
 
   it("passes a fully quoted card whose triedFirst says the page is behind a login (round 1, Rex)", () => {
-    const steps = ['Open https://support.github.com/contact/cannot_sign_in (owner\'s screenshot opened 2026-12-22 shows "Unable to sign in") and click the "Unable to sign in" link.'];
-    expect(r19d(steps, { question: "Send GitHub's appeal form.", triedFirst: "The page is behind a sign-in, so I worked from the owner's screenshot." })).toEqual([]);
+    const steps = ['Open https://support.github.com/contact/cannot_sign_in (opened 2026-12-22, shows "Unable to sign in") and click the "Unable to sign in" link.'];
+    expect(r19d(steps, { question: "Send GitHub's appeal form.", triedFirst: "The form behind a sign-in is GitHub's; its first page opens without one, so I quoted it." })).toEqual([]);
   });
 
   it("refuses when the card says it can't be opened only in triedFirst and not on the first line", () => {
