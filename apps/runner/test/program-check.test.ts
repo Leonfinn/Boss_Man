@@ -169,7 +169,7 @@ describe("a run is checked before it gets any work (BOS-4449)", () => {
     });
     const runId = randomUUID();
     m.handle({ type: "run.start", runId, agentId: randomUUID(), agentKind: "claude", model: null, fundingSourceId: randomUUID(), cwd: work, prompt: "x", mcpToken: "bm_x" });
-    await Promise.race([ended, new Promise((r) => setTimeout(r, 30_000))]);
+    await ended; // the test's own time limit ends a run that never does
     m.shutdown();
     const end = events.find((e): e is Extract<RunnerEvent, { type: "run.ended" }> => e.type === "run.ended");
     return { end, prompted: existsSync(prompted), started: events.some((e) => e.type === "run.started") };
