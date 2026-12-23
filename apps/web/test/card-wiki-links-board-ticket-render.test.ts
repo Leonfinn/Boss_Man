@@ -23,7 +23,7 @@ const SLUG = "engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes";
 const ARCH = "engineering/architecture/cock-ups-answer-3-dec-2026";
 const now = Date.now();
 
-const reportQuestion = `BOS-3455 "Where the 253 GB on the data disk goes" is done. The report: "Where the 253 GB goes" (page [[${SLUG}]]).`;
+const reportQuestion = `BOS-3455 "Where the 253 GB on the data disk goes" is done. The report: [Where the 253 GB goes](#/wiki/${COMPANY}/${SLUG}).`;
 const agentQuestion = `The plan is on [[${SLUG}]] and the notes are at #/wiki/${COMPANY}/${ARCH}. Shall I go ahead?`;
 
 const boardTicket = (id: string, number: number, title: string, over: Record<string, unknown> = {}) => ({

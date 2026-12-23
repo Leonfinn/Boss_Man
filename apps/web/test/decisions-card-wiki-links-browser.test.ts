@@ -37,7 +37,7 @@ const base = {
 const doneCard = {
   ...base,
   id: "d-done",
-  question: `BOS-3455 "Where the 253 GB on the data disk goes" is done.\n\nThe report: "Where the 253 GB on the data disk goes" (page [[${SLUG}]]).`,
+  question: `BOS-3455 "Where the 253 GB on the data disk goes" is done.\n\nThe report: [Where the 253 GB on the data disk goes](#/wiki/${COMPANY}/${SLUG}).`,
   options: ["Got it", "Ask a question"],
   recommendedOption: "Got it",
   about: [{ ticketId: "t3455", ref: "BOS-3455", title: "Where the 253 GB on the data disk goes" }],
@@ -79,12 +79,15 @@ describe.skipIf(!browser || !server)("BOS-4167 wiki page links on decision cards
         await page.goto(`${server!.resolvedUrls.local[0]}#/decisions`, { waitUntil: "domcontentloaded", timeout: 60_000 });
         await page.waitForLoadState("networkidle", { timeout: 10_000 }).catch(() => undefined);
         await page.waitForSelector("a[href^='#/wiki/']", { timeout: 30_000 });
-        const hrefs = await page.evaluate(() => [...document.querySelectorAll("a")].map((a) => (a as HTMLAnchorElement).getAttribute("href") ?? ""));
+        const links = (await page.evaluate(() => [...document.querySelectorAll("a")].map((a) => ({ href: a.getAttribute("href") ?? "", text: (a as HTMLElement).innerText })))) as Array<{ href: string; text: string }>;
+        const hrefs = links.map((l) => l.href);
         const dir = process.env.BOSSMAN_SCRATCH;
         if (dir) await page.screenshot({ path: `${dir}/bos-4167-${s.name}.png`, fullPage: true });
-        // The report card and the agent card each link to a page, the report page by its stored folder slug.
+        // The report card's page title is the link (not its address); the agent card's page opens too.
+        expect(links.find((l) => l.text === "Where the 253 GB on the data disk goes")?.href).toBe(`#/wiki/${COMPANY}/${SLUG}`);
         expect(hrefs).toContain(`#/wiki/${COMPANY}/${SLUG}`);
         expect(hrefs).toContain(`#/wiki/${COMPANY}/engineering/architecture/plans`);
+        expect(await page.evaluate(() => document.body.innerText)).not.toContain(`](#/wiki/`);
         // The only ticket link is the real BOS-3455 reference; nothing links "bos-3455" read out of the slug.
         const ticketHrefs = (hrefs as string[]).filter((h) => h.startsWith("#/tickets/"));
         expect(new Set(ticketHrefs)).toEqual(new Set(["#/tickets/t3455"]));

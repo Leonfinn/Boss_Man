@@ -65,8 +65,8 @@ const refs: Decision["refs"] = {
   "BOS-3455": { ticketId: "t3455", ref: "BOS-3455", title: "Where the 253 GB on the data disk goes" },
 };
 
-// What the server writes for a done ticket's report card: a title followed by its stored page address.
-const report = `BOS-3455 "Where the 253 GB on the data disk goes" is done. The report: "Where the 253 GB on the data disk goes" (page [[${SLUG}]]), "Cock-ups answer, 3 Dec 2026" (page [[${ARCH}]]).`;
+// What the server writes for a done ticket's report card: each page's title is the link to its stored page address.
+const report = `BOS-3455 "Where the 253 GB on the data disk goes" is done. The report: [Where the 253 GB on the data disk goes](#/wiki/${COMPANY}/${SLUG}), [Cock-ups answer, 3 Dec 2026](#/wiki/${COMPANY}/${ARCH}).`;
 // An agent's card, naming pages both ways, plus a standalone ticket reference that must still link.
 const agent = `Please read [[${SLUG}]] and the plan at #/wiki/${COMPANY}/${ARCH} before you answer. The work is BOS-3455.`;
 
@@ -112,13 +112,16 @@ describe.skipIf(!browser)("wiki page links on decision cards in a real browser (
         const [rep, ag] = got;
         if (!rep || !ag) throw new Error("expected two cards");
 
-        // 1. The report card: both pages open by their stored, folder-qualified addresses.
+        // 1. The report card: both pages open by their title, at their stored, folder-qualified addresses.
         expect(rep.links.map((l) => l.href)).toContain(`#/wiki/${COMPANY}/${SLUG}`);
         expect(rep.links.map((l) => l.href)).toContain(`#/wiki/${COMPANY}/${ARCH}`);
+        expect(rep.links.find((l) => l.text === "Where the 253 GB on the data disk goes")?.href).toBe(`#/wiki/${COMPANY}/${SLUG}`);
+        expect(rep.links.find((l) => l.text === "Cock-ups answer, 3 Dec 2026")?.href).toBe(`#/wiki/${COMPANY}/${ARCH}`);
+        expect(rep.text).not.toContain(SLUG);
         // The one ticket link on the report card is the real BOS-3455; "bos-3455" read out of the page address is not.
         expect(rep.links.filter((l) => l.href.startsWith("#/tickets/")).map((l) => l.href)).toEqual([`#/tickets/t3455`]);
         expect(rep.links.map((l) => l.href)).not.toContain("#/wiki/engineering/t3455");
-        expect(rep.text).not.toMatch(/\[\[|\]\]/);
+        expect(rep.text).not.toMatch(/\[\[|\]\]|\(\#\/wiki\//);
 
         // 2. An agent's card: [[slug]] and the written-out #/wiki/... address both open the page.
         expect(ag.links.map((l) => l.href)).toContain(`#/wiki/${COMPANY}/${SLUG}`);

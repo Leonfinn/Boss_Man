@@ -6,6 +6,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BoardTicket, Company, Decision } from "../src/api";
+import { plainText } from "../src/components/MessageText";
 import { TicketOpenCards } from "../src/components/TicketOpenCards";
 import { linkPieces } from "../src/links";
 import { TicketCard } from "../src/pages/Board";
@@ -27,16 +28,28 @@ const ctx = {
 };
 
 describe("the shared linker: a page name and a ticket number (BOS-4167)", () => {
-  it("links [[slug]] written by the report card to the page, not to a ticket inside the slug", () => {
-    const text = `The report: "Where the 253 GB goes" (page [[engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes]]).`;
+  it("links the page title a report card writes, not the slug, and never a ticket inside the slug", () => {
+    const text = `The report: [Where the 253 GB goes](#/wiki/${COMPANY}/engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes).`;
     const links = linkPieces(text, ctx).filter((p) => p.kind === "link");
     expect(links).toHaveLength(1);
-    expect(links[0]).toEqual({ kind: "link", text: "engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes", href: `#/wiki/${COMPANY}/engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes` });
+    expect(links[0]).toEqual({ kind: "link", text: "Where the 253 GB goes", href: `#/wiki/${COMPANY}/engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes` });
+  });
+
+  it("keeps square brackets in a link title, balanced or not", () => {
+    const bracketed = linkPieces(`The report: [The recommendation [draft]](#/wiki/${COMPANY}/reports/draft).`, ctx).filter((p) => p.kind === "link");
+    expect(bracketed).toEqual([{ kind: "link", text: "The recommendation [draft]", href: `#/wiki/${COMPANY}/reports/draft` }]);
+    const softened = linkPieces(`The report: [Notes (unfinished](#/wiki/${COMPANY}/reports/odd).`, ctx).filter((p) => p.kind === "link");
+    expect(softened).toEqual([{ kind: "link", text: "Notes (unfinished", href: `#/wiki/${COMPANY}/reports/odd` }]);
   });
 
   it("leaves an old card's plain '(page <slug>)' slug alone: no ticket link inside it", () => {
     const text = `The report: "Where the 253 GB goes" (page engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes).`;
     expect(linkPieces(text, ctx).filter((p) => p.kind === "link")).toHaveLength(0);
+  });
+
+  it("a card shown as plain text reads the page title, not the Markdown address", () => {
+    const text = `The report: [Where the 253 GB goes](#/wiki/${COMPANY}/engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes).`;
+    expect(plainText(text)).toBe("The report: Where the 253 GB goes.");
   });
 
   it("links a bare #/wiki/... address written on a card to that page", () => {
@@ -79,18 +92,33 @@ const decision = (over: Partial<Decision> = {}): Decision => ({
 const show = (d: Decision) => render(<Decisions decisions={[d]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
 
 describe("a decision card's renderer (BOS-4167)", () => {
-  it("the 'is done' report card shows the page as a link to it, and no ticket link inside the slug", () => {
+  it("the 'is done' report card shows the page title as the link to it, and no ticket link inside the slug", () => {
     show(
       decision({
         about: [],
-        question: `BOS-3455 "Where the 253 GB goes" is done.\n\nThe report: "Where the 253 GB goes" (page [[engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes]]).`,
+        question: `BOS-3455 "Where the 253 GB goes" is done.\n\nThe report: [Where the 253 GB goes](#/wiki/${COMPANY}/engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes).`,
         refs: { "BOS-3455": { ticketId: "t3455", ref: "BOS-3455", title: "Where the 253 GB goes" } },
       }),
     );
-    const page = screen.getByRole("link", { name: "engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes" });
+    const page = screen.getByRole("link", { name: "Where the 253 GB goes" });
     expect(page.getAttribute("href")).toBe(`#/wiki/${COMPANY}/engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes`);
+    // The address is not shown as raw Markdown or a second clickable slug; the title is the link.
+    expect(screen.queryByRole("link", { name: /engineering\/bos-3455/ })).toBeNull();
+    expect(document.body.textContent).not.toContain("](#/wiki/");
     // The one ticket link is the real reference in the first line; none comes from inside the slug.
     expect(screen.getAllByRole("link", { name: "BOS-3455" }).map((a) => a.getAttribute("href"))).toEqual(["#/tickets/t3455"]);
+  });
+
+  it("a report page title with square brackets is still one link with its whole title", () => {
+    show(
+      decision({
+        about: [],
+        question: `The report: [The recommendation [draft]](#/wiki/${COMPANY}/reports/draft).`,
+      }),
+    );
+    const page = screen.getByRole("link", { name: "The recommendation [draft]" });
+    expect(page.getAttribute("href")).toBe(`#/wiki/${COMPANY}/reports/draft`);
+    expect(document.body.textContent).not.toContain("](#/wiki/");
   });
 
   it("an agent's own [[slug]] on a card is a page link too", () => {
@@ -137,7 +165,7 @@ describe("the Board's Your review card keeps the card's links (BOS-4167)", () =>
     const { container } = render(
       <TicketCard
         t={boardCard({
-          ownerQuestion: `BOS-3455 "Where the 253 GB goes" is done.\n\nThe report: "Where the 253 GB goes" (page [[${SLUG}]]), and #/wiki/${COMPANY}/${ARCH}.`,
+          ownerQuestion: `BOS-3455 "Where the 253 GB goes" is done.\n\nThe report: [Where the 253 GB goes](#/wiki/${COMPANY}/${SLUG}), and #/wiki/${COMPANY}/${ARCH}.`,
         })}
         mine
         merging={false}
@@ -151,7 +179,7 @@ describe("the Board's Your review card keeps the card's links (BOS-4167)", () =>
         onRunNow={() => {}}
       />,
     );
-    const page = screen.getByRole("link", { name: SLUG });
+    const page = screen.getByRole("link", { name: "Where the 253 GB goes" });
     expect(page.getAttribute("href")).toBe(`#/wiki/${COMPANY}/${SLUG}`);
     expect(screen.getByRole("link", { name: `wiki/${COMPANY}/${ARCH}` }).getAttribute("href")).toBe(`#/wiki/${COMPANY}/${ARCH}`);
     expect(screen.getAllByRole("link", { name: "BOS-3455" }).map((a) => a.getAttribute("href"))).toEqual(["#/tickets/t3455"]);
@@ -167,12 +195,14 @@ describe("the ticket page's open-card box keeps the card's links (BOS-4167)", ()
   it("links [[slug]] and #/wiki/... on the card's first line, without turning the slug's number into a ticket", async () => {
     const waitsOn = [
       { dependencyId: "d1", kind: "decision", id: "c1", title: `The plan is on [[${SLUG}]]; see also #/wiki/${COMPANY}/${ARCH}.`, state: "open", open: true, link: "#/decisions/c1" },
-      { dependencyId: "d2", kind: "decision", id: "c2", title: `The report: (page [[${SLUG}]]).`, state: "open", open: true, link: "#/decisions/c2" },
+      { dependencyId: "d2", kind: "decision", id: "c2", title: `The report: [Where the 253 GB goes](#/wiki/${COMPANY}/${SLUG}).`, state: "open", open: true, link: "#/decisions/c2" },
     ];
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ waitsOn, blocks: [] }), { status: 200 })));
     const { container } = render(<TicketOpenCards ticketId="t4167" companyId={COMPANY} prefix="BOS" />);
     const pages = await screen.findAllByRole("link", { name: SLUG });
-    expect(pages.map((a) => a.getAttribute("href"))).toEqual([`#/wiki/${COMPANY}/${SLUG}`, `#/wiki/${COMPANY}/${SLUG}`]);
+    expect(pages.map((a) => a.getAttribute("href"))).toEqual([`#/wiki/${COMPANY}/${SLUG}`]);
+    const titled = screen.getByRole("link", { name: "Where the 253 GB goes" });
+    expect(titled.getAttribute("href")).toBe(`#/wiki/${COMPANY}/${SLUG}`);
     expect(screen.getByRole("link", { name: `wiki/${COMPANY}/${ARCH}` }).getAttribute("href")).toBe(`#/wiki/${COMPANY}/${ARCH}`);
     expect(screen.queryAllByRole("link", { name: /^BOS-\d+$/ })).toEqual([]);
     expect(container.querySelectorAll("a a")).toHaveLength(0);

@@ -54,5 +54,13 @@ export const visibleParts = (text: string) => piecesOf(text).flatMap((p) => link
 /** One line for a thread list's preview: a fenced block reads as its command, never its ``` or language tag. */
 export const previewText = (text: string) => piecesOf(text).map((p) => p.text).join(" ").replace(/\s+/g, " ").trim();
 
-/** The same text for a feed preview, keeping its lines: fences become their command instead of raw ``` lines. */
-export const plainText = (text: string) => piecesOf(text).map((p) => p.text).join("\n").trim();
+/** The same text for a feed preview, keeping its lines: fences become their command, and links show their words, never raw Markdown. */
+export const plainText = (text: string) =>
+  piecesOf(text)
+    .map((p) =>
+      linkPieces(p.text, {})
+        .map((x) => (x.kind === "image" ? x.alt : x.text))
+        .join(""),
+    )
+    .join("\n")
+    .trim();

@@ -10,7 +10,7 @@
     {
       "id": "d-done", "companyId": "c1", "kind": "info", "tier": "owner",
       "createdAt": "2026-12-11T17:00:00.000Z", "companyName": "Boss Man Co", "agentName": "Boss Man",
-      "question": "BOS-3455 \"Where the 253 GB on the data disk goes\" is done.\n\nThe report: \"Where the 253 GB on the data disk goes\" (page [[engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes]]), \"Cock-ups answer, 3 Dec 2026\" (page [[engineering/architecture/cock-ups-answer-3-dec-2026]]).",
+      "question": "BOS-3455 \"Where the 253 GB on the data disk goes\" is done.\n\nThe report: [Where the 253 GB on the data disk goes](#/wiki/c1/engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes), [Cock-ups answer, 3 Dec 2026](#/wiki/c1/engineering/architecture/cock-ups-answer-3-dec-2026).",
       "options": ["Got it", "Ask a question"], "recommendedOption": "Got it",
       "blocks": [], "about": [{ "ticketId": "t3455", "ref": "BOS-3455", "title": "Where the 253 GB on the data disk goes" }],
       "refs": { "BOS-3455": { "ticketId": "t3455", "ref": "BOS-3455", "title": "Where the 253 GB on the data disk goes" } },

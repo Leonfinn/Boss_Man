@@ -215,8 +215,24 @@ describe("BOS-3690: a finished report the owner asked for raises a Got it card",
     expect(card.question).toContain("APP-1");
     expect(card.question).toContain("Write the recommendation");
     expect(card.question).toContain("is done");
-    // BOS-4167: the page is named as a wiki link with its stored slug (folder and all), so the card can open it.
-    expect(card.question).toContain("(page [[reports/recommendation]])");
+    // BOS-4167: the page title is the link, pointing at the stored slug (folder and all) in its company's wiki.
+    expect(card.question).toContain(`The report: [The recommendation](#/wiki/${c.company.id}/reports/recommendation).`);
+  });
+
+  it("keeps square brackets in a report page title inside the link, and softens an unbalanced one", async () => {
+    const c = await setup();
+    await c.db.delete(wakes);
+    const t = await c.askInChat("Please get Florence to write the recommendation.");
+    await c.db.update(tickets).set({ noCode: true }).where(eq(tickets.id, t.id));
+    await c.db.insert(wikiPages).values([
+      { companyId: c.company.id, slug: "reports/draft", title: "The recommendation [draft]", body: "Draft.", ticketId: t.id },
+      { companyId: c.company.id, slug: "reports/odd", title: "Notes [unfinished", body: "Odd.", ticketId: t.id },
+    ]);
+    await c.closeTicket(t.id);
+    const cards = (await openCards(c)).filter((d) => (d.context as { type?: string }).type === "report_ready");
+    const card = cards[0]!;
+    expect(card.question).toContain(`[The recommendation [draft]](#/wiki/${c.company.id}/reports/draft)`);
+    expect(card.question).toContain(`[Notes (unfinished](#/wiki/${c.company.id}/reports/odd)`);
   });
 
   // BOS-4264: BOS-3970 was reported "finished" while the owner's last answer said "it's changed but still wrong". The

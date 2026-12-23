@@ -15,6 +15,7 @@ describe("CARD_REF_PATTERN: which ticket numbers a card names (BOS-4167)", () =>
   it("never reads a number out of a page name, after a slash, dash or hash", () => {
     expect(found("engineering/bos-3455-where-the-253-gb-goes")).toEqual([]);
     expect(found("(page [[engineering/bos-3455-where-the-253-gb-goes]])")).toEqual([]);
+    expect(found("[Where the 253 GB goes](#/wiki/c1/engineering/bos-3455-where-the-253-gb-goes)")).toEqual([]);
     expect(found("#/wiki/c1/bos-3455-where-the-253-gb-goes")).toEqual([]);
     expect(found("a-bos-3455 page")).toEqual([]);
   });
