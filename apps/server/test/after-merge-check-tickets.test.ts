@@ -1360,11 +1360,30 @@ describe("BOS-4565: a check ticket made before its build merges does not hold th
     const check = await c.create(c.dev.id, { title: "Check, tool", checksCriterion: { ticket: viaTool.id, criterion: 2 }, waitsOn: other!.id });
     expect(check.isError, check.text).toBe(false);
     expect(await linksOf(check.id!)).toEqual([[viaTool.id, "merged"], [other!.id, "merged"]]);
+    await c.work.addDependency(viaTool.id, { ticketId: other!.id, until: "merged" }, c.dev.id);
     const marked = await c.call(c.co.ceo.id, "update_ticket", { ticketId: viaTool.id, noCode: true, reason: "turned out to be docs only" });
     expect(marked.isError, marked.text).toBe(false);
     expect(await linksOf(check.id!)).toEqual([[other!.id, "merged"]]);
-    expect(await linksOf(viaTool.id)).toEqual([[check.id, "done"]]);
-    expect(await mergeWaits(c.db, await c.row(viaTool.id))).toEqual([]);
+    expect(await linksOf(viaTool.id)).toEqual([[other!.id, "merged"], [check.id, "done"]]);
+    // Its own check holds no merge; its wait on the other ticket still does.
+    expect(await mergeWaits(c.db, await c.row(viaTool.id))).toEqual([other!.id]);
+    // The check waits only on the other ticket now, not on the build; once that is done it can start.
+    expect((await openBlockers(c.db, check.id!)).map((b) => b.ticketId)).toEqual([other!.id]);
+    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, other!.id));
+    expect(await openBlockers(c.db, check.id!)).toEqual([]);
+    // The build still can't close before its check reports.
+    const early = await c.setState(c.dev.id, { ticketId: viaTool.id, state: "done", summary: "1 pass" });
+    expect(early.isError, early.text).toBe(true);
+    expect(early.text).toContain(LIVE.text);
+    expect((await c.row(viaTool.id)).systemState).not.toBe("done");
+    // The check reports, and then the build closes.
+    await c.db.update(tickets).set({ stateNote: "1 pass: the banner waited for the check" }).where(eq(tickets.id, check.id!));
+    await c.work.updateTicket(check.id!, { state: "done", outcome: "completed", overLimit: true });
+    expect((await c.row(viaTool.id)).stateNote).toMatch(/reported: 2 pass/);
+    expect(await openBlockers(c.db, viaTool.id)).toEqual([]);
+    const buildClosed = await c.setState(c.dev.id, { ticketId: viaTool.id, state: "done", summary: "1 pass; 2 pass (its check reported)" });
+    expect(buildClosed.isError, buildClosed.text).toBe(false);
+    expect((await c.row(viaTool.id)).systemState).toBe("done");
 
     // The owner's page (PATCH noCode) goes the same way. A closed check is left out.
     const viaPage = await insertBuild("Build marked no code on the page");
