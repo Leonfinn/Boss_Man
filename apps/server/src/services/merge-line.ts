@@ -562,6 +562,7 @@ export async function lastAttemptCancelled(db: Db, ticketId: string): Promise<bo
 const sameHold =(a:Extract<MergeLineEvent, { event: "hold_started" }>, b: Extract<MergeLineEvent, { event: "hold_started" }>) =>
   a.hold === b.hold &&
   a.why === b.why &&
+  a.whyText === b.whyText &&
   (a.carried ?? []).map((c) => c.ticketId).sort().join(",") === (b.carried ?? []).map((c) => c.ticketId).sort().join(",");
 
 /**

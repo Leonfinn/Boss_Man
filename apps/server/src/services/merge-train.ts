@@ -471,7 +471,6 @@ export class MergeTrain {
 
   /** The unproven cap's verdict: "cap" while it keeps the next ticket out, "free" otherwise (see capHolds). */
   private capVerdict(): "cap" | "free" {
-
     // BOS-3940: a free check slot with no queued check to take it is capacity going to waste (7 Dec 10:00: two members waited
     // on GitHub, three tickets waited for a seat, most slots idle). Each such slot lets one more member be unproven; the caller
     // reads it again on every poll.

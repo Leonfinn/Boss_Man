@@ -1039,13 +1039,13 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         // cancelled the one, `finally` halted the other), so the fix_first mark is dropped and its next seat prepares as usual.
         train.movedBackSeen(ticketId);
         train.join(ticketId, { ...at, headOnly, clash, attempt });
-        let held = false;
+        let holdWhy: { why: SeatWaitWhy; whyText?: string } | null = null;
         await refreshSpare();
         await claimFix();
         while (!train.seated(ticketId)) {
-          if (!held) {
-            held = true;
-            const seatWhy = await seatWaitReason();
+          const seatWhy = await seatWaitReason();
+          if (!holdWhy || holdWhy.why !== seatWhy.why || holdWhy.whyText !== seatWhy.whyText) {
+            holdWhy = seatWhy;
             await lineEvent(db, t, { event: "hold_started", hold: "train", ...seatWhy, note: headOnly ? "waiting to land on main alone, after the merge train ahead" : "waiting for a place in the merge train" });
           }
           await pause();
