@@ -12,7 +12,8 @@
 //    wake's note (unblockedNote) says A is on main, merge main if it clashes, then move to review.
 //  - A only in progress, or in review and not approved: nothing held, the BOS-2179 note stays advisory.
 //  - B urgent (urgent flag or fixesLive) and A not: B is never held. A waits on B instead (it waits in review as
-//    "Passed, held" with its approvals kept, BOS-1509).
+//    "Passed, held" with its approvals kept, BOS-1509). BOS-4657: unless A's merge check is already running or passed
+//    and B is not itself approved in the line: then A lands first, no link, and B gets one note saying so.
 //  - B already waits on A through a link the hold didn't make (the author's or the CEO's): nothing held; that link orders
 //    the merges and B waits in review as "Passed, held" (BOS-4384).
 //  - A leaves the line without merging (sent back): the sweep removes the link and releases B (releaseLeftOverlapHolds).
@@ -23,10 +24,10 @@
 //
 // Which links this made is read from the database, never memory: each hold writes an activity row (kind
 // "overlap_hold", detail { blockerIds, files }). Nothing here changes assignment or how approvals reset on a new head.
-import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { activity, companies, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
+import { activity, checkJobs, companies, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { namedFiles, sharedWithOpenTickets } from "./branch-overlaps.js";
 import { closeWaits } from "./event-waits.js";
@@ -126,10 +127,23 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
     const hold: typeof ahead = [];
     // BOS-4384: links this hold made earlier (a second move to review while A is still ahead) keep holding as before.
     const made = await overlapHoldBlockers(db, t.id);
+    // BOS-4657: whether this (urgent) ticket is approved and in the merge line itself, read once and only when needed.
+    let meInLine: boolean | undefined;
     for (const a of ahead) {
       if (isUrgent(t) && !urgentA.has(a.ticketId)) {
         // BOS-3889: A is out fixing a clash, not approved: nothing to yield, and an urgent B is never held behind it.
         if (a.pending) continue;
+        // BOS-4657: A's merge check is already running or has passed. A link now only bites when that check ends: the
+        // passed check is thrown away and the checks stacked behind A restart (65 + 75 minutes of check slot on 23 Dec),
+        // while B, still before its reviews, could not have landed sooner anyway. So A lands first and B loses nothing.
+        // Only an urgent ticket that is itself approved and in the merge line still takes A's turn.
+        if (!(await linked(db, a.ticketId, t.id)) && (await mergeCheckUnderWay(db, a.ticketId))) {
+          meInLine ??= (await inMergeLine(db, t.id)).inLine;
+          if (!meInLine) {
+            await noteLandsFirst(db, t, me, a, at);
+            continue;
+          }
+        }
         // The hold goes the other way round: the approved, non-urgent ticket waits for this one.
         if (!(await linked(db, a.ticketId, t.id)) && !(await linked(db, t.id, a.ticketId))) {
           await addTicketDependency(db, { companyId: t.companyId, blockedTicketId: a.ticketId, blockerTicketId: t.id, until: "merged", actor: { type: "system" }, now: () => at });
@@ -180,6 +194,36 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
   } catch {
     return none;
   }
+}
+
+/**
+ * BOS-4657: true when the ticket's merge check for its current approval is running or has passed (it has a merge slot and
+ * the check's work is under way or done). A merge job only queued holds no slot, so yielding then throws nothing away. Jobs
+ * enqueued before the latest approval belong to an earlier pass through the line and don't count. Read from check_jobs.
+ */
+export async function mergeCheckUnderWay(db: Db, ticketId: string): Promise<boolean> {
+  const { inLine, approvedAt } = await inMergeLine(db, ticketId);
+  if (!inLine) return false;
+  const [job] = await db
+    .select({ id: checkJobs.id })
+    .from(checkJobs)
+    .where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["running", "passed"]), approvedAt ? gte(checkJobs.enqueuedAt, approvedAt) : undefined))
+    .limit(1);
+  return !!job;
+}
+
+export const LANDS_FIRST_KIND = "overlap_lands_first";
+
+export function landsFirstNote(ahead: Named, files: string[]): string {
+  return `${nameOf(ahead)} lands first, although this ticket is urgent: its merge check was already running or had passed when this ticket's reviews were due to open, and both change ${namedFiles(files)}. Holding it now would throw that check away and restart the checks behind it, and this ticket can't merge before its reviews pass anyway. Merge main if it clashes once that ticket is on main.`;
+}
+
+/** BOS-4657: one note on the urgent ticket per ticket let land first (read from an activity row, so a re-run posts nothing). */
+async function noteLandsFirst(db: Db, t: { id: string; companyId: string }, me: Named, a: Named & { ticketId: string; files: string[] }, at: Date) {
+  const [done] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, LANDS_FIRST_KIND), sql`${activity.detail}->>'aheadId' = ${a.ticketId}`)).limit(1);
+  if (done) return;
+  await post(db, t.companyId, t.id, landsFirstNote(a, a.files), at);
+  await record(db, { companyId: t.companyId, ticketId: t.id, kind: LANDS_FIRST_KIND, summary: `${a.ref ?? a.title} lands first: its merge check was under way when ${me.ref ?? me.title} became due for review`, detail: { aheadId: a.ticketId, files: a.files }, at });
 }
 
 /** The blockers named by the ticket's overlap-hold rows (it waited on them before review), newest rows first. */

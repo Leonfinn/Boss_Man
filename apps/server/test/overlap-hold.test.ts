@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, asc, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, decisions, reviewRequests, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { activity, checkJobs, decisions, reviewRequests, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { record } from "../src/services/activity.js";
 import { sweepNoReviewerCards } from "../src/services/signoff.js";
 import { lineEvent } from "../src/services/merge-line.js";
@@ -337,6 +337,60 @@ describe("urgent work is never held behind non-urgent work (BOS-2968)", () => {
       expect(await releaseLeftOverlapHolds(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id))).toBe(0);
     });
   }
+
+  // BOS-4657: on 23 Dec BOS-4265 was 65 minutes into its full merge check when BOS-4308 (same file) was marked urgent. The
+  // yield link only bit once that check passed: the pass was thrown away and the two checks stacked behind it restarted.
+  const mergeJob = async (ticketId: string, state: "queued" | "running" | "passed" | "failed", enqueuedAt?: Date) =>
+    ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId, kind: "merge", scope: "full", commit: `c-${state}`, tree: `t-${state}`, state, ...(enqueuedAt ? { enqueuedAt } : {}) });
+
+  for (const state of ["running", "passed"] as const) {
+    it(`A's merge check ${state}: A lands first, no link, and urgent B gets one note saying why (BOS-4657)`, async () => {
+      const a = await mk("Approved, checking", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+      await approve(a.id);
+      await mergeJob(a.id, state);
+      const b = await mk("Urgent fix", { diffFiles: DEPLOYER, urgent: true });
+      await ctx.scheduler.onTicketReview(b.id, null);
+      expect(await deps(a.id)).toEqual([]);
+      expect(await deps(b.id)).toEqual([]);
+      expect((await reviews(b.id)).length).toBeGreaterThan(0);
+      expect((await row(b.id)).reviewHeldAt).toBeNull();
+      expect(await notes(a.id)).toEqual([]);
+      const said = (await notes(b.id)).filter((n) => n.includes("lands first"));
+      expect(said).toHaveLength(1);
+      expect(said[0]).toContain(`${ref(a.number)} "Approved, checking" lands first`);
+      // A second pass (the sign-off sweep runs the hold again) adds no link and no second note.
+      await overlapHold(ctx.db, b.id);
+      expect(await deps(a.id)).toEqual([]);
+      expect((await notes(b.id)).filter((n) => n.includes("lands first"))).toHaveLength(1);
+    });
+  }
+
+  it("A's merge job only queued (no slot yet), failed, or from before its latest approval: A still yields (BOS-4657)", async () => {
+    const queued = await mk("Queued", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(queued.id);
+    await mergeJob(queued.id, "queued");
+    const failed = await mk("Failed", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(failed.id);
+    await mergeJob(failed.id, "failed");
+    const old = await mk("Old pass", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await mergeJob(old.id, "passed", new Date(Date.now() - 60 * 60_000));
+    await approve(old.id);
+    const b = await mk("Urgent fix", { diffFiles: DEPLOYER, urgent: true });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    for (const a of [queued, failed, old]) expect((await deps(a.id)).map((d) => d.blockerTicketId)).toEqual([b.id]);
+    expect((await notes(b.id)).some((n) => n.includes("lands first"))).toBe(false);
+  });
+
+  it("urgent B itself approved and in the merge line: A still yields even mid-check (BOS-4657)", async () => {
+    const a = await mk("Approved, checking", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    await mergeJob(a.id, "running");
+    const b = await mk("Urgent fix", { diffFiles: DEPLOYER, urgent: true });
+    await approve(b.id);
+    await overlapHold(ctx.db, b.id);
+    expect((await deps(a.id)).map((d) => d.blockerTicketId)).toEqual([b.id]);
+    expect((await notes(b.id)).some((n) => n.includes("lands first"))).toBe(false);
+  });
 
   it("both urgent: the later one is held as usual", async () => {
     const a = await mk("Urgent A", { diffFiles: DEPLOYER, urgent: true, assigneeAgentId: ctx.other.id });
