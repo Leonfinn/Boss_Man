@@ -29,16 +29,12 @@ export function noCodeChangeReasonProblem(why: string): string | null {
 
 /** True when the newest round still has any request for changes not settled in words. */
 export async function hasUnansweredChangeRequests(db: Db, ticketId: string): Promise<boolean> {
-  const rows = (await latestRows(db, ticketId)).filter((r) => r.status === "changes_requested");
-  if (!rows.length) return false;
-  const answered = await answeredRequestIds(db, ticketId, rows.map((r) => r.id));
-  return rows.some((r) => !answered.has(r.id));
+  return (await openChangeRequestsOnLatestRound(db, ticketId)).length > 0;
 }
 
-/** Requests for changes in the ticket's newest round on this head that no word answer has settled. */
-export async function openChangeRequestsOnHead(db: Db, ticketId: string, head: string | null): Promise<OpenChangeRequest[]> {
-  if (!head) return [];
-  const rows = (await latestRows(db, ticketId)).filter((r) => r.status === "changes_requested" && r.head === head);
+/** Requests for changes in the ticket's newest round that no word answer has settled. */
+export async function openChangeRequestsOnLatestRound(db: Db, ticketId: string): Promise<OpenChangeRequest[]> {
+  const rows = (await latestRows(db, ticketId)).filter((r) => r.status === "changes_requested");
   if (!rows.length) return [];
   const answered = await answeredRequestIds(db, ticketId, rows.map((r) => r.id));
   const open = rows.filter((r) => !answered.has(r.id));
@@ -54,6 +50,12 @@ export async function openChangeRequestsOnHead(db: Db, ticketId: string, head: s
     head: r.head,
     notes: r.notes,
   }));
+}
+
+/** Requests for changes in the ticket's newest round on this head that no word answer has settled. */
+export async function openChangeRequestsOnHead(db: Db, ticketId: string, head: string | null): Promise<OpenChangeRequest[]> {
+  if (!head) return [];
+  return (await openChangeRequestsOnLatestRound(db, ticketId)).filter((r) => r.head === head);
 }
 
 async function answeredRequestIds(db: Db, ticketId: string, requestIds: string[]): Promise<Set<string>> {

@@ -203,6 +203,18 @@ describe("tickets an older server held in Blocked move to Review with their hold
     for (const t of [withLink, withCard, withDate]) expect((await row(t.id)).systemState).toBe("blocked");
   });
 
+  it("leaves in Blocked a held ticket with an unanswered request for changes on the same head", async () => {
+    const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await heldTheOldWay(a.id);
+    await ctx.db.insert(reviewRequests).values({ ticketId: b.id, kind: "code", round: 1, status: "changes_requested", head: HEAD, notes: "Escape the filter." });
+    expect(await sweep()).toEqual({ moved: 0, released: 0 });
+    expect((await row(b.id)).systemState).toBe("blocked");
+    await ctx.db.update(reviewRequests).set({ status: "overruled" }).where(eq(reviewRequests.ticketId, b.id));
+    expect(await sweep()).toEqual({ moved: 1, released: 0 });
+    expect((await row(b.id)).systemState).toBe("review");
+  });
+
   it("a held ticket in Review whose hold lifted with no merge signal seen is released by the sweep", async () => {
     const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
     await approve(a.id);

@@ -112,6 +112,7 @@ import { activity, agents, budgetPolicies, companies, decisions, deploys, engage
 import type { ClearWhen } from "./alert-clearing.js";
 import { unlinkedWaiters } from "./owner-todo.js";
 import { overlapHoldBlockers, overlapReleasedLine } from "./overlap-hold.js";
+import { openChangeRequestsNote, openChangeRequestsOnLatestRound } from "./review-change-requests.js";
 import { MIGRATION_RENAMED_MARKER_KIND, consumeMigrationRenamedMarker } from "./overlap-return.js";
 import { openAlertsLine } from "./go-live-card.js";
 import { askedQuestion, decisionTicketIds, ownerActed, recentOwnerAnswer, quotedAnswer, similarQuestion } from "./stale-requests.js";
@@ -1406,12 +1407,19 @@ export async function unblockedNote(db: Db, ticketId: string, answered?: { quest
     return b.question && b.answer ? [byOther(b.raisedBy) ? `- ${raiserName(b.raisedBy ?? null)} asked "${asked(b.question)}"; the answer was: ${b.answer}` : `- You asked "${asked(b.question)}"; the answer was: ${b.answer}`] : [];
   });
   if (answered) lines.push(byOther(answered.raisedByAgentId) ? `- ${raiserName(answered.raisedByAgentId ?? null)} asked "${asked(answered.question)}"; the answer was: ${answered.answer}` : `- You asked "${asked(answered.question)}"; the answer was: ${answered.answer}`);
-  if (!lines.length) return undefined;
+  // BOS-4580: when a reviewer asked for changes and the request is still unanswered, the wake opens with it, so a release
+  // note cannot send the author to the same head again without mentioning what the reviewer asked for.
+  const openChanges = await openChangeRequestsOnLatestRound(db, ticketId).catch(() => []);
+  const changeText = openChanges.length
+    ? `Before anything else, a reviewer asked for changes on this ticket and the request is still unanswered:\n${openChangeRequestsNote(openChanges)}\nFix them in the code and commit, or answer them in words: when moving to review with no code change needed, pass noCodeChangeReason saying why.\n\n`
+    : "";
+  if (!lines.length) return changeText ? changeText.trimEnd() : undefined;
   const foreign = blockers.some((b) => b.question && b.answer && byOther(b.raisedBy)) || (!!answered && byOther(answered.raisedByAgentId));
   const text = `${foreign ? "Not your card: you need to act on this answer only if it changes your work.\n" : ""}What you were waiting on:\n${lines.join("\n")}`;
   // A short note is sent whole. A long one keeps its first 800 characters, which now leaves room for the answer
   // because the question above is cut; the whole thing is on the ticket's conversation either way (BOS-951).
-  return text.length <= UNBLOCKED_TOTAL_MAX ? text : `${text.slice(0, UNBLOCKED_TOTAL_MAX)}\n\n${UNBLOCKED_POINTER}`;
+  const waiting = text.length <= UNBLOCKED_TOTAL_MAX ? text : `${text.slice(0, UNBLOCKED_TOTAL_MAX)}\n\n${UNBLOCKED_POINTER}`;
+  return changeText + waiting;
 }
 
 /**

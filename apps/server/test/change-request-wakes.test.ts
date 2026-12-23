@@ -11,6 +11,7 @@ import { openPglite } from "../src/db/client.js";
 import { activity, agents, reviewRequests, runs, runners, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { CHANGES_ANSWERED_IN_WORDS_KIND } from "../src/services/review-change-requests.js";
+import { OVERLAP_DECLINED_KIND } from "../src/services/overlap-return.js";
 
 const HEAD = "a".repeat(40);
 const NEW_HEAD = "b".repeat(40);
@@ -119,6 +120,37 @@ describe("BOS-4580: an older unblocked wake does not overtake a request for chan
     expect(wake!.note).toContain("Escape the filter.");
     const old = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.reason, "unblocked")));
     expect(old.map((w) => w.status)).toEqual(["dropped"]);
+  });
+});
+
+describe("BOS-4580: hold releases leave an unanswered request for changes in charge", () => {
+  it("keeps a held Review ticket in Review, records why, and wakes nobody when a change request on its head is open", async () => {
+    const c = ctx!;
+    const t = await c.changesRequested();
+    await c.db.update(tickets).set({ systemState: "review", reviewHeldAt: now, stateNote: "Held before review: waits for BOS-1 to merge (same files)." }).where(eq(tickets.id, t.id));
+    await c.db.delete(wakes);
+    expect(await c.scheduler.releaseIfUnblocked(t.id)).toBe(false);
+    const after = await c.row(t.id);
+    expect(after.systemState).toBe("review");
+    expect(after.reviewHeldAt).not.toBeNull();
+    expect(await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id))).toEqual([]);
+    const declined = await c.db.select().from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, OVERLAP_DECLINED_KIND)));
+    expect(declined.map((r) => (r.detail as { why: string }).why)).toEqual(["open_change_requests"]);
+    expect(declined[0]!.summary).toContain("Escape the filter.");
+  });
+
+  it("opens the release wake with the unanswered request so the author fixes or answers it, not the old 'do nothing' note", async () => {
+    const c = ctx!;
+    const t = await c.changesRequested();
+    await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, t.id));
+    await c.db.delete(wakes);
+    expect(await c.scheduler.releaseIfUnblocked(t.id)).toBe(true);
+    expect((await c.row(t.id)).systemState).toBe("ready");
+    const [wake] = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.reason, "unblocked")));
+    const note = wake?.note ?? "";
+    expect(note.startsWith("Before anything else, a reviewer asked for changes on this ticket and the request is still unanswered:")).toBe(true);
+    expect(note).toContain("Escape the filter.");
+    expect(note).toContain("noCodeChangeReason");
   });
 });
 

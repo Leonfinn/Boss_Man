@@ -180,6 +180,7 @@ import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
 import { heldBeforeReviewBy, isHeldBeforeReview, noteOverlapBlockerMerged, overlapHold } from "./overlap-hold.js";
+import type { ReturnHeldOutcome } from "./overlap-return.js";
 import { serverCompany } from "./server-company.js";
 
 /**
@@ -343,7 +344,7 @@ export function schedulerService(
     /** BOS-2968: records the files a ticket's branch changes (the runner diff), read by the overlap hold before reviews open. */
     recordFiles?: (ticketId: string) => Promise<unknown>;
     /** BOS-3143: a ticket whose same-file hold lifted goes back to review by itself when its branch is unchanged and merges cleanly (true: done, no wake). */
-    returnHeldToReview?: (ticketId: string) => Promise<boolean>;
+    returnHeldToReview?: (ticketId: string) => Promise<boolean | ReturnHeldOutcome>;
     now?: () => Date;
     /** The owner's quiet hours; agent wakes below high priority wait for them to end (R86). */
     quietHours?: () => Promise<QuietHours | null>;
@@ -3029,7 +3030,10 @@ export function schedulerService(
         return true;
       }
       // BOS-3143: the same-file hold lifted: an unchanged, cleanly merging branch goes back to review with no author run.
-      if (deps.returnHeldToReview && cur.assigneeAgentId && (await deps.returnHeldToReview(ticketId).catch(() => false))) return true;
+      if (deps.returnHeldToReview && cur.assigneeAgentId) {
+        const outcome = await deps.returnHeldToReview(ticketId).catch(() => false);
+        if (typeof outcome === "boolean" ? outcome : outcome.returned) return true;
+      }
       if (!cur.assigneeAgentId) {
         const [anyLink] = await db.select({ id: ticketDependencies.id }).from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, ticketId)).limit(1);
         if (!anyLink) return false;
@@ -3068,7 +3072,13 @@ export function schedulerService(
      */
     async releaseHeldReview(cur: typeof tickets.$inferSelect, causedByRunId?: string | null): Promise<boolean> {
       if ((await heldBeforeReviewBy(db, cur.id)).length) return false;
-      if (deps.returnHeldToReview && cur.assigneeAgentId && (await deps.returnHeldToReview(cur.id).catch(() => false))) return true;
+      if (deps.returnHeldToReview && cur.assigneeAgentId) {
+        const outcome = await deps.returnHeldToReview(cur.id).catch(() => false);
+        if (typeof outcome === "boolean" ? outcome : outcome.returned) return true;
+        // BOS-4580: a reviewer's unanswered request for changes on this head keeps the ticket held in Review, not moved
+        // to Ready (the author would be woken over an open request, and the ticket would leave the hold behind).
+        if (typeof outcome !== "boolean" && outcome.why === "open_change_requests") return false;
+      }
       const t = await systemMoveTicket(db, { ticketId: cur.id, from: ["review"], to: "ready", reason: "Boss Man: the same-files hold it was held behind lifted", now: now() });
       if (!t?.assigneeAgentId) return !!t;
       await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id) });

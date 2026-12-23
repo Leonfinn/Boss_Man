@@ -36,6 +36,7 @@ import { inMergeLine } from "./merge-line-conflicts.js";
 import { holdsSameFilesPlace, remergePendingNow } from "./remerge-pending.js";
 import { addTicketDependency, linkFinished, openBlockers, openCardIds, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { moveTicket } from "./ticket-moves.js";
+import { hasUnansweredChangeRequests } from "./review-change-requests.js";
 
 export const OVERLAP_HOLD_KIND = "overlap_hold";
 /** How long the hold waits for the runner to say which files the branch changes before it uses what is recorded. */
@@ -350,6 +351,9 @@ export async function settleHeldBeforeReview(db: Db, release: (ticketId: string)
     if (!by.length) continue;
     // Anything besides the same-files hold (a link to unfinished work, a request to another company, a card) keeps it in Blocked.
     if ((await openBlockers(db, p.id)).length !== by.length || (await openCardIds(db, p.id)).length) continue;
+    // BOS-4580: a reviewer's request for changes on the same head is still unanswered, so this is not finished work; moving
+    // it to Review would put it back in review over the request with nothing fixed.
+    if (await hasUnansweredChangeRequests(db, p.id).catch(() => false)) continue;
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, p.companyId));
     const behind = list(by.map((b) => ticketRef(c?.prefix, b.number) ?? `"${b.title}"`));
     const moved = await moveTicket(db, p.id, "review", { from: ["blocked"], expectedVersion: p.version, internal: true, overLimit: true, reviewRound: "keep", note: `Boss Man: finished work held before review waits in Review, not Blocked (behind ${behind}, same files)`, fields: { reviewHeldAt: at, stateNote: heldStateNote(behind), stateNoteAt: at, stateNoteStaleAt: null }, now: at }).then(
