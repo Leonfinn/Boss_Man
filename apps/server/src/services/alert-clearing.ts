@@ -8,7 +8,7 @@ import { and, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { mergeContext } from "./decision-context.js";
 import type { Db } from "../db/client.js";
 import { DEFAULT_LOGIN_ID } from "./account-used-up.js";
-import { agents, decisions, features, fundingSources, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
+import { agents, decisions, expectations, features, fundingSources, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { COST_REPAIR_HELD } from "./cost-repair.js";
 import { record } from "./activity.js";
 import { dropSettledCardWakes } from "./settled-card-wakes.js";
@@ -616,6 +616,24 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       return clearedReasons.length ? [...new Set(clearedReasons)].join(", and ") : "all grouped faults are cleared";
     }
     if (freshRemaining.length < latestGroup.members.length) {
+      // Review round 3 (C): a dropped member's expectation row still points at this open card, so openEpisode would treat its
+      // stall as still raised and the same subject could not be raised again until the whole group closed. Its own condition
+      // has cleared, so close its episode here, as a withdrawn standalone card would have.
+      const dropped = latestGroup.members.filter((m) => clearedIds.has(m.cardId) || clearedKeys.has(m.key));
+      const episodeIds = [
+        ...new Set(
+          dropped.flatMap((m) => [
+            ...(m.expectationId ? [m.expectationId] : []),
+            ...clearWhenOf({ clearWhen: m.clearWhen }).flatMap((c) => (c.kind === "expectationMet" && c.expectationId ? [c.expectationId] : [])),
+          ]),
+        ),
+      ];
+      if (episodeIds.length) {
+        await db
+          .update(expectations)
+          .set({ metAt: now() })
+          .where(and(inArray(expectations.id, episodeIds), eq(expectations.faultId, row.id), isNull(expectations.metAt)));
+      }
       const nextGroup: UndeliveredGroup = { ...latestGroup, grouped: true, members: freshRemaining };
       const anyOwner = freshRemaining.some((m) => m.ownerLevel);
       const downgradeOwner = !anyOwner && latestCtx?.decisionsKind === "alert:fault_owner" && latestCtx?.ladder?.rung !== "owner";

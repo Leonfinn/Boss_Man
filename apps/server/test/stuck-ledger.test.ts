@@ -573,6 +573,131 @@ describe("receipts and climbs (criterion 4)", () => {
     expect(await ceoAlertHops()).toHaveLength(1);
   });
 
+  const raiseFor = async (key: string, title: string, opts: { urgent?: boolean; expectationId?: string } = {}) => {
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title, systemState: "ready", assigneeAgentId: ctx.dev.id }).returning();
+    const card = await ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "blocker-done-not-moved", key, ticketId: t!.id, evidence: `${title} stuck.`, fixerAgentId: ctx.dev.id, blocksOwner: !!opts.urgent, clearWhen: { kind: "ticketDone", ticketId: t!.id }, ...(opts.expectationId ? { expectationId: opts.expectationId } : {}) });
+    return { ticket: t!, card: card! };
+  };
+  // Each hand-over to the CEO (the CEO's wakes share one queued row while it waits, so rows would not count them).
+  const ceoFaultWakeCount = async () => (await ceoAlertHops()).length;
+
+  it("BOS-4538 review (A): a wake for an agent whose group is already with the owner does not join it; it reaches the CEO on a card of its own", async () => {
+    const urgent = await raiseFor("k-own-1", "Urgent payroll", { urgent: true });
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(urgent.card.id)).rung).toBe("ceo");
+    // The CEO doesn't settle it: it climbs to the owner.
+    for (let i = 0; i < 12 && (await ctx.ladderOf(urgent.card.id)).rung !== "owner"; i++) {
+      ctx.advance(31);
+      await ctx.built.alerts.sweep();
+    }
+    expect((await ctx.ladderOf(urgent.card.id)).rung).toBe("owner");
+    const ceoWakesBefore = await ceoFaultWakeCount();
+
+    // A later, ordinary wake for the same agent goes undelivered.
+    const later = await raiseFor("k-own-2", "Tidy footer");
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+
+    const ownerCard = (await ctx.db.select().from(decisions).where(eq(decisions.id, urgent.card.id)))[0]!;
+    expect(ownerCard.status).toBe("open");
+    expect(ownerCard.question).not.toContain('"Tidy footer"');
+    const laterCard = (await ctx.db.select().from(decisions).where(eq(decisions.id, later.card.id)))[0]!;
+    expect(laterCard.status).toBe("open");
+    expect((laterCard.context as { ladder: Ladder }).ladder.rung).toBe("ceo");
+    expect(await ceoFaultWakeCount()).toBe(ceoWakesBefore + 1);
+    expect(await ctx.built.ledger.openFault(ctx.companyId, "k-own-2")).toEqual({ id: later.card.id });
+
+    // Two more undelivered wakes join the CEO-rung card, never the owner's.
+    await raiseFor("k-own-3", "Fix login");
+    await raiseFor("k-own-4", "Fix logout");
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    const open = (await ctx.faultCards()).filter((c) => c.status === "open");
+    expect(open).toHaveLength(2);
+    const ceoGroup = open.find((c) => c.id === later.card.id)!;
+    for (const title of ["Tidy footer", "Fix login", "Fix logout"]) expect(ceoGroup.question).toContain(`"${title}"`);
+    expect((ceoGroup.context as { ladder: Ladder }).ladder.rung).toBe("ceo");
+    expect(open.find((c) => c.id === urgent.card.id)!.question).not.toContain('"Fix login"');
+  });
+
+  it("BOS-4538 review (B): an urgent wake does not join an older non-urgent group with the CEO; the CEO gets it with a fresh window first", async () => {
+    await raiseFor("k-old-1", "Old one");
+    await raiseFor("k-old-2", "Old two");
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    const [group] = await openCeoFaults();
+    expect(group).toBeDefined();
+
+    // The group sits with the CEO for 10 hours, then an urgent ticket's wake goes undelivered.
+    ctx.advance(600);
+    const ceoWakesBefore = await ceoFaultWakeCount();
+    const urgent = await raiseFor("k-urgent", "Urgent outage", { urgent: true });
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+
+    const groupAfter = (await ctx.db.select().from(decisions).where(eq(decisions.id, group!.id)))[0]!;
+    expect(groupAfter.question).not.toContain('"Urgent outage"');
+    expect((groupAfter.context as { decisionsKind: string }).decisionsKind).toBe("alert:fault");
+    expect((groupAfter.context as { ladder: Ladder }).ladder.topRung).toBe("ceo");
+    expect((await ctx.ladderOf(urgent.card.id)).rung).toBe("ceo");
+    expect(await ceoFaultWakeCount()).toBe(ceoWakesBefore + 1);
+
+    // The next sweep a few minutes on does not send it to the owner: the CEO's window started when it reached them.
+    ctx.advance(11);
+    await ctx.built.alerts.sweep();
+    expect((await ctx.ladderOf(urgent.card.id)).rung).toBe("ceo");
+    expect((await ctx.ladderOf(group!.id)).rung).toBe("ceo");
+
+    // A repeat raise of a member as urgent does not turn the CEO-rung group urgent on its used-up clock either.
+    await ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "blocker-done-not-moved", key: "k-old-1", ticketId: null, evidence: "Old one now urgent.", fixerAgentId: ctx.dev.id, blocksOwner: true, clearWhen: { kind: "expectationMet", expectationId: "00000000-0000-0000-0000-000000000000" } });
+    ctx.advance(1);
+    await ctx.built.alerts.sweep();
+    const groupLater = (await ctx.db.select().from(decisions).where(eq(decisions.id, group!.id)))[0]!;
+    expect((groupLater.context as { decisionsKind: string }).decisionsKind).toBe("alert:fault");
+    expect((groupLater.context as { ladder: Ladder }).ladder.rung).toBe("ceo");
+  });
+
+  it("BOS-4538 review (C): a member that clears closes its own episode, so the same stall can be raised again while the group stays open", async () => {
+    const episode = async (subject: string) =>
+      (await ctx.db.insert(expectations).values({ companyId: ctx.companyId, kind: "seat-no-check", subject, startedAt: clock, dueAt: clock }).returning())[0]!;
+    const e1 = await episode("seat-1");
+    const e2 = await episode("seat-2");
+    const one = await raiseFor("k-ep-1", "Seat one", { expectationId: e1.id });
+    const two = await raiseFor("k-ep-2", "Seat two", { expectationId: e2.id });
+    await ctx.db.update(expectations).set({ faultId: one.card.id }).where(eq(expectations.id, e1.id));
+    await ctx.db.update(expectations).set({ faultId: two.card.id }).where(eq(expectations.id, e2.id));
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    const [group] = await openCeoFaults();
+    expect(group).toBeDefined();
+    // Both episodes now point at the open group card.
+    for (const e of [e1, e2]) expect((await ctx.db.select().from(expectations).where(eq(expectations.id, e.id)))[0]!.faultId).toBe(group!.id);
+
+    // Seat one clears; seat two keeps the group open.
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, one.ticket.id));
+    await ctx.built.alerts.sweep();
+    expect((await ctx.db.select().from(decisions).where(eq(decisions.id, group!.id)))[0]!.status).toBe("open");
+    const [r1] = await ctx.db.select().from(expectations).where(eq(expectations.id, e1.id));
+    const [r2] = await ctx.db.select().from(expectations).where(eq(expectations.id, e2.id));
+    expect(r1!.metAt).not.toBeNull();
+    expect(r2!.metAt).toBeNull();
+    expect(r2!.faultId).toBe(group!.id);
+
+    // What openEpisode (stuck-line-reconcile.ts) reads: no unmet row for seat one tied to an open card, so it may start again.
+    const openForSeatOne = await ctx.db
+      .select({ id: expectations.id })
+      .from(expectations)
+      .innerJoin(decisions, eq(decisions.id, expectations.faultId))
+      .where(and(eq(expectations.subject, "seat-1"), sql`${expectations.metAt} is null`, eq(decisions.status, "open")));
+    expect(openForSeatOne).toHaveLength(0);
+    // A new stall on the same subject raises a fresh row and card of its own.
+    const again = await episode("seat-1");
+    expect(again.id).not.toBe(e1.id);
+    const reRaised = await raiseFor("k-ep-1", "Seat one again", { expectationId: again.id });
+    expect(reRaised.card.id).not.toBe(group!.id);
+  });
+
   it("not acted on by actBy: climbs once to the CEO, parks there, and never reaches the owner", async () => {
     const card = await raised();
     ctx.advance(31);

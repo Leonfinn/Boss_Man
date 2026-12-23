@@ -500,7 +500,9 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
         ...(Array.isArray(ctx.items) ? ctx.items : [{ question: openGrouped.question, at: openGrouped.createdAt.toISOString() }]),
         { question: evidence, at: now().toISOString() },
       ];
-      const upgradeOwner = ownerLevel && ctx.decisionsKind !== "alert:fault_owner";
+      // Review round 3 (B): only on the fixer rung, whose climb gives the CEO a fresh window. Past it the card keeps its level,
+      // as a repeat raise on a standalone open card does (alert-ladder append), so it never reaches the owner on a used-up clock.
+      const upgradeOwner = ownerLevel && ctx.decisionsKind !== "alert:fault_owner" && ctx.ladder.rung === "fixer";
       const nextMembers = ctx.undeliveredWakes?.members.map((m) => (m.key === key && ownerLevel ? { ...m, ownerLevel: true } : m));
       await db
         .update(decisions)
@@ -817,16 +819,39 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       return [await memberFromCard(card, ticketId, why)];
     };
 
-    for (const batch of byAgent.values()) {
-      const companyId = batch[0]!.d.companyId;
-      const agentId = batch[0]!.agentId;
+    /**
+     * The dedupe key for an agent's group card: `base`, unless another open card holds it (the agent's older group already
+     * with the owner, or its other group with the CEO), then `base:2`, `base:3`... A card that already holds one keeps it.
+     */
+    const freeGroupKey = async (base: string, cardId: string, own: string | null): Promise<string> => {
+      if (own && (own === base || own.startsWith(`${base}:`))) return own;
+      for (let n = 1; n <= 20; n++) {
+        const k = n === 1 ? base : `${base}:${n}`;
+        const [held] = await db
+          .select({ id: decisions.id })
+          .from(decisions)
+          .where(and(eq(decisions.dedupeKey, k), eq(decisions.status, "open"), ne(decisions.id, cardId)))
+          .limit(1);
+        if (held) continue;
+        await db.update(decisions).set({ dedupeKey: null }).where(and(eq(decisions.dedupeKey, k), ne(decisions.status, "open")));
+        return k;
+      }
+      return `${base}:${cardId}`;
+    };
+    const isOwnerLevel = (card: typeof decisions.$inferSelect) => (card.context as { decisionsKind?: string }).decisionsKind === "alert:fault_owner";
+
+    for (const agentBatch of byAgent.values()) {
+      const companyId = agentBatch[0]!.d.companyId;
+      const agentId = agentBatch[0]!.agentId;
       const [agent] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, agentId));
       const agentName = agent?.name ?? "an agent";
       const faultKey = `undelivered-wakes:${agentId}`;
       const groupKey = `fault:${companyId}:${faultKey}`;
       // Match an open undelivered-wakes card already past the fixer rung, OR a half-grouped card still on the fixer rung
       // (e.g. if the server restarted or climbNow threw after grouping the lead card and before climbing/withdrawing the rest).
-      const [existing] = await db
+      // Review round 3 (A): never a card already with the owner. A wake joining it would never reach the CEO, so it starts
+      // (or joins) a group still with the CEO instead.
+      const candidates = await db
         .select()
         .from(decisions)
         .where(
@@ -840,12 +865,33 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
               sql`coalesce(${decisions.context}->'undeliveredWakes'->>'grouped', '') = 'true'`,
               eq(decisions.dedupeKey, groupKey),
             ),
+            sql`coalesce(${decisions.context}->'ladder'->>'rung', '') <> 'owner'`,
           ),
         )
-        .orderBy(decisions.createdAt)
-        .limit(1);
+        .orderBy(decisions.createdAt);
 
-      if (existing) {
+      // Route each undelivered wake to the group it joins. A half-grouped card on the fixer rung takes any (it climbs to the
+      // CEO now with a fresh window). A group with the CEO takes only wakes of its own level. Review round 3 (B): an urgent
+      // wake joining a non-urgent group with the CEO would make it urgent with the CEO's window already used up, so the next
+      // sweep sent it to the owner before the CEO had it. It joins an urgent group, or climbs on its own card to the CEO.
+      const targets = new Map<string, { card: typeof decisions.$inferSelect; items: FixerUndelivered[] }>();
+      const batch: FixerUndelivered[] = [];
+      for (const b of agentBatch) {
+        const rungOf = (c: typeof decisions.$inferSelect) => (c.context as { ladder?: Ladder }).ladder?.rung;
+        const target =
+          candidates.find((c) => c.id === b.d.id) ??
+          candidates.find((c) => rungOf(c) === "fixer") ??
+          candidates.find((c) => isOwnerLevel(c) === isOwnerLevel(b.d));
+        if (!target) {
+          batch.push(b);
+          continue;
+        }
+        const entry = targets.get(target.id) ?? { card: target, items: [] };
+        entry.items.push(b);
+        targets.set(target.id, entry);
+      }
+
+      for (const { card: existing, items } of targets.values()) {
         const existingCtx = existing.context as {
           undeliveredWakes?: UndeliveredGroup;
           items?: Array<{ question: string; at: string }>;
@@ -853,7 +899,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
           ladder: Ladder;
           decisionsKind?: string;
         };
-        const toFold = batch.filter((b) => b.d.id !== existing.id);
+        const toFold = items.filter((b) => b.d.id !== existing.id);
         const prevMembers: UndeliveredMember[] = existingCtx.undeliveredWakes?.members?.length
           ? existingCtx.undeliveredWakes.members
           : [await memberFromCard(existing, existingCtx.ladder.ticketId ?? null, existingCtx.ladder.hops.at(-1)?.why ?? "its wake did not start")];
@@ -883,21 +929,20 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
         const prevItems = Array.isArray(existingCtx.items) ? existingCtx.items : [{ question: existing.question, at: existing.createdAt.toISOString() }];
         const nextItems = [...prevItems, ...addedItems];
         const anyOwner = nextMembers.some((m) => m.ownerLevel);
-        const upgradeOwner = existingCtx.decisionsKind !== "alert:fault_owner" && anyOwner;
-        if (existing.dedupeKey !== groupKey) {
-          await db.update(decisions).set({ dedupeKey: null }).where(and(eq(decisions.dedupeKey, groupKey), ne(decisions.status, "open")));
-        }
+        // Only on the fixer rung: the climb to the CEO that follows gives the CEO a fresh window (B).
+        const upgradeOwner = existingCtx.decisionsKind !== "alert:fault_owner" && anyOwner && existingCtx.ladder.rung === "fixer";
+        const dedupeKey = await freeGroupKey(groupKey, existing.id, existing.dedupeKey);
         const updated = await db
           .update(decisions)
           .set({
             question: groupedUndeliveredQuestion(nextGroup),
-            dedupeKey: groupKey,
+            dedupeKey,
             context: mergeContext({
               undeliveredWakes: nextGroup,
               items: nextItems,
               clearWhen: [{ kind: "undeliveredGroupCleared" }] satisfies ClearWhen[],
               fault: { kind: (nextMembers[0]?.kind ?? existingCtx.fault?.kind ?? "blocker-done-not-moved") as FaultContext["kind"], key: faultKey },
-              ladder: { ...existingCtx.ladder, ticketId: null, groupBy: groupKey, ...(upgradeOwner ? { kind: "fault_owner" as const, topRung: "owner" as const } : {}) },
+              ladder: { ...existingCtx.ladder, ticketId: null, groupBy: dedupeKey, ...(upgradeOwner ? { kind: "fault_owner" as const, topRung: "owner" as const } : {}) },
               ...(upgradeOwner ? { decisionsKind: "alert:fault_owner" } : {}),
               ...(addedItems.length ? { lastAppendedAt: t.toISOString() } : {}),
             }),
@@ -916,9 +961,12 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
           } else {
             await withdrawFolded(toFold.map((b) => b.d), existing.id);
           }
-          continue;
+        } else {
+          // The group closed meanwhile: its wakes are handled below as if no group were open.
+          batch.push(...toFold);
         }
       }
+      if (!batch.length) continue;
 
       const entries: UndeliveredMember[] = [];
       for (const item of batch) {
@@ -946,18 +994,18 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       }
       const group: UndeliveredGroup = { agentId, agentName, grouped: true, members: uniqueMembers };
       const anyOwner = uniqueMembers.some((m) => m.ownerLevel);
-      await db.update(decisions).set({ dedupeKey: null }).where(and(eq(decisions.dedupeKey, groupKey), ne(decisions.status, "open")));
+      const dedupeKey = await freeGroupKey(groupKey, lead!.d.id, lead!.d.dedupeKey);
       const updated = await db
         .update(decisions)
         .set({
           question: groupedUndeliveredQuestion(group),
-          dedupeKey: groupKey,
+          dedupeKey,
           context: mergeContext({
             undeliveredWakes: group,
             items: batch.map((b) => ({ question: b.d.question, at: t.toISOString() })),
             clearWhen: [{ kind: "undeliveredGroupCleared" }] satisfies ClearWhen[],
             fault: { kind: (uniqueMembers[0]?.kind ?? "blocker-done-not-moved") as FaultContext["kind"], key: faultKey },
-            ladder: { ...lead!.ladder, ticketId: null, groupBy: groupKey, ...(anyOwner ? { kind: "fault_owner" as const, topRung: "owner" as const } : {}) },
+            ladder: { ...lead!.ladder, ticketId: null, groupBy: dedupeKey, ...(anyOwner ? { kind: "fault_owner" as const, topRung: "owner" as const } : {}) },
             ...(anyOwner ? { decisionsKind: "alert:fault_owner" } : {}),
           }),
         })
