@@ -395,14 +395,22 @@ const MAX_LOG_DOWNLOAD = 32_000_000;
 /** The most workflows read one by one by quietWorkflowRuns (BOS-2664): bounds the request count. */
 const MAX_WORKFLOWS = 30;
 
+/**
+ * BOS-4148: release.yml also holds the Release rehearsal (a run that releases nothing), and names such a run "Release rehearsal"
+ * with its run-name (GitHub's display_title). The main-CI watcher keys everything by the workflow name, so a green rehearsal
+ * must not read as "Release is green again" over a red real press, nor the other way round: a rehearsal is its own workflow here.
+ */
+export const REHEARSAL_RUN_NAME = "Release rehearsal";
+
 const toWorkflowRun = (r: Record<string, unknown>): WorkflowRun => {
   const head = (r.head_commit ?? {}) as Record<string, unknown>;
+  const rehearsal = typeof r.display_title === "string" && r.display_title.startsWith(REHEARSAL_RUN_NAME);
   const runNumber = Number(r.run_number ?? 0);
   return {
     id: Number(r.id),
     ...(runNumber > 0 ? { runNumber } : {}),
     attempt: Number(r.run_attempt ?? 1),
-    name: String(r.name ?? r.workflow_name ?? "CI"),
+    name: rehearsal ? REHEARSAL_RUN_NAME : String(r.name ?? r.workflow_name ?? "CI"),
     ...(typeof r.display_title === "string" && r.display_title ? { displayTitle: r.display_title } : {}),
     event: String(r.event ?? ""),
     status: String(r.status ?? ""),
@@ -780,21 +788,29 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
 
     /**
      * BOS-1749: the merge gate's CI branches (bossman-ci/*) on the host: names and commit shas only. GitHub only: other hosts
-     * get an empty list. Reads at most 5 pages of 100 refs. BOS-4242: commit dates are a separate read, asked only for
-     * branches that need the 6-hour age rule, so open tickets' branches cost no extra GitHub call.
+     * get an empty list. Reads at most 5 pages of 100 refs, deduplicating across pages because GitHub's matching-refs endpoint
+     * ignores per_page/page and returns all matching refs in one payload (which would otherwise repeat 5x once >=100 refs exist).
+     * BOS-4242: commit dates are a separate read, asked only for branches that need the 6-hour age rule, so open tickets'
+     * branches cost no extra GitHub call.
      */
     async ciBranchRefs(cfg: GitHostConfig, token: string): Promise<Array<{ branch: string; sha: string }>> {
       if (cfg.kind !== "github") return [];
       const refs: Array<{ branch: string; sha: string }> = [];
+      const seen = new Set<string>(); // not state: local to this call
       for (let page = 1; page <= 5; page++) {
         const res = await call(cfg, token, "GET", `/git/matching-refs/heads/${CI_BRANCH_PREFIX}?per_page=100&page=${page}`);
         if (!res.ok || !Array.isArray(res.json)) throw new GitHostError(res.status, `Couldn't list ${CI_BRANCH_PREFIX} branches: ${messageOf(res.json, res.status)}`, rlErr(res));
+        let added = 0;
         for (const r of res.json) {
           const name = typeof r.ref === "string" ? r.ref.replace(/^refs\/heads\//, "") : "";
           const sha = (r.object as { sha?: unknown } | undefined)?.sha;
-          if (name.startsWith(CI_BRANCH_PREFIX) && typeof sha === "string") refs.push({ branch: name, sha });
+          if (name.startsWith(CI_BRANCH_PREFIX) && typeof sha === "string" && !seen.has(name)) {
+            seen.add(name);
+            refs.push({ branch: name, sha });
+            added++;
+          }
         }
-        if (res.json.length < 100) break;
+        if (added === 0 || res.json.length < 100) break;
       }
       return refs;
     },
@@ -808,12 +824,17 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
       return Number.isFinite(when) ? when : 0;
     },
 
-    /** BOS-1749/BOS-4242: deletes one CI branch. Refuses any name outside bossman-ci/ so no other branch can ever be touched. Already gone counts as deleted. A refusal carries its status and own words so a suspended token can pause (BOS-4238). */
+    /** BOS-1749/BOS-4242/BOS-4308: deletes one CI branch. Refuses any name outside bossman-ci/ so no other branch can ever be touched. Already gone counts as deleted. A refusal carries its status and own words so a suspended token can pause (BOS-4238) and the sweep can log it instead of swallowing errors. */
     async deleteCiBranch(cfg: GitHostConfig, token: string, branch: string, meta?: GithubWriteMeta): Promise<DeleteCiBranchResult> {
       if (cfg.kind !== "github" || !branch.startsWith(CI_BRANCH_PREFIX) || branch.includes("..") || branch.length <= CI_BRANCH_PREFIX.length) return { ok: false };
-      const res = await limitedWrite(cfg, "branch_delete", meta, () => call(cfg, token, "DELETE", `/git/refs/heads/${branch.split("/").map(encodeURIComponent).join("/")}`, undefined, { kind: "branch_delete", okStatuses: [404, 422] }));
-      if (res.ok || res.status === 404 || res.status === 422) return { ok: true };
-      return { ok: false, refusal: { status: res.status, said: saidOf(messageOf(res.json, res.status)), ...(res.rateLimited ? { rateLimited: true } : {}) } };
+      try {
+        const res = await limitedWrite(cfg, "branch_delete", meta, () => call(cfg, token, "DELETE", `/git/refs/heads/${branch.split("/").map(encodeURIComponent).join("/")}`, undefined, { kind: "branch_delete", okStatuses: [404, 422] }));
+        if (res.ok || res.status === 404 || res.status === 422) return { ok: true };
+        return { ok: false, refusal: { status: res.status, said: saidOf(messageOf(res.json, res.status)), ...(res.rateLimited ? { rateLimited: true } : {}) } };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { ok: false, refusal: { said: saidOf(msg) } };
+      }
     },
 
     /**

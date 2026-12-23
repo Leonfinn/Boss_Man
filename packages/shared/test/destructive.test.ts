@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { commandRisks, isUncheckedInlineRisk, matchesDestructive } from "../src/destructive.js";
+import { ENV_PRINT_HINT, ENV_PRINT_RULE } from "../src/env-print.js";
 import { evaluatePermission, INLINE_CODE_RULE, recommendedVerdict } from "../src/policy.js";
 
 const exec = (command: string | string[]) => ({ title: typeof command === "string" ? command : command.join(" "), kind: "execute", rawInput: { command } });
@@ -1814,6 +1815,25 @@ describe("inline code hidden execution, secret reads and outside writes go to th
     `python3 -c 'import os as o; print(o.environ)'`,
     `python3 -c 'from os import environ as e; print(e)'`,
     `python3 -c 'import os; print(getattr(os, "envi"+"ron"))'`,
+    // BOS-4535 A: process as a property of the global object, under any name for it.
+    `node -e 'const p=this.process; console.log(p.env)'`,
+    `node -e 'const g=globalThis; const p=g.process; console.log(p.env)'`,
+    `node -e 'const p=global.global.process; console.log(p.env)'`,
+    `node -e 'const {env:e}=this.process; console.log(e)'`,
+    `node -e 'const g=globalThis; console.log(g?.process["e"+"nv"])'`,
+    `node -e 'const g=globalThis; console.log(g["pro"+"cess"]["e"+"nv"])'`,
+    // BOS-4535 B: names spelled with escapes, in an identifier or in a string index.
+    `node -e 'console.log(proc\\u0065ss.env)'`,
+    `node -e 'const p=proc\\u0065ss; console.log(p.env)'`,
+    `node -e 'const p=proc\\u{65}ss; console.log(p.env)'`,
+    `node -e 'const p=globalThis["\\x70rocess"]; console.log(p.env)'`,
+    `node -e '\\u0065val("1")'`,
+    `node - <<'EOF'\nconst p=proc\\u0065ss; console.log(p.env)\nEOF`,
+    `node - <<EOF\nconst p=proc\\\\u0065ss; console.log(p.env, "$X")\nEOF`,
+    // BOS-4535 C: a module's names through vars().
+    `python3 -c 'import os; print(vars(os)["envi"+"ron"])'`,
+    `python3 -c 'import os as o; print(vars(o)["envi"+"ron"])'`,
+    `python3 -c 'import os; vars(os)["sys"+"tem"]("id")'`,
     // Kind E: writes, renames, copies and moves to a literal path outside checkout, scratch or /tmp.
     `node -e 'require("fs").writeFileSync("/etc/x", "y")'`,
     `node -e 'require("fs").renameSync("/home/node/other", "/tmp/x")'`,
@@ -1832,6 +1852,12 @@ describe("inline code hidden execution, secret reads and outside writes go to th
     "node -e 'console.log(process.platform, process.argv.length, process.cwd())'",
     "node -e 'process.stdout.write(String(globalThis.process.pid)); process.exit(0)'",
     "node -e 'console.log(1)'",
+    // BOS-4535: the same safe fields through the global object, a library's own process() method, escapes that spell no name.
+    "node -e 'console.log(this.process.version, global.process.platform, globalThis.process.argv.length)'",
+    `node -e 'require("postcss")([]).process("a{}").then((r) => console.log(r.css))'`,
+    `node -e 'console.log("\\u2713 done \\x1b[0m", /[\\u00a0-\\u00ff]/.test("x"))'`,
+    `node -e 'const m = {ab: 1}; console.log(m["ab"], ["a", "b"])'`,
+    `python3 -c 'import types; print(vars(types.SimpleNamespace(a=1))["a"])'`,
     `node -e 'const {chromium}=require("playwright");console.log("exec:",chromium.executablePath())'`,
     `node -e 'const s = "git branch -a"; const t = "ls -d /tmp"'`,
     `python3 -c 'print(1)'`,
@@ -1940,5 +1966,191 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     expect(matchesDestructive("git push\n--force")).toBe(true);
     expect(matchesDestructive("git push origin\n--force")).toBe(false);
     expect(matchesDestructive("git push origin main")).toBe(false);
+  });
+});
+
+describe("commands that print environment values are refused at once (BOS-4569)", () => {
+  const refused = { outcome: "deny", rule: ENV_PRINT_RULE, position: 1 };
+  // Nothing may lift the refusal, an "Allow always" for every shell command included.
+  const allowAll = [{ name: "Allow the shell", match: { kinds: ["execute"] }, outcome: "allow" as const }];
+
+  const dumps: Array<string | string[]> = [
+    // The ticket's forms.
+    "env",
+    "printenv",
+    "env | grep -i token",
+    "printenv > file",
+    "printenv GIT_TOKEN",
+    "export -p",
+    "declare -x",
+    "set",
+    "cat /proc/self/environ",
+    // Spelled another way.
+    "/usr/bin/env",
+    "'env'",
+    "e\\nv",
+    "env -0",
+    "env -u HOME",
+    "env X=1",
+    "env -S 'X=1'",
+    "env -Sprintenv",
+    "env -vSprintenv",
+    "env printenv",
+    "printenv -0",
+    "printenv PATH GIT_TOKEN",
+    "printenv db_password",
+    "printenv DATABASE_URL",
+    'printenv "$NAME"',
+    "export",
+    "typeset -x",
+    "declare",
+    "declare -p API_KEY",
+    // Run by something else.
+    "sudo env",
+    "timeout 5 printenv",
+    "time env",
+    "command env",
+    "bash -c 'env'",
+    "bash -c \"bash -c 'export -p'\"",
+    "eval env",
+    "bash <<'E'\nset\nE",
+    "watch env",
+    "echo x | xargs env",
+    "find . -maxdepth 0 -exec env \\;",
+    "ssh host.example.com env",
+    "bwrap --ro-bind / / env",
+    'echo "$(env)"',
+    "echo `printenv`",
+    "cat <(env)",
+    "cd /x && env; ls",
+    "if true; then env; fi",
+    "case x in x) env;; esac",
+    ["env"],
+    ["bash", "-lc", "printenv"],
+    // The process's own file.
+    "cat /proc/1/environ",
+    "cat /proc/$$/environ",
+    "cat /proc//self/./environ",
+    "cat /proc/self/env*",
+    "cat < /proc/self/environ",
+    "tr '\\0' '\\n' < /proc/self/environ",
+    "strings /proc/self/environ | sort",
+    "grep -a TOKEN /proc/self/environ",
+    "cp /proc/self/environ /tmp/x",
+    'echo "$(< /proc/self/environ)"',
+    "while read -r l; do echo; done < /proc/self/environ",
+    'f=/proc/self/environ; cat "$f"',
+    "cd /proc/self && cat environ",
+    "xargs -0 -n1 < /proc/self/environ",
+    // Filters that still let values through.
+    "env | sort",
+    "env | cut -d= -f2",
+    "env | cut -d= -f1-",
+    "env | cut -d= -f1,2",
+    "env | cut -c1-80",
+    "env | grep -o 'TOKEN=.*'",
+    "env | tee f | cut -d= -f1",
+    "env > f | cut -d= -f1",
+    "env >&2 | cut -d= -f1",
+    "env | sort -o f | cut -d= -f1",
+    "env | sort > f | cut -d= -f1",
+    "env | { head -n1 | cut -d= -f1; cat; }",
+    "env | wc --files0-from=-",
+    "env | awk -F= '{print $2}'",
+    "env | sed 's/=.*/=x/;p'",
+    "printenv GIT_TOKEN | cut -d= -f1",
+    "env > /dev/null > f",
+  ];
+  it.each(dumps.map((c) => [c]))("refuses %j with no card", (c) => {
+    expect(evaluatePermission(exec(c), [])).toEqual(refused);
+    expect(evaluatePermission(exec(c), allowAll)).toEqual(refused);
+  });
+
+  it("isn't hidden by a long command", () => {
+    expect(evaluatePermission(exec(`echo ${"a".repeat(60_000)}; env`), [])).toEqual(refused);
+  });
+
+  const fine: Array<string | string[]> = [
+    // The ticket's forms.
+    "env X=1 pnpm test",
+    "env | cut -d= -f1",
+    "printenv PATH",
+    "set -euo pipefail",
+    "export X=1",
+    // Names, a count or a yes/no.
+    "env | cut -d '=' -f 1 | sort",
+    "env | sort | cut -d= -f1",
+    "env |\n  sort |\n  cut -d= -f1",
+    // test-lines-ok: the command text is the input under test, nothing here runs it
+    "env 2>/dev/null | cut -f1 -d=",
+    "env | grep -i token | cut -d= -f1",
+    "env | cut -d= -f1 | grep -i token > names.txt",
+    "env | sed 's/=.*//'",
+    "env | awk -F= '{print $1}'",
+    "env | grep -o '^[^=]*'",
+    "env | grep -o '^GIT_[A-Z_]*'",
+    "printenv | wc -l",
+    "env | grep -c TOKEN",
+    'env | grep -q "^$NAME=" && echo yes',
+    "printenv GIT_TOKEN | wc -c",
+    "printenv GIT_TOKEN > /dev/null && echo set",
+    "tr '\\0' '\\n' < /proc/self/environ | cut -d= -f1",
+    "cut -z -d= -f1 /proc/self/environ",
+    "wc -c < /proc/self/environ",
+    // Ordinary shell use.
+    "env -i",
+    "env --help",
+    "env -u CI X=1 node x.mjs",
+    "env bash x.sh",
+    "printenv PATH HOME",
+    "printenv GIT_AUTHOR_NAME",
+    "set -x; ls; set +x",
+    "set -- a b",
+    "set -o",
+    "export PATH=$PATH:/x",
+    "export -f f",
+    "declare -a list",
+    "declare -f",
+    "declare -p list",
+    "command -v env",
+    "which printenv",
+    "man env",
+    "git config set user.name x",
+    "echo env; echo 'printenv'",
+    "echo hi # env",
+    "cat <<'E' | wc -l\nenv\nset\nE",
+    "ls -l /proc/self/environ",
+    "timeout 5 ls /proc/self/environ",
+    "grep -rn '/proc/self/environ' packages",
+    "grep -rn -e /proc/self/environ packages",
+    "rg --glob '*.ts' /proc/self/environ packages",
+    "git commit -m '/proc/self/environ'",
+    "cat /proc/self/status",
+    // Built into one RegExp, this pattern took minutes.
+    `cat /proc/self/${"*a".repeat(40)}z`,
+    "cat src/environ",
+    "case x in\n env) ls;;\n a|set) ls;;\nesac",
+    "for x in env set; do echo; done",
+    ["git", "log", "env"],
+  ];
+  it.each(fine.map((c) => [c]))("leaves %j alone, with no card", (c) => {
+    expect(evaluatePermission(exec(c), []).outcome).toBe("allow");
+  });
+
+  it("doesn't take a container's service name for the program", () => {
+    expect(evaluatePermission(exec("docker compose exec app env"), []).rule).not.toBe(ENV_PRINT_RULE);
+  });
+
+  it("covers a command sent without the shell kind, or as the title alone", () => {
+    expect(evaluatePermission({ title: "Show settings", kind: "other", rawInput: { command: "env" } }, [])).toEqual(refused);
+    expect(evaluatePermission({ title: "printenv", kind: "execute", rawInput: null }, [])).toEqual(refused);
+    expect(evaluatePermission({ title: "env", kind: "read", rawInput: { path: "env" } }, []).outcome).toBe("allow");
+  });
+
+  it("names the safe forms in the hint, and those are not refused", () => {
+    for (const safe of ["env | cut -d= -f1", "printenv PATH", "env X=1 program"]) {
+      expect(ENV_PRINT_HINT).toContain(`\`${safe}\``);
+      expect(evaluatePermission(exec(safe), []).outcome, safe).toBe("allow");
+    }
   });
 });
