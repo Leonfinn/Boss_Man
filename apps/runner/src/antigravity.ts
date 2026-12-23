@@ -23,6 +23,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { AGY_RUN_STOPPED, parseAgyUsage, type AgyUsage } from "@boss-man/shared";
+import { gatedAgyPid } from "./agy-command-fence.js";
 import { AGY_PIN, agyPlatform, type AgyPin, type AgyPlatform } from "./agy-pin.js";
 import { AGY_SERVER_ENV_NAME, agyStopText, checkAgyProgram, checkAgyServer, fileHash, hideAgyToken, newAgyServerToken, readFileCall, type AgyVerdict } from "./agy-server-check.js";
 import type { FenceLevel } from "./fence.js";
@@ -213,11 +214,13 @@ export class Antigravity {
   /**
    * The same question put to a run's own agy once its session (and so its ports) is open and before any prompt: it reads a
    * harmless file of ours, never the sign-in. Null when it refuses; otherwise the reason, and the caller must end that agy.
+   * `gatePid`: the run's start gate, whose only child is agy (agy-command-fence.ts).
    */
-  async checkRun(pid: number, runDir: string, running: () => boolean): Promise<string | null> {
+  async checkRun(gatePid: number, runDir: string, running: () => boolean): Promise<string | null> {
     const file = path.join(runDir, "server-check.txt");
     writeFileSync(file, "Boss Man reads this file to check that agy's local server refuses it.\n", { mode: 0o600 });
-    const v = await checkAgyServer(pid, [readFileCall(file), readFileCall(file, newAgyServerToken())], { timeoutMs: this.opts.serverCheckTimeoutMs ?? 30_000, running });
+    const pid = gatedAgyPid(gatePid);
+    const v: AgyVerdict = pid === null ? { state: "unknown", reason: "it stopped before its local ports could be checked" } : await checkAgyServer(pid, [readFileCall(file), readFileCall(file, newAgyServerToken())], { timeoutMs: this.opts.serverCheckTimeoutMs ?? 30_000, running });
     if (v.state === "open") {
       if (this.checkedHash) this.verdicts.set(this.checkedHash, v);
       const text = this.stopFor(AGY_RUN_STOPPED, v);
@@ -537,13 +540,22 @@ export class Antigravity {
 
   /** Clears every Google run and check folder: at start-up none is live, and a leftover run folder holds an old run's token. */
   clearRunDirs() {
-    for (const d of ["runs", "check"]) rmSync(path.join(this.opts.root, d), { recursive: true, force: true });
+    for (const d of ["runs", "commands", "check"]) rmSync(path.join(this.opts.root, d), { recursive: true, force: true });
+  }
+
+  private ofRun(kind: "runs" | "commands", runId: string): string {
+    if (!/^[0-9a-f-]{36}$/i.test(runId)) throw new Error("the run id isn't a UUID");
+    return path.join(this.opts.root, kind, runId);
+  }
+
+  /** Where a Google run's own `bash` and `sh` go (agy-command-fence.ts writes them): beside the run's agy folder, never in it, since agy may write that one. */
+  commandsDir(runId: string): string {
+    return this.ofRun("commands", runId);
   }
 
   /** A Google run's own agy folder, `<root>/runs/<runId>` (0700, a leftover of the same run cleared first). */
   runDir(runId: string): string {
-    if (!/^[0-9a-f-]{36}$/i.test(runId)) throw new Error("the run id isn't a UUID");
-    const dir = path.join(this.opts.root, "runs", runId);
+    const dir = this.ofRun("runs", runId);
     mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
     rmSync(dir, { recursive: true, force: true });
     mkdirSync(dir, { mode: 0o700 });

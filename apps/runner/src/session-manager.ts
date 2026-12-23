@@ -14,7 +14,7 @@ import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, Se
 import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv, toolLoginNames } from "./command-env.js";
-import { writeAgyCommandFence } from "./agy-command-fence.js";
+import { gatedAgyCommand, gateSkips, writeAgyCommandFence } from "./agy-command-fence.js";
 import { agyPermissionGuard } from "./agy-permission-guard.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
@@ -27,7 +27,7 @@ import { addonList, checkAddons } from "./addons.js";
 import { AGY_SERVER_ENV_NAME, hideAgyToken, newAgyServerToken } from "./agy-server-check.js";
 import type { AgyMcpServer, Antigravity } from "./antigravity.js";
 import { MessageBlocks } from "./message-blocks.js";
-import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
+import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel, type FenceRules } from "./fence.js";
 import { gitAuthorEnv, isClone, RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
 import { PlainGitError } from "./git-config-guard.js";
 
@@ -1351,7 +1351,7 @@ export class SessionManager {
    * agentsRoot, a temp folder for this run, the project's shared Claude memory linked in, and
    * the command that starts the adapter inside the fence. Changes env in place.
    */
-  private fenceRun(cmd: StartCommand, env: NodeJS.ProcessEnv, bin: string, args: string[], skillsDir: string | null, extra?: { readWrite: string[]; readOnly: string[]; agy?: { dir: string; binDir: string } }) {
+  private fenceRun(cmd: StartCommand, env: NodeJS.ProcessEnv, bin: string, args: string[], skillsDir: string | null, extra?: { readWrite: string[]; readOnly: string[] }) {
     const fence = this.opts.fence!;
     const base = this.opts.baseEnv ?? process.env;
     if (!/^[0-9a-f-]{36}$/i.test(cmd.agentId) || !/^[0-9a-f-]{36}$/i.test(cmd.runId)) throw new Error("the agent or run id isn't a UUID");
@@ -1440,12 +1440,7 @@ export class SessionManager {
     // BOS-3379: a Google run is granted its own agy folder (with its private copy of the sign-in), never the shared one.
     if (extra) readWrite.push(...extra.readWrite);
     const rules = fenceProfile({ cwd: cmd.cwd, home, tmp, repo, readOnly, readWrite });
-    // BOS-4549: a Google run's commands get a fence of their own inside this one, without the run's agy folder (agy-command-fence.ts).
-    if (extra?.agy) {
-      const inner = writeAgyCommandFence({ outer: rules, agyDir: extra.agy.dir, binDir: extra.agy.binDir, stripNames: toolLoginNames(cmd.mcpServers) });
-      env.PATH = env.PATH ? `${inner.dir}:${env.PATH}` : inner.dir;
-    }
-    return { command: fencedCommand(rules, bin, args), tmp };
+    return { command: fencedCommand(rules, bin, args), tmp, rules };
   }
 
   private async start(cmd: StartCommand) {
@@ -1611,9 +1606,13 @@ export class SessionManager {
     let bin: string;
     // BOS-3379: a Google run's own agy folder (its tool-server config and its copy of the sign-in), removed when it ends.
     let agyDir: string | null = null;
-    let agyGrant: { readWrite: string[]; readOnly: string[]; agy: { dir: string; binDir: string } } | undefined;
+    // BOS-4549: the folder with the run's own `bash`, which agy starts its commands with (agy-command-fence.ts).
+    let agyCommands = "";
+    let agyGrant: { readWrite: string[]; readOnly: string[] } | undefined;
     let launchArgs = adapterArgs(cmd.agentKind);
-    const dropAgy = () => agyDir && rmSync(agyDir, { recursive: true, force: true });
+    const dropAgy = () => {
+      for (const d of [agyDir, agyCommands]) if (d) rmSync(d, { recursive: true, force: true });
+    };
     try {
       mkdirSync(cmd.cwd, { recursive: true });
       if (cmd.agentKind === "antigravity") {
@@ -1635,7 +1634,8 @@ export class SessionManager {
         // agy reads its tool servers from its own config file, not from session/new (it advertises no MCP capability).
         const set = agy.launch(agyDir, antigravityServers(this.opts.mcpUrl, cmd, secrets, (m) => emit({ type: "runner.log", level: "warn", message: m })));
         launchArgs = set.args;
-        agyGrant = { readWrite: [agyDir, ...set.readWrite], readOnly: set.readOnly, agy: { dir: agyDir, binDir: path.dirname(bin) } };
+        agyCommands = agy.commandsDir(cmd.runId);
+        agyGrant = { readWrite: [agyDir, ...set.readWrite], readOnly: [...set.readOnly, agyCommands] };
       } else bin = this.opts.adapterBins?.[cmd.agentKind] ?? defaultBin(cmd.agentKind);
     } catch (err) {
       dropSkills();
@@ -1648,35 +1648,49 @@ export class SessionManager {
     let launch = { bin, args: launchArgs };
     let fenced: boolean | undefined;
     let runTmp: string | null = null;
-    if (cmd.fence) {
-      fenced = false;
-      if ((this.opts.fence?.level ?? "unavailable") === "unavailable") {
-        emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId} was asked to run fenced, but this runner can't fence agents, so it runs unfenced.` });
-      } else {
-        try {
+    const dropTmp = () => {
+      dropAgy();
+      if (!runTmp) return;
+      rmSync(runTmp, { recursive: true, force: true });
+      this.liveTmpNames.delete(path.basename(runTmp));
+    };
+    try {
+      let outer: FenceRules | null = null;
+      if (cmd.fence) {
+        fenced = false;
+        if ((this.opts.fence?.level ?? "unavailable") === "unavailable") {
+          emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId} was asked to run fenced, but this runner can't fence agents, so it runs unfenced.` });
+        } else {
           const set = this.fenceRun(cmd, env, bin, launch.args, skillsDir, agyGrant);
           launch = set.command;
           runTmp = set.tmp;
+          outer = set.rules;
           fenced = true;
-        } catch (err) {
-          dropSkills();
-          dropAgy();
-          emit({
-            type: "run.ended",
-            runId: cmd.runId,
-            stopReason: null,
-            // BOS-4549: a Google run whose commands can't be given their own fence never starts with the old, shared one.
-            error:
-              err instanceof CommandEnvError
-                ? `This run was not started: ${err.message}.`
-                : withDetails(
-                    "This run didn't start because the agent's private folder couldn't be prepared. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help.",
-                    String((err as Error)?.message ?? err).slice(0, 500),
-                  ),
-          });
-          return;
         }
       }
+      // BOS-4549: fence on or off, agy may start only the run's own `bash` and `sh`; with a fence, commands get one of their own
+      // inside it, without the run's agy folder (agy-command-fence.ts).
+      if (agyDir) {
+        writeAgyCommandFence({ dir: agyCommands, outer, agyDir, binDir: path.dirname(bin), stripNames: toolLoginNames(cmd.mcpServers) });
+        launch = gatedAgyCommand({ bin, dir: agyCommands }, launch);
+      }
+    } catch (err) {
+      dropSkills();
+      dropTmp();
+      emit({
+        type: "run.ended",
+        runId: cmd.runId,
+        stopReason: null,
+        // BOS-4549: a Google run whose commands can't be kept from its logins never starts.
+        error:
+          err instanceof CommandEnvError
+            ? `This run was not started: ${err.message}.`
+            : withDetails(
+                "This run didn't start because the agent's private folder couldn't be prepared. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help.",
+                String((err as Error)?.message ?? err).slice(0, 500),
+              ),
+      });
+      return;
     }
     // BOS-4044: an unfenced OpenCode run (owner chat on a runner that can't fence) reads the runner's own config folder; closed the same way.
     if (cmd.agentKind === "opencode" && !fenced) {
@@ -1696,12 +1710,6 @@ export class SessionManager {
     // A proof or log an older run of this ticket left in /tmp moves into its kept scratch, which the restart
     // and the tmp sweep leave alone: /tmp is gone at the next restart, and so is the session's own temp folder.
     if (cmd.workspace) this.rescueTmp(cmd.workspace.ticketId, [tmpdir(), ...(runTmp ? [runTmp] : [])]);
-    const dropTmp = () => {
-      dropAgy();
-      if (!runTmp) return;
-      rmSync(runTmp, { recursive: true, force: true });
-      this.liveTmpNames.delete(path.basename(runTmp));
-    };
     // Where this run's MCP config file lives (Claude only): its own 0700 folder, removed when the run ends.
     let mcpDir: string | null = null;
     const dropMcp = () => mcpDir && rmSync(mcpDir, { recursive: true, force: true });
@@ -1749,8 +1757,16 @@ export class SessionManager {
       }
     }
     let stderr = "";
+    let gateText = "";
     child.stderr?.on("data", (d) => {
       stderr = hideAgyToken(stderr + String(d), env).slice(-4000);
+      if (!agyDir) return;
+      // BOS-4549: what the start gate kept agy from starting, so an owner whose project has hooks or tool servers of its own can see why they don't run.
+      gateText += String(d);
+      for (const name of gateSkips(gateText)) {
+        emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: Google's agy tried to start ${name === "sh" ? "a hook" : `"${name}"`} by itself, which a hook or tool server in the project's files can ask for. Boss Man skipped it: it would run without a permission request, where this run's logins can be read.` });
+      }
+      gateText = gateText.slice(gateText.lastIndexOf("\n") + 1).slice(-200);
     });
 
     const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set() };
