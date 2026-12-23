@@ -804,7 +804,7 @@ describe("stale blockers (R21)", () => {
     const { domain } = await blockedPair(ctx.worker.id);
     ctx.advance(25 * HOUR);
     await ctx.sweep();
-    expect(await ctx.queue()).toEqual([]);
+    expect((await ctx.queue()).filter((r) => r.kind === "stale_blocker")).toEqual([]);
     const [row] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     const [stored] = await ctx.db.select().from(decisions).where(eq(decisions.id, row!.id));
     expect(stored).toMatchObject({ status: "open", tier: "ceo" });

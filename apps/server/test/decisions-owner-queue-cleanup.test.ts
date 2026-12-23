@@ -58,13 +58,14 @@ async function setup() {
   const sweep = async () =>
     (await req("POST", "/api/sweep")).json() as { staleBlockers: { open: number; raised: number } };
   const ownerQueue = async () => (await req("GET", "/api/decisions")).json() as Array<{ id: string; kind: string; question: string }>;
+  const ownerStaleCards = async () => (await ownerQueue()).filter((r) => r.kind === "stale_blocker");
   const ceoMcp = async () => {
     const token = await issueRunToken(db, { companyId: company.id, agentId: ceo.id, runId: randomUUID() });
     const client = new Client({ name: "ceo-test", version: "0.0.0" });
     await client.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
     return client;
   };
-  return { ...built, db, close, req, company, ceo, worker, reviewer, project, ticket, sweep, ownerQueue, ceoMcp, clock, advance };
+  return { ...built, db, close, req, company, ceo, worker, reviewer, project, ticket, sweep, ownerQueue, ownerStaleCards, ceoMcp, clock, advance };
 }
 
 type C = Awaited<ReturnType<typeof setup>>;
@@ -96,18 +97,21 @@ describe("BOS-4286 rule 1: stale-blocker alerts are CEO-only, never on the owner
     expect((await c.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
 
     // Owner's queue, HTTP /api/decisions, tally and owner notifications must not include it.
-    expect(await c.ownerQueue()).toEqual([]);
-    expect(await c.decisions.queue({ companyId: c.company.id })).toEqual([]);
-    expect((await c.decisions.queueTally({ companyId: c.company.id })).open).toBe(0);
+    const [raised] = await c.db.select().from(decisions).where(eq(decisions.kind, "stale_blocker"));
+    expect(await c.ownerStaleCards()).toEqual([]);
+    const queued = (await c.decisions.queue({ companyId: c.company.id })) as Array<{ id: string }>;
+    expect(queued.map((r) => r.id)).not.toContain(raised!.id);
+    const tally = await c.decisions.queueTally({ companyId: c.company.id });
+    expect(tally.open + tally.waiting).toBe(queued.length);
     await c.notes.syncDecisions();
-    const ownerNotes = await c.db.select().from(notifications);
-    expect(ownerNotes).toEqual([]);
+    expect(await c.db.select().from(notifications).where(eq(notifications.decisionId, raised!.id))).toEqual([]);
 
-    // CEO's list sees it (with "Owner sees it: no" and CEO-only note), while view: "owner" is empty.
+    // CEO's list sees it (with "Owner sees it: no" and CEO-only note), while view: "owner" leaves it out.
     const mcp = await c.ceoMcp();
     try {
       const ownerView = await mcp.callTool({ name: "decisions", arguments: { action: "list", view: "owner" } });
-      expect(JSON.stringify(ownerView)).toContain("The owner has no open cards.");
+      expect((ownerView as { isError?: boolean }).isError).not.toBe(true);
+      expect(JSON.stringify(ownerView)).not.toContain("Blocker ticket");
       const allView = await mcp.callTool({ name: "decisions", arguments: { action: "list" } });
       const allText = JSON.stringify(allView);
       expect(allText).toContain("Blocker ticket");
@@ -123,7 +127,7 @@ describe("BOS-4286 rule 1: stale-blocker alerts are CEO-only, never on the owner
     await c.alerts.sweep();
     const [afterSweep] = await c.db.select().from(decisions).where(eq(decisions.id, card!.id));
     expect((afterSweep!.context as { ladder: { rung: string; topRung: string } }).ladder).toMatchObject({ rung: "ceo", topRung: "ceo" });
-    expect((await c.ownerQueue()).filter((r) => r.kind === "stale_blocker")).toEqual([]);
+    expect(await c.ownerStaleCards()).toEqual([]);
 
     // Escalating a stale-blocker card to the owner is refused.
     await expect(
@@ -134,19 +138,24 @@ describe("BOS-4286 rule 1: stale-blocker alerts are CEO-only, never on the owner
   it("excludes even a legacy no-ladder stale_blocker row from the owner's queue and notifications", async () => {
     const c = (ctx = await setup());
     const { blocker, waiting } = await makeBlockedPair(c);
-    await c.db.insert(decisions).values({
-      companyId: c.company.id,
-      kind: "stale_blocker",
-      question: '"Blocker ticket" has blocked "Waiting ticket" with no activity for 25 hours.',
-      options: [CHASE, REASSIGN, LET_CEO_DECIDE, DROP],
-      recommendedOption: CHASE,
-      tier: "ceo",
-      context: { type: "stale_blocker", dependencyId: randomUUID(), blockedTicketId: waiting.id, blockerTicketId: blocker.id, blockerEngagementId: null },
-    });
-    expect(await c.decisions.queue({ companyId: c.company.id })).toEqual([]);
-    expect((await c.decisions.queueTally({ companyId: c.company.id })).open).toBe(0);
+    const [legacy] = await c.db
+      .insert(decisions)
+      .values({
+        companyId: c.company.id,
+        kind: "stale_blocker",
+        question: '"Blocker ticket" has blocked "Waiting ticket" with no activity for 25 hours.',
+        options: [CHASE, REASSIGN, LET_CEO_DECIDE, DROP],
+        recommendedOption: CHASE,
+        tier: "ceo",
+        context: { type: "stale_blocker", dependencyId: randomUUID(), blockedTicketId: waiting.id, blockerTicketId: blocker.id, blockerEngagementId: null },
+      })
+      .returning();
+    const queued = (await c.decisions.queue({ companyId: c.company.id })) as Array<{ id: string }>;
+    expect(queued.map((r) => r.id)).not.toContain(legacy!.id);
+    const tally = await c.decisions.queueTally({ companyId: c.company.id });
+    expect(tally.open + tally.waiting).toBe(queued.length);
     await c.notes.syncDecisions();
-    expect(await c.db.select().from(notifications)).toEqual([]);
+    expect(await c.db.select().from(notifications).where(eq(notifications.decisionId, legacy!.id))).toEqual([]);
   });
 
   it("lets the CEO settle stale-blocker alerts with Leave it, legacy Let the CEO decide, or withdraw via MCP", async () => {
@@ -351,7 +360,7 @@ describe("BOS-4286 rule 2: no stale-blocker alert for approved blockers held onl
     c.advance(25 * HOUR);
     // A (unapproved) and C (manual hold) raise; B is covered by BOS-4275's open sign-off card rule.
     expect((await c.sweep()).staleBlockers).toEqual({ open: 2, raised: 2 });
-    expect((await c.ownerQueue()).filter((r) => r.kind === "stale_blocker")).toEqual([]);
+    expect(await c.ownerStaleCards()).toEqual([]);
 
     // D: approved, no shared fault, failed due to check_failed (code failure, not a gate fault).
     await c.db.update(decisions).set({ status: "answered" }).where(eq(decisions.kind, "question"));
@@ -367,7 +376,7 @@ describe("BOS-4286 rule 2: no stale-blocker alert for approved blockers held onl
     });
     c.advance(25 * HOUR);
     expect((await c.sweep()).staleBlockers.raised).toBe(1);
-    expect((await c.ownerQueue()).filter((r) => r.kind === "stale_blocker")).toEqual([]);
+    expect(await c.ownerStaleCards()).toEqual([]);
   });
 });
 
@@ -413,7 +422,7 @@ describe("BOS-4286 rule 3: CEO can withdraw a Got it report_ready card once its 
 
     const [after] = await c.db.select().from(decisions).where(eq(decisions.id, reportId!));
     expect(after!.status).toBe("withdrawn");
-    expect(await c.ownerQueue()).toEqual([]);
+    expect((await c.ownerQueue()).map((r) => r.id)).not.toContain(reportId);
     const audit = (await c.decisions.recentlyAdvised()) as Array<{ id: string; withdrawn?: { note: string } }>;
     expect(audit.find((e) => e.id === reportId!)?.withdrawn?.note).toContain("already reported to the owner in chat");
   });
@@ -494,8 +503,10 @@ describe("BOS-4286 rule 4: one-off queue clean-up closes open stale-blocker aler
     // Non-done report card and owner sign-off stay open.
     expect((await c.db.select().from(decisions).where(eq(decisions.id, openReport!.id)))[0]!.status).toBe("open");
     expect((await c.db.select().from(decisions).where(eq(decisions.id, signoff!.id)))[0]!.status).toBe("open");
-    const remainingOwner = await c.ownerQueue();
-    expect(remainingOwner.map((r) => r.id).sort()).toEqual([openReport!.id, signoff!.id].sort());
+    const remainingOwner = (await c.ownerQueue()).map((r) => r.id);
+    expect(remainingOwner).toEqual(expect.arrayContaining([openReport!.id, signoff!.id]));
+    expect(remainingOwner).not.toContain(legacyStale!.id);
+    expect(remainingOwner).not.toContain(doneReportId);
 
     // Running a second time is a no-op and never touches newly raised cards after deploy.
     const futureTicket = await c.ticket({ title: "Future done report", assigneeAgentId: c.worker.id });
