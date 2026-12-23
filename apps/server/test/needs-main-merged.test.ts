@@ -143,9 +143,9 @@ describe("BOS-4542: a declined release stays in Review marked needs main merged"
     expect(woke[0]!.agentId).toBe(ctx.dev.id);
     expect(woke[0]!.note).toContain("does not merge cleanly with main");
     expect(woke[0]!.note).toContain('marked "needs main merged"');
-    const board = (await ctx.req("GET", `/api/projects/${ctx.project.id}/board`)).json() as { columns: Array<{ tickets: Array<{ id: string; reviewStage?: string | null; waitingOnOwner?: boolean; noReviewer?: boolean }> }> };
+    const board = (await ctx.req("GET", `/api/projects/${ctx.project.id}/board`)).json() as { columns: Array<{ tickets: Array<{ id: string; reviewStage?: string | null; heldBeforeReview?: string | null; waitingOnOwner?: boolean; noReviewer?: boolean }> }> };
     const card = board.columns.flatMap((c) => c.tickets).find((t) => t.id === b.id)!;
-    expect(card).toMatchObject({ reviewStage: "needs_main_merged", waitingOnOwner: false, noReviewer: false });
+    expect(card).toMatchObject({ reviewStage: "held_before_review", heldBeforeReview: "merge main", waitingOnOwner: false, noReviewer: false });
   });
 
   it("still wakes the author at the agent's in-progress limit and sets no start-slot hold", async () => {
