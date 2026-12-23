@@ -1678,6 +1678,8 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
     if (top.unparsed) risks.push({ kind: "destroys", why: "Boss Man couldn't read this command", text: whole, plain: false });
     // Words judged inside containers, where every position is tried: a cap keeps nested `docker exec` cheap.
     let containerWords = 0;
+    // Links of a pnpm/yarn `exec` chain being read a second way (BOS-4568).
+    let laterSubLinks = 0;
     // GIT_CONFIG_* / GIT_DIR assignments from earlier commands of the script (`export X=…`, `declare -x X=…`, a bare `X=…`),
     // read with the same word parser as a prefix, so quotes are gone and a run-time value is marked dynamic (BOS-1064).
     const scriptEnv: Word[] = [];
@@ -1883,11 +1885,14 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           };
           // When unsure, the words after a later `exec`/`dlx` are judged too (as main did), so the stricter reading counts.
           const subIdx = args.findIndex((a) => a.text === "exec" || a.text === "dlx");
-          // Capped at the nesting limit: a long chain of `yarn --x node exec` was read again from every link (3 s at 100,000 characters).
+          // A chain of them (`yarn --x node exec yarn --x node exec …`) is followed 11 links, as far as the 12 hops above
+          // follow one: with no limit every link read the rest of the command again (3 s at 100,000 characters). A longer chain asks.
           const alsoReadSub = () => {
             if (!unsure || subIdx < 0) return;
-            if (depth >= MAX_DEPTH) return destroys("commands nested too deeply to read");
-            judge({ ...cmd, words: unwrapSub(args[subIdx]!.text, args.slice(subIdx + 1)), nested: true }, depth + 1, bulk);
+            if (laterSubLinks >= 11) return destroys("commands nested too deeply to read");
+            laterSubLinks++;
+            judge({ ...cmd, words: unwrapSub(args[subIdx]!.text, args.slice(subIdx + 1)), nested: true }, depth, bulk);
+            laterSubLinks--;
           };
           let rest = skipOptions(args);
           if ((prog === "yarn" || prog === "yarnpkg") && rest[0]?.text === "workspace" && rest.length >= 2) {

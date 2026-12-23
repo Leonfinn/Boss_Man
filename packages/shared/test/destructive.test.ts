@@ -2205,8 +2205,15 @@ describe("tsx and ts-node inline code is judged like node while script files sta
     `yarn workspace web --some-new-flag node exec env`,
     `pnpm --some-new-flag node exec printenv GITHUB_TOKEN`,
     `pnpm --some-new-flag tsx dlx env`,
+    // A chain is followed as far as main follows one, without using up the nesting limit for `bash -c`.
+    `${"yarn --some-new-flag node exec ".repeat(11)}env`,
+    `${"yarn --some-new-flag node exec ".repeat(11)}bash -c env`,
   ])("refuses %j, which prints the environment", (c) => {
     expect(evaluatePermission(exec(c), []).outcome, c).toBe("deny");
+  });
+
+  it("asks about a chain of package runners too long to follow", () => {
+    expect(evaluatePermission(exec(`${"yarn --some-new-flag node exec ".repeat(12)}env`), []).outcome).toBe("owner");
   });
 
   it.each([
