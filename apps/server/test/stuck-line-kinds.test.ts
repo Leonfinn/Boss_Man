@@ -1904,6 +1904,53 @@ describe("no-landing: only when the merge queue is really stuck (BOS-4499)", () 
     expect(await ctx.faultCards("no-landing")).toHaveLength(1);
     expect(await ctx.faultCards()).toHaveLength(1); // one fault, as today
   });
+
+  // BOS-3955 (restart rule): the no-landing row, the held slot and the slot's last check end are stored, so a takeover
+  // while the slot is held or partway through the 10-minute empty-slot wait keeps the clock and raises one card, not two.
+  for (const running of [1, 3, 5]) {
+    it(`a restart while the slot is held and again while it stands empty still raises one no-landing fault after 10 minutes (${running} running check${running === 1 ? "" : "s"})`, async () => {
+      await keepBuildersBusy();
+      await seedUsual(50);
+      const waiting = await ctx.ticket("Waiting ticket");
+      await ctx.job(waiting.id, { state: "queued", queuedAt: new Date(clock.getTime() - 20 * MIN) });
+      const slots: string[] = [];
+      for (let i = 0; i < running; i++) {
+        const t = await ctx.ticket(`Running merge check ${i}`);
+        const j = await ctx.job(t.id, {
+          state: "running",
+          queuedAt: new Date(clock.getTime() - 20 * MIN),
+          startedAt: new Date(clock.getTime() - 20 * MIN),
+          lastOutputAt: clock,
+        });
+        slots.push(j.id);
+      }
+      await ctx.built.ledger.pass();
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+      ctx.advance(46); // past the 45-minute deadline while every slot is still running
+      await ctx.built.ledger.pass();
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0); // a running slot holds it
+      await ctx.restart(); // takeover while the slot is held
+      await ctx.built.ledger.pass();
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+      ctx.advance(1);
+      for (const id of slots) await ctx.db.update(checkJobs).set({ state: "failed", endedAt: clock }).where(eq(checkJobs.id, id));
+      await ctx.built.ledger.pass();
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0); // the slot has only just emptied
+      ctx.advance(5);
+      await ctx.built.ledger.pass();
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+      await ctx.restart(); // takeover partway through the 10-minute empty-slot wait
+      ctx.advance(6); // 11 minutes after the checks ended
+      await ctx.built.ledger.pass();
+      const cards = await ctx.faultCards("no-landing");
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.question).toContain("Nothing has merged in \"Site\"");
+      await ctx.restart(); // the open card is stored: another takeover raises no second card
+      ctx.advance(5);
+      await ctx.built.ledger.pass();
+      expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+    });
+  }
 });
 
 // BOS-4020 (BOS-3955 replay rule): 24 hours of live merge-line rows (7-8 Dec, anonymised, test/fixtures/merge-line-8-dec.ts: 69
@@ -1969,6 +2016,8 @@ describe("replay: 24 hours of live merge-line rows through the ledger (BOS-4020)
     for (let ms = start; ms <= end + 5 * MIN; ms += 5 * MIN) {
       clock = new Date(ms);
       for (; i < rows.length && Date.parse(rows[i]!.at) <= ms; i++) await apply(rows[i]!);
+      // The recorded rows have no check output times: a running check is working, so give it output at this pass.
+      await ctx.db.update(checkJobs).set({ lastOutputAt: clock }).where(eq(checkJobs.state, "running"));
       await ctx.built.ledger.pass();
       for (const c of await ctx.faultCards("no-landing")) {
         if (known.has(c.id)) continue;
@@ -1979,12 +2028,12 @@ describe("replay: 24 hours of live merge-line rows through the ledger (BOS-4020)
         if (!ci) await answerNotAFault(c.id);
       }
     }
-    // BOS-4499: the old plain alert fired here while running merge checks held the slots, so it now stands down and the
-    // slot's own progress fault (merge-slot-stalled) covers a check that makes no progress past the recorded check time.
-    // No wait ran past its CI limit (the longest was 48 minutes after its check passed, under the 70 of CI_WAIT_OVER_MIN),
-    // so no CI alert either: both shapes are the cases above.
+    // BOS-4499: the old plain alert fired here while running merge checks held the slots, so it now stands down. With the
+    // running checks writing output each pass, a slot moves within the recorded check time, so its own progress fault
+    // (merge-slot-stalled) raises nothing either. No wait ran past its CI limit (the longest was 48 minutes after its check
+    // passed, under the 70 of CI_WAIT_OVER_MIN), so no CI alert: both shapes are the cases above.
     expect(fired).toEqual([]);
-    expect((await ctx.faultCards("merge-slot-stalled")).length).toBeGreaterThan(0);
+    expect(await ctx.faultCards("merge-slot-stalled")).toEqual([]);
   }, 600_000);
 });
 
