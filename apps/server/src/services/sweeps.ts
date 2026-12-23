@@ -187,8 +187,6 @@ const HELD_START_REASON = "assigned";
 const HELD_LISTED_AFTER_MS = 30 * 60_000;
 /** The settings row, per company, holding when "slots free, agents idle, nothing can start" began (BOS-1662). */
 const NOTHING_STARTABLE_KEY = "nothing_startable_since:";
-/** BOS-3248: where the idle-agents wake keeps the start of the stretch it was asked in (once per stretch, kept over a restart). */
-const IDLE_STRETCH_KEY = "idle_agents_stretch:";
 /** BOS-4206: the last idle-agents prompt's list fingerprint and when it was sent, per company. */
 const IDLE_ASK_KEY = "idle_agents_last:";
 /** BOS-4301: when the idle-engagement check last ran, so it runs at most once a day. */
