@@ -17,7 +17,7 @@
 // The same goes for SQL and sed scripts: their words are matched, not run.
 
 import { containerProgram } from "./env-print-more.js";
-import { envPrints, findsEnviron, isEnvironFile, isSystemProgram, mayShowEnvironment, showsEnvironment, type Redirect as EnvRedirect } from "./env-print.js";
+import { envPrints, findsEnviron, isEnvironFile, isSystemProgram, mayShowEnvironment, movesAway, showsEnvironment, type Redirect as EnvRedirect } from "./env-print.js";
 
 export type Risk = {
   kind: "destroys" | "pushes";
@@ -1523,6 +1523,7 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
     };
     collectVars(top.cmds);
     const inProc = /(?:\b(?:cd|pushd)\s+(?:-\S*\s+){0,4}|\s(?:-C|-D|--chdir)[\s=]*)\/[./]*proc\b/.test(follow(whole.replace(/['"\\]/g, "")));
+    const moved = movesAway(whole);
     // `$(< /proc/self/environ)` and `done < /proc/self/environ` have no program to judge.
     const looseReads = (cmds: Cmd[]) => {
       if (cmds.some((c) => c.redirs!.some((r) => r.op === "<" && isEnvironFile(followed(r.target), inProc)))) printsEnv = true;
@@ -1608,6 +1609,9 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
         if (first.dynamic && !trustedScratchProgram) return destroys("runs a program whose name is only known when it runs");
         const prog = first.text.split("/").pop()!;
         const args = w.slice(1);
+        // The shell runs it here itself: no wrapper (sudo, env -C, xargs), container or other machine in between.
+        const bare = !wrapped && !bulk && !cmd.elsewhere && !cmd.guess;
+        const system = isSystemProgram(first.text, bare && !cmd.nested && !moved);
         // BOS-4569. In a container every position is tried, and a word such as a service named `env` would be taken for the program.
         if (!cmd.pattern && cmd.guess !== "container") {
           // xargs runs another program but reads its own input (-a FILE, < FILE).
@@ -1618,7 +1622,8 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
             runsAnother,
             // The shell's own commands (set, export) have no path.
             builtins: !cmd.guess && !first.text.includes("/"),
-            system: isSystemProgram(first.text),
+            bare: bare && !first.text.includes("/"),
+            system,
             // The code in the command, or in a here-document when there is none.
             code: () => {
               const given = inlineCodeOperands(prog, args);
@@ -1744,7 +1749,7 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           // -Sprintenv, -vSprintenv: the text joined to the option.
           const joined = own.findIndex((a) => /^-[iv0]*S./.test(a.text));
           if (joined >= 0) return readScript(["env", own[joined]!.text.replace(/^-[iv0]*S/, ""), ...args.slice(joined + 1).map((x) => x.text)].join(" "), depth + 1, cmd.elsewhere);
-          if (!cmd.pattern && cmd.guess !== "container" && isSystemProgram(first.text) && w.every((x) => /^[A-Za-z_]\w*\+?=/.test(x.text)) && envPrints(own, cmd)) printsEnv = true;
+          if (!cmd.pattern && cmd.guess !== "container" && system && w.every((x) => /^[A-Za-z_]\w*\+?=/.test(x.text)) && envPrints(own, cmd)) printsEnv = true;
           wrapped = true;
           continue;
         }
@@ -1904,10 +1909,12 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
             const scratchPath = scratch && !cmd.elsewhere && !a.many && scratchRootOrPath(a.text);
             if (mayBeOption(a) && !value && !scratchPath) return destroys("find with an option only known when it runs");
             if (/^-(exec|execdir|ok|okdir)$/.test(t)) {
-              const end = args.findIndex((a, j) => j > i && (a.text === ";" || a.text === "+"));
-              const run = args.slice(i + 1, end < 0 ? args.length : end);
+              // From here on, not from the first word: a find can hold thousands of these.
+              let end = i + 1;
+              while (end < args.length && args[end]!.text !== ";" && args[end]!.text !== "+") end++;
+              const run = args.slice(i + 1, end);
               judge({ ...cmd, words: environ ? run.map((x) => (x.text === "{}" ? environ : x)) : run }, depth, true);
-              i = end < 0 ? args.length : end;
+              i = end;
             }
           }
           return;

@@ -9,6 +9,7 @@ export type EnvWord = {
   text: string;
   dynamic: boolean;
   many: boolean;
+  split?: boolean;
   /** The `$NAME` and `${NAME…}` in the word that the shell expands, as written; not those in single quotes or escaped. */
   reads?: string;
 };
@@ -60,10 +61,25 @@ export function codeShowsEnvironment(prog: string, code: string): boolean {
   }
   if (/^(?:jq|gojq|jaq)$/.test(prog)) {
     // Text in quotes is no code, unless it holds a \( ). An unclosed quote runs to the end.
-    code = code.replace(/"(?:[^"\\]|\\[^])*(?:"|$)/g, (s) => (s.includes("\\(") || /^"\w+"$/.test(s) ? s : '""'));
+    // A # starts a comment. With a \( ) about, where a string ends isn't certain, so comments and brackets aren't read then.
+    const certain = !code.includes("\\(");
+    code = code.replace(certain ? /"(?:[^"\\]|\\[^])*(?:"|$)|#[^\n]*/g : /"(?:[^"\\]|\\[^])*(?:"|$)/g, (s) => (s[0] === "#" ? "" : s.includes("\\(") || /^"\w+"$/.test(s) ? s : '""'));
+    // The bracket (or `if … end`) the code is inside at a hit. Hits come in order, so the code is walked once.
+    const open: string[] = [];
+    const marks = /[([{)\]}]|(?<![.\w$])(?:if(?!\s{0,20}:)|end)\b/g;
+    let mark = marks.exec(code);
+    const inside = (at: number) => {
+      for (; mark && mark.index < at; mark = marks.exec(code)) {
+        if (/[([{]|if/.test(mark[0])) open.push(mark[0]);
+        else if (mark[0] !== "end" || open.at(-1) === "if") open.pop();
+      }
+      return open.at(-1);
+    };
     return hits(/(?<![.\w$"])env(?![\w"])|\$ENV\b/g, (m, rest) => {
-      // `{env: 1}` and `{env}` name a field; `env.PATH` is one variable; `env | keys` gives names.
-      if (m[0] === "env" && (/^\s*:/.test(rest) || (/[{,]\s{0,20}$/.test(code.slice(Math.max(0, m.index - 21), m.index)) && /^\s*\}/.test(rest)))) return true;
+      // `{env: 1}`, `{env}` and `{image, env, ports}` name a field; `[1, env, 2]` doesn't. `env.PATH` is one variable; `env | keys`
+      // gives names.
+      if (m[0] === "env" && /^\s*:/.test(rest)) return true;
+      if (m[0] === "env" && /[{,]\s{0,20}$/.test(code.slice(Math.max(0, m.index - 21), m.index)) && (/^\s*\}/.test(rest) || (certain && /^\s*,/.test(rest) && inside(m.index) === "{"))) return true;
       return named(rest, /^\s*\.\s*"?([A-Za-z_]\w*)/) || named(rest, /^\s*\.?\[\s*"(\w+)"\s*\]/) || /^\s*\|\s*(?:keys|keys_unsorted|length|has)\b/.test(rest);
     });
   }
@@ -86,6 +102,52 @@ export function codeShowsEnvironment(prog: string, code: string): boolean {
     });
   }
   return false;
+}
+
+// curl's options that show nothing of what it is fed, and those among them that take a value. Any other (-v, --trace, --libcurl,
+// -w, and -G, which puts the data in the address) may show it.
+const CURL_QUIET = { flags: "sSfLkgqN46#", valued: "XoHdKAmbe" };
+const CURL_QUIET_LONG = new Set("--silent --show-error --fail --fail-with-body --location --insecure --no-buffer --compressed --retry-connrefused --http1.1 --http2".split(" "));
+const CURL_QUIET_VALUED = new Set("--request --output --header --data --data-raw --data-binary --data-ascii --data-urlencode --json --config --user-agent --max-time --connect-timeout --retry --retry-delay --retry-max-time --url".split(" "));
+// The settings a config fed to `curl -K` may hold, and nothing else: it could turn on `verbose`.
+const CURL_SETTING = /^\s*(?:header|url|user|request|data|oauth2-bearer|silent|show-error|fail|location)\b/;
+
+/**
+ * True when curl reads its settings, a header or the data it sends from what it is fed, and shows nothing of it. `source`: the
+ * words the command that feeds it prints.
+ */
+export function curlUsesQuietly(args: EnvWord[], source: EnvWord[]): boolean {
+  // A word that is all variable, or that the shell splits, could be an option.
+  if (args.some((a) => a.dynamic && !/^@?<\(/.test(a.text) && (a.split || a.many))) return false;
+  let reads = false;
+  for (let i = 0; i < args.length; i++) {
+    const { text: t, dynamic } = args[i]!;
+    if (!/^-./.test(t)) {
+      // `"$OPT"` could be -v. `"$releases_url"` is taken for the address it says it is.
+      if (dynamic && /^[$`]/.test(t) && !/^\$\{?\w*(?:url|uri|endpoint)\w*\}?/i.test(t)) return false;
+      continue;
+    }
+    let option = t;
+    let value: string | undefined;
+    if (t.startsWith("--")) {
+      if (CURL_QUIET_LONG.has(t)) continue;
+      if (!CURL_QUIET_VALUED.has(t)) return false;
+    } else {
+      let j = 1;
+      while (j < t.length && CURL_QUIET.flags.includes(t[j]!)) j++;
+      if (j === t.length) continue;
+      if (!CURL_QUIET.valued.includes(t[j]!)) return false;
+      option = `-${t[j]}`;
+      if (j + 1 < t.length) value = t.slice(j + 1);
+    }
+    value ??= args[++i]?.text ?? "";
+    if (/^(?:-K|--config)$/.test(option) && /^(?:-$|<\()/.test(value)) {
+      const lines = source.flatMap((w) => (w.text.trim() ? w.text.split(/\n|\\n/) : ["?"]));
+      if (!lines.every((l) => /^(?:\s*|%s|-[neE]+|--|\$\w+|\$\{\w+\})$/.test(l) || (CURL_SETTING.test(l) && !/\\[^"\\]/.test(l)))) return false;
+      reads = true;
+    } else if (/^(?:-[Hd]|--header|--data(?:-\w+)?|--json)$/.test(option) && /^@(?:-$|<\()/.test(value)) reads = true;
+  }
+  return reads;
 }
 
 /** The code jq is given: its first operand. Undefined with -f, which reads it from a file. */
