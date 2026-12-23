@@ -1964,15 +1964,174 @@ describe("inline code hidden execution, secret reads and outside writes go to th
   });
 });
 
+describe("inline computed names, Python vars()/__dict__ and non-literal write targets go to the owner (BOS-4525)", () => {
+  it.each([
+    // Kind A: computed name reached through a local alias or any other object.
+    `node -e 'const f=require("fs"); f["r"+"mSync"](path)'`,
+    `node -e 'const f=require("fs"); f["r"+"mSync"]("/etc/x")'`,
+    `node -e 'const f=require("fs"); f["r" + "m" + "Sync"]("/etc/x")'`,
+    `node -e 'const f=require("fs"); f[ "r" + "mSync" ]("/etc/x")'`,
+    `node -e 'const f=require("fs"); f[("r"+"mSync")]("/etc/x")'`,
+    `node -e 'const f=require("fs"); f["r"+("mSync")]("/etc/x")'`,
+    `node -e 'globalThis["ev"+"al"]("id")'`,
+    `node -e 'const o={ab:1}; console.log(o["a"+"b"])'`,
+    `node -e 'new Map([["a","b"]]).get("a"+"b")'`,
+    // Kind C: Python computed name through .get(), vars() or __dict__.
+    `python3 -c 'import os; os.__dict__.get("sys"+"tem")("id")'`,
+    `python3 -c 'import os; vars(os)["sys"+"tem"]("id")'`,
+    `python3 -c 'import os; vars(os).get("sys"+"tem")("id")'`,
+    `python3 -c 'import os; vars(os)[name]("id")'`,
+    `python3 -c 'import os; os.__dict__[name]("id")'`,
+    `python3 -c 'import os; os.__dict__["sys" "tem"]("id")'`,
+    `python3 -c 'import os as o; d = vars(o); d["system"]("id")'`,
+    `python3 -c 'import os as o; d = o.__dict__; d["system"]("id")'`,
+    `python3 -c 'import os; print(vars((os)))'`,
+    `python3 -c 'import os; print((os).__dict__)'`,
+    `python3 -c 'vars(obj)[name]("id")'`,
+    `python3 -c 'obj.__dict__.get(name)("id")'`,
+    `python3 -c 'vars(obj)["foo"]("id")'`,
+    `python3 -c 'obj.__dict__.get("foo")("id")'`,
+    `python3 -c 'import os; print(vars(os)["a"])'`,
+    // Kind E: write target that is not one plain literal, or is a literal outside checkout/scratch//tmp.
+    `node -e 'require("fs").writeFileSync("/et"+"c/x", "y")'`,
+    `node -e 'require("fs").writeFileSync("/et"+"c/x",\n"y")'`,
+    `node -e 'require("fs").writeFileSync(path.join("/tmp","x"), "y")'`,
+    `node -e 'const p="/tmp/x"; require("fs").writeFileSync(p, "y")'`,
+    "node -e 'require(\"fs\").writeFileSync(`/tmp/x`, \"y\")'",
+    "node -e 'require(\"fs\").writeFileSync(`/tmp/${\"x\"}`, \"y\")'",
+    `node -e 'require("fs").writeFileSync("/etc/x", "y")'`,
+    `node -e 'require("fs").renameSync("/tmp/a", "/et"+"c/b")'`,
+    `python3 -c 'open("/et"+"c/x","w").write("y")'`,
+    `python3 -c 'open("/et"+"c/x",\n"w").write("y")'`,
+    `python3 -c 'open(where,"w").write("y")'`,
+    `python3 -c 'open(where, mode="w").write("y")'`,
+    `python3 -c 'open(where, encoding="utf-8", mode="a").write("y")'`,
+    `python3 -c 'open(file="/etc/x", mode="w").write("y")'`,
+    `python3 -c 'open(where, **kw).write("y")'`,
+    `python3 -c 'import os; open(os.path.join(d, f), "w").write("y")'`,
+    `python3 -c 'import pathlib; pathlib.Path("/et"+"c/x").write_text("y")'`,
+    `python3 -c 'import pathlib; pathlib.Path(\n  "/et"+"c/x"\n).write_text("y")'`,
+    `python3 -c 'import shutil; shutil.copy("/tmp/a", "/et"+"c/b")'`,
+    `python3 -c 'import os; os.open(p, os.O_WRONLY | os.O_CREAT)'`,
+    `python3 -c 'import os; os.mkdir(d)'`,
+    // Review of 6133ee3d0: text the scanner may misread (a regex with a quote or slash, a comment ended by \r, a 3.12
+    // f-string reusing its quote, code held in a string) must never drop a card main's literal check gives.
+    `node -e 'const r=/"/; require("fs").renameSync("/tmp/a","/etc/x")'`,
+    `node -e 's.replace(/"/g, ""); require("fs").writeFileSync("/etc/x","y")'`,
+    `node -e 's.replace(/\\x27/g, "").split(/[/*]/); require("fs").writeFileSync("/etc/passwd","y")'`,
+    "node -e 'const r=/`/; require(\"fs\").writeFileSync(\"/etc/x\",\"y\")'",
+    `node -e 'const r=/\\//; require("fs").writeFileSync("/etc/x","y")'`,
+    `node -e 'const r=/[//]/; require("fs").writeFileSync("/etc/x","y")'`,
+    `node -e 'const r=/"/; require("fs").writeFileSync("/et"+"c/x","y")'`,
+    `node -e 'const r=/[/*]/; require("fs").writeFileSync(p,"y")'`,
+    `node -e '// note\rrequire("fs").writeFileSync("/etc/x","y")'`,
+    `node -e '// note\rrequire("fs").writeFileSync(p,"y")'`,
+    `python3 -c '# note\ropen("/etc/x","w").write("y")'`,
+    `python3 -c '# note\ropen(p,"w").write("y")'`,
+    `python3 -c 'print(f"{open("/etc/x","w")}")'`,
+    `python3 -c 'import timeit; timeit.timeit("""open("/etc/x","w").write("y")""", number=1)'`,
+    `python3 -c 'import code; code.InteractiveInterpreter().runsource("""open("/etc/x","w")""")'`,
+    "node -e 'setTimeout(`require(\"fs\").writeFileSync(\"/etc/x\",\"y\")`)'",
+  ])("routes %j to the owner", (c) => {
+    expect(destroys(c), c).toBe(true);
+    expect(commandRisks(c).some(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  it.each([
+    "node -e 'console.log(process.version)'",
+    "node -e 'console.log(1)'",
+    `node -e 'const {chromium}=require("playwright");console.log("exec:",chromium.executablePath())'`,
+    `python3 -c 'print(1)'`,
+    `node -e 'require("fs").writeFileSync("notes.txt", "y")'`,
+    `node -e 'require("fs").writeFileSync("/tmp/out", "y")'`,
+    `node -e 'require("fs").writeFileSync(\n  "/tmp/out",\n  "y"\n)'`,
+    `node -e 'require("fs").mkdirSync("dist")'`,
+    `node -e 'require("fs").writeFileSync("/dev/null", "y")'`,
+    `node -e 'const m = new Map([["a","b"]]); console.log(m.get("a"))'`,
+    `node -e 'const o={ab:1}; console.log(o["ab"])'`,
+    `python3 -c 'import pathlib; pathlib.Path("notes.txt").write_text("y")'`,
+    `python3 -c 'open("/tmp/out", "w").write("x")'`,
+    `python3 -c 'open(\n  "/tmp/out",\n  "w"\n).write("x")'`,
+    `python3 -c 'open("notes.txt").read()'`,
+    `python3 -c 'import sys; print(open(sys.argv[1], encoding="utf-8").read())'`,
+    `python3 -c 'import glob\nfor f in glob.glob("*.txt"): print(open(f, encoding="utf-8").read())'`,
+    `python3 -c 'print(open(p, newline="").read())'`,
+    `python3 -c 'print(open(p, errors="ignore").read())'`,
+    `python3 -c 'print(open(p, mode="r").read())'`,
+    `python3 -c 'import os; print(open(os.path.join(d, f), encoding="utf-8").read())'`,
+    `python3 -c 'print(vars(args))'`,
+    `python3 -c 'print(vars(vars(args)))'`,
+    `python3 -c 'import json; print(json.dumps(obj.__dict__))'`,
+    `python3 -c 'print(a.__dict__.__dict__)'`,
+    `python3 -c 'print((a.__dict__).__dict__)'`,
+    `python3 -c 'print(obj.__dict__["a"])'`,
+    `python3 -c 'class A: pass\nprint(A().__dict__)'`,
+    // Review of 6133ee3d0: everyday safe commands that must not raise a card.
+    `python3 -c 'from pathlib import Path; Path("out").mkdir(exist_ok=True)'`,
+    `python3 -c 'from pathlib import Path; Path("/tmp/x").mkdir(parents=True, exist_ok=True)'`,
+    `python3 -c 'import pathlib; pathlib.Path("/tmp/out").mkdir(exist_ok=True)'`,
+    `python3 -c 'd.mkdir(parents=True)'`,
+    `python3 -c 'import pandas as pd; df = pd.DataFrame({"a": [1]}); print(df.rename(columns={"a": "b"}))'`,
+    `python3 -c 'import os; fd = os.open(p, os.O_RDONLY); print(os.read(fd, 10))'`,
+    `python3 -c 'open(r"/tmp/o", "w").write("x")'`,
+    `python3 -c 'open(u"notes.txt", "w").write("x")'`,
+    `node -e 'require("fs").writeFileSync("/tmp/x", String(1).replace(/"/g, ""))'`,
+    `node -e 'const a = 4, b = 2; console.log(a / b / 1); require("fs").writeFileSync("/tmp/x", "y")'`,
+    `node -e 'console.log(["Total: " + "x"])'`,
+    `python3 -c 'print(["a" "b"])'`,
+  ])("still allows existing probes and safe literal writes: %j", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  // The limit is CPU time, not wall clock, so a busy machine does not trip it. A linear scan takes about 150 ms here, so a
+  // GitHub runner 5 times slower still passes; a quadratic scan of 100,000 characters takes many seconds and fails.
+  it("keeps BOS-4525 inline scanners linear on 100,000-character inputs", () => {
+    const cases: Array<[string, string, "allow" | "owner"]> = [
+      ["unclosed regex f(/[ x20k", `node -e '${"f(/[ ".repeat(20_000)}'`, "allow"],
+      ["open( x20k", `python3 -c '${"open(".repeat(20_000)}'`, "owner"],
+      ["open(Path( x10k", `python3 -c '${"open(Path(".repeat(10_000)}'`, "owner"],
+      ["writeFileSync( x7.1k", `node -e '${"writeFileSync(".repeat(7_143)}'`, "owner"],
+      [".__dict__ chain 100k", `python3 -c 'a${".__dict__".repeat(11_111)}'`, "allow"],
+      ["escaped quote 100k", `python3 -c '"${'\\"'.repeat(50_000)}'`, "allow"],
+      // Round 3: safe writes each followed by an unclosed regex. A fresh regex state per write call re-read the rest of
+      // the line once per call (14 s at 88k characters against 1.6 s on main, Jane and Dougal). Each unit has a space,
+      // so no other pattern reads the script as one 100k word and hides what this case measures.
+      ['writeFileSync("/tmp/x", /[); x3.6k', `node -e '${'writeFileSync("/tmp/x", /[); '.repeat(3_600)}'`, "allow"],
+      ['writeFileSync("a", /[); x4.2k', `node -e '${'writeFileSync("a", /[); '.repeat(4_200)}'`, "allow"],
+      ['writeFileSync("a", /[ nested x4.5k', `node -e '${'writeFileSync("a", /[ '.repeat(4_500)}${")".repeat(4_500)}'`, "allow"],
+    ];
+    for (const [label, cmd, expected] of cases) {
+      const start = process.cpuUsage();
+      const res = evaluatePermission(exec(cmd), []);
+      const cpuMs = (process.cpuUsage(start).user + process.cpuUsage(start).system) / 1000;
+      expect(res.outcome, label).toBe(expected);
+      expect(cpuMs, `${label} took ${cpuMs.toFixed(1)} ms CPU`).toBeLessThan(1000);
+    }
+    const nestedVars = `python3 -c '${"vars(".repeat(10_000)}${")".repeat(10_000)}'`;
+    const start = process.cpuUsage();
+    expect(commandRisks(nestedVars)).toEqual([]);
+    const cpuMs = (process.cpuUsage(start).user + process.cpuUsage(start).system) / 1000;
+    expect(cpuMs, `nested vars( took ${cpuMs.toFixed(1)} ms CPU`).toBeLessThan(1000);
+  });
+});
+
 describe("long-command linearity in evaluatePermission and commandRisks (BOS-4567)", () => {
   // No wall-clock ratio assertions (which flake on busy runners): if any quadratic regex or scan
   // returns, these 100,000-character commands blow past vitest's timeout.
   it.each([
-    ["python3 open(", `python3 -c '${"open(".repeat(20_000)}'`, "allow", 0],
+    // BOS-4525: a write call that never closes has an unknown path, so it goes to the owner. The commented twins are not
+    // calls to the parsing check, so they still run the whole literal check that BOS-4567 made linear.
+    ["python3 open(", `python3 -c '${"open(".repeat(20_000)}'`, "owner", 1],
+    ["python3 # open(", `python3 -c '# ${"open(".repeat(20_000)}'`, "allow", 0],
     ["python3 Path(", `python3 -c '${"Path(".repeat(20_000)}'`, "allow", 0],
     ["python3 Path('", `python3 -c '${"Path('".repeat(16_700)}'`, "allow", 0],
-    ["node rename(", `node -e '${"rename(".repeat(14_300)}'`, "allow", 0],
-    ["node mkdir(", `node -e '${"mkdir(".repeat(16_700)}'`, "allow", 0],
+    ["node rename(", `node -e '${"rename(".repeat(14_300)}'`, "owner", 1],
+    ["node // rename(", `node -e '// ${"rename(".repeat(14_300)}'`, "allow", 0],
+    ["node mkdir(", `node -e '${"mkdir(".repeat(16_700)}'`, "owner", 1],
+    ["node // mkdir(", `node -e '// ${"mkdir(".repeat(16_700)}'`, "allow", 0],
     ["rm repeated", "rm ".repeat(33_400), "allow", 0],
     ["find repeated", "find ".repeat(20_000), "allow", 0],
     ["git push repeated", "git push ".repeat(11_200), "owner", 1],
@@ -2008,7 +2167,8 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
   });
 
   it("scales linearly in CPU time between 50,000 and 100,000 chars for repeated open( and Path(", () => {
-    const build = (token: string, len: number) => `python3 -c '${token.repeat(Math.ceil(len / token.length)).slice(0, len)}'`;
+    // In a Python comment, so the literal check reads all of it (BOS-4525 stops at the first unclosed open( in code).
+    const build = (token: string, len: number) => `python3 -c '# ${token.repeat(Math.ceil(len / token.length)).slice(0, len)}'`;
     const cpuMicros = (cmd: string, reps = 3): number => {
       const start = process.cpuUsage();
       for (let i = 0; i < reps; i++) expect(evaluatePermission(exec(cmd), []).outcome).toBe("allow");
