@@ -74,6 +74,12 @@ export type AntigravityOpts = {
   fence?: FenceLevel;
   /** How long one check of agy's local server waits for a clear answer (default 30 s; the program check tries twice). */
   serverCheckTimeoutMs?: number;
+  /**
+   * BOS-4549: whole made-up runs of the program at `bin`, to see that an agent's commands and agy's own tools can't reach the
+   * sign-in or the tool-server logins (agyCommandCheck in agy-canary.ts, passed by main.ts). Asked after the local-server check
+   * passes, once per program file; anything but "enforced" keeps every Google run from starting.
+   */
+  commandCheck?: (bin: string) => Promise<AgyVerdict>;
 };
 
 /** agy prints Google's sign-in link; the first https link in its output is it. */
@@ -202,12 +208,16 @@ export class Antigravity {
       for (let i = 0; i < 2 && verdict.state === "unknown"; i++) {
         verdict = await checkAgyProgram(this.binPath(), path.join(this.opts.root, "check"), (home) => this.env(home), { timeoutMs: this.opts.serverCheckTimeoutMs ?? 30_000, fence: this.opts.fence });
       }
+      if (verdict.state === "enforced" && this.opts.commandCheck) {
+        verdict = await this.opts.commandCheck(this.binPath());
+        if (verdict.state === "unknown") verdict = await this.opts.commandCheck(this.binPath());
+      }
       if (verdict.state !== "unknown") this.verdicts.set(hash, verdict);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       verdict = { state: "unknown", reason: `the check couldn't run${code ? ` (${code})` : ""}` };
     }
-    this.opts.log?.(`agy ${this.pin.version} local server check: ${verdict.state}${verdict.state === "unknown" ? ` (${verdict.reason})` : ""}`);
+    this.opts.log?.(`agy ${this.pin.version} check: ${verdict.state}${verdict.state === "unknown" ? ` (${verdict.reason})` : ""}`);
     return verdict;
   }
 

@@ -1793,7 +1793,7 @@ export class SessionManager {
       // BOS-4549: on a Google run, run_workflow and a tool naming the run's agy folder (its sign-in copy, its tool-server logins)
       // are refused here, before the request is sent: no company rule, approval or card ever sees it (agy-permission-guard.ts).
       if (agyDir) {
-        const guard = agyPermissionGuard({ title: req.toolCall.title, kind: req.toolCall.kind, rawInput, locations: req.toolCall.locations }, { agyDir, cwd: cmd.cwd, home: env.HOME });
+        const guard = agyPermissionGuard({ name: req.toolCall.name, title: req.toolCall.title, kind: req.toolCall.kind, rawInput, locations: req.toolCall.locations }, { agyDir, cwd: cmd.cwd, home: env.HOME });
         if (guard.refuse) {
           emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: ${(req.toolCall.title ?? req.toolCall.kind ?? "a tool").slice(0, 120)} was refused: ${guard.reason}.` });
           const reject = pick("reject_once") ?? pick("reject_always");

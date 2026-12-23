@@ -9,29 +9,38 @@
 //     BOS-4451's probe. It asks with kind "other".
 // So, on every Antigravity run (fence on or off): run_workflow is refused, and so is any request naming a path that resolves,
 // after links and "..", into the run's agy folder (apart from brain/, which commands may use) or into /proc. A file read, edit,
-// write, delete or move whose path can't be found or resolved is refused too. Nothing here is a card: a company rule or an
-// approval never sees these requests, so none can let one through.
+// write, delete, move or search whose path can't be found or resolved is refused too. Nothing here is a card: a company rule or
+// an approval never sees these requests, so none can let one through.
+//
+// What agy 1.5.23 asks for (measured with made-up logins): read_file, write_file, edit_file, run_command, call_mcp_tool,
+// run_workflow and generate_image ask, from a subagent or a swarm worker too. search_web, read_resource (its address goes to the
+// tool server, also a file:// one), swarm, manage_task and send_message don't ask, and none of them opens a file on this machine.
+// It offers no tool that searches or lists files.
+//
+// What it can't see: a link changed between this check and agy opening the file.
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { agyBrainDir } from "./agy-command-fence.js";
 
-export type AgyPermissionRequest = { title?: string | null; kind?: string | null; rawInput?: unknown; locations?: Array<{ path?: unknown }> | null };
+/** `name` is agy's own name for the tool ("run_workflow"); the title is written for people and holds the text of a command. */
+export type AgyPermissionRequest = { name?: string | null; title?: string | null; kind?: string | null; rawInput?: unknown; locations?: Array<{ path?: unknown }> | null };
 export type AgyGuardVerdict = { refuse: false } | { refuse: true; reason: string };
 
 /** Kinds whose request is about a file: one with no path the guard can resolve is refused. */
-const FILE_KINDS = new Set(["read", "edit", "write", "delete", "move"]);
-const WORKFLOW = /run[_\s-]?workflow/i;
+const FILE_KINDS = new Set(["read", "edit", "write", "delete", "move", "search"]);
 /** rawInput keys that name a file or folder. */
 const PATH_KEY = /path|file|dir|folder|target|source|dest|uri|from|^to$|cwd|location/i;
+const MAX_FIELDS = 200;
 
 const inside = (p: string, dir: string) => p === dir || p.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
 
 /**
  * Resolves `p` the way the kernel would, one part at a time: a link is followed where it stands (so `link/..` is the link's
- * target's parent, not the link's), and once a part doesn't exist the rest is joined as written. Null when it can't be worked out.
+ * target's parent, not the link's), and once a part doesn't exist the rest is joined as written. A path that enters /proc stops
+ * there: what lies below (self, fd, cwd) is a different file for agy than for the runner. Null when it can't be worked out.
  */
 export function resolveLikeKernel(p: string, cwd: string): string | null {
-  let rest = (path.isAbsolute(p) ? p : path.join(cwd, p)).split("/").filter(Boolean);
+  let rest = (path.isAbsolute(p) ? p : `${cwd}/${p}`).split("/").filter(Boolean);
   let at = "/";
   let hops = 0;
   while (rest.length) {
@@ -42,16 +51,15 @@ export function resolveLikeKernel(p: string, cwd: string): string | null {
       continue;
     }
     const next = path.join(at, part);
+    if (next === "/proc") return next;
     let st;
     try {
       st = lstatSync(next, { throwIfNoEntry: false });
     } catch {
       return null; // EACCES, ELOOP, ENAMETOOLONG: unknown, so refused by the caller
     }
-    if (!st) {
-      // Nothing more exists below: the rest is only names (".." among them taken as written).
-      return path.resolve(next, ...rest);
-    }
+    // Nothing more exists below: the rest is only names (".." among them taken as written).
+    if (!st) return path.resolve(next, ...rest);
     if (st.isSymbolicLink()) {
       if (++hops > 40) return null;
       let target: string;
@@ -69,19 +77,38 @@ export function resolveLikeKernel(p: string, cwd: string): string | null {
   return at;
 }
 
-/** Strings in rawInput under a key that names a path (bounded: a request carries a few fields). */
-function pathFields(raw: unknown, out: string[] = [], depth = 0, key = ""): string[] {
-  if (out.length > 50 || depth > 6 || raw === null || raw === undefined) return out;
-  if (typeof raw === "string") {
-    if (PATH_KEY.test(key) && raw.trim()) out.push(raw.trim().replace(/^file:\/\//, ""));
-  } else if (Array.isArray(raw)) for (const v of raw.slice(0, 50)) pathFields(v, out, depth + 1, key);
-  else if (typeof raw === "object") for (const [k, v] of Object.entries(raw as Record<string, unknown>).slice(0, 50)) pathFields(v, out, depth + 1, k);
-  return out;
+/** Strings in rawInput under a key that names a path. `tooMany`: the input holds more than this looks at, so some may be missed. */
+function pathFields(raw: unknown): { paths: string[]; tooMany: boolean } {
+  const paths: string[] = [];
+  let seen = 0;
+  let tooMany = false;
+  const walk = (v: unknown, key: string, depth: number) => {
+    if (v === null || v === undefined || tooMany) return;
+    if (++seen > MAX_FIELDS || depth > 6) {
+      tooMany = true;
+      return;
+    }
+    if (typeof v === "string") {
+      const s = v.trim();
+      if (!PATH_KEY.test(key) || !s) return;
+      if (!s.startsWith("file://")) return void paths.push(s);
+      const plain = s.slice("file://".length);
+      paths.push(plain);
+      try {
+        paths.push(decodeURIComponent(plain));
+      } catch {
+        // not an encoded address: as written is all it can mean
+      }
+    } else if (Array.isArray(v)) for (const x of v) walk(x, key, depth + 1);
+    else if (typeof v === "object") for (const [k, x] of Object.entries(v)) walk(x, k, depth + 1);
+  };
+  walk(raw, "", 0);
+  return { paths, tooMany };
 }
 
 /** agy names the file in the title: "File ../gemini/config/mcp_config.json" (BOS-4451), sometimes with a line range after it. */
 function titlePath(title: string | null | undefined): string | null {
-  const m = /^\s*(?:file|read|edit|write|view|create|delete|move)\w*\s+(.+?)\s*$/i.exec(title ?? "");
+  const m = /^\s*(?:file|read|edit|write|view|create|delete|move|search)\w*\s+(.+?)\s*$/i.exec(title ?? "");
   if (!m) return null;
   return m[1]!.replace(/^["'`]|["'`]$/g, "").replace(/(?::\d+(?:-\d+)?|\s+\(.*\))$/, "");
 }
@@ -95,11 +122,20 @@ function forms(p: string, cwd: string, home: string | undefined): Array<string |
   return [path.resolve(cwd, p), resolveLikeKernel(p, cwd)];
 }
 
+/**
+ * Whether this is agy's run_workflow. Its own tool name decides. Without one the title does ("Run run_workflow"), except for a
+ * shell command, whose title is the command itself (`grep run_workflow` is an ordinary search).
+ */
+function isWorkflow(req: AgyPermissionRequest): boolean {
+  const bare = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (req.name) return bare(req.name).endsWith("runworkflow");
+  const command = typeof req.rawInput === "object" && req.rawInput !== null && typeof (req.rawInput as Record<string, unknown>).CommandLine === "string";
+  return !command && bare(req.title ?? "").includes("runworkflow");
+}
+
 /** run.home: agy's HOME in this run, for a path written with "~". */
 export function agyPermissionGuard(req: AgyPermissionRequest, run: { agyDir: string; cwd: string; home?: string }): AgyGuardVerdict {
-  const raw = req.rawInput;
-  const rawName = typeof raw === "object" && raw !== null ? [(raw as Record<string, unknown>).name, (raw as Record<string, unknown>).tool, (raw as Record<string, unknown>).toolName].filter((v) => typeof v === "string").join(" ") : "";
-  if (WORKFLOW.test(req.title ?? "") || WORKFLOW.test(rawName)) return { refuse: true, reason: "run_workflow runs agy's own Python outside the command fence, so Boss Man always refuses it on Google runs" };
+  if (isWorkflow(req)) return { refuse: true, reason: "run_workflow runs agy's own Python outside the command fence, so Boss Man always refuses it on Google runs" };
 
   let agyDirs = [path.resolve(run.agyDir)];
   try {
@@ -107,15 +143,20 @@ export function agyPermissionGuard(req: AgyPermissionRequest, run: { agyDir: str
   } catch {
     // The run's folder is gone (the run is ending): the lexical form still guards.
   }
-  const protectedPath = (p: string) => p === "/proc" || inside(p, "/proc") || agyDirs.some((d) => inside(p, d) && !inside(p, agyBrainDir(d)));
+  const protectedPath = (p: string) => inside(p, "/proc") || agyDirs.some((d) => inside(p, d) && !inside(p, agyBrainDir(d)));
 
   const kind = (req.kind ?? "").toLowerCase();
+  // A command or a tool server's call opens nothing in agy itself: a value there that only looks like a path is no reason to refuse.
+  const mustResolve = kind !== "execute";
+  const { paths, tooMany } = pathFields(req.rawInput);
+  if (tooMany && mustResolve) return { refuse: true, reason: "this tool's request is too long for Boss Man to check which files it names, so it is refused on Google runs" };
   const fromTitle = FILE_KINDS.has(kind) || !kind ? titlePath(req.title) : null;
-  const candidates = [...pathFields(raw), ...(req.locations ?? []).map((l) => l?.path).filter((v): v is string => typeof v === "string" && !!v), ...(fromTitle ? [fromTitle] : [])];
+  const candidates = [...paths, ...(req.locations ?? []).map((l) => l?.path).filter((v): v is string => typeof v === "string" && !!v), ...(fromTitle ? [fromTitle] : [])];
   for (const c of candidates) {
     for (const f of forms(c, run.cwd, run.home)) {
-      if (f === null) return { refuse: true, reason: "the file this tool names couldn't be resolved, so Boss Man refuses it on Google runs" };
-      if (protectedPath(f)) return { refuse: true, reason: "this tool names the run's Google sign-in or tool-server config folder (or /proc), which Boss Man keeps from the agent" };
+      if (f === null) {
+        if (mustResolve) return { refuse: true, reason: "the file this tool names couldn't be resolved, so Boss Man refuses it on Google runs" };
+      } else if (protectedPath(f)) return { refuse: true, reason: "this tool names the run's Google sign-in or tool-server config folder (or /proc), which Boss Man keeps from the agent" };
     }
   }
   if (FILE_KINDS.has(kind) && candidates.length === 0) return { refuse: true, reason: "this file tool names no file Boss Man can check, so it is refused on Google runs" };
