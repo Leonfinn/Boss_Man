@@ -25,6 +25,10 @@ case "$pre" in
   no) flags=() ;;
   *) usage ;;
 esac
+# BOS-4148: RELEASE_CREATE_DRAFT=1 (the Release rehearsal) makes a DRAFT, which makes no git tag and is never published here:
+# the same create, retry and upload code as the real run, with nothing public. The caller deletes the draft.
+draft="${RELEASE_CREATE_DRAFT:-0}"
+[ "$draft" != 1 ] || flags+=(--draft)
 RETRY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/retry-external.sh"
 tries="${RELEASE_CREATE_TRIES:-4}" pause="${RETRY_PAUSE:-20}"
 [[ "$tries" =~ ^[1-9][0-9]*$ ]] || usage
@@ -43,6 +47,10 @@ finish_if_made() {
   if [ "$rc" = 0 ]; then
     # Explicit exits: errexit is off inside a function called from "|| true".
     "$RETRY" --label "gh release upload $tag" -- gh release upload "$tag" "$@" --clobber || exit 1
+    if [ "$draft" = 1 ]; then
+      echo "release-create: draft $tag was made by an earlier try; every file uploaded again (--clobber), left as a draft"
+      exit 0
+    fi
     "$RETRY" --label "gh release edit $tag" -- gh release edit "$tag" --draft=false >/dev/null || exit 1
     echo "release-create: $tag was made by an earlier try; every file uploaded again (--clobber) and the release published"
     exit 0
