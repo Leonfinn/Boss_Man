@@ -274,9 +274,9 @@ export async function gateFaultPlace(db: Db, ticketId: string): Promise<Date | n
  * stamped when its waiting ticket happens to wake, which says nothing about who was ahead.
  */
 export async function inQueueOrder<T extends { ticketId: string; createdAt: Date }>(db: Db, holds: T[]): Promise<T[]> {
-  const at = new Map<T, number>();
-  for (const h of holds) at.set(h, ((await gateFaultPlace(db, h.ticketId)) ?? h.createdAt).getTime());
-  return [...holds].sort((a, b) => at.get(a)! - at.get(b)!);
+  const placed: { hold: T; at: number }[] = [];
+  for (const hold of holds) placed.push({ hold, at: ((await gateFaultPlace(db, hold.ticketId)) ?? hold.createdAt).getTime() });
+  return placed.sort((a, b) => a.at - b.at).map((p) => p.hold);
 }
 
 export type DueGateFaultProbe = {
