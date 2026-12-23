@@ -178,6 +178,9 @@ test_hardened() {
   docker volume rm "$vol" >/dev/null
   [[ "$out" == *chmod-erofs*write-erofs*still-111* ]] || fail "the read-only pack mount allowed a change: $out"
   say "hardened ok ($(grep -o 'checked [0-9]* files' <<<"$first" || true); pack mount read-only: chmod and write refused with EROFS)"
+  # The image's size and its largest layers, for the size before and after (Dougal): one file stored once, no duplicate layer.
+  say "image size: $(docker image inspect --format '{{.Size}}' "$RUNNER_IMAGE") bytes; largest layers:"
+  docker history --no-trunc --format '{{.Size}}	{{.CreatedBy}}' "$RUNNER_IMAGE" | sort -h -r | head -8 | cut -c1-160 | sed 's/^/    /'
 }
 
 # The updater image (BOS-1225, design section 10), for real on this architecture:
@@ -220,10 +223,12 @@ test_updater() {
 }
 
 tests=("$@")
-((${#tests[@]})) || tests=(canary hardened fence netguard no-anthropic)
+((${#tests[@]})) || tests=(canary fence netguard no-anthropic)
 for t in "${tests[@]}"; do
   case "$t" in
-    canary) test_canary ;;
+    # BOS-4449: the hardened check runs with the canary too, so CI's existing `canary` step (main's workflow, which a
+    # branch's pre-review GitHub run uses) proves it before sign-off; `hardened` alone runs just it.
+    canary) test_canary; test_hardened ;;
     hardened) test_hardened ;;
     fence) test_fence ;;
     netguard) test_netguard ;;

@@ -340,12 +340,6 @@ jobs:
           docker run --rm --entrypoint sh boss-man-runner:ci -c 'test -f /opt/bossman-claude-pack/package-lock.json'
       - name: Canary - OpenCode and Codex sessions work inside the image, with no network (R52)
         run: scripts/image-tests.sh canary
-      - name: Agent programs are execute-only and root's, out of reach of the runner's user (BOS-4449)
-        run: scripts/image-tests.sh hardened
-      - name: Runner image size and its largest layers (BOS-4449, for the size before and after)
-        run: |
-          docker image inspect --format 'runner image: {{.Size}} bytes' boss-man-runner:ci
-          docker history --no-trunc --format '{{.Size}}\t{{.CreatedBy}}' boss-man-runner:ci | sort -h -r | head -8 | cut -c1-200
       - name: Landlock fence works in the runner image on this architecture
         run: scripts/image-tests.sh fence
       - name: Network guard blocks a private address it wasn't told to allow (real nftables)
