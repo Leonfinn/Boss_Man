@@ -523,20 +523,54 @@ describe("the main-CI watcher", () => {
     ctx = await setup();
     const c = ctx;
     expect(await latestDailyInstall(c.db, c.company.id)).toBeNull();
-    c.gh.runs = [run(80, "success", sha("a"), { event: "schedule", name: "Daily install test", createdAt: "2026-11-11T05:23:00Z" })];
+    const step = "Run the install commands from the live website, unchanged";
+    const [first, second, third] = [-3, -2, -1].map((days) => `${daysFromToday(days)}T05:23:00Z`);
+    const daily = (id: number, conclusion: string, createdAt: string) => run(id, conclusion, sha("a"), { event: "schedule", name: "Daily install test", createdAt });
+    c.gh.runs = [daily(80, "success", first!)];
+    c.gh.jobs[80] = [job("live install", [[step, "success"]])];
     await c.service.run();
-    expect(await latestDailyInstall(c.db, c.company.id)).toEqual({ project: "Site", result: "pass", at: "2026-11-11T05:23:00Z", url: "https://github.com/leon/site/actions/runs/80", headSha: sha("a"), failedSteps: [] });
+    expect(await latestDailyInstall(c.db, c.company.id)).toEqual({ project: "Site", result: "pass", at: first, url: "https://github.com/leon/site/actions/runs/80", headSha: sha("a"), failedSteps: [] });
     // A cancelled run (a newer one on the same workflow) says nothing about the website: the green result stays.
-    c.gh.runs = [run(81, "cancelled", sha("a"), { event: "schedule", name: "Daily install test", createdAt: "2026-11-12T05:23:00Z" }), ...c.gh.runs];
+    c.gh.runs = [daily(81, "cancelled", second!), ...c.gh.runs];
     await c.service.run();
     expect(await latestDailyInstall(c.db, c.company.id)).toMatchObject({ result: "pass", url: "https://github.com/leon/site/actions/runs/80" });
     // A red run replaces it.
-    const step = "Run the install commands from the live website, unchanged";
-    c.gh.runs = [run(82, "failure", sha("a"), { event: "schedule", name: "Daily install test", createdAt: "2026-11-13T05:23:00Z" }), ...c.gh.runs];
+    c.gh.runs = [daily(82, "failure", third!), ...c.gh.runs];
     c.gh.jobs[82] = [job("live install", [["Set up job", "success"], [step, "failure"]])];
     c.gh.log = "FAIL: command 1 from the live page did not install a healthy Boss Man";
     await c.service.run();
-    expect(await latestDailyInstall(c.db, c.company.id)).toMatchObject({ result: "fail", url: "https://github.com/leon/site/actions/runs/82", at: "2026-11-13T05:23:00Z" });
+    expect(await latestDailyInstall(c.db, c.company.id)).toMatchObject({ result: "fail", url: "https://github.com/leon/site/actions/runs/82", at: third });
+  });
+
+  it("BOS-4139: a green daily install run that skipped both machines does not clear a failure or record a pass", async () => {
+    ctx = await setup();
+    const c = ctx;
+    const step = "Run the install commands from the live website, unchanged";
+    const daily = (id: number, conclusion: string) => run(id, conclusion, sha("a"), { event: "schedule", name: "Daily install test" });
+    c.gh.log = "FAIL: command 1 from the live page did not install a healthy Boss Man";
+    c.gh.runs = [daily(83, "failure")];
+    c.gh.jobs[83] = [job("live install", [[step, "failure"]])];
+    await c.service.run();
+    const [ticket] = (await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).filter((t) => t.title.startsWith("The website's install command"));
+    // The hourly check found nothing new: the gate job ran, the machines did not.
+    c.gh.runs = [daily(84, "success"), ...c.gh.runs];
+    c.gh.jobs[84] = [job("gate (is there anything new to test?)", []), { ...job("live install", []), conclusion: "skipped" }];
+    // Read twice: the second pass has no unread run and must still say the website is broken.
+    for (let pass = 0; pass < 2; pass++) {
+      await c.service.run();
+      expect(await mainCiFailures(c.db, c.project.id)).toHaveLength(1);
+      expect(await c.notesOn(ticket!.id)).toEqual([]);
+      expect(await latestDailyInstall(c.db, c.company.id)).toMatchObject({ result: "fail", url: "https://github.com/leon/site/actions/runs/83" });
+      expect((await c.service.statuses())[0]!.status.state).toBe("failing");
+    }
+    // A run whose machines did pass clears it.
+    c.gh.runs = [daily(85, "success"), ...c.gh.runs];
+    c.gh.jobs[85] = [job("live install", [[step, "success"]])];
+    await c.service.run();
+    expect(await mainCiFailures(c.db, c.project.id)).toHaveLength(0);
+    expect((await c.notesOn(ticket!.id)).join("\n")).toContain("green again");
+    expect(await latestDailyInstall(c.db, c.company.id)).toMatchObject({ result: "pass", url: "https://github.com/leon/site/actions/runs/85" });
+    expect((await c.service.statuses())[0]!.status.state).toBe("green");
   });
 
   it("BOS-4139: a ticket the CEO opened by hand for the daily install failure is not opened a second time", async () => {

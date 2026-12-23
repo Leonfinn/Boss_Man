@@ -147,4 +147,25 @@ rm -f "$T/site/unhealthy"
 run big LIVE_INSTALL_OUT_MAX_KB=1
 [ "$?" = 1 ] && jq -r .reason "$T/big/result.json" | grep -q "ceiling" && ok "an output folder over its size ceiling fails the run" || bad "ceiling: $(cat "$T/big.out")"
 
+# 10. The hourly check's key (BOS-4139): the same while the website is unchanged, new after a publish or a changed command.
+published_key() { env LIVE_INSTALL_SITE_URL="$base" scripts/live-install-published-key.sh 2>"$T/key.err"; }
+rm -f "$T/site/published.txt"
+unstamped="$(published_key)"
+[ -n "$unstamped" ] && [ "$(published_key)" = "$unstamped" ] && ok "a site with no publish stamp has a steady key" || bad "key with no stamp: $unstamped $(cat "$T/key.err")"
+echo "abc1234 first" > "$T/site/published.txt"
+first="$(published_key)"
+[ -n "$first" ] && [ "$first" != "$unstamped" ] && [ "$(published_key)" = "$first" ] && ok "a publish stamp gives a steady key of its own" || bad "key with a stamp: $first"
+echo "abc1234 second" > "$T/site/published.txt"
+second="$(published_key)"
+[ -n "$second" ] && [ "$second" != "$first" ] && ok "a new publish of the same commit changes the key" || bad "key after a publish: $second"
+cp "$T/site/guides/install-on-linux" "$T/guide.saved"
+sed 's/install-images\.sh/install-images.sh --yes/g' "$T/guide.saved" > "$T/site/guides/install-on-linux"
+changed="$(published_key)"
+[ -n "$changed" ] && [ "$changed" != "$second" ] && ok "a changed install command changes the key" || bad "key after a command change: $changed"
+rm -f "$T/site/guides/install-on-linux"
+missing="$(published_key)"
+rc=$?
+[ "$rc" != 0 ] && [ -z "$missing" ] && ok "an unreadable page gives no key" || bad "missing page: $missing"
+cp "$T/guide.saved" "$T/site/guides/install-on-linux"
+
 exit "$fail"

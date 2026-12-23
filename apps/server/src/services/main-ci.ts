@@ -202,7 +202,7 @@ type ProjectState = {
   commentMark?: number;
   /** BOS-4159: newest finished Publish images run on main, read before a Release card is raised. */
   latestPublish?: LatestPublishRun;
-  /** BOS-4139: newest finished (green or red) daily install test run on main, shown by server_status; a cancelled run is not kept. */
+  /** BOS-4139: newest daily install test run on main that tested the website, green or red, shown by server_status. */
   latestDailyInstall?: LatestPublishRun;
   /** BOS-4159: open ticket on the release owner's queue collecting cancelled Release runs when no press ticket is open. */
   cancelledReleaseTicketId?: string;
@@ -1116,11 +1116,13 @@ export function mainCiService(
         continue;
       }
       // BOS-4148: a rehearsal that found nothing to rehearse ends green with its release job skipped. That says nothing
-      // either way, so an earlier red rehearsal stays open.
-      if (run.conclusion === "success" && isRehearsalWorkflow(workflow)) {
+      // either way, so an earlier red rehearsal stays open. BOS-4139: the same for a daily install test whose machines
+      // were skipped (nothing new on the website), which would otherwise call a broken install command fixed.
+      const testingJob = isRehearsalWorkflow(workflow) ? /^release$/ : workflow === DAILY_INSTALL_WORKFLOW ? /^live install/ : null;
+      if (run.conclusion === "success" && testingJob) {
         let ran: boolean;
         try {
-          ran = (await deps.gitHosts.runJobs(cfg, token, run.id)).some((j) => j.name === "release" && j.conclusion !== "skipped");
+          ran = (await deps.gitHosts.runJobs(cfg, token, run.id)).some((j) => testingJob.test(j.name) && j.conclusion !== "skipped");
         } catch (err) {
           deps.log?.(`main CI: couldn't read run ${run.id}: ${(err as Error).message}`);
           break;
@@ -1217,6 +1219,18 @@ export function mainCiService(
         if (run.id === newest.id) newestFound = found;
       }
       const isFailure = bad || found.length > 0;
+      // BOS-4139: the newest run that really tested the website, for server_status (a green one too, so "passed at <time>" shows).
+      if (workflow === DAILY_INSTALL_WORKFLOW && (isFailure || run.conclusion === "success") && run.id >= (state.latestDailyInstall?.runId ?? 0)) {
+        state.latestDailyInstall = {
+          runId: run.id,
+          ...(run.runNumber ? { runNumber: run.runNumber } : {}),
+          conclusion: !isFailure ? "success" : bad ? String(run.conclusion) : "failure",
+          createdAt: run.createdAt,
+          headSha: run.headSha,
+          url: run.url,
+          failedSteps: [...new Map(found.map((f) => [f.key, { job: f.job, step: f.step }])).values()],
+        };
+      }
       const current = new Set(found.map((f) => f.key));
       // Failures this workflow no longer shows: green again.
       for (const [key, o] of Object.entries(state.open)) {
@@ -1395,6 +1409,11 @@ export function mainCiService(
       }
       judged[run.id] = run.attempt;
       }
+      // BOS-4139: most daily install runs test nothing, so a failure still open after them means the website is still broken.
+      if (workflow === DAILY_INSTALL_WORKFLOW && !newestFailed && Object.values(state.open).some((o) => o.workflow === workflow)) {
+        newestFailed = true;
+        failing++;
+      }
       if (!newestFailed && HICCUP.has(String(newest.conclusion)) && !runs.some((r) => r.name === workflow && r.id > newest.id)) hiccupWorkflows.push(workflow);
       // BOS-4159: record the newest finished Publish images run so Release card raisers see a failure before raising.
       if (isPublishWorkflow(workflow, newest.path)) {
@@ -1428,27 +1447,6 @@ export function mainCiService(
           };
         }
       }
-    }
-    // BOS-4139: the newest finished daily install test run, for server_status (a green run too, so "passed at <time>" is shown).
-    // A cancelled or skipped run says nothing about the website, so the earlier result stays.
-    for (const [workflow, newest] of latest) {
-      if (workflow !== DAILY_INSTALL_WORKFLOW) continue;
-      const failed = BAD.has(String(newest.conclusion)) || Object.values(state.open).some((o) => o.workflow === workflow && o.runs.includes(newest.url));
-      if (newest.conclusion !== "success" && !failed) continue;
-      const steps = failed
-        ? Object.values(state.open)
-            .filter((o) => o.workflow === workflow && o.runs.includes(newest.url))
-            .map((o) => ({ job: o.job ?? "(job)", step: o.step ?? "(step)" }))
-        : [];
-      state.latestDailyInstall = {
-        runId: newest.id,
-        ...(newest.runNumber ? { runNumber: newest.runNumber } : {}),
-        conclusion: failed ? (BAD.has(String(newest.conclusion)) ? String(newest.conclusion) : "failure") : "success",
-        createdAt: newest.createdAt,
-        headSha: newest.headSha,
-        url: newest.url,
-        failedSteps: steps,
-      };
     }
     // BOS-4154: failures the workflows reported on the commit, for runs the pass above couldn't read (deleted before it ran).
     // Not fatal: the runs read above still count, and the mark stays, so the next pass reads the comments again.

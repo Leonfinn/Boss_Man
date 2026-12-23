@@ -73,11 +73,9 @@ FAKE
 cat >"$t/bin/curl" <<'FAKE'
 #!/usr/bin/env bash
 [ -z "${CURL_FAIL:-}" ] || exit 22
-out=""; url=""; data=""
-while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; -d) data="$2"; shift 2 ;; http*) url="$1"; shift ;; *) shift ;; esac; done
+out=""; url=""
+while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; http*) url="$1"; shift ;; *) shift ;; esac; done
 case "$url" in
-  # The daily install test's start (BOS-4139): logged apart from FAKE_LOG, which the call-order check reads. DISPATCH_FAIL refuses it.
-  */dispatches) [ -z "${DISPATCH_FAIL:-}" ] || exit 22; echo "POST $url $data" >>"$FAKE_DISPATCH_LOG" ;;
   */releases\?*) echo '[{"draft":false,"tag_name":"v0.1.0-beta.5","assets":[{"name":"images.env","browser_download_url":"https://example.test/images.env"},{"name":"install-result.json","browser_download_url":"https://example.test/install-result.json"}]},{"draft":true,"tag_name":"v0.1.0-beta.6","assets":[]}]' ;;
   */install-result.json) echo '{"version":"0.1.0","date":"2026-11-23","result":"pass","minutes":6}' >"$out" ;;
   *) exit 22 ;;
@@ -85,7 +83,7 @@ esac
 FAKE
 chmod +x "$t/bin/node" "$t/bin/wrangler" "$t/bin/curl"
 unset GITHUB_REPOSITORY INSTALL_RESULT_FILE
-export PATH="$t/bin:$PATH" FAKE_LOG="$t/calls.log" FAKE_DISPATCH_LOG="$t/dispatch.log"
+export PATH="$t/bin:$PATH" FAKE_LOG="$t/calls.log"
 unset GITHUB_TOKEN
 
 # Run the publish script. Where the sandbox can't run a new file by path, the fake `node` reads the stub hook's text
@@ -179,27 +177,8 @@ grep -qx "install_result=" "$FAKE_LOG" || fail "the build should get no result f
 grep -qx "released_versions=" "$FAKE_LOG" || fail "the build should get no release list when it cannot be read: $(grep released_versions "$FAKE_LOG")"
 grep -q "no install test result found" "$t/out" || fail "the missing result should be said"
 
-# 10. After a deploy the daily install test is started on the live page (BOS-4139), best effort.
-# 10a. With a token and the repository named: one POST to that workflow, on main. No token ever reaches the output.
-: >"$t/dispatch.log"
-GITHUB_TOKEN=tok-not-real GITHUB_REPOSITORY=owner/repo CF_PAGES_PROJECT=site WRANGLER=wrangler DIST_TMP="$t/run10a" SITE_URL="https://example.test" \
-  run || fail "publish with a token should succeed"
-grep -qxF 'POST https://api.github.com/repos/owner/repo/actions/workflows/live-install-test.yml/dispatches {"ref":"main"}' "$t/dispatch.log" || fail "the daily install test was not started: $(cat "$t/dispatch.log")"
-grep -q "started the daily install test" "$t/out" || fail "the start should be said"
-grep -q "tok-not-real" "$t/out" && fail "the token must never reach the output"
-# 10b. A refusal (no permission, workflow not on the branch) never fails the publish and says the next daily run covers it.
-: >"$t/dispatch.log"
-DISPATCH_FAIL=1 GITHUB_TOKEN=tok-not-real GITHUB_REPOSITORY=owner/repo CF_PAGES_PROJECT=site WRANGLER=wrangler DIST_TMP="$t/run10b" SITE_URL="https://example.test" \
-  run || fail "a refused start must not fail the publish"
-grep -q "could not start the daily install test" "$t/out" || fail "a refused start should be said: $(cat "$t/out")"
-# 10c. No token: nothing is sent, and the log says why.
-: >"$t/dispatch.log"
-GITHUB_REPOSITORY=owner/repo CF_PAGES_PROJECT=site WRANGLER=wrangler DIST_TMP="$t/run10c" SITE_URL="https://example.test" run || fail "publish with no token should succeed"
-[ ! -s "$t/dispatch.log" ] || fail "with no token nothing should be sent: $(cat "$t/dispatch.log")"
-grep -q "no GitHub token here" "$t/out" || fail "with no token the log should say so: $(cat "$t/out")"
-# 10d. A build-only publish (no project) starts nothing: nothing new is live.
-: >"$t/dispatch.log"
-GITHUB_TOKEN=tok-not-real GITHUB_REPOSITORY=owner/repo CF_PAGES_PROJECT='' DIST_TMP="$t/run10d" SITE_URL="https://example.test" run || fail "build-only publish should succeed"
-[ ! -s "$t/dispatch.log" ] || fail "a build-only publish must not start the test"
+# 10. What is deployed carries a publish stamp, which the install test's hourly check reads from the live site (BOS-4139).
+CF_PAGES_PROJECT=site WRANGLER=wrangler DIST_TMP="$t/run10" SITE_URL="https://example.test" run || fail "publish should succeed"
+grep -qE '^[^ ]+ [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$' "$t/run10/dist/published.txt" || fail "the deployed site should carry a publish stamp"
 
 echo "publish-site.test.sh: all passed"
