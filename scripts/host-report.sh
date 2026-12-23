@@ -56,7 +56,7 @@ if [[ -n ${BOSSMAN_REPORT_ENV:-} ]]; then
         BOSSMAN_BIND | BOSSMAN_HOST_PORT | BOSSMAN_PORTAL_BIND | BOSSMAN_PORTAL_HOST_PORT | PENPOT_BIND | PENPOT_HOST_PORT | \
         NTFY_BIND | NTFY_HOST_PORT | BOSSMAN_REPORT_DOCKER_DIR | BOSSMAN_REPORT_PROBE | BOSSMAN_REPORT_PROBE_AT | \
         BOSSMAN_REPORT_PROBE_ENC | BOSSMAN_REPORT_HOLD_SIZE | BOSSMAN_REPORT_NETGUARD_ENV | BOSSMAN_REPORT_NETGUARD_LINES | \
-        BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR | BOSSMAN_REPORT_LOG_SIZES | BOSSMAN_REPORT_PENPOT_CONFIGURED)
+        BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR | BOSSMAN_REPORT_LOG_SIZES | BOSSMAN_REPORT_PROJECT | BOSSMAN_REPORT_STACK | BOSSMAN_REPORT_PENPOT_CONFIGURED)
         export "${_kv%%=*}=${_kv#*=}"; _report_env_keys+=" ${_kv%%=*}" ;;
     esac
   done < <(printf '%s' "$BOSSMAN_REPORT_ENV" | base64 -d 2>/dev/null || true)
@@ -260,15 +260,35 @@ docker_bytes() { # "72.3MiB" -> bytes
   esac
   docker_size_bytes "$s"
 }
+# BOS-4108: this install's own Compose project and stack, so the server can group its containers by part without
+# mistaking another project's (Penpot, staging, an unrelated app) for this install's server or database. Root hands
+# the live project over in BOSSMAN_REPORT_PROJECT (and the stack in BOSSMAN_REPORT_STACK); by hand this reads the
+# checkout's .env and compose file, with the default stack's name as the last resort.
+own_compose_project() {
+  local p="${BOSSMAN_REPORT_PROJECT:-}"
+  if [[ -z $p && -r $REPO/.env ]]; then p="$(grep -s '^COMPOSE_PROJECT_NAME=' "$REPO/.env" | tail -1 | cut -d= -f2- || true)"; fi
+  if [[ -z $p && -r $REPO/docker-compose.yml ]]; then p="$(grep -sE '^name:[[:space:]]*[A-Za-z0-9_.-]+' "$REPO/docker-compose.yml" | head -n1 | sed -E 's/^name:[[:space:]]*//' || true)"; fi
+  p="${p//\"/}"; p="${p//\'/}"; p="${p//[[:space:]]/}"
+  [[ $p =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]] || p="boss-man"
+  printf '%s' "$p"
+}
+own_compose_stack() {
+  local s="${BOSSMAN_REPORT_STACK:-${BOSSMAN_STACK:-}}"
+  if [[ -z $s && -r $REPO/.env ]]; then s="$(grep -s '^BOSSMAN_STACK=' "$REPO/.env" | tail -1 | cut -d= -f2- || true)"; fi
+  s="${s//\"/}"; s="${s//\'/}"; s="${s//[[:space:]]/}"
+  [[ $s =~ ^[a-z0-9][a-z0-9]{0,15}$ ]] || s=""
+  printf '%s' "$s"
+}
 # BOS-4108: the per-container memory and log readings, so "what is using the memory" needs no owner card. One
 # `docker stats --no-stream` (memory in use, for every container that is up), then a `docker inspect` per container for
-# its configured memory limit, its log driver's own file and its configured size, and root's size of that file
-# (BOSSMAN_REPORT_LOG_SIZES), which the reporter may not open itself. Sets CONTAINER_READINGS (a JSON object of
-# name -> {memoryBytes, memoryLimitBytes, logBytes, logLimitBytes}) and CONTAINER_NO_LOG_LIMIT (the names of containers
-# whose log has data but no size limit, so it can grow until the disk is full). Every read goes through docker_read, so
-# root records the same calls (report_docker_facts) and the reporter reads root's copy back; by hand it runs docker.
+# its configured memory limit, its log driver's own file and its configured size, the labels that say which project
+# it belongs to, and root's size of that file (BOSSMAN_REPORT_LOG_SIZES), which the reporter may not open itself. Sets
+# CONTAINER_READINGS (a JSON object of name -> {memoryBytes, memoryLimitBytes, logBytes, logLimitBytes, ...labels}).
+# Every read goes through docker_read, so root records the same calls (report_docker_facts) and the reporter reads
+# root's copy back; by hand it runs docker. A failed or timed-out stats read leaves the section out entirely rather
+# than reporting every container as 0 bytes in use.
 container_facts() {
-  CONTAINER_READINGS="" CONTAINER_NO_LOG_LIMIT=""
+  CONTAINER_READINGS=""
   [[ -n ${BOSSMAN_REPORT_DOCKER_DIR:-} ]] || have_docker || return 0
   # The containers to read: Compose services (a source install's stack and an image install's database, proxy, backup and
   # updater), launcher containers (every runner and network guard), and any container carrying the image install's label
@@ -292,9 +312,10 @@ container_facts() {
   done < <(printf '%s\n' "$stats")
   ((${#cids[@]})) || return 0
   # `docker stats --no-stream` with one explicit --format (Jane's BOS-2890 condition). Only containers that are up are
-  # in it; a stopped one holds no memory, so it reads as 0 in use (below).
+  # in it; a stopped one holds no memory, so it reads as 0 in use (below). docker_read_ok tells a failed or timed-out
+  # read from a successful one: with no stats reading at all, memory in use is unknown, so the whole section is left out.
   local -A mem_use=()
-  stats="$(docker_read stats --no-stream --format '{{.ID}}\t{{.Name}}\t{{.MemUsage}}' "${cids[@]}")" || stats=""
+  if ! stats="$(docker_read_ok stats --no-stream --format '{{.ID}}\t{{.Name}}\t{{.MemUsage}}' "${cids[@]}")"; then return 0; fi
   local use i
   while IFS=$'\t' read -r cid cname use; do
     [[ -n $cid && -n $use ]] || continue
@@ -307,21 +328,32 @@ container_facts() {
     done
     [[ -n ${mem_use[$cid]:-} ]] || mem_use[$cid]="$(docker_bytes "$use")"
   done < <(printf '%s\n' "$stats")
-  local out="" sep="" nolog="" nolog_sep=""
-  local loginfo path lsize log_bytes limit_bytes mem_raw rest
+  local out="" sep=""
+  # The container's fields: its log file and driver, its configured memory limit, and the labels that place it in this
+  # install or another project. The labels are checked below before they reach JSON.
+  # shellcheck disable=SC2016 # Go template for docker, not shell expansion
+  local inspect_fmt='{{.LogPath}}|{{.HostConfig.LogConfig.Type}}|{{index .HostConfig.LogConfig.Config "max-size"}}|{{.HostConfig.Memory}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "boss-man.stack"}}|{{index .Config.Labels "boss-man.launcher"}}|{{index .Config.Labels "com.bossman.install"}}'
+  local loginfo path _driver lsize log_bytes limit_bytes mem_raw rest cproject cservice cstack clauncher cinstall
   for i in "${!cids[@]}"; do
     cid="${cids[$i]}" cname="${cnames[$i]}"
     use="${mem_use[$cid]:-}"
     [[ $use =~ ^[0-9]+$ ]] || use=0
     # The container's configured memory limit, its log driver's own file and that driver's configured max-size (empty when
-    # none is set). A driver with no LogPath (journald, syslog) keeps no file here, so its log size is left out, never
-    # guessed at; HostConfig.Memory is 0 when no limit is configured (stats then shows the host's total instead).
-    loginfo="$(docker_read inspect -f '{{.LogPath}}|{{.HostConfig.LogConfig.Type}}|{{index .HostConfig.LogConfig.Config "max-size"}}|{{.HostConfig.Memory}}' "$cid")" || loginfo=""
-    path="${loginfo%%|*}"; rest="${loginfo#*|}"
-    rest="${rest#*|}"; lsize="${rest%%|*}"; mem_raw="${rest#*|}"
+    # none is set), and the labels that place it. A driver with no LogPath (journald, syslog) keeps no file here, so its
+    # log size is left out, never guessed at; HostConfig.Memory is 0 when no limit is configured (stats then shows the
+    # host's total instead).
+    loginfo="$(docker_read inspect -f "$inspect_fmt" "$cid")" || loginfo=""
+    IFS='|' read -r path _driver lsize mem_raw cproject cservice cstack clauncher cinstall <<<"$loginfo"
     [[ $path == '<no value>' ]] && path=""
     [[ $lsize == '<no value>' ]] && lsize=""
     [[ $mem_raw == '<no value>' ]] && mem_raw=""
+    cproject="${cproject//<no value>/}"; cservice="${cservice//<no value>/}"; cstack="${cstack//<no value>/}"
+    clauncher="${clauncher//<no value>/}"; cinstall="${cinstall//<no value>/}"
+    [[ $cproject =~ ^[a-z0-9][a-z0-9_.-]{0,100}$ ]] || cproject=""
+    [[ $cservice =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$ ]] || cservice=""
+    [[ $cstack =~ ^[a-z0-9][a-z0-9]{0,15}$ ]] || cstack=""
+    [[ $cinstall =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$ ]] || cinstall=""
+    [[ $clauncher == 1 ]] || clauncher=""
     log_bytes=""
     if [[ -n $path && $path =~ ^/[A-Za-z0-9_./@+-]{1,400}$ ]]; then
       # Root stats the file and hands over one "<id> <bytes>" per line (the reporter may not open a root-owned path).
@@ -336,12 +368,14 @@ container_facts() {
     [[ $mem_raw =~ ^[0-9]+$ && $mem_raw -gt 0 ]] && out+=", \"memoryLimitBytes\": $mem_raw"
     [[ -n $log_bytes ]] && out+=", \"logBytes\": $log_bytes"
     [[ -n $limit_bytes ]] && out+=", \"logLimitBytes\": $limit_bytes"
+    [[ -n $cproject ]] && out+=", \"project\": $(jstr "$cproject")"
+    [[ -n $cservice ]] && out+=", \"service\": $(jstr "$cservice")"
+    [[ -n $cstack ]] && out+=", \"stack\": $(jstr "$cstack")"
+    [[ -n $cinstall ]] && out+=", \"install\": $(jstr "$cinstall")"
+    [[ -n $clauncher ]] && out+=", \"launcher\": true"
     out+="}"; sep=", "
-    # A log with data and no size limit can grow until the disk is full: name it, so the panel can say which.
-    if [[ -n $log_bytes && -z $limit_bytes ]]; then nolog+="$nolog_sep$cname"; nolog_sep="; "; fi
   done
   CONTAINER_READINGS="{$out}"
-  CONTAINER_NO_LOG_LIMIT="${nolog:0:450}"
   return 0
 }
 env_value() { # key: the value of KEY in the checkout's .env (environment first); only called for keys on PORT_KEYS
@@ -444,7 +478,7 @@ host_extra_facts() {
   done
   if bluegreen_enabled; then bg=true; colour="$(live_colour 2>/dev/null)" || colour=""; fi
   out+="$sep\"paths\": {\"install\": $(jstr "$installdir"), \"src\": $(jstr "$srcdir"), \"deployer\": $(jstr "$deployerdir")}"
-  out+="$sep\"compose\": {\"files\": [$cfl], \"bluegreen\": $bg, \"liveColour\": $(jstr "$colour")}"
+  out+="$sep\"compose\": {\"files\": [$cfl], \"bluegreen\": $bg, \"liveColour\": $(jstr "$colour"), \"project\": $(jstr "$(own_compose_project)"), \"stack\": $(jstr "$(own_compose_stack)")}"
   # --- DR-052: the .env file the stack starts with, so an owner card can name it ({{host.env.file}}) instead of
   # saying ".env". This deployer runs every compose command from $REPO with no --env-file, so Compose reads the .env
   # there; that file is reported only when it exists. The server never works it out from the src folder itself.
@@ -644,10 +678,9 @@ host_extra_facts() {
   # --- BOS-4108: memory in use, memory limit, log size and log limit for each container (server, database, each runner,
   # anything else), so "what is using the memory" needs no owner card. The names are the host's own container names,
   # which the server shows and never puts on a card without its own wording. Left out when docker reports nothing.
-  CONTAINER_READINGS="" CONTAINER_NO_LOG_LIMIT=""
+  CONTAINER_READINGS=""
   container_facts || true
   [[ -n $CONTAINER_READINGS ]] && out+="$sep\"containers\": $CONTAINER_READINGS"
-  CONTAINER_NO_LOG_LIMIT_SUMMARY="$CONTAINER_NO_LOG_LIMIT"
   # --- read-only checks (DR-024), chosen by name from this fixed list
   # BOS-986: container_status counts only containers that are not running AND are meant to be. A one-shot setup or
   # init container that finished (exit 0, restart policy "no") is not a fault, and neither is the blue/green standby
@@ -802,14 +835,6 @@ host_extra_facts() {
     # shellcheck disable=SC2086 # docker's own ids, one per line, are meant to split
     while read -r r; do [[ $r =~ ^[0-9]+$ ]] && ((r > maxrestart)) && maxrestart=$r; done < <(docker_read inspect -f '{{.RestartCount}}' $rids)
     checks+="$csep\"restart_counts\": {\"max\": $maxrestart}"; csep=", "
-    # BOS-4108: every container whose log has data and no size limit, named, so the panel can say which can fill the
-    # disk. An empty names fact means none, which the server reads as "missing"; the count beside it says whether it ran.
-    if [[ -n $CONTAINER_READINGS ]]; then
-      local nogc=0
-      [[ -n ${CONTAINER_NO_LOG_LIMIT_SUMMARY:-} ]] && nogc="$(printf '%s' "$CONTAINER_NO_LOG_LIMIT_SUMMARY" | grep -o '; ' | wc -l | tr -d ' ')"
-      [[ -n ${CONTAINER_NO_LOG_LIMIT_SUMMARY:-} ]] && nogc=$((nogc + 1))
-      checks+="$csep\"container_memory\": {\"noLogLimit\": $nogc, \"noLogLimitNames\": $(jstr "${CONTAINER_NO_LOG_LIMIT_SUMMARY:-}")}"; csep=", "
-    fi
   fi
   local sizes="" ssep="" sf sz
   # BOS-2890: the reporter no longer opens the deployer's `state/` (root 700) for anything, so it does not stat

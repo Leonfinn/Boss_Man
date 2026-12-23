@@ -1247,7 +1247,7 @@ report_docker_facts() { # dir
   : >"$state_dir/report-log-sizes.txt" 2>/dev/null || true
   if ((${#cids[@]})); then
     dkr stats --no-stream --format '{{.ID}}\t{{.Name}}\t{{.MemUsage}}' "${cids[@]}"
-    local inspect_fmt='{{.LogPath}}|{{.HostConfig.LogConfig.Type}}|{{index .HostConfig.LogConfig.Config "max-size"}}|{{.HostConfig.Memory}}'
+    local inspect_fmt='{{.LogPath}}|{{.HostConfig.LogConfig.Type}}|{{index .HostConfig.LogConfig.Config "max-size"}}|{{.HostConfig.Memory}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "boss-man.stack"}}|{{index .Config.Labels "boss-man.launcher"}}|{{index .Config.Labels "com.bossman.install"}}'
     local loginfo logpath logsize
     for ccid in "${cids[@]}"; do
       dkr inspect -f "$inspect_fmt" "$ccid"
@@ -1341,7 +1341,7 @@ report_env_block() {
       BOSSMAN_BIND BOSSMAN_HOST_PORT BOSSMAN_PORTAL_BIND BOSSMAN_PORTAL_HOST_PORT PENPOT_BIND PENPOT_HOST_PORT NTFY_BIND NTFY_HOST_PORT \
       BOSSMAN_REPORT_DOCKER_DIR BOSSMAN_REPORT_PROBE BOSSMAN_REPORT_PROBE_AT BOSSMAN_REPORT_PROBE_ENC \
       BOSSMAN_REPORT_HOLD_SIZE BOSSMAN_REPORT_NETGUARD_ENV BOSSMAN_REPORT_NETGUARD_LINES \
-      BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR BOSSMAN_REPORT_LOG_SIZES BOSSMAN_REPORT_PENPOT_CONFIGURED; do
+      BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR BOSSMAN_REPORT_LOG_SIZES BOSSMAN_REPORT_PROJECT BOSSMAN_REPORT_STACK BOSSMAN_REPORT_PENPOT_CONFIGURED; do
       [[ -n ${!k:-} ]] && printf '%s=%s\0' "$k" "${!k}"
     done
   } | base64 -w0 2>/dev/null || true
@@ -1650,6 +1650,12 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
     # shellcheck disable=SC2034 # read by name in report_env_block
     BOSSMAN_REPORT_LOG_SIZES=""
   fi
+  # BOS-4108: this install's live Compose project and stack, so the report labels only its own server/database/runners.
+  # shellcheck disable=SC2034 # read by name in report_env_block
+  BOSSMAN_REPORT_PROJECT="$(compose_project 2>/dev/null || true)"
+  # shellcheck disable=SC2034 # read by name in report_env_block
+  BOSSMAN_REPORT_STACK="${BOSSMAN_STACK:-$(env_file_value BOSSMAN_STACK)}"
+  BOSSMAN_REPORT_STACK="${BOSSMAN_REPORT_STACK//[\'\"]/}"
   # BOS-3347: root hands over the network guard's allow lines, but only for a checkout root owns: there the reporter runs as
   # `nobody` and cannot open a private .env, and only root could have put a link or another file at that path. An ordinary owner's
   # reporter runs as that owner and reads its own .env; a by-hand run is the file's reader already.

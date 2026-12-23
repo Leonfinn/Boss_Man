@@ -91,6 +91,8 @@ type ServerHealthView = {
   biggestTables?: { name: string; bytes: number; weekAgoBytes?: number | null }[];
   /** BOS-4108: memory in use by container part with the total, and the containers whose log has no size limit. Absent from an older server. */
   memory?: { totalBytes: number; parts: { key: string; label: string; kind: "server" | "database" | "runner" | "other"; memoryBytes: number; memoryLimitBytes: number | null }[]; noLogLimit: string[] } | null;
+  /** BOS-4108: why memory is null: an image install has no host report yet, or the host report has not included it. */
+  memoryMissing?: "image-install" | "host-report" | null;
   limits: { statementTimeouts: number; poolFull: number };
   /** BOS-4241: last 24 hours' GitHub writes per kind and token from the hourly write limiter. */
   githubWrites?: GithubWriteHealthView;
@@ -301,17 +303,24 @@ export function BiggestTables({ tables }: { tables: { name: string; bytes: numbe
   );
 }
 
-/** BOS-4108: what each part of Boss Man is using memory for now (server, database, each runner, other containers) with
+/** BOS-4108: what each part of Boss Man is using memory for (server, database, each runner, other containers) with
  * the total, and which containers' logs have no size limit and so can grow until the disk is full. Null: the host has
- * reported no per-container readings, so nothing is shown (rather than a wrong zero). */
-export function MemoryByPart({ memory }: { memory: ServerHealthView["memory"] }) {
-  if (!memory) return null;
+ * reported no per-container readings, so the line says it is not measured here (rather than showing a wrong zero). */
+export function MemoryByPart({ memory, missing }: { memory: ServerHealthView["memory"]; missing?: ServerHealthView["memoryMissing"] }) {
+  if (!memory) {
+    if (!missing) return null;
+    return (
+      <li data-testid="health-memory-not-measured">
+        Memory by part: not measured on this install{missing === "image-install" ? " (image installs do not report it yet)" : " (the host report has not included it yet; it updates within a minute of the host deployer update)"}.
+      </li>
+    );
+  }
   const memGb = (b: number) => (b < 1024 ** 2 ? `${(b / 1024).toFixed(0)} kB` : b < 1024 ** 3 ? `${(b / 1024 ** 2).toFixed(0)} MB` : `${(b / 1024 ** 3).toFixed(2)} GB`);
   // Biggest first, but always the total; a part with 0 in use is kept so the list reads as the whole.
   const parts = [...memory.parts].sort((a, b) => b.memoryBytes - a.memoryBytes);
   return (
     <li data-testid="health-memory">
-      Memory by part (in use now, of {memGb(memory.totalBytes)} in all):{" "}
+      Memory in use by part (as the host last reported; {memGb(memory.totalBytes)} in all):{" "}
       {parts.map((p) => `${p.label} ${memGb(p.memoryBytes)}${p.memoryLimitBytes !== null ? ` of ${memGb(p.memoryLimitBytes)} allowed` : ""}`).join(" · ")}
       {memory.noLogLimit.length ? (
         <span className="error" data-testid="health-log-no-limit"> Logs with no size limit, can grow until the disk is full: {memory.noLogLimit.join(", ")}.</span>
@@ -385,7 +394,7 @@ export function ServerHealth() {
   return (
     <Section id="server-health-h" title="Server health">
       <p className="muted" style={{ fontSize: 14 }}>
-        Free space on the disk holding the server's data, where the used space goes (the lines add up to it, and "Not itemised" is what is not broken down), how much of it Docker's images, rebuild leftovers, volumes and containers use, the size of the database, and queries that were cut off or are running long. It also shows how much memory each part of Boss Man is using now (the server, the database, the runners and other containers) with the total, and names any container whose log has no size limit and so can grow until the disk is full. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days); that warning names the Docker part (images, rebuild leftovers, volumes or containers) or the ticket workspaces that grew most, and how much of that Docker part in all can be freed, so you know what to clean up. Nothing is stopped by it. Each Boss Man folder in the list shows the ceiling its clean-up is set to keep it under; the CEO is told, not you, when a folder stays over its ceiling for 24 hours or, with no ceiling, grows 7 days in a row.
+        Free space on the disk holding the server's data, where the used space goes (the lines add up to it, and "Not itemised" is what is not broken down), how much of it Docker's images, rebuild leftovers, volumes and containers use, the size of the database, and queries that were cut off or are running long. It also shows, when the host reports it, how much memory each part of Boss Man is using (the server, the database, the runners and other containers) with the total, and names any container whose log has no size limit and so can grow until the disk is full; image installs do not measure memory yet and say so there. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days); that warning names the Docker part (images, rebuild leftovers, volumes or containers) or the ticket workspaces that grew most, and how much of that Docker part in all can be freed, so you know what to clean up. Nothing is stopped by it. Each Boss Man folder in the list shows the ceiling its clean-up is set to keep it under; the CEO is told, not you, when a folder stays over its ceiling for 24 hours or, with no ceiling, grows 7 days in a row.
       </p>
       {view.error && !v ? <LoadError what="server health" message={view.error.message} onRetry={view.reload} /> : !v ? <Loader /> : (
         <>
@@ -397,7 +406,7 @@ export function ServerHealth() {
             <li data-testid="health-disk">Data disk: {v.disk ? `${healthGb(v.disk.freeBytes)} free of ${healthGb(v.disk.totalBytes)} (${v.disk.freePercent.toFixed(0)}% free)` : "not available"}<DiskHistory history={v.diskHistory} trend={v.diskTrend} /></li>
             <DiskBreakdown breakdown={v.breakdown} />
             <DockerLine docker={v.docker} />
-            <MemoryByPart memory={v.memory} />
+            <MemoryByPart memory={v.memory} missing={v.memoryMissing} />
             <li data-testid="health-db">
               Database: {healthGb(v.database.bytes)}. 1 day ago {healthGb(v.database.dayAgoBytes)}, 7 days ago {healthGb(v.database.weekAgoBytes)}
               {v.database.growthPercent7d !== null ? ` (growth: ${v.database.growthPercent7d > 0 ? "+" : ""}${v.database.growthPercent7d}% in 7 days)` : " (growth: not enough history yet)"}. Earlier days fill in as the server keeps one reading a day.

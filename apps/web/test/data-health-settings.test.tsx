@@ -179,46 +179,48 @@ describe("Server health", () => {
 
   it("shows memory by part with the total, and names a container whose log has no size limit (BOS-4108)", async () => {
     const MB = 1024 ** 2;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () =>
-        json({
-          disk: null,
-          database: { bytes: 1000 * MB, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null },
-          limits: { statementTimeouts: 0, poolFull: 0 },
-          slowQueries: [],
-          warnings: [],
-          memory: {
-            totalBytes: 5 * 1024 ** 3,
-            parts: [
-              { key: "server", label: "Server", kind: "server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * 1024 ** 3 },
-              { key: "db", label: "Database", kind: "database", memoryBytes: 300 * MB, memoryLimitBytes: 1024 ** 3 },
-              { key: "runner:bm-runner-main", label: "Runner bm-runner-main", kind: "runner", memoryBytes: 3 * 1024 ** 3, memoryLimitBytes: 6 * 1024 ** 3 },
-              { key: "runner:bm-runner-app", label: "Runner bm-runner-app", kind: "runner", memoryBytes: 500 * MB, memoryLimitBytes: 2 * 1024 ** 3 },
-              { key: "other", label: "Other containers", kind: "other", memoryBytes: 300 * MB, memoryLimitBytes: null },
-            ],
-            noLogLimit: ["bm-runner-main"],
-          },
-        }),
-      ),
-    );
+    stubFetchByUrl({
+      "/api/data-health": {
+        disk: null,
+        database: { bytes: 1000 * MB, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null },
+        limits: { statementTimeouts: 0, poolFull: 0 },
+        slowQueries: [],
+        warnings: [],
+        memory: {
+          totalBytes: 5 * 1024 ** 3,
+          parts: [
+            { key: "server", label: "Server", kind: "server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * 1024 ** 3 },
+            { key: "db", label: "Database", kind: "database", memoryBytes: 300 * MB, memoryLimitBytes: 1024 ** 3 },
+            { key: "runner:bm-runner-main", label: "Runner bm-runner-main", kind: "runner", memoryBytes: 3 * 1024 ** 3, memoryLimitBytes: 6 * 1024 ** 3 },
+            { key: "runner:bm-runner-app", label: "Runner bm-runner-app", kind: "runner", memoryBytes: 500 * MB, memoryLimitBytes: 2 * 1024 ** 3 },
+            { key: "other", label: "Other containers", kind: "other", memoryBytes: 300 * MB, memoryLimitBytes: null },
+          ],
+          noLogLimit: ["bm-runner-main"],
+        },
+      },
+    });
     render(<ServerHealth />);
     const line = await screen.findByTestId("health-memory");
     expect(line.textContent).toContain("Runner bm-runner-main 3.00 GB of 6.00 GB allowed");
     expect(line.textContent).toContain("Runner bm-runner-app 500 MB of 2.00 GB allowed");
     expect(line.textContent).toContain("Other containers 300 MB");
     expect(line.textContent).toContain("Server 900 MB of 2.00 GB allowed");
-    expect(line.textContent).toContain("of 5.00 GB in all");
+    expect(line.textContent).toContain("5.00 GB in all");
     expect(text("health-log-no-limit")).toContain("bm-runner-main");
   });
 
-  it("shows no memory-by-part line when the host reported no readings", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => json({ disk: null, database: { bytes: 1000, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null }, limits: { statementTimeouts: 0, poolFull: 0 }, slowQueries: [], warnings: [], memory: null })),
-    );
-    render(<ServerHealth />);
-    await screen.findByTestId("health-disk");
-    expect(screen.queryByTestId("health-memory")).toBeNull();
+  it("says memory is not measured on an image install, and when the host report has no readings yet (BOS-4108)", async () => {
+    for (const [missing, reason] of [["image-install", "image installs do not report it yet"], ["host-report", "host report has not included it yet"]] as const) {
+      stubFetchByUrl({
+        "/api/data-health": { disk: null, database: { bytes: 1000, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null }, limits: { statementTimeouts: 0, poolFull: 0 }, slowQueries: [], warnings: [], memory: null, memoryMissing: missing },
+      });
+      render(<ServerHealth />);
+      const line = await screen.findByTestId("health-memory-not-measured");
+      expect(line.textContent).toContain("not measured on this install");
+      expect(line.textContent).toContain(reason);
+      expect(screen.queryByTestId("health-memory")).toBeNull();
+      cleanup();
+      vi.unstubAllGlobals();
+    }
   });
 });

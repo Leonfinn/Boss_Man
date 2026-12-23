@@ -193,22 +193,63 @@ describe("host facts settings record (BOS-419)", () => {
     await close();
   });
 
-  it("reads back each container's figures from the report for the panel (BOS-4108)", async () => {
+  it("reads back each container's figures and part from the report for the panel (BOS-4108)", async () => {
     const dir = await withHost({
       ...REPORT,
+      compose: { ...REPORT.compose, project: "boss-man", stack: "" },
       containers: {
-        "bm-server-1": { memoryBytes: 100, memoryLimitBytes: 200, logBytes: 30, logLimitBytes: 40 },
-        "bm-runner-1": { memoryBytes: 500 },
+        "bm-server-1": { memoryBytes: 100, memoryLimitBytes: 200, logBytes: 30, logLimitBytes: 40, project: "boss-man", service: "server" },
+        "bm-db-1": { memoryBytes: 150, logBytes: 10, logLimitBytes: 20, project: "boss-man", service: "db" },
+        "bm-runner-1": { memoryBytes: 500, launcher: true },
+        // Another project's Postgres and staging stack must stay "other", never Database or Server.
+        "penpot-postgres": { memoryBytes: 70, logBytes: 1, logLimitBytes: 10, project: "penpot", service: "postgres" },
+        "boss-man-staging-server-1": { memoryBytes: 80, project: "boss-man-staging", service: "server" },
+        "boss-man-staging-db-1": { memoryBytes: 90, project: "boss-man-staging", service: "db" },
+        "boss-man-staging-runner-s": { memoryBytes: 60, stack: "staging", launcher: true },
       },
     });
     const svc = hostFactsService({ dir });
     expect(await svc.containers()).toEqual([
-      { name: "bm-server-1", memoryBytes: 100, memoryLimitBytes: 200, logBytes: 30, logLimitBytes: 40 },
-      { name: "bm-runner-1", memoryBytes: 500, memoryLimitBytes: null, logBytes: null, logLimitBytes: null },
+      { name: "bm-server-1", memoryBytes: 100, memoryLimitBytes: 200, logBytes: 30, logLimitBytes: 40, part: "server" },
+      { name: "bm-db-1", memoryBytes: 150, memoryLimitBytes: null, logBytes: 10, logLimitBytes: 20, part: "database" },
+      { name: "bm-runner-1", memoryBytes: 500, memoryLimitBytes: null, logBytes: null, logLimitBytes: null, part: "runner" },
+      { name: "penpot-postgres", memoryBytes: 70, memoryLimitBytes: null, logBytes: 1, logLimitBytes: 10, part: "other" },
+      { name: "boss-man-staging-server-1", memoryBytes: 80, memoryLimitBytes: null, logBytes: null, logLimitBytes: null, part: "other" },
+      { name: "boss-man-staging-db-1", memoryBytes: 90, memoryLimitBytes: null, logBytes: null, logLimitBytes: null, part: "other" },
+      { name: "boss-man-staging-runner-s", memoryBytes: 60, memoryLimitBytes: null, logBytes: null, logLimitBytes: null, part: "other" },
     ]);
     // A report with no containers section (an older reporter) reads as an empty list, not "unknown".
     const old = await withHost(REPORT);
     expect(await hostFactsService({ dir: old }).containers()).toEqual([]);
+  });
+
+  it("uses the install's own project name for an image install (BOS-4108)", async () => {
+    const dir = await withHost({
+      ...REPORT,
+      compose: { ...REPORT.compose, project: "ix-boss-man" },
+      containers: {
+        "ix-boss-man-db-1": { memoryBytes: 1, project: "ix-boss-man", service: "db" },
+        "ix-boss-man-server-blue": { memoryBytes: 2, install: "ix-boss-man" },
+        "ix-boss-man-runner-app": { memoryBytes: 3, install: "ix-boss-man", launcher: true },
+        "other-app-db-1": { memoryBytes: 4, project: "other", service: "db" },
+      },
+    });
+    const parts = Object.fromEntries((await hostFactsService({ dir }).containers()).map((c) => [c.name, c.part]));
+    expect(parts).toEqual({ "ix-boss-man-db-1": "database", "ix-boss-man-server-blue": "server", "ix-boss-man-runner-app": "runner", "other-app-db-1": "other" });
+  });
+
+  it("never writes an empty no-log-limit fact when every log has a limit (BOS-4108)", async () => {
+    const dir = await withHost({
+      ...REPORT,
+      containers: {
+        "bm-server-1": { memoryBytes: 100, memoryLimitBytes: 200, logBytes: 30, logLimitBytes: 40, project: "boss-man", service: "server" },
+        "bm-db-1": { memoryBytes: 150, logBytes: 10, logLimitBytes: 20, project: "boss-man", service: "db" },
+      },
+    });
+    const flat = flattenHostRecord((await hostFactsService({ dir }).read())!);
+    expect(flat["container.bm-server-1.logLimitBytes"]).toBe("40");
+    expect(Object.keys(flat).filter((k) => k.startsWith("check.container_memory"))).toEqual([]);
+    expect(Object.entries(flat).filter(([k, v]) => k !== "repo.probeWhy" && v === "")).toEqual([]);
   });
 
   it("merges host add-on states with the server's own, keeping the worse", () => {

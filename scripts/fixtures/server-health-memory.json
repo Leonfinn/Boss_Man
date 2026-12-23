@@ -1,0 +1,30 @@
+{
+  "/api/data-health": {
+    "disk": { "freeBytes": 136343224320, "totalBytes": 271656345600, "freePercent": 50 },
+    "database": { "bytes": 3435973836, "dayAgoBytes": 3328599654, "weekAgoBytes": 3113851289, "growthPercent7d": 10 },
+    "limits": { "statementTimeouts": 0, "poolFull": 0 },
+    "slowQueries": [],
+    "warnings": [],
+    "docker": [],
+    "workspaces": null,
+    "breakdown": null,
+    "biggestTables": [],
+    "history": [],
+    "diskHistory": [],
+    "diskTrend": null,
+    "memory": {
+      "totalBytes": 5476083302,
+      "parts": [
+        { "key": "runner:boss-man-runner-app-co", "label": "Runner boss-man-runner-app-co", "kind": "runner", "memoryBytes": 3221225472, "memoryLimitBytes": 6442450944 },
+        { "key": "server", "label": "Server", "kind": "server", "memoryBytes": 943718400, "memoryLimitBytes": 2147483648 },
+        { "key": "db", "label": "Database", "kind": "database", "memoryBytes": 314572800, "memoryLimitBytes": 1073741824 },
+        { "key": "runner:boss-man-runner-fine", "label": "Runner boss-man-runner-fine", "kind": "runner", "memoryBytes": 524288000, "memoryLimitBytes": 2147483648 },
+        { "key": "other", "label": "Other containers", "kind": "other", "memoryBytes": 419430400, "memoryLimitBytes": null }
+      ],
+      "noLogLimit": ["boss-man-runner-app-co"]
+    },
+    "memoryMissing": null,
+    "githubWrites": { "windowHours": 24, "since": "last 24 hours", "defaultCap": 40, "total": 0, "queued": 0, "nextSlotAt": null, "byToken": [] },
+    "githubRateLimits": []
+  }
+}

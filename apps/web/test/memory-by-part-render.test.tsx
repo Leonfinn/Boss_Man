@@ -62,7 +62,7 @@ const memory: Memory = {
   noLogLimit: ["bm-runner-main", "penpot-frontend"],
 };
 
-const html = (m: Memory | null | undefined) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
+const html = (m: Memory | null | undefined) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
   <section className="card" data-testid="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
     <h2 style={{ fontSize: 17, fontWeight: 600 }}>Server health</h2>
     <ul style={{ fontSize: 14, margin: 0, paddingLeft: 18, minWidth: 0 }}>
@@ -103,7 +103,7 @@ describe.skipIf(!browser)("server health memory by part in a real browser (BOS-4
         expect(got.hasLine).toBe(true);
         for (const part of ["Server", "Database", "Runner bm-runner-main", "Runner bm-runner-app", "Other containers"]) expect(got.text).toContain(part);
         expect(got.text).toContain("3.00 GB");
-        expect(got.text).toContain("of 5.00 GB in all");
+        expect(got.text).toContain("5.00 GB in all");
         expect(got.noLimitText).toContain("bm-runner-main");
         expect(got.noLimitText).toContain("penpot-frontend");
         expect(got.lineRight).toBeLessThanOrEqual(got.cardRight + 0.5);

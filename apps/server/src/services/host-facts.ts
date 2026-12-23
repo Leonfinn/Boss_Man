@@ -44,7 +44,12 @@ const HostRecord = z.object({
   paths: z.object({ install: z.string(), src: z.string(), deployer: z.string() }).optional().catch(undefined),
   /** BOS-990: sha256 of the script the deployer runs from, and of the copy in the checkout (the live version). Empty = unreadable. */
   deployer: z.object({ scriptSha: z.string().regex(/^[0-9a-f]{64}$/).or(z.literal("")).default(""), repoSha: z.string().regex(/^[0-9a-f]{64}$/).or(z.literal("")).default("") }).optional().catch(undefined),
-  compose: z.object({ files: z.array(z.string()).default([]), bluegreen: z.boolean().default(false), liveColour: z.string().default("") }).optional().catch(undefined),
+  compose: z.object({
+    files: z.array(z.string()).default([]), bluegreen: z.boolean().default(false), liveColour: z.string().default(""),
+    /** BOS-4108: this install's own Compose project and stack, so another project's containers are never counted as its server or database. */
+    project: z.string().regex(/^[a-z0-9][a-z0-9_.-]{0,100}$/).optional().catch(undefined),
+    stack: z.string().regex(/^[a-z0-9][a-z0-9]{0,15}$/).optional().catch(undefined),
+  }).optional().catch(undefined),
   /** DR-052: the .env file the stack is started with, as the deployer knows it (never worked out on the server from
    * the src folder: that is right on one host and not on every host). Absent from an older deployer. */
   env: z.object({ file: z.string().regex(/^\/[A-Za-z0-9_./-]{1,300}$/) }).optional().catch(undefined),
@@ -72,6 +77,12 @@ const HostRecord = z.object({
         memoryLimitBytes: z.number().int().nonnegative().optional(),
         logBytes: z.number().int().nonnegative().optional(),
         logLimitBytes: z.number().int().nonnegative().optional(),
+        /** BOS-4108: labels that say which project/stack/install the container belongs to. */
+        project: z.string().regex(/^[a-z0-9][a-z0-9_.-]{0,100}$/).optional().catch(undefined),
+        service: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/).optional().catch(undefined),
+        stack: z.string().regex(/^[a-z0-9][a-z0-9]{0,15}$/).optional().catch(undefined),
+        install: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/).optional().catch(undefined),
+        launcher: z.boolean().optional().catch(undefined),
       }),
     )
     .optional()
@@ -111,9 +122,47 @@ const HostRecord = z.object({
 });
 export type HostRecord = z.infer<typeof HostRecord>;
 
+/** BOS-4108: which part of this install a container belongs to. */
+export type ContainerPart = "server" | "database" | "runner" | "other";
 /** BOS-4108: one container's memory and log readings from the host's report, as the Server health panel and the agents'
  * host facts use them. A null is a figure the host did not report (no limit set, or no log file). */
-export type HostContainerReading = { name: string; memoryBytes: number; memoryLimitBytes: number | null; logBytes: number | null; logLimitBytes: number | null };
+export type HostContainerReading = { name: string; memoryBytes: number; memoryLimitBytes: number | null; logBytes: number | null; logLimitBytes: number | null; part: ContainerPart };
+
+/** BOS-4108: the part a container belongs to, using only labels that name this install's own project, install or
+ * stack; anything from another project (Penpot, staging, an unrelated app) is "other". */
+export function containerPart(
+  name: string,
+  c: { project?: string; service?: string; stack?: string; install?: string; launcher?: boolean },
+  ownProject: string,
+  ownStack: string,
+): ContainerPart {
+  const proj = c.project?.toLowerCase();
+  const install = c.install?.toLowerCase();
+  const own = c.launcher === true
+    ? install
+      ? install === ownProject
+      : c.stack
+        ? c.stack === ownStack
+        : true
+    : proj
+      ? proj === ownProject
+      : install
+        ? install === ownProject
+        : false;
+  if (!own) return "other";
+  if (c.launcher === true) return "runner";
+  const svc = c.service ?? "";
+  if (svc === "db" || svc.startsWith("postgres")) return "database";
+  if (svc === "server" || svc === "server-blue" || svc === "server-green") return "server";
+  if (ownProject) {
+    if (name === `${ownProject}-server` || name === `${ownProject}-server-blue` || name === `${ownProject}-server-green`) return "server";
+    if (name === `${ownProject}-db` || name === `${ownProject}-db-1`) return "database";
+  }
+  if (/^server(-(blue|green))?$/.test(name)) return "server";
+  if (/^db(-1)?$/.test(name)) return "database";
+  if (/^runner-/.test(svc)) return "runner";
+  return "other";
+}
 
 /** One fact on the settings record: its value, where it came from, and a conflict when the host and the owner disagree. */
 export type HostFact = {
@@ -380,12 +429,15 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
   async function containers(): Promise<HostContainerReading[]> {
     const r = await read();
     if (!r?.containers) return [];
+    const ownProject = r.compose?.project?.toLowerCase() ?? "";
+    const ownStack = r.compose?.stack ?? "";
     return Object.entries(r.containers).map(([name, c]) => ({
       name,
       memoryBytes: c.memoryBytes,
       memoryLimitBytes: c.memoryLimitBytes ?? null,
       logBytes: c.logBytes ?? null,
       logLimitBytes: c.logLimitBytes ?? null,
+      part: containerPart(name, c, ownProject, ownStack),
     }));
   }
 

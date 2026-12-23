@@ -19,7 +19,7 @@ afterEach(async () => {
 // reservedGb: space the filesystem keeps back for root, as free blocks a normal user cannot use (bfree − bavail). Left out: no free-block count at all.
 const disk = (freeGb: number, totalGb = 100, reservedGb?: number) => () => ({ bsize: 1024, blocks: (totalGb * GB) / 1024, bavail: (freeGb * GB) / 1024, ...(reservedGb === undefined ? {} : { bfree: ((freeGb + reservedGb) * GB) / 1024 }) });
 
-async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: number; at?: Date; dockerDf?: () => Promise<DockerDf | null>; workspacesBytes?: () => Promise<number | null>; runnerFolders?: () => Promise<RunnerFolders[]>; backupsBytes?: () => Promise<number | null>; containers?: () => Promise<ContainerReading[] | null> } = {}) {
+async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: number; at?: Date; dockerDf?: () => Promise<DockerDf | null>; workspacesBytes?: () => Promise<number | null>; runnerFolders?: () => Promise<RunnerFolders[]>; backupsBytes?: () => Promise<number | null>; containers?: () => Promise<ContainerReading[] | null>; imageInstall?: () => boolean } = {}) {
   const opened = await openPglite();
   close = opened.close;
   let clock = opts.at ?? new Date("2026-11-23T09:00:00Z");
@@ -33,6 +33,7 @@ async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: num
     runnerFolders: opts.runnerFolders ?? (async () => []),
     backupsBytes: opts.backupsBytes ?? (async () => null),
     containers: opts.containers,
+    imageInstall: opts.imageInstall,
   });
   return { db: opened.db, svc, companyId: co!.id, setClock: (d: Date) => (clock = d) };
 }
@@ -383,60 +384,47 @@ describe("memory by container part (BOS-4108)", () => {
   const MB = 1024 ** 2;
   it("shows each runner and other container part, with the total, and names any log with no size limit", async () => {
     const readings: ContainerReading[] = [
-      { name: "bm-server-1", memoryBytes: 900 * MB, memoryLimitBytes: 2 * GB, logBytes: 40 * MB, logLimitBytes: 50 * MB },
-      { name: "bm-db-1", memoryBytes: 300 * MB, memoryLimitBytes: 1 * GB, logBytes: 5 * MB, logLimitBytes: 10 * MB },
-      { name: "bm-runner-1", memoryBytes: 3 * GB, memoryLimitBytes: 6 * GB, logBytes: 250 * MB, logLimitBytes: null },
-      { name: "bm-runner-2", memoryBytes: 500 * MB, memoryLimitBytes: 2 * GB, logBytes: 0, logLimitBytes: null },
+      { name: "bm-server-1", part: "server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * GB, logBytes: 40 * MB, logLimitBytes: 50 * MB },
+      { name: "bm-db-1", part: "database", memoryBytes: 300 * MB, memoryLimitBytes: 1 * GB, logBytes: 5 * MB, logLimitBytes: 10 * MB },
+      { name: "bm-runner-1", part: "runner", memoryBytes: 3 * GB, memoryLimitBytes: 6 * GB, logBytes: 250 * MB, logLimitBytes: null },
+      { name: "bm-runner-2", part: "runner", memoryBytes: 500 * MB, memoryLimitBytes: 2 * GB, logBytes: 0, logLimitBytes: null },
       // A container with no memory limit first, then one with a limit: the part must still say it has no limit in all.
-      { name: "penpot-frontend", memoryBytes: 200 * MB, memoryLimitBytes: null, logBytes: 2 * MB, logLimitBytes: null },
-      { name: "bm-worker-2", memoryBytes: 1 * GB, memoryLimitBytes: 4 * GB, logBytes: 0, logLimitBytes: null },
+      { name: "penpot-frontend", part: "other", memoryBytes: 200 * MB, memoryLimitBytes: null, logBytes: 2 * MB, logLimitBytes: null },
+      // Another project's names are "other" (classified by labels in host-facts.ts), never Server or Database.
+      { name: "penpot-postgres", part: "other", memoryBytes: 100 * MB, memoryLimitBytes: null, logBytes: 0, logLimitBytes: 10 * MB },
+      { name: "boss-man-staging-server-1", part: "other", memoryBytes: 150 * MB, memoryLimitBytes: 3 * GB, logBytes: 0, logLimitBytes: 10 * MB },
+      { name: "boss-man-staging-db-1", part: "other", memoryBytes: 50 * MB, memoryLimitBytes: 1 * GB, logBytes: 0, logLimitBytes: 10 * MB },
+      { name: "bm-worker-2", part: "other", memoryBytes: 1 * GB, memoryLimitBytes: 4 * GB, logBytes: 0, logLimitBytes: null },
     ];
     const { svc } = await setup({ containers: async () => readings });
     const h = await svc.read();
     expect(h.memory).not.toBeNull();
     const m = h.memory!;
-    expect(m.totalBytes).toBe(900 * MB + 300 * MB + 3 * GB + 500 * MB + 200 * MB + 1 * GB);
+    expect(m.totalBytes).toBe(900 * MB + 300 * MB + 3 * GB + 500 * MB + 200 * MB + 100 * MB + 150 * MB + 50 * MB + 1 * GB);
     const by = Object.fromEntries(m.parts.map((p) => [p.key, p]));
     expect(by.server).toMatchObject({ label: "Server", kind: "server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * GB });
     expect(by.db).toMatchObject({ label: "Database", memoryBytes: 300 * MB, memoryLimitBytes: 1 * GB });
     // Each runner is its own part, not one combined total.
     expect(by["runner:bm-runner-1"]).toMatchObject({ label: "Runner bm-runner-1", kind: "runner", memoryBytes: 3 * GB, memoryLimitBytes: 6 * GB });
     expect(by["runner:bm-runner-2"]).toMatchObject({ label: "Runner bm-runner-2", kind: "runner", memoryBytes: 500 * MB, memoryLimitBytes: 2 * GB });
-    // A check worker and a front end are neither the server, the database nor a runner: they land in "other". One
-    // container with no limit leaves the combined part with no limit.
-    expect(by.other).toMatchObject({ label: "Other containers", memoryBytes: 1 * GB + 200 * MB, memoryLimitBytes: null });
+    // A check worker, a front end and another project's Postgres/server/db containers land in "other". One container
+    // with no limit leaves the combined part with no limit.
+    expect(by.other).toMatchObject({ label: "Other containers", memoryBytes: 1 * GB + 200 * MB + 100 * MB + 150 * MB + 50 * MB, memoryLimitBytes: null });
     // A log with no size limit is named even when it is still empty: it can grow until the disk is full.
     expect(m.noLogLimit).toEqual(["bm-runner-1", "bm-runner-2", "penpot-frontend", "bm-worker-2"]);
   });
 
-  it("is null when the host reported no per-container readings", async () => {
-    const { svc } = await setup({ containers: async () => null });
-    expect((await svc.read()).memory).toBeNull();
-    const { svc: svc2 } = await setup({ containers: async () => [] });
-    expect((await svc2.read()).memory).toBeNull();
-  });
-
-  it("reads the per-container readings from the host facts by default", async () => {
-    const opened = await openPglite();
-    close = opened.close;
-    const now = new Date("2026-11-23T09:00:00Z");
-    // The facts the reporter writes: container.<name>.<field>, as host-facts.ts flattens them.
-    const facts = {
-      "container.bm-server-1.memoryBytes": { value: "104857600", source: "host", at: "" },
-      "container.bm-server-1.logBytes": { value: "10485760", source: "host", at: "" },
-      "container.bm-server-1.logLimitBytes": { value: "52428800", source: "host", at: "" },
-      "container.bm-runner-1.memoryBytes": { value: "209715200", source: "host", at: "" },
-      "container.bm-runner-1.logBytes": { value: "5242880", source: "host", at: "" },
-    };
-    await opened.db.insert(settings).values({ key: "host_facts", value: { facts, hostName: "box", reportedAt: "" } });
-    const svc = dataHealthService(opened.db, { now: () => now, statfs: disk(50), dockerDf: async () => null, workspacesBytes: async () => null, backupsBytes: async () => null, runnerFolders: async () => [] });
-    const h = await svc.read();
-    const by = Object.fromEntries((h.memory?.parts ?? []).map((p) => [p.key, p]));
-    expect(by.server?.memoryBytes).toBe(100 * MB);
-    expect(by["runner:bm-runner-1"]?.memoryBytes).toBe(200 * MB);
-    expect(h.memory?.totalBytes).toBe(300 * MB);
-    // The runner's log has data and no limit: it is named as able to fill the disk.
-    expect(h.memory?.noLogLimit).toEqual(["bm-runner-1"]);
+  it("says why memory is not measured on an image install or before the host report includes it", async () => {
+    const host = await setup({ containers: async () => null });
+    const h = await host.svc.read();
+    expect(h.memory).toBeNull();
+    expect(h.memoryMissing).toBe("host-report");
+    const image = await setup({ containers: async () => [], imageInstall: () => true });
+    const hi = await image.svc.read();
+    expect(hi.memory).toBeNull();
+    expect(hi.memoryMissing).toBe("image-install");
+    const measured = await setup({ containers: async () => [{ name: "bm-server-1", part: "server", memoryBytes: 1 * MB, memoryLimitBytes: null, logBytes: 0, logLimitBytes: 10 * MB }] });
+    expect((await measured.svc.read()).memoryMissing).toBeNull();
   });
 });
 

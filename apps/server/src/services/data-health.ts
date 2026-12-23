@@ -9,6 +9,7 @@ import { trackFolders } from "./folder-ceilings.js";
 import { diskBreakdown, foldersOnThisDisk, type DiskBreakdown, type RunnerFolders } from "./disk-breakdown.js";
 import { DEFAULT_GITHUB_WRITES_PER_HOUR, readGithubWriteHealth, type GithubWriteHealth, type GithubWriteLimiter } from "./github-write-limiter.js";
 import { readActiveGithubRateLimits, type GithubRateLimitEntry } from "./github-rate-limit.js";
+import type { ContainerPart } from "./host-facts.js";
 
 export const HEALTH_LIMITS = { warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, growthWarn: 0.5, slowSeconds: 60, diskDaysToFull: 30, diskGrowthWarn: 0.05 };
 const DAY_MS = 86_400_000;
@@ -41,8 +42,9 @@ export type DockerDf = {
 /** One Docker category with its today and 7-day-ago size, for the panel and the warning. */
 export type DockerCategory = { key: "images" | "buildCache" | "volumes" | "containers"; sizeBytes: number; reclaimableBytes: number; weekAgoBytes: number | null };
 
-/** BOS-4108: one container's reading for the Server health memory-by-part list. */
-export type ContainerReading = { name: string; memoryBytes: number; memoryLimitBytes: number | null; logBytes: number | null; logLimitBytes: number | null };
+/** BOS-4108: one container's reading for the Server health memory-by-part list. `part` is set by the host facts from
+ * this install's own project/stack labels, so another project's containers stay "other". */
+export type ContainerReading = { name: string; memoryBytes: number; memoryLimitBytes: number | null; logBytes: number | null; logLimitBytes: number | null; part: ContainerPart };
 /** BOS-4108: memory in use by part (server, database, each runner, other containers) with the total, and the containers
  * whose log has data but no size limit (they can grow until the disk is full). */
 export type MemoryByPart = { totalBytes: number; parts: { key: string; label: string; kind: "server" | "database" | "runner" | "other"; memoryBytes: number; memoryLimitBytes: number | null }[]; noLogLimit: string[] };
@@ -66,6 +68,9 @@ export type DataHealth = {
   /** BOS-4108: memory in use by container part with the total, and the containers whose log has no size limit. Null when
    * the host reported no per-container readings (an older reporter, or Docker absent). */
   memory: MemoryByPart | null;
+  /** BOS-4108: why `memory` is null: an image install has no host report yet, or the host deployer has not reported
+   * the per-container readings. Null when memory was measured. */
+  memoryMissing: "image-install" | "host-report" | null;
   limits: { statementTimeouts: number; poolFull: number; since: "last 24 hours (since the server started if less)" };
   /** BOS-4241: last 24 hours' GitHub writes per kind and token from the hourly write limiter. */
   githubWrites: GithubWriteHealth;
@@ -99,8 +104,10 @@ export function dataHealthService(
     /** BOS-3455: what the daily database backups take together, from the backup service's status row (null when it has none). Default: the settings table. */
     backupsBytes?: () => Promise<number | null>;
     /** BOS-4108: each container's memory in use, memory limit, log size and log limit, as the host last reported them
-     * (empty when none). Null when no per-container reading was reported. Default: the host facts (`container.*`). */
+     * (empty when none). Null when no per-container reading was reported. */
     containers?: () => Promise<ContainerReading[] | null>;
+    /** BOS-4108: true on an install from ready-made images (BOSSMAN_IMAGE_INSTALL=1), which has no host report yet. */
+    imageInstall?: () => boolean;
     /** BOS-4241: the server's GitHub write limiter, for the last 24 hours' write counts per kind and token. */
     githubWrites?: Pick<GithubWriteLimiter, "stats24h">;
     /** BOS-4319: active GitHub rate-limit waits (repositories Boss Man is waiting on until GitHub's named reset time). Default: the settings table. */
@@ -157,37 +164,6 @@ export function dataHealthService(
     (async () =>
       (await readActiveGithubRateLimits(db, now())).map(({ repo, until, tokenName, status }) => ({ repo, until, tokenName, status })));
 
-  // BOS-4108: each container's memory and log readings, from the host facts the reporter writes (container.<name>.*). A
-  // name roll-up keeps the four figures together; a container with no reading at all is left out. Null when the host has
-  // reported no per-container facts at all (an older reporter, or no Docker), so the panel can say "not measured".
-  const containers: () => Promise<ContainerReading[] | null> =
-    deps.containers ??
-    (async () => {
-      try {
-        const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, "host_facts"));
-        const facts = (row?.value as { facts?: Record<string, { value: string }> } | undefined)?.facts ?? {};
-        const by = new Map<string, ContainerReading>();
-        let any = false;
-        for (const [key, f] of Object.entries(facts)) {
-          const m = /^container\.(.+)\.(memoryBytes|memoryLimitBytes|logBytes|logLimitBytes)$/.exec(key);
-          if (!m || !f.value.trim()) continue;
-          const n = Number(f.value);
-          if (!Number.isFinite(n) || n < 0) continue;
-          any = true;
-          const name = m[1]!;
-          const c = by.get(name) ?? { name, memoryBytes: 0, memoryLimitBytes: null, logBytes: null, logLimitBytes: null };
-          if (m[2] === "memoryBytes") c.memoryBytes = n;
-          else if (m[2] === "memoryLimitBytes") c.memoryLimitBytes = n;
-          else if (m[2] === "logBytes") c.logBytes = n;
-          else c.logLimitBytes = n;
-          by.set(name, c);
-        }
-        return any ? [...by.values()] : null;
-      } catch {
-        return null;
-      }
-    });
-
   /** The database's ten biggest tables (data and indexes), or none when this database cannot say. The card shows five; the day's ten are kept (BOS-3476). */
   async function biggestTables(): Promise<{ name: string; bytes: number }[]> {
     try {
@@ -207,13 +183,12 @@ export function dataHealthService(
    * total, and the containers whose log has no size limit. Null when nothing per container was reported. */
   function memoryByPart(readings: ContainerReading[] | null): MemoryByPart | null {
     if (!readings || !readings.length) return null;
-    // The part a container belongs to, from its docker name: the server, the database, each runner on its own, or
-    // anything else. The names are matched on the same words the stack and launchers use, so a host with its own naming
-    // lands in "Other".
-    const partOf = (name: string): { key: string; label: string; kind: MemoryByPart["parts"][number]["kind"] } => {
-      if (/(^|[-_])runner([-_]|$)|^buildchild/.test(name)) return { key: `runner:${name}`, label: `Runner ${name}`, kind: "runner" };
-      if (/(^|[-_])db([-_]|$)|postgres|database/i.test(name)) return { key: "db", label: "Database", kind: "database" };
-      if (/(^|[-_])server([-_]|$)/i.test(name)) return { key: "server", label: "Server", kind: "server" };
+    // The part comes from the host report's labels for this install's own project, stack and install label, so another
+    // project's containers (Penpot, staging, an unrelated app) land in "Other" rather than being counted as ours.
+    const partOf = (name: string, kind: ContainerPart): { key: string; label: string; kind: MemoryByPart["parts"][number]["kind"] } => {
+      if (kind === "runner") return { key: `runner:${name}`, label: `Runner ${name}`, kind: "runner" };
+      if (kind === "database") return { key: "db", label: "Database", kind: "database" };
+      if (kind === "server") return { key: "server", label: "Server", kind: "server" };
       return { key: "other", label: "Other containers", kind: "other" };
     };
     const parts = new Map<string, MemoryByPart["parts"][number]>();
@@ -221,7 +196,7 @@ export function dataHealthService(
     let totalBytes = 0;
     const noLogLimit: string[] = [];
     for (const c of readings) {
-      const p = partOf(c.name);
+      const p = partOf(c.name, c.part);
       const cur = parts.get(p.key) ?? { key: p.key, label: p.label, kind: p.kind, memoryBytes: 0, memoryLimitBytes: null };
       cur.memoryBytes += c.memoryBytes;
       // A limit is only summed when every container in the part has one; one without a limit means the part has none,
@@ -420,6 +395,7 @@ export function dataHealthService(
       const tables = await biggestTables();
       const { dayAgo, weekAgo, history, diskHistory, diskWeekAgoUsed, docker, workspaces, breakdown, weekAgoTables } = await recordAndRead(bytes, d, tables);
       const trend = diskTrend(d, diskWeekAgoUsed);
+      const memory = memoryByPart(deps.containers ? await deps.containers().catch(() => null) : null);
       return {
         diskHistory,
         diskTrend: trend ? { perDayBytes: Math.round(trend.perDayBytes), growthPercent7d: Math.round(trend.growthOfDisk7d * 1000) / 10, daysToFull: trend.daysToFull === null ? null : Math.floor(trend.daysToFull) } : null,
@@ -430,7 +406,8 @@ export function dataHealthService(
         workspaces,
         breakdown,
         biggestTables: tables.slice(0, 5).map((t) => ({ ...t, weekAgoBytes: typeof weekAgoTables?.[t.name] === "number" ? Number(weekAgoTables[t.name]) : null })),
-        memory: memoryByPart(await containers().catch(() => null)),
+        memory,
+        memoryMissing: memory ? null : deps.imageInstall?.() ? "image-install" : "host-report",
         limits: { ...limitCounts(now().getTime()), since: "last 24 hours (since the server started if less)" },
         githubWrites: await readGithubWriteHealth(db, { limiter: deps.githubWrites, atMs: now().getTime() }).catch(() =>
           deps.githubWrites
