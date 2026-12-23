@@ -49,7 +49,7 @@ const shotPath = async (name: string) => (scratch ? (await import("node:path")).
 
 const GB = 1024 ** 3;
 const MB = 1024 ** 2;
-type Memory = { totalBytes: number; parts: { key: string; label: string; kind: "server" | "database" | "runner" | "other"; memoryBytes: number; memoryLimitBytes: number | null }[]; noLogLimit: string[] };
+type Memory = { totalBytes: number; parts: { key: string; label: string; kind: "server" | "database" | "runner" | "other"; memoryBytes: number; memoryLimitBytes: number | null }[]; noLogLimit: string[]; missingMemory?: string[] };
 const memory: Memory = {
   totalBytes: 5 * GB,
   parts: [
@@ -66,7 +66,10 @@ const html = (m: Memory | null | undefined) => `<!doctype html><html><head><meta
   <section className="card" data-testid="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
     <h2 style={{ fontSize: 17, fontWeight: 600 }}>Server health</h2>
     <ul style={{ fontSize: 14, margin: 0, paddingLeft: 18, minWidth: 0 }}>
-      <li>Data disk</li>
+      <li>Data disk: 100.00 GB in all, 60.00 GB free (60% free).</li>
+      <li>Database: 3.00 GB. 1 day ago 2.90 GB, 7 days ago 1.50 GB (growth: +100% in 7 days).</li>
+      <li>Database parts: tickets 800 MB, runs 700 MB, other records 500 MB.</li>
+      <li>Slow queries: No query is running over 60 seconds.</li>
       <MemoryByPart memory={m} />
     </ul>
   </section>,

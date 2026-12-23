@@ -286,29 +286,39 @@ own_compose_stack() {
 # CONTAINER_READINGS (a JSON object of name -> {memoryBytes, memoryLimitBytes, logBytes, logLimitBytes, ...labels}).
 # Every read goes through docker_read, so root records the same calls (report_docker_facts) and the reporter reads
 # root's copy back; by hand it runs docker. A failed or timed-out stats read leaves the section out entirely rather
-# than reporting every container as 0 bytes in use.
+# than reporting every container as 0 bytes in use; when stats succeeds but one running container's figure is
+# unreadable, that container's memoryBytes is left out (never shown as 0). Only a container known to be stopped reads 0.
 container_facts() {
   CONTAINER_READINGS=""
   [[ -n ${BOSSMAN_REPORT_DOCKER_DIR:-} ]] || have_docker || return 0
-  # The containers to read: Compose services (a source install's stack and an image install's database, proxy, backup and
-  # updater), launcher containers (every runner and network guard), and any container carrying the image install's label
-  # (the updater-made server colours, launcher and update helpers). Each listing is deduplicated by container name.
-  local fmt_c='{{.ID}}\t{{.Names}}'
+  # Every container on the host, not only Compose services, launcher containers or install-labelled ones: a network
+  # guard, a launcher helper and a container started outside Compose are listed too, so "Other containers" and the
+  # total include them (BOS-4108 review). The labels come from this listing, so a failed inspect does not move this
+  # install's own container into "Other containers". The listing is deduplicated by container name.
+  local fmt_c='{{.ID}}\t{{.Names}}\t{{.State}}\t{{or (.Label "com.docker.compose.project") "-"}}\t{{or (.Label "com.docker.compose.service") "-"}}\t{{or (.Label "boss-man.stack") "-"}}\t{{or (.Label "boss-man.launcher") "-"}}\t{{or (.Label "com.bossman.install") "-"}}'
   local stats
-  stats="$(
-    docker_read ps -a --filter label=com.docker.compose.project --format "$fmt_c"
-    printf '\n'
-    docker_read ps -a --filter label=boss-man.launcher=1 --format "$fmt_c"
-    printf '\n'
-    docker_read ps -a --filter label=com.bossman.install --format "$fmt_c"
-  )" || stats=""
-  local -a cids=() cnames=()
-  local cid cname seen=""
-  while IFS=$'\t' read -r cid cname; do
+  stats="$(docker_read ps -a --format "$fmt_c")" || stats=""
+  local -a cids=() cnames=() cstates=() cprojects=() cservices=() cstacks=() claunchers=() cinstalls=()
+  local cid cname cstate cproject cservice cstack clauncher cinstall seen=""
+  while IFS=$'\t' read -r cid cname cstate cproject cservice cstack clauncher cinstall; do
     [[ $cid =~ ^[0-9a-f]+$ && ${#cid} -ge 6 && ${#cid} -le 64 ]] || continue
     [[ $cname =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || continue
     [[ " $seen " == *" $cname "* ]] && continue
-    seen+=" $cname"; cids+=("$cid"); cnames+=("$cname")
+    seen+=" $cname"
+    cstate="${cstate//<no value>/}"; [[ $cstate =~ ^[a-z]+$ ]] || cstate=""
+    cproject="${cproject//<no value>/}"; [[ $cproject == - ]] && cproject=""
+    cservice="${cservice//<no value>/}"; [[ $cservice == - ]] && cservice=""
+    cstack="${cstack//<no value>/}"; [[ $cstack == - ]] && cstack=""
+    clauncher="${clauncher//<no value>/}"; [[ $clauncher == - ]] && clauncher=""
+    cinstall="${cinstall//<no value>/}"; [[ $cinstall == - ]] && cinstall=""
+    [[ $cproject =~ ^[a-z0-9][a-z0-9_.-]{0,100}$ ]] || cproject=""
+    [[ $cservice =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$ ]] || cservice=""
+    [[ $cstack =~ ^[a-z0-9][a-z0-9]{0,15}$ ]] || cstack=""
+    [[ $cinstall =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$ ]] || cinstall=""
+    [[ $clauncher == 1 ]] || clauncher=""
+    cids+=("$cid"); cnames+=("$cname"); cstates+=("$cstate")
+    cprojects+=("$cproject"); cservices+=("$cservice"); cstacks+=("$cstack")
+    claunchers+=("$clauncher"); cinstalls+=("$cinstall")
   done < <(printf '%s\n' "$stats")
   ((${#cids[@]})) || return 0
   # `docker stats --no-stream` with one explicit --format (Jane's BOS-2890 condition). Only containers that are up are
@@ -316,44 +326,43 @@ container_facts() {
   # read from a successful one: with no stats reading at all, memory in use is unknown, so the whole section is left out.
   local -A mem_use=()
   if ! stats="$(docker_read_ok stats --no-stream --format '{{.ID}}\t{{.Name}}\t{{.MemUsage}}' "${cids[@]}")"; then return 0; fi
-  local use i
-  while IFS=$'\t' read -r cid cname use; do
-    [[ -n $cid && -n $use ]] || continue
+  local use i sid sname bytes
+  while IFS=$'\t' read -r sid sname use; do
+    [[ -n $sid && -n $use ]] || continue
     # "72.3MiB / 7.9GiB": memory in use, then the limit docker shows (the machine's total when none is configured, so the
-    # real limit comes from inspect below).
+    # real limit comes from inspect below). An unreadable figure ("-- / --") yields no bytes and is left out below.
     use="${use%%/*}"; use="${use//[[:space:]]/}"
     # The stats id may be short; match it back to the listing's full id.
     for i in "${!cids[@]}"; do
-      [[ ${cids[$i]} == "$cid"* || $cid == "${cids[$i]}"* || ${cnames[$i]} == "$cname" ]] && { cid="${cids[$i]}"; break; }
+      [[ ${cids[$i]} == "$sid"* || $sid == "${cids[$i]}"* || ${cnames[$i]} == "$sname" ]] && { sid="${cids[$i]}"; break; }
     done
-    [[ -n ${mem_use[$cid]:-} ]] || mem_use[$cid]="$(docker_bytes "$use")"
+    bytes="$(docker_bytes "$use")"
+    [[ $bytes =~ ^[0-9]+$ ]] && mem_use[$sid]="$bytes"
   done < <(printf '%s\n' "$stats")
   local out="" sep=""
   # The container's fields: its log file and driver, its configured memory limit, and the labels that place it in this
   # install or another project. The labels are checked below before they reach JSON.
   # shellcheck disable=SC2016 # Go template for docker, not shell expansion
   local inspect_fmt='{{.LogPath}}|{{.HostConfig.LogConfig.Type}}|{{index .HostConfig.LogConfig.Config "max-size"}}|{{.HostConfig.Memory}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "boss-man.stack"}}|{{index .Config.Labels "boss-man.launcher"}}|{{index .Config.Labels "com.bossman.install"}}'
-  local loginfo path _driver lsize log_bytes limit_bytes mem_raw rest cproject cservice cstack clauncher cinstall
+  local loginfo path _driver lsize log_bytes limit_bytes mem_raw rest mem_value mem_shown fsep
   for i in "${!cids[@]}"; do
-    cid="${cids[$i]}" cname="${cnames[$i]}"
+    cid="${cids[$i]}" cname="${cnames[$i]}" cstate="${cstates[$i]}"
+    cproject="${cprojects[$i]}" cservice="${cservices[$i]}" cstack="${cstacks[$i]}"
+    clauncher="${claunchers[$i]}" cinstall="${cinstalls[$i]}"
     use="${mem_use[$cid]:-}"
-    [[ $use =~ ^[0-9]+$ ]] || use=0
+    if [[ $use =~ ^[0-9]+$ ]]; then mem_value="$use" mem_shown=1
+    elif [[ $cstate == exited || $cstate == created || $cstate == dead ]]; then mem_value=0 mem_shown=1
+    else mem_value="" mem_shown=0
+    fi
     # The container's configured memory limit, its log driver's own file and that driver's configured max-size (empty when
     # none is set), and the labels that place it. A driver with no LogPath (journald, syslog) keeps no file here, so its
     # log size is left out, never guessed at; HostConfig.Memory is 0 when no limit is configured (stats then shows the
     # host's total instead).
     loginfo="$(docker_read inspect -f "$inspect_fmt" "$cid")" || loginfo=""
-    IFS='|' read -r path _driver lsize mem_raw cproject cservice cstack clauncher cinstall <<<"$loginfo"
+    IFS='|' read -r path _driver lsize mem_raw rest <<<"$loginfo"
     [[ $path == '<no value>' ]] && path=""
     [[ $lsize == '<no value>' ]] && lsize=""
     [[ $mem_raw == '<no value>' ]] && mem_raw=""
-    cproject="${cproject//<no value>/}"; cservice="${cservice//<no value>/}"; cstack="${cstack//<no value>/}"
-    clauncher="${clauncher//<no value>/}"; cinstall="${cinstall//<no value>/}"
-    [[ $cproject =~ ^[a-z0-9][a-z0-9_.-]{0,100}$ ]] || cproject=""
-    [[ $cservice =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$ ]] || cservice=""
-    [[ $cstack =~ ^[a-z0-9][a-z0-9]{0,15}$ ]] || cstack=""
-    [[ $cinstall =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$ ]] || cinstall=""
-    [[ $clauncher == 1 ]] || clauncher=""
     log_bytes=""
     if [[ -n $path && $path =~ ^/[A-Za-z0-9_./@+-]{1,400}$ ]]; then
       # Root stats the file and hands over one "<id> <bytes>" per line (the reporter may not open a root-owned path).
@@ -363,16 +372,18 @@ container_facts() {
     limit_bytes=""
     [[ -n $lsize ]] && limit_bytes="$(docker_bytes "$lsize")"
     [[ $limit_bytes =~ ^[0-9]+$ ]] || limit_bytes=""
-    out+="$sep$(jstr "$cname"): {\"memoryBytes\": $use"
+    out+="$sep$(jstr "$cname"): {"
+    fsep=""
+    if [[ $mem_shown == 1 ]]; then out+="\"memoryBytes\": $mem_value"; fsep=", "; fi
     # No configured limit (0) is left out, so the panel can say "no limit" rather than a share of the host's total.
-    [[ $mem_raw =~ ^[0-9]+$ && $mem_raw -gt 0 ]] && out+=", \"memoryLimitBytes\": $mem_raw"
-    [[ -n $log_bytes ]] && out+=", \"logBytes\": $log_bytes"
-    [[ -n $limit_bytes ]] && out+=", \"logLimitBytes\": $limit_bytes"
-    [[ -n $cproject ]] && out+=", \"project\": $(jstr "$cproject")"
-    [[ -n $cservice ]] && out+=", \"service\": $(jstr "$cservice")"
-    [[ -n $cstack ]] && out+=", \"stack\": $(jstr "$cstack")"
-    [[ -n $cinstall ]] && out+=", \"install\": $(jstr "$cinstall")"
-    [[ -n $clauncher ]] && out+=", \"launcher\": true"
+    [[ $mem_raw =~ ^[0-9]+$ && $mem_raw -gt 0 ]] && { out+="$fsep\"memoryLimitBytes\": $mem_raw"; fsep=", "; }
+    [[ -n $log_bytes ]] && { out+="$fsep\"logBytes\": $log_bytes"; fsep=", "; }
+    [[ -n $limit_bytes ]] && { out+="$fsep\"logLimitBytes\": $limit_bytes"; fsep=", "; }
+    [[ -n $cproject ]] && { out+="$fsep\"project\": $(jstr "$cproject")"; fsep=", "; }
+    [[ -n $cservice ]] && { out+="$fsep\"service\": $(jstr "$cservice")"; fsep=", "; }
+    [[ -n $cstack ]] && { out+="$fsep\"stack\": $(jstr "$cstack")"; fsep=", "; }
+    [[ -n $cinstall ]] && { out+="$fsep\"install\": $(jstr "$cinstall")"; fsep=", "; }
+    [[ -n $clauncher ]] && { out+="$fsep\"launcher\": true"; fsep=", "; }
     out+="}"; sep=", "
   done
   CONTAINER_READINGS="{$out}"

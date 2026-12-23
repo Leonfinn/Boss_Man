@@ -43,11 +43,18 @@ export type DockerDf = {
 export type DockerCategory = { key: "images" | "buildCache" | "volumes" | "containers"; sizeBytes: number; reclaimableBytes: number; weekAgoBytes: number | null };
 
 /** BOS-4108: one container's reading for the Server health memory-by-part list. `part` is set by the host facts from
- * this install's own project/stack labels, so another project's containers stay "other". */
-export type ContainerReading = { name: string; memoryBytes: number; memoryLimitBytes: number | null; logBytes: number | null; logLimitBytes: number | null; part: ContainerPart };
+ * this install's own project/stack labels, so another project's containers stay "other". A null memoryBytes is a
+ * container whose memory Docker could not read, never 0. */
+export type ContainerReading = { name: string; memoryBytes: number | null; memoryLimitBytes: number | null; logBytes: number | null; logLimitBytes: number | null; part: ContainerPart };
 /** BOS-4108: memory in use by part (server, database, each runner, other containers) with the total, and the containers
- * whose log has data but no size limit (they can grow until the disk is full). */
-export type MemoryByPart = { totalBytes: number; parts: { key: string; label: string; kind: "server" | "database" | "runner" | "other"; memoryBytes: number; memoryLimitBytes: number | null }[]; noLogLimit: string[] };
+ * whose log has data but no size limit (they can grow until the disk is full). `missingMemory` names containers whose
+ * memory was not read; the total leaves them out and is partial (or null when none could be read). */
+export type MemoryByPart = {
+  totalBytes: number | null;
+  parts: { key: string; label: string; kind: "server" | "database" | "runner" | "other"; memoryBytes: number; memoryLimitBytes: number | null }[];
+  noLogLimit: string[];
+  missingMemory: string[];
+};
 
 export type DataHealth = {
   disk: { freeBytes: number; totalBytes: number; freePercent: number; reservedBytes: number } | null;
@@ -194,22 +201,35 @@ export function dataHealthService(
     const parts = new Map<string, MemoryByPart["parts"][number]>();
     const unlimited = new Set<string>();
     let totalBytes = 0;
+    let known = 0;
     const noLogLimit: string[] = [];
+    const missingMemory: string[] = [];
     for (const c of readings) {
       const p = partOf(c.name, c.part);
-      const cur = parts.get(p.key) ?? { key: p.key, label: p.label, kind: p.kind, memoryBytes: 0, memoryLimitBytes: null };
-      cur.memoryBytes += c.memoryBytes;
-      // A limit is only summed when every container in the part has one; one without a limit means the part has none,
-      // whichever order the containers are read in.
-      if (c.memoryLimitBytes === null) {
-        unlimited.add(p.key);
-        cur.memoryLimitBytes = null;
-      } else if (!unlimited.has(p.key)) cur.memoryLimitBytes = (cur.memoryLimitBytes ?? 0) + c.memoryLimitBytes;
-      parts.set(p.key, cur);
-      totalBytes += c.memoryBytes;
+      if (c.memoryBytes === null) {
+        // Docker could not read this container's memory: leave it out of the total (never add 0) and say it was not read.
+        missingMemory.push(c.name);
+        const cur = parts.get(p.key);
+        if (cur) {
+          unlimited.add(p.key);
+          cur.memoryLimitBytes = null;
+        }
+      } else {
+        const cur = parts.get(p.key) ?? { key: p.key, label: p.label, kind: p.kind, memoryBytes: 0, memoryLimitBytes: null };
+        cur.memoryBytes += c.memoryBytes;
+        // A limit is only summed when every container in the part has one; one without a limit means the part has none,
+        // whichever order the containers are read in.
+        if (c.memoryLimitBytes === null) {
+          unlimited.add(p.key);
+          cur.memoryLimitBytes = null;
+        } else if (!unlimited.has(p.key)) cur.memoryLimitBytes = (cur.memoryLimitBytes ?? 0) + c.memoryLimitBytes;
+        parts.set(p.key, cur);
+        totalBytes += c.memoryBytes;
+        known++;
+      }
       if (c.logBytes !== null && c.logLimitBytes === null) noLogLimit.push(c.name);
     }
-    return { totalBytes, parts: [...parts.values()], noLogLimit };
+    return { totalBytes: known ? totalBytes : null, parts: [...parts.values()], noLogLimit, missingMemory };
   }
 
   function disk() {

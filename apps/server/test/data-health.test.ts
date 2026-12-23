@@ -412,6 +412,25 @@ describe("memory by container part (BOS-4108)", () => {
     expect(by.other).toMatchObject({ label: "Other containers", memoryBytes: 1 * GB + 200 * MB + 100 * MB + 150 * MB + 50 * MB, memoryLimitBytes: null });
     // A log with no size limit is named even when it is still empty: it can grow until the disk is full.
     expect(m.noLogLimit).toEqual(["bm-runner-1", "bm-runner-2", "penpot-frontend", "bm-worker-2"]);
+    expect(m.missingMemory).toEqual([]);
+  });
+
+  it("leaves out a container whose memory was not read (never 0) and marks the total partial (BOS-4108)", async () => {
+    const readings: ContainerReading[] = [
+      { name: "bm-server-1", part: "server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * GB, logBytes: 0, logLimitBytes: 10 * MB },
+      { name: "bm-db-1", part: "database", memoryBytes: null, memoryLimitBytes: 1 * GB, logBytes: 5 * MB, logLimitBytes: 10 * MB },
+      { name: "bm-runner-1", part: "runner", memoryBytes: 3 * GB, memoryLimitBytes: 6 * GB, logBytes: 1 * MB, logLimitBytes: null },
+    ];
+    const m = (await (await setup({ containers: async () => readings })).svc.read()).memory!;
+    expect(m.totalBytes).toBe(900 * MB + 3 * GB);
+    expect(m.missingMemory).toEqual(["bm-db-1"]);
+    expect(m.parts.map((p) => p.key).sort()).toEqual(["runner:bm-runner-1", "server"]);
+    expect(m.noLogLimit).toEqual(["bm-runner-1"]);
+    // When no memory figure could be read at all, the total is unknown (null), never 0.
+    const none = (await (await setup({ containers: async () => [{ ...readings[1]! }] })).svc.read()).memory!;
+    expect(none.totalBytes).toBeNull();
+    expect(none.missingMemory).toEqual(["bm-db-1"]);
+    expect(none.parts).toEqual([]);
   });
 
   it("says why memory is not measured on an image install or before the host report includes it", async () => {

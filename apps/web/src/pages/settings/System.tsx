@@ -89,8 +89,13 @@ type ServerHealthView = {
   breakdown?: DiskBreakdownView | null;
   /** BOS-3455: the database's biggest tables today. */
   biggestTables?: { name: string; bytes: number; weekAgoBytes?: number | null }[];
-  /** BOS-4108: memory in use by container part with the total, and the containers whose log has no size limit. Absent from an older server. */
-  memory?: { totalBytes: number; parts: { key: string; label: string; kind: "server" | "database" | "runner" | "other"; memoryBytes: number; memoryLimitBytes: number | null }[]; noLogLimit: string[] } | null;
+  /** BOS-4108: memory in use by container part with the total, the containers whose log has no size limit (and any whose memory was not read). Absent from an older server. */
+  memory?: {
+    totalBytes: number | null;
+    parts: { key: string; label: string; kind: "server" | "database" | "runner" | "other"; memoryBytes: number; memoryLimitBytes: number | null }[];
+    noLogLimit: string[];
+    missingMemory?: string[];
+  } | null;
   /** BOS-4108: why memory is null: an image install has no host report yet, or the host report has not included it. */
   memoryMissing?: "image-install" | "host-report" | null;
   limits: { statementTimeouts: number; poolFull: number };
@@ -311,17 +316,28 @@ export function MemoryByPart({ memory, missing }: { memory: ServerHealthView["me
     if (!missing) return null;
     return (
       <li data-testid="health-memory-not-measured">
-        Memory by part: not measured on this install{missing === "image-install" ? " (image installs do not report it yet)" : " (the host report has not included it yet; it updates within a minute of the host deployer update)"}.
+        Memory by part: not measured on this install{missing === "image-install" ? " (image installs do not report it yet)" : " (the host report has not included it yet, or its last Docker read failed)"}.
       </li>
     );
   }
   const memGb = (b: number) => (b < 1024 ** 2 ? `${(b / 1024).toFixed(0)} kB` : b < 1024 ** 3 ? `${(b / 1024 ** 2).toFixed(0)} MB` : `${(b / 1024 ** 3).toFixed(2)} GB`);
+  const missingMemory = memory.missingMemory ?? [];
+  if (memory.totalBytes === null) {
+    return (
+      <li data-testid="health-memory">
+        Memory in use by part: not read for {missingMemory.length ? missingMemory.join(", ") : "the containers"}.
+      </li>
+    );
+  }
   // Biggest first, but always the total; a part with 0 in use is kept so the list reads as the whole.
   const parts = [...memory.parts].sort((a, b) => b.memoryBytes - a.memoryBytes);
   return (
     <li data-testid="health-memory">
-      Memory in use by part (as the host last reported; {memGb(memory.totalBytes)} in all):{" "}
+      Memory in use by part (as the host last reported; {memGb(memory.totalBytes)} in all{missingMemory.length ? ", partial" : ""}):{" "}
       {parts.map((p) => `${p.label} ${memGb(p.memoryBytes)}${p.memoryLimitBytes !== null ? ` of ${memGb(p.memoryLimitBytes)} allowed` : ""}`).join(" · ")}
+      {missingMemory.length ? (
+        <span className="error" data-testid="health-memory-partial"> Memory was not read for {missingMemory.join(", ")}, so the total leaves them out.</span>
+      ) : null}
       {memory.noLogLimit.length ? (
         <span className="error" data-testid="health-log-no-limit"> Logs with no size limit, can grow until the disk is full: {memory.noLogLimit.join(", ")}.</span>
       ) : null}

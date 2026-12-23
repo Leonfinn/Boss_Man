@@ -1223,25 +1223,22 @@ report_docker_facts() { # dir
   fi
   # BOS-4108: memory in use per container (one `docker stats --no-stream`), then each container's memory limit, log
   # path, driver and configured size. Root makes the same reads the reporter makes (container_facts in host-report.sh),
-  # over the same three listings (Compose services, launcher containers, and the image install's labelled containers).
+  # over every container on the host (one unfiltered listing, with state and labels, so network guards, helpers and
+  # containers outside Compose are included and a failed inspect still leaves the labels known).
   # Root also stats the log file itself, which the reporter (the checkout's owner) may not open, and hands its size
   # over as BOSSMAN_REPORT_LOG_SIZES: one "<id> <bytes>" line per container whose log has a file.
-  local fmt_c='{{.ID}}\t{{.Names}}'
-  dkr ps -a --filter label=com.docker.compose.project --format "$fmt_c"
-  dkr ps -a --filter label=boss-man.launcher=1 --format "$fmt_c"
-  dkr ps -a --filter label=com.bossman.install --format "$fmt_c"
-  local c_lst l_lst i_lst
-  dk_read ps -a --filter label=com.docker.compose.project --format "$fmt_c"; c_lst=$DK_OUT
-  dk_read ps -a --filter label=boss-man.launcher=1 --format "$fmt_c"; l_lst=$DK_OUT
-  dk_read ps -a --filter label=com.bossman.install --format "$fmt_c"; i_lst=$DK_OUT
+  local fmt_c='{{.ID}}\t{{.Names}}\t{{.State}}\t{{or (.Label "com.docker.compose.project") "-"}}\t{{or (.Label "com.docker.compose.service") "-"}}\t{{or (.Label "boss-man.stack") "-"}}\t{{or (.Label "boss-man.launcher") "-"}}\t{{or (.Label "com.bossman.install") "-"}}'
+  dkr ps -a --format "$fmt_c"
+  local c_lst
+  dk_read ps -a --format "$fmt_c"; c_lst=$DK_OUT
   local -a cids=()
   local seen_c="" ccid ccname
-  while IFS=$'\t' read -r ccid ccname; do
+  while IFS=$'\t' read -r ccid ccname _; do
     [[ $ccid =~ ^[0-9a-f]+$ && ${#ccid} -ge 6 && ${#ccid} -le 64 ]] || continue
     [[ $ccname =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || continue
     [[ " $seen_c " == *" $ccname "* ]] && continue
     seen_c+=" $ccname"; cids+=("$ccid")
-  done < <(printf '%s\n' "$c_lst" "$l_lst" "$i_lst")
+  done < <(printf '%s\n' "$c_lst")
   local state_dir="${STATE:-$dir}"
   # Reset every tick, so log sizes from containers that are gone are never handed over as today's.
   : >"$state_dir/report-log-sizes.txt" 2>/dev/null || true

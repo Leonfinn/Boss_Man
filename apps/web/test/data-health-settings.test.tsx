@@ -209,6 +209,47 @@ describe("Server health", () => {
     expect(text("health-log-no-limit")).toContain("bm-runner-main");
   });
 
+  it("says when memory was not read for a container and the total is partial (BOS-4108)", async () => {
+    const MB = 1024 ** 2;
+    stubFetchByUrl({
+      "/api/data-health": {
+        disk: null,
+        database: { bytes: 1000 * MB, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null },
+        limits: { statementTimeouts: 0, poolFull: 0 },
+        slowQueries: [],
+        warnings: [],
+        memory: {
+          totalBytes: 900 * MB,
+          parts: [{ key: "server", label: "Server", kind: "server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * 1024 ** 3 }],
+          noLogLimit: [],
+          missingMemory: ["bm-db-1"],
+        },
+      },
+    });
+    render(<ServerHealth />);
+    const line = await screen.findByTestId("health-memory");
+    expect(line.textContent).toContain("900 MB in all, partial");
+    expect(line.textContent).not.toContain("Database 0");
+    expect(text("health-memory-partial")).toContain("Memory was not read for bm-db-1, so the total leaves them out");
+  });
+
+  it("shows no total when no container's memory could be read (BOS-4108)", async () => {
+    stubFetchByUrl({
+      "/api/data-health": {
+        disk: null,
+        database: { bytes: 1000, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null },
+        limits: { statementTimeouts: 0, poolFull: 0 },
+        slowQueries: [],
+        warnings: [],
+        memory: { totalBytes: null, parts: [], noLogLimit: [], missingMemory: ["bm-db-1"] },
+      },
+    });
+    render(<ServerHealth />);
+    const line = await screen.findByTestId("health-memory");
+    expect(line.textContent).toContain("not read for bm-db-1");
+    expect(line.textContent).not.toContain("0 GB");
+  });
+
   it("says memory is not measured on an image install, and when the host report has no readings yet (BOS-4108)", async () => {
     for (const [missing, reason] of [["image-install", "image installs do not report it yet"], ["host-report", "host report has not included it yet"]] as const) {
       stubFetchByUrl({

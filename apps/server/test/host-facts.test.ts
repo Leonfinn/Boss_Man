@@ -181,6 +181,20 @@ describe("host facts settings record (BOS-419)", () => {
     // A log with no limit: the size is there, the limit is missing (which is what the panel reports as "no limit").
     expect(flat["container.bm-runner-1.logBytes"]).toBe("209715200");
     expect(flat["container.bm-runner-1.logLimitBytes"]).toBeUndefined();
+    // A container whose memory Docker could not read has no memoryBytes fact at all (never 0), while its other figures stay.
+    const missing = await withHost({
+      ...REPORT,
+      compose: { ...REPORT.compose, project: "boss-man", stack: "" },
+      containers: { "bm-db-1": { memoryLimitBytes: 1073741824, logBytes: 10485760, logLimitBytes: 10485760, project: "boss-man", service: "db" } },
+    });
+    const mflat = flattenHostRecord((await hostFactsService({ dir: missing }).read())!);
+    expect(mflat["container.bm-db-1.memoryBytes"]).toBeUndefined();
+    expect(mflat["container.bm-db-1.memoryLimitBytes"]).toBe("1073741824");
+    expect(mflat["container.bm-db-1.logBytes"]).toBe("10485760");
+    expect(mflat["container.bm-db-1.logLimitBytes"]).toBe("10485760");
+    expect(await hostFactsService({ dir: missing }).containers()).toEqual([
+      { name: "bm-db-1", memoryBytes: null, memoryLimitBytes: 1073741824, logBytes: 10485760, logLimitBytes: 10485760, part: "database" },
+    ]);
     // The same facts an agent can read through server_status hostFacts (the synced settings record).
     const { db, close } = await openPglite();
     const rec = await hostFactsService({ dir, db, now: () => new Date("2026-11-07T08:01:00Z") }).sync();

@@ -67,13 +67,14 @@ const HostRecord = z.object({
   phoneLogin: z.object({ openssl: z.boolean() }).optional().catch(undefined),
   memory: z.object({ totalKb: z.number().int().nonnegative(), availableKb: z.number().int().nonnegative() }).optional().catch(undefined),
   // BOS-4108: per container, its memory in use, its memory limit, its log file's size and its log size limit (bytes).
-  // A container with no limit has no limit field; a driver with no log file has no log fields. Folded into facts named
+  // A container Docker could not read has no memoryBytes (never 0: a failed read is left out); a container with no
+  // limit has no limit field; a driver with no log file has no log fields. Folded into facts named
   // `container.<name>.memoryBytes`, `.memoryLimitBytes`, `.logBytes`, `.logLimitBytes` below.
   containers: z
     .record(
       z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/),
       z.object({
-        memoryBytes: z.number().int().nonnegative(),
+        memoryBytes: z.number().int().nonnegative().optional(),
         memoryLimitBytes: z.number().int().nonnegative().optional(),
         logBytes: z.number().int().nonnegative().optional(),
         logLimitBytes: z.number().int().nonnegative().optional(),
@@ -125,8 +126,8 @@ export type HostRecord = z.infer<typeof HostRecord>;
 /** BOS-4108: which part of this install a container belongs to. */
 export type ContainerPart = "server" | "database" | "runner" | "other";
 /** BOS-4108: one container's memory and log readings from the host's report, as the Server health panel and the agents'
- * host facts use them. A null is a figure the host did not report (no limit set, or no log file). */
-export type HostContainerReading = { name: string; memoryBytes: number; memoryLimitBytes: number | null; logBytes: number | null; logLimitBytes: number | null; part: ContainerPart };
+ * host facts use them. A null is a figure the host did not report (memory not read, no limit set, or no log file). */
+export type HostContainerReading = { name: string; memoryBytes: number | null; memoryLimitBytes: number | null; logBytes: number | null; logLimitBytes: number | null; part: ContainerPart };
 
 /** BOS-4108: the part a container belongs to, using only labels that name this install's own project, install or
  * stack; anything from another project (Penpot, staging, an unrelated app) is "other". */
@@ -239,7 +240,7 @@ export function flattenHostRecord(r: HostRecord): Record<string, string> {
   if (r.containers) {
     for (const [name, c] of Object.entries(r.containers)) {
       const base = `container.${name}`;
-      o[`${base}.memoryBytes`] = String(c.memoryBytes);
+      if (c.memoryBytes !== undefined) o[`${base}.memoryBytes`] = String(c.memoryBytes);
       if (c.memoryLimitBytes !== undefined) o[`${base}.memoryLimitBytes`] = String(c.memoryLimitBytes);
       if (c.logBytes !== undefined) o[`${base}.logBytes`] = String(c.logBytes);
       if (c.logLimitBytes !== undefined) o[`${base}.logLimitBytes`] = String(c.logLimitBytes);
@@ -433,7 +434,7 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     const ownStack = r.compose?.stack ?? "";
     return Object.entries(r.containers).map(([name, c]) => ({
       name,
-      memoryBytes: c.memoryBytes,
+      memoryBytes: c.memoryBytes ?? null,
       memoryLimitBytes: c.memoryLimitBytes ?? null,
       logBytes: c.logBytes ?? null,
       logLimitBytes: c.logLimitBytes ?? null,
