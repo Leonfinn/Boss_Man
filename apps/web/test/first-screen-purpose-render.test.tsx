@@ -5,6 +5,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { PURPOSES, starterRolesFor } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { FirstScreenSetup, StarterRolesPanel } from "../src/pages/Setup";
+import { contentEdgeProblems } from "./content-edge";
 
 // BOS-3864: a company made from the company list lands on its board before any project exists. When its purpose was
 // skipped, its first screen offers the purpose ("Pick what this company is for") with the four cards and a one-line
@@ -61,6 +62,24 @@ const teamBody = renderToStaticMarkup(
 );
 const teamHtml = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="setup-frame" style="padding:24px">${teamBody}</main></body></html>`;
 
+const hiredBody = renderToStaticMarkup(
+  <div style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 720 }}>
+    <h1 style={{ margin: 0 }}>Approve your starter team</h1>
+    <StarterRolesPanel
+      roles={starterRolesFor("code")}
+      unticked={new Set()}
+      onToggle={() => {}}
+      busy={false}
+      onHire={() => {}}
+      note={{ ok: true, text: "Hired Scrum Master, Product Manager, Wiki Maintainer, Senior Developer, Security Reviewer." }}
+    />
+    <button type="button" className="btn primary" style={{ alignSelf: "flex-start" }}>
+      Continue to create your first project
+    </button>
+  </div>,
+);
+const hiredHtml = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="setup-frame" style="padding:24px">${hiredBody}</main></body></html>`;
+
 const read = () => {
   const h1 = document.querySelector("h1")?.textContent?.trim() ?? "";
   const options = [...document.querySelectorAll("input[type='radio']")].map((r) => r.closest("label")?.textContent?.trim() ?? "");
@@ -101,6 +120,26 @@ describe.skipIf(!browser)("a new company with no purpose shows the purpose promp
         expect(r.h1).toBe("Approve your starter team");
         expect(r.roles).toContain("Senior Developer");
         expect(r.hire).toBe(true);
+      } finally {
+        await p.close();
+      }
+    });
+
+    it(`${d.name}: after Hire the team-hired note and Continue fit without crossing the card edge (BOS-4646)`, async () => {
+      const p = await browser!.newPage({ viewport: d.viewport, hasTouch: d.hasTouch, isMobile: d.isMobile, deviceScaleFactor: d.deviceScaleFactor });
+      try {
+        await p.setContent(hiredHtml, { waitUntil: "load" });
+        const r = await p.evaluate(() => ({
+          h1: document.querySelector("h1")?.textContent?.trim() ?? "",
+          note: document.querySelector(".starter-team-card [role='status']")?.textContent?.trim() ?? "",
+          next: [...document.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Continue to create your first project"),
+        }));
+        const edges = await p.evaluate(contentEdgeProblems, { boxSelector: ".card" });
+        if (process.env.BOSSMAN_SCRATCH) await p.screenshot({ path: `${process.env.BOSSMAN_SCRATCH}/first-screen-hired-${d.name}.png` });
+        expect(r.h1).toBe("Approve your starter team");
+        expect(r.note).toContain("Hired Scrum Master");
+        expect(r.next).toBe(true);
+        expect(edges).toEqual([]);
       } finally {
         await p.close();
       }
