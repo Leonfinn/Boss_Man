@@ -200,7 +200,7 @@ export type ClosedNoticeCard = {
   companyId: string;
   question: string;
   /** A hand-apply card keeps its steps as `handSteps`; a hand-apply to-do as `steps` (BOS-739). */
-  context: { steps?: string[]; handSteps?: string[]; check?: string; rollback?: string };
+  context: { type?: string; steps?: string[]; handSteps?: string[]; check?: string; rollback?: string };
   notice: ClosedNotice;
 };
 
