@@ -232,13 +232,13 @@ async function noteLandsFirst(db: Db, t: { id: string; companyId: string }, me: 
  */
 export async function urgentYieldBlockers(db: Db, ticketId: string): Promise<Set<string>> {
   const rows = await db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, ticketId), eq(activity.kind, OVERLAP_HOLD_KIND), sql`${activity.detail}->>'yieldTo' = 'true'`));
-  const ids = new Set<string>();
+  const ids: string[] = [];
   for (const r of rows) {
     const d = r.detail as { blockerIds?: unknown; remerge?: unknown } | null;
     if (d?.remerge || !Array.isArray(d?.blockerIds)) continue;
-    for (const id of d.blockerIds) if (typeof id === "string") ids.add(id);
+    for (const id of d.blockerIds) if (typeof id === "string") ids.push(id);
   }
-  return ids;
+  return new Set(ids);
 }
 
 /** The blockers named by the ticket's overlap-hold rows (it waited on them before review), newest rows first. */

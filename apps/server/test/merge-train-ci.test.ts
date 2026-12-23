@@ -20,6 +20,7 @@ import { trainSeatList } from "../src/services/stuck-line-reconcile.js";
 import { activity, checkJobs, checkResults, decisions, projects, reviewRequests, settings, tickets } from "../src/db/schema.js";
 import { checkQueue, FIX_FIRST_TEXT } from "../src/services/check-queue.js";
 import { resetTrains } from "../src/services/merge-train.js";
+import { lineEvent } from "../src/services/merge-line.js";
 import { overlapHold } from "../src/services/overlap-hold.js";
 import { holdView } from "../src/services/review-holds.js";
 import { setInfraRetryBase } from "../src/services/review.js";
@@ -660,24 +661,33 @@ describe("merge train: one GitHub push per stack (BOS-4239)", () => {
 // second failure then ended in "Passed, held" on those links instead of going back, its running check held a slot 5 minutes
 // after it left, and it would have rejoined the line to fail a third time.
 describe("merge train: a front seat whose own GitHub CI failure stands goes back (BOS-3747)", () => {
-  it("an urgent same-file ticket's yield link doesn't hold it: it goes back, its running check is stopped, the seat behind lands", async () => {
-    const c = await setup({ holdJobs: (who) => who === "A" });
-    // A breaks GitHub CI: every commit holding A fails (once the urgent ticket has moved to review), and so does GitHub's
+  // BOS-4657 changed when the yield link can be added: an urgent ticket that isn't approved no longer makes a ticket whose
+  // merge check is running or passed yield, and an approved one stops a still-running check at once (merge-urgent-yield-
+  // mid-check.test.ts). The case left for BOS-3747 is the one here: A's gate check has passed and A waits on its GitHub run
+  // when an approved urgent same-file ticket joins the line, so A yields; then A's own GitHub failure stands. (A running
+  // check stopped by GitHub's verdict is covered in ci-wait-restarts.test.ts and merge-ci-gate.test.ts.)
+  it("an urgent same-file ticket's yield link doesn't hold it: it goes back with nothing left running, the seat behind lands", async () => {
+    const c = await setup();
+    // A breaks GitHub CI: every commit holding A fails (once A has yielded to the urgent ticket), and so does GitHub's
     // re-run of the failed jobs. B's run without A passes.
     let yielded = false;
     c.gh.state.ci = (has) => (has.includes("A") ? (yielded ? "failed" : "running") : "passed");
     c.gh.state.retried = (has) => (has.includes("A") ? "failed" : "passed");
     const [a, b] = [await c.ticket("A"), await c.ticket("B")];
     await c.db.update(tickets).set({ diffFiles: ["src/a.ts"] }).where(eq(tickets.id, a));
-    // The urgent ticket moves to review once A is in the line, as on 5 Dec: the real overlap hold makes A yield to it.
     const urgent = await c.ticket("U");
     await c.db.update(tickets).set({ urgent: true, diffFiles: ["src/a.ts"] }).where(eq(tickets.id, urgent));
     await c.approve(a);
-    expect(await c.waitFor(() => c.git.seen.some((s) => s.phase === "prepare" && s.ticket === "A"))).toBe(true);
+    // A's gate check passes; A now waits on its GitHub run.
+    const aPassed = async () => (await c.db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, a), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "passed")))).length > 0;
+    expect(await c.waitFor(aPassed)).toBe(true);
     await c.approve(b);
     expect(await c.waitFor(() => c.git.seen.some((s) => s.phase === "prepare" && s.ticket === "B"))).toBe(true);
     // B changes another file, so only A yields to the urgent ticket.
     await c.db.update(tickets).set({ diffFiles: ["src/b.ts"] }).where(eq(tickets.id, b));
+    // The urgent ticket is approved and in the merge line (only its line row: it is not merged in this test), so the real
+    // overlap hold makes A yield to it.
+    await lineEvent(c.db, { id: urgent, companyId: (await c.db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, urgent)))[0]!.companyId }, { event: "approved", by: "Reviewer" });
     expect((await overlapHold(c.db, urgent)).yielded).toEqual([a]);
     yielded = true;
     expect(await c.outcome(a)).toBe("verify_failed");
@@ -686,11 +696,10 @@ describe("merge train: a front seat whose own GitHub CI failure stands goes back
     expect(await holdView(c.db, a)).toBeNull();
     expect((await c.events(a, "hold_started")).filter((e) => e.hold === "waits_on")).toEqual([]);
     expect(await c.db.select({ passed: checkResults.passed }).from(checkResults).where(and(eq(checkResults.ticketId, a), eq(checkResults.kind, "ci")))).toEqual([{ passed: false }]);
-    // Its merge check, still running when GitHub's verdict came, was stopped with the verdict: no slot held after it left.
-    const aJobs = await c.db.select({ state: checkJobs.state, reason: checkJobs.reason }).from(checkJobs).where(eq(checkJobs.ticketId, a));
+    // No check of A is left queued or running after it went back.
+    const aJobs = await c.db.select({ state: checkJobs.state }).from(checkJobs).where(eq(checkJobs.ticketId, a));
     expect(aJobs.length).toBeGreaterThan(0);
     expect(aJobs.filter((j) => j.state === "queued" || j.state === "running")).toEqual([]);
-    expect(aJobs.some((j) => j.state === "cancelled" && /left the merge line/.test(j.reason ?? ""))).toBe(true);
     // The seat behind restacks without A (uncharged) and lands.
     expect(await c.outcome(b)).toBe("merged");
     expect(c.git.pushes.map((p) => p.ticket)).toEqual(["B"]);
