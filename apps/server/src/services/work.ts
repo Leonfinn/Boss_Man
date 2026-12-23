@@ -24,7 +24,7 @@ import { passedReviewTickets, REVIEW_REASON, reviewWaits } from "./review-kinds.
 import { PHASE_LABEL, type MergePhase } from "./merge-queue.js";
 import { goLiveNote, openUpdateCards } from "./go-live-note.js";
 import { reviewTicketWriteRefusal } from "./skill-proposals.js";
-import { addTicketDependency, checkWaitsOnBuildMerge, doneLinkRefusal, linkFinished, openBlockers, remergingBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
+import { addTicketDependency, checkWaitsOnBuildMerge, doneLinkRefusal, linkFinished, openBlockers, remergingBlockers, startBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
 import { moveTicket, staleVersionMessage } from "./ticket-moves.js";
 import { derivedSignoff } from "./signoff.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
@@ -808,6 +808,10 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         actor: { type: "agent", agentId: byAgentId },
       });
       // DR-080: merged work never waits in Blocked; the link is still recorded above.
+      // BOS-4632: nor does a build on its own check (a noCode or no-repo build's check made as its sub-task): the check
+      // reports only once the build is finished, so Blocked would hold both. startBlockers leaves that link out.
+      const [child] = await db.select({ checksTicketId: tickets.checksTicketId }).from(tickets).where(eq(tickets.id, childId));
+      if (child?.checksTicketId === parent.id) return;
       if ((parent.systemState === "ready" || parent.systemState === "in_progress") && !parent.mergeCommit) await this.updateTicket(parent.id, { state: "blocked", overLimit: true, byAgentId });
     },
 
@@ -996,7 +1000,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       // Starting work (BOS-254): a run can't begin a ticket that still waits on something unfinished,
       // or one in the Backlog nobody handed it. The owner, the CEO and managers override.
       if (target === "in_progress" && t.systemState !== "in_progress" && !patch.internal) {
-        const deps = await openBlockers(db, ticketId);
+        const deps = await startBlockers(db, ticketId);
         const [who] = patch.byAgentId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, patch.byAgentId)) : [];
         const refusal = startRefusal({ systemState: t.systemState, createdAt: t.createdAt, lastActivityAt: t.lastActivityAt }, deps, { agentId: patch.byAgentId, role: who?.role ?? null });
         if (refusal) throw new WorkError(409, refusal);
@@ -1128,6 +1132,18 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           await record(db, { companyId: build.companyId, ticketId: build.id, kind: "dependency", summary: `Could not make it wait on its check ${c.id}: ${e.message}`, at: now() });
         }
       }
+    },
+
+    /**
+     * BOS-4632: a project whose repo is removed (the owner's PATCH /api/projects/:id with repoUrl null) changes no ticket's
+     * noCode or project, but its unmerged builds lose their merge commit all the same: align each one that has open checks.
+     */
+    async alignProjectCheckLinks(projectId: string, actor: string | null = null) {
+      const builds = await db
+        .select({ id: tickets.id, companyId: tickets.companyId, mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, projectId: tickets.projectId })
+        .from(tickets)
+        .where(and(eq(tickets.projectId, projectId), isNull(tickets.mergeCommit), ne(tickets.systemState, "done"), sql`exists (select 1 from tickets c where c.checks_ticket_id = ${tickets.id} and c.system_state <> 'done')`));
+      for (const b of builds) await this.alignCheckLinks(b, actor);
     },
 
     /** A ticket can wait on another ticket in its company, or on an engagement its company requested (R25). */

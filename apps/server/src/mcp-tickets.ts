@@ -41,7 +41,7 @@ import { subscribeTicket, unsubscribeTicket } from "./services/event-subscriptio
 import { checkTicketDoneRefusal, closableChecks, holdableUnreported, longWatchNote, moveWatchToChecks, noteSkippedFollowUps, openCheckersOf, openLongWatchChecks, retieCheckLinks, retieChecks, retiedCheckNote, retiedNote, tiedCriteria, unreportedUntied } from "./services/after-merge-check-tickets.js";
 import { CARD_CITE_REFUSAL, asksOutsideServiceResult, hostFactRefusal, noCriteriaOutsideServiceRefusal, outsideServiceEvidenceRefusal, ownerTextReceiptRefusal, ownSiteHosts, pageShotRefusal, submitReply, uncitedCardPasses } from "./services/host-fact-gate.js";
 import { READBACK_MAX_MS, startReadback } from "./services/stuck-ledger.js";
-import { addTicketDependency, blockedHolds, checkWaitsOnBuildMerge, doneLinkRefusal, openBlockers, openCardIds, openOwnerOnlyCard } from "./services/ticket-links.js";
+import { addTicketDependency, blockedHolds, checkWaitsOnBuildMerge, doneLinkRefusal, openBlockers, openCardIds, openOwnerOnlyCard, startBlockers } from "./services/ticket-links.js";
 import { MERGED_BLOCKED_REFUSAL, mergedOrChecksMerged, WATCHING_REFUSAL, watchingRule } from "./services/watching-state.js";
 import { noteBlockedPark, refusalForNamedAgent, refusalForNamedTicket } from "./services/blocked-who-acts.js";
 import { linkParkedWaits, undoParkedLinks, type ParkLinks } from "./services/park-waits.js";
@@ -763,7 +763,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         // handed it (BOS-254). The owner, the CEO and managers override.
         const [current] = await db.select({ systemState: tickets.systemState, createdAt: tickets.createdAt, lastActivityAt: tickets.lastActivityAt }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
         if (current && current.systemState !== "in_progress") {
-          const blockers = await openBlockers(db, ticketId);
+          const blockers = await startBlockers(db, ticketId);
           const [me] = scope.agentId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
           const refusal = startRefusal(current, blockers, { agentId: scope.agentId, role: me?.role ?? null });
           if (refusal) return fail(refusal);

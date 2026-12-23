@@ -153,6 +153,21 @@ export async function openBlockers(db: Db, ticketId: string): Promise<OpenBlocke
   return open;
 }
 
+/**
+ * BOS-4632: what still holds a build from starting: `openBlockers` without the build's own open checks (tickets whose
+ * checksTicketId is this build). A build that won't get a merge commit (noCode, no repo: checkWaitsOnBuildMerge) waits
+ * on its checks until done, but a check can only report on the finished build, so counting that link on the way in
+ * would leave each waiting on the other. Its done is still held by the criterion the check reports on, and mergeWaits
+ * already leaves these links out of "may it merge?". Pass `open` when the caller has already read openBlockers.
+ */
+export async function startBlockers(db: Db, ticketId: string, open?: OpenBlocker[]): Promise<OpenBlocker[]> {
+  const all = open ?? (await openBlockers(db, ticketId));
+  const ids = all.flatMap((b) => (b.kind === "ticket" && b.ticketId ? [b.ticketId] : []));
+  if (!ids.length) return all;
+  const own = new Set((await db.select({ id: tickets.id }).from(tickets).where(and(inArray(tickets.id, ids), eq(tickets.checksTicketId, ticketId)))).map((r) => r.id));
+  return own.size ? all.filter((b) => !(b.ticketId && own.has(b.ticketId))) : all;
+}
+
 /** The open cards that name this ticket (a plan card, a permission card or a question), linked or not. */
 export async function openCardIds(db: Db, ticketId: string): Promise<string[]> {
   const rows = await db
@@ -180,13 +195,13 @@ export type BlockedHold = { kind: "date" | "blocker" | "card" | "go_live" | "mer
  * the stored one. A date that has passed holds nothing. A state note that says "parked" is not a hold here: the
  * scheduler's release tells the assignee about it and leaves the ticket where it is (BOS-742).
  */
-export async function blockedHolds(db: Db, ticketId: string, opts: { now?: Date; blockedUntil?: Date | null; watching?: boolean } = {}): Promise<BlockedHold[]> {
+export async function blockedHolds(db: Db, ticketId: string, opts: { now?: Date; blockedUntil?: Date | null; watching?: boolean; /** BOS-4632: leave the ticket's own open checks out (startBlockers), for the release to Ready. */ ownChecksHold?: boolean } = {}): Promise<BlockedHold[]> {
   const at = opts.now ?? new Date();
   const [t] = await db.select({ blockedUntil: tickets.blockedUntil, goLiveWait: tickets.goLiveWait, mergeCommit: tickets.mergeCommit, criteria: tickets.acceptanceCriteria, note: tickets.stateNote, checksTicketId: tickets.checksTicketId, watchingFor: tickets.watchingFor }).from(tickets).where(eq(tickets.id, ticketId));
   const until = opts.blockedUntil !== undefined ? opts.blockedUntil : (t?.blockedUntil ?? null);
   const holds: BlockedHold[] = [];
   if (until && until.getTime() > at.getTime()) holds.push({ kind: "date" });
-  if ((await openBlockers(db, ticketId)).length) holds.push({ kind: "blocker" });
+  if ((opts.ownChecksHold === false ? await startBlockers(db, ticketId) : await openBlockers(db, ticketId)).length) holds.push({ kind: "blocker" });
   if ((await openCardIds(db, ticketId)).length) holds.push({ kind: "card" });
   // R36 (BOS-1679): a merged ticket's after-merge checks hold it only until it is live (the go-live wait, which wakes the
   // assignee). After that nothing ends such a hold, so a ticket whose checks need someone must link them or use a date.
