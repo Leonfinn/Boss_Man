@@ -178,6 +178,31 @@ describe("merge queue screen (BOS-587)", () => {
     expect(data.waiting.find((r: { ticketId: string }) => r.ticketId === wait.id)).toMatchObject({ state: "waiting_for_slot" });
   });
 
+  // BOS-4017: with no code repo there is nothing to merge, so the line says approving finishes the work.
+  it("a no-repo ticket waiting for the sign-off says nothing is merged, and a repo ticket keeps the merge line", async () => {
+    const c = (ctx = await setup());
+    await c.req("PATCH", `/api/projects/${c.project.id}`, { repoUrl: "https://github.com/example/site.git" });
+    const noRepoProject = (await c.req("POST", `/api/companies/${c.company.id}/projects`, { name: "Run & Maintain" })).json() as { id: string };
+    const sign = async (projectId: string, title: string) => {
+      const t = (await c.req("POST", `/api/projects/${projectId}/tickets`, { title })).json() as { id: string };
+      await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, t.id));
+      await approve(c, t.id);
+      const [d] = await c.db
+        .insert(decisions)
+        .values({ companyId: c.company.id, kind: "approval", question: "Merge it?", options: ["Approve and merge"], recommendedOption: "Approve and merge", tier: "owner", dedupeKey: `risk-review:${t.id}`, context: { type: "risk_review", ticketId: t.id } })
+        .returning({ id: decisions.id });
+      await c.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: d!.id });
+      return t.id;
+    };
+    const noRepo = await sign(noRepoProject.id, "Rotate the logs");
+    const withRepo = await sign(c.project.id, "Ship the page");
+    const data = await queue(c);
+    const noRepoRow = data.waiting.find((r: { ticketId: string }) => r.ticketId === noRepo);
+    expect(noRepoRow).toMatchObject({ state: "waiting_for_sign_off" });
+    expect(noRepoRow.next).toBe("Boss Man finishes the work as soon as you approve it; there is no code to merge.");
+    expect(data.waiting.find((r: { ticketId: string }) => r.ticketId === withRepo).next).toBe("Boss Man merges it as soon as you answer the sign-off.");
+  });
+
   describe("the card that holds a merge (BOS-1078)", () => {
     const newTicket = async (c: Awaited<ReturnType<typeof setup>>, title: string, risk: "low" | "high" = "low") => {
       const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title })).json() as { id: string; number: number };
