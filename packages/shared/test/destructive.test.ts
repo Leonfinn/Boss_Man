@@ -2213,7 +2213,73 @@ describe("tsx and ts-node inline code is judged like node while script files sta
   });
 
   it("asks about a chain of package runners too long to follow", () => {
-    expect(evaluatePermission(exec(`${"yarn --some-new-flag node exec ".repeat(12)}env`), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec(`${"yarn --some-new-flag node exec ".repeat(40)}true`), []).outcome).toBe("owner");
+  });
+
+  // Round 5 (Jane): an option listed as taking a value is a plain switch in that runner, so the word after it is the program.
+  // Main refuses or cards each of these; 580cf7f6d allowed them.
+  it.each([
+    `pnpm dlx -p env`,
+    `pnpm dlx --package env`,
+    `pnpm --silent dlx -p printenv GITHUB_TOKEN`,
+    `yarn dlx -p env`,
+    `bunx --cache env`,
+    `bunx -w env`,
+    `bunx --workspace env`,
+    `bunx --prefix env`,
+    `bunx --registry env`,
+    `bunx --loglevel env`,
+    `bun x --cache env`,
+    `bun x --registry env`,
+    `npx --cache env`,
+    `npx --prefix env`,
+    `npm exec --loglevel env`,
+    // The words after -c are read as a script for every runner, as on main.
+    `npx -c 'printenv GITHUB_TOKEN'`,
+    `bun x -c 'printenv GITHUB_TOKEN'`,
+  ])("refuses %j, whose switch comes right before a program that prints the environment", (c) => {
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("deny");
+  });
+
+  it.each([
+    `pnpm dlx -p rimraf /etc/x`,
+    `pnpm dlx -p rimraf@5 /etc/x`,
+    `pnpm dlx --allow-build rimraf /etc/x`,
+    `pnpm dlx -p tsx@4 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpx -p rimraf /etc/x`,
+    `bunx --registry rimraf /etc/x`,
+    `bunx --cache tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `bun x --cache rm -rf /etc/x`,
+    `npx --cache rm -rf /etc/x`,
+    // The other reading, where the option does take the next word, still counts.
+    `pnpm dlx --package tsx@4 tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn dlx -p tsx tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `bunx -p x rimraf /etc/x`,
+    `npx --cache /tmp/c rimraf /etc/x`,
+    // A -c after the program is the program's own option: the program is judged as well as the word after -c.
+    `npx tsx -e 'console.log(process.env.GITHUB_TOKEN)' -c true`,
+    `npx rimraf /etc/x -c true`,
+    // The extra reading keeps what the command itself was given: variables in front of it, and that a runner starts it.
+    `GIT_DIR=/etc/x npx --cache git gc`,
+    `npx --cache sed -i s/a/b/ src/a.ts`,
+  ])("sends %j to the owner", (c) => {
+    expect(commandRisks(c).length, c).toBeGreaterThan(0);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  it.each([
+    `pnpm dlx -p prettier --check .`,
+    `pnpm dlx --package typescript tsc --noEmit`,
+    `bunx --bun prettier --check .`,
+    `bunx -p typescript tsc --noEmit`,
+    `npx --cache /tmp/npm-cache tsc --noEmit`,
+    `npx --registry https://registry.example.com prettier --check .`,
+    `npx --prefix apps/web tsx src/main.ts`,
+    `npx vitest run -c vitest.config.ts`,
+    `npx -c 'eslint .'`,
+  ])("gives no new card for %j", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
   });
 
   it.each([
@@ -2261,7 +2327,14 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     ["tsx switches repeated", "tsx " + "--no-warnings ".repeat(7_200) + "src/main.ts", "allow", 0],
     ["ts-node -p repeated", "ts-node " + "-p ".repeat(33_400) + "-e 1", "allow", 0],
     ["pnpm options repeated", "pnpm " + "--silent ".repeat(11_200) + "tsx src/main.ts", "allow", 0],
-    ["yarn --x node exec repeated", "yarn --x node exec ".repeat(5_300) + "true", "owner", 1],
+    ["yarn --x node exec repeated", "yarn --x node exec ".repeat(5_300) + "true", "owner", 2],
+    // Two readings at every link, so the number of ways to read it doubles: the cap on readings holds. Each reading made
+    // before the cap reports its own chain as too long, hence the count.
+    ["npx --cache npx repeated", "npx --cache npx ".repeat(6_300) + "true", "owner", 13],
+    ["npx --cache npx npx repeated", "npx --cache npx npx ".repeat(5_000) + "true", "owner", 13],
+    // A -c script is read again at every link too.
+    ["npx -c npx repeated", "npx -c npx ".repeat(9_000) + "true", "owner", 1],
+    ["docker exec, runners repeated", "docker exec c " + "npx --cache npx pnpm dlx -p ".repeat(3_600) + "true", "owner", 1],
     ["sed s/ repeated", `sed '${"s/".repeat(50_000)}'`, "allow", 0],
     ["sed newlines repeated", `sed '${"\n".repeat(100_000)}'`, "allow", 0],
     ["sed CR repeated", `sed '${"\r".repeat(100_000)}'`, "allow", 0],

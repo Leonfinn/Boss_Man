@@ -135,8 +135,9 @@ type Word = {
  * redirs, next, keyword, pattern: read by env-print.ts (BOS-4569). Its redirects, the command it pipes into, whether a shell
  *   keyword came first (`{ cut …`), and whether it is no command but the pattern of a `case` (`env)`).
  * guess: one of the positions tried because which word is the program can't be told (docker exec, bwrap).
+ * wrapped: another program (a package runner) starts it, so it isn't the plain command it looks like (BOS-4568).
  */
-type Cmd = { words: Word[]; stdin: Word[]; piped: boolean; nested: boolean; named?: boolean; procIn?: boolean; elsewhere?: boolean; redirs?: Array<EnvRedirect & { target: Word }>; next?: Cmd; keyword?: boolean; pattern?: boolean; guess?: "container" | "sandbox" };
+type Cmd = { words: Word[]; stdin: Word[]; piped: boolean; nested: boolean; named?: boolean; wrapped?: boolean; procIn?: boolean; elsewhere?: boolean; redirs?: Array<EnvRedirect & { target: Word }>; next?: Cmd; keyword?: boolean; pattern?: boolean; guess?: "container" | "sandbox" };
 
 const MAX_DEPTH = 6;
 const KEYWORDS = new Set("if then else elif fi do done while until for case esac select ! { } coproc function".split(" "));
@@ -666,6 +667,19 @@ const PNPM_YARN_VALUED = [
   "--otp", "--link-folder", "--emoji", "--scripts-prepend-node-path",
 ];
 // An option missing from this list is still safe: readCommand then also judges the words after a later `exec`/`dlx`.
+
+// Options that take the next word, per package runner. Tools and versions differ (`-p` is `--package` for npx and yarn dlx,
+// but the switch `--parseable` for `pnpm dlx`), and a switch listed here hides the program that runs. So each runner has
+// several lists and the command is judged under every one (see `follow`). The first is the one used before BOS-4568: keep it
+// first, so that a wrong entry in a later list can only add a card, never lose one.
+const NPM_VALUED = ["-p", "--package", "-w", "--workspace"];
+const NPX_READINGS = [NPM_VALUED, [...NPM_VALUED, "--prefix", "--registry", "--loglevel", "--cache"]];
+const DLX_READINGS = [[], ["-p", "--package", "--allow-build"]];
+// bunx and `bun x` take a value only after -p/--package (bun's bunx_command.zig).
+const BUNX_READINGS = [[], ["-p", "--package"]];
+const BUN_X_READINGS = [NPM_VALUED, ...BUNX_READINGS];
+// pnpx is `pnpm dlx`.
+const PNPX_READINGS = [...DLX_READINGS, ...NPX_READINGS];
 
 // Flags for tsx / ts-node / node whose value is the next word when not given with `=`.
 // Eval (-e/-p/--eval/--print) and preload (-r/--require/--import/--loader/--experimental-loader) are handled separately.
@@ -1678,8 +1692,11 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
     if (top.unparsed) risks.push({ kind: "destroys", why: "Boss Man couldn't read this command", text: whole, plain: false });
     // Words judged inside containers, where every position is tried: a cap keeps nested `docker exec` cheap.
     let containerWords = 0;
-    // Links of a pnpm/yarn `exec` chain being read a second way (BOS-4568).
-    let laterSubLinks = 0;
+    // Package-runner commands being read a second way (BOS-4568): how deep in a chain of them, how many words in all, and
+    // whether either limit was met.
+    let readingDepth = 0;
+    let readingWords = 0;
+    let readingsCut = false;
     // GIT_CONFIG_* / GIT_DIR assignments from earlier commands of the script (`export X=…`, `declare -x X=…`, a bare `X=…`),
     // read with the same word parser as a prefix, so quotes are gone and a run-time value is marked dynamic (BOS-1064).
     const scriptEnv: Word[] = [];
@@ -1708,7 +1725,7 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
 
     function judge(cmd: Cmd, depth: number, bulk: boolean) {
       let w = cmd.words;
-      let wrapped = false;
+      let wrapped = !!cmd.wrapped;
       let named = !!cmd.named;
       // VAR=value words in front of the command: git reads its config from GIT_CONFIG_* among them (BOS-1061).
       const envPrefix: Word[] = [];
@@ -1782,6 +1799,28 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
             if (x.dynamic && (i === 0 || (words[i - 1]!.text.startsWith("-") && words[i - 1]!.text !== "--"))) return;
             judge({ ...cmd, words: words.slice(i), nested: true, elsewhere: true, guess: "container" }, depth + 1, bulk);
           });
+        };
+        // Several readings of one package-runner command (which words are option values can't be told for sure): judges all
+        // but the last here and returns the last to carry on with, so the strictest reading counts (BOS-4568). With no limit
+        // a chain of runners is read again at every link (3 s at 100,000 characters), so past 11 links (as far as the 12 hops
+        // above follow one) or 200,000 words it asks, and still follows the first reading.
+        const follow = (readings: Word[][]): Word[] => {
+          const distinct: Word[][] = [];
+          for (const r of readings) {
+            if (!distinct.some((d) => d.length === r.length && d.every((x, i) => x.text === r[i]!.text && x.dynamic === r[i]!.dynamic))) distinct.push(r);
+          }
+          for (const words of distinct.slice(0, -1)) {
+            if (readingDepth >= 11 || readingWords > 200_000) {
+              if (!readingsCut) destroys("commands nested too deeply to read");
+              readingsCut = true;
+              return distinct[0]!;
+            }
+            readingDepth++;
+            readingWords += words.length + 1;
+            judge({ ...cmd, words: [...envPrefix, ...words], nested: true, named: false, wrapped: true }, depth, bulk);
+            readingDepth--;
+          }
+          return distinct[distinct.length - 1]!;
         };
         // docker/podman compose and the standalone docker-compose/podman-compose, given the words after `compose`
         // (BOS-856): `down -v` deletes the project's named volumes (its databases), `down --rmi` its images and `rm`
@@ -1869,10 +1908,11 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
         }
         if (prog === "pnpm" || prog === "yarn" || prog === "yarnpkg") {
           const dropRunnerSep = (words: Word[]): Word[] => (words[1]?.text === "--" ? [words[0]!, ...words.slice(2)] : words);
-          const unwrapSub = (sub: string, tail: Word[]): Word[] => {
-            let next = afterOptions(tail, sub === "dlx" ? ["-p", "--package", "--allow-build"] : []);
-            if (sub === "dlx") next = next.filter((a, i) => i === 0 || a.text !== "--");
-            return unwrapPackageRunner(next);
+          // What the `exec` or `dlx` at args[at] runs, one entry per reading of its options.
+          const subReadings = (at: number): Word[][] => {
+            const tail = args.slice(at + 1);
+            if (args[at]!.text !== "dlx") return [unwrapPackageRunner(afterOptions(tail))];
+            return DLX_READINGS.map((valued) => unwrapPackageRunner(afterOptions(tail, valued).filter((a, i) => i === 0 || a.text !== "--")));
           };
           // Any option before the word read below as the program or as `run` may have taken a word as its value, so that
           // reading may be wrong: `yarn --otp node exec env` runs env, not node, and with `--otp` listed,
@@ -1883,23 +1923,16 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
             if (after.length < words.length) unsure = true;
             return after;
           };
-          // When unsure, the words after a later `exec`/`dlx` are judged too (as main did), so the stricter reading counts.
+          // When unsure, the words after the first `exec`/`dlx` are judged too, as they were before BOS-4568.
           const subIdx = args.findIndex((a) => a.text === "exec" || a.text === "dlx");
-          // A chain of them (`yarn --x node exec yarn --x node exec …`) is followed 11 links, as far as the 12 hops above
-          // follow one: with no limit every link read the rest of the command again (3 s at 100,000 characters). A longer chain asks.
-          const alsoReadSub = () => {
-            if (!unsure || subIdx < 0) return;
-            if (laterSubLinks >= 11) return destroys("commands nested too deeply to read");
-            laterSubLinks++;
-            judge({ ...cmd, words: unwrapSub(args[subIdx]!.text, args.slice(subIdx + 1)), nested: true }, depth, bulk);
-            laterSubLinks--;
-          };
+          const firstSub = (): Word[][] => (unsure && subIdx >= 0 ? subReadings(subIdx) : []);
           let rest = skipOptions(args);
           if ((prog === "yarn" || prog === "yarnpkg") && rest[0]?.text === "workspace" && rest.length >= 2) {
             rest = skipOptions(rest.slice(2));
           }
           if (rest[0]?.text === "exec" || rest[0]?.text === "dlx") {
-            w = unwrapSub(rest[0].text, rest.slice(1));
+            const at = args.length - rest.length;
+            w = follow([...(at === subIdx ? [] : firstSub()), ...subReadings(at)]);
             wrapped = true;
             continue;
           }
@@ -1907,8 +1940,7 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
             const runRest = skipOptions(rest.slice(1));
             const runProg = runRest[0] ? stripPackageVersion(runRest[0]).text.split("/").pop()! : "";
             if (runRest[0] && (isNodeLikeProgram(runProg) || runProg === "rimraf")) {
-              alsoReadSub();
-              w = unwrapPackageRunner(dropRunnerSep(runRest));
+              w = follow([...firstSub(), unwrapPackageRunner(dropRunnerSep(runRest))]);
               wrapped = true;
               continue;
             }
@@ -1916,13 +1948,12 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           // pnpm/yarn also run a local package bin directly (`pnpm tsx -e …`, `pnpm --reporter silent tsx -e …`, `yarn workspace x tsx -e …`, BOS-4568).
           const directProg = rest[0] ? stripPackageVersion(rest[0]).text.split("/").pop()! : "";
           if (rest[0] && (isNodeLikeProgram(directProg) || directProg === "rimraf")) {
-            alsoReadSub();
-            w = unwrapPackageRunner(dropRunnerSep(rest));
+            w = follow([...firstSub(), unwrapPackageRunner(dropRunnerSep(rest))]);
             wrapped = true;
             continue;
           }
           if (subIdx >= 0) {
-            w = unwrapSub(args[subIdx]!.text, args.slice(subIdx + 1));
+            w = follow(subReadings(subIdx));
             wrapped = true;
             continue;
           }
@@ -1932,19 +1963,17 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
         if (prog === "npx" || prog === "pnpx" || prog === "bunx" || npmSub >= 0) {
           const rest = npmSub >= 0 ? args.slice(npmSub + 1) : args;
           const isBun = prog === "bunx" || prog === "bun";
-          if (!isBun) {
-            const call = rest.findIndex((a) => /^(-c|--call)$/.test(a.text) || a.text.startsWith("--call="));
-            if (call >= 0) {
-              const a = rest[call]!;
-              const script = a.text.includes("=") ? { ...a, text: a.text.slice(a.text.indexOf("=") + 1) } : rest[call + 1];
-              if (script?.dynamic) return destroys("runs a script only known when it runs");
-              return script ? readScript(script.text, depth + 1, cmd.elsewhere) : undefined;
-            }
+          // Read the -c script and the program: a -c after the program is the program's own (`npx tsx -e '…' -c true` runs tsx).
+          const call = rest.findIndex((a) => /^(-c|--call)$/.test(a.text) || a.text.startsWith("--call="));
+          if (call >= 0) {
+            const a = rest[call]!;
+            const script = a.text.includes("=") ? { ...a, text: a.text.slice(a.text.indexOf("=") + 1) } : rest[call + 1];
+            if (script?.dynamic) return destroys("runs a script only known when it runs");
+            if (script) readScript(script.text, depth + 1, cmd.elsewhere);
           }
-          w = afterOptions(rest, ["-p", "--package", "-w", "--workspace", "--prefix", "--registry", "--loglevel", "--cache"]);
+          const lists = prog === "bunx" ? BUNX_READINGS : prog === "bun" ? BUN_X_READINGS : prog === "pnpx" ? PNPX_READINGS : NPX_READINGS;
           // npm's option parser swallows a later "--", so `npx rm -- -rf x` hands rm "-rf x".
-          if (!isBun) w = w.filter((a, i) => i === 0 || a.text !== "--");
-          w = unwrapPackageRunner(w);
+          w = follow(lists.map((valued) => unwrapPackageRunner(afterOptions(rest, valued).filter((a, i) => isBun || i === 0 || a.text !== "--"))));
           wrapped = true;
           continue;
         }
