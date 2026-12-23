@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { checkJobs, checkWorkers, reviewRequests, tickets } from "../src/db/schema.js";
+import { checkJobs, checkWorkers, decisions, projects, reviewRequests, tickets } from "../src/db/schema.js";
 import { lineOf, mergeJamService } from "../src/services/merge-jam.js";
 import { mergeLineHealth, type HealthInput } from "../src/services/merge-line-health.js";
 import { mergeQueueService, runningCheckJobs, type MergeQueueView } from "../src/services/merge-queue.js";
@@ -165,7 +165,6 @@ describe("a real problem still warns, naming the ticket or slot and the cause (B
     const c = (ctx = await setup());
     await approved(c, "Waiting", -30);
     await landed(c, -90);
-    const free: Deps = { queueStatus: async () => ({ mode: "server", slots: 5, running: 0, waiting: 0 }), queueDetail: async () => ({ slots: 5, busy: [], mainRed: false, fixRef: null }) };
     const last = await job(c, await ticket(c, "Sent back", { systemState: "in_progress" }), { state: "failed", startMin: -60, endMin: -8, outputMin: -8 });
     expect((await viewAt(c, 0, free)).line.state).not.toBe("stuck");
     await c.db.update(checkJobs).set({ endedAt: at(-12), lastOutputAt: at(-12) }).where(eq(checkJobs.id, last));
@@ -249,6 +248,108 @@ describe("a restart or runner swap in the middle of a check raises nothing by it
     const view = await viewAt(c, 0, { runnerConnected: async () => false });
     expect(view.line).toMatchObject({ state: "stuck", cause: "gate_fault", reason: expect.stringMatching(/no runner is connected/i) });
     expectAgreement(view, 0);
+  });
+});
+
+const free: Deps = { queueStatus: async () => ({ mode: "server", slots: 5, running: 0, waiting: 0 }), queueDetail: async () => ({ slots: 5, busy: [], mainRed: false, fixRef: null }) };
+
+/** An open "nothing has landed" fault card, with the key the stuck-work ledger gives it. */
+async function noLanding(c: Ctx, key: string) {
+  await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: "No merge has landed for 45 minutes.", options: ["Got it"], recommendedOption: "Got it", tier: "ceo", context: { type: "question", decisionsKind: "alert:fault", fault: { kind: "no-landing", key } } });
+}
+
+describe("the open 'nothing has landed' fault (BOS-4671)", () => {
+  it("stays red for a GitHub CI wait past its limit while another check writes", async () => {
+    const c = (ctx = await setup());
+    await job(c, await approved(c, "Checking", -60), { state: "running", startMin: 0, outputMin: 9 });
+    await noLanding(c, "no-landing:p");
+    expect((await viewAt(c, 10)).line.state).not.toBe("stuck");
+    await noLanding(c, "no-landing:p:ci:t:1");
+    const view = await viewAt(c, 10);
+    expect(view.line).toMatchObject({ state: "stuck", cause: "fault", others: 0 });
+    expectAgreement(view, 10);
+  });
+
+  it("is quiet just after a runner swap queued the check again, and red once nothing has written for long", async () => {
+    const c = (ctx = await setup());
+    await landed(c, -90);
+    const id = await job(c, await approved(c, "Checking", -100), { state: "queued", startMin: -80, outputMin: -2 });
+    await noLanding(c, "no-landing:p");
+    const view = await viewAt(c, 0, free);
+    expect(view.running).toEqual([]);
+    expect(view.line.state).not.toBe("stuck");
+    expectAgreement(view, 0);
+    await c.db.update(checkJobs).set({ lastOutputAt: at(-30) }).where(eq(checkJobs.id, id));
+    expect((await viewAt(c, 0, free)).line).toMatchObject({ state: "stuck", cause: "fault" });
+  });
+});
+
+describe("a check worker shared with another company (BOS-4671)", () => {
+  async function twoCompanies(takes: "both" | "checks" = "both") {
+    const c = (ctx = await setup());
+    const { company } = (await c.post("/api/companies", { name: "Beta Co" })).json() as { company: { id: string } };
+    const project = (await c.post(`/api/companies/${company.id}/projects`, { name: "Shop" })).json() as { id: string };
+    const other: Ctx = { ...c, company, project };
+    const [worker] = await c.db.insert(checkWorkers).values({ name: "Shared box", tokenHash: randomBytes(16).toString("hex"), companyIds: [c.company.id, company.id], takes }).returning({ id: checkWorkers.id });
+    await landed(c, -90);
+    await approved(c, "Waiting", -30);
+    const theirs = await job(other, await approved(other, "Secret of Beta", -30), { state: "running", startMin: -20, outputMin: -1, workerId: worker!.id });
+    return { c, theirs };
+  }
+
+  it("is waiting, not stuck, while the other company's check writes, and stuck once the worker is silent or idle", async () => {
+    const { c, theirs } = await twoCompanies();
+    const view = await viewAt(c, 0, free);
+    expect(view.line.state).not.toBe("stuck");
+    expect(view.waiting.filter((w) => w.stuck)).toEqual([]);
+    expect(JSON.stringify(view)).not.toContain("Secret of Beta");
+    await c.db.update(checkJobs).set({ lastOutputAt: at(-30) }).where(eq(checkJobs.id, theirs));
+    expect((await viewAt(c, 0, free)).line).toMatchObject({ state: "stuck", cause: "no_landing" });
+    await c.db.update(checkJobs).set({ state: "passed", endedAt: at(-12), lastOutputAt: at(-12) }).where(eq(checkJobs.id, theirs));
+    expect((await viewAt(c, 0, free)).line).toMatchObject({ state: "stuck", cause: "no_landing" });
+  });
+
+  it("does not count a worker that takes no merge checks", async () => {
+    const { c } = await twoCompanies("checks");
+    expect((await viewAt(c, 0, free)).line).toMatchObject({ state: "stuck", cause: "no_landing" });
+  });
+});
+
+describe("a red main has its own answer, never 'merging, but slowly' (BOS-4671)", () => {
+  const red: Deps = { queueStatus: free.queueStatus, queueDetail: async () => ({ slots: 5, busy: [], mainRed: true, fixRef: null }) };
+  async function redMain(sinceMin: number) {
+    const c = (ctx = await setup());
+    await c.db.update(projects).set({ mainState: "red", mainStateSince: at(sinceMin) }).where(eq(projects.id, c.project.id));
+    for (let i = 0; i < 3; i++) await approved(c, `Held ${i}`, -200 - i);
+    return c;
+  }
+
+  it("is stuck when nobody is fixing it, and quiet in its first minutes", async () => {
+    const c = await redMain(-300);
+    const view = await viewAt(c, 0, red);
+    expect(view.line).toMatchObject({ state: "stuck", cause: "main_red", title: "Main is failing its check and nobody is fixing it" });
+    expectAgreement(view, 0);
+    expect(await notified(c, view, 0)).toEqual([expect.objectContaining({ level: "flag", title: expect.stringContaining("Merges are stuck: Main is failing") })]);
+    await c.db.update(projects).set({ mainStateSince: at(-5) }).where(eq(projects.id, c.project.id));
+    expect((await viewAt(c, 0, red)).line).toEqual({ state: "healthy" });
+  });
+
+  it("is held, without the red warning, while a marked fix is in work; stuck when that fix is blocked", async () => {
+    const c = await redMain(-300);
+    const fix = await ticket(c, "Fix main", { systemState: "in_progress", fixesMergeCheck: true });
+    const view = await viewAt(c, 0, red);
+    expect(view.line).toMatchObject({ state: "held_behind_fix", held: 3, fixes: [{ ticketId: fix }] });
+    expectAgreement(view, 0);
+    await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, fix));
+    expect((await viewAt(c, 0, red)).line).toMatchObject({ state: "stuck", cause: "fix_stalled" });
+  });
+
+  it("knows a fix by its check queued as main's fix, without the mark", async () => {
+    const c = await redMain(-300);
+    const fix = await ticket(c, "Fix the red test", { systemState: "in_progress" });
+    const id = await job(c, fix, { state: "queued", startMin: -1 });
+    await c.db.update(checkJobs).set({ fixesMain: true, startedAt: null }).where(eq(checkJobs.id, id));
+    expect((await viewAt(c, 0, red)).line).toMatchObject({ state: "held_behind_fix", held: 3, fixes: [{ ticketId: fix }] });
   });
 });
 

@@ -19,6 +19,8 @@ export type LineFault = {
   /** The fault's own words (its evidence line). */
   words: string;
   since: string;
+  /** BOS-4671: a no-landing fault about one ticket's GitHub CI wait, which other checks running does not answer. */
+  ciWait?: boolean;
   /** Whether the card may reach the owner (a fault_owner card). */
   ownerLevel: boolean;
   /** Who acts next on the card now (actsNext), and the time of that agent's newest run since the card was raised (null: none yet). Null: nobody to name. */
@@ -47,7 +49,7 @@ export async function openLineFaults(db: Db, companyId: string, at: Date = new D
     .limit(10);
   const out: LineFault[] = [];
   for (const d of rows) {
-    const ctx = d.context as { fault?: { kind?: string }; ladder?: Ladder };
+    const ctx = d.context as { fault?: { kind?: string; key?: string }; ladder?: Ladder };
     const ladder = ctx.ladder;
     let holder: LineFault["holder"] = null;
     if (ladder) {
@@ -67,7 +69,7 @@ export async function openLineFaults(db: Db, companyId: string, at: Date = new D
         holder = { acts, ranAt: r?.at ? r.at.toISOString() : null };
       }
     }
-    out.push({ id: d.id, kind: ctx.fault?.kind ?? "", words: d.question, since: d.createdAt.toISOString(), ownerLevel: (d.context as { decisionsKind?: string }).decisionsKind === "alert:fault_owner", holder });
+    out.push({ id: d.id, kind: ctx.fault?.kind ?? "", words: d.question, since: d.createdAt.toISOString(), ciWait: ctx.fault?.kind === "no-landing" && !!ctx.fault.key?.includes(":ci:"), ownerLevel: (d.context as { decisionsKind?: string }).decisionsKind === "alert:fault_owner", holder });
   }
   return out;
 }

@@ -3,12 +3,13 @@
 // gate that stops can be seen rather than asked about. Reads only what the server already records:
 // the tickets in review, their latest check results, the one open merge card per ticket, and the
 // merges this process is running. Nothing here changes the queue.
-import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, max, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, max, ne, or, sql } from "drizzle-orm";
 import { type EstimateUnreliable, type RiskTier, riskOf, ticketRef } from "@boss-man/shared";
 import { estimateAccuracy, type EstimateStore } from "./merge-estimates.js";
 import type { Db } from "../db/client.js";
 import { stageLine } from "./check-stage-line.js";
-import { agents, checkJobs, checkResults, checkWorkers, companies, decisions, projects, reviewRequests, runs, ticketDependencies, tickets } from "../db/schema.js";
+import { activity, agents, checkJobs, checkResults, checkWorkers, companies, decisions, projects, reviewRequests, runs, ticketDependencies, tickets } from "../db/schema.js";
+import { FIX_FIRST_KIND } from "./fix-first.js";
 import { evaluate } from "./review-kinds.js";
 import { softHold, softHoldReason } from "./deploy-wait-hold.js";
 import { GITHUB_WAIT_LABEL, holdView, mergeHolds } from "./review-holds.js";
@@ -121,13 +122,14 @@ async function heldBehindFixOf(
   prefix: string | null | undefined,
   heldWaits: Map<string, { ids: string[]; since: string }>,
   view: { running: RunningNow[]; waiting: WaitingRow[] },
+  anyTicket = false,
 ): Promise<HeldBehindFix | null> {
   const all = [...new Set([...heldWaits.values()].flatMap((h) => h.ids))];
   if (!all.length) return null;
   const fixes = await db
     .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, companyId: tickets.companyId, mergeCommit: tickets.mergeCommit, touchesRunner: tickets.touchesRunner, liveMarkedAt: tickets.liveMarkedAt, assignee: tickets.assigneeAgentId })
     .from(tickets)
-    .where(and(inArray(tickets.id, all), eq(tickets.fixesMergeCheck, true)));
+    .where(and(inArray(tickets.id, all), anyTicket ? undefined : eq(tickets.fixesMergeCheck, true)));
   if (!fixes.length) return null;
   const fixIds = new Set(fixes.map((f) => f.id));
   const rows = [...heldWaits.values()].filter((h) => h.ids.some((id) => fixIds.has(id)));
@@ -180,6 +182,33 @@ async function heldBehindFixOf(
   }
   const since = rows.map((h) => h.since).sort()[0] ?? null;
   return { held: rows.length, fixes: out, since };
+}
+
+/**
+ * BOS-4671: the merges a red main holds and the open tickets fixing it: marked as fixing the merge check, with a check queued
+ * as main's fix, or picked as it since main turned red (fix-first.ts). Null when main is red for none of them.
+ */
+async function redMainHoldOf(db: Db, companyId: string, prefix: string | null | undefined, held: string[], view: { running: RunningNow[]; waiting: WaitingRow[] }): Promise<HeldBehindFix | null> {
+  if (!held.length) return null;
+  const red = await db.select({ id: projects.id, since: projects.mainStateSince }).from(projects).where(and(eq(projects.companyId, companyId), eq(projects.mainState, "red")));
+  if (!red.length) return null;
+  const projectIds = red.map((p) => p.id);
+  const from = red.flatMap((p) => (p.since ? [p.since] : [])).sort((a, b) => a.getTime() - b.getTime())[0] ?? null;
+  const picked = await db.select({ id: activity.ticketId }).from(activity).where(and(eq(activity.companyId, companyId), from ? gte(activity.at, from) : undefined, eq(activity.kind, FIX_FIRST_KIND)));
+  const queued = await db.select({ id: checkJobs.ticketId }).from(checkJobs).where(and(inArray(checkJobs.projectId, projectIds), inArray(checkJobs.state, ["queued", "running"]), eq(checkJobs.fixesMain, true)));
+  const asFix = [...picked, ...queued].flatMap((r) => (r.id ? [r.id] : []));
+  const found = await db
+    .select({ id: tickets.id })
+    .from(tickets)
+    .where(and(inArray(tickets.projectId, projectIds), ne(tickets.systemState, "done"), or(eq(tickets.fixesMergeCheck, true), inArray(tickets.id, asFix))));
+  const ids = found.map((f) => f.id);
+  // Only the red projects' own merges: another project's row waiting beside them is not held by this main.
+  const inRed = await db.select({ id: tickets.id }).from(tickets).where(and(inArray(tickets.id, held), inArray(tickets.projectId, projectIds)));
+  const rest = inRed.map((r) => r.id).filter((id) => !ids.includes(id));
+  if (!rest.length) return null;
+  const since = from?.toISOString() ?? null;
+  const hold = await heldBehindFixOf(db, prefix, new Map(rest.map((id) => [id, { ids, since: since ?? "" }])), view, true);
+  return { held: rest.length, fixes: hold?.fixes ?? [], since };
 }
 
 /** How many recently finished items the screen shows. */
@@ -913,16 +942,23 @@ export function mergeQueueService(
       const trainSeats = deps.seatPlaces && queue ? await deps.seatPlaces(companyId).catch(() => new Map<string, number>()) : new Map<string, number>();
 
       // BOS-4671: when a check slot was last busy. Read from the jobs, so it survives a restart or a runner swap; while one
-      // was lately the queue is moving: a runner briefly away or a long wait is not stuck. Every kind of check shares the slots.
+      // was lately the queue is moving: a runner briefly away or a long wait is not stuck. Every kind of check shares the slots,
+      // and a check worker set up for several companies is busy with any of theirs. Only times are read from another's jobs.
       const silentAfter = DEFAULT_NO_OUTPUT_MINUTES * 60_000;
+      const shared = (await db.select({ id: checkWorkers.id, companyIds: checkWorkers.companyIds, takes: checkWorkers.takes }).from(checkWorkers).where(eq(checkWorkers.enabled, true)))
+        .filter((w) => w.companyIds.includes(companyId) && w.takes !== "checks")
+        .map((w) => w.id);
+      const usable = shared.length ? or(eq(checkJobs.companyId, companyId), inArray(checkJobs.workerId, shared)) : eq(checkJobs.companyId, companyId);
       const [working] = await db
         .select({ id: checkJobs.id })
         .from(checkJobs)
-        .where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.state, "running"), gte(checkJobs.lastOutputAt, new Date(t.getTime() - silentAfter))))
+        .where(and(usable, eq(checkJobs.state, "running"), gte(checkJobs.lastOutputAt, new Date(t.getTime() - silentAfter))))
         .limit(1);
-      const [last] = await db.select({ output: max(checkJobs.lastOutputAt), ended: max(checkJobs.endedAt) }).from(checkJobs).where(eq(checkJobs.companyId, companyId));
       // A push under way, a GitHub run or a landing with no check job is the queue at work too.
       const busyNow = !!working || ciWait.size > 0 || ciBudgetWait.size > 0 || live.some((l) => l.pushingSince || l.ci);
+      // Only when nothing is busy now, and only live and recently queued jobs, through the (state, queued) index.
+      const recentJobs = or(inArray(checkJobs.state, ["queued", "running"]), and(inArray(checkJobs.state, ["passed", "failed", "cancelled", "stuck"]), gte(checkJobs.queuedAt, new Date(t.getTime() - 24 * 3_600_000))));
+      const [last] = busyNow ? [] : await db.select({ output: max(checkJobs.lastOutputAt), ended: max(checkJobs.endedAt) }).from(checkJobs).where(and(usable, recentJobs));
       const seen = busyNow ? [t.getTime()] : [last?.output, last?.ended, ...live.filter((l) => !checkJobOf.has(l.ticketId)).map((l) => new Date(l.startedAt))].map((d) => d?.getTime() ?? 0);
       const lastSeen = Math.max(0, ...seen);
       const moving = lastSeen > 0 && t.getTime() - lastSeen < silentAfter;
@@ -935,6 +971,7 @@ export function mergeQueueService(
       const blockerOf = new Map<string, string>();
       const stepOf = new Map<string, string>();
       const heldWaits = new Map<string, { ids: string[]; since: string }>();
+      const redHeld: string[] = [];
       // BOS-1942: where the finished check of each ticket that waits only for GitHub CI ran.
       const endedPlaces = deps.endedMergePlaces && (ciWait.size || ciBudgetWait.size) ? await deps.endedMergePlaces(companyId, [...new Set([...ciWait.keys(), ...ciBudgetWait.keys()])]).catch(() => new Map<string, string>()) : new Map<string, string>();
       for (const r of inReview) {
@@ -1185,11 +1222,13 @@ export function mergeQueueService(
           continue;
         }
         if (detail?.seatWait?.includes(r.id) || trainSeats.has(r.id)) {
+          if (detail?.mainRed) redHeld.push(r.id);
           blockerOf.set(r.id, "Every place in the merge line is taken.");
           waiting.push({ ...base, state: "waiting_for_seat", label: `${PLACE_WAIT_LABEL}${why}`, stuck: queuedTooLong, next: "It gets a place as soon as one frees; its check then starts by itself.", actor: "system", decisionId: null });
           continue;
         }
         if (detail?.mainRed) {
+          redHeld.push(r.id);
           blockerOf.set(r.id, "Main is failing its check.");
           waiting.push({ ...base, state: "waiting_for_slot", label: `waiting: main is failing its check${why}`, stuck: false, next: detail.fixRef ? `New checks wait until the fix (${detail.fixRef}) merges.` : "New checks wait until main is fixed.", actor: "system", decisionId: null });
           continue;
@@ -1276,6 +1315,7 @@ export function mergeQueueService(
       const emptySeatSince = deps.emptySeatSince ? await deps.emptySeatSince(companyId).catch(() => null) : null;
       const workerReady = deps.workerReady ? await deps.workerReady(companyId).catch(() => undefined) : undefined;
       const heldBehindFix = await heldBehindFixOf(db, prefix, heldWaits, { running, waiting });
+      const mainRed = await redMainHoldOf(db, companyId, prefix, redHeld, { running, waiting });
       // R44: a server update holding new checks is a deliberate pause: its own verdict, with the reason and the latest end.
       const pause = soft.on ? { reason: "a server update", since: softHoldReason(soft).since, until: softHoldReason(soft).until } : null;
       // BOS-2505: when the last one lands, from the same usual times as the landing estimates above (check time, GitHub wait).
@@ -1299,7 +1339,7 @@ export function mergeQueueService(
       const refOfId = (id: string) => waiting.find((w) => w.ticketId === id)?.ref ?? running.find((r) => r.ticketId === id)?.ref ?? waiting.find((w) => w.ticketId === id)?.title ?? id.slice(0, 8);
       const clearTickets = clearAt === null ? [] : [...mergeRunning.map((r) => r.ticketId), ...waiting.filter((w) => w.actor === "system" && !w.decisionId && (w.state === "waiting_for_check_capacity" || w.state === "waiting_for_seat" || w.state === "waiting_for_slot")).map((w) => w.ticketId), ...ciWait.keys()].map((ticketId) => ({ ticketId, ref: refOfId(ticketId) }));
       const estimateUnreliable = clearAt !== null && deps.estimates ? estimateAccuracy(await deps.estimates(companyId).catch(() => ({ open: null, settled: [] }))).unreliable : null;
-      const line = mergeLineHealth({ running, waiting, recent: recentRows, slots }, { now: t, emptySeatSince, workerReady, heldBehindFix, pause, clearAt, covered: clearAt === null ? undefined : clearTickets.length, estimateUnreliable, faults, busyAt });
+      const line = mergeLineHealth({ running, waiting, recent: recentRows, slots }, { now: t, emptySeatSince, workerReady, heldBehindFix, mainRed, pause, clearAt, covered: clearAt === null ? undefined : clearTickets.length, estimateUnreliable, faults, busyAt });
       // R47: only read the landings when there is no limit, so a company with the brake on pays nothing.
       const landed = company?.brakeLimit == null ? (await mergeQueueQueries.landedSince(db, companyId, new Date(t.getTime() - 24 * 3_600_000))).map((r) => r.at.getTime()) : [];
       const brakeOff = startBrakeOff({ brakeLimit: company?.brakeLimit ?? null, waiting, landed, now: t });

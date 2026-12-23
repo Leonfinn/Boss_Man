@@ -48,7 +48,7 @@ export const EMPTY_SEAT_MIN = 3;
 /** Over capacity when the queue would take longer than this to clear at the current rate, or something has waited this long. */
 export const SLOW_AFTER_MIN = 60;
 
-export type StuckCause = "check_too_long" | "gate_fault" | "empty_seat" | "no_landing" | "fix_stalled" | "fault";
+export type StuckCause = "check_too_long" | "gate_fault" | "empty_seat" | "no_landing" | "fix_stalled" | "main_red" | "fault";
 
 /** A ticket marked as fixing the merge check that holds approved work (R28): who, what state, and whether it is stuck. */
 export type HeldFix = {
@@ -137,6 +137,8 @@ export type HealthOpts = {
   workerReady?: boolean;
   /** Approved work held behind a merge-check fix (R28); from mergeWaits, the same call that holds it. */
   heldBehindFix?: HeldBehindFix | null;
+  /** BOS-4671: merges a red main holds, with the tickets that are fixing it (none: nobody is). */
+  mainRed?: HeldBehindFix | null;
   /** R44: a deliberate pause on new checks. While it lasts the verdict is "paused": no stuck, slow or jam verdict. */
   pause?: LinePause | null;
   /** BOS-3247: the open stuck-work faults that mean merges are not moving (line-faults.ts). The banner's words come from the first. */
@@ -165,6 +167,20 @@ const SYSTEM_WAIT_STATES = new Set(["waiting_for_check_capacity", "waiting_for_s
 const upFirst = (s: string) => (s ? s[0]!.toUpperCase() + s.slice(1) : s);
 const refOf = (r: { ref: string | null; title: string }) => r.ref ?? `"${r.title}"`;
 
+/** Work held behind fixes: stuck when one of them has stalled, else calm, expected waiting. */
+function heldVerdict(hb: HeldBehindFix): StuckLine | HeldLine {
+  const stalled = hb.fixes.find((f) => f.stalled);
+  if (!stalled) return { state: "held_behind_fix", held: hb.held, fixes: hb.fixes, since: hb.since };
+  return {
+    state: "stuck",
+    cause: "fix_stalled",
+    title: `The fix for main, ${fixName(stalled)}, has stalled`,
+    reason: `${figureText("mergeQueue.heldBehindFix", hb.held)} it, and ${stalled.stalled!.reason}`,
+    fix: `Get ${fixName(stalled)} moving again; the work held behind it merges once it lands.`,
+    others: hb.held,
+  };
+}
+
 /** Pure. The state of the merge line, from the Merge queue read and (optionally) the train and worker facts. */
 export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineHealth {
   const nowMs = opts.now.getTime();
@@ -185,9 +201,11 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
   // has it and whether they have started a run on it, or that nobody has picked it up yet. The checks below stay for what no
   // fault covers yet (a deadline not reached).
   const overLimit = running.filter((r) => r.overLimit);
-  // BOS-4671: a grown queue, or a long gap since the last landing, is slow and not stuck while every running check works.
-  const working = running.length > 0 && !overLimit.length;
-  const open = (opts.faults ?? []).filter((f) => !(working && (f.kind === "queue-growing" || f.kind === "no-landing")));
+  // BOS-4671: a grown queue, or a long gap since the last landing, is slow and not stuck while the checks work. Just after a
+  // runner swap or restart none is running yet, so a slot busy a moment ago counts too.
+  const sinceBusyMin = opts.busyAt == null ? Infinity : Math.round((nowMs - opts.busyAt) / 60_000);
+  const working = !overLimit.length && (running.length > 0 || sinceBusyMin < EMPTY_MERGE_SLOT_MIN);
+  const open = (opts.faults ?? []).filter((f) => !(working && !f.ciWait && (f.kind === "queue-growing" || f.kind === "no-landing")));
   if (open.length) {
     const f = open[0]!;
     return { state: "stuck", cause: "fault", title: upFirst(f.words.split(/(?<=[.!?])\s/)[0] ?? f.words).slice(0, 200), reason: f.words, fix: faultFixText(f), others: open.length - 1, ownerLevel: f.ownerLevel };
@@ -217,6 +235,22 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
       others: mergeable.length - 1,
     };
   }
+  // BOS-4671: a red main is its own answer, ahead of the empty-place and slow ones: held while a fix is in work, stuck
+  // while nobody has one.
+  const red = opts.mainRed;
+  if (red && red.held > 0) {
+    if (red.fixes.length) return heldVerdict(red);
+    const redMin = red.since === null ? null : Math.round((nowMs - Date.parse(red.since)) / 60_000);
+    if (redMin !== null && redMin < EMPTY_MERGE_SLOT_MIN) return { state: "healthy" };
+    return {
+      state: "stuck",
+      cause: "main_red",
+      title: "Main is failing its check and nobody is fixing it",
+      reason: `${figureText("mergeQueue.forBossMan", red.held)} until main is fixed${redMin === null ? "" : `; it has been failing for ${waitedText(redMin)}`}`,
+      fix: "A ticket has to fix main's failing check, marked as fixing the merge check so it goes first.",
+      others: red.held - 1,
+    };
+  }
   if (opts.emptySeatSince != null && mergeable.length && nowMs - opts.emptySeatSince >= EMPTY_SEAT_MIN * 60_000) {
     return {
       state: "stuck",
@@ -236,7 +270,6 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
   const stalled = forSlot.length;
   const stalledOldest = forSlot.reduce((m, w) => Math.max(m, w.minutes), 0);
   // BOS-4671: empty since the later of the last landing and the last busy slot, never since the last landing alone.
-  const sinceBusyMin = opts.busyAt == null ? Infinity : Math.round((nowMs - opts.busyAt) / 60_000);
   const quietMin = Math.min(sinceLandingMin ?? stalledOldest, sinceBusyMin);
   if (stalled && quietMin >= EMPTY_MERGE_SLOT_MIN && stalledOldest >= EMPTY_MERGE_SLOT_MIN) {
     return {
@@ -252,20 +285,7 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
 
   // R28: approved work is held behind a merge-check fix. A fix that stalled is the line's fault; otherwise it is calm, expected waiting.
   const hb = opts.heldBehindFix;
-  if (hb && hb.held > 0 && hb.fixes.length) {
-    const stalled = hb.fixes.find((f) => f.stalled);
-    if (stalled) {
-      return {
-        state: "stuck",
-        cause: "fix_stalled",
-        title: `The fix for main, ${fixName(stalled)}, has stalled`,
-        reason: `${figureText("mergeQueue.heldBehindFix", hb.held)} it, and ${stalled.stalled!.reason}`,
-        fix: `Get ${fixName(stalled)} moving again; the work held behind it merges once it lands.`,
-        others: hb.held,
-      };
-    }
-    return { state: "held_behind_fix", held: hb.held, fixes: hb.fixes, since: hb.since };
-  }
+  if (hb && hb.held > 0 && hb.fixes.length) return heldVerdict(hb);
 
   // Not stuck. Over capacity: landing, but the queue is long.
   // BOS-2505: when the last one lands comes from the line's own times (lineClearAt: checks left, GitHub waits, the train),
