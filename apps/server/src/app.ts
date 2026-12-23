@@ -2105,9 +2105,12 @@ export async function buildApp(opts: AppOptions) {
       const purposePicked = body.purpose ? purposeWrite(body.purpose, await checkQueueSvc.train(), null) : null;
       const result = await db.transaction(async (tx) => {
         const [company] = await tx.insert(companies).values({ name: body.name, mission: body.mission, ticketPrefix: defaultTicketPrefix(body.name), ...(body.purpose && purposePicked ? { purpose: body.purpose, purposeToggles: purposePicked.purposeToggles } : {}) }).returning();
+        // BOS-4646: with only one funding source there is nothing to choose, so the CEO starts on it.
+        const sources = await tx.select({ id: fundingSources.id }).from(fundingSources);
+        const singleSourceId = sources.length === 1 ? sources[0]!.id : null;
         const [ceo] = await tx
           .insert(agents)
-          .values({ companyId: company!.id, name: body.ceo.name, role: "ceo", agentKind: body.ceo.agentKind, model: body.ceo.model, instructions: CEO_TEMPLATE.instructions })
+          .values({ companyId: company!.id, name: body.ceo.name, role: "ceo", agentKind: body.ceo.agentKind, model: body.ceo.model, fundingSourceId: singleSourceId, instructions: CEO_TEMPLATE.instructions })
           .returning();
         // The wiki maintainer starts paused: the owner gives it a model and starts it (R73).
         await tx.insert(agents).values({ companyId: company!.id, name: "Wiki Maintainer", role: "worker", agentKind: "claude", paused: true, duty: "wiki" });

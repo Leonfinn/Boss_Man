@@ -1,6 +1,6 @@
 // The setup wizard (R56): where the owner is in it, and a checklist worked out from what's
 // actually set up, so it's right however each thing got done (wizard, Settings, or the CEO).
-import { and, asc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
 import { AGENT_TEMPLATES, CONNECT_ENV_NAMES, DEFAULT_REVIEW_POLICY, DEFAULT_TOGGLES, starterRolesFor, type ReviewPolicy, type StarterRole } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, owners, projects, runners, secretGrants, settings, tickets } from "../db/schema.js";
@@ -105,11 +105,15 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId));
       const envs = (await db.select({ env: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, [...RUN_CREDENTIALS, "GIT_TOKEN"])))).map((g) => g.env);
       const [ceo] = await db.select({ fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
-      const [ticketCount] = await db.select({ n: sql<number>`count(*)::int` }).from(tickets).where(eq(tickets.companyId, companyId));
+      // BOS-4646: the regular jobs Boss Man starts are not a first ticket the owner wrote.
+      const jobTicketIds = (await db.select({ value: settings.value }).from(settings).where(sql`${settings.key} like ${`starter-job:${companyId}:%`}`))
+        .map((r) => (r.value as { ticketId?: string | null } | null)?.ticketId)
+        .filter((id): id is string => !!id);
+      const [ticketCount] = await db.select({ n: sql<number>`count(*)::int` }).from(tickets).where(jobTicketIds.length ? and(eq(tickets.companyId, companyId), notInArray(tickets.id, jobTicketIds)) : eq(tickets.companyId, companyId));
       const { firstMerge, work } = await this.progress();
       const [anyProject] = await db.select({ id: projects.id }).from(projects).where(eq(projects.companyId, companyId)).limit(1);
       const base = [
-        { id: "company", label: "Say what the company is for", done: !!c.mission?.trim() },
+        { id: "company", label: "Say what the company is for", done: !!(c.mission?.trim() || c.purpose) },
         { id: "runner", label: "Start the runner", done: !!runner && deps.isConnected(runner.id) },
         { id: "credential", label: "Add a Claude setup-token or API key", done: envs.some((e) => RUN_CREDENTIALS.includes(e)) },
         { id: "funding", label: "Choose what pays for the CEO", done: !!ceo?.fundingSourceId },

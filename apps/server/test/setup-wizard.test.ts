@@ -110,6 +110,32 @@ describe("the setup wizard (R56)", () => {
     expect(ceoRow[0]!.agents.find((a) => a.id === ceo.id)!.fundingSourceId).toBe(source.id);
   });
 
+  it("BOS-4646: with exactly one funding source a new company's CEO starts on it; with two it waits for a choice", async () => {
+    const c = (ctx = await setup());
+    const source = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const one = (await c.req("POST", "/api/companies", { name: "One Source Co" })).json() as { ceo: { id: string; fundingSourceId: string | null } };
+    expect(one.ceo.fundingSourceId).toBe(source.id);
+    await c.req("POST", "/api/funding-sources", { name: "OpenAI", kind: "api_credit", provider: "openai" });
+    const two = (await c.req("POST", "/api/companies", { name: "Two Sources Co" })).json() as { ceo: { id: string; fundingSourceId: string | null } };
+    expect(two.ceo.fundingSourceId).toBeNull();
+  });
+
+  it("BOS-4646: the company item ticks from the purpose, and Boss Man's regular jobs do not tick the first ticket item", async () => {
+    const c = (ctx = await setup());
+    const { company } = (await c.req("POST", "/api/companies", { name: "Purpose Co" })).json() as { company: { id: string } };
+    const item = async (id: string) => ((await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>).find((i) => i.id === id)!;
+    expect((await item("company")).done).toBe(false);
+    await c.req("PATCH", `/api/companies/${company.id}`, { purpose: "code" });
+    expect((await item("company")).done).toBe(true);
+    const project = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
+    // Adding the first project makes the CEO's two regular jobs; they are Boss Man's, not the owner's first ticket.
+    const jobs = await c.db.select({ id: tickets.id }).from(tickets).where(eq(tickets.companyId, company.id));
+    expect(jobs).toHaveLength(2);
+    expect((await item("ticket")).done).toBe(false);
+    await c.req("POST", `/api/projects/${project.id}/tickets`, { title: "Plan the launch" });
+    expect((await item("ticket")).done).toBe(true);
+  });
+
   it("gives a company with no repo a list that can finish: no git token or checks, first task finished", async () => {
     const c = (ctx = await setup());
     const { company } = (await c.req("POST", "/api/companies", { name: "Docs Co" })).json() as { company: { id: string } };
