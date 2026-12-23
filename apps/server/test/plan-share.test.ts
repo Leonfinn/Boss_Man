@@ -2,12 +2,12 @@
 // card's status. The split itself is tested in packages/shared/test/plan-share.test.ts; this covers what is read and how.
 // Every time is counted back from now, so no date is fixed here.
 import { randomBytes } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { eq, sql, type SQL } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, costEvents, engagements, quotaSamples, runs } from "../src/db/schema.js";
-import { planShareAccuracy, weeklyShares, type WeeklyShare } from "../src/services/plan-share.js";
+import { planShareAccuracy, uncostedRuns, weeklyShares, type WeeklyShare } from "../src/services/plan-share.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -186,6 +186,62 @@ describe("each company's part of the weekly reading (BOS-4674)", () => {
     await c.reading(max.id, 10, 50);
     await c.reading(max.id, 25, 0.1);
     expect(c.split((await c.status(max.id)).weeklyShares[0])).toEqual({ total: 25, outside: 15, Acme: 10 });
+  });
+});
+
+describe("on a busy or failing database (BOS-4674)", () => {
+  it("finds the runs with no cost without reading the whole cost list again for each run, past what fits in work_mem", async () => {
+    const c = (ctx = await setup());
+    const max = await c.source("Claude Max");
+    const a = await c.company("Acme");
+    const ada = await c.agent(a, "Ada", max.id);
+    await c.db.execute(sql`insert into runs (company_id, agent_id, funding_source_id, model, started_at, ended_at, input_tokens) select ${a}, ${ada}, ${max.id}, 'claude-opus-5-5', now() - n * interval '5 minutes', now() - n * interval '5 minutes', 1 from generate_series(1, 6000) n`);
+    // Every run but one in ten has a cost.
+    await c.db.execute(sql`insert into cost_events (funding_source_id, company_id, agent_id, run_id, model, cost_micros, occurred_at) select funding_source_id, company_id, agent_id, id, model, 1000, ended_at from (select *, row_number() over (order by started_at) k from runs) r where k % 10 <> 0`);
+    await c.db.execute(sql`analyze runs`);
+    await c.db.execute(sql`analyze cost_events`);
+    const plan = async (q: SQL) => ((await c.db.execute(sql`explain ${q}`)) as unknown as { rows: Array<Record<string, string>> }).rows.map((r) => r["QUERY PLAN"]).join("\n");
+    await c.db.execute(sql`set work_mem = '64kB'`); // the smallest there is, so 5,400 rows stand in for 210,000
+    try {
+      // The size is past the limit: the same list asked with "not in" no longer gets a hash table.
+      const notIn = await plan(sql`select id from runs where id not in (select run_id from cost_events where run_id is not null)`);
+      expect(notIn).toContain("SubPlan");
+      expect(notIn).not.toContain("hashed SubPlan");
+
+      const query = uncostedRuns(c.db, max.id, ago(30 * 24), NOW);
+      const got = await plan(query.getSQL());
+      expect(got).toMatch(/Anti Join/);
+      // The account filter (servedBy) looks a run's bookings up by index too. As a list it priced the query so high that
+      // Postgres then read every cost row for each run in the join above, 71 s at 680,000 rows.
+      expect(got).toMatch(/SubPlan \d+\n\s*->\s+Index/);
+      expect((await query).reduce((n, r) => n + Number(r.input), 0)).toBe(600);
+    } finally {
+      await c.db.execute(sql`reset work_mem`); // the test database's one connection is kept for the next test
+    }
+  });
+
+  it("still gives the card its limits and balances when the split can't be read, and leaves only the split out", async () => {
+    const c = (ctx = await setup());
+    const max = await c.source("Claude Max");
+    const a = await c.company("Acme");
+    await c.run({ on: max.id, co: a, agent: await c.agent(a, "Ada", max.id), hoursAgo: 20, usd: 30 });
+    await c.reading(max.id, 30, 0.1);
+    expect((await c.status(max.id)).weeklyShares).toHaveLength(1);
+    // date_bin is used by the split's queries alone: make it fail as a cancelled query would.
+    await c.db.execute(sql`create function public.date_bin(interval, timestamptz, timestamptz) returns timestamptz language plpgsql as $$ begin raise exception 'canceling statement due to statement timeout'; end $$`);
+    await c.db.execute(sql`set search_path = public, pg_catalog`);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const s = (await c.status(max.id)) as Awaited<ReturnType<typeof c.status>> & { quota: Array<{ window: string }> };
+      expect(s.weeklyShares).toEqual([]);
+      expect(s.quota.map((q) => q.window)).toEqual(["seven_day"]);
+      expect(s.byCompany).toHaveLength(1);
+      expect(warn.mock.calls.flat().join("\n")).toMatch(/week by company could not be read .*: canceling statement due to statement timeout/);
+    } finally {
+      warn.mockRestore();
+      await c.db.execute(sql`reset search_path`);
+      await c.db.execute(sql`drop function public.date_bin(interval, timestamptz, timestamptz)`);
+    }
   });
 });
 

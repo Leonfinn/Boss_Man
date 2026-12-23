@@ -46,10 +46,12 @@ export async function bookedAccounts(db: Db, runIds: readonly string[]): Promise
 
 /**
  * The `runs` rows this account served, as a `where` part: the run's own account is it, or the run has none and a cost row
- * of the run is booked to it. Never the agent's setting.
+ * of the run is booked to it. Never the agent's setting. The booking is looked up run by run (`exists`, on the
+ * cost_events_run index), not as a list (`in (select ...)`): once an account's list outgrows work_mem Postgres prices the
+ * filter so high, even when no run needs it, that it picks a bad plan for the rest of the query too (BOS-4674: 71 s).
  */
 export function servedBy(id: string): SQL {
-  return sql`(${runs.fundingSourceId} = ${id} or (${runs.fundingSourceId} is null and ${runs.id} in (select ${costEvents.runId} from ${costEvents} where ${costEvents.fundingSourceId} = ${id} and ${costEvents.runId} is not null)))`;
+  return sql`(${runs.fundingSourceId} = ${id} or (${runs.fundingSourceId} is null and exists (select 1 from ${costEvents} where ${costEvents.runId} = ${runs.id} and ${costEvents.fundingSourceId} = ${id})))`;
 }
 
 /**

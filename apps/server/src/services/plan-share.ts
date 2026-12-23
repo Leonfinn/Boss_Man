@@ -2,7 +2,7 @@
 // company's runs cost on it) and hands it over. The one reader: the Funding card and server_status use it now, and the
 // scheduler is to use it too, so no two of them can give a different figure. It keeps nothing in memory, so an update or a
 // restart changes no figure.
-import { and, eq, gt, gte, isNotNull, sql } from "drizzle-orm";
+import { and, eq, gt, gte, notExists, sql } from "drizzle-orm";
 import { isWeeklyMeter, meterAccuracy, shareMeter, weighUse, type MeterAccuracy, type MeterInput, type MeterShare, type PlanReading } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, costEvents, fundingSources, quotaSamples, runs } from "../db/schema.js";
@@ -15,6 +15,33 @@ type Source = { id: string; provider: string | null };
 const ms = (e: ReturnType<typeof sql>) => sql<number>`(extract(epoch from ${e}) * 1000)::float8`;
 /** Use is added up in quarter hours (0.15 points of a week used evenly), so a month of runs stays a short read. */
 const bucket = (e: ReturnType<typeof sql>) => sql`date_bin('15 minutes', ${e}, 'epoch'::timestamptz)`;
+
+/**
+ * Runs a subscription served since `since` with no cost recorded (a model with no list price, or a cost that never came):
+ * their tokens. The cost check is `not exists`, never `not in (select ...)`: Postgres answers that one from a hash table only
+ * while it expects the list to fit in work_mem, and past that (about 210,000 cost rows on every account together) reads
+ * the whole list again for each run, 20 s instead of 0.02 s. Exported so the test can read its query plan.
+ */
+export function uncostedRuns(db: Db, sourceId: string, since: Date, now: Date) {
+  const done = sql`coalesce(${runs.endedAt}, ${runs.startedAt})`;
+  const costed = db
+    .select({ one: sql`1` })
+    .from(costEvents)
+    .where(and(eq(costEvents.runId, runs.id), gt(costEvents.costMicros, 0), gte(costEvents.occurredAt, new Date(since.getTime() - 2 * 86_400_000))));
+  return db
+    .select({
+      at: ms(sql`max(${done})`),
+      companyId: runs.companyId,
+      model: runs.model,
+      input: sql<number>`coalesce(sum(${runs.inputTokens}), 0)::float8`,
+      output: sql<number>`coalesce(sum(${runs.outputTokens}), 0)::float8`,
+      cacheRead: sql<number>`coalesce(sum(${runs.cachedReadTokens}), 0)::float8`,
+      cacheWrite: sql<number>`coalesce(sum(${runs.cachedWriteTokens}), 0)::float8`,
+    })
+    .from(runs)
+    .where(and(gte(runs.startedAt, new Date(since.getTime() - 86_400_000)), sql`${done} >= ${since.toISOString()}::timestamptz`, sql`${done} <= ${now.toISOString()}::timestamptz`, servedBy(sourceId), notExists(costed)))
+    .groupBy(bucket(done), runs.companyId, runs.model);
+}
 
 /** Every weekly meter of one subscription, ready for the shared rule. */
 async function weeklyMeters(db: Db, source: Source, now: Date): Promise<MeterInput[]> {
@@ -54,29 +81,7 @@ async function weeklyMeters(db: Db, source: Source, now: Date): Promise<MeterInp
     // A run's own zero row is read from the run below.
     .where(and(eq(costEvents.fundingSourceId, source.id), gte(costEvents.occurredAt, since), upTo(sql`${costEvents.occurredAt}`), sql`(${costEvents.costMicros} <> 0 or ${costEvents.runId} is null)`))
     .groupBy(bucket(sql`${costEvents.occurredAt}`), costEvents.companyId, costEvents.model, sql`(${costEvents.costMicros} = 0)`);
-  // Runs with no cost recorded (a model with no list price, or a cost that never came): their tokens.
-  const done = sql`coalesce(${runs.endedAt}, ${runs.startedAt})`;
-  const uncosted = await db
-    .select({
-      at: ms(sql`max(${done})`),
-      companyId: runs.companyId,
-      model: runs.model,
-      input: sql<number>`coalesce(sum(${runs.inputTokens}), 0)::float8`,
-      output: sql<number>`coalesce(sum(${runs.outputTokens}), 0)::float8`,
-      cacheRead: sql<number>`coalesce(sum(${runs.cachedReadTokens}), 0)::float8`,
-      cacheWrite: sql<number>`coalesce(sum(${runs.cachedWriteTokens}), 0)::float8`,
-    })
-    .from(runs)
-    .where(
-      and(
-        gte(runs.startedAt, new Date(since.getTime() - 86_400_000)),
-        sql`${done} >= ${since.toISOString()}::timestamptz`,
-        upTo(done),
-        servedBy(source.id),
-        sql`${runs.id} not in (${db.select({ id: costEvents.runId }).from(costEvents).where(and(isNotNull(costEvents.runId), gt(costEvents.costMicros, 0), gte(costEvents.occurredAt, new Date(since.getTime() - 2 * 86_400_000))))})`,
-      ),
-    )
-    .groupBy(bucket(done), runs.companyId, runs.model);
+  const uncosted = await uncostedRuns(db, source.id, since, now);
 
   const known = new Set((await db.select({ id: companies.id }).from(companies)).map((c) => c.id));
   const use = weighUse(
