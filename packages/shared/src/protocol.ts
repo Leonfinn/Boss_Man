@@ -66,14 +66,51 @@ export const SandboxReport =z.object({
 });
 export type SandboxReport = z.infer<typeof SandboxReport>;
 
+/**
+ * What fence one run actually got and the folders it really had (DR-095 section 6, BOS-4407). Sent by the runner process
+ * on run.started; nothing the agent can write (its environment, a file, its output) reaches it. "none": the run is not
+ * fenced (the owner chose Off, or a chat run on a host that cannot fence). "partial": files are fenced but `missing` lists
+ * what the kernel cannot do (the run's runner's own words from its start-up test). The folders are the runner's real ones:
+ * the run's working folder, the ticket's kept scratch (null on a run with no ticket) and the run's own temporary folder
+ * (null when the run has none of its own).
+ */
+export const RunFence = z.object({
+  level: z.enum(["full", "partial", "none"]),
+  missing: z.array(z.string().max(100)).max(10),
+  runDir: z.string().max(1000).nullable(),
+  scratchDir: z.string().max(1000).nullable(),
+  tmpDir: z.string().max(1000).nullable(),
+});
+export type RunFence = z.infer<typeof RunFence>;
+
+const RUN_FENCE_RANK: Record<RunFence["level"], number> = { none: 0, partial: 1, full: 2 };
+
+/** A runner's own start-up level as a run level: "unavailable" is "none". */
+export function runFenceLevelOf(level: SandboxReport["level"] | null | undefined): RunFence["level"] {
+  return level === "full" || level === "partial" ? level : "none";
+}
+
+/**
+ * The level the server keeps for a run (Jane's C4, BOS-4407): what the runner reported for the run, never higher than what the
+ * same runner measured in its own start-up test, and "none" when the runner sent no level (an older runner) or has no
+ * test on record. Only a missing list can narrow: a run capped to the runner's level takes that level's own list.
+ */
+export function capRunFence(reported: RunFence | null | undefined, sandbox: Pick<SandboxReport, "level" | "missing"> | null | undefined): RunFence {
+  const ceiling = runFenceLevelOf(sandbox?.level);
+  if (!reported) return { level: "none", missing: [], runDir: null, scratchDir: null, tmpDir: null };
+  if (RUN_FENCE_RANK[reported.level] <= RUN_FENCE_RANK[ceiling]) return reported;
+  return { ...reported, level: ceiling, missing: ceiling === "partial" ? (sandbox?.missing ?? []).slice(0, 10) : [] };
+}
+
 export const RunnerEvent = z.discriminatedUnion("type", [
   /**
    * resumed: the run reopened the session it was asked to (resumeSessionId), rather than starting fresh.
    * fenced: the agent runs inside the fence (run.start's fence, on a runner that can fence).
+   * fence (BOS-4407): the level this run got and its real folders; an older runner sends none, which the server keeps as "none".
    * steering (BOS-3731): the agent advertises ACP steering (`_meta.steering.supported`), so a message can go into its running turn.
    * False for OpenCode: its messages wait for the turn to end unless the server sends them with atNextStep.
    */
-  z.object({ type: z.literal("run.started"), runId: Uuid, agentId: Uuid.nullable(), acpSessionId: z.string(), model: z.string().nullable(), resumed: z.boolean().optional(), fenced: z.boolean().optional(), steering: z.boolean().optional() }),
+  z.object({ type: z.literal("run.started"), runId: Uuid, agentId: Uuid.nullable(), acpSessionId: z.string(), model: z.string().nullable(), resumed: z.boolean().optional(), fenced: z.boolean().optional(), fence: RunFence.optional(), steering: z.boolean().optional() }),
   /** How full the session's context is, in tokens (from ACP usage_update). */
   z.object({ type: z.literal("run.context"), runId: Uuid, used: z.number().int().nonnegative(), size: z.number().int().positive() }),
   z.object({ type: z.literal("run.update"), runId: Uuid, update: z.unknown() }),

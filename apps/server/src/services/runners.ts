@@ -2,7 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, like, lt, max, sql } from "drizzle-orm";
 import { z } from "zod";
-import { AddonReport, isInfiniteModel, recordsPlanCost, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
+import { AddonReport, capRunFence, isInfiniteModel, recordsPlanCost, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
 import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
@@ -371,13 +371,18 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       await tx.update(runs).set({ lastEventAt: sql`greatest(${runs.lastEventAt}, ${at.toISOString()}::timestamptz)` }).where(eq(runs.id, event.runId));
     }
     switch (event.type) {
-      case "run.started":
+      case "run.started": {
+        // BOS-4407: the fence this run got, from its own runner's event only, never above that runner's start-up test.
+        // The test is read from the runner's row, not from the event; a runner with no test on record caps the run at "none".
+        const [own] = await tx.select({ sandbox: runners.sandbox }).from(runners).where(eq(runners.id, runner.id));
+        const fence = capRunFence(event.fence, own?.sandbox);
         await tx
           .insert(runs)
-          .values({ id: event.runId, companyId: runner.companyId, agentId: event.agentId, acpSessionId: event.acpSessionId, model: event.model, startedAt: at, lastEventAt: at })
+          .values({ id: event.runId, companyId: runner.companyId, agentId: event.agentId, acpSessionId: event.acpSessionId, model: event.model, startedAt: at, lastEventAt: at, fence })
           // The scheduler creates the run row at launch; the runner fills in the session.
-          .onConflictDoUpdate({ target: runs.id, set: { acpSessionId: event.acpSessionId, model: event.model, lastEventAt: at } });
+          .onConflictDoUpdate({ target: runs.id, set: { acpSessionId: event.acpSessionId, model: event.model, lastEventAt: at, fence } });
         return [];
+      }
       case "run.ended":
         const ended = await markEnded(tx, event.runId, at, event.interrupted ? "interrupted" : event.error ? `error: ${event.error}` : event.stopReason, event.usage);
         if (!ended) {
