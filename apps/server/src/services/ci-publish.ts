@@ -143,7 +143,7 @@ export type CiTarget = {
 };
 
 /** BOS-4238: GitHub's answer to the second account's token, as a refusal: its status (when it gave one) and own words. */
-export type ActionsRefusal = { status?: number; said: string; /** BOS-4319: rate-limit refusal; never fall back to the other token. */ rateLimited?: boolean };
+export type ActionsRefusal = { status?: number; said: string; /** BOS-4319: rate-limit refusal; never fall back to the other token. */ rateLimited?: boolean; /** BOS-4598: no call was made, so this is not GitHub's answer: nothing to record and no other token to try. */ notSent?: boolean };
 /** BOS-4238: the second account's token is paused until `until`, after GitHub refused it with `said`. */
 export type CiPauseState = { said: string; until: Date; status?: number };
 /** BOS-4238: the stored pause, as ci-publish.ts sees it (the database stays out of this file). */
@@ -194,6 +194,7 @@ export async function withActionsToken<R>(
     return { got: first };
   }
   const why = refusal(first);
+  if (why?.notSent) return { got: first };
   const kind = why ? actionsRefusalKind(why.status, why.said, { rateLimited: why.rateLimited }) : "other";
   if (kind === "stopped") {
     // A pause that can't be stored still stops here: the owner's token is not the answer to a refused account.
@@ -219,7 +220,7 @@ export async function withActionsToken<R>(
 
 /** BOS-4238: the refusal inside a RerunAnswer. */
 const rerunRefusalOf = (r: RerunAnswer): ActionsRefusal | null =>
-  r.ok ? null : r.status !== undefined || r.rateLimited ? { status: r.status, said: r.said ?? r.why, ...(r.rateLimited ? { rateLimited: true } : {}) } : null;
+  r.ok ? null : r.notSent ? { said: r.why, notSent: true } : r.status !== undefined || r.rateLimited ? { status: r.status, said: r.said ?? r.why, ...(r.rateLimited ? { rateLimited: true } : {}) } : null;
 
 /**
  * BOS-4238: the refusal inside a CancelAnswer. One with words but no status (the runs could not be read) keeps them for the
@@ -253,7 +254,7 @@ function answerOf(r: ActionsResult<RerunAnswer>): RerunAnswer {
   if (r.secondOnly) return r.got.ok ? r.got : { ...r.got, why: `with the second account's GIT_CI_TOKEN: ${r.got.why}; the owner's own token was not tried` };
   if (r.paused) return { ok: false, paused: true, ...(r.first && !r.first.ok && r.first.status ? { status: r.first.status } : {}), said: r.paused.said, why: pausedWhy(r.paused.said) };
   const { got, first } = r;
-  if (got.ok) return got;
+  if (got.ok || (got.notSent && !first)) return got;
   if (r.rateLimitedCi) return { ...got, why: `with the second account's GIT_CI_TOKEN: ${got.why}` };
   const main = `with GIT_TOKEN: ${got.why}`;
   if (!first || first.ok) return { ...got, why: main };
