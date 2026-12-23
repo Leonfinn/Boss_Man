@@ -14,6 +14,38 @@ vi.hoisted(() => {
   // BOS-1821: a merge waiting for a landing turn asks again only when the gate pushes main, never on the clock, in these tests.
   process.env.BOSSMAN_TURN_WAIT_RECHECK_MS = "600000";
 });
+// BOS-4223: a test can hold the landing's "did this ticket leave the merge queue?" reads (`lineReads.hold()` until `release()`),
+// so what reads the stop first is the test's choice and not a race between two 20 ms polls. Not held, they read as usual.
+const lineReads = vi.hoisted(() => {
+  let gate: Promise<void> | null = null;
+  let open: () => void = () => undefined;
+  return {
+    waiting: 0,
+    hold() {
+      this.waiting = 0;
+      gate = new Promise<void>((resolve) => (open = resolve));
+    },
+    release() {
+      gate = null;
+      open();
+    },
+    async pass() {
+      if (!gate) return;
+      this.waiting++;
+      await gate;
+    },
+  };
+});
+vi.mock("../src/services/merge-line.js", async (importActual) => {
+  const real = await importActual<typeof import("../src/services/merge-line.js")>();
+  return {
+    ...real,
+    leftLineSince: async (...args: Parameters<typeof real.leftLineSince>) => {
+      await lineReads.pass();
+      return real.leftLineSince(...args);
+    },
+  };
+});
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
@@ -21,6 +53,7 @@ import { activity, agents, checkJobs, checkResults, companies, decisions, github
 import { createLeader } from "../src/leader.js";
 import { CANT_RERUN_EXIT, FLAKE_RETRY_KIND, GATE_RERUN_MARK, TOUCHED_EXIT } from "../src/services/ci-flake.js";
 import { CI_GAVE_UP_KIND, CI_GAVE_UP_WINDOW_MS } from "../src/services/merge-ci-step.js";
+import { MERGE_CANCELLED_CHECK_TEXT } from "../src/services/check-queue.js";
 import { ciBranchBatcher } from "../src/services/merge-status.js";
 import { pauseCiToken } from "../src/services/ci-token-pause.js";
 import { setLockRetryBase } from "../src/services/review.js";
@@ -36,6 +69,7 @@ import { signedInOwner } from "./helpers/owner-session.js";
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
   setLockRetryBase(60_000);
+  lineReads.release();
   ctx?.release();
   await new Promise((r) => setTimeout(r, 30));
   await ctx?.app.close();
@@ -2134,9 +2168,10 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
         return open;
       };
       /** CI red on the merge commit with one annotation on FILE until GitHub was asked to re-run the failed jobs; then `after`. */
-      const flaky = async (opts: { after?: "green" | "red"; changed?: string[]; note?: Record<string, unknown> } = {}) => {
-        const c = (ctx = await setup(opts.changed ? { changed: opts.changed } : {}));
+      const flaky = async (opts: { after?: "green" | "red"; changed?: string[]; note?: Record<string, unknown>; train?: boolean } = {}) => {
+        const c = (ctx = await setup({ ...(opts.changed ? { changed: opts.changed } : {}), ...(opts.train ? { features: ["carried-check", "ci-publish", "check-jobs", "merge-base"] } : {}) }));
         await serverMode(c);
+        if (opts.train) await c.db.insert(settings).values({ key: "merge_train", value: true });
         // The owner's token has no Checks permission, but the repo is public: the annotations are read without the token.
         c.gh.state.publicRepo = true;
         c.gh.state.ci = (sha) => (sha !== MERGE ? green() : c.gh.state.failedReruns.length && opts.after !== "red" ? green() : red([job("check", "success", 1), { ...job("check (server)", "failure", 4, "Run tests"), html_url: "https://github.com/leon/site/actions/runs/9/job/4" }]));
@@ -2298,6 +2333,57 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
         expect((await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, c.ticket.id))).find(isRerun)).toMatchObject({ state: "cancelled" });
         expect(c.gh.state.failedReruns).toEqual([]);
         expect((await authorWake(c))!.note).toContain("own check failed here");
+      });
+
+      // BOS-4223: cancel_merge cancels the re-run job with the merge's own check. The re-run's waiter reads the cancelled job before
+      // the 3 s stop watcher sees the stop (the watcher's reads are held here), and used to send the ticket back as a CI failure.
+      describe("the merge is stopped around the gate's re-run (BOS-4223)", () => {
+        const rerunJobs = async (c: Awaited<ReturnType<typeof setup>>) => (await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, c.ticket.id))).filter(isRerun);
+        const pressStop = async (c: Awaited<ReturnType<typeof setup>>) => expect((await c.req("POST", `/api/tickets/${c.ticket.id}/merge/cancel`)).json()).toMatchObject({ stopped: true });
+        /** Holds the stop watcher's next read, so the stop pressed after this is not seen by it. */
+        const holdWatcher = async () => {
+          lineReads.hold();
+          await vi.waitFor(() => expect(lineReads.waiting).toBeGreaterThan(0), { timeout: 5_000 });
+        };
+        /** Lets the watcher go once the wait for GitHub has ended, and checks the attempt ended as stopped, not as a failure. */
+        const endsStopped = async (c: Awaited<ReturnType<typeof setup>>, res: ReturnType<typeof approveAndWait>) => {
+          await vi.waitFor(async () => expect((await ciWaitRows(c)).at(-1)).toMatchObject({ event: "ci_wait_ended", outcome: "stopped" }), { timeout: 5_000 });
+          lineReads.release();
+          expect((await res).json()).toMatchObject({ outcome: "check_stuck" });
+          expect((await c.state()).systemState).toBe("review");
+          expect(await authorWake(c)).toBeUndefined();
+          expect((await c.db.select().from(checkResults).where(eq(checkResults.ticketId, c.ticket.id))).filter((r) => r.kind === "ci" || !r.passed)).toEqual([]);
+          expect(await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `merge-stuck:${c.ticket.id}`))).toEqual([]);
+          expect(c.gh.state.failedReruns).toEqual([]);
+          expect(c.merges()).not.toContain("finish");
+        };
+
+        for (const [train, passed] of [[false, true], [false, false], [true, true], [true, false]] as const) {
+          it(`during the re-run${train ? " in the merge queue" : ""}, when the gate's own check ${passed ? "has passed" : "is still running"}: the ticket stays in review and nobody is told CI failed`, async () => {
+            const c = await flaky({ train });
+            const res = approveAndWait(c.req, c.ticket.id);
+            if (passed) await finish(c, (j) => !isRerun(j), { state: "passed", exitCode: 0 });
+            await vi.waitFor(async () => expect(await rerunJobs(c)).toHaveLength(1), { timeout: 5_000 });
+            await holdWatcher();
+            await pressStop(c);
+            expect(await rerunJobs(c)).toEqual([expect.objectContaining({ state: "cancelled", reason: MERGE_CANCELLED_CHECK_TEXT })]);
+            await endsStopped(c, res);
+          });
+        }
+
+        it("before GitHub's failure is read: no re-run is queued for a merge nobody waits for", async () => {
+          const c = await flaky();
+          const redCi = c.gh.state.ci;
+          c.gh.state.ci = (sha) => (sha === MERGE ? running() : green());
+          const res = approveAndWait(c.req, c.ticket.id);
+          await finish(c, (j) => !isRerun(j), { state: "passed", exitCode: 0 });
+          await vi.waitFor(async () => expect((await ciWaitRows(c)).map((r) => r.event)).toEqual(["ci_wait_started"]), { timeout: 5_000 });
+          await holdWatcher();
+          await pressStop(c);
+          c.gh.state.ci = redCi;
+          await endsStopped(c, res);
+          expect(await rerunJobs(c)).toEqual([]);
+        });
       });
 
       it("handed over during the gate's re-run (BOS-1752): this copy asks GitHub for no retry, records none and leaves the re-run job alone", async () => {
