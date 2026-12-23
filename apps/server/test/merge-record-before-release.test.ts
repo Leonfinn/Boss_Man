@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, reviewRequests, tickets } from "../src/db/schema.js";
+import { activity, reviewRequests, ticketDependencies, tickets } from "../src/db/schema.js";
 import { lineEvent } from "../src/services/merge-line.js";
 
 const FILES = ["apps/web/src/styles.css", "apps/web/src/pages/Board.tsx"];
@@ -47,8 +47,9 @@ async function setup(diff: object = DIFF) {
   const lineRows = (id: string) => db.select({ at: activity.at, detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, id), eq(activity.kind, "merge_line")));
   const approved = async (t: { id: string; companyId: string }) =>
     lineEvent(db, { id: t.id, companyId: t.companyId }, { event: "approved", by: "Reviewer" });
-  const merged = async (id: string) => (await lineRows(id)).some((r) => (r.detail as { event?: string }).event === "merged");
-  return { ...built, db, close, co, dev, other, project, state, req, mk, row, approved, merged };
+  const mergedRows = async (id: string) => (await lineRows(id)).filter((r) => (r.detail as { event?: string }).event === "merged");
+  const merged = async (id: string) => (await mergedRows(id)).length > 0;
+  return { ...built, db, close, co, dev, other, project, state, req, mk, row, approved, merged, mergedRows };
 }
 
 beforeEach(async () => {
@@ -131,20 +132,35 @@ describe("BOS-4612: record the merge before releasing held tickets", () => {
     expect((await ctx.row(b.id)).reviewHeldAt).toBeNull();
   });
 
-  it("a server stop after the merge commit was saved but before the ticket was finished is completed by the resume path", async () => {
+  it("a server stop after the merge commit was saved but before the waiting tickets were released is completed by the resume path", async () => {
     ctx.state.diff = LANDED;
-    const a = await ctx.mk("Interrupted merge", { assigneeAgentId: ctx.other.id, risk: "low", branch: "bossman/interrupted", mergeCommit: MERGE, mergedAt: new Date() });
+    const a = await ctx.mk("Interrupted merge", { assigneeAgentId: ctx.other.id, risk: "low", branch: "bossman/interrupted", diffFiles: FILES });
     await ctx.db.insert(reviewRequests).values({ ticketId: a.id, kind: "code", reviewerAgentId: ctx.other.id, round: 1, seq: 0, status: "approved", decidedAt: new Date(Date.now() - 60_000), head: HEAD });
     await ctx.approved(a);
-    // Simulate a server stop in the old window: merge commit saved, no merged row, still in review.
+    // A waiting ticket on the merge, and one held before review behind the same files.
+    const blocked = await ctx.mk("Waiting on the merge", { systemState: "blocked" });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: blocked.id, blockerTicketId: a.id, until: "merged" });
+    const held = await ctx.mk("Held behind the merge", { diffFiles: FILES, risk: "low" });
+    await ctx.scheduler.onTicketReview(held.id, null);
+    expect((await ctx.row(held.id)).reviewHeldAt).not.toBeNull();
+
+    // Simulate a server stop after the merge commit was saved and before any release ran.
+    await ctx.db.update(tickets).set({ mergeCommit: MERGE, mergedAt: new Date() }).where(eq(tickets.id, a.id));
     expect(await ctx.merged(a.id)).toBe(false);
 
     const resumed = await ctx.sweeps.resumeMergesOnPromotion(new Date());
     expect(resumed.started).toBe(1);
-    await vi.waitFor(async () => expect((await ctx.row(a.id)).systemState).toBe("done"), { timeout: 10_000 });
+    await vi.waitFor(
+      async () => {
+        expect((await ctx.row(a.id)).systemState).toBe("done");
+        expect((await ctx.row(blocked.id)).systemState).toBe("ready");
+        expect((await ctx.row(held.id)).reviewHeldAt).toBeNull();
+      },
+      { timeout: 10_000 },
+    );
     expect((await ctx.row(a.id)).mergeCommit).toBe(MERGE);
-    expect(await ctx.merged(a.id)).toBe(true);
-    // It found the head on main: no new push or merge.
+    // Recorded once, and found on main: no second merge or push.
+    expect(await ctx.mergedRows(a.id)).toHaveLength(1);
     expect(ctx.state.mergeCalls).toEqual([]);
   });
 });
