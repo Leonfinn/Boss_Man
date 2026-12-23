@@ -120,6 +120,26 @@ describe("Ollama card: ollama.com's own figure (BOS-4260)", () => {
     expect(text).not.toContain("left");
   });
 
+  it("with an API-credit source, no reading and no 1.x runs, keeps Boss Man's credit figure", () => {
+    const text = textOf(
+      renderToStaticMarkup(
+        <SourceCard
+          s={status({
+            providerAccount: null,
+            credit: bossCredit,
+            source: { id: "s2", name: "Ollama credits", kind: "api_credit", provider: "ollama", monthlyGrantMicros: 60_000_000, cycleAnchor: "2026-11-15" },
+          })}
+        />,
+      ),
+    );
+    expect(text).toContain("$56.77 of $60.00 left");
+    expect(text).toContain("$3.23 spent this cycle");
+    expect(text).not.toContain("spent through Boss Man on Ollama Cloud");
+    expect(text).not.toContain("at least");
+    expect(text).toContain("attach a key to this funding source in Settings → Funding");
+    expect(text).toContain("ollama.com");
+  });
+
   it("with an API-credit source and 1.x runs, shows 'at least' spent and no left figure or credit balance", () => {
     const text = textOf(
       renderToStaticMarkup(<SourceCard s={status({ providerAccount: null, credit: bossCredit, incompleteSince: "2026-12-08T09:00:00Z", source: { id: "s2", name: "Ollama credits", kind: "api_credit", provider: "ollama", monthlyGrantMicros: null } })} />),
@@ -183,7 +203,7 @@ const scratch = process.env.BOSSMAN_SCRATCH;
 const shotPath = async (name: string) => (scratch ? (await import("node:path")).join(scratch, `funding-ollama-account-${name}.png`) : null);
 
 const page = (s: FundingStatus) =>
-  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main style="max-width:1160px;margin:0 auto;padding:16px"><div data-card>${renderToStaticMarkup(<SourceCard s={s} />)}</div></main></body></html>`;
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main style="max-width:1160px;margin:0 auto;padding:16px"><div data-card>${renderToStaticMarkup(<SourceCard s={s} />)}</div></main></body></html>`;
 
 const read = () => {
   const card = document.querySelector("[data-card] section.source-card") as HTMLElement;
@@ -212,6 +232,16 @@ const scenes = [
     s: status({ ...usedUpAccount, credit: bossCredit, source: { id: "s2", name: "Ollama credits", kind: "api_credit", provider: "ollama", monthlyGrantMicros: null } }),
     headline: "$0.00 of $60.00 left",
   },
+  {
+    name: "api-credit-no-reading",
+    s: status({
+      providerAccount: null,
+      credit: bossCredit,
+      source: { id: "s4", name: "Ollama credits", kind: "api_credit", provider: "ollama", monthlyGrantMicros: 60_000_000, cycleAnchor: "2026-11-15" },
+    }),
+    headline: "$56.77 of $60.00 left",
+    estimate: false,
+  },
 ];
 
 const engines: Array<{ name: "chrome" | "webkit"; browser: Browser | null }> = [
@@ -232,7 +262,7 @@ for (const { name: engine, browser: b } of engines) {
             expect(got.visible).toBe(true);
             expect(got.inside).toBe(true);
             expect(got.overflow).toBeLessThanOrEqual(1);
-            expect(got.text).toContain("Boss Man counts its own runs at $1.46");
+            if (scene.estimate !== false) expect(got.text).toContain("Boss Man counts its own runs at $1.46");
             const path = await shotPath(`${engine}-${d.name}${scene.name === "subscription" ? "" : `-${scene.name}`}`);
             if (path) await p.screenshot({ path, fullPage: true });
           }

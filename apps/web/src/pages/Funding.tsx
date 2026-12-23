@@ -813,11 +813,29 @@ function ProviderUsageLine({ s }: { s: FundingStatus }) {
   );
 }
 
+/** Boss Man's own credit balance for an API-credit source (one month's grant). */
+function CreditHeadline({ credit }: { credit: NonNullable<FundingStatus["credit"]> }) {
+  return (
+    <>
+      <span className="big">
+        {usd(credit.remainingMicros)} <small>of {usd(credit.grantMicros)} left</small>
+      </span>
+      <div className={`bar${credit.fractionUsed >= 0.9 ? " warn" : ""}`} aria-hidden="true">
+        <span style={{ width: pct(Math.min(1, credit.fractionUsed)) }} />
+      </div>
+      <span className="muted" style={{ fontSize: 13 }}>
+        Resets {when(credit.cycleEnd)} · {usd(credit.spentMicros)} spent this cycle
+      </span>
+    </>
+  );
+}
+
 /**
  * Ollama Cloud's own figure as the headline (BOS-4260): of the plan's included allowance, what is left and what
  * is spent this period, read from ollama.com with the same key the runs use (BOS-3540 makes clear why Boss Man's
  * per-run estimate reads low: OpenCode 1.x counts only the last model call). Boss Man's own estimate becomes the
- * secondary line; with no reading the card shows the estimate alone and says it can't compare.
+ * secondary line; with no reading the card shows the estimate alone and says it can't compare. An API-credit
+ * source with no reading and no OpenCode 1.x runs keeps its own credit figure (BOS-4260 review).
  */
 function OllamaAccount({ s }: { s: FundingStatus }) {
   const a = s.providerAccount;
@@ -828,6 +846,16 @@ function OllamaAccount({ s }: { s: FundingStatus }) {
       ollama.com
     </a>
   );
+  const unreadable = (
+    <span className="muted" style={{ fontSize: 12 }}>
+      Ollama's own figure can't be read here: this card needs an Ollama API key it can use. Add{" "}
+      <code>OLLAMA_API_KEY</code> in Settings → Secrets, or attach a key to this funding source in Settings → Funding; the
+      "Ollama Cloud plan" preset signs in on the runner and stores no key. If a key is already set, ollama.com may be
+      unreachable right now.
+      {lowReads ? " Boss Man counts low while OpenCode 1.x is in use, so the estimate above is a lower bound." : ""} See Ollama's
+      usage page at {usageLink}.
+    </span>
+  );
   const estimate = (
     <span className="muted" style={{ fontSize: 12 }} data-testid="ollama-estimate">
       Boss Man counts its own runs at {usd(weekMicros)} in the last 7 days, a list-price estimate
@@ -836,6 +864,14 @@ function OllamaAccount({ s }: { s: FundingStatus }) {
     </span>
   );
   if (!a) {
+    if (!lowReads && s.credit) {
+      return (
+        <>
+          <CreditHeadline credit={s.credit} />
+          {unreadable}
+        </>
+      );
+    }
     return (
       <>
         {lowReads ? (
@@ -847,14 +883,7 @@ function OllamaAccount({ s }: { s: FundingStatus }) {
             {usd(s.totalSpentMicros)} <small>spent through Boss Man on Ollama Cloud</small>
           </span>
         )}
-        <span className="muted" style={{ fontSize: 12 }}>
-          Ollama's own figure can't be read here: this card needs an Ollama API key it can use. Add{" "}
-          <code>OLLAMA_API_KEY</code> in Settings → Secrets, or attach a key to this funding source; the "Ollama Cloud
-          plan" preset signs in on the runner and stores no key. If a key is already set, ollama.com may be unreachable
-          right now.
-          {lowReads ? " Boss Man counts low while OpenCode 1.x is in use, so the estimate above is a lower bound." : ""} See Ollama's
-          usage page at {usageLink}.
-        </span>
+        {unreadable}
       </>
     );
   }
@@ -916,17 +945,7 @@ export function SourceCard({ s }: { s: FundingStatus }) {
         // pay as you go), ahead of Boss Man's own undercounted credit figure.
         <OllamaAccount s={s} />
       ) : s.credit ? (
-        <>
-          <span className="big">
-            {usd(s.credit.remainingMicros)} <small>of {usd(s.credit.grantMicros)} left</small>
-          </span>
-          <div className={`bar${s.credit.fractionUsed >= 0.9 ? " warn" : ""}`} aria-hidden="true">
-            <span style={{ width: pct(Math.min(1, s.credit.fractionUsed)) }} />
-          </div>
-          <span className="muted" style={{ fontSize: 13 }}>
-            Resets {when(s.credit.cycleEnd)} · {usd(s.credit.spentMicros)} spent this cycle
-          </span>
-        </>
+        <CreditHeadline credit={s.credit} />
       ) : s.providerQuota ? (
         <ProviderQuotaBlock q={s.providerQuota} />
       ) : s.quota.length ? (

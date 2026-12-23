@@ -26,13 +26,27 @@ const providerFits = (kind: string, provider: string) =>
 
 export function Funding({ company, onChanged }: { company: Company; onChanged: () => void }) {
   const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 30_000, "sources");
-  const [form, setForm] = useState({ name: "", kind: "subscription", provider: "anthropic", grant: "", anchor: "" });
+  const blank = { name: "", kind: "subscription", provider: "anthropic", grant: "", anchor: "", secretId: "" };
+  const [form, setForm] = useState(blank);
   const [editing, setEditing] = useState<FundingSource | null>(null);
   const act = useAction();
-  const blank = { name: "", kind: "subscription", provider: "anthropic", grant: "", anchor: "" };
+  // Ollama's own balance is read with the key attached to its source (BOS-4260): list the owner's secrets so one can be picked here.
+  const wantsKey = form.provider === "ollama";
+  const secrets = usePoll(
+    (signal) => (wantsKey ? api<Array<{ id: string; name: string; kind: string }>>("/api/secrets", { signal }) : Promise.resolve([])),
+    60_000,
+    wantsKey ? "secrets-for-ollama-source" : "secrets-for-ollama-source-off",
+  );
   const edit = (s: FundingSource) => {
     setEditing(s);
-    setForm({ name: s.name, kind: s.kind, provider: s.provider, grant: s.monthlyGrantMicros != null ? String(s.monthlyGrantMicros / 1e6) : "", anchor: s.cycleAnchor?.slice(0, 10) ?? "" });
+    setForm({
+      name: s.name,
+      kind: s.kind,
+      provider: s.provider,
+      grant: s.monthlyGrantMicros != null ? String(s.monthlyGrantMicros / 1e6) : "",
+      anchor: s.cycleAnchor?.slice(0, 10) ?? "",
+      secretId: s.provider === "ollama" ? (s.secretId ?? "") : "",
+    });
   };
   const remove = (s: FundingSource) => {
     if (!window.confirm(`Delete the funding source "${s.name}"? Agents using it will have no funding source until you choose one.`)) return;
@@ -54,9 +68,11 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
           provider: form.provider,
           ...(form.kind === "api_credit" && form.grant ? { monthlyGrantUsd: Number(form.grant) } : {}),
           ...(form.kind === "api_credit" && form.anchor ? { cycleAnchor: form.anchor } : {}),
+          // An Ollama source can name its own key; clearing it on an edit sends null so the company's OLLAMA_API_KEY is used again.
+          ...(form.provider === "ollama" ? { secretId: form.secretId || (editing ? null : undefined) } : {}),
         },
       });
-      setForm(editing ? blank : { ...form, name: "", grant: "", anchor: "" });
+      setForm(editing ? blank : { ...form, name: "", grant: "", anchor: "", secretId: "" });
       setEditing(null);
       sources.reload();
       onChanged?.();
@@ -90,7 +106,15 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
         </div>
         <div className="field">
           <label htmlFor="fs-kind">Kind</label>
-          <select id="fs-kind" value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value, provider: providerFits(e.target.value, form.provider) ? form.provider : "anthropic" })}>
+          <select
+            id="fs-kind"
+            value={form.kind}
+            onChange={(e) => {
+              const kind = e.target.value;
+              const provider = providerFits(kind, form.provider) ? form.provider : "anthropic";
+              setForm({ ...form, kind, provider, secretId: provider === form.provider ? form.secretId : "" });
+            }}
+          >
             <option value="subscription">Subscription (setup-token)</option>
             <option value="api_credit">API credit, monthly grant</option>
             <option value="api_payg">API, pay as you go</option>
@@ -99,7 +123,7 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
         </div>
         <div className="field">
           <label htmlFor="fs-provider">Provider</label>
-          <select id="fs-provider" value={form.provider} onChange={(e) => setForm({ ...form, provider: e.target.value })}>
+          <select id="fs-provider" value={form.provider} onChange={(e) => setForm({ ...form, provider: e.target.value, secretId: "" })}>
             {PROVIDERS.filter(([id]) => providerFits(form.kind, id)).map(([id, label]) => (
               <option key={id} value={id}>
                 {label}
@@ -107,6 +131,20 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
             ))}
           </select>
         </div>
+        {wantsKey && (
+          <div className="field">
+            <label htmlFor="fs-ollama-key">Ollama account key</label>
+            <select id="fs-ollama-key" value={form.secretId} onChange={(e) => setForm({ ...form, secretId: e.target.value })}>
+              <option value="">None (use OLLAMA_API_KEY from Settings → Secrets)</option>
+              {(secrets.data ?? []).filter((t) => t.kind === "generic").map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+            <small className="muted">The card reads Ollama's own balance and usage with this key. Add the key under Settings → Secrets first.</small>
+          </div>
+        )}
         <details style={{ gridColumn: "1 / -1" }}>
           <summary>What the provider controls</summary>
           <div className="muted" style={{ fontSize: 14, display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>

@@ -847,7 +847,17 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     },
 
     async update(id: string, patch: Partial<typeof fundingSources.$inferInsert>) {
+      const [prev] = await db.select({ secretId: fundingSources.secretId, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, id));
       const [row] = await db.update(fundingSources).set(patch).where(eq(fundingSources.id, id)).returning();
+      // A changed key or provider belongs to a different account: drop cached provider readings and failure backoffs,
+      // so the old account's balance isn't shown for up to a day or until the 5-minute refresh passes (BOS-4260 review).
+      const keyChanged = patch.secretId !== undefined && patch.secretId !== prev?.secretId;
+      const providerChanged = patch.provider !== undefined && patch.provider !== prev?.provider;
+      if (keyChanged || providerChanged) {
+        await db.delete(providerUsageReadings).where(eq(providerUsageReadings.fundingSourceId, id));
+        lastFailed.delete(usageFailedKey(id));
+        lastFailed.delete(accountFailedKey(id));
+      }
       return row!;
     },
 

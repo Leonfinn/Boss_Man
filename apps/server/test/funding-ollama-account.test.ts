@@ -218,6 +218,23 @@ describe("Ollama card: ollama.com's own figure (BOS-4260)", () => {
     expect(ctx.calls.find((x) => x.url === BALANCE)?.authorization).toBe("Bearer sk-ollama-a");
   });
 
+  it("drops the cached balance when the source's key changes, so the new account reads at once", async () => {
+    ctx = await setup({
+      key: null,
+      byKey: {
+        "sk-ollama-one": { balance: balance(10, 60), usage: usage(1, 10) },
+        "sk-ollama-two": { balance: balance(20, 60), usage: usage(2, 20) },
+      },
+    });
+    const one = (await ctx.req("POST", "/api/secrets", { name: "Ollama one", kind: "generic", value: "sk-ollama-one" })).json().secret;
+    const two = (await ctx.req("POST", "/api/secrets", { name: "Ollama two", kind: "generic", value: "sk-ollama-two" })).json().secret;
+    const source = await ollama(ctx, { name: "Ollama switch", secretId: one.id });
+    expect((await statusOf(ctx, source.id)).providerAccount).toMatchObject({ remainingMicros: 10_000_000 });
+    const patched = await ctx.req("PATCH", `/api/funding-sources/${source.id}`, { secretId: two.id });
+    expect(patched.statusCode).toBe(200);
+    expect((await statusOf(ctx, source.id)).providerAccount).toMatchObject({ remainingMicros: 20_000_000, windowSpentMicros: 2_000_000 });
+  });
+
   it("is per source: two Ollama sources on different keys each read their own account", async () => {
     ctx = await setup({
       key: null,
