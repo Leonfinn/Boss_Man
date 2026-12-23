@@ -1141,7 +1141,7 @@ describe("a refused push with tickets already waiting in the merge queue (BOS-42
             started.add(j.id);
             await c.db.update(checkJobs).set({ state: "passed", exitCode: 0, logTail: "ok", endedAt: new Date() }).where(and(eq(checkJobs.id, j.id), eq(checkJobs.state, "running")));
           }
-          await new Promise((r) => setTimeout(r, 150));
+          await new Promise((r) => setTimeout(r, 150)); // test-lines-ok: the tick of the check runner's polling loop
         }
       };
 
