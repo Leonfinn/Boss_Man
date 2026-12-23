@@ -401,8 +401,8 @@ describe("two checkouts share installed packages via pnpm's store (BOS-3938)", (
     writeFileSync(both, JSON.stringify({ extends: "./tickets/ticket-a/tsconfig.json", include: ["tickets/ticket-a/check.ts", "tickets/ticket-b/check.ts"] }));
     execFileSync(process.execPath, [tscBin, "--noEmit", "-p", both], { cwd: workRoot, encoding: "utf8" });
     execFileSync(process.execPath, ["--test", path.join(first, "smoke.test.mjs"), path.join(second, "smoke.test.mjs")], { cwd: workRoot, encoding: "utf8" });
-    // test-lines-ok: a whole-test timeout, not a speed assertion. Two pnpm installs and a tsc start take about 10 s
-    // here and 31 to 38 s on one busy CPU (squeeze, 22 Dec); 120 s fits GitHub's slower machines and still stops a
-    // hung install. What the test proves is the shared inodes and the counts above, never its speed.
+    // test-lines-ok: a whole-test timeout, not a speed assertion. Three pnpm installs and a tsc start are most of this
+    // file's time, and the whole file took 84 to 94 s on one busy CPU (squeeze, 23 Dec); 120 s fits GitHub's slower
+    // machines and still stops a hung install. What the test proves is the shared inodes and counts, never its speed.
   }, 120_000);
 });
