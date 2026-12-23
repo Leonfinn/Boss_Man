@@ -9,7 +9,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { checkTicketLine, DURATION_WATCH_NOT_OBSERVED, eventKey, readVerdicts, unreportedAfterMerge } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, checkTicketLinks, decisions, features, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { activity, checkTicketLinks, decisions, features, projects, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { workflowService } from "../src/services/workflow.js";
 import { issueRunToken } from "../src/mcp.js";
 import { appendLine, CHECK_REPORTED_REASON, checkTicketDoneRefusal, checkTicketVerdict, FOLD_FROM, LONG_WATCH_FROM, longWatchNote, openLongWatchChecks, parkWaitingChecks, splitStuckWatches, SPLIT_LATER_FROM } from "../src/services/after-merge-check-tickets.js";
@@ -1179,8 +1179,15 @@ describe("BOS-4460: finishMerged opens long-watch check tickets on merge (not at
 });
 
 describe("BOS-4565: a check ticket made before its build merges does not hold that build's merge", () => {
-  it("create_ticket checksCriterion on an unmerged build links check -> build, lets the build merge, and still blocks closing when untied", async () => {
+  // Only a build in a project with a code repo gets a merge commit, so the check -> build "until merged" path needs one.
+  const setupWithRepo = async () => {
     const c = await setup();
+    await c.db.update(projects).set({ repoUrl: "https://example.com/acme/customer-app.git" }).where(eq(projects.id, c.project.id));
+    return c;
+  };
+
+  it("create_ticket checksCriterion on an unmerged build links check -> build, lets the build merge, and still blocks closing when untied", async () => {
+    const c = await setupWithRepo();
     const ctx = reviewContext(c.db, { work: c.work } as unknown as ReviewDeps);
     const [build] = await c.db
       .insert(tickets)
@@ -1204,10 +1211,11 @@ describe("BOS-4565: a check ticket made before its build merges does not hold th
     expect(await mergeWaits(c.db, build!)).toEqual([]);
     expect(await mergeHolds(c.db, build!.id)).toEqual([]);
 
-    // Before merge, the build still cannot close with criterion 2 unreported.
+    // Before merge, the build still cannot close (in a repo project the unmerged-code refusal comes first; the
+    // unreported-criterion refusal is asserted after merge below).
     const preMergeClose = await c.setState(c.dev.id, { ticketId: build!.id, state: "done", summary: "1 pass" });
     expect(preMergeClose.isError).toBe(true);
-    expect(preMergeClose.text).toContain(`Not reported: "${LIVE.text}"`);
+    expect((await c.row(build!.id)).systemState).not.toBe("done");
 
     // The build merges cleanly with its checks open, and the check moves to Watching when released.
     await ctx.finishMerged(await c.row(build!.id), "d".repeat(40), ["apps/server/src/app.ts"]);
@@ -1220,13 +1228,14 @@ describe("BOS-4565: a check ticket made before its build merges does not hold th
       const cancelled = await c.setState(c.co.ceo.id, { ticketId: id, state: "done", outcome: "cancelled", summary: "Dropped before running" });
       expect(cancelled.isError, cancelled.text).toBe(false);
     }
-    const untiedClose = await c.setState(c.dev.id, { ticketId: build!.id, state: "done", summary: "1 pass; live now" });
+    // Closed by the CEO: in a repo project only a manager closes by hand, and even the CEO is refused here.
+    const untiedClose = await c.setState(c.co.ceo.id, { ticketId: build!.id, state: "done", summary: "1 pass; live now" });
     expect(untiedClose.isError).toBe(true);
     expect(untiedClose.text).toContain(`Not reported: "${LIVE.text}"`);
   });
 
   it("sub-task check on an unmerged in_progress build (create_ticket or update_ticket parent) keeps the build in_progress and links check -> build", async () => {
-    const c = await setup();
+    const c = await setupWithRepo();
     const [build] = await c.db
       .insert(tickets)
       .values({ companyId: c.co.company.id, projectId: c.project.id, title: "Active unmerged build", systemState: "in_progress", assigneeAgentId: c.dev.id, acceptanceCriteria: [BEFORE, LIVE] })
@@ -1286,5 +1295,53 @@ describe("BOS-4565: a check ticket made before its build merges does not hold th
     await c.work.addDependency(build!.id, { ticketId: other!.id, until: "merged" }, c.dev.id);
     expect(await mergeWaits(c.db, build!)).toEqual([other!.id]);
     expect(await mergeHolds(c.db, build!.id)).toEqual([{ kind: "waits", ids: [other!.id] }]);
+  });
+
+  // Rex round 2: a noCode build, or one in a project with no repo, never gets a merge commit (its after-merge step closes
+  // with none), so a check -> build "until merged" link would never clear. Those keep build -> check until done.
+  it("a build that never gets a merge commit (noCode, or no repo) waits on its check until done; the check never waits on its merge", async () => {
+    const c = await setupWithRepo();
+    // Ticket links only (a refuseIfHeld system row has no blocker ticket).
+    const linksOf = async (blocked: string) => (await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, blocked))).filter((d) => d.blockerTicketId).map((d) => [d.blockerTicketId, d.until]);
+    const insertBuild = async (projectId: string, title: string, noCode: boolean) =>
+      (await c.db.insert(tickets).values({ companyId: c.co.company.id, projectId, title, systemState: "in_progress", assigneeAgentId: c.dev.id, acceptanceCriteria: [BEFORE, LIVE], noCode }).returning())[0]!;
+
+    // noCode build in a project with a repo: create_ticket checksCriterion.
+    const noCodeBuild = await insertBuild(c.project.id, "Research build, no code", true);
+    const made = await c.create(c.dev.id, { title: "Check on a noCode build", checksCriterion: { ticket: noCodeBuild.id, criterion: 2 } });
+    expect(made.isError, made.text).toBe(false);
+    expect(made.text).toContain("now waits on it until done");
+    expect(made.text).not.toContain("waits for that ticket to merge");
+    expect(await linksOf(noCodeBuild.id)).toEqual([[made.id, "done"]]);
+    expect(await linksOf(made.id!)).toEqual([]);
+    // That link never holds a merge (mergeWaits skips the ticket's own check).
+    expect(await mergeWaits(c.db, noCodeBuild)).toEqual([]);
+
+    // Sub-task check of a noCode build: the sub-task wait stays, and no check -> build link is added.
+    const sub = await c.create(c.dev.id, { title: "Sub-task check on a noCode build", parent: noCodeBuild.id, checksCriterion: { ticket: noCodeBuild.id, criterion: 2 } });
+    expect(sub.isError, sub.text).toBe(false);
+    expect(sub.text).toContain("now waits on it until done");
+    expect((await linksOf(noCodeBuild.id)).map(([id]) => id)).toContain(sub.id);
+    expect(await linksOf(sub.id!)).toEqual([]);
+
+    // Reparenting an existing check under a noCode build keeps the sub-task wait too.
+    const [loose] = await c.db
+      .insert(tickets)
+      .values({ companyId: c.co.company.id, projectId: c.project.id, title: "Loose check of noCode build", systemState: "backlog", assigneeAgentId: c.dev.id, noCode: true, checksTicketId: noCodeBuild.id, checksCriterion: 2, acceptanceCriteria: [LIVE.text] })
+      .returning();
+    const moved = await c.call(c.co.ceo.id, "update_ticket", { ticketId: loose!.id, parentTicketId: noCodeBuild.id, reason: "group under build" });
+    expect(moved.isError, moved.text).toBe(false);
+    expect((await linksOf(noCodeBuild.id)).map(([id]) => id)).toContain(loose!.id);
+    expect(await linksOf(loose!.id)).toEqual([]);
+
+    // A code build in a project with no repo: same as noCode.
+    const bare = await server.built.app.inject({ method: "POST", url: `/api/companies/${c.co.company.id}/projects`, headers: { cookie: server.cookie }, payload: { name: "Plans, no repo" } });
+    const noRepoProject = bare.json() as { id: string };
+    const noRepoBuild = await insertBuild(noRepoProject.id, "Build in a project with no repo", false);
+    const madeNoRepo = await c.create(c.dev.id, { title: "Check on a no-repo build", project: "Plans, no repo", checksCriterion: { ticket: noRepoBuild.id, criterion: 2 } });
+    expect(madeNoRepo.isError, madeNoRepo.text).toBe(false);
+    expect(madeNoRepo.text).toContain("now waits on it until done");
+    expect(await linksOf(noRepoBuild.id)).toEqual([[madeNoRepo.id, "done"]]);
+    expect(await linksOf(madeNoRepo.id!)).toEqual([]);
   });
 });
