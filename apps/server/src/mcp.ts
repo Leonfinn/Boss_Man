@@ -1448,6 +1448,7 @@ function registerViewImage(server: McpServer, images: Services["images"], scope:
     async ({ id, offset }) => {
       const a = await images.forCompany(id, scope.companyId);
       if (!a) return fail("No attachment with that id in your company.");
+      if (scope.agentId) await images.recordOpen(id, scope.companyId, scope.agentId);
       const bytes = Buffer.from(a.bytes);
       const label = a.caption ? `${a.name}: ${a.caption}` : a.name;
       if (a.type.startsWith("image/")) return { content: [{ type: "image" as const, data: bytes.toString("base64"), mimeType: a.type }, { type: "text" as const, text: label }] };
