@@ -66,6 +66,7 @@ async function setup(opts: { token?: string | undefined; ciToken?: string | unde
     logError: null as Error | null,
     runsError: null as Error | null,
     quiet: [] as WorkflowRun[],
+    quietAsked: undefined as number | undefined,
     calls: 0,
     compare: {} as Record<string, CompareDetail>,
     tree: null as string[] | null,
@@ -93,7 +94,7 @@ async function setup(opts: { token?: string | undefined; ciToken?: string | unde
       return gh.runs.slice((page - 1) * limit, page * limit);
     },
     // BOS-2664: each workflow's own newest runs, whatever the branch-wide pages hold.
-    quietWorkflowRuns: async () => gh.quiet,
+    quietWorkflowRuns: async (_c: unknown, _t: unknown, _b: string, perWorkflow?: number) => ((gh.quietAsked = perWorkflow), gh.quiet),
     runJobs: async (_c: unknown, _t: unknown, id: number) => gh.jobs[id] ?? [],
     jobLog: async () => {
       if (gh.logError) throw gh.logError;
@@ -215,6 +216,52 @@ describe("knownRedOnly (R40, BOS-1685): the gate takes a branch's GitHub failure
 });
 
 describe("the main-CI watcher", () => {
+  it("BOS-4148: a red Release rehearsal opens a ticket of its own, and a green real Release run does not say it is green again", async () => {
+    ctx = await setup();
+    const c = ctx;
+    const wf = { path: ".github/workflows/release.yml" };
+    // The rehearsal and the real Release are one file; git-hosts names a run "Release rehearsal" from its run-name.
+    c.gh.runs = [run(81, "failure", sha("d"), { ...wf, name: "Release rehearsal", event: "push" })];
+    c.gh.jobs[81] = [job("release", [["Check every image in every registry (identical digest, signature, SBOM, provenance)", "failure"]])];
+    c.gh.log = "publish-images: ghcr.io/o/boss-man-server@sha256:x: the signature is missing or not from this repository's workflow";
+    await c.service.run();
+    const made = await c.failingTickets();
+    expect(made).toHaveLength(1);
+    expect(made[0]!.title).toContain("Release rehearsal / release / ");
+    expect(made[0]!.body).toContain("Workflow: Release rehearsal");
+    // A later green run of the real Release (a skipped week, say) is another workflow: the rehearsal is still red.
+    c.gh.runs.unshift(run(82, "success", sha("e"), { ...wf, name: "Release", event: "schedule" }));
+    await c.service.run();
+    expect((await c.notesOn(made[0]!.id)).join("\n")).not.toContain("green again");
+    // One that found nothing to rehearse ends green with its release job skipped: that proves nothing.
+    c.gh.runs.unshift(run(83, "success", sha("f"), { ...wf, name: "Release rehearsal", event: "schedule" }));
+    c.gh.jobs[83] = [job("resolve", []), { ...job("release", []), conclusion: "skipped" }];
+    await c.service.run();
+    expect((await c.notesOn(made[0]!.id)).join("\n")).not.toContain("green again");
+    // Its own next green run that did rehearse says so.
+    c.gh.runs.unshift(run(84, "success", sha("a"), { ...wf, name: "Release rehearsal", event: "schedule" }));
+    c.gh.jobs[84] = [job("resolve", []), job("release", [])];
+    await c.service.run();
+    expect((await c.notesOn(made[0]!.id)).join("\n")).toContain("green again");
+  });
+
+  it("BOS-4148: a red rehearsal goes to the CEO even with a Release Manager, and a cancelled one is not recorded as a cancelled Release", async () => {
+    ctx = await setup();
+    const c = ctx;
+    await c.db.insert(agents).values({ companyId: c.company.id, name: "Brian - Release Manager", role: "worker", agentKind: "claude", template: "release-manager" });
+    const wf = { path: ".github/workflows/release.yml", name: "Release rehearsal", event: "push" };
+    // The next push cancels a rehearsal still going.
+    c.gh.runs = [run(91, "cancelled", sha("d"), wf)];
+    await c.service.run();
+    expect(await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).toEqual([]);
+    c.gh.runs.unshift(run(92, "failure", sha("e"), wf));
+    c.gh.jobs[92] = [job("release", [["Sign release.json and the install files", "failure"]])];
+    await c.service.run();
+    const made = await c.failingTickets();
+    expect(made).toHaveLength(1);
+    expect(made[0]!.assigneeAgentId).toBe(c.ceo.id);
+  });
+
   it("BOS-2299: a failed run that follows main's CI (Publish images) opens a ticket", async () => {
     ctx = await setup();
     const c = ctx;
@@ -1694,6 +1741,8 @@ describe("failure reports left on the commit (BOS-4154)", () => {
     await c.service.run();
     const [first] = await c.failingTickets();
     expect(first!.body).toContain("Main was at");
+    // BOS-4148: enough of each workflow's runs that rehearsals can't crowd out the last real Release.
+    expect(c.gh.quietAsked).toBe(100);
     // Its ticket is finished; then the run's own comment is read. The run is already judged, so nothing new opens.
     await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, first!.id));
     c.gh.comments = [comment(7, { body: body({ ...releaseMeta, runId: 60 }, ["cosign: error during command execution"]) })];

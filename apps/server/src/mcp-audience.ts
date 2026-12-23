@@ -62,7 +62,7 @@ export const TOOL_AUDIENCE: Readonly<Record<string, Audience>> = {
     roles: CEO,
     templates: ["data-analytics"],
     refusal: RUNS_STEER,
-    refusalFor: ({ action }) => (action === "history" || action === "wakes" ? RUNS_HISTORY : action === "cost" ? RUNS_COST : RUNS_STEER),
+    refusalFor: ({ action }) => (action === "history" || action === "wakes" || action === "repeat_watch" ? RUNS_HISTORY : action === "cost" ? RUNS_COST : RUNS_STEER),
   },
   security_alert: { roles: CEO, templates: ["security-reviewer"], refusal: ALERT_READ, refusalFor: ({ action }) => (action === "close" ? ALERT_CLOSE : ALERT_READ) },
   github_reply: { roles: CEO, templates: ["support"], refusal: "Only the Support agent and the CEO can answer on GitHub." },

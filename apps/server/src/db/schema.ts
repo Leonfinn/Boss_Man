@@ -746,7 +746,12 @@ export const decisions = pgTable("decisions", {
 },
   // The open queue is read on the dashboard, brief and ladder, and the notifications sweep scans status (BOS-407).
   // Every hot read also names the company, so the two go together (BOS-546); status alone still serves the sweeps that cross companies.
-  (t) => [index("decisions_status").on(t.status), index("decisions_company_status").on(t.companyId, t.status)],
+  // BOS-4264: a finished ticket's report reads the owner's newest answer on it, scoped to the company and ordered by time.
+  (t) => [
+    index("decisions_status").on(t.status),
+    index("decisions_company_status").on(t.companyId, t.status),
+    index("decisions_company_answered_at").on(t.companyId, t.answeredAt).where(sql`${t.status} = 'answered'`),
+  ],
 );
 
 export const engagementStatus = pgEnum("engagement_status", [
@@ -2422,6 +2427,8 @@ export const activity = pgTable(
     index("activity_remerge_pending").on(t.ticketId, t.kind, t.at).where(sql`${t.kind} in ('remerge_pending', 'remerge_pending_ended')`),
     // BOS-3889: the yield links a clash send-back made, checked by every sweep pass (releaseStrandedRemergeYields).
     index("activity_remerge_yield").on(t.ticketId).where(sql`${t.kind} = 'overlap_hold' and ${t.detail}->>'remerge' = 'true'`),
+    // BOS-4548: the run repeat watch asks whether a live run was already marked, by the run id inside the detail.
+    index("activity_repeat_watch").on(t.companyId, sql`(${t.detail}->>'runId')`).where(sql`${t.kind} = 'run_repeat_watch'`),
   ],
 );
 

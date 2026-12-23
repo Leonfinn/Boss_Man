@@ -226,7 +226,7 @@ describe("the real server offers each caller its own list (a ticket run)", () =>
     const dev = await c.mcp(c.dev.id);
     const said = async (name: string, args: Record<string, unknown>) => ((await dev.callTool({ name, arguments: args })) as { content: Array<{ text: string }> }).content[0]!.text;
     expect(await said("runs", { action: "list" })).toBe("Only your company's CEO can steer runs.");
-    expect(await said("runs", { action: "history" })).toMatch(/CEO or its Data & Analytics agent can read finished runs/);
+    for (const action of ["history", "wakes", "repeat_watch"]) expect(await said("runs", { action }), action).toMatch(/CEO or its Data & Analytics agent can read finished runs/);
     expect(await said("runs", { action: "cost", runId: randomUUID() })).toMatch(/can read a run's cost records/);
     expect(await said("security_alert", { action: "read", ticketId: randomUUID() })).toBe("Only the security reviewer and the CEO can read GitHub security alerts.");
     expect(await said("security_alert", { action: "close", ticketId: randomUUID(), reason: "revoked" })).toBe("Only the security reviewer and the CEO can close GitHub security alerts.");
