@@ -700,23 +700,51 @@ function citesScreenshot(prose: string): boolean {
 
 /** UI element nouns, action verbs and field-entry phrases on an outside site. */
 const OUTSIDE_UI_NOUN = /(?:"[^"\n]+"|“[^”\n]+”|'[^'\n]+'|\*\*[^*\n]+\*\*|`[^`\n]+`)\s+(?:button|link|field|box|input|tab|drop-?down|menu|checkbox|toggle|text\s*area|picker|option)\b|\b(?:the|a|an)\s+(?:[\w/'-]+\s+){1,4}(?:button|link|field|box|input|tab|drop-?down|menu|checkbox|toggle|text\s*area)\b|\b(?:button|link|field|box|input|tab|option)\s+(?:(?:labelled|labeled|called|named|marked|titled)\s+)?(?:"[^"\n]+"|“[^”\n]+”|\*\*[^*\n]+\*\*|`[^`\n]+`|'[^'\n]+')/i;
-const OUTSIDE_UI_VERB = /\b(?:press|click|tap|hit|select|choose|pick|tick|untick|uncheck)\s+(?:on\s+)?(?:the\s+)?(?:"([^"\n]+)"|“([^”\n]+)”|\*\*([^*\n]+)\*\*|`([^`\n]+)`|'([^'\n]+)'(?!\w)|(\p{Lu}[\p{L}\p{N}_'-]*(?:\s+[\p{L}\p{N}_'-]+){0,3}))/gu;
+// Any case ("Press Generate.", "click continue"): on an outside site every word after these verbs is taken as a
+// control there, except a key ("press Enter"), a pronoun ("click it") or one of the card's own options.
+const OUTSIDE_UI_VERB = /\b(?:press|click|tap|hit|select|choose|pick|tick|untick|uncheck)\s+(?:on\s+)?(?:the\s+)?(?:"([^"\n]+)"|“([^”\n]+)”|\*\*([^*\n]+)\*\*|`([^`\n]+)`|'([^'\n]+)'(?!\w)|([\p{L}\p{N}][\p{L}\p{N}_'-]*(?:\s+[\p{L}\p{N}_'-]+){0,3}))/giu;
+const NOT_A_CONTROL_WORD = new Set(["it", "them", "this", "that", "these", "those", "one", "either", "each"]);
 const OUTSIDE_UI_ACTION_NOUN = /\b(?:press|click|tap|hit|follow)\s+(?:on\s+)?(?:the\s+)?(?:[\w/'-]+\s+){0,3}(?:button|link|tab|option|menu|checkbox|toggle)\b/i;
 const OUTSIDE_FIELD_ENTRY = /\b(?:fill(?:\s+in|\s+out)?|enter|type|paste|write|put)\b[^.;\n]{0,60}?\b(?:in|into)\s+(?:the\s+)?(?:"[^"\n]+"|“[^”\n]+”|\*\*[^*\n]+\*\*|`[^`\n]+`|'[^'\n]+'|\p{Lu}[\p{L}\p{N}_'-]*|[\w/'-]+\s+(?:field|box|input|text\s*area))|\bfill\s+(?:in|out)\s+(?:the\s+)?(?:"[^"\n]+"|“[^”\n]+”|\*\*[^*\n]+\*\*|`[^`\n]+`|'[^'\n]+'|\p{Lu}[\p{L}\p{N}_'-]*)/iu;
 const OUTSIDE_ARROW_PATH = /\S\s*(?:→|->|⟶|»)\s*\S/;
 
-function namesOutsideUiElement(prose: string, serverHost: string | null | undefined, options: readonly string[] | undefined): boolean {
-  if (!outsideSite(prose, serverHost)) return false;
+/**
+ * Whether a step on an outside site names a control there. `carried` is a step that names no site of its own but
+ * follows a step on one (Rex, round 1: "Press the Create Token button." after "Open https://dash.cloudflare.com"):
+ * a Boss Man control named there ("press Approve on the card") is Boss Man's, so it doesn't count.
+ */
+function namesOutsideUiElement(prose: string, site: string | null, options: readonly string[] | undefined, carried = false): boolean {
+  if (!site) return false;
   const cleaned = cleanOutsideProse(prose);
   if (OUTSIDE_UI_NOUN.test(cleaned) || OUTSIDE_UI_ACTION_NOUN.test(cleaned) || OUTSIDE_FIELD_ENTRY.test(cleaned) || OUTSIDE_ARROW_PATH.test(cleaned)) return true;
-  const own = new Set((options ?? []).map(norm));
+  const ownList = (options ?? []).map(norm);
+  const own = new Set(ownList);
   for (const m of cleaned.matchAll(OUTSIDE_UI_VERB)) {
     const raw = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? m[6] ?? "").trim();
     const n = norm(raw);
-    if (!n || KEYS.has(n.split(" ")[0]!) || own.has(n)) continue;
+    const first = n.split(" ")[0]!;
+    if (!n || KEYS.has(first) || NOT_A_CONTROL_WORD.has(first) || own.has(n) || ownList.some((o) => o && n.startsWith(`${o} `))) continue;
+    // Boss Man's controls are written as the screen shows them (quoted or capitalised); "click continue" is not one.
+    if (carried && (m[6] === undefined || /^\p{Lu}/u.test(raw)) && controlLabel(raw, m[6] === undefined, own) !== null) continue;
     return true;
   }
   return false;
+}
+
+/** A step on Boss Man's own screens: it names one of them, or links only to this server. Such a step ends a run of
+ * steps carried over from an outside site, and R19d leaves it as it was before. */
+// A screen name alone is too common a word ("Run the workflow", "Account"), so it counts as Boss Man's only written as
+// a place: "Open Settings", "the Board", "Settings → …", "the Runs page".
+// Built on first use: SCREENS is declared further down this file.
+let ownScreenPlace: RegExp | null = null; // not state: a lazily built constant regex
+function onOwnScreen(prose: string, serverHost: string | null | undefined): boolean {
+  if (!ownScreenPlace) {
+    const names = SCREENS.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+    ownScreenPlace = new RegExp(String.raw`\b(?:[Oo]pen|[Tt]he|[Oo]n|[Ii]n)\s+(?:${names})\b|\b(?:${names})\s*(?:→|->|\s(?:page|screen)\b)`);
+  }
+  if (ownScreenPlace.test(prose)) return true;
+  if (/\bboss man\b/i.test(prose)) return true;
+  return [...prose.matchAll(/https?:\/\/([^\s/?#)>\]`'"]+)/gi)].some((m) => ownHost(m[1]!, serverHost));
 }
 
 const QUOTED_WORDS = /"([^"\n]{2,})"|“([^”\n]{2,})”|(?:^|[\s(:])'([^'\n]{2,})'(?=[\s.,;:!?)—–-]|$)/g;
@@ -755,7 +783,8 @@ const CANNOT_OPEN_PAGE = new RegExp(
   [
     String.raw`\b(?:nobody|no one)(?:\s+on\s+our\s+side)?\s+(?:can|could|is able to)\s+(?:open|reach|load|view|see|access)\s+(?:${WEB_TARGET}|\bit\b)`,
     String.raw`\b(?:we|i|agents?|an agent|boss man)\s+(?:can(?:'t|not)|could(?:'t| not)|(?:are|am|is)\s+unable\s+to|haven'?t\s+been\s+able\s+to)\s+(?:open|reach|load|view|see|access)\s+(?:${WEB_TARGET})`,
-    String.raw`\b(?:can(?:'t|not)|could(?:'t| not)|unable\s+to)\s+(?:open|reach|load|view|see|access)\s+(?:${WEB_TARGET})`,
+    // Not "if you can't see the link": that is the owner's screen, not ours (Rex, round 1).
+    String.raw`(?<!\b(?:you|owner|they)\s+)(?<!\b(?:you|owner|they)\s+are\s+)\b(?:can(?:'t|not)|could(?:'t| not)|unable\s+to)\s+(?:open|reach|load|view|see|access)\s+(?:${WEB_TARGET})`,
     String.raw`\b(?:page|site|website|screen|form|url|portal|dashboard)\s+(?:needs?|requires?)\s+(?:a\s+|your\s+)?(?:sign-?in|log-?in)\b`,
     String.raw`\bbehind\s+(?:a\s+|your\s+)?(?:sign-?in|log-?in)\b`,
     String.raw`\b(?:headless\s+)?browser\s+(?:failed|fails|wouldn'?t\s+start|could(?:n'?t|\s+not)\s+(?:start|open|load)|is\s+(?:broken|down|unavailable)|crashed)\b`,
@@ -773,9 +802,14 @@ type UnopenableState = { active: boolean; saidFirstLine: boolean; firstAsksShot:
 function unopenablePageState(steps: readonly string[], facts: LintFacts, now: Date): UnopenableState {
   const firstProse = steps.length ? pieces(steps[0]!).prose : "";
   const firstLine = facts.question !== undefined ? (facts.question.split(/\r?\n/).find((l) => l.trim()) ?? "") : firstProse;
+  // R19d is about outside pages only: a card whose steps are all on Boss Man's own screens is judged as before, even
+  // when its text says an agent "can't open the Settings page" (Jane, round 1).
+  if (!steps.some((s) => outsideSite(pieces(s).prose, facts.serverHost))) return { active: false, saidFirstLine: false, firstAsksShot: false, firstHasLaterAction: false, firstIsCleanShotAsk: false };
+  // A card whose outside steps already quote dated words was written from the page or a screenshot of it, so a
+  // "behind a login" in triedFirst only tells how it was reached (Rex, round 1).
   const stepHasQuotedShot = steps.some((s) => {
     const p = pieces(s).prose;
-    return citesScreenshot(p) && hasOutsideQuote(p, facts.options) && hasValidDate(p, now);
+    return (citesScreenshot(p) || outsideSite(p, facts.serverHost)) && hasOutsideQuote(p, facts.options) && hasValidDate(p, now);
   });
   const active =
     (facts.question !== undefined && CANNOT_OPEN_PAGE.test(facts.question)) ||
@@ -786,14 +820,21 @@ function unopenablePageState(steps: readonly string[], facts: LintFacts, now: Da
   const firstAsksShot = steps.length > 0 && asksForFirstScreenScreenshot(firstProse);
   const firstHasLaterAction =
     steps.length > 0 &&
-    (namesOutsideUiElement(firstProse, facts.serverHost, facts.options) || LATER_SCREEN_HINT.test(cleanOutsideProse(firstProse)));
+    (namesOutsideUiElement(firstProse, outsideSite(firstProse, facts.serverHost), facts.options) || LATER_SCREEN_HINT.test(cleanOutsideProse(firstProse)));
   const firstIsCleanShotAsk = firstAsksShot && !firstHasLaterAction && !citesScreenshot(firstProse);
   return { active: true, saidFirstLine, firstAsksShot, firstHasLaterAction, firstIsCleanShotAsk };
 }
 
-function outsideQuoteFindings(step: number, prose: string, facts: LintFacts, now: Date, refuse: LintFinding[]): void {
-  const site = outsideSite(prose, facts.serverHost);
-  const namesUi = namesOutsideUiElement(prose, facts.serverHost, facts.options);
+/**
+ * `carriedSite` is the outside site of the step before, for a step that names none of its own and isn't on Boss Man's
+ * screens. A step on Boss Man's own screens is left as before, screenshot wording included (Rex, round 1).
+ */
+function outsideQuoteFindings(step: number, prose: string, facts: LintFacts, now: Date, refuse: LintFinding[], carriedSite: string | null): void {
+  const own = outsideSite(prose, facts.serverHost);
+  const ownScreen = !own && onOwnScreen(prose, facts.serverHost);
+  if (ownScreen && !SEEN_MARK.test(prose)) return;
+  const site = own ?? (ownScreen ? null : carriedSite);
+  const namesUi = namesOutsideUiElement(prose, site, facts.options, !own);
   const citesShot = citesScreenshot(prose);
   if (!namesUi && !citesShot) return;
   const hasQuote = hasOutsideQuote(prose, facts.options);
@@ -1148,6 +1189,7 @@ export function lintOwnerSteps(steps: string[], facts?: LintFacts | HostFacts[],
   const composeSteps: ComposeStep[] = [];
   const now = given.now ?? new Date();
   const unopenable = unopenablePageState(steps, given, now);
+  let carriedSite: string | null = null; // not state: scratch for one call over one card
   if (steps.length > STEP_LIMIT) warn.push({ step: STEP_LIMIT + 1, rule: "warn", problem: `has ${steps.length} steps, which suggests one card doing several stages' work` });
   if (unopenable.active) {
     if (!unopenable.saidFirstLine) {
@@ -1225,8 +1267,11 @@ export function lintOwnerSteps(steps: string[], facts?: LintFacts | HostFacts[],
     if (unopenable.active && step > 1) {
       refuse.push({ step, rule: "R19d", problem: "gives a step for a later screen even though nobody on our side could open the page. Leave out steps after step 1 until the owner sends a screenshot of the first screen" });
     } else if (!(unopenable.active && step === 1 && unopenable.firstHasLaterAction)) {
-      outsideQuoteFindings(step, prose, given, now, refuse);
+      outsideQuoteFindings(step, prose, given, now, refuse, carriedSite);
     }
+    // The site a following step is on when it names none: this step's own, else the one carried, until a step on
+    // Boss Man's own screens.
+    carriedSite = outsideSite(prose, given.serverHost) ?? (onOwnScreen(prose, given.serverHost) ? null : carriedSite);
     apiAddressFindings(step, prose, refuse);
     const secret = secretScreenshotFinding(step, prose, i > 0 ? pieces(steps[i - 1]!).prose : undefined, given.serverHost);
     if (secret) refuse.push(secret);

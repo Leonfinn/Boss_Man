@@ -99,7 +99,9 @@ const card = (step: string) => ({
   steps: [step],
 });
 const LINKED = `Open https://github.com/leon/site/actions/workflows/release.yml (not seen: ${DOC}, 2026-12-10; not yet confirmed). You should see "leon/site" at the top of the page.`;
-const NAMED = `On GitHub, open the Actions tab of "leon/site" and choose Release on the left (opened 2026-12-10, shows "Actions" and "Release") (not seen: ${DOC}, 2026-12-10; not yet confirmed). You should see "leon/site" at the top of the page.`;
+/** R19d (BOS-4557): the date the quoted words were seen, from the clock (checkAsk reads the real clock here). */
+const OPENED = new Date().toISOString().slice(0, 10);
+const NAMED = `On GitHub, open the Actions tab of "leon/site" and choose Release on the left (opened ${OPENED}, shows "Actions" and "Release") (not seen: ${DOC}, 2026-12-10; not yet confirmed). You should see "leon/site" at the top of the page.`;
 
 describe("R88: owner cards and open GitHub workflow failures (BOS-4205)", () => {
   it("both cards pass when nothing is failing (so R88 is the only refusal below)", async () => {

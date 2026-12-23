@@ -67,7 +67,9 @@ describe("R19: steps on outside websites", () => {
     const base = { triedFirst: "Checked the docs; an agent has no login to the owner's Cloudflare account.", why: "The owner gets a token Boss Man can use.", minutes: 5, ownerMustDo: true, serverHost: SERVER };
     const bad = checkAsk({ ...base, steps: ["Open https://dash.cloudflare.com/profile/api-tokens and press Create Token."], options: ["Done"] });
     expect(bad.error).toContain("doesn't say where its clicks came from");
-    const ok = checkAsk({ ...base, steps: [`Open https://dash.cloudflare.com ${NOT_SEEN}. You should see "holidayhours" listed. Not yet confirmed.`, `Open https://dash.cloudflare.com/profile/api-tokens ${NOT_SEEN} and press "Create Token" (opened 2026-11-10, shows "Create Token"). Not yet confirmed.`], options: ["Done", SCREEN_DIFFERENT_OPTION] });
+    // R19d (BOS-4557): checkAsk reads the real clock here, so the "opened" date comes from it.
+    const opened = new Date().toISOString().slice(0, 10);
+    const ok = checkAsk({ ...base, steps: [`Open https://dash.cloudflare.com ${NOT_SEEN}. You should see "holidayhours" listed. Not yet confirmed.`, `Open https://dash.cloudflare.com/profile/api-tokens ${NOT_SEEN} and press "Create Token" (opened ${opened}, shows "Create Token"). Not yet confirmed.`], options: ["Done", SCREEN_DIFFERENT_OPTION] });
     expect(ok.error).toBeNull();
   });
 

@@ -37,6 +37,11 @@ describe("R19d criterion 1: outside-site button, link or field needs quoted word
     ["stop option text does not satisfy the quote check", `Open https://dash.cloudflare.com/profile/api-tokens (2026-12-22) and click Create Token. Answer "${SCREEN_DIFFERENT_OPTION}" if it differs.`],
     ["future date is refused", 'Open https://dash.cloudflare.com/profile/api-tokens (opened 2027-06-01): click "Create Token".'],
     ["invalid calendar date is refused", 'Open https://dash.cloudflare.com/profile/api-tokens (opened 2026-02-31): click "Create Token".'],
+    // Round 1 (Rex): a capital at the start of the sentence.
+    ["sentence-initial capital verb", "Open https://dash.cloudflare.com/profile/api-tokens. Press Generate."],
+    // Round 1 (Jane): lower-case control names.
+    ["lower-case press submit", "Open https://support.example.com/appeal and press submit."],
+    ["lower-case click continue", "On GitHub, click continue."],
   ])("refuses %s and says plainly what to add", (_name, step) => {
     const found = r19d([step]);
     expect(found).toHaveLength(1);
@@ -60,6 +65,38 @@ describe("R19d criterion 1: outside-site button, link or field needs quoted word
     expect(lintOwnerSteps(["Open Settings → Secrets and press Fake Button."], { serverHost: SERVER, now: NOW }).refuse.map((f) => f.rule)).toEqual(["R7"]);
     // A card saying the runner can't reach the owner's host (not an outside web page) is unaffected.
     expect(r19d(["Open Settings → Server and runner → Updates."], { triedFirst: "I can't reach the owner's host from the runner." })).toEqual([]);
+    // Keys, pronouns and the card's own options after a verb on an outside site are not controls there.
+    expect(r19d(['Open https://dash.cloudflare.com (opened 2026-12-22, shows "Overview"), press Enter, then press Done.'], { options: ["Done"] })).toEqual([]);
+  });
+
+  it("judges a later step that names no site as on the site of the step before it (round 1, Rex)", () => {
+    const opened = 'Open https://dash.cloudflare.com/profile/api-tokens (opened 2026-12-22, shows "API Tokens").';
+    expect(r19d([opened, "Press the Create Token button."]).map((f) => f.step)).toEqual([2]);
+    expect(r19d([opened, "click continue."]).map((f) => f.step)).toEqual([2]);
+    expect(r19d([opened, 'Press "Create Token" (opened 2026-12-22, shows "Create Token").'])).toEqual([]);
+    // A step back on Boss Man's own screens ends the run, and a Boss Man control or card option is Boss Man's.
+    expect(r19d([opened, "Open Settings → Secrets and press Save."])).toEqual([]);
+    expect(r19d([opened, "Press Approve on the card."])).toEqual([]);
+    expect(r19d([opened, "Press Done."], { options: ["Done"] })).toEqual([]);
+  });
+
+  it("leaves Boss Man cards that mention a screenshot or the owner not seeing a link as before (round 1, Rex and Jane)", () => {
+    const bossMan = [
+      "Open the Runs page; if you can't see the link to the run, send a screenshot of the page.",
+      "Open Settings → Secrets; the screenshot on this ticket shows where Save is. Press Save.",
+    ];
+    expect(r19d(bossMan)).toEqual([]);
+    expect(r19d(["Open Settings → Secrets and press Save."], { question: "We can't open the Settings page from the runner.", triedFirst: "I can't open the Settings page: agents have no owner login." })).toEqual([]);
+    const ask = checkAsk({
+      triedFirst: "I can't open the Settings page: agents have no owner login, so the owner saves the key.",
+      why: "Boss Man can then use the key.",
+      minutes: 2,
+      ownerMustDo: true,
+      steps: ["Open Settings → Secrets and press Save."],
+      options: ["Done"],
+      serverHost: SERVER,
+    });
+    expect(ask.error).toBeNull();
   });
 });
 
@@ -118,6 +155,11 @@ describe("R19d criterion 3: unopenable page (needs sign-in or browser fails)", (
     expect(found[0]!.problem).toContain("card's first line");
   });
 
+  it("passes a fully quoted card whose triedFirst says the page is behind a login (round 1, Rex)", () => {
+    const steps = ['Open https://support.github.com/contact/cannot_sign_in (owner\'s screenshot opened 2026-12-22 shows "Unable to sign in") and click the "Unable to sign in" link.'];
+    expect(r19d(steps, { question: "Send GitHub's appeal form.", triedFirst: "The page is behind a sign-in, so I worked from the owner's screenshot." })).toEqual([]);
+  });
+
   it("refuses when the card says it can't be opened only in triedFirst and not on the first line", () => {
     const found = r19d([SHOT_STEP], {
       question: "Please send a screenshot of the appeal page.",
@@ -162,8 +204,10 @@ describe("R19d criterion 3: unopenable page (needs sign-in or browser fails)", (
 
 describe("R19d criterion 4: applies across raise_decision, reissue, escalate and ownerSetup", () => {
   it("ownerSetupWriteCheck enforces R19d at write time, while leaving pre-existing steps alone on move-to-review and go-live", () => {
-    const bad = [`Open https://dash.cloudflare.com/profile/api-tokens (not seen: ${DOC}, 2026-12-22) and press Create Token. Not yet confirmed.`];
-    const good = [`Open https://dash.cloudflare.com/profile/api-tokens (not seen: ${DOC}, 2026-12-22) and press "Create Token" (opened 2026-12-22, shows "Create Token"). Not yet confirmed.`];
+    // These calls use the real clock, so the dates come from it (round 1: no fixed date against the real clock).
+    const today = new Date().toISOString().slice(0, 10);
+    const bad = [`Open https://dash.cloudflare.com/profile/api-tokens (not seen: ${DOC}, ${today}) and press Create Token. Not yet confirmed.`];
+    const good = [`Open https://dash.cloudflare.com/profile/api-tokens (not seen: ${DOC}, ${today}) and press "Create Token" (opened ${today}, shows "Create Token"). Not yet confirmed.`];
     expect(ownerSetupWriteCheck(bad, {}, { byCeo: false }).error).toContain("exact words");
     expect(ownerSetupWriteCheck(good, {}, { byCeo: false })).toEqual({ error: null, override: null });
     // Pre-existing saved steps: strict:false (move to review) and mode:"raise" (go-live) leave R19d alone, like R32/R33.
