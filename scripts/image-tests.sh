@@ -2,7 +2,7 @@
 # Container tests for the built images, run natively on each CPU architecture by CI's `images` job (BOS-971).
 # Needs Docker and the images boss-man-runner:ci and boss-man-netguard:current (build them first).
 #   scripts/image-tests.sh                 all tests
-#   scripts/image-tests.sh canary fence    only the named ones: canary, fence, netguard, no-anthropic, updater (needs boss-man-updater:ci)
+#   scripts/image-tests.sh canary fence    only the named ones: canary, hardened, fence, netguard, no-anthropic, updater (needs boss-man-updater:ci)
 # The no-Anthropic check is a normal one now that the Claude pack has landed (BOS-972). XFAIL_NO_ANTHROPIC=1
 # still marks it as expected to fail, for trying an old image.
 # Safe to run twice: it removes the containers and the network it makes, even when a test fails.
@@ -114,6 +114,72 @@ test_no_anthropic() {
   say "no-anthropic ok"
 }
 
+# Agent programs start from files no command can read (BOS-4449, DR-098 section 9.1), for real on this architecture, as the
+# runner's user (uid 1000) with every capability dropped, as a live runner runs:
+#  1. the private Node, OpenCode's program and Codex's programs are root's, mode 0111: uid 1000 can't read, chmod, overwrite
+#     or replace them, and can't rename any folder above them (Jane, finding A: /usr/local/lib/bossman is root's all the way up);
+#  2. a program started from the private Node keeps its environment from another process of the same user, and from itself;
+#  3. the Claude pack is a read-only mount in the runner: chmod and overwrite of its claude program are refused (EROFS);
+#  4. the image says it is hardened (BOSSMAN_HARDENED_PROGRAMS=1), so the runner starts the programs this way and checks them.
+test_hardened() {
+  local out
+  out="$(docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true --entrypoint bash "$RUNNER_IMAGE" -c '
+    set -u
+    h=/usr/local/lib/bossman
+    bad() { echo "BAD: $*"; }
+    test "$(id -u)" = 1000 || bad "not uid 1000"
+    test "${BOSSMAN_HARDENED_PROGRAMS:-}" = 1 || bad "BOSSMAN_HARDENED_PROGRAMS is not 1"
+    t=$(case "$(dpkg --print-architecture)" in amd64) echo x86_64-unknown-linux-musl;; arm64) echo aarch64-unknown-linux-musl;; esac)
+    files=("$h/node-private/node" "$h/opencode/lib/node_modules/opencode-ai/bin/opencode.exe")
+    for f in "$h"/app/node_modules/.pnpm/@openai+codex@*-linux-*/node_modules/@openai/codex/vendor/"$t"/bin/*; do files+=("$f"); done
+    test "${#files[@]}" -ge 4 || bad "expected the private Node, OpenCode and at least two Codex programs, found ${#files[@]}"
+    for f in "${files[@]}"; do
+      test "$(stat -c "%a %U %G" "$f")" = "111 root root" || bad "$f is $(stat -c "%a %U %G" "$f"), not 111 root root"
+      if cat "$f" > /dev/null 2>&1; then bad "$f can be read"; fi
+      if chmod 0755 "$f" 2> /dev/null; then bad "$f mode could be changed"; fi
+      if (: > "$f") 2> /dev/null; then bad "$f could be overwritten"; fi
+      if mv "$f" "$f.x" 2> /dev/null; then bad "$f could be renamed"; fi
+    done
+    d="$(dirname "${files[1]}")"
+    while [ "$d" != / ]; do
+      test "$(stat -c %U "$d")" = root || bad "$d is not root-owned"
+      if mv "$d" "$d.x" 2> /dev/null; then bad "$d could be renamed"; fi
+      d="$(dirname "$d")"
+    done
+    for d in "$h" "$h/app" "$h/app/node_modules" "$h/node-private" "$h/opencode"; do
+      if mv "$d" "$d.x" 2> /dev/null; then bad "$d could be renamed"; fi
+    done
+    test -z "$(find "$h" -xdev ! -user root -print -quit)" || bad "a file under $h is not root-owned"
+    test -z "$(find "$h" -xdev -writable -print -quit)" || bad "uid 1000 can write under $h"
+    # 2: a program from the private Node, holding a dummy login, read by another process of the same user and by itself.
+    FAKE_LOGIN=dummy "$h/node-private/node" -e "setTimeout(() => {}, 20000)" &
+    p=$!
+    # Wait until the forked shell has exec'"'"'d the program (its name becomes node), at most 10 s.
+    for _ in $(seq 100); do grep -qx node "/proc/$p/comm" 2> /dev/null && break; sleep 0.1; done
+    grep -qx node "/proc/$p/comm" || bad "the private Node program did not start"
+    if tr "\0" "\n" < "/proc/$p/environ" 2> /dev/null | grep -q FAKE_LOGIN; then bad "the private Node program'\''s environment can be read"; fi
+    if (exec < "/proc/$p/mem") 2> /dev/null; then bad "the private Node program'\''s memory can be opened"; fi
+    kill "$p"
+    self="$("$h/node-private/node" -e "try { require(\"fs\").readFileSync(\"/proc/self/environ\"); console.log(\"read\") } catch (e) { console.log(e.code) }")"
+    test "$self" = EACCES || bad "the private Node program could read its own environment ($self)"
+    echo checked "${#files[@]}" files
+  ' 2>&1)" || fail "hardened check did not run: $out"
+  [[ "$out" != *BAD:* ]] || fail "agent programs are not out of reach:"$'\n'"$out"
+  local first="$out"
+  # 3: the pack volume, filled once (as the installer would), then mounted read-only as the runner mounts it.
+  local vol="$tag-pack"
+  docker volume create "$vol" >/dev/null
+  out="$(docker run --rm --network none --entrypoint sh -v "$vol:/opt/bossman-claude" "$RUNNER_IMAGE" -c 'printf x > /opt/bossman-claude/claude.exe && chmod 0111 /opt/bossman-claude/claude.exe && echo filled' 2>&1)" || { docker volume rm "$vol" >/dev/null; fail "couldn't fill the test pack volume: $out"; }
+  out="$(docker run --rm --network none --cap-drop ALL --entrypoint sh -v "$vol:/opt/bossman-claude:ro" "$RUNNER_IMAGE" -c '
+    f=/opt/bossman-claude/claude.exe
+    chmod 0755 "$f" 2>&1 | grep -q "Read-only file system" && echo chmod-erofs
+    (: > "$f") 2>&1 | grep -q "Read-only file system" && echo write-erofs
+    test "$(stat -c %a "$f")" = 111 && echo still-111' 2>&1)"
+  docker volume rm "$vol" >/dev/null
+  [[ "$out" == *chmod-erofs*write-erofs*still-111* ]] || fail "the read-only pack mount allowed a change: $out"
+  say "hardened ok ($(grep -o 'checked [0-9]* files' <<<"$first" || true); pack mount read-only: chmod and write refused with EROFS)"
+}
+
 # The updater image (BOS-1225, design section 10), for real on this architecture:
 #  1. group 0 (a Docker Desktop socket gives it) can write nothing the image ships;
 #  2. without its settings it refuses to start and names the first missing one;
@@ -154,15 +220,16 @@ test_updater() {
 }
 
 tests=("$@")
-((${#tests[@]})) || tests=(canary fence netguard no-anthropic)
+((${#tests[@]})) || tests=(canary hardened fence netguard no-anthropic)
 for t in "${tests[@]}"; do
   case "$t" in
     canary) test_canary ;;
+    hardened) test_hardened ;;
     fence) test_fence ;;
     netguard) test_netguard ;;
     no-anthropic) test_no_anthropic ;;
     updater) test_updater ;;
-    *) fail "unknown test $t (canary, fence, netguard, no-anthropic, updater)" ;;
+    *) fail "unknown test $t (canary, hardened, fence, netguard, no-anthropic, updater)" ;;
   esac
 done
 say "all requested tests passed"

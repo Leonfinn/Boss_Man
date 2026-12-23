@@ -1,0 +1,71 @@
+// BOS-4449: the runner image puts the agent programs where no command can read or change them, and the runner starts them
+// from exactly there. This file reads the Dockerfile only (a check has no Docker daemon); scripts/image-tests.sh `hardened`
+// proves the built image for real on each architecture in CI's images job.
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { HARDENED_ENV, HARDENED_ROOT, OPENCODE_PROGRAM, PRIVATE_NODE } from "../src/program-launch.js";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const dockerfile = readFileSync(path.join(here, "..", "Dockerfile"), "utf8");
+/** The Dockerfile's instructions, continuation lines joined, comments dropped. */
+const steps = dockerfile
+  .replace(/\\\n/g, " ")
+  .split("\n")
+  .filter((l) => l.trim() && !l.trim().startsWith("#"));
+const indexOf = (re: RegExp) => steps.findIndex((s) => re.test(s));
+
+describe("the runner image's hardened agent programs (BOS-4449)", () => {
+  it("installs the private Node and OpenCode at the paths the runner starts them from, execute-only, in the step that installs them", () => {
+    const step = steps.find((s) => s.includes("node-private"))!;
+    expect(step).toMatch(/^RUN /);
+    expect(step).toContain(`install -o root -g root -m 0111 /usr/local/bin/node "$h/node-private/node"`);
+    expect(`/usr/local/lib/bossman/node-private/node`).toBe(PRIVATE_NODE);
+    expect(step).toContain(`oc="$h/opencode/lib/node_modules/opencode-ai/bin/opencode.exe"`);
+    expect(`${HARDENED_ROOT}/opencode/lib/node_modules/opencode-ai/bin/opencode.exe`).toBe(OPENCODE_PROGRAM);
+    expect(step).toContain(`chmod 0111 "$oc"`);
+    // Only with WITH_HARNESS=1; a check worker asserts it has none of it.
+    expect(step).toMatch(/if \[ "\$WITH_HARNESS" = 1 \]; then .*node-private.*opencode-ai.* else .*! test -e "\$h\/node-private"; fi/);
+  });
+
+  it("never sets a program's mode in a later step (that would store the 125 to 289 MB files twice)", () => {
+    const chmods = steps.filter((s) => /^RUN /.test(s) && /chmod[^;]*0111/.test(s));
+    expect(chmods).toHaveLength(2);
+    expect(chmods[0]).toContain("npm install -g --prefix");
+    expect(chmods[1]).toContain("pnpm install --frozen-lockfile");
+  });
+
+  it("makes Codex's programs execute-only for both architectures and fails the build when none match", () => {
+    const step = steps.find((s) => s.includes("pnpm install --frozen-lockfile"))!;
+    expect(step).toContain("amd64) t=x86_64-unknown-linux-musl;; arm64) t=aarch64-unknown-linux-musl;;");
+    expect(step).toContain('vendor/"$t"/bin/*');
+    expect(step).toMatch(/test -n "\$\(find node_modules\/\.pnpm -path "\*\/@openai\/codex\/vendor\/\$t\/bin\/codex" -perm 0111\)" \|\| \{ .* exit 1; \}/);
+    // The runner's install is root's: a file another user owns fails the build.
+    expect(step).toMatch(/find \. -xdev ! -user root/);
+  });
+
+  it("installs the runner root-owned under the root-owned folder, and only then becomes the runner's user", () => {
+    expect(steps).toContain("WORKDIR /usr/local/lib/bossman/app");
+    expect(steps).toContain("WORKDIR /usr/local/lib/bossman/app/apps/runner");
+    expect(dockerfile).not.toMatch(/--chown=node/);
+    expect(dockerfile).not.toContain("/home/node/app");
+    const user = indexOf(/^USER node$/);
+    expect(steps.filter((s) => /^USER /.test(s))).toEqual(["USER node"]);
+    expect(user).toBeGreaterThan(indexOf(/pnpm install --frozen-lockfile/));
+    expect(user).toBeGreaterThan(indexOf(/node-private/));
+    expect(user).toBeGreaterThan(indexOf(/^COPY apps\/runner\/src /));
+  });
+
+  it("tells the runner it is hardened only when it was built with the harnesses", () => {
+    expect(steps).toContain(`ENV ${HARDENED_ENV}=\${WITH_HARNESS}`);
+  });
+
+  it("the runner never sets a mode on a program at start: only the pack installer does, on the pack it writes", () => {
+    const src = path.join(here, "..", "src");
+    const withChmod = readdirSync(src)
+      .filter((f) => f.endsWith(".ts"))
+      .filter((f) => /\bchmodSync\([^)]*(EXECUTE_ONLY|0o111)/.test(readFileSync(path.join(src, f), "utf8")));
+    expect(withChmod).toEqual(["claude-pack.ts"]);
+  });
+});

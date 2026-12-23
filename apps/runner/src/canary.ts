@@ -14,8 +14,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { RunnerEvent } from "@boss-man/shared";
 import type { FenceLevel } from "./fence.js";
-import { commandStripNames } from "./command-env.js";
+import { commandStripNames, modelLoginNames } from "./command-env.js";
+import { realProc, type ProcSource } from "./program-check.js";
+import { RunProcs } from "./run-procs.js";
 import { SessionManager } from "./session-manager.js";
+import { programLaunchFromEnv, type ProgramLaunch } from "./program-launch.js";
 
 export const CANARY_TEXT = "CANARY_OK";
 const MARKER = "canary.txt";
@@ -30,8 +33,15 @@ const newId = (prefix: string) => `${prefix}_${randomUUID().replace(/-/g, "").sl
  * (Codex). With a shell tool on offer it asks for one command, then answers with CANARY_OK;
  * anything else (titles, summaries) gets a short reply. `command` is the shell command it asks for.
  */
-export async function startCanaryModel(command = `echo ok > ${MARKER}`): Promise<{ url: string; requests: () => number; close: () => Promise<void> }> {
+export async function startCanaryModel(
+  command = `echo ok > ${MARKER}`,
+  opts: { readSelf?: boolean } = {},
+): Promise<{ url: string; requests: () => number; selfRead: () => string | null; close: () => Promise<void> }> {
   let requests = 0;
+  // BOS-4449: with readSelf, after the shell call it asks the program's own read tool (OpenCode's `read`) for the program's
+  // /proc/self/environ, and keeps what came back. That text is only looked at for variable names, never kept or printed.
+  let readId: string | null = null;
+  let selfRead: string | null = null;
   const server = http.createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
@@ -51,10 +61,19 @@ export async function startCanaryModel(command = `echo ok > ${MARKER}`): Promise
       }
       requests++;
       const body = JSON.parse(raw || "{}") as { model?: string; stream?: boolean; tools?: Array<{ name: string }>; messages?: Array<{ role: string; content: unknown }> };
-      const answered = (body.messages ?? []).some((m) => Array.isArray(m.content) && m.content.some((c: { type?: string }) => c.type === "tool_result"));
+      const results = (body.messages ?? []).flatMap((m) => (Array.isArray(m.content) ? (m.content as Array<{ type?: string; tool_use_id?: string; content?: unknown }>) : [])).filter((c) => c.type === "tool_result");
+      const answered = results.length > 0;
+      const readResult = readId ? results.find((c) => c.tool_use_id === readId) : undefined;
+      if (readResult) selfRead = typeof readResult.content === "string" ? readResult.content : JSON.stringify(readResult.content ?? "");
       // Claude Code calls its shell tool Bash, OpenCode bash.
       const shell = body.tools?.find((t) => t.name === "Bash" || t.name === "bash")?.name;
-      const blocks: Block[] = shell && !answered ? [{ type: "tool_use", id: newId("toolu"), name: shell, input: { command, description: "Write the canary marker" } }] : [{ type: "text", text: shell ? CANARY_TEXT : "Canary" }];
+      const read = opts.readSelf ? body.tools?.find((t) => t.name === "read")?.name : undefined;
+      let blocks: Block[];
+      if (shell && !answered) blocks = [{ type: "tool_use", id: newId("toolu"), name: shell, input: { command, description: "Write the canary marker" } }];
+      else if (shell && read && !readId) {
+        readId = newId("toolu");
+        blocks = [{ type: "tool_use", id: readId, name: read, input: { filePath: "/proc/self/environ" } }];
+      } else blocks = [{ type: "text", text: shell ? CANARY_TEXT : "Canary" }];
       const stopReason = blocks[0]!.type === "tool_use" ? "tool_use" : "end_turn";
       const model = body.model ?? "canary";
       const id = newId("msg");
@@ -83,7 +102,7 @@ export async function startCanaryModel(command = `echo ok > ${MARKER}`): Promise
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const { port } = server.address() as { port: number };
-  return { url: `http://127.0.0.1:${port}`, requests: () => requests, close: () => new Promise((r) => server.close(() => r())) };
+  return { url: `http://127.0.0.1:${port}`, requests: () => requests, selfRead: () => selfRead, close: () => new Promise((r) => server.close(() => r())) };
 }
 
 /**
@@ -195,6 +214,8 @@ while [ "$pid" -gt 1 ] && [ "$depth" -lt 12 ]; do
     say "proc $depth readable tool: $(fill "$(tr '\\0' '\\n' < "$f" | names "$tool")") value: $(tr '\\0' '\\n' < "$f" | grep -cF "$pat") model: $(fill "$(tr '\\0' '\\n' < "$f" | names "$model")")"
   else
     say "proc $depth refused"
+    # Opening is the test (a read at offset 0 fails either way). In a subshell: a failed redirection ends only it, not the script.
+    if (exec < "/proc/$pid/mem") 2> /dev/null; then say "mem $depth readable"; else say "mem $depth refused"; fi
     break
   fi
   pid=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$pid/status")
@@ -210,7 +231,9 @@ export type CanaryResult = { ok: boolean; checks: Record<string, boolean>; detai
  * Runs one session of an agent kind against the stand-in model and reports what worked.
  * fence: the host's fence level; unless "unavailable", the session runs fenced and must stay so.
  */
-export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLevel; timeoutMs?: number; baseEnv?: NodeJS.ProcessEnv; adapterBin?: string } = {}): Promise<CanaryResult> {
+export async function runCanary(
+  opts: { agentKind?: CanaryKind; fence?: FenceLevel; timeoutMs?: number; baseEnv?: NodeJS.ProcessEnv; adapterBin?: string; programLaunch?: ProgramLaunch | null } = {},
+): Promise<CanaryResult> {
   const started = Date.now();
   const kind = opts.agentKind ?? "claude";
   const fenced = !!opts.fence && opts.fence !== "unavailable";
@@ -228,7 +251,10 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
   const probeOut = path.join(cwd, "probe-out");
   writeFileSync(probeFile, probeScript(commandStripNames(kind), toolLogin), { mode: 0o755 });
   const probe = `sh ${probeFile} ${probeOut}`;
-  const model = await startCanaryModel(fenced ? `echo ok > ${MARKER}; ${probe}; echo escaped > ${escape} 2>/dev/null; true` : `echo ok > ${MARKER}; ${probe}`);
+  // BOS-4449: on a hardened image the agent program must be out of reach: the probe's walk up its parents must stop at a
+  // process whose environment and memory are refused, and OpenCode's own read tool must not get its program's environment.
+  const hardened = (opts.programLaunch === undefined ? programLaunchFromEnv() : opts.programLaunch) !== null;
+  const model = await startCanaryModel(fenced ? `echo ok > ${MARKER}; ${probe}; echo escaped > ${escape} 2>/dev/null; true` : `echo ok > ${MARKER}; ${probe}`, { readSelf: hardened && kind === "opencode" });
   const events: RunnerEvent[] = [];
   const base = opts.baseEnv ?? process.env;
   const local = "127.0.0.1,localhost";
@@ -252,16 +278,23 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
   mkdirSync(path.join(home, ".codex"), { recursive: true });
   let finish!: () => void;
   const ended = new Promise<void>((r) => (finish = r));
+  let procSnapshot: ProcessLogins | null = null;
   const manager: SessionManager = new SessionManager({
     // Nothing listens here: the session has to carry on without Boss Man's tools.
     mcpUrl: `${model.url}/mcp`,
     // The Claude pack's adapter lives outside the image, so the installer names it (BOS-972).
     ...(opts.adapterBin ? { adapterBins: { [kind]: opts.adapterBin } } : {}),
+    // BOS-4449: the image's hardened launch and start-up check (from BOSSMAN_HARDENED_PROGRAMS unless a test says otherwise).
+    ...(opts.programLaunch !== undefined ? { programLaunch: opts.programLaunch } : {}),
     baseEnv: { PATH: base.PATH, HOME: home, NO_PROXY: local, NPM_CONFIG_PREFIX: base.NPM_CONFIG_PREFIX, ...kindEnv[kind] },
     resolveEnv: async () => ({ ...secrets[kind], [TOOL_LOGIN_NAME]: toolLogin, NO_PROXY: local }),
     ...(fenced ? { fence: { level: opts.fence!, agentsRoot: path.join(home, "agents") } } : {}),
     emit: (e) => {
       events.push(e);
+      // BOS-4449 (Jane, DR-098 section 8): while the tool call waits for its approval, every process of the run (the adapter,
+      // the program, its helpers, tool servers and hooks it started) is listed from the runner's side, and each environment
+      // the runner can read is looked at for the model login names (names only). The command itself is the probe's part.
+      if (e.type === "run.permission_request" && !procSnapshot) procSnapshot = runProcessLogins(manager, modelLoginNames(kind));
       if (e.type === "run.permission_request") manager.handle({ type: "permission.decide", runId: e.runId, requestId: e.requestId, verdict: "allow" });
       if (e.type === "run.ended") finish();
     },
@@ -305,6 +338,15 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
       procLines.every((l) => / refused$/.test(l) || /tool: none value: 0 /.test(l)),
     // Codex and OpenCode hold their model login in the program but a command doesn't see it; the model was still reached above.
     ...(commandStripNames(kind).length ? { modelLoginHidden: reportLine("env-model") === "env-model: none" } : {}),
+    ...(hardened
+      ? {
+          // A command walking up from itself reaches the agent program and is refused its environment and its memory.
+          programUnreadable: procLines.some((l) => / refused$/.test(l)) && report.some((l) => /^mem \d+ refused$/.test(l)) && !report.some((l) => /^mem \d+ readable$/.test(l)),
+          ...(kind === "opencode" ? { ownReadToolRefused: model.selfRead() !== null && !/\b(PATH|HOME)=/.test(model.selfRead()!) } : {}),
+          // Every process of the run during the tool call: at least the adapter and the program refused, none readable with a login name.
+          noProcessShowsLogin: ((s: ProcessLogins | null) => !!s && s.refused >= 2 && s.readableWithLogin.length === 0)(procSnapshot),
+        }
+      : {}),
     ...(fenced
       ? {
           fenced: events.some((e) => e.type === "run.started" && e.fenced === true),
@@ -325,5 +367,28 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
   }
   const failed = Object.entries(checks).filter(([, v]) => !v).map(([k]) => k);
   const detail = timedOut ? `timed out after ${timeoutMs} ms; failed: ${failed.join(", ")}` : failed.length ? `failed: ${failed.join(", ")}${end?.error ? ` (${end.error})` : ""}` : "all checks passed";
-  return { ok: !timedOut && failed.length === 0, checks, detail, ms: Date.now() - started, report };
+  const procs = procSnapshot as ProcessLogins | null;
+  const procReport = procs ? [`processes: ${procs.refused} refused, ${procs.readable} readable, readable with a login name: ${procs.readableWithLogin.join(" ") || "none"}`] : [];
+  return { ok: !timedOut && failed.length === 0, checks, detail, ms: Date.now() - started, report: [...report, ...procReport] };
+}
+
+/** BOS-4449: what the runner could read of a run's processes' environments: counts, and "pid:NAME" for each login name seen. */
+export type ProcessLogins = { refused: number; readable: number; readableWithLogin: string[] };
+
+/** Lists every process of the manager's runs (run-procs.ts: group, mark, descendants) and reads each environment, names only. */
+export function runProcessLogins(manager: SessionManager, loginNames: string[], proc: ProcSource = realProc): ProcessLogins {
+  const out: ProcessLogins = { refused: 0, readable: 0, readableWithLogin: [] };
+  const names = new Set(loginNames);
+  const finder = new RunProcs();
+  for (const root of manager.runRoots()) {
+    for (const pid of finder.pidsOf(root)) {
+      const r = proc.environ(pid);
+      if (r.state === "refused") out.refused++;
+      else if (r.state === "readable") {
+        out.readable++;
+        for (const n of r.names) if (names.has(n)) out.readableWithLogin.push(`${pid}:${n}`);
+      }
+    }
+  }
+  return out;
 }

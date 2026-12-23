@@ -3,7 +3,7 @@
 // program started from an execute-only copy (0111) refuses the read; the same program started from a readable copy (0755)
 // gives it, and the run is stopped before its prompt. A runner started as root and a host with fs.suid_dumpable=1 make every
 // process readable to the runner; that is simulated by a /proc source that reads everything.
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -130,6 +130,13 @@ describe("adapters start through the private execute-only Node (BOS-4449)", () =
   it("a missing private Node or program is refused, never a fallback to the readable Node or a name on PATH", () => {
     expect(() => adapterCommand("codex", FAKE, [], { privateNode: path.join(dir, "missing"), opencode: sleepXo })).toThrow(HARDENED_MISSING);
     expect(() => adapterCommand("opencode", "opencode", ["acp"], { privateNode, opencode: path.join(dir, "missing") })).toThrow(HARDENED_MISSING);
+  });
+
+  it("a program started execute-only can't read even its own /proc/self/environ (what OpenCode's own read tool does), a readable one can", () => {
+    // The kernel makes a not-dumpable process's /proc files root's, so the open is refused for the process itself too.
+    const selfRead = "try { require('fs').readFileSync('/proc/self/environ'); console.log('read') } catch (e) { console.log(e.code) }";
+    expect(spawnSync(privateNode, ["-e", selfRead], { env: LOGIN, encoding: "utf8" }).stdout.trim()).toBe("EACCES");
+    expect(spawnSync(readableNode, ["-e", selfRead], { env: LOGIN, encoding: "utf8" }).stdout.trim()).toBe("read");
   });
 
   it("a Node script started by the private Node can't be read; by the readable Node it can", async () => {

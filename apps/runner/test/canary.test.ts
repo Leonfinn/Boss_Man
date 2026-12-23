@@ -1,6 +1,9 @@
 // Drives the same canary the image runs before it's promoted (R52): a session of each agent kind,
 // plain and inside the agent fence (BOS-321), using the agents that ship with the runner.
 import { spawnSync } from "node:child_process";
+import { chmodSync, copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { runCanary } from "../src/canary.js";
 import { levelFor, probeLandlock } from "../src/fence.js";
@@ -44,7 +47,28 @@ describe("image canary (R52)", () => {
     const result = await runCanary({ agentKind: "codex", baseEnv: { PATH: process.env.PATH } });
     expect(result.detail).toBe("all checks passed");
     expect(result.checks).toEqual(PLAIN.codex);
+    // BOS-4449: started the old way (readable Node and program, as on main), the runner can read the login in the run's
+    // processes during the tool call, and so could a command. The hardened image's canary requires none (noProcessShowsLogin).
+    expect(result.report).toContainEqual(expect.stringMatching(/readable with a login name: .*\d+:OPENAI_API_KEY/));
   }, 150_000);
+
+  // BOS-4449: on a hardened image the canary starts the adapter through the private execute-only Node and runs the start-up
+  // check. Here Codex's own program is the checkout's readable copy (0755), as a pin bump that unpacked a readable program
+  // would leave it: the canary must fail on the check, before the program gets any work, so the image is never promoted.
+  it("fails a Codex canary whose program can be read, before the program gets any work", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-canary-xo-"));
+    try {
+      const privateNode = path.join(dir, "node");
+      copyFileSync(process.execPath, privateNode);
+      chmodSync(privateNode, 0o111);
+      const result = await runCanary({ agentKind: "codex", baseEnv: { PATH: process.env.PATH }, programLaunch: { privateNode, opencode: "/nonexistent/opencode" }, timeoutMs: 60_000 });
+      expect(result.ok).toBe(false);
+      expect(result.detail).toMatch(/This run was stopped before it started work/);
+      expect(result.checks).toMatchObject({ sessionStarted: false, toolRan: false, programUnreadable: false });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 90_000);
 
   it.skipIf(!hasOpencode)("runs an OpenCode session against the stand-in model", async () => {
     const result = await runCanary({ agentKind: "opencode", baseEnv: { PATH: process.env.PATH } });

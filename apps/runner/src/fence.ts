@@ -12,7 +12,7 @@ import type { SandboxReport } from "@boss-man/shared";
 import { addonList, installedAddons } from "./addons.js";
 
 export const FENCE_HELPER = fileURLToPath(new URL("./fence/landlock.pl", import.meta.url));
-/** The runner's install (/home/node/app in the image): the adapters live in its node_modules. */
+/** The runner's install (/usr/local/lib/bossman/app in the image, root-owned since BOS-4449): the adapters live in its node_modules. */
 export const APP_ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 
 export type FenceLevel = SandboxReport["level"];
