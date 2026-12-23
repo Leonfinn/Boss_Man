@@ -10,7 +10,8 @@ import { gitHostService } from "../src/services/git-hosts.js";
 import { githubWriteLimiter } from "../src/services/github-write-limiter.js";
 import { secretsService } from "../src/services/secrets.js";
 import { SCREEN_DIFFERENT_OPTION } from "../src/services/steps.js";
-import { ownerTodoFixKey } from "../src/services/decisions.js";
+import { TODO_DONE, decisionsService, ownerTodoFixKey } from "../src/services/decisions.js";
+import { tokenFallbackRow } from "../src/mcp-merge-line.js";
 import { watchCiTokenGrant } from "../src/services/ci-identity-card.js";
 import { CI_TOKEN_FALLBACK_DEDUPE_MS, CI_TOKEN_FALLBACK_KIND, CI_TOKEN_PAUSE_MS, activeCiPause, ciPauseCardKey, ciPauseGate, clearCiPause, pauseCiToken, raiseCiPauseCard, recordCiTokenFallback } from "../src/services/ci-token-pause.js";
 
@@ -80,17 +81,47 @@ describe("the owner's card", () => {
     });
   });
 
-  it("is not raised again by a second refusal, nor by one after the pause ran out, nor after the owner answered it", async () => {
+  const refusedAt = (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string, at: Date) =>
+    pauseCiToken(db, companyId, { status: 401, said: "Bad credentials (made up)" }, at);
+  const markDone = async (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string) => {
+    const [card] = await cards(db, companyId);
+    await decisionsService(db, () => false).answer(card!.id, TODO_DONE, {});
+  };
+  const statuses = async (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string) => (await cards(db, companyId)).map((d) => d.status).sort();
+
+  it("an open card stays the only one, also after the pause ran out", async () => {
     await withCompany("pause-e", async (db, id) => {
-      const t0 = new Date("2026-12-12T10:00:00Z");
-      await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" }, t0);
-      await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" }, new Date(t0.getTime() + 60_000));
-      // After the six hours another refusal starts another pause in the same episode: the same card.
-      await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" }, new Date(t0.getTime() + CI_TOKEN_PAUSE_MS + 60_000));
-      expect(await cards(db, id)).toHaveLength(1);
-      await db.update(decisions).set({ status: "answered", answer: "Done" }).where(eq(decisions.companyId, id));
-      await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" }, new Date(t0.getTime() + 2 * CI_TOKEN_PAUSE_MS));
-      expect(await cards(db, id)).toHaveLength(1);
+      const t0 = new Date();
+      await refusedAt(db, id, t0);
+      await refusedAt(db, id, new Date(t0.getTime() + 60_000));
+      await refusedAt(db, id, new Date(t0.getTime() + CI_TOKEN_PAUSE_MS + 120_000));
+      expect(await statuses(db, id)).toEqual(["open"]);
+    });
+  });
+
+  it("a card marked Done is not raised again while the pause is still on", async () => {
+    await withCompany("pause-done-early", async (db, id) => {
+      const t0 = new Date();
+      await refusedAt(db, id, t0);
+      await markDone(db, id);
+      await refusedAt(db, id, new Date(t0.getTime() + CI_TOKEN_PAUSE_MS - 1));
+      expect(await statuses(db, id)).toEqual(["answered"]);
+    });
+  });
+
+  it("a card marked Done with the token unchanged: a refusal after the pause ran out raises one new card, which a new token closes", async () => {
+    await withCompany("pause-done-late", async (db, id) => {
+      const t0 = new Date();
+      await refusedAt(db, id, t0);
+      await markDone(db, id);
+      const later = new Date(t0.getTime() + CI_TOKEN_PAUSE_MS + 60_000);
+      await Promise.all([refusedAt(db, id, later), refusedAt(db, id, new Date(later.getTime() + 5))]);
+      expect(await statuses(db, id)).toEqual(["answered", "open"]);
+      // The new pause is on, and its card is the one the next refusals keep to.
+      await refusedAt(db, id, new Date(later.getTime() + CI_TOKEN_PAUSE_MS + 60_000));
+      expect(await statuses(db, id)).toEqual(["answered", "open"]);
+      await clearCiPause(db, id);
+      expect(await statuses(db, id)).toEqual(["answered", "answered"]);
     });
   });
 
@@ -230,6 +261,8 @@ describe("the fall back record (BOS-4265)", () => {
       const [row] = await rows(db, id);
       expect(row!.summary).toMatch(/^No answer from GitHub: fetch failed\./);
       expect(row!.summary).not.toContain("refused");
+      // The export says "status (empty when GitHub gave none)".
+      expect(tokenFallbackRow({ at: row!.at, detail: row!.detail as Record<string, unknown> }).status).toBeNull();
     });
   });
 
