@@ -2000,6 +2000,13 @@ describe("inline computed names, Python vars()/__dict__ and non-literal write ta
       ["writeFileSync( x7.1k", `node -e '${"writeFileSync(".repeat(7_143)}'`, "owner"],
       [".__dict__ chain 100k", `python3 -c 'a${".__dict__".repeat(11_111)}'`, "allow"],
       ["escaped quote 100k", `python3 -c '"${'\\"'.repeat(50_000)}'`, "allow"],
+      // Round 3: safe writes each followed by an unclosed regex. A fresh regex state per write call re-read the rest of
+      // the line once per call (14 s at 88k characters against 1.6 s on main, Jane and Dougal). Each unit has a space:
+      // without one, main's own rm/unlink pattern (`\S*\/` over one 100k word) costs about 2 s by itself, on main too
+      // (a separate ticket), and would hide what this case measures.
+      ['writeFileSync("/tmp/x", /[); x3.6k', `node -e '${'writeFileSync("/tmp/x", /[); '.repeat(3_600)}'`, "allow"],
+      ['writeFileSync("a", /[); x4.2k', `node -e '${'writeFileSync("a", /[); '.repeat(4_200)}'`, "allow"],
+      ['writeFileSync("a", /[ nested x4.5k', `node -e '${'writeFileSync("a", /[ '.repeat(4_500)}${")".repeat(4_500)}'`, "allow"],
     ];
     for (const [label, cmd, expected] of cases) {
       const start = process.cpuUsage();

@@ -964,12 +964,49 @@ const JS_LINE_END_CHARS = "\n\r  ";
 const JS_LINE_END = new RegExp(`[${JS_LINE_END_CHARS}]`);
 
 /**
+ * What jsRegexLiteralEnd has learnt about one piece of code, so scans of it stay linear in total. `failedFrom` maps a line
+ * end to the first slash whose scan ran to it unclosed: a later slash before that line end counts as no regex too. Keyed by
+ * line end, it holds whatever order the slashes are asked in (the write checks start again from the top for each API), and
+ * a failure on one line never touches slashes on another. `ends` remembers each regex already found.
+ */
+type JsRegexState = { failedFrom: Map<number, number>; ends: Map<number, number>; lineEnds?: Int32Array };
+
+function newJsRegexState(): JsRegexState {
+  return { failedFrom: new Map(), ends: new Map() };
+}
+
+/** The index of the first JS line end at or after `at` (code.length when none), from a table built once per state. */
+function jsLineEndAt(code: string, state: JsRegexState, at: number): number {
+  if (!state.lineEnds) {
+    const table = new Int32Array(code.length + 1);
+    let next = code.length;
+    table[code.length] = next;
+    for (let i = code.length - 1; i >= 0; i--) {
+      if (JS_LINE_END_CHARS.includes(code[i]!)) next = i;
+      table[i] = next;
+    }
+    state.lineEnds = table;
+  }
+  return state.lineEnds[at]!;
+}
+
+/**
  * For JS: the index after a regex literal starting at code[at] ("/"), or -1 when the slash is division or no regex closes
  * on its line. Skipping regexes keeps a quote, backtick or "//" inside one (`/"/g`, `/[/*]/`) from desynchronising the
- * scanners (BOS-4525 review). `state.noRegexUntil` remembers a failed scan's stop so a line of unclosed slashes stays linear.
+ * scanners (BOS-4525 review). `state` remembers failed scans per line, so a line of unclosed slashes is read once in total
+ * however many scanners or write calls ask (BOS-4525 round 3: a fresh state per write call made the judge quadratic).
  */
-function jsRegexLiteralEnd(code: string, at: number, state: { noRegexUntil: number }): number {
-  if (at < state.noRegexUntil || code[at + 1] === "/" || code[at + 1] === "*") return -1;
+function jsRegexLiteralEnd(code: string, at: number, state: JsRegexState): number {
+  if (code[at + 1] === "/" || code[at + 1] === "*") return -1;
+  const known = state.ends.get(at);
+  if (known !== undefined) return known;
+  const failedFrom = state.failedFrom.get(jsLineEndAt(code, state, at));
+  if (failedFrom !== undefined && failedFrom <= at) return -1;
+  const fail = (stop: number): number => {
+    const prev = state.failedFrom.get(stop);
+    if (prev === undefined || at < prev) state.failedFrom.set(stop, at);
+    return -1;
+  };
   let b = at;
   while (b > 0 && /\s/.test(code[b - 1]!)) b--;
   if (b > 0) {
@@ -986,10 +1023,7 @@ function jsRegexLiteralEnd(code: string, at: number, state: { noRegexUntil: numb
   let inClass = false;
   for (let i = at + 1; i < code.length; i++) {
     const c = code[i]!;
-    if (JS_LINE_END.test(c)) {
-      state.noRegexUntil = i;
-      return -1;
-    }
+    if (JS_LINE_END.test(c)) return fail(i);
     if (c === "\\") {
       if (i + 1 < code.length && !JS_LINE_END.test(code[i + 1]!)) i++;
       continue;
@@ -1002,11 +1036,11 @@ function jsRegexLiteralEnd(code: string, at: number, state: { noRegexUntil: numb
     else if (c === "/") {
       let j = i + 1;
       while (j < code.length && /[A-Za-z]/.test(code[j]!)) j++;
+      state.ends.set(at, j);
       return j;
     }
   }
-  state.noRegexUntil = code.length;
-  return -1;
+  return fail(code.length);
 }
 
 /** True when s[at] starts two plain string literals joined by `+` (or, as Python also allows, placed side by side). */
@@ -1043,7 +1077,7 @@ function inlineCallParenPairs(code: string, isPy: boolean): Map<number, number> 
   let inTemplate = false;
   let noSingleUntil = -1;
   let noDoubleUntil = -1;
-  const regexState = { noRegexUntil: -1 };
+  const regexState = newJsRegexState();
   for (let i = 0; i < code.length; i++) {
     const ch = code[i]!;
     if (inTemplate) {
@@ -1234,7 +1268,7 @@ function hasHiddenComputedInlineName(prog: string, code: string): boolean {
   let noSingleUntil = -1;
   let noDoubleUntil = -1;
   let noBacktickUntil = -1;
-  const regexState = { noRegexUntil: -1 };
+  const regexState = newJsRegexState();
   const isPyModule = (name: string): boolean => {
     if (!name) return false;
     pyModules ??= pythonModuleNames(code);
@@ -1385,14 +1419,21 @@ function hasHiddenInlineSecretRead(code: string, prog = ""): boolean {
   return /\bprocess\b/.test(code) && /(['"])env\1/.test(code);
 }
 
-function splitInlineCallArgs(code: string, start: number, end: number, pairs: Map<number, number>, isJs: boolean): string[] {
+/** Pass one `regexState` for every call split from the same code, so unclosed regexes are read once (BOS-4525 round 3). */
+function splitInlineCallArgs(
+  code: string,
+  start: number,
+  end: number,
+  pairs: Map<number, number>,
+  isJs: boolean,
+  regexState: JsRegexState = newJsRegexState(),
+): string[] {
   const out: string[] = [];
   let argStart = start;
   let depth = 0;
   let noSingleUntil = -1;
   let noDoubleUntil = -1;
   let noBacktickUntil = -1;
-  const regexState = { noRegexUntil: -1 };
   for (let i = start; i < end; i++) {
     const ch = code[i]!;
     if (isJs && ch === "/") {
@@ -1596,12 +1637,14 @@ function writesOutsideInline(prog: string, code: string): boolean {
 function writesOutsideInlineParsed(isPy: boolean, code: string): boolean {
   let pairs: Map<number, number> | undefined;
   const parenPairs = (): Map<number, number> => (pairs ??= inlineCallParenPairs(code, isPy));
+  // One regex state for every JS write call below: a fresh one per call re-read the rest of the line for each call.
+  const regexState = newJsRegexState();
   // A "(" missing from the map sits in a string or comment as the scanner reads it; main's literal check still sees it.
   const checkCallPaths = (openIdx: number, count: number): boolean => {
     const closeIdx = parenPairs().get(openIdx);
     if (closeIdx === undefined) return false;
     if (closeIdx < 0) return true;
-    return splitInlineCallArgs(code, openIdx + 1, closeIdx, parenPairs(), !isPy)
+    return splitInlineCallArgs(code, openIdx + 1, closeIdx, parenPairs(), !isPy, regexState)
       .slice(0, count)
       .some((a) => isUnsafeInlineWritePath(a, isPy));
   };
