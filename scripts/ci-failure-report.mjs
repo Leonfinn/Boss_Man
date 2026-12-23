@@ -132,7 +132,8 @@ export async function report(env = process.env, http = fetch) {
   if (!repo || !runId || !sha) throw new Error("GITHUB_REPOSITORY, GITHUB_RUN_ID and GITHUB_SHA must be set");
   const attempt = env.GITHUB_RUN_ATTEMPT ?? "1";
   const dry = env.CI_REPORT_DRY_RUN === "1";
-  const workflow = env.GITHUB_WORKFLOW ?? "workflow";
+  // REPORT_WORKFLOW: GITHUB_WORKFLOW is the file's name, so a Release rehearsal would be reported as a Release (BOS-4148).
+  const workflow = env.REPORT_WORKFLOW || env.GITHUB_WORKFLOW || "workflow";
   const runUrl = `${env.GITHUB_SERVER_URL ?? "https://github.com"}/${repo}/actions/runs/${runId}`;
   const read = async (path, asText) => {
     const res = await http(api(env, path), { headers: headers(token), redirect: "follow", signal: AbortSignal.timeout(30_000) });

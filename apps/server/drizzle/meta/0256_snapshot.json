@@ -1,6 +1,6 @@
 {
-  "id": "11d1a9b0-2c53-4241-925f-9f06d44a85e5",
-  "prevId": "81bad20c-0295-4899-80af-c311272c0cc7",
+  "id": "edf782cc-a4ec-428e-ab25-4095a0d38a21",
+  "prevId": "911d6c28-4f2c-43fa-9a70-e341867778f1",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -165,6 +165,28 @@
           ],
           "isUnique": false,
           "where": "\"activity\".\"kind\" = 'overlap_hold' and \"activity\".\"detail\"->>'remerge' = 'true'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_repeat_watch": {
+          "name": "activity_repeat_watch",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"detail\"->>'runId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"activity\".\"kind\" = 'run_repeat_watch'",
           "concurrently": false,
           "method": "btree",
           "with": {}
