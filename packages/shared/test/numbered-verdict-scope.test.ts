@@ -39,6 +39,25 @@ describe("a sentence starting with a numbered verdict is read for that number on
     expect(verdicts(after, "1 pass, secrets are never written to the log: fail")).toEqual(["pass", "fail"]);
   });
 
+  // Rod and Jane's round-2 reviews (BOS-4604): a fail stated in words must still count when this criterion's
+  // number is only a later comma piece of a sentence that leads with another criterion's number.
+  it("a fail stated in words still counts when the criterion's number is mid-sentence", () => {
+    const c = ["Migration is expand-only", "Secrets are never written to the log"];
+    expect(verdicts(c, "1 pass, 2 pass but secrets are written to the log: fail")).toEqual(["pass", "fail"]);
+    expect(verdicts(c, "1 pass, 2 pass, secrets are written to the log: fail")).toEqual(["pass", "fail"]);
+    expect(verdicts(c, "1 pass, 2 ok of 5 checks but secrets are written to the log: fail")).toEqual(["pass", "fail"]);
+    expect(verdicts(c, "1 pass: fine, 2 ok of 5 checks and secrets are written to the log so it failed")).toEqual(["pass", "fail"]);
+    const after: Criterion[] = [
+      "Health check returns 200",
+      { text: "The live backup restores cleanly on the host", after: "merge" },
+    ];
+    const note = "1 pass, 2 ok of 5 checks, the live backup restores cleanly on the host: failed";
+    expect(verdicts(after, note)).toEqual(["pass", "fail"]);
+    expect(failedAfterMerge(after, note)).toEqual(["The live backup restores cleanly on the host"]);
+    expect(verdicts(after, "1 pass, 2 done, but the live backup restore on the host failed: it restores but not cleanly")).toEqual(["pass", "fail"]);
+    expect(verdicts(after, "1 pass, 2 pass, the live backup restores cleanly on the host: fail")).toEqual(["pass", "fail"]);
+  });
+
   // Jane's review (BOS-4604): a later numbered fail for a number that already has a pass must not be lost.
   it("a later numbered fail for a criterion that already passed is not lost", () => {
     const c: Criterion[] = [

@@ -191,8 +191,8 @@ export function readVerdicts(criteria: readonly Criterion[], note: string | null
         // Other sentences are still read, so a fail stated elsewhere still wins; so does a fail word in a sentence
         // whose "2 ok" is only a count after a comma.
         if (numberedSentences.has(i)) {
-          if (byNumber?.at === i) continue;
           const leadsThis = numbersLeading.get(i)?.has(idx + 1) ?? false;
+          if (leadsThis && byNumber?.at === i) continue;
           if (!leadsThis && !FAIL.test(withoutOwnWords(raw[i]!, criterion))) continue;
         }
         const hit = want.filter((w) => bag[i]!.has(w)).length;
