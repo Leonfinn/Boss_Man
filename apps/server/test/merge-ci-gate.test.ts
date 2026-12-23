@@ -239,7 +239,9 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
   // In charge until a test hands over (BOS-1752): `lead.on = false` plays the blue/green switch on this copy.
   const lead = { on: true };
   const leader = { ...createLeader(), isLeader: () => lead.on };
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: gh.fetch, leader, ...(opts.now ? { now: opts.now } : {}), ciTiming: { pollMs: 10, graceMs: 60, ceilingMs: 3_000, retryMs: 5, ...(opts.afterGatePassMs ? { afterGatePassMs: opts.afterGatePassMs } : {}) } });
+  const master = { version: 1, key: randomBytes(32) };
+  const build = () => buildApp({ db, master, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: gh.fetch, leader, ...(opts.now ? { now: opts.now } : {}), ciTiming: { pollMs: 10, graceMs: 60, ceilingMs: 3_000, retryMs: 5, ...(opts.afterGatePassMs ? { afterGatePassMs: opts.afterGatePassMs } : {}) } });
+  const built = await build();
   // BOS-3762: the owner rows without POST /api/setup's password hash (about 80 ms of CPU a test); no test here signs in.
   const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
@@ -312,7 +314,9 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
   const merges = () => sent.filter((c): c is Extract<RunnerCommand, { type: "workspace.merge" }> => c.type === "workspace.merge").map((c) => c.phase ?? "plain");
   const events = async () => (await db.select({ kind: activity.kind, summary: activity.summary }).from(activity).where(eq(activity.ticketId, ticket.id))).filter((e) => e.kind === "merge_ci").map((e) => e.summary);
   const release = () => held.splice(0).forEach((r) => r());
-  return { ...built, db, close: async () => (queue?.stop(), (taking = false), await taker, await close()), req, company, worker, project, ticket, sent, gh, state, merges, events, release, held, lead };
+  // BOS-4308: a second server on the same database and key, as after a restart (nothing in memory carries over).
+  const rebuild = build;
+  return { ...built, db, close: async () => (queue?.stop(), (taking = false), await taker, await close()), req, company, worker, project, ticket, sent, gh, state, merges, events, release, held, lead, rebuild };
 }
 
 describe("the sweep of leftover CI branches (BOS-1749)", () => {
@@ -678,6 +682,74 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
     expect(recovered.failed).toBe(0);
     expect(recovered.deleted).toHaveLength(5);
     expect(await openSweepCards()).toHaveLength(0);
+  });
+
+  it("BOS-4308: when the refused branches go away without a successful delete, the failure card clears on the next pass and does not come back", async () => {
+    let offsetMs = 0;
+    const clock = () => Date.now() + offsetMs;
+    const c = (ctx = await setup({ takes: false, now: () => new Date(clock()) }));
+    const sweepCards = () => c.db.select().from(decisions).where(and(eq(decisions.companyId, c.company.id), sql`${decisions.context}->'ladder'->>'kind' = 'ci_branch_sweep'`));
+    for (let i = 0; i < 6; i++) c.gh.state.ciBranches.set(`bossman-ci/refused-${i}`, clock() - 8 * 3_600_000);
+    c.gh.state.deleteRefusal = { status: 500, message: "Internal Server Error (made-up)" };
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 5 });
+    offsetMs += 30 * 60_000;
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 1 });
+    expect((await sweepCards()).filter((d) => d.status === "open")).toHaveLength(1);
+    // The branches go another way (deleted by hand, or GitHub deleted them and the answer was lost); GitHub still refuses deletes.
+    c.gh.state.ciBranches.clear();
+    offsetMs += 30 * 60_000;
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 0 });
+    const cleared = await sweepCards();
+    expect(cleared).toHaveLength(1);
+    expect(cleared[0]!.status).toBe("withdrawn");
+    expect((cleared[0]!.context as { withdrawn?: { by?: string } }).withdrawn?.by).toBe("system");
+    // Three more passes: no delete attempted and no card comes back.
+    for (let i = 0; i < 3; i++) {
+      offsetMs += 30 * 60_000;
+      expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 0 });
+    }
+    expect(await sweepCards()).toHaveLength(1);
+    expect(c.gh.state.deleteAuth).toHaveLength(6);
+  });
+
+  it("BOS-4308: a card answered while still over the limit stays quiet for 24 hours, also after a restart, then is raised once more", async () => {
+    let offsetMs = 0;
+    const clock = () => Date.now() + offsetMs;
+    const c = (ctx = await setup({ takes: false, now: () => new Date(clock()) }));
+    const sweepCards = () => c.db.select().from(decisions).where(and(eq(decisions.companyId, c.company.id), sql`${decisions.context}->'ladder'->>'kind' = 'ci_branch_sweep'`));
+    // 26 branches of open tickets: over the ceiling, with nothing to delete and nothing the sweep can fix.
+    for (let i = 0; i < CI_BRANCH_CEILING + 1; i++) {
+      const [t] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, title: `Open ${i}`, number: 600 + i, systemState: "ready" } as never).returning();
+      c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, clock() - 8 * 3_600_000);
+    }
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 0 });
+    const first = await sweepCards();
+    expect(first).toHaveLength(1);
+    // The CEO answers it; the branches are still there.
+    const answer = (id: string) => c.db.update(decisions).set({ status: "answered", answeredAt: new Date(clock()) }).where(eq(decisions.id, id));
+    await answer(first[0]!.id);
+    offsetMs += 30 * 60_000;
+    await c.review.sweepCiBranches();
+    expect(await sweepCards()).toHaveLength(1);
+    // After a restart (nothing in memory), still no second card.
+    const restarted = await c.rebuild();
+    try {
+      offsetMs += 30 * 60_000;
+      await restarted.review.sweepCiBranches();
+      expect(await sweepCards()).toHaveLength(1);
+      // 24 hours after the answer, the same reason raises one card again.
+      offsetMs = 24 * 3_600_000 + 60_000;
+      await restarted.review.sweepCiBranches();
+      offsetMs += 30 * 60_000;
+      await restarted.review.sweepCiBranches();
+      const later = await sweepCards();
+      expect(later).toHaveLength(2);
+      expect(later.filter((d) => d.status === "open")).toHaveLength(1);
+      // The quiet rule reads the answered card's reasons from its row.
+      expect((first[0]!.context as { ciBranchSweep?: { reasons?: string[] } }).ciBranchSweep?.reasons).toEqual(["over_ceiling"]);
+    } finally {
+      await restarted.app.close();
+    }
   });
 
   it("BOS-4308: never alerts on old open-ticket branches, alerts CEO once caught up when a merged/closed or gone ticket's branch is >24h old and undeleted (with zero extra commit reads for known tickets), and a single thrown transport error does not abort remaining deletes", async () => {

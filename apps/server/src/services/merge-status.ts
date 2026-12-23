@@ -682,6 +682,38 @@ async function hasOpenCiSweepAlert(db: ReviewCtx["db"], companyId: string, repo:
   return !!row;
 }
 
+/** BOS-4308: how long an answered sweep card keeps the sweep quiet about the same reasons for the same repo. */
+export const CI_BRANCH_ALERT_QUIET_MS = 24 * 3_600_000;
+type CiSweepReason = "over_ceiling" | "failures" | "stale";
+const CI_SWEEP_REASONS: readonly CiSweepReason[] = ["over_ceiling", "failures", "stale"];
+
+/**
+ * BOS-4308: the reasons the CEO already answered for this repo in the last 24 hours, read from the answered cards' rows (never
+ * from memory, so a restart does not bring the card back). A card withdrawn by hand counts as answered; one the sweep withdrew
+ * itself (back within limits) does not. A card from before reasons were recorded quietens every reason.
+ */
+async function answeredCiSweepReasons(db: ReviewCtx["db"], companyId: string, repo: string, now: Date): Promise<Set<CiSweepReason>> {
+  const rows = await db
+    .select({ context: decisions.context })
+    .from(decisions)
+    .where(
+      and(
+        eq(decisions.companyId, companyId),
+        sql`${decisions.context}->'ladder'->>'kind' = 'ci_branch_sweep'`,
+        sql`${decisions.context}->'ciBranchSweep'->>'repo' = ${repo}`,
+        sql`(${decisions.status} = 'answered' or (${decisions.status} = 'withdrawn' and coalesce(${decisions.context}->'withdrawn'->>'by', '') <> 'system'))`,
+        sql`${decisions.answeredAt} >= ${new Date(now.getTime() - CI_BRANCH_ALERT_QUIET_MS).toISOString()}`,
+      ),
+    );
+  const out = new Set<CiSweepReason>();
+  for (const r of rows) {
+    const reasons = (r.context as { ciBranchSweep?: { reasons?: unknown } } | null)?.ciBranchSweep?.reasons;
+    const list = Array.isArray(reasons) ? reasons.filter((x): x is CiSweepReason => CI_SWEEP_REASONS.includes(x as CiSweepReason)) : CI_SWEEP_REASONS;
+    for (const x of list) out.add(x);
+  }
+  return out;
+}
+
 async function clearCiSweepAlert(db: ReviewCtx["db"], companyId: string, repo: string, note: string, at: Date): Promise<void> {
   await db
     .update(decisions)
@@ -837,6 +869,14 @@ export async function sweepCiBranches(
         // BOS-4308: once consecutive delete failures pass 5, stop hitting GitHub in this pass and raise the CEO alert card below.
         if (streak > CI_BRANCH_MAX_CONSECUTIVE_FAILURES) deletesStopped = true;
       }
+      // BOS-4308 (infra review): a pass with no failed delete that was not stopped early tried every eligible branch, so
+      // nothing refused is left. The refused branches went another way (deleted by hand, or GitHub deleted them but the
+      // answer was lost), so the streak ends here; otherwise only a later successful delete could end it and the card
+      // would stay open, and come back after each answer.
+      if (failedThisRepo === 0 && !deletesStopped && eligibleLeft === 0 && streak !== 0) {
+        streak = 0;
+        ciSweepFailures.set(key, 0);
+      }
       const remaining = refs.length - deletedThisRepo;
       const overCeiling = refs.length > CI_BRANCH_CEILING;
       const tooManyFailures = streak > CI_BRANCH_MAX_CONSECUTIVE_FAILURES;
@@ -844,7 +884,12 @@ export async function sweepCiBranches(
       const staleOver24h = caughtUp ? staleUndeleted : 0;
       const hasStaleOver24h = staleOver24h > 0;
       if (overCeiling || tooManyFailures || hasStaleOver24h) {
-        if (deps.alert && !(await hasOpenCiSweepAlert(db, p.companyId, repoName).catch(() => false))) {
+        const reasonCodes: CiSweepReason[] = [...(overCeiling ? ["over_ceiling" as const] : []), ...(tooManyFailures ? ["failures" as const] : []), ...(hasStaleOver24h ? ["stale" as const] : [])];
+        // BOS-4308 (infra review): after the CEO answers, stay quiet about the same reasons for 24 hours; a new reason raises
+        // a card sooner. A failed read raises nothing this pass (the next pass reads again).
+        const answered = deps.alert ? await answeredCiSweepReasons(db, p.companyId, repoName, now).catch(() => null) : null;
+        const newReason = !!answered && reasonCodes.some((r) => !answered.has(r));
+        if (deps.alert && newReason && !(await hasOpenCiSweepAlert(db, p.companyId, repoName).catch(() => false))) {
           const breakdown = [
             `${keptOpen} kept for open tickets`,
             ...(activeRuns > 0 ? [`${activeRuns} active CI`] : []),
@@ -866,6 +911,7 @@ export async function sweepCiBranches(
             context: {
               ciBranchSweep: {
                 repo: repoName,
+                reasons: reasonCodes,
                 branches: refs.length,
                 remaining,
                 keptOpen,
