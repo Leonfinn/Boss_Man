@@ -417,7 +417,7 @@ export async function buildApp(opts: AppOptions) {
   const rules = policyRulesService(db);
   const notes = notificationsService(db, { reveal: (id) => secretsSvc.reveal(id), now: opts.now, fetch: opts.fetch, log: (m) => app.log.warn(m) });
   // BOS-3866: unprompted owner-chat messages reach the owner's phone, batched and held in quiet hours.
-  const chatPush = chatPushService(db, { notes, quietHours: async () => (await notes.getSettings()).quietHours, now: opts.now, log: (m) => app.log.warn(m) });
+  const chatPush = chatPushService(db, { notes, quietHours: async () => (await notes.getSettings()).quietHours, timeZone: OWNER_TZ, now: opts.now, log: (m) => app.log.warn(m) });
   setDecisionSettledListener((decisionId) => notes.clearPush(decisionId));
   // BOS-3461: the company whose CEO gets every server-level card and alert, as the owner chose it in Settings → Server
   // and runner → This server (the oldest company by default). A fallback from that choice tells the owner once.

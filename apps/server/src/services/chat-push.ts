@@ -13,6 +13,8 @@ import type { NotifyInput, NotifySettings } from "./notifications.js";
 export const CHAT_BATCH_MS = 2 * 60_000;
 /** How many messages one sweep reads, so a long backlog can't hold a request open. */
 export const CHAT_SWEEP_MAX = 500;
+/** Held hours for chat pushes when the owner set no quiet hours of their own (the shipped default is none). */
+const DEFAULT_CHAT_QUIET = { start: "00:00", end: "08:00" };
 /** A message that says it is urgent itself goes through quiet hours (the ticket's one exception). */
 const URGENT_IN_TEXT = /\burgent\b/i;
 
@@ -38,8 +40,10 @@ export function chatPushService(
       pushPlain: (n: { title: string; body: string; link: string }) => Promise<boolean>;
       notify: (input: NotifyInput) => Promise<unknown>;
     };
-    /** The owner's quiet hours, read from Settings. Null: the owner set none, so there is no hold. */
+    /** The owner's quiet hours, read from Settings. Null: they set none, so the default window applies. */
     quietHours: () => Promise<QuietHours | null>;
+    /** The time zone the default window is read in. */
+    timeZone: string;
     now?: () => Date;
     log?: (msg: string) => void;
   },
@@ -103,7 +107,7 @@ export function chatPushService(
         else groups.set(key, [r]);
       }
 
-      const quiet = await deps.quietHours();
+      const quiet = (await deps.quietHours()) ?? { ...DEFAULT_CHAT_QUIET, timeZone: deps.timeZone };
       const holding = inQuietHours(t, quiet);
       let pushed = 0;
       let held = 0;

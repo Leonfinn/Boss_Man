@@ -7,6 +7,7 @@ import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, notifications, ownerChatMessages, runs } from "../src/db/schema.js";
+import { chatPushService } from "../src/services/chat-push.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
@@ -17,7 +18,8 @@ afterEach(async () => {
 
 type Pushed = { url: string; headers: Record<string, string>; body: Record<string, unknown> };
 
-const SETTINGS = { quietHours: null, agentHourlyCap: 20, ntfy: { url: "https://ntfy.example.ts.net", topic: "bossman", token: "tk_secret_value_123" }, phonePush: "urgent", publicUrl: "https://bossman.example.ts.net/" };
+// A window no test time falls in, so the server's own time zone can't change a result.
+const SETTINGS = { quietHours: { start: "22:00", end: "23:00", timeZone: "UTC" }, agentHourlyCap: 20, ntfy: { url: "https://ntfy.example.ts.net", topic: "bossman", token: "tk_secret_value_123" }, phonePush: "urgent", publicUrl: "https://bossman.example.ts.net/" };
 const QUIET = { start: "00:00", end: "08:00", timeZone: "UTC" };
 
 async function setup(opts: { pushStatus?: number } = {}) {
@@ -72,6 +74,30 @@ describe("owner chat pushes (BOS-3866)", () => {
 
     expect(await c.chatPush.sweep()).toMatchObject({ pushed: 0, skipped: 1 });
     expect(c.pushed).toHaveLength(0);
+  });
+
+  it("pushes what a run posts when no owner message started it, such as a ticket report", async () => {
+    const c = await setup();
+    await c.req("PUT", "/api/notification-settings", SETTINGS);
+    const [run] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, purpose: "chat" }).returning();
+    await c.message({ text: "BOS-7 is finished: the export button works.", runId: run!.id });
+    c.setClock(new Date("2026-10-17T12:03:00Z"));
+
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 1, skipped: 0 });
+    expect(c.pushed[0]!.body.message).toBe("BOS-7 is finished: the export button works.");
+  });
+
+  it("holds pushes from 00:00 to 08:00 when the owner set no quiet hours of their own", async () => {
+    const c = await setup();
+    await c.req("PUT", "/api/notification-settings", { ...SETTINGS, quietHours: null });
+    let clock = new Date("2026-10-17T07:59:00Z");
+    const chatPush = chatPushService(c.db, { notes: c.notes, quietHours: async () => null, timeZone: "UTC", now: () => clock });
+    await c.message({ text: "Boss Man: the nightly report is ready.", createdAt: new Date("2026-10-17T01:00:00Z") });
+
+    expect(await chatPush.sweep()).toMatchObject({ pushed: 0, held: 1 });
+    clock = new Date("2026-10-17T08:00:10Z");
+    expect(await chatPush.sweep()).toMatchObject({ pushed: 1 });
+    expect(c.pushed).toHaveLength(1);
   });
 
   it("batches unprompted messages within two minutes into one push", async () => {
