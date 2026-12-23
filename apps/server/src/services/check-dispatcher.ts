@@ -389,6 +389,17 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
     return Math.max(1, n);
   }
 
+  /** BOS-4671: `checkQueue.mergeRoom` over the machines that can be given a check now, the runner capped as in `pump`. */
+  async function mergeRoom(companyId: string, now: Date, withinMs: number) {
+    const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId));
+    const up = !!runner && deps.isConnected(runner.id) && deps.can(runner.id);
+    const cap = (runner && runnerSlots.get(runner.id)) ?? Infinity;
+    const usable = (await machines(companyId))
+      .filter((m) => m.workerId || up)
+      .map((m) => (m.workerId ? m : { ...m, limit: Math.min(m.limit, cap) }));
+    return queue.mergeRoom(companyId, usable, now, withinMs);
+  }
+
   /**
    * The whole number of checks a company can run at once: the runner's slots plus each ready worker's limit. The merge
    * train seats one member per slot (DR-059), so its seats grow with the machines; with no worker this is the slots setting.
@@ -449,6 +460,7 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
     capacity,
     mergeCapacity,
     machines,
+    mergeRoom,
 
     /** Resolves once no worker's code is being packed (it keeps waiting while new ones start). */
     async settled() {

@@ -16,7 +16,7 @@
 //  - while a project's main is red only jobs fixing main run (merge jobs of other tickets wait, they don't fail); pre-review jobs keep running;
 //  - a passed job on the same tree satisfies a request of equal or narrower scope, so the same tree is never checked twice;
 //  - a job never leaves the queue without a recorded reason (stuck / cancelled / re-queued all carry one).
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { agents, checkJobLogs, checkJobs, checkWorkers, companies, projects, settings, tickets } from "../db/schema.js";
 import { BACKGROUND_LANE_AGE_KEY, checkPriority, isBackgroundLaneTitle, laneAgeMinutes, laneWords, readLaneAgeMinutes } from "./check-gate.js";
@@ -203,6 +203,8 @@ const declineOf = (j: CheckJob, code: CheckDecline["code"], text: string, expect
 
 /** One machine as the queue view sees it, for "why it waits" (BOS-1602). */
 export type MachineView = { workerId: string | null; limit: number; policy: SlotPolicy };
+
+export type MergeRoom = { free: boolean; fullAt: Date | null; queued: Map<string, Date | null> };
 
 export function checkQueue(db: Db) {
   async function slots(): Promise<number> {
@@ -1103,6 +1105,60 @@ export function checkQueue(db: Db) {
     };
   }
 
+  /**
+   * BOS-4671: the merge slots on these machines, judged by the dispatcher's own rule (`admits`). `free`: a merge check could
+   * start now. `fullAt`: the latest moment within `withinMs` when none could, whatever filled them (null: one always could).
+   * `queued`: since when each ticket's merge check has waited in line (null: running, or held back, so a free slot would not take it).
+   */
+  async function mergeRoom(companyId: string, machines: MachineView[], now: Date, withinMs: number): Promise<MergeRoom> {
+    const workers = machines.flatMap((m) => (m.workerId ? [m.workerId] : []));
+    const from = new Date(now.getTime() - withinMs);
+    const rows = await db
+      .select({ workerId: checkJobs.workerId, companyId: checkJobs.companyId, kind: checkJobs.kind, scope: checkJobs.scope, state: checkJobs.state, startedAt: checkJobs.startedAt, endedAt: checkJobs.endedAt })
+      .from(checkJobs)
+      .where(
+        and(
+          or(eq(checkJobs.companyId, companyId), workers.length ? inArray(checkJobs.workerId, workers) : undefined),
+          or(
+            // A job silent for this long is dead and due for the stuck sweep: it does not count as a slot at work.
+            and(eq(checkJobs.state, "running"), gt(checkJobs.lastOutputAt, new Date(now.getTime() - DEFAULT_NO_OUTPUT_MINUTES * 60_000))),
+            and(inArray(checkJobs.state, ["passed", "failed", "cancelled", "stuck"]), gt(checkJobs.queuedAt, new Date(now.getTime() - 24 * 3_600_000)), gt(checkJobs.endedAt, from)),
+          ),
+        ),
+      );
+    const served = await servable(now);
+    const ids = new Set(served.map((j) => j.id));
+    const quickWaits = served.some((j) => j.companyId === companyId && !isLong(j));
+    const forMerge = machines.filter((m) => m.policy.takes !== "checks");
+    const full = (at: number) =>
+      forMerge.length > 0 &&
+      forMerge.every((m) => {
+        const use: SlotUse = { merge: 0, check: 0, longCheck: 0 };
+        for (const r of rows) {
+          if (m.workerId ? r.workerId !== m.workerId : r.workerId !== null || r.companyId !== companyId) continue;
+          if (!r.startedAt || r.startedAt.getTime() > at || (r.state !== "running" && r.endedAt!.getTime() <= at)) continue;
+          if (r.kind === "merge") use.merge++;
+          else {
+            use.check++;
+            if (r.scope === "full") use.longCheck++;
+          }
+        }
+        return !admits(m.limit, m.policy, use, { kind: "merge", scope: "full", fixesMain: false }, { quickWaits });
+      });
+    // Use only drops when a job ends, so the latest full moment is now or just before an end.
+    const ends = rows.flatMap((r) => (r.state !== "running" && r.startedAt ? [r.endedAt!.getTime()] : [])).sort((a, b) => b - a);
+    const fullNow = full(now.getTime());
+    const fullAt = fullNow ? now.getTime() : ends.find((end) => full(end - 1));
+    const live = await db
+      .select({ id: checkJobs.id, ticketId: checkJobs.ticketId, state: checkJobs.state, queuedAt: checkJobs.queuedAt, lastOutputAt: checkJobs.lastOutputAt })
+      .from(checkJobs)
+      .where(and(inArray(checkJobs.state, ["queued", "running"]), eq(checkJobs.companyId, companyId), eq(checkJobs.kind, "merge")));
+    // A job put back in line (a runner swap) keeps its old queue time; it has waited only since it last wrote.
+    const queued = new Map(live.map((j) => [j.ticketId, ids.has(j.id) ? new Date(Math.max(j.queuedAt.getTime(), j.lastOutputAt?.getTime() ?? 0)) : null]));
+    for (const j of live) if (j.state === "running") queued.set(j.ticketId, null);
+    return { free: forMerge.length > 0 && !fullNow, fullAt: fullAt === undefined ? null : new Date(fullAt), queued };
+  }
+
   /** The owner's merge train switch (BOS-1366, DR-059): off unless set to true. */
   async function train(): Promise<boolean> {
     const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, MERGE_TRAIN_KEY));
@@ -1169,5 +1225,5 @@ export function checkQueue(db: Db) {
     return order[0] ?? null;
   }
 
-  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, trainUnprovenCap, spareSlots, laneAge, setLaneAge, place, liveMergeOrder, liveMergeSince, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, nextForWorker, progress, complete, readLog, failedJobs, logChars, squeezeFindings, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
+  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, trainUnprovenCap, spareSlots, mergeRoom, laneAge, setLaneAge, place, liveMergeOrder, liveMergeSince, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, nextForWorker, progress, complete, readLog, failedJobs, logChars, squeezeFindings, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
 }

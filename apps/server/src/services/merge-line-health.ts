@@ -143,8 +143,10 @@ export type HealthOpts = {
   pause?: LinePause | null;
   /** BOS-3247: the open stuck-work faults that mean merges are not moving (line-faults.ts). The banner's words come from the first. */
   faults?: LineFault[] | null;
-  /** BOS-4671: when a check slot was last busy (epoch ms; `now` while one is working); null/absent when that isn't known. */
+  /** BOS-4671: when merges were last at work, or every slot one could use was taken (epoch ms); null/absent when that isn't known. */
   busyAt?: number | null;
+  /** BOS-4671: the longest-waiting ticket a free merge slot would take, since when both have been so, and how many wait. */
+  emptySlot?: { ref: string | null; title: string; since: number; waiting: number } | null;
   /** BOS-2505: when the last ticket of the line is expected to land (epoch ms, from lineClearAt); null/absent when it can't be told yet. */
   clearAt?: number | null;
   /** BOS-3477: how many tickets clearAt covers (merge-queue.ts counts the ones lineClearAt used). */
@@ -201,10 +203,14 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
   // has it and whether they have started a run on it, or that nobody has picked it up yet. The checks below stay for what no
   // fault covers yet (a deadline not reached).
   const overLimit = running.filter((r) => r.overLimit);
-  // BOS-4671: a grown queue, or a long gap since the last landing, is slow and not stuck while the checks work. Just after a
-  // runner swap or restart none is running yet, so a slot busy a moment ago counts too.
+  // BOS-4671: a grown queue, or a long gap since the last landing, is slow and not stuck while the checks work, unless a
+  // slot stays empty that a waiting ticket could use. Just after a runner swap or restart none is running yet, so work a
+  // moment ago counts too.
   const sinceBusyMin = opts.busyAt == null ? Infinity : Math.round((nowMs - opts.busyAt) / 60_000);
-  const working = !overLimit.length && (running.length > 0 || sinceBusyMin < EMPTY_MERGE_SLOT_MIN);
+  const slot = opts.emptySlot;
+  const slotEmptyMin = slot ? Math.round((nowMs - Math.max(slot.since, lastLanded ?? 0)) / 60_000) : 0;
+  const slotLeftEmpty = slotEmptyMin >= EMPTY_MERGE_SLOT_MIN;
+  const working = !overLimit.length && !slotLeftEmpty && (running.length > 0 || sinceBusyMin < EMPTY_MERGE_SLOT_MIN);
   const open = (opts.faults ?? []).filter((f) => !(working && !f.ciWait && (f.kind === "queue-growing" || f.kind === "no-landing")));
   if (open.length) {
     const f = open[0]!;
@@ -261,8 +267,20 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
       others: mergeable.length - 1,
     };
   }
-  // A slot left empty while tickets it would take wait. A fresh approval after a quiet night is not stuck. Rows that
-  // wait on main, an update, the runner or another ticket are left out: a free slot would not take them.
+  // BOS-3243 (settled fact who-is-acting): says what fixes it, never a fixed "the CEO looks at", which no run backs.
+  const getMoving = "Get the line moving again: check its places, running checks, runner and the ticket that holds the landing turn.";
+  if (slot && slotLeftEmpty) {
+    return {
+      state: "stuck",
+      cause: "no_landing",
+      title: `A merge slot has been empty for ${waitedText(slotEmptyMin)} while ${refOf(slot)} waits to merge`,
+      reason: `${figureText("mergeQueue.forBossMan", slot.waiting)}, and ${refOf(slot)} has not started its check although a slot could take it`,
+      fix: getMoving,
+      others: slot.waiting - 1,
+    };
+  }
+  // Nothing at all at work while tickets wait. A fresh approval after a quiet night is not stuck. Rows that wait on main,
+  // an update, the runner or another ticket are left out: a free slot would not take them.
   // BOS-2361: merges waiting for another ticket's landing turn count here too: a turn held long with nothing landing is
   // this stall (they were left out, so a line where every merge waited on the holder read healthy).
   const turnWaiting = waiting.filter((w) => w.actor === "system" && !w.decisionId && w.state === "waiting_for_turn");
@@ -277,8 +295,7 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
       cause: "no_landing",
       title: sinceLandingMin === null ? `Nothing has merged lately, with ${figureText("mergeQueue.forBossMan", stalled)}` : `Nothing has merged for ${waitedText(sinceLandingMin)}`,
       reason: `${figureText("mergeQueue.forBossMan", stalled)}, and none has landed in that time${running.length ? "; the running check is not finishing" : "; no check is running"}${turnWaiting.length ? `; ${turnWaiting.length} wait${turnWaiting.length === 1 ? "s" : ""} for another ticket's landing turn` : ""}`,
-      // BOS-3243 (settled fact who-is-acting): says what fixes it, never a fixed "the CEO looks at", which no run backs.
-      fix: "Get the line moving again: check its places, running checks, runner and the ticket that holds the landing turn.",
+      fix: getMoving,
       others: stalled - 1,
     };
   }
