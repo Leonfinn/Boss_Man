@@ -21,6 +21,10 @@ case "$3" in
     echo "$d" >"$FAKE_STATE/$(key "$dst")" ;;
   inspect)
     ref=$4; fmt=${5:-}
+    # BOS-4141: FAKE_DENIED answers a refusal, FAKE_503 a registry fault, FAKE_NOT_FOUND missing digest, on every read.
+    [ -z "${FAKE_DENIED:-}" ] || { echo "ERROR: $ref: denied: denied" >&2; exit 1; }
+    [ -z "${FAKE_503:-}" ] || { echo "ERROR: unexpected status from GET request to https://ghcr.io/v2/x: 503 Service Unavailable" >&2; exit 1; }
+    [ -z "${FAKE_NOT_FOUND:-}" ] || { echo "ERROR: $ref: not found" >&2; exit 1; }
     case "$ref" in *@*) d=${ref#*@} ;; *) d=$(cat "$FAKE_STATE/$(key "$ref")") ;; esac
     case "$fmt" in
       --raw) printf '{"manifests":[{"digest":"%s","platform":{"os":"linux","architecture":"amd64"}},{"digest":"%s","platform":{"os":"linux","architecture":"arm64"}},{"digest":"sha256:cc","platform":{"os":"unknown","architecture":"unknown"}}]}\n' "$FAKE_DA" "$FAKE_DB" ;;
@@ -54,10 +58,14 @@ esac
 EOF
 cat >"$S/bin/cosign" <<'EOF'
 #!/usr/bin/env bash
+if [ -n "${FAKE_COSIGN_503:-}" ]; then
+  echo 'Error: signing digest: Post "https://rekor.sigstore.dev/api/v1/log/entries": POST https://rekor.sigstore.dev/api/v1/log/entries giving up after 4 attempt(s)' >&2
+  exit 1
+fi
 [ -z "${FAKE_NO_SIG:-}" ]
 EOF
 chmod +x "$S/bin/docker" "$S/bin/cosign"
-run() { env -i PATH="$S/bin:$PATH" FAKE_STATE="$S/state" FAKE_DA="$DA" FAKE_DB="$DB" GITHUB_REPOSITORY=acme/boss-man "$@"; }
+run() { env -i PATH="$S/bin:$PATH" TMPDIR="$S" FAKE_STATE="$S/state" FAKE_DA="$DA" FAKE_DB="$DB" GITHUB_REPOSITORY=acme/boss-man "$@"; }
 P="scripts/publish-images.sh"
 
 # Prefixes: the default is ghcr.io of the owner; lower case; an unlisted registry is refused.
@@ -115,6 +123,30 @@ rm -f "$S/state/blob_reads"
 if run "$V" FAKE_BLOB_FAIL=99 PUBLISH_READ_TRIES=3 PUBLISH_READ_STEP=0 $P verify boss-man-server "$D1" 2>"$S/err"; then fail "an attestation that never reads must fail"; fi
 grep -q "still cannot be read after 3 tries" "$S/err" || fail "the failure must say it ran out of tries: $(cat "$S/err")"
 rm -f "$S/state/blob_reads"
+# BOS-4448: an outage that outlasts the retries makes verify exit 75, so a caller can tell "unknown" from "not signed".
+rc=0; run "$V" FAKE_COSIGN_503=1 RETRY_TRIES=1 RETRY_PAUSE=0 $P verify boss-man-server "$D1" >/dev/null 2>"$S/err" || rc=$?
+[ "$rc" = 75 ] || fail "verify must exit 75 when Sigstore keeps failing, got $rc: $(cat "$S/err")"
+grep -q "kept failing" "$S/err" || fail "the Sigstore outage must be named: $(cat "$S/err")"
+rc=0; run "$V" FAKE_BLOB_FAIL=99 PUBLISH_READ_TRIES=2 PUBLISH_READ_STEP=0 $P verify boss-man-server "$D1" >/dev/null 2>"$S/err" || rc=$?
+[ "$rc" = 75 ] || fail "verify must exit 75 when the registry keeps failing on attestation reads, got $rc: $(cat "$S/err")"
+rm -f "$S/state/blob_reads"
+# BOS-4141: a refusal (denied) is not read again: it fails at once, naming it.
+if run "$V" FAKE_DENIED=1 PUBLISH_READ_STEP=0 $P digest "$T" 2>"$S/err"; then fail "a denied read must fail"; fi
+grep -q 'not on a transient fault' "$S/err" || fail "a denied read must fail at once: $(cat "$S/err")"
+grep -q 'cannot be read yet' "$S/err" && fail "a denied read was retried: $(cat "$S/err")"
+# A read by digest that is not found is not waited for either (only a just-written tag can lag).
+if run FAKE_NOT_FOUND=1 PUBLISH_READ_STEP=0 $P digest "ghcr.io/me/x@sha256:$(printf 'e%.0s' {1..64})" >/dev/null 2>"$S/err"; then fail "a missing digest must fail"; fi
+grep -q 'not on a transient fault' "$S/err" || fail "a missing digest must fail at once: $(cat "$S/err")"
+grep -q 'cannot be read yet' "$S/err" && fail "a missing digest was retried: $(cat "$S/err")"
+# digest-if-any: the digest when the reference exists, nothing when it does not, a failure when the registry kept failing.
+[ "$(run $P digest-if-any "$T")" = "$D1" ] || fail "digest-if-any must give the digest of an existing tag"
+out=$(run $P digest-if-any ghcr.io/me/boss-man-netguard:sha-000000000000 2>"$S/err") || fail "digest-if-any must not fail on a missing tag"
+[ -z "$out" ] || fail "digest-if-any must print nothing for a missing tag, got: $out"
+if run FAKE_503=1 RETRY_PAUSE=0 $P digest-if-any "$T" >/dev/null 2>"$S/err"; then fail "digest-if-any must fail when the registry keeps failing"; fi
+grep -q 'kept failing' "$S/err" || fail "the outage must be named, not read as no image: $(cat "$S/err")"
+# version-commit: an outage is not "no image has this version".
+if run IMAGE_PREFIXES="ghcr.io/vc" FAKE_503=1 RETRY_PAUSE=0 $P version-commit 0.1.0-beta.7 >/dev/null 2>"$S/err"; then fail "version-commit must fail when the registry keeps failing"; fi
+grep -q 'kept failing' "$S/err" || fail "version-commit must name the outage: $(cat "$S/err")"
 
 # release.json: digest per image and per architecture, both registries agree.
 for n in server launcher netguard; do echo "$D1" >"$S/state/ghcr.io_me_boss-man-${n}_sha-0123456789ab"; echo "$D1" >"$S/state/docker.io_me2_boss-man-${n}_sha-0123456789ab"; done
@@ -178,7 +210,7 @@ if wm "$WSAME" 2>/dev/null; then fail "a code-only commit is still behind main's
 git_w update-ref refs/remotes/origin/main "$WSAME"
 wm "$WOLD" || fail "an older commit whose workflow files match main's must pass"
 grep -qF "workflows-match \"\$SHA\"" .github/workflows/release.yml || fail "release.yml must check workflows-match on the commit it releases"
-awk '/workflows-match "\$SHA"/{w=NR} /imagetools create -t/{if(!c)c=NR} END{exit !(w && c && w < c)}' .github/workflows/release.yml || fail "release.yml must check workflows-match before it tags anything"
+awk '/workflows-match "\$SHA"/{w=NR} /imagetools create .*-t "/{if(!c)c=NR} END{exit !(w && c && w < c)}' .github/workflows/release.yml || fail "release.yml must check workflows-match before it tags anything"
 # version-commit (BOS-2602): the commit whose images already carry a version, from their revision label.
 C1=$(printf 'c%.0s' {1..40}); C2=$(printf 'd%.0s' {1..40})
 vc() { run IMAGE_PREFIXES="ghcr.io/vc" $P version-commit "$@"; }
@@ -223,7 +255,8 @@ done
 for wf in publish.yml release.yml; do
   grep -q 'use-docker-mirror.sh' ".github/workflows/$wf" || continue
   buildx=$(grep -c 'uses: docker/setup-buildx-action@v[0-9]' ".github/workflows/$wf")
-  daemon=$(grep -c 'use-docker-mirror.sh' ".github/workflows/$wf")
+  # A "paths:" list entry naming the script (release.yml starts the rehearsal when it changes) is not a step, so it is not counted.
+  daemon=$(grep -v '^ *- "' ".github/workflows/$wf" | grep -c 'use-docker-mirror.sh')
   inline=$(grep -c 'mirrors = \["mirror.gcr.io"\]' ".github/workflows/$wf")
   if [ "$buildx" != "$daemon" ] || [ "$buildx" != "$inline" ]; then
     fail "$wf must use the Docker Hub mirror for the daemon and the builder once per setup-buildx ($buildx boots, $daemon daemon steps, $inline builder configs)"

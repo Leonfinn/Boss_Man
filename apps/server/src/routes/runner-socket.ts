@@ -20,7 +20,8 @@ const behind = new Map<string, number[]>();
 /**
  * BOS-4404: the time up to which everything this runner sent has been applied: now when nothing waits, else when the
  * oldest event still waiting arrived. One runner's events are applied one at a time, so a run's "started" can wait
- * here behind other runs' events; the never-started sweep measures a run's silence up to this time, not up to now.
+ * here behind other runs' events; the never-started, lost-run, stalled-run and hung-run sweeps (BOS-4421) measure a run's
+ * silence up to this time, not up to now.
  */
 export function runnerCaughtUpTo(runnerId: string, now: Date): Date {
   const oldest = behind.get(runnerId)?.[0];
@@ -124,6 +125,9 @@ export async function runnerSocketRoutes(
               app.log.error({ err, runnerId: runner.id, companyId: runner.companyId }, "runner hello failed");
               socket.close(1011, "hello failed");
             });
+            return;
+          case "harness.versions":
+            queue = queue.then(() => runners.updateHarnessVersions(runner, msg.harnessVersions)).catch((err) => app.log.warn({ err, runnerId: runner.id }, "updating the runner's harness versions failed"));
             return;
           case "event":
             ingestWaiting++;

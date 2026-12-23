@@ -35,7 +35,8 @@ async function setup() {
 }
 
 /** Puts a skill through the full review and owner decision, so it starts out security-reviewed. */
-async function reviewedSkill(c: Awaited<ReturnType<typeof setup>>, extra = "", description?: string) {
+// BOS-3613: a skill with no instructions is refused, so the default has a line of them.
+async function reviewedSkill(c: Awaited<ReturnType<typeof setup>>, extra = "Tidy the notes.\n", description?: string) {
   const p = await c.svc.propose({ companyId: c.company.id, byAgentId: c.ceo.id, source: "draft", files: [{ path: "SKILL.md", content: b64(md(extra, description)) }], why: "Notes are messy", agentIds: [c.worker.id] });
   await c.svc.recordVerdict(c.company.id, c.reviewer.id, p.id, { bundleHash: p.bundleHash, verdict: "recommend", summary: "Fine." });
   await c.svc.decide(c.company.id, p.id, SKILL_ADD, "leon");

@@ -11,8 +11,17 @@ mkdir -p "$S/bin" "$S/fake"
 
 cat >"$S/bin/gh" <<'EOF'
 #!/usr/bin/env bash
+if [ -n "${FAKE_GH_COUNT:-}" ]; then
+  n=0; [ -f "$FAKE_GH_COUNT" ] && n="$(cat "$FAKE_GH_COUNT")"
+  n=$((n + 1)); printf '%s\n' "$n" >"$FAKE_GH_COUNT"
+  if [ -n "${FAKE_GH_403:-}" ]; then echo "gh: HTTP 403: Resource not accessible by integration" >&2; exit 1; fi
+  if [ -n "${FAKE_GH_503:-}" ] && (( n <= FAKE_GH_503 )); then echo "gh: HTTP 503: Service Unavailable" >&2; exit 1; fi
+fi
 case "$1 $2" in
-  "release list") cat "$FAKE/releases.json" | jq -r 'if length > 0 then .[0].tagName else "" end' ;;
+  "release list")
+    q='.'; case " $* " in *" --exclude-drafts "*) q='map(select(.isDraft != true))' ;; esac
+    jq -r "$q | if length > 0 then .[0].tagName else \"\" end" "$FAKE/releases.json" ;;
+  "api repos/acme/boss-man/releases/tags/rehearsal-"*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;; # GitHub finds no draft by tag
   "api repos/acme/boss-man")
     if [ -e "$FAKE/about-fail" ]; then echo "gh: HTTP 401: Bad credentials" >&2; exit 1; fi
     cat "$FAKE/about" ;;
@@ -39,6 +48,16 @@ echo "Install guide." >"$G/docs/01-install.md"
 echo "Welcome." >"$G/apps/site/src/index.html"
 echo '{"name":"x","description":"A tool","version":"1.0.0-alpha.1"}' >"$G/package.json"
 echo "code 1" >"$G/apps/server/src/a.ts"
+mkdir -p "$G/apps/site/src/guides"
+known_issues() { # $1 = checked date (or empty), $2 = full file text when given
+  if [ -n "${2:-}" ]; then printf '%s' "$2" >"$G/apps/site/src/guides/known-issues.md"; return; fi
+  {
+    printf -- '---\ntitle: Known issues\npath: /known-issues\n'
+    [ -z "${1:-}" ] || printf 'checked: %s\n' "$1"
+    printf -- '---\n\nChecked against Boss Man'\''s code.\n'
+  } >"$G/apps/site/src/guides/known-issues.md"
+}
+known_issues "$(date -u +%F)"
 changelog "" ""
 PREV="$(commit "release 2: the last release")"
 echo "$PREV" >"$S/fake/target"
@@ -90,8 +109,8 @@ out="$(run 0.1.0-beta.3 "$BAD1B" "$PREV")" && fail "a package.json description w
 echo "$out" | grep -q "^package.json:1:" || fail "package.json should be named: $out"
 # The allow list excuses a named line, with a reason.
 printf 'package.json | An alpha tool | the product is described in historical terms (test)\n' >"$S/allow.txt"
-(cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man RELEASE_DOCS_ALLOW="$S/allow.txt" "$GATE" check 0.1.0-beta.3 "$BAD1B" "$PREV") >/dev/null 2>&1 \
-  || fail "an allow-listed mention should pass"
+(cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man RELEASE_DOCS_ALLOW="$S/allow.txt" "$GATE" check 0.1.0-beta.3 "$BAD1B" "$PREV") >"$S/allow.out" 2>&1 \
+  || fail "an allow-listed mention should pass: $(cat "$S/allow.out")"
 echo '{"name":"x","description":"A tool","version":"1.0.0-alpha.1"}' >"$G/package.json"
 CODE="$(commit "wording fixed")"
 changelog "$CODE" "- A new thing you will notice."
@@ -153,10 +172,26 @@ done
 [ "$(echo "$last" | wc -l)" = 1 ] || fail "the reason is one line"
 
 # --- 7. the previous release's commit -------------------------------------------------------------------------------
-[ "$(cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man "$GATE" prev)" = "$PREV" ] \
+[ "$(cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man "$GATE" prev)" = "$PREV" ] \
   || fail "prev should print the newest release's commit"
+# BOS-4141: a GitHub 503 on `prev` is retried and succeeds; a 403 refusal fails on the first try.
+rm -f "$S/gh.count"
+got="$(cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" FAKE_GH_COUNT="$S/gh.count" FAKE_GH_503=1 RETRY_PAUSE=0 GITHUB_REPOSITORY=acme/boss-man "$GATE" prev 2>"$S/prev.err")" \
+  || fail "prev should retry a 503: $(cat "$S/prev.err")"
+[ "$got" = "$PREV" ] || fail "prev after 503 retry should print $PREV, got: $got"
+[ "$(cat "$S/gh.count")" = 3 ] || fail "prev after one 503 on release list should make 3 gh calls (list, list, api), got $(cat "$S/gh.count")"
+rm -f "$S/gh.count"
+if (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" FAKE_GH_COUNT="$S/gh.count" FAKE_GH_403=1 RETRY_PAUSE=0 GITHUB_REPOSITORY=acme/boss-man "$GATE" prev) >"$S/prev.out" 2>"$S/prev.err"; then
+  fail "prev must fail on a 403 refusal"
+fi
+[ "$(cat "$S/gh.count")" = 1 ] || fail "prev must not retry a 403 refusal, got $(cat "$S/gh.count") calls"
+# BOS-4148: a rehearsal's draft, newest in the list, is not the previous release.
+echo '[{"tagName":"rehearsal-555-1","isDraft":true},{"tagName":"v0.1.0-beta.2"}]' >"$S/fake/releases.json"
+got="$(cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man "$GATE" prev 2>"$S/prev.err")" \
+  || fail "prev stopped on a rehearsal draft: $(cat "$S/prev.err")"
+[ "$got" = "$PREV" ] || fail "prev should skip a rehearsal draft, got: $got"
 echo '[]' >"$S/fake/releases.json"
-[ -z "$(cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man "$GATE" prev)" ] || fail "no release gives an empty prev"
+[ -z "$(cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man "$GATE" prev)" ] || fail "no release gives an empty prev"
 
 # --- 8. release-notes uses the stage word ---------------------------------------------------------------------------
 notes="$(cd "$G" && RELEASE_VERSION=0.2.0-rc.1 "$REPO_ROOT/scripts/release-notes.sh" "$PREV" "$DOCSONLY")"
@@ -237,5 +272,65 @@ out="$(cd "$G" && RELEASE_DOCS_RECORD_REF=refs/remotes/origin/nothing "$GATE" co
   && fail "with no record ref, X2's own tree has no line for X2 and must not be covered"
 echo "$out" | grep -q "docs were last checked up to ${CODE:0:12}" || fail "the fallback reads X2's own line (checked up to CODE): $out"
 git -C "$G" update-ref -d refs/remotes/origin/main
+
+# --- 10. the public known issues list (rule 4) -----------------------------------------------------------------------
+echo "Status: beta." >"$G/README.md"
+# A list checked before the previous release is refused, naming both dates and what to do.
+known_issues "2020-01-01"
+KI_STALE="$(commit "known issues last checked long ago")"
+changelog "$KI_STALE" "- A new thing you will notice."
+STALE_KI="$(commit "docs checked on a stale known issues list")"
+out="$(run 0.1.0-beta.3 "$STALE_KI" "$PREV")" && fail "a known issues list older than the previous release must fail: $out"
+echo "$out" | tail -n 1 | grep -q "known issues list is older than the previous release (2020-01-01 before " || fail "the one-line reason should name both dates: $out"
+echo "$out" | grep -q "re-check every entry, update \"checked:\" in apps/site/src/guides/known-issues.md" || fail "the refusal should say what to do: $out"
+# Checked on the previous release's commit date is not older than it, so it passes.
+PREV_DATE="$(git -C "$G" show -s --format=%cs "$PREV")"
+known_issues "$PREV_DATE"
+KI_FRESH="$(commit "known issues re-checked on the previous release date")"
+changelog "$KI_FRESH" "- A new thing you will notice."
+FRESH_KI="$(commit "docs checked on a fresh known issues list")"
+out="$(run 0.1.0-beta.3 "$FRESH_KI" "$PREV")" || fail "a known issues list checked on the previous release date should pass: $out"
+echo "$out" | grep -q "ok for 0.1.0-beta.3 (beta)" || fail "pass line: $out"
+# A first release has no previous release to compare with, but the page still needs a valid checked date.
+out="$(run 0.1.0-beta.1 "$FRESH_KI" "")" || fail "a first release with a valid known issues date should pass: $out"
+# Missing or impossible dates are refused even on a first release.
+known_issues ""
+KI_NODATE="$(commit "known issues with no checked date")"
+changelog "$KI_NODATE" "- A new thing you will notice."
+NODATE_KI="$(commit "docs checked with no known issues date")"
+out="$(run 0.1.0-beta.3 "$NODATE_KI" "$PREV")" && fail "a known issues page with no checked date must fail: $out"
+echo "$out" | grep -q 'has no "checked: YYYY-MM-DD" line in its front matter' || fail "should say the checked date line is missing: $out"
+known_issues "2026-02-30"
+KI_BADDATE="$(commit "known issues with an impossible checked date")"
+changelog "$KI_BADDATE" "- A new thing you will notice."
+BADDATE_KI="$(commit "docs checked with an impossible known issues date")"
+out="$(run 0.1.0-beta.3 "$BADDATE_KI" "$PREV")" && fail "a known issues page with an impossible checked date must fail: $out"
+echo "$out" | grep -q 'which is not a real date' || fail "should say the checked date is not a real date: $out"
+rm "$G/apps/site/src/guides/known-issues.md"
+KI_MISSING="$(commit "known issues page deleted")"
+changelog "$KI_MISSING" "- A new thing you will notice."
+MISSING_KI="$(commit "docs checked with no known issues page")"
+out="$(run 0.1.0-beta.3 "$MISSING_KI" "$PREV")" && fail "a release with no known issues page must fail: $out"
+echo "$out" | grep -q 'apps/site/src/guides/known-issues.md is missing' || fail "should say the known issues page is missing: $out"
+known_issues "$(date -u +%F)"
+# BOS-4397: rule 4 reads known-issues.md from main (record_ref), not from the released commit. The Monday docs-vs-code
+# check lands the refreshed list on main after the commit Tuesday's release picks, so a stale list at the released commit
+# with a fresh list on main passes; a stale list on main is still refused.
+git -C "$G" update-ref -d refs/remotes/origin/main 2>/dev/null || true
+echo "Status: beta." >"$G/README.md"
+known_issues "2020-01-01"
+changelog "" "- A new thing you will notice."
+X_KI="$(commit "code with last week's known issues list")"
+changelog "$X_KI" "- A new thing you will notice."
+known_issues "$(date -u +%F)"
+Y_KI="$(commit "Monday docs check: refreshed known issues list on main")"
+git -C "$G" update-ref refs/remotes/origin/main "$Y_KI"
+out="$(run 0.1.0-beta.3 "$X_KI" "$PREV")" || fail "a stale list at the released commit with a fresh list on main must pass: $out"
+echo "$out" | grep -q "ok for 0.1.0-beta.3 (beta)" || fail "pass line: $out"
+known_issues "2020-01-01"
+Z_KI="$(commit "a stale known issues list on main")"
+git -C "$G" update-ref refs/remotes/origin/main "$Z_KI"
+out="$(run 0.1.0-beta.3 "$X_KI" "$PREV")" && fail "a stale known issues list on main must fail: $out"
+echo "$out" | tail -n 1 | grep -q "known issues list is older than the previous release (2020-01-01 before " || fail "the stale main refusal should name both dates: $out"
 
 echo "release-docs-gate.test.sh: ok"

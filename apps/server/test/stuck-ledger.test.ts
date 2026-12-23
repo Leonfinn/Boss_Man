@@ -242,6 +242,45 @@ describe("receipts and climbs (criterion 4)", () => {
     expect((await ctx.ladderOf(c2!.id)).rung).toBe("ceo");
   });
 
+  const raiseQueuedFault = async (key: string) => {
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: key, systemState: "ready", assigneeAgentId: ctx.dev.id }).returning();
+    return ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "blocker-done-not-moved", key, ticketId: t!.id, evidence: "Stuck.", fixerAgentId: ctx.dev.id, blocksOwner: false, clearWhen: { kind: "expectationMet", expectationId: "00000000-0000-0000-0000-000000000000" } });
+  };
+
+  it("BOS-4536: a queued wake behind its agent's live run does not climb at 60 minutes; it climbs once that run has ended", async () => {
+    const c2 = await raiseQueuedFault("k-behind-run");
+    const [live] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock }).returning();
+    ctx.advance(60);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(c2!.id)).rung).toBe("fixer");
+    await ctx.db.update(runs).set({ endedAt: clock, outcome: "done" }).where(eq(runs.id, live!.id));
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(c2!.id)).rung).toBe("ceo");
+  });
+
+  it("BOS-4536: a queued wake still climbs once it has waited past 120 minutes, even with the run still live", async () => {
+    const c2 = await raiseQueuedFault("k-behind-long-run");
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock });
+    ctx.advance(119);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(c2!.id)).rung).toBe("fixer");
+    ctx.advance(2);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(c2!.id)).rung).toBe("ceo");
+  });
+
+  it("BOS-4536: five wakes freed for one busy agent raise nothing inside the window, and all climb after 120 minutes", async () => {
+    const cards = [];
+    for (let i = 0; i < 5; i++) cards.push(await raiseQueuedFault(`k-five-${i}`));
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock });
+    ctx.advance(90);
+    await ctx.built.ledger.pass();
+    for (const c of cards) expect((await ctx.ladderOf(c!.id)).rung).toBe("fixer");
+    ctx.advance(31);
+    await ctx.built.ledger.pass();
+    for (const c of cards) expect((await ctx.ladderOf(c!.id)).rung).toBe("ceo");
+  });
+
   it("not acted on by actBy: climbs once to the CEO, parks there, and never reaches the owner", async () => {
     const card = await raised();
     ctx.advance(31);
@@ -310,6 +349,37 @@ describe("update-wait-overdue (the adapter)", () => {
     await ctx.db.delete(settings).where(eq(settings.key, "maintenance"));
     await ctx.built.alerts.sweep();
     expect((await ctx.db.select().from(decisions).where(eq(decisions.id, cards[0]!.id)))[0]!.status).toBe("withdrawn");
+  });
+
+  // BOS-4476: a held wrap-up tied to an update must not raise the false update-wait-overdue fault 60 minutes after the
+  // owner pressed while the update chain (here the server's trial and the runner update queued behind it) is still going.
+  it("a wrap-up tied to a live trial with a runner update queued raises no fault at 60 minutes after the owner's press", async () => {
+    const press = clock; // 14:00 UTC
+    const trialEnd = new Date(press.getTime() + 71 * 60_000).toISOString(); // live 14:56, trial to 15:11
+    await ctx.db.insert(settings).values({ key: "deploy_wait", value: { phase: "window", approvedAt: press.toISOString(), windowUntil: trialEnd } });
+    await ctx.db.insert(settings).values({
+      key: "maintenance",
+      value: {
+        kind: "wrapup",
+        since: press.toISOString(),
+        wrapSince: press.toISOString(),
+        forUpdate: "runner",
+        handedOverAt: new Date(press.getTime() + 56 * 60_000).toISOString(),
+        auto: { queuedAt: press.toISOString(), startsAt: trialEnd, tellAt: new Date(Date.parse(trialEnd) - 10 * 60_000).toISOString() },
+        tie: {
+          server: { decisionId: null, approvedAt: press.toISOString(), stage: "live-trial", trialEndsAt: trialEnd, joinedAt: press.toISOString(), joinedLive: false, liveAt: new Date(press.getTime() + 56 * 60_000).toISOString() },
+          runner: { queuedAt: press.toISOString(), stage: "queued", startsAt: trialEnd, why: null, joinedAt: press.toISOString() },
+        },
+      },
+    });
+    ctx.advance(65);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    // The next occurrence's shape: the runner drain has taken the wrap-up over (wrapSince kept 18:12, drain from 19:17).
+    await ctx.db.delete(settings).where(eq(settings.key, "deploy_wait"));
+    await ctx.db.update(settings).set({ value: { kind: "update", since: new Date(clock.getTime() - 5 * 60_000).toISOString(), deadline: new Date(clock.getTime() + 25 * 60_000).toISOString(), wrapSince: press.toISOString(), forUpdate: "runner" } }).where(eq(settings.key, "maintenance"));
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
   });
 });
 

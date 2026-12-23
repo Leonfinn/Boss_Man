@@ -50,7 +50,7 @@
 // lookup off the company-wide range), so it survives a server restart. Recording never fails the merge it
 // describes: a write error is swallowed. The rows carry no agent, so the brief and "what did this run do"
 // readers that count an agent's activity never see them; the brief also skips the kind outright.
-import { and, desc, eq, gte, inArray, isNull, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs, companies, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -249,6 +249,20 @@ export async function leftLineSince(db: Db, ticketId: string, since: Date): Prom
 }
 
 /**
+ * BOS-4223: true when the merge attempt was stopped (cancel_merge: a "left" row with to "cancelled") at or after `since`. A
+ * stopped attempt's merge check has nobody to reuse it (the ticket stays in review, but no new landing starts until a retry), so
+ * the landing cancels it even though the ticket is in review, unlike a ticket that went out of review and straight back.
+ */
+export async function stoppedSince(db: Db, ticketId: string, since: Date): Promise<boolean> {
+  const [row] = await db
+    .select({ at: activity.at })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, since), sql`${activity.detail}->>'event' = 'left'`, sql`${activity.detail}->>'to' = ${CANCELLED}`))
+    .limit(1);
+  return !!row;
+}
+
+/**
  * A wait for GitHub CI that no longer counts as open: the wait's own 90-minute ceiling (ci-publish.ts) ends it with a
  * `ci_wait_ended` row, so a `ci_wait_started` row older than this with no end row was lost to a crash, not still waiting.
  */
@@ -316,16 +330,96 @@ export async function checkPassedSince(db: Db, ticketId: string, since: Date): P
   return e.event === "ci_covered" || (e.event === "check_ended" && e.passed === true);
 }
 
+/** Merge-line rows after a pass that mean the seat is no longer simply waiting to land on that pass. */
+const PASSED_WAIT_ENDED = new Set([
+  "restacked",
+  "check_queued",
+  "check_started",
+  "attempt_failed",
+  "train_clash",
+  "rebuilt",
+  "refreshed",
+  "left",
+  "merged",
+  "carried_across",
+]);
+
 /**
- * BOS-3674: true when the ticket's own merge check has passed (its newest non-passive merge-line row is a passed `check_ended`)
- * and some merge check of the project is still queued or running. Such a seat is waiting its turn to land behind the change
- * ahead of it, a normal wait (5 Dec: two seats whose checks had passed waited 18 minutes behind a front check that ran 80
- * minutes). It is not a seat with no check. With nothing queued or running in the project the wait has no work ahead of it
- * to explain it, so this is false and the seat-no-check deadline applies again. Read from stored rows, so a restart keeps it.
+ * BOS-3991: true when the ticket's newest merge check passed and its GitHub CI passed or was not needed. Both halves are
+ * verified together: a passed `ci_wait_ended` or `ci_covered` row counts only when the local merge check passed too, and a
+ * `check_ended` pass only when GitHub CI did not already end failed for that check. The newest merge-line rows may be the
+ * check's pass (`check_ended`, a flaky `rerun` pass), GitHub's pass after it (`ci_wait_ended` with outcome passed, or
+ * `ci_covered`, as on 8 Dec when GitHub finished after the local check), or a later hold/turn row; any later failure,
+ * restack or new check means the pass no longer stands. Without a stored merge check job (older rows and tests that write
+ * only `check_ended`), the local pass is read from the stored row. Read from stored rows only, so a restart keeps it.
+ */
+async function passedCheckStands(db: Db, ticketId: string): Promise<boolean> {
+  const [j] = await db
+    .select({ state: checkJobs.state, startedAt: checkJobs.startedAt, endedAt: checkJobs.endedAt })
+    .from(checkJobs)
+    .where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), isNotNull(checkJobs.endedAt)))
+    .orderBy(desc(checkJobs.endedAt))
+    .limit(1);
+  const [local] = await db
+    .select({ at: activity.at, detail: activity.detail })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), inArray(sql`${activity.detail}->>'event'`, ["check_ended", "rerun"])))
+    .orderBy(desc(activity.at))
+    .limit(1);
+  const localEvent = local?.detail as unknown as MergeLineEvent | undefined;
+  // A reused pass writes a fresh `check_ended` after the job's own endedAt, so the newer of the job and the row decides.
+  const rowDecides = !!localEvent && (!j?.endedAt || local!.at.getTime() >= j.endedAt.getTime());
+  const localPassed = rowDecides
+    ? localEvent!.event === "check_ended"
+      ? localEvent!.passed === true
+      : localEvent!.event === "rerun" && localEvent!.passed === true
+    : j?.state === "passed";
+  if (!localPassed) return false;
+  const passAt = rowDecides ? local!.at : j!.endedAt!;
+  const since = j?.startedAt ?? j?.endedAt ?? passAt;
+  // The newest GitHub CI row since the check started decides; a wait still open or ended any other way is not a pass.
+  const [ci] = await db
+    .select({ detail: activity.detail })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), inArray(sql`${activity.detail}->>'event'`, ["ci_wait_started", "ci_wait_ended", "ci_covered"]), gte(activity.at, since)))
+    .orderBy(desc(activity.at))
+    .limit(1);
+  if (ci) {
+    const d = ci.detail as { event?: string; outcome?: string };
+    if (d.event === "ci_wait_started") return false;
+    if (d.event === "ci_wait_ended" && d.outcome !== "passed") return false;
+  }
+  // Any row after the pass that ends it (even one followed by a hold or turn row) means the pass no longer stands.
+  const [ended] = await db
+    .select({ id: activity.id })
+    .from(activity)
+    .where(
+      and(
+        eq(activity.ticketId, ticketId),
+        eq(activity.kind, MERGE_LINE_KIND),
+        gt(activity.at, passAt),
+        or(
+          inArray(sql`${activity.detail}->>'event'`, [...PASSED_WAIT_ENDED]),
+          sql`(${activity.detail}->>'event' in ('check_ended', 'rerun') and coalesce(${activity.detail}->>'passed', '') <> 'true')`,
+          sql`(${activity.detail}->>'event' = 'ci_wait_ended' and coalesce(${activity.detail}->>'outcome', '') <> 'passed')`,
+        ),
+      ),
+    )
+    .limit(1);
+  return !ended;
+}
+
+/**
+ * BOS-3674/BOS-3991: true when the ticket's own merge check has passed (including when GitHub CI ended passed after it, via
+ * `ci_wait_ended` or `ci_covered`, or a later hold/turn row) and some merge check of the project is still queued or running.
+ * Such a seat is waiting its turn to land behind the change ahead of it, a normal wait (5 Dec: two seats whose checks had
+ * passed waited 18 minutes behind a front check that ran 80 minutes; 8 Dec: BOS-3988 waited behind BOS-3593's check after
+ * its own local check and GitHub CI had both passed). It is not a seat with no check. With nothing queued or running in the
+ * project the wait has no work ahead of it to explain it, so this is false and the deadline applies again. Read from stored
+ * rows, so a restart keeps it.
  */
 export async function passedCheckWaitingToLand(db: Db, ticketId: string, projectId: string): Promise<boolean> {
-  const last = await lastEvent(db, ticketId, true);
-  if (!last || last.detail.event !== "check_ended" || last.detail.passed !== true) return false;
+  if (!(await passedCheckStands(db, ticketId))) return false;
   const [ahead] = await db
     .select({ id: checkJobs.id })
     .from(checkJobs)
@@ -385,6 +479,24 @@ export async function recordCancelled(db: Db, t: { id: string; companyId: string
   await lineEvent(db, t, e, before);
   if (await leftLineSince(db, t.id, before)) return;
   await record(db, { companyId: t.companyId, ticketId: t.id, kind: MERGE_LINE_KIND, summary: summaryOf(e), detail: e as unknown as Record<string, unknown>, at: new Date() });
+}
+
+/**
+ * BOS-4171: true when the ticket's last merge-line "approved", "attempt" or "left" row is a stop by cancel_merge (a "left"
+ * to cancelled) and nothing has started a merge since. Such a merge was stopped on purpose, not interrupted, so the sweep's
+ * automatic retry and its "merge didn't finish" card leave it alone until someone starts a new attempt (retry_merge or the
+ * owner's merge button), which writes a newer "attempt" row. A server restart writes no such row, so an interrupted merge is
+ * still retried as before. An approval after the stop also ends the skip: it is a fresh decision to merge.
+ */
+export async function lastAttemptCancelled(db: Db, ticketId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ detail: activity.detail })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), inArray(sql`${activity.detail}->>'event'`, ["approved", "attempt", "left"])))
+    .orderBy(desc(activity.at))
+    .limit(1);
+  const e = row?.detail as unknown as MergeLineEvent | undefined;
+  return e?.event === "left" && e.to === CANCELLED;
 }
 
 const sameHold =(a:Extract<MergeLineEvent, { event: "hold_started" }>, b: Extract<MergeLineEvent, { event: "hold_started" }>) =>

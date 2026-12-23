@@ -12,7 +12,7 @@ This is the short path from nothing to a working Boss Man on a Linux host with D
 
 ## What you need first
 
-- **A 64-bit Linux host** with **Docker Engine** and **Docker Compose v2** (the `docker compose` command). Check with `docker compose version`. The compose files use secrets, profiles and the top-level `name:` setting. The repo doesn't state an exact minimum Compose version, except that the optional blue/green setup needs 2.24 or newer. There is no measured minimum for RAM or disk yet (BOS-212); the website's install guide gives estimates under "What machine do I need". With the launcher, each runner gets 2 GB, plus 1 GB per agent at once, plus 5 GB per check: 13 GB with the defaults (6 agents, 1 check). It is kept within the host's memory less 2 GB. See [docs/29, "Memory limits"](29-tune-and-troubleshoot.md#memory-limits).
+- **A 64-bit Linux host** with **Docker Engine** and **Docker Compose v2** (the `docker compose` command). Check with `docker compose version`. The compose files use secrets, profiles and the top-level `name:` setting. The repo doesn't state an exact minimum Compose version, except that the optional blue/green setup needs 2.24 or newer. There is no measured minimum for RAM or disk yet (BOS-212); the website's install guide gives estimates under "What machine do I need". With the launcher, each runner gets 2 GB, plus 1 GB per agent at once, plus 5 GB per check: 13 GB with the defaults (6 agents, 1 check). It is kept within the host's memory less 15% (at least 4 GB) for the server and database. See [docs/29, "Memory limits"](29-tune-and-troubleshoot.md#memory-limits).
 - **Mac and Windows: preview, through Docker Desktop.** On a Mac with Apple silicon (Docker Desktop 4.99, tested on 29 Nov 2026), the agent fence and the network guard are both proven (decision record DR-049, [docs/27](27-netguard.md)). An Intel Mac and Windows (WSL2) are expected to work but are not yet proven. This build-from-source guide is written for Linux; on a Mac or Windows use the ready-made images, [docs/35](35-install-from-images.md), which has the Docker Desktop steps. If you do build from source under Docker Desktop, set `BOSSMAN_DOCKER_GID=0` in `.env` (the `stat -c %g` line below is a Linux command and does not work on a Mac): inside Docker Desktop the socket's group is root.
 - **On Proxmox, a VM, not an LXC container.** Install Docker in the VM and follow these steps inside it. Why: [docs/32-proxmox.md](32-proxmox.md). (These are the build-from-source steps. An LXC container is covered only by the one-command install from ready-made images in [docs/35](35-install-from-images.md).)
 - **These tools on the host:** `git`, `openssl`, `curl`, and a normal Linux shell with `stat`.
@@ -44,7 +44,7 @@ Not yet confirmed on a real host (tested with a stand-in Docker only, 23 Nov 202
 
 - The commands are written for a **root shell**. On a normal Linux host, either run them as root, or put `sudo` in front of each command (a redirect such as `> file` then needs `sudo sh -c '...'`), or add your user to the `docker` group. On TrueNAS there is no `sudo`: use the root shell.
 - Each command is in its own box. Copy it whole.
-- Where you see something in `<angle brackets>`, replace it, brackets and all. `<host-ip>` is your host's address on your home network.
+- Where you see something in `<angle brackets>`, replace it, brackets and all. No command in a box has one: those boxes paste as they stand, and read what they need from the machine or from `.env`. A value only you know (your own repo's address) is a step of its own that says what to type.
 
 ## If you're on TrueNAS SCALE
 
@@ -82,12 +82,12 @@ You should see the folder listed.
 
 ## 2. Get the code onto the host
 
-How the host reads the code depends on the repo. Use the case that matches yours. Replace `<repo-https-url>` and `<repo-ssh-url>` with your repo's own addresses (the clone address your git host shows).
+How the host reads the code depends on the repo. Use the case that matches yours.
 
-**Public repo: https, no key.** Clone it into `<install-dir>/src`:
+**Public repo: https, no key.** Clone Boss Man's public repo into `<install-dir>/src`:
 
 ```sh
-git clone <repo-https-url> $B/src
+git clone https://github.com/Leonfinn/Boss_Man.git $B/src
 ```
 
 **Private repo: a read-only deploy key, one per host.** A deploy key is an SSH key that gives read access to one repo. Do not reuse another host's key.
@@ -105,10 +105,11 @@ git clone <repo-https-url> $B/src
    ```
 
 3. In your git host, add it as a deploy key on the repo, with write access **off**. On GitHub: the repo's Settings > Deploy keys > Add deploy key.
-4. Clone with the key. `-c core.sshCommand=...` also saves the setting in the checkout, so later `git pull` and `git ls-remote` use the same key:
+4. Say which repo to clone. Type `REPO=` followed by your repo's SSH clone address (the one your git host shows), with no spaces, and press Enter. For example: `REPO=git@github.com:example/boss-man.git`.
+5. Clone with the key. `-c core.sshCommand=...` also saves the setting in the checkout, so later `git pull` and `git ls-remote` use the same key. If you skipped step 4, it stops with "set REPO to your repo SSH address first" and clones nothing:
 
    ```sh
-   git clone -c core.sshCommand="ssh -i $B/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$B/known_hosts" <repo-ssh-url> $B/src
+   git clone -c core.sshCommand="ssh -i $B/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$B/known_hosts" "${REPO:?set REPO to your repo SSH address first}" $B/src
    ```
 
    The first time, ssh asks whether to trust the git host. Type `yes` only if the fingerprint matches the one your git host publishes (for GitHub, its "SSH key fingerprints" page).
@@ -171,7 +172,7 @@ Boss Man reads a file called `.env` in the repo folder. This one:
 - turns on the **launcher**, which starts each company's runner for you. It is the only container that can reach Docker, and it accepts only "start, stop or restart company X's runner";
 - opens the web page on your host's LAN address only.
 
-Before you run the command, replace `<host-ip>` (the `BOSSMAN_BIND` line) with your host's address on your home network, for example `192.168.1.20`. The command reads the Docker socket's group number for you.
+The command reads the Docker socket's group number and the host's own address (the first one `hostname -I` prints) for you, so you can paste it as it is. You check the address after it.
 
 ```sh
 cat > $B/src/.env <<EOF
@@ -180,7 +181,7 @@ BOSSMAN_LAUNCHER=1
 BOSSMAN_DOCKER_GID=$(stat -c %g /var/run/docker.sock)
 BOSSMAN_DATA=$B/data
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
-BOSSMAN_BIND=<host-ip>
+BOSSMAN_BIND=$(hostname -I | cut -d ' ' -f 1)
 BOSSMAN_HOST_PORT=3100
 BOSSMAN_INSECURE_COOKIES=1
 BOSSMAN_DEPLOYER=$B/deployer
@@ -210,7 +211,13 @@ Check the file:
 cat $B/src/.env
 ```
 
-`BOSSMAN_DOCKER_GID` should be a number (the compose file's default is 999), and `BOSSMAN_BIND` should be your address.
+`BOSSMAN_DOCKER_GID` should be a number (the compose file's default is 999), and `BOSSMAN_BIND` should be your host's address on your home network. To see that line alone:
+
+```sh
+grep '^BOSSMAN_BIND=' $B/src/.env
+```
+
+It prints, for example, `BOSSMAN_BIND=192.168.1.20`. If it shows another address (a host with Docker or a VPN can list one of its own addresses first), open the file with `nano $B/src/.env`, change the address on that line, and save with Ctrl+O, Enter, then Ctrl+X. If it shows nothing after the `=`, the web page is reachable from the host itself only (the compose file then uses `127.0.0.1`).
 
 ## 5. Build the images and start Boss Man
 
@@ -242,23 +249,21 @@ docker compose ps
 
 You should see `db` and `server` as running (the server `healthy` after a short wait) and `launcher` running.
 
-Check the server answers:
+Check the server answers. The command reads the address and port from your `.env`, so run it in `$B/src`:
 
 ```sh
-curl -sS http://<host-ip>:<your BOSSMAN_HOST_PORT, 3100 unless you changed it>/api/health
+BIND=$(grep -s '^BOSSMAN_BIND=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); PORT=$(grep -s '^BOSSMAN_HOST_PORT=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); curl -sS "http://${BIND:-127.0.0.1}:${PORT:-3100}/api/health"
 ```
-
-For example, `curl -sS http://192.168.1.50:3100/api/health`.
 
 A good answer is a short line of JSON. The database tables are created by themselves when the server starts.
 
 If you see `Connection refused`, the server has not started yet or the port is wrong. Wait a minute and run the command again, and check that the port matches `BOSSMAN_HOST_PORT` in your `.env`. If it still fails after a few minutes, run `docker compose ps` and `docker compose logs server` to see why the server is not running, and see [docs/29](29-tune-and-troubleshoot.md).
 
-Container logs are capped so they can't slowly fill the disk: each container keeps at most 3 files of 10 MB (`docker compose logs` shows what is kept). To change that, set `BOSSMAN_LOG_MAX_SIZE` and `BOSSMAN_LOG_MAX_FILE` in `.env` (compose services; runners the launcher starts keep the fixed 10m × 3). A new cap applies to a container when it is next recreated by an update.
+Container logs are capped so they can't slowly fill the disk: each container keeps at most 3 files of 10 MB (`docker compose logs` shows what is kept). To change that, set `BOSSMAN_LOG_MAX_SIZE` and `BOSSMAN_LOG_MAX_FILE` in `.env` (`images.env` on the packaged install), for the compose services; the containers Boss Man starts itself (runners, network guards, and the server, launcher and updater it re-creates at an update) keep the fixed 10m × 3. A new cap applies to a container when it is next recreated. On the packaged install, `db`, `backup` and `proxy` belong to `docker-compose.images.yml` on the host, so an **Install** on the Updates page never recreates them: a change to `images.env`, and the cap itself on an install made before it existed, reaches them when you download the new compose file and run `docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy` once (see docs/35, "Container log limit"). The launcher and updater are recreated by the updater, and the one doing it is the one already running, so an older install gets their cap one update later than the server's.
 
 ## 6. Open the web page and make the owner account
 
-On your own computer, open `http://<host-ip>:3100` in a browser. Use the port from your `.env`.
+On your own computer, open `http://`, the `BOSSMAN_BIND` address and `:3100` in a browser, for example `http://192.168.1.20:3100`. Use the port from your `.env`.
 
 You see "Create the owner account. There's only one, and it controls every company on this server."
 1. Type a **Username** and a **Password** (at least 12 characters).
@@ -313,16 +318,31 @@ Paste it and save. Then choose **Check the token against <project>**.
 Check it worked: the message says "The token can read and push to the repo." If it says it can read but not push, add write permission to the token.
 
 **Optional: a second account for the merge gate's CI branches.** The first time the gate pushes a CI branch with no `GIT_CI_TOKEN` set, Boss Man puts one card in your queue asking for it (once; answering "Keep the emails" keeps the emails and it never asks again, and adding the token closes the card by itself). The fine-grained token screen was seen on a real account on 23 Nov 2026: for a collaborator it offers only the account itself as resource owner, so it can't reach the repo. The classic-token steps below are not yet confirmed on a real account. GitHub emails the account that pushed a branch whenever a GitHub Actions run on it fails. Boss Man's merge gate pushes a `bossman-ci/<ticket>` branch for every merge, so with one token a failed run there emails the token's owner. To send those emails elsewhere, use a second (bot) account:
-1. Create the account (or use a teammate's) and add it as a collaborator with write access to the repo. As that account, accept the invitation; the repo shows under Your repositories.
-2. As that account, create a classic token: profile picture → Settings → Developer settings → Personal access tokens → Tokens (classic) → Generate new token → Generate new token (classic). Tick the scopes **repo** and **workflow**, and copy the token. It has to be classic because a fine-grained token only reaches repos owned by its resource owner, not repos you are a collaborator on. A classic token can't be limited to one repository (the classic screen has no repository picker): it reaches whatever the account can reach. Keep the limit in the account: a dedicated account that is a collaborator only on this repo, owns no repos of its own and belongs to no organisations. If the repo belongs to an organisation, a fine-grained token with the organisation as resource owner (Contents and Workflows read and write) also works. Choose No expiration for a dedicated account, or set a reminder: when an expiring token lapses, the gate's CI pushes fail until you replace it.
-3. In Boss Man, open Settings → Money and access → Secrets, choose **Add**, then **Merge gate token (second account)** (secret name `GIT_CI_TOKEN`), paste the token and grant it to the company; the card closes itself once the token is granted. Add `GIT_CI_USERNAME` only if your git host needs a user name (GitHub does not).
-4. Last, as the second account, open Settings → Notifications → System → Actions and untick **Email** (not yet confirmed on GitHub's current screen). This is safe: runs on main are pushed with the owner's own token, so those emails still reach the owner. Without this step GitHub emails the second account about failed gate runs, and its address can still reach you.
+1. Create the account (or use a teammate's) with an email address that you or a teammate read, and add it as a collaborator with write access to the repo. As that account, accept the invitation; the repo shows under Your repositories. (Not yet confirmed on GitHub's current screen.)
+2. As that account, check the email address is one somebody reads: profile picture → Settings → **Emails** (in the "Access" section). The **Primary email address** should be a verified address that you or a teammate check; add one under "Add email address" and verify it if not. GitHub sends this account's security notices, password-reset links and Support replies there. When our own second account was suspended in December 2026, getting it back meant a password reset by email (BOS-4311). Step 6 stops the failed-run emails, so this address stays quiet the rest of the time. (Not yet confirmed on GitHub's current screen; from GitHub's docs, read 16 Dec 2026.)
+3. As that account, turn on two-factor sign-in, save the recovery codes, then add a passkey. All three are under profile picture → Settings → **Password and authentication** (in the "Access" section). (Not yet confirmed on GitHub's current screen; from GitHub's docs, read 16 Dec 2026.)
+   1. Under "Two-factor authentication", choose **Enable two-factor authentication** and set it up with an authenticator app on your phone or computer. GitHub's docs say a passkey can only be added as a second step after this.
+   2. Under "Save your recovery codes", choose **Download** and keep the file where you keep passwords (a password manager), never on the Boss Man server or in the repo. Then choose **I have saved my recovery codes**. The codes are your way back in if you lose the phone or the passkey. To see them again later: **Recovery codes** → **View**.
+   3. Under "Passkeys", choose **Add a passkey** and follow your device's prompts (for example Touch ID, Windows Hello or a password manager). A passkey signs you in in one step, with no password or code.
+4. As that account, create a classic token: profile picture → Settings → Developer settings → Personal access tokens → Tokens (classic) → Generate new token → Generate new token (classic). (Not yet confirmed on GitHub's current screen.) Tick the scopes **repo** and **workflow**. It has to be classic because a fine-grained token only reaches repos owned by its resource owner, not repos you are a collaborator on. A classic token can't be limited to one repository (the classic screen has no repository picker): it reaches whatever the account can reach. Keep the limit in the account: a dedicated account that is a collaborator only on this repo, owns no repos of its own and belongs to no organisations. If the repo belongs to an organisation, a fine-grained token with the organisation as resource owner (Contents and Workflows read and write) also works.
+
+   Under **Expiration**, choose how the token ends:
+   - **90 days (recommended).** GitHub recommends an expiry. In step 5 Boss Man fills in the same 90 days under **Ends on**, and a week before that date you get one card saying how to replace the token. To replace it, make a new token the same way, paste it under **Rotate: new value** on the secret in Boss Man's Settings → Money and access → Secrets, choose **Rotate**, then delete the old token on GitHub.
+   - **No expiration.** Nothing to renew, but a leaked token works until you delete it. If you choose this, clear **Ends on** in step 5. GitHub deletes a token that hasn't been used for a year; the merge gate uses this one at every merge, so that only happens if nothing merges for a year.
+
+   Copy the token.
+5. In Boss Man, open Settings → Money and access → Secrets, choose **Add**, then **Merge gate token (second account)** (secret name `GIT_CI_TOKEN`), paste the token and grant it to the company. **Ends on** is filled in 90 days ahead: set it to the token's own end date, or clear it for a token with no expiration. The card closes itself once the token is granted. Add `GIT_CI_USERNAME` only if your git host needs a user name (GitHub does not).
+6. Last, as the second account, open Settings → Notifications → System → Actions and untick **Email** (not yet confirmed on GitHub's current screen). This is safe: runs on main are pushed with the owner's own token, so those emails still reach the owner. Without this step GitHub emails the second account about failed gate runs, and its address can still reach you.
+
+These sign-in steps are the ones GitHub's own docs name for protecting an account, and the ones people whose accounts were restored took afterwards (BOS-4311). No report shows that they prevent a suspension; they make getting the account back quicker, and they cost a few minutes.
 
 Only the two pushes to `bossman-ci/*` use it; everything else keeps `GIT_TOKEN`. Without it nothing changes: the pushes use `GIT_TOKEN` and its owner gets the emails. Agents never see either token. The other way is to mute those emails on the owner's account: GitHub, Settings > Notifications > System > Actions, choose "Don't notify". That also mutes real failures of the owner's own pushes.
 
 **Optional: choose, per project, whether GitHub is used for CI at all (BOS-4243).** On the Projects page, a GitHub project has a **GitHub CI** choice. Every project starts on **Every merge**, which is the behaviour described above and changes nothing. **Before a release only** and **Off** stop Boss Man pushing any `bossman-ci/*` branch for that project, at the merge gate and before review alike, so a refused, suspended or rate-limited GitHub account holds up no merge and no review. With **Before a release only**, every merge runs the project's full check on its own check worker (30 to 50 minutes each, and only as many at once as "Checks at once" allows, so merges queue behind each other) instead of GitHub's run, and Boss Man refuses that choice (and clearing the command later) while the project has no full check command in "For high-risk work, also"; with **Off**, the usual check for the ticket's risk decides. GitHub still runs its CI on the default branch after each merge, and a release still needs a green GitHub run on its commit: the release scripts never read this choice. Not covered before a merge in these two modes, and so first tested on the default branch: Docker image builds, arm64, the tests that run inside the images, the check-worker image, install-from-images, the host steps, the root-only host-deployer cases, and the real-Postgres leader test. Changing the choice away from Every merge sends the owner one note saying so; tickets held for a GitHub run that will no longer start, or paused by a refused second-account token, are released and merge at once, and the ticket page says "GitHub CI was not used for this merge" with the reason. Choosing Every merge again restores the old behaviour at the next merge.
 
 If GitHub refuses the second account's token as suspended, blocked or revoked (a 401, or a 403 that says so), Boss Man stops using that token for six hours and does not use your own `GIT_TOKEN` in its place to re-run or cancel GitHub checks, so your own account is not put at the same risk. You get one card saying what GitHub said, merges that wait for GitHub CI are held and say "GitHub CI is paused", and Boss Man's own checks carry on. Granting a new token ends the pause at once. A refusal that only says the token lacks the Actions permission (or the account is not a collaborator yet) still falls back to `GIT_TOKEN`, as before.
+
+**Hourly cap on GitHub CI writes.** Boss Man puts its four GitHub CI writes — `bossman-ci/*` branch pushes, CI branch deletes, workflow re-runs and workflow cancels — through one hourly limiter per token (pushes to the default branch, pull requests and GitHub Watch comments are outside it). The default cap is **40 writes an hour** — set far below GitHub's own secondary limit of 500 content-generating requests an hour (80 a minute) so a busy merge queue does not trip GitHub's automated abuse checks. Over the cap, extra writes wait in a queue rather than failing or being dropped, the current hour's usage is reloaded from the database on restart, and the merge queue shows "waiting for GitHub budget, next slot at HH:MM UTC". Adjust the cap per project under **Settings → Projects → Edit settings → GitHub writes per hour (CI token)**, and see the last 24 hours' writes per kind and token under **Settings → Server and runner → Updates → Server health**.
 
 ## 10. Wizard steps "Checks before merging" and "What pays for the CEO"
 

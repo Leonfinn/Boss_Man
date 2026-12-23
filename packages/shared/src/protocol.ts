@@ -157,6 +157,21 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     holding: z.boolean().optional(),
     /** Releases that failed since this runner started and haven't worked since, so a failing release can't hide in a log line (BOS-3062). */
     releaseFailures: z.array(z.object({ ticketId: z.string(), reason: z.string() })).optional(),
+    /** BOS-4049: per-database OpenCode session DB size, session count, oldest session age and consecutive prune failures; absent from an older runner. */
+    opencodeDatabases: z
+      .array(
+        z.object({
+          /** Fenced agent folder name (typically the agent UUID), or null for the runner's own OpenCode DB. */
+          agentId: z.string().max(120).nullable(),
+          bytes: z.number().nonnegative(),
+          sessions: z.number().int().nonnegative(),
+          oldestSessionAgeMs: z.number().int().nonnegative().nullable(),
+          consecutiveFailures: z.number().int().nonnegative().optional(),
+          lastFailure: z.string().max(300).optional(),
+        }),
+      )
+      .max(200)
+      .optional(),
     /** Ticket folders git no longer knew about (or scratch folders past their keep), removed in this pass. */
     removed: z.array(z.string()),
   }),
@@ -172,6 +187,9 @@ export const RunnerEvent = z.discriminatedUnion("type", [
 ]);
 export type RunnerEvent = z.infer<typeof RunnerEvent>;
 export type DiskReport = Omit<Extract<RunnerEvent, { type: "runner.disk" }>, "type">;
+export type OpencodeDatabaseReport = NonNullable<DiskReport["opencodeDatabases"]>[number];
+/** BOS-4049: per-database OpenCode session DB ceiling (10 GB). Prune trims oldest idle sessions above this and the server alerts the owner. */
+export const OPENCODE_DB_MAX_BYTES = 10 * 1024 ** 3;
 
 export const JournalEntry = z.object({ seq: z.number().int().positive(), at: z.string(), event: RunnerEvent });
 export type JournalEntry = z.infer<typeof JournalEntry>;
@@ -252,6 +270,12 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     mode: z.enum(["plan"]).optional(),
     /** Git workspace (R38): the run works in the ticket's worktree instead of cwd. */
     workspace: z.object({ projectId: Uuid, ticketId: Uuid, repoUrl: z.string(), baseRef: z.string(), review: z.boolean().optional() }).optional(),
+    /**
+     * BOS-4472: the name of the kept scratch folder (BOSSMAN_SCRATCH) for a run that has no `workspace`: the ticket's id
+     * for a ticket in a project with no repo, the agent's id for a run with no ticket (CEO batch). A run with a
+     * workspace uses its ticket's id and ignores this; an older runner ignores it and sets no scratch, as before.
+     */
+    scratchId: Uuid.optional(),
     /** The company's extra MCP servers. Only the name of the secret travels, never its value; an older runner ignores this. */
     mcpServers: z
       .array(z.object({ name: z.string(), url: z.string(), transport: z.enum(["http", "sse"]), headerName: z.string(), headerValue: z.string(), secretEnv: z.string().nullable() }))
@@ -314,7 +338,7 @@ export const RunnerCommand = z.discriminatedUnion("type", [
   /** Whether the owner's sign-off on commit `signed` still covers the branch head: only clean automatic merges of the target came in since (BOS-734, DR-038). */
   z.object({ type: z.literal("workspace.covers"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, target: z.string().min(1), signed: z.string().regex(/^[0-9a-f]{7,64}$/), head: z.string().regex(/^[0-9a-f]{7,64}$/).optional() }),
   /** Merges the ticket's branch into a named target (R46). */
-  z.object({ type: z.literal("workspace.merge"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, target: z.string().min(1), message: z.string().min(1), checks: z.array(z.string().min(1)).max(5).optional(), phase: z.enum(["prepare", "finish", "publish", "unpublish"]).optional(), commit: z.string().min(7).optional(), tree: z.string().min(7).optional(), expectTree: z.string().min(7).optional(),
+  z.object({ type: z.literal("workspace.merge"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, target: z.string().min(1), message: z.string().min(1), phase: z.enum(["prepare", "finish", "publish", "unpublish"]).optional(), commit: z.string().min(7).optional(), tree: z.string().min(7).optional(), expectTree: z.string().min(7).optional(),
     /** BOS-1413: the branch head the reviews and sign-off covered; a branch at any other commit is not merged (branch_moved). */
     pin: z.string().min(7).optional(),
     /** Merge train (BOS-1366, runner feature "merge-base"): prepare on this commit (main's tip or a train member ahead) instead of main's tip. */
@@ -509,6 +533,12 @@ export const RunnerMessage = z.discriminatedUnion("type", [
   }),
 
   z.object({ type: z.literal("event"), entry: JournalEntry }),
+  /**
+   * BOS-3995: a harness installed after hello (Google's agy, at the first sign-in). The whole tool-version list is
+   * sent again so the server's label is current without waiting for a runner restart. Not journalled: the next hello
+   * carries it anyway, and a reconnect replaces it.
+   */
+  z.object({ type: z.literal("harness.versions"), harnessVersions: HarnessVersions }),
   z.object({ type: z.literal("ping") }),
   z.object({ type: z.literal("pong") }),
   CheckProgressMessage,

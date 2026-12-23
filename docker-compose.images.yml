@@ -25,9 +25,20 @@
 
 name: boss-man
 
+# Container logs are capped (BOS-2161, BOS-4100): Docker's default keeps every line forever and slowly fills the host's disk.
+# Each file of this stack repeats this block (an anchor can't cross files). The default is 3 files of 10 MB (30 MB) a container; change
+# it in images.env with BOSSMAN_LOG_MAX_SIZE and BOSSMAN_LOG_MAX_FILE. The containers the updater and the launcher make carry the same
+# 10 MB x 3 (fixed: apps/updater/src/spec.ts, apps/launcher/src/spec.ts).
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: ${BOSSMAN_LOG_MAX_SIZE:-10m}
+    max-file: "${BOSSMAN_LOG_MAX_FILE:-3}"
+
 services:
   # Runs once, on its own, with no network: makes the secrets in the config volume. Safe to run again: it never overwrites a file.
   setup:
+    logging: *logging
     image: ${BOSSMAN_REGISTRY:?Use --env-file images.env (see docs/35-install-from-images.md)}/boss-man-launcher@${BOSSMAN_LAUNCHER_DIGEST:?Use --env-file images.env}
     profiles: ["setup"]
     restart: "no"
@@ -52,6 +63,7 @@ services:
       - updater-key:/updater-key
 
   db:
+    logging: *logging
     # Third-party image from Docker Hub (not published by Boss Man). Pinned by tag, like docker-compose.yml.
     image: ${BOSSMAN_DB_IMAGE:-pgvector/pgvector:0.8.7-pg17-bookworm}
     restart: unless-stopped
@@ -85,6 +97,7 @@ services:
   # deleted: the updater's bossman-*.sql.gz dumps in the same volume are never touched. Stop it with `docker compose stop backup`.
   # Note `$$`: compose would otherwise fill in the shell's own variables.
   backup:
+    logging: *logging
     image: ${BOSSMAN_DB_IMAGE:-pgvector/pgvector:0.8.7-pg17-bookworm}
     restart: unless-stopped
     depends_on:
@@ -130,6 +143,7 @@ services:
     pids_limit: 64
 
   proxy:
+    logging: *logging
     image: caddy:2.11.7@sha256:36c24ad91a7ff7bc4c87fe22bfa8df3c4b18da0773d73fc12ee2c52b98c0bb7e
     restart: unless-stopped
     labels:
@@ -196,6 +210,7 @@ services:
     pids_limit: 64
 
   updater:
+    logging: *logging
     # BOS-2804: the name follows the compose project, so two installs on one Docker host never share a container name. The network
     # alias `updater` (the service name) stays, so the server's calls to http://updater:3106 do not change.
     container_name: ${COMPOSE_PROJECT_NAME:-boss-man}-updater
@@ -229,7 +244,20 @@ services:
       UPDATER_FRONT_NETWORK: ${COMPOSE_PROJECT_NAME:-boss-man}_front
       UPDATER_LAUNCHER_NETWORK: ${COMPOSE_PROJECT_NAME:-boss-man}_launcher
       UPDATER_SELF_NETWORK: ${COMPOSE_PROJECT_NAME:-boss-man}_updater
+      UPDATER_EGRESS_NETWORK: ${COMPOSE_PROJECT_NAME:-boss-man}_egress
       UPDATER_DB_CONTAINER: ${COMPOSE_PROJECT_NAME:-boss-man}-db-1
+      # BOS-4040: always-on liveness watchman (same defaults and limits as scripts/host-deployer.sh).
+      UPDATER_WATCH_ENABLED: ${WATCH_ENABLED:-1}
+      UPDATER_WATCH_DOWN_TICKS: ${WATCH_DOWN_TICKS:-3}
+      UPDATER_WATCH_RECOVERY_WAIT_SECONDS: ${WATCH_RECOVERY_WAIT_SECONDS:-45}
+      UPDATER_WATCH_MAX_ATTEMPTS: ${WATCH_MAX_ATTEMPTS:-2}
+      UPDATER_WATCH_MAX_DAILY: ${WATCH_MAX_DAILY:-3}
+      UPDATER_WATCH_NOTIFY_ON_RECOVERY: ${WATCH_NOTIFY_ON_RECOVERY:-0}
+      UPDATER_NTFY_ALERT_URL: ${NTFY_ALERT_URL:-}
+      UPDATER_NTFY_ALERT_TOPIC: ${NTFY_ALERT_TOPIC:-}
+      UPDATER_NTFY_ALERT_TOKEN: ${NTFY_ALERT_TOKEN:-}
+      UPDATER_WEBHOOK_URL: ${WEBHOOK_URL:-}
+      UPDATER_HEARTBEAT_URL: ${HEARTBEAT_URL:-}
       UPDATER_DOCKER_SOCK_HOST: ${BOSSMAN_DOCKER_SOCK:-/var/run/docker.sock}
       UPDATER_SERVER_MEMORY_RESERVED: "536870912"
       # The release this install file pins: the updater makes the server and the launcher from these digests at first start (no backup,
@@ -280,6 +308,7 @@ services:
         BOSSMAN_RESERVED_THREADS=${BOSSMAN_RESERVED_THREADS:-off}
         BOSSMAN_CHECK_SLOTS=${BOSSMAN_CHECK_SLOTS:-}
         BOSSMAN_OPENCODE_SESSION_DAYS=${BOSSMAN_OPENCODE_SESSION_DAYS:-}
+        BOSSMAN_OPENCODE_MAX_DB_GB=${BOSSMAN_OPENCODE_MAX_DB_GB:-}
         BOSSMAN_CHECK_CPU_LANES=${BOSSMAN_CHECK_CPU_LANES:-}
         PNPM_STORE_DIR=${PNPM_STORE_DIR:-}
         BOSSMAN_NETGUARD=${BOSSMAN_NETGUARD:-auto}
@@ -295,8 +324,8 @@ services:
       - updater-key:/run/updater
       # The launcher's key, read-only: the updater asks the launcher whether a run is starting before it replaces it.
       - launcher-key:/run/launcher:ro
-    # The updater's own private network, the front network (to ask a new colour whether it is ready) and the launcher's.
-    networks: [updater, front, launcher]
+    # The updater's own private network, the front network (to ask a new colour whether it is ready), the launcher's, and a dedicated egress network (for HEARTBEAT_URL and external alert URLs; off default where runners live).
+    networks: [updater, front, launcher, egress]
 
 networks:
   launcher:
@@ -304,6 +333,8 @@ networks:
   # The updater's own network (only the updater and the server's calls to it).
   updater:
     internal: true
+  # BOS-4040: outbound-only network attached only to the updater, for HEARTBEAT_URL and external alert URLs (off default where runners live).
+  egress: {}
   # Proxy, the two server colours and the updater only: no runners, no internet. A fixed proxy address, colours from the range.
   # If the defaults clash with something on the host ("Pool overlaps"), set BOSSMAN_FRONT_SUBNET, BOSSMAN_FRONT_RANGE and BOSSMAN_FRONT_PROXY_IP.
   front:

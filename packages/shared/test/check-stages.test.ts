@@ -28,6 +28,22 @@ describe("createStageTracker (BOS-1923)", () => {
     ]);
   });
 
+  // BOS-4517: an 80-character label cap dropped "PASS  shell tests (N: files...)", so its minutes landed in the squeeze report.
+  it("reads a long shell-tests PASS line (even split across chunks) as its own stage, not squeeze time", () => {
+    const label = "shell tests (3: scripts/awk-interval.test.sh scripts/negated-redirect.test.sh scripts/shell-tests-needed.test.sh)";
+    expect(label.length).toBeGreaterThan(100);
+    const t = createStageTracker(0);
+    t.feed("PASS  related tests\n", 10_000);
+    t.feed(`PASS  ${label.slice(0, 50)}`, 200_000);
+    t.feed(`${label.slice(50)}\n`, 310_000);
+    t.feed("check-quick: squeeze (report only): 1 of 1 test files run on a slow CPU, 0 failed\n", 340_000);
+    expect(t.result().stages).toEqual([
+      { name: "related tests", seconds: 10 },
+      { name: label.slice(0, 60), seconds: 300 },
+      { name: "squeeze report", seconds: 30 },
+    ]);
+  });
+
   it("the no-lock line (the server holds the slots) follows setup, not a wait: no slot stage", () => {
     const t = createStageTracker(0);
     t.feed("check-all: slot taken, running the checks (the server holds the slots; no lock files)\n", 90_000);
@@ -63,5 +79,20 @@ describe("createStageTracker (BOS-1923)", () => {
     for (let i = 0; i < 100; i++) t.feed(`PASS  step ${i}\n`, i * 1000);
     expect(t.result().full).toBe(false);
     expect(t.result().stages).toHaveLength(60);
+  });
+
+  // BOS-4461: check-all prints single-space "PASS check-all:<name>" after passing steps so older check workers restart
+  // their per-step clock; createStageTracker (two spaces "PASS  ") must ignore it and not duplicate the stage.
+  it("ignores single-space PASS check-all:<name> lines so full-check stages are not duplicated", () => {
+    const t = createStageTracker(0);
+    t.feed("check-all: step test:server took 2147s (exit 0, at 05:16:03 UTC)\nPASS check-all:test:server\n", 2_147_000);
+    t.feed("check-all: step shellcheck took 33s (exit 0, at 05:16:36 UTC)\nPASS check-all:shellcheck\n", 2_180_000);
+    expect(t.result()).toEqual({
+      full: true,
+      stages: [
+        { name: "test:server", seconds: 2147 },
+        { name: "shellcheck", seconds: 33 },
+      ],
+    });
   });
 });

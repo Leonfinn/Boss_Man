@@ -13,6 +13,12 @@ mkdir -p "$S/bin" "$S/fake/ci" "$S/fake/img" "$S/fake/noarm" "$S/fake/unsigned"
 # --- fakes ------------------------------------------------------------------------------------------------------------
 cat >"$S/bin/gh" <<'EOF'
 #!/usr/bin/env bash
+if [ -n "${FAKE_GH_COUNT:-}" ] && [ "$1 $2" = "release list" ]; then
+  n=0; [ -f "$FAKE_GH_COUNT" ] && n="$(cat "$FAKE_GH_COUNT")"
+  n=$((n + 1)); printf '%s\n' "$n" >"$FAKE_GH_COUNT"
+  if [ -n "${FAKE_GH_403:-}" ]; then echo "gh: HTTP 403: Resource not accessible by integration" >&2; exit 1; fi
+  if [ -n "${FAKE_GH_503:-}" ] && (( n <= FAKE_GH_503 )); then echo "gh: HTTP 503: Service Unavailable" >&2; exit 1; fi
+fi
 case "$1 $2" in
   "release list") cat "$FAKE/releases.json" ;;
   "api repos/acme/boss-man/releases/tags/"*) cat "$FAKE/target" ;;
@@ -27,6 +33,7 @@ cat >"$S/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 [ "$1 $2" = "buildx imagetools" ] && [ "$3" = inspect ] || exit 99
 ref="$4"; fmt="${5:-}"
+if [ -n "${FAKE_DOCKER_503:-}" ]; then echo "ERROR: unexpected status from GET request to https://ghcr.io/v2/x: 503 Service Unavailable" >&2; exit 1; fi
 dig() { echo "sha256:$(printf '%s' "$1" | sha256sum | cut -c1-64)"; }
 case "$ref" in
   *@*) d="${ref#*@}" ;;
@@ -51,6 +58,10 @@ EOF
 cat >"$S/bin/cosign" <<'EOF'
 #!/usr/bin/env bash
 last="${*: -1}"
+if [ -e "$FAKE/sigstore_outage" ]; then
+  echo 'Error: signing digest: Post "https://rekor.sigstore.dev/api/v1/log/entries": POST https://rekor.sigstore.dev/api/v1/log/entries giving up after 4 attempt(s)' >&2
+  exit 1
+fi
 [ ! -e "$FAKE/unsigned/${last##*@}" ]
 EOF
 chmod +x "$S/bin/gh" "$S/bin/docker" "$S/bin/cosign"
@@ -82,13 +93,13 @@ git -C "$G" update-ref refs/remotes/origin/main "$C4"
 tagof() { echo "sha-${1:0:12}"; }
 dig() { echo "sha256:$(printf '%s' "$1" | sha256sum | cut -c1-64)"; }
 reset() {
-  rm -f "$S/fake/uncovered/"* "$S/fake/ci/"* "$S/fake/img/"* "$S/fake/noarm/"* "$S/fake/unsigned/"*
+  rm -f "$S/fake/uncovered/"* "$S/fake/ci/"* "$S/fake/img/"* "$S/fake/noarm/"* "$S/fake/unsigned/"* "$S/fake/sigstore_outage"
   echo '[{"tagName":"v0.1.0-beta.1"},{"tagName":"v0.1.0-beta.3"},{"tagName":"v0.1.0-beta.10"},{"tagName":"v0.1.0-rc"}]' >"$S/fake/releases.json"
   echo "$C1" >"$S/fake/target"
 }
 # A commit that is fully good: CI passed, both images published.
 good() { touch "$S/fake/ci/$1" "$S/fake/img/boss-man-server_$(tagof "$1")" "$S/fake/img/boss-man-launcher_$(tagof "$1")"; }
-pick() { (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+pick() { (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme REHEARSAL="${REHEARSAL:-0}" \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err"); }
 field() { echo "$1" | sed -n "s/^$2=//p"; }
 
@@ -122,6 +133,16 @@ reset; good "$C3"; good "$C4"; touch "$S/fake/unsigned/$(dig "boss-man-launcher:
 out="$(pick)"
 [ "$(field "$out" sha)" = "$C3" ] || fail "an unsigned image must be skipped, got: $out"
 
+# 3d. BOS-4448: a Sigstore outage that outlasts verify's retries stops the pick as an outage, never an older commit.
+reset; good "$C3"; good "$C4"; touch "$S/fake/sigstore_outage"
+rc=0
+out="$( (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" RETRY_TRIES=1 RETRY_PAUSE=0 \
+  RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )" || rc=$?
+[ "$rc" != 0 ] || fail "a verify outage must stop the pick, got: $out"
+grep -q "kept failing" "$S/err" || fail "a verify outage must be explained: $(cat "$S/err")"
+[ -z "$(field "$out" sha)" ] || fail "a verify outage must not choose an older commit, got: $out"
+
 # 4. No commit qualifies: one skip line, no sha, so no release.
 reset; touch "$S/fake/ci/$C4"
 out="$(pick)"
@@ -147,8 +168,8 @@ out="$(pick)"
 # 7. The depth limit: only the newest RELEASE_PICK_DEPTH commits are looked at (the walk the gate's `candidates` gives
 # when there is no usable docs record; with one, case 11 shows the walk reaching back to it).
 reset; good "$C2"
-out="$( (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
-  PUBLISH_IMAGES="boss-man-server boss-man-launcher" RELEASE_PICK_DEPTH=1 "$REPO_ROOT/scripts/release-pick.sh" pick 2>/dev/null) )"
+out="$( (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" RELEASE_PICK_DEPTH=1 "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 case "$out" in skip=*) ;; *) fail "depth 1 looks only at the head, got: $out" ;; esac
 
 # 8. BOS-2666 docs rule. The head is green with images but has no recorded docs check: the newest covered commit is released.
@@ -185,7 +206,7 @@ L9="$(c9 "docs checked up to X")"
 echo t >"$G9/packages/shared/test/w.test.ts"; H9="$(c9 "test-only head")"
 git -C "$G9" update-ref refs/remotes/origin/main "$H9"
 reset; echo "$R9" >"$S/fake/target"; for c in "$X9" "$L9" "$H9"; do good "$c"; done
-out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 [ "$(field "$out" sha)" = "$X9" ] || fail "release #8's shape: the weekly pick should release the checked commit X, got: $out ($(cat "$S/err"))"
 
@@ -195,7 +216,7 @@ out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_
 mkdir -p "$G9/.github/workflows"; echo "on: push" >"$G9/.github/workflows/release.yml"; W10="$(c9 "workflow change")"
 git -C "$G9" update-ref refs/remotes/origin/main "$W10"
 good "$W10"
-out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 case "$out" in refuse=*"workflow files changed after it"*) ;; *) fail "a checked commit older than a workflow change must be refused, got: $out" ;; esac
 [ -z "$(field "$out" sha)" ] || fail "a commit older than a workflow change must never be picked"
@@ -209,7 +230,7 @@ for sha in "$@"; do echo "${sha:0:12}: images missing (no boss-man-server image)
 exit 0
 EOF
 chmod +x "$S/bin/fake-candidate-10b"
-out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" RELEASE_CANDIDATE_SH="$S/bin/fake-candidate-10b" \
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" RELEASE_CANDIDATE_SH="$S/bin/fake-candidate-10b" \
   GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme PUBLISH_IMAGES="boss-man-server boss-man-launcher" \
   "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 case "$out" in refuse=*"workflow files changed after it"*) ;; *) fail "the workflow-change cause must lead even with a probe reason, got: $out" ;; esac
@@ -219,7 +240,7 @@ printf "# What's new\n\n<!-- Docs checked up to %s -->\n\n## 8 January 2026\n\n-
 L10="$(c9 "docs checked up to the workflow change")"
 git -C "$G9" update-ref refs/remotes/origin/main "$L10"
 good "$L10"
-out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 [ "$(field "$out" sha)" = "$L10" ] || fail "with a check recorded after the workflow change, the newest covered commit is picked, got: $out ($(cat "$S/err"))"
 
@@ -228,7 +249,7 @@ out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_
 # it looked only at the newest 30 and refused.
 for i in $(seq 1 35); do echo "code $i" >"$G9/apps/server/src/a.ts"; good "$(c9 "code merge $i after the check")"; done
 git -C "$G9" update-ref refs/remotes/origin/main "$(git -C "$G9" rev-parse HEAD)"
-out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 [ "$(field "$out" sha)" = "$L10" ] || fail "a check 36 merges back must still be picked, got: $out ($(tail -n 3 "$S/err"))"
 
@@ -237,7 +258,7 @@ out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_
 awk '/release-docs-gate.sh newest-covered/{if(!n)n=NR} /publish-images.sh resolve-commit/{if(!r)r=NR} END{exit !(n && r && n < r)}' "$REPO_ROOT/.github/workflows/release.yml" \
   || fail "release.yml's pressed path must take a blank commit box from newest-covered, before resolve-commit"
 # RCA-012 L2: the release job checks the workflow files again (the add-ons build can take an hour), before any version tag.
-awk '/^  [a-z][a-z-]*:$/{job=$1} job=="release:" && /workflows-match "\$SHA"/{if(!w)w=NR} job=="release:" && /imagetools create -t/{if(!c)c=NR} END{exit !(w && c && w < c)}' "$REPO_ROOT/.github/workflows/release.yml" \
+awk '/^  [a-z][a-z-]*:$/{job=$1} job=="release:" && /workflows-match "\$SHA"/{if(!w)w=NR} job=="release:" && /imagetools create .*-t /{if(!c)c=NR} END{exit !(w && c && w < c)}' "$REPO_ROOT/.github/workflows/release.yml" \
   || fail "release.yml's release job must check workflows-match again before it tags anything"
 # RCA-012 L3: every run (not only the weekly one) signs the compose files of the commit it releases, which a blank box now
 # often makes older than main's head.
@@ -262,8 +283,33 @@ out="$(pick)"
 echo '[{"tagName":"v0.1.0-beta.3","publishedAt":"'"$recent"'"},{"tagName":"v0.1.0-beta.10","publishedAt":"'"$old"'"}]' >"$S/fake/releases.json"
 out="$(pick)"
 [ "$(field "$out" version)" = "0.1.0-beta.11" ] || fail "the wait follows the newest beta by number, got: $out"
+# BOS-4148: a rehearsal (REHEARSAL=1) rehearses the next release whenever it runs, so it ignores the wait after the newest beta...
+echo '[{"tagName":"v0.1.0-beta.10","publishedAt":"'"$recent"'"}]' >"$S/fake/releases.json"
+out="$(REHEARSAL=1 pick)"
+{ [ "$(field "$out" version)" = "0.1.0-beta.11" ] && [ "$(field "$out" sha)" = "$C4" ]; } || fail "a rehearsal must not wait after the newest beta, got: $out"
+# ...and "nothing new": the commit is still picked, under the next beta number. A real weekly run still skips there.
+reset; good "$C1"; good "$C2"; echo "$C2" >"$S/fake/target"
+out="$(REHEARSAL=1 pick)"
+{ [ "$(field "$out" sha)" = "$C2" ] && [ "$(field "$out" version)" = "0.1.0-beta.11" ]; } || fail "a rehearsal must rehearse a commit with nothing new, got: $out"
+case "$(pick)" in skip=*"nothing new"*) ;; *) fail "a real weekly run must still skip when nothing is new" ;; esac
+# With no checked commit (code merged since the docs check) a rehearsal still takes the newest green one with images, where a
+# real run refuses; release.yml's docs gate then says it is not ready.
+reset; good "$C3"; good "$C4"; touch "$S/fake/uncovered/$C3" "$S/fake/uncovered/$C4"
+out="$(REHEARSAL=1 pick)"
+[ "$(field "$out" sha)" = "$C4" ] || fail "a rehearsal with no checked commit must rehearse the newest green one, got: $out"
+case "$(pick)" in refuse=*) ;; *) fail "a real run must still refuse with no checked commit" ;; esac
+# A checked commit is still preferred to a newer unchecked one.
+reset; good "$C3"; good "$C4"; touch "$S/fake/uncovered/$C4"
+[ "$(field "$(REHEARSAL=1 pick)" sha)" = "$C3" ] || fail "a rehearsal must prefer the checked commit a press would take"
+# With no green commit that has its images there is nothing to rehearse: a skip or refuse line (release.yml says "not run").
+reset
+out="$(REHEARSAL=1 pick)"
+case "$out" in skip=*|refuse=*) ;; *) fail "a rehearsal with no good commit must still say skip or refuse, got: $out" ;; esac
 # The workflow carries more than one weekly line, each off :00 and :30 (BOS-3198) and in the same Tuesday-to-Friday week.
 crons="$(sed -n 's/^ *- cron: "\(.*\)"$/\1/p' "$REPO_ROOT/.github/workflows/release.yml")"
+# BOS-4148: the one daily line starts a rehearsal, not a release (its minute is off :00 and :30 as well); the rest are weekly.
+echo "$crons" | grep -qx '17 5 \* \* \*' || fail "release.yml must keep the daily rehearsal line, got: $crons"
+crons="$(echo "$crons" | grep -vx '17 5 \* \* \*')"
 [ "$(echo "$crons" | wc -l)" -ge 2 ] || fail "release.yml must have more than one schedule line, got: $crons"
 while read -r min hour dom mon dow; do
   case "$min" in 0|30) fail "a schedule line must not start at :00 or :30, got: $min $hour $dom $mon $dow" ;; esac
@@ -333,11 +379,35 @@ exit 0
 EOF
 chmod +x "$S/bin/fake-candidate"
 reset; good "$C4"; touch "$S/fake/uncovered/$C4"
-out="$( (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" \
+out="$( (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" \
   RELEASE_CANDIDATE_SH="$S/bin/fake-candidate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 case "$out" in refuse=*) ;; *) fail "run #11's shape should be a refusal, got: $out" ;; esac
 echo "$out" | grep -q "no commit has a recorded docs check" && fail "the refusal must not hide the real reason: $out"
 echo "$out" | grep -q "no green CI run" || fail "the refusal should name a real reason (no green CI run): $out"
+
+# 14. BOS-4141: transient 503 on GitHub is retried; a 403 refusal fails at once; a persistent registry 503 fails loudly
+# rather than silently skipping a good commit.
+reset; good "$C4"
+rm -f "$S/gh.count"
+out="$( (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" FAKE_GH_COUNT="$S/gh.count" FAKE_GH_503=1 RETRY_PAUSE=0 \
+  RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )" \
+  || fail "a transient 503 on gh release list should be retried: $(cat "$S/err")"
+[ "$(field "$out" sha)" = "$C4" ] || fail "pick after 503 retry should pick $C4, got: $out"
+[ "$(cat "$S/gh.count")" = 2 ] || fail "expected 2 gh release list calls after one 503, got $(cat "$S/gh.count")"
+rm -f "$S/gh.count"
+if (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" FAKE_GH_COUNT="$S/gh.count" FAKE_GH_403=1 RETRY_PAUSE=0 \
+  RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick) >"$S/out" 2>"$S/err"; then
+  fail "a 403 refusal on gh release list must fail"
+fi
+[ "$(cat "$S/gh.count")" = 1 ] || fail "a 403 refusal must not be retried, got $(cat "$S/gh.count") calls"
+if (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" FAKE_DOCKER_503=1 RETRY_PAUSE=0 RETRY_TRIES=2 \
+  RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick) >"$S/out" 2>"$S/err"; then
+  fail "a persistent registry 503 must fail loudly, not skip"
+fi
+grep -q "the registry kept failing" "$S/err" || fail "persistent registry 503 must explain the outage: $(cat "$S/err")"
 
 echo "release-pick.test.sh: ok"

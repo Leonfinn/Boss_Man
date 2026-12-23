@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { reviewStageWords } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { Ticket } from "../src/pages/Ticket";
 
@@ -73,6 +74,14 @@ describe("ticket in review", () => {
     expect(screen.getByText("Approving runs `pnpm test` and, if it passes, merges bm/fix-typo into main of Leonfinn/customer-app. The change is under Changes above.")).toBeTruthy();
   });
 
+  it("BOS-3742: the Status tag explains 'In review' in the owner terms list's plain meaning, where the word first appears", async () => {
+    show({}, [review("pending")]);
+    const words = await screen.findByTestId("ticket-status-in-review-words");
+    expect(words.textContent).toBe(reviewStageWords("review"));
+    expect(words.textContent!.length).toBeGreaterThanOrEqual(20);
+    expect(screen.queryByTestId("ticket-status-watching-words")).toBeNull();
+  });
+
   it("says plainly that it waits on your sign-off, from the server's word, even while its card is being raised again (BOS-503)", async () => {
     show({ risk: "high", ownerSignoff: true, signoff: "missing" }, [review("approved")]);
     expect(await screen.findByText("waiting for your sign-off")).toBeTruthy();
@@ -96,6 +105,13 @@ describe("ticket in review", () => {
     cleanup();
     show({ repoUrl: null }, []);
     expect(await screen.findByText("Approving marks it done.")).toBeTruthy();
+  });
+
+  it("BOS-4017: with no code repo and a sign-off card open, the one press finishes the work, never merges", async () => {
+    show({ repoUrl: null, noCode: true, signoffWaiting: true }, []);
+    expect(await screen.findByText(/This is also your sign-off: one press approves, signs off and finishes it\./)).toBeTruthy();
+    expect(screen.queryByText(/signs off and merges\./)).toBeNull();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeTruthy();
   });
 });
 

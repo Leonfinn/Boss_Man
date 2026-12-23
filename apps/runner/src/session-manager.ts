@@ -13,16 +13,20 @@ import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods,
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
 import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
+import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv } from "./command-env.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
+import { NO_OPENCODE_TOKENS, opencodeDataHomeOf, opencodeRunUsage, opencodeTokenDelta, readOpencodeSessionTokens, type OpencodeTokens } from "./opencode-usage.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
 import { oomKilledMessage as OOM_KILLED_MESSAGE } from "./run-mem-guard.js";
 import { addonList, checkAddons } from "./addons.js";
 import type { AgyMcpServer, Antigravity } from "./antigravity.js";
+import { MessageBlocks } from "./message-blocks.js";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
 import { gitAuthorEnv, isClone, RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
+import { PlainGitError } from "./git-config-guard.js";
 
 type StartCommand = Extract<RunnerCommand, { type: "run.start" }>;
 
@@ -202,6 +206,75 @@ export function setAsideUnknownPermissionKinds<M>(stream: { readable: ReadableSt
 }
 
 /**
+ * A run-end reason the owner reads on the Runs page (BOS-3771): a plain sentence first, then the raw reason after
+ * "Details:" when there is one. Keep the raw text: the server classes run errors from it (a 5xx, "fetch failed" or a
+ * closed connection is resumed by itself, run-error-retry.ts), so it must still be in the message.
+ */
+export const withDetails = (plain: string, raw?: string | null) => (raw?.trim() ? `${plain} Details: ${raw.trim()}` : plain);
+
+/** The name the owner knows an agent's program by. */
+const agentProgram = (kind: string) => (kind === "claude" ? "Claude Code" : kind === "opencode" ? "OpenCode" : kind === "codex" ? "Codex" : kind === "antigravity" ? "Antigravity (Google)" : kind);
+
+/** Update steps for a runner that lacks or has an old copy of a program. */
+const UPDATE_RUNNER = "Update the runner: Settings → Server and runner → Updates → Build and update runners.";
+
+/**
+ * The agent's program couldn't be started: name it. Only a missing program ("not found") or one not allowed to run is
+ * fixed by updating the runner; any other start failure (EAGAIN, EMFILE, ENOMEM on a busy runner) passes, so the run
+ * can just be tried again, and rebuilding the runners would interrupt other work for nothing.
+ */
+export const couldNotStartAgent = (kind: string, why: string) =>
+  withDetails(
+    `The agent's program (${agentProgram(kind)}) couldn't be started on this runner, so the run didn't start. ${
+      why === "not found" || why === "not allowed to run" ? UPDATE_RUNNER : "The runner may have been busy or short of memory just then: run it again."
+    }`,
+    `${kind === "claude" ? "claude-code-acp" : kind}: ${why}.`,
+  );
+
+/** An agent-settings fault whose message is already a plain sentence that says what to fix (opencodeEnv). */
+export class PlainSettingsError extends Error {}
+
+/** Why a run's launch settings couldn't be built, as the run's reason: a plain sentence first, any raw error after Details. */
+export function agentSettingsError(err: unknown): string {
+  if (err instanceof PlainSettingsError) return err.message;
+  return withDetails("This run didn't start because the agent's settings couldn't be read.", String((err as Error)?.message ?? err));
+}
+
+/**
+ * A session's error as the run's reason. Only the bare connection loss is reworded: any other error (a provider's refusal,
+ * a usage limit) is read by the server as it is. The raw words stay under Details, where the server's retry still finds
+ * "connection closed".
+ */
+export const sessionError = (kind: string, message: string) =>
+  /^ACP connection closed$/.test(message) ? withDetails(`${agentProgram(kind)}, the program the agent runs in, stopped unexpectedly before the run finished.`, message) : message;
+
+/** Why a run couldn't load the company's keys (R2 of the plain-words sweep): the server's answer, in plain words. */
+export function secretsLoadError(err: unknown): string {
+  const raw = String(err);
+  const refused = /HTTP 4\d\d/.test(raw);
+  return withDetails(
+    refused
+      ? "This run didn't start because Boss Man's server refused to give the runner the company's keys."
+      : "This run didn't start because Boss Man's server didn't answer when the runner asked for the company's keys. Nothing is wrong with the ticket.",
+    raw,
+  );
+}
+
+/** A skill writeSkills refused (a file outside its own folder): its message is already in plain words. */
+export class RefusedSkillError extends Error {}
+
+/**
+ * Why a run's skills couldn't be set up, as the run's reason. A refused skill says so itself; any other fault (a full
+ * disk, a read-only or blocked folder) gets a plain sentence, and its raw reason goes under Details with the folder
+ * paths left out: they are the runner's own host paths, which mean nothing on the Runs page.
+ */
+export function skillsSetupError(err: unknown): string {
+  if (err instanceof RefusedSkillError) return `This run didn't start because the agent's skills couldn't be set up. ${err.message}`;
+  const raw = String((err as Error)?.message ?? err).replace(/\s*'[^']*'/g, "").replace(/,\s*$/, "");
+  return withDetails("This run didn't start because the runner couldn't write the agent's skills to its disk. Restart the runner and run again; if it happens again, the runner's disk may be full.", raw);
+}
+
+/**
  * Writes skills as <dir>/.claude/skills/<name>/<files> and returns dir. Paths are checked
  * to stay inside each skill's folder.
  */
@@ -212,7 +285,7 @@ export function writeSkills(dir: string, list: NonNullable<StartCommand["skills"
     const base = path.join(root, skill.name);
     for (const f of skill.files) {
       const target = path.resolve(base, f.path);
-      if (!target.startsWith(base + path.sep)) throw new Error(`skill ${skill.name} has a file outside its folder: ${f.path}`);
+      if (!target.startsWith(base + path.sep)) throw new RefusedSkillError(`The skill "${skill.name}" has a file outside its own folder, so it was refused. Details: ${f.path}`);
       mkdirSync(path.dirname(target), { recursive: true });
       writeFileSync(target, Buffer.from(f.content, "base64"));
     }
@@ -290,7 +363,7 @@ export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny"
     existing = granted ? (JSON.parse(granted) as Record<string, unknown>) : {};
   } catch {
     // JSON.parse quotes the input in its message; this is a secret, so say only which one.
-    throw new Error("OPENCODE_CONFIG_CONTENT isn't valid JSON.");
+    throw new PlainSettingsError("The OpenCode settings text isn't valid, so OpenCode couldn't start. Fix the OPENCODE_CONFIG_CONTENT entry in Settings → Secrets (it must be JSON) and run again.");
   }
   const permission = { ...(existing.permission as object | undefined), edit: verdict, bash: verdict, webfetch: verdict, external_directory: verdict };
   // OpenCode's own hosted "opencode" provider needs no key and would send work to opencode.ai, so it's off.
@@ -318,13 +391,17 @@ export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny"
 }
 
 /** The end of an agent's stderr, for an exit message: blank lines and Bun's version banner dropped, so the error itself (e.g. EACCES) shows. */
-export const stderrTail = (stderr: string) =>
-  stderr
+export const stderrTail = (stderr: string) => {
+  const lines = stderr
     .split("\n")
     .map((l) => l.trim())
-    .filter((l) => l && !/^Bun v\d/.test(l))
-    .join(" ")
-    .slice(-600);
+    .filter((l) => l && !/^Bun v\d/.test(l));
+  // BOS-4515: Drizzle prints `Failed query: ...\nparams: ...`; a long `params:` (e.g. OpenCode's project.sandboxes list)
+  // would otherwise push `Failed query:` out of the 600-character tail and leave only a list of workspace paths.
+  const hasFailedQuery = lines.some((l) => l.startsWith("Failed query:"));
+  const kept = hasFailedQuery ? lines.map((l) => (l.startsWith("params:") && l.length > 200 ? `${l.slice(0, 200)}…` : l)) : lines;
+  return kept.join(" ").slice(-600);
+};
 
 // The add-ons' settings from the image (docs/12) go through too: without them an agent's agent-browser
 // can't find Chromium or start it without its sandbox, and Playwright can't find WebKit.
@@ -394,10 +471,12 @@ export function defaultBin(agentKind: string, claudeAdapter?: string): string {
   if (agentKind === "opencode") return "opencode";
   if (agentKind === "claude") {
     if (claudeAdapter) return claudeAdapter;
-    throw new Error("Claude Code isn't installed on this runner: there's no ready Claude pack yet (the runner installs it on first start; an air-gapped host has no Claude agents until it can reach npm).");
+    throw new Error(
+      "Claude Code isn't installed on this runner yet, so the run didn't start. Codex and OpenCode agents are not affected. Press Reconnect runner in Settings → Server and runner → Runner to try the install again. It needs this host to reach the internet. Details: no ready Claude pack yet.",
+    );
   }
   const pkg = agentKind === "codex" ? "@agentclientprotocol/codex-acp" : null;
-  if (!pkg) throw new Error(`No ACP adapter is registered for agent kind "${agentKind}".`);
+  if (!pkg) throw new Error(withDetails(`This runner can't start "${agentKind}" agents, so the run didn't start. Choose another harness (the program the agent runs in) for this agent.`, "no ACP adapter is registered for that kind"));
   const manifest = require(`${pkg}/package.json`) as { bin: Record<string, string> | string };
   const rel = typeof manifest.bin === "string" ? manifest.bin : Object.values(manifest.bin)[0]!;
   return path.join(path.dirname(require.resolve(`${pkg}/package.json`)), rel);
@@ -424,7 +503,9 @@ type RunState = {
   child: ChildProcess;
   /** BOS-4084: the mark in this run's environment, which every program it starts inherits (run-procs.ts). */
   mark: string;
+  agentId: string;
   agentKind: string;
+  fenced: boolean;
   sessionId: string | null;
   cancel: () => void;
   /** BOS-4032: ends the run with this error (set once the run's finish exists); the memory guard uses it. */
@@ -477,6 +558,13 @@ export class SessionManager {
     this.sessionCosts.delete(sessionId);
     this.sessionCosts.set(sessionId, costMicros);
     if (this.sessionCosts.size > 500) this.sessionCosts.delete(this.sessionCosts.keys().next().value as string);
+  }
+  /** The last OpenCode token total counted per session id (BOS-4505): a resumed run counts from here. Capped, oldest dropped. */
+  private readonly sessionTokens = new Map<string, OpencodeTokens>();
+  private rememberSessionTokens(sessionId: string, tokens: OpencodeTokens) {
+    this.sessionTokens.delete(sessionId);
+    this.sessionTokens.set(sessionId, tokens);
+    if (this.sessionTokens.size > 500) this.sessionTokens.delete(this.sessionTokens.keys().next().value as string);
   }
   /** Short names of the temp folders live fenced runs use (BOS-1087), so two runs never share one and the sweep spares them. */
   private readonly liveTmpNames = new Set<string>();
@@ -590,7 +678,11 @@ export class SessionManager {
     return this.runs.size;
   }
 
-  private opencodeHeld: Promise<void> | null = null;
+  private opencodeHeld: { promise: Promise<void>; waiting: boolean } | null = null;
+  /** Hold for the runner's shared (unfenced) OpenCode database, so maintaining it doesn't block fenced agents (BOS-4515). */
+  private opencodeSharedHold: { promise: Promise<void>; waiting: boolean } | null = null;
+  /** Per-agent holds for fenced OpenCode databases (keyed by agentId), so maintaining one agent's DB never blocks another (BOS-4515). */
+  private readonly opencodeAgentHolds = new Map<string, { promise: Promise<void>; waiting: boolean }>();
 
   /**
    * Runs fn while no OpenCode run is live, holding new OpenCode runs and model probes until it
@@ -599,17 +691,73 @@ export class SessionManager {
    * point even if fn hasn't settled (BOS-622: a backstop; the prune kills its VACUUM before then).
    */
   async whileOpencodeIdle<T>(fn: () => Promise<T>, maxHoldMs?: number): Promise<T | null> {
-    if (this.opencodeHeld || [...this.runs.values()].some((r) => r.agentKind === "opencode")) return null;
+    if (this.opencodeHeld || this.opencodeSharedHold || this.opencodeAgentHolds.size > 0 || [...this.runs.values()].some((r) => r.agentKind === "opencode")) return null;
     let release = () => {};
-    const held = new Promise<void>((r) => (release = r));
-    this.opencodeHeld = held;
+    const hold = { promise: new Promise<void>((r) => (release = r)), waiting: false };
+    this.opencodeHeld = hold;
     const letGo = () => {
-      if (this.opencodeHeld === held) this.opencodeHeld = null;
+      if (this.opencodeHeld === hold) this.opencodeHeld = null;
       release();
     };
     const backstop = maxHoldMs === undefined ? null : setTimeout(letGo, maxHoldMs);
     try {
       return await fn();
+    } finally {
+      if (backstop) clearTimeout(backstop);
+      letGo();
+    }
+  }
+
+  /**
+   * Runs fn while no live OpenCode run is using one specific database (`agentId` for a fenced agent's
+   * home, or `null` for the runner's shared unfenced home), holding only new OpenCode runs for that
+   * database until fn settles (BOS-4515). Resolves null without running fn when that database is live
+   * or already held. `shouldYield()` turns true as soon as a new run for that database arrives and waits,
+   * so the prune can stop after its current single delete or small vacuum slice and let the run start cleanly.
+   */
+  async whileOpencodeDatabaseIdle<T>(
+    agentId: string | null,
+    fn: (ctx: { shouldYield: () => boolean }) => Promise<T>,
+    maxHoldMs?: number,
+    /**
+     * BOS-4519: a bounded window for a database whose agent never goes idle by itself. The hold goes on at once (new runs
+     * for that database wait), the live run is given up to `waitMs` to end, then fn runs and shouldYield turns true after
+     * `workMs` (not when a run waits, since runs are already waiting by design). Resolves null, with the hold let go, when
+     * the live run did not end in time.
+     */
+    bounded?: { waitMs: number; workMs: number; pollMs?: number },
+  ): Promise<T | null> {
+    if (this.opencodeHeld) return null;
+    const live = () =>
+      agentId !== null
+        ? [...this.runs.values()].some((r) => r.agentKind === "opencode" && r.fenced && r.agentId === agentId)
+        : [...this.runs.values()].some((r) => r.agentKind === "opencode" && !r.fenced);
+    if (agentId !== null ? this.opencodeAgentHolds.has(agentId) : this.opencodeSharedHold) return null;
+    if (!bounded && live()) return null;
+    let release = () => {};
+    const hold = { promise: new Promise<void>((r) => (release = r)), waiting: false };
+    if (agentId !== null) this.opencodeAgentHolds.set(agentId, hold);
+    else this.opencodeSharedHold = hold;
+    const letGo = () => {
+      if (agentId !== null) {
+        if (this.opencodeAgentHolds.get(agentId) === hold) this.opencodeAgentHolds.delete(agentId);
+      } else if (this.opencodeSharedHold === hold) {
+        this.opencodeSharedHold = null;
+      }
+      release();
+    };
+    const backstop = maxHoldMs === undefined ? null : setTimeout(letGo, maxHoldMs);
+    try {
+      if (bounded) {
+        const deadline = Date.now() + bounded.waitMs;
+        while (live()) {
+          if (Date.now() >= deadline) return null;
+          await new Promise((r) => setTimeout(r, bounded.pollMs ?? 1000));
+        }
+        const workEnds = Date.now() + bounded.workMs;
+        return await fn({ shouldYield: () => Date.now() >= workEnds });
+      }
+      return await fn({ shouldYield: () => hold.waiting });
     } finally {
       if (backstop) clearTimeout(backstop);
       letGo();
@@ -951,7 +1099,7 @@ export class SessionManager {
                         ? ws.migrations({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.others, secrets)
                         : mergePhaseOf(command) === "invalid"
                           ? Promise.reject(new Error(`The "${command.phase}" merge step needs its commit${command.phase === "finish" ? " and tree" : ""}; nothing was merged.`))
-                          : ws.merge({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.message, secrets, command.checks?.length ? { commands: command.checks } : null, mergePhaseOf(command) as MergePhase | null, command.pin, command.expectTree, command.scanList),
+                          : ws.merge({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.message, secrets, mergePhaseOf(command) as MergePhase | null, command.pin, command.expectTree, command.scanList),
               );
         work.then(
           (data) => reply(command.requestId, { ok: true, data }),
@@ -986,7 +1134,7 @@ export class SessionManager {
         const reply = this.opts.reply ?? (() => {});
         const check = this.opts.checkClaude;
         if (!check) {
-          reply(command.requestId, { ok: false, error: "This runner can't run credential checks." });
+          reply(command.requestId, { ok: false, error: `This runner is too old to test the token. ${UPDATE_RUNNER}` });
           return;
         }
         (this.opts.resolveCompanyEnv?.("check") ?? Promise.resolve({} as Record<string, string>))
@@ -1006,7 +1154,8 @@ export class SessionManager {
         const reply = this.opts.reply ?? (() => {});
         (this.opts.resolveCompanyEnv?.("check") ?? Promise.resolve({} as Record<string, string>))
           .then(async (env) => {
-            while (command.agentKind === "opencode" && this.opencodeHeld) await this.opencodeHeld; // BOS-616
+            // BOS-616, BOS-4519: the probe opens an OpenCode database too (the shared one), so it waits for that hold as well.
+            for (let h = this.opencodeHeld ?? this.opencodeSharedHold; command.agentKind === "opencode" && h; h = this.opencodeHeld ?? this.opencodeSharedHold) await h.promise;
             return env;
           })
           .then((env) => probeModels(command.agentKind, env, { baseEnv: this.opts.baseEnv, adapterBin: this.opts.adapterBins?.[command.agentKind] }))
@@ -1121,6 +1270,10 @@ export class SessionManager {
     // The git credential stays with the daemon, which pushes and fetches itself (BOS-322): the session gets
     // every other granted secret, and a push from inside it fails fast instead of prompting.
     Object.assign(env, withoutGitCredentials(secrets), { GIT_TERMINAL_PROMPT: "0", DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
+    // BOS-4439: a tool server's login is never in the program's start-up environment, which every command inherits and which a
+    // command can read from /proc. The program gets it as a header from the runner's own copy of the secret (session set-up).
+    const toolLogins = leaveToolLoginsOut(env, cmd.agentKind, cmd.mcpServers);
+    for (const name of toolLogins.kept) this.opts.log?.(`run ${cmd.runId}: tool-server login ${name} is also this agent's own model login, so it stays in the program's environment`);
     if (cmd.agentKind === "claude" && cmd.model && !CLAUDE_ALIASES.has(cmd.model)) {
       // ACP refuses unlisted models; pinning the alias at launch works (spike S2).
       env.ANTHROPIC_DEFAULT_OPUS_MODEL = cmd.model;
@@ -1129,10 +1282,15 @@ export class SessionManager {
       // Codex's default mode sends approvals to its own reviewer instead of Boss Man (spike S2).
       env.INITIAL_AGENT_MODE = "workspace-write";
       const existing = base.CODEX_CONFIG ? (JSON.parse(base.CODEX_CONFIG) as Record<string, unknown>) : {};
-      env.CODEX_CONFIG = JSON.stringify({ ...existing, ...(cmd.model ? { model: cmd.model } : {}) });
+      // BOS-4439: Codex keeps its own model login in the commands it runs unless its shell environment policy says otherwise.
+      env.CODEX_CONFIG = JSON.stringify({ ...existing, ...(cmd.model ? { model: cmd.model } : {}), shell_environment_policy: codexShellPolicy(existing.shell_environment_policy) });
     }
     // shortcut: owner chat (boardToolsOnly) denies edit/bash/web but leaves OpenCode's read-only tools on, upgrade if they must go too.
-    if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), undefined, syntheticModelsFor(secrets)));
+    if (cmd.agentKind === "opencode") {
+      Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), undefined, syntheticModelsFor(secrets)));
+      // BOS-4439: OpenCode starts its commands through $SHELL, so the wrapper takes the model login names out of them.
+      Object.assign(env, openCodeShellEnv(base.SHELL));
+    }
     // BOS-3379: Google's agy never updates itself; a new version is a reviewed change to agy-pin.ts.
     if (cmd.agentKind === "antigravity") env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
     if (this.opts.coordDir) Object.assign(env, checkQueueEnv(this.opts.coordDir, base.BOSSMAN_CHECK_SLOT));
@@ -1153,6 +1311,13 @@ export class SessionManager {
         env.BOSSMAN_SCRATCH = dir;
       } catch (err) {
         this.opts.log?.(`couldn't make the kept scratch for ticket ${cmd.workspace.ticketId}: ${String((err as Error)?.message ?? err)}`);
+      }
+    } else if (!cmd.workspace && cmd.scratchId && typeof this.opts.workspaces?.openNoCheckoutScratch === "function") {
+      // BOS-4472: a run with no checkout (a no-repo ticket, or no ticket) had no BOSSMAN_SCRATCH at all, and the fence refuses /tmp.
+      try {
+        env.BOSSMAN_SCRATCH = this.opts.workspaces.openNoCheckoutScratch(cmd.scratchId);
+      } catch (err) {
+        this.opts.log?.(`couldn't make the kept scratch ${cmd.scratchId}: ${String((err as Error)?.message ?? err)}`);
       }
     }
     // Which ticket this run is for, so a check script that can't write the scratch itself (a fenced run) leaves its log
@@ -1197,7 +1362,7 @@ export class SessionManager {
     const dirs = { CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex"), XDG_CONFIG_HOME: path.join(home, ".config"), XDG_CACHE_HOME: path.join(home, ".cache"), XDG_DATA_HOME: path.join(home, ".local", "share"), XDG_STATE_HOME: path.join(home, ".local", "state") };
     mkdirSync(home, { recursive: true });
     for (const d of Object.values(dirs)) {
-      if (!realDirsUnder(home, path.relative(home, d))) throw new Error(`${path.relative(home, d)} in the agent's home isn't a folder`);
+      if (!realDirsUnder(home, path.relative(home, d))) throw new Error(`${path.relative(home, d)} in the agent's home isn't a folder.`);
     }
     // BOS-4044: OpenCode's first start on a config folder with no plugin install balloons to 3 to 8+ GB; closed here, before it starts.
     if (cmd.agentKind === "opencode") this.closeOpencodeConfigHome(dirs.XDG_CONFIG_HOME);
@@ -1205,7 +1370,7 @@ export class SessionManager {
     mkdirSync(tmpRoot, { recursive: true, mode: 0o700 });
     // A leftover with this run's id (a crash mid-start) goes first; rmSync removes a link, never what it points at.
     rmSync(tmp, { recursive: true, force: true });
-    if (!realDirsUnder(tmpRoot, tmpName)) throw new Error(`the run's temp folder ${tmp} isn't a folder`);
+    if (!realDirsUnder(tmpRoot, tmpName)) throw new Error(`the run's temp folder ${tmp} isn't a folder.`);
     chmodSync(tmp, 0o700);
     Object.assign(env, { HOME: home, TMPDIR: tmp, CLAUDE_CODE_TMPDIR: tmp }, dirs);
     // The shared repo's root is read-only to the agent, where auto-gc and pack-refs would write.
@@ -1280,7 +1445,7 @@ export class SessionManager {
     let costBaselineNeeded = false;
     let lastContextUsed = -Infinity;
     let lastQuota = "";
-    let messageText = "";
+    const message = new MessageBlocks();
 
     // Infinite mode's model is `hf/infinite:...` on the provider the runner adds; the server stores the same model as
     // `synthetic/infinite:...`. Rewritten here, before the session opens and run.started is emitted, so the launch
@@ -1343,11 +1508,19 @@ export class SessionManager {
           await new Promise((r) => setTimeout(r, Math.min(base * 2 ** (attempt - 1), this.opts.secretsRetry?.maxDelayMs ?? 10_000)));
         }
       }
+    } catch (err) {
+      emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: secretsLoadError(err) });
+      return;
+    }
+    try {
       // BOS-4306: Synthetic's own list (no key needed to read it), so a model models.dev hasn't listed yet still runs.
       if (cmd.agentKind === "opencode" && secrets.SYNTHETIC_API_KEY) await refreshSyntheticModels();
       env = this.launchEnv(cmd, secrets);
     } catch (err) {
-      emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't load the company's secrets: ${String(err)}` });
+      // BOS-4439: a tool-server list the strip can't read ends the run here, in its own words; it never starts with the login passed on.
+      // Otherwise the keys arrived and what failed is the agent's own settings: the OpenCode settings text says what to fix, and any
+      // other fault (a bad CODEX_CONFIG in the runner's environment) gets a plain sentence before its raw message.
+      emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: err instanceof CommandEnvError ? `This run was not started: ${err.message}.` : agentSettingsError(err) });
       return;
     }
 
@@ -1389,7 +1562,9 @@ export class SessionManager {
         // BOS-853: the agent's `git fetch` reads origin from the shared repo's origin view, with no login; its pushes go nowhere.
         for (const [key, value] of workspaces.copyGitConfig(spec.projectId)) addGitConfig(env, key, value);
       } catch (err) {
-        emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't prepare the git workspace: ${String((err as Error)?.message ?? err).slice(0, 500)}` });
+        // A reason the workspace already words for the owner (a damaged or old copy) goes first; any other comes under Details.
+        const message = String((err as Error)?.message ?? err).slice(0, 500);
+        emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: err instanceof PlainGitError ? `This run didn't start. ${message}` : withDetails("This run didn't start because the runner couldn't prepare the ticket's working copy.", message) });
         return;
       }
       // A fenced run links it in the agent's own home instead (fenceRun).
@@ -1413,7 +1588,7 @@ export class SessionManager {
         // OpenCode takes the folder through its config, the same files Claude gets (BOS-2264).
         if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(env.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), path.join(skillsDir, ".claude", "skills"), syntheticModelsFor(env)));
       } catch (err) {
-        emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't set up the agent's skills: ${String((err as Error)?.message ?? err)}` });
+        emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: skillsSetupError(err) });
         return;
       }
     }
@@ -1466,7 +1641,15 @@ export class SessionManager {
         } catch (err) {
           dropSkills();
           dropAgy();
-          emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't set up the agent's fence: ${String((err as Error)?.message ?? err).slice(0, 500)}` });
+          emit({
+            type: "run.ended",
+            runId: cmd.runId,
+            stopReason: null,
+            error: withDetails(
+              "This run didn't start because the agent's private folder couldn't be prepared. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help.",
+              String((err as Error)?.message ?? err).slice(0, 500),
+            ),
+          });
           return;
         }
       }
@@ -1498,15 +1681,23 @@ export class SessionManager {
     // Where this run's MCP config file lives (Claude only): its own 0700 folder, removed when the run ends.
     let mcpDir: string | null = null;
     const dropMcp = () => mcpDir && rmSync(mcpDir, { recursive: true, force: true });
-    // OpenCode's database is being vacuumed (BOS-616): wait, since OpenCode gives up on its lock after 5 s.
-    if (cmd.agentKind === "opencode" && this.opencodeHeld) {
-      emit({ type: "runner.log", level: "info", message: `Run ${cmd.runId} waits a few minutes while OpenCode's database is compacted.` });
-      while (this.opencodeHeld) await this.opencodeHeld;
-      if (this.cancelledEarly.delete(cmd.runId)) {
-        dropSkills();
-        dropTmp();
-        emit({ type: "run.ended", runId: cmd.runId, stopReason: "cancelled", error: null });
-        return;
+    // OpenCode's database is being pruned or vacuumed (BOS-616, BOS-4515): wait, since OpenCode gives up on its lock after 5 s.
+    if (cmd.agentKind === "opencode") {
+      const activeHold = () => this.opencodeHeld ?? (fenced === true ? this.opencodeAgentHolds.get(cmd.agentId) : this.opencodeSharedHold) ?? null;
+      let hold = activeHold();
+      if (hold) {
+        emit({ type: "runner.log", level: "info", message: `Run ${cmd.runId} waits a few minutes while OpenCode's database is compacted.` });
+        while (hold) {
+          hold.waiting = true;
+          await hold.promise;
+          hold = activeHold();
+        }
+        if (this.cancelledEarly.delete(cmd.runId)) {
+          dropSkills();
+          dropTmp();
+          emit({ type: "run.ended", runId: cmd.runId, stopReason: "cancelled", error: null });
+          return;
+        }
       }
     }
     // Its own process group: the adapter runs Claude Code as a child, and if the adapter dies
@@ -1538,7 +1729,7 @@ export class SessionManager {
       stderr = (stderr + String(d)).slice(-4000);
     });
 
-    const state: RunState = { child, mark, agentKind: cmd.agentKind, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set() };
+    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set() };
     const toolCalls = new Map<string, { rawInput: unknown; text: string }>();
     this.runs.set(cmd.runId, state);
     this.saveState();
@@ -1598,6 +1789,8 @@ export class SessionManager {
       switch (u.sessionUpdate) {
         case "tool_call":
         case "tool_call_update": {
+          // Text written after a tool call is a new block, never glued onto the text before it (BOS-3651).
+          message.split();
           // Remembered for a permission request about the same call; bounded per run.
           const id = u.toolCallId as string | undefined;
           // BOS-3731: a call is open from its first update until one says completed or failed (ACP's default status is pending).
@@ -1654,7 +1847,7 @@ export class SessionManager {
         }
         case "agent_message_chunk": {
           const content = u.content as { type?: string; text?: string } | undefined;
-          if (content?.type === "text" && content.text) messageText += content.text;
+          if (content?.type === "text" && content.text) message.add(content.text);
           return;
         }
         case "usage_update": {
@@ -1707,17 +1900,55 @@ export class SessionManager {
     const agent = connection.agent;
 
     // Token use over the run's turns, from each PromptResponse.usage (ACP marks it unstable) (R67).
-    let usage: { inputTokens: number; outputTokens: number; cachedReadTokens: number; cachedWriteTokens: number } | undefined;
-    const countTokens = (response: unknown) => {
+    type RunUsage = { inputTokens: number; outputTokens: number; cachedReadTokens: number; cachedWriteTokens: number };
+    let usage: RunUsage | undefined;
+    const addUsage = (a: RunUsage | undefined, b: RunUsage) => ({
+      inputTokens: (a?.inputTokens ?? 0) + b.inputTokens,
+      outputTokens: (a?.outputTokens ?? 0) + b.outputTokens,
+      cachedReadTokens: (a?.cachedReadTokens ?? 0) + b.cachedReadTokens,
+      cachedWriteTokens: (a?.cachedWriteTokens ?? 0) + b.cachedWriteTokens,
+    });
+    /** The reply's own figure: what the agent says this turn used (OpenCode 1.x: only its last model call). */
+    const replyUsage = (response: unknown): RunUsage | undefined => {
       const u = (response as { usage?: { inputTokens?: number; outputTokens?: number; cachedReadTokens?: number | null; cachedWriteTokens?: number | null } | null } | null)?.usage;
-      if (!u || typeof u.inputTokens !== "number" || typeof u.outputTokens !== "number") return;
+      if (!u || typeof u.inputTokens !== "number" || typeof u.outputTokens !== "number") return undefined;
       const n = (v: number | null | undefined) => (typeof v === "number" && v > 0 ? Math.round(v) : 0);
-      usage = {
-        inputTokens: (usage?.inputTokens ?? 0) + n(u.inputTokens),
-        outputTokens: (usage?.outputTokens ?? 0) + n(u.outputTokens),
-        cachedReadTokens: (usage?.cachedReadTokens ?? 0) + n(u.cachedReadTokens),
-        cachedWriteTokens: (usage?.cachedWriteTokens ?? 0) + n(u.cachedWriteTokens),
-      };
+      return { inputTokens: n(u.inputTokens), outputTokens: n(u.outputTokens), cachedReadTokens: n(u.cachedReadTokens), cachedWriteTokens: n(u.cachedWriteTokens) };
+    };
+    // OpenCode (BOS-4505): the reply carries only the turn's last call, so the run's tokens are the growth of the session's
+    // running total in OpenCode's own store (opencode-usage.ts). `storeTokens` is the last total counted; null means there is
+    // none yet (a reopened session this runner has no figure for, and the baseline read at open failed): the next reading is
+    // then only a baseline. `unreadUsage` holds the reply figures of turns the store could not be read for; the next good reading
+    // covers those turns, so they count only if the run ends without one.
+    let storeTokens: OpencodeTokens | null = null;
+    let unreadUsage: RunUsage | undefined;
+    const readStore = async () => {
+      if (cmd.agentKind !== "opencode" || !state.sessionId) return null;
+      const dataHome = opencodeDataHomeOf(env);
+      if (!dataHome) return null;
+      const r = await readOpencodeSessionTokens({ dataHome, agentsRoot: this.opts.fence?.agentsRoot ?? null, sessionId: state.sessionId });
+      if ("why" in r) {
+        this.opts.log?.(`run ${cmd.runId}: couldn't read the session's tokens from OpenCode's store (${r.why}); counting the reply's figure`);
+        return null;
+      }
+      return r.tokens;
+    };
+    const countTokens = async (response: unknown) => {
+      const reply = replyUsage(response);
+      if (cmd.agentKind !== "opencode") {
+        if (reply) usage = addUsage(usage, reply);
+        return;
+      }
+      const now = await readStore();
+      if (!now) {
+        if (reply) unreadUsage = addUsage(unreadUsage, reply);
+        return;
+      }
+      unreadUsage = undefined;
+      if (storeTokens) usage = addUsage(usage, opencodeRunUsage(opencodeTokenDelta(now, storeTokens)));
+      else if (reply) usage = addUsage(usage, reply);
+      storeTokens = now;
+      if (state.sessionId) this.rememberSessionTokens(state.sessionId, now);
     };
     const finish = (stopReason: string | null, error: string | null) => {
       if (!this.runs.has(cmd.runId)) return;
@@ -1727,8 +1958,10 @@ export class SessionManager {
       if (state.nextStepPoll) clearInterval(state.nextStepPoll);
       state.nextStepPoll = undefined;
       for (const settle of state.pendingPermissions.values()) settle("deny");
-      if (messageText) emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: messageText.slice(0, 20_000) } });
-      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(usage ? { usage } : {}) });
+      const reply = message.update();
+      if (reply) emit({ type: "run.update", runId: cmd.runId, update: reply });
+      const counted = unreadUsage ? addUsage(usage, unreadUsage) : usage;
+      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(counted ? { usage: counted } : {}) });
       connection.close();
       killGroup(child, 5000, mark);
       dropSkills();
@@ -1746,7 +1979,7 @@ export class SessionManager {
     // does not end it twice.
     child.on("error", (err: NodeJS.ErrnoException) => {
       const why = err.code === "ENOENT" ? "not found" : err.code === "EACCES" ? "not allowed to run" : String(err.message ?? err).slice(0, 300);
-      finish(null, `Couldn't start ${cmd.agentKind === "claude" ? "claude-code-acp" : cmd.agentKind}: ${why}${err.code && !["ENOENT", "EACCES"].includes(err.code) ? ` (${err.code})` : ""}.`);
+      finish(null, couldNotStartAgent(cmd.agentKind, `${why}${err.code && !["ENOENT", "EACCES"].includes(err.code) ? ` (${err.code})` : ""}`));
     });
     // "close", not "exit": by then stderr is fully read, and it holds the reason the agent died.
     child.on("close", (code, signal) => {
@@ -1761,7 +1994,7 @@ export class SessionManager {
       // The no-core-dump shell wrapper (BOS-1059) turns a tool that can't be started into exit 127 / 126, not an "error".
       const noStart = (code === 127 && /exec: .*not found/.test(stderr)) || (code === 126 && /exec: .*(Permission denied|not executable)/i.test(stderr));
       if (noStart && this.runs.has(cmd.runId)) {
-        finish(null, `Couldn't start ${cmd.agentKind === "claude" ? "claude-code-acp" : cmd.agentKind}: ${code === 127 ? "not found" : "not allowed to run"}.`);
+        finish(null, couldNotStartAgent(cmd.agentKind, code === 127 ? "not found" : "not allowed to run"));
         return;
       }
       if (this.runs.has(cmd.runId)) finish(null, agentProcessExitedError(code, stderrTail(stderr)));
@@ -1806,7 +2039,13 @@ export class SessionManager {
       // clear error, which the ticket feed shows as "Run ended: error: ...".
       if (cmd.mcpRequired) {
         if (!supported?.http) {
-          finish(null, `This run was stopped because ${cmd.agentKind} doesn't support HTTP MCP servers, so it would start without the Boss Man tools.`);
+          finish(
+            null,
+            withDetails(
+              `This run didn't start because this runner's ${agentProgram(cmd.agentKind)} can't connect to Boss Man's tools, so the agent would have worked blind. ${UPDATE_RUNNER}`,
+              `${cmd.agentKind} doesn't support HTTP MCP servers`,
+            ),
+          );
           return;
         }
         // Wait out a brief stall first (BOS-403: retries, then tell the owner and retry once more),
@@ -1824,7 +2063,13 @@ export class SessionManager {
           result = reach.ok ? await this.setupStep(cmd.runId, "tools check", () => checkBossManTools(this.opts.mcpUrl, cmd.mcpToken)) : { ok: false, reason: reach.lastError ?? "no answer" };
         }
         if (!result.ok) {
-          finish(null, `This run was stopped because it couldn't reach the Boss Man tools (${result.reason ?? "no answer"}), so it would have worked blind. It runs again when the server is reachable.`);
+          finish(
+            null,
+            withDetails(
+              "This run didn't start because the agent couldn't reach Boss Man's tools on the server, so it would have worked blind. It runs again when the server is reachable.",
+              result.reason ?? "no answer",
+            ),
+          );
           return;
         }
       }
@@ -1887,6 +2132,14 @@ export class SessionManager {
         const earlier = this.sessionCosts.get(session.sessionId);
         if (earlier === undefined) costBaselineNeeded = true;
         else lastCostMicros = earlier;
+      }
+      // BOS-4505: where this session's token total stands before the first prompt, so a turn counts only what it added.
+      // A session the run just made holds nothing yet. A reopened one starts from the figure this runner last counted, or,
+      // after a runner restart, from a reading taken now (before any turn, so no turn is lost, and the history is never
+      // counted again); if that read fails the first reading after a turn is the baseline instead.
+      if (cmd.agentKind === "opencode") {
+        if (!session.resumed) storeTokens = NO_OPENCODE_TOKENS;
+        else storeTokens = this.sessionTokens.get(session.sessionId) ?? (await readStore());
       }
       state.cancel = () => void agent.notify(methods.agent.session.cancel, { sessionId: session.sessionId });
       // Steering (BOS-1016): claude-agent-acp and codex-acp advertise it; OpenCode doesn't, so its messages wait for the turn to end.
@@ -1969,7 +2222,7 @@ export class SessionManager {
       };
       let result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: first }] });
       turnEnded();
-      countTokens(result);
+      await countTokens(result);
       await checkpoint("after a turn");
       // Messages that arrived during the turn continue the same session (R37).
       while (state.queued.length && this.runs.has(cmd.runId)) {
@@ -1977,9 +2230,10 @@ export class SessionManager {
         // The step shown on the ticket's feed is short (the full text is in the conversation anyway),
         // but a long owner message should still be recognisable rather than cut after a couple of lines.
         emit({ type: "run.update", runId: cmd.runId, update: { kind: "message_delivered", text: text.slice(0, 4000), fullLength: text.length } });
+        message.split();
         result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text }] });
         turnEnded();
-        countTokens(result);
+        await countTokens(result);
         await checkpoint("after a turn");
       }
       finish(result.stopReason, null);
@@ -1995,7 +2249,10 @@ export class SessionManager {
         const code = (err as { code?: unknown })?.code;
         if (code === -32000 || /authentication required/i.test(message)) message = `${AGY_SIGNIN_NEEDED} ${message}`.slice(0, 500);
       }
-      if (this.runs.has(cmd.runId)) finish(null, message);
+      // BOS-4505: a turn that failed (the provider refused a call, the agent died) still ran the calls before it, and
+      // OpenCode's store holds them; the reply that would have carried a figure never came.
+      if (cmd.agentKind === "opencode" && this.runs.has(cmd.runId)) await countTokens(undefined);
+      if (this.runs.has(cmd.runId)) finish(null, sessionError(cmd.agentKind, message));
     }
   }
 }

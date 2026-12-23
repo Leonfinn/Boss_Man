@@ -13,15 +13,19 @@ vi.hoisted(() => {
 });
 import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
+import { createLeader } from "../src/leader.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
-import { activity, checkJobs, reviewRequests, settings, tickets } from "../src/db/schema.js";
+import { activity, checkJobs, projects, reviewRequests, settings, tickets } from "../src/db/schema.js";
 import { checkQueue } from "../src/services/check-queue.js";
 import { resetTrains, trainFor } from "../src/services/merge-train.js";
 import { DEC16_LINE } from "./fixtures/merge-line-15-16-dec.js";
+import { DEC21_INCIDENT } from "./fixtures/merge-line-21-dec.js";
 
 let shared: Awaited<ReturnType<typeof sharedDatabase>>;
 let app: ReturnType<typeof buildApp> | undefined;
+let leaderOn = true;
+const APP_MASTER = { version: 1, key: randomBytes(32) };
 beforeAll(async () => {
   shared = await sharedDatabase();
 });
@@ -96,8 +100,10 @@ function fakeGit() {
 async function setup(opts: { train?: boolean; features?: string[]; slots?: number; unprovenCap?: number } = {}) {
   await shared.reset();
   resetTrains();
+  leaderOn = true;
   const { db } = shared;
-  const built = await (app ??= buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" }));
+  const mkApp = () => buildApp({ db, master: APP_MASTER, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", leader: { ...createLeader(), isLeader: () => leaderOn } });
+  let built = await (app ??= mkApp());
   const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
@@ -107,29 +113,50 @@ async function setup(opts: { train?: boolean; features?: string[]; slots?: numbe
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const git = fakeGit();
   const names = new Map<string, string>(); // ticket id -> A, B, C
-  built.runners.connect(reg.runnerId, (c: RunnerCommand) => {
-    const reply = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: true, data }));
-    if (c.type === "workspace.diff") reply(DIFF);
-    if (c.type === "workspace.carried") reply({ carried: [] });
-    if (c.type === "workspace.migrations") reply({ needed: false, reason: "Nothing taken." });
-    // BOS-1515: the read-only trial merge on main (clash-check). `clashUnknown` plays a runner that can't tell (an error).
-    if (c.type === "workspace.clash") {
-      const who = names.get((c as unknown as { ticketId: string }).ticketId)!;
-      git.trials.push(who);
-      if (git.clashUnknown) queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: false, error: "no copy of that repo" }));
-      else reply({ clashes: git.clashesOnMain(who), files: git.clashesOnMain(who) ? ["src/a.ts"] : [] });
-    }
-    if (c.type === "workspace.merge") {
-      const x = c as unknown as { ticketId: string; phase?: string; tree?: string; commit?: string; base?: string; expectBase?: string };
-      const who = names.get(x.ticketId)!;
-      git.seen.push({ phase: x.phase ?? "", ticket: who, ...(x.base ? { base: x.base } : {}), ...(x.expectBase ? { expectBase: x.expectBase } : {}) });
-      const out = x.phase === "prepare" ? git.prepare(who, x.base) : git.finish(who, x.commit!, x.tree!, x.expectBase);
-      // BOS-1604: the push happened, but the answer never comes back (the runner was updated mid-merge).
-      if (x.phase === "finish" && git.cutOff.delete(who)) queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: false, error: "The runner restarted." }));
-      else reply(out);
-    }
-    return true;
-  }, opts.features ?? ["carried-check", "check-jobs", "merge-base", "merge-pin"]);
+  /** BOS-4520: main's first-parent log the fake runner answers with, newest first. `hold` keeps the reply until released. */
+  const mainLog = {
+    commits: [] as Array<{ sha: string; at: string; subject?: string; message?: string; files?: string[] }>,
+    asks: [] as Array<string[] | undefined>,
+    hold: false,
+    held: [] as Array<() => void>,
+  };
+  const connect = (b: typeof built) =>
+    b.runners.connect(
+      reg.runnerId,
+      (c: RunnerCommand) => {
+        const reply = (data: unknown) => queueMicrotask(() => b.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: true, data }));
+        if (c.type === "workspace.diff") reply(DIFF);
+        if (c.type === "workspace.carried") reply({ carried: [] });
+        if (c.type === "workspace.migrations") reply({ needed: false, reason: "Nothing taken." });
+        if (c.type === "workspace.mainLog") {
+          const cmd = c as Extract<RunnerCommand, { type: "workspace.mainLog" }>;
+          mainLog.asks.push(cmd.filesFor);
+          const want = new Set(cmd.filesFor ?? []);
+          const answer = () => reply({ commits: mainLog.commits.map((m) => ({ sha: m.sha, at: m.at, subject: m.subject ?? "main", message: m.message ?? "main", ...(want.has(m.sha) ? { files: m.files ?? [] } : {}) })) });
+          if (mainLog.hold) mainLog.held.push(answer);
+          else answer();
+        }
+        // BOS-1515: the read-only trial merge on main (clash-check). `clashUnknown` plays a runner that can't tell (an error).
+        if (c.type === "workspace.clash") {
+          const who = names.get((c as unknown as { ticketId: string }).ticketId)!;
+          git.trials.push(who);
+          if (git.clashUnknown) queueMicrotask(() => b.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: false, error: "no copy of that repo" }));
+          else reply({ clashes: git.clashesOnMain(who), files: git.clashesOnMain(who) ? ["src/a.ts"] : [] });
+        }
+        if (c.type === "workspace.merge") {
+          const x = c as unknown as { ticketId: string; phase?: string; tree?: string; commit?: string; base?: string; expectBase?: string };
+          const who = names.get(x.ticketId)!;
+          git.seen.push({ phase: x.phase ?? "", ticket: who, ...(x.base ? { base: x.base } : {}), ...(x.expectBase ? { expectBase: x.expectBase } : {}) });
+          const out = x.phase === "prepare" ? git.prepare(who, x.base) : git.finish(who, x.commit!, x.tree!, x.expectBase);
+          // BOS-1604: the push happened, but the answer never comes back (the runner was updated mid-merge).
+          if (x.phase === "finish" && git.cutOff.delete(who)) queueMicrotask(() => b.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: false, error: "The runner restarted." }));
+          else reply(out);
+        }
+        return true;
+      },
+      opts.features ?? ["carried-check", "check-jobs", "merge-base", "merge-pin"],
+    );
+  connect(built);
   await db.insert(settings).values({ key: "check_queue_mode", value: "server" });
   await db.insert(settings).values({ key: "check_slots", value: opts.slots ?? 3 });
   // BOS-3859: these landings are about stacks of three, so the unproven cap is lifted unless a test asks for the real one.
@@ -166,7 +193,7 @@ async function setup(opts: { train?: boolean; features?: string[]; slots?: numbe
   let stop = false;
   const runs = new Map<string, number>();
   /** `fails` may also return null: leave that job running for now (a slow check). */
-  const runJobs = (fails: (has: string[], who: string, run: number) => boolean | null) => {
+  const runJobs = (fails: (has: string[], who: string, run: number) => boolean | null, opts: { log?: (has: string[], who: string, run: number) => string } = {}) => {
     void (async () => {
       while (!stop) {
         // Running too: a dispatcher pump (after a cancel, BOS-1504) may have sent a job to the fake runner, which ignores it.
@@ -178,7 +205,7 @@ async function setup(opts: { train?: boolean; features?: string[]; slots?: numbe
           const bad = fails(has, who, run);
           if (bad === null) continue;
           runs.set(who, run);
-          await db.update(checkJobs).set({ state: bad ? "failed" : "passed", exitCode: bad ? 1 : 0, logTail: bad ? "1 test failed" : "ok", startedAt: new Date(), endedAt: new Date() }).where(and(eq(checkJobs.id, j.id), inArray(checkJobs.state, ["queued", "running"])));
+          await db.update(checkJobs).set({ state: bad ? "failed" : "passed", exitCode: bad ? 1 : 0, logTail: bad ? (opts.log?.(has, who, run) ?? "1 test failed") : "ok", startedAt: new Date(), endedAt: new Date() }).where(and(eq(checkJobs.id, j.id), inArray(checkJobs.state, ["queued", "running"])));
         }
         await new Promise((r) => setTimeout(r, 30));
       }
@@ -194,7 +221,42 @@ async function setup(opts: { train?: boolean; features?: string[]; slots?: numbe
   const eventAt = async (id: string, event: string) => (await db.select({ at: activity.at, detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, id), eq(activity.kind, "merge_line"))).orderBy(asc(activity.at))).find((r) => (r.detail as { event: string }).event === event)?.at;
   /** The real server_status service (the wiring in app.ts). */
   const status = async () => (await built.serverStatus.status(company.id)) as { mergeTrain: Array<Record<string, unknown>> | null };
-  return { db, git, ticket, approve, outcome, waitFor, runJobs, runs, names, events, eventAt, status, review: built.review, companyId: company.id, workerId: worker.id };
+  /** BOS-3955 restart rule: the server stops, its in-memory train is lost, and a fresh copy boots on the same database and runner. */
+  const restart = async () => {
+    leaderOn = false;
+    expect(await waitFor(() => built.review.runningMerges().length === 0, 10_000)).toBe(true);
+    await built.app.close();
+    resetTrains();
+    leaderOn = true;
+    app = undefined;
+    built = await (app = mkApp());
+    connect(built);
+    return built;
+  };
+  return {
+    db,
+    git,
+    mainLog,
+    ticket,
+    approve,
+    outcome,
+    waitFor,
+    runJobs,
+    runs,
+    names,
+    events,
+    eventAt,
+    status,
+    restart,
+    get review() {
+      return built.review;
+    },
+    get sweeps() {
+      return built.sweeps;
+    },
+    companyId: company.id,
+    workerId: worker.id,
+  };
 }
 
 /** Approve in this order, each one once the one before has prepared, so the train's order is the approval order. */
@@ -297,6 +359,68 @@ describe("merge train landings (BOS-1366)", () => {
     // The flaky pass is visible on the ticket, not just in the numbers.
     const lines = (await c.db.select({ summary: activity.summary }).from(activity).where(eq(activity.ticketId, a))).map((r) => r.summary);
     expect(lines.some((s) => /flaky failure/.test(s ?? ""))).toBe(true);
+  });
+
+  it("BOS-4356: a tree that already failed a merge check before a server restart gets no second automatic re-run after restart", async () => {
+    const c = await setup();
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 1)).toBe(true);
+    const [job] = await c.db.select().from(checkJobs);
+    // The first failure on this tree and command, from before the restart: the new server process has no train.rerun flag.
+    await c.db.insert(checkJobs).values({
+      companyId: job!.companyId,
+      projectId: job!.projectId,
+      ticketId: a,
+      kind: "merge",
+      scope: "full",
+      commit: job!.commit,
+      tree: job!.tree,
+      command: job!.command,
+      state: "failed",
+      exitCode: 1,
+      reason: "The check failed with exit code 1.",
+      logTail: "1 test failed",
+      queuedAt: new Date(Date.now() - 60_000),
+      startedAt: new Date(Date.now() - 50_000),
+      endedAt: new Date(Date.now() - 10_000),
+    });
+    const stop = c.runJobs(() => true);
+    expect(await c.outcome(a)).toBe("verify_failed");
+    stop();
+    expect(c.runs.get("A")).toBe(1);
+    expect(await c.events(a, "rerun")).toEqual([]);
+    expect((await c.db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, a), eq(checkJobs.tree, job!.tree)))).length).toBe(2);
+  });
+
+  it("BOS-4356: a prior timed-out merge job does not count as a failed attempt, so a real first failure still gets its one re-run", async () => {
+    const c = await setup();
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 1)).toBe(true);
+    const [job] = await c.db.select().from(checkJobs);
+    await c.db.insert(checkJobs).values({
+      companyId: job!.companyId,
+      projectId: job!.projectId,
+      ticketId: a,
+      kind: "merge",
+      scope: "full",
+      commit: job!.commit,
+      tree: job!.tree,
+      command: job!.command,
+      state: "failed",
+      exitCode: null,
+      reason: "The check ran past its time limit and was stopped.",
+      logTail: "",
+      queuedAt: new Date(Date.now() - 60_000),
+      startedAt: new Date(Date.now() - 50_000),
+      endedAt: new Date(Date.now() - 10_000),
+    });
+    const stop = c.runJobs((_has, _who, run) => run === 1);
+    expect(await c.outcome(a)).toBe("merged");
+    stop();
+    expect(c.runs.get("A")).toBe(2);
+    expect(await c.events(a, "rerun")).toEqual([expect.objectContaining({ passed: true })]);
   });
 
   it("a clash with a ticket ahead doesn't send the one behind back: it waits to land on main alone, which is the real answer", async () => {
@@ -533,6 +657,247 @@ describe("merge train landings (BOS-1366)", () => {
       expect(await c.events(a, "restacked")).toEqual([]);
     }
   });
+});
+
+// BOS-4520 (21 Dec 18:02, fixture test/fixtures/merge-line-21-dec.ts): the ticket at the head of the merge queue failed its
+// merge check on a site test that nothing main gained since the check started touched, while the member ahead of it was still
+// being checked (until 18:41:23). It waited for that member to pass, then was re-run on the newer main (queued 18:41:27,
+// failed 18:44:30) and only then were the checks stacked on it restarted (18:44:31-38). A failing test that main's new
+// commits don't touch cannot be fixed by a re-run on the newer main: once the failure stands (every member ahead has passed,
+// or this member is the head) send it back at the first failure without its one flaky re-run, and the stack behind restarts
+// at once. A failure a member ahead could have caused keeps today's wait/restack (DR-059 attribution); a test main touched,
+// an unknown main-log answer and main's own red (BOS-3983) keep today's handling too.
+describe("merge train: a failed test main's new commits don't touch is sent back at once (BOS-4520)", () => {
+  const SITE_TEST = "apps/site/test/site.test.ts";
+  const SITE_LOG = [
+    "FAIL  whole-repo tests (apps/site, 4 files) (exit 1)",
+    "       FAIL  test/site.test.ts > carries no owner address",
+    "      AssertionError: expected '172.17.0.1' not to match /owner address/",
+    "check-quick: FAILED",
+  ].join("\n");
+  const features = ["carried-check", "check-jobs", "merge-base", "merge-pin", "main-log"];
+  const oldMain = () => ({ sha: "1".repeat(40), at: new Date(Date.now() - 3_600_000).toISOString(), files: [] });
+
+  for (const slots of [1, 3, 5]) {
+    it(`replay of the 21 Dec 18:02 fixture row at ${slots} slot${slots > 1 ? "s" : ""}: the failed head waits for the member ahead, is then sent back at once with no re-run, and the checks stacked behind it restart`, async () => {
+      const c = await setup({ slots, features });
+      c.mainLog.commits.push(oldMain());
+      expect(DEC21_INCIDENT.ahead).toHaveLength(1);
+      const aheadName = DEC21_INCIDENT.ahead[0]!;
+      const who = [...DEC21_INCIDENT.ahead, DEC21_INCIDENT.head, ...DEC21_INCIDENT.stacked];
+      expect(DEC21_INCIDENT.stacked).toHaveLength(3);
+      const ids: string[] = [];
+      for (const w of who) ids.push(await c.ticket(w));
+      const [aheadId, head, ...stacked] = ids;
+      // Approve in the recorded order, waiting for each to join the queue (prepared with a seat, or waiting for one) before the next.
+      for (const [i, id] of ids.entries()) {
+        await c.approve(id);
+        const name = who[i]!;
+        expect(await c.waitFor(async () => c.git.seen.some((s) => s.phase === "prepare" && s.ticket === name) || (await c.events(id, "hold_started")).some((e) => e.hold === "train"))).toBe(true);
+      }
+      const seated = who.slice(0, Math.min(slots, who.length));
+      expect(await c.waitFor(async () => (await c.db.select().from(checkJobs).where(eq(checkJobs.kind, "merge"))).length === seated.length)).toBe(true);
+      let releaseAhead = false;
+      let headLeft = false;
+      // The member ahead stays checking until released. The head fails on the site test. The checks stacked behind the head on
+      // its tree stay checking until it has left, then pass on their fresh checks.
+      const stop = c.runJobs(
+        (_has, ticket) => {
+          if (ticket === aheadName) return releaseAhead ? false : null;
+          if (ticket === DEC21_INCIDENT.head) return true;
+          return headLeft ? false : null;
+        },
+        { log: (_has, ticket) => (ticket === DEC21_INCIDENT.head ? SITE_LOG : "1 test failed") },
+      );
+      // While the member ahead is still checking, the head is held: its failure may be theirs, so it is not sent back yet.
+      if (seated.includes(DEC21_INCIDENT.head)) {
+        expect(await c.waitFor(async () => (await c.db.select({ state: checkJobs.state }).from(checkJobs).where(and(eq(checkJobs.ticketId, head!), eq(checkJobs.kind, "merge"))))[0]?.state === "failed")).toBe(true);
+      }
+      // test-lines-ok: a "nothing happens yet" wait while the member ahead is still checking; there is no event for the absence of a send-back
+      await new Promise((r) => setTimeout(r, 200));
+      expect(await c.events(head!, "attempt_failed")).toEqual([]);
+      expect(await c.events(head!, "rerun")).toEqual([]);
+      expect((await c.db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, head!)))[0]!.state).toBe("review");
+      // The member ahead passes: nothing is left ahead of the head, so it is sent back at once without its automatic re-run.
+      releaseAhead = true;
+      expect(await c.outcome(aheadId!)).toBe("merged");
+      expect(await c.outcome(head!)).toBe("verify_failed");
+      expect(c.runs.get(DEC21_INCIDENT.head)).toBe(1);
+      expect(await c.events(head!, "rerun")).toEqual([]);
+      expect((await c.db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, head!)))[0]!.state).toBe("in_progress");
+      // The checks stacked behind it restart without it straight away: seated ones restack and requeue, waiting ones take a fresh seat.
+      headLeft = true;
+      for (const id of stacked) {
+        const ticket = c.names.get(id)!;
+        const wasSeated = seated.includes(ticket);
+        if (wasSeated) {
+          expect(await c.waitFor(async () => (await c.events(id, "restacked")).length > 0 && (await c.events(id, "check_queued")).length >= 2 && c.git.seen.filter((s) => s.phase === "prepare" && s.ticket === ticket).length >= 2)).toBe(true);
+        } else {
+          expect(await c.waitFor(async () => (await c.events(id, "check_queued")).length >= 1 && c.git.seen.some((s) => s.phase === "prepare" && s.ticket === ticket))).toBe(true);
+        }
+        expect(await c.outcome(id)).toBe("merged");
+        expect(await c.events(id, "attempt_failed")).toEqual([]);
+        if (wasSeated) expect((await c.events(id, "restacked")).length).toBeGreaterThan(0);
+      }
+      expect(c.mainLog.asks.length).toBeGreaterThanOrEqual(1);
+      stop();
+    }, 60_000);
+  }
+
+  it("a cancel_merge while the main-log read is in flight: the ticket stays in review and is not sent back (BOS-4336)", async () => {
+    const c = await setup({ slots: 1, features });
+    c.mainLog.commits.push(oldMain());
+    c.mainLog.hold = true;
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 1)).toBe(true);
+    const stop = c.runJobs((_has, who, run) => who === "A" && run === 1, { log: () => SITE_LOG });
+    expect(await c.waitFor(() => c.mainLog.held.length === 1)).toBe(true);
+    await c.review.cancelMerge(a, { by: "the owner", companyId: c.companyId });
+    // Release the held main-log answer only after the cancel, so the send-back would run on the stale decision.
+    c.mainLog.held.splice(0).forEach((release) => release());
+    expect(await c.outcome(a)).toBe("check_stuck");
+    stop();
+    expect((await c.db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, a)))[0]!.state).toBe("review");
+    expect(await c.events(a, "attempt_failed")).toEqual([]);
+    expect(c.runs.get("A")).toBe(1);
+    expect(await c.events(a, "rerun")).toEqual([]);
+  }, 30_000);
+
+  it("a failure on a test main's new commits do touch still re-runs as today (the one automatic re-run stays for it)", async () => {
+    const c = await setup({ features });
+    const touched = "2".repeat(40);
+    c.mainLog.commits.push({ sha: touched, at: new Date(Date.now() + 60_000).toISOString(), files: [SITE_TEST] }, oldMain());
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 1)).toBe(true);
+    const stop = c.runJobs((_has, who, run) => who === "A" && run === 1, { log: () => SITE_LOG });
+    expect(await c.outcome(a)).toBe("merged");
+    stop();
+    expect(c.runs.get("A")).toBe(2);
+    expect(await c.events(a, "rerun")).toEqual([expect.objectContaining({ passed: true })]);
+  }, 60_000);
+
+  it("an unknown main-log answer (a runner without main-log) still gets the one automatic re-run, as today", async () => {
+    const c = await setup({ features: features.filter((f) => f !== "main-log") });
+    c.mainLog.commits.push(oldMain());
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 1)).toBe(true);
+    const stop = c.runJobs((_has, who, run) => who === "A" && run === 1, { log: () => SITE_LOG });
+    expect(await c.outcome(a)).toBe("merged");
+    stop();
+    expect(c.runs.get("A")).toBe(2);
+    expect(await c.events(a, "rerun")).toEqual([expect.objectContaining({ passed: true })]);
+  }, 60_000);
+
+  it("a ticket ahead that broke the test: the ticket behind waits and is never sent back, then restacks without it and lands", async () => {
+    let releaseA = false;
+    const c = await setup({ slots: 3, features });
+    c.mainLog.commits.push(oldMain());
+    const a = await c.ticket("A");
+    const b = await c.ticket("B");
+    await approveInOrder(c, [a, b]);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 2)).toBe(true);
+    // A (ahead) is still checking. B fails the same site test; main didn't touch it, but A could have caused it.
+    const stop = c.runJobs(
+      (_has, who, run) => (who === "A" ? (releaseA ? true : null) : run === 1 ? true : false),
+      { log: () => SITE_LOG },
+    );
+    expect(await c.waitFor(() => c.runs.get("B") === 1)).toBe(true);
+    expect(await c.events(b, "attempt_failed")).toEqual([]);
+    expect((await c.db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, b)))[0]!.state).toBe("review");
+    // A fails too and is sent back at once (it is the head); B restacks without A, its fresh check passes and it lands uncharged.
+    releaseA = true;
+    expect(await c.outcome(a)).toBe("verify_failed");
+    expect(await c.outcome(b)).toBe("merged");
+    stop();
+    expect(await c.events(a, "rerun")).toEqual([]);
+    expect(await c.events(b, "rerun")).toEqual([]);
+    expect(await c.events(b, "attempt_failed")).toEqual([]);
+    expect((await c.db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, b)))[0]!.state).toBe("done");
+    expect((await c.events(b, "restacked")).length).toBeGreaterThan(0);
+    const trees = (await c.db.select({ tree: checkJobs.tree }).from(checkJobs).where(eq(checkJobs.ticketId, b))).map((r) => r.tree);
+    expect(trees.some((t) => t.includes("A"))).toBe(true);
+    expect(trees.some((t) => !t.includes("A"))).toBe(true);
+  }, 60_000);
+
+  it("once every member ahead has passed, the member behind failing an untouched test is sent back at once without a re-run", async () => {
+    let releaseA = false;
+    const c = await setup({ slots: 3, features });
+    c.mainLog.commits.push(oldMain());
+    const a = await c.ticket("A");
+    const b = await c.ticket("B");
+    await approveInOrder(c, [a, b]);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 2)).toBe(true);
+    const stop = c.runJobs(
+      (_has, who, run) => (who === "A" ? (releaseA ? false : null) : run === 1 ? true : false),
+      { log: () => SITE_LOG },
+    );
+    expect(await c.waitFor(() => c.runs.get("B") === 1)).toBe(true);
+    // While A is still checking, B waits (attribution): it is not sent back yet.
+    expect(await c.events(b, "attempt_failed")).toEqual([]);
+    releaseA = true;
+    expect(await c.outcome(a)).toBe("merged");
+    expect(await c.outcome(b)).toBe("verify_failed");
+    stop();
+    expect(c.runs.get("B")).toBe(1);
+    expect(await c.events(b, "rerun")).toEqual([]);
+    expect((await c.db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, b)))[0]!.state).toBe("in_progress");
+  }, 60_000);
+
+  it("main's own broken test still holds the ticket instead of sending it back when the shortcut fires (BOS-3983)", async () => {
+    const c = await setup({ slots: 3, features });
+    c.mainLog.commits.push(oldMain());
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 1)).toBe(true);
+    await c.db.update(tickets).set({ diffFiles: ["apps/server/src/own.ts"] }).where(eq(tickets.id, a));
+    const [row] = await c.db.select({ projectId: tickets.projectId, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, a));
+    await c.db.update(projects).set({ mainState: "red", mainStateSince: new Date(Date.now() - 60_000) }).where(eq(projects.id, row!.projectId));
+    await c.db.insert(activity).values({ companyId: row!.companyId, ticketId: a, kind: "main_red", summary: "main is red", detail: { projectId: row!.projectId, files: [SITE_TEST] } });
+    const stop = c.runJobs(() => true, { log: () => SITE_LOG });
+    expect(await c.outcome(a)).toBe("held");
+    stop();
+    expect(await c.events(a, "attempt_failed")).toEqual([]);
+    expect((await c.db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, a)))[0]!.state).toBe("review");
+    expect(c.runs.get("A")).toBe(1);
+    const said = (await c.db.select({ summary: activity.summary }).from(activity).where(eq(activity.ticketId, a))).map((r) => r.summary ?? "");
+    expect(said.some((s) => /main's own broken test/.test(s))).toBe(true);
+  }, 60_000);
+
+  it("server restart partway through the wait: a stacked failure is not sent back, and after the restart it lands without a bounce", async () => {
+    let releaseA = false;
+    const c = await setup({ slots: 3, features });
+    c.mainLog.commits.push(oldMain());
+    const a = await c.ticket("A");
+    const b = await c.ticket("B");
+    await c.db.insert(reviewRequests).values([
+      { ticketId: a, kind: "code", reviewerAgentId: c.workerId, round: 1, seq: 0, status: "approved", decidedAt: new Date(Date.now() - 120_000) },
+      { ticketId: b, kind: "code", reviewerAgentId: c.workerId, round: 1, seq: 0, status: "approved", decidedAt: new Date(Date.now() - 60_000) },
+    ]);
+    await approveInOrder(c, [a, b]);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 2)).toBe(true);
+    // A (head) is still checking. B fails the same site test: it waits on A rather than being sent back.
+    const stop = c.runJobs(
+      (has, who, run) => (who === "A" ? (releaseA ? true : null) : run === 1 ? true : false),
+      { log: () => SITE_LOG },
+    );
+    expect(await c.waitFor(() => c.runs.get("B") === 1)).toBe(true);
+    expect(await c.events(b, "attempt_failed")).toEqual([]);
+    // Server restarts partway through the wait: in-memory train lost, approved merges resumed on the new copy.
+    await c.restart();
+    const resumed = await c.sweeps.resumeMergesOnPromotion(new Date());
+    expect(resumed.started).toBeGreaterThan(0);
+    // A fails too and is sent back at once; B's fresh check passes and it lands without ever being sent back.
+    releaseA = true;
+    expect(await c.outcome(a)).toBe("verify_failed");
+    expect(await c.outcome(b)).toBe("merged");
+    stop();
+    expect(await c.events(b, "attempt_failed")).toEqual([]);
+    expect((await c.db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, b)))[0]!.state).toBe("done");
+    expect(await c.events(a, "rerun")).toEqual([]);
+  }, 90_000);
 });
 
 // BOS-4336 (16 Dec 17:31 to 18:08): a retry_merge 11 to 16 s after a cancel_merge joined while the stopped landing still ran;

@@ -17,6 +17,9 @@
 # BOS-2804: after the runner check it starts a second install (project "<project>b", own ports, front subnet and network) beside the
 # first, checks both answer and share no container name or pack volume, removes the second by its install label, and checks the first
 # and its runner are untouched.
+# BOS-4100: before the restore drill it runs the guide's one-off log-limit command for an install made before the limit (read out of
+# the guide's "Container log limit" section) on the first install, after giving db, backup and proxy a different cap to stand in for an
+# older install, and checks they take the 30 MB cap, the updater is not touched and /api/health still answers.
 # BOS-3838: last of all it runs the guide's backup and restore commands as written (the restore drill, read out of the guide's own code
 # blocks): made-up rows, a fresh backup, the keys archive, the copied backups, then steps 1 to 5 on a fresh third install, and checks the
 # rows, the keys and /api/health. Each command prints works or fails with its seconds; the ::notice line at the end has them all.
@@ -208,6 +211,14 @@ c_keys="$(pick 'tar czf -')" && c_cp="$(pick 'docker compose .* cp backup:/backu
   && c_untar="$(pick 'tar xzpf')" && c_dbup="$(pick 'up -d db$')" && c_load="$(pick '^gunzip -c .*exec -T db psql')" && c_up="$(pick 'docker compose .* up -d$')" \
   || { bad "restore drill: could not find all seven backup and restore commands in the guide"; exit 1; }
 [ "$(printf '%s\n' "$drill_cmds" | grep -c .)" = 7 ] && ok "the guide's backup and restore section has the 7 commands the restore drill runs, each found once" || { bad "the guide's backup and restore section has $(printf '%s\n' "$drill_cmds" | grep -c .) commands, not 7 (a new command needs a place in the restore drill)"; exit 1; }
+
+# BOS-4100: the guide's one-off command for an install made before the container log limit, read out of its own code block. It is part of
+# the no-Docker half too, so a guide edit that drops or rewords it fails the merge check and not only the real half below. It must be the
+# one command naming db, backup and proxy (never the updater, which a bare "up -d" could start again from an older image).
+log_cmds="$(awk '/^#### Container log limit/{s=1;next} /^##/{s=0} s&&/^[[:space:]]*```/{f=!f;next} s&&f{sub(/^[[:space:]]+/,"");print}' "$guide")"
+[ "$(printf '%s\n' "$log_cmds" | grep -c .)" = 1 ] && printf '%s\n' "$log_cmds" | grep -qE '^docker compose --env-file images\.env -f docker-compose\.images\.yml up -d db backup proxy$' \
+  && ok "the guide's container log limit section has one command: up -d db backup proxy" \
+  || { bad "the guide's 'Container log limit' section has $(printf '%s\n' "$log_cmds" | grep -c .) commands (want exactly 1: docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy)"; exit 1; }
 
 # ---- The real install ----
 if [ -z "${INSTALL_RELEASE_JSON:-}" ]; then
@@ -434,7 +445,23 @@ base_port="${INSTALL_HOST_PORT:-31100}"; base_portal="${INSTALL_PORTAL_PORT:-311
   echo "BOSSMAN_FRONT_PROXY_IP=172.30.1.18"
 } > "$T/run2.env"
 dc2() { docker compose -p "$P2" --env-file "$T/run2.env" -f docker-compose.images.yml --profile images "$@"; }
-p_before="$(docker ps -aq --filter "label=com.bossman.install=$P" | sort | tr '\n' ' ')"
+# wait_first_idle: wait until the first launcher has no runner work in flight. Its server's size-setting drain can recreate the runner
+# and guard (BOS-4354), and while that job runs the old container is absent and the new one may not be started yet.
+wait_first_idle() {
+  local deadline=$((SECONDS + 30)) busy_out
+  while :; do
+    if busy_out="$(call GET /busy 2>&1)"; then
+      case "$busy_out" in *'"busy":false'*) return 0 ;; esac
+    fi
+    [ "$SECONDS" -lt "$deadline" ] || { echo "note: the first launcher was still busy after 30s: $busy_out"; return 1; }
+    sleep 2
+  done
+}
+wait_first_idle || true
+R1="$(find_name "$P" boss-man.launcher=1)"; G1="$(find_name "$P" boss-man.netguard=1)"
+p_before_pairs="$(docker ps -a --filter "label=com.bossman.install=$P" --format '{{.ID}} {{.Names}}' | sort)"
+p_before="$(printf '%s\n' "$p_before_pairs" | cut -d' ' -f1 | tr '\n' ' ')"
+second_since="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
 second_up=1
 dc2 run --rm setup > "$T/setup-b.log" 2>&1 || { cat "$T/setup-b.log"; bad "setup of the second install"; exit 1; }
 dc2 up -d || { dc2 logs --tail 40; bad "up of the second install"; exit 1; }
@@ -459,7 +486,7 @@ const fs=require("fs");const [m,p,b]=process.argv.slice(1);
 fetch("http://127.0.0.1:3105"+p,{method:m,headers:{authorization:"Bearer "+fs.readFileSync("/run/launcher/key","utf8").trim(),"content-type":"application/json"},body:b||undefined})
  .then(async r=>{console.log(r.status+" "+await r.text());process.exit(r.status<300?0:1)}).catch(e=>{console.log(String(e));process.exit(1)})' "$@"; }
 out2="$(call2 PUT /runners/smoke "{\"token\":\"$tok\"}" 2>&1)" && ok "the second launcher started a runner with the same company name as the first install's" || bad "second install runner start: $out2"
-R1="$(find_name "$P" boss-man.launcher=1)"; R2="$(find_name "$P2" boss-man.launcher=1)"; G1="$(find_name "$P" boss-man.netguard=1)"; G2="$(find_name "$P2" boss-man.netguard=1)"
+R2="$(find_name "$P2" boss-man.launcher=1)"; G2="$(find_name "$P2" boss-man.netguard=1)"
 mounts1="$(docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' "$R1" || true)"
 mounts2="$(docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' "$R2" || true)"
 # BOS-2904 criterion 1: same company, two installs, two runners and two guards, each stamped with its own install label, each launcher
@@ -475,12 +502,30 @@ case "$mounts1$mounts2" in *"boss-man-claude-pack"*) bad "a runner mounts the sh
 remove_second
 left2="$(docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P2"; docker volume ls -q --filter "name=^${P2}_"; docker volume ls -q --filter "label=com.bossman.install=$P2")"
 [ -z "$left2" ] && ok "removing the second install left nothing of it behind" || bad "second install left: ${left2//$'\n'/ }"
-p_after="$(docker ps -aq --filter "label=com.bossman.install=$P" | sort | tr '\n' ' ')"
+wait_first_idle || true
+p_after_pairs="$(docker ps -a --filter "label=com.bossman.install=$P" --format '{{.ID}} {{.Names}}' | sort)"
+p_after="$(printf '%s\n' "$p_after_pairs" | cut -d' ' -f1 | tr '\n' ' ')"
+p_after_names="$(printf '%s\n' "$p_after_pairs" | cut -d' ' -f2 | tr '\n' ' ')"
 # The first install is live the whole time: its own updater may start a container of its own (a check or standby container) between the two
-# reads (BOS-2979). So the proof is that every container the first install had is still there with the same id (none removed or recreated by
-# removing the second); a container that only appears is listed, with its name, but is not a fault of the second's removal.
+# reads (BOS-2979), and its own server may recreate its runner and guard once its size settings reach the launcher (BOS-4354). So a
+# container that only appears is listed, with its name, but is not a fault of the second's removal. Only the runner and guard may be
+# replaced under the same name (the settings drain recreates those two); any other first-install container whose id changed, or whose
+# id and name are both gone, was removed. When the runner or guard was replaced, the launcher's log must show no self-heal or guard
+# reconcile since before the second install, which would mean it was re-made after being removed instead of recreated by the drain.
 p_lost=""
-for id in $p_before; do case " $p_after" in *" $id "*) ;; *) p_lost="$p_lost $id" ;; esac; done
+p_replaced=""
+while read -r id name; do
+  [ -n "$id" ] || continue
+  case " $p_after" in *" $id "*) continue ;; esac
+  case " $p_after_names" in
+    *" $name "*)
+      case " $R1 $G1 " in
+        *" $name "*) p_replaced="$p_replaced $name" ;;
+        *) p_lost="$p_lost $id" ;;
+      esac ;;
+    *) p_lost="$p_lost $id" ;;
+  esac
+done <<< "$p_before_pairs"
 p_new=""
 for id in $p_after; do case " $p_before" in *" $id "*) ;; *) p_new="$p_new $id" ;; esac; done
 if [ -n "$p_new" ]; then
@@ -489,10 +534,53 @@ if [ -n "$p_new" ]; then
   # A GitHub annotation, so the name can be read from the run's summary page without logging in to read the raw log (BOS-2980).
   echo "::notice title=install-images: extra first-install container::$p_new_text"
 fi
-[ -z "$p_lost" ] && ok "none of the first install's containers was removed or recreated when the second was removed" || bad "the first install lost containers: [$p_lost ] before [$p_before] after [$p_after]"
+if [ -n "$p_replaced" ]; then
+  p_replaced_text="first-install container(s) replaced by the install itself since before the second:$p_replaced"
+  echo "note: $p_replaced_text"
+  echo "::notice title=install-images: recreated first-install container::$p_replaced_text"
+  # A settings drain recreates the runner and guard inside the launcher's locked job, so it emits neither message below. These two
+  # come only from the launcher's self-heal and guard reconcile, which means a container was re-made after it was removed.
+  nl_log="$(docker logs --since "$second_since" "$NL" 2>&1)"
+  case "$nl_log" in
+    *"runner made again after it was removed"*|*"network guard started again"*)
+      bad "the first install's launcher re-made a container after it was removed: $(printf '%s\n' "$nl_log" | grep -E 'runner made again after it was removed|network guard started again' | tail -n 5 | cut -c1-400 | tr '\n' ';')" ;;
+  esac
+fi
+[ -z "$p_lost" ] && ok "none of the first install's containers disappeared when the second was removed" || bad "the first install lost containers: [$p_lost ] before [$p_before] after [$p_after]"
 [ "$(docker inspect --format '{{.State.Running}}' "$R1")" = true ] && ok "the first install's runner still runs" || bad "the first install's runner stopped when the second was removed"
 curl -fs -o /dev/null "http://127.0.0.1:${base_port}/api/health" && ok "the first install still answers after the second was removed" || bad "the first install stopped answering after the second was removed"
 [ -n "$(docker volume ls -q --filter "name=^${P}_claude-pack\$")" ] && ok "the first install's pack volume is untouched" || bad "the first install's pack volume is gone"
+
+# BOS-4100: the guide's one-off command for an install made before the container log limit, run as written (read out of the guide, in the
+# install's own folder and project, the way the owner runs it). The first install already has the cap, so the older state is made first:
+# db, backup and proxy are recreated with a different cap (50m x 5, through the environment, which beats images.env), which stands in for
+# an install whose containers were made before the limit existed. Then the guide's command runs unchanged and must give all three
+# json-file 10m x 3, leave the updater's container alone (same id, still running) and leave /api/health answering. The 30 MB ceiling itself
+# is Docker's: this proves the owner's command reaches the three compose services, and that it does not recreate the updater.
+echo "--- container log limit: the guide's command for an install made before it (BOS-4100)"
+log_of() { docker inspect --format '{{.HostConfig.LogConfig.Type}} {{index .HostConfig.LogConfig.Config "max-size"}} {{index .HostConfig.LogConfig.Config "max-file"}}' "$1" 2>&1; }
+logs_of_three() { local s id out=""; for s in db backup proxy; do id="$(dc ps -q "$s")"; out="${out}${s}=$(log_of "${id:-none}"); "; done; echo "$out"; }
+updater_id_before="$(docker inspect --format '{{.Id}}' "${P}-updater")"
+( cd "$T/install" && COMPOSE_PROJECT_NAME="$P" BOSSMAN_LOG_MAX_SIZE=50m BOSSMAN_LOG_MAX_FILE=5 docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy ) > "$T/logcap-old.log" 2>&1 \
+  || { cat "$T/logcap-old.log"; bad "log limit: could not give db, backup and proxy the older cap"; exit 1; }
+older="$(logs_of_three)"
+case "$older" in "db=json-file 50m 5; backup=json-file 50m 5; proxy=json-file 50m 5; ") ok "log limit: db, backup and proxy now stand in for an older install (50m x 5)" ;; *) bad "log limit: the older cap was not applied: $older"; exit 1 ;; esac
+logcap_t0=$SECONDS
+( cd "$T/install" && COMPOSE_PROJECT_NAME="$P" bash -o pipefail -c "$log_cmds" ) > "$T/logcap-run.log" 2>&1; logcap_rc=$?
+logcap_secs=$((SECONDS - logcap_t0))
+cat "$T/logcap-run.log"
+[ "$logcap_rc" = 0 ] && ok "log limit: the guide's command works as written (${logcap_secs}s)" || { bad "log limit: the guide's command failed, exit $logcap_rc: $(tail -n 8 "$T/logcap-run.log" | tr '\n' ' ' | cut -c1-400)"; exit 1; }
+newer="$(logs_of_three)"
+[ "$newer" = "db=json-file 10m 3; backup=json-file 10m 3; proxy=json-file 10m 3; " ] && ok "log limit: db, backup and proxy now keep 3 files of 10 MB (30 MB): $newer" || bad "log limit: after the command: $newer"
+[ "$(docker inspect --format '{{.Id}}' "${P}-updater")" = "$updater_id_before" ] && ok "log limit: the updater's container was not recreated" || bad "log limit: the guide's command recreated the updater"
+[ "$(docker inspect --format '{{.State.Running}}' "${P}-updater")" = true ] && ok "log limit: the updater is still running" || bad "log limit: the updater is not running after the command"
+deadline=$((SECONDS + 120))
+until curl -fs -o /dev/null "http://127.0.0.1:${base_port}/api/health"; do
+  [ "$SECONDS" -lt "$deadline" ] || { dc logs --tail 15 db; bad "log limit: /api/health did not answer within 2 minutes of the command"; exit 1; }
+  sleep 2
+done
+ok "log limit: the server answers /api/health after the command"
+echo "::notice title=container log limit (BOS-4100)::the guide's command, as written, took db, backup and proxy from 50m x 5 to json-file 10m x 3 in ${logcap_secs}s; updater untouched; /api/health answers; $(uname -m)"
 
 # BOS-3838: the restore drill. docs/35-install-from-images.md, "Daily database backup, copy-off and restore", gives copy-and-paste Docker
 # commands; this runs each one AS WRITTEN (read out of the guide's own code blocks, so a change to the guide changes what is run), with
@@ -599,4 +687,21 @@ remove_third
 [ -z "$(docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P3"; docker volume ls -q --filter "name=^${P3}_")" ] && ok "restore drill: the third install was removed, nothing of it left" || bad "restore drill: the third install left something behind"
 
 call DELETE /runners/smoke >/dev/null 2>&1 || true
+
+# BOS-4285 (BOS-1225 criterion 7, BOS-1226 criteria 15-17): real blue/green swap under a request loop, blue/green spec parity
+# with compose, and real updater self-update against the local registry. Same opt-in rule as INSTALL_HELPER_MOVE above: on by
+# default for a local registry (so GitHub's pre-review run exercises it on both amd64 and arm64), INSTALL_UPDATER_LIVE=0 opts out,
+# INSTALL_UPDATER_LIVE=1 forces it for another pushable registry. Runs last before cleanup so guide_removal also proves clean removal
+# after a swap and updater self-update.
+case "${INSTALL_UPDATER_LIVE:-auto}:$reg_host" in
+  0:*) run_updater_live=0 ;;
+  auto:localhost:*|auto:127.0.0.1:*|auto:localhost/*|auto:127.0.0.1/*) run_updater_live=1 ;;
+  auto:*) run_updater_live=0 ;;
+  *) run_updater_live=1 ;;
+esac
+if [ "$run_updater_live" = 1 ]; then
+  echo "--- updater live swap and self-update (BOS-4285: BOS-1225#7, BOS-1226#15-17)"
+  scripts/updater-live.sh "$P" "$T/run.env" || bad "updater live swap and self-update"
+fi
+
 exit "$fail"

@@ -1,7 +1,7 @@
 // The Dashboard's two lead panels (BOS-1507, design BOS-1490): "Needs you" (what is waiting for the owner,
 // with a button to each item) and "Right now" (four fixed health lines). Every state has a symbol and words,
 // never colour alone, and a line that couldn't be read says "not known" instead of turning green.
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { Decision, DecisionTally } from "../api";
 import { raisedAgo } from "../age";
 import type { MergeHealthView, SlowSummary, StuckSummary } from "./MergesStuckBanner";
@@ -11,7 +11,13 @@ import { figureText } from "@boss-man/shared";
 import { inForceHeadline, inForceReason, type LimitInForce } from "../limit-in-force";
 import { GuideLink } from "../guide-links";
 
-export const NEEDS_YOU_MAX = 5;
+export const NEEDS_YOU_MAX = 3;
+
+/** BOS-4479: the one-line title a Dashboard Needs you row shows: the question's first line and first sentence. */
+export function shortTitle(question: string): string {
+  const line = (question.split(/\r?\n/).find((l) => l.trim()) ?? "").replace(/\s+/g, " ").trim();
+  return line.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? line;
+}
 
 /** What the server's dashboard read says about the lines it owns; a missing field is an older server. */
 export type HealthData = {
@@ -173,7 +179,11 @@ export function RightNow({ lines, paused, companyId, loading, onResume }: { line
 
 /** The tag and button words for one of the owner's items. */
 export function needsKind(d: Pick<Decision, "kind" | "options" | "context">): { tag: string; button: string } {
-  if (d.kind === "signoff" || d.context?.type === "risk_review") return { tag: "Sign-off", button: "Sign off" };
+  if (d.kind === "signoff" || d.context?.type === "risk_review") {
+    // BOS-4017: a project with no code repo has nothing to merge; its sign-off card offers "Approve".
+    if (d.options.includes("Approve") && !d.options.includes("Approve and merge")) return { tag: "Sign-off", button: "Approve" };
+    return { tag: "Sign-off", button: "Sign off" };
+  }
   if (d.options.includes("Approve plan")) return { tag: "Review", button: "Review" };
   return { tag: "Card", button: "Answer" };
 }
@@ -200,10 +210,34 @@ export function waitLine(tally: DecisionTally | null | undefined, now = Date.now
   return parts.length ? parts.join(" · ") : null;
 }
 
+/** BOS-3960 / BOS-4479: true when the reader's text spacing is wider than the default (WCAG 1.4.12), so the short
+ *  title wraps in full instead of being cut by the one-line ellipsis. */
+function useWideText(): boolean {
+  const [wide, setWide] = useState(false);
+  useEffect(() => {
+    const check = () => {
+      const cs = getComputedStyle(document.documentElement);
+      const spaced = (v: string | undefined) => !!v && v !== "normal" && parseFloat(v) !== 0;
+      setWide(spaced(cs.letterSpacing) || spaced(cs.wordSpacing));
+    };
+    check();
+    window.addEventListener("resize", check);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(check) : null;
+    ro?.observe(document.body);
+    return () => {
+      window.removeEventListener("resize", check);
+      ro?.disconnect();
+    };
+  }, []);
+  return wide;
+}
+
 export function NeedsYou({ decisions, tally, cantStart = false }: { decisions: Decision[] | null; tally: DecisionTally | null | undefined; /** BOS-2814: no agent can start yet, so "Nothing needs you" would mislead. */ cantStart?: boolean }) {
+  const wideText = useWideText();
+  const wideClass = wideText ? " dash-needs-wide" : "";
   if (!decisions) {
     return (
-      <section className="card dash-panel dash-needs" aria-labelledby="dash-needs" aria-busy="true">
+      <section className={`card dash-panel dash-needs${wideClass}`} aria-labelledby="dash-needs" aria-busy="true">
         <h2 id="dash-needs" className="dash-panel-head">Needs you <small className="muted">Checking…</small></h2>
         <ul className="dash-needs-list" aria-hidden="true">
           {[0, 1, 2].map((i) => <li key={i} className="dash-needs-item skeleton"><span /></li>)}
@@ -218,7 +252,7 @@ export function NeedsYou({ decisions, tally, cantStart = false }: { decisions: D
   const more = Math.max(0, open - shown.length);
   const waitingText = waiting > 0 ? `${figureText("decisions.withTeam", waiting)}, nothing to do yet` : null;
   return (
-    <section className="card dash-panel dash-needs" aria-labelledby="dash-needs">
+    <section className={`card dash-panel dash-needs${wideClass}`} aria-labelledby="dash-needs">
       <h2 id="dash-needs" className="dash-panel-head">
         Needs you
         {open > 0 && <span className="dash-count" aria-label={figureText("decisions.needYou", open)}>{open}</span>}
@@ -246,7 +280,7 @@ export function NeedsYou({ decisions, tally, cantStart = false }: { decisions: D
             return (
               <li key={d.id} className="dash-needs-item">
                 <span className="tag amber">{k.tag}</span>
-                <a className="dash-needs-title" href={`#/decisions/${d.id}`} title={d.question}>{d.question}</a>
+                <a className="dash-needs-title" href={`#/decisions/${d.id}`} title={d.question}>{shortTitle(d.question)}</a>
                 <small className="muted">{small}</small>
                 <a className="btn primary dash-needs-btn" href={`#/decisions/${d.id}`} aria-label={`${k.button}: ${d.question}`}>{k.button}</a>
               </li>
@@ -255,8 +289,8 @@ export function NeedsYou({ decisions, tally, cantStart = false }: { decisions: D
         </ul>
       )}
       <p className="dash-needs-foot">
-        {more > 0 && <span>{more} more {more === 1 ? "needs" : "need"} you · </span>}
         {waitingText && open > 0 && <span>{waitingText} · </span>}
+        {more > 0 && <><a href="#/decisions">and {more} more</a> · </>}
         <a href="#/decisions">{more > 0 ? `Open Decisions (all ${open})` : "Open Decisions"}</a>
       </p>
     </section>

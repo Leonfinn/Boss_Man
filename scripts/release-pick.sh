@@ -21,7 +21,8 @@
 # (signature, SBOM and provenance in every registry). origin/main's first-parent commits are looked at, newest first, back to
 # the one that holds the docs-checked commit (`release-docs-gate.sh candidates`; the newest RELEASE_PICK_DEPTH, default 30,
 # when there is no usable record), and the first that qualifies wins; a red or half-published commit is never chosen.
-# A chosen commit that is the last beta's own commit, or older than it, is "nothing new": skipped, no release.
+# A chosen commit that is the last beta's own commit, or older than it, is "nothing new": skipped, no release (not in a
+# rehearsal, REHEARSAL=1: see above).
 #
 # Needs: git with origin/main, gh (GH_TOKEN), docker buildx, cosign, jq; the same settings as publish-images.sh.
 # GITHUB_REPOSITORY comes from GitHub's context, so a fork works with no change.
@@ -33,9 +34,17 @@ REPO="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY}"
 DEPTH="${RELEASE_PICK_DEPTH:-30}"
 CI_WORKFLOW="${RELEASE_CI_WORKFLOW:-ci.yml}"
 GATE="${RELEASE_DOCS_GATE_SH:-$HERE/release-docs-gate.sh}"
+# BOS-4141: every GitHub API and registry read goes through the shared retry (429, 5xx, timeouts retried; a refusal at
+# once). A registry or API that kept failing ends the run with a reason (exit 75 from the helper), never a quiet skip of a
+# good commit.
+RETRY="$HERE/retry-external.sh"
 # BOS-4006: hours a weekly run waits after the newest beta (5 days: a Tuesday release, then Wed to Fri lines skip, and the
 # next week's first line is 7 days on). 0 switches the wait off.
 MIN_AGE_HOURS="${RELEASE_MIN_AGE_HOURS:-120}"
+# BOS-4148: 1 in a Release rehearsal (release.yml sets it for a run that releases nothing): the pick then ignores the two
+# "nothing to do this week" skips above (the wait after the newest beta, and "nothing new since it"), and with no checked
+# commit to take it falls back to the newest green one with images, so there is nearly always something to rehearse.
+REHEARSAL="${REHEARSAL:-0}"
 
 say() { echo "release-pick: $*" >&2; }
 die() { echo "release-pick: $*" >&2; exit 1; }
@@ -43,7 +52,7 @@ die() { echo "release-pick: $*" >&2; exit 1; }
 # The newest beta release by number (not by date), as JSON {t: tag, p: publishedAt, k: [major, minor, patch, n]}, or nothing.
 latest_beta() {
   local list
-  list="$(gh release list --limit 200 --json tagName,publishedAt)" || die "could not list the releases"
+  list="$("$RETRY" --label "gh release list" -- gh release list --limit 200 --json tagName,publishedAt)" || die "could not list the releases"
   echo "$list" | jq -c '[.[] | select(.tagName | test("^v[0-9]+\\.[0-9]+\\.[0-9]+-beta\\.[0-9]+$"))
     | {t: .tagName, p: (.publishedAt // ""), k: (.tagName | ltrimstr("v") | split("-beta.") | [(.[0] | split(".") | map(tonumber)), [(.[1] | tonumber)]] | add)}]
     | sort_by(.k) | last // empty'
@@ -51,23 +60,33 @@ latest_beta() {
 
 ci_passed() {
   local n
-  n="$(gh api "repos/$REPO/actions/workflows/$CI_WORKFLOW/runs?head_sha=$1&event=push&per_page=50" \
+  n="$("$RETRY" --label "gh api CI runs" -- gh api "repos/$REPO/actions/workflows/$CI_WORKFLOW/runs?head_sha=$1&event=push&per_page=50" \
     --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')" || die "could not read the CI runs of $1"
   [ "${n:-0}" -gt 0 ]
 }
 
 # Every image there, for both architectures, and verified in every registry. Says why on stderr when not.
 images_ready() {
-  local sha="$1" tag first name d
+  local sha="$1" tag first name d raw rc
   tag="$("$PUBLISH" tag "$sha")"
   first="$("$PUBLISH" prefixes | head -n 1)"
   for name in $("$PUBLISH" images); do
-    d="$(docker buildx imagetools inspect "$first/$name:$tag" --format '{{json .Manifest}}' 2>/dev/null | jq -r .digest 2>/dev/null)" || d=""
+    rc=0
+    d="$("$RETRY" --label "read $first/$name:$tag" -- docker buildx imagetools inspect "$first/$name:$tag" --format '{{json .Manifest}}' 2>/dev/null)" || rc=$?
+    [ "$rc" != 75 ] || die "${sha:0:12}: the registry kept failing while reading $first/$name:$tag, so whether it is published is unknown"
+    d="$(printf '%s' "$d" | jq -r .digest 2>/dev/null)" || d=""
     if [ -z "$d" ] || [ "$d" = null ]; then say "${sha:0:12}: no $name image yet"; return 1; fi
-    docker buildx imagetools inspect "$first/$name@$d" --raw 2>/dev/null \
+    rc=0
+    raw="$("$RETRY" --label "read $first/$name@$d" -- docker buildx imagetools inspect "$first/$name@$d" --raw 2>/dev/null)" || rc=$?
+    [ "$rc" != 75 ] || die "${sha:0:12}: the registry kept failing while reading $first/$name@$d"
+    printf '%s' "$raw" \
       | jq -e '[.manifests[] | select(.platform.os == "linux") | .platform.architecture] | (index("amd64") != null) and (index("arm64") != null)' >/dev/null 2>&1 \
       || { say "${sha:0:12}: $name is not published for both amd64 and arm64"; return 1; }
-    "$PUBLISH" verify "$name" "$d" >/dev/null 2>&1 || { say "${sha:0:12}: $name is not signed or lacks its SBOM or provenance"; return 1; }
+    rc=0
+    "$PUBLISH" verify "$name" "$d" >/dev/null 2>&1 || rc=$?
+    # BOS-4448: verify exits 75 when a registry or Sigstore outage outlasts its retries; stop the run, never skip the commit.
+    [ "$rc" != 75 ] || die "${sha:0:12}: the signing or registry check kept failing while verifying $name, so whether it is signed is unknown"
+    [ "$rc" = 0 ] || { say "${sha:0:12}: $name is not signed or lacks its SBOM or provenance"; return 1; }
   done
 }
 
@@ -78,14 +97,16 @@ cmd_pick() {
     tag="$(echo "$latest" | jq -r .t)"
     core="$(echo "$tag" | sed -E 's/^v([0-9]+\.[0-9]+\.[0-9]+)-beta\.[0-9]+$/\1/')"
     n="$(echo "$tag" | sed -E 's/^.*-beta\.([0-9]+)$/\1/')"
-    prev="$(gh api "repos/$REPO/releases/tags/$tag" --jq .target_commitish)" || die "could not read $tag"
+    prev="$("$RETRY" --label "gh api release $tag" -- gh api "repos/$REPO/releases/tags/$tag" --jq .target_commitish)" || die "could not read $tag"
     [[ "$prev" =~ ^[0-9a-f]{40}$ ]] || prev=""
     # BOS-4006: the schedule has several lines in a week (GitHub starts and drops scheduled runs late), so only the first
     # run that gets through releases: a run within RELEASE_MIN_AGE_HOURS of the newest beta ends with a skip. No date known
     # (an old fixture, a release GitHub lists without one) means no wait.
     local published age_h
     published="$(echo "$latest" | jq -r '.p // ""')"
-    if [ -n "$published" ] && [ "$MIN_AGE_HOURS" -gt 0 ] && published="$(date -u -d "$published" +%s 2>/dev/null)"; then
+    # BOS-4148: a rehearsal (REHEARSAL=1, release.yml) rehearses whatever the next release would be, whenever it runs, so it
+    # never waits after the newest beta.
+    if [ "$REHEARSAL" != 1 ] && [ -n "$published" ] && [ "$MIN_AGE_HOURS" -gt 0 ] && published="$(date -u -d "$published" +%s 2>/dev/null)"; then
       age_h=$(( ( $(date -u +%s) - published ) / 3600 ))
       if [ "$age_h" -lt "$MIN_AGE_HOURS" ]; then
         echo "skip=Weekly release skipped: $tag was released $age_h hours ago, and a weekly run waits $MIN_AGE_HOURS hours (the schedule has several lines in a week in case GitHub drops one)."
@@ -125,6 +146,21 @@ cmd_pick() {
     chosen="$sha"
     break
   done <<< "$list"
+
+  # BOS-4148: code merges after every docs check, so a mid-week rehearsal often has no checked commit to take. It rehearses
+  # the newest one this workflow could release apart from that; release.yml's docs gate then says it is not ready.
+  if [ -z "$chosen" ] && [ "$REHEARSAL" = 1 ]; then
+    while read -r sha; do
+      [ -n "$sha" ] || continue
+      ! "$GATE" covered "$sha" > /dev/null 2>&1 || continue # a checked one was judged above
+      git diff --quiet "$sha" origin/main -- .github/workflows/ || continue
+      ci_passed "$sha" || continue
+      images_ready "$sha" || continue
+      say "${sha:0:12}: rehearsed although its docs are not checked"
+      chosen="$sha"
+      break
+    done <<< "$list"
+  fi
 
   if [ -z "$chosen" ]; then
     # BOS-4158: say the REAL reason each of the newest candidates was turned down (no green CI run, images missing, workflow
@@ -170,7 +206,8 @@ cmd_pick() {
     echo "skip=Weekly release skipped: no commit on main since the docs check is green with every image published and signed."
     return 0
   fi
-  if [ -n "$prev" ] && { [ "$chosen" = "$prev" ] || git merge-base --is-ancestor "$chosen" "$prev" 2>/dev/null; }; then
+  # BOS-4148: a rehearsal of "nothing new" still rehearses the commit (the pressed Release takes it too).
+  if [ "$REHEARSAL" != 1 ] && [ -n "$prev" ] && { [ "$chosen" = "$prev" ] || git merge-base --is-ancestor "$chosen" "$prev" 2>/dev/null; }; then
     echo "skip=Weekly release skipped: nothing new on main since $tag."
     return 0
   fi

@@ -12,6 +12,7 @@
  *     approved ticket instead of sending it back (merge-attempt.ts).
  */
 import { and, desc, eq, gte, inArray, isNotNull, or, sql } from "drizzle-orm";
+import type { MainLogResult, RunnerCommand } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs, projects, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -21,6 +22,48 @@ import { allWithin, CHECK_MAIN_FAULT_KIND, failingTestFiles, isMainRerun, MAIN_R
 
 /** The activity kind check-failure-key.ts records every failed check under (kept here as a literal so this file imports nothing from it). */
 const CHECK_FAILURE_KIND = "check_failure_key";
+
+/** BOS-4520: a small clock-skew margin when deciding which main commits are newer than a merge check's start. */
+export const MAIN_GAINED_CLOCK_SKEW_MS = 60_000;
+
+type MainLogCaller = {
+  can(runnerId: string, feature: string): boolean;
+  request<T>(runnerId: string, build: (requestId: string) => RunnerCommand, timeoutMs?: number): Promise<T>;
+};
+
+/**
+ * BOS-4520: the files main's newest first-parent commits touched since `since`, or null when that can't be told (a runner
+ * without "main-log", an empty or failed read, more than 20 new commits, or a commit whose files couldn't be read). A known
+ * empty list means main gained no commits since `since`.
+ */
+export async function mainGainedFilesSince(runners: MainLogCaller, runnerId: string, projectId: string, target: string, since: Date): Promise<string[] | null> {
+  if (!runners.can(runnerId, "main-log")) return null;
+  try {
+    const ask = (filesFor?: string[]) =>
+      runners.request<MainLogResult>(runnerId, (requestId) => ({ type: "workspace.mainLog", requestId, projectId, target, max: 200, ...(filesFor?.length ? { filesFor } : {}) }), 15_000);
+    const log = await ask();
+    const commits = log?.commits ?? [];
+    if (!commits.length) return null;
+    const cutoff = since.getTime() - MAIN_GAINED_CLOCK_SKEW_MS;
+    const fresh = commits.filter((c) => {
+      const at = Date.parse(c.at);
+      return Number.isFinite(at) && at >= cutoff;
+    });
+    if (!fresh.length) return [];
+    if (fresh.length > 20) return null;
+    const withFiles = await ask(fresh.map((c) => c.sha));
+    const files = new Map((withFiles?.commits ?? []).filter((c) => Array.isArray(c.files)).map((c) => [c.sha, c.files!]));
+    const out: string[] = [];
+    for (const c of fresh) {
+      const touched = files.get(c.sha);
+      if (!touched) return null;
+      out.push(...touched);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
 
 /** Main's tip for a project: its newest recorded merge commit and the ticket that made it (the same reading as mainTipResult). */
 export async function mainTip(db: Db, projectId: string): Promise<{ commit: string; ticketId: string } | null> {

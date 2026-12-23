@@ -19,10 +19,11 @@ import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, detectorTallies, expectations, runs, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { mergeContext } from "./decision-context.js";
 import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
-import { activeWaits, type ActiveWait } from "./update-waits.js";
+import { activeWaits, blocksClass, trackUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
 import { NOT_A_FAULT } from "./alert-kinds.js";
 import { HOLD_REASON, WRAPUP_HOLD_REASON } from "./maintenance.js";
 import { submitReply } from "./host-fact-gate.js";
+import { softHold } from "./deploy-wait-hold.js";
 
 /** The reasons the scheduler writes on a wake an update or wrap-up hold keeps queued (maintenance.ts holdReasonFor). */
 const UPDATE_HOLD_REASONS: readonly string[] = [HOLD_REASON, WRAPUP_HOLD_REASON];
@@ -51,6 +52,23 @@ export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wai
 
 /** BOS-3271: minutes after a regular job reopens by its schedule by which a run must have started on it (the act-by time). */
 export const REGULAR_JOB_START_MIN = 60;
+
+/**
+ * BOS-3992: the deadline kinds that expect an agent to start a run (a wake launching one), which an update hold stopping
+ * new runs holds back. They pause during the hold and count from its end, so held time never raises a fault and a stale
+ * deadline does not fire once on the first pass after. `wake-held-long` is left out: BOS-3714/BOS-3937 already cover it
+ * (its wake is counted from the hold's floor and folds into the update-wait card), so it is not handled twice.
+ */
+const RUN_DEPENDENT_KINDS: ReadonlySet<ExpectKind> = new Set<ExpectKind>([
+  "blocker-done-not-moved",
+  "regular-job-not-started",
+  "blocked-until-passed",
+  "review-no-verdict",
+  "plan-approved-no-run",
+  "run-ended-nothing-next",
+  "slot-free-work-startable",
+  "owner-answer-no-result",
+]);
 
 /** Re-exported for mcp-tickets.ts (the set_ticket_state readback), alert-clearing.ts (the trend-up closer) and scheduler.ts (the feature reconcile). */
 export { trendUpReason, startForFeatures };
@@ -333,6 +351,8 @@ const FAULT_KINDS_SQL =sql`(${decisions.context}->>'decisionsKind') in ('alert:f
 const MAX_NEW_FAULTS_PER_HOUR = 20;
 /** How long a fault wake may sit queued before the receipt counts it as not started. */
 const QUEUED_RECEIPT_MIN = 10;
+/** BOS-4536: a queued wake behind its agent's own live run is given this long (minutes) before it counts as undelivered. */
+const QUEUED_BEHIND_RUN_MAX_MIN = 120;
 /** Outcomes of a run that never really started (sweeps.ts neverStartedRuns, a launch error). */
 const START_FAILED_OUTCOME = /never started|could not start|failed to start|start failed/i;
 const SUPERSEDED = "replaced by a newer wake for the same ticket";
@@ -466,6 +486,28 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
 
   /** Due table rows: met stamps metAt; not met raises one fault card and stamps faultId. */
   async function dueRows(t: Date): Promise<{ checked: number; raised: number }> {
+    // BOS-3992: the run-dependent kinds pause across an update hold that stops new runs. One extra minute so a rule that
+    // was due exactly as the hold began is re-judged under it, not before it.
+    const agentHold = (await waits()).some((w) => blocksClass(w.kind, "agent-run")) || (await softHold(db, t)).on;
+    // BOS-3992: move the run-dependent kinds' open rows forward with the hold, in one place, before any is judged. Each open row
+    // takes the later of its start and the hold's floor; while a hold is on the floor is now, so it slides forward with the hold
+    // and is full length again from the moment the hold lifts. Held time is therefore never counted and the backlog does not fire
+    // at once. `justEnded` (the first pass after a hold) keeps them from being judged that pass.
+    const { floor: holdFloor, justEnded } = await trackUpdateHoldFloor(db, "agent-run", agentHold, t);
+    if (agentHold || justEnded) {
+      const open = await db.select().from(expectations).where(and(isNull(expectations.metAt), isNull(expectations.faultId)));
+      for (const row of open) {
+        if (!RUN_DEPENDENT_KINDS.has(row.kind as ExpectKind)) continue;
+        const start = holdFloor && holdFloor.getTime() > row.startedAt.getTime() ? holdFloor : row.startedAt;
+        if (start.getTime() <= row.startedAt.getTime()) continue;
+        // Only the deadline moves: `started_at` stays as the event that began the wait (the unique index `expectations_one_start`
+        // keys on it, and a kind with several open rows for one subject could not share a start). A run since the original
+        // start still counts as meeting it, so moving `due_at` alone gives the wait its full length from the hold's end.
+        const rule = EXPECT_RULES[row.kind as ExpectKind];
+        await db.update(expectations).set({ dueAt: new Date(start.getTime() + rule.dueAfterMin * 60_000) }).where(eq(expectations.id, row.id));
+      }
+    }
+    const holdPause = agentHold || justEnded;
     const due = await db.select().from(expectations).where(and(isNull(expectations.metAt), isNull(expectations.faultId), lte(expectations.dueAt, t))).orderBy(expectations.dueAt).limit(500);
     let checked = 0;
     let raised = 0;
@@ -487,6 +529,13 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       if (known) {
         const until = new Date(Math.max(known.until.getTime(), t.getTime() + 60_000));
         await db.update(expectations).set({ dueAt: until, subjectRef: { ...(row.subjectRef as object), knownCause: known.cause } }).where(eq(expectations.id, row.id));
+        await tally(db, row.companyId, kind, t, { checked: 1 });
+        continue;
+      }
+      // BOS-3992: while a hold stops new runs (or on the first pass after it lifts) a run-dependent kind neither acts nor raises;
+      // the pre-pass above moved its start to the hold's floor.
+      if (holdPause && RUN_DEPENDENT_KINDS.has(kind)) {
+        await db.update(expectations).set({ dueAt: new Date(t.getTime() + 60_000) }).where(eq(expectations.id, row.id));
         await tally(db, row.companyId, kind, t, { checked: 1 });
         continue;
       }
@@ -578,7 +627,15 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       else if (w.status === "deferred") why = `its wake was held (${w.statusReason ?? "no reason given"})`;
       // Counted from the hand-over on the card (the ladder's clock), not the wake row's createdAt: a wake merged into an
       // older queued one would otherwise climb at once.
-      else if (w.status === "queued" && t.getTime() - Date.parse(del.at) >= QUEUED_RECEIPT_MIN * 60_000) why = `its wake did not start within ${QUEUED_RECEIPT_MIN} minutes`;
+      else if (w.status === "queued" && t.getTime() - Date.parse(del.at) >= QUEUED_RECEIPT_MIN * 60_000) {
+        // BOS-4536: a wake that waits only because its agent is in a live run on another ticket is queued, not lost (one
+        // merge can free 25 tickets for one busy agent). Not a delivery fault while that run is alive, until the real limit.
+        const waited = t.getTime() - Date.parse(del.at);
+        const [live] = waited < QUEUED_BEHIND_RUN_MAX_MIN * 60_000
+          ? await db.select({ id: runs.id }).from(runs).where(and(eq(runs.agentId, w.agentId), isNull(runs.endedAt))).limit(1)
+          : [];
+        if (!live) why = `its wake did not start within ${waited >= QUEUED_BEHIND_RUN_MAX_MIN * 60_000 ? QUEUED_BEHIND_RUN_MAX_MIN : QUEUED_RECEIPT_MIN} minutes`;
+      }
       else if (w.status === "launched" && w.runId) {
         const [r] = await db.select({ endedAt: runs.endedAt, outcome: runs.outcome }).from(runs).where(eq(runs.id, w.runId));
         if (r?.endedAt && (START_FAILED_OUTCOME.test(r.outcome ?? "") || USAGE_OR_AUTH_OUTCOME.test(r.outcome ?? ""))) why = `its run did not get going (${r.outcome})`;
