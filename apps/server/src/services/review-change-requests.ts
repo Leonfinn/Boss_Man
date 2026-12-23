@@ -62,7 +62,7 @@ async function answeredRequestIds(db: Db, ticketId: string, requestIds: string[]
   if (!requestIds.length) return new Set();
   const wanted = new Set(requestIds);
   const rows = await db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, ticketId), eq(activity.kind, CHANGES_ANSWERED_IN_WORDS_KIND)));
-  const out = new Set<string>();
+  const out = new Set<string>(); // not state: local to this call
   for (const r of rows) {
     const ids = (r.detail as { requestIds?: unknown } | null)?.requestIds;
     if (!Array.isArray(ids)) continue;
