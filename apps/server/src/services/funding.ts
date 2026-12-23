@@ -16,9 +16,12 @@ import {
   formatDate,
   parseClaudeRateLimit,
   parseCodexRateLimits,
+  parseOllamaBalance,
+  parseOllamaUsage,
   parseOpenRouterCredits,
   parseOpenRouterKeyUsage,
   parseSyntheticQuota,
+  PROVIDER_ACCOUNT_SOURCES,
   PROVIDER_USAGE_ENV,
   type ProviderUsage,
   windowBounds,
@@ -200,6 +203,34 @@ export type ProviderUsageView = {
   ageSeconds: number;
 };
 
+/**
+ * The provider's own figure for this cycle when its plan resets on a period (BOS-4260, Ollama Cloud): its
+ * remaining included credits and allowance, what it says was spent, and the period those cover. Read from
+ * readable spend for the 7-day window as Ollama's own report: `spentMicros` is the balance-derived figure
+ * (allowance − remaining) that covers the whole period, and `windowSpentMicros` is what the account says it
+ * spent in the same 7 days as the card's chart. Null when no key is readable, so the card falls back to
+ * Boss Man's estimate rather than show a guessed balance.
+ */
+export type ProviderAccountView = {
+  /** What is left of the plan's included credits for the period, in micro-dollars; null when unknown. */
+  remainingMicros: number | null;
+  /** The period's whole included allowance, in micro-dollars; null when unknown. */
+  allowanceMicros: number | null;
+  /** Spent of the included allowance this period (allowance − remaining), in micro-dollars; null when unknown. */
+  spentMicros: number | null;
+  /** The period's start and end, as the provider reports them; null when not sent. */
+  periodStart: string | null;
+  periodEnd: string | null;
+  /** Remaining unexpired purchased (top-up) credits, in micro-dollars; null when not sent. */
+  purchasedMicros: number | null;
+  /** The account's own spend in the same 7 days as the card's chart, in micro-dollars; null when unknown. */
+  windowSpentMicros: number | null;
+  /** The number of requests the account recorded in that window; null when not sent. */
+  windowRequests: number | null;
+  /** Seconds since the balance was read from the provider. */
+  ageSeconds: number;
+};
+
 export type ProviderQuotaView = {
   /** The current reading, or null counts when there is none and Synthetic couldn't be reached. */
   used: number | null;
@@ -292,17 +323,26 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
   /** How long a provider's own usage figure is served before it is read again, the same 5 minutes as Synthetic's. */
   const PROVIDER_USAGE_REFRESH_MS = PROVIDER_QUOTA_REFRESH_MS;
 
+  /** How old a stored account balance may be before it stops being shown as the current balance (BOS-4260). */
+  const PROVIDER_ACCOUNT_MAX_AGE_MS = 24 * 60 * 60_000;
+
   /**
-   * The secret that holds this source's provider key: the one attached to the source, else the company
-   * grant under the provider's env name (Settings → Secrets), the same lookup Synthetic's uses.
+   * The secret that holds this source's provider key: the one attached to the source, else the company-wide
+   * grant under the provider's env name (Settings → Secrets). The company grant is used only when every grant
+   * under that name points to the same secret; with two companies on different keys it would be a guess whose
+   * account to show, so there is no figure until the owner attaches a key to the source (BOS-4260).
    */
   async function providerKey(source: FundingRow): Promise<string | null> {
     if (!deps.reveal) return null;
     if (source.secretId) return deps.reveal(source.secretId);
     const envName = PROVIDER_USAGE_ENV[source.provider];
     if (!envName) return null;
-    const [granted] = await db.select({ secretId: secretGrants.secretId }).from(secretGrants).where(eq(secretGrants.envName, envName));
-    return granted ? deps.reveal(granted.secretId) : null;
+    const grants = await db
+      .select({ secretId: secretGrants.secretId })
+      .from(secretGrants)
+      .where(and(eq(secretGrants.envName, envName), isNull(secretGrants.deployTargetId)));
+    const secretIds = [...new Set(grants.map((g) => g.secretId))];
+    return secretIds.length === 1 ? deps.reveal(secretIds[0]!) : null;
   }
 
   /**
@@ -374,6 +414,128 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       usedMicros: Number(at.usedMicros),
       limitMicros: at.limitMicros === null ? null : Number(at.limitMicros),
       ageSeconds: Math.max(0, Math.round((now().getTime() - at.takenAt.getTime()) / 1000)),
+    };
+  }
+
+  /** The newest stored account reading for a source (BOS-4260). */
+  async function newestAccountReading(fundingSourceId: string): Promise<UsageReadingRow | null> {
+    const [row] = await db
+      .select()
+      .from(providerUsageReadings)
+      .where(and(eq(providerUsageReadings.fundingSourceId, fundingSourceId), eq(providerUsageReadings.scope, "account")))
+      .orderBy(desc(providerUsageReadings.takenAt))
+      .limit(1);
+    return row ?? null;
+  }
+
+  /**
+   * One read-only call to a provider that reports this cycle's balance (BOS-4260): Ollama Cloud's
+   * `/api/balance` (remaining and allowance of the plan's period) and `/api/usage?range=7d` (the account's own
+   * spend in the same 7 days as the card's chart). A plain API key reads both, so no admin key is needed. Never
+   * throws and never logs the request or the key: a failed call is null and the card keeps its last good reading
+   * or falls back to Boss Man's estimate.
+   */
+  async function callProviderAccount(source: FundingRow): Promise<(ProviderAccountView & { takenAt: Date }) | null> {
+    if (!PROVIDER_ACCOUNT_SOURCES.includes(source.provider as (typeof PROVIDER_ACCOUNT_SOURCES)[number])) return null;
+    try {
+      const key = await providerKey(source);
+      if (!key) return null;
+      const headers = { authorization: `Bearer ${key}` };
+      const get = async (url: string) => {
+        const res = await http(url, { headers, signal: AbortSignal.timeout(10_000) });
+        return res.ok ? res.json() : null;
+      };
+      const balance = parseOllamaBalance(await get("https://ollama.com/api/balance"));
+      // With no dollar allowance (a legacy plan with percentages, or a failed read) there is no headline balance to
+      // show, so the card keeps Boss Man's estimate rather than present a purchased-only figure as the plan's balance.
+      if (!balance || (balance.remainingMicros === null && balance.allowanceMicros === null)) return null;
+      const usage = parseOllamaUsage(await get("https://ollama.com/api/usage?range=7d"));
+      return {
+        takenAt: now(),
+        remainingMicros: balance.remainingMicros,
+        allowanceMicros: balance.allowanceMicros,
+        spentMicros: balance.spentMicros,
+        periodStart: balance.periodStart,
+        periodEnd: balance.periodEnd,
+        purchasedMicros: balance.purchasedMicros,
+        windowSpentMicros: usage?.usageMicros ?? null,
+        windowRequests: usage?.requestCount ?? null,
+        ageSeconds: 0,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** A source's failure entry for the provider-account path, kept apart from the other two. */
+  const accountFailedKey = (id: string) => `account:${id}`;
+
+  /**
+   * The provider's own figure for this cycle, cached like the others, or null for a provider with no
+   * such endpoint, no readable key, or no reading yet (BOS-4260). The stored row keeps the whole reading in
+   * `detail`, so a cached load shows the same period, purchased credit and 7-day usage as the first, and a real
+   * $0 spent is not confused with an unknown one. `usedMicros`/`limitMicros` mirror spent/allowance for older
+   * rows. A reading from a period that has ended, or one too old to trust, is not shown as the current balance.
+   */
+  async function providerAccount(source: FundingRow): Promise<ProviderAccountView | null> {
+    if (!PROVIDER_ACCOUNT_SOURCES.includes(source.provider as (typeof PROVIDER_ACCOUNT_SOURCES)[number])) return null;
+    const latest = await newestAccountReading(source.id);
+    const stale = !latest || now().getTime() - latest.takenAt.getTime() >= PROVIDER_USAGE_REFRESH_MS;
+    const failedAt = lastFailed.get(accountFailedKey(source.id));
+    const backingOff = failedAt !== undefined && now().getTime() - failedAt < PROVIDER_QUOTA_FAIL_BACKOFF_MS;
+    if (stale && !backingOff) {
+      const reading = await callProviderAccount(source);
+      if (!reading) {
+        // Keep the old reading for a failed call, the same rule the other provider figures use.
+        lastFailed.set(accountFailedKey(source.id), now().getTime());
+      } else {
+        await db.insert(providerUsageReadings).values({
+          fundingSourceId: source.id,
+          scope: "account",
+          usedMicros: reading.spentMicros ?? 0,
+          limitMicros: reading.allowanceMicros,
+          detail: {
+            remainingMicros: reading.remainingMicros,
+            allowanceMicros: reading.allowanceMicros,
+            spentMicros: reading.spentMicros,
+            periodStart: reading.periodStart,
+            periodEnd: reading.periodEnd,
+            purchasedMicros: reading.purchasedMicros,
+            windowSpentMicros: reading.windowSpentMicros,
+            windowRequests: reading.windowRequests,
+          },
+          takenAt: reading.takenAt,
+        });
+        await db.delete(providerUsageReadings).where(and(eq(providerUsageReadings.fundingSourceId, source.id), lt(providerUsageReadings.takenAt, new Date(reading.takenAt.getTime() - PROVIDER_QUOTA_HISTORY_MS))));
+        lastFailed.delete(accountFailedKey(source.id));
+        return reading;
+      }
+    }
+    const at = await newestAccountReading(source.id);
+    if (!at) return null;
+    const ageMs = Math.max(0, now().getTime() - at.takenAt.getTime());
+    if (ageMs > PROVIDER_ACCOUNT_MAX_AGE_MS) return null;
+    const d = at.detail;
+    const spent = d ? d.spentMicros : Number(at.usedMicros);
+    const allowance = d ? d.allowanceMicros : at.limitMicros === null ? null : Number(at.limitMicros);
+    const remaining = d
+      ? d.remainingMicros
+      : allowance !== null && spent !== null
+        ? Math.max(0, allowance - spent)
+        : null;
+    const periodEnd = d ? d.periodEnd : null;
+    // An old period's balance is not this cycle's: hide it until a fresh read arrives.
+    if (periodEnd && Number.isFinite(Date.parse(periodEnd)) && Date.parse(periodEnd) <= now().getTime()) return null;
+    return {
+      remainingMicros: remaining,
+      allowanceMicros: allowance,
+      spentMicros: spent,
+      periodStart: d ? d.periodStart : null,
+      periodEnd,
+      purchasedMicros: d ? d.purchasedMicros : null,
+      windowSpentMicros: d ? d.windowSpentMicros : null,
+      windowRequests: d ? d.windowRequests : null,
+      ageSeconds: Math.round(ageMs / 1000),
     };
   }
 
@@ -763,6 +925,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         providerQuota: await providerQuota(source),
         /** The provider's own read-only usage figure beside Boss Man's count (BOS-3337); null when it has no endpoint or key. */
         providerUsage: await providerUsage(source),
+        /** A provider that reports this cycle's balance (Ollama Cloud, BOS-4260); null for other providers, no key, or no reading. */
+        providerAccount: await providerAccount(source),
         daily: await this.daily(id, now, timeZone),
         /** The zone the day bars are cut in (BOS-3385), so the page can say so. */
         timeZone,

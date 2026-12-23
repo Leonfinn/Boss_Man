@@ -813,6 +813,85 @@ function ProviderUsageLine({ s }: { s: FundingStatus }) {
   );
 }
 
+/**
+ * Ollama Cloud's own figure as the headline (BOS-4260): of the plan's included allowance, what is left and what
+ * is spent this period, read from ollama.com with the same key the runs use (BOS-3540 makes clear why Boss Man's
+ * per-run estimate reads low: OpenCode 1.x counts only the last model call). Boss Man's own estimate becomes the
+ * secondary line; with no reading the card shows the estimate alone and says it can't compare.
+ */
+function OllamaAccount({ s }: { s: FundingStatus }) {
+  const a = s.providerAccount;
+  const lowReads = !!s.incompleteSince;
+  const weekMicros = s.daily.reduce((n, d) => n + d.costMicros, 0);
+  const usageLink = (
+    <a href="https://ollama.com/settings/usage" target="_blank" rel="noreferrer">
+      ollama.com
+    </a>
+  );
+  const estimate = (
+    <span className="muted" style={{ fontSize: 12 }} data-testid="ollama-estimate">
+      Boss Man counts its own runs at {usd(weekMicros)} in the last 7 days, a list-price estimate
+      {lowReads ? `; it reads low while OpenCode 1.x is in use (see the note below), so the real spend is at least ${usd(weekMicros)}` : ""}. The
+      figure above is Ollama's own.
+    </span>
+  );
+  if (!a) {
+    return (
+      <>
+        {lowReads ? (
+          <span className="big">
+            at least {usd(s.totalSpentMicros)} <small>spent (Boss Man counts low)</small>
+          </span>
+        ) : (
+          <span className="big">
+            {usd(s.totalSpentMicros)} <small>spent through Boss Man on Ollama Cloud</small>
+          </span>
+        )}
+        <span className="muted" style={{ fontSize: 12 }}>
+          Ollama's own figure can't be read here: this card needs an Ollama API key it can use. Add{" "}
+          <code>OLLAMA_API_KEY</code> in Settings → Secrets, or attach a key to this funding source; the "Ollama Cloud
+          plan" preset signs in on the runner and stores no key. If a key is already set, ollama.com may be unreachable
+          right now.
+          {lowReads ? " Boss Man counts low while OpenCode 1.x is in use, so the estimate above is a lower bound." : ""} See Ollama's
+          usage page at {usageLink}.
+        </span>
+      </>
+    );
+  }
+  const left =
+    a.remainingMicros !== null && a.allowanceMicros !== null ? (
+      <span className="big">
+        {usd(a.remainingMicros)} <small>of {usd(a.allowanceMicros)} left</small>
+      </span>
+    ) : a.windowSpentMicros !== null ? (
+      <span className="big">
+        {usd(a.windowSpentMicros)} <small>spent this week at Ollama, per Ollama</small>
+      </span>
+    ) : a.spentMicros !== null ? (
+      <span className="big">
+        {usd(a.spentMicros)} <small>spent this period at Ollama, per Ollama</small>
+      </span>
+    ) : null;
+  return (
+    <>
+      {left}
+      <div className="muted" style={{ fontSize: 13 }} data-testid="ollama-account-line">
+        {a.spentMicros !== null && a.allowanceMicros !== null ? `${usd(a.spentMicros)} spent this period` : null}
+        {a.periodEnd ? `${a.spentMicros !== null && a.allowanceMicros !== null ? " · " : ""}resets ${when(a.periodEnd)}` : null}
+        {a.purchasedMicros !== null && a.purchasedMicros > 0 ? ` · ${usd(a.purchasedMicros)} in purchased credit` : null}
+        {` · read from Ollama ${ago(a.ageSeconds) || "now"}`}
+      </div>
+      {a.windowSpentMicros !== null && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          Ollama says the account spent {usd(a.windowSpentMicros)} in these 7 days{a.windowRequests !== null ? ` over ${a.windowRequests.toLocaleString()} requests` : ""}, from{" "}
+          {usageLink}.
+        </span>
+      )}
+      {estimate}
+    </>
+  );
+}
+
 export function SourceCard({ s }: { s: FundingStatus }) {
   const kind = s.source.kind === "api_credit" ? "API credit" : s.source.kind === "subscription" ? "Subscription" : s.source.kind === "api_payg" ? "API, pay as you go" : s.source.kind;
   return (
@@ -832,6 +911,10 @@ export function SourceCard({ s }: { s: FundingStatus }) {
       {s.source.provider === "google" && s.source.signinState !== "signed_in" ? (
         // BOS-3379: with no current reading the allowance is unknown; an old figure or $0.00 would mislead.
         <span className="muted">Allowance unknown{s.source.signinCheckedAt ? ` since ${when(s.source.signinCheckedAt)}` : ""}: it shows here once the runner reads it while signed in.</span>
+      ) : s.source.provider === "ollama" ? (
+        // BOS-4260: Ollama's own figure is the headline for every Ollama source kind (subscription, API credit,
+        // pay as you go), ahead of Boss Man's own undercounted credit figure.
+        <OllamaAccount s={s} />
       ) : s.credit ? (
         <>
           <span className="big">
@@ -895,15 +978,9 @@ export function SourceCard({ s }: { s: FundingStatus }) {
           );
         })
       ) : s.source.kind === "subscription" ? (
-        // A subscription isn't paid per run. Ollama Cloud's plan includes a dollar allowance of usage credits, so its
-        // spend through Boss Man is real money; any other plan's figure is its own (tokens below, quota when it reports).
-        s.source.provider === "ollama" ? (
-          <span className="big">
-            {usd(s.totalSpentMicros)} <small>spent through Boss Man on Ollama Cloud</small>
-          </span>
-        ) : (
-          <span className="muted">No quota reported yet. It shows here after the first run on this subscription.</span>
-        )
+        // A subscription isn't paid per run, so a plan without a reported quota has no dollar figure of its own
+        // (tokens below, quota when it reports). Ollama's plan was handled above.
+        <span className="muted">No quota reported yet. It shows here after the first run on this subscription.</span>
       ) : (
         <span className="big">
           {usd(s.totalSpentMicros)} <small>spent through Boss Man</small>
