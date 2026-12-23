@@ -9,7 +9,9 @@
 //    the files. Its reviews don't open.
 //  - When A merges, the release (onTicketMerged → releaseIfUnblocked → releaseHeldReview) opens B's reviews when its branch
 //    is unchanged, passed and clean (overlap-return.ts); otherwise it moves B to Ready and wakes its assignee once; the
-//    wake's note (unblockedNote) says A is on main, merge main if it clashes, then move to review.
+//    wake's note (unblockedNote) says A is on main, merge main only if it clashes (an unneeded merge is a new head and
+//    costs a new quick check), then move to review. A branch that is unchanged and merges cleanly goes back to review by
+//    itself.
 //  - A only in progress, or in review and not approved: nothing held, the BOS-2179 note stays advisory.
 //  - B urgent (urgent flag or fixesLive) and A not: B is never held. A waits on B instead (it waits in review as
 //    "Passed, held" with its approvals kept, BOS-1509).
@@ -49,7 +51,7 @@ export function overlapHoldNote(ahead: Array<Named & { pending?: boolean }>, fil
   const where = ahead.some((a) => a.pending)
     ? `${one ? "is" : "are"} ahead in the merge line (${one ? "it was" : "one or more were"} sent back only to fix a clash with main and ${one ? "keeps its" : "keep their"} place)`
     : `${one ? "is" : "are"} approved and in the merge line`;
-  return `Held before review: ${list(ahead.map(nameOf))} ${where}, and ${one ? "it changes" : "they change"} the same files as this branch: ${namedFiles(files)}. Reviewing now would be undone when ${one ? "it lands" : "they land"}, so this ticket waits on ${one ? "it" : "them"} (until merged) and its reviews don't open yet. You'll be woken once ${one ? "it is" : "they are"} on main: merge main if it clashes, then move this ticket to review.`;
+  return `Held before review: ${list(ahead.map(nameOf))} ${where}, and ${one ? "it changes" : "they change"} the same files as this branch: ${namedFiles(files)}. Reviewing now would be undone when ${one ? "it lands" : "they land"}, so this ticket waits on ${one ? "it" : "them"} (until merged) and its reviews don't open yet. You'll be woken once ${one ? "it is" : "they are"} on main: merge main only if it clashes (an unneeded merge is a new head and costs a new quick check), then move this ticket to review. A branch that is unchanged and merges cleanly goes back to review by itself.`;
 }
 
 export function overlapYieldNote(urgent: Named, files: string[]): string {
@@ -67,7 +69,7 @@ export function overlapReleasedLine(merged: Named[], renamed: Array<{ from: stri
     const moved = renamed.map((r) => `${r.from.slice(0, 4)} to ${r.to.slice(0, 4)}`).join(", ");
     return `- ${list(merged.map((m) => m.ref ?? `"${m.title}"`))} ${one ? "is" : "are"} on main. Boss Man merged main into your branch and renumbered your database update (${moved}); the SQL is unchanged. Run your checks, then move this ticket to review.`;
   }
-  return `- ${list(merged.map((m) => m.ref ?? `"${m.title}"`))} ${one ? "is" : "are"} on main. Merge main if it clashes, then move this ticket to review: its reviews open on that head.`;
+  return `- ${list(merged.map((m) => m.ref ?? `"${m.title}"`))} ${one ? "is" : "are"} on main. Merge main only if it clashes; if it doesn't, keep the head as it is (an unneeded merge is a new head and costs a new quick check). Then move this ticket to review: its reviews open on that head.`;
 }
 
 /** The state note a held ticket carries (BOS-3884: the ticket is in Review, so the note says why no review is open). */

@@ -360,6 +360,8 @@ export type Ticket = {
   quotaHeldAgent?: boolean;
   /** In review with no agent able to review it, so the owner approves it on the ticket. */
   noReviewer?: boolean;
+  /** BOS-4017: its project has no code repo, so approving finishes the work rather than merging it. */
+  noRepo?: boolean;
   /** Who an open agent review waits on and why, e.g. "Sam is busy on BOS-7". */
   reviewWait?: string | null;
   /** BOS-1546: a merged ticket that only waits to go live, in plain words, and the owner's open update card if there is one. */
@@ -422,6 +424,8 @@ export type FundingSource = {
   /** A Google subscription only (BOS-3379): what Google's agy on the runner last said, and when. */
   signinState?: "signed_in" | "signed_out" | "unknown" | null;
   signinCheckedAt?: string | null;
+  /** Why the runner isn't starting Google's agy at all, whatever the sign-in state (BOS-4616). */
+  signinStopReason?: string | null;
 };
 /**
  * A run's tokens, all four kinds (BOS-3425). `total` is the sum of the four; a card's token figure is this total,

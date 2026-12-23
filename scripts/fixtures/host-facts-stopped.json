@@ -1,0 +1,34 @@
+{
+  "/api/host-facts": {
+    "hostName": "host-a",
+    "reportedAt": "2026-12-21T09:00:00Z",
+    "ownerFacts": ["network.publicAddress", "repo.deployKeyAdded"],
+    "reportAge": { "ageMs": 60000, "stale": false, "reportedAt": "2026-12-21T09:00:00Z" },
+    "deployerScript": { "state": "current" },
+    "impact": { "runnersTotal": 1, "runnersConnected": 1, "runsGoing": 0 },
+    "handling": {},
+    "facts": {
+      "addon.penpot": { "value": "taken_down", "source": "host", "at": "2026-12-21T09:00:00Z" },
+      "addon.ntfy": { "value": "running", "source": "host", "at": "2026-12-21T09:00:00Z" },
+      "addon.tailscale": { "value": "running", "source": "host", "at": "2026-12-21T09:00:00Z" },
+      "check.container_status.total": { "value": "6", "source": "host", "at": "2026-12-21T09:00:00Z" },
+      "check.container_status.notRunning": { "value": "0", "source": "host", "at": "2026-12-21T09:00:00Z" },
+      "check.container_status.unhealthy": { "value": "0", "source": "host", "at": "2026-12-21T09:00:00Z" },
+      "repo.probe": { "value": "ok", "source": "host", "at": "2026-12-21T09:00:00Z" },
+      "repo.probeWhy": { "value": "", "source": "host", "at": "2026-12-21T09:00:00Z" },
+      "compose.liveColour": { "value": "", "source": "host", "at": "2026-12-21T09:00:00Z" },
+      "docker.probeWhy": { "value": "", "source": "host", "at": "2026-12-21T09:00:00Z" },
+      "network.publicAddress": { "value": "bossman.example.com", "source": "owner", "at": "2026-12-20T09:00:00Z" },
+      "repo.deployKeyAdded": { "value": "yes", "source": "owner", "at": "2026-12-20T09:00:00Z" },
+      "paths.install": { "value": "/opt/example", "source": "host", "at": "2026-12-21T09:00:00Z" },
+      "paths.src": { "value": "/opt/example/src", "source": "host", "at": "2026-12-21T09:00:00Z" },
+      "paths.deployer": { "value": "/opt/example/deployer", "source": "host", "at": "2026-12-21T09:00:00Z" }
+    }
+  },
+  "/api/health": { "role": "leader", "version": "1.0.0", "commit": "abcdef1234567890", "colour": null, "startedAt": "2026-12-21T08:00:00Z" },
+  "/api/bluegreen": { "enabled": false },
+  "/api/daily-backup": { "lastAt": "2026-12-21T08:00:00Z", "failed": null, "stale": false },
+  "/api/settings/server-company": { "companies": [{ "id": "c1", "name": "Boss Man Co", "paused": false }], "chosen": null, "oldestId": "c1", "inUse": "c1", "fallback": null },
+  "/api/netguard-allow": { "report": { "mode": "on", "env": { "found": true, "lines": [], "reportedAt": "2026-12-21T09:00:00Z" }, "entries": [], "automatic": [], "warnings": [] } },
+  "/api/netguard-extras": { "extras": [], "companies": [{ "id": "c1", "name": "Boss Man Co" }], "limits": { "perCompany": 10, "noteLength": 200 } }
+}
