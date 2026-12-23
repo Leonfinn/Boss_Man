@@ -25,9 +25,20 @@
 
 name: boss-man
 
+# Container logs are capped (BOS-2161, BOS-4100): Docker's default keeps every line forever and slowly fills the host's disk.
+# Each file of this stack repeats this block (an anchor can't cross files). The default is 3 files of 10 MB (30 MB) a container; change
+# it in images.env with BOSSMAN_LOG_MAX_SIZE and BOSSMAN_LOG_MAX_FILE. The containers the updater and the launcher make carry the same
+# 10 MB x 3 (fixed: apps/updater/src/spec.ts, apps/launcher/src/spec.ts).
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: ${BOSSMAN_LOG_MAX_SIZE:-10m}
+    max-file: "${BOSSMAN_LOG_MAX_FILE:-3}"
+
 services:
   # Runs once, on its own, with no network: makes the secrets in the config volume. Safe to run again: it never overwrites a file.
   setup:
+    logging: *logging
     image: ${BOSSMAN_REGISTRY:?Use --env-file images.env (see docs/35-install-from-images.md)}/boss-man-launcher@${BOSSMAN_LAUNCHER_DIGEST:?Use --env-file images.env}
     profiles: ["setup"]
     restart: "no"
@@ -52,6 +63,7 @@ services:
       - updater-key:/updater-key
 
   db:
+    logging: *logging
     # Third-party image from Docker Hub (not published by Boss Man). Pinned by tag, like docker-compose.yml.
     image: ${BOSSMAN_DB_IMAGE:-pgvector/pgvector:0.8.7-pg17-bookworm}
     restart: unless-stopped
@@ -85,6 +97,7 @@ services:
   # deleted: the updater's bossman-*.sql.gz dumps in the same volume are never touched. Stop it with `docker compose stop backup`.
   # Note `$$`: compose would otherwise fill in the shell's own variables.
   backup:
+    logging: *logging
     image: ${BOSSMAN_DB_IMAGE:-pgvector/pgvector:0.8.7-pg17-bookworm}
     restart: unless-stopped
     depends_on:
@@ -130,6 +143,7 @@ services:
     pids_limit: 64
 
   proxy:
+    logging: *logging
     image: caddy:2.11.7@sha256:36c24ad91a7ff7bc4c87fe22bfa8df3c4b18da0773d73fc12ee2c52b98c0bb7e
     restart: unless-stopped
     labels:
@@ -196,6 +210,7 @@ services:
     pids_limit: 64
 
   updater:
+    logging: *logging
     # BOS-2804: the name follows the compose project, so two installs on one Docker host never share a container name. The network
     # alias `updater` (the service name) stays, so the server's calls to http://updater:3106 do not change.
     container_name: ${COMPOSE_PROJECT_NAME:-boss-man}-updater
@@ -293,6 +308,7 @@ services:
         BOSSMAN_RESERVED_THREADS=${BOSSMAN_RESERVED_THREADS:-off}
         BOSSMAN_CHECK_SLOTS=${BOSSMAN_CHECK_SLOTS:-}
         BOSSMAN_OPENCODE_SESSION_DAYS=${BOSSMAN_OPENCODE_SESSION_DAYS:-}
+        BOSSMAN_OPENCODE_MAX_DB_GB=${BOSSMAN_OPENCODE_MAX_DB_GB:-}
         BOSSMAN_CHECK_CPU_LANES=${BOSSMAN_CHECK_CPU_LANES:-}
         PNPM_STORE_DIR=${PNPM_STORE_DIR:-}
         BOSSMAN_NETGUARD=${BOSSMAN_NETGUARD:-auto}

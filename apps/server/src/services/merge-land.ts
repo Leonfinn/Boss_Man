@@ -3,9 +3,10 @@
 // blip), and the merges started again after one lands. Each is a review service method moved out whole: it takes the
 // service as `this` (so calls to other methods go through the assembled object, where tests spy on them) and the shared
 // context as `ctx`. review.ts keeps one delegate line per method.
-import { and, eq, ne, sql } from "drizzle-orm";
-import { deepChecks, fullCheckAtGate, githubCiNotUsedLine, usesGithubCi, type WorkspaceDiff } from "@boss-man/shared";
-import { agents, projects, runners, tickets } from "../db/schema.js";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { deepChecks, fullCheckAtGateOn, githubCiNotUsedLine, usesGithubCi, type WorkspaceDiff } from "@boss-man/shared";
+import { agents, checkJobs, projects, runners, tickets } from "../db/schema.js";
+import { MERGE_CANCELLED_CHECK_TEXT } from "./check-queue.js";
 import { RunnerGone } from "./runners.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE, isGitTransportFault } from "./git-transport-fault.js";
 import { evaluate, latestRows } from "./review-kinds.js";
@@ -56,8 +57,28 @@ export async function cancelMerge(this: ReviewSelf, ctx: ReviewCtx, ticketId: st
   if (t.systemState !== "review") throw new ReviewError(409, "That ticket isn't in review, so it has no merge attempt to stop.");
   if (landings.get(ticketId)?.state !== "running") throw new ReviewError(409, "No merge attempt is running on that ticket, so there is nothing to stop.");
   await recordCancelled(db, t, input.by);
+  await stopMergeChecks(ctx, ticketId);
   await record(db, { companyId: t.companyId, ...(input.byAgentId ? { agentId: input.byAgentId } : {}), ticketId, kind: "merge_cancelled", summary: `${input.by} stopped the merge attempt, so it gave up its place in line. The ticket is still approved and in review; the merge can be started again.`, detail: { runId: input.runId ?? null } });
   return { stopped: true };
+}
+
+/**
+ * BOS-4223: a stopped merge attempt gives up its merge check too, queued or running. The ticket stays in review, so the
+ * landing's own left-review cancel (merge-rounds.ts) leaves the job alone: it only cancels a job of a ticket that is out of
+ * review, since one back in review gets a new landing that reuses the job. Nothing starts a new landing after a stop, so the
+ * job ran on with nobody waiting for it: on 11 Dec BOS-4128's merge check ran 17.8 minutes (11:30:09 to 11:47:58) after
+ * the CEO stopped its merge, and the runner update waiting for the runner's checks to end waited for it too. A later
+ * retry_merge reuses a pass on the same tree as before; only the half-run check is lost.
+ */
+async function stopMergeChecks(ctx: ReviewCtx, ticketId: string): Promise<void> {
+  const { db, deps } = ctx;
+  if (!deps.cancelCheck) return;
+  try {
+    const live = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])));
+    for (const j of live) await deps.cancelCheck(j.id, MERGE_CANCELLED_CHECK_TEXT).catch(() => undefined);
+  } catch {
+    // Best effort: a job left running still ends by itself, as before.
+  }
 }
 
 /** Claims the ticket's merge marker, so the page shows the merge from its first moment. */
@@ -135,8 +156,8 @@ export async function startLanding(this: ReviewSelf, rctx: ReviewCtx, ticketId: 
     }
     throw err;
   }
-  const { t, defaultBranch, verifyCommand, deepVerifyCommand, repoUrl, githubCi } = ctx;
-  const command = repoUrl ? ([verifyCommand, deepChecks(t.risk) || fullCheckAtGate(githubCi) ? deepVerifyCommand : null].filter(Boolean) as string[]).join(" && ") || null : null;
+  const { t, defaultBranch, verifyCommand, deepVerifyCommand, repoUrl, githubCi, gitHost } = ctx;
+  const command = repoUrl ? ([verifyCommand, deepChecks(t.risk) || fullCheckAtGateOn(gitHost, githubCi) ? deepVerifyCommand : null].filter(Boolean) as string[]).join(" && ") || null : null;
   const running: LandingStatus = { state: "running", startedAt, command, startedBy: reviewer };
   landings.set(ticketId, running);
   void (async () => {
@@ -281,7 +302,11 @@ export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, r
       }
       if (r.outcome === "verify_failed") await failed("check_failed", r.detail);
       else if (r.outcome === "conflicts") await failed("conflict");
-      else if (r.outcome === "uncommitted" || r.outcome === "migration_journal") await failed("landing_refused", r.detail, r.outcome);
+      else if (r.outcome === "uncommitted" || r.outcome === "migration_journal" || r.outcome === "branch_changed" || r.outcome === "empty") {
+        const d = r.detail as { why?: unknown; pinned?: unknown } | undefined;
+        const note = r.outcome === "branch_changed" && (d?.why === "approved_heads_differ" || d?.pinned === "") ? "approved_heads_differ" : r.outcome;
+        await failed("landing_refused", r.detail, note);
+      }
       // A stuck check is a gate fault; the quiet stops (left review, handed over) carry a `note` and are not failures.
       else if (r.outcome === "check_stuck" && !(r.detail as { note?: unknown } | undefined)?.note) await failed("gate_fault", r.detail);
       // A lock wait is retried by itself and is no failure until it gives up; a main that moved is one each time.

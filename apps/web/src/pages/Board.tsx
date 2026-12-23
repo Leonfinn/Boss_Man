@@ -693,7 +693,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
   const titleRef = useRef<HTMLAnchorElement>(null);
   const noteRef = useRef<HTMLSpanElement>(null);
   const waitsRef = useRef<HTMLSpanElement>(null);
-  const noteText = t.ownerQuestion ? `Waiting on your decision: ${t.ownerQuestion}` : t.noReviewer ? "No agent can review this. Open it to approve or send it back." : `${t.approvedBy ? `${t.approvedBy} approved.` : "Approved."} Needs your sign-off to merge.`;
+  const noteText = t.ownerQuestion ? `Waiting on your decision: ${t.ownerQuestion}` : t.noReviewer ? "No agent can review this. Open it to approve or send it back." : t.noRepo ? `${t.approvedBy ? `${t.approvedBy} approved.` : "Approved."} Needs your approval to finish it.` : `${t.approvedBy ? `${t.approvedBy} approved.` : "Approved."} Needs your sign-off to merge.`;
   const blockers = t.blockedBy.filter((b) => b.ticketId);
   const refOf = (b: (typeof blockers)[number]) => {
     const n = b.ticketNumber ?? numberOf(b.ticketId!);
@@ -745,6 +745,11 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
         )}
         {t.looksStuck && <span className="tag amber" title="The watchdog has handed this to the Scrum Master.">Looks stuck</span>}
         {t.reviewStage === "checking" && <span className="tag" title={reviewStageWords("checking")}>Being checked</span>}
+        {t.reviewStage === "held_before_review" && t.heldBeforeReview && (
+          <span className="tag amber" title="Finished, and held before review: approved work in the merge queue changes the same files. Its reviews open after that merges.">
+            Held · {t.heldBeforeReview}
+          </span>
+        )}
         {t.systemState === "review" && t.build && (
           <span className={`tag${t.build.state === "failed" ? " amber" : t.build.state === "passed" ? " green" : ""}`} title={buildTitle(t.build)}>
             {buildWords(t.build)}

@@ -304,7 +304,8 @@ cmd_prev() {
   local repo tag sha
   repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY}"
   # BOS-4141: both reads retry a GitHub 429, 5xx or timeout (retry-external.sh); a refusal fails at once.
-  tag="$("$HERE/retry-external.sh" --label "gh release list" -- gh release list --limit 1 --json tagName --jq '.[0].tagName // ""')" || die "could not list the releases"
+  # BOS-4148: never a draft. A rehearsal's throwaway draft is the newest entry while it exists (or after a killed run).
+  tag="$("$HERE/retry-external.sh" --label "gh release list" -- gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // ""')" || die "could not list the releases"
   [ -n "$tag" ] || return 0
   sha="$("$HERE/retry-external.sh" --label "gh api release $tag" -- gh api "repos/$repo/releases/tags/$tag" --jq .target_commitish)" || die "could not read $tag"
   if [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then echo "$sha"; fi
