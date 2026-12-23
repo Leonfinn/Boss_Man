@@ -1196,10 +1196,13 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
           return text(
             rows
               .map(({ note: n, customer }) => {
-                // A title from outside is a stranger's text too (BOS-1393): it goes inside the block with the body.
-                const head = `Note ${n.id} from ${customer ?? "someone anonymous"} via ${n.source}, ${n.createdAt.toISOString().slice(0, 10)}${n.title && !n.untrusted ? `: ${n.title}` : ""}`;
+                // A visitor's name and title are untrusted too (BOS-1393, BOS-4261): for an untrusted note they go inside the block with the body.
+                const from = customer ?? "someone anonymous";
+                const head = n.untrusted
+                  ? `Note ${n.id} via ${n.source}, ${n.createdAt.toISOString().slice(0, 10)}`
+                  : `Note ${n.id} from ${from} via ${n.source}, ${n.createdAt.toISOString().slice(0, 10)}${n.title ? `: ${n.title}` : ""}`;
                 const body = cut(n.text, 2000, () => `read it all with feedback note noteId=${n.id}`);
-                return `${head}\n${n.untrusted ? untrusted(`feedback via ${n.source}`, `${n.title ? `Title: ${n.title}\n` : ""}${body}`) : body}`;
+                return `${head}\n${n.untrusted ? untrusted(`feedback via ${n.source}`, `From: ${from}\n${n.title ? `Title: ${n.title}\n` : ""}${body}`) : body}`;
               })
               .join("\n\n"),
           );

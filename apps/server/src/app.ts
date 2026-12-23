@@ -112,7 +112,7 @@ import { refreshBriefs } from "./services/project-brief.js";
 import { planningService } from "./services/planning.js";
 import { chaptersService } from "./services/chapters.js";
 import { FeedbackError, feedbackService } from "./services/feedback.js";
-import { ceoAgentFor, FEEDBACK_NOTE_REASON, feedbackNoteWakeText, hasPausedSupport, supportAgentFor } from "./services/feedback-wake.js";
+import { ceoAgentFor, FEEDBACK_NOTE_REASON, feedbackNoteWakeText, hasPausedSupport, portalFeedbackWakeDeferral, supportAgentFor } from "./services/feedback-wake.js";
 import { portalRoutes, sendLogo, type PortalLimits } from "./portal.js";
 import { TicketImageError, ticketImagesService } from "./services/ticket-images.js";
 import { NOTE_KEEP_MAX, NOTE_PASTE_MAX, shrinkNote } from "./services/long-note.js";
@@ -594,7 +594,8 @@ export async function buildApp(opts: AppOptions) {
       const support = await supportAgentFor(db, n.companyId);
       if (support) {
         if (n.createdByAgentId === support.id) return;
-        await scheduler.notify(support.id, { reason: FEEDBACK_NOTE_REASON, priority: 1, note: feedbackNoteWakeText(n, { forCeo: false }) });
+        const defer = n.source === "portal" ? await portalFeedbackWakeDeferral(db, support.id, opts.now?.() ?? new Date()) : undefined;
+        await scheduler.notify(support.id, { reason: FEEDBACK_NOTE_REASON, priority: 1, note: feedbackNoteWakeText(n, { forCeo: false }), ...(defer ? { defer } : {}) });
         return;
       }
       if (!(await feedback.settings(n.companyId)).ceoTriage) return;
