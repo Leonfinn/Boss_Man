@@ -263,11 +263,12 @@ describe("R8: Projects paths name real projects and real panels (BOS-3680)", () 
     for (const s of [
       "Open Projects → Development → Cost correction.",
       "Open Projects → Development → Config → Cost correction.",
-      "Open Projects → Development → Kanban → Cost correction.",
       "Open Projects → Development → Project brief.",
       "Open Projects → Cost correction.",
       "Open Projects → Edit settings → Phantom panel.",
       "Open Projects → Edit settings (on the Development row) → Phantom panel.",
+      // BOS-3680: a project name with "and" in it no longer ends the row form early and hides the panel after it.
+      "Open Projects → Edit settings on the Research and Development row → Phantom panel.",
     ]) {
       const [f, ...more] = r8p(s);
       expect(more, s).toEqual([]);
@@ -301,12 +302,19 @@ describe("R8: Projects paths name real projects and real panels (BOS-3680)", () 
       expect(r8p(s), s).toEqual([]);
   });
 
-  it("passes a project's Kanban columns, and still refuses an unknown word there", () => {
-    for (const lane of ["Review", "Done", "In progress", "Being checked", "Passed, held", "Parked until", "Backlog", "Ready", "Blocked", "Watching", "Approved, merging", "Your review"])
+  it("passes a project's Kanban headings, including the shown 'In review', lane names directly under the project, and owner-renamed columns", () => {
+    for (const lane of ["Review", "In review", "Done", "In progress", "Being checked", "Passed, held", "Parked until", "Backlog", "Ready", "Blocked", "Watching", "Approved, merging", "Your review"])
       expect(r8p(`Open Projects → Development → Kanban → ${lane}.`), lane).toEqual([]);
-    const [f, ...more] = r8p("Open Projects → Development → Kanban → Phantom lane.");
+    // A column the owner renamed (Board.tsx RenameColumn) is a real place, so the Kanban tab accepts any lane name.
+    for (const lane of ["QA", "Doing", "Phantom lane"])
+      expect(r8p(`Open Projects → Development → Kanban → ${lane}.`), lane).toEqual([]);
+    // A default lane named straight under the project (its default page is the Kanban board) also passes.
+    for (const lane of ["Review", "In review", "Done"])
+      expect(r8p(`Open Projects → Development → ${lane}.`), lane).toEqual([]);
+    // An unknown word under the project itself or its Config tab is still refused.
+    const [f, ...more] = r8p("Open Projects → Development → Phantom lane.");
     expect(more).toEqual([]);
-    expect(f?.problem).toContain('there is no "Phantom lane" under Projects → (the project) → Kanban');
+    expect(f?.problem).toContain('there is no "Phantom lane" under Projects → (the project)');
   });
 
   it("still sends a Settings page named under Projects to where it is", () => {

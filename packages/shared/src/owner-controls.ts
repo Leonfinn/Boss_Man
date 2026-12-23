@@ -547,9 +547,10 @@ export const OWNER_SECTIONS = {
   Budget: ["Cap", "Pay-as-you-go spend", "On your subscriptions", "Tokens", "Costliest tasks"],
   // BOS-3680: the Projects page (a menu entry, not a tab), its Edit settings row form, a project's Kanban columns
   // and its Config tab. A path under any of them may name only these, a button or a field (and, under Projects, a
-  // project).
+  // project). A project's Kanban columns can be renamed by the owner, so the Kanban tab accepts any lane name and
+  // this list keeps the headings the Board ships with ("In review" is how the default review column is shown).
   Projects: ["New project", "Projects", "Archived"],
   "Projects → Edit settings": ["Cost correction", "Archive this project", "Archived"],
-  Kanban: ["Backlog", "Ready", "In progress", "Blocked", "Watching", "Review", "Being checked", "Approved, merging", "Approved", "Passed, held", "Parked until", "Done", "Your review"],
+  Kanban: ["Backlog", "Ready", "In progress", "Blocked", "Watching", "In review", "Review", "Being checked", "Approved, merging", "Approved", "Passed, held", "Parked until", "Done", "Your review"],
   Config: ["Project brief", "Archive this project", "Archived"],
 } as const satisfies Record<string, readonly string[]>;

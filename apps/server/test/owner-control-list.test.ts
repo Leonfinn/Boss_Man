@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { OWNER_CONTROLS, OWNER_FIELDS, OWNER_MENU, OWNER_SECTIONS, OWNER_TABS, type OwnerScreen } from "@boss-man/shared";
+import { DEFAULT_COLUMNS, OWNER_CONTROLS, OWNER_FIELDS, OWNER_MENU, OWNER_SECTIONS, OWNER_TABS, type OwnerScreen } from "@boss-man/shared";
 import { checkAsk } from "../src/services/decisions.js";
 import { buttonLabels, fieldLabels, shown } from "../src/services/guard-scan.js";
 import { lintOwnerSteps } from "../src/services/steps.js";
@@ -493,6 +493,33 @@ describe("OWNER_CONTROLS matches the web app", () => {
       const missing = shown.filter((h) => !listed.includes(h));
       expect(missing, `add each to OWNER_SECTIONS["${key}"] in packages/shared/src/owner-controls.ts: ${missing.join(" | ")}`).toEqual([]);
     }
+  });
+
+  // BOS-3680: the Kanban tab's headings are the Board's column names and lane headings, including the default review
+  // column's displayed "In review" (Board.tsx label()), which the list lacked before round 2 of the review. The Board
+  // itself and the two lane-head components are scanned, so a heading the app shows cannot be missing from the list.
+  it("lists the Kanban headings the Board shows, from its default columns, label() and lane headings (BOS-3680)", () => {
+    const boardSrc = readFileSync(join(WEB, "pages/Board.tsx"), "utf8");
+    const laneHeadSrcs = [boardSrc, readFileSync(join(WEB, "components/OwnerAsks.tsx"), "utf8"), readFileSync(join(WEB, "components/WatchLaneCounts.tsx"), "utf8")];
+    const h2Texts = (src: string) =>
+      [...src.matchAll(/<h2[^>]*>([\s\S]*?)<\/h2>/g)].flatMap((m) => {
+        const inner = m[1]!;
+        const quoted = [...inner.matchAll(/"([^"]+)"/g)].map((x) => x[1]!);
+        const literal = inner.replace(/\{[^}]*\}/g, "").replace(/<[^>]*>/g, "").trim();
+        return [...quoted, ...(literal ? [literal] : [])];
+      });
+    const defaults = [...(/const DEFAULT_LABEL: Record<string, string> = \{([^}]*)\}/.exec(boardSrc)?.[1] ?? "").matchAll(/:\s*"([^"]+)"/g)].map((m) => m[1]!);
+    expect(defaults.map((d) => d.toLowerCase()).sort(), "Board's DEFAULT_LABEL and the server's DEFAULT_COLUMNS agree").toEqual(DEFAULT_COLUMNS.map((c) => c.name.toLowerCase()).sort());
+    const labelSrc = /const label = \([^)]*\) => ([^;]+);/.exec(boardSrc)?.[1] ?? "";
+    // The displayed names (capitalised), not the system state compared in label()'s condition ("review").
+    const labelNames = [...labelSrc.matchAll(/"([^"]+)"/g)].map((m) => m[1]!).filter((s) => /^[A-Z]/.test(s));
+    expect(labelNames, "label() shows In review for the default review column").toContain("In review");
+    const shown = [...new Set([...defaults, ...labelNames, ...laneHeadSrcs.flatMap(h2Texts)])];
+    for (const h of ["Backlog", "Ready", "In progress", "Blocked", "Watching", "In review", "Done", "Being checked", "Approved, merging", "Approved", "Passed, held", "Parked until", "Your review"])
+      expect(shown, `the scan should find the Board's "${h}" heading`).toContain(h);
+    const listed = OWNER_SECTIONS.Kanban as readonly string[];
+    const missing = shown.filter((h) => !listed.includes(h));
+    expect(missing, `add each to OWNER_SECTIONS.Kanban in packages/shared/src/owner-controls.ts: ${missing.join(" | ")}`).toEqual([]);
   });
 
   it("knows every screen a step can name: the side menu, the Settings tabs and the project tabs", () => {
