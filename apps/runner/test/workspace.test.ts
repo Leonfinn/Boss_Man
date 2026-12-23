@@ -1,10 +1,10 @@
 // R38 against a real local "remote" repo: worktree per ticket, pinned base, patch save and
 // restore, serialised creation, and credentials that never touch disk.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ownerApprovedFiles, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS } from "@boss-man/shared";
 import { branchFor, gitAuthEnv, isClone, safeGitEnv, Workspaces } from "../src/workspace.js";
 
@@ -606,9 +606,14 @@ describe("kept scratch per ticket (BOS-592)", () => {
     writeFileSync(path.join(scratch, "old-proof.log"), "x");
     await again.release(spec);
     expect(existsSync(scratch)).toBe(true);
+    // BOS-4051: the sweep names the folder it removes and why, so the runner's log proves a released ticket's scratch went.
+    const logged: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((line: unknown) => void logged.push(String(line)));
     const released = await again.housekeeping(Date.now() + RELEASED_SCRATCH_KEEP_MS + 1000);
+    logSpy.mockRestore();
     expect(released.removed).toContain(ids.a);
     expect(existsSync(scratch)).toBe(false);
+    expect(logged.some((l) => l.includes(`removed kept scratch of ticket ${ids.a}`) && l.includes("its work is released"))).toBe(true);
   });
 
   it("keeps the scratch of a run with no checkout for the week after its last write, not the few hours of a released ticket (BOS-4472)", async () => {
@@ -652,6 +657,25 @@ describe("kept scratch per ticket (BOS-592)", () => {
     expect(report.removed).toEqual([ids.a]);
     expect(report.scratch).toEqual([]);
     expect(existsSync(mine)).toBe(false);
+  });
+
+  // BOS-4051: a live ticket's scratch over the 5 GiB ceiling is reported, never deleted: its proofs live there.
+  it("keeps a live ticket's 6 GiB scratch (a sparse file) and reports its size, so the agent can be warned", async () => {
+    const r = remote();
+    const root = mkdtempSync(path.join(tmpdir(), "bm-ws-root-"));
+    const ws = new Workspaces(root);
+    await ws.ensure({ projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" });
+    const dir = ws.scratchDir(ids.a);
+    mkdirSync(dir, { recursive: true });
+    // A 6 GiB sparse file: its size is over the 5 GiB ceiling even though it takes almost no blocks on disk.
+    const big = path.join(dir, "soak.bin");
+    writeFileSync(big, "");
+    truncateSync(big, 6 * 1024 ** 3);
+    const report = await ws.housekeeping();
+    expect(report.removed).toEqual([]);
+    expect(existsSync(big)).toBe(true);
+    expect(report.scratch).toEqual([{ ticketId: ids.a, bytes: expect.any(Number) }]);
+    expect(report.scratch![0]!.bytes).toBeGreaterThanOrEqual(6 * 1024 ** 3);
   });
 
   it("moves a ticket's own /tmp leftovers into its scratch, once, without following links or overwriting a kept file", () => {

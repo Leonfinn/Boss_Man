@@ -65,6 +65,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "fault-cap": "a card dedupe key, not a setting",
   disk: "a card dedupe key, not a setting",
   diskfree: "a card dedupe key, not a setting",
+  scratch: "a card dedupe key, not a setting (BOS-4051)",
   "opencode-db-cap": "a card dedupe key, not a setting",
   "opencode-prune-fail": "a card dedupe key, not a setting",
   "queue-growing": "a stuck-work ledger expectation key, not a setting",

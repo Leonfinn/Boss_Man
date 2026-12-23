@@ -97,6 +97,32 @@ describe("scheduler", () => {
     expect(ctx.commands[1]!.prompt).toContain("Load test");
   });
 
+  // BOS-4051: a ticket whose kept scratch the runner last measured over 5 GiB is told its size on its next run; a ticket under it is not.
+  it("tells a run its scratched folder size when the runner last measured it over the ceiling, and nothing when it is under", async () => {
+    ctx = await setup();
+    // A repo project, so the ticket runs in a worktree and its kept scratch is on the runner.
+    await ctx.req("PATCH", `/api/projects/${ctx.project.id}`, { repoUrl: "https://example.com/app.git" });
+    const big = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "OpenCode soak", assigneeAgentId: ctx.ceo.id })).json() as { id: string };
+    // The runner's last disk report: 6 GiB of kept scratch on that ticket, over the 5 GiB ceiling.
+    await ctx.db.update(runners).set({ diskScratch: [{ ticketId: big.id, bytes: 6 * 1024 ** 3 }] }).where(eq(runners.companyId, ctx.company.id));
+    await ctx.tick();
+    expect(ctx.commands).toHaveLength(1);
+    expect(ctx.commands[0]!.workspace?.ticketId).toBe(big.id);
+    expect(ctx.commands[0]!.scratchBytes).toBe(6 * 1024 ** 3);
+    // The run's own prompt says the folder is over the ceiling, so its agent sees it and can clear what it no longer needs.
+    expect(ctx.commands[0]!.prompt).toContain("Your kept scratch for this ticket (BOSSMAN_SCRATCH) is 6.0 GiB, over the 5.0 GiB it should stay under");
+    expect(ctx.commands[0]!.prompt).toContain("Delete what you no longer need");
+    await ctx.endRun(ctx.commands[0]!.runId);
+    await flush();
+    // A ticket under the ceiling gets no field, so its run says nothing.
+    const small = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Typo fix", assigneeAgentId: ctx.ceo.id })).json() as { id: string };
+    await ctx.db.update(runners).set({ diskScratch: [{ ticketId: small.id, bytes: 1024 ** 3 }] }).where(eq(runners.companyId, ctx.company.id));
+    await ctx.tick();
+    const second = ctx.commands.find((c) => c.workspace?.ticketId === small.id)!;
+    expect(second.scratchBytes).toBeUndefined();
+    expect(second.prompt).not.toContain("Your kept scratch for this ticket");
+  });
+
   it("records a run's tokens and says how it's paid for, so subscriptions show tokens (R67)", async () => {
     ctx = await setup();
     const source = (await ctx.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
