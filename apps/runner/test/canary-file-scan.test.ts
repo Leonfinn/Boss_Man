@@ -51,7 +51,7 @@ describe("canary file scan", () => {
     expect(r.stdout.split("\n").filter(Boolean).sort()).toEqual([binary, boundary, hidden, plain].sort());
   });
 
-  it("reads a large no-newline file with bounded memory", async () => {
+  it("reads a 512 MiB no-newline file under a 256 MiB RSS limit", async () => {
     const root = scratch();
     const large = path.join(root, "large.bin");
     const login = "canary-tool-login-large-test";
@@ -79,7 +79,10 @@ describe("canary file scan", () => {
     clearInterval(poll);
     expect(status).toBe(0);
     expect(out.split("\n").filter(Boolean)).toEqual([large]);
-    if (existsSync("/proc/self/status")) expect(peakKb).toBeLessThan(256 * 1024);
+    if (existsSync("/proc/self/status")) {
+      expect(peakKb).toBeGreaterThan(0);
+      expect(peakKb).toBeLessThan(256 * 1024);
+    }
   });
 
   it("reports the found files from the probe script itself", () => {
