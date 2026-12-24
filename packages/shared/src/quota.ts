@@ -157,6 +157,12 @@ export type AgyUsage = { signedIn: true; windows: AgyWindow[] } | { signedIn: fa
  */
 export const AGY_SIGNIN_NEEDED = "Google sign-in needed:";
 
+/**
+ * How a Google run's end error starts when the runner would not start agy (BOS-4616). The runner reports the reason beside it
+ * (`stopped` on runner.antigravity), which holds the next wake and makes the one card, so such a run is put back like a passing error.
+ */
+export const AGY_RUN_STOPPED = "This Google run didn't start";
+
 /** "Please sign in to view account usage" is what agy prints when no one is signed in (BOS-3379 spike, agy 1.5.23). */
 export const AGY_SIGNED_OUT = /please sign in|sign in to view|not signed in|authentication required/i;
 
