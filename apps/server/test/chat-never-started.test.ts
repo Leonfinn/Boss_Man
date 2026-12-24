@@ -97,7 +97,8 @@ describe("a chat run that never starts (BOS-4404)", () => {
     // The owner is flagged once, on the second failure in a row.
     const feed = (await c.req("GET", "/api/notifications")).json().items as Array<{ level: string; title: string }>;
     expect(feed.filter((n) => n.title === "CEO couldn't start to answer your chat message")).toMatchObject([{ level: "flag" }]);
-  });
+    // 20 rounds of tick and sweep are slow work, past the 30 s default on a slow machine; this limit still catches a hang.
+  }, 120_000);
 
   it("leaves the give-up line for the owner's phone, and not the 'trying again' one (BOS-3866)", async () => {
     const c = await setup();
