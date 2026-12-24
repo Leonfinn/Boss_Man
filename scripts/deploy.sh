@@ -13,7 +13,7 @@
 #
 # Settings (environment variables):
 #   BOSSMAN_BACKUP_DIR      where backups go            (the install folder: the one holding this checkout)
-#   BOSSMAN_BACKUP_KEEP     how many backups to keep    (14)
+#   BOSSMAN_BACKUP_KEEP     how many backups to keep    (.env's value, else 14; used by prune-backups.sh)
 #   BOSSMAN_DEPLOY_STATUS   status file                 ($BOSSMAN_BACKUP_DIR/deploy-status.json)
 #   BOSSMAN_HEALTH_TIMEOUT  seconds to wait for health  (120)
 #
@@ -22,7 +22,6 @@
 set -euo pipefail
 
 BACKUP_DIR="${BOSSMAN_BACKUP_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
-KEEP="${BOSSMAN_BACKUP_KEEP:-14}"
 STATUS_FILE="${BOSSMAN_DEPLOY_STATUS:-$BACKUP_DIR/deploy-status.json}"
 PREV_FILE="${STATUS_FILE%.json}.previous-commit"
 HEALTH_TIMEOUT="${BOSSMAN_HEALTH_TIMEOUT:-120}"
@@ -138,7 +137,7 @@ backup_db() {
   local pruner
   pruner="$(dirname "${BASH_SOURCE[0]}")/prune-backups.sh"
   if [[ -f $pruner && ! -L $pruner ]]; then
-    BOSSMAN_BACKUP_DIR="$BACKUP_DIR" BOSSMAN_BACKUP_KEEP="$KEEP" bash "$pruner" || true
+    BOSSMAN_BACKUP_DIR="$BACKUP_DIR" bash "$pruner" || true
   fi
 }
 

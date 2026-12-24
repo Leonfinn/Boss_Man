@@ -112,10 +112,12 @@ Boss Man shows a card for these. The card lists the steps under **What you'll ne
 Backups go in the install folder, next to `src`, unless you set `BOSSMAN_BACKUP_DIR`. Only their owner can read them.
 
 - `bossman-YYYY-MM-DD-HHMM.sql.gz`: made before each update, newest 14 kept
-- `rebuild-YYYY-MM-DD-HHMM.sql.gz`: made by `scripts/rebuild-live.sh`
+- `rebuild-YYYY-MM-DD-HHMM.sql.gz`: made by `scripts/rebuild-live.sh`, removed after 7 days once there is a newer backup
 - `restore-test-YYYY-MM-DD-HHMMSS.sql.gz`: made by `scripts/restore-test.sh --fresh-backup`
 - `penpot-YYYY-MM-DD-HHMM.tar`: made by `scripts/backup-penpot.sh`
 - `daily-YYYY-MM-DD-HHMM.sql.gz`: made once a day by the `backup` service, newest 14 kept, in a `daily` folder inside the backup folder. You set nothing up; Settings → Server shows when the last one was made, and you get one alert if it is over 36 hours old. It is not an off-site copy, so copy the folder somewhere else now and then.
+
+The `bossman-`, `rebuild-` and `daily-` files together stay under 35 GiB: when they are over, the older ones are removed. The newest of each kind always stays, and nothing is removed while the newest daily backup is missing or over 24 hours old. To change the numbers, set `BOSSMAN_BACKUP_KEEP` (14) or `BOSSMAN_BACKUP_MAX_GB` (35) in `.env`. You get an alert if the backups go over 35 GiB or grow by more than 20% in 7 days.
 
 ## Check a backup restores
 

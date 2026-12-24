@@ -20,9 +20,10 @@
 #   scripts/prune-backups.sh --daily-only  prune only daily-*.sql.gz in BOSSMAN_BACKUP_DIR (used inside the backup container)
 #   scripts/prune-backups.sh --dry-run     log what would be removed without deleting anything
 #
-# Environment:
+# Environment (BOSSMAN_BACKUP_KEEP and BOSSMAN_BACKUP_MAX_GB are also read from the checkout's .env when not set here):
 #   BOSSMAN_BACKUP_DIR           backup root folder (default: parent of this checkout)
-#   BOSSMAN_DAILY_DIR            daily backup folder (default: $BOSSMAN_BACKUP_DIR/daily; in --daily-only, $BOSSMAN_BACKUP_DIR)
+#   BOSSMAN_DAILY_DIR            daily backup folder (default: $BOSSMAN_BACKUP_DIR/daily, or daily/ in .env's BOSSMAN_BACKUP_DIR
+#                                when only that one holds daily backups; in --daily-only, $BOSSMAN_BACKUP_DIR)
 #   BOSSMAN_BACKUP_KEEP          max files per kind (default: 14)
 #   BOSSMAN_REBUILD_MAX_DAYS     max age in days for rebuild-*.sql.gz (default: 7)
 #   BOSSMAN_DAILY_MAX_HOURS      max age in hours of newest daily dump before pruning is skipped (default: 24)
@@ -40,20 +41,42 @@ while (($#)); do
   case "$1" in
     --daily-only) SCOPE="daily" ;;
     --dry-run) DRY=1 ;;
-    -h | --help) sed -n '2,31p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h | --help) sed -n '2,32p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "Usage: $0 [--daily-only] [--dry-run]" >&2; exit 2 ;;
   esac
   shift
 done
 
-BACKUP_DIR="${BOSSMAN_BACKUP_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+CHECKOUT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+env_get() { # key: its last value in the checkout's .env (the same parser as deploy.sh); the file is read, never run
+  local line v
+  line="$({ grep -sE "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=" "$CHECKOUT/.env" || true; } | tail -n 1)"
+  [[ -n $line ]] || return 0
+  v="${line#*=}"; v="${v#"${v%%[![:space:]]*}"}"
+  if [[ $v == \"* ]]; then v="${v#\"}"; v="${v%%\"*}"
+  elif [[ $v == \'* ]]; then v="${v#\'}"; v="${v%%\'*}"
+  else v="${v%%[[:space:]]#*}"; v="${v%"${v##*[![:space:]]}"}"; fi
+  printf '%s\n' "$v"
+}
+has_daily() { [[ -n $(find "$1" -maxdepth 1 -type f -name 'daily-*.sql.gz' -print -quit 2>/dev/null) ]]; }
+
+BACKUP_DIR="${BOSSMAN_BACKUP_DIR:-$(cd "$CHECKOUT/.." && pwd)}"
 if [[ $SCOPE == daily ]]; then
   DAILY_DIR="$BACKUP_DIR"
 else
   DAILY_DIR="${BOSSMAN_DAILY_DIR:-$BACKUP_DIR/daily}"
+  # Compose puts daily/ inside the BOSSMAN_BACKUP_DIR of .env, which a script run by hand may not have in its environment.
+  if [[ -z ${BOSSMAN_DAILY_DIR:-} ]] && ! has_daily "$DAILY_DIR"; then
+    env_dir="$(env_get BOSSMAN_BACKUP_DIR)"
+    [[ -z $env_dir || $env_dir == /* ]] || env_dir="$CHECKOUT/$env_dir"
+    if [[ -n $env_dir ]] && has_daily "$env_dir/daily"; then DAILY_DIR="$env_dir/daily"; fi
+  fi
 fi
 
-KEEP="${BOSSMAN_BACKUP_KEEP:-14}"
+# The daily service gets BOSSMAN_BACKUP_KEEP from .env through Compose. Read it there too, or an update would cut the same
+# daily folder to 14 when the user asked for more.
+KEEP="${BOSSMAN_BACKUP_KEEP:-$(env_get BOSSMAN_BACKUP_KEEP)}"
 REBUILD_MAX_DAYS="${BOSSMAN_REBUILD_MAX_DAYS:-7}"
 DAILY_MAX_HOURS="${BOSSMAN_DAILY_MAX_HOURS:-24}"
 GIB=1073741824
@@ -75,7 +98,7 @@ else
   if [[ $SCOPE == daily ]]; then
     maxgb="${BOSSMAN_DAILY_BACKUP_MAX_GB:-$DEFAULT_MAX_GB}"
   else
-    maxgb="${BOSSMAN_BACKUP_MAX_GB:-$DEFAULT_MAX_GB}"
+    maxgb="${BOSSMAN_BACKUP_MAX_GB:-$(env_get BOSSMAN_BACKUP_MAX_GB)}"
   fi
   case "$maxgb" in
     0 | off | OFF | no) MAX_BYTES=0 ;;

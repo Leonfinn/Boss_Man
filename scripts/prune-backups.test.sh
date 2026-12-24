@@ -159,6 +159,43 @@ BOSSMAN_BACKUP_DIR="$B6" BOSSMAN_BACKUP_KEEP=3 BOSSMAN_BACKUP_MAX_GB=off bash "$
 [[ -e $B6/bossman-old.sql.gz && -e $B6/rebuild-old.sql.gz ]] || fail "6: --daily-only touched non-daily files"
 
 # ---------------------------------------------------------------------------
+# 6b. Settings kept only in the checkout's .env count too. The daily service gets BOSSMAN_BACKUP_KEEP from there
+#     through Compose, so an update that read only its own environment would cut the same daily folder to 14.
+# ---------------------------------------------------------------------------
+C6="$T/case6b"; mkdir -p "$C6/src/scripts"
+cp "$here/prune-backups.sh" "$C6/src/scripts/"
+make_daily16() { # folder
+  rm -rf "$1"
+  for i in $(seq 1 16); do make_gz "$1/daily-$(printf %02d "$i").sql.gz" 2 "$((17 - i)) hours ago"; done
+}
+count_daily() { find "$1" -maxdepth 1 -name 'daily-*.sql.gz' | wc -l; }
+prune6() { env -u BOSSMAN_BACKUP_KEEP -u BOSSMAN_BACKUP_MAX_GB -u BOSSMAN_BACKUP_DIR "$@" bash "$C6/src/scripts/prune-backups.sh"; }
+# The last KEEP line counts, with quotes, "export" and a comment accepted; the file is read, never run.
+# shellcheck disable=SC2016 # the $( ) is text for the file on purpose
+printf 'BOSSMAN_BACKUP_KEEP=3\nexport BOSSMAN_BACKUP_KEEP="15" # more history\nX=$(touch %s/ran)\n' "$C6" >"$C6/src/.env"
+make_daily16 "$C6/daily"
+prune6 >/dev/null
+[[ $(count_daily "$C6/daily") -eq 15 ]] || fail "6b: BOSSMAN_BACKUP_KEEP=15 in .env kept $(count_daily "$C6/daily") daily backups, not 15"
+[[ ! -e $C6/ran ]] || fail "6b: .env was run"
+# A value in the environment wins over the file; a value that is no number falls back to 14.
+prune6 BOSSMAN_BACKUP_KEEP=5 >/dev/null
+[[ $(count_daily "$C6/daily") -eq 5 ]] || fail "6b: the environment did not win over .env"
+echo 'BOSSMAN_BACKUP_KEEP=lots' >"$C6/src/.env"; make_daily16 "$C6/daily"
+prune6 >/dev/null
+[[ $(count_daily "$C6/daily") -eq 14 ]] || fail "6b: a bad BOSSMAN_BACKUP_KEEP did not fall back to 14"
+# The size limit is read the same way.
+echo 'BOSSMAN_BACKUP_MAX_GB=60' >"$C6/src/.env"
+out="$(prune6)"; [[ $out == *"ceiling 60.00 GiB"* ]] || fail "6b: BOSSMAN_BACKUP_MAX_GB in .env was not used: $out"
+# BOSSMAN_BACKUP_DIR only in .env: Compose puts daily/ there while a script run by hand uses the install folder. The daily
+# backups are found where they are (also with a path relative to the checkout), so the prune still works.
+for d in "$C6/elsewhere" ../elsewhere; do
+  echo "BOSSMAN_BACKUP_DIR=$d" >"$C6/src/.env"; rm -rf "$C6/daily"; mkdir "$C6/daily"
+  make_daily16 "$C6/elsewhere/daily"
+  prune6 BOSSMAN_BACKUP_DIR="$C6" >/dev/null
+  [[ $(count_daily "$C6/elsewhere/daily") -eq 14 ]] || fail "6b: daily backups in the .env folder ($d) were not found"
+done
+
+# ---------------------------------------------------------------------------
 # 7. Post-prune restore drill: surviving newest dump passes gzip -t and
 #    scripts/restore-test.sh (Criterion 3).
 # ---------------------------------------------------------------------------
