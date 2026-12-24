@@ -35,7 +35,7 @@ describe("swap settings", () => {
   test("BOS-4180: invalid optional watch settings degrade individually with secret-free warnings instead of crashing startup", () => {
     const secretToken = ["tk", "secret", "bad", "value"].join("_");
     const bad = swapConfig({
-      UPDATER_WATCH_ENABLED: "yes",
+      UPDATER_WATCH_ENABLED: "sometimes",
       UPDATER_WATCH_DOWN_TICKS: "0",
       UPDATER_WATCH_RECOVERY_WAIT_SECONDS: "999",
       UPDATER_WATCH_MAX_ATTEMPTS: "11",
@@ -94,6 +94,15 @@ describe("swap settings", () => {
     expect(partial.watch.webhookUrl).toBe("https://hooks.example.com/ok");
     expect(partial.watch.warnings).toHaveLength(1);
     expect(partial.watch.warnings[0]).toContain("HEARTBEAT_URL");
+  });
+
+  test("BOS-4180: WATCH_ENABLED=false turns the watch off, like 0, with no warning", () => {
+    for (const off of ["0", "false", "False", "no", "OFF"]) {
+      expect(swapConfig({ UPDATER_WATCH_ENABLED: off }).watch, off).toMatchObject({ enabled: false, warnings: [] });
+    }
+    for (const on of ["1", "true", "YES", "on"]) {
+      expect(swapConfig({ UPDATER_WATCH_ENABLED: on }).watch, on).toMatchObject({ enabled: true, warnings: [] });
+    }
   });
 
   test("watch settings default to BOS-4025 limits and accept valid overrides", () => {

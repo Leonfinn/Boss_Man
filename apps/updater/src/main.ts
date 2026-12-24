@@ -3,7 +3,7 @@
 import { loadConfig, UpdaterError } from "./config.js";
 import { dockerClient, socketTransport } from "./docker.js";
 import { converge, firstStart, installPinned, reconcile, relinkServer } from "./firststart.js";
-import { inspectComposeLogCaps, type ComposeLogCaps } from "./log-caps.js";
+import { createLogCapsCache, inspectComposeLogCaps } from "./log-caps.js";
 import { recover, runMove, type MoveDeps } from "./move.js";
 import { createUpdaterCoordinator } from "./scheduler.js";
 import { callHandover, healSelfNetwork, newGate, OLD_SUFFIX } from "./selfupdate.js";
@@ -31,11 +31,7 @@ async function main() {
   });
   const state = stateStore(cfg.stateDir);
   const gate = newGate();
-  let cachedLogCaps: ComposeLogCaps | null = null;
-  const refreshLogCaps = async () => {
-    if (!sw) return;
-    cachedLogCaps = await inspectComposeLogCaps(docker, sw.dbContainer).catch(() => cachedLogCaps);
-  };
+  const logCaps = sw ? createLogCapsCache(() => inspectComposeLogCaps(docker, sw.dbContainer), log) : null;
   let coordinator: ReturnType<typeof createUpdaterCoordinator> | null = null;
   const watch = sw
     ? createWatchman({
@@ -47,7 +43,7 @@ async function main() {
         log,
       })
     : undefined;
-  const deps: MoveDeps = { cfg, docker, state, gate, watch, logCaps: () => cachedLogCaps, refreshLogCaps };
+  const deps: MoveDeps = { cfg, docker, state, gate, watch, logCaps: () => logCaps?.get() ?? null, refreshLogCaps: async () => logCaps?.refresh() };
   // This updater was started by the previous one (section 8): pass its own checks (the Docker socket answers, the state volume is
   // readable, the key was read above), then ask the old updater to hand over. If the old one never answers, stop.
   const s = state.load();
@@ -96,14 +92,15 @@ async function main() {
           for (const n of await installPinned(deps, pinnedTried)) log(n);
           // BOS-2717: a server made before the Install button existed is given its link by itself.
           for (const n of await relinkServer(deps, relinkTried)) log(n);
-          // BOS-4126: read-only log-cap inspection of compose-owned services (db, backup, proxy, setup).
-          await refreshLogCaps();
         } catch (e) {
           log(`reconcile failed: ${String((e as Error)?.message ?? e)}`);
+        } finally {
+          // BOS-4126: read which compose containers have no log limit, also when a step above failed. Never throws.
+          await logCaps?.refresh();
         }
       },
     });
-    await refreshLogCaps();
+    await logCaps?.refresh();
     void coordinator.settle(true);
     const settleTimer = setInterval(() => void coordinator?.settle(false), 5 * 60_000);
     settleTimer.unref();

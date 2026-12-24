@@ -456,10 +456,24 @@ describe("install through the updater", () => {
     expect(t.sentNotes[0]!.body).toContain("30 MB");
     expect(t.sentNotes[0]!.body).toContain(COMPOSE_LOG_CAP_COMMAND);
     expect(t.sentNotes[0]!.body).toContain("database volume and backups are untouched");
+    // The command restarts the database container: the owner is told before they run it, and where the newer file is.
+    expect(t.sentNotes[0]!.body).toContain("It restarts the database, so Boss Man is offline while that happens");
+    expect(t.sentNotes[0]!.body).toMatch(/https:\/\/github\.com\/[^ ]+\/releases /);
 
     // Repeat with same uncapped services -> no duplicate alert
     expect(await t.svc.syncLogCapNotice()).toBe(false);
     expect(t.sentNotes).toHaveLength(1);
+
+    // Nor when a container drops off the list and comes back while the command is still owed, or when the updater has no reading
+    const caps = (uncapped: string[]) => ({ uncapped, ceilingMb: 30, checkedAt: "2026-12-22T19:01:00Z" });
+    for (const given of [caps(["db", "proxy"]), null, caps(["db", "backup", "proxy"])]) {
+      expect(await t.svc.syncLogCapNotice(given)).toBe(false);
+    }
+    expect(t.sentNotes).toHaveLength(1);
+    // A container that was not in the alert is news
+    expect(await t.svc.syncLogCapNotice(caps(["db", "proxy", "setup"]))).toBe(true);
+    expect(await t.svc.syncLogCapNotice(caps(["db", "backup", "proxy", "setup"]))).toBe(false);
+    expect(t.sentNotes).toHaveLength(2);
 
     // Once all services are capped -> clears seen marker
     t.setStatus({
@@ -470,7 +484,7 @@ describe("install through the updater", () => {
       composeLogCaps: { uncapped: [], ceilingMb: 30, checkedAt: "2026-12-22T19:05:00Z" },
     });
     expect(await t.svc.syncLogCapNotice()).toBe(false);
-    expect(t.sentNotes).toHaveLength(1);
+    expect(t.sentNotes).toHaveLength(2);
 
     // If a service later becomes uncapped again -> alerts once again
     t.setStatus({
@@ -481,6 +495,6 @@ describe("install through the updater", () => {
       composeLogCaps: { uncapped: ["proxy"], ceilingMb: 30, checkedAt: "2026-12-22T19:10:00Z" },
     });
     expect(await t.svc.syncLogCapNotice()).toBe(true);
-    expect(t.sentNotes).toHaveLength(2);
+    expect(t.sentNotes).toHaveLength(3);
   });
 });

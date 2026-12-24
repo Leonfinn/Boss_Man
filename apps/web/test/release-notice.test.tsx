@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { ReleaseNotice } from "../src/pages/settings/ReleaseNotice";
 import { stubFetchByUrl } from "./stub-fetch";
@@ -141,6 +141,10 @@ describe("ReleaseNotice", () => {
     expect(logCap.textContent).toContain("30 MB");
     expect(logCap.textContent).toContain("database volume and backups are untouched");
     expect(logCap.textContent).toContain("docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy");
+    // The command takes Boss Man offline for a moment: said before the owner runs it.
+    expect(logCap.textContent).toContain("It restarts the database, so Boss Man is offline while that happens");
+    expect(within(logCap).getByRole("link", { name: "release page" }).getAttribute("href")).toMatch(/^https:\/\/github\.com\/.+\/releases$/);
+    expect(box.textContent).toContain("This changes to Connected once a real outage alert has been delivered");
     unmount();
 
     // Once alert delivery is proved and compose log caps are applied, switches to "Connected" and hides warnings/log-cap notice
@@ -164,6 +168,7 @@ describe("ReleaseNotice", () => {
     render(<ReleaseNotice />);
     expect((await screen.findByTestId("updater-watch-heartbeat")).textContent).toContain("Outside heartbeat: Set");
     expect(screen.getByTestId("updater-watch").textContent).toContain("Phone alerts: Connected (bundled ntfy)");
+    expect(screen.getByTestId("updater-watch").textContent).not.toContain("This changes to Connected");
     expect(screen.getByTestId("updater-watch").textContent).toContain("stuck Docker daemon or a dead host is not covered without an outside heartbeat");
     expect(screen.queryByTestId("updater-watch-warnings")).toBeNull();
     expect(screen.queryByTestId("compose-log-cap-notice")).toBeNull();

@@ -122,6 +122,7 @@ describe.skipIf(!browser)("updater watch block in Settings (BOS-4040, BOS-4180, 
           }
           if (variant.composeLogCaps?.uncapped.length) {
             expect(metrics.noticeText).toContain("docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy");
+            expect(metrics.noticeText).toContain("Boss Man is offline while that happens");
           }
         }
       } finally {

@@ -4,11 +4,11 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, test } from "vitest";
-import { hasLogCapAtMost, inspectComposeLogCaps, LOG_CAP_CEILING_MB, parseDockerSizeBytes } from "../src/log-caps.js";
+import { createLogCapsCache, hasLogLimit, inspectComposeLogCaps, LOG_CAP_CEILING_MB } from "../src/log-caps.js";
 import { packInstallerSpec } from "../src/pack.js";
 import { createServer } from "../src/server.js";
 import { colourSpec, guardCheckSpec, launcherSpec, LOG_CONFIG, migrateSpec, updaterSpec, type SwapReady } from "../src/spec.js";
-import { dockerClient, FakeDaemon, HELPER_CFG, LABEL, stateStore, swapConfig, tmpDir } from "./fake-daemon.js";
+import { dockerClient, FakeDaemon, HELPER_CFG, LABEL, stateStore, swapConfig, tmpDir, type Fc } from "./fake-daemon.js";
 import { sha } from "./helpers.js";
 
 const cfg = swapConfig(HELPER_CFG) as SwapReady;
@@ -37,52 +37,99 @@ describe("updater containers cap their log", () => {
   });
 });
 
-describe("BOS-4126: read-only compose log-cap inspection (Design 2)", () => {
-  test("parses Docker max-size strings and checks the 30 MB per-container ceiling", () => {
-    expect(parseDockerSizeBytes("10m")).toBe(10 * 1024 * 1024);
-    expect(parseDockerSizeBytes("512k")).toBe(512 * 1024);
-    expect(parseDockerSizeBytes("10485760")).toBe(10485760);
-    expect(parseDockerSizeBytes("bogus")).toBeNull();
+/** What Docker reports for a container made with no `logging:` block. */
+const NO_LIMIT = { Type: "json-file", Config: {} };
+const AT = "2020-01-01T00:00:00.000Z";
+const SERVICE = "com.docker.compose.service";
 
-    expect(hasLogCapAtMost({ Type: "json-file", Config: { "max-size": "10m", "max-file": "3" } })).toBe(true);
-    expect(hasLogCapAtMost({ Type: "local", Config: { "max-size": "15m", "max-file": "2" } })).toBe(true);
-    expect(hasLogCapAtMost({ Type: "json-file", Config: { "max-size": "30m" } })).toBe(true);
-    expect(hasLogCapAtMost({ Type: "none", Config: {} })).toBe(true);
+const clientOf = (fake: FakeDaemon) => dockerClient(fake.transport, { installLabel: cfg.installLabel, volume: cfg.packVolume, network: cfg.network });
 
-    // Missing cap or over 30 MB fails
-    expect(hasLogCapAtMost(undefined)).toBe(false);
-    expect(hasLogCapAtMost({ Type: "json-file", Config: {} })).toBe(false);
-    expect(hasLogCapAtMost({ Type: "json-file", Config: { "max-size": "20m", "max-file": "2" } })).toBe(false);
-    expect(hasLogCapAtMost({ Type: "json-file", Config: { "max-size": "10m", "max-file": "0" } })).toBe(false);
-    expect(hasLogCapAtMost({ Type: "syslog", Config: {} })).toBe(false);
+/**
+ * The containers the released docker-compose.images.yml files up to v0.1.0-beta.6 make: no `logging:` block anywhere, and the install
+ * label on db and proxy only. backup and setup carry just what compose itself adds.
+ */
+function olderInstall() {
+  const fake = new FakeDaemon();
+  const add = (name: string, labels: Record<string, string>) => Object.assign(fake.addPlain(name, labels), { logConfig: NO_LIMIT as Fc["logConfig"] });
+  const db = add("test-db", { [LABEL]: "test", [SERVICE]: "db" });
+  const proxy = add("test-proxy", { [LABEL]: "test", [SERVICE]: "proxy" });
+  const backup = add("test-backup", { [SERVICE]: "backup" });
+  const setup = add("test-setup", { [SERVICE]: "setup" });
+  setup.running = false;
+  // Another install's container on the same host is never looked at.
+  add("other-db", { [LABEL]: "other-install", [SERVICE]: "db" });
+  return { fake, docker: clientOf(fake), db, proxy, backup, setup };
+}
+
+describe("BOS-4126: containers with no log limit", () => {
+  test("only a container whose log can grow for ever counts: a limit the owner raised is a limit", () => {
+    type Given = Parameters<typeof hasLogLimit>[0];
+    const limited: Given[] = [
+      CAP,
+      { Type: "json-file", Config: { "max-size": "50m", "max-file": "5" } }, // BOSSMAN_LOG_MAX_SIZE=50m, BOSSMAN_LOG_MAX_FILE=5
+      { Type: "json-file", Config: { "max-size": "1g" } },
+      { Type: "json-file", Config: { "max-size": "10485760", "max-file": "3" } },
+      { Type: "local", Config: {} }, // 5 files of 20 MB unless told otherwise
+      { Type: "none", Config: {} },
+      { Type: "journald", Config: {} },
+    ];
+    const unlimited: Given[] = [undefined, null, {}, NO_LIMIT, { Type: "json-file", Config: null }, { Type: "json-file", Config: { "max-file": "3" } }, { Type: "json-file", Config: { "max-size": "-1" } }, { Type: "json-file", Config: { "max-size": "0" } }];
+    for (const c of limited) expect(hasLogLimit(c), JSON.stringify(c)).toBe(true);
+    for (const c of unlimited) expect(hasLogLimit(c), JSON.stringify(c)).toBe(false);
   });
 
-  test("detects an older install missing the 30 MB log limit on db, backup, proxy or setup, clears once capped, and never touches db volumes or backups", async () => {
-    const fake = new FakeDaemon();
-    const db = fake.addPlain("test-db", { [LABEL]: "test", "com.docker.compose.service": "db" });
-    db.logConfig = { Type: "json-file", Config: {} };
-    const backup = fake.addPlain("test-backup", { [LABEL]: "test", "com.docker.compose.service": "backup" });
-    backup.logConfig = { Type: "json-file", Config: {} };
-    const proxy = fake.addPlain("test-proxy", { [LABEL]: "test", "com.docker.compose.service": "proxy" });
-    proxy.logConfig = { Type: "json-file", Config: { "max-size": "50m", "max-file": "2" } };
-    const setup = fake.addPlain("test-setup", { [LABEL]: "test", "com.docker.compose.service": "setup" });
-    setup.logConfig = { Type: "json-file", Config: {} };
-    // Another install's uncapped container must be ignored completely
-    const otherDb = fake.addPlain("other-db", { [LABEL]: "other-install", "com.docker.compose.service": "db" });
-    otherDb.logConfig = { Type: "json-file", Config: {} };
+  test("an install whose owner raised the log limit in images.env gets no notice", async () => {
+    const t = olderInstall();
+    for (const c of [t.db, t.proxy, t.backup, t.setup]) {
+      c.labels[LABEL] = "test";
+      c.logConfig = { Type: "json-file", Config: { "max-size": "50m", "max-file": "5" } };
+    }
+    expect((await inspectComposeLogCaps(t.docker, "test-db")).uncapped).toEqual([]);
+  });
 
-    const docker = dockerClient(fake.transport, {
-      installLabel: cfg.installLabel,
-      volume: cfg.packVolume,
-      network: cfg.network,
-    });
+  test.each(["db", "backup", "proxy"] as const)("%s alone without a limit is reported", async (svc) => {
+    const t = olderInstall();
+    for (const name of ["db", "proxy", "backup", "setup"] as const) {
+      t[name].labels[LABEL] = "test";
+      t[name].logConfig = name === svc ? NO_LIMIT : CAP;
+    }
+    expect((await inspectComposeLogCaps(t.docker, "test-db")).uncapped).toEqual([svc]);
+    // A one-shot setup container without a limit is named with the others, but never keeps the notice up by itself.
+    t.setup.logConfig = NO_LIMIT;
+    expect((await inspectComposeLogCaps(t.docker, "test-db")).uncapped).toEqual([svc, "setup"]);
+    t[svc].logConfig = CAP;
+    expect((await inspectComposeLogCaps(t.docker, "test-db")).uncapped).toEqual([]);
+  });
 
-    const before = await inspectComposeLogCaps(docker, "test-db", "2026-12-22T19:00:00.000Z");
-    expect(before).toEqual({
-      uncapped: ["db", "backup", "proxy", "setup"],
-      ceilingMb: LOG_CAP_CEILING_MB,
-      checkedAt: "2026-12-22T19:00:00.000Z",
-    });
+  test("a reading that fails keeps the last list, whichever call fails: it never reads as all clear", async () => {
+    const t = olderInstall();
+    const logs: string[] = [];
+    const cache = createLogCapsCache(() => inspectComposeLogCaps(t.docker, "test-db", AT), (m) => void logs.push(m));
+    const refused = { status: 500, body: Buffer.from('{"message":"daemon is busy"}') };
+
+    // Nothing read yet: nothing is claimed.
+    t.fake.failCall = () => refused;
+    await cache.refresh();
+    expect(cache.get()).toBeNull();
+
+    t.fake.failCall = undefined;
+    await cache.refresh();
+    const first = cache.get();
+    expect(first?.uncapped).toEqual(["db", "backup", "proxy"]);
+
+    for (const part of ["/containers/json", `/containers/${t.db.id}/json`, `/containers/${t.proxy.id}/json`]) {
+      t.fake.failCall = (c) => (c.path.startsWith(part) ? refused : undefined);
+      await cache.refresh();
+      expect(cache.get()).toBe(first);
+    }
+    expect(logs).toHaveLength(4);
+  });
+
+  test("an older install is told about every container without a limit, the notice clears once they have one, and only reads are sent", async () => {
+    const { fake, docker, db, proxy, backup } = olderInstall();
+
+    const before = await inspectComposeLogCaps(docker, "test-db", AT);
+    expect(before).toEqual({ uncapped: ["db", "backup", "proxy"], ceilingMb: LOG_CAP_CEILING_MB, checkedAt: AT });
 
     // Audit EVERY Docker API call recorded: read-only inspect/list ONLY — zero writes, execs, restarts, deletes, volume or backup touches.
     expect(fake.calls.length).toBeGreaterThan(0);
@@ -115,19 +162,13 @@ describe("BOS-4126: read-only compose log-cap inspection (Design 2)", () => {
       await new Promise<void>((r) => srv.server.close(() => r()));
     }
 
-    // Once the owner applies the 30 MB cap on db, backup, proxy (and setup is removed or capped), uncapped clears automatically.
-    db.logConfig = CAP;
-    backup.logConfig = CAP;
-    proxy.logConfig = CAP;
-    fake.containers.delete("test-setup");
+    // The owner's command re-creates the three from the current file: a limit, and the install label on backup too.
+    for (const c of [db, proxy, backup]) c.logConfig = CAP;
+    backup.labels[LABEL] = "test";
     fake.calls.length = 0;
 
-    const after = await inspectComposeLogCaps(docker, "test-db", "2026-12-22T19:05:00.000Z");
-    expect(after).toEqual({
-      uncapped: [],
-      ceilingMb: 30,
-      checkedAt: "2026-12-22T19:05:00.000Z",
-    });
+    expect(await inspectComposeLogCaps(docker, "test-db", AT)).toEqual({ uncapped: [], ceilingMb: 30, checkedAt: AT });
+    expect(fake.calls.length).toBeGreaterThan(0);
     expect(fake.calls.every((c) => c.method === "GET")).toBe(true);
   });
 });

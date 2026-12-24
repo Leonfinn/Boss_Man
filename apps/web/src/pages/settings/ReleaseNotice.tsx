@@ -48,7 +48,7 @@ export type UpdaterProgress = {
 };
 
 export function watchStateWords(w: UpdaterWatchStatus): string {
-  if (!w.enabled || w.state === "paused") return "Off (WATCH_ENABLED=0)";
+  if (!w.enabled || w.state === "paused") return "Off (WATCH_ENABLED in images.env)";
   if (w.state === "healthy") return "Active (server answering)";
   if (w.state === "down") return "Server down";
   return "Standing aside or retrying";
@@ -207,6 +207,7 @@ export function ReleaseNoticeBody({ v, busy, set, install, dismiss, extra }: { v
           </p>
           <p className="muted" style={{ margin: 0, fontSize: 13 }}>
             <strong>Phone alerts:</strong> {watchAlertWords(watch.alertChannel, watch.alertDeliveryProved === true)}
+            {watch.alertChannel !== "none" && watch.alertDeliveryProved !== true ? ". This changes to Connected once a real outage alert has been delivered." : ""}
           </p>
           <p className="muted" style={{ margin: 0, fontSize: 13 }} data-testid="updater-watch-heartbeat">
             <strong>Outside heartbeat:</strong> {watch.heartbeatConfigured ? "Set" : "Not set"}
@@ -255,10 +256,11 @@ export function ReleaseNoticeBody({ v, busy, set, install, dismiss, extra }: { v
           }}
         >
           <p style={{ margin: 0 }}>
-            <strong>Container log limit missing ({uncappedLogCaps.join(", ")}):</strong> These containers on your older install do not yet have the {logCapCeilingMb} MB per-container log limit, so Docker keeps their logs until the disk fills. Your database volume and backups are untouched.
-          </p>
-          <p className="muted" style={{ margin: 0 }}>
-            Download the newer <code>docker-compose.images.yml</code> from the release page into your install folder and run this command once (this notice clears by itself once applied):
+            <strong>Container log limit missing ({uncappedLogCaps.join(", ")}):</strong> These containers on your older install have no log limit, so Docker keeps their logs until the disk fills. To give each one a {logCapCeilingMb} MB limit, download the newer <code>docker-compose.images.yml</code> from the{" "}
+            <a href="https://github.com/Leonfinn/Boss_Man/releases" target="_blank" rel="noreferrer">
+              release page
+            </a>{" "}
+            into your install folder and run this command there once:
           </p>
           <pre
             style={{
@@ -274,6 +276,9 @@ export function ReleaseNoticeBody({ v, busy, set, install, dismiss, extra }: { v
           >
             <code>docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy</code>
           </pre>
+          <p style={{ margin: 0 }}>
+            <strong>It restarts the database, so Boss Man is offline while that happens</strong>, usually under a minute. Pick a quiet moment. Your database volume and backups are untouched. This notice clears by itself about 5 minutes later.
+          </p>
         </div>
       )}
       {act.view}

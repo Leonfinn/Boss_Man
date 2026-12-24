@@ -52,8 +52,8 @@ export async function currentVersion(deps: MoveDeps): Promise<string> {
 export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
   const { cfg, docker, state } = deps;
   try {
-    // BOS-4212: state.begin() has already moved stage into RUNNING_STAGES so watchman's mid-recovery
-    // isStandingAside() checks abort; wait for any active watch recovery to settle before touching containers.
+    // BOS-4212: state.begin() has already moved the stage into RUNNING_STAGES, so a recovery under way stops at its next isMoving()
+    // check (never between stopping and starting the server); wait for it to end before touching containers.
     await deps.watch?.waitIdle();
     const current = await currentVersion(deps);
     const cmp = compareVersions(ins.version, current);

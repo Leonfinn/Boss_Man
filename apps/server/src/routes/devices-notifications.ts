@@ -259,11 +259,15 @@ export function notificationSettingsRoutes(
       } else if (b.ntfy?.token) {
         await onNtfySaved({ url: saved.ntfy.url, topic: saved.ntfy.topic, token: b.ntfy.token }).catch(() => undefined);
       } else if (tokenSecretId) {
-        // BOS-4212: If revealing the existing token fails or returns empty, skip syncing rather than
-        // overwriting the updater's authenticated route with token: null.
+        // BOS-4212: if the saved token can't be read, don't overwrite the updater's working route with one that has no token.
+        // BOS-4180: unless the owner has just moved to another address or topic. The updater's old token was for the old one, and
+        // outage alerts would go on being "delivered" where nobody reads them any more. Sent without a token the new route may be
+        // refused, and Updates then says "Route saved", not "Connected".
         const revealed = await secretsSvc.reveal(tokenSecretId).catch(() => null);
-        if (typeof revealed === "string" && revealed.trim().length > 0) {
-          await onNtfySaved({ url: saved.ntfy.url, topic: saved.ntfy.topic, token: revealed }).catch(() => undefined);
+        const token = typeof revealed === "string" && revealed.trim().length > 0 ? revealed : null;
+        const moved = current.ntfy?.url !== saved.ntfy.url || current.ntfy.topic !== saved.ntfy.topic;
+        if (token !== null || moved) {
+          await onNtfySaved({ url: saved.ntfy.url, topic: saved.ntfy.topic, token }).catch(() => undefined);
         }
       } else {
         await onNtfySaved({ url: saved.ntfy.url, topic: saved.ntfy.topic, token: null }).catch(() => undefined);

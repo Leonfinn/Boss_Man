@@ -10,14 +10,15 @@ import { createUpdaterCoordinator } from "../src/scheduler.js";
 import { createServer } from "../src/server.js";
 import { runMove } from "../src/move.js";
 import { selfUpdate, newGate } from "../src/selfupdate.js";
+import { redactEvidence } from "../src/redact.js";
 import {
   createWatchman,
   MAX_EVIDENCE_BYTES,
   MAX_RECOVERY_NOTICE_ATTEMPTS,
   NO_CHANNEL_LOG_THROTTLE_MS,
   parseAlertRoute,
-  redactEvidence,
   resolveLiveColour,
+  WATCH_STOP_GRACE_MAX_SECONDS,
   type HttpSendRequest,
   type ProxyProbeResult,
 } from "../src/watch.js";
@@ -47,12 +48,14 @@ function makeEnv(over: Record<string, string> = {}) {
   });
   const state = stateStore(stateDir, () => new Date(fake.time).toISOString());
   const sent: HttpSendRequest[] = [];
-  let httpStatus = 200;
+  let httpStatus: number | ((url: string) => number) = 200;
   let proxyOverride: (() => ProxyProbeResult) | null = null;
+  let portClosed = false;
+  const probe: typeof fake.probe = async (host) => (portClosed ? null : fake.probe(host));
   const proxyProbe = async (): Promise<ProxyProbeResult> => {
     if (proxyOverride) return proxyOverride();
     if (!proxy.running) return { ok: false, reason: "no response from /api/ready" };
-    const r = await fake.probe("server-live");
+    const r = await probe("server-live");
     if (!r) return { ok: false, reason: "no response from /api/ready" };
     if (r.ok && r.role === "leader") return { ok: true };
     if (r.ok && r.role === "standby") return { ok: false, reason: "server answered in standby mode instead of leader" };
@@ -66,11 +69,11 @@ function makeEnv(over: Record<string, string> = {}) {
     docker,
     state,
     clock: fake.clock,
-    probe: fake.probe,
+    probe,
     proxyProbe,
     httpSend: async (req) => {
       sent.push(req);
-      return httpStatus;
+      return typeof httpStatus === "number" ? httpStatus : httpStatus(req.url);
     },
     isBusy: () => busy,
     initialReady: () => initialReady,
@@ -87,7 +90,10 @@ function makeEnv(over: Record<string, string> = {}) {
     sent,
     logs,
     stateDir,
-    setHttpStatus: (s: number) => void (httpStatus = s),
+    /** One answer for every request, or an answer by URL (ntfy refuses while the webhook works). */
+    setHttpStatus: (s: number | ((url: string) => number)) => void (httpStatus = s),
+    /** The server process runs but its port is not open: a slow boot, or a server that crashes on start. */
+    setPortClosed: (c: boolean) => void (portClosed = c),
     setProxyOverride: (fn: (() => ProxyProbeResult) | null) => void (proxyOverride = fn),
     setBusy: (b: boolean) => void (busy = b),
     setInitialReady: (r: boolean) => void (initialReady = r),
@@ -594,7 +600,7 @@ describe("updater watchman (BOS-4040)", () => {
     expect(backUpAttempts).toHaveLength(MAX_RECOVERY_NOTICE_ATTEMPTS);
   });
 
-  test("BOS-4180: re-checks isStandingAside() mid-recovery before stop, start, proxy start, and promote", async () => {
+  test("BOS-4180: a move that begins mid-recovery stops it before the next stop or promote, and never between a stop and its start", async () => {
     // 1. Update begins right before docker.stop -> abort before stop or start
     const t1 = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1" });
     const blue1 = t1.fake.addLive("blue", "0.1.0", { running: true, live: true });
@@ -618,21 +624,25 @@ describe("updater watchman (BOS-4040)", () => {
     expect(st1.state).toBe("degraded");
     expect(t1.fake.calls.some((c) => c.path.includes("/stop") || c.path.includes("/start"))).toBe(false);
 
-    // 2. Update begins between docker.stop and docker.start -> abort before start
+    // 2. Update begins between docker.stop and docker.start -> the server is started again, then the watch lets go, and the attempt counts
     const t2 = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1" });
     const blue2 = t2.fake.addLive("blue", "0.1.0", { running: true, live: true });
     blue2.healthy = false;
-    const origFail = t2.fake.failCall;
     t2.fake.failCall = (c) => {
-      if (c.method === "POST" && c.path.includes("/stop?")) {
-        t2.setBusy(true);
-      }
-      return origFail?.(c);
+      if (c.method === "POST" && c.path.includes("/stop?")) t2.state.update({ stage: "pulling" });
+      return undefined;
     };
     const st2 = await t2.watch.tick();
     expect(st2.state).toBe("degraded");
-    expect(t2.fake.calls.some((c) => c.path.includes("/stop?"))).toBe(true);
-    expect(t2.fake.calls.some((c) => c.path.includes("/start"))).toBe(false);
+    expect(t2.fake.calls.filter((c) => /\/(stop\?|start$)/.test(c.path)).map((c) => c.path.replace(/\?.*/, ""))).toEqual([
+      "/containers/server-blue/stop",
+      "/containers/server-blue/start",
+    ]);
+    expect(blue2.running).toBe(true);
+    expect(st2.lastIncident).toMatchObject({ cause: "server_unresponsive", action: "restart_server" });
+    const kept = JSON.parse(readFileSync(path.join(t2.stateDir, "watch-state.json"), "utf8")) as { activeAttempts: number; restarts: number[] };
+    expect(kept.activeAttempts).toBe(1);
+    expect(kept.restarts).toHaveLength(1);
 
     // 3. Update begins before SIGUSR2 promotion -> abort before signal
     const t3 = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1" });
@@ -646,12 +656,11 @@ describe("updater watchman (BOS-4040)", () => {
       clock: t3.fake.clock,
       probe: async (host) => {
         calls3 += 1;
-        if (calls3 === 2) t3.setBusy(true); // flips after checking other colour, right before SIGUSR2
+        if (calls3 === 2) t3.state.update({ stage: "pulling" }); // flips after checking other colour, right before SIGUSR2
         return t3.fake.probe(host);
       },
       proxyProbe: async () => ({ ok: false, reason: "server answered in standby mode instead of leader" }),
       httpSend: async () => 200,
-      isBusy: () => calls3 >= 2,
       log: () => undefined,
     });
     const st3 = await w3.tick();
@@ -723,6 +732,141 @@ describe("updater watchman (BOS-4040)", () => {
     expect(t.watch.status().alertDeliveryProved).toBe(true);
     t.watch.setAlertRoute({ ntfy: null });
     expect(t.watch.status().alertDeliveryProved).toBe(false);
+  });
+
+  test("BOS-4180: a webhook that works never proves the ntfy route Settings shows, and the owner is told only once", async () => {
+    const t = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1", UPDATER_WATCH_MAX_ATTEMPTS: "0", UPDATER_WEBHOOK_URL: "https://hooks.example.com/a" });
+    const blue = t.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    blue.healthy = false;
+    t.watch.setAlertRoute({ ntfy: { url: "http://ntfy:80", topic: "topic_a", token: "tok_a" } });
+    t.setHttpStatus((url) => (url.startsWith("https://hooks.example.com/") ? 200 : 403));
+
+    // ntfy refuses the down alert, the webhook takes it: told, so not sent again, but ntfy is not proved.
+    expect(await t.watch.tick()).toMatchObject({ alertChannel: "ntfy_local", alertDeliveryProved: false, lastIncident: { paged: true } });
+    t.advanceMin();
+    await t.watch.tick();
+    expect(t.sent.map((r) => r.url)).toEqual(["http://ntfy:80/topic_a", "https://hooks.example.com/a"]);
+
+    // The back-up notice goes the same way: one round, no retry, still not proved.
+    blue.healthy = true;
+    for (let i = 0; i < 3; i++) {
+      t.advanceMin();
+      expect(await t.watch.tick()).toMatchObject({ state: "healthy", alertDeliveryProved: false });
+    }
+    expect(t.sent).toHaveLength(4);
+
+    // Once ntfy itself answers 2xx it is proved, and a later refusal takes the proof back.
+    t.setHttpStatus(200);
+    blue.healthy = false;
+    t.advanceMin();
+    expect((await t.watch.tick()).alertDeliveryProved).toBe(true);
+    t.setHttpStatus((url) => (url.startsWith("https://hooks.example.com/") ? 200 : 403));
+    blue.healthy = true;
+    t.advanceMin();
+    expect((await t.watch.tick()).alertDeliveryProved).toBe(false);
+  });
+
+  test("BOS-4180: a webhook-only install stays proved while the server sends its empty ntfy route again every 5 minutes", async () => {
+    const t = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1", UPDATER_WATCH_MAX_ATTEMPTS: "0", UPDATER_WEBHOOK_URL: "https://hooks.example.com/a" });
+    t.fake.addLive("blue", "0.1.0", { running: true, live: true }).healthy = false;
+    expect(await t.watch.tick()).toMatchObject({ alertChannel: "webhook", alertDeliveryProved: true });
+    t.watch.setAlertRoute({ ntfy: null });
+    t.watch.setAlertRoute({ ntfy: null });
+    expect(t.watch.status()).toMatchObject({ alertChannel: "webhook", alertDeliveryProved: true });
+
+    // A new ntfy route becomes the shown channel and starts unproved.
+    t.watch.setAlertRoute({ ntfy: { url: "http://ntfy:80", topic: "topic_a", token: null } });
+    expect(t.watch.status()).toMatchObject({ alertChannel: "ntfy_local", alertDeliveryProved: false });
+  });
+
+  test("BOS-4180: a server that crashes on every start gets the usual two restarts, then one alert that names them", async () => {
+    const t = makeEnv({ UPDATER_READY_SECONDS: "120", UPDATER_WATCH_RECOVERY_WAIT_SECONDS: "45", UPDATER_NTFY_ALERT_URL: "https://ntfy.example.com/t" });
+    const blue = t.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    t.setPortClosed(true);
+    // Docker's restart policy starts it again every few seconds, so every look finds it running and only just started.
+    t.fake.failCall = () => {
+      blue.startedAt = new Date(t.fake.time - 3_000).toISOString();
+      return undefined;
+    };
+    const starts = () => t.fake.calls.filter((c) => c.path.endsWith("/start")).length;
+
+    let minutes = 0;
+    for (; minutes < 20 && t.sent.length === 0; minutes++) {
+      await t.watch.tick();
+      t.advanceMin();
+    }
+    expect(t.sent).toHaveLength(1);
+    expect(t.sent[0]!.headers?.["Title"]).toBe("Boss Man is down (recovery failed)");
+    expect(t.sent[0]!.body).toContain("tried: restart_server, 2/2 attempts");
+    expect(starts()).toBe(2);
+    expect(t.watch.status().lastIncident).toMatchObject({ action: "restart_server", outcome: "alerted", paged: true });
+
+    // Five more hours of the same: no further restart, no second alert, and the record keeps what was tried.
+    for (let i = 0; i < 300; i++) {
+      t.advanceMin();
+      await t.watch.tick();
+    }
+    expect(t.sent).toHaveLength(1);
+    expect(starts()).toBe(2);
+    expect(t.watch.status().lastIncident).toMatchObject({ action: "restart_server", outcome: "alerted" });
+  });
+
+  test("BOS-4180: waiting for a slow boot is not an attempt, and a stopped proxy started on the way counts as one", async () => {
+    const t = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1", UPDATER_READY_SECONDS: "120", UPDATER_NTFY_ALERT_URL: "https://ntfy.example.com/t" });
+    const blue = t.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    blue.startedAt = new Date(t.fake.time - 10_000).toISOString();
+    t.setPortClosed(true);
+    t.proxy.running = false;
+    const attempts = () => (JSON.parse(readFileSync(path.join(t.stateDir, "watch-state.json"), "utf8")) as { activeAttempts: number }).activeAttempts;
+
+    expect((await t.watch.tick()).lastIncident).toMatchObject({ cause: "proxy_stopped", action: "start_proxy", outcome: "ongoing" });
+    expect(attempts()).toBe(1);
+    // Next look: the proxy runs, the server is still inside its boot time. Nothing is touched, so nothing is counted.
+    await t.watch.tick();
+    expect(attempts()).toBe(1);
+    expect(t.fake.calls.some((c) => c.path.includes("/stop?"))).toBe(false);
+    t.setPortClosed(false);
+    expect((await t.watch.tick()).state).toBe("healthy");
+    expect(t.sent).toHaveLength(0);
+  });
+
+  test("BOS-4180: a standby server that stays standby after its signal is signalled once per attempt, not twice", async () => {
+    const t = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1", UPDATER_WATCH_MAX_ATTEMPTS: "1" });
+    const blue = t.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    blue.role = "standby";
+    // The signal arrives and changes nothing.
+    t.fake.failCall = (c) => {
+      if (!c.path.includes("/kill?")) return undefined;
+      t.fake.signals.push(c.path);
+      return { status: 204, body: Buffer.alloc(0) };
+    };
+    expect((await t.watch.tick()).lastIncident).toMatchObject({ cause: "stuck_in_standby", action: "promote_standby" });
+    expect(t.fake.signals).toEqual(["/containers/server-blue/kill?signal=SIGUSR2"]);
+  });
+
+  test("BOS-4180: a hung server is given less time to stop than the updater waits for Docker, so it is always started again", async () => {
+    // Docker answers a stop only when it is over, and the updater drops any Docker call after 60 s.
+    const t = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1", UPDATER_STOP_GRACE_SECONDS: "60" });
+    const blue = t.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    blue.healthy = false;
+    t.fake.onStart = () => void (blue.healthy = true);
+    expect((await t.watch.tick()).state).toBe("healthy");
+    const stop = t.fake.calls.find((c) => c.path.includes("/stop?"))!;
+    expect(stop.path).toBe(`/containers/server-blue/stop?t=${WATCH_STOP_GRACE_MAX_SECONDS}`);
+    expect(WATCH_STOP_GRACE_MAX_SECONDS).toBeLessThan(60);
+  });
+
+  test("BOS-4180: hides a secret that runs past the 300-character cut of an evidence line", async () => {
+    const t = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1", UPDATER_WATCH_MAX_ATTEMPTS: "0" });
+    const blue = t.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    blue.healthy = false;
+    // The @ that shows these are credentials sits past character 300, so a line cut first looks harmless.
+    const url = `postgres://bossman:${"dbpw".repeat(10)}@db:5432/bossman`;
+    blue.logs = `${"x".repeat(270)} ${url}\n`;
+    await t.watch.tick();
+    const text = readFileSync(path.join(t.stateDir, "watch-evidence.log"), "utf8");
+    expect(text).toContain("x".repeat(270));
+    expect(text).not.toContain("dbpw");
   });
 
   test("BOS-4180: exposes tolerant configWarnings in GET /status without crashing startup", async () => {
@@ -846,6 +990,8 @@ describe("updater watchman (BOS-4040)", () => {
         events.push("watch:resumed");
       },
     };
+    let answering = false;
+    const starts = () => t.fake.calls.filter((c) => c.path.endsWith("/start")).length;
     let coord!: ReturnType<typeof createUpdaterCoordinator>;
     const watch = createWatchman({
       cfg: t.cfg,
@@ -853,7 +999,7 @@ describe("updater watchman (BOS-4040)", () => {
       state: t.state,
       clock,
       probe: t.fake.probe,
-      proxyProbe: async () => ({ ok: false, reason: "no response from /api/ready" }),
+      proxyProbe: async () => (answering ? { ok: true } : { ok: false, reason: "no response from /api/ready" }),
       httpSend: async () => 200,
       isBusy: () => coord.isBusy(),
       initialReady: () => coord.isInitialReady(),
@@ -866,8 +1012,10 @@ describe("updater watchman (BOS-4040)", () => {
         events.push("settle:start");
         expect(watch.isRecovering()).toBe(false);
         // Watch tick fired while settle is running stands aside without starting recovery
-        await coord.watchTick();
-        expect(watch.isRecovering()).toBe(false);
+        answering = false;
+        expect(await coord.watchTick()).toBeUndefined();
+        expect(watch.status()).toMatchObject({ state: "degraded", consecutiveFails: 0 });
+        expect(starts()).toBe(1);
         events.push("settle:end");
       },
     });
@@ -880,9 +1028,14 @@ describe("updater watchman (BOS-4040)", () => {
     // Settle must wait for watch.waitIdle() before running runSettle
     await Promise.resolve();
     expect(events).not.toContain("settle:start");
+    expect(coord.isBusy()).toBe(true);
+    // The waiting settle does not cut the recovery short: it runs on until the server leads again, and is counted.
+    answering = true;
     gate.watchSleep?.();
     await Promise.all([watchP, settleP]);
     expect(events).toEqual(["watch:sleeping", "watch:resumed", "settle:start", "settle:end"]);
+    expect(watch.status().lastIncident).toMatchObject({ cause: "server_exited", action: "start_server", outcome: "recovered" });
+    expect((JSON.parse(readFileSync(path.join(t.stateDir, "watch-state.json"), "utf8")) as { restarts: number[] }).restarts).toHaveLength(1);
 
     // Also verify runMove awaits watch.waitIdle() after state.begin() sets stage into RUNNING_STAGES
     const moveEvents: string[] = [];

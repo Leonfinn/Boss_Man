@@ -184,9 +184,10 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const optFlag = (name: string, label: string, dflt: boolean): boolean => {
     const raw = env[name]?.trim();
     if (!raw) return dflt;
-    if (raw === "1") return true;
-    if (raw === "0") return false;
-    watchWarnings.push(`${label} must be 0 or 1; using default (${dflt ? "1" : "0"}).`);
+    // WATCH_ENABLED=false plainly means off: falling back to "on" would leave running what the owner has just turned off.
+    if (/^(1|true|yes|on)$/i.test(raw)) return true;
+    if (/^(0|false|no|off)$/i.test(raw)) return false;
+    watchWarnings.push(`${label} must be 1 (on) or 0 (off); using default (${dflt ? "1" : "0"}).`);
     return dflt;
   };
   const optUrl = (name: string, label: string, disabledNote: string): { value: string | null; invalid: boolean } => {

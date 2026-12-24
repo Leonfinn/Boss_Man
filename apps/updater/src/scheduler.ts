@@ -27,8 +27,8 @@ export function createUpdaterCoordinator(opts: UpdaterCoordinatorOptions) {
   async function settle(atStart: boolean): Promise<void> {
     // A tick that fires while the previous settle still waits is skipped.
     if (settling) return;
-    // Mark settling BEFORE awaiting watch.waitIdle() so any active watch recovery sees
-    // isStandingAside() === true at its next check and aborts cleanly, and no new watch tick starts recovery.
+    // Mark settling BEFORE awaiting watch.waitIdle(), so no new watch tick starts a recovery meanwhile. A recovery already under way
+    // runs to its end first: this routine pass comes every 5 minutes, and cutting one short would leave the server down for longer.
     settling = true;
     try {
       await opts.watch?.waitIdle();

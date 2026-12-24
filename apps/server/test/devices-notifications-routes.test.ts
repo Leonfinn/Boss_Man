@@ -112,7 +112,7 @@ it("ntfySetupSaver calls onNtfySaved immediately on in-place token rotation, and
 });
 
 // BOS-4212 #1: PUT /api/notification-settings preserving an existing token must not downgrade to token: null if reveal fails.
-it("PUT /api/notification-settings skips onNtfySaved rather than sending token: null when revealing the saved token fails", async () => {
+it("PUT /api/notification-settings keeps the updater's route when the saved token can't be read, unless the address or topic changed", async () => {
   const t = await makeApp();
   close = () => t.close();
   const { cookie } = await signIn(t);
@@ -146,14 +146,13 @@ it("PUT /api/notification-settings skips onNtfySaved rather than sending token: 
     phoneLogin: { availability: async () => ({ ok: false, why: "test" }) } as never,
     onNtfySaved: async (r) => void synced.push(r),
   });
-  // Update topic while keeping existing token (token omitted) -> reveal fails -> MUST NOT push token: null
-  const res = await sub.inject({
-    method: "PUT",
-    url: "/api/notification-settings",
-    payload: { ...base, ntfy: { url: "https://ntfy.example.com", topic: "topic_two" } },
-  });
-  expect(res.statusCode).toBe(200);
+  const save = (topic: string) => sub.inject({ method: "PUT", url: "/api/notification-settings", payload: { ...base, ntfy: { url: "https://ntfy.example.com", topic } } });
+  // Another setting saved, the route itself unchanged (token omitted) -> reveal fails -> MUST NOT push token: null
+  expect((await save("topic_one")).statusCode).toBe(200);
   expect(synced).toEqual([]);
+  // BOS-4180: the owner moved to another topic -> the updater must leave the old one, even though the token can't be read
+  expect((await save("topic_two")).statusCode).toBe(200);
+  expect(synced).toEqual([{ url: "https://ntfy.example.com", topic: "topic_two", token: null }]);
   await sub.close();
 });
 

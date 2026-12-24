@@ -358,9 +358,9 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
   }
 
   /**
-   * BOS-4126: When the updater reports compose-owned containers missing the 30 MB log cap on an older install,
-   * send one deduplicated owner alert naming the uncapped services and the exact one-off command, and clear
-   * the seen marker once the cap is applied.
+   * BOS-4126: when the updater reports compose-owned containers with no log limit (an older install), send the owner one alert naming
+   * them and the exact command, and forget it once they all have a limit. Told again only when a container joins the list: a shorter
+   * list, or one that shrinks and comes back while the command is still owed, is the same news.
    */
   async function syncLogCapNotice(given?: ComposeLogCaps | null): Promise<boolean> {
     if (!linked) return false;
@@ -373,16 +373,16 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
       }
       return false;
     }
-    const signature = [...caps.uncapped].sort().join(",");
-    const seen = seenRow?.value as { services?: string } | undefined;
-    if (seen?.services === signature) return false;
+    const told = ((seenRow?.value as { services?: string } | undefined)?.services ?? "").split(",").filter(Boolean);
+    if (caps.uncapped.every((svc) => told.includes(svc))) return false;
+    const signature = [...new Set([...told, ...caps.uncapped])].sort().join(",");
     const serviceList = caps.uncapped.join(", ");
     await deps.notify({
       companyId: null,
       agentId: null,
       level: "flag",
       title: "Container log limit missing on older install",
-      body: `Older Boss Man containers (${serviceList}) do not yet have the ${caps.ceilingMb} MB log limit, so Docker keeps their logs until the disk fills. Download the newer docker-compose.images.yml from the release page into your install folder and run once: ${COMPOSE_LOG_CAP_COMMAND} (your database volume and backups are untouched). This notice clears by itself once applied.`,
+      body: `These containers have no log limit (${serviceList}), so Docker keeps their logs until the disk fills. To give each one a ${caps.ceilingMb} MB limit, download the newer docker-compose.images.yml from https://github.com/${repo}/releases into your install folder and run once: ${COMPOSE_LOG_CAP_COMMAND}. It restarts the database, so Boss Man is offline while that happens, usually under a minute: pick a quiet moment. Your database volume and backups are untouched. The notice in Settings → Server and runner → Updates clears by itself about 5 minutes later.`,
       link: "#/settings/updates",
     });
     await db
