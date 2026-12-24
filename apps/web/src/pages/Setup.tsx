@@ -2,7 +2,7 @@
 // with progress saved so it resumes. The steps reuse the Settings sections, so there's one way
 // to do each thing. What's still undone shows on Decisions until it's done or dismissed.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { PURPOSES, ownerTerm, type Purpose, type StarterRole } from "@boss-man/shared";
+import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, type Purpose, type StarterRole } from "@boss-man/shared";
 import { api, type Company, type FundingSource, type Project } from "../api";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
@@ -94,10 +94,15 @@ export function BeforeStep({ items, onFix }: { items: ChecklistItem[]; onFix: (s
   );
 }
 
-function CompanyStep({ company, onCreated }: { company: Company | undefined; onCreated: (id: string) => void }) {
+export function CompanyStep({ company, onCreated }: { company: Company | undefined; onCreated: (id: string) => void }) {
   const [name, setName] = useState(company?.name ?? "");
   const [mission, setMission] = useState(company?.mission ?? "");
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  // The run time limit (BOS-3666): a new company starts with one so its first runaway run has a stop. The owner can
+  // change it or clear it here; it is the same setting as Settings → Team and CEO → Run time limit.
+  const [typedMins, setMins] = useState<string | null>(null);
+  const mins = typedMins ?? (company?.maxRunMinutes != null ? String(company.maxRunMinutes) : "");
+  const limitNote = mins.trim() === "" ? "Empty means no limit: an agent can keep going until you stop it." : "An agent still working after this many minutes is stopped, so a stuck agent can't keep going all night. You'll be asked whether to give it more time.";
   // The mission box is kept in this browser as it is typed (DR-045); it goes once the company is saved.
   const missionKey = `setup-mission/${company?.id ?? "new"}`;
   const [busy, setBusy] = useState(false);
@@ -122,6 +127,23 @@ function CompanyStep({ company, onCreated }: { company: Company | undefined; onC
       setBusy(false);
     }
   };
+  // The run limit's own save: it is a separate PATCH so the owner can change just it without re-saving the name.
+  const limitNum = Number(mins);
+  const limitEmpty = mins.trim() === "";
+  const limitValid = limitEmpty || (Number.isInteger(limitNum) && limitNum >= 1 && limitNum <= 10_080);
+  const saveLimit = async () => {
+    if (!company || !limitValid) return;
+    setBusy(true);
+    try {
+      await api(`/api/companies/${company.id}`, { method: "PATCH", body: { maxRunMinutes: limitEmpty ? null : limitNum } });
+      onCreated(company.id);
+      setNote({ ok: true, text: limitEmpty ? "Saved: no run time limit." : "Saved." });
+    } catch (err) {
+      setNote({ ok: false, text: (err as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <form onSubmit={save} style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 640 }}>
       <div className="field">
@@ -138,6 +160,16 @@ function CompanyStep({ company, onCreated }: { company: Company | undefined; onC
         <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={busy || !name.trim()}>
           Create the company
         </button>
+      )}
+      {company && (
+        <div className="field">
+          <label htmlFor="setup-run-limit">Longest an agent may work in one go (minutes)</label>
+          <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+            <input id="setup-run-limit" type="number" min={1} max={10080} step={1} placeholder="No limit" value={mins} onChange={(e) => setMins(e.target.value)} style={{ width: 100 }} />
+            <SaveButton dirty={mins.trim() !== (company.maxRunMinutes != null ? String(company.maxRunMinutes) : "")} saved={false} busy={busy} disabled={!limitValid} ariaLabel="Save run time limit" onClick={() => void saveLimit()} />
+          </div>
+          <p className="muted" style={{ fontSize: 14, margin: 0 }}>{limitNote}</p>
+        </div>
       )}
       {note && (
         <p role={note.ok ? "status" : "alert"} className={note.ok ? "muted" : "error"}>
@@ -270,6 +302,133 @@ export function StarterTeamCard({ company, purpose, onHired }: { company: Compan
       onHire={hire}
       note={note}
     />
+  );
+}
+
+const firstScreenKey = (companyId: string) => `bm-first-screen-left:${companyId}`;
+/** Whether the owner has moved past this company's first screen (skipped, or finished the starter team). */
+export function firstScreenDismissed(companyId: string): boolean {
+  try {
+    return localStorage.getItem(firstScreenKey(companyId)) === "1";
+  } catch {
+    return false;
+  }
+}
+/** Remember, in this browser, that the owner moved past a company's first screen so it doesn't come back on reload. */
+export function dismissFirstScreen(companyId: string) {
+  try {
+    localStorage.setItem(firstScreenKey(companyId), "1");
+  } catch {
+    // Storage blocked: the choice lasts until the page reloads.
+  }
+}
+
+/** Whether every role the purpose offers is already on the active team (so the first screen has nothing left to ask). */
+export function starterTeamAlreadyHired(company: Company): boolean {
+  if (!company.purpose) return false;
+  const active = company.agents.filter((a) => !a.paused);
+  return starterRolesFor(company.purpose).every((role) => active.some((a) => (role.template ? a.template === role.template : !!role.duty && a.duty === role.duty)));
+}
+
+/** Whether the board should show the new-company first screen: a single company with no project yet, the owner hasn't moved past it, and its starter team isn't already hired. */
+export function needsFirstScreen(companies: Company[], hasProject: boolean, left: string | null): Company | null {
+  const c = companies.length === 1 ? companies[0] : undefined;
+  if (!c || hasProject || left === c.id || firstScreenDismissed(c.id)) return null;
+  return c.purpose && starterTeamAlreadyHired(c) ? null : c;
+}
+
+/**
+ * A company's first screen when it is made from the company list (BOS-3864): the create form there asks the name and
+ * maybe the purpose, so this offers the purpose (the same four cards as the setup guide), then what pays for the CEO,
+ * then the starter team, before the board asks for a project name. Picking a purpose stores it and reloads, so the
+ * rest fills in.
+ */
+export function FirstScreenSetup({ company, onChanged, onDone }: { company: Company; onChanged: () => void; onDone: () => void }) {
+  const [purpose, setPurpose] = useState<Purpose | null>(company.purpose ?? null);
+  const [picking, setPicking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [hired, setHired] = useState(false);
+  const [funded, setFunded] = useState(false);
+  const ceo = company.agents.find((a) => a.role === "ceo");
+  const ceoFunded = funded || !!ceo?.fundingSourceId;
+  const showTeam = !!purpose && ceoFunded;
+  const team = usePoll(
+    (signal) => (showTeam ? api<StarterTeamData>(`/api/companies/${company.id}/starter-team`, { signal }) : Promise.resolve<StarterTeamData>({ purpose: null, roles: [], hired: false })),
+    60_000,
+    `first-screen-team-${company.id}-${purpose ?? "none"}-${showTeam ? "funded" : "unfunded"}`,
+  );
+  const pick = async (p: Purpose) => {
+    setPicking(true);
+    setError(null);
+    try {
+      await api(`/api/companies/${company.id}`, { method: "PATCH", body: { purpose: p } });
+      setPurpose(p);
+      onChanged();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setPicking(false);
+    }
+  };
+  const done = () => {
+    dismissFirstScreen(company.id);
+    onDone();
+  };
+  if (!purpose) {
+    return (
+      <div className="first-screen-purpose" style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 720 }}>
+        <h1 style={{ margin: 0 }}>Pick what this company is for</h1>
+        <p className="muted" style={{ fontSize: 14, margin: 0 }}>
+          This sets the starter team and how the company works, as a starting point you can change later. You do not need to go into Settings for it.
+        </p>
+        <PurposeChoice purpose={purpose} onPick={pick} busy={picking} />
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        <button type="button" className="linkish" style={{ alignSelf: "flex-start" }} onClick={done}>
+          Skip for now
+        </button>
+      </div>
+    );
+  }
+  if (!ceoFunded) {
+    return (
+      <div className="first-screen-funding" style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 720 }}>
+        <h1 style={{ margin: 0 }}>What pays for the CEO</h1>
+        <p className="muted" style={{ fontSize: 14, margin: 0 }}>
+          Choose the account the CEO runs on, or add one above. The starter team will run on the same account.
+        </p>
+        <CeoFunding company={company} onChanged={onChanged} pollKey={`first-screen-sources-${company.id}`} selectId="first-screen-ceo-funding" onPicked={(id) => setFunded(!!id)} />
+        <button type="button" className="linkish" style={{ alignSelf: "flex-start" }} onClick={done}>
+          Do this later
+        </button>
+      </div>
+    );
+  }
+  const teamReady = hired || !!team.data?.hired;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 720 }}>
+      <h1 style={{ margin: 0 }}>Approve your starter team</h1>
+      <StarterTeamCard
+        company={company}
+        purpose={purpose}
+        onHired={() => {
+          setHired(true);
+          onChanged();
+        }}
+      />
+      {teamReady ? (
+        <button type="button" className="btn primary" style={{ alignSelf: "flex-start" }} onClick={done}>
+          Continue to create your first project
+        </button>
+      ) : (
+        <button type="button" className="linkish" style={{ alignSelf: "flex-start" }} onClick={done}>
+          Do this later
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -490,14 +649,18 @@ function GitStep({ company, onChanged }: { company: Company; onChanged: () => vo
   );
 }
 
-function FundingStep({ company, onChanged, goTo, saved }: { company: Company; onChanged: () => void; goTo: (to: number) => void; saved: boolean }) {
-  const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 15_000, "setup-sources");
+/**
+ * What pays for the CEO (BOS-2815, BOS-3864): the funding-source form and the CEO's account picker, shared by the setup
+ * guide's funding step and a new company's first screen, so both ask the same way.
+ */
+export function CeoFunding({ company, onChanged, goTo, saved, pollKey, selectId = "setup-ceo-funding", onPicked }: { company: Company; onChanged: () => void; goTo?: (to: number) => void; saved?: boolean; pollKey: string; selectId?: string; onPicked?: (fundingSourceId: string) => void }) {
+  const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 15_000, pollKey);
   const ceo = company.agents.find((a) => a.role === "ceo");
   const [error, setError] = useState<string | null>(null);
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+    <>
       {/* Nothing saved from the connect step yet: say where it is set up, above the general form (BOS-2815). */}
-      {!saved && !ceo?.fundingSourceId && (
+      {goTo && !saved && !ceo?.fundingSourceId && (
         <p className="banner" data-testid="setup-funding-hint" style={{ margin: 0 }}>
           <span>{fundingHint()}</span> <button type="button" className="linkish" onClick={() => goTo(2)}>Go back to the connect step</button>
         </p>
@@ -505,16 +668,21 @@ function FundingStep({ company, onChanged, goTo, saved }: { company: Company; on
       <Funding company={company} onChanged={() => (sources.reload(), onChanged())} />
       {ceo && (
         <div className="field" style={{ maxWidth: 420 }}>
-          <label htmlFor="setup-ceo-funding">{ceo.name === "CEO" ? "The CEO" : `${ceo.name} (CEO)`} runs on</label>
+          <label htmlFor={selectId}>{ceo.name === "CEO" ? "The CEO" : `${ceo.name} (CEO)`} runs on</label>
           <select
-            id="setup-ceo-funding"
+            id={selectId}
             value={ceo.fundingSourceId ?? ""}
-            onChange={(e) =>
-              void api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: e.target.value || null } }).then(
-                () => (setError(null), onChanged()),
+            onChange={(e) => {
+              const fundingSourceId = e.target.value;
+              void api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: fundingSourceId || null } }).then(
+                () => {
+                  setError(null);
+                  onChanged();
+                  onPicked?.(fundingSourceId);
+                },
                 (err) => setError((err as Error).message),
-              )
-            }
+              );
+            }}
           >
             <option value="">Not set</option>
             {(sources.data ?? []).map((s) => (
@@ -526,6 +694,14 @@ function FundingStep({ company, onChanged, goTo, saved }: { company: Company; on
           {error && <small className="error">{error}</small>}
         </div>
       )}
+    </>
+  );
+}
+
+function FundingStep({ company, onChanged, goTo, saved }: { company: Company; onChanged: () => void; goTo: (to: number) => void; saved: boolean }) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <CeoFunding company={company} onChanged={onChanged} goTo={goTo} saved={saved} pollKey="setup-sources" selectId="setup-ceo-funding" />
     </div>
   );
 }
