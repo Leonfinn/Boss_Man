@@ -224,6 +224,32 @@ describe("which agents get a key", () => {
     expect((await s.put(crypto.randomUUID(), [])).statusCode).toBe(404);
   });
 
+  // BOS-4444: a run only gets the keys it is listed for, and uses its GIT_TOKEN to fetch the repo.
+  it("refuses to start limiting a key no agent is handed, and leaves every run its git login", async () => {
+    const s = await setup();
+    for (const [i, envName] of ["GIT_TOKEN", "NPM_TOKEN", "GITHUB_WATCH_TOKEN"].entries()) {
+      const sid = (await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: `Kept ${i}`, kind: "generic", value: `v-${envName}` } })).json().secret.id;
+      const post = (extra: Record<string, unknown>) => t.app.inject({ method: "POST", url: `/api/secrets/${sid}/grants`, headers: { cookie }, payload: { companyId: s.c, envName, ...extra } });
+      const limited = await post({ agentIds: [s.a] });
+      expect(limited.statusCode).toBe(422);
+      expect(limited.json().error).toBe("kept_from_agents");
+      const made = await post({ everyAgent: true });
+      expect(made.statusCode).toBe(201);
+      expect((await s.put(made.json().id, [s.a])).statusCode).toBe(422);
+      expect((await s.put(made.json().id, [])).statusCode).toBe(204);
+    }
+    expect(await t.db.select().from(secretGrantAgents)).toEqual([]);
+    expect(await t.secrets.resolveCompanyEnv(s.c, "run", s.rb)).toHaveProperty("GIT_TOKEN", "v-GIT_TOKEN");
+  });
+
+  it("keeps an agent list made before this change editable on a key no agent is handed", async () => {
+    const s = await setup();
+    const g = await s.grant("Git", "GIT_TOKEN");
+    await t.db.insert(secretGrantAgents).values({ grantId: g, agentId: s.a });
+    expect((await s.put(g, [s.a, s.b])).statusCode).toBe(204);
+    expect((await s.put(g, [])).statusCode).toBe(204);
+  });
+
   // BOS-4444: the owner's Add form says who gets a new key in the same call that makes the grant.
   describe("a new key names its agents when it is made", () => {
     const post = async (c: string, envName: string, extra: Record<string, unknown>) => {

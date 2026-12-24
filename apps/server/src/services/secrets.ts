@@ -1,5 +1,5 @@
 import { and, desc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
-import { checkSecretFormat, isInfiniteModel, normaliseSecret, parseEndsOn, secretHint, type SecretKind } from "@boss-man/shared";
+import { checkSecretFormat, isInfiniteModel, isKeptFromAgents, normaliseSecret, parseEndsOn, secretHint, SERVER_ONLY_SECRET_ENV_NAMES, type SecretKind } from "@boss-man/shared";
 import { decryptSecret, encryptSecret, type MasterKey } from "../crypto.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
@@ -40,7 +40,7 @@ async function prepare(kind: SecretKind, raw: string, opts: { acceptUnusualForma
 }
 
 /** Env names only the server may read, and the one purpose that may read them. Agent runs and runner jobs never get them. */
-const SERVER_ONLY_ENV_NAMES = new Set(["GITHUB_WATCH_TOKEN"]);
+const SERVER_ONLY_ENV_NAMES = new Set(SERVER_ONLY_SECRET_ENV_NAMES);
 const SERVER_ONLY_PURPOSES = new Set(["github_watch"]);
 
 /** Told which company grants changed (granted, revoked, re-valued or deleted with their secret), by env name. */
@@ -281,10 +281,12 @@ export function secretsService(db: Db, master: MasterKey, live?: LiveValidator) 
     },
 
     /** Limits a grant to these agents of its company; none means every agent. Refuses an unknown grant or an agent from another company. */
-    async setGrantAgents(grantId: string, agentIds: string[]): Promise<{ ok: true } | { ok: false; reason: "not_found" | "foreign_agent" }> {
+    async setGrantAgents(grantId: string, agentIds: string[]): Promise<{ ok: true } | { ok: false; reason: "not_found" | "foreign_agent" | "kept_from_agents" }> {
       const [grant] = await db.select({ companyId: secretGrants.companyId, envName: secretGrants.envName }).from(secretGrants).where(eq(secretGrants.id, grantId));
       if (!grant) return { ok: false, reason: "not_found" };
       const ids = [...new Set(agentIds)];
+      // Only starting a limit is refused: a list made before BOS-4444 stays editable.
+      if (ids.length && isKeptFromAgents(grant.envName) && !(await agentsByGrant([grantId])).has(grantId)) return { ok: false, reason: "kept_from_agents" };
       if (ids.length) {
         const mine = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, grant.companyId), inArray(agents.id, ids)));
         if (mine.length !== ids.length) return { ok: false, reason: "foreign_agent" };

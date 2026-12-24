@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { defaultEndsOn, endsOnDay } from "@boss-man/shared";
+import { defaultEndsOn, endsOnDay, isKeptFromAgents } from "@boss-man/shared";
 import { api, type Agent, type Company } from "../../api";
 import { usePoll } from "../../hooks";
 import { SaveButton, useSaveState } from "../../components/SaveButton";
@@ -19,7 +19,7 @@ const CREDENTIALS = [
   { kind: "generic", label: "Ollama Cloud API key", env: "OLLAMA_API_KEY", help: "For OpenCode agents. Models are named ollama-cloud/<model>." },
   { kind: "generic", label: "Synthetic API key", env: "SYNTHETIC_API_KEY", help: "For OpenCode agents. Models are named synthetic/<model>, e.g. synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" },
   { kind: "generic", label: "GitHub watcher token", env: "GITHUB_WATCH_TOKEN", help: "A fine-grained GitHub token for the project's GitHub watcher: Metadata read, plus Issues, Discussions, Secret scanning alerts and Dependabot alerts read and write (write lets Support answer and close issues and discussions, and the security reviewer close an alert, from inside Boss Man; it changes nothing else on GitHub)." },
-  { kind: "generic", label: "Other", env: "", help: "Any other value an agent needs, under the variable name you choose. The one exception is GITHUB_WATCH_TOKEN, the GitHub watcher's token: only the server reads it and no agent run ever gets it." },
+  { kind: "generic", label: "Other", env: "", help: "Any other value an agent needs, under the variable name you choose. Some names, such as GIT_TOKEN, NPM_TOKEN and GITHUB_WATCH_TOKEN, are never handed to an agent; the form says so when you use one." },
 ] as const;
 
 type Grant = { id: string; envName: string; secretId: string; secretName: string; hint: string | null; deployTargetId: string | null; agentIds: string[]; expiresAt: string | null };
@@ -67,6 +67,7 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
   const act = useAction();
   const sv = useSaveState({ choice, name, value, env, existing, endsOn, who });
   const c = CREDENTIALS[choice];
+  const kept = isKeptFromAgents(env);
   // A pasted key file (e.g. a Google service-account JSON) only fits "Other".
   const looksLikeJson = !!c && c.kind !== "generic" && value.trim().startsWith("{");
   // The name is only the label in the secret store; left blank it follows the variable for "Other".
@@ -115,7 +116,7 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
   const add = (e: FormEvent) => {
     e.preventDefault();
     void act.run(async () => {
-      if (!whoIsChosen(who)) throw new Error("Choose which agents get this key: every agent, or the ones you tick.");
+      if (!kept && !whoIsChosen(who)) throw new Error("Choose which agents get this key: every agent, or the ones you tick.");
       let secretId = existing;
       let warnings: string[] = [];
       if (!secretId) {
@@ -123,8 +124,8 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
         secretId = created.secret.id;
         warnings = created.warnings;
       }
-      await api(`/api/secrets/${secretId}/grants`, { method: "POST", body: { companyId: company.id, envName: env, ...whoBody(who) } });
-      const said = whoSentence(who, company.agents, env);
+      await api(`/api/secrets/${secretId}/grants`, { method: "POST", body: { companyId: company.id, envName: env, ...(kept ? { everyAgent: true } : whoBody(who)) } });
+      const said = kept ? `No agent is handed ${env}.` : whoSentence(who, company.agents, env);
       // Each new credential starts from a blank form, so nothing carries over from the last one.
       setValue("");
       setName("");
@@ -169,7 +170,11 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
                   <td className="mono muted">{g.expiresAt ? endsOnDay(g.expiresAt) : "No date"}</td>
                   <td>{g.deployTargetId ? (targets.data?.find((t) => t.id === g.deployTargetId)?.name ?? "One deploy target") : "Every run"}</td>
                   <td>
-                    <GrantAgents key={g.agentIds.join()} grant={g} agents={company.agents} busy={act.busy} onSave={(ids) => setAgents(g, ids)} />
+                    {isKeptFromAgents(g.envName) && !g.agentIds.length ? (
+                      <span className="muted">No agent is handed it</span>
+                    ) : (
+                      <GrantAgents key={g.agentIds.join()} grant={g} agents={company.agents} busy={act.busy} onSave={(ids) => setAgents(g, ids)} />
+                    )}
                   </td>
                   <td>
                     <button type="button" className="btn small" disabled={act.busy} onClick={() => checkSaved(g)} style={{ whiteSpace: "nowrap" }} title={g.envName === CLAUDE_TOKEN_ENV ? "Runs one tiny prompt on the company's runner, using a little of the subscription allowance" : undefined}>
@@ -257,14 +262,20 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
             <input id="cred-ends" type="date" aria-describedby="cred-ends-hint" value={endsOn} onChange={(e) => setEndsOn(e.target.value)} />
           </div>
         )}
-        <AgentChoice agents={company.agents} value={who} onChange={setWho} />
+        {kept ? (
+          <p className="muted" style={{ fontSize: 13, margin: 0, gridColumn: "1 / -1" }}>
+            No agent is handed a key saved as <code>{env}</code>: Boss Man keeps it out of every agent's environment, so there are no agents to choose.
+          </p>
+        ) : (
+          <AgentChoice agents={company.agents} value={who} onChange={setWho} />
+        )}
         <div style={{ display: "flex", gap: 8 }}>
           {!existing && (
             <button className="btn" type="button" disabled={act.busy || !value.trim() || !c} onClick={check}>
               Check
             </button>
           )}
-          <SaveButton {...sv} busy={act.busy} disabled={!whoIsChosen(who)} />
+          <SaveButton {...sv} busy={act.busy} disabled={!kept && !whoIsChosen(who)} />
         </div>
       </form>
       {!existing && (

@@ -165,14 +165,23 @@ describe("agents per key", () => {
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
         calls.push(`${init?.method ?? "GET"} ${url} ${init?.body ?? ""}`);
-        return url === "/api/companies/c1/grants" ? json([{ id: "g1", secretId: "s1", envName: "GIT_TOKEN", secretName: "Token", hint: "Y1S4", deployTargetId: null, agentIds: [] }]) : json([]);
+        return url === "/api/companies/c1/grants" ? json([{ id: "g1", secretId: "s1", envName: "NAS_KEY", secretName: "Token", hint: "Y1S4", deployTargetId: null, agentIds: [] }]) : json([]);
       }),
     );
     render(<Secrets companies={[co]} companyId="c1" />);
     fireEvent.click(await screen.findByText("Every agent"));
     fireEvent.click(screen.getByRole("checkbox", { name: "Bo" }));
-    fireEvent.click(screen.getByRole("button", { name: "Save agents for GIT_TOKEN" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save agents for NAS_KEY" }));
     await vi.waitFor(() => expect(calls).toContain('PUT /api/grants/g1/agents {"agentIds":["a2"]}'));
+  });
+
+  it("offers no agent limit for a key no agent is handed, but keeps one already set editable", async () => {
+    const grant = (id: string, envName: string, agentIds: string[]) => ({ id, secretId: "s1", envName, secretName: "Token", hint: null, deployTargetId: null, agentIds });
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => (url === "/api/companies/c1/grants" ? json([grant("g1", "GIT_TOKEN", []), grant("g2", "GIT_CI_TOKEN", ["a1"])]) : json([]))));
+    render(<Credentials company={{ ...company, agents: [{ id: "a1", companyId: "c1", name: "Ada", role: "worker", agentKind: "claude", model: null, fundingSourceId: null, paused: false, starred: false, duty: null }] }} />);
+    expect(await screen.findByText("No agent is handed it")).toBeTruthy();
+    expect(screen.queryByLabelText("Agents for GIT_TOKEN")).toBeNull();
+    expect(screen.getByLabelText("Agents for GIT_CI_TOKEN")).toBeTruthy();
   });
 });
 
@@ -289,6 +298,33 @@ describe("adding a credential", () => {  it("starts with no kind chosen and poin
       expect(await screen.findByText(/Only Bo gets it as NAS_KEY/)).toBeTruthy();
       // The next key starts with nothing chosen again.
       expect((screen.getByRole("radio", { name: "Only the agents I tick" }) as HTMLInputElement).checked).toBe(false);
+    });
+
+    it("asks nothing about agents for a key no agent is handed, and says so", async () => {
+      const posts = await fill();
+      const kind = screen.getByLabelText("Add") as HTMLSelectElement;
+      fireEvent.change(kind, { target: { value: String(Array.from(kind.options).findIndex((o) => o.text === "Git token (GitHub or Gitea)") - 1) } });
+      expect(screen.queryByRole("radio", { name: "Every agent in this company" })).toBeNull();
+      expect(screen.queryByText(/Anything an agent holds/)).toBeNull();
+      expect(screen.getByText(/No agent is handed a key saved as/)).toBeTruthy();
+      expect(save().disabled).toBe(false);
+      fireEvent.click(save());
+      await vi.waitFor(() => expect(posts.find((p) => p.url === "/api/secrets/s9/grants")?.body).toEqual({ companyId: "c1", envName: "GIT_TOKEN", everyAgent: true }));
+      expect(await screen.findByText(/No agent is handed GIT_TOKEN\./)).toBeTruthy();
+    });
+
+    it("follows the variable name typed under Other, and drops a list ticked before it", async () => {
+      const posts = await fill();
+      fireEvent.click(screen.getByRole("radio", { name: "Only the agents I tick" }));
+      fireEvent.click(screen.getByRole("checkbox", { name: "Bo" }));
+      const env = screen.getByLabelText("Variable name");
+      fireEvent.change(env, { target: { value: "NPM_TOKEN" } });
+      expect(screen.queryByRole("radio", { name: "Only the agents I tick" })).toBeNull();
+      fireEvent.change(env, { target: { value: "NAS_KEY" } });
+      expect(screen.getByRole("radio", { name: "Only the agents I tick" })).toBeTruthy();
+      fireEvent.change(env, { target: { value: "GITHUB_WATCH_TOKEN" } });
+      fireEvent.click(save());
+      await vi.waitFor(() => expect(posts.find((p) => p.url === "/api/secrets/s9/grants")?.body).toEqual({ companyId: "c1", envName: "GITHUB_WATCH_TOKEN", everyAgent: true }));
     });
 
     it("'Every agent' is an explicit choice and is sent as one", async () => {

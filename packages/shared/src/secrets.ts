@@ -106,6 +106,16 @@ export function isDaemonOnlySecret(name: string): boolean {
   return DAEMON_ONLY_SECRET.test(name);
 }
 
+/** Env names only the server reads: no agent run and no runner job is given one (BOS-1450). */
+export const SERVER_ONLY_SECRET_ENV_NAMES: readonly string[] = ["GITHUB_WATCH_TOKEN"];
+
+/** A key no agent is ever handed, so there are no agents to choose for it; a limit would only cut runs off from Boss Man's own use of it (BOS-4444). */
+export function isKeptFromAgents(name: string): boolean {
+  return SERVER_ONLY_SECRET_ENV_NAMES.includes(name) || isDaemonOnlySecret(name);
+}
+
+export const KEPT_FROM_AGENTS_REFUSAL = "No agent is handed a key with this name, so it can't be limited to some agents.";
+
 /** Why a tool server may not use a daemon-only secret, as the API and import say it. */
 export const DAEMON_ONLY_SECRET_REFUSAL = "That is the git login, which agents may never hold. Give the tool server its own token.";
 

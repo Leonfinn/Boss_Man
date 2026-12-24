@@ -62,6 +62,7 @@ describe("wake classes: the table", () => {
     "the nightly secrets pass still finds this match on main",
     "the secrets pass no longer finds this match on main",
     "foreign_agent",
+    "kept_from_agents",
     // The merge line's pause reason (R44, merge-queue.ts), not a wake's reason.
     "a server update",
     "agent or company gone",
