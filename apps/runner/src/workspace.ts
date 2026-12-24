@@ -1308,14 +1308,16 @@ export class Workspaces {
       // owner-approval check matches exact paths, so a branch could move scripts/check-all.sh away (or move
       // and edit it in one commit) and merge without the owner's sign-off. With renames off, a move is a
       // delete of the old path plus an add of the new one, so both sides are named. Same rule as `--no-ext-diff`.
-      const numstat = await this.git(["diff", "--cached", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", baseCommit], { cwd: dir, env, repo });
+      const numstat = await this.git(["-c", "core.quotepath=false", "diff", "--cached", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", baseCommit], { cwd: dir, env, repo });
       const files = numstat
         ? numstat.split("\n").map((l) => {
             const [a, r, ...p] = l.split("\t");
             return { path: p.join("\t"), added: a === "-" ? 0 : Number(a), removed: r === "-" ? 0 : Number(r) };
           })
         : [];
-      const full = await this.git(["diff", "--cached", "--no-ext-diff", "--no-textconv", ...(file ? [baseCommit, "--", file] : [baseCommit])], { cwd: dir, env, repo });
+      // BOS-4661: --no-renames here too, so the patch agrees with the file list above (a rename is a delete plus
+      // an add, each with its own section). core.quotepath=false keeps non-ASCII paths unquoted.
+      const full = await this.git(["-c", "core.quotepath=false", "diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", ...(file ? [baseCommit, "--", file] : [baseCommit])], { cwd: dir, env, repo });
       const composed = composeReviewDiff(full, maxBytes);
       const { truncated, cutFiles } = composed;
       const mergedInto = tip && head !== recorded ? await this.landedOn(repo, dir, head, tip) : null;
@@ -1432,14 +1434,14 @@ export class Workspaces {
     if (!to) throw new Error("No turn has changed anything yet.");
     const from = { commit: await this.git(["rev-parse", `${to.commit}^`], { cwd: this.repoDir(spec.projectId) }) };
     const cwd = this.repoDir(spec.projectId);
-    const numstat = await this.git(["diff", "--numstat", "--no-ext-diff", "--no-textconv", from.commit, to.commit], { cwd });
+    const numstat = await this.git(["-c", "core.quotepath=false", "diff", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", from.commit, to.commit], { cwd });
     const files = numstat
       ? numstat.split("\n").map((l) => {
           const [a, r, ...p] = l.split("\t");
           return { path: p.join("\t"), added: a === "-" ? 0 : Number(a), removed: r === "-" ? 0 : Number(r) };
         })
       : [];
-    const full = await this.git(["diff", "--no-ext-diff", "--no-textconv", from.commit, to.commit], { cwd });
+    const full = await this.git(["-c", "core.quotepath=false", "diff", "--no-renames", "--no-ext-diff", "--no-textconv", from.commit, to.commit], { cwd });
     const composed = composeReviewDiff(full, maxBytes);
     return {
       baseCommit: from.commit,

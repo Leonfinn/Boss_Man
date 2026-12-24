@@ -14,6 +14,8 @@ export type MoveReads = {
   readFile(ticketId: string, path: string, companyId?: string): Promise<{ text: string; truncated: boolean }>;
   /** BOS-4661: one file's diff, for a changed source file the runner cut out of the full diff. */
   diffPath?(ticketId: string, path: string, companyId?: string): Promise<{ diff: string; truncated: boolean; cut?: boolean }>;
+  /** BOS-4661: whether the runner can fetch one file's diff, so an older runner is not asked for a full diff per file. */
+  canDiffPath?(ticketId: string, companyId?: string): Promise<boolean>;
 };
 
 /** The same reads with the diff asked of the runner once per move: the screen-change check and this one both use it. */
@@ -23,7 +25,25 @@ export function diffOnce(review: MoveReads): MoveReads {
     diff: (ticketId, companyId) => (d ??= review.diff(ticketId, companyId)),
     readFile: (ticketId, path, companyId) => review.readFile(ticketId, path, companyId),
     ...(review.diffPath ? { diffPath: (ticketId: string, path: string, companyId?: string) => review.diffPath!(ticketId, path, companyId) } : {}),
+    ...(review.canDiffPath ? { canDiffPath: (ticketId: string, companyId?: string) => review.canDiffPath!(ticketId, companyId) } : {}),
   };
+}
+
+/** BOS-4661: fetch per-file diffs a few at a time, so a branch with many cut source files doesn't fire a burst of full diffs at the runner. */
+export const DIFF_PATH_CONCURRENCY = 4;
+export async function fetchDiffPaths(review: { diffPath?: MoveReads["diffPath"] }, ticketId: string, companyId: string, paths: string[]): Promise<string[]> {
+  if (!review.diffPath || !paths.length) return [];
+  const out: string[] = new Array(paths.length).fill("");
+  let next = 0;
+  const worker = async () => {
+    while (next < paths.length) {
+      const i = next++;
+      const p = paths[i]!;
+      out[i] = await review.diffPath!(ticketId, p, companyId).then((r) => (r.cut ? "" : r.diff), () => "");
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(DIFF_PATH_CONCURRENCY, paths.length) }, () => worker()));
+  return out;
 }
 
 /**
@@ -33,12 +53,13 @@ export function diffOnce(review: MoveReads): MoveReads {
  */
 export async function completeGuardDiff(review: MoveReads, ticketId: string, companyId: string, d: WorkspaceDiff): Promise<WorkspaceDiff> {
   if (!d.truncated || !review.diffPath) return d;
+  if (review.canDiffPath && !(await review.canDiffPath(ticketId, companyId).catch(() => false))) return d;
   const secs = new Map(diffSections(d.diff).map((s) => [s.path, d.diff.slice(s.start, s.end)]));
   const missing = d.files
     .map((f) => f.path)
     .filter((p) => wantsAddedLines(p) && (!secs.has(p) || sectionWasCut(secs.get(p)!)));
   if (!missing.length) return d;
-  const fetched = await Promise.all(missing.map((p) => review.diffPath!(ticketId, p, companyId).then((r) => (r.cut ? "" : r.diff), () => "")));
+  const fetched = await fetchDiffPaths(review, ticketId, companyId, missing);
   const extra = fetched.filter(Boolean).join("\n");
   return extra ? { ...d, diff: `${d.diff}\n${extra}` } : d;
 }

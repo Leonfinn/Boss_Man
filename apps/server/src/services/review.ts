@@ -12,7 +12,7 @@ import type { NotifyHook } from "./review-common.js";
 import { reviewContext, type ReviewDeps, type Rest } from "./review-ctx.js";
 import { cancelHold, holdActorCheck, markLive, moveAfterMerge, releaseGoLiveWaiters, releaseHold } from "./review-hold-actions.js";
 import { landOnce, mergePullRequest } from "./merge-attempt.js";
-import { approve, diff, diffPath, diffPin, head, keptRound, landApproved, migrations, needsChanges, unsyncedReason, noteRead, overrule, passedHead, passedThisHead, readFile, reAskChangesRequested, requireSignoff, reviewStall, saveDiffPin, sendBack, sendBackRound, sequence, settle, signoffCovers, signoffStale, submit, withdrawRepeatRounds, withdrawStaleSignoff } from "./review-rounds.js";
+import { approve, canDiffPath, diff, diffPath, diffPin, head, keptRound, landApproved, migrations, needsChanges, unsyncedReason, noteRead, overrule, passedHead, passedThisHead, readFile, reAskChangesRequested, requireSignoff, reviewStall, saveDiffPin, sendBack, sendBackRound, sequence, settle, signoffCovers, signoffStale, submit, withdrawRepeatRounds, withdrawStaleSignoff } from "./review-rounds.js";
 import { registerBoardBuilds } from "./board-build.js";
 import { afterLandingSweep, cancelMerge, claimLanding, land, landVisible, recordLanded, releaseHolds, retryHeldBy, retryMerge, startLanding } from "./merge-land.js";
 import { branchChecks, branchChecksLine, branchChecksOrThrow, branchClash, ciBranchBatcher, type CiBranchPassResult, ciWaitCount, imagesJobLines, followUpFailedChecks, gitAction, landing, landingActive, landingMergeIds, landingMergesByCompany, landingTurnStatus, landingWaitFacts, seatPhase, mergeLineClashes, mergeState, notifyChecks, recordMissedMerge, recordMissedMerges, runningMerges, setMergeCarry, setMergeRetarget, setMergeTurnMinutes, setTemplates, setWaitForCi, sweepCiBranches, syncPullRequests } from "./merge-status.js";
@@ -65,6 +65,8 @@ export function reviewService(
     diff(...a: Rest<typeof diff>) { return diff.call(this, ctx, ...a); },
     /** BOS-4661: one changed file's diff, fetched from the runner when it can, with a plain answer when it was cut. */
     diffPath(...a: Rest<typeof diffPath>) { return diffPath.call(this, ctx, ...a); },
+    /** BOS-4661: whether the runner supports fetching one file's diff, so the move-to-review guards skip older runners. */
+    canDiffPath(...a: Rest<typeof canDiffPath>) { return canDiffPath.call(this, ctx, ...a); },
     /** BOS-4656: the pinned base and head of a reviewer's current diff, and saving page 1's. */
     diffPin(...a: Rest<typeof diffPin>) { return diffPin.call(this, ctx, ...a); },
     saveDiffPin(...a: Rest<typeof saveDiffPin>) { return saveDiffPin.call(this, ctx, ...a); },

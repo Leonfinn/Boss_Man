@@ -5,7 +5,7 @@
 // BOS-4661: the runner may cut a big generated file or leave files past its size limit out of the
 // diff text. The first page names every file cut or left out (not only a line at the very end), and
 // asking for one changed file by path fetches its changes (or says plainly it was cut and how to read it).
-import { isGeneratedDiffPath, RUNNER_CUT_PREFIX, type WorkspaceDiff } from "@boss-man/shared";
+import { isGeneratedDiffPath, parseDiffSections, RUNNER_CUT_PREFIX, type WorkspaceDiff } from "@boss-man/shared";
 
 export const DIFF_PAGE_CHARS = 60_000;
 export const RUNNER_CUT_MARK = RUNNER_CUT_PREFIX;
@@ -27,16 +27,9 @@ export function diffFilesHeading(staleBase: string | undefined): string {
 
 type Section = { path: string; start: number; end: number };
 
-/** Where each file's part of a unified diff starts and ends (a "diff --git a/x b/y" line). */
+/** Where each file's part of a unified diff starts and ends (a "diff --git a/x b/y" line). Uses the shared safe splitter (real newlines only, git-quoted paths handled). */
 export function diffSections(diff: string): Section[] {
-  const out: Section[] = [];
-  const re = /^diff --git a\/(.+?) b\/(.+)$/gm;
-  for (let m = re.exec(diff); m; m = re.exec(diff)) {
-    const prev = out[out.length - 1];
-    if (prev) prev.end = m.index;
-    out.push({ path: m[2]!, start: m.index, end: diff.length });
-  }
-  return out;
+  return parseDiffSections(diff).map(({ path, start, end }) => ({ path, start, end }));
 }
 
 /** A changed file's section text, or null when the diff text doesn't include it. */
@@ -45,9 +38,9 @@ export function diffSectionForPath(diff: string, path: string): string | null {
   return sec ? diff.slice(sec.start, sec.end) : null;
 }
 
-/** True when the text given for a file says the runner cut its diff (generated cap or size limit). */
+/** True when the text given for a file says the runner cut its diff (generated cap or size limit). Only a whole line that starts with the marker counts: diff content lines start with +, -, space or a backslash, so a source file that merely quotes the marker text is not treated as cut. */
 export function sectionWasCut(text: string): boolean {
-  return text.includes(RUNNER_CUT_PREFIX);
+  return text.split("\n").some((line) => line.startsWith(RUNNER_CUT_PREFIX));
 }
 
 export type OmittedDiffFile = { path: string; why: "cut" | "left out"; generated: boolean };
@@ -108,9 +101,11 @@ export interface DiffPageInput {
   /** The runner's truncated flag and cut files, for the same notice. */
   truncated?: boolean;
   cutFiles?: WorkspaceDiff["cutFiles"];
+  /** With path: the caller knows this file's diff was cut even when its text carries no marker (a size cut). */
+  cut?: boolean;
 }
 
-export function pageDiff({ diff, path, offset = 0, limit = DIFF_PAGE_CHARS, files, truncated, cutFiles }: DiffPageInput): { text: string; error?: string } {
+export function pageDiff({ diff, path, offset = 0, limit = DIFF_PAGE_CHARS, files, truncated, cutFiles, cut }: DiffPageInput): { text: string; error?: string } {
   const all = diffSections(diff);
   let body = diff;
   let scope = "the diff";
@@ -120,7 +115,7 @@ export function pageDiff({ diff, path, offset = 0, limit = DIFF_PAGE_CHARS, file
     const i = all.findIndex((s) => s.path === path);
     if (i < 0) return { text: "", error: `No file ${path} in this diff. Files in it:\n${all.map((s) => s.path).join("\n") || "(none)"}` };
     body = diff.slice(all[i]!.start, all[i]!.end);
-    sectionCut = sectionWasCut(body);
+    sectionCut = !!cut || sectionWasCut(body);
     scope = path;
     paths = [];
   }

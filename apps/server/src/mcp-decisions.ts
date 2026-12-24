@@ -17,7 +17,7 @@ import { ReviewError, type HoldInput } from "./services/review.js";
 import { checkQueue } from "./services/check-queue.js";
 import { bookCeoCheckWatch, setLiveFixTrusted } from "./services/ceo-check-watch.js";
 import { otherMergeControls } from "./services/merge-control-log.js";
-import { diffFilesHeading, pageDiff, staleBaseWarning } from "./services/review-diff-page.js";
+import { diffFilesHeading, omittedHandWrittenFiles, pageDiff, staleBaseWarning } from "./services/review-diff-page.js";
 import { producedBlock, ticketHasRepo } from "./services/no-repo-wording.js";
 import { resolveReviewer } from "./services/review-policy.js";
 import { activeRows, latestRows } from "./services/review-kinds.js";
@@ -488,12 +488,15 @@ export function registerDecisionTools(
             const one = await review.diffPath(input.ticketId, input.path, scope.companyId, pin ?? undefined);
             const changed = one.files.length ? one.files : d.files.map((f) => f.path);
             if (!changed.includes(input.path)) return fail(`${input.path} is not one of this branch's changed files, so there are no changes to show for it. Changed files:\n${changed.join("\n") || "(none)"}`);
-            if (one.cut || !one.diff) {
+            if (one.cut && one.diff) {
+              // BOS-4661: when the runner returned only part of a file (its size cut), show that part with a plain cut note.
+              paged = pageDiff({ diff: one.diff, path: input.path, offset: input.offset, files: changed, truncated: one.truncated, cut: true });
+            } else if (one.cut || !one.diff) {
               paged = {
                 text: `The runner cut the diff before ${input.path}'s changes, so the review tool could not show them (${one.truncated ? "the runner truncated the diff at its size limit" : "the runner returned no section for it"}).\nRead it with tickets file "${input.path}" at the branch head, or with git in the review copy: git diff ${d.baseCommit.slice(0, 12)}...HEAD -- "${input.path}".`,
               };
             } else {
-              paged = pageDiff({ diff: one.diff, path: input.path, offset: input.offset, files: changed, truncated: one.truncated });
+              paged = pageDiff({ diff: one.diff, path: input.path, offset: input.offset, files: changed, truncated: one.truncated, cut: one.cut });
             }
           } else {
             paged = pageDiff({ diff: d.diff, offset: input.offset, files: d.files.map((f) => f.path), truncated: d.truncated, cutFiles: d.cutFiles });
@@ -514,7 +517,13 @@ export function registerDecisionTools(
           // BOS-2986: a diff the runner couldn't measure from main says so first, and its file list isn't called the branch's.
           // BOS-3123: a branch that changes GitHub workflows says its new CI steps haven't run yet.
           const wfLine = workflowWarningLine(changedWorkflowFiles(d.files.map((f) => f.path)));
-          return text(`${staleBaseWarning(staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${checklist}${setup}${live}${squeeze}${gate}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(staleBase)}\n${files || "(none)"}\n\n${patch}${d.truncated ? "\n[diff truncated by the runner]" : ""}`);
+          const onlyGeneratedCapped = !!d.cutFiles?.length && d.cutFiles.every((c) => c.reason === "generated") && omittedHandWrittenFiles(d).length === 0;
+          const truncNote = d.truncated
+            ? onlyGeneratedCapped
+              ? "\n[diff truncated by the runner: only generated files were capped; every hand-written file is shown above.]"
+              : "\n[diff truncated by the runner]"
+            : "";
+          return text(`${staleBaseWarning(staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${checklist}${setup}${live}${squeeze}${gate}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(staleBase)}\n${files || "(none)"}\n\n${patch}${truncNote}`);
         }
         if (!input.verdict) return fail("Give the verdict.");
         // BOS-2864: a ticket made after the rule can't be approved holding a criterion no agent can observe from the runner.

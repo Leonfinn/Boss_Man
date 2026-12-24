@@ -8,23 +8,27 @@ import type { Db } from "../db/client.js";
 import { projects, ticketImages, tickets, ticketTransitions } from "../db/schema.js";
 import { hasSeededMarker, isLayoutCandidatePath, layoutFiles, MARKER_PREFIX_BYTES, renderCheckRefusal, renderTestCandidates } from "./render-check-gate.js";
 import { diffSections, sectionWasCut } from "./review-diff-page.js";
+import { fetchDiffPaths } from "./list-guard-move.js";
 
 type Reads = {
   diff(ticketId: string, companyId?: string): Promise<WorkspaceDiff>;
   readFile(ticketId: string, path: string, companyId?: string): Promise<{ text: string; truncated: boolean }>;
   /** BOS-4661: one file's diff, for a changed screen file the runner cut out of the full diff. */
   diffPath?(ticketId: string, path: string, companyId?: string): Promise<{ diff: string; truncated: boolean; cut?: boolean }>;
+  /** BOS-4661: whether the runner can fetch one file's diff, so an older runner is not asked for a full diff per file. */
+  canDiffPath?(ticketId: string, companyId?: string): Promise<boolean>;
 };
 
 /** BOS-4661: read the changed screen files' diffs that the runner cut, so a big snapshot can't hide a page's JSX. */
 async function completeLayoutDiff(review: Reads, ticketId: string, companyId: string, d: WorkspaceDiff): Promise<WorkspaceDiff> {
   if (!d.truncated || !review.diffPath) return d;
+  if (review.canDiffPath && !(await review.canDiffPath(ticketId, companyId).catch(() => false))) return d;
   const secs = new Map(diffSections(d.diff).map((s) => [s.path, d.diff.slice(s.start, s.end)]));
   const missing = d.files
     .map((f) => f.path)
     .filter((p) => isLayoutCandidatePath(p) && (!secs.has(p) || sectionWasCut(secs.get(p)!)));
   if (!missing.length) return d;
-  const fetched = await Promise.all(missing.map((p) => review.diffPath!(ticketId, p, companyId).then((r) => (r.cut ? "" : r.diff), () => "")));
+  const fetched = await fetchDiffPaths(review, ticketId, companyId, missing);
   const extra = fetched.filter(Boolean).join("\n");
   return extra ? { ...d, diff: `${d.diff}\n${extra}` } : d;
 }

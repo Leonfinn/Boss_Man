@@ -115,6 +115,14 @@ export async function diffPath(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   }
 }
 
+/** BOS-4661: whether this ticket's runner can fetch one file's diff (feature "diff-path"). Older runners fall back to the full diff, so the move-to-review guards skip fetching on them. */
+export async function canDiffPath(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<boolean> {
+  const { db, deps, ticketWithRepo } = ctx;
+  const { t } = await ticketWithRepo(ticketId, companyId);
+  const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
+  return !!runner && deps.runners.can(runner.id, "diff-path");
+}
+
 /**
  * BOS-3150: only the ticket's branch head, for sweeps that compare it with a commit. A runner with "branch-head" reads it with one
  * rev-parse (no fetch, repo lock or diff); an older runner is asked for the full diff as before. The same head either way.
@@ -387,12 +395,13 @@ export async function submit(
       // doing so poisons passedHead() and bounces the entire round back to in_progress at merge.
       throw new ReviewError(409, "Couldn't read the branch's current commit from the runner, so your approval wasn't recorded. Retry submitting your review (or read the diff again first).");
     }
-    // BOS-4661: an approval that would pass the round must say how hand-written files were read when the
-    // review tool couldn't show them in full. Generated files (capped snapshots) alone don't trigger this.
-    const wouldPass = evaluate(rows.map((r) => (r.id === row.id ? { ...r, status: "approved" as const } : r))) === "passed";
-    if (input.reviewerAgentId && row.readHead && wouldPass) {
+    // BOS-4661: every agent approval on a code branch must say how hand-written files were read when the review
+    // tool couldn't show them in full. Generated files (capped snapshots) alone don't trigger this. This runs for
+    // every reviewer (not only the one that completes the round) and never skips when the diff can't be read.
+    if (input.reviewerAgentId && needsBranchHead) {
       const d = await this.diff(ticketId).catch(() => null);
-      const missing = d ? omittedHandWrittenFiles(d) : [];
+      if (!d) throw new ReviewError(409, "Couldn't read the branch's diff from the runner, so I can't check whether any hand-written files were left out. Retry submitting your review (or read the diff again first).");
+      const missing = omittedHandWrittenFiles(d);
       if (missing.length && !outsideDiffNote(input.summary)) throw new ReviewError(422, outsideDiffRefusal(missing));
     }
     await decide(db, row.id, { status: "approved", notes: input.summary?.trim() || null, head: approvedHead, readHead: approvedHead ?? row.readHead });

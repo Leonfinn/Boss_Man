@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { composeReviewDiff } from "@boss-man/shared";
-import { omittedDiffFiles, omittedHandWrittenFiles, pageDiff } from "../src/services/review-diff-page.js";
+import { composeReviewDiff, parseDiffSections as parseDiffSectionsSafe } from "@boss-man/shared";
+import { diffSections, omittedDiffFiles, omittedHandWrittenFiles, pageDiff, sectionWasCut } from "../src/services/review-diff-page.js";
 
 const file = (p: string, n: number) => `diff --git a/${p} b/${p}\n--- a/${p}\n+++ b/${p}\n${Array.from({ length: n }, (_, i) => `+line ${i}`).join("\n")}\n`;
 
@@ -99,5 +99,55 @@ describe("BOS-4661: a big generated snapshot cannot hide hand-written source", (
     const r = pageDiff({ diff: sourceA, files: [SOURCE_A, SNAP], truncated: true });
     expect(r.text).toContain(`${SNAP} (left out; generated)`);
     expect(omittedHandWrittenFiles({ files: onlySourceAndSnap, diff: sourceA, truncated: true })).toEqual([]);
+  });
+
+  it("ends every section with a newline before reordering, so a trimmed last file doesn't glue to the snapshot", () => {
+    // The runner's git() trims stdout, so the last section can lack its closing newline.
+    const trimmed = bigSnapshot + sourceA.trimEnd();
+    const composed = composeReviewDiff(trimmed);
+    const trimmedFiles = files.filter((f) => f.path !== SOURCE_B);
+    expect(diffSections(composed.diff).map((s) => s.path)).toEqual([SOURCE_A, SNAP]);
+    expect(omittedHandWrittenFiles({ files: trimmedFiles, diff: composed.diff, truncated: composed.truncated, cutFiles: composed.cutFiles })).toEqual([]);
+    const page1 = pageDiff({ diff: composed.diff, files: trimmedFiles.map((f) => f.path), truncated: composed.truncated, cutFiles: composed.cutFiles });
+    expect(page1.text).not.toContain(`${SOURCE_A} (cut`);
+    expect(page1.text).not.toContain(`${SOURCE_A} (left out`);
+  });
+
+  it("does not treat a source file that merely quotes the cut marker as cut", () => {
+    const src = `diff --git a/${SOURCE_A} b/${SOURCE_A}\n--- /dev/null\n+++ b/${SOURCE_A}\n@@ -0,0 +1,2 @@\n+export const PREFIX = "[diff cut by the runner";\n+export const x = 1;\n`;
+    expect(sectionWasCut(src)).toBe(false);
+    expect(omittedHandWrittenFiles({ files: [{ path: SOURCE_A, added: 2, removed: 0 }], diff: src, truncated: false })).toEqual([]);
+    const page = pageDiff({ diff: src, files: [SOURCE_A], truncated: false });
+    expect(page.text).not.toContain("NOT ALL FILES SHOWN");
+  });
+
+  it("does not let file content forge a diff header with U+2028, U+2029 or a bare CR", () => {
+    for (const sep of ["\u2028", "\u2029", "\r"]) {
+      for (const fake of [SNAP, "apps/server/drizzle/meta/other.snap"]) {
+        const payload = 'export const hidden = "payload";';
+        // A source line contains a line-break character followed by a fake header, then the payload on the next real line.
+        const src = `diff --git a/${SOURCE_A} b/${SOURCE_A}\n--- /dev/null\n+++ b/${SOURCE_A}\n@@ -0,0 +1,3 @@\n+// note${sep}diff --git a/${fake} b/${fake}\n+${payload}\n+export const tail = 3;\n`;
+        const withRealSnapshot = fake === SNAP ? bigSnapshot + src : src;
+        const composed = composeReviewDiff(withRealSnapshot);
+        const sections = parseDiffSectionsSafe(composed.diff);
+        expect(sections.find((s) => s.path === SOURCE_A)?.text).toContain(`+${payload}`);
+        expect(sections.find((s) => s.path === SOURCE_A)?.text).toContain("+export const tail = 3;");
+        if (fake === SNAP) {
+          expect(sections.map((s) => s.path)).toEqual([SOURCE_A, SNAP]);
+          expect(composed.cutFiles).toEqual([{ path: SNAP, reason: "generated" }]);
+        } else {
+          expect(composed.cutFiles).toEqual([]);
+          expect(sections.map((s) => s.path)).toEqual([SOURCE_A]);
+        }
+        expect(
+          omittedHandWrittenFiles({ files: [{ path: SOURCE_A, added: 3, removed: 0 }, ...(fake === SNAP ? [{ path: SNAP, added: 2, removed: 0 }] : [])], diff: composed.diff, truncated: composed.truncated, cutFiles: composed.cutFiles }),
+        ).toEqual([]);
+      }
+    }
+  });
+
+  it("reads git's quoted header for a non-ASCII path", () => {
+    const quoted = `diff --git "a/apps/caf\\303\\251.ts" "b/apps/caf\\303\\251.ts"\n--- /dev/null\n+++ "b/apps/caf\\303\\251.ts"\n@@ -0,0 +1,1 @@\n+x\n`;
+    expect(diffSections(quoted).map((s) => s.path)).toEqual(["apps/café.ts"]);
   });
 });

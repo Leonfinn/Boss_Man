@@ -14,7 +14,7 @@ const GENERATED_PATTERNS = [
   /(?:^|\/)drizzle\/meta\/[^/]+\.json$/,
   /(?:^|\/)(?:pnpm-lock\.yaml|package-lock\.json|yarn\.lock|bun\.lockb?)$/,
   /\.snap$/,
-  /\.(?:min\.js|map)$/,
+  /\.map$/,
 ];
 
 /** Files whose diff is generated, not hand-written: drizzle's migration snapshots, lockfiles, snapshots and maps. */
@@ -23,18 +23,126 @@ export function isGeneratedDiffPath(path: string): boolean {
 }
 
 export type RawDiffSection = { path: string; text: string };
+export type DiffSectionSpan = { path: string; text: string; start: number; end: number };
+
+/** Decode a git C-quoted path (the outer quotes included). */
+function unescapeGitQuoted(quoted: string): string {
+  const inner = quoted.slice(1, -1);
+  const encoder = new TextEncoder();
+  const bytes: number[] = [];
+  const pushText = (t: string) => {
+    for (const b of encoder.encode(t)) bytes.push(b);
+  };
+  const simple: Record<string, string> = { a: "\x07", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v", "\\": "\\", '"': '"' };
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!;
+    if (ch !== "\\") {
+      pushText(ch);
+      continue;
+    }
+    const next = inner[++i];
+    if (next === undefined) {
+      pushText("\\");
+      break;
+    }
+    if (next >= "0" && next <= "7") {
+      let oct = next;
+      for (let k = 0; k < 2; k++) {
+        const peek = inner[i + 1];
+        if (peek === undefined || peek < "0" || peek > "7") break;
+        oct += peek;
+        i++;
+      }
+      bytes.push(parseInt(oct, 8) & 0xff);
+    } else {
+      pushText(simple[next] ?? next);
+    }
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes));
+}
+
+/** Read one path token from a git header, unquoting it when git quoted it. Returns null when the token is malformed. */
+function readGitPathToken(input: string, quotedStart: boolean): { token: string; rest: string } | null {
+  if (!quotedStart) return null;
+  let i = 1;
+  for (; i < input.length; i++) {
+    if (input[i] === "\\") {
+      i++;
+      continue;
+    }
+    if (input[i] === '"') break;
+  }
+  if (i >= input.length) return null;
+  return { token: unescapeGitQuoted(input.slice(0, i + 1)), rest: input.slice(i + 1) };
+}
+
+/**
+ * The old and new path of a `diff --git` line. Handles git's quoted headers (non-ASCII names, quotes, tabs)
+ * as well as the plain `a/<path> b/<path>` form, and only ever looks at one real line of text.
+ */
+function pathsFromHeader(line: string): { oldPath: string; newPath: string } | null {
+  if (!line.startsWith("diff --git ")) return null;
+  const s = line.slice("diff --git ".length);
+  const strip = (token: string, prefix: string) => (token.startsWith(prefix) ? token.slice(prefix.length) : token);
+  if (s.startsWith('"')) {
+    const first = readGitPathToken(s, true);
+    if (!first || !first.rest.startsWith(" ")) return null;
+    const rest = first.rest.slice(1);
+    if (!rest.startsWith('"')) {
+      return rest ? { oldPath: strip(first.token, "a/"), newPath: strip(rest, "b/") } : null;
+    }
+    const second = readGitPathToken(rest, true);
+    if (!second || second.rest !== "") return null;
+    return { oldPath: strip(first.token, "a/"), newPath: strip(second.token, "b/") };
+  }
+  if (!s.startsWith("a/")) return null;
+  const body = s.slice(2);
+  // With --no-renames both sides are the same path, so prefer the " b/" split where the halves match
+  // (this also copes with spaces in the path); fall back to the first split when they differ.
+  let splitAt = -1;
+  let firstAt = -1;
+  for (let idx = body.indexOf(" b/"); idx >= 0; idx = body.indexOf(" b/", idx + 1)) {
+    if (firstAt < 0) firstAt = idx;
+    if (body.slice(0, idx) === body.slice(idx + 3)) {
+      splitAt = idx;
+      break;
+    }
+  }
+  const at = splitAt >= 0 ? splitAt : firstAt;
+  if (at <= 0) return null;
+  return { oldPath: body.slice(0, at), newPath: body.slice(at + 3) };
+}
+
+/**
+ * Split a unified git diff into its file sections, with offsets. Boundaries are real newline characters
+ * only: `^` in a multiline JavaScript regex also matches after U+2028, U+2029 and a bare CR, which let a
+ * line of source file content forge a `diff --git` header. Any text before the first header stays with
+ * the first section, so nothing is dropped silently.
+ */
+export function parseDiffSections(diff: string): DiffSectionSpan[] {
+  const headers: Array<{ start: number; path: string }> = [];
+  let lineStart = 0;
+  while (lineStart <= diff.length) {
+    const nl = diff.indexOf("\n", lineStart);
+    const lineEnd = nl === -1 ? diff.length : nl;
+    const line = diff.slice(lineStart, lineEnd).replace(/\r$/, "");
+    if (line.startsWith("diff --git ")) {
+      headers.push({ start: lineStart, path: pathsFromHeader(line)?.newPath ?? "" });
+    }
+    if (nl === -1) break;
+    lineStart = nl + 1;
+  }
+  if (!headers.length) return [];
+  return headers.map((h, i) => {
+    const start = i === 0 ? 0 : h.start;
+    const end = i + 1 < headers.length ? headers[i + 1]!.start : diff.length;
+    return { path: h.path, start, end, text: diff.slice(start, end) };
+  });
+}
 
 /** Split a unified git diff into its file sections ("diff --git a/x b/y" starts each one). */
 export function splitDiffSections(diff: string): RawDiffSection[] {
-  const out: RawDiffSection[] = [];
-  const re = /^diff --git a\/(.+?) b\/(.+)$/gm;
-  let last: { path: string; start: number } | null = null;
-  for (let m = re.exec(diff); m; m = re.exec(diff)) {
-    if (last) out.push({ path: last.path, text: diff.slice(last.start, m.index) });
-    last = { path: m[2]!, start: m.index };
-  }
-  if (last) out.push({ path: last.path, text: diff.slice(last.start) });
-  return out;
+  return parseDiffSections(diff).map(({ path, text }) => ({ path, text }));
 }
 
 export type DiffCutFile = { path: string; reason: "generated" | "size" };
@@ -60,7 +168,7 @@ function cutToBytes(text: string, maxBytes: number): string {
 
 /** The note the runner puts in a capped generated file's section, saying how to read the whole file. */
 export function generatedCutNote(path: string, shownBytes: number, totalBytes: number): string {
-  return `${RUNNER_CUT_PREFIX}: ${path} is a generated file, so its diff was capped at ${shownBytes} of ${totalBytes} bytes. Read the whole file with tickets file "${path}", or with git in the review copy; asking for this one file's diff with path "${path}" returns it within the same cap.]`;
+  return `${RUNNER_CUT_PREFIX}: ${path} is a generated file, so its diff was capped at ${shownBytes} of ${totalBytes} bytes. Read the whole file with git in the review copy (tickets file "${path}" stops at 256 KiB), or ask for this one file's diff with path "${path}" (capped to the same limit).]`;
 }
 
 /**
@@ -78,6 +186,9 @@ export function composeReviewDiff(full: string, maxBytes = DIFF_MAX_BYTES, gener
   const rendered = parts.map((part) => {
     const generated = isGeneratedDiffPath(part.path);
     let text = part.text;
+    // The runner trims git's stdout, so the last section can arrive without its closing newline. End every
+    // section with one before reordering, or a moved snapshot's header gets glued onto the previous file's line.
+    if (!text.endsWith("\n")) text += "\n";
     if (generated) {
       const total = byteLength(text);
       if (total > generatedMaxBytes) {

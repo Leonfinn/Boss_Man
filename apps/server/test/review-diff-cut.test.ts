@@ -9,7 +9,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { projects, reviewRequests, tickets } from "../src/db/schema.js";
+import { agents, projects, reviewRequests, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 
@@ -48,6 +48,7 @@ async function setup() {
   const reg = (await req("POST", `/api/companies/${co.company.id}/runner`)).json() as { runnerId: string };
   const runner = {
     diff: BASE as WorkspaceDiff,
+    diffFails: false,
     byPath: { [SOURCE]: { ...BASE, diff: SOURCE_SECTION, truncated: false } } as Record<string, WorkspaceDiff>,
   };
   const connect = (feats: string[]) => {
@@ -57,8 +58,10 @@ async function setup() {
         const requestId = (c as { requestId?: string }).requestId;
         if (!requestId) return true;
         const ok = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId, ok: true, data }));
-        if (c.type === "workspace.diff") ok(c.path ? (runner.byPath[c.path] ?? { ...runner.diff, diff: "", truncated: true }) : runner.diff);
-        else if (c.type === "workspace.head") ok({ head: HEAD });
+        if (c.type === "workspace.diff") {
+          if (runner.diffFails) queueMicrotask(() => built.runners.resolveReply({ requestId, ok: false, error: "runner diff timed out" }));
+          else ok(c.path ? (runner.byPath[c.path] ?? { ...runner.diff, diff: "", truncated: true }) : runner.diff);
+        } else if (c.type === "workspace.head") ok({ head: HEAD });
         else queueMicrotask(() => built.runners.resolveReply({ requestId, ok: false, error: `no reply for ${c.type}` }));
         return true;
       },
@@ -103,6 +106,7 @@ describe("BOS-4661: review tool with a cut diff", () => {
     expect(out).toContain("NOT ALL FILES SHOWN");
     expect(out).toContain(`${SNAP} (cut; generated)`);
     expect(out).toContain(`${SOURCE} (left out; hand-written)`);
+    expect(out).not.toContain("only generated files were capped");
   });
 
   it("returns a changed file's diff by path from a runner that can fetch one file", async () => {
@@ -158,8 +162,65 @@ describe("BOS-4661: review tool with a cut diff", () => {
     const t = await ctx.ticket();
     const shown = await review(ctx.rev.id, t.id, { action: "diff" });
     expect(shown).toContain(`${SNAP} (cut; generated)`);
+    expect(shown).toContain("only generated files were capped");
     const ok = await review(ctx.rev.id, t.id, { action: "submit", verdict: "approved", summary: "Looks right." });
     expect(ok).toContain("Approved");
     expect(ok).not.toContain("Outside the diff:");
+  });
+
+  it("checks every agent approval, not only the one that completes the round, even when the reviewer never opened the diff", async () => {
+    const [rev2] = await ctx.db.insert(agents).values({ companyId: ctx.co.company.id, name: "Infra Rev", role: "worker", agentKind: "claude" }).returning();
+    const [rev3] = await ctx.db.insert(agents).values({ companyId: ctx.co.company.id, name: "Sec Rev", role: "worker", agentKind: "claude" }).returning();
+    const t = await ctx.ticket();
+    await ctx.db.insert(reviewRequests).values([
+      { ticketId: t.id, kind: "infra", reviewerAgentId: rev2!.id, round: 1, status: "pending" },
+      { ticketId: t.id, kind: "security", reviewerAgentId: rev3!.id, round: 1, status: "pending" },
+    ]);
+    // The first reviewer has not read the diff and will not complete the round; the refusal must still apply.
+    const first = await review(ctx.rev.id, t.id, { action: "submit", verdict: "approved", summary: "Looks right." });
+    expect(first).toContain("couldn't show in full");
+    expect(first).toContain(SOURCE);
+    const second = await review(rev2!.id, t.id, { action: "submit", verdict: "approved", summary: "Looks right." });
+    expect(second).toContain("couldn't show in full");
+    expect(second).toContain(SOURCE);
+    // With the note, the first approval is recorded and waits for the others.
+    const ok = await review(ctx.rev.id, t.id, {
+      action: "submit",
+      verdict: "approved",
+      summary: "Looks right.\nOutside the diff: read apps/server/src/feature.ts with git in the review copy.",
+    });
+    expect(ok).toContain("waiting for the other reviews");
+    expect((await ctx.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id))).find((r) => r.kind === "code")?.status).toBe("approved");
+  });
+
+  it("refuses approval with a retry message when the diff cannot be read at submit", async () => {
+    // Head still reads (branch-head), but the diff fails: the check must refuse rather than treat it as nothing missing.
+    ctx.connect(["branch-head"]);
+    ctx.runner.diffFails = true;
+    const t = await ctx.ticket();
+    const out = await review(ctx.rev.id, t.id, { action: "submit", verdict: "approved", summary: "Looks right." });
+    expect(out).toContain("Couldn't read the branch's diff");
+    expect((await ctx.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id)))[0]?.status).toBe("pending");
+  });
+
+  it("does not treat a source file quoting the cut marker as cut", async () => {
+    const markerSource = section(SOURCE, ['export const PREFIX = "[diff cut by the runner";', "export const other = 2;"]);
+    ctx.runner.diff = { ...BASE, files: [{ path: SOURCE, added: 2, removed: 0 }], diff: markerSource, truncated: false, cutFiles: [] };
+    const t = await ctx.ticket();
+    const shown = await review(ctx.rev.id, t.id, { action: "diff" });
+    expect(shown).not.toContain("NOT ALL FILES SHOWN");
+    const ok = await review(ctx.rev.id, t.id, { action: "submit", verdict: "approved", summary: "Looks right." });
+    expect(ok).toContain("Approved");
+    expect(ok).not.toContain("Outside the diff:");
+  });
+
+  it("shows the part of a cut hand-written file that was returned, with a cut note, instead of discarding it", async () => {
+    ctx.connect(["diff-path"]);
+    ctx.runner.byPath[SOURCE] = { ...BASE, files: BASE.files, diff: SOURCE_SECTION, truncated: true, cutFiles: [{ path: SOURCE, reason: "size" }] };
+    const t = await ctx.ticket();
+    const out = await review(ctx.rev.id, t.id, { action: "diff", path: SOURCE });
+    expect(out).toContain("+export const feature = 1;");
+    expect(out).toContain("NOT shown in full");
+    expect(out).not.toContain("cut the diff before");
   });
 });
