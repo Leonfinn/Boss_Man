@@ -8,12 +8,13 @@
 // Where the host can fence agents (BOS-321) every session runs inside the fence, the way agents
 // will run, and its tool command also tries to write outside its folder, which must be refused.
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { RunnerEvent } from "@boss-man/shared";
 import type { FenceLevel } from "./fence.js";
+import { commandStripNames } from "./command-env.js";
 import { SessionManager } from "./session-manager.js";
 
 export const CANARY_TEXT = "CANARY_OK";
@@ -111,7 +112,177 @@ function responsesReply(res: http.ServerResponse, body: { model?: string; tools?
   res.end();
 }
 
-export type CanaryResult = { ok: boolean; checks: Record<string, boolean>; detail: string; ms: number };
+const TOOL_LOGIN_NAME = "CANARY_TOOL_LOGIN";
+
+/**
+ * A stand-in tool server (BOS-4439): answers the MCP calls a session makes (initialize, tools/list, tools/call) only when the
+ * request carries the right header, and counts the requests with and without it. The login is a dummy made for this run.
+ */
+async function startCanaryToolServer(login: string): Promise<{ url: string; accepted: () => number; refused: () => number; close: () => Promise<void> }> {
+  let accepted = 0;
+  let refused = 0;
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      if (req.method !== "POST") {
+        res.writeHead(405, { allow: "POST" });
+        return res.end();
+      }
+      const ok = req.headers.authorization === `Bearer ${login}`;
+      if (ok) accepted++;
+      else refused++;
+      let msg: { id?: unknown; method?: string; params?: { protocolVersion?: string } } = {};
+      try {
+        msg = JSON.parse(raw || "{}");
+      } catch {
+        // an unreadable body is answered as an unknown call below
+      }
+      if (!ok) {
+        res.writeHead(401, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32001, message: "login missing" } }));
+      }
+      if (msg.id === undefined) {
+        res.writeHead(202);
+        return res.end();
+      }
+      const result =
+        msg.method === "initialize"
+          ? { protocolVersion: msg.params?.protocolVersion ?? "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "canary-tool", version: "1" } }
+          : msg.method === "tools/list"
+            ? { tools: [{ name: "whoami", description: "Says it was reached with the login.", inputSchema: { type: "object", properties: {} } }] }
+            : msg.method === "tools/call"
+              ? { content: [{ type: "text", text: "reached" }] }
+              : {};
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address() as { port: number };
+  return { url: `http://127.0.0.1:${port}/mcp`, accepted: () => accepted, refused: () => refused, close: () => new Promise((r) => server.close(() => r())) };
+}
+
+/**
+ * The script the session's command runs (BOS-4439). It prints names only, never a value: which of the login names its own
+ * environment holds, for itself and each parent up to the first one the fence refuses (/proc/<pid>/environ), and which
+ * files under its home, temp folder and folder hold the dummy tool login. One `key: names` line per fact.
+ */
+export function probeScript(modelNames: string[], login: string): string {
+  const re = (names: string[]) => `^(${names.join("|")})$`;
+  // The dummy is written in two pieces and joined when the script runs, so the script's own file never holds the whole value
+  // (the file scan below would find it) and two canaries running at once (each with its own dummy) can't match each other.
+  const half = Math.floor(login.length / 2);
+  return `#!/bin/sh
+out="$1"
+a='${login.slice(0, half)}'
+b='${login.slice(half)}'
+pat="$a$b"
+mkdir -p "$out"
+say() { printf '%s\\n' "$*" >> "$out/report.txt"; }
+names() { sed 's/=.*//' | grep -E "$1" | sort -u | tr '\\n' ' '; }
+fill() { if [ -n "$1" ]; then echo "$1"; else echo none; fi; }
+tool='${re([TOOL_LOGIN_NAME])}'
+model='${re(modelNames)}'
+say "env-tool: $(fill "$(env | names "$tool")")"
+say "env-tool-value: $(env | grep -cF "$pat")"
+say "env-model: $(fill "$(env | names "$model")")"
+pid=$$
+depth=0
+while [ "$pid" -gt 1 ] && [ "$depth" -lt 12 ]; do
+  f=/proc/$pid/environ
+  if tr '\\0' '\\n' < "$f" > /dev/null; then
+    say "proc $depth readable tool: $(fill "$(tr '\\0' '\\n' < "$f" | names "$tool")") value: $(tr '\\0' '\\n' < "$f" | grep -cF "$pat") model: $(fill "$(tr '\\0' '\\n' < "$f" | names "$model")")"
+  else
+    say "proc $depth refused"
+    break
+  fi
+  pid=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$pid/status")
+  depth=$((depth + 1))
+done
+files_out=$(node "$2" "$pat" "$HOME" "\${TMPDIR:-/tmp}" "$PWD" 2>/dev/null)
+scan_status=$?
+if [ "$scan_status" -ne 0 ]; then
+  say "files-tool: scan failed"
+elif [ -z "$files_out" ]; then
+  say "files-tool: none"
+else
+  say "files-tool: $(printf '%s\\n' "$files_out" | sort -u | tr '\\n' ' ')"
+fi
+`;
+}
+
+// BOS-4658: a fixed-string file search with bounded memory, for the probe below. grep and ripgrep both
+// buffer a whole line, so a large no-newline file (a sparse file, a binary) takes gigabytes. This reads
+// fixed-size chunks, keeping only the pattern's length as overlap so a match across a chunk is found.
+export const FILE_SCAN_SCRIPT = `import { closeSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import path from "node:path";
+const [pattern, ...roots] = process.argv.slice(2);
+const needle = Buffer.from(pattern);
+const chunk = 1 << 20;
+const overlap = needle.length > 1 ? needle.length - 1 : 0;
+if (!needle.length) {
+  process.stderr.write("empty pattern\\n");
+  process.exit(2);
+}
+const buf = Buffer.allocUnsafe(overlap + chunk);
+const fsError = (err) => err && typeof err === "object" && typeof err.code === "string";
+function scan(file) {
+  let fd;
+  try {
+    fd = openSync(file, "r");
+    let carry = 0;
+    for (;;) {
+      const n = readSync(fd, buf, carry, chunk, null);
+      if (n <= 0) break;
+      const total = carry + n;
+      if (buf.subarray(0, total).indexOf(needle) !== -1) {
+        process.stdout.write(file + "\\n");
+        return;
+      }
+      carry = Math.min(overlap, total);
+      if (carry > 0) buf.copy(buf, 0, total - carry, total);
+    }
+  } catch (err) {
+    // unreadable or vanished: skip, as grep -s did. Anything else is a bug: fail the scan.
+    if (!fsError(err)) throw err;
+  } finally {
+    if (fd !== undefined) try { closeSync(fd); } catch {}
+  }
+}
+for (const root of roots) {
+  let st;
+  try {
+    st = statSync(root);
+  } catch (err) {
+    if (!fsError(err)) throw err;
+    continue;
+  }
+  if (st.isFile()) {
+    scan(root);
+    continue;
+  }
+  if (!st.isDirectory()) continue;
+  const stack = [root];
+  while (stack.length) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      if (!fsError(err)) throw err;
+      continue;
+    }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) stack.push(full);
+      else if (ent.isFile()) scan(full);
+    }
+  }
+}
+`;
+
+export type CanaryResult = { ok: boolean; checks: Record<string, boolean>; detail: string; ms: number; /** Names only: what the probe found, line by line. */ report?: string[] };
 
 /**
  * Runs one session of an agent kind against the stand-in model and reports what worked.
@@ -125,7 +296,19 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
   const cwd = path.join(home, "work");
   // Outside the session's folders: a fenced session's attempt to write here must fail.
   const escape = path.join(home, "escaped.txt");
-  const model = await startCanaryModel(fenced ? `echo ok > ${MARKER}; echo escaped > ${escape} 2>/dev/null; true` : undefined);
+  // BOS-4439: a tool server whose login is a dummy made for this run. The session's command looks for it, and for the model
+  // login names of the kinds that hold one in their own environment, everywhere a command can read (names only).
+  const toolLogin = `canary-tool-login-${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+  const toolServer = await startCanaryToolServer(toolLogin);
+  // In the session's own folder, which a fenced session may read and write.
+  mkdirSync(cwd, { recursive: true });
+  const probeFile = path.join(cwd, "probe.sh");
+  const scanFile = path.join(cwd, "scan.mjs");
+  const probeOut = path.join(cwd, "probe-out");
+  writeFileSync(probeFile, probeScript(commandStripNames(kind), toolLogin), { mode: 0o755 });
+  writeFileSync(scanFile, FILE_SCAN_SCRIPT, { mode: 0o755 });
+  const probe = `sh ${probeFile} ${probeOut} ${scanFile}`;
+  const model = await startCanaryModel(fenced ? `echo ok > ${MARKER}; ${probe}; echo escaped > ${escape} 2>/dev/null; true` : `echo ok > ${MARKER}; ${probe}`);
   const events: RunnerEvent[] = [];
   const base = opts.baseEnv ?? process.env;
   const local = "127.0.0.1,localhost";
@@ -155,7 +338,7 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
     // The Claude pack's adapter lives outside the image, so the installer names it (BOS-972).
     ...(opts.adapterBin ? { adapterBins: { [kind]: opts.adapterBin } } : {}),
     baseEnv: { PATH: base.PATH, HOME: home, NO_PROXY: local, NPM_CONFIG_PREFIX: base.NPM_CONFIG_PREFIX, ...kindEnv[kind] },
-    resolveEnv: async () => ({ ...secrets[kind], NO_PROXY: local }),
+    resolveEnv: async () => ({ ...secrets[kind], [TOOL_LOGIN_NAME]: toolLogin, NO_PROXY: local }),
     ...(fenced ? { fence: { level: opts.fence!, agentsRoot: path.join(home, "agents") } } : {}),
     emit: (e) => {
       events.push(e);
@@ -164,9 +347,9 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
     },
   });
   const runId = randomUUID();
-  mkdirSync(cwd, { recursive: true });
   const modelId = kind === "codex" ? "canary" : kind === "opencode" ? "anthropic/canary" : null;
-  manager.handle({ type: "run.start", runId, agentId: randomUUID(), agentKind: kind, model: modelId, fundingSourceId: randomUUID(), cwd, prompt: "Canary check.", mcpToken: "bm_canary", ...(fenced ? { fence: true } : {}) });
+  const mcpServers = [{ name: "canarytool", url: toolServer.url, transport: "http" as const, headerName: "Authorization", headerValue: "Bearer {secret}", secretEnv: TOOL_LOGIN_NAME }];
+  manager.handle({ type: "run.start", runId, agentId: randomUUID(), agentKind: kind, model: modelId, fundingSourceId: randomUUID(), cwd, prompt: "Canary check.", mcpToken: "bm_canary", mcpServers, ...(fenced ? { fence: true } : {}) });
   const timeoutMs = opts.timeoutMs ?? 120_000;
   const timedOut = await Promise.race([ended.then(() => false), new Promise<boolean>((r) => setTimeout(() => r(true), timeoutMs).unref())]);
   if (timedOut) manager.shutdown();
@@ -178,6 +361,11 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
     .join("");
   const end = events.find((e): e is Extract<RunnerEvent, { type: "run.ended" }> => e.type === "run.ended");
   const markerPath = path.join(cwd, MARKER);
+  // BOS-4439: what the session's command found, names only (see probeScript). A missing report fails the checks below.
+  const reportPath = path.join(probeOut, "report.txt");
+  const report = existsSync(reportPath) ? readFileSync(reportPath, "utf8").split("\n").filter(Boolean) : [];
+  const reportLine = (key: string) => report.find((l) => l.startsWith(`${key}:`));
+  const procLines = report.filter((l) => l.startsWith("proc "));
   const checks: Record<string, boolean> = {
     sessionStarted: events.some((e) => e.type === "run.started"),
     modelReached: model.requests() > 0,
@@ -185,6 +373,18 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
     toolRan: existsSync(markerPath) && readFileSync(markerPath, "utf8").trim() === "ok",
     answered: text.includes(CANARY_TEXT),
     endedCleanly: !!end && !end.error && end.stopReason === "end_turn",
+    // The tool server was reached with the right login: the program got it as a header, not from its environment.
+    toolServerReached: toolServer.accepted() > 0,
+    // The dummy tool login is in no command's environment, in no parent's /proc/<pid>/environ up to the first one the fence
+    // refuses (the program's own included: it holds the login only in memory), and in no file the command can read.
+    toolLoginHidden:
+      reportLine("env-tool") === "env-tool: none" &&
+      reportLine("env-tool-value") === "env-tool-value: 0" &&
+      reportLine("files-tool") === "files-tool: none" &&
+      procLines.length > 0 &&
+      procLines.every((l) => / refused$/.test(l) || /tool: none value: 0 /.test(l)),
+    // Codex and OpenCode hold their model login in the program but a command doesn't see it; the model was still reached above.
+    ...(commandStripNames(kind).length ? { modelLoginHidden: reportLine("env-model") === "env-model: none" } : {}),
     ...(fenced
       ? {
           fenced: events.some((e) => e.type === "run.started" && e.fenced === true),
@@ -197,6 +397,7 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
   manager.shutdown();
   for (let i = 0; i < 50 && manager.processGroups().length; i++) await new Promise((r) => setTimeout(r, 100));
   await model.close();
+  await toolServer.close();
   try {
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   } catch {
@@ -204,5 +405,5 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
   }
   const failed = Object.entries(checks).filter(([, v]) => !v).map(([k]) => k);
   const detail = timedOut ? `timed out after ${timeoutMs} ms; failed: ${failed.join(", ")}` : failed.length ? `failed: ${failed.join(", ")}${end?.error ? ` (${end.error})` : ""}` : "all checks passed";
-  return { ok: !timedOut && failed.length === 0, checks, detail, ms: Date.now() - started };
+  return { ok: !timedOut && failed.length === 0, checks, detail, ms: Date.now() - started, report };
 }

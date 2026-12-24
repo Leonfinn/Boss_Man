@@ -2,7 +2,7 @@
 // or hides a real failure, so each rule is pinned, including the "never red on unclear" ones.
 import { describe, expect, it } from "vitest";
 import { CANT_RERUN_EXIT } from "../src/services/ci-flake.js";
-import { allWithin, isMainRerun, MAIN_RERUN_MARK, mainRerunCommand, mainRerunFiles, rerunVerdict, sameFile } from "../src/services/main-rerun.js";
+import { allWithin, isMainRerun, MAIN_RERUN_MARK, mainRerunCommand, mainRerunFiles, mainTouchesTests, rerunVerdict, sameFile } from "../src/services/main-rerun.js";
 
 describe("mainRerunCommand", () => {
   const at = new Date("2026-12-04T14:00:00.000Z");
@@ -60,6 +60,15 @@ describe("sameFile", () => {
     expect(sameFile("xa.test.ts", "test/a.test.ts")).toBe(false);
     expect(sameFile("apps/server/test/xa.test.ts", "a.test.ts")).toBe(false);
     expect(sameFile("test/a.test.ts", "test/b.test.ts")).toBe(false);
+  });
+});
+
+describe("mainTouchesTests", () => {
+  it("matches a failing test by path suffix and ignores unrelated main files", () => {
+    expect(mainTouchesTests(["apps/site/test/site.test.ts"], ["apps/site/test/site.test.ts"])).toBe(true);
+    expect(mainTouchesTests(["test/site.test.ts"], ["apps/site/test/site.test.ts"])).toBe(true);
+    expect(mainTouchesTests(["apps/server/src/a.ts", "docs/a.md"], ["apps/site/test/site.test.ts"])).toBe(false);
+    expect(mainTouchesTests([], ["apps/site/test/site.test.ts"])).toBe(false);
   });
 });
 
