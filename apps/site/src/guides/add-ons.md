@@ -40,6 +40,8 @@ Penpot is an open-source design tool. Boss Man runs it as a separate Compose pro
 
 To give agents access, open **Settings → Tools and deploys → Penpot** and save its address and the agent account's access token. Boss Man opens that address in the network guard by itself, so there is no `.env` line to add. Back it up with `scripts/backup-penpot.sh`. The full steps, including giving agents access, are in [`docs/15-penpot.md`](@repo/blob/main/docs/15-penpot.md) and [`docs/16-penpot-agent-setup.md`](@repo/blob/main/docs/16-penpot-agent-setup.md).
 
+**If you don't need Penpot for a while.** Take it down with the command from step 2, ending in `down` instead of `up -d`. Never add `-v`, which deletes your designs. Boss Man then shows Penpot as "stopped on purpose" under **Settings → Server and runner → This server**, in **This host**, with the command to start it again. It gives no warning and sends no alert. If Penpot crashes, Boss Man still warns you.
+
 ## Runner add-ons: extra tools for agents
 
 Runner add-ons are tools built into the runner image, such as a browser agents can drive. Two exist: `agent-browser`, a headless Chrome (a browser with no window) that agents drive from the shell to open pages, click, fill forms and take screenshots; and `webkit`, Safari's browser engine, for checks that should look the way they do in Safari (close to Safari, but not Safari itself).
