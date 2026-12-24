@@ -1240,7 +1240,7 @@ export async function buildApp(opts: AppOptions) {
     // BOS-2581: a milestone the owner put in the CEO's hands turning At risk or Late; tells only.
     milestoneRisk: () => milestoneRisk.run(),
     // BOS-3715: an open ticket three or more finished ones wait on is marked urgent and the CEO told once.
-    raiseCrowded: () => raiseCrowdedBlockers(db, { wake: (input) => scheduler.wake(input) }),
+    raiseCrowded: () => raiseCrowdedBlockers(db, { wake: (input) => scheduler.wake(input), log: (message) => app.log.error(message) }),
     // BOS-2863: an event check ends 7 days after go-live; it closes as "not observed" and its assignee is warned a day before.
     // BOS-2934: also the old watches, builds watching their own event, and builds left with only their check tickets.
     // BOS-3016: first, the one-time split of builds left Blocked on a watch with no check ticket, so this pass can close them.

@@ -22,6 +22,7 @@ import { goLiveWaitWords } from "@boss-man/shared";
 import { landingEtas, lineClearAt, turnOverdue } from "./landing-turn-eta.js";
 import { companyReleaseWindows } from "./release-window.js";
 import { ciBudgetWaitWords } from "./github-write-limiter.js";
+import { crowdedBlockers } from "./wait-chain.js";
 
 /** BOS-1942: the place a check job's record names: a check worker by its name, or the company runner (the server's own machine). */
 const placeOf = (workerId: string | null, worker: string | null) => (workerId ? (worker ?? "a check worker") : "company runner");
@@ -346,6 +347,9 @@ export type RecentRow = {
   stageLine?: string;
 };
 
+/** BOS-3715: an open ticket three or more finished tickets are waiting on, as the Merge queue's top section names it. */
+export type CrowdedBlockerView = { ticketId: string; ref: string | null; title: string; state: string; assignee: string | null; waitingFinished: number; waitingRefs: string[] };
+
 export type MergeQueueView = {
   companyId: string;
   slots: number;
@@ -382,6 +386,8 @@ export type MergeQueueView = {
   landingTurns?: LandingTurnView[];
   /** BOS-3211: each project whose release window is open: workflow-file changes wait until the next Release run ends. Absent when none is. */
   releaseWindows?: Array<{ projectId: string; project: string; label: string; closes: string; why: string; closesBy: string }>;
+  /** BOS-3715: open tickets three or more finished tickets are waiting on; shown at the top of the Merge queue. Absent when none are. */
+  crowdedBlockers?: CrowdedBlockerView[];
 };
 
 /** One plain line from a check's last output: the first error-looking line, or the last line. */
@@ -808,6 +814,19 @@ export function mergeQueueService(
       const t = now();
       const [company] = await db.select({ prefix: companies.ticketPrefix, brakeLimit: companies.holdStartsMergesWaiting }).from(companies).where(eq(companies.id, companyId));
       const prefix = company?.prefix ?? null;
+      // BOS-3715: finished tickets held behind one open ticket; that ticket is marked urgent and shown at the top here.
+      const crowded = await crowdedBlockers(db, { companyId }).catch(() => []);
+      const crowdedTickets = crowded.length
+        ? await db
+            .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, assignee: agents.name })
+            .from(tickets)
+            .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
+            .where(inArray(tickets.id, crowded.map((c) => c.ticketId)))
+        : [];
+      const crowdedRows: CrowdedBlockerView[] = crowded.flatMap((c) => {
+        const t = crowdedTickets.find((x) => x.id === c.ticketId);
+        return t ? [{ ticketId: c.ticketId, ref: ticketRef(prefix, t.number), title: t.title, state: t.state, assignee: t.assignee ?? null, waitingFinished: c.waitingFinished, waitingRefs: c.waitingRefs }] : [];
+      });
 
       const { live, slotOf, restarted, checkStart, ciWait, ciBudgetWait, turnWait, ranOnOf } = await liveMerges(companyId);
       // BOS-3945: each seat's GitHub CI restart history, read from the merge records, so a run that restarted says why.
@@ -1281,6 +1300,7 @@ export function mergeQueueService(
         clearAt: clearAt === null ? null : new Date(clearAt).toISOString(),
         clearTickets,
         ...(estimateUnreliable ? { estimateUnreliable } : {}),
+        ...(crowdedRows.length ? { crowdedBlockers: crowdedRows } : {}),
         ...(landingTurns.length ? { landingTurns } : {}),
         ...(await (async () => {
           const windows = await companyReleaseWindows(db, companyId, t).catch(() => []);

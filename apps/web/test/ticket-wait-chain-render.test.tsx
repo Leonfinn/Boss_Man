@@ -61,7 +61,7 @@ const fourLinks: WaitChainLink[] = [
 const page = (inner: string) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:24px;max-width:1100px"><div class="card" style="margin-bottom:16px"><strong>Passed, held:</strong> the reviews passed.</div>${inner}</main></body></html>`;
 
 const heldHtml = page(renderToStaticMarkup(<TicketWaitChain t={t} chain={{ links: fourLinks, chainEnds: true }} approved={false} />));
-const approvedHtml = page(renderToStaticMarkup(<TicketWaitChain t={t} chain={{ links: [fourLinks[0]!], chainEnds: true }} approved={true} />));
+const approvedHtml = page(renderToStaticMarkup(<TicketWaitChain t={t} chain={{ links: fourLinks, chainEnds: true }} approved={true} />));
 
 /** Read the chain card: its text, the number of working links, and whether anything crosses the card's content edge. */
 const read = () => {
@@ -116,6 +116,7 @@ describe.skipIf(!browser)("ticket wait chain in a real browser (BOS-3715)", () =
         const got = await p.evaluate(read);
         expect(got.text).toContain("This approval did not put the work live");
         expect(got.text).toContain("approved; merges after APP-50, which is in progress with Bartholomew Featherstonehaugh");
+        expect(got.text).toContain("the list ends at APP-53 (Ready to start with Dana)");
         expect(got.overflow).toBeLessThanOrEqual(1);
         expect(await p.evaluate(contentEdgeProblems, { boxSelector: '[data-ticket-wait-chain="true"]' })).toEqual([]);
       } finally {
