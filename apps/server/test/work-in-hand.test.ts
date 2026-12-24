@@ -38,7 +38,8 @@ async function setup() {
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json() as { id: string };
   const other = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Colleague" })).json() as { id: string };
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
-  built.runners.connect(reg.runnerId, () => true);
+  const sent: unknown[] = [];
+  built.runners.connect(reg.runnerId, (m) => sent.push(m) > 0);
   const [manager] = await db.insert(agents).values({ companyId: company.id, name: "Boss", role: "manager", agentKind: "claude" } as never).returning();
   const clients: Client[] = [];
   const mcp = async (agentId: string) => {
@@ -68,7 +69,7 @@ async function setup() {
   const count = (agentId?: string) => workInHandCount(db, { companyId: company.id, ...(agentId ? { agentId } : {}) });
   /** The agent holds the default 4: one in progress, one blocked, one in Being checked, one put back in Backlog. */
   const four = async () => [await parked("in_progress"), await parked("blocked"), await parked("review", { checkHoldAt: new Date() }), await parked("backlog")];
-  return { ...built, db, close, req, cookie, company, ceo, project, worker, other, manager: manager!, mcp, clients, reply, ticket, parked, row, start, limits, count, four };
+  return { ...built, db, close, req, cookie, company, ceo, project, worker, other, manager: manager!, mcp, clients, reply, ticket, parked, row, start, limits, count, four, sent };
 }
 
 const HELD = /^Waiting: Engineer has 4 tickets in hand \(limit 4\): (\S+-\d+, ){3}\S+-\d+; this starts when one is merged, done or cancelled\.$/;
@@ -135,6 +136,10 @@ describe("a start is refused when the agent's work in hand is at the limit", () 
     expect(await canStartNow(c.db, await c.row(t.id))).toBe(false);
     await c.scheduler.wake({ agentId: c.worker.id, ticketId: t.id, reason: "assigned", note: "Please start." });
     await c.scheduler.tick();
+    // The run is told why, and is not sent to work it cannot reach from this ticket's folder.
+    const told = JSON.stringify(c.sent);
+    expect(told).toContain("so it stays in Ready and starts by itself when one is merged, done or cancelled. (Not started.)");
+    expect(told).not.toContain("landing work already in hand");
     await c.sweeps.run();
     await c.scheduler.tick();
     expect((await c.row(t.id)).systemState).toBe("ready");

@@ -1,5 +1,5 @@
 {
-  "id": "133c6904-fd02-4bda-8443-704082835b54",
+  "id": "027c51ed-4e37-4433-97a6-49a2c185e0b6",
   "prevId": "911d6c28-4f2c-43fa-9a70-e341867778f1",
   "version": "7",
   "dialect": "postgresql",
@@ -5591,6 +5591,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "signin_stop_reason": {
+          "name": "signin_stop_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "used_up_until": {
           "name": "used_up_until",
           "type": "timestamp with time zone",
@@ -10481,6 +10487,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "agy_stop_reason": {
+          "name": "agy_stop_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -13459,24 +13471,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "first_started_at": {
-          "name": "first_started_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "kept_mark_by": {
-          "name": "kept_mark_by",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "kept_mark_at": {
-          "name": "kept_mark_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
         "wip_held_at": {
           "name": "wip_held_at",
           "type": "timestamp with time zone",
@@ -13648,28 +13642,6 @@
           ],
           "isUnique": false,
           "where": "\"tickets\".\"monitor_at\" is not null",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "tickets_in_hand": {
-          "name": "tickets_in_hand",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "assignee_agent_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"tickets\".\"first_started_at\" is not null and \"tickets\".\"merged_at\" is null and \"tickets\".\"system_state\" <> 'done'",
           "concurrently": false,
           "method": "btree",
           "with": {}
