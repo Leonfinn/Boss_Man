@@ -6,10 +6,16 @@
 const MASK = "[redacted]";
 const SECRET_WORD = "(?:token|secret|password|passwd|api[_-]?key|authorization|bearer|credential|private[_-]?key)";
 
+// In both key patterns group 1 is what stands between the key and its value.
 /** `"password":`, `'api_key' =>` and the escaped `\"token\":`, with whatever follows the secret word inside the quotes. */
-const quotedKey = () => new RegExp(`${SECRET_WORD}[^"'\\\\=:\\r\\n]{0,64}\\\\*["']\\s*[=:]>?\\s*`, "gi");
-/** `password=`, `API_KEY: `, `Bearer `, `passwordFile => `; a quoted value may start on the next, indented line. */
-const bareKey = () => new RegExp(`${SECRET_WORD}[A-Za-z0-9_-]*[=:> \\t]+(?:\\r?\\n[ \\t]+(?=\\\\*["']))?`, "gi");
+const quotedKey = () => new RegExp(`${SECRET_WORD}[^"'\\\\=:\\r\\n]{0,64}(\\\\*["']\\s*[=:]>?\\s*)`, "gi");
+/**
+ * `password=`, `API_KEY: `, `Bearer `, `passwordFile => `; a quoted value may start on the next, indented line.
+ * Group 1 is optional so that a secret word with no value after it is matched too, to the end of its run of letters, and stepped over.
+ * Were it required, "tokentokentoken…" would be read to its end again from every "token" in it: 107 s for one 640 KB line, before
+ * recovery starts. No secret is lost: every key in one run ends at the same place, so either all have a value after them or none has.
+ */
+const bareKey = () => new RegExp(`${SECRET_WORD}[A-Za-z0-9_-]*([=:> \\t]+(?:\\r?\\n[ \\t]+(?=\\\\*["']))?)?`, "gi");
 
 /** The value read so far ends in a scheme or another key (`Bearer`, `{password:`, `x;token=`), so the next word is a secret too. */
 const ENDS_IN_A_KEY = new RegExp(`(?:${SECRET_WORD}[A-Za-z0-9_-]*\\\\*["']?[=:>]*|basic|negotiate)$`, "i");
@@ -89,6 +95,7 @@ function hideValues(text: string, key: RegExp, hide: (text: string, at: number) 
   let out = "";
   let at = 0;
   for (let m = key.exec(text); m; m = key.exec(text)) {
+    if (!m[1]) continue; // a secret word with no value after it
     const valueAt = m.index + m[0].length;
     const { shown, end } = hide(text, valueAt);
     out += text.slice(at, valueAt) + shown;

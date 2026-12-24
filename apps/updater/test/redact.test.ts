@@ -93,6 +93,19 @@ describe("BOS-4180: secrets in the evidence log", () => {
     expect(redactEvidence(`postgres://u:a'${TAIL}@db:5432/x`)).toBe("postgres://[redacted]@db:5432/x");
   });
 
+  test("reads a very long run of secret words once, so evidence never holds recovery up, and still hides the value after it", () => {
+    // 40 log lines of 16 KB is the most the watchman reads. Reading the run again from every word in it takes over 10 s on a fast
+    // machine at this length; reading it once takes milliseconds, so the limit leaves a slow machine plenty of room.
+    const LIMIT_MS = 4_000;
+    const run = "token".repeat(60_000);
+    const startedAt = performance.now();
+    const out = redactEvidence(`${run}\n${run}=${S}\nafter`);
+    const took = performance.now() - startedAt;
+    // Compared here, not by the matcher: a failure would print 600 KB.
+    expect(out === `${run}\n${run}=[redacted]\nafter`).toBe(true);
+    expect(took).toBeLessThan(LIMIT_MS);
+  });
+
   test("hides everything the BOS-4025 patterns hid, over 20,000 mixed lines", () => {
     // A fixed seed: the same lines on every run and every machine.
     let seed = 4180;

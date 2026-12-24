@@ -735,7 +735,11 @@ export function createWatchman(deps: WatchDeps) {
     standAside?: boolean;
     cause: string;
     action: string;
-    /** A container was started, stopped or signalled: this pass counts as one attempt, however it ended. */
+    /**
+     * A container was started or stopped, or a server found waiting in standby was promoted: this pass counts as one attempt, however
+     * it ended. Promoting a server at the end of a boot we only waited for does not count: it finishes that boot, nothing is
+     * restarted, and the boot grace window bounds it.
+     */
     touched: boolean;
     recovered: boolean;
     timedOut?: boolean;

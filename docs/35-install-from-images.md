@@ -321,6 +321,8 @@ Pushes to your phone through your own ntfy server come as one more release file,
 
 The built-in `updater` container checks Boss Man every minute (through `proxy` at `/api/ready`, requiring a leader answer). It stands aside during initial boot, updates, colour switches, soaking trials and rollbacks.
 
+**Not yet confirmed on a real host (24 Dec 2026).** The automatic restart, the promotion and the limit on a server that keeps crashing, as described below, have been tested against a fake Docker only.
+
 If Boss Man stops answering for 3 consecutive minutes (about 3 minutes):
 
 - The updater saves redacted diagnostics (container states, exit codes and the last 40 log lines of the live server) into its `updater-state` volume (`watch-evidence.log`, rotated once to `watch-evidence.prev.log`, capped at 256 KiB per file / 512 KiB total).
@@ -371,6 +373,8 @@ Every container on the packaged install keeps at most 3 files of 10 MB (30 MB) o
      ```
      docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy
      ```
+
+     On a [TrueNAS app install](#truenas-scale) this changes the containers but not the file saved on the Apps screen. If TrueNAS makes the app again from that file, the limit is lost and the notice comes back: run the command again. Read from TrueNAS's documentation and code, not yet confirmed on a real TrueNAS machine (24 Dec 2026).
 
   2. **Each company's network guard:** it gets the limit when that company's runner next restarts after the update that brings the new launcher.
   3. **`launcher` and `updater`:** the updater recreates them, and the first update after this change is still made by the older updater, so they get the limit at the next update after that one. Pressing **Install** as usual does steps 2 and 3; only step 1 needs the one-off command.
