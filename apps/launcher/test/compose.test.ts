@@ -48,3 +48,21 @@ describe("docker-compose.yml", () => {
     expect(anchor?.["claude-pack"]).toBeUndefined();
   });
 });
+
+// BOS-3938: one line in the settings file gives pnpm back its own choice, on every way a runner is made.
+describe("BOSSMAN_PACKAGE_IMPORT_METHOD", () => {
+  const value = "${BOSSMAN_PACKAGE_IMPORT_METHOD:-}";
+  const read = (file: string) =>
+    parse(readFileSync(path.join(root, file), "utf8"), { merge: true }) as { services: Record<string, { environment?: Record<string, string> }> };
+
+  it("reaches the launcher and the runner compose starts itself", () => {
+    const { services } = read("docker-compose.yml");
+    expect(services.launcher?.environment).toMatchObject({ BOSSMAN_PACKAGE_IMPORT_METHOD: value });
+    expect(services["runner-app-co"]?.environment).toMatchObject({ npm_config_package_import_method: value });
+  });
+
+  it("reaches the launcher the updater makes on an install from images", () => {
+    const lines = Object.values(read("docker-compose.images.yml").services).flatMap((s) => (s.environment?.UPDATER_LAUNCHER_ENV ?? "").split("\n").map((l) => l.trim()));
+    expect(lines).toContain(`BOSSMAN_PACKAGE_IMPORT_METHOD=${value}`);
+  });
+});

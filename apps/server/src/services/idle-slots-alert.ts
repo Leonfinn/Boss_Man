@@ -5,8 +5,8 @@
 // ticket is left. It counts during quiet hours too: the card names the hold instead of staying silent. BOS-3714: not during
 // an update hold, or for agents whose account is used up: those causes have their own alerts.
 // The waiting clock lives in `settings`, so a server restart does not restart the quarter hour.
-import { and, asc, desc, eq, inArray, isNull, like, notInArray } from "drizzle-orm";
-import { ticketRef } from "@boss-man/shared";
+import { and, asc, desc, eq, inArray, isNull, like, notInArray, or } from "drizzle-orm";
+import { SHARE_HELD_LIKE, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, runs, settings, tickets, wakes } from "../db/schema.js";
 import type { ClearWhen } from "./alert-clearing.js";
@@ -52,12 +52,12 @@ export async function nothingRunningFacts(db: Db, companyId: string, now: Date):
   return { workRuns, waiting };
 }
 
-/** BOS-3714: agents of the company with a wake held for a used-up account (BOS-3701): they can run nothing until its reset. */
-async function usedUpAgentIds(db: Db, companyId: string): Promise<Set<string>> {
+/** Agents of the company with a wake held for a used-up account (BOS-3714) or for the company's share (DR-099): both name their own end. */
+async function accountHeldAgentIds(db: Db, companyId: string): Promise<Set<string>> {
   const rows = await db
     .selectDistinct({ agentId: wakes.agentId })
     .from(wakes)
-    .where(and(eq(wakes.companyId, companyId), eq(wakes.status, "deferred"), like(wakes.statusReason, USED_UP_LIKE)));
+    .where(and(eq(wakes.companyId, companyId), eq(wakes.status, "deferred"), or(like(wakes.statusReason, USED_UP_LIKE), like(wakes.statusReason, SHARE_HELD_LIKE))));
   return new Set(rows.map((r) => r.agentId));
 }
 
@@ -116,12 +116,12 @@ export function idleSlotsSweep(
         // BOS-3714: nothing runs for a cause Boss Man already names elsewhere, so no card, and the quarter hour starts afresh
         // once the cause is over. An update hold stops every run on purpose (its own fault comes if it outlives its end,
         // stuck-ledger.ts update-wait-overdue); on 2-5 Dec nearly every update's drain raised this card, 83 in all. Agents
-        // whose account is used up wait for its reset, which the used-up alert (BOS-3701) names. A ticket of any other agent
-        // still counts.
+        // whose account is used up wait for its reset, which the used-up alert (BOS-3701) names, and those their company's share
+        // holds (DR-099) start by themselves, as each ticket says. A ticket of any other agent still counts.
         const hold = (await opts.holdReason?.().catch(() => null)) ?? null;
         if (hold) continue;
-        const usedUp = await usedUpAgentIds(db, c.id);
-        if (facts.waiting.every((w) => usedUp.has(w.agentId))) continue;
+        const accountHeld = await accountHeldAgentIds(db, c.id);
+        if (facts.waiting.every((w) => accountHeld.has(w.agentId))) continue;
         holding.push(c.id);
         const key = `${CLOCK_KEY}${c.id}`;
         const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, key));
