@@ -17,9 +17,9 @@ interface Plan {
 
 /**
  * Plays a whole week: `turns` times an hour, every company that wants to work asks the rule, and works only if it may.
- * The rule gets one step an hour, as DR-099 says a caller will pass them.
+ * The rule gets one step an hour, as DR-099 says a caller will pass them; with `exact`, one step a turn.
  */
-function play({ shares, lending, asks, urgent = {}, outside = () => 0 }: Plan, turns: number) {
+function play({ shares, lending, asks, urgent = {}, outside = () => 0 }: Plan, turns: number, exact = false) {
   const companies = Object.keys(asks);
   const used: Record<string, number> = Object.fromEntries(companies.map((c) => [c, 0]));
   const waited: Record<string, number> = { ...used };
@@ -27,10 +27,11 @@ function play({ shares, lending, asks, urgent = {}, outside = () => 0 }: Plan, t
   let whole = 0;
   let fullAt: number | null = null;
   for (let hour = 0; hour < HOURS; hour++) {
-    const now = { weekLeft: 1 - hour / HOURS, used: {} as Record<string, number>, outside: 0 };
+    let now = { weekLeft: 1 - hour / HOURS, used: {} as Record<string, number>, outside: 0 };
     steps.push(now);
     for (let turn = 0; turn < turns; turn++) {
       const at = hour + turn / turns;
+      if (exact && turn) steps.push((now = { weekLeft: 1 - at / HOURS, used: {}, outside: 0 }));
       now.outside += outside(at) / turns;
       whole += outside(at) / turns;
       for (const c of companies) {
@@ -80,6 +81,19 @@ describe("the six example weeks in DR-099", () => {
       }
     });
   }
+
+  it("gives everyone the same week when it looks every 10 minutes and the totals are hourly", () => {
+    let furthest = 0;
+    for (const { plan } of weeks)
+      for (const lending of [true, false]) {
+        const hourly = play({ ...plan, shares, lending }, 6).used;
+        const exact = play({ ...plan, shares, lending }, 6, true).used;
+        for (const c of Object.keys(shares)) furthest = Math.max(furthest, Math.abs(hourly[c]! - exact[c]!));
+        // Its promised part: Cedar spreads its work inside its share, so it gets all it asks for until the plan is full.
+        if (!plan.urgent && !plan.outside && plan.asks.Cedar === steady) expect(hourly.Cedar).toBeGreaterThan(8.4 - 0.05);
+      }
+    expect(furthest).toBeLessThan(0.1);
+  });
 });
 
 describe("random weeks", () => {
