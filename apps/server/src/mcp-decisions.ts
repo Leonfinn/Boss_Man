@@ -456,11 +456,22 @@ export function registerDecisionTools(
             : "";
           // BOS-2820: a project with no repo has no diff; its result is its wiki pages and attachments, so list those to read.
           if (!(await ticketHasRepo(db, rt.id))) return text(`${checklist}${setup}${await producedBlock(db, scope.companyId, rt.id)}`);
-          const d = await review.diff(input.ticketId, scope.companyId);
+          // BOS-4656: every page of one diff must stay on the base and head page 1 read. A first page (no path/offset)
+          // starts a fresh diff and re-pins; a later page (offset or path) uses the pin, and is refused if the diff it
+          // would show isn't that exact one (the branch moved, the base can't be read, or an older runner ignored the pin).
+          const firstPage = !input.path && !input.offset;
+          const pin = firstPage ? null : await review.diffPin(rt.id, scope.agentId);
+          if (!firstPage && !pin && input.offset) {
+            return fail("There is no first page on record for this diff, so offset cannot be matched to one diff. Call review action diff again with no offset to start again from the first page.");
+          }
+          const d = await review.diff(input.ticketId, scope.companyId, "base", pin ?? undefined);
+          if (pin && (d.baseCommit !== pin.baseCommit || d.head !== pin.head)) {
+            return fail(`This page came from a different diff (base ${d.baseCommit.slice(0, 12)}, head ${d.head.slice(0, 12)}; page 1 used base ${pin.baseCommit.slice(0, 12)}, head ${pin.head.slice(0, 12)}). Call review action diff again with no offset to start again from the first page.`);
+          }
+          if (!pin) await review.saveDiffPin(rt.id, scope.agentId, { baseCommit: d.baseCommit, head: d.head, staleBase: d.staleBase ?? null });
           // BOS-1567: remember the head this diff showed, so submit can refuse an approval if the branch moved since.
-          // A later page on another head than the stored one means the diff was read across two heads: start again.
-          const readBefore = await review.noteRead(input.ticketId, scope.agentId, d.head);
-          const movedMidRead = !!input.offset && !!readBefore && !!d.head && readBefore !== d.head;
+          await review.noteRead(input.ticketId, scope.agentId, d.head);
+          const staleBase = pin ? (pin.staleBase ?? undefined) : d.staleBase;
           // Keep the agent's context in check: the file list always, the patch up to 60 KB.
           const files = d.files.map((f) => `${f.path} (+${f.added} -${f.removed})`).join("\n");
           const paged = pageDiff({ diff: d.diff, path: input.path, offset: input.offset });
@@ -477,11 +488,10 @@ export function registerDecisionTools(
             squeezed.length > 0
               ? `SQUEEZE FAILED, a must-fix before you approve: the quick check of this head passed, but its squeeze step ran these changed test files on one slow, busy CPU and they failed: ${squeezed.join(", ")}. They pass at the gate and fail on GitHub's 2.5 to 5 times slower machines. Request changes until each is fixed (a time limit tuned to our machines, or a short fixed sleep), and the fix shows the old test failing and the fixed one passing under scripts/squeeze-test.sh.\n\n`
               : "";
-          const moved = movedMidRead ? "The branch moved since your first page; start again from offset 0 so you read one head throughout.\n\n" : "";
           // BOS-2986: a diff the runner couldn't measure from main says so first, and its file list isn't called the branch's.
           // BOS-3123: a branch that changes GitHub workflows says its new CI steps haven't run yet.
           const wfLine = workflowWarningLine(changedWorkflowFiles(d.files.map((f) => f.path)));
-          return text(`${staleBaseWarning(d.staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${moved}${checklist}${setup}${live}${squeeze}${gate}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${d.staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(d.staleBase)}\n${files || "(none)"}\n\n${patch}${d.truncated ? "\n[diff truncated by the runner]" : ""}`);
+          return text(`${staleBaseWarning(staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${checklist}${setup}${live}${squeeze}${gate}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(staleBase)}\n${files || "(none)"}\n\n${patch}${d.truncated ? "\n[diff truncated by the runner]" : ""}`);
         }
         if (!input.verdict) return fail("Give the verdict.");
         // BOS-2864: a ticket made after the rule can't be approved holding a criterion no agent can observe from the runner.

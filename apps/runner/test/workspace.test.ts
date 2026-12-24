@@ -452,6 +452,50 @@ describe("git workspaces (R38)", () => {
     expect(ownerApprovedFiles(stale.files.map((f) => f.path))).toEqual(["CLAUDE.md", "scripts/check-all.sh", "scripts/check-threads.mjs"]);
   });
 
+  // BOS-4656: later pages of one diff must stay on page 1's base and head, never be served from another diff.
+  it("keeps a pinned diff on page 1's base and head, and refuses when the branch moved or the base is gone (BOS-4656)", async () => {
+    const r = remote();
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    const w = await ws.ensure(spec);
+    // Main moves after the copy was made, and the branch merges it in, so page 1's merge-base is ahead of the
+    // ticket's recorded start (which the stale fallback below would use).
+    r.commit("main before");
+    git(w.path, "fetch", "-q", "origin");
+    git(w.path, "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-edit", "origin/main");
+    writeFileSync(path.join(w.path, "ticket.txt"), "ours\n");
+    git(w.path, "add", "ticket.txt");
+    git(w.path, "commit", "-qm", "Ticket work");
+    const page1 = await ws.diff(spec, undefined, "main");
+    expect(page1.baseCommit).not.toBe(w.baseCommit);
+    const pin = { baseCommit: page1.baseCommit, head: page1.head };
+
+    // Main moves and the fresh base can no longer be read: an unpinned call falls back to the recorded start,
+    // while a pinned page still diffs page 1's exact base and head.
+    r.commit("main moved");
+    const stale = await ws.diff(spec, undefined, "no-such-branch");
+    expect(stale.baseCommit).not.toBe(page1.baseCommit);
+    expect(stale.staleBase).toBeTruthy();
+    const pinned = await ws.diff(spec, undefined, "no-such-branch", {}, pin);
+    expect(pinned.baseCommit).toBe(page1.baseCommit);
+    expect(pinned.head).toBe(page1.head);
+    expect(pinned.files.map((f) => f.path)).toEqual(["ticket.txt"]);
+    expect(pinned.staleBase).toBeUndefined();
+
+    // A moved branch is refused, with the instruction to start again from page 1.
+    writeFileSync(path.join(w.path, "later.txt"), "later\n");
+    git(w.path, "add", "later.txt");
+    git(w.path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Later work");
+    const moved = await ws.diff(spec, undefined, "main", {}, pin).then(() => null, (e: Error) => e);
+    expect(moved?.message).toMatch(/branch moved since the first page/);
+    expect(moved?.message).toMatch(/start again from the first page/);
+
+    // A base commit that can no longer be read is refused the same way.
+    const gone = await ws.diff(spec, undefined, "main", {}, { baseCommit: "0".repeat(40), head: git(w.path, "rev-parse", "HEAD") }).then(() => null, (e: Error) => e);
+    expect(gone?.message).toMatch(/base commit of this diff/);
+    expect(gone?.message).toMatch(/start again from the first page/);
+  });
+
   it("reports the tree of the head it read, even when a commit lands mid-diff", async () => {
     const r = remote();
     const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
