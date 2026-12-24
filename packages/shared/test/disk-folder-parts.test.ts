@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { foldersOnThisDisk, INSIDE_MAX, SMALLER_PARTS, topParts, type InsidePart } from "../src/disk-breakdown.js";
-import { ceilingFor } from "../src/folder-ceilings.js";
+import { ceilingFor, FOLDER_CEILINGS } from "../src/folder-ceilings.js";
 
 const GB = 1024 ** 3;
 const total = (parts: readonly InsidePart[]) => parts.reduce((a, p) => a + p.bytes, 0);
@@ -69,6 +69,12 @@ describe("two runners on one disk (one per company)", () => {
     expect(foldersOnThisDisk([opencode(9)], 500 * GB).here[0]).not.toHaveProperty("runners");
     // A runner on another disk is not in this disk's sum, so it does not raise the ceiling either.
     expect(foldersOnThisDisk([opencode(9), { ...opencode(9), totalBytes: 900 * GB }], 500 * GB).here[0]).not.toHaveProperty("runners");
-    expect(ceilingFor("claude", 2)).toBeNull();
+    expect(ceilingFor("workspaces", 2)).toBeNull(); // no ceiling stays no ceiling
+  });
+
+  it("Claude's run history has a ceiling of 3 GB for each runner, and names its clean-up (BOS-4102)", () => {
+    expect(ceilingFor("claude")).toBe(3 * GB);
+    expect(ceilingFor("claude", 2)).toBe(6 * GB);
+    expect(FOLDER_CEILINGS.claude.cleanUp).toContain("agent-history.ts");
   });
 });
