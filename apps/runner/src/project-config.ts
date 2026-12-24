@@ -1,6 +1,6 @@
 // BOS-4629: what a project folder holds for Codex and OpenCode. A run takes no settings from it.
 // This reads files the project wrote, outside the fence: it says which file, never what is in it.
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 
 const MAX_BYTES = 1024 * 1024;
@@ -34,10 +34,13 @@ type Finding = "add-on" | "unread" | null;
 function declaresAddOn(text: string): Finding {
   const body = text.charCodeAt(0) === BYTE_ORDER_MARK ? text.slice(1) : text;
   if (ODD_BREAKS.some((mark) => body.includes(mark))) return "unread";
-  const string = /"[^"\\\r\n]*(?:\\.[^"\\\r\n]*)*"/.source;
+  // The closing quote is optional so a match never fails after an opening one; without that, an unclosed string is
+  // rescanned from each of its quotes and holds the runner for minutes. JSON.parse still rejects it.
+  const string = /"[^"\\\r\n]*(?:\\.[^"\\\r\n]*)*"?/.source;
   const json = body
     .replace(new RegExp(`(${string})|//[^\\r\\n]*|/\\*[\\s\\S]*?(?:\\*/|$)`, "g"), (_m, kept: string | undefined) => kept ?? " ")
     .replace(new RegExp(`(${string})|,(?=\\s*[}\\]])`, "g"), (_m, kept: string | undefined) => kept ?? "");
+  if (!json.trim()) return null;
   let odd = false;
   const doc: unknown = JSON.parse(json, (key, value: unknown) => {
     // OpenCode's reader would make this the object's prototype, and take settings from it.
@@ -50,14 +53,22 @@ function declaresAddOn(text: string): Finding {
   return listed.some((v) => v !== undefined && !(Array.isArray(v) && v.length === 0)) ? "add-on" : null;
 }
 
+/** The file's text, or null past `max` bytes. A kernel file reports size 0, so only the read itself can tell. */
+function textUpTo(fd: number, max: number): string | null {
+  const bytes = Buffer.alloc(max + 1);
+  let length = 0;
+  for (let got = 1; got > 0 && length <= max; length += got) got = readSync(fd, bytes, length, bytes.length - length, null);
+  return length > max ? null : bytes.toString("utf8", 0, length);
+}
+
 function readConfig(file: string): Finding {
   let fd: number | undefined;
   try {
     // Non-blocking, so a named pipe left in the project can't hold the runner.
     fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > MAX_BYTES) return "unread";
-    return declaresAddOn(readFileSync(fd, "utf8"));
+    if (!fstatSync(fd).isFile()) return "unread";
+    const text = textUpTo(fd, MAX_BYTES);
+    return text === null ? "unread" : declaresAddOn(text);
   } catch (err) {
     return gone(err) ? null : "unread";
   } finally {
@@ -132,12 +143,22 @@ const SETTINGS = {
   opencode: ["opencode.json", "opencode.jsonc", ".opencode"],
 };
 
+// Only for the note, so a path that can't be looked at (.codex as a plain file or a link to itself) counts as absent.
+function listed(file: string): boolean {
+  try {
+    lstatSync(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** One run-log line when the project holds settings the program was told not to load. */
 export function unloadedSettingsNote(kind: "codex" | "opencode", cwd: string): string | null {
   const { folders, repository } = foldersUp(cwd);
   const inProject = repository ? folders : folders.slice(0, 1);
   const root = inProject.at(-1)!;
-  const found = inProject.flatMap((folder) => SETTINGS[kind].map((name) => path.join(folder, name))).filter((file) => lstatSync(file, { throwIfNoEntry: false }));
+  const found = inProject.flatMap((folder) => SETTINGS[kind].map((name) => path.join(folder, name))).filter(listed);
   if (!found.length) return null;
   const program = kind === "codex" ? "Codex" : "OpenCode";
   return `This project has its own ${program} settings (${found.map((file) => shown(root, file)).join(", ")}). They were not loaded: a run uses only your settings and Boss Man's.`;

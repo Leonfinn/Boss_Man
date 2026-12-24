@@ -6,9 +6,17 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { opencodeAddOnRefusal } from "../src/project-config.js";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { opencodeAddOnRefusal, unloadedSettingsNote } from "../src/project-config.js";
 import { SessionManager } from "../src/session-manager.js";
+
+// A kernel file (/proc/self/pagemap) reports size 0 and keeps giving bytes. Reading a real one in a test could take the
+// machine down on a regression, so an ordinary file is made to report no size instead.
+const kernel = vi.hoisted(() => ({ noSizes: false }));
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  return { ...fs, fstatSync: (fd: number) => (kernel.noSizes ? Object.assign(fs.fstatSync(fd), { size: 0 }) : fs.fstatSync(fd)) };
+});
 
 const BIN = process.env.OPENCODE_BIN ?? spawnSync("sh", ["-c", "command -v opencode"], { encoding: "utf8" }).stdout.trim();
 const NOTES = "PROJECT-NOTES-7731";
@@ -132,6 +140,45 @@ describe("what the runner gives OpenCode", () => {
     expect(opencodeAddOnRefusal(at.cwd)).toMatch("couldn't read opencode.json");
   });
 
+  it("refuses a linked file that reports no size and holds more than the limit", () => {
+    const at = place();
+    const big = path.join(at.home, "big.json");
+    writeFileSync(big, `{}${" ".repeat(1024 * 1024)}`);
+    symlinkSync(big, path.join(at.cwd, "opencode.json"));
+    kernel.noSizes = true;
+    try {
+      expect(opencodeAddOnRefusal(at.cwd)).toMatch("couldn't read opencode.json");
+    } finally {
+      kernel.noSizes = false;
+    }
+  });
+
+  it.each([
+    ["an unclosed string of escaped quotes", `"${'\\"'.repeat(50_000)}`],
+    ["comments that never close", "/* ".repeat(30_000)],
+    ["commas before a long gap", `[${",".repeat(50_000)}${" ".repeat(50_000)}`],
+  ])("reads %s about as fast as an ordinary file of that size", (_what, hostile) => {
+    const at = place();
+    const took = (text: string) => {
+      writeFileSync(path.join(at.cwd, "opencode.json"), text);
+      const from = performance.now();
+      opencodeAddOnRefusal(at.cwd);
+      return performance.now() - from;
+    };
+    const baseline = took(`{"a":"${"x".repeat(hostile.length)}"}`);
+    // Catches a reader that rescans from each character, which takes seconds at this size.
+    expect(took(hostile)).toBeLessThan(baseline * 50 + 200);
+  });
+
+  it.each([
+    ["a plain file", (cwd: string) => writeFileSync(path.join(cwd, ".codex"), "x")],
+    ["a link to itself", (cwd: string) => symlinkSync(".codex", path.join(cwd, ".codex"))],
+  ])("stops nothing over the run-log note when .codex is %s", (_what, plant) => {
+    const at = place();
+    plant(at.cwd);
+    expect(unloadedSettingsNote("codex", at.cwd)).toBeNull();
+  });
+
   it("looks up to the repository root, also through a link", () => {
     const at = place();
     put(path.join(at.cwd, ".opencode", "plugin", "planted.js"), "x");
@@ -149,6 +196,8 @@ describe("what the runner gives OpenCode", () => {
     put(path.join(at.cwd, "opencode.json"), '{ "$schema": "https://opencode.ai/config.json", "instructions": ["docs/*.md"], "plugin": [] }');
     put(path.join(at.cwd, ".opencode", "command", "hello.md"), "hello");
     put(path.join(at.cwd, ".opencode", "plugin", "README.md"), "not code");
+    put(path.join(at.cwd, "opencode.jsonc"), "// nothing yet\n");
+    put(path.join(at.cwd, ".opencode", "opencode.json"), "");
     expect(opencodeAddOnRefusal(at.cwd)).toBeNull();
   });
 });

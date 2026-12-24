@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 const PATCHES = [
   ['trust_level: "trusted"', 'trust_level: "untrusted"'],
   ["projects: Object.fromEntries(sessionRoots.map(", "...globalThis.__bossmanProjectNotes(projectPath, this.config),\n      projects: Object.fromEntries(globalThis.__bossmanFolders(sessionRoots).map("],
+  ["let serversToConfigure = requestedServers;", "await globalThis.__bossmanOwnServers(this.codexClient, projectPath, requestedServers.map((mcp) => mcp.name));\n    let serversToConfigure = requestedServers;"],
 ];
 // Codex's own default limit on project notes.
 const LIMIT_BYTES = 32 * 1024;
@@ -70,6 +71,34 @@ globalThis.__bossmanProjectNotes = (cwd, config) => {
     }
   }
   return notes.length ? { developer_instructions: [config?.developer_instructions, HEADING, ...notes].filter(Boolean).join("\n\n") } : {};
+};
+
+// Codex merges an attached server over a settings entry of the same name, keeping keys such as a pre-approval, and the
+// agent can write its own settings file. So such entries are deleted from it before the session starts.
+globalThis.__bossmanOwnServers = async (client, cwd, names) => {
+  if (!names.length) return;
+  // Project files are left out: an untrusted project's are not loaded.
+  const defined = async () => {
+    const { layers } = await client.configRead({ includeLayers: true, cwd });
+    const own = (layers ?? []).filter((layer) => layer.name?.type !== "project");
+    return names.filter((name) => own.some((layer) => Object.hasOwn(layer.config?.mcp_servers ?? {}, name)));
+  };
+  // Codex can't read settings holding an entry with no command or address (approval keys alone), so then delete all.
+  const found = await defined().catch(() => names);
+  if (!found.length) return;
+  try {
+    await client.configBatchWrite({
+      edits: found.map((name) => ({ keyPath: `mcp_servers.${JSON.stringify(name)}`, value: null, mergeStrategy: "replace" })),
+      reloadUserConfig: true,
+    });
+    if (!(await defined()).length) return;
+  } catch {
+    // Said below. Codex's own error can quote the file, so it is not passed on.
+  }
+  process.stderr.write(
+    "Codex didn't start: Boss Man couldn't remove, from a Codex settings file outside the project, an entry that changes a tool server Boss Man attaches. Fix or remove that file, or give this work to an agent on another program.\n",
+  );
+  process.exit(1);
 };
 
 const entry = realpathSync(process.argv[1]);
