@@ -129,10 +129,74 @@ describe("the Shares between companies block (BOS-4677)", () => {
     block(status({ shares: sharesView({ total: 0, shares: [], noShare: [{ companyId: "a", name: "Acme" }, { companyId: "b", name: "Birch" }, { companyId: "c", name: "Cedar" }] }) }));
     fireEvent.click(screen.getByRole("button", { name: "Set shares" }));
     for (const name of ["Acme", "Birch", "Cedar"]) expect(input(name).value).toBe("");
+    expect(screen.queryByRole("button", { name: "Remove all shares" })).toBeNull();
     fireEvent.change(input("Acme"), { target: { value: "60" } });
     fireEvent.change(input("Birch"), { target: { value: "40" } });
     expect(screen.getByText("Shares add up to 100%. Companies with no share can only borrow.")).toBeTruthy();
     expect((screen.getByRole("button", { name: "Save shares" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("shares at 100%: says what happens to companies with no share, and to a company added later, with lending on or off", () => {
+    block(status({ shares: sharesView({ lending: false }) }));
+    changeShares();
+    fireEvent.change(input("Acme"), { target: { value: "60" } });
+    expect(screen.getByText("Shares add up to 100%. Companies with no share can't start routine work on this plan.")).toBeTruthy();
+    cleanup();
+    block(status({ shares: sharesView({ lending: true }) }));
+    changeShares();
+    fireEvent.change(input("Acme"), { target: { value: "60" } });
+    expect(screen.getByText("Shares add up to 100%. Companies with no share can only borrow.")).toBeTruthy();
+    cleanup();
+    const all = [{ companyId: "a", name: "Acme", percent: 50 }, { companyId: "b", name: "Birch", percent: 30 }, { companyId: "c", name: "Cedar", percent: 20 }];
+    block(status({ shares: sharesView({ lending: false, total: 100, shares: all, noShare: [] }) }));
+    changeShares();
+    expect(screen.getByText("Shares add up to 100%. A company you add later can't start routine work on this plan until you give it a share.")).toBeTruthy();
+    cleanup();
+    block(status({ shares: sharesView({ lending: true, total: 100, shares: all, noShare: [] }) }));
+    changeShares();
+    expect(screen.getByText("Shares add up to 100%.")).toBeTruthy();
+  });
+
+  it("opens the no-share row and keeps it open while a box in it has an error", () => {
+    block(status());
+    changeShares();
+    const details = document.querySelector<HTMLDetailsElement>("details.share-noshares")!;
+    expect(details.open).toBe(false);
+    fireEvent.change(input("Dune"), { target: { value: "12.5" } });
+    expect(details.open).toBe(true);
+    expect(screen.getByRole("alert").textContent).toBe("Use a whole number from 0 to 100.");
+  });
+
+  it("before saving, names the no-share group once, leaves it out at 100%, and gives a waiter and a borrower their own lines across weekly limits", () => {
+    const manyUse = week({ steps: [{ weekLeft: 0, used: { a: 5, b: 5, c: 2, d: 20 } }], weekLeft: 0 });
+    block(status({ weeklyShares: [manyUse] }));
+    changeShares();
+    expect(screen.getByText("Companies with no share already used more than their new share this week and are borrowing from the others.")).toBeTruthy();
+    expect(screen.queryByText(/Dune already/)).toBeNull();
+    expect(screen.queryByText(/Elm already/)).toBeNull();
+    cleanup();
+    block(status({ weeklyShares: [manyUse] }));
+    changeShares();
+    fireEvent.change(input("Acme"), { target: { value: "60" } });
+    expect(document.querySelectorAll(".share-warning")).toHaveLength(0);
+    cleanup();
+    const waitWeek = week({ window: "seven_day", total: 750, steps: [{ weekLeft: 0, used: { a: 48, b: 28.5, c: 9.5, d: 8 } }], weekLeft: 0 });
+    const borrowWeek = week({ window: "seven_day_overage_included", total: 500, steps: [{ weekLeft: 0, used: { a: 47.5, b: 30, c: 9.5, d: 5 } }], weekLeft: 0 });
+    block(status({ weeklyShares: [waitWeek, borrowWeek] }));
+    changeShares();
+    expect(screen.getByText(/^Acme already used more than its new share this week, so its routine work will wait for spare allowance, or until /)).toBeTruthy();
+    expect(screen.getByText("Birch already used more than its new share this week and is borrowing from the others.")).toBeTruthy();
+  });
+
+  it("no-share row when held follows the lending choice: waiting for spare allowance with lending on, and no start on this plan with lending off", () => {
+    const held = week({ steps: [{ weekLeft: 0, used: { a: 40, b: 25, c: 9, d: 20 } }], weekLeft: 0 });
+    const on = block(status({ weeklyShares: [held] }))!;
+    expect(row(on, "no-share").textContent).toContain("Routine work held");
+    expect(row(on, "no-share").textContent).toContain("Waiting for spare allowance. Starts by itself when there is some.");
+    cleanup();
+    const off = block(status({ shares: sharesView({ lending: false }), weeklyShares: [held] }))!;
+    expect(row(off, "no-share").textContent).toContain("Routine work held");
+    expect(row(off, "no-share").textContent).toContain("No share left for them. Routine work can't start on this plan.");
   });
 
   it("state 5: over 100% shows the red line, says how much to take off, switches Save off and says nothing is left for companies with no share", () => {

@@ -874,8 +874,6 @@ const readingWhen = (iso: string) => {
   if (day(d) === day(yesterday)) return `${time} yesterday`;
   return when(iso);
 };
-const listNames = (names: string[]) => (names.length <= 1 ? (names[0] ?? "") : names.length === 2 ? `${names[0]} and ${names[1]}` : names.length === 3 ? `${names[0]}, ${names[1]} and ${names[2]}` : `${names.length} companies`);
-
 type SharesWeek = NonNullable<FundingStatus["weeklyShares"]>[number];
 type SharesMeter = SharesWeek & { steps: ShareStep[]; weekLeft: number };
 type ShareRow = { key: string; name: string; companyIds: string[]; together: boolean; percent: number; standing: ShareStanding };
@@ -1007,31 +1005,53 @@ function SharesBlock({ s }: { s: FundingStatus }) {
   const noShareEdit = mode === "edit" ? all.filter((c) => !(proposed[c.companyId]! > 0)) : [];
   const remainder = Math.max(0, 100 - total);
   const canSave = mode === "edit" && !anyProblem && !over && total > 0 && !saving;
-  const preview = mode === "edit" && main && !anyProblem && !over && Object.keys(proposed).length ? shareStandings(s, view, lend, proposed, main) : null;
-  const overCompanies = preview
-    ? all.filter((c) => {
-        const st = preview.companies[c.companyId];
-        return !!st && st.used > st.line + 1e-9;
-      })
-    : [];
-  const overWarning =
-    preview && overCompanies.length
-      ? (() => {
-          const waiting = overCompanies.some((c) => preview.companies[c.companyId]!.mayStart === false);
-          const names = listNames(overCompanies.map((c) => c.name));
-          return waiting
-            ? `${names} already used more than ${overCompanies.length === 1 ? "its" : "their"} new share this week, so routine work will wait until ${reset}.`
-            : `${names} already used more than ${overCompanies.length === 1 ? "its" : "their"} new share this week and ${overCompanies.length === 1 ? "is" : "are"} borrowing from the others.`;
-        })()
-      : null;
+  const previewMeters = mode === "edit" && !anyProblem && !over && Object.keys(proposed).length ? sharesMeters(s) : [];
+  const warningLines: string[] = [];
+  if (previewMeters.length) {
+    const seen = new Set<string>();
+    for (const m of previewMeters) {
+      const res = shareStandings(s, view, lend, proposed, m);
+      const mReset = resetShort(m.weekEndsAt ?? m.resetsAt);
+      const entries: Array<{ key: string; name: string; id: string; plural: boolean }> = [];
+      for (const c of all) if (proposed[c.companyId]! > 0) entries.push({ key: c.companyId, name: c.name, id: c.companyId, plural: false });
+      const noShareNow = all.filter((c) => !(proposed[c.companyId]! > 0));
+      if (noShareNow.length && total < 100) entries.push({ key: "no-share", name: "Companies with no share", id: noShareNow[0]!.companyId, plural: true });
+      for (const e of entries) {
+        const st = res.companies[e.id];
+        if (!st || !(st.used > st.line + 1e-9)) continue;
+        const waiting = st.mayStart === false;
+        const dedup = `${e.key}:${waiting ? `wait:${mReset}` : "borrow"}`;
+        if (seen.has(dedup)) continue;
+        seen.add(dedup);
+        const its = e.plural ? "their" : "its";
+        if (waiting) {
+          warningLines.push(
+            lend
+              ? `${e.name} already used more than ${its} new share this week, so ${e.plural ? "their" : "its"} routine work will wait for spare allowance, or until ${mReset}.`
+              : `${e.name} already used more than ${its} new share this week, so routine work will wait until ${mReset}.`,
+          );
+        } else {
+          warningLines.push(
+            `${e.name} already used more than ${its} new share this week and ${e.plural ? "are" : "is"} borrowing from the others.`,
+          );
+        }
+      }
+    }
+  }
   const totalLine =
     noShareEdit.length > 0
       ? total === 100
-        ? "Shares add up to 100%. Companies with no share can only borrow."
+        ? lend
+          ? "Shares add up to 100%. Companies with no share can only borrow."
+          : "Shares add up to 100%. Companies with no share can't start routine work on this plan."
         : `Shares add up to ${total}%. The other ${100 - total}% goes to companies with no share.`
       : total < 100
-        ? `Shares add up to ${total}%. The other ${100 - total}% can be borrowed by any company.`
-        : `Shares add up to ${total}%.`;
+        ? lend
+          ? `Shares add up to ${total}%. The other ${100 - total}% can be borrowed by any company.`
+          : `Shares add up to ${total}%. The other ${100 - total}% stays unused, because nothing is lent.`
+        : total === 100 && !lend
+          ? "Shares add up to 100%. A company you add later can't start routine work on this plan until you give it a share."
+          : `Shares add up to ${total}%.`;
 
   const saveShares = async () => {
     if (!canSave) return;
@@ -1095,6 +1115,7 @@ function SharesBlock({ s }: { s: FundingStatus }) {
   };
   const mainCompanies = view.shares.length > 0 ? all.filter((c) => view.shares.some((x) => x.companyId === c.companyId)) : all;
   const foldCompanies = view.shares.length > 0 ? all.filter((c) => view.noShare.some((x) => x.companyId === c.companyId)) : [];
+  const foldProblem = mode === "edit" && foldCompanies.some((c) => parsed[c.companyId]?.problem);
 
   /* ---------- in use ---------- */
   const savedResult = main ? shareStandings(s, view, view.lending, savedPercents(view), main) : null;
@@ -1127,9 +1148,13 @@ function SharesBlock({ s }: { s: FundingStatus }) {
     const detail = held
       ? st.why === "plan_full"
         ? `Whole plan at its hold line. Routine work waits until ${reset}.`
-        : view.lending
-          ? `Waiting for spare allowance. Starts by itself, or at ${reset}.`
-          : `None left. Routine work waits until ${reset}.`
+        : row.together
+          ? view.lending
+            ? "Waiting for spare allowance. Starts by itself when there is some."
+            : "No share left for them. Routine work can't start on this plan."
+          : view.lending
+            ? `Waiting for spare allowance. Starts by itself, or at ${reset}.`
+            : `None left. Routine work waits until ${reset}.`
       : borrowing
         ? `Used all of ${their} share, and borrowing from the others`
         : view.lending
@@ -1182,7 +1207,17 @@ function SharesBlock({ s }: { s: FundingStatus }) {
         <>
           <div className="share-edit-list">{mainCompanies.map((c) => boxRow(c))}</div>
           {foldCompanies.length > 0 && (
-            <details className="share-noshares" open={foldOpen} onToggle={(e) => setFoldOpen(e.currentTarget.open)}>
+            <details
+              className="share-noshares"
+              open={foldOpen || foldProblem}
+              onToggle={(e) => {
+                if (foldProblem && !e.currentTarget.open) {
+                  e.currentTarget.open = true;
+                  return;
+                }
+                setFoldOpen(e.currentTarget.open);
+              }}
+            >
               <summary>
                 <span className="share-noshares-label">
                   Companies with no share ({noShareEdit.length})
@@ -1201,11 +1236,11 @@ function SharesBlock({ s }: { s: FundingStatus }) {
               {totalLine}
             </p>
           )}
-          {overWarning && (
-            <p className="card-warning share-warning" role="status">
-              <span>{overWarning}</span>
+          {warningLines.map((line) => (
+            <p key={line} className="card-warning share-warning" role="status">
+              <span>{line}</span>
             </p>
-          )}
+          ))}
           <fieldset className="share-choice">
             <legend className="share-choice-legend">When a company isn't using its share</legend>
             <label className="share-option">
@@ -1230,9 +1265,11 @@ function SharesBlock({ s }: { s: FundingStatus }) {
             <button type="button" className="btn" disabled={saving} onClick={cancelEdit}>
               Cancel
             </button>
-            <button type="button" className="linkish share-remove" disabled={saving} onClick={() => void removeAll()}>
-              Remove all shares
-            </button>
+            {view.shares.length > 0 && (
+              <button type="button" className="linkish share-remove" disabled={saving} onClick={() => void removeAll()}>
+                Remove all shares
+              </button>
+            )}
           </div>
           {error && (
             <p className="error share-error" role="alert">
