@@ -32,7 +32,7 @@ import { getHold, holdBlocksStarts } from "./maintenance.js";
 import { sweepPhoneApprove } from "./approve-tokens.js";
 import { chaseReadyHolds, heldTicketIds, mergeHolds, mergeWaits, wakeReadyHolds } from "./review-holds.js";
 import { escalateStuckLineHolders } from "./line-holder.js";
-import { activeRows, endedNormally, endedNormallySql, evaluate, latestRows, fallbackReason, reviewAskPattern, reviewWaitedSince, roundStartedAt } from "./review-kinds.js";
+import { activeRows, endedNormally, endedNormallySql, evaluate, latestRows, fallbackReason, reviewAskPattern, reviewWaitedSince } from "./review-kinds.js";
 import { ownerWaitWatch } from "./owner-todo.js";
 import { reportDueInfoAnswers } from "./owner-result.js";
 import type { NotifyInput } from "./notifications.js";
@@ -934,24 +934,26 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         }
         // A run that ended after the request counts as the reviewer having looked; give it the usual
         // quiet time. A run that was cut off (interrupted, or lost by the server) never gave a verdict,
-        // so it must not hold the re-wake back (DR-017, decision F).
-        const roundStart = (await roundStartedAt(db, ticket.id)) ?? r.createdAt;
+        // so it must not hold the re-wake back (DR-017, decision F). The row's createdAt is when it was
+        // last asked for (BOS-4603: a reopened row restarts it), so an earlier ask's runs don't count.
+        const rowStart = r.createdAt;
         const [last] = await db.select({ at: max(runs.endedAt) }).from(runs).where(and(eq(runs.agentId, agentId), endedNormallySql(runs.outcome)));
-        const lastActive = later(roundStart, last?.at)!;
-        // A stand-in's other runs don't count as having looked at this review: only the round's age does.
-        if (t.getTime() - (standIn ? roundStart : lastActive).getTime() < limits.missedAfterMs) continue;
+        const lastActive = later(rowStart, last?.at)!;
+        // A stand-in's other runs don't count as having looked at this review: only the row's age does.
+        if (t.getTime() - (standIn ? rowStart : lastActive).getTime() < limits.missedAfterMs) continue;
         // "Leave it another hour" holds this review for another quiet period, starting from the answer,
         // so the CEO's choice isn't re-asked within a minute (BOS-426, BOS-433 fix B).
         const waited = await reviewWaitedSince(db, r.id);
         if (waited && t.getTime() - waited.getTime() < limits.missedAfterMs) continue;
         // A branch that no longer merges is a reason a reviewer sits idle (BOS-426): wake the author to merge
         // main, not the reviewer again, and don't count it as a missed review. The review stays open and resumes.
-        // Review wakes name the ticket at the start of their note; the first one counts too. Only this
-        // round's wakes count (BOS-433): a reviewer who answered rounds 1-2 isn't reported for round 3.
+        // Review wakes name the ticket at the start of their note; the first one counts too. Only wakes
+        // since this review was last asked for count (BOS-433, BOS-4603): a reviewer who answered rounds 1-2
+        // isn't reported for round 3, nor for an earlier ask of the same row the author reopened.
         const recent = await db
           .select({ id: wakes.id, createdAt: wakes.createdAt })
           .from(wakes)
-          .where(and(eq(wakes.agentId, agentId), eq(wakes.reason, REVIEW_REASON), like(wakes.note, reviewAskPattern(ticket.id)), gte(wakes.createdAt, roundStart)))
+          .where(and(eq(wakes.agentId, agentId), eq(wakes.reason, REVIEW_REASON), like(wakes.note, reviewAskPattern(ticket.id)), gte(wakes.createdAt, rowStart)))
           .orderBy(desc(wakes.createdAt));
         if (recent[0] && t.getTime() - recent[0].createdAt.getTime() < limits.missedAfterMs) continue;
         // The runner is only asked when a wake would go out: at most once per missedAfterMs per review, since
@@ -985,7 +987,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           }
         }
         // A stand-in's review gets the card after an hour (the first wake, then one chase at 30 minutes), not after three nudges.
-        if (recent.length > MISSED_NUDGES_PER_DAY || (standIn && recent.length >= 1 && t.getTime() - roundStart.getTime() >= 2 * limits.missedAfterMs)) {
+        if (recent.length > MISSED_NUDGES_PER_DAY || (standIn && recent.length >= 1 && t.getTime() - rowStart.getTime() >= 2 * limits.missedAfterMs)) {
           // The CEO first: stopping or moving a review is beyond the Scrum Master, and the owner
           // should only see this if the CEO doesn't settle it (BOS-119). Real actions on the review,
           // not "Got it": the CEO can take it over, give it to another reviewer, send it back to the
