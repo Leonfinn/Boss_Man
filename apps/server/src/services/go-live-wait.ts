@@ -125,6 +125,15 @@ export async function serverIsGoLive(db: Db, companyId: string): Promise<boolean
 }
 
 /**
+ * BOS-3680: the names of the company's projects (archived ones too: Projects lists them under "Archived"), which the
+ * owner-card lint reads so "Projects → X" must name a real project (R8). Every company, unlike `otherProducts`.
+ */
+export async function projectNames(db: Db, companyId: string): Promise<string[]> {
+  const ps = await db.select({ name: projects.name }).from(projects).where(eq(projects.companyId, companyId));
+  return [...new Set(ps.map((p) => p.name).filter((n) => !!n?.trim()))];
+}
+
+/**
  * BOS-3262: the names another company's own product goes by (the company's and its projects'), for the owner-card
  * lint (steps.ts namesOtherProduct). Empty for the home company: its cards are about Boss Man's own screens.
  */

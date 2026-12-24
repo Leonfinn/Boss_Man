@@ -45,6 +45,8 @@ describe("git workspaces on the server (R38)", () => {
     await c.scheduler.tick();
     const start = c.sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start")!;
     expect(start.workspace).toEqual({ projectId: c.project.id, ticketId: t.id, repoUrl: "https://github.com/Leonfinn/customer-app.git", baseRef: "main" });
+    // BOS-4472: its scratch comes from the workspace, so no separate name is sent.
+    expect(start.scratchId).toBeUndefined();
     expect(start.prompt).toContain("never git push");
 
     await c.runners.ingest(c.runnerRow, { seq: 1, at: new Date().toISOString(), event: { type: "run.workspace", runId: start.runId, ticketId: t.id, branch: `bossman/${t.id}`, baseCommit: "abc123", created: true, restoredPatch: false } });
@@ -117,10 +119,12 @@ describe("git workspaces on the server (R38)", () => {
 
   it("leaves projects without a repo in a plain directory", async () => {
     const c = (ctx = await setup());
-    await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Write the launch post", assigneeAgentId: c.ceo.id });
+    const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Write the launch post", assigneeAgentId: c.ceo.id })).json();
     await c.scheduler.tick();
     const start = c.sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start")!;
     expect(start.workspace).toBeUndefined();
+    // BOS-4472: no checkout, but the ticket still gets its kept scratch (the runner reads this name).
+    expect(start.scratchId).toBe(t.id);
     expect(start.cwd).toMatch(/^\/ws\//);
     expect(start.prompt).not.toContain("git push");
   });
