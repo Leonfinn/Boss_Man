@@ -4,8 +4,9 @@
 // and create_ticket with waitsOn); a new path of that kind lands here as an unlisted writer and fails this test.
 //
 // What is scanned: the server's source (not tests, not migrations) for the four ways code writes the state:
-//   systemMoveTicket / moveTicket with `to: "blocked"`, work.updateTicket with `state: "blocked"`, a direct write of
-//   `systemState: "blocked"`, and addTicketDependency with `hold: true` (it moves the waiting ticket to Blocked).
+//   systemMoveTicket with `to: "blocked"` or moveTicket with "blocked" as its third argument, work.updateTicket or
+//   work.createTicket with `state: "blocked"`, a direct write of `systemState: "blocked"`, and addTicketDependency with
+//   `hold: true` (it moves the waiting ticket to Blocked).
 // Not scanned: a move an agent or the owner asks for (set_ticket_state, the board's own PATCH); those go through the
 // Blocked acceptance rule (BLOCKED_REFUSAL), not through a writer of Boss Man's own.
 import { readdirSync, readFileSync } from "node:fs";
@@ -42,8 +43,8 @@ function blockedWrites(source: string): Record<Kind, number> {
   const code = codeOf(source);
   const count = (re: RegExp) => (code.match(re) ?? []).length;
   return {
-    "to-blocked": count(/\bto:\s*"blocked"/g),
-    "update-state-blocked": count(/updateTicket\([^)]*\bstate:\s*"blocked"/g),
+    "to-blocked": count(/\bto:\s*"blocked"/g) + count(/\bmoveTicket\(\s*[\w.]+,\s*[^,()]+,\s*"blocked"/g),
+    "update-state-blocked": count(/\b(?:updateTicket|createTicket)\([^)]*\bstate:\s*"blocked"/g),
     "direct-write": count(/\.(?:set|values)\(\{[^}]*\bsystemState:\s*"blocked"/g),
     hold: count(/\bhold:\s*true\b/g),
   };
@@ -97,6 +98,10 @@ describe("every place Boss Man's own code sets a ticket to Blocked is listed wit
     const old = `await systemMoveTicket(db, { ticketId: t!.id, from: ["backlog"], to: "blocked", reason: "Boss Man: created waiting on another ticket", now: new Date() });`;
     expect(blockedWrites(old)["to-blocked"]).toBe(1);
     expect(WRITERS.some((w) => w.file === "mcp-tickets.ts" && w.kind === "to-blocked")).toBe(false);
+    // The other two ways the same state is written: moveTicket takes it as an argument, and a ticket can be created in it.
+    expect(blockedWrites(`await moveTicket(db, t.id, "blocked", { from: ["backlog"] });`)["to-blocked"]).toBe(1);
+    expect(blockedWrites(`await work.createTicket(projectId, { title, state: "blocked" });`)["update-state-blocked"]).toBe(1);
+    expect(blockedWrites(`await moveTicket(db, t.id, "review", { from: ["blocked"] });`)["to-blocked"]).toBe(0);
     // A comment about it is not a write.
     expect(blockedWrites(`// to: "blocked" was here`)["to-blocked"]).toBe(0);
   });

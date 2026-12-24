@@ -123,7 +123,7 @@ export function judge(f: Facts, now: Date): Verdict {
   if (lineEv?.event === "ci_wait_started" && now.getTime() - lineEv.at.getTime() <= CI_RUN_SLOW_MS + 30 * 60_000) ciRuns.push({ what: "the merge copy's GitHub CI", since: lineEv.at });
   for (const c of ciRuns) under.push(`${c.what} running since ${c.since.toISOString()}`);
   if (f.openCards) under.push(`${f.openCards} open owner card${f.openCards === 1 ? "" : "s"}`);
-  if (f.state === "blocked" && f.openWaitsOn) under.push(`waiting on ${f.openWaitsOn} open blocker${f.openWaitsOn === 1 ? "" : "s"}`);
+  if ((f.state === "blocked" || f.state === "backlog") && f.openWaitsOn) under.push(`waiting on ${f.openWaitsOn} open blocker${f.openWaitsOn === 1 ? "" : "s"}`);
   if (f.bookedUntil && f.bookedUntil > now) under.push(`a check or date is booked for ${f.bookedUntil.toISOString()}`);
   // BOS-1547: a merged ticket whose after-merge checks wait for go-live is a step under way, kept in view until
   // it is live (the wait is then cleared and the ticket is woken). Too long a wait tells the CEO, never "stopped".

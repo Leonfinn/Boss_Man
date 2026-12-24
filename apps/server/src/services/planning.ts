@@ -7,7 +7,7 @@ import type { Db } from "../db/client.js";
 import { agents, companies, decisions, engagements, features, keyResults, milestones, objectives, projects, reviewRequests, ticketDependencies, tickets, watchdogFlags } from "../db/schema.js";
 import { WorkError } from "./work.js";
 import { record } from "./activity.js";
-import { linkFinished, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
+import { linkFinished, openBlockers, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { passedReviewTickets } from "./review-kinds.js";
 import { heldTicketIds } from "./review-holds.js";
 import { hiddenWhileRechecked } from "./card-validity.js";
@@ -160,7 +160,7 @@ async function milestoneFigures(db: Db, ms: MilestoneRow[], today: string) {
   };
 }
 
-export function planningService(db: Db, deps: { release: (ticketId: string) => Promise<unknown> }) {
+export function planningService(db: Db, deps: { release: (ticketId: string) => Promise<unknown>; unlinked: (ticketId: string) => Promise<unknown> }) {
   async function companyOfObjective(id: string) {
     const [o] = await db.select({ companyId: objectives.companyId }).from(objectives).where(eq(objectives.id, id));
     if (!o) throw new WorkError(404, "No such objective.");
@@ -525,6 +525,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const [d] = await db.select().from(ticketDependencies).where(eq(ticketDependencies.id, id));
       if (!d) throw new WorkError(404, "No such dependency.");
       if (d.blockerDecisionId) throw new WorkError(422, "This ticket waits on a decision. Answer the decision to release it.");
+      const wasWaiting = (await openBlockers(db, d.blockedTicketId)).length > 0;
       await db.delete(ticketDependencies).where(eq(ticketDependencies.id, id));
       // Leave a line in the ticket's history, so it doesn't just start with no sign of why.
       let what = "a ticket";
@@ -542,6 +543,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const [t] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, d.blockedTicketId));
       if (t) await record(db, { companyId: t.companyId, ticketId: d.blockedTicketId, kind: "dependency", summary: `The owner removed the wait on ${what}`, at: new Date() });
       await deps.release(d.blockedTicketId);
+      if (wasWaiting) await deps.unlinked(d.blockedTicketId);
     },
 
     /** Open tickets of a company, for pickers. */

@@ -47,7 +47,7 @@ Run it each time you write a ticket, assign or reassign one, nudge a colleague, 
 
 ## Assigning or reassigning
 - Take the ticket from the old assignee in the same step you give it to the new one, and write on the ticket what is already done so nobody repeats it.
-- Check the new assignee has room: no more than 2 tickets in progress. If not, queue it as Blocked behind their current one.
+- Check the new assignee has room: no more than 2 tickets in progress. If not, leave it in Backlog with a waits-on link to their current one.
 
 ## Nudging
 - A nudge names the ticket, says what you need and by when, and says what you will do if nothing comes back. A nudge with no ticket gets a guess.

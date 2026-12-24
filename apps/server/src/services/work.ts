@@ -211,6 +211,8 @@ export function editConflicts(t: typeof tickets.$inferSelect, patch: TicketPatch
 
 export type WorkHooks = {
   onAssigned?: (ticket: typeof tickets.$inferSelect) => Promise<unknown>;
+  /** BOS-3890: the last open "waits on" link came off a ticket that was waiting, so it may be free to start. */
+  onUnlinked?: (ticketId: string) => Promise<unknown>;
   onDone?: (ticket: typeof tickets.$inferSelect) => Promise<unknown>;
   /** A move into review that asks for a round (the owner's): request the reviews and wake the reviewers. */
   onReview?: (ticket: typeof tickets.$inferSelect) => Promise<unknown>;
@@ -728,7 +730,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       };
     },
 
-    async createTicket(projectId: string, input: TicketPatch & { title: string }) {
+    /** `holdAssignWake`: the caller adds the waits-on links next, then calls `assigned`, so the wake sees them (BOS-3890). */
+    async createTicket(projectId: string, input: TicketPatch & { title: string }, opts: { holdAssignWake?: boolean } = {}) {
       const p = await project(projectId);
       if (p.archivedAt) throw new WorkError(409, `${p.name} is archived. Unarchive it on the Projects page to add tasks to it.`);
       if (input.assigneeAgentId) await assertAgentInCompany(input.assigneeAgentId, p.companyId);
@@ -790,8 +793,19 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (featureExceptionReason && featureId) await record(db, { companyId: p.companyId, ticketId: t!.id, agentId: input.createdByAgentId ?? null, kind: "reorganised", summary: `Joined the released feature "${(await db.select({ title: features.title }).from(features).where(eq(features.id, featureId)))[0]?.title ?? featureId}" as an exception: ${featureExceptionReason}`, at: now() });
       if (parent) await this.waitOnSubtask(parent, t!.id, input.createdByAgentId ?? null);
       if (featureId) await hooks.onFeature?.(featureId);
-      if (t!.assigneeAgentId && t!.systemState !== "done") await hooks.onAssigned?.(t!);
+      if (t!.assigneeAgentId && t!.systemState !== "done" && !opts.holdAssignWake) await hooks.onAssigned?.(t!);
       return t!;
+    },
+
+    /** The assignment wake that `holdAssignWake` held back, judged on the ticket as it is now. */
+    async assigned(ticketId: string) {
+      const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
+      if (t?.assigneeAgentId && t.systemState !== "done") await hooks.onAssigned?.(t);
+    },
+
+    /** Call after taking links off a ticket that had an open one (BOS-3890). */
+    async releaseUnlinked(ticketId: string) {
+      await hooks.onUnlinked?.(ticketId);
     },
 
     /** The parent waits on its new sub-task; the existing unblocked note hands it back when the sub-task is done. */
@@ -930,7 +944,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       return true;
     },
 
-    async updateTicket(ticketId: string, patch: TicketPatch) {
+    async updateTicket(ticketId: string, patch: TicketPatch, opts: { holdAssignWake?: boolean } = {}) {
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) throw new WorkError(404, "No such ticket.");
       const expected = patch.expectedVersion;
@@ -1070,7 +1084,11 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       }
       if (reparent) {
         // The old parent no longer waits on it; the new one does while it is open.
-        if (t.parentTicketId) await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, t.parentTicketId), eq(ticketDependencies.blockerTicketId, t.id)));
+        if (t.parentTicketId) {
+          const wasWaiting = (await openBlockers(db, t.parentTicketId)).length > 0;
+          const gone = await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, t.parentTicketId), eq(ticketDependencies.blockerTicketId, t.id))).returning({ id: ticketDependencies.id });
+          if (wasWaiting && gone.length) await this.releaseUnlinked(t.parentTicketId);
+        }
         if (parent && updated!.systemState !== "done") await this.waitOnSubtask(parent, t.id, actor);
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "parent", summary: parent ? `Now a sub-task of "${parent.title}"` : "No longer a sub-task", at: now() });
       }
@@ -1085,7 +1103,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           await record(db, { companyId: t.companyId, ticketId: t.id, kind: "monitor", summary: "Cleared the scheduled check: the ticket was reassigned", at: now() });
         }
       }
-      if (updated!.assigneeAgentId && updated!.assigneeAgentId !== t.assigneeAgentId && updated!.systemState !== "done") await hooks.onAssigned?.(updated!);
+      if (updated!.assigneeAgentId && updated!.assigneeAgentId !== t.assigneeAgentId && updated!.systemState !== "done" && !opts.holdAssignWake) await hooks.onAssigned?.(updated!);
       if ((updated!.ownerSetup ?? null) !== (t.ownerSetup ?? null))
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "reorganised", agentId: patch.byAgentId ?? undefined, summary: `${patch.byAgentId ? ((await db.select({ name: agents.name }).from(agents).where(eq(agents.id, patch.byAgentId)))[0]?.name ?? "An agent") : "The owner"} changed the owner's setup steps`, at: now() });
       return updated;

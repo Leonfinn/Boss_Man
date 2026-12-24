@@ -1929,8 +1929,12 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
       const badPage = pageClauseRefusal(input.acceptanceCriteria ?? []) ?? runnerBlindRefusal(readCriteria(input.acceptanceCriteria ?? []));
       if (badPage) return fail(badPage);
       try {
-        const t = await work.createTicket(p.id, { title: input.title, body: input.body ?? null, risk: input.risk, size: input.size as TaskSize | undefined, planFirst: input.planFirst, milestoneId: input.milestoneId, assigneeAgentId, featureId: input.featureId, acceptanceCriteria: input.acceptanceCriteria, noCode: input.noCode });
-        for (const id of input.waitsOn ?? []) await work.addDependency(t.id, { ticketId: id }, scope.agentId);
+        const t = await work.createTicket(p.id, { title: input.title, body: input.body ?? null, risk: input.risk, size: input.size as TaskSize | undefined, planFirst: input.planFirst, milestoneId: input.milestoneId, assigneeAgentId, featureId: input.featureId, acceptanceCriteria: input.acceptanceCriteria, noCode: input.noCode }, { holdAssignWake: true });
+        try {
+          for (const id of input.waitsOn ?? []) await work.addDependency(t.id, { ticketId: id }, scope.agentId);
+        } finally {
+          await work.assigned(t.id);
+        }
         // A code ticket nobody can pick up cleanly gets a nudge, but it is still created (BOS-595).
         const thin = input.noCode ? "" : thinTicketWarning(input.body, input.assignee);
         return text(`Created #/tickets/${t.id} "${t.title}" in ${p.name}${t.planFirst ? " (plan first)" : ""}.${await wipQueuedNote(db, t.id)}${criteriaWarning(input.acceptanceCriteria)}${await stagingWarning(db, scope.companyId, stagingTexts(input.acceptanceCriteria, input.body))}${thin}`);

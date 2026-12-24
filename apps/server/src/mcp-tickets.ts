@@ -623,7 +623,10 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         const onlyPlan = planGiven && waitsOn === undefined && fixesMergeCheck === undefined && !fieldsGiven;
         const onlyMark = fixesMergeCheck !== undefined && !fieldsGiven && !planGiven && waitsOn === undefined;
         const noFieldWrite = onlyPlan || onlyMark || (waitsOn !== undefined && !otherChange);
-        const u =noFieldWrite ?{ version: t.version } : await work.updateTicket(ticketId, { byAgentId: scope.agentId, expectedVersion: expected_version, ...(assigneeId !== undefined ? { assigneeAgentId: assigneeId } : {}), ...(p ? { projectId: p.id } : {}), ...(featureId !== undefined ? { featureId, ...(exceptionReason !== undefined ? { featureExceptionReason: exceptionReason } : {}) } : {}), ...(parentTicketId !== undefined ? { parentTicketId } : {}), ...(title !== undefined ? { title } : {}), ...(body !== undefined ? { body } : {}), ...(noCode !== undefined ? { noCode } : {}), ...(ownerSetup !== undefined ? { ownerSetup, ownerSetupOverride: setup?.error === null ? setup.override : null, ...(ownerSetupWhy !== undefined ? { ownerSetupWhy } : {}), ...(ownerSetupIfSkipped !== undefined ? { ownerSetupIfSkipped } : {}) } : {}), ...(urgent !== undefined ? { urgent } : {}), ...(recurring !== undefined ? { recurring } : {}), ...(recurSchedule !== undefined ? { recurSchedule: recurSchedule === null ? null : parsedSchedule!.schedule } : {}), ...(recurPaused !== undefined ? { recurPaused } : {}), ...(fixesLive !== undefined ? { fixesLive } : {}), ...(size !== undefined ? { size } : {}), ...(acceptanceCriteria !== undefined ? { acceptanceCriteria, stateNote: CRITERIA_REPLACED_NOTE } : {}) });
+        // BOS-3890: an assignment wake waits for the links this same call adds; a removed link may free the ticket.
+        const holdAssignWake = waitIds.add.length > 0 && assigneeId != null && assigneeId !== t.assignee;
+        const wasWaiting = waitIds.remove.length > 0 && (await openBlockers(db, ticketId)).length > 0;
+        let u =noFieldWrite ?{ version: t.version } : await work.updateTicket(ticketId, { byAgentId: scope.agentId, expectedVersion: expected_version, ...(assigneeId !== undefined ? { assigneeAgentId: assigneeId } : {}), ...(p ? { projectId: p.id } : {}), ...(featureId !== undefined ? { featureId, ...(exceptionReason !== undefined ? { featureExceptionReason: exceptionReason } : {}) } : {}), ...(parentTicketId !== undefined ? { parentTicketId } : {}), ...(title !== undefined ? { title } : {}), ...(body !== undefined ? { body } : {}), ...(noCode !== undefined ? { noCode } : {}), ...(ownerSetup !== undefined ? { ownerSetup, ownerSetupOverride: setup?.error === null ? setup.override : null, ...(ownerSetupWhy !== undefined ? { ownerSetupWhy } : {}), ...(ownerSetupIfSkipped !== undefined ? { ownerSetupIfSkipped } : {}) } : {}), ...(urgent !== undefined ? { urgent } : {}), ...(recurring !== undefined ? { recurring } : {}), ...(recurSchedule !== undefined ? { recurSchedule: recurSchedule === null ? null : parsedSchedule!.schedule } : {}), ...(recurPaused !== undefined ? { recurPaused } : {}), ...(fixesLive !== undefined ? { fixesLive } : {}), ...(size !== undefined ? { size } : {}), ...(acceptanceCriteria !== undefined ? { acceptanceCriteria, stateNote: CRITERIA_REPLACED_NOTE } : {}) }, { holdAssignWake });
         // A new plan starts its own clock: the "deadline passed" card comes once per plan (BOS-612).
         if (planGiven) {
           // A plan-only call has no updateTicket write, so its own write carries the version check (BOS-897).
@@ -637,15 +640,26 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         }
         // The ordering links go in once the ticket's own fields were written, so a stale version refuses the whole call.
         const waitsLines: string[] = [];
-        for (const id of waitIds.remove) if (await work.removeDependency(ticketId, id, scope.agentId)) waitsLines.push(`no longer waits on ${id}`);
-        for (const id of waitIds.add) {
-          const dep = await work.addDependency(ticketId, { ticketId: id, until: waitsOn?.until ?? "merged", untilReason: waitsOn?.untilReason }, scope.agentId);
-          waitsLines.push(`waits on ${id} until ${dep.until}`);
-        }
-        for (const cardId of waitsOn?.addCards ?? []) {
-          const [has] = await db.select({ id: ticketDependencies.id }).from(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, ticketId), eq(ticketDependencies.blockerDecisionId, cardId))).limit(1);
-          if (!has) await addTicketDependency(db, { companyId: scope.companyId, blockedTicketId: ticketId, blockerDecisionId: cardId, actor: { type: "agent", agentId: scope.agentId ?? null }, hold: true });
-          waitsLines.push(`waits on card ${cardId}`);
+        let removed = false;
+        try {
+          for (const id of waitIds.remove) if (await work.removeDependency(ticketId, id, scope.agentId)) { removed = true; waitsLines.push(`no longer waits on ${id}`); }
+          for (const id of waitIds.add) {
+            const dep = await work.addDependency(ticketId, { ticketId: id, until: waitsOn?.until ?? "merged", untilReason: waitsOn?.untilReason }, scope.agentId);
+            waitsLines.push(`waits on ${id} until ${dep.until}`);
+          }
+          for (const cardId of waitsOn?.addCards ?? []) {
+            const [has] = await db.select({ id: ticketDependencies.id }).from(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, ticketId), eq(ticketDependencies.blockerDecisionId, cardId))).limit(1);
+            if (!has) await addTicketDependency(db, { companyId: scope.companyId, blockedTicketId: ticketId, blockerDecisionId: cardId, actor: { type: "agent", agentId: scope.agentId ?? null }, hold: true });
+            waitsLines.push(`waits on card ${cardId}`);
+          }
+        } finally {
+          // After the adds, so swapping one link for another wakes nobody.
+          if (holdAssignWake) await work.assigned(ticketId);
+          if (wasWaiting && removed) {
+            await work.releaseUnlinked(ticketId);
+            const [freed] = await db.select({ version: tickets.version }).from(tickets).where(eq(tickets.id, ticketId));
+            u = { version: freed!.version };
+          }
         }
         // BOS-3036: first any open checks follow their criterion's words to its new number, so a reorder opens no second check.
         const retied = acceptanceCriteria !== undefined ? await retieChecks(db, ticketId, t.criteria, { byAgentId: scope.agentId }) : [];

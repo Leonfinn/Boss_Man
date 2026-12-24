@@ -94,7 +94,7 @@ import { otherProducts } from "./go-live-wait.js";
 import { loadCompanyFacts } from "./company-facts.js";
 import type { Addon } from "./addons.js";
 import { type CardOpening, type OwnerOnlyKind, routeAgentCard, CHECK_AGAIN, CHECK_SEND_BACK, CHECK_SKIP, isSystemCard, ceoAnswerRefusal, OWNER_ONLY_ANSWER_TYPES, fileList } from "./card-check.js";
-import { addTicketDependency, blockedHolds } from "./ticket-links.js";
+import { addTicketDependency, blockedHolds, openBlockers } from "./ticket-links.js";
 import { revokeApproveTokens } from "./approve-tokens.js";
 import { seenImageDates } from "./ticket-images.js";
 import { screenMismatchSites } from "./outside-site-mismatch.js";
@@ -1524,6 +1524,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   // The act level's hourly brake, per company (BOS-339). In memory, like permLog's hour.
   const actCap = createActCap({ now });
   let wake: WakeHook | null = null;
+  // BOS-3890: an answer that takes a ticket's last link off frees it; wired in app.ts.
+  let unlinkedHook: ((ticketId: string) => Promise<unknown>) | null = null;
   // DR-058: the feed note a withdrawn owner card sends; wired in app.ts. Without it the card still gets its notice.
   let notifyFeed: ((n: NotifyInput) => Promise<unknown>) | null = null;
   /** BOS-1691: the same feed for a card Boss Man closes by itself, read at call time so a hook wired later still counts. */
@@ -1767,8 +1769,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         ]
       : [];
     if (answer === DROP) {
-      await db.delete(ticketDependencies).where(inArray(ticketDependencies.id, [...new Set(dependencyIds)]));
+      const waiting: string[] = [];
+      for (const id of blockedIds) if ((await openBlockers(db, id)).length) waiting.push(id);
+      const gone = await db.delete(ticketDependencies).where(inArray(ticketDependencies.id, [...new Set(dependencyIds)])).returning({ ticketId: ticketDependencies.blockedTicketId });
       for (const id of blockedIds) await releaseIfFree(id);
+      for (const id of waiting) if (gone.some((g) => g.ticketId === id)) await unlinkedHook?.(id);
       return;
     }
     // BOS-4056: a grouped card names every ticket the blocker holds, so its wake says what is waiting in all of them.
@@ -2914,6 +2919,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
 
     setWakeHook(hook: WakeHook) {
       wake = hook;
+    },
+
+    setUnlinkedHook(hook: (ticketId: string) => Promise<unknown>) {
+      unlinkedHook = hook;
     },
 
     setNotifyHook(hook: (n: NotifyInput) => Promise<unknown>) {
