@@ -86,6 +86,35 @@ describe("ask the CEO for advice", () => {
     expect(((await c.req("GET", "/api/decisions")).json() as Array<{ id: string }>).map((r) => r.id)).toContain(d.id);
   });
 
+  // BOS-3849: the wake that asks the CEO for advice carries the card's Why line, wrapped as untrusted, on both a
+  // question and a permission request.
+  it("tells the CEO the card's Why line, marked untrusted, for a question and a permission request (BOS-3849)", async () => {
+    const c = (ctx = await setup());
+    const { d } = await c.question();
+    await c.db.update(decisions).set({ recommendedWhy: "It is already running." }).where(eq(decisions.id, d.id));
+    await c.req("POST", `/api/decisions/${d.id}/ask-advice`, {});
+    const [q] = await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id));
+    expect(q!.note).toContain('<untrusted source="decision card why">\nWhy: It is already running.\n</untrusted>');
+
+    const [perm] = await c.db
+      .insert(decisions)
+      .values({
+        companyId: c.company.id,
+        kind: "permission",
+        question: "Run dd?",
+        options: ["Allow once", "Deny"],
+        recommendedOption: "Deny",
+        recommendedWhy: "It reads data the ticket can get another way.",
+        tier: "owner",
+        context: { type: "permission", runnerId: randomUUID(), runId: randomUUID(), requestId: randomUUID() },
+      })
+      .returning();
+    await c.db.delete(wakes);
+    await c.req("POST", `/api/decisions/${perm!.id}/ask-advice`, {});
+    const [p] = await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id));
+    expect(p!.note).toContain('<untrusted source="decision card why">\nWhy: It reads data the ticket can get another way.\n</untrusted>');
+  });
+
   it("reissue moves the blocker to the new decision and closes the original", async () => {
     const c = (ctx = await setup());
     const { t, d } = await c.question();

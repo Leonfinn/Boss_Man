@@ -545,6 +545,23 @@ describe("stale blockers (R21)", () => {
     expect((await ctx.sweep()).staleBlockers.raised).toBe(1);
   });
 
+  // BOS-3849: the sweep rewrites a stale-blocker card's recommended answer in place; its old Why line must go too.
+  it("clears a stale-blocker card's Why line when the sweep changes its recommended answer (BOS-3849)", async () => {
+    ctx = await setup();
+    const { domain } = await blockedPair(ctx.ceo.id);
+    ctx.advance(25 * HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+    const [card] = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+    expect(card!.recommendedOption).toBe("Chase");
+    await ctx.db.update(decisions).set({ recommendedWhy: "Its assignee can chase it." }).where(eq(decisions.id, card!.id));
+    // Nobody is assigned any more, so the sweep's recommended answer becomes Reassign.
+    await ctx.db.update(tickets).set({ assigneeAgentId: null }).where(eq(tickets.id, domain.id));
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 0 });
+    const [after] = await ctx.db.select({ recommendedOption: decisions.recommendedOption, recommendedWhy: decisions.recommendedWhy }).from(decisions).where(eq(decisions.id, card!.id));
+    expect(after!.recommendedOption).toBe("Reassign");
+    expect(after!.recommendedWhy).toBeNull();
+  });
+
   it("raises no card for an after-merge check waiting on the unmerged ticket it checks, and does once that ticket has merged (BOS-3862)", async () => {
     ctx = await setup();
     const { domain, tls } = await blockedPair(ctx.ceo.id);

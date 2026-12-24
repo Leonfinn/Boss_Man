@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cleanRecommendedWhy, RECOMMENDED_WHY_MAX, recommendedMissingFromOptions, recommendedWhyLine, taggedRecommendation } from "../src/recommended-why.js";
+import { cleanRecommendedWhy, effectiveRecommendation, RECOMMENDED_WHY_MAX, recommendedMissingFromOptions, recommendedWhyLine, taggedRecommendation, whyUnderRecommended } from "../src/recommended-why.js";
 
 // BOS-3849: the one place that decides which button is "Recommended" and how its Why line reads, for the Decisions page,
 // the Dashboard's short line, the phone's Approve message and the agents' lists.
@@ -17,6 +17,10 @@ describe("cleanRecommendedWhy", () => {
     for (const v of [undefined, null, "", "  \n ", 42, {}]) expect(cleanRecommendedWhy(v)).toBeNull();
     expect(cleanRecommendedWhy("Why: it is quiet")).toBe("it is quiet");
     expect(cleanRecommendedWhy("why:")).toBeNull();
+  });
+
+  it("never cuts an emoji in half before the ellipsis", () => {
+    expect(cleanRecommendedWhy(`${"a".repeat(158)}😀b`)).toBe(`${"a".repeat(158)}…`);
   });
 });
 
@@ -56,5 +60,23 @@ describe("recommendedMissingFromOptions", () => {
     expect(recommendedMissingFromOptions({ options: ["Got it"], recommendedOption: "Got it" })).toBe(false);
     expect(recommendedMissingFromOptions({ options: [], recommendedOption: "Yes" })).toBe(false);
     expect(recommendedMissingFromOptions({ options: ["Yes"], recommendedOption: null })).toBe(false);
+  });
+});
+
+describe("effectiveRecommendation and whyUnderRecommended", () => {
+  const perm = { kind: "permission", options: ["Allow once", "Deny"], recommendedOption: "Deny", recommendedWhy: "Reaches outside the checkout." };
+
+  it("follows the CEO's advice on a permission card and hides Boss Man's Why under it", () => {
+    const d = { ...perm, context: { advice: { state: "advised", recommendation: "allow" } } };
+    const eff = effectiveRecommendation(d);
+    expect(eff).toEqual({ option: "Allow once", rule: "Deny" });
+    expect(whyUnderRecommended(d, eff.option)).toBeNull();
+  });
+
+  it("keeps Boss Man's Why under its own answer when the CEO agrees or has not advised", () => {
+    expect(whyUnderRecommended(perm, "Deny")).toBe("Why: Reaches outside the checkout.");
+    const agree = { ...perm, recommendedOption: "Allow once", context: { advice: { state: "advised", recommendation: "allow" } } };
+    expect(effectiveRecommendation(agree)).toEqual({ option: "Allow once", rule: null });
+    expect(whyUnderRecommended(agree, "Allow once")).toBe("Why: Reaches outside the checkout.");
   });
 });

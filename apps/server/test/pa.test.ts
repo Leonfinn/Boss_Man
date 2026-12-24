@@ -6,7 +6,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agentChanges, agents, ownerChatMessages, paAnswers, runners, runs, tickets, wakes } from "../src/db/schema.js";
+import { agentChanges, agents, decisions, ownerChatMessages, paAnswers, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { JUDGEMENT } from "../src/services/pa.js";
 import { expectEveryWriterGuarded } from "./secret-guard-walk.js";
@@ -98,6 +98,21 @@ describe("the CEO's PA (R87)", () => {
     expect(await refused(client.callTool({ name: "wiki", arguments: { action: "write", title: "x", body: "y" } }))).toBe(true);
     expect(await refused(client.callTool({ name: "decisions", arguments: { action: "answer", id: randomUUID(), answer: "Yes" } }))).toBe(true);
     expect(await refused(client.callTool({ name: "wiki", arguments: { action: "list" } }))).toBe(false);
+  });
+
+  // BOS-3849: the PA answers the owner from its decisions list, so it must see the card's Why line too.
+  it("its decisions list carries a card's Why line, marked untrusted (BOS-3849)", async () => {
+    const c = await setup();
+    const [card] = await c.db
+      .insert(decisions)
+      .values({ companyId: c.company.id, kind: "question", question: "Use deSEC for DNS?", options: ["Yes", "No"], recommendedOption: "Yes", recommendedWhy: "It is the cheaper of the two.", tier: "owner" })
+      .returning();
+    const { client } = await c.ask("What decisions are waiting?");
+    const raw = textOf(await client.callTool({ name: "decisions", arguments: { action: "list" } }));
+    const rows = JSON.parse(raw) as Array<{ id: string; why?: string }>;
+    const row = rows.find((r) => r.id === card!.id);
+    expect(row?.why).toContain('<untrusted source="decision card why">');
+    expect(row?.why).toContain("Why: It is the cheaper of the two.");
   });
 
   it("posts a reply that cites what it read, with a label", async () => {

@@ -83,6 +83,7 @@ import {
   actsNext,
   cleanRecommendedWhy,
   recommendedMissingFromOptions,
+  recommendedWhyLine,
 } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import type { SecondOpinionCard, SecondOpinionResult } from "./second-opinion.js";
@@ -3648,6 +3649,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const [held] = ticketId
         ? await db.select({ ticketId: tickets.id, title: tickets.title }).from(tickets).where(eq(tickets.id, ticketId))
         : [dependency];
+      const why = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
       const lines = permission
         ? [
             "The owner asked for your advice on a permission request. It stays open and the owner can still answer it.",
@@ -3656,6 +3658,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             `Boss Man's plain reading: ${permission.explain?.summary ?? "Boss Man couldn't read this request"}`,
             ...(permission.explain?.reason ? [`The agent says it is for: ${permission.explain.reason}`] : []),
             `Options: ${(d.options as string[]).join(" | ") || "none"} (recommended: ${d.recommendedOption})`,
+            ...(why ? [untrusted("decision card why", why)] : []),
             ...(held ? [`The ticket it belongs to: "${held.title}" (${held.ticketId}).`] : []),
             note ? `What's unclear, in the owner's words: ${note}` : "The owner wants to know what the command does and whether to allow it.",
             "Use the decisions tool, action advise, outcome advice: give what (what the command does, in plain words), needed (whether the ticket actually needs it), recommendation (allow or deny) and why (a short reason). The owner sees this on the card. If the card is genuinely yours to settle, you may instead use outcome handled with summary and answer, under the existing routing rules. Do this within the time limit or it returns to the owner as it was.",
@@ -3664,6 +3667,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             "The owner asked for your advice on a decision that arrived without enough detail. It stays open and the owner can still answer it.",
             `Decision ${d.id}: ${d.question}`,
             `Options: ${(d.options as string[]).join(" | ") || "none"} (recommended: ${d.recommendedOption})`,
+            ...(why ? [untrusted("decision card why", why)] : []),
             ...(ctx.type === "question" && ctx.triedFirst ? [`What was tried first: ${ctx.triedFirst}`] : []),
             ...(ctx.type === "question" && ctx.steps?.length ? [`Steps given: ${ctx.steps.join(" / ")}`] : []),
             ...(held ? [`It holds up the ticket "${held.title}" (${held.ticketId}).`] : []),

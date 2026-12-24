@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { renderToStaticMarkup } from "react-dom/server";
 import { cleanup, render } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Company, Decision } from "../src/api";
 import { NeedsYou } from "../src/components/DashboardPanels";
 import { Decisions, effectiveRecommendation, whyUnderRecommended } from "../src/pages/Decisions";
@@ -10,7 +10,14 @@ import { Decisions, effectiveRecommendation, whyUnderRecommended } from "../src/
 // page shows it as "Why: …" directly under the recommended button; the Dashboard's short line carries the same words; a
 // card with one button, or whose recommended answer is not a button, tags nothing; a card with no reason looks as before.
 
-afterEach(cleanup);
+beforeEach(() => {
+  // Pin the clock so two drawings of the same card, including the age label, can be compared whole.
+  vi.useFakeTimers({ toFake: ["Date"] });
+});
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 const company: Company = { id: "c1", name: "App Co", mission: null, paused: false, agents: [] };
 const WHY = "Boss Man's rule: the merge line is quiet, so this is the cheapest moment.";
@@ -23,7 +30,7 @@ const card = (over: Partial<Decision> = {}): Decision => ({
   options: ["Update now", "Wait"],
   recommendedOption: "Update now",
   tier: "owner",
-  createdAt: "2026-12-06T09:00:00.000Z", // fixed, so two drawings of the same card can be compared whole
+  createdAt: new Date(Date.now() - 3_600_000).toISOString(),
   companyName: "App Co",
   agentName: "Engineer",
   blocks: [],
@@ -133,5 +140,16 @@ describe("the Dashboard's short line", () => {
     expect(small(card({ options: ["Got it"], recommendedOption: "Got it", recommendedWhy: WHY }))).not.toMatch(/recommends|Why:/);
     cleanup();
     expect(small(card({ recommendedOption: "Maybe", recommendedWhy: WHY }))).not.toMatch(/recommends|Why:/);
+  });
+
+  it("follows the CEO's advice on a permission card, and says no Why for Boss Man's different answer", () => {
+    const invited = { state: "advised", recommendation: "allow" } as never;
+    const opposite = card({ kind: "permission", options: ["Allow once", "Deny"], recommendedOption: "Deny", recommendedWhy: WHY, context: { type: "permission", advice: invited } });
+    const line = small(opposite);
+    expect(line).toContain("recommends Allow once");
+    expect(line).not.toContain("Why:");
+    cleanup();
+    const agreeing = card({ kind: "permission", options: ["Allow once", "Deny"], recommendedOption: "Allow once", recommendedWhy: WHY, context: { type: "permission", advice: invited } });
+    expect(small(agreeing)).toContain("recommends Allow once · Why: " + WHY);
   });
 });

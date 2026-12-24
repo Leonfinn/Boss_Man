@@ -65,7 +65,7 @@ const base: Decision = {
   recommendedOption: "Update now",
   recommendedWhy: `${WHY_160} and so on, with more words to fill the line out to the very end of it.`.slice(0, 160),
   tier: "owner",
-  createdAt: "2026-12-06T09:00:00.000Z",
+  createdAt: new Date(Date.now() - 9 * 3_600_000).toISOString(),
   companyName: "App Co",
   agentName: "Engineer",
   blocks: [],

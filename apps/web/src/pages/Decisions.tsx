@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, figureText, recommendedWhyLine, taggedRecommendation, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, effectiveRecommendation, figureText, whyUnderRecommended, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+export { effectiveRecommendation, whyUnderRecommended };
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 /** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
 type ModelLists = { runner: Record<string, { models: Array<{ value: string; name: string }> }>; api: Array<{ fundingSourceId: string; models: Array<{ value: string; name: string }> }> };
@@ -183,28 +184,6 @@ export function MoreText({ text, label, lines: keep = PREVIEW_LINES, chars, refs
       )}
     </div>
   );
-}
-
-/**
- * The one recommendation a card shows (BOS-328). Boss Man's rule sets `recommendedOption` when the
- * card is made; when the CEO has since advised Allow or Deny on a permission card, the CEO's call
- * is the headline and the primary button, and `rule` carries the rule's opposite verdict so the
- * card can say so instead of showing two recommendations.
- * BOS-3849: a card with one button has nothing to choose, and a recommended answer that is no button has nothing to tag, so
- * neither tags a button (`option` is null).
- */
-export function effectiveRecommendation(d: Pick<Decision, "kind" | "options" | "recommendedOption" | "context">): { option: string | null | undefined; rule: string | null } {
-  const tagged = (option: string | null | undefined) => taggedRecommendation({ options: d.options, recommendedOption: option });
-  const advice = d.context?.advice;
-  if (d.kind !== "permission" || advice?.state !== "advised" || !advice.recommendation) return { option: tagged(d.recommendedOption), rule: null };
-  const option = d.options.find((o) => (advice.recommendation === "allow" ? /^allow once$/i.test(o) : /^deny$/i.test(o)));
-  if (!option) return { option: tagged(d.recommendedOption), rule: null };
-  return { option: tagged(option), rule: d.recommendedOption && d.recommendedOption !== option ? d.recommendedOption : null };
-}
-
-/** BOS-3849: the "Why: …" under the recommended button: Boss Man's reason for its own answer, so it never sits under the CEO's different advice. */
-export function whyUnderRecommended(d: Pick<Decision, "options" | "recommendedOption" | "recommendedWhy">, tagged: string | null | undefined): string | null {
-  return tagged && tagged === d.recommendedOption ? recommendedWhyLine(d) : null;
 }
 
 /** The tickets a card is about, each as its own link; nothing when it has none. */

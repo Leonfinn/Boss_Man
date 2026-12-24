@@ -431,7 +431,11 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       liveKeys.add(key);
       fresh.delete(key);
       if (d.question !== e.question || JSON.stringify(d.options) !== JSON.stringify(e.options) || d.recommendedOption !== e.recommended) {
-        await db.update(decisions).set({ question: e.question, options: e.options, recommendedOption: e.recommended, context: e.ctx }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
+        // BOS-3849: a changed recommended answer leaves the old reason about the wrong answer, so it goes.
+        await db
+          .update(decisions)
+          .set({ question: e.question, options: e.options, recommendedOption: e.recommended, context: e.ctx, ...(d.recommendedOption !== e.recommended ? { recommendedWhy: null } : {}) })
+          .where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
       }
     }
     for (const [key, e] of fresh) {

@@ -16,7 +16,11 @@ export function cleanRecommendedWhy(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const one = raw.replace(/\s+/g, " ").trim().replace(/^why\s*:\s*/i, "");
   if (!one) return null;
-  return one.length > RECOMMENDED_WHY_MAX ? `${one.slice(0, RECOMMENDED_WHY_MAX - 1).trimEnd()}…` : one;
+  if (one.length <= RECOMMENDED_WHY_MAX) return one;
+  let cut = one.slice(0, RECOMMENDED_WHY_MAX - 1).trimEnd();
+  // Do not leave half of an emoji (a lone high surrogate) before the ellipsis.
+  if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1);
+  return `${cut}…`;
 }
 
 type CardShape = { options: readonly string[] | null | undefined; recommendedOption: string | null | undefined };
@@ -42,4 +46,29 @@ export function recommendedWhyLine(d: CardShape & { recommendedWhy?: string | nu
 export function recommendedMissingFromOptions(d: CardShape): boolean {
   const options = d.options ?? [];
   return options.length > 0 && !!d.recommendedOption && !options.includes(d.recommendedOption);
+}
+
+type AdvisedCardShape = CardShape & {
+  kind?: string | null;
+  context?: { advice?: { state?: string | null; recommendation?: string | null } | null } | null;
+};
+
+/**
+ * BOS-328/BOS-3849: the one recommendation a card shows. Boss Man's rule sets `recommendedOption`; on a permission
+ * card, when the CEO has advised Allow or Deny, the CEO's call is the headline and the primary button instead, and
+ * `rule` carries the rule's opposite verdict. Tagged with the same rule as the buttons: a one-button card and an
+ * answer that is no button tag nothing.
+ */
+export function effectiveRecommendation(d: AdvisedCardShape): { option: string | null | undefined; rule: string | null } {
+  const tagged = (option: string | null | undefined) => taggedRecommendation({ options: d.options, recommendedOption: option });
+  const advice = d.context?.advice;
+  if (d.kind !== "permission" || advice?.state !== "advised" || !advice.recommendation) return { option: tagged(d.recommendedOption), rule: null };
+  const option = (d.options ?? []).find((o) => (advice.recommendation === "allow" ? /^allow once$/i.test(o) : /^deny$/i.test(o)));
+  if (!option) return { option: tagged(d.recommendedOption), rule: null };
+  return { option: tagged(option), rule: d.recommendedOption && d.recommendedOption !== option ? d.recommendedOption : null };
+}
+
+/** BOS-3849: the "Why: …" under the recommended button: Boss Man's reason for its own answer, so it never sits under the CEO's different advice. */
+export function whyUnderRecommended(d: CardShape & { recommendedWhy?: string | null }, tagged: string | null | undefined): string | null {
+  return tagged && tagged === d.recommendedOption ? recommendedWhyLine(d) : null;
 }
