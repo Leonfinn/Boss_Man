@@ -210,7 +210,10 @@ describe("BOS-4612: record the merge before releasing held tickets", () => {
   });
 
   it("reads the release window before a held ticket's release starts (BOS-3211)", async () => {
-    const a = await mergeReady("Merging changelog", { diffFiles: [...FILES, "CHANGELOG.md"] });
+    // The landing saves the branch's own file list on the ticket, so the changelog has to be in the diff itself.
+    const files = [...FILES, "CHANGELOG.md"];
+    ctx.state.diff = { ...DIFF, files: files.map((path) => ({ path, added: 1, removed: 0 })) };
+    const a = await mergeReady("Merging changelog", { diffFiles: files });
     const b = await ctx.mk("Waiting on the merge", { systemState: "blocked" });
     await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b.id, blockerTicketId: a.id, until: "merged" });
     const order: string[] = [];
@@ -293,7 +296,8 @@ describe("BOS-4612: record the merge before releasing held tickets", () => {
     gate.release();
     expect((await landing).outcome).toBe("merged");
     expect(await ctx.mergedRows(a.id)).toHaveLength(1);
-    expect(ctx.state.mergeCalls.filter((phase) => phase !== "prepare")).toEqual([]);
+    // The landing's own merge, and no second one.
+    expect(ctx.state.mergeCalls.filter((phase) => phase !== "prepare")).toEqual(["plain"]);
   });
 
   it("a stop mid-release after the Watching move: the assignee is told first, and the sweeps release every waiting ticket", async () => {
@@ -320,7 +324,8 @@ describe("BOS-4612: record the merge before releasing held tickets", () => {
     gate.release();
     expect((await landing).outcome).toBe("merged");
     expect(await ctx.mergedRows(a.id)).toHaveLength(1);
-    expect(ctx.state.mergeCalls.filter((phase) => phase !== "prepare")).toEqual([]);
+    // The landing's own merge, and no second one.
+    expect(ctx.state.mergeCalls.filter((phase) => phase !== "prepare")).toEqual(["plain"]);
   });
 
   it("onTicketDone posts the same-files lift line once for a merged ticket's held dependent (BOS-3663)", async () => {
