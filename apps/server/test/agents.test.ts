@@ -314,6 +314,11 @@ describe("the Agents tab (R62)", () => {
     // The row names the plan, so no warning shows.
     const row = ((await c.req("GET", `/api/companies/${made.company.id}/agents`)).json() as Array<{ id: string; funding: string | null }>).find((a) => a.id === wiki!.id)!;
     expect(row.funding).toBe("Claude Max");
+    // A later company's CEO is linked to that plan at creation too (Rod's must-fix, Criterion 2).
+    const [ceo] = await c.db.select().from(agents).where(and(eq(agents.companyId, made.company.id), eq(agents.role, "ceo")));
+    expect(ceo!.fundingSourceId).not.toBeNull();
+    const ceoRow = ((await c.req("GET", `/api/companies/${made.company.id}/agents`)).json() as Array<{ id: string; funding: string | null }>).find((a) => a.id === ceo!.id)!;
+    expect(ceoRow.funding).toBe("Claude Max");
   });
 
   it("links an existing company's default-model agent when a plan is connected after it exists (BOS-3586)", async () => {
@@ -347,6 +352,33 @@ describe("the Agents tab (R62)", () => {
     // Move to Claude on Default with no Claude plan connected: the OpenAI source can't run it, so it is dropped.
     const r = await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "claude", model: null });
     expect(r.statusCode).toBe(200);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ agentKind: "claude", model: null, fundingSourceId: null });
+  });
+
+  it("refuses changing only the harness to a setup its account can't run, instead of saving it unpaid (BOS-3586 review)", async () => {
+    // Rod's must-fix 2: changing only agentKind from codex to claude with gpt-5 and an OpenAI plan stored
+    // claude + gpt-5 + no account. The effective model is the stored one, so the save is refused, not stored unpaid.
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
+    const [openai] = await c.db.insert(fundingSources).values({ name: "OpenAI", kind: "subscription", provider: "openai" }).returning();
+    await c.db.update(agents).set({ agentKind: "codex", model: "gpt-5", fundingSourceId: openai!.id }).where(eq(agents.id, eng.id));
+    const r = await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "claude" });
+    expect(r.statusCode).toBe(422);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ agentKind: "codex", model: "gpt-5", fundingSourceId: openai!.id });
+  });
+
+  it("undoing a harness change puts paid-from back untouched, never linking a pay-as-you-go account (BOS-3586 review)", async () => {
+    // Rod's must-fix 3: undo is a restore, not the owner's settings save, so it must not re-pick paid-from.
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
+    await c.db.update(agents).set({ agentKind: "claude", model: null, fundingSourceId: null }).where(eq(agents.id, eng.id));
+    await c.db.insert(fundingSources).values({ name: "Anthropic API", kind: "api_payg", provider: "anthropic" });
+    // No OpenAI account: moving the blank agent to Codex leaves it unpaid.
+    expect((await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "codex" })).statusCode).toBe(200);
+    const history = (await c.req("GET", `/api/agents/${eng.id}/history`)).json() as Array<{ c: { id: string; field: string; before: unknown; after: unknown } }>;
+    const harness = history.find((h) => h.c.field === "kind")!;
+    // Undoing back to Claude must not silently link the pay-as-you-go account.
+    expect((await c.req("POST", `/api/agent-changes/${harness.c.id}/undo`)).statusCode).toBeLessThan(300);
     expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ agentKind: "claude", model: null, fundingSourceId: null });
   });
 

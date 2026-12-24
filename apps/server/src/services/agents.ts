@@ -1,7 +1,7 @@
 // The Agents tab (R62): who works for each company, what they cost this month, and every change
 // to them, with what it was before so it can be undone.
 import { and, desc, eq, gte, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
-import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, harnessProviderProblem, harnessProviders, modelFitProblem, modelProvider, providerLabel, speakerNameProblem, templateInstructions, fitsFundingSources, formatDate, type FundingFit } from "@boss-man/shared";
+import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, harnessProviderProblem, harnessProviders, modelFitProblem, modelProvider, providerLabel, speakerNameProblem, templateInstructions, fitsFundingSources, fittingSubscriptionFor, formatDate, type FundingFit } from "@boss-man/shared";
 import { builtinSkillsForTemplate } from "./builtin-skills.js";
 import { readPurpose, togglesOf } from "./purpose.js";
 import { SCRUM_MASTER } from "./run-capabilities.js";
@@ -51,21 +51,6 @@ export const UNPAID_AGENT_BACKFILL_DONE = "agent_unpaid_backfill:bos-3586";
  * model is that harness's default, so any subscription that can run it pays for it at no extra cost.
  */
 export const WIKI_MAINTAINER_HARNESS = "claude";
-
-/** A funding-source row as the automatic Default-model pick needs it: a subscription pays for any model of its provider. */
-export type FundingSourceRow = Pick<typeof fundingSources.$inferSelect, "id" | "name" | "kind" | "provider" | "fallbackRank">;
-
-/**
- * The subscription that pays for a blank-model (Default) agent on `harness`, in the owner's pick order, or null when no
- * subscription can run it. A blank model is the harness's default, so any subscription whose provider serves the
- * harness can pay for it (BOS-3586). Deliberately narrow: only a subscription is picked automatically, never a
- * pay-as-you-go account nobody chose (BOS-3335's confirm).
- */
-export function fittingSubscriptionFor(harness: string, rows: readonly FundingSourceRow[]): FundingSourceRow | null {
-  const fits: FundingFit[] = rows.filter((s) => s.kind === "subscription").map((s) => ({ id: s.id, name: s.name, kind: s.kind, provider: s.provider, fallbackRank: s.fallbackRank, accountsForModels: true }));
-  const pick = fitsFundingSources(harness, "", fits, null)[0];
-  return pick ? rows.find((s) => s.id === pick.id) ?? null : null;
-}
 
 /**
  * BOS-3586: links every current agent with no account AND no model (the built-in Wiki Maintainer on a new company, an
@@ -1019,37 +1004,37 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
      */
     async update(agentId: string, patch: AgentPatch, byAgentId: string | null = null, opts2: { confirmFunding?: boolean; deriveFunding?: boolean } = {}) {
       const before = await agent(agentId);
-      // BOS-3335: a new model without a new source re-picks "paid from" the same way the Agents page does, so a
-      // stored source that can't pay for the new model is never left behind. A company with no sources to pick
-      // from (never set up, or a choice made without one) leaves it as it is. BOS-3586: a blank model (the
-      // harness's default) also picks the account that can run the harness, so a Default save is never left unpaid.
-      // BOS-3586 review: a save that changes the harness and sets the model to Default must re-pick too, so a stale
-      // source that can't run the new harness is never left attached (the Edit form blocks it, but direct callers can't).
-      const toDefault = patch.model === null && patch.model !== before.model;
+      // BOS-3335: the owner's own save re-picks "paid from" when the model or harness changes, the same way
+      // the Agents page does, so a stored source that can't pay for the new setup is never left behind.
+      // Undo and other restores pass no deriveFunding: they put a stored setup back exactly, never re-picking
+      // silently (BOS-3586 review). BOS-3586: a blank model (the harness's default) fits any account that can
+      // run the harness, so a Default save is never left unpaid when one is connected.
+      const blankModel = (m: string | null | undefined) => !(m ?? "").trim();
+      const modelChanged = patch.model !== undefined && (blankModel(patch.model) ? null : patch.model) !== (blankModel(before.model) ? null : before.model);
       const harnessChanged = patch.agentKind !== undefined && patch.agentKind !== before.agentKind;
-      const modelChanged = patch.model !== undefined && patch.model !== before.model;
-      if ((opts2.deriveFunding && modelChanged && patch.fundingSourceId === undefined) || (toDefault && patch.fundingSourceId === undefined) || (harnessChanged && patch.fundingSourceId === undefined)) {
+      if (opts2.deriveFunding && patch.fundingSourceId === undefined && (modelChanged || harnessChanged)) {
         const harness = patch.agentKind ?? before.agentKind;
-        const fits = await fittingSources(before.companyId, harness, patch.model ?? "", before.fundingSourceId);
+        const model = patch.model !== undefined ? (patch.model ?? "") : (before.model ?? "");
+        const fits = await fittingSources(before.companyId, harness, model, before.fundingSourceId);
         const stillFits = !!before.fundingSourceId && fits.some((f) => f.id === before.fundingSourceId);
         if (!stillFits) {
           const pick = fits[0];
           if (before.fundingSourceId) {
-            // The agent had an account that can't pay for the new model: pick one that can, or refuse plainly.
-            if (!pick && patch.model?.trim()) throw noSourceForModel(patch.model, harness);
+            // The agent had an account that can't pay for the new setup: pick one that can, or refuse plainly.
+            if (!pick && model.trim()) throw noSourceForModel(model, harness);
             // A Default (blank) model whose stored source can't run the new harness has nothing that fits: drop the
             // stale source rather than leave it attached, so the row says there is no account instead of the wrong one.
-            patch = { ...patch, fundingSourceId: pick ? pick.id : !patch.model?.trim() ? null : patch.fundingSourceId };
-          } else if (!patch.model?.trim() && pick) {
-            // A blank model with no account yet: link the account that can run the harness.
+            patch = { ...patch, fundingSourceId: pick ? pick.id : null };
+          } else if (!model.trim() && pick) {
+            // A Default (blank) model with no account yet: link the account that can run the harness.
             patch = { ...patch, fundingSourceId: pick.id };
           }
         }
       }
-      // One shared check, the same the CEO's tools use (BOS-3526): a save never stores a model its account can't
-      // serve, whichever path it takes (before this, the owner's save skipped validateModelConfig and let
-      // ollama-cloud/… sit on OpenRouter). Judged only when the model, harness or source changes, so a stale
-      // stored setup is never blocked from an unrelated edit.
+      // One shared check, the same the CEO's tools use (BOS-3526): a save never stores a model or harness its
+      // account can't serve, whichever path it takes (before this, the owner's save skipped validateModelConfig
+      // and let ollama-cloud/… sit on OpenRouter). Judged only when the model, harness or source changes, so a
+      // stale stored setup is never blocked from an unrelated edit.
       if (patch.model !== undefined || patch.agentKind !== undefined || patch.fundingSourceId !== undefined) {
         const harness = patch.agentKind ?? before.agentKind;
         const model = patch.model !== undefined ? patch.model : before.model;
@@ -1057,6 +1042,8 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
         if (model && sourceId) {
           const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, sourceId));
           if (source) {
+            const pairProblem = harnessProviderProblem(harness, source.provider);
+            if (pairProblem) throw new AgentError(422, pairProblem);
             const owner = modelProvider(model);
             const misfit = modelFitProblem(harness, source.provider, model) ?? (owner && owner !== source.provider ? `${providerLabel(source.provider)} can't run ${model}: it is ${providerLabel(owner)}'s model. Pick a ${providerLabel(owner)} source, or a model ${providerLabel(source.provider)} serves.` : null);
             if (misfit) throw new AgentError(422, misfit);

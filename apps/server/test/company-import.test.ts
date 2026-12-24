@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { companies, mcpServers } from "../src/db/schema.js";
+import { agents, companies, fundingSources, mcpServers } from "../src/db/schema.js";
 import { screenExtras, type Package } from "../src/services/company-import.js";
 import { DEFAULT_MAX_RUN_MINUTES } from "../src/services/run-time-limit.js";
 
@@ -96,6 +96,23 @@ describe("company import (docs/11, step 2)", () => {
     const decisions = JSON.stringify((await req("GET", "/api/decisions")).json());
     expect(decisions).not.toContain("Holiday Hours Copy was imported");
     expect((await req("GET", `/api/companies/${companyId}/import-checklist`)).statusCode).toBe(200);
+  });
+
+  // BOS-3586: imported agents with no account named are paid from a connected plan, so none starts unpaid.
+  it("links imported agents with no account named to a connected subscription plan (BOS-3586)", async () => {
+    const { req, db } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Plan Co" })).json() as { company: { id: string } };
+    await req("POST", `/api/companies/${company.id}/agents`, { name: "Celebrimbor", template: "engineer" });
+    const zip = Buffer.from((await req("GET", `/api/companies/${company.id}/export`)).rawPayload).toString("base64");
+    const plan = (await req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const res = await req("POST", "/api/companies/import", { zip, name: "Plan Co Copy" });
+    expect(res.statusCode).toBe(201);
+    const { companyId } = res.json() as { companyId: string };
+    const [claude] = await db.select().from(fundingSources).where(eq(fundingSources.id, plan.id));
+    expect(claude).toBeTruthy();
+    const imported = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    expect(imported.length).toBeGreaterThan(0);
+    for (const a of imported) expect(a.fundingSourceId).toBe(plan.id);
   });
 
   // BOS-763: standing rules travel as plain text and the checklist lists them.

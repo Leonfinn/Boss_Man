@@ -460,10 +460,10 @@ export type FundingFit = {
  * then the rest by name. Empty means no source can pay for this model.
  */
 export function fitsFundingSources(harness: string, model: string, sources: readonly FundingFit[], currentId?: string | null): FundingFit[] {
+  const allowed = harnessProviders(harness);
   // A blank model is the harness's own default: the agent runs on whichever model its harness picks, so any
   // account that can run the harness can pay for it (BOS-3586). This is why a Default hire is never left unpaid.
   if (!model.trim()) {
-    const allowed = harnessProviders(harness);
     const blankFits = sources.filter((s) => allowed.includes(s.provider));
     const order = (s: FundingFit) => (s.id === currentId ? 0 : s.accountsForModels ? 1 : s.kind === "subscription" ? 2 : 3);
     return [...blankFits].sort((a, b) => order(a) - order(b) || (a.fallbackRank ?? 99) - (b.fallbackRank ?? 99) || a.name.localeCompare(b.name));
@@ -472,6 +472,8 @@ export function fitsFundingSources(harness: string, model: string, sources: read
   // another source whose list happens to match or a fallback (BOS-3526). The same rule modelFitProblem uses.
   const owner = modelProvider(model);
   const fits = (s: FundingFit) => {
+    // A source whose provider the harness can't run on never pays for it, whatever model it lists (BOS-3586).
+    if (!allowed.includes(s.provider)) return false;
     if (owner) return s.provider === owner && modelFitProblem(harness, s.provider, model) === null;
     const listed = s.models ?? [];
     // A known model list judges it: the model must be on it (Infinite mode is offered on top, BOS-279).
@@ -482,6 +484,23 @@ export function fitsFundingSources(harness: string, model: string, sources: read
   const ranked = sources.filter(fits);
   const order = (s: FundingFit) => (s.id === currentId ? 0 : s.accountsForModels ? 1 : s.kind === "subscription" ? 2 : 3);
   return [...ranked].sort((a, b) => order(a) - order(b) || (a.fallbackRank ?? 99) - (b.fallbackRank ?? 99) || a.name.localeCompare(b.name));
+}
+
+/**
+ * The subscription that pays for an agent on `harness` (a blank model is its default), in the owner's pick
+ * order, or null when no subscription can run it (BOS-3586). Deliberately narrow: only a subscription is
+ * picked automatically, never a pay-as-you-go account nobody chose (BOS-3335's confirm).
+ */
+export function fittingSubscriptionFor<T extends { id: string; name: string; kind: string; provider: string; fallbackRank?: number | null }>(
+  harness: string,
+  rows: readonly T[],
+  model = "",
+): T | null {
+  const fits: FundingFit[] = rows
+    .filter((s) => s.kind === "subscription")
+    .map((s) => ({ id: s.id, name: s.name, kind: s.kind, provider: s.provider, fallbackRank: s.fallbackRank, accountsForModels: true }));
+  const pick = fitsFundingSources(harness, model, fits, null)[0];
+  return pick ? rows.find((s) => s.id === pick.id) ?? null : null;
 }
 
 /**
