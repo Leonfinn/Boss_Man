@@ -19,7 +19,7 @@ It starts by itself once a day (05:23 UTC), straight after every Install test ru
 
 ## Where the CEO reads the last result
 
-`server_status` (the summary, no section needed) has a `dailyInstall` entry: when the newest run started, `pass` or `fail`, a link to the run (its job logs and its kept output are linked from the run page), and the failing steps. Boss Man reads it with main's CI every 10 minutes. A run that tested nothing (cancelled, or an hourly check that found nothing new) does not replace the last result and does not clear an open failure. A failure also opens the CEO ticket described below. Alerting when no run has been seen for 36 hours is BOS-4225.
+`server_status` (the summary, no section needed) has a `dailyInstall` entry: when the newest run started, `pass` or `fail`, a link to the run (its job logs and its kept output are linked from the run page), and the failing steps. Boss Man reads it with main's CI every 10 minutes. A run that tested nothing (cancelled, an hourly check that found nothing new, or a red run whose install step never ran) does not replace the last result and does not clear an open failure. A failure also opens a CEO ticket, described below. Alerting when no run has been seen for 36 hours is BOS-4225.
 
 ## The usability walk-through (what the owner sees)
 
@@ -30,7 +30,10 @@ It starts by itself once a day (05:23 UTC), straight after every Install test ru
 
 ## When it fails
 
-The run goes red and the output is kept. Boss Man's main CI watcher (`apps/server/src/services/main-ci.ts`) opens one urgent ticket, "The website's install command fails its daily test", assigned to the CEO and waking them, however many machines failed and whoever merged last. The ticket carries the run link and the error lines, and says when the test passes again.
+The run goes red and the output is kept. Boss Man's main CI watcher (`apps/server/src/services/main-ci.ts`) opens a ticket assigned to the CEO and waking them, however many machines failed and whoever merged last. It carries the run link and the error lines. Which ticket depends on what failed:
+
+- **"The website's install command fails its daily test" (urgent):** the step that runs the page's commands failed, or the job's time limit cut it off. It clears only when the commands run and pass on both machines.
+- **"The daily install test could not run cleanly" (not urgent):** any other step failed (the first job, checkout, the Docker mirror, keeping the output) or GitHub lost the machine. It does not say the website is broken. A fault in the first job clears when that job next passes; the rest clear when the commands next run and pass on both machines.
 
 The output of each machine is the run's artifact `live-install-amd64` or `live-install-arm64`: `result.json` (time, pass or fail, why, each command's seconds), `commands.json`, one `output-N.log` per command with the full output, and copies of the pages read.
 
