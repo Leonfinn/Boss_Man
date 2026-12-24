@@ -417,6 +417,34 @@ describe("owner setup cards (DR-011)", () => {
     expect(again.filter((d) => d.status === "open")).toHaveLength(1);
   });
 
+  it("BOS-4235: a [reread] marker on a ticket's step reaches the card as a fact to read, and never the owner", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    const step = "Settings → Funding → Add funding source";
+    // Two tickets with the same step, only one of them marked: one card, one step, still read back.
+    const at = Date.now() - 3_600_000;
+    await doneTicket(c, projectId, { title: "Unmarked", mergeCommit: B, ownerSetup: step, at: new Date(at) });
+    await doneTicket(c, projectId, { title: "Marked", mergeCommit: B, ownerSetup: `[reread runner memory cap removed] ${step}`, at: new Date(at + 60_000) });
+    await c.releaseLog.note(companyId, A);
+    await c.releaseLog.note(companyId, B);
+    await c.releaseLog.releaseManagerWakes("deployed");
+
+    const cards = await setupCards(c);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).not.toContain("[reread");
+    expect(cards[0]!.context).toMatchObject({ steps: [step], readbacks: [{ step: 1, fact: "runner memory cap removed" }] });
+  });
+
+  it("BOS-4235: a marked runner-update step still gets no setup card", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    await doneTicket(c, projectId, { title: "Runners only", mergeCommit: B, ownerSetup: "[reread runner memory cap removed] Build and update runners", at: new Date(Date.now() - 3_600_000) });
+    await c.releaseLog.note(companyId, A);
+    await c.releaseLog.note(companyId, B);
+    await c.releaseLog.releaseManagerWakes("deployed");
+    expect(await setupCards(c)).toHaveLength(0);
+  });
+
   it("leaves a ticket alone when it has no setup steps", async () => {
     const c = (ctx = await setupApp());
     const { companyId, projectId } = await withReleaseManager(c);

@@ -24,6 +24,17 @@ export function presetChangeLine(purpose: Purpose, before: PurposeToggles | null
   return `Owner picked the purpose ${purposeLabel(purpose)}; toggles changed: ${changed.map((k) => `${k} ${toggleWords(from[k])} → ${toggleWords(to[k])}`).join(", ")}`;
 }
 
+/**
+ * BOS-3864: what picking a purpose writes, and the activity line to record when it changed the company's purpose.
+ * Shared by creating a company with a purpose and picking one later, so both store the preset with the real
+ * server-wide merge-train switch (BOS-3941) and leave the same settings record.
+ */
+export function purposeWrite(purpose: Purpose, mergeTrainOn: boolean, before: { purpose: Purpose | null | undefined; purposeToggles: PurposeToggles | null | undefined } | null) {
+  const purposeToggles = { ...presetToggles(purpose), mergeTrain: mergeTrainOn };
+  const change = before?.purpose === purpose ? null : { summary: presetChangeLine(purpose, before?.purposeToggles, before?.purpose, mergeTrainOn), detail: { purpose } };
+  return { purposeToggles, change };
+}
+
 /** One toggle as a company has it now (BOS-3261). A company with no purpose reads false: its three review behaviours stay as they were before purposes existed. */
 export async function purposeToggleOn(db: Db, companyId: string, toggle: "documentsCloseWithoutRepo" | "usabilityGateNoCode"): Promise<boolean> {
   const c = await readPurpose(db, companyId);

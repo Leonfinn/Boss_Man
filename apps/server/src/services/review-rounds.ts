@@ -25,6 +25,7 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { recordDiffFiles } from "./branch-overlaps.js";
 import { termsOnBranch } from "./branch-owner-terms.js";
+import { sendBackDetail } from "./boss-man-moves.js";
 
 /** The ticket's changes against its base, from the runner that holds its worktree. A review diff is measured from the merge-base with the project's current default branch (BOS-694); a last-turn diff is that turn only. */
 export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, range: "base" | "last_turn" = "base"): Promise<WorkspaceDiff> {
@@ -350,7 +351,8 @@ export async function settle(this: ReviewSelf, ctx: ReviewCtx, t: typeof tickets
       // head (passedHead and the merge pin would otherwise see mixed heads and send the ticket back at merge).
       if (!stale.length) for (const r of stamped) if (r.head !== newest) await db.update(reviewRequests).set({ head: newest }).where(eq(reviewRequests.id, r.id));
       if (stale.length) {
-        for (const r of stale) await db.update(reviewRequests).set({ status: "pending", head: null, readHead: null, decidedAt: null, notes: null }).where(eq(reviewRequests.id, r.id));
+        const reopenedAt = new Date();
+        for (const r of stale) await db.update(reviewRequests).set({ status: "pending", head: null, readHead: null, decidedAt: null, notes: null, createdAt: reopenedAt }).where(eq(reviewRequests.id, r.id));
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_reopened", summary: `The branch moved from ${stale.map((r) => r.head!.slice(0, 8)).join(", ")} to ${newest.slice(0, 8)} while the round was open, so ${stale.map((r) => (r.kind === "code" ? "the code" : `the ${r.kind}`)).join(" and ")} review${stale.length > 1 ? "s were" : " was"} reopened to read the newer code.` });
         const reopened = await latestRows(db, t.id);
         if (reviewState.wake) await wakeReviewers(db, t, activeRows(reopened).filter((r) => stale.some((s) => s.id === r.id)), (id, i) => reviewState.wake!(id, i), [], o.causedByRunId);
@@ -468,7 +470,10 @@ export async function reAskChangesRequested(this: ReviewSelf, ctx: ReviewCtx, ti
   const head = await this.diff(ticketId).then((x) => x.head || null, () => null);
   const again = asked.filter((r) => !r.head || !head || r.head !== head);
   if (!again.length) return [];
-  for (const r of again) await db.update(reviewRequests).set({ status: "pending", head: null, readHead: null, decidedAt: null, notes: null, comments: [] }).where(eq(reviewRequests.id, r.id));
+  // BOS-4603: this is a fresh ask of the same round's row, so its clock restarts here; the runs from the
+  // earlier asks ended with their own verdicts and must not count against this one as no verdict.
+  const askedAgainAt = new Date();
+  for (const r of again) await db.update(reviewRequests).set({ status: "pending", head: null, readHead: null, decidedAt: null, notes: null, comments: [], createdAt: askedAgainAt }).where(eq(reviewRequests.id, r.id));
   const names = await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, again.map((r) => r.reviewerAgentId!)));
   await record(db, { companyId: t.companyId, ticketId, kind: "review_reopened", summary: `The author moved the ticket to review again, so ${names.map((n) => n.name).join(" and ")} ${names.length > 1 ? "are" : "is"} asked to look again.` });
   const reopened = await latestRows(db, ticketId);
@@ -555,7 +560,15 @@ export async function withdrawStaleSignoff(this: ReviewSelf, ctx: ReviewCtx, tic
 export async function sendBack(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, text: string, reviewer: string, causedByRunId?: string | null) {
   const { deps, ticketWithRepo, tellAgent } = ctx;
   const { t } = await ticketWithRepo(ticketId);
-  await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true });
+  // BOS-4636: Boss Man's own sign-off/merge send-backs are marked structurally, so the stuck-work ledger skips them;
+  // a reviewer's changes-requested send-back is met by the review record, and an owner's or agent's move still raises it.
+  const bossMan = reviewer === "Boss Man";
+  await deps.work.updateTicket(ticketId, {
+    state: "in_progress",
+    overLimit: true,
+    internal: true,
+    ...(bossMan ? { moveReason: "Boss Man sent this back: a new review round is needed", moveDetail: sendBackDetail("new review round needed") } : {}),
+  });
   return tellAgent({ ...t, systemState: "in_progress" }, text, "review", causedByRunId);
 }
 

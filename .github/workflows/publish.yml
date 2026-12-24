@@ -65,7 +65,10 @@ jobs:
       images: ${{ steps.s.outputs.images }}
       tag: ${{ steps.s.outputs.tag }}
     steps:
-      - uses: actions/checkout@v7
+      # BOS-4571: release.yml reads the published commit from this step's name (a workflow_run event's head_sha is main's
+      # tip when this run started, which can be another commit). Keep the words "Publishing commit <sha>".
+      - name: Publishing commit ${{ inputs.sha || github.event.workflow_run.head_sha }}
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.sha || github.event.workflow_run.head_sha }}
       - name: Read and check the publishing settings (fails loudly when Docker Hub is on and a secret is missing)

@@ -5,7 +5,8 @@
 // called. Hitting the cap pauses the watchdog until that hour ends, then it resumes by itself, and tells the owner.
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, ne, notInArray, notLike, or, sql } from "drizzle-orm";
 import { USED_UP_LIKE } from "./account-used-up.js";
-import { GO_LIVE_WAIT_MAX_MS, actsNext, currentReportSamples, handOverRefusal,splitOwnerSteps, ageWords, formatDate, readWatchdogSettings, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
+import { shareHeldAgentIds } from "./share-holds.js";
+import { GO_LIVE_WAIT_MAX_MS, actsNext, currentReportSamples, handOverRefusal,splitOwnerSteps, ageWords, formatDate, readWatchdogSettings, SHARE_HELD_LIKE, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
@@ -16,6 +17,7 @@ const PREFLIGHT_MAX_WAIT_MS = 3 * 60 * 60_000;
 import { activity, agents, checkJobs, checkResults, companies, decisions, engagements, fundingSources, quotaSamples, notifications, reviewHolds, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../db/schema.js";
 import { record } from "./activity.js";
 import { type CardOpening, checkAsk, markDecisionNotificationRead } from "./decisions.js";
+import { projectNames } from "./go-live-wait.js";
 import { openWorkflowReds } from "./ci-red-cards.js";
 import type { AddonFacts } from "./addons.js";
 import type { CardLint, HostFacts } from "./steps.js";
@@ -360,8 +362,11 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
 
   // ---------- The sweep ----------
 
-  /** A wake held by the quota hold has a status reason that starts "subscription " (scheduler.ts). */
-  const notQuotaHeld = sql`(${wakes.status} <> 'deferred' or ${wakes.statusReason} is null or ${wakes.statusReason} not like 'subscription %')`;
+  /**
+   * A wake held by the quota hold has a status reason that starts "subscription " (scheduler.ts). One held by its company's
+   * share (DR-099) is a plan all the same: the owner chose the share, and the wake starts by itself.
+   */
+  const notQuotaHeld = sql`(${wakes.status} <> 'deferred' or ${wakes.statusReason} is null or ${wakes.statusReason} not like 'subscription %' or ${wakes.statusReason} like ${SHARE_HELD_LIKE})`;
 
   /** The board as the rules see it: open tickets, their runs since they last moved, and what holds them. */
   async function snapshot(companyId: string): Promise<Snapshot & { titles: Map<string, { ref: string; title: string; state: string; assigneeAgentId: string | null }> }> {
@@ -814,7 +819,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       .innerJoin(agents, eq(agents.id, wakes.agentId))
       .leftJoin(tickets, eq(tickets.id, wakes.ticketId))
       // A used-up account's held wakes (BOS-3701) already have the account's one card for the period: not a second one here.
-      .where(and(eq(wakes.companyId, c.id), eq(wakes.status, "deferred"), like(wakes.statusReason, "subscription %"), notLike(wakes.statusReason, USED_UP_LIKE), eq(agents.paused, false)));
+      // One its company's share holds (DR-099) waits on purpose and starts by itself: no card.
+      .where(and(eq(wakes.companyId, c.id), eq(wakes.status, "deferred"), like(wakes.statusReason, "subscription %"), notLike(wakes.statusReason, USED_UP_LIKE), notLike(wakes.statusReason, SHARE_HELD_LIKE), eq(agents.paused, false)));
     const sources = new Map<string, typeof fundingSources.$inferSelect>();
     for (const id of new Set(held.map((h) => h.sourceId).filter((x): x is string => !!x))) {
       const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, id));
@@ -941,38 +947,60 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     const rule4 = busy < rule4Threshold;
     const room = rule3 || rule4;
     const body = async () => {
-      const team = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, c.id), isNull(agents.retiredAt)));
+      const team = await db
+        .select({ id: agents.id, name: agents.name, role: agents.role, paused: agents.paused, duty: agents.duty, model: agents.model, sourceId: agents.fundingSourceId, rank: fundingSources.fallbackRank })
+        .from(agents)
+        .leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
+        .where(and(eq(agents.companyId, c.id), isNull(agents.retiredAt)));
       const names = new Map(team.map((a) => [a.id, a.name]));
+      // Work that waits for the company's share of a subscription (DR-099) starts by itself, so it is no spare capacity. Left out
+      // with its agents are those a new ticket would hold just the same: on the held agent's model and account (the ranked
+      // ones count as one, for the scheduler tries them all). Everybody else still counts.
+      const held = await shareHeldAgentIds(db, c.id);
+      const plan = (a: (typeof team)[number]) => (a.sourceId ? `${a.rank != null ? "ranked" : a.sourceId} ${a.model}` : null);
+      const heldPlans = new Set(team.filter((a) => held.has(a.id)).map(plan));
+      const waits = new Set(team.filter((a) => held.has(a.id) || (plan(a) && heldPlans.has(plan(a)))).map((a) => a.id));
+      const counts = (x: { assigneeAgentId: string | null; urgent: boolean }) => x.urgent || !x.assigneeAgentId || !waits.has(x.assigneeAgentId);
       // Idle means not busy by the one rule (agent-wip.ts `agentBusy`): no live run that isn't a chat and no waiting wake.
       const live = await busyAgentIds(db);
       const [{ prefix } = { prefix: null }] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, c.id));
-      const open = await db
-        .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState })
-        .from(tickets)
-        .where(and(eq(tickets.companyId, c.id), inArray(tickets.systemState, ["ready", "backlog"])))
-        .orderBy(desc(tickets.urgent), tickets.createdAt);
-      const merging = await db
-        .select({ id: tickets.id, number: tickets.number, title: tickets.title, assigneeAgentId: tickets.assigneeAgentId })
-        .from(tickets)
-        .where(and(eq(tickets.companyId, c.id), eq(tickets.systemState, "review")));
+      const open = (
+        await db
+          .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent })
+          .from(tickets)
+          .where(and(eq(tickets.companyId, c.id), inArray(tickets.systemState, ["ready", "backlog"])))
+          .orderBy(desc(tickets.urgent), tickets.createdAt)
+      ).filter(counts);
+      const merging = (
+        await db
+          .select({ id: tickets.id, number: tickets.number, title: tickets.title, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent })
+          .from(tickets)
+          .where(and(eq(tickets.companyId, c.id), eq(tickets.systemState, "review")))
+      ).filter(counts);
       // Work parked on a check the agent booked itself (schedule_check) or on a wait with a known end
       // (blocked_until), not in the open or done lanes: these agents could take other work (BOS-667/BOS-659).
-      const parked = await db
-        .select({ id: tickets.id, number: tickets.number, title: tickets.title, assigneeAgentId: tickets.assigneeAgentId })
-        .from(tickets)
-        .where(
-          and(
-            eq(tickets.companyId, c.id),
-            // watching: no (DR-080): the watchdog skips a watching ticket entirely.
-            inArray(tickets.systemState, ["in_progress", "blocked", "review"]),
-            isNotNull(tickets.assigneeAgentId),
-            or(isNotNull(tickets.monitorAt), isNotNull(tickets.blockedUntil)),
-          ),
-        );
-      const idle: string[] = [];
-      for (const a of team) if (a.id && !live.has(a.id)) idle.push(names.get(a.id) ?? "an agent");
+      const parked = (
+        await db
+          .select({ id: tickets.id, number: tickets.number, title: tickets.title, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent })
+          .from(tickets)
+          .where(
+            and(
+              eq(tickets.companyId, c.id),
+              // watching: no (DR-080): the watchdog skips a watching ticket entirely.
+              inArray(tickets.systemState, ["in_progress", "blocked", "review"]),
+              isNotNull(tickets.assigneeAgentId),
+              or(isNotNull(tickets.monitorAt), isNotNull(tickets.blockedUntil)),
+            ),
+          )
+      ).filter(counts);
+      const idle = team.filter((a) => !live.has(a.id) && !waits.has(a.id));
       return {
-        idle,
+        /**
+         * Nobody the CEO could hand a ticket to would start it now, so there is nothing to tell them. A paused agent and one
+         * with a standing job (every company has a Wiki Maintainer, paused at first) are not such a somebody.
+         */
+        allWait: held.size > 0 && !idle.some((a) => a.role !== "ceo" && !a.paused && !a.duty) && !open.some((x) => x.urgent),
+        idle: idle.map((a) => a.name),
         open: open.map((x) => `${ticketRef(prefix, x.number) ?? "a ticket"} "${title(x.title)}" (${x.state})`),
         merging: merging.map((x) => `${ticketRef(prefix, x.number) ?? "a ticket"} (${x.assigneeAgentId ? names.get(x.assigneeAgentId) ?? "an agent" : "nobody"})`),
         parked: parked.map((x) => `${ticketRef(prefix, x.number) ?? "a ticket"} (${names.get(x.assigneeAgentId!) ?? "an agent"})`),
@@ -988,6 +1016,11 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       return;
     }
     const b = await body();
+    if (b.allWait) {
+      // The stretch is measured afresh once the hold ends.
+      if (since) await db.update(companies).set({ watchdogSpareAt: null }).where(eq(companies.id, c.id));
+      return;
+    }
     // Rule 3: nothing left in the open lanes and the only work is waiting to merge or parked on a booked
     // check, so the agents holding it could take a new ticket: that choice is the CEO's (BOS-667).
     const onlyMergesOrParked = b.open.length === 0 && (b.merging.length > 0 || b.parked.length > 0);
@@ -1721,7 +1754,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       // DR-078 (BOS-2798): this path takes no needsNote / needsAttachment, so an option promising a hand-over is reworded.
       const handOver = handOverRefusal(input.options, undefined);
       if (handOver) throw new WatchdogError(422, handOver.replace(/flag this option .*?, or reword it/, "reword it (this tool can't flag it; raise_decision can)"));
-      const ask = checkAsk({ triedFirst: input.triedFirst, question: input.question, why: input.why, minutes: input.minutes, ownerMustDo: input.ownerMustDo, steps: input.steps, options: input.options, proof: input.proof, hosts: deps.hosts ? await deps.hosts() : undefined, ...(deps.serverHost ? { serverHost: await deps.serverHost() } : {}), addons: input.steps?.length ? await deps.addons?.() : undefined, ...(await openWorkflowReds(db, companyId, input.steps).then((workflowReds) => (workflowReds ? { workflowReds } : {}))) });
+      const ask = checkAsk({ triedFirst: input.triedFirst, question: input.question, why: input.why, minutes: input.minutes, ownerMustDo: input.ownerMustDo, steps: input.steps, options: input.options, proof: input.proof, hosts: deps.hosts ? await deps.hosts() : undefined, ...(deps.serverHost ? { serverHost: await deps.serverHost() } : {}), addons: input.steps?.length ? await deps.addons?.() : undefined, ...(input.steps?.length ? { projects: await projectNames(db, companyId) } : {}), ...(await openWorkflowReds(db, companyId, input.steps).then((workflowReds) => (workflowReds ? { workflowReds } : {}))) });
       if (ask.error) throw new WatchdogError(422, ask.error);
       // Don't ask again what the owner has already answered (BOS-123).
       if (!input.stillNeeded?.trim()) {

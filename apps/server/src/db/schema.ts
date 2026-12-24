@@ -261,7 +261,12 @@ export const runners = pgTable("runners", {
   diskCheckedAt: timestamp("disk_checked_at", { withTimezone: true }),
   /** BOS-3455: the whole size of each folder the runner keeps on the host's disk, from its last report that had them (null until then),
    * with the total size of the disk those folders are on, so the server counts them only when that is the server's own data disk. */
-  diskFolders: jsonb("disk_folders").$type<{ totalBytes: number | null; folders: { key: "workspaces" | "runnerData" | "claude" | "opencode"; bytes: number; inDockerVolume: boolean; insideKey?: "workspaces" | "runnerData" | "claude" | "opencode" }[] }>(),
+  diskFolders: jsonb("disk_folders").$type<{
+    totalBytes: number | null;
+    folders: { key: "workspaces" | "runnerData" | "claude" | "opencode"; bytes: number; inDockerVolume: boolean; insideKey?: "workspaces" | "runnerData" | "claude" | "opencode"; inside?: { name: string; bytes: number }[] }[];
+    /** BOS-3475: the runner's OpenCode databases as of its last clean-up pass (a type change only: the column is jsonb). */
+    opencodeDatabases?: { databases: number; bytes: number; freeBytes: number; notIncremental: number; sessions: number; oldestDays: number | null; largestBytes: number };
+  }>(),
   /** The runner's last report on its add-ons (docs/12); null until it reports one. */
   addons: jsonb("addons").$type<AddonReport[]>(),
   /** What the runner can fence agents with, from its start-up self-test (BOS-321); null until it reports. */
@@ -274,6 +279,8 @@ export const runners = pgTable("runners", {
    */
   agySigninState: text("agy_signin_state"),
   agySigninCheckedAt: timestamp("agy_signin_checked_at", { withTimezone: true }),
+  /** BOS-4616: why this runner is not starting Google's agy at all, whatever its sign-in; null while it does. The sign-in state above keeps its last real answer. */
+  agyStopReason: text("agy_stop_reason"),
   createdAt: createdAt(),
 });
 
@@ -873,6 +880,8 @@ export const wakes = pgTable(
     status: wakeStatus("status").notNull().default("queued"),
     statusReason: text("status_reason"),
     notBefore: timestamp("not_before", { withTimezone: true }),
+    /** DR-099: when its company's share of a subscription first held it; null when it never did. Kept whatever holds it next, so its note is never dropped as out of date. */
+    shareHeldAt: timestamp("share_held_at", { withTimezone: true }),
     runId: uuid("run_id"),
     /** Recovery (R42): the interrupted run this wake picks up from. */
     resumeRunId: uuid("resume_run_id"),
@@ -1012,6 +1021,8 @@ export const fundingSources = pgTable("funding_sources", {
   quotaOverage: quotaOverageMode("quota_overage").notNull().default("pause"),
   /** Window names (as the adapter reports them) that never trigger the hold. Empty means all of them can. */
   quotaDisabledWindows: jsonb("quota_disabled_windows").$type<string[]>().notNull().default([]),
+  /** DR-099: whether companies may borrow what others don't use of their shares; false is "Keep it until the reset". */
+  lendShares: boolean("lend_shares").notNull().default(true),
   /** The owner was told the current hold started; cleared when it lifts. */
   quotaHeldNotified: boolean("quota_held_notified").notNull().default(false),
   /** The owner was told credits are in use; cleared when overage stops. */
@@ -1023,6 +1034,8 @@ export const fundingSources = pgTable("funding_sources", {
    */
   signinState: text("signin_state"),
   signinCheckedAt: timestamp("signin_checked_at", { withTimezone: true }),
+  /** BOS-4616, a Google subscription only: why no runner starts Google's agy; null while any signed-in runner does. */
+  signinStopReason: text("signin_stop_reason"),
   /**
    * BOS-3701: the provider refused a run on this source for a usage limit. New wakes for its agents wait until this
    * time (the reset the provider gave), or, when it gave none, until the next 30-minute probe. After it passes, the
@@ -1039,6 +1052,29 @@ export const fundingSources = pgTable("funding_sources", {
   // BOS-3379: at most one Google source (Antigravity terms 6(c)). Not a partial unique index: the 'google' enum value can't be
   // named in the release that adds it (docs/10-migrations.md rule 5), so saves take funding.saveGoogle's lock instead.
 });
+
+/**
+ * DR-099: the percentage of a subscription's weekly allowance the owner gave each company. No row means no share, so a
+ * new company starts with none and a deleted company's share goes with it. services/funding-shares.ts keeps the total at
+ * 100 or less.
+ */
+export const fundingShares = pgTable(
+  "funding_shares",
+  {
+    fundingSourceId: uuid("funding_source_id")
+      .notNull()
+      .references(() => fundingSources.id, { onDelete: "cascade" }),
+    companyId: uuid("company_id")
+      .notNull()
+      .references(() => companies.id, { onDelete: "cascade" }),
+    percent: integer("percent").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.fundingSourceId, t.companyId] }),
+    index("funding_shares_company_idx").on(t.companyId),
+    check("funding_shares_percent", sql`${t.percent} between 0 and 100`),
+  ],
+);
 
 export const costBasis = pgEnum("cost_basis", ["list_estimate", "billed"]);
 
@@ -1102,6 +1138,28 @@ export const quotaSamples = pgTable(
     observedAt: timestamp("observed_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index("quota_samples_source_window_time").on(t.fundingSourceId, t.window, t.observedAt)],
+);
+
+/**
+ * BOS-4470: real clashes the trial merge found between a held ticket's branch and an approved ticket ahead of it in the
+ * merge queue (trial-clash.ts). One row per open clash of a pair: a repeat test changes nothing, and a clean test or a
+ * merge of either ticket sets cleared_at. Holds paths and ticket ids only, never file contents: at most 20 paths of 240
+ * characters per row (TRIAL_MERGE_FILES_MAX, TRIAL_MERGE_PATH_MAX). Rows cleared over 90 days ago are deleted daily, and
+ * the CEO is alerted once if the table passes 10 MB (branch-clashes.ts).
+ */
+export const branchClashes = pgTable(
+  "branch_clashes",
+  {
+    id: id(),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    projectId: uuid("project_id").notNull().references(() => projects.id, { onDelete: "cascade" }),
+    ticketId: uuid("ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
+    otherTicketId: uuid("other_ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
+    files: text("files").array().notNull(),
+    foundAt: timestamp("found_at", { withTimezone: true }).notNull().defaultNow(),
+    clearedAt: timestamp("cleared_at", { withTimezone: true }),
+  },
+  (t) => [index("branch_clashes_ticket").on(t.ticketId, t.clearedAt), index("branch_clashes_other").on(t.otherTicketId, t.clearedAt), index("branch_clashes_cleared").on(t.clearedAt)],
 );
 
 /**
@@ -1535,6 +1593,8 @@ export const checkJobs = pgTable(
     busyAtStart: integer("busy_at_start"),
     /** BOS-1923: each step's seconds as JSON [{name, seconds}], read from the output on the machine; emptied after FULL_LOG_RETENTION_DAYS. */
     stages: text("stages"),
+    /** BOS-4026: each squeezed test file's outcome as JSON [{file, result}], read from SQUEEZE lines on the machine; emptied after FULL_LOG_RETENTION_DAYS. */
+    squeeze: text("squeeze"),
     /** BOS-1923: true once the full check (check-all) ran after the quick one; null when the machine didn't say. */
     ranFull: boolean("ran_full"),
     /** BOS-2218: the machine an out-of-memory retry must not start on while another machine is up: "runner" or a check worker's id. Null for every other job. */
@@ -2427,6 +2487,8 @@ export const activity = pgTable(
     index("activity_remerge_pending").on(t.ticketId, t.kind, t.at).where(sql`${t.kind} in ('remerge_pending', 'remerge_pending_ended')`),
     // BOS-3889: the yield links a clash send-back made, checked by every sweep pass (releaseStrandedRemergeYields).
     index("activity_remerge_yield").on(t.ticketId).where(sql`${t.kind} = 'overlap_hold' and ${t.detail}->>'remerge' = 'true'`),
+    // BOS-4548: the run repeat watch asks whether a live run was already marked, by the run id inside the detail.
+    index("activity_repeat_watch").on(t.companyId, sql`(${t.detail}->>'runId')`).where(sql`${t.kind} = 'run_repeat_watch'`),
   ],
 );
 
