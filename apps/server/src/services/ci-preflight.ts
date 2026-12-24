@@ -172,14 +172,14 @@ const parseDeferred = (detail: string) => {
  * when no newer start, result or not-applicable row exists for the same commit (a retry is then running or the hold ended).
  */
 export async function activeDeferredFor(db: Db, ticketIds: string[]): Promise<Map<string, PreflightDeferred>> {
-  const out = new Map<string, PreflightDeferred>();
+  const out = new Map<string, PreflightDeferred>(); // not state: a local rebuilt from the database on every call
   if (!ticketIds.length) return out;
   const rows = await db
     .select({ ticketId: checkResults.ticketId, sha: checkResults.sha, detail: checkResults.detail, at: checkResults.at })
     .from(checkResults)
     .where(and(inArray(checkResults.ticketId, ticketIds), eq(checkResults.kind, PREFLIGHT_DEFERRED_KIND)))
     .orderBy(desc(checkResults.at));
-  const newest = new Map<string, { sha: string | null; detail: string | null; at: Date }>();
+  const newest = new Map<string, { sha: string | null; detail: string | null; at: Date }>(); // not state: a local of this call
   for (const r of rows) if (!newest.has(r.ticketId)) newest.set(r.ticketId, r);
   if (!newest.size) return out;
   const others = await db
