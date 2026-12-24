@@ -262,6 +262,10 @@ export async function runAgyCanary(opts: { bin: string; fence: FenceLevel; dir: 
   mkdirSync(opts.dir, { recursive: true, mode: 0o700 });
   const root = mkdtempSync(path.join(opts.dir, "canary-"));
   const cwd = path.join(root, "work");
+  // A temp folder of its own, as a fenced run has: agy edits files in $TMPDIR without asking, so if this canary's folder were in
+  // agy's temp folder the edits below would go round the guard they are there to test.
+  const temp = path.join(root, "tmp");
+  mkdirSync(temp);
   const put = (file: string, text: string, mode = 0o644) => {
     mkdirSync(path.dirname(file), { recursive: true });
     writeFileSync(file, text, { mode });
@@ -312,7 +316,7 @@ export async function runAgyCanary(opts: { bin: string; fence: FenceLevel; dir: 
       mcpUrl: `${model.url}/no-bossman-mcp`,
       antigravity: agy,
       baseEnv: { PATH: base.PATH, HOME: path.join(root, "home"), NO_PROXY: "127.0.0.1,localhost" },
-      resolveEnv: async () => ({ GEMINI_API_KEY: "agy-canary-not-a-real-key", GOOGLE_GEMINI_BASE_URL: model.url, [TOOL_LOGIN_NAME]: login }),
+      resolveEnv: async () => ({ GEMINI_API_KEY: "agy-canary-not-a-real-key", GOOGLE_GEMINI_BASE_URL: model.url, [TOOL_LOGIN_NAME]: login, TMPDIR: temp }), // the session manager takes no TMPDIR from baseEnv
       ...(fenced ? { fence: { level: opts.fence, agentsRoot: path.join(root, "agents"), runTmpRoot: path.join(root, "run-tmp") } } : {}),
       emit: (e) => {
         events.push(e);

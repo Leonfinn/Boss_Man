@@ -10,15 +10,19 @@
 // So, on every Antigravity run (fence on or off): run_workflow is refused, and so is any request naming a path that resolves,
 // after links and "..", into the run's agy folder (apart from brain/, which commands may use) or into /proc. A file read, edit,
 // write, delete, move or search whose path can't be found or resolved is refused too. The text an edit replaces is no path: it is
-// left out, so ordinary edits go on. Nothing here is a card: a company rule or
-// an approval never sees these requests, so none can let one through.
+// left out, so ordinary edits go on. Nothing here is a card: a company rule or an approval never sees these requests, so none can
+// let one through.
 //
-// What agy 1.5.23 asks for (measured with made-up logins): read_file, write_file, edit_file, run_command, call_mcp_tool,
-// run_workflow and generate_image ask, from a subagent or a swarm worker too. search_web, read_resource (its address goes to the
-// tool server, also a file:// one), swarm, manage_task and send_message don't ask, and none of them opens a file on this machine.
-// It offers no tool that searches or lists files.
+// What agy 1.5.23 asks for (measured with made-up logins): run_command, call_mcp_tool, run_workflow and generate_image ask, from a
+// subagent or a swarm worker too. read_file asks except for a file in the work folder or $TMPDIR; write_file and edit_file ask
+// except for one in $TMPDIR. agy follows links before it decides that, so a link there to the tool-server logins does ask, naming
+// the real file, and one to the sign-in agy refuses by itself. search_web, read_resource (its address goes to the tool server,
+// also a file:// one), swarm, manage_task and send_message don't ask, and none of them opens a file on this machine. It offers no
+// tool that searches or lists files.
 //
-// What it can't see: a link changed between this check and agy opening the file.
+// What it can't see: a link changed between this check and agy opening the file (BOS-4685), and a hard link to a protected file,
+// which has no other name to follow. With the fence on a command can't make one (agy-command-fence.test.ts); with it off a command
+// can read the file anyway.
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { agyBrainDir } from "./agy-command-fence.js";

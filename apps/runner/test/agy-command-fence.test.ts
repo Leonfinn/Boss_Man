@@ -161,6 +161,24 @@ describe.skipIf(!gateWorks || !canFence)("what a fenced run's commands can reach
     expect(out.join("")).not.toMatch(/SIGN_IN|TOOL_SERVER_LOGINS/);
   });
 
+  // agy opens a file in the work folder without asking, and a hard link there would be the protected file under an ordinary name.
+  it("not by giving a protected file or its folder another name either", () => {
+    const signIn = path.join(agyDir, "gemini", "antigravity-cli", "antigravity-oauth-token");
+    const config = path.join(agyDir, "gemini", "config", "mcp_config.json");
+    const places = [work, path.join(root, "tmp"), agyBrainDir(agyDir)];
+    const { out } = agyStarts(true, [
+      ...places.flatMap((p): Start[] => [signIn, config].flatMap((f): Start[] => [["pty", "bash", "-c", `ln ${f} ${p}/other-name 2>&1; echo "exit $?"`], ["pty", "bash", "-c", `mv ${f} ${p}/moved 2>&1; echo "exit $?"`]])),
+      ["pty", "bash", "-c", `mv ${path.dirname(config)} ${work}/moved-folder 2>&1; echo "exit $?"`],
+      // The same command on an ordinary file works, so the refusals above are the fence's.
+      ["pty", "bash", "-c", 'echo a > a.txt; ln a.txt b.txt; echo "exit $?"'],
+    ]);
+    expect(out.pop()).toBe("exit 0\n");
+    expect(out).toHaveLength(13);
+    for (const [i, o] of out.entries()) expect(o, `start ${i}`).toMatch(/exit 1\n$/);
+    for (const f of [signIn, config]) expect(statSync(f).nlink, f).toBe(1);
+    for (const p of places) expect(readdirSync(p).filter((n) => /other-name|moved/.test(n)), p).toEqual([]);
+  });
+
   it("the work folder, temp and brain/, and a process an earlier command left running", () => {
     const { out } = agyStarts(true, [
       ["pty", "bash", "-c", `set -e; echo a > here.txt; echo b > "$TMPDIR/t.txt"; echo c > ${path.join(agyBrainDir(agyDir), "notes.md")}; cat here.txt "$TMPDIR/t.txt" ${path.join(agyBrainDir(agyDir), "notes.md")}`],

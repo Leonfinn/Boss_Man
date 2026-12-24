@@ -17,7 +17,11 @@
 #   - anything else agy asks for, or an asker that can't be identified: no ("Permission denied").
 #
 # This limits what agy does on its own; it is no fence against code inside agy. It stays outside the run's fence, so nothing in
-# the run can reach it, and agy is killed if it goes. A command that wants a notification filter of its own gets EBUSY.
+# the run can reach it, and agy is killed if it goes.
+#
+# Two kinds of ordinary program are refused with it (BOS-4718): one that made itself non-dumpable can't start another, because
+# the kernel then hides which program it is and it can't be told from agy; one that wants a notification filter of its own gets
+# EBUSY, as Linux allows one per process tree.
 use strict;
 use warnings;
 use POSIX ();
