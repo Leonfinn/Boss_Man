@@ -13,14 +13,15 @@
  * Adding a kind (BOS-3246..3249): add it to ExpectKind and EXPECT_RULES (the Record makes every field required), start its
  * rows where the event happens (startExpectation) or read an existing table through an adapter as update-wait-overdue does.
  */
-import { and, desc, eq, gte, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
-import { actsNext, parkedOnPurpose, ticketRef } from "@boss-man/shared";
+import { and, desc, eq, gte, inArray, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import { actsNext, isInfiniteModel, parkedOnPurpose, ticketRef, WORKING_HOURS_REASON } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, detectorTallies, expectations, reviewHoldWaits, runs, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { mergeContext } from "./decision-context.js";
 import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
+import { agentWipHold } from "./agent-wip.js";
 import { activeWaits, blocksClass, trackUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
-import { NOT_A_FAULT } from "./alert-kinds.js";
+import { FAULT_REASON, NOT_A_FAULT, UPDATE_FAULT_REASON } from "./alert-kinds.js";
 import { HOLD_REASON, WRAPUP_HOLD_REASON } from "./maintenance.js";
 import { submitReply } from "./host-fact-gate.js";
 import { softHold } from "./deploy-wait-hold.js";
@@ -28,7 +29,7 @@ import { softHold } from "./deploy-wait-hold.js";
 /** The reasons the scheduler writes on a wake an update or wrap-up hold keeps queued (maintenance.ts holdReasonFor). */
 const UPDATE_HOLD_REASONS: readonly string[] = [HOLD_REASON, WRAPUP_HOLD_REASON];
 import { clearWhenOf, type ClearWhen } from "./alert-clearing.js";
-import { faultHasKey, groupedUndeliveredQuestion, type UndeliveredGroup, type UndeliveredMember } from "./fault-match.js";
+import { faultHasKey, groupedUndeliveredQuestion, undeliveredCount, type UndeliveredGroup, type UndeliveredMember } from "./fault-match.js";
 import { GOT_IT, USAGE_OR_AUTH_OUTCOME, type AlertInput, type alertLadder, type Ladder, type Rung } from "./alert-ladder.js";
 import { infraEngineer } from "./stuck-fixers.js";
 import { LINE_KINDS, LINE_RULES, type LineKind } from "./stuck-line-rules.js";
@@ -83,6 +84,8 @@ export type RuleCtx = {
   waits: () => Promise<ActiveWait[]>;
   /** BOS-3248: free run slots in a company (the scheduler's own count), for the free-capacity kinds. Absent: no slot is known to be free. */
   freeSlots?: (companyId: string) => Promise<number>;
+  /** BOS-4495: whether live work runs fill the slots an agent of this class needs (background slots for Infinite mode, shared across companies; company and all-companies slots otherwise). Absent: not known to be busy. */
+  slotsBusy?: (companyId: string, infinite: boolean) => Promise<boolean>;
   /** BOS-3248: Boss Man's own wake of an agent (the scheduler's notify), for the kinds where Boss Man starts the work itself. */
   wake?: (agentId: string, input: { reason: string; ticketId: string | null; note: string; priority?: number }) => Promise<{ outcome: string; statusReason: string | null }>;
   /** BOS-3247: for the merge line's kinds, whether owner-signed-off work has been held over 2 hours (app.ts reads the sign-off facts; absent: false). */
@@ -133,6 +136,13 @@ export type ExpectRule = {
 };
 
 type BlockerRef = { blockerTicketId: string; event: "merged" | "done" };
+/**
+ * BOS-4495: how long a queued or deferred wake for a released ticket's assignee counts as "in hand" with no hold that explains
+ * it, counted from the wake's creation. 45 minutes: 15 over the rule's 30-minute deadline, and within the longest wait seen on
+ * 21 Dec (70 minutes, every slot busy, which the busy-slot check below covers past it). A truly idle ticket (no wake, no run)
+ * still raises at 30.
+ */
+export const WAKE_QUEUED_CEILING_MIN = 45;
 type WaitRef = { waitKind: string; since: string; forUpdate: string; waitingOn: string };
 const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
 
@@ -175,6 +185,56 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
         .limit(1);
       return r ? "a run started on the ticket" : null;
     },
+    // BOS-4495: Boss Man's own release (Ready + an "unblocked" wake) is not a run, but a wake for the assignee that is queued
+    // or deferred is the work in hand: it waits for a run slot. On 21 Dec about 20 released tickets raised a fault each at
+    // 30 minutes while their wakes waited up to 70 minutes behind full run slots. The wake is judged again at each end: gone
+    // or dropped (no queued wake) raises at once; a hold wake-held-long explains (slots busy inside their time limit, an
+    // update hold) waits out its own end; a wake with no such hold waits WAKE_QUEUED_CEILING_MIN from its creation, and past
+    // that raises unless every run slot of the company is busy.
+    async knownCause(db, row, ctx) {
+      const [t] = await db.select().from(tickets).where(eq(tickets.id, row.subject));
+      if (!t?.assigneeAgentId) return null;
+      // BOS-4495: a ticket held in Ready by its agent's own start gate (wipHeldAt set, BOS-4062) can have no queued wake left
+      // because its wake launched and was refused; Boss Man starts it by itself once the hold clears. In hand while the hold
+      // lasts; once it clears and no run follows, the rule raises on the next pass.
+      if (t.systemState === "ready" && t.wipHeldAt) {
+        const { hold } = await agentWipHold(db, t);
+        if (hold && (hold.scope === "agent" || hold.scope === "company" || hold.scope === "next_up" || hold.scope === "queue")) {
+          return { cause: `the ticket waits in Ready for its agent to have room (${hold.scope}: ${hold.reason})`, until: new Date(ctx.now.getTime() + 5 * 60_000) };
+        }
+      }
+      const [w] = await db
+        .select()
+        .from(wakes)
+        // The ledger's own fault wakes are the alarm, not the work: they never count as the work in hand.
+        .where(and(eq(wakes.ticketId, row.subject), eq(wakes.agentId, t.assigneeAgentId), inArray(wakes.status, ["queued", "deferred"]), notInArray(wakes.reason, [FAULT_REASON, UPDATE_FAULT_REASON]), gte(wakes.createdAt, row.startedAt)))
+        .orderBy(wakes.createdAt)
+        .limit(1);
+      if (!w) return null;
+      // BOS-4495: a wake held by design (the owner's quiet hours, the agent's working hours) is not a stall while its
+      // notBefore is still ahead; the deadline moves to that end. Without this the ceiling below raised on overnight holds.
+      const byDesign = w.statusReason === WORKING_HOURS_REASON || /quiet hours/i.test(w.statusReason ?? "");
+      if (byDesign && !(w.notBefore && w.notBefore.getTime() <= ctx.now.getTime())) {
+        return {
+          cause: w.statusReason === WORKING_HOURS_REASON ? "its wake waits for its agent's working hours" : "its wake waits out the owner's quiet hours",
+          until: w.notBefore ?? new Date(ctx.now.getTime() + 15 * 60_000),
+        };
+      }
+      const explained = await RUN_RULES["wake-held-long"].knownCause?.(db, { id: null, companyId: row.companyId, kind: "wake-held-long", subject: w.id, subjectRef: {}, startedAt: w.createdAt, dueAt: ctx.now }, ctx);
+      if (explained) return explained;
+      // BOS-4495 review: count from the later of creation and notBefore, so a wake deferred overnight gets its full grace
+      // once its notBefore passes instead of raising on the first ledger pass after it.
+      const from = w.notBefore && w.notBefore.getTime() > w.createdAt.getTime() ? w.notBefore : w.createdAt;
+      const ceiling = new Date(from.getTime() + WAKE_QUEUED_CEILING_MIN * 60_000);
+      if (ceiling.getTime() > ctx.now.getTime()) return { cause: "its wake is queued and waiting for a run slot", until: ceiling };
+      // Past the ceiling: a stall unless live runs actually fill the slot pool the assignee needs. Counted against the
+      // real limits (background slots shared across companies for Infinite mode; company and all-companies slots
+      // otherwise), so one unrelated live run does not look like a full house.
+      const [asg] = await db.select({ model: agents.model }).from(agents).where(eq(agents.id, t.assigneeAgentId));
+      const infinite = isInfiniteModel(asg?.model);
+      if (ctx.slotsBusy && (await ctx.slotsBusy(row.companyId, infinite))) return { cause: "its wake is queued and every run slot is busy", until: new Date(ctx.now.getTime() + 15 * 60_000) };
+      return null;
+    },
     async fixer(db, row) {
       const [t] = await db.select({ a: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, row.subject));
       return t?.a ?? null;
@@ -184,9 +244,45 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
       return !!t?.urgent;
     },
     faultKey: (row) => `blocker-done-not-moved:${row.subject}`,
+    // BOS-4495: one fault per cause. The tickets one blocker's merge (or finish) released join the open fault of an earlier
+    // one, so a release of 20 raises one card that lists them, not 20. Same blocker, same event, same finish time.
+    async joinKey(db, row) {
+      const ref = row.subjectRef as BlockerRef;
+      // Urgent tickets raise `fault_owner`; non-urgent ones raise `fault`. Different kinds share the same unique dedupe key,
+      // so a card of the wrong kind would fail the insert and drop the fault. Join only a card of the same kind.
+      const [t] = await db.select({ urgent: tickets.urgent }).from(tickets).where(eq(tickets.id, row.subject));
+      const decisionsKind = t?.urgent ? "alert:fault_owner" : "alert:fault";
+      const [open] = await db
+        .select({ key: sql<string>`${decisions.context}->'fault'->>'key'` })
+        .from(expectations)
+        .innerJoin(decisions, eq(decisions.id, expectations.faultId))
+        .where(
+          and(
+            eq(expectations.companyId, row.companyId),
+            eq(expectations.kind, "blocker-done-not-moved"),
+            ne(expectations.subject, row.subject),
+            eq(expectations.startedAt, row.startedAt),
+            sql`${expectations.subjectRef}->>'blockerTicketId' = ${ref.blockerTicketId}`,
+            sql`${expectations.subjectRef}->>'event' = ${ref.event}`,
+            eq(decisions.status, "open"),
+            sql`${decisions.context}->>'decisionsKind' = ${decisionsKind}`,
+            // BOS-4538: an agent's grouped undelivered-wakes card holds each ticket under its own key and closer, so a ticket
+            // joining it by the group's key would be neither named nor tracked. It raises on its own key, and joins the group
+            // as a member if its wake goes undelivered too.
+            sql`coalesce(${decisions.context}->'undeliveredWakes'->>'grouped', '') <> 'true'`,
+          ),
+        )
+        .orderBy(decisions.createdAt)
+        .limit(1);
+      return open?.key ?? null;
+    },
     async words(db, row) {
       const ref = row.subjectRef as BlockerRef;
-      return `${await ticketTitle(db, ref.blockerTicketId)}, which ${await ticketTitle(db, row.subject)} waited on, ${ref.event === "merged" ? "merged" : "finished"} at ${hhmm(row.startedAt)}; ${await ticketTitle(db, row.subject)} has had no run since.`;
+      // BOS-4495: say what became of the wake that was sent, so "no run" is not read as "nobody was told".
+      const [t] = await db.select({ a: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, row.subject));
+      const [w] = t?.a ? await db.select({ status: wakes.status, why: wakes.statusReason }).from(wakes).where(and(eq(wakes.ticketId, row.subject), eq(wakes.agentId, t.a), notInArray(wakes.reason, [FAULT_REASON, UPDATE_FAULT_REASON]), gte(wakes.createdAt, row.startedAt))).orderBy(desc(wakes.createdAt)).limit(1) : [];
+      const wakeLine = !w ? " No wake for its assignee is on record since." : w.status === "dropped" ? ` Its wake was dropped (${w.why ?? "no reason recorded"}).` : w.status === "queued" || w.status === "deferred" ? ` Its wake has been waiting for a run slot${w.why ? ` (${w.why})` : ""}.` : "";
+      return `${await ticketTitle(db, ref.blockerTicketId)}, which ${await ticketTitle(db, row.subject)} waited on, ${ref.event === "merged" ? "merged" : "finished"} at ${hhmm(row.startedAt)}; ${await ticketTitle(db, row.subject)} has had no run since.${wakeLine}`;
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
   },
@@ -364,9 +460,35 @@ export const WAIT_END_GRACE_MS = 5 * 60_000;
 export async function expectationMetReason(db: Db, expectationId: string, now: Date, waits?: () => Promise<ActiveWait[]>): Promise<string | null> {
   const [row] = await db.select().from(expectations).where(eq(expectations.id, expectationId));
   if (!row) return "the deadline is no longer on record";
+  const waitFn = waits ?? (() => activeWaits(db));
   const rule = EXPECT_RULES[row.kind as ExpectKind];
   if (!rule) return "its kind of deadline is no longer checked";
-  return rule.met(db, { ...row, kind: row.kind as ExpectKind }, { now, waits: waits ?? (() => activeWaits(db)) });
+  const reason = await rule.met(db, { ...row, kind: row.kind as ExpectKind }, { now, waits: waitFn });
+  if (!reason) return null;
+  // BOS-4495: several tickets released by one blocker share one card. It stays open until every expectation pointing at it
+  // is met, not just the first one; otherwise one ticket starting its run would close the card for the rest. Only this
+  // kind groups several tickets on one card; other kinds that join a card (wake-held-long joining an update wait) keep
+  // their existing closer.
+  if (row.faultId && row.kind === "blocker-done-not-moved") {
+    // BOS-4538: on an agent's grouped undelivered-wakes card every ticket is a member with its own closer and drops off by
+    // itself, so there only this ticket's own rows count; the other tickets on the card are other members' business.
+    const [card] = await db.select({ grouped: sql<string | null>`${decisions.context}->'undeliveredWakes'->>'grouped'` }).from(decisions).where(eq(decisions.id, row.faultId));
+    const siblings = await db
+      .select()
+      .from(expectations)
+      .where(and(eq(expectations.faultId, row.faultId), eq(expectations.kind, "blocker-done-not-moved"), ne(expectations.id, row.id), ...(card?.grouped === "true" ? [eq(expectations.subject, row.subject)] : [])));
+    const reasons = [reason];
+    for (const s of siblings) {
+      if (s.metAt) continue;
+      const sr = EXPECT_RULES[s.kind as ExpectKind];
+      if (!sr) continue;
+      const r = await sr.met(db, { ...s, kind: s.kind as ExpectKind }, { now, waits: waitFn });
+      if (!r) return null;
+      reasons.push(r);
+    }
+    return [...new Set(reasons)].join("; ");
+  }
+  return reason;
 }
 
 /** alert-clearing.ts updateWaitGone: the wait (kind and start) is no longer on. */
@@ -436,6 +558,8 @@ export type LedgerDeps = {
   now?: () => Date;
   /** BOS-3248: the scheduler's free run slots for a company. Absent: the free-capacity kinds see no free slot and raise nothing. */
   freeSlots?: (companyId: string) => Promise<number>;
+  /** BOS-4495: whether live runs fill the slot pool the ticket's assignee model class needs (scheduler.liveSlotsBusy). */
+  slotsBusy?: RuleCtx["slotsBusy"];
   /** BOS-3248: Boss Man's own wake (the scheduler's notify), for the kinds that start the work themselves. Absent: the step is refused. */
   wake?: RuleCtx["wake"];
   /** BOS-3248: a line for the server log (a failed owner-facing step). */
@@ -445,7 +569,7 @@ export type LedgerDeps = {
 export function stuckLedger(db: Db, deps: LedgerDeps) {
   const now = deps.now ?? (() => new Date());
   const waits = deps.updateWaits ?? (() => activeWaits(db));
-  const ruleCtx = (t: Date): RuleCtx => ({ now: t, waits, freeSlots: deps.freeSlots, wake: deps.wake, ownerHeld: deps.ownerHeld });
+  const ruleCtx = (t: Date): RuleCtx => ({ now: t, waits, freeSlots: deps.freeSlots, slotsBusy: deps.slotsBusy, wake: deps.wake, ownerHeld: deps.ownerHeld });
 
   async function newFaultsLastHour(companyId: string, t: Date): Promise<number> {
     const [r] = await db
@@ -816,7 +940,37 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       if (ctx.undeliveredWakes?.grouped && Array.isArray(ctx.undeliveredWakes.members) && ctx.undeliveredWakes.members.length) {
         return ctx.undeliveredWakes.members;
       }
-      return [await memberFromCard(card, ticketId, why)];
+      return membersPerTicket(card, await memberFromCard(card, ticketId, why));
+    };
+
+    /**
+     * BOS-4495 puts the tickets one blocker released on one card, delivered by one wake. In a group each of those still-stuck
+     * tickets is its own member (own label, key and closer), so the alert names them all and each drops off by itself.
+     * Any other card is the one member `base`.
+     */
+    const membersPerTicket = async (card: typeof decisions.$inferSelect, base: UndeliveredMember): Promise<UndeliveredMember[]> => {
+      if (base.kind !== "blocker-done-not-moved") return [base];
+      const rule = EXPECT_RULES["blocker-done-not-moved"];
+      const rows = await db
+        .select()
+        .from(expectations)
+        .where(and(eq(expectations.faultId, card.id), eq(expectations.kind, "blocker-done-not-moved"), isNull(expectations.metAt)))
+        .orderBy(expectations.dueAt, expectations.id);
+      const members: UndeliveredMember[] = [];
+      const seen = new Set<string>();
+      for (const stored of rows) {
+        const row: ExpectRow = { ...stored, kind: "blocker-done-not-moved" };
+        if (seen.has(row.subject) || (await rule.met(db, row, ruleCtx(t)))) continue;
+        seen.add(row.subject);
+        const question = await rule.words(db, row, t);
+        members.push({ ...base, key: rule.faultKey(row), ticketId: row.subject, ...(await undeliveredTicketLabel(db, row.subject, question)), question, clearWhen: [rule.clearWhen(row)], expectationId: stored.id });
+      }
+      return members.length ? members : [base];
+    };
+    /** A card's evidence so far: a joined card (BOS-4495) already lists one item per ticket. */
+    const itemsOf = (card: typeof decisions.$inferSelect): Array<{ question: string; at: string }> => {
+      const items = (card.context as { items?: Array<{ question: string; at: string }> }).items;
+      return Array.isArray(items) && items.length ? items : [{ question: card.question, at: card.createdAt.toISOString() }];
     };
 
     /**
@@ -900,10 +1054,12 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
           decisionsKind?: string;
         };
         const toFold = items.filter((b) => b.d.id !== existing.id);
-        const prevMembers: UndeliveredMember[] = existingCtx.undeliveredWakes?.members?.length
-          ? existingCtx.undeliveredWakes.members
-          : [await memberFromCard(existing, existingCtx.ladder.ticketId ?? null, existingCtx.ladder.hops.at(-1)?.why ?? "its wake did not start")];
-        const seenIds = new Set(prevMembers.map((x) => x.cardId));
+        const stored = existingCtx.undeliveredWakes;
+        // A card that climbed on its own is read again: a ticket of the same release may have joined it since (BOS-4495).
+        const prevMembers: UndeliveredMember[] = stored?.grouped && stored.members.length
+          ? stored.members
+          : await membersPerTicket(existing, stored?.members?.[0] ?? (await memberFromCard(existing, existingCtx.ladder.ticketId ?? null, existingCtx.ladder.hops.at(-1)?.why ?? "its wake did not start")));
+        // By key, not by card: a joined card's tickets share one card id.
         const seenKeys = new Set(prevMembers.map((x) => x.key));
         const addedEntries: UndeliveredMember[] = [];
         const addedItems: Array<{ question: string; at: string }> = [];
@@ -911,13 +1067,12 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
           const itemMembers = await membersFromCard(item.d, item.ticketId, item.why);
           let itemAdded = false;
           for (const e of itemMembers) {
-            if (seenIds.has(e.cardId) || seenKeys.has(e.key)) continue;
-            seenIds.add(e.cardId);
+            if (seenKeys.has(e.key)) continue;
             seenKeys.add(e.key);
             addedEntries.push(e);
             itemAdded = true;
           }
-          if (itemAdded) addedItems.push({ question: item.d.question, at: t.toISOString() });
+          if (itemAdded) addedItems.push(...itemsOf(item.d));
         }
         const nextMembers = [...prevMembers, ...addedEntries];
         const nextGroup: UndeliveredGroup = {
@@ -926,8 +1081,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
           grouped: true,
           members: nextMembers,
         };
-        const prevItems = Array.isArray(existingCtx.items) ? existingCtx.items : [{ question: existing.question, at: existing.createdAt.toISOString() }];
-        const nextItems = [...prevItems, ...addedItems];
+        const nextItems = [...itemsOf(existing), ...addedItems];
         const anyOwner = nextMembers.some((m) => m.ownerLevel);
         // Only on the fixer rung: the climb to the CEO that follows gives the CEO a fresh window (B).
         const upgradeOwner = existingCtx.decisionsKind !== "alert:fault_owner" && anyOwner && existingCtx.ladder.rung === "fixer";
@@ -953,7 +1107,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
           if (existingCtx.ladder.rung === "fixer") {
             const label = actsNext({ open: true, rung: existingCtx.ladder.rung }, t).label;
             const reasons = [...new Set(nextMembers.map((e) => e.why))];
-            const climbWhy = `not delivered to ${label}: ${nextMembers.length} wakes (${reasons.length === 1 ? reasons[0] : "undelivered"})`;
+            const climbWhy = `not delivered to ${label}: ${undeliveredCount(nextMembers)} (${reasons.length === 1 ? reasons[0] : "undelivered"})`;
             if (await deps.alerts.climbNow(existing.id, climbWhy)) {
               await withdrawFolded(toFold.map((b) => b.d), existing.id);
               climbed++;
@@ -973,7 +1127,9 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
         entries.push(...(await membersFromCard(item.d, item.ticketId, item.why)));
       }
 
-      if (batch.length === 1) {
+      // One wake for one ticket climbs as it is. One wake for several tickets (BOS-4495) is grouped below, since the card's own
+      // text names only the last ticket that joined it.
+      if (batch.length === 1 && entries.length === 1) {
         const single = batch[0]!;
         await db
           .update(decisions)
@@ -1002,7 +1158,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
           dedupeKey,
           context: mergeContext({
             undeliveredWakes: group,
-            items: batch.map((b) => ({ question: b.d.question, at: t.toISOString() })),
+            items: batch.flatMap((b) => itemsOf(b.d)),
             clearWhen: [{ kind: "undeliveredGroupCleared" }] satisfies ClearWhen[],
             fault: { kind: (uniqueMembers[0]?.kind ?? "blocker-done-not-moved") as FaultContext["kind"], key: faultKey },
             ladder: { ...lead!.ladder, ticketId: null, groupBy: dedupeKey, ...(anyOwner ? { kind: "fault_owner" as const, topRung: "owner" as const } : {}) },
@@ -1013,7 +1169,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
         .returning({ id: decisions.id });
       const label = actsNext({ open: true, rung: lead!.ladder.rung }, t).label;
       const reasons = [...new Set(uniqueMembers.map((e) => e.why))];
-      const climbWhy = `not delivered to ${label}: ${uniqueMembers.length} wakes (${reasons.length === 1 ? reasons[0] : "undelivered"})`;
+      const climbWhy = `not delivered to ${label}: ${undeliveredCount(uniqueMembers)} (${reasons.length === 1 ? reasons[0] : "undelivered"})`;
       if (updated.length && (await deps.alerts.climbNow(lead!.d.id, climbWhy))) {
         await withdrawFolded(rest.map((r) => r.d), lead!.d.id);
         climbed++;

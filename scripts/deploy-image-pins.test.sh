@@ -9,6 +9,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 exceptions=(
   'deploy/*.yml|boss-man-*'                # built on the host from this repo, no registry
   'deploy/*.yml|${BOSSMAN_TOOLSERVER_IMAGE:?*'  # the owner names their own image; nothing to pin here
+  'deploy/tool-servers.yml|${BOSSMAN_NETGUARD_IMAGE:-boss-man-netguard:current}'  # the guard is built on the host from this repo (like boss-man-*); an install from images sets BOSSMAN_NETGUARD_IMAGE to the registry digest
   'deploy/penpot.yml|*'                    # Penpot add-on: pinned by its own ticket (BOS-2099); remove this line once those pins are on main
 )
 

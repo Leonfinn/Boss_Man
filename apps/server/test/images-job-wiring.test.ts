@@ -16,7 +16,7 @@ afterEach(async () => {
 const API = "https://api.example.com";
 const LOG = ['INSTALL_HELPER_MOVE=1 INSTALL_RELEASE_JSON="$RUNNER_TEMP/release.json" scripts/test-shell.sh scripts/install-images.test.sh', "ok   the second install answers /api/health beside the first", "ok   the first install still answers"].join("\n");
 
-async function setup(kind: "github" | "gitea") {
+async function setup(kind: "github" | "gitea", opts: { githubCi?: string } = {}) {
   let ticketId = "";
   const asked: string[] = [];
   const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -42,7 +42,7 @@ async function setup(kind: "github" | "gitea") {
   const req = (method: "POST", url: string, payload: unknown) => built.app.inject({ method, url, headers: { cookie }, payload: payload as object });
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
-  await db.update(projects).set({ repoUrl: "https://example.com/leon/site.git", gitHost: kind, gitApiBase: API }).where(eq(projects.id, project.id));
+  await db.update(projects).set({ repoUrl: "https://example.com/leon/site.git", gitHost: kind, gitApiBase: API, ...(opts.githubCi ? { githubCi: opts.githubCi } : {}) }).where(eq(projects.id, project.id));
   const { secret } = (await req("POST", "/api/secrets", { name: "Git", kind: "generic", value: "example-token-value" })).json();
   await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
   const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Work" })).json() as { id: string };
@@ -60,6 +60,8 @@ it("shows the images job of the ticket's newest CI run, with the branch commit i
   expect(lines!.join("\n")).not.toContain("example-token-value");
   expect(lines!.join("\n")).not.toContain(API);
   expect(lines?.[1]).toBe('- images (amd64): passed; install step: passed; install-images.test.sh: 2 ok, 0 FAIL; last lines: "ok the second install answers /api/health beside the first" | "ok the first install still answers". https://example.com/job/7');
+  expect(x.asked.some((u) => u.includes("/actions/runs?branch="))).toBe(true);
+  expect(x.asked.some((u) => u.includes("/actions/runs/5/jobs"))).toBe(true);
 });
 
 it("shows nothing once the ticket is done, and nothing off GitHub", async () => {
@@ -70,4 +72,14 @@ it("shows nothing once the ticket is done, and nothing off GitHub", async () => 
   const y = await setup("gitea");
   expect(await y.review.imagesJobLines(y.ticketId, y.companyId)).toBeNull();
   expect(y.asked.filter((u) => u.includes("/actions/"))).toEqual([]);
+});
+
+it("makes no GitHub call when the project does not use GitHub CI (BOS-4625)", async () => {
+  for (const githubCi of ["before_release", "off"]) {
+    const x = await setup("github", { githubCi });
+    expect(await x.review.imagesJobLines(x.ticketId, x.companyId)).toBeNull();
+    expect(x.asked).toEqual([]);
+    await ctx?.close();
+    ctx = undefined;
+  }
 });

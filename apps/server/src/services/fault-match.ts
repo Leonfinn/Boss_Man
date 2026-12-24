@@ -42,15 +42,28 @@ function trimText(s: string, max: number): string {
   return s.length <= max ? s : `${s.slice(0, max - 1).trimEnd()}…`;
 }
 
+/**
+ * How many wakes the members stand for (one wake per original card) and, where a wake carried several tickets that one
+ * blocker released (BOS-4495), how many it covers: that card's tickets are separate members with the same card id.
+ */
+function wakeCount(members: UndeliveredMember[]): { n: number; noun: string; covering: string } {
+  const n = new Set(members.map((m) => m.cardId)).size;
+  const what = members.every((m) => m.ticketId) ? "tickets" : "items";
+  return { n, noun: n === 1 ? "wake" : "wakes", covering: members.length > n ? ` covering ${members.length} ${what}` : "" };
+}
+
+/** "5 wakes", or "1 wake covering 3 tickets". */
+export function undeliveredCount(members: UndeliveredMember[]): string {
+  const { n, noun, covering } = wakeCount(members);
+  return `${n} ${noun}${covering}`;
+}
+
 /** Formats the grouped alert question from its live members, naming every ticket within a length cap. */
 export function groupedUndeliveredQuestion(g: UndeliveredGroup): string {
-  const n = g.members.length;
-  const noun = n === 1 ? "wake" : "wakes";
+  const { n, noun, covering } = wakeCount(g.members);
   const reasons = [...new Set(g.members.map((x) => x.why))];
   const sameReason = reasons.length === 1;
-  const header = sameReason
-    ? `${n} undelivered ${noun} for ${g.agentName} (${reasons[0]}): `
-    : `${n} undelivered ${noun} for ${g.agentName}: `;
+  const header = `${n} undelivered ${noun} for ${g.agentName}${covering}${sameReason ? ` (${reasons[0]})` : ""}: `;
 
   const format = (useShort: boolean) => {
     const items = g.members.map((x) => {
