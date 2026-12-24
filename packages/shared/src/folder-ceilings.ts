@@ -17,7 +17,7 @@ export type FolderCeilingKey = (typeof FOLDER_KEYS)[number];
 export type FolderCeiling = {
   /** The code that cleans this folder up (a repo path and name), or null when nothing does yet. */
   cleanUp: string | null;
-  /** The most this whole folder is expected to hold, in bytes. Null: no ceiling set (the reason is in `note`). */
+  /** The most one runner's whole folder is expected to hold, in bytes. Null: no ceiling set (the reason is in `note`). */
   ceilingBytes: number | null;
   /** Why the ceiling is what it is, or why there is none. One plain line. */
   note: string;
@@ -31,17 +31,27 @@ export const FOLDER_CEILINGS: Record<FolderCeilingKey, FolderCeiling> = {
   // The runner's hourly clean-up releases workspaces of tickets done for a while (apps/server/src/services/disk.ts, apps/runner/src/workspace.ts,
   // SCRATCH_KEEP_MS in protocol.ts). Its own limit is per company (the workspace disk cap), not for the whole folder, so no folder ceiling yet.
   workspaces: { cleanUp: "apps/runner/src/workspace.ts (the hourly clean-up)", ceilingBytes: null, note: "the clean-up works by age and a per-company cap, not by the size of the whole folder; no ceiling set yet" },
-  // Each agent's home folder and the OpenCode clean-up backups (removed after a week by opencode-prune.ts). Agent homes have no clean-up.
-  runnerData: { cleanUp: null, ceilingBytes: null, note: "agent home folders have no clean-up yet, so no ceiling" },
-  // BOS-616 prunes sessions by age (apps/runner/src/opencode-prune.ts). The first ceiling is BOS-3475's, once it is known what the folder holds.
-  opencode: { cleanUp: "apps/runner/src/opencode-prune.ts", ceilingBytes: null, note: "the age-based prune is the only clean-up; BOS-3475 sets the first ceiling" },
+  // BOS-3475 + BOS-4049: agent homes (Claude transcripts pruned after 14 days by agent-history.ts; each agent's OpenCode database
+  // pruned after 3 days and capped at 10 GB by opencode-prune.ts), plus OpenCode clean-up backups (expired after 7 days).
+  // No ceiling yet, on purpose (review round 1): on 9 Dec the homes held ~38 GiB that is not OpenCode, and nothing measured what
+  // it was, so any number here would be a guess that fires and stays on. The card now splits the homes four ways (disk-folders.ts);
+  // BOS-4637 sets the ceiling from a week of that reading. Until then the growth watch (7 days in a row) covers this folder.
+  runnerData: { cleanUp: "apps/runner/src/agent-history.ts and apps/runner/src/opencode-prune.ts", ceilingBytes: null, note: "agent homes (Claude transcripts 14 days, OpenCode databases 3 days / 10 GB each) and 7-day clean-up backups; ceiling set from the live split of the homes (BOS-4637)" },
+  // BOS-3475 + BOS-4049: runner's own OpenCode folder (opencode.db capped at 10 GB + WAL, snapshots, logs, tool-output).
+  // At 3 days keep-for and 10 GB DB cap plus non-DB headroom, the whole folder stays under 15 GB.
+  opencode: { cleanUp: "apps/runner/src/opencode-prune.ts", ceilingBytes: gigabytes(15), note: "3-day keep-for and 10 GB DB cap with hourly incremental vacuum and per-agent one-off VACUUM; whole folder under 15 GB (BOS-3475)" },
   // Transcripts of Claude runs: nothing removes them.
   claude: { cleanUp: null, ceilingBytes: null, note: "nothing cleans up Claude's run history yet, so no ceiling" },
 };
 
-/** The ceiling in bytes for a folder key, or null when it has none (also for a key this build does not know: a newer runner's folder). */
-export function ceilingFor(key: string): number | null {
-  return (FOLDER_CEILINGS as Record<string, FolderCeiling | undefined>)[key]?.ceilingBytes ?? null;
+/**
+ * The ceiling in bytes for a folder key, or null when it has none (also for a key this build does not know: a newer runner's folder).
+ * The card adds up the folders of every runner on the disk (one per company), and each runner's clean-up keeps only its own folder
+ * under the ceiling, so the sum of `runners` folders may be that many times as big (BOS-3475 review).
+ */
+export function ceilingFor(key: string, runners = 1): number | null {
+  const one = (FOLDER_CEILINGS as Record<string, FolderCeiling | undefined>)[key]?.ceilingBytes ?? null;
+  return one === null ? null : one * runners;
 }
 
 /** Days in a row a folder with no ceiling must grow before the server raises its fault (the growth rule needs one more reading than this). */
