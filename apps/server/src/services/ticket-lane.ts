@@ -66,7 +66,7 @@ export async function ticketLaneFacts(
   rows: LaneTicket[],
   opts: { mergingIds?: Set<string> } = {},
 ): Promise<Map<string, TicketLaneFacts>> {
-  const out = new Map<string, TicketLaneFacts>();
+  const out = new Map<string, TicketLaneFacts>(); // not state: built and returned for this call only
   if (!rows.length) return out;
   const unique = [...new Map(rows.map((r) => [r.id, r])).values()];
   const ids = unique.map((r) => r.id);
@@ -88,7 +88,7 @@ export async function ticketLaneFacts(
   const signoffs = new Map(openDecisions.filter((d) => (d.context as { type?: string }).type === "risk_review").map((d) => [d.id, (d.context as { reviewer?: string }).reviewer ?? null] as const));
   const openOwnerCards = openDecisions.filter((d) => d.tier === "owner");
   const hiddenCards = await hiddenWhileRechecked(db, openOwnerCards);
-  const rechecking = new Map<string, string>();
+  const rechecking = new Map<string, string>(); // not state: built and returned for this call only
   if (hiddenCards.size) {
     const idsRaised = openOwnerCards.filter((d) => hiddenCards.has(d.id) && d.raisedByAgentId).map((d) => d.raisedByAgentId!);
     const names = new Map((idsRaised.length ? await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, idsRaised)) : []).map((a) => [a.id, a.name] as const));
@@ -104,7 +104,7 @@ export async function ticketLaneFacts(
   const pendingAny = new Set(requestRows.filter((r) => r.status === "pending" || r.status === "approved").map((r) => r.ticketId));
 
   // BOS-503 / DR-021: an owed sign-off still waiting on the owner, from the facts (not only an open card).
-  const signoffWaiting = new Map<string, string>();
+  const signoffWaiting = new Map<string, string>(); // not state: built and returned for this call only
   for (const r of reviewRows) {
     const d = await derivedSignoff(db, r as typeof tickets.$inferSelect);
     if (d.state === "waiting") signoffWaiting.set(r.id, d.reviewer);
@@ -117,7 +117,7 @@ export async function ticketLaneFacts(
   const companyIds = [...new Set(unique.map((r) => r.companyId))];
   const companyRows = companyIds.length ? await db.select({ id: companies.id, prefix: companies.ticketPrefix }).from(companies).where(inArray(companies.id, companyIds)) : [];
   const prefixes = new Map(companyRows.map((c) => [c.id, c.prefix] as const));
-  const heldBeforeReview = new Map<string, string>();
+  const heldBeforeReview = new Map<string, string>(); // not state: built and returned for this call only
   for (const r of reviewRows) {
     if (!r.reviewHeldAt || r.checkHoldAt) continue;
     const line = await heldBeforeReviewLine(db, r.id, prefixes.get(r.companyId) ?? null);
