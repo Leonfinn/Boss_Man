@@ -10,7 +10,7 @@ import { openPglite } from "../src/db/client.js";
 import { activity, agents, decisions, nudges, runs, tickets, wakes } from "../src/db/schema.js";
 import { buildBrief } from "../src/services/brief.js";
 import { record } from "../src/services/activity.js";
-import { undeliveredPromptLines } from "../src/services/undelivered-messages.js";
+import { recordUndeliveredMessage, undeliveredPromptLines } from "../src/services/undelivered-messages.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -152,6 +152,51 @@ describe("BOS-4289: hourly nudge cap preserves message and tells sender", () => 
     expect(rackBrief).toContain("Alex own ticket");
     expect(rackBrief).toContain("Can you check the power strip on rack 2?");
   });
+
+  it("keeps two different questions from the same sender on a ticket and with no ticket in both brief and prompt", async () => {
+    expect((await ctx.req("PATCH", `/api/companies/${ctx.companyId}`, { nudgesPerHour: 1 })).statusCode).toBe(200);
+    const t = await mkTicket("Two different questions", { number: 112, assigneeAgentId: ctx.hatch.id });
+    const runId = await mkRun(ctx.hatch.id, 0);
+    await ctx.scheduler.nudge({ runId, fromAgentId: ctx.hatch.id, to: ctx.ceo.name, ticketId: t.id, why: "Use cap" });
+
+    await ctx.scheduler.nudge({ runId, fromAgentId: ctx.hatch.id, to: ctx.ceo.name, ticketId: t.id, why: "Which VLAN?" });
+    await ctx.scheduler.nudge({ runId, fromAgentId: ctx.hatch.id, to: ctx.ceo.name, ticketId: t.id, why: "Which subnet?" });
+    await ctx.scheduler.nudge({ runId, fromAgentId: ctx.hatch.id, to: ctx.ceo.name, ticketId: null, why: "Ticketless alpha?" });
+    await ctx.scheduler.nudge({ runId, fromAgentId: ctx.hatch.id, to: ctx.ceo.name, ticketId: null, why: "Ticketless beta?" });
+
+    const now = new Date(Date.now() + 1000);
+    const brief = await buildBrief(ctx.db, { companyId: ctx.companyId, agentId: ctx.ceo.id, role: "ceo", since: null, now });
+    for (const text of ["Which VLAN?", "Which subnet?", "Ticketless alpha?", "Ticketless beta?"]) expect(brief).toContain(text);
+
+    const prompt = (await undeliveredPromptLines(ctx.db, { companyId: ctx.companyId, agentId: ctx.ceo.id, since: null, now })).join("\n");
+    for (const text of ["Which VLAN?", "Which subnet?", "Ticketless alpha?", "Ticketless beta?"]) expect(prompt).toContain(text);
+
+    const rows = await ctx.db.select().from(activity).where(eq(activity.kind, "undelivered_message"));
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      const detail = row.detail as { entries?: { text: string }[] };
+      expect(detail.entries).toHaveLength(2);
+    }
+  });
+
+  it("bounds distinct undelivered messages and tells the sender when one is not kept", async () => {
+    expect((await ctx.req("PATCH", `/api/companies/${ctx.companyId}`, { nudgesPerHour: 1 })).statusCode).toBe(200);
+    const t = await mkTicket("Many different questions", { number: 113, assigneeAgentId: ctx.hatch.id });
+    const runId = await mkRun(ctx.hatch.id, 0);
+    await ctx.scheduler.nudge({ runId, fromAgentId: ctx.hatch.id, to: ctx.ceo.name, ticketId: t.id, why: "Use cap" });
+
+    let last: Awaited<ReturnType<typeof ctx.scheduler.nudge>> | undefined;
+    for (let i = 1; i <= 11; i++) {
+      last = await ctx.scheduler.nudge({ runId, fromAgentId: ctx.hatch.id, to: ctx.ceo.name, ticketId: t.id, why: `Distinct question ${i}?` });
+      expect(last.ok).toBe(false);
+    }
+    expect(last && !last.ok ? last.error : "").toContain("not kept");
+
+    const [row] = await ctx.db.select().from(activity).where(and(eq(activity.kind, "undelivered_message"), eq(activity.ticketId, t.id)));
+    const detail = row!.detail as { entries?: unknown[]; omittedCount?: number };
+    expect(detail.entries).toHaveLength(10);
+    expect(detail.omittedCount).toBe(1);
+  });
 });
 
 describe("BOS-4289: wake chain guard preserves message, tells sender without looping", () => {
@@ -213,13 +258,12 @@ describe("BOS-4289: wake chain guard preserves message, tells sender without loo
     expect(w.status).toBe("dropped");
 
     // Sender's live run was steered immediately, and no new wake was queued for Hatch.
-    expect(steered).toEqual([
-      expect.objectContaining({
-        type: "run.message",
-        runId: deepRunId,
-        text: expect.stringContaining("chain of 3 wake-ups exceeds 2"),
-      }),
-    ]);
+    const runMessages = steered.filter(
+      (m): m is { type: string; runId: string; text: string } =>
+        typeof m === "object" && m !== null && (m as { type?: unknown }).type === "run.message" && (m as { runId?: unknown }).runId === deepRunId,
+    );
+    expect(runMessages).toHaveLength(1);
+    expect(runMessages[0]!.text).toContain("chain of 3 wake-ups exceeds 2");
     const hatchQueued = await ctx.db.select().from(wakes).where(and(eq(wakes.agentId, ctx.hatch.id), eq(wakes.status, "queued")));
     expect(hatchQueued).toEqual([]);
 
@@ -229,6 +273,93 @@ describe("BOS-4289: wake chain guard preserves message, tells sender without loo
     expect(rackBrief).toContain("Please confirm the trunk port tagging before we cut over.");
     const hatchBrief = await buildBrief(ctx.db, { companyId: ctx.companyId, agentId: ctx.hatch.id, role: "worker", since: null, now });
     expect(hatchBrief).toContain("chain of 3 wake-ups exceeds 2");
+  });
+
+  it("keeps two different chain-cut questions in both the recipient's brief and prompt", async () => {
+    const t = await mkTicket("Two chain-cut questions", { number: 114, assigneeAgentId: ctx.rack.id });
+    const deepRunId = await mkRun(ctx.hatch.id, 2);
+    await ctx.scheduler.wake({ agentId: ctx.rack.id, ticketId: t.id, reason: "chased", causedByRunId: deepRunId, note: "First chain question?" });
+    await ctx.scheduler.wake({ agentId: ctx.rack.id, ticketId: t.id, reason: "chased", causedByRunId: deepRunId, note: "Second chain question?" });
+
+    const now = new Date(Date.now() + 1000);
+    const brief = await buildBrief(ctx.db, { companyId: ctx.companyId, agentId: ctx.rack.id, role: "worker", since: null, now });
+    expect(brief).toContain("First chain question?");
+    expect(brief).toContain("Second chain question?");
+    const prompt = (await undeliveredPromptLines(ctx.db, { companyId: ctx.companyId, agentId: ctx.rack.id, since: null, now })).join("\n");
+    expect(prompt).toContain("First chain question?");
+    expect(prompt).toContain("Second chain question?");
+  });
+
+  it("labels a cross-company chain-cut sender by company name and notifies that company's runner", async () => {
+    const other = (await ctx.req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string } };
+    const foreignCompanyId = other.company.id;
+    const foreignAgent = (
+      await ctx.db
+        .insert(agents)
+        .values({ companyId: foreignCompanyId, name: "Zane - Rival", role: "worker", agentKind: "claude_code", model: "claude-sonnet-4-6" })
+        .returning()
+    )[0]!;
+    const foreignRunId = randomUUID();
+    await ctx.db.insert(runs).values({ id: foreignRunId, companyId: foreignCompanyId, agentId: foreignAgent.id, startedAt: new Date() });
+    await ctx.db.insert(wakes).values({
+      companyId: foreignCompanyId,
+      agentId: foreignAgent.id,
+      reason: "nudge",
+      status: "launched",
+      causationDepth: 2,
+      runId: foreignRunId,
+    });
+
+    const foreignSteered: unknown[] = [];
+    const localSteered: unknown[] = [];
+    const foreignReg = await ctx.runners.register(foreignCompanyId);
+    ctx.runners.connect(foreignReg.runnerId, (msg) => {
+      foreignSteered.push(msg);
+      return true;
+    });
+    const localReg = await ctx.runners.register(ctx.companyId);
+    ctx.runners.connect(localReg.runnerId, (msg) => {
+      localSteered.push(msg);
+      return true;
+    });
+
+    const w = await ctx.scheduler.wake({
+      agentId: ctx.ceo.id,
+      ticketId: null,
+      reason: "engagement",
+      causedByRunId: foreignRunId,
+      note: "Engagement accepted by Other Co.",
+    });
+    expect(w.status).toBe("dropped");
+
+    const foreignMessages = foreignSteered.filter(
+      (m): m is { type: string; runId: string; text: string } =>
+        typeof m === "object" && m !== null && (m as { type?: unknown }).type === "run.message" && (m as { runId?: unknown }).runId === foreignRunId,
+    );
+    expect(foreignMessages).toHaveLength(1);
+    expect(foreignMessages[0]!.text).toContain("did not arrive");
+    expect(
+      localSteered.filter(
+        (m) => typeof m === "object" && m !== null && (m as { type?: unknown }).type === "run.message" && (m as { runId?: unknown }).runId === foreignRunId,
+      ),
+    ).toHaveLength(0);
+
+    const [row] = await ctx.db
+      .select()
+      .from(activity)
+      .where(and(eq(activity.kind, "undelivered_message"), eq(activity.companyId, ctx.companyId)));
+    const detail = row!.detail as { fromAgentId?: string | null; fromName?: string | null; fromCompanyName?: string | null };
+    expect(detail.fromAgentId).toBeNull();
+    expect(detail.fromName).toBeNull();
+    expect(detail.fromCompanyName).toBe("Other Co");
+
+    const now = new Date(Date.now() + 1000);
+    const prompt = (await undeliveredPromptLines(ctx.db, { companyId: ctx.companyId, agentId: ctx.ceo.id, since: null, now })).join("\n");
+    expect(prompt).toContain("Other Co");
+    expect(prompt).not.toContain("Zane");
+    const brief = await buildBrief(ctx.db, { companyId: ctx.companyId, agentId: ctx.ceo.id, role: "ceo", since: null, now });
+    expect(brief).toContain("Other Co");
+    expect(brief).not.toContain("Zane");
   });
 });
 
@@ -279,6 +410,57 @@ describe("BOS-4289: blocked ticket waiting on an undelivered question shows as s
     expect(acts.length).toBeGreaterThanOrEqual(3);
   });
 
+  it("raises a card for one unread question even after 200 already-read rows on the same blocked ticket", async () => {
+    const blockedTicket = await mkTicket("Busy blocked ticket", { number: 115, assigneeAgentId: ctx.hatch.id, systemState: "blocked" });
+    const now = new Date();
+    const base = now.getTime() - 500_000;
+    const oldRows = Array.from({ length: 200 }, (_, i) => ({
+      companyId: ctx.companyId,
+      agentId: ctx.hatch.id,
+      ticketId: blockedTicket.id,
+      kind: "undelivered_message",
+      summary: `undelivered nudge to ${ctx.ceo.name}: old question ${i}`,
+      detail: {
+        toAgentId: ctx.ceo.id,
+        toName: ctx.ceo.name,
+        fromAgentId: ctx.hatch.id,
+        fromName: ctx.hatch.name,
+        dropKind: "nudge_cap",
+        dropReason: "hourly nudge cap (1/h)",
+        reason: "nudge",
+        text: `Old read question ${i}`,
+        repeatCount: 1,
+        entries: [{ text: `Old read question ${i}`, dropKind: "nudge_cap", dropReason: "hourly nudge cap (1/h)", reason: "nudge", repeatCount: 1 }],
+      },
+      at: new Date(base + i),
+    }));
+    await ctx.db.insert(activity).values(oldRows);
+    await ctx.db.update(agents).set({ briefSeenAt: new Date(base + 250) }).where(eq(agents.id, ctx.ceo.id));
+
+    const unreadAt = new Date(now.getTime() - 1000);
+    await recordUndeliveredMessage(ctx.db, {
+      companyId: ctx.companyId,
+      toAgentId: ctx.ceo.id,
+      toName: ctx.ceo.name,
+      fromAgentId: ctx.hatch.id,
+      fromName: ctx.hatch.name,
+      ticketId: blockedTicket.id,
+      dropKind: "nudge_cap",
+      dropReason: "hourly nudge cap (1/h)",
+      reason: "nudge",
+      text: "Unread question after 200 read rows",
+      at: unreadAt,
+    });
+
+    await ctx.sweeps.run();
+    const faults = await ctx.db
+      .select()
+      .from(decisions)
+      .where(sql`${decisions.context}->'fault'->>'kind' = 'blocked-undelivered-question'`);
+    expect(faults).toHaveLength(1);
+    expect(faults[0]!.question).toContain("Unread question after 200 read rows");
+  });
+
   it("coalesces 25 refused nudges on one blocked ticket into one activity row, one fault card, and no wake storm or prompt crowding", async () => {
     expect((await ctx.req("PATCH", `/api/companies/${ctx.companyId}`, { nudgesPerHour: 1 })).statusCode).toBe(200);
     const blockedTicket = await mkTicket("Blocked on repeated question", { number: 108, assigneeAgentId: ctx.hatch.id, systemState: "blocked" });
@@ -289,14 +471,14 @@ describe("BOS-4289: blocked ticket waiting on an undelivered question shows as s
     // Exhaust the hourly cap with one nudge.
     expect((await ctx.scheduler.nudge({ runId: hatchRun, fromAgentId: ctx.hatch.id, to: ctx.ceo.name, ticketId: otherTicket.id, why: "Use cap" })).ok).toBe(true);
 
-    // Fire 25 refused nudges from Hatch to CEO on the same blocked ticket.
+    // Fire 25 identical refused nudges from Hatch to CEO on the same blocked ticket.
     for (let i = 1; i <= 25; i++) {
       const res = await ctx.scheduler.nudge({
         runId: hatchRun,
         fromAgentId: ctx.hatch.id,
         to: ctx.ceo.name,
         ticketId: blockedTicket.id,
-        why: `Retry attempt ${i}: please confirm firewall rule`,
+        why: "Retry: please confirm firewall rule",
       });
       expect(res.ok).toBe(false);
     }
@@ -311,7 +493,7 @@ describe("BOS-4289: blocked ticket waiting on an undelivered question shows as s
       .where(and(eq(activity.kind, "undelivered_message"), eq(activity.agentId, ctx.hatch.id), eq(activity.ticketId, blockedTicket.id)));
     expect(hatchBlockedRows).toHaveLength(1);
     expect((hatchBlockedRows[0]!.detail as { repeatCount?: number; text?: string }).repeatCount).toBe(25);
-    expect((hatchBlockedRows[0]!.detail as { text?: string }).text).toContain("Retry attempt 25");
+    expect((hatchBlockedRows[0]!.detail as { text?: string }).text).toBe("Retry: please confirm firewall rule");
 
     // Prompt window is not crowded out by the 25 repeats: CEO still sees both tickets.
     const promptLines = (
@@ -334,7 +516,7 @@ describe("BOS-4289: blocked ticket waiting on an undelivered question shows as s
 
     // More refused nudges + another sweep still produce zero extra cards and zero extra wakes.
     for (let i = 26; i <= 30; i++) {
-      await ctx.scheduler.nudge({ runId: hatchRun, fromAgentId: ctx.hatch.id, to: ctx.ceo.name, ticketId: blockedTicket.id, why: `Retry ${i}` });
+      await ctx.scheduler.nudge({ runId: hatchRun, fromAgentId: ctx.hatch.id, to: ctx.ceo.name, ticketId: blockedTicket.id, why: "Retry: please confirm firewall rule" });
     }
     await ctx.sweeps.run();
     const faultsAfterSecond = await ctx.db
@@ -355,7 +537,7 @@ describe("BOS-4289: blocked ticket waiting on an undelivered question shows as s
         ticketId: blockedTicket.id,
         reason: "chased",
         causedByRunId: deepRun,
-        note: `Chain-cut question ${i}`,
+        note: "Chain-cut question",
       });
       expect(w.status).toBe("dropped");
     }

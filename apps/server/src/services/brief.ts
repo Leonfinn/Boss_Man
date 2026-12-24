@@ -13,7 +13,7 @@ import { activity, agents, decisions, deviceProfiles, engagements, features, mil
 import { runOriginQuery } from "./runs.js";
 import { MERGE_LINE_KIND } from "./merge-line.js";
 import { CHECK_REUSED_KIND } from "./check-request.js";
-import { UNDELIVERED_MESSAGE_KIND, type UndeliveredDetail } from "./undelivered-messages.js";
+import { UNDELIVERED_MESSAGE_KIND } from "./undelivered-messages.js";
 import { ownerSetupFacts, ownerSetupLines, workerSetupLines } from "./owner-record.js";
 import { getStandingRules, standingRulesSection } from "./standing-rules.js";
 
@@ -84,7 +84,14 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
     if (relevant && !relevant.length && !undeliveredForMe) return [];
     const scope = relevant === null ? undefined : relevant.length ? (undeliveredForMe ? or(inArray(activity.ticketId, relevant), undeliveredForMe) : inArray(activity.ticketId, relevant)) : undeliveredForMe;
     const rows = await db
-      .select({ at: activity.at, agent: agents.name, kind: activity.kind, detail: activity.detail, summary: activity.summary, title: tickets.title })
+      .select({
+        at: activity.at,
+        agent: agents.name,
+        kind: activity.kind,
+        toAgentId: sql<string | null>`${activity.detail}->>'toAgentId'`,
+        summary: activity.summary,
+        title: tickets.title,
+      })
       .from(activity)
       .leftJoin(agents, eq(agents.id, activity.agentId))
       .leftJoin(tickets, eq(tickets.id, activity.ticketId))
@@ -93,7 +100,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       .orderBy(desc(activity.at));
     if (!agentId) return rows;
     // Prioritise undelivered messages addressed to this agent ahead of the Changes cap so busy activity cannot hide them.
-    const forMe = (r: (typeof rows)[number]) => r.kind === UNDELIVERED_MESSAGE_KIND && (r.detail as Partial<UndeliveredDetail> | null)?.toAgentId === agentId;
+    const forMe = (r: (typeof rows)[number]) => r.kind === UNDELIVERED_MESSAGE_KIND && r.toAgentId === agentId;
     return [...rows.filter(forMe), ...rows.filter((r) => !forMe(r))];
   };
 
