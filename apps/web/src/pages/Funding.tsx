@@ -899,6 +899,8 @@ function pickSharesMeter(s: FundingStatus): { main: SharesMeter; others: SharesM
 /**
  * Standings from the shared rule the hold uses: no separate arithmetic on the page. For saved shares the server's
  * `standing` already holds used, kept and whether work is held (BOS-4676), so the card takes them as they are.
+ * Only while the saved view matches the server's: after a Save the server's `standing` is for the old shares until
+ * the status reloads, so the card works the new shares out with shareLending just as the hold does.
  */
 function shareStandings(
   s: FundingStatus,
@@ -906,9 +908,9 @@ function shareStandings(
   lending: boolean,
   percents: Record<string, number>,
   meter: SharesMeter,
-  saved = false,
+  useServerStanding = false,
 ): { companies: Record<string, RowStanding>; spare: number } {
-  if (saved && meter.standing) return { companies: meter.standing, spare: 0 };
+  if (useServerStanding && meter.standing) return { companies: meter.standing, spare: 0 };
   return shareLending({
     holdAt: Math.round((s.source.quotaHoldAt ?? 0.95) * 100),
     lending,
@@ -948,15 +950,22 @@ function orderShareRows(rows: ShareRow[]): ShareRow[] {
 
 /**
  * "Shares between companies" on a subscription's card (DR-099, BOS-4677; design BOS-4672): saved shares per company,
- * the lending switch, and the week's figures from shareLending - the same rule the hold uses. Only shown for a Claude
- * subscription (weekly reset, known prices) with two or more companies; other plans wait for BOS-4678.
+ * the lending switch, and the week's figures from shareLending - the same rule the hold uses. Shown for a Claude
+ * subscription (weekly reset, known prices) with two or more companies, or one company that still holds a saved share
+ * (the hold still applies to it; other plans wait for BOS-4678).
  */
-function SharesBlock({ s }: { s: FundingStatus }) {
+function SharesBlock({ s, onSaved }: { s: FundingStatus; onSaved?: () => void }) {
   const saved = s.shares ?? null;
   const serverKey = JSON.stringify(saved);
   const [override, setOverride] = useState<FundingSharesView | null>(null);
-  useEffect(() => setOverride(null), [serverKey]);
+  const savedKeyRef = useRef<string>("");
+  useEffect(() => {
+    if (!override) return;
+    // Drop the local Save answer once the server has it, or when a newer server answer arrives (another tab's save).
+    if (JSON.stringify(override) === serverKey || serverKey !== savedKeyRef.current) setOverride(null);
+  }, [override, serverKey]);
   const view = override ?? saved;
+  const useServerStanding = view === saved;
   const [mode, setMode] = useState<"view" | "edit">("view");
   const [raw, setRaw] = useState<Record<string, string>>({});
   const [lend, setLend] = useState(saved?.lending ?? true);
@@ -977,7 +986,7 @@ function SharesBlock({ s }: { s: FundingStatus }) {
     ...view.shares.map((c) => ({ companyId: c.companyId, name: c.name, saved: c.percent })),
     ...view.noShare.map((c) => ({ companyId: c.companyId, name: c.name, saved: 0 })),
   ];
-  if (all.length < 2) return null;
+  if (all.length < 2 && view.shares.length === 0) return null;
 
   const meter = pickSharesMeter(s);
   const main = meter?.main ?? null;
@@ -1085,7 +1094,9 @@ function SharesBlock({ s }: { s: FundingStatus }) {
         method: "PUT",
         body: { shares: Object.entries(proposed).map(([companyId, percent]) => ({ companyId, percent })), lending: lend },
       });
+      savedKeyRef.current = serverKey;
       setOverride(next);
+      onSaved?.();
       refocusRef.current = true;
       setMode("view");
     } catch (err) {
@@ -1100,7 +1111,9 @@ function SharesBlock({ s }: { s: FundingStatus }) {
     setError(null);
     try {
       const next = await api<FundingSharesView>(`/api/funding-sources/${s.source.id}/shares`, { method: "PUT", body: { shares: [] } });
+      savedKeyRef.current = serverKey;
       setOverride(next);
+      onSaved?.();
       refocusRef.current = true;
       setMode("view");
     } catch (err) {
@@ -1141,7 +1154,7 @@ function SharesBlock({ s }: { s: FundingStatus }) {
   const foldProblem = mode === "edit" && foldCompanies.some((c) => parsed[c.companyId]?.problem);
 
   /* ---------- in use ---------- */
-  const savedResult = main ? shareStandings(s, view, view.lending, savedPercents(view), main, true) : null;
+  const savedResult = main ? shareStandings(s, view, view.lending, savedPercents(view), main, useServerStanding) : null;
   const rows = main && savedResult ? orderShareRows(shareRows(view, savedResult)) : [];
   const visibleRows: ShareRow[] = [];
   const hiddenRows: ShareRow[] = [];
@@ -1350,7 +1363,7 @@ function SharesBlock({ s }: { s: FundingStatus }) {
               {meter && otherMeters.length > 0 && (
                 <Fold stateKey={fundingFoldKey(s.source.id, "shares-other")} label={`Other weekly limits (${otherMeters.length})`}>
                   {otherMeters.map((w) => {
-                    const res = shareStandings(s, view, view.lending, savedPercents(view), w, true);
+                    const res = shareStandings(s, view, view.lending, savedPercents(view), w, useServerStanding);
                     return (
                       <div key={w.window} className="share-other">
                         <span className="share-other-title">
@@ -1389,7 +1402,7 @@ function ProviderUsageLine({ s }: { s: FundingStatus }) {
   );
 }
 
-export function SourceCard({ s }: { s: FundingStatus }) {
+export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundingChanged?: () => void }) {
   const kind = s.source.kind === "api_credit" ? "API credit" : s.source.kind === "subscription" ? "Subscription" : s.source.kind === "api_payg" ? "API, pay as you go" : s.source.kind;
   return (
     <section className="card source-card" aria-labelledby={`fs-${s.source.id}`}>
@@ -1486,7 +1499,7 @@ export function SourceCard({ s }: { s: FundingStatus }) {
         </span>
       )}
       <ProviderUsageLine s={s} />
-      <SharesBlock s={s} />
+      <SharesBlock s={s} onSaved={onFundingChanged} />
       {s.source.kind === "subscription" && <QuotaSettings s={s} />}
       <UnpricedRuns s={s} />
       <Daily s={s} />
@@ -1585,7 +1598,7 @@ export function FundingCards() {
       ) : sources.data.length === 0 ? (
         <p className="muted">No funding sources yet.</p>
       ) : (
-        <div className="grid-cards">{sources.data.map((s) => <SourceCard key={s.source.id} s={s} />)}</div>
+        <div className="grid-cards">{sources.data.map((s) => <SourceCard key={s.source.id} s={s} onFundingChanged={sources.reload} />)}</div>
       )}
     </>
   );

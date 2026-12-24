@@ -30,8 +30,8 @@ export type ShareCheck =
 
 type Learned = { at: Date; meters: MeterInput[]; /** The middle cost of a company's runs on the plan, by company id. */ typical: Map<string, number>; /** The same over every company, for one with no costed run there yet. */ planTypical: number };
 
-async function learn(db: Db, source: Source, at: Date): Promise<Learned> {
-  const meters = await weeklyMeters(db, source, at);
+async function learn(db: Db, source: Source, at: Date, knownMeters?: MeterInput[]): Promise<Learned> {
+  const meters = knownMeters ?? (await weeklyMeters(db, source, at));
   const perRun = db
     .select({ companyId: costEvents.companyId, cost: sql<number>`sum(${costEvents.costMicros})::float8`.as("cost") })
     .from(costEvents)
@@ -58,23 +58,32 @@ async function goingRuns(db: Db, sourceId: string, { at, typical, planTypical }:
   return rows.map((r) => ({ companyId: r.companyId, model: r.model, weight: Math.max(0, (typical.get(r.companyId) ?? planTypical) - Number(r.recorded)) }));
 }
 
-/**
- * Where each company stands on each weekly meter of a plan with saved shares, worked out exactly as the hold reads it
- * (BOS-4676): including the runs going now, the careful rate since an old reading and the doubt margin. The Funding
- * card uses this so it never works out "held" or the row figures again (BOS-4677).
- */
-export async function shareStandings(db: Db, source: Source, view: FundingSharesView, now: Date): Promise<MeterStanding[]> {
-  if (!sharesHoldOn(source) || !view.shares.length) return [];
-  const l = await learn(db, source, now);
-  const going = await goingRuns(db, source.id, l);
+type Going = Awaited<ReturnType<typeof goingRuns>>;
+
+/** The weekly meters not switched off, with each company's standing from the hold's own rule. Shared so the card and
+ * the hold can't drift apart (BOS-4676, BOS-4677). */
+function standingsFor(source: Source, view: FundingSharesView, t: Date, holdAt: number, l: Learned, going: Going): MeterStanding[] {
   const plan = {
-    holdAt: (source.quotaHoldAt ?? 0.95) * 100,
+    holdAt: holdAt * 100,
     lending: view.lending,
     shares: Object.fromEntries(view.shares.map((s) => [s.companyId, s.percent])),
     companies: [...view.shares, ...view.noShare].map((c) => c.companyId),
   };
   const off = new Set(source.quotaDisabledWindows ?? []);
-  return l.meters.filter((m) => !off.has(m.window)).flatMap((m) => meterStanding({ ...m, now }, plan, going) ?? []);
+  return l.meters.filter((m) => !off.has(m.window)).flatMap((m) => meterStanding({ ...m, now: t }, plan, going) ?? []);
+}
+
+/**
+ * Where each company stands on each weekly meter of a plan with saved shares, worked out exactly as the hold reads it
+ * (BOS-4676): including the runs going now, the careful rate since an old reading and the doubt margin. The Funding
+ * card uses this so it never works out "held" or the row figures again (BOS-4677). Pass `meters` when the caller
+ * has just read them, so the month of runs isn't read twice.
+ */
+export async function shareStandings(db: Db, source: Source, view: FundingSharesView, now: Date, meters?: MeterInput[]): Promise<MeterStanding[]> {
+  if (!sharesHoldOn(source) || !view.shares.length) return [];
+  const l = await learn(db, source, now, meters);
+  const going = await goingRuns(db, source.id, l);
+  return standingsFor(source, view, now, source.quotaHoldAt ?? 0.95, l, going);
 }
 
 export function shareHolds(db: Db, defaultHoldAt: number, log?: (msg: string) => void) {
@@ -99,14 +108,7 @@ export function shareHolds(db: Db, defaultHoldAt: number, log?: (msg: string) =>
       const age = l ? t.getTime() - l.at.getTime() : NaN;
       if (!l || !(age >= 0 && age <= METERS_MAX_AGE_MS)) learned.set(source.id, (l = await learn(db, source, t)));
       const going = await goingRuns(db, source.id, l);
-      const plan = {
-        holdAt: (source.quotaHoldAt ?? defaultHoldAt) * 100,
-        lending: view.lending,
-        shares: Object.fromEntries(view.shares.map((s) => [s.companyId, s.percent])),
-        companies: [...view.shares, ...view.noShare].map((c) => c.companyId),
-      };
-      const off = new Set(source.quotaDisabledWindows ?? []);
-      const out = l.meters.filter((m) => !off.has(m.window)).flatMap((m) => meterStanding({ ...m, now: t }, plan, going) ?? []);
+      const out = standingsFor(source, view, t, source.quotaHoldAt ?? defaultHoldAt, l, going);
       standings.set(source.id, out);
       return out;
     }

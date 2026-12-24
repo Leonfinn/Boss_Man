@@ -117,8 +117,8 @@ export type WeeklyShare = Omit<MeterShare, "parts"> & {
 };
 
 /** Each company's part of each weekly meter of one subscription now, as the Funding card shows it. */
-export async function weeklyShares(db: Db, source: Source, now: Date): Promise<WeeklyShare[]> {
-  const shares = (await weeklyMeters(db, source, now)).flatMap((m) => {
+export async function weeklyShares(db: Db, source: Source, now: Date, meters?: MeterInput[]): Promise<WeeklyShare[]> {
+  const shares = (meters ?? (await weeklyMeters(db, source, now))).flatMap((m) => {
     const share = shareMeter(m);
     if (!share) return [];
     const week = shareMeterWeek(m);

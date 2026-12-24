@@ -98,6 +98,19 @@ describe("the Shares between companies block (BOS-4677)", () => {
     expect(block(status({ shares: sharesView({ total: 0, shares: [], noShare: [{ companyId: "d", name: "Dune" }] }) }))).toBeNull();
   });
 
+  it("still shows the block for one company that holds a saved share, so the owner can see or remove it", () => {
+    const el = block(
+      status({
+        shares: sharesView({ total: 30, shares: [{ companyId: "a", name: "Acme", percent: 30 }], noShare: [] }),
+        weeklyShares: [week({ total: 300, parts: [{ companyId: "a", name: "Acme", share: 300 }], steps: [{ weekLeft: 0.5, used: { a: 30 }, outside: 0 }] })],
+      }),
+    );
+    expect(el).not.toBeNull();
+    expect(row(el!, "a").textContent).toContain("Acme");
+    expect(row(el!, "a").textContent).toContain("Share 30%");
+    expect(screen.getByRole("button", { name: "Change shares" })).toBeTruthy();
+  });
+
   it("state 1: says none are set, one line and Set shares", () => {
     const el = block(status({ shares: sharesView({ total: 0, shares: [], noShare: [{ companyId: "a", name: "Acme" }, { companyId: "b", name: "Birch" }] }) }))!;
     expect(el.textContent).toContain("Shares between companies: none set");
@@ -349,10 +362,15 @@ describe("the Shares between companies block (BOS-4677)", () => {
   });
 
   it("state 6: an old reading says when it was taken and that the figures are estimated", () => {
-    const at = new Date();
-    at.setHours(7, 10, 0, 0);
-    const el = block(status({ weeklyShares: [week({ state: "estimated", readAt: at.toISOString() })] }))!;
-    expect(el.textContent).toContain("No new reading from Claude since 07:10 today. These figures are estimated from the runs since then.");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(2026, 11, 23, 12, 0, 0));
+      const at = new Date(2026, 11, 23, 7, 10, 0);
+      const el = block(status({ weeklyShares: [week({ state: "estimated", readAt: at.toISOString() })] }))!;
+      expect(el.textContent).toContain("No new reading from Claude since 07:10 today. These figures are estimated from the runs since then.");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("says shares wait for the plan's first reading, and skips a limit switched off in Hold settings", () => {
@@ -416,8 +434,44 @@ describe("the Shares between companies block (BOS-4677)", () => {
       ],
       lending: true,
     });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Change shares" })).toBeTruthy());
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Change shares" }));
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Change shares" }));
+    }, { timeout: 5000 });
+  });
+
+  it("after Save uses the new shares' figures, not the server's standing for the old shares", async () => {
+    const standing = {
+      a: { mayStart: true, why: "in_share" as const, together: false, line: 47.5, used: 20, kept: 8, held: null, inside: true },
+      b: { mayStart: true, why: "in_share" as const, together: false, line: 28.5, used: 10, kept: 10, held: null, inside: true },
+      c: { mayStart: true, why: "in_share" as const, together: false, line: 9.5, used: 1, kept: 5, held: null, inside: true },
+      d: { mayStart: true, why: "in_share" as const, together: true, line: 9.5, used: 2, kept: 3, held: null, inside: true },
+    };
+    const afterShares = sharesView({
+      total: 50,
+      shares: [
+        { companyId: "a", name: "Acme", percent: 10 },
+        { companyId: "b", name: "Birch", percent: 30 },
+        { companyId: "c", name: "Cedar", percent: 10 },
+      ],
+      noShare: [{ companyId: "d", name: "Dune" }, { companyId: "e", name: "Elm" }],
+    });
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url) === "/api/secrets") return new Response("[]", { status: 200, headers: { "content-type": "application/json" } });
+      return new Response(JSON.stringify(afterShares), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const el = block(status({ weeklyShares: [week({ standing })] }))!;
+    expect(row(el, "a").textContent).toContain("42% used");
+    changeShares();
+    fireEvent.change(input("Acme"), { target: { value: "10" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save shares" }));
+    await waitFor(() => {
+      expect(row(el, "a").textContent).toContain("Share 10%");
+      expect(row(el, "a").textContent).toContain("Borrowing");
+      expect(row(el, "a").textContent).toContain("632% used");
+    }, { timeout: 5000 });
+    expect(row(el, "a").textContent).not.toContain("42% used");
+    expect(row(el, "a").textContent).not.toContain("8% still kept for it");
   });
 
   it("Cancel returns to the view and focuses Change shares", () => {
@@ -448,8 +502,9 @@ describe("the Shares between companies block (BOS-4677)", () => {
     const [url, init] = calls.find(([, i]) => i?.method === "PUT")!;
     expect(url).toBe("/api/funding-sources/f1/shares");
     expect(JSON.parse(String(init!.body))).toEqual({ shares: [] });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Set shares" })).toBeTruthy());
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Set shares" }));
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Set shares" }));
+    }, { timeout: 5000 });
     expect(document.querySelector("[data-testid='funding-shares']")!.textContent).toContain("Shares between companies: none set");
   });
 
@@ -534,11 +589,7 @@ const states: Array<{ name: string; build: () => FundingStatus; act?: () => void
   { name: "in-use-lending-off", build: () => status({ shares: sharesView({ lending: false }) }) },
   {
     name: "no-recent-reading",
-    build: () => {
-      const at = new Date();
-      at.setHours(7, 10, 0, 0);
-      return status({ weeklyShares: [week({ state: "estimated", readAt: at.toISOString() })] });
-    },
+    build: () => status({ weeklyShares: [week({ state: "estimated", readAt: iso(-2) })] }),
   },
   {
     name: "other-weekly-limits",

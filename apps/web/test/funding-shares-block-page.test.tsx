@@ -3,7 +3,6 @@
 // companies block for every state, at the owner's screens and a 380 px phone. It clicks and types the real controls and
 // with BOSSMAN_SCRATCH set saves screenshots. Skipped, not failed, where no browser or Vite is installed.
 import { mkdirSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { API, launch, startVite, stubApi, type Page } from "./real-page";
@@ -86,12 +85,9 @@ const fixture = (shares: SharesView, weeklyShares: Week[], sourceOver: Partial<t
   "/api/projects/p1/spend": { tokens: null, monthMicros: 0, totalMicros: 0, ticketCostCapMicros: null, monthlyCapMicros: null, monthStart: new Date().toISOString(), plan: [], topTickets: [] },
 });
 
-// Plain HTTP on this machine's non-loopback address when it has one (`scripts/browser-check.sh`'s rule), else localhost.
-const hostIp = Object.values(os.networkInterfaces())
-  .flat()
-  .find((x) => x && x.family === "IPv4" && !x.internal)?.address;
 const browser = await launch();
-const vite = browser ? await startVite(hostIp ?? "127.0.0.1") : null;
+// Loopback only: these pages need no secure context, and the test server must not expose checkout files on the network.
+const vite = browser ? await startVite() : null;
 const base = vite?.resolvedUrls.local[0] ?? "";
 const can = !!(browser && vite);
 afterAll(async () => {
@@ -124,7 +120,7 @@ const states: Array<{ name: string; shares: SharesView; weekly: Week[]; sourceOv
       await page.getByRole("button", { name: "Change shares" }).click();
       await page.getByLabel("Acme", { exact: true }).fill("60");
       await page.getByLabel("Birch", { exact: true }).fill("40");
-      await page.getByRole("alert").waitFor();
+      await page.locator("[data-testid='funding-shares'] [role='alert']").waitFor();
     },
   },
   {
@@ -172,22 +168,15 @@ const states: Array<{ name: string; shares: SharesView; weekly: Week[]; sourceOv
     }),
     weekly: [week({ steps: [{ weekLeft: 0, used: { a: 2, b: 30, c: 20 }, outside: 0 }], weekLeft: 0 })],
   },
+  { name: "6-no-recent-reading", shares: sharesDefault(), weekly: [week({ state: "estimated", readAt: iso(-2) })] },
   {
-    name: "6-no-recent-reading",
-    shares: sharesDefault(),
-    weekly: [(() => {
-      const at = new Date();
-      at.setHours(7, 10, 0, 0);
-      return week({ state: "estimated", readAt: at.toISOString() });
-    })()],
+    name: "7-one-company-saved-share",
+    shares: sharesDefault({ total: 30, shares: [{ companyId: "a", name: "Acme", percent: 30 }], noShare: [] }),
+    weekly: [week({ total: 300, parts: [{ companyId: "a", name: "Acme", share: 300 }], steps: [{ weekLeft: 0.5, used: { a: 30 }, outside: 0 }], weekLeft: 0.2 })],
   },
 ];
 
 describe.skipIf(!can)("Settings → Funding: Shares between companies (BOS-4677, real page)", () => {
-  it("serves the page over plain http on this machine's non-loopback address when it has one", () => {
-    if (hostIp) expect(new URL(base).hostname).toBe(hostIp);
-  });
-
   for (const d of devices) {
     for (const st of states) {
       it(`${d.name}: ${st.name} renders the block inside its card and page`, async () => {
@@ -247,13 +236,20 @@ describe.skipIf(!can)("Settings → Funding: Shares between companies (BOS-4677,
     try {
       const after = sharesDefault({ total: 100, shares: [{ companyId: "a", name: "Acme", percent: 60 }, { companyId: "b", name: "Birch", percent: 40 }], noShare: [{ companyId: "c", name: "Cedar" }, { companyId: "d", name: "Dune" }, { companyId: "e", name: "Elm" }] });
       let savedBody: unknown = null;
+      let currentShares = noShares();
       await stubApi(page, fixture(noShares(), [week()]));
+      // After a save the page reloads status; answer with the shares that save stored.
+      await page.route("**/api/funding-sources/f1/status", (route: any) => {
+        const body = fixture(currentShares, [week()])["/api/funding-sources/f1/status"];
+        return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+      });
       await page.route("**/api/funding-sources/f1/shares", async (route: any) => {
         if (route.request().method() === "PUT") {
           savedBody = JSON.parse(route.request().postData() ?? "{}");
+          currentShares = after;
           return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(after) });
         }
-        return route.fallback();
+        return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(currentShares) });
       });
       await page.goto(`${base}#settings/c1/funding`, { waitUntil: "networkidle" });
       await page.waitForSelector("[data-testid='funding-shares']", { timeout: 15_000 });
@@ -263,9 +259,9 @@ describe.skipIf(!can)("Settings → Funding: Shares between companies (BOS-4677,
       await page.getByText("Shares add up to 100%. Companies with no share can only borrow.").waitFor();
       await page.getByRole("button", { name: "Save shares" }).click();
       await page.getByRole("button", { name: "Change shares" }).waitFor();
+      await page.waitForFunction(() => document.activeElement?.textContent?.trim() === "Change shares", undefined, { timeout: 15_000 });
       expect(savedBody).toEqual({ shares: [{ companyId: "a", percent: 60 }, { companyId: "b", percent: 40 }], lending: true });
-      const focused = await page.evaluate(() => document.activeElement?.textContent?.trim());
-      expect(focused).toBe("Change shares");
+      await page.getByText("Share 60%").waitFor();
       const text = await page.locator("[data-testid='funding-shares']").innerText();
       expect(text).toContain("Acme");
       expect(text).toContain("Share 60%");
