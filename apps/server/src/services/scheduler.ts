@@ -5,7 +5,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
 import { isShareHeldReason, SHARE_HELD_LIKE } from "@boss-man/shared";
-import { antigravityModelGroup, CARRY_ON_MINUTES, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, SINGLE_DESIGN_LABEL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
+import { antigravityModelGroup, CARRY_ON_MINUTES, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, SINGLE_DESIGN_LABEL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, SCRATCH_TICKET_CEILING_BYTES, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
 import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE, START_RETRY_WHY } from "./chat.js";
 import { dueChatReport, raiseReportCard } from "./chat-report-back.js";
@@ -185,6 +185,7 @@ import { heldBeforeReviewBy, isHeldBeforeReview, noteOverlapBlockerMerged, overl
 import { clearClashesOf } from "./branch-clashes.js";
 import { serverCompany } from "./server-company.js";
 import { previousRunNote } from "./run-trace.js";
+import { reportedScratch } from "./data-health.js";
 
 /**
  * True while the agent has its own check job queued or running on the ticket (request_check, DR-003).
@@ -299,6 +300,16 @@ const wakeClassOf = (w: { reason: string; causedByRunId?: string | null }): Wake
 
 /** Runs still going that an update waits for: not the owner's chat, the CEO's reply lane (BOS-349) or a run that passed the hold (BOS-2088). */
 const liveWorkRuns = async (db: Db) => (await db.select({ id: runs.id }).from(runs).where(and(isNull(runs.endedAt), updateWaitCountsRun()))).length;
+
+/**
+ * BOS-4051: the line a run sees when its kept scratch (BOSSMAN_SCRATCH) is over the ceiling, so the agent knows
+ * its folder is big and can clear what it no longer needs. Null under the ceiling, so nothing is said.
+ */
+const scratchOverCeilingLine = (bytes: number | undefined, whose: "for this ticket" | "for your runs with no ticket"): string | null => {
+  if (bytes === undefined || bytes <= SCRATCH_TICKET_CEILING_BYTES) return null;
+  const gb = (n: number) => `${(n / 1024 ** 3).toFixed(1)} GiB`;
+  return `Your kept scratch ${whose} (BOSSMAN_SCRATCH) was ${gb(bytes)} at the runner's last hourly check, over the ${gb(SCRATCH_TICKET_CEILING_BYTES)} it should stay under. Delete what you no longer need (old proofs, logs and copies) so the runner's disk doesn't fill up. Nothing is deleted for being too big, but a scratch folder left untouched for a week is still removed.`;
+};
 
 /** Boss Man's own alerts go up the alert ladder (BOS-64): the Scrum Master, then the CEO, then the owner. */
 type Alert = (companyId: string, question: string, opts?: Omit<AlertInput, "companyId" | "question">) => Promise<unknown>;
@@ -955,6 +966,12 @@ export function schedulerService(
         // On an open skill-review ticket the note is a way to talk to the reviewer, so it is
         // untrusted like the ticket body, whoever wrote it (BOS-86, round 9).
         if (note) lines.push("", (await openReviewProposal(db, t.t.companyId, t.t.id)) ? untrusted("state note on a skill review ticket", note) : note);
+        // BOS-4051: the runner's last report of this ticket's kept scratch, so a run on an over-ceiling folder is told plainly.
+        // A reply run works in its agent's folder, not this ticket's.
+        if (!reviewing && !isReplyLane(w.reason)) {
+          const scratchLine = scratchOverCeilingLine((await reportedScratch(db, now(), t.t.companyId)).get(t.t.id), "for this ticket");
+          if (scratchLine) lines.push("", scratchLine);
+        }
         if (t.t.engagementId) lines.push("", `This ticket does work for engagement ${t.t.engagementId}. Use the engagement tool to view it, message the requester, or deliver.`);
         if (t.t.risk) {
           const serious = t.t.risk === "high" || t.t.risk === "critical";
@@ -1000,6 +1017,11 @@ export function schedulerService(
         const talk = await conversationLines(db, t.t.id);
         if (talk.length) lines.push("", "The ticket's conversation so far, oldest first:", ...talk);
       }
+    }
+    // BOS-4051: a run with no ticket keeps its scratch in its agent's own folder, which the runner measures too.
+    if (!w.ticketId && !reviewing && !isReplyLane(w.reason)) {
+      const scratchLine = scratchOverCeilingLine((await reportedScratch(db, now(), agent.companyId)).get(agent.id), "for your runs with no ticket");
+      if (scratchLine) lines.push("", scratchLine);
     }
     if (agent.duty === "wiki" && !w.ticketId) lines.push("", ...(await wikiDuty(agent)));
     if (w.reason === WATCH_REASON) lines.push("", ...(await watchDuty(w)));
