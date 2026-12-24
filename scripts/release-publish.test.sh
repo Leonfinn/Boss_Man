@@ -52,6 +52,10 @@ case "$1 $2" in
     for f in "$FAKE/releases/"*; do [ -e "$f" ] || continue
       [ "$(cut -d' ' -f1 "$f")" = draft ] && case "$(basename "$f")" in rehearsal-*) basename "$f" ;; esac
     done; true ;;
+  "api repos/acme/boss-man/actions/runs/"*)
+    [ -z "${FAKE_RUNS_503:-}" ] || { echo "gh: HTTP 503: Service Unavailable" >&2; exit 1; }
+    [ -e "$FAKE/runs/${2##*/}" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    cat "$FAKE/runs/${2##*/}" ;;
   "api repos/acme/boss-man/git/ref/tags/"*)
     [ -z "${FAKE_API_503:-}" ] || { echo "gh: HTTP 503: Service Unavailable" >&2; exit 1; }
     [ -e "$FAKE/tags/${2##*/}" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; } ;;
@@ -121,6 +125,26 @@ run 1 prepare >/dev/null; run 1 rehearse >/dev/null || fail "rehearse with a lef
 [ ! -e "$S/fake/releases/rehearsal-111-1" ] || fail "the old draft was not swept"
 { [ -e "$S/fake/releases/v0.1.0-beta.4" ] && [ -e "$S/fake/tags/v0.1.0-beta.4" ]; } || fail "a real release was touched"
 [ -e "$S/fake/releases/rehearsal-notes-public" ] || fail "a public release with a rehearsal- name was deleted (only drafts may be)"
+
+# 5b. Rehearsals can overlap (BOS-4571): the draft of a run that has not ended stays; an ended run's, a deleted run's and
+# an earlier attempt of this run's are swept.
+reset; files "${all_files[@]}"
+for t in 222-1 333-1 444-1 555-1; do echo "draft 14" > "$S/fake/releases/rehearsal-$t"; done
+mkdir -p "$S/fake/runs"; echo in_progress > "$S/fake/runs/222"; echo completed > "$S/fake/runs/333"
+run 1 prepare >/dev/null
+extra=(GITHUB_RUN_ATTEMPT=2)
+out="$(run 1 rehearse)" || fail "rehearse beside a running rehearsal failed: $out"
+extra=()
+[ -e "$S/fake/releases/rehearsal-222-1" ] || fail "the draft of a run still going was deleted"
+echo "$out" | grep -q "leaving the draft rehearsal-222-1" || fail "the kept draft is not named: $out"
+for t in 333-1 444-1 555-1; do [ ! -e "$S/fake/releases/rehearsal-$t" ] || fail "the leftover draft rehearsal-$t was not swept"; done
+# When GitHub cannot say whether a run has ended, its draft stays and the rehearsal goes on.
+reset; files "${all_files[@]}"; echo "draft 14" > "$S/fake/releases/rehearsal-333-1"; run 1 prepare >/dev/null
+extra=(FAKE_RUNS_503=1)
+out="$(run 1 rehearse 2>&1)" || fail "rehearse failed because another run's state could not be read: $out"
+extra=()
+[ -e "$S/fake/releases/rehearsal-333-1" ] || fail "a draft was deleted while GitHub could not say its run had ended"
+rm -rf "$S/fake/runs"
 
 # 6. GitHub refuses the create (the 403 of release #3): the rehearsal fails with the reason, and leaves nothing.
 reset; files "${all_files[@]}"; run 1 prepare >/dev/null

@@ -7,7 +7,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, approveTokens, decisions, notifications, phoneActionHits, ticketDependencies } from "../src/db/schema.js";
+import { activity, approveTokens, decisions, githubAlertTickets, notifications, phoneActionHits, ticketDependencies } from "../src/db/schema.js";
 import type { Leader } from "../src/leader.js";
 import { issueRunToken } from "../src/mcp.js";
 import { approveGate, approveMessage, cleanSummary, decisionRev, hashToken, IP_LIMIT, phoneApprovable, plainText, PUSH_BODY_MAX } from "../src/services/phone-approve.js";
@@ -231,6 +231,32 @@ describe("rule 1: a fail-closed allowlist, checked at mint and at redeem", () =>
     const [after] = await c.db.select().from(decisions).where(eq(decisions.id, d.id));
     expect(after!.status).toBe("open");
     expect((await c.db.select().from(approveTokens))[0]!.revokedAt).not.toBeNull();
+  });
+
+  it("BOS-3682: a go-live card gets no Approve button, and the same card without goLive does", async () => {
+    const c = await setup();
+    await c.ask({ question: "Publish version 2 of the site?", goLive: true });
+    const live = await c.sync();
+    expect(live.push!.body.message).toContain("Publish version 2 of the site?");
+    expect(live.token).toBeNull();
+    expect(await c.db.select().from(approveTokens)).toEqual([]);
+    await c.ask({ question: "Use version 2 of the logo?" });
+    expect((await c.sync()).token).not.toBeNull();
+  });
+
+  it("BOS-3682: a link already on the phone can't put a release live after a security alert opens", async () => {
+    const c = await setup();
+    const d = await c.ask({ question: "Publish version 2 of the site?" });
+    const { token } = await c.sync();
+    // A push sent by an older server could carry Approve on a go-live card: the same link, on a card that is one.
+    await c.db.update(decisions).set({ context: { ...(d.context as object), goLive: true } as never }).where(eq(decisions.id, d.id));
+    const project = (await c.req("POST", `/api/companies/${c.company.id}/projects`, { name: "Web" })).json();
+    const t = await c.work.createTicket(project.id, { title: "body-parser", risk: "critical", state: "backlog" } as never);
+    await c.db.insert(githubAlertTickets).values({ projectId: project.id, alertKey: "dependabot:7", ticketId: t.id, repo: "example/repo" });
+    expect((await c.tap({ token })).json()).toEqual({ ok: false, outcome: "no_longer_works" });
+    expect(c.lastMessage()).toBe("That Approve link no longer works; open Boss Man");
+    const [after] = await c.db.select().from(decisions).where(eq(decisions.id, d.id));
+    expect(after).toMatchObject({ status: "open", answer: null });
   });
 
   it("submits only the option stored on the link, whatever else the body says", async () => {

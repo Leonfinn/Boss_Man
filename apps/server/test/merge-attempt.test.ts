@@ -4,11 +4,11 @@
 // because it only reads and writes through ctx, never the database directly.
 import { randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, checkJobs, projects, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { activity, checkJobs, decisions, projects, reviewRequests, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { mergePullRequest } from "../src/services/merge-attempt.js";
 import { OVERLAP_HOLD_KIND } from "../src/services/overlap-hold.js";
 import type { ReviewCtx } from "../src/services/review-ctx.js";
@@ -53,7 +53,8 @@ let ctx: Awaited<ReturnType<typeof setup>>;
 
 async function setup(answers: Answers = {}) {
   const { db, close } = await openPglite();
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: prFetch });
+  let clock = new Date();
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: prFetch, now: () => clock });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
@@ -91,7 +92,10 @@ async function setup(answers: Answers = {}) {
   const rowOf = async (id: string) => (await db.select().from(tickets).where(eq(tickets.id, id)))[0]!;
   // The words landOnce sends the author, as the wake that carries them.
   const wakeNote = async (id: string) => (await db.select({ note: wakes.note }).from(wakes).where(eq(wakes.ticketId, id)).orderBy(desc(wakes.createdAt)).limit(1))[0]?.note ?? "";
-  return { ...built, db, close, req, co, dev, project, state, ticket, rowOf, wakeNote, asPullRequest };
+  const advanceMin = (minutes: number) => {
+    clock = new Date(clock.getTime() + minutes * 60_000);
+  };
+  return { ...built, db, close, req, co, dev, project, state, ticket, rowOf, wakeNote, asPullRequest, advanceMin };
 }
 
 beforeEach(async () => {
@@ -237,6 +241,118 @@ describe("landOnce: the merge answer", () => {
     const r = await ctx.review.landOnce(t.id, "Reviewer");
     expect(r).toMatchObject({ outcome: "carried" });
     expect(await ctx.rowOf(t.id)).toMatchObject({ systemState: "review", mergeCommit: null });
+  });
+});
+
+// BOS-4636: the merge gate's send-backs are Boss Man's own steps, recorded structurally on the state activity row, so
+// the stuck-work ledger's backwards-move rule raises no fault even when the fix takes more than 5 minutes.
+describe("landOnce send-backs and the stuck-work ledger's backwards-move rule (BOS-4636)", () => {
+  const approvedRound = async (ticketId: string) => {
+    const now = Date.now();
+    await ctx.db.insert(reviewRequests).values({ ticketId, kind: "code", reviewerAgentId: ctx.dev.id, round: 1, status: "approved", createdAt: new Date(now - 3_600_000), decidedAt: new Date(now - 1_800_000) });
+  };
+  const stateRows = (ticketId: string) => ctx.db.select().from(activity).where(and(eq(activity.ticketId, ticketId), eq(activity.kind, "state")));
+  const backwardsFaults = (ticketId: string) =>
+    ctx.db
+      .select()
+      .from(decisions)
+      .where(and(eq(decisions.companyId, ctx.co.company.id), sql`${decisions.context}->'fault'->>'key' = ${`backwards-move:${ticketId}`}`));
+  const ledgerPastBackwardsDeadline = async (ticketId: string) => {
+    await ctx.ledger.pass();
+    ctx.advanceMin(6);
+    await ctx.ledger.pass();
+    return backwardsFaults(ticketId);
+  };
+  const cases: Array<{ name: string; outcome: string; reason: string; arrange: (ticketId: string) => Promise<void> | void }> = [
+    {
+      name: "conflict with main",
+      outcome: "conflicts",
+      reason: "merge conflicts",
+      arrange: () => {
+        ctx.state.merge = { status: "conflicts", files: ["src/limit.ts"] };
+      },
+    },
+    {
+      name: "failed gate check",
+      outcome: "verify_failed",
+      reason: "verify failed",
+      arrange: () => {
+        ctx.state.merge = { status: "check_failed", command: "scripts/check-all.sh", result: { ok: false, exitCode: 1, timedOut: false, output: "src/limit.ts: boom", ms: 10 } };
+      },
+    },
+    {
+      name: "failed quick check",
+      outcome: "verify_failed",
+      reason: "quick check failed",
+      arrange: async (ticketId) => {
+        await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId, kind: "pre_review", scope: "quick", commit: HEAD, tree: "tree-1", state: "failed", reason: "vitest: 3 tests failed" });
+      },
+    },
+    {
+      name: "uncommitted files",
+      outcome: "uncommitted",
+      reason: "commit",
+      arrange: () => {
+        ctx.state.merge = { status: "uncommitted", files: ["draft.ts"] };
+      },
+    },
+    {
+      name: "migration journal",
+      outcome: "migration_journal",
+      reason: "migration journal",
+      arrange: () => {
+        ctx.state.merge = { status: "migration_journal", problems: ["entry 12 is older than 11"] };
+      },
+    },
+    {
+      name: "nothing to merge (empty diff)",
+      outcome: "empty",
+      reason: "nothing changed",
+      arrange: () => {
+        ctx.state.diff = EMPTY_DIFF;
+      },
+    },
+    {
+      name: "nothing to merge (branch has nothing beyond main)",
+      outcome: "empty",
+      reason: "branch has nothing beyond main",
+      arrange: () => {
+        ctx.state.merge = { status: "already_merged", commit: HEAD };
+      },
+    },
+    {
+      name: "branch changed after approval",
+      outcome: "branch_changed",
+      reason: "branch changed after approval",
+      arrange: () => {
+        ctx.state.merge = { status: "branch_moved", head: OTHER, pinned: HEAD };
+      },
+    },
+  ];
+
+  for (const c of cases) {
+    it(`${c.name}: the real send-back records Boss Man's mark and raises no backwards-move fault`, async () => {
+      const t = await ctx.ticket();
+      await approvedRound(t.id);
+      await c.arrange(t.id);
+      const r = await ctx.review.landOnce(t.id, "Reviewer");
+      expect(r).toMatchObject({ outcome: c.outcome });
+      const rows = await stateRows(t.id);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.summary).toBe(`review -> in_progress: Boss Man sent this back: ${c.reason}`);
+      expect(rows[0]!.detail).toMatchObject({ source: "boss-man-send-back", reason: c.reason });
+      expect(await ledgerPastBackwardsDeadline(t.id)).toHaveLength(0);
+    });
+  }
+
+  it("work with every review passed moved out of review by an agent still raises the backwards-move fault", async () => {
+    const t = await ctx.ticket();
+    await approvedRound(t.id);
+    await ctx.work.updateTicket(t.id, { state: "in_progress", byAgentId: ctx.dev.id });
+    await ctx.ledger.pass();
+    ctx.advanceMin(6);
+    await ctx.ledger.pass();
+    expect(await backwardsFaults(t.id)).toHaveLength(1);
   });
 });
 

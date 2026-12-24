@@ -9,7 +9,10 @@ import { openPglite } from "../src/db/client.js";
 import { decisions, deploys, deployTargets, engagements, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { decisionsService } from "../src/services/decisions.js";
-import { answerHoldsAsFact, ownerActed, STALE_REASON } from "../src/services/stale-requests.js";
+import { answerHoldsAsFact, ownerActed } from "../src/services/stale-requests.js";
+
+/** The old re-read wake's reason (BOS-3682 removed it): nothing may book it any more. */
+const OLD_CARD = "checking an old card";
 import { workService } from "../src/services/work.js";
 import { namedTickets } from "../src/services/answer-held-ticket.js";
 
@@ -50,7 +53,7 @@ const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).cont
 const isError = (r: unknown) => (r as { isError?: boolean }).isError === true;
 
 describe("stale requests (BOS-123)", () => {
-  it("flags an open card and the state note when the owner answers a related decision, and wakes the author once", async () => {
+  it("marks the state note when the owner answers a related decision, but leaves the other card alone and wakes nobody for it (BOS-3682)", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Fix the footer", c.worker.id);
     await c.work.updateTicket(t.id, { stateNote: "Waiting on the owner to pick a colour." });
@@ -61,15 +64,15 @@ describe("stale requests (BOS-123)", () => {
 
     await c.decisions.answer(first.id, "Blue");
 
+    // The other card stays as it was: visible on its own route, not hidden for a re-check.
     const [after] = await c.db.select().from(decisions).where(eq(decisions.id, second.id));
-    expect(after!.staleAt).toBeInstanceOf(Date);
-    expect(after!.staleReason).toMatch(/owner answered/i);
+    expect(after).toMatchObject({ status: "open", staleAt: null, recheckStage: null });
     const [ticketRow] = await c.db.select().from(tickets).where(eq(tickets.id, t.id));
     expect(ticketRow!.stateNoteStaleAt).toBeInstanceOf(Date);
+    expect(ticketRow!.stateNoteStaleReason).toMatch(/owner answered/i);
 
-    const stale = (await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.worker.id), eq(wakes.reason, STALE_REASON))));
-    expect(stale).toHaveLength(1);
-    expect(stale[0]!.note).toMatch(/out of date/i);
+    // Old code: one "checking an old card" wake for the worker. Now none for anyone.
+    expect(await c.db.select().from(wakes).where(eq(wakes.reason, OLD_CARD))).toEqual([]);
   });
 
   it("refuses a request the owner already answered, quoting the answer, unless a fresh reason is given", async () => {
@@ -112,7 +115,7 @@ describe("stale requests (BOS-123)", () => {
     expect(textOf(asked)).toMatch(/went to the CEO first/i);
   });
 
-  it("flags notes and cards that wait on a ticket when that ticket is done", async () => {
+  it("marks the notes that wait on a ticket when that ticket is done, and books no re-read wake (BOS-3682)", async () => {
     const c = (ctx = await setup());
     const blocker = await c.ticket("Ship the API");
     const waiting = await c.ticket("Show the new data", c.worker.id);
@@ -124,15 +127,15 @@ describe("stale requests (BOS-123)", () => {
 
     const [waiter] = await c.db.select().from(tickets).where(eq(tickets.id, waiting.id));
     expect(waiter!.stateNoteStaleAt).toBeInstanceOf(Date);
+    expect(waiter!.stateNoteStaleReason).toBe("a ticket it waited on finished");
     const [after] = await c.db.select().from(decisions).where(eq(decisions.id, card.id));
-    expect(after!.staleAt).toBeInstanceOf(Date);
-    const stale = await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.worker.id), eq(wakes.reason, STALE_REASON)));
-    expect(stale.length).toBeGreaterThanOrEqual(1);
+    expect(after).toMatchObject({ status: "open", staleAt: null, recheckStage: null });
+    // The blocker finishing is covered by the waiting ticket's own wake and the ledger's blocker-done-not-moved deadline.
+    expect(await c.db.select().from(wakes).where(eq(wakes.reason, OLD_CARD))).toEqual([]);
   });
 
-  it("wakes only the agent whose own card or note could be out of date, not every agent downstream (BOS-254)", async () => {
+  it("wakes nobody downstream of an answered card (BOS-254, BOS-3682)", async () => {
     const c = (ctx = await setup());
-    // The alert is about a card George raised on BOS-239; BOS-249 waits on BOS-239 and belongs to Bungle.
     const blocker = await c.ticket("Funding layout base", c.worker.id);
     const downstream = await c.ticket("Funding layout", c.other.id);
     await c.work.addDependency(downstream.id, { ticketId: blocker.id });
@@ -140,24 +143,10 @@ describe("stale requests (BOS-123)", () => {
 
     await c.decisions.answer(card.id, "Yes");
 
-    // Bungle (other) is downstream with no card about this. The old code woke it too, for no reason:
-    // being listed downstream is not a stale card. It is not woken now; only an agent whose own
-    // card could be out of date is, and the card's author is skipped.
-    const stale = await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.other.id), eq(wakes.reason, STALE_REASON)));
-    expect(stale).toEqual([]);
+    expect(await c.db.select().from(wakes).where(eq(wakes.reason, OLD_CARD))).toEqual([]);
     // The downstream ticket still shows its blocker; it is just not woken for it.
     const [down] = await c.db.select().from(tickets).where(eq(tickets.id, downstream.id));
     expect(down!.systemState).not.toBe("in_progress");
-  });
-
-  it("tells a woken agent to end the run when nothing of theirs is affected", async () => {
-    const c = (ctx = await setup());
-    const t = await c.ticket("Fix the footer", c.worker.id);
-    await c.work.updateTicket(t.id, { stateNote: "Waiting on the owner to pick a colour." });
-    const card = await c.decisions.raise({ companyId: c.company.id, agentId: c.other.id, question: "Which colour?", options: ["Blue", "Navy"], recommended: "Blue", blocksTicketId: t.id, triedFirst: "Checked the brand guide" });
-    await c.decisions.answer(card.id, "Blue");
-    const [stale] = await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.worker.id), eq(wakes.reason, STALE_REASON)));
-    expect(stale!.note).toMatch(/If nothing of yours is affected, end the run/i);
   });
 
   it("stateNoteLine says a note may be out of date when the owner acted after it", () => {
@@ -233,42 +222,33 @@ describe("stale requests (BOS-123)", () => {
     expect(textOf(asked)).toMatch(/went to the CEO first/i);
   });
 
-  it("marks cards and notes across every kind of card in one action, and wakes each author once (BOS-175 item 3)", async () => {
+  it("marks the notes of the ticket and everything waiting on it in one action, and touches no card (BOS-175 item 3, BOS-3682)", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Ship the exporter", c.worker.id);
-    const blocker = await c.ticket("Unblock the API");
-    // A state note is what a ticket's own row marks out of date when the owner acts; the developer
-    // who left it is woken for it (the other cards all belong to the reviewer).
-    await c.db.update(tickets).set({ stateNote: "Waiting on the owner's answer about the exporter.", stateNoteAt: new Date() }).where(eq(tickets.id, t.id));
-    const card = (values: Record<string, unknown>) =>
-      c.db
-        .insert(decisions)
-        .values({ companyId: c.company.id, kind: "question", question: "Something", options: ["Yes", "No"], recommendedOption: "Yes", raisedByAgentId: c.other.id, context: { type: "question" }, ...values })
-        .returning();
-    // One card of each kind the filter has to see: a context ticket, a card that blocks, a run's
-    // ticket, an engagement's ticket, and a card about a different ticket that must stay alone.
-    const [direct] = await card({ context: { type: "question", ticketId: t.id } });
-    const [blocking] = await card({ context: { type: "question" } });
-    await c.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: blocking!.id });
-    const [stale] = await card({ context: { type: "stale_blocker", blockedTicketId: t.id } });
-    // A deploy card names only its deploy, so the deploy's own ticket is what ties it here.
-    const [target] = await c.db.insert(deployTargets).values({ companyId: c.company.id, name: "hosting", kind: "ssh", endpoint: "example" }).returning();
-    const [deployRow] = await c.db.insert(deploys).values({ companyId: c.company.id, targetId: target!.id, ticketId: t.id, ref: "v1.2.0", status: "pending_approval", agentId: c.other.id }).returning();
-    const [deploy] = await card({ context: { type: "deploy", deployId: deployRow!.id } });
-    // A card about a different ticket is not about this one, so its author is not woken for it.
-    const [otherTicket] = await card({ context: { type: "question", ticketId: blocker.id } });
+    const waiting = await c.ticket("Use the exporter", c.other.id);
+    const unrelated = await c.ticket("Unblock the API", c.other.id);
+    const finished = await c.ticket("Old exporter", c.other.id);
+    for (const id of [t.id, waiting.id, unrelated.id, finished.id]) await c.db.update(tickets).set({ stateNote: "Waiting on the owner.", stateNoteAt: new Date() }).where(eq(tickets.id, id));
+    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, finished.id));
+    await c.db.insert(ticketDependencies).values([{ blockedTicketId: waiting.id, blockerTicketId: t.id }, { blockedTicketId: finished.id, blockerTicketId: t.id }]);
+    const [card] = await c.db
+      .insert(decisions)
+      .values({ companyId: c.company.id, kind: "question", question: "Something", options: ["Yes", "No"], recommendedOption: "Yes", raisedByAgentId: c.other.id, context: { type: "question", ticketId: t.id } })
+      .returning();
 
-    // Without a wake hook the pilot records who it would wake, so the one-note-per-agent rule is checked.
-    const notedWakes: Array<{ agentId: string }> = [];
-    const result = await ownerActed(c.db, { companyId: c.company.id, ticketIds: [t.id], reason: "the owner answered", wake: async (input) => (notedWakes.push(input), { id: randomUUID(), status: "queued" }) });
-    expect(result.flaggedDecisions.sort()).toEqual([direct!.id, blocking!.id, stale!.id, deploy!.id].sort());
-    expect(result.flaggedDecisions).not.toContain(otherTicket!.id);
-    expect(result.flaggedTickets).toEqual([t.id]);
-    // Card authors are woken once each, and the worker holding the ticket's note is woken for the note.
-    expect(result.woken.sort()).toEqual([c.other.id, c.worker.id].sort());
+    const result = await ownerActed(c.db, { companyId: c.company.id, ticketIds: [t.id], reason: "the owner answered" });
+    // Its own note and the waiting ticket's; not an unrelated ticket's, and not a finished one's.
+    expect(result.flaggedTickets.sort()).toEqual([t.id, waiting.id].sort());
+    const [cardAfter] = await c.db.select().from(decisions).where(eq(decisions.id, card!.id));
+    expect(cardAfter).toMatchObject({ status: "open", staleAt: null, recheckStage: null });
+    expect(await c.db.select().from(wakes).where(eq(wakes.reason, OLD_CARD))).toEqual([]);
+    // A second action leaves an already-marked note's reason alone.
+    await ownerActed(c.db, { companyId: c.company.id, ticketIds: [t.id], reason: "the owner wrote on this ticket" });
+    const [row] = await c.db.select().from(tickets).where(eq(tickets.id, t.id));
+    expect(row!.stateNoteStaleReason).toBe("the owner answered");
   });
 
-  it("still marks an engagement card's tickets, which name no ticket id (BOS-175 item 3)", async () => {
+  it("an engagement card is not flagged or hidden when its ticket's owner acts (BOS-3682)", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Wait for the other company", c.worker.id);
     const provider = (await c.req("POST", "/api/companies", { name: "Hosting Co" })).json().company as { id: string };
@@ -281,29 +261,43 @@ describe("stale requests (BOS-123)", () => {
       .values({ companyId: c.company.id, kind: "question", question: "Engagement done?", options: ["Yes"], recommendedOption: "Yes", raisedByAgentId: c.other.id, context: { type: "engagement", engagementId: eng!.id } })
       .returning();
     await c.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerEngagementId: eng!.id });
-    const result = await ownerActed(c.db, { companyId: c.company.id, ticketIds: [t.id], reason: "the engagement finished" });
-    expect(result.flaggedDecisions).toEqual([d!.id]);
+    await ownerActed(c.db, { companyId: c.company.id, ticketIds: [t.id], reason: "the engagement finished" });
+    const [after] = await c.db.select().from(decisions).where(eq(decisions.id, d!.id));
+    expect(after).toMatchObject({ status: "open", staleAt: null, recheckStage: null });
   });
 
-  it("still tells the asker the answer when marking the related cards out of date fails (BOS-175 item 4)", async () => {
+  it("still tells the asker the answer and releases the ticket when marking the notes fails (BOS-175 item 4)", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Ship the exporter", c.worker.id);
     const card = await c.decisions.raise({ companyId: c.company.id, agentId: c.other.id, question: "Ship the exporter?", options: ["Yes", "No"], recommended: "Yes", blocksTicketId: t.id, triedFirst: "Read the ticket" });
-    const woken: Array<{ agentId: string; note?: string | null }> = [];
+    const woken: Array<{ agentId: string; reason: string; note?: string | null }> = [];
     const logged: string[] = [];
-    // The asker can't be around while another agent worried about an out-of-date note is woken: its
-    // own answer is a "decision answered" wake, any other reason is the marking step's.
-    const [side] = await c.db
-      .insert(decisions)
-      .values({ companyId: c.company.id, kind: "question", question: "Which port for the preview?", options: ["3000", "8080"], recommendedOption: "3000", raisedByAgentId: c.worker.id, context: { type: "question", ticketId: t.id } })
-      .returning();
-    expect(side).toBeTruthy();
-    const svc = decisionsService(c.db, () => true, () => new Date(), () => true, (m) => logged.push(m));
-    // The marking step wakes agents about out-of-date cards; make its wake fail, so it throws after
-    // the answer is saved but before the asker is told or the tickets are released (as a bug might).
+    // The marking step's write fails (as a bug might): the update that sets a note's stale mark throws.
+    const db = new Proxy(c.db, {
+      get(target, prop, receiver) {
+        if (prop === "update")
+          return (table: typeof tickets) => {
+            const b = target.update(table);
+            if (table !== tickets) return b;
+            return new Proxy(b, {
+              get(bt, p, r) {
+                if (p === "set")
+                  return (v: Record<string, unknown>) => {
+                    if ("stateNoteStaleAt" in v && v.stateNoteStaleAt) throw new Error("tickets update down");
+                    return bt.set(v as never);
+                  };
+                const x = Reflect.get(bt, p, r);
+                return typeof x === "function" ? x.bind(bt) : x;
+              },
+            });
+          };
+        const v = Reflect.get(target, prop, receiver);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    await c.work.updateTicket(t.id, { stateNote: "Waiting on the owner." });
+    const svc = decisionsService(db, () => true, () => new Date(), () => true, (m) => logged.push(m));
     svc.setWakeHook((async (input: { agentId: string; reason: string; note?: string | null }) => {
-      // Only the stale-request wake fails; the answer and "unblocked" wakes come after it and must still go out.
-      if (input.reason === STALE_REASON) throw new Error("wake hook down");
       woken.push(input);
       return { id: randomUUID(), status: "queued" };
     }) as never);
@@ -311,9 +305,10 @@ describe("stale requests (BOS-123)", () => {
     expect(answered).not.toBeNull();
     expect((await c.db.select().from(decisions).where(eq(decisions.id, card.id)))[0]).toMatchObject({ status: "answered", answer: "Yes" });
     // The failure is logged, not thrown; the asker still hears the answer; the ticket is released.
-    expect(logged.join(" ")).toMatch(/marking related cards out of date failed: wake hook down/);
+    expect(logged.join(" ")).toMatch(/marking related state notes out of date failed: tickets update down/);
     expect(woken.map((w) => w.agentId)).toContain(c.other.id);
     expect(woken.find((w) => w.agentId === c.other.id)!.note).toContain("Ship the exporter?");
+    expect(woken.map((w) => w.reason)).not.toContain(OLD_CARD);
     expect(await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, card.id))).toEqual([]);
   });
 
@@ -385,8 +380,7 @@ describe("stale requests (BOS-123)", () => {
     expect(after!.staleAt).toBeNull();
     expect(after!.staleReason).toBeNull();
     // Rod is not woken about a card an owner answer never made out of date.
-    const stale = await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.worker.id), eq(wakes.reason, STALE_REASON)));
-    expect(stale).toHaveLength(0);
+    expect(await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.worker.id), eq(wakes.reason, OLD_CARD)))).toHaveLength(0);
   });
 });
 

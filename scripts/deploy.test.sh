@@ -33,7 +33,7 @@ check apps/server/package.json no
 cd /; t="$(mktemp -d)"; trap 'rm -rf "$d" "$t"' EXIT
 git init -q --bare -b main "$t/origin.git"
 git clone -q "$t/origin.git" "$t/src" 2>/dev/null; cd "$t/src"; git config user.email t@t; git config user.name t
-mkdir scripts; cp "$here/deploy.sh" "$here/prune-build-cache.sh" "$here/prune-images.sh" scripts/; echo 1 >f; git add -A; git commit -qm one; git push -q origin HEAD:main 2>/dev/null; git fetch -q
+mkdir scripts; cp "$here/deploy.sh" "$here/prune-build-cache.sh" "$here/prune-images.sh" "$here/prune-backups.sh" scripts/; echo 1 >f; git add -A; git commit -qm one; git push -q origin HEAD:main 2>/dev/null; git fetch -q
 git branch -q --set-upstream-to=origin/main main; git remote set-head origin main >/dev/null
 one="$(git rev-parse HEAD)"; echo 2 >f; git commit -qam two; two="$(git rev-parse HEAD)"; echo 3 >f; git commit -qam three; three="$(git rev-parse HEAD)"
 git push -q origin HEAD:main 2>/dev/null; git reset -q --hard "$one"
