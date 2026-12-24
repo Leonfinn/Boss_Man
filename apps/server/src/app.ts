@@ -1016,7 +1016,7 @@ export async function buildApp(opts: AppOptions) {
     const stoppedOwnerKey = `google-agy-stopped-owner:${companyId}`;
     if (stopped) {
       if (ownerSignedOut || !(stopped.sure || wasStopped)) return;
-      const waiting = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.fundingSourceId, source.id), isNull(agents.retiredAt)));
+      const waiting = (await currentAgents(db, companyId)).filter((a) => a.fundingSourceId === source.id);
       if (!waiting.length) return;
       const stuck = await stuckCeo(db, companyId, (id) => scheduler.ceoCanRun(id));
       const raised = await alerts.raise({
