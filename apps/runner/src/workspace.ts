@@ -1031,10 +1031,13 @@ export class Workspaces {
       .map((e) => (e[2] === " " ? e.slice(3) : e.slice(2)));
   }
 
-  /** `git status` without taking the copy's index lock, so a read can't block an author's `git add`. */
+  /**
+   * `git status` without taking the copy's index lock, so a read can't block an author's `git add`. Untracked folders are
+   * listed file by file (`-uall`), so the message names the files the author has to commit or remove.
+   */
   private async statusReadOnly(repo: string, dir: string): Promise<string[]> {
     return Workspaces.statusPaths(
-      await this.git(["--no-optional-locks", "status", "--porcelain", "-z", "--no-renames"], { cwd: dir, repo, env: { GIT_OPTIONAL_LOCKS: "0" } }),
+      await this.git(["--no-optional-locks", "status", "--porcelain", "-z", "--no-renames", "-uall"], { cwd: dir, repo, env: { GIT_OPTIONAL_LOCKS: "0" } }),
     );
   }
 
