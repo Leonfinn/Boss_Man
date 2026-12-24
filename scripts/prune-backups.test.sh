@@ -227,6 +227,53 @@ got="$(facts6 BOSSMAN_BACKUP_MAX_GB=off)"; [[ $got == "15:2:7:1:20:1:0" ]] || fa
 got="$(facts6 BOSSMAN_BACKUP_MAX_GB=08)"; [[ $got == "15:2:7:1:20:1:8589934592" ]] || fail "6d: 08 is 8 GiB: $got"
 [[ $(find "$F6" -name '*.sql.gz' | wc -l) -eq 4 ]] || fail "6d: --facts removed something"
 
+# 6e. The backup folder was moved in .env after daily backups had been made: old ones stay behind in the default folder and
+#     the fresh ones land in the new one. The fresh one counts for rule 1, both folders count in the sizes, and the ones left
+#     behind age out like any other daily backup.
+F7="$T/case6e"; mkdir -p "$F7/src" "$F7/new"
+echo "BOSSMAN_BACKUP_DIR=$F7/new" >"$F7/src/.env"
+moved() { env -u BOSSMAN_BACKUP_KEEP -u BOSSMAN_BACKUP_MAX_GB BOSSMAN_CHECKOUT="$F7/src" BOSSMAN_BACKUP_DIR="$F7" "$@"; }
+for i in $(seq 1 3); do make_gz "$F7/daily/daily-old-$i.sql.gz" 2 "$((33 - i)) days ago"; done
+for i in $(seq 1 13); do make_gz "$F7/new/daily/daily-new-$(printf %02d "$i").sql.gz" 2 "$((14 - i)) hours ago"; done
+for i in $(seq 1 20); do make_gz "$F7/bossman-$(printf %02d "$i").sql.gz" 2 "$((21 - i)) hours ago"; done
+make_gz "$F7/rebuild-1.sql.gz" 2 "20 days ago"; make_gz "$F7/rebuild-2.sql.gz" 2 "9 days ago"
+got="$(moved bash "$here/prune-backups.sh" --facts | cut -d: -f6)"
+[[ $got == 16 ]] || fail "6e: the report counts $got daily backups, not the 16 in both folders"
+rc=0; out="$(moved bash "$here/prune-backups.sh")" || rc=$?
+[[ $rc == 0 ]] || fail "6e: the clean-up ended with $rc after the backup folder was moved: $out"
+[[ $(find "$F7" -maxdepth 1 -name 'bossman-*' | wc -l) -eq 14 && ! -e $F7/rebuild-1.sql.gz ]] || fail "6e: update backups were not cleaned up after the move"
+[[ $(count_daily "$F7/new/daily") -eq 13 ]] || fail "6e: a fresh daily backup went while an older one was kept"
+[[ $(count_daily "$F7/daily") -eq 1 && -e $F7/daily/daily-old-3.sql.gz ]] || fail "6e: the daily backups left behind did not age out"
+# The same folder reached twice (here daily/ is a link to the new disk) is counted once, and a link is followed.
+rm -r "$F7/daily"; ln -s "$F7/new/daily" "$F7/daily"
+for env in "BOSSMAN_BACKUP_DIR=$F7/new" ""; do
+  echo "$env" >"$F7/src/.env"
+  got="$(moved bash "$here/prune-backups.sh" --facts | cut -d: -f6)"
+  [[ $got == 13 ]] || fail "6e: daily/ as a link (.env: '$env') counts $got daily backups, not 13"
+done
+
+# 6f. A file name cannot run a command or name another file. The clean-up runs as root, and whoever can write to the backup
+#     folder chooses the names: with a line break in one, the text after it used to be read as a record of its own, its
+#     "size" went into bash arithmetic (which runs a command inside an array index) and its path went on the removal list.
+E6="$T/case6f"; mkdir -p "$E6/src" "$E6/run/daily"
+for kind in bossman rebuild daily/daily; do
+  for i in $(seq 1 3); do make_gz "$E6/$kind-$i.sql.gz" 5 "$((4 - i)) hours ago"; done
+  # shellcheck disable=SC2016 # the $( ) is text for the name on purpose; no "/" can be in a name
+  : >"$E6/$kind-"$'x\n1 BASH_SOURCE[$(touch${IFS}ran-by-a-name)] victim-'"${kind##*/}.sql.gz"
+  : >"$E6/$kind-"$'y\n1 5 victim-'"${kind##*/}.sql.gz"
+  : >"$E6/run/victim-${kind##*/}.sql.gz"
+done
+prune6f() { (cd "$E6/run" && env -u BOSSMAN_BACKUP_KEEP BOSSMAN_CHECKOUT="$E6/src" BOSSMAN_BACKUP_DIR="$E6" BOSSMAN_BACKUP_MAX_BYTES="$1" bash "$here/prune-backups.sh"); }
+rc=0; out="$(prune6f 1000000 2>&1)" || rc=$?
+[[ -z $(find "$E6" -name 'ran-by-a-name') ]] || fail "6f: a file name ran a command"
+[[ $rc == 0 ]] || fail "6f: a crafted file name stopped the clean-up ($rc): $out"
+out="$(prune6f 1 2>&1)" || fail "6f: a crafted file name stopped the clean-up: $out"
+[[ -z $(find "$E6" -name 'ran-by-a-name') ]] || fail "6f: a file name ran a command"
+for kind in bossman rebuild daily/daily; do
+  [[ -e $E6/run/victim-${kind##*/}.sql.gz ]] || fail "6f: a file name took a file outside the backup folders with it"
+  [[ -e $E6/$kind-3.sql.gz && ! -e $E6/$kind-1.sql.gz && ! -e $E6/$kind-2.sql.gz ]] || fail "6f: normal clean-up of $kind- files did not go on"
+done
+
 # ---------------------------------------------------------------------------
 # 7. Post-prune restore drill: surviving newest dump passes gzip -t and
 #    scripts/restore-test.sh (Criterion 3).

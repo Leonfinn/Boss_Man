@@ -2067,11 +2067,13 @@ daily_prune_backups() {
   ((!DRY && !ROLLBACK && !ACK)) || return 0
   local today hour stamp="$STATE/prune-backups.day" last=""
   today="$(date -u +%Y-%m-%d)" hour="$(date -u +%Y-%m-%dT%H)"
-  [[ -f $stamp ]] && read -r last <"$stamp"
+  # `read` fails on an empty file, which would end every tick here. Anything but today or this hour means "not done yet".
+  if [[ -f $stamp ]]; then read -r last <"$stamp" || true; fi
   [[ $last != "$today" && $last != "$hour" ]] || return 0
   mkdir -p "$STATE" 2>/dev/null || return 0
   if prune_backups; then last="$today"; else last="$hour"; fi
-  printf '%s\n' "$last" >"$stamp" 2>/dev/null || true
+  # Written beside it and renamed, so a full disk leaves the old file, never an empty one.
+  { printf '%s\n' "$last" >"$stamp.new" && mv -fT "$stamp.new" "$stamp"; } 2>/dev/null || rm -f "$stamp.new" 2>/dev/null || true
 }
 
 backup_database() {

@@ -62,6 +62,23 @@ printf '%sT00-before\n' "$(today)" >"$DAY"; tick
 [[ $(cat "$DAY") == "$(today)" ]] || fail "3: the day was not stamped: $(cat "$DAY")"
 [[ ! -e $T/ran-from-checkout ]] || fail "3: the checkout's edited prune-backups.sh ran"
 
+# 3b. The day's file left empty by a full disk or a power cut (or without its line end, or full of zeros) never stops the
+# deployer: the tick goes on to the host report, runs the clean-up and writes the day again.
+for bad in '' '2020-01-01' '\0\0\0\0'; do
+  # shellcheck disable=SC2059 # the \0 are for printf to turn into zero bytes
+  printf "$bad" >"$DAY"
+  backup "$T/rebuild-old.sql.gz" "20 days ago"; rm -f "$D/outbox/host.json"; tick
+  [[ -s $D/outbox/host.json ]] || fail "3b: no host report with the day's file holding '$bad'"
+  [[ ! -e $T/rebuild-old.sql.gz && $(cat "$DAY") == "$(today)" ]] || fail "3b: with the day's file holding '$bad' the clean-up did not run or the day was not written again"
+done
+[[ -z $(find "$D/state" -name 'prune-backups.day?*') ]] || fail "3b: a temporary copy of the day's file was left behind"
+# The new day goes in by a rename, so a write that fails leaves the old file whole. A folder in the temporary file's place
+# makes that write fail (also for root, which a read-only folder would not).
+echo 2020-01-01 >"$DAY"; mkdir "$DAY.new"; tick
+[[ $(cat "$DAY") == 2020-01-01 ]] || fail "3b: a failed write left the day's file holding '$(cat "$DAY")'"
+rmdir "$DAY.new"; tick
+[[ $(cat "$DAY") == "$(today)" ]] || fail "3b: the day was not written once it could be"
+
 # 4. The report carries the folder set only in .env (the daily file: 4 bytes) and the limit in use, 60 GiB.
 grep -qF '"backups": {"totalBytes": 12, "limitBytes": 64424509440, "bossman": {"bytes": 4, "files": 1}, "rebuild": {"bytes": 4, "files": 1}, "daily": {"bytes": 4, "files": 1}}' "$D/outbox/host.json" || fail "4: the report's backups: $(grep -o '"backups.*' "$D/outbox/host.json")"
 

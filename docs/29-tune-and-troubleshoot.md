@@ -172,7 +172,9 @@ If you set `BOSSMAN_BACKUP_DIR`, they go there instead. Backups made by current 
 4. At most 14 files of each kind stay. Set `BOSSMAN_BACKUP_KEEP` in `.env` to change the number.
 5. All three kinds together stay under 35 GiB. When they are over, older `rebuild-` files go first, then the oldest files of whichever other kind takes more space, until there is also room for the next daily backup. Set `BOSSMAN_BACKUP_MAX_GB` in `.env` to change the limit, or set it to `off`. If you keep more than 14 files, raise the limit too, or the size limit removes them first.
 
-The `backup` service can see only the `daily` folder, so it applies rules 1, 2 and 4 and not the size limit. On a server without the host deployer, the size limit is therefore applied at each update, not every day. `restore-test-`, `before-restore-` and `penpot-` files are never removed by this script.
+The `backup` service can see only the `daily` folder, so it applies rules 1, 2 and 4 and not the size limit. On a server without the host deployer, the size limit is therefore applied at each update, not every day. `restore-test-`, `before-restore-` and `penpot-` files are never removed by this script, nor is a file you renamed to something with a space or another character that is not a letter, digit, dot, dash or underscore.
+
+If you change `BOSSMAN_BACKUP_DIR` in `.env` later, the daily backups left in the old folder still count: the script looks at both folders as one, and the old files go as new ones are made.
 
 The host deployer runs its own copy of the script, `prune-backups.sh` in the deployer folder. `scripts/install-deployer.sh` puts the deployed version there after each update, so an edit to the file in the checkout is not used. If the deployer's log says the copy is missing, run `scripts/install-deployer.sh` as root.
 

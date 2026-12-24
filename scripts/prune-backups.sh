@@ -29,8 +29,8 @@
 #   BOSSMAN_CHECKOUT             the checkout whose .env to read (default: the one this script is in). The host deployer
 #                                runs root's own copy of this script, which is not in the checkout.
 #   BOSSMAN_BACKUP_DIR           backup root folder (default: parent of the checkout)
-#   BOSSMAN_DAILY_DIR            daily backup folder (default: $BOSSMAN_BACKUP_DIR/daily, or daily/ in .env's BOSSMAN_BACKUP_DIR
-#                                when only that one holds daily backups; in --daily-only, $BOSSMAN_BACKUP_DIR)
+#   BOSSMAN_DAILY_DIR            daily backup folder (default: $BOSSMAN_BACKUP_DIR/daily together with daily/ in .env's
+#                                BOSSMAN_BACKUP_DIR, when that is another folder; in --daily-only, $BOSSMAN_BACKUP_DIR)
 #   BOSSMAN_BACKUP_KEEP          max files per kind (default: 14)
 #   BOSSMAN_REBUILD_MAX_DAYS     max age in days for rebuild-*.sql.gz (default: 7)
 #   BOSSMAN_DAILY_MAX_HOURS      max age in hours of newest daily dump before pruning is skipped (default: 24)
@@ -38,9 +38,11 @@
 #   BOSSMAN_DAILY_BACKUP_MAX_GB  ceiling in GiB for --daily-only mode (default: none)
 #   BOSSMAN_BACKUP_MAX_BYTES     exact byte ceiling override (takes precedence over *_MAX_GB; useful for tests)
 #
-# Only touches plain files matching bossman-*.sql.gz, rebuild-*.sql.gz, and daily-*.sql.gz. Never touches
-# restore-test-*, before-restore-*, penpot-*, symlinks, or anything else.
+# Only touches plain files matching bossman-*.sql.gz, rebuild-*.sql.gz, and daily-*.sql.gz whose names hold nothing but
+# letters, digits, dots, dashes and underscores. Never touches restore-test-*, before-restore-*, penpot-*, symlinks, or
+# anything else.
 set -euo pipefail
+export LC_ALL=C # A-Z means those 26 letters, and times have a dot, whatever the user's language
 
 SCOPE="all"
 DRY=0
@@ -69,18 +71,19 @@ env_get() { # key: its last value in the checkout's .env (the same parser as dep
   else v="${v%%[[:space:]]#*}"; v="${v%"${v##*[![:space:]]}"}"; fi
   printf '%s\n' "$v"
 }
-has_daily() { [[ -n $(find "$1" -maxdepth 1 -type f -name 'daily-*.sql.gz' -print -quit 2>/dev/null) ]]; }
 
 BACKUP_DIR="${BOSSMAN_BACKUP_DIR:-$(cd "$CHECKOUT/.." && pwd)}"
 if [[ $SCOPE == daily ]]; then
-  DAILY_DIR="$BACKUP_DIR"
+  DAILY_DIRS=("$BACKUP_DIR")
 else
-  DAILY_DIR="${BOSSMAN_DAILY_DIR:-$BACKUP_DIR/daily}"
-  # Compose puts daily/ inside the BOSSMAN_BACKUP_DIR of .env, which a script run by hand may not have in its environment.
-  if [[ -z ${BOSSMAN_DAILY_DIR:-} ]] && ! has_daily "$DAILY_DIR"; then
+  DAILY_DIRS=("${BOSSMAN_DAILY_DIR:-$BACKUP_DIR/daily}")
+  # Compose puts daily/ inside the BOSSMAN_BACKUP_DIR of .env, which this script may not have in its environment. Both folders
+  # count as one: after a move the old daily backups stay behind in the first, and must neither hide the fresh ones in the
+  # second (rule 1 would stop every run) nor fill the disk for good without being counted.
+  if [[ -z ${BOSSMAN_DAILY_DIR:-} ]]; then
     env_dir="$(env_get BOSSMAN_BACKUP_DIR)"
     [[ -z $env_dir || $env_dir == /* ]] || env_dir="$CHECKOUT/$env_dir"
-    if [[ -n $env_dir ]] && has_daily "$env_dir/daily"; then DAILY_DIR="$env_dir/daily"; fi
+    if [[ -n $env_dir && -d $env_dir/daily && ! $env_dir/daily -ef ${DAILY_DIRS[0]} ]]; then DAILY_DIRS+=("$env_dir/daily"); fi
   fi
 fi
 
@@ -124,33 +127,41 @@ fmt_gib() {
   awk -v b="${1:-0}" 'BEGIN { printf "%.2f GiB", b / 1073741824 }'
 }
 
-# List plain files matching pattern in dir as: "<mtime_sec> <bytes> <path>", sorted newest first.
-list_kind() { # dir pattern
-  local dir=$1 pat=$2
-  [[ -d $dir ]] || return 0
-  find "$dir" -maxdepth 1 -type f -name "$pat" -printf '%T@ %s %p\n' 2>/dev/null \
-    | sort -k1,1rn \
-    | awk '{ mt = int($1); sz = $2; sub(/^[^ ]+ [^ ]+ /, ""); print mt " " sz " " $0 }'
+# List plain files matching pattern in the folders as: "<mtime_sec> <bytes> <path>", sorted newest first.
+# This runs as root, and whoever can write to a backup folder chooses the names in it. A name with a line break would start a
+# record of its own, with any "size" (bash arithmetic runs a command written in an array index) and any path. So only plain
+# names are listed, and a record counts only when its time and size are plain numbers. -H: the folder itself may be a link.
+list_kind() { # pattern dir...
+  local pat=$1 dir
+  shift
+  for dir in "$@"; do
+    [[ -d $dir ]] || continue
+    find -H "$dir" -maxdepth 1 -type f -name "$pat" ! -name '*[!A-Za-z0-9._-]*' -printf '%T@ %s %p\n' 2>/dev/null
+  done | sort -k1,1rn \
+    | awk '$1 ~ /^[0-9]+(\.[0-9]*)?$/ && $2 ~ /^[0-9]+$/ { mt = $1; sz = $2; sub(/\..*/, "", mt); sub(/^[^ ]+ [^ ]+ /, ""); print mt " " sz " " $0 }'
 }
 
-sum_kind() { # dir pattern -> "<bytes> <count>"
-  local dir=$1 pat=$2
-  if [[ ! -d $dir ]]; then echo "0 0"; return 0; fi
-  find "$dir" -maxdepth 1 -type f -name "$pat" -printf '%s\n' 2>/dev/null \
-    | awk '{ s += $1; n++ } END { printf "%.0f %d\n", s + 0, n + 0 }'
+# Every matching file counts here, also one list_kind leaves alone for its name: it takes the space all the same.
+sum_kind() { # pattern dir... -> "<bytes> <count>"
+  local pat=$1 dir
+  shift
+  for dir in "$@"; do
+    [[ -d $dir ]] || continue
+    find -H "$dir" -maxdepth 1 -type f -name "$pat" -printf '%s\n' 2>/dev/null
+  done | awk '{ s += $1; n++ } END { printf "%.0f %d\n", s + 0, n + 0 }'
 }
 
 report_sizes() {
   local bb bf rb rf db df total ceiling_text
   if [[ $SCOPE == daily ]]; then
-    read -r db df <<<"$(sum_kind "$DAILY_DIR" 'daily-*.sql.gz')"
+    read -r db df <<<"$(sum_kind 'daily-*.sql.gz' "${DAILY_DIRS[@]}")"
     total=$db
     if ((MAX_BYTES > 0)); then ceiling_text="ceiling $(fmt_gib "$MAX_BYTES")"; else ceiling_text="ceiling off"; fi
     say "backup prune: total $(fmt_gib "$total") ($total bytes; daily: $(fmt_gib "$db") / $df; $ceiling_text)"
   else
-    read -r bb bf <<<"$(sum_kind "$BACKUP_DIR" 'bossman-*.sql.gz')"
-    read -r rb rf <<<"$(sum_kind "$BACKUP_DIR" 'rebuild-*.sql.gz')"
-    read -r db df <<<"$(sum_kind "$DAILY_DIR" 'daily-*.sql.gz')"
+    read -r bb bf <<<"$(sum_kind 'bossman-*.sql.gz' "$BACKUP_DIR")"
+    read -r rb rf <<<"$(sum_kind 'rebuild-*.sql.gz' "$BACKUP_DIR")"
+    read -r db df <<<"$(sum_kind 'daily-*.sql.gz' "${DAILY_DIRS[@]}")"
     total=$((bb + rb + db))
     if ((MAX_BYTES > 0)); then ceiling_text="ceiling $(fmt_gib "$MAX_BYTES")"; else ceiling_text="ceiling off"; fi
     say "backup prune: total $(fmt_gib "$total") ($total bytes; bossman: $(fmt_gib "$bb") / $bf, rebuild: $(fmt_gib "$rb") / $rf, daily: $(fmt_gib "$db") / $df; $ceiling_text)"
@@ -159,9 +170,9 @@ report_sizes() {
 
 if ((FACTS)); then
   [[ -d $BACKUP_DIR ]] || exit 0
-  read -r bb bf <<<"$(sum_kind "$BACKUP_DIR" 'bossman-*.sql.gz')"
-  read -r rb rf <<<"$(sum_kind "$BACKUP_DIR" 'rebuild-*.sql.gz')"
-  read -r db df <<<"$(sum_kind "$DAILY_DIR" 'daily-*.sql.gz')"
+  read -r bb bf <<<"$(sum_kind 'bossman-*.sql.gz' "$BACKUP_DIR")"
+  read -r rb rf <<<"$(sum_kind 'rebuild-*.sql.gz' "$BACKUP_DIR")"
+  read -r db df <<<"$(sum_kind 'daily-*.sql.gz' "${DAILY_DIRS[@]}")"
   printf '%s:%s:%s:%s:%s:%s:%s\n' "$bb" "$bf" "$rb" "$rf" "$db" "$df" "$MAX_BYTES"
   exit 0
 fi
@@ -179,18 +190,18 @@ remove_file() { # reason path
 now_s="$(date +%s)"
 
 # Gather current lists (newest first).
-daily_list="$(list_kind "$DAILY_DIR" 'daily-*.sql.gz')"
+daily_list="$(list_kind 'daily-*.sql.gz' "${DAILY_DIRS[@]}")"
 bossman_list=""
 rebuild_list=""
 if [[ $SCOPE == all ]]; then
-  bossman_list="$(list_kind "$BACKUP_DIR" 'bossman-*.sql.gz')"
-  rebuild_list="$(list_kind "$BACKUP_DIR" 'rebuild-*.sql.gz')"
+  bossman_list="$(list_kind 'bossman-*.sql.gz' "$BACKUP_DIR")"
+  rebuild_list="$(list_kind 'rebuild-*.sql.gz' "$BACKUP_DIR")"
 fi
 
 # Guard 1: never delete anything while the newest daily dump is missing or older than DAILY_MAX_HOURS.
 newest_daily_line="$(printf '%s\n' "$daily_list" | head -n 1)"
 if [[ -z $newest_daily_line ]]; then
-  say "backup prune: skipped — no daily backup found in $DAILY_DIR (nothing removed)"
+  say "backup prune: skipped — no daily backup found in ${DAILY_DIRS[0]}${DAILY_DIRS[1]:+ or ${DAILY_DIRS[1]}} (nothing removed)"
   report_sizes
   exit 3
 fi
