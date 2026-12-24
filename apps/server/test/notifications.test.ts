@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, inArray, like } from "drizzle-orm";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,8 +8,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { decisions, notifications, secrets } from "../src/db/schema.js";
+import { decisions, notifications, secrets, ticketDependencies, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
+import { addonsService } from "../src/services/addons.js";
 import { alertKindOfCard, appUrl, fitBytes } from "../src/services/notifications.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
@@ -24,6 +25,7 @@ async function setup(opts: { listen?: boolean; pushStatus?: number; clearStatus?
   const { db, close } = await openPglite();
   // 23:30 UTC is 00:30 in London (BST) on 16-17 Oct 2026.
   let clock = new Date("2026-10-16T23:30:00Z");
+  let pushStatus = opts.pushStatus ?? 200;
   const pushed: Pushed[] = [];
   const cleared: string[] = [];
   const fakeFetch = (async (input: URL | string, init?: RequestInit) => {
@@ -33,7 +35,7 @@ async function setup(opts: { listen?: boolean; pushStatus?: number; clearStatus?
       return new Response("{}", { status: opts.clearStatus ?? 200 });
     }
     pushed.push({ url: String(input), headers: Object.fromEntries(Object.entries((init?.headers ?? {}) as Record<string, string>)), body: JSON.parse(String(init?.body)) });
-    return new Response("{}", { status: opts.pushStatus ?? 200 });
+    return new Response("{}", { status: pushStatus });
   }) as typeof fetch;
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, now: () => clock, fetch: fakeFetch, ...(opts.deployerDir ? { deployerDir: opts.deployerDir } : {}) });
   let base = "";
@@ -44,7 +46,7 @@ async function setup(opts: { listen?: boolean; pushStatus?: number; clearStatus?
   ctx = { close: async () => (await built.app.close(), await close()) };
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
-  const req = (method: "GET" | "POST" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const req = (method: "GET" | "POST" | "PUT" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json();
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json();
   const mcp = async (agentId: string, runId = randomUUID()) => {
@@ -53,7 +55,7 @@ async function setup(opts: { listen?: boolean; pushStatus?: number; clearStatus?
     await c.connect(new StreamableHTTPClientTransport(new URL(`http://${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
     return c;
   };
-  return { ...built, db, req, company, ceo, worker, mcp, pushed, cleared, setClock: (d: Date) => (clock = d) };
+  return { ...built, db, req, company, ceo, worker, mcp, pushed, cleared, setClock: (d: Date) => (clock = d), setPushStatus: (n: number) => (pushStatus = n) };
 }
 
 const SETTINGS = { quietHours: null, agentHourlyCap: 6, ntfy: { url: "https://ntfy.example.ts.net", topic: "bossman", token: "tk_secret_value_123" }, phonePush: "all", publicUrl: "https://bossman.example.ts.net/" };
@@ -439,6 +441,91 @@ describe("notification ladder (R44)", () => {
     expect(after).toMatchObject({ title: "App Co needs a decision", level: "ask", requested: "ask", remindedCount: 1, readAt: null });
     expect(c.pushed).toHaveLength(1);
     expect(c.pushed[0]!.body).toMatchObject({ title: "App Co needs a decision", message: "Ship it?", priority: 3 });
+  });
+
+  // BOS-3724: if the watchdog sweep beats the 5 s sync, an urgent card's holding-up page must not create its row
+  // with no phone push; the normal card row is raised (with urgentReason), pushed, then given the holding-up wording.
+  it("sweep before sync still gives an urgent card holding up 3 tickets one row and its phone push (BOS-3724)", async () => {
+    const c = await setup();
+    await c.req("PUT", "/api/notification-settings", { ...SETTINGS, phonePush: undefined });
+    const sm = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Scrum Master" })).json();
+    const project = (await c.req("POST", `/api/companies/${c.company.id}/projects`, { name: "Site" })).json();
+    const t0 = new Date("2026-10-17T10:00:00Z");
+    c.setClock(t0);
+    expect((await c.req("PATCH", `/api/companies/${c.company.id}/watchdog`, { scrumMasterAgentId: sm.id, enabled: true, fixedSteps: false })).statusCode).toBe(200);
+    const [card] = await c.db
+      .insert(decisions)
+      .values({ companyId: c.company.id, kind: "question", question: "Rotate the key?", options: ["Done", "Not yet"], recommendedOption: "Done", context: { type: "question", urgentPush: { by: "CEO", at: t0.toISOString(), why: "the key is exposed" } } })
+      .returning();
+    for (const title of ["One", "Two", "Three"]) {
+      const [t] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: project.id, title, systemState: "blocked", stateChangedAt: new Date(t0.getTime() - 600_000) }).returning();
+      await c.db.insert(ticketDependencies).values({ blockedTicketId: t!.id, blockerDecisionId: card!.id });
+    }
+    c.pushed.length = 0;
+    await c.watchdog.run();
+    await c.notes.syncDecisions();
+    await c.notes.syncDecisions();
+    expect(c.pushed).toHaveLength(1);
+    expect(c.pushed[0]!.body).toMatchObject({ priority: 5 });
+    const rows = await c.db.select().from(notifications).where(eq(notifications.decisionId, card!.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ title: "Your decision is holding up 3 tickets", readAt: null, pushReason: "The CEO marked it urgent: the key is exposed" });
+    expect(rows[0]!.pushedAt).not.toBeNull();
+  });
+
+  // BOS-3724: more due cards than the flood limit update every card row, but send one phone notice and add no feed row.
+  it("more than 3 cards due for a reminder send one phone push and update every card row (BOS-3724)", async () => {
+    const c = await setup();
+    await c.req("PUT", "/api/notification-settings", { ...SETTINGS, phonePush: undefined, pushLevels: ["flag"] });
+    const sm = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Scrum Master" })).json();
+    const project = (await c.req("POST", `/api/companies/${c.company.id}/projects`, { name: "Site" })).json();
+    const t0 = new Date("2026-10-17T10:00:00Z");
+    c.setClock(t0);
+    expect((await c.req("PATCH", `/api/companies/${c.company.id}/watchdog`, { scrumMasterAgentId: sm.id, enabled: true, fixedSteps: false })).statusCode).toBe(200);
+    const cards: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const [d] = await c.db
+        .insert(decisions)
+        .values({ companyId: c.company.id, kind: "question", question: `Card ${i}?`, options: ["Done", "Not yet"], recommendedOption: "Done", createdAt: new Date(t0.getTime() - 60_000) })
+        .returning();
+      cards.push(d!.id);
+      const [t] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: project.id, title: `T${i}`, systemState: "blocked", stateChangedAt: new Date(t0.getTime() - 600 * 60_000) }).returning();
+      await c.db.insert(ticketDependencies).values({ blockedTicketId: t!.id, blockerDecisionId: d!.id });
+    }
+    expect(await c.notes.syncDecisions()).toBe(10);
+    c.setClock(new Date(t0.getTime() + 600 * 60_000));
+    c.pushed.length = 0;
+    await c.watchdog.run();
+    expect(c.pushed).toHaveLength(1);
+    const rows = await c.db.select().from(notifications).where(inArray(notifications.decisionId, cards));
+    expect(rows).toHaveLength(10);
+    expect(rows.every((r) => r.remindedCount === 1 && r.remindedAt !== null)).toBe(true);
+    expect(await c.db.select().from(notifications).where(like(notifications.title, "%waiting for your decision%"))).toHaveLength(0);
+  });
+
+  // BOS-3724: a row's latest attempt decides ntfy health, even when a reminder re-pushes the row that was pushed before.
+  it("ntfy health reads stopped after a reminder push is refused on an already pushed card row (BOS-3724)", async () => {
+    const c = await setup();
+    await c.req("PUT", "/api/notification-settings", { ...SETTINGS, phonePush: undefined, pushLevels: ["flag"] });
+    const [d] = await c.db
+      .insert(decisions)
+      .values({ companyId: c.company.id, kind: "question", question: "Rotate the key?", options: ["Done", "Not yet"], recommendedOption: "Done", context: { type: "question", urgentPush: { by: "CEO", at: "2026-10-16T23:00:00Z", why: "disk fills tonight" } } })
+      .returning();
+    await c.notes.syncDecisions();
+    expect(c.pushed).toHaveLength(1);
+    const addons = addonsService(c.db, { trustedProxies: [], notifySettings: () => c.notes.getSettings(), now: () => new Date() });
+    expect((await addons.facts()).ntfy.state).toBe("running");
+    c.setPushStatus(403);
+    c.setClock(new Date("2026-10-16T23:40:00Z"));
+    expect(await c.notes.remindCard(d!.id)).toBe(true);
+    // The reminder did not downgrade the urgent card's push or lose why it was urgent.
+    expect(c.pushed).toHaveLength(2);
+    expect(c.pushed[1]!.body).toMatchObject({ priority: 5 });
+    const [row] = await c.db.select().from(notifications).where(eq(notifications.decisionId, d!.id));
+    expect(row).toMatchObject({ pushError: "ntfy answered 403", pushReason: "The CEO marked it urgent: disk fills tonight" });
+    expect(row!.pushedAt).not.toBeNull();
+    expect(row!.pushAttemptedAt).not.toBeNull();
+    expect((await addons.facts()).ntfy).toMatchObject({ state: "stopped", detail: "ntfy answered 403", since: row!.pushAttemptedAt!.toISOString() });
   });
 
   it("lowers levels in quiet hours and past an agent's hourly cap", async () => {

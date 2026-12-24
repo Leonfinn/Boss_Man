@@ -280,27 +280,47 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
     const { actions, approve } = row.decisionId ? await decisionButtons(s, row.decisionId, row.link) : { actions: [], approve: null };
     try {
       await push(s, { title: row.title, body: row.body, link: row.link, level: opts.level, urgent: opts.urgent, actions, sequenceId: row.id, ...(approve ? { body: approve.message, plain: true } : {}) });
-      await db.update(notifications).set({ pushedAt: now(), pushReason: opts.pushReason, pushError: null, pushClearedAt: null, pushClearNote: null }).where(eq(notifications.id, row.id));
+      const at = now();
+      await db.update(notifications).set({ pushedAt: at, pushAttemptedAt: at, pushReason: opts.pushReason, pushError: null, pushClearedAt: null, pushClearNote: null }).where(eq(notifications.id, row.id));
       return true;
     } catch (err) {
       const msg = (err as Error).message;
       // A link the phone never received must not stay live.
       await approve?.revoke().catch(() => undefined);
       deps.log?.(`phone push failed: ${msg}`);
-      await db.update(notifications).set({ pushError: msg.slice(0, 500) }).where(eq(notifications.id, row.id));
+      await db.update(notifications).set({ pushAttemptedAt: now(), pushError: msg.slice(0, 500) }).where(eq(notifications.id, row.id));
       return true;
     }
   }
 
-  /** The title and level a card's own row has once it waits on the owner (the same rules syncDecisions uses). */
-  function ownerCardFields(d: typeof decisions.$inferSelect, company: string, t: Date, s: NotifySettings) {
+  /** The row syncDecisions raises for a card, by the same level, urgency and push rules (shared with holdUpCard). */
+  function cardInput(d: typeof decisions.$inferSelect, company: string): NotifyInput {
     const options = d.options as string[];
+    // BOS-3865: the report card now offers "Got it" and "Ask a question". It is still an info-only card (nothing to
+    // do), so it stays a quiet "flag" (browser only) and never pushes to the phone like a card that needs an answer.
     const alertOnly = (options.length === 1 && options[0] === "Got it") || (options.length === 2 && options[0] === "Got it" && options[1] === ASK_A_QUESTION);
+    // A deploy card carrying the fix for a live problem (BOS-639) is paged, once per fix: a later card for
+    // the same fix (main moved on) is a plain ask. Quiet hours still lower it, in notify, as for any page.
     const c = d.context as DecisionContext;
     const urgentFix = (c.type === "self_deploy" || c.type === "deploy") && d.tier !== "ceo" ? c.urgent : undefined;
-    const requested: NotifyLevel = urgentFix && !urgentFix.repeat ? "page" : alertOnly ? "flag" : "ask";
-    const { level, demotedBy } = effectiveLevel(requested, { overCap: false, quiet: inQuietHours(t, s.quietHours) });
-    return { title: urgentFix ? urgentFix.heading : `${company} needs a decision`, requested, level, demotedBy, link: evidenceLink(c) };
+    const level: NotifyLevel = d.tier === "ceo" ? "note" : urgentFix && !urgentFix.repeat ? "page" : alertOnly ? "flag" : "ask";
+    // BOS-1097: only two kinds of card are urgent by themselves: a live-problem deploy, and a card the CEO
+    // marked urgent when escalating it (context.urgentPush). Blocking a ticket no longer counts, and a
+    // "Got it" notice never pushes. Pages come from notify_owner and the test push is urgent in `test`.
+    const mark = urgentPushOf(d.context);
+    const urgentReason = d.tier === "ceo" || alertOnly ? undefined : urgentFix ? (urgentFix.kind === "ready" ? "Work you marked Priority 1 has merged and is ready to put live" : "A deploy that carries the fix for a live problem") : mark ? `The CEO marked it urgent: ${mark.why}` : undefined;
+    // BOS-1010: the runner update is routine. It stays in the feed and the browser, and never goes to the phone,
+    // even under "All decisions". (A self_deploy card that is not the runner update is unchanged.)
+    // BOS-1462: unless it carries a live fix that pages (urgentFix, not a repeat): then it pages like a server card.
+    const routineRunner = c.type === "self_deploy" && c.target === "runner" && !(urgentFix && !urgentFix.repeat);
+    return { companyId: d.companyId, agentId: null, level, ...(urgentReason ? { urgentReason } : {}), title: d.tier === "ceo" ? `${company}: for the CEO` : urgentFix ? urgentFix.heading : `${company} needs a decision`, body: d.question, link: evidenceLink(c), decisionId: d.id, ...(routineRunner ? { noPush: true } : {}) };
+  }
+
+  /** The title and level a card's own row has once it waits on the owner (the same rules syncDecisions uses). */
+  function ownerCardFields(d: typeof decisions.$inferSelect, company: string, t: Date, s: NotifySettings) {
+    const input = cardInput(d, company);
+    const { level, demotedBy } = effectiveLevel(input.level, { overCap: false, quiet: inQuietHours(t, s.quietHours) });
+    return { title: input.title, requested: input.level, level, demotedBy, link: input.link };
   }
 
   async function notify(input: NotifyInput) {
@@ -418,7 +438,7 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
         .leftJoin(decisions, eq(decisions.id, notifications.decisionId))
         .leftJoin(companies, eq(companies.id, notifications.companyId))
         .where(isNotNull(notifications.pushedAt))
-        .orderBy(desc(notifications.pushedAt))
+        .orderBy(desc(sql`coalesce(${notifications.pushAttemptedAt}, ${notifications.pushedAt})`))
         .limit(Math.min(limit, 50));
       return rows.map((r) => ({
         id: r.n.id,
@@ -445,7 +465,7 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
         .leftJoin(agents, eq(agents.id, notifications.agentId))
         .where(and(eq(notifications.companyId, companyId), gt(notifications.createdAt, new Date(t.getTime() - 8 * 86_400_000))));
       return summarizeWeek(
-        rows.map((r) => ({ id: r.n.id, createdAt: r.n.createdAt, pushedAt: r.n.pushedAt, demotedBy: r.n.demotedBy, pushError: r.n.pushError, agentId: r.n.agentId, agentName: r.agentName, link: r.n.link, title: r.n.title })),
+        rows.map((r) => ({ id: r.n.id, createdAt: r.n.createdAt, pushedAt: r.n.pushedAt, pushAttemptedAt: r.n.pushAttemptedAt, demotedBy: r.n.demotedBy, pushError: r.n.pushError, agentId: r.n.agentId, agentName: r.agentName, link: r.n.link, title: r.n.title })),
         tz,
         t,
       );
@@ -463,9 +483,10 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
      * BOS-3724: a reminder about a card that is still open is the card's own row coming back, not a second item: the row
      * counts the reminder ("Reminded 2 times"), is unread again, surfaces at the top of the feed and reaches the phone and
      * browser the way the old flag did. False when the card has no row or is no longer the owner's open card, and the
-     * caller then raises a flag as it did before.
+     * caller then raises a flag as it did before. The watchdog passes push:false above its flood limit and sends one
+     * summary push instead.
      */
-    async remindCard(decisionId: string): Promise<boolean> {
+    async remindCard(decisionId: string, opts: { push?: boolean } = {}): Promise<boolean> {
       const t = now();
       const [found] = await db
         .select({ d: decisions, company: companies.name })
@@ -497,16 +518,43 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
         .returning();
       if (!updated) return false;
       const flagsToPhone = s.pushLevels?.includes("flag") ?? false;
-      if (s.ntfy && flagsToPhone && !quiet) {
-        await deliverPush(s, updated, { urgent: false, level: "flag", pushReason: "You chose to send flags to your phone" });
+      if (opts.push !== false && s.ntfy && flagsToPhone && !quiet) {
+        // A reminder replaces the card's earlier push; if that push was urgent, keep its priority and reason rather than downgrading it.
+        const priorReason = row.pushReason;
+        const urgentReason = priorReason !== null && (
+          priorReason.startsWith("The CEO marked it urgent:") ||
+          priorReason === "Work you marked Priority 1 has merged and is ready to put live" ||
+          priorReason === "A deploy that carries the fix for a live problem" ||
+          priorReason === "A page: Boss Man marked it urgent"
+        );
+        await deliverPush(s, updated, {
+          urgent: urgentReason,
+          level: urgentReason ? updated.level : "flag",
+          pushReason: urgentReason ? priorReason! : "You chose to send flags to your phone",
+        });
       }
       return true;
     },
 
+    /** One phone notice for a pile of due reminders, under the old flag push rules, with no extra feed row (BOS-3724). */
+    async pushReminderSummary(n: { title: string; body: string; link: string }): Promise<boolean> {
+      const s = await getSettings();
+      const quiet = inQuietHours(now(), s.quietHours);
+      const flagsToPhone = s.pushLevels?.includes("flag") ?? false;
+      if (!s.ntfy || !flagsToPhone || quiet) return false;
+      try {
+        await push(s, { title: n.title, body: n.body, link: n.link, level: "flag", urgent: false });
+        return true;
+      } catch (err) {
+        deps.log?.(`phone push failed: ${(err as Error).message}`);
+        return false;
+      }
+    },
+
     /**
      * BOS-3724: "Your decision is holding up N tickets" is a view of the card too, not a second row: update the card's
-     * one Notifications row (tied to its decisionId, so answering or withdrawing it clears the row) and raise one only
-     * when the card has none yet. Feed and browser only, as before (BOS-1097: holding up tickets is not phone urgency).
+     * one Notifications row (tied to its decisionId, so answering or withdrawing it clears the row), raising the card's
+     * normal row first when it has none (so an urgent card keeps its own phone push if the sweep beats the sync).
      */
     async holdUpCard(decisionId: string, input: { companyId: string; title: string; body: string; link: string }): Promise<boolean> {
       const t = now();
@@ -516,10 +564,13 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
         .innerJoin(companies, eq(companies.id, decisions.companyId))
         .where(eq(decisions.id, decisionId));
       if (!found || found.d.status !== "open") return false;
-      const [row] = await db.select().from(notifications).where(eq(notifications.decisionId, decisionId));
+      let [row] = await db.select().from(notifications).where(eq(notifications.decisionId, decisionId));
       if (!row) {
-        await notify({ companyId: input.companyId, level: "page", title: input.title, body: input.body, link: input.link, decisionId, noPush: true });
-        return true;
+        // Raise the card by syncDecisions's own path and push rules, then put the holding-up wording on that row.
+        const created = await notify(cardInput(found.d, found.company));
+        if (created?.decisionId === decisionId) row = created;
+        else [row] = await db.select().from(notifications).where(eq(notifications.decisionId, decisionId));
+        if (!row) return false;
       }
       const s = await getSettings();
       const quiet = inQuietHours(t, s.quietHours);
@@ -589,27 +640,7 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
         )
         .orderBy(decisions.createdAt)
         .limit(100);
-      for (const { d, company } of open) {
-        const options = d.options as string[];
-        // BOS-3865: the report card now offers "Got it" and "Ask a question". It is still an info-only card (nothing to
-        // do), so it stays a quiet "flag" (browser only) and never pushes to the phone like a card that needs an answer.
-        const alertOnly = (options.length === 1 && options[0] === "Got it") || (options.length === 2 && options[0] === "Got it" && options[1] === ASK_A_QUESTION);
-        // A deploy card carrying the fix for a live problem (BOS-639) is paged, once per fix: a later card for
-        // the same fix (main moved on) is a plain ask. Quiet hours still lower it, in notify, as for any page.
-        const c = d.context as DecisionContext;
-        const urgentFix = (c.type === "self_deploy" || c.type === "deploy") && d.tier !== "ceo" ? c.urgent : undefined;
-        const level: NotifyLevel = d.tier === "ceo" ? "note" : urgentFix && !urgentFix.repeat ? "page" : alertOnly ? "flag" : "ask";
-        // BOS-1097: only two kinds of card are urgent by themselves: a live-problem deploy, and a card the CEO
-        // marked urgent when escalating it (context.urgentPush). Blocking a ticket no longer counts, and a
-        // "Got it" notice never pushes. Pages come from notify_owner and the test push is urgent in `test`.
-        const mark = urgentPushOf(d.context);
-        const urgentReason = d.tier === "ceo" || alertOnly ? undefined : urgentFix ? (urgentFix.kind === "ready" ? "Work you marked Priority 1 has merged and is ready to put live" : "A deploy that carries the fix for a live problem") : mark ? `The CEO marked it urgent: ${mark.why}` : undefined;
-        // BOS-1010: the runner update is routine. It stays in the feed and the browser, and never goes to the phone,
-        // even under "All decisions". (A self_deploy card that is not the runner update is unchanged.)
-        // BOS-1462: unless it carries a live fix that pages (urgentFix, not a repeat): then it pages like a server card.
-        const routineRunner = c.type === "self_deploy" && c.target === "runner" && !(urgentFix && !urgentFix.repeat);
-        await notify({ companyId: d.companyId, agentId: null, level, ...(urgentReason ? { urgentReason } : {}), title: d.tier === "ceo" ? `${company}: for the CEO` : urgentFix ? urgentFix.heading : `${company} needs a decision`, body: d.question, link: evidenceLink(c), decisionId: d.id, ...(routineRunner ? { noPush: true } : {}) });
-      }
+      for (const { d, company } of open) await notify(cardInput(d, company));
       return open.length;
     },
 

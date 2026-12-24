@@ -1742,6 +1742,8 @@ export const notifications = pgTable(
     /** A decision this tells the owner about; one notification per decision. */
     decisionId: uuid("decision_id").unique().references(() => decisions.id, { onDelete: "cascade" }),
     pushedAt: timestamp("pushed_at", { withTimezone: true }),
+    /** BOS-3724: when the latest phone-push attempt was made (accepted or refused), so health and weekly figures read the latest attempt on a reused row. */
+    pushAttemptedAt: timestamp("push_attempted_at", { withTimezone: true }),
     pushError: text("push_error"),
     /** Why this one counted as urgent enough for the phone (BOS-1097); null when it never pushed. */
     pushReason: text("push_reason"),

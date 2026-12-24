@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { and, eq, inArray, like, sql } from "drizzle-orm";
+import { and, eq, inArray, like, or, sql } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
@@ -376,15 +376,16 @@ describe("the watchdog sweep (BOS-58)", () => {
       await ctx.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: big!.id });
     }
     await ctx.watchdog.run();
+    const thisCard = () => ctx.db.select().from(notifications).where(or(eq(notifications.decisionId, big!.id), like(notifications.title, "%holding up%")));
     const rows = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, big!.id));
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ title: "Your decision is holding up 3 tickets", readAt: null });
     expect(rows[0]!.body).toContain("Pick a layout?");
-    expect(await ctx.db.select().from(notifications)).toHaveLength(1);
+    expect(await thisCard()).toHaveLength(1);
     await ctx.decisions.answer(big!.id, "A");
     const [after] = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, big!.id));
     expect(after!.readAt).not.toBeNull();
-    expect(await ctx.db.select().from(notifications)).toHaveLength(1);
+    expect(await thisCard()).toHaveLength(1);
   });
 
   it("rule 2: does not remind the owner about a card they have answered (BOS-175)", async () => {

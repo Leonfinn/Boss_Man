@@ -42,9 +42,10 @@ describe("the notification reminders migration (BOS-3724)", () => {
         { companyId: company!.id, kind: "question", question: "Add the secrets?", options: ["Done", "Not yet"], recommendedOption: "Done", context: { type: "question" } },
       ])
       .returning();
-    // As the server was before: no reminder columns.
+    // As the server was before: no reminder or push-attempt columns.
     await db.execute(sql`ALTER TABLE "notifications" DROP COLUMN "reminded_count"`);
     await db.execute(sql`ALTER TABLE "notifications" DROP COLUMN "reminded_at"`);
+    await db.execute(sql`ALTER TABLE "notifications" DROP COLUMN "push_attempted_at"`);
     const read = new Date(Date.now() - 60_000);
     const ids = [] as string[];
     for (const [i, d] of cards.entries()) {
@@ -56,7 +57,7 @@ describe("the notification reminders migration (BOS-3724)", () => {
 
     const rows = await db.select().from(notifications).where(eq(notifications.companyId, company!.id));
     expect(rows.map((r) => r.id).sort()).toEqual([...ids].sort());
-    expect(rows.every((r) => r.remindedCount === 0 && r.remindedAt === null)).toBe(true);
+    expect(rows.every((r) => r.remindedCount === 0 && r.remindedAt === null && r.pushAttemptedAt === null)).toBe(true);
     // Each card still has exactly one row, with its read mark as it was.
     for (const d of cards) expect(rows.filter((r) => r.decisionId === d.id)).toHaveLength(1);
     expect(rows.find((r) => r.decisionId === cards[2]!.id)!.readAt?.toISOString()).toBe(read.toISOString());

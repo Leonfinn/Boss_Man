@@ -7105,6 +7105,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "push_attempted_at": {
+          "name": "push_attempted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "push_error": {
           "name": "push_error",
           "type": "text",
