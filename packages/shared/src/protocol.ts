@@ -145,6 +145,10 @@ export const RunnerEvent = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("runner.disk"),
     usedBytes: z.number().nonnegative(),
+    /** BOS-3938: the shared pnpm stores' real size, counted once and included in usedBytes. Each ticket's `bytes` is only what freeing it returns (its hard-linked packages are not in it); absent from an older runner, whose figures count a shared file once per ticket. */
+    storeBytes: z.number().nonnegative().optional(),
+    /** BOS-3938: true when the shared pnpm store is on another disk than the ticket copies, so pnpm copies packages instead of hard-linking and each copy really costs about 1 GB. */
+    storeOnOtherDisk: z.boolean().optional(),
     tickets: z.array(z.object({ ticketId: Uuid, projectId: Uuid, bytes: z.number().nonnegative() })),
     repos: z.array(z.object({ projectId: z.string(), bytes: z.number().nonnegative() })),
     /** Each ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592); absent from an older runner. */
@@ -300,7 +304,8 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     fence: z.boolean().optional(),
   }),
   /** The ticket is finished with its worktree: save any uncommitted work and free it (R38). */
-  z.object({ type: z.literal("workspace.release"), projectId: Uuid, ticketId: Uuid }),
+  // keepScratch (BOS-3938): a merged ticket's copy is freed but its scratch stays for its watch; absent from an older server. An older runner ignores it and drops scratch quiet for 6 hours during the release itself, so the server sends it (and frees merged copies at all) only to a runner whose disk report carries storeBytes.
+  z.object({ type: z.literal("workspace.release"), projectId: Uuid, ticketId: Uuid, keepScratch: z.boolean().optional() }),
   /**
    * Asks for the ticket's changes against its base (R39). Answered with a reply, not an event. With
    * `baseRef` (the project's default branch) the runner measures them from the merge-base of its

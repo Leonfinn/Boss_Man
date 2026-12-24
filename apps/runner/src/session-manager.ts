@@ -28,6 +28,7 @@ import { MessageBlocks } from "./message-blocks.js";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
 import { gitAuthorEnv, isClone, RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
 import { PlainGitError } from "./git-config-guard.js";
+import { storeEnv } from "./store.js";
 
 type StartCommand = Extract<RunnerCommand, { type: "run.start" }>;
 
@@ -925,7 +926,7 @@ export class SessionManager {
         return;
       case "workspace.release":
         void this.opts.workspaces
-          ?.release({ projectId: command.projectId, ticketId: command.ticketId })
+          ?.release({ projectId: command.projectId, ticketId: command.ticketId }, { keepScratch: command.keepScratch })
           .catch((err) => this.opts.emit({ type: "runner.log", level: "warn", message: `Couldn't release the workspace for ticket ${command.ticketId}: ${String((err as Error)?.message ?? err)}` }));
         return;
       case "workspace.file": {
@@ -1398,7 +1399,7 @@ export class SessionManager {
     if (fence.pnpmStore) {
       // pnpm keeps the store's location in HOME's config; without this it starts a new store in the worktree.
       mkdirSync(fence.pnpmStore, { recursive: true });
-      env.npm_config_store_dir = fence.pnpmStore;
+      Object.assign(env, storeEnv(fence.pnpmStore));
       readWrite.push(fence.pnpmStore);
     }
     // The ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592): the agent writes its proofs and logs there, and
