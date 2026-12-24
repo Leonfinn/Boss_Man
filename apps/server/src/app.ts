@@ -1720,6 +1720,7 @@ export async function buildApp(opts: AppOptions) {
     // BOS-4404: "nothing is under way" wakes the ticket's own assignee first; the CEO is woken at most every 30 minutes.
     wakeAssignee: ({ agentId, ticketId, note }) => scheduler.notify(agentId, { reason: PRIORITY_WATCH_REASON, ticketId, priority: 2, note }),
     ceoEveryMs: CEO_EVERY_MS,
+    branchHead: opts.branchHead ?? ((ticketId) => review.head(ticketId)),
     notify: (input) => notes.notify(input),
     now: opts.now,
     log: (m) => app.log.warn(m),
