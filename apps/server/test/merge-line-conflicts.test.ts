@@ -97,11 +97,11 @@ describe("the conflict line's words (BOS-1411, BOS-4662)", () => {
     expect(conflictNote([{ ref: "BOS-1365", title: "x" }])).toBe("Conflicts with BOS-1365, which is ahead in the merge queue. If you sign now, it'll likely need signing again after BOS-1365 lands.");
     expect(conflictNote([{ ref: "BOS-1", title: "a" }, { ref: "BOS-2", title: "b" }])).toBe("Conflicts with BOS-1 and BOS-2, which are ahead in the merge queue. If you sign now, they'll likely need signing again after they land.");
   });
-  it("names a ticket waiting behind this one as behind, and says signing now is the right order", () => {
-    expect(conflictNote([{ ref: "BOS-1365", title: "x", order: "behind" }])).toBe("Conflicts with BOS-1365, which is waiting behind this ticket in the merge queue. Signing now is the right order: it merges after this one.");
-    expect(conflictNote([{ ref: "BOS-1", title: "a", order: "behind" }, { ref: "BOS-2", title: "b", order: "behind" }])).toContain("which are waiting behind this ticket in the merge queue. Signing now is the right order: they merge after this one.");
+  it("names a ticket waiting behind this one as behind, and says this one merges first", () => {
+    expect(conflictNote([{ ref: "BOS-1365", title: "x", order: "behind" }])).toBe("Conflicts with BOS-1365, which is waiting behind this ticket in the merge queue, so it merges after this one.");
+    expect(conflictNote([{ ref: "BOS-1", title: "a", order: "behind" }, { ref: "BOS-2", title: "b", order: "behind" }])).toContain("which are waiting behind this ticket in the merge queue, so they merge after this one.");
     expect(conflictNote([{ ref: "BOS-1", title: "a" }, { ref: "BOS-2", title: "b", order: "behind" }])).toBe(
-      "Conflicts with BOS-1, which is ahead in the merge queue. If you sign now, it'll likely need signing again after BOS-1 lands. Conflicts with BOS-2, which is waiting behind this ticket in the merge queue. Signing now is the right order: it merges after this one.",
+      "Conflicts with BOS-1, which is ahead in the merge queue. If you sign now, it'll likely need signing again after BOS-1 lands. Conflicts with BOS-2, which is waiting behind this ticket in the merge queue, so it merges after this one.",
     );
   });
   it("plan overlap note names the tickets and suggests a waits-on link", () => {
@@ -211,7 +211,7 @@ describe("a ticket waiting behind this one is named behind (BOS-4662)", () => {
     expect(r.outcome).toBe("owner_review");
     const [card] = await c.cards(mine.id, "open");
     const note = (card!.context as { conflictsBecause?: string }).conflictsBecause ?? "";
-    expect(note).toMatch(/^Conflicts with [^,]+, which is ahead in the merge queue\. If you sign now, it'll likely need signing again after [^ ]+ lands\. Conflicts with [^,]+, which is waiting behind this ticket in the merge queue\./);
+    expect(note).toMatch(/^Conflicts with [^,]+, which is ahead in the merge queue\. If you sign now, it'll likely need signing again after [^ ]+ lands\. Conflicts with [^,]+, which is waiting behind this ticket in the merge queue, so it merges after this one\./);
   });
 
   it("a waits-on link and urgent order decide which one is ahead", async () => {
@@ -297,6 +297,61 @@ describe("merge-queue order matches the queue (BOS-4662 round 2)", () => {
     });
     c.conflictsWith.delete(seated.id);
     expect((await c.review.mergeLineClashes(mine.id))[0]!.order).toBe("behind");
+  });
+
+  it("an aged background-lane ticket ranks as ordinary by its place, and a fresh one still waits behind", async () => {
+    const c = await setup();
+    const [lane] = await c.db.insert(agents).values({ companyId: c.company.id, name: "Lane", role: "worker", agentKind: "claude", title: "Background Developer", template: "engineer" }).returning();
+    const mine = await c.approvedInLine("Ordinary work", { risk: "high" });
+    const aged = await c.approvedInLine("Older background work", { risk: "high", at: new Date(Date.now() - 3 * 60 * 60_000) });
+    await c.db.update(tickets).set({ assigneeAgentId: lane!.id }).where(eq(tickets.id, aged.id));
+    c.conflictsWith.add(aged.id);
+    expect((await c.review.mergeLineClashes(mine.id))[0]!.order).toBe("ahead");
+    const fresh = await c.approvedInLine("Fresh background work", { risk: "high" });
+    await c.db.update(tickets).set({ assigneeAgentId: lane!.id }).where(eq(tickets.id, fresh.id));
+    c.conflictsWith.delete(aged.id);
+    c.conflictsWith.add(fresh.id);
+    expect((await c.review.mergeLineClashes(mine.id))[0]!.order).toBe("behind");
+  });
+
+  it("a ticket moved to the front of the queue is ahead though its approval is newer", async () => {
+    const c = await setup();
+    const mine = await c.approvedInLine("Approved earlier", { risk: "high", at: new Date(Date.now() - 60_000) });
+    const front = await c.approvedInLine("Moved to front", { risk: "high" });
+    await c.db.insert(checkJobs).values({
+      companyId: c.company.id,
+      projectId: c.project.id,
+      ticketId: front.id,
+      kind: "merge",
+      scope: "full",
+      commit: "f".repeat(40),
+      tree: "g".repeat(40),
+      state: "queued",
+      queuedAt: new Date(),
+      frontAt: new Date(),
+      frontBy: "CEO",
+    });
+    c.conflictsWith.add(front.id);
+    expect((await c.review.mergeLineClashes(mine.id))[0]!.order).toBe("ahead");
+  });
+
+  it("a ticket whose merge job kept an older place is ahead of one approved earlier", async () => {
+    const c = await setup();
+    const mine = await c.approvedInLine("Approved earlier", { risk: "high", at: new Date(Date.now() - 5 * 60_000) });
+    const other = await c.approvedInLine("Re-approved, kept its old place", { risk: "high" });
+    await c.db.insert(checkJobs).values({
+      companyId: c.company.id,
+      projectId: c.project.id,
+      ticketId: other.id,
+      kind: "merge",
+      scope: "full",
+      commit: "h".repeat(40),
+      tree: "i".repeat(40),
+      state: "queued",
+      queuedAt: new Date(Date.now() - 10 * 60_000),
+    });
+    c.conflictsWith.add(other.id);
+    expect((await c.review.mergeLineClashes(mine.id))[0]!.order).toBe("ahead");
   });
 
   it("a live-fix mark alone does not jump the merge queue; a fix for the merge check does", async () => {

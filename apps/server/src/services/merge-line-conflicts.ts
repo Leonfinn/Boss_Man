@@ -8,12 +8,11 @@
 //
 // Nothing here links tickets, holds a card or changes a merge. The words a note ends with are waits-on advice
 // (the same suggestion the CEO would make by hand), so the two warnings and the tools tell one story.
-import { and, desc, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { activity, ticketDependencies, tickets } from "../db/schema.js";
+import { activity, tickets } from "../db/schema.js";
 import { sharedWithOpenTickets, type BranchOverlap } from "./branch-overlaps.js";
 import { MERGE_LINE_KIND } from "./merge-line.js";
-import { ticketBlockerFinished } from "./ticket-links.js";
 
 type Ticket = typeof tickets.$inferSelect;
 
@@ -98,7 +97,7 @@ export function planOverlapNote(overlaps: PlanOverlap[]): string {
 /**
  * BOS-4662: the line on the owner's sign-off card, the CEO's brief and the mark-urgent note. A conflict with a ticket
  * ahead in the merge queue warns that signing now will likely need signing again; one with a ticket waiting behind this
- * one (a same-files hold, a waits-on link, or a lower priority) says signing now is the right order.
+ * one (a same-files hold, a waits-on link, or a lower priority) says this one lands first.
  */
 export function conflictNote(conflicts: Array<{ ref: string | null; title: string; order?: "ahead" | "behind" }>): string {
   if (!conflicts.length) return "";
@@ -115,7 +114,7 @@ export function conflictNote(conflicts: Array<{ ref: string | null; title: strin
   }
   if (behind.length) {
     const one = behind.length === 1;
-    parts.push(`Conflicts with ${listOf(behind)}, which ${one ? "is" : "are"} waiting behind this ticket in the merge queue. Signing now is the right order: ${one ? "it merges" : "they merge"} after this one.`);
+    parts.push(`Conflicts with ${listOf(behind)}, which ${one ? "is" : "are"} waiting behind this ticket in the merge queue, so ${one ? "it merges" : "they merge"} after this one.`);
   }
   return parts.join(" ");
 }

@@ -24,7 +24,7 @@ import type { ReviewSelf } from "./review.js";
 import { LANDING_END_MS, landingsThatCount } from "./update-waits.js";
 import { landingTurns } from "./landing-turn.js";
 import { checkPriority, isBackgroundLaneTitle } from "./check-gate.js";
-import { trainView } from "./merge-train.js";
+import { agedTier, trainView } from "./merge-train.js";
 import { ticketBlockerFinished } from "./ticket-links.js";
 import { checkEndWords, endedMergeAt, runningCheckJobs, turnWaitWords, type MergeCheckEnd, type TurnWait } from "./merge-queue.js";
 
@@ -557,9 +557,10 @@ export async function mergeLineClashes(this: ReviewSelf, ctx: ReviewCtx, ticketI
     const rows = await db.select({ id: tickets.id, title: tickets.title, number: tickets.number }).from(tickets).where(inArray(tickets.id, (r?.conflicts ?? []).map((x) => x.ticketId)));
     const info = new Map(rows.map((x) => [x.id, { title: x.title, ref: ticketRef(c?.prefix, x.number) }]));
     // BOS-4662: which lands first. A same-files hold and a waits-on link are both dependency rows; a ticket already merging
-    // cannot be overtaken; one still waiting on the owner's sign-off is behind one signed now; then the queue's own priority
-    // (checkPriority: urgent or a fix for the merge check first, background lane last); otherwise the older approval keeps
-    // its place. A ticket waiting on this one, directly or through another ticket, is behind, not ahead.
+    // cannot be overtaken; one still waiting on the owner's sign-off is behind one signed now; then the merge queue's own
+    // order: priority (urgent or a fix for the merge check first, background lane last), with background-lane ageing and a
+    // "move to front" counted, then the ticket's queue place (its earliest merge job, else its approval time). A ticket
+    // waiting on this one, directly or through another ticket, is behind, not ahead.
     const blockerFacts = new Map<string, { state: string | null; mergeCommit: string | null; mergedAt: Date | null }>();
     const blockerFinished = async (blockerId: string, until: string): Promise<boolean> => {
       let b = blockerFacts.get(blockerId);
@@ -628,8 +629,19 @@ export async function mergeLineClashes(this: ReviewSelf, ctx: ReviewCtx, ticketI
     );
     const tierOf = (x: { urgent: boolean | null; fixesMergeCheck: boolean | null; assigneeAgentId: string | null }) =>
       checkPriority({ urgent: x.urgent, fixesMergeCheck: x.fixesMergeCheck, background: isBackgroundLaneTitle(x.assigneeAgentId ? agentTitles.get(x.assigneeAgentId) : null) });
-    const mineTier = tierOf(t);
     const mineAt = (await inMergeLine(db, t.id)).approvedAt;
+    // BOS-4662: the queue's own ranking, as merge-rounds.ts joins it: a "move to front" is tier 0, a background-lane ticket
+    // past the lane age ranks as ordinary (agedTier), and the place is its earliest merge job (queue.place), else approval.
+    const nowMs = Date.now();
+    const laneAgeMs = (await ctx.queue.laneAge()) * 60_000;
+    const rankOf = async (id: string, x: { urgent: boolean | null; fixesMergeCheck: boolean | null; assigneeAgentId: string | null }, approvedAt: Date | null) => {
+      const pl = await ctx.queue.place(id);
+      const place = pl.at?.getTime() ?? approvedAt?.getTime() ?? nowMs;
+      return { tier: agedTier(pl.front ? 0 : tierOf(x), nowMs - place, laneAgeMs), place };
+    };
+    const mineRank = await rankOf(t.id, t, mineAt);
+    const ranks = new Map<string, { tier: number; place: number }>();
+    for (const o of others) ranks.set(o.id, await rankOf(o.id, o, o.at));
     const orderOf = (o: (typeof others)[number]): "ahead" | "behind" => {
       if (waitsOnMine.has(o.id) && !mineWaits.has(o.id)) return "behind";
       if (mineWaits.has(o.id) && !waitsOnMine.has(o.id)) return "ahead";
@@ -644,8 +656,9 @@ export async function mergeLineClashes(this: ReviewSelf, ctx: ReviewCtx, ticketI
         return mineAt && o.at.getTime() > mineAt.getTime() ? "behind" : "ahead";
       }
       if (signoffOpen.has(o.id)) return "behind";
-      const otherTier = tierOf(o);
-      if (mineTier !== otherTier) return otherTier < mineTier ? "ahead" : "behind";
+      const otherRank = ranks.get(o.id)!;
+      if (otherRank.tier !== mineRank.tier) return otherRank.tier < mineRank.tier ? "ahead" : "behind";
+      if (otherRank.place !== mineRank.place) return otherRank.place < mineRank.place ? "ahead" : "behind";
       return mineAt && o.at.getTime() > mineAt.getTime() ? "behind" : "ahead";
     };
     return (r?.conflicts ?? [])
