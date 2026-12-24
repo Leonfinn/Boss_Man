@@ -10,7 +10,7 @@
  * Imports only TYPES from stuck-ledger.ts (no runtime cycle).
  */
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
-import { actionClaim, isInfiniteModel, WORKING_HOURS_REASON } from "@boss-man/shared";
+import { actionClaim, isInfiniteModel, isShareHeldReason, WORKING_HOURS_REASON } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, checkJobs, companies, decisions, expectations, ownerChatMessages, runs, settings, tickets, wakes } from "../db/schema.js";
 import { softHold } from "./deploy-wait-hold.js";
@@ -355,6 +355,8 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       }
       // A used-up account (BOS-3701): its own alert names the account and the reset, once per period, so this one says nothing.
       if (isUsedUpReason(reason)) return { cause: "its account is used up (the used-up alert names it)", until: w.notBefore && w.notBefore > now ? w.notBefore : new Date(now.getTime() + BUSY_RECHECK_MS) };
+      // The company's share (DR-099): the hold ends by itself, often before the reset it names, so it is looked at again soon.
+      if (isShareHeldReason(reason)) return { cause: "its company has used its share of the subscription", until: new Date(now.getTime() + BUSY_RECHECK_MS) };
       // BOS-4111: the scheduler's two priority yields hold a lower-priority wake by design while the agent's higher-priority
       // ticket wake is still waiting. While that blocking wake exists the yield is the cause (the blocking wake is explained
       // by its own rules, or tracked by its own wake-held-long deadline), so this one raises nothing. Once the blocking wake

@@ -56,6 +56,7 @@ import { checkPassedSince, lastAttemptCancelled } from "./merge-line.js";
 import { waitingForSeat } from "./merge-train.js";
 import type { LineFound } from "./stuck-line-rules.js";
 import { startForRegularJobs } from "./stuck-ledger.js";
+import { shareHeldAgentIds } from "./share-holds.js";
 
 export type SweepLimits = {
   staleAfterMs: number;
@@ -1592,9 +1593,11 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         ),
       );
     const busy = await busyAgents();
+    // Held by the company's share (DR-099): it starts by itself, so it isn't forgotten and must not end in a "looks stuck" card.
+    const shareHeld = await shareHeldAgentIds(db);
     // Most important objective first (a lower number is more important; no objective goes last), then idle longest.
     const rank = (c: (typeof rows)[number]) => Math.min(c.krPriority ?? 99, c.msPriority ?? 99);
-    const candidates = rows.filter((c) => !busy.has(c.ticket.assigneeAgentId!)).sort((a, b) => rank(a) - rank(b) || a.ticket.lastActivityAt.getTime() - b.ticket.lastActivityAt.getTime());
+    const candidates = rows.filter((c) => !busy.has(c.ticket.assigneeAgentId!) && (c.ticket.urgent || !shareHeld.has(c.ticket.assigneeAgentId!))).sort((a, b) => rank(a) - rank(b) || a.ticket.lastActivityAt.getTime() - b.ticket.lastActivityAt.getTime());
     const result = { woken: 0, gaveUp: planCards };
     const done = new Set<string>();
     for (const { ticket, agent } of candidates) {
@@ -1791,8 +1794,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       );
     const busy = await busyAgents();
     const rank = (c: (typeof rows)[number]) => Math.min(c.krPriority ?? 99, c.msPriority ?? 99);
+    const shareHeld = await shareHeldAgentIds(db); // A free slot is no use to work that waits for its company's share.
     const candidates = rows
-      .filter((c) => !busy.has(c.ticket.assigneeAgentId!))
+      .filter((c) => !busy.has(c.ticket.assigneeAgentId!) && (c.ticket.urgent || !shareHeld.has(c.ticket.assigneeAgentId!)))
       .sort((a, b) => Number(b.ticket.urgent) - Number(a.ticket.urgent) || rank(a) - rank(b) || a.ticket.lastActivityAt.getTime() - b.ticket.lastActivityAt.getTime());
     const room = new Map<string, number>();
     for (const { ticket } of candidates) {
@@ -1924,8 +1928,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         ),
       );
     const rank = (c: (typeof rows)[number]) => Math.min(c.krPriority ?? 99, c.msPriority ?? 99);
+    const shareHeld = await shareHeldAgentIds(db); // A free slot is no use to work that waits for its company's share.
     const candidates = rows
-      .filter((c) => !busy.has(c.ticket.assigneeAgentId!))
+      .filter((c) => !busy.has(c.ticket.assigneeAgentId!) && (c.ticket.urgent || !shareHeld.has(c.ticket.assigneeAgentId!)))
       .sort((a, b) => Number(b.ticket.urgent) - Number(a.ticket.urgent) || rank(a) - rank(b) || a.ticket.createdAt.getTime() - b.ticket.createdAt.getTime());
     let woken = 0;
     for (const { ticket } of candidates) {
@@ -2003,7 +2008,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       )
       .orderBy(asc(agents.name));
     const byCompany = new Map<string, typeof idle>();
-    for (const a of idle) if (!busy.has(a.id)) byCompany.set(a.companyId, [...(byCompany.get(a.companyId) ?? []), a]);
+    const shareHeld = await shareHeldAgentIds(db);
+    for (const a of idle) if (!busy.has(a.id) && !shareHeld.has(a.id)) byCompany.set(a.companyId, [...(byCompany.get(a.companyId) ?? []), a]);
     let asked = 0;
     // Companies whose "nothing can start" clock keeps running (or wasn't judged this pass); every other clock is reset below (BOS-1662).
     const stuckOrUnjudged = new Set<string>();

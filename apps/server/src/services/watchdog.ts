@@ -5,7 +5,8 @@
 // called. Hitting the cap pauses the watchdog until that hour ends, then it resumes by itself, and tells the owner.
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, ne, notInArray, notLike, or, sql } from "drizzle-orm";
 import { USED_UP_LIKE } from "./account-used-up.js";
-import { GO_LIVE_WAIT_MAX_MS, actsNext, currentReportSamples, handOverRefusal,splitOwnerSteps, ageWords, formatDate, readWatchdogSettings, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
+import { shareHeldAgentIds } from "./share-holds.js";
+import { GO_LIVE_WAIT_MAX_MS, actsNext, currentReportSamples, handOverRefusal,splitOwnerSteps, ageWords, formatDate, readWatchdogSettings, SHARE_HELD_LIKE, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
@@ -361,8 +362,11 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
 
   // ---------- The sweep ----------
 
-  /** A wake held by the quota hold has a status reason that starts "subscription " (scheduler.ts). */
-  const notQuotaHeld = sql`(${wakes.status} <> 'deferred' or ${wakes.statusReason} is null or ${wakes.statusReason} not like 'subscription %')`;
+  /**
+   * A wake held by the quota hold has a status reason that starts "subscription " (scheduler.ts). One held by its company's
+   * share (DR-099) is a plan all the same: the owner chose the share, and the wake starts by itself.
+   */
+  const notQuotaHeld = sql`(${wakes.status} <> 'deferred' or ${wakes.statusReason} is null or ${wakes.statusReason} not like 'subscription %' or ${wakes.statusReason} like ${SHARE_HELD_LIKE})`;
 
   /** The board as the rules see it: open tickets, their runs since they last moved, and what holds them. */
   async function snapshot(companyId: string): Promise<Snapshot & { titles: Map<string, { ref: string; title: string; state: string; assigneeAgentId: string | null }> }> {
@@ -815,7 +819,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       .innerJoin(agents, eq(agents.id, wakes.agentId))
       .leftJoin(tickets, eq(tickets.id, wakes.ticketId))
       // A used-up account's held wakes (BOS-3701) already have the account's one card for the period: not a second one here.
-      .where(and(eq(wakes.companyId, c.id), eq(wakes.status, "deferred"), like(wakes.statusReason, "subscription %"), notLike(wakes.statusReason, USED_UP_LIKE), eq(agents.paused, false)));
+      // One its company's share holds (DR-099) waits on purpose and starts by itself: no card.
+      .where(and(eq(wakes.companyId, c.id), eq(wakes.status, "deferred"), like(wakes.statusReason, "subscription %"), notLike(wakes.statusReason, USED_UP_LIKE), notLike(wakes.statusReason, SHARE_HELD_LIKE), eq(agents.paused, false)));
     const sources = new Map<string, typeof fundingSources.$inferSelect>();
     for (const id of new Set(held.map((h) => h.sourceId).filter((x): x is string => !!x))) {
       const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, id));
@@ -941,6 +946,12 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     const rule3 = busy < rule3Threshold;
     const rule4 = busy < rule4Threshold;
     const room = rule3 || rule4;
+    // The company is at its share of a subscription (DR-099): the slots are free because its work waits for the share, and a
+    // new ticket would only wait too. The stretch is measured afresh once the hold ends.
+    if (room && (await shareHeldAgentIds(db, c.id)).size) {
+      if (c.watchdogSpareAt) await db.update(companies).set({ watchdogSpareAt: null }).where(eq(companies.id, c.id));
+      return;
+    }
     const body = async () => {
       const team = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, c.id), isNull(agents.retiredAt)));
       const names = new Map(team.map((a) => [a.id, a.name]));

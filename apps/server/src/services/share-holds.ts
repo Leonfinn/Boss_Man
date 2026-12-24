@@ -1,10 +1,10 @@
 // DR-099 (BOS-4676): whether a company's routine work may start on a shared subscription now. The scheduler asks before each
 // routine start. The figures come from plan-share.ts, the same as the Funding card's; the rule is share-lending.ts. It never
 // stops a run that is going, and when it can't tell (no weekly reading, a failed read) it holds nothing.
-import { and, eq, gt, gte, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
-import { countsOnMeter, meterStanding, shareHeldReason, shareReachedLine, type MeterInput, type MeterStanding, type ShareHold } from "@boss-man/shared";
+import { and, eq, gt, gte, isNotNull, isNull, like, lte, or, sql } from "drizzle-orm";
+import { countsOnMeter, meterStanding, SHARE_HELD_LIKE, shareHeldReason, shareReachedLine, type MeterInput, type MeterStanding, type ShareHold } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { activity, costEvents, fundingSources, runs } from "../db/schema.js";
+import { activity, costEvents, fundingSources, runs, wakes } from "../db/schema.js";
 import { record } from "./activity.js";
 import { readFundingShares, type FundingSharesView } from "./funding-shares.js";
 import { weeklyMeters } from "./plan-share.js";
@@ -131,6 +131,15 @@ export function shareHolds(db: Db, defaultHoldAt: number, log?: (msg: string) =>
       },
     };
   };
+}
+
+/** Agents whose routine work waits for their company's share: the sweeps that look for forgotten work leave it alone, for it starts by itself. */
+export async function shareHeldAgentIds(db: Db, companyId?: string): Promise<Set<string>> {
+  const rows = await db
+    .selectDistinct({ agentId: wakes.agentId })
+    .from(wakes)
+    .where(and(eq(wakes.status, "deferred"), like(wakes.statusReason, SHARE_HELD_LIKE), companyId ? eq(wakes.companyId, companyId) : undefined));
+  return new Set(rows.map((r) => r.agentId));
 }
 
 /** One hold out of the accounts a wake could have used: the first account's words, naming every account held for the same cause. */
