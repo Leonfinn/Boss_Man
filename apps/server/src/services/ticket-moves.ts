@@ -57,6 +57,8 @@ export type MoveOpts = {
   blockedUntilReason?: string | null;
   /** Why, for the history line. */
   note?: string;
+  /** Structured detail for the history row, such as Boss Man's own send-back mark (BOS-4636). */
+  detail?: Record<string, unknown>;
   /** Skip the column's WIP limit (the owner's override, Boss Man's own moves). */
   overLimit?: boolean;
   /** Boss Man's own move (back from the merge): skips the no-code reopen rule. */
@@ -178,7 +180,7 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
 
   if (changed) {
     const until = (target === "blocked" || target === "backlog") && updated.blockedUntil && opts.blockedUntil ? ` (until ${updated.blockedUntil.toISOString().slice(0, 16).replace("T", " ")} UTC${updated.blockedUntilReason ? `: ${updated.blockedUntilReason}` : ""})` : "";
-    await record(db, { companyId: t.companyId, agentId: opts.by ?? undefined, ticketId: t.id, kind: "state", summary: `${t.systemState} -> ${target}${opts.note?.trim() ? `: ${opts.note.trim()}` : ""}${until}${urgentOver ? " (urgent: started over the WIP limit)" : ""}`, at });
+    await record(db, { companyId: t.companyId, agentId: opts.by ?? undefined, ticketId: t.id, kind: "state", summary: `${t.systemState} -> ${target}${opts.note?.trim() ? `: ${opts.note.trim()}` : ""}${until}${urgentOver ? " (urgent: started over the WIP limit)" : ""}`, detail: opts.detail ?? null, at });
     // Out of review without a merge (sent back, cancelled, closed by hand) ends its pass through the merge line (BOS-769).
     // A merge records "merged" first, and an unapproved ticket was never in the line, so lineEvent writes nothing for either.
     if (t.systemState === "review") await lineEvent(db, t, { event: "left", to: target }, at);

@@ -73,6 +73,9 @@ async function setup() {
   const cookie = await signedInOwner(rawDb);
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
+  // This suite uses very long clock jumps to test stalls and the queue. A new company now starts with a run time
+  // limit (BOS-3666); clear it so runs here are judged only by the stall rules these tests are about.
+  await req("PATCH", `/api/companies/${company.id}`, { maxRunMinutes: null });
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Customer app" })).json() as { id: string };
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json() as { id: string };
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
@@ -530,7 +533,9 @@ describe("stale blockers (R21)", () => {
     ctx.advance(25 * HOUR);
     expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
     expect((await ctx.sweep()).staleBlockers.raised).toBe(0); // no duplicate
-    const [row] = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+    // BOS-4286: stale-blocker alerts go to the CEO only, never the owner's queue.
+    expect((await ctx.queue()).filter((r) => r.kind === "stale_blocker")).toEqual([]);
+    const [row] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     expect(row!.question).toBe('"Buy domain" (assigned to CEO) has blocked "Set up TLS" with no activity for 25 hours.');
     expect(row!.recommendedOption).toBe("Chase");
 
@@ -563,7 +568,7 @@ describe("stale blockers (R21)", () => {
     ctx.advance(25 * HOUR);
     // Before the merge card exists, the finished blocker looks stale and the BOS-4121 card is raised.
     expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
-    const [first] = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+    const [first] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
 
     // A merge card opened for the blocker (its merge is held, e.g. while merges are paused): the stale card clears.
     await ctx.db.insert(decisions).values({
@@ -606,9 +611,39 @@ describe("stale blockers (R21)", () => {
     await ctx.req("POST", `/api/tickets/${cert.id}/dependencies`, { ticketId: stalled.id });
     ctx.advance(25 * HOUR);
     expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
-    const [card] = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+    const [card] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     expect(card!.question).toContain('"Point DNS"');
     expect(card!.question).toContain('"Renew cert"');
+  });
+
+  it("raises no card for a blocker parked in backlog with a re-check date still ahead, and flags it once that date passes (BOS-4588)", async () => {
+    ctx = await setup();
+    const blocker = await ctx.ticket({ title: "Buy domain", assigneeAgentId: ctx.ceo.id });
+    const tls = await ctx.ticket({ title: "Set up TLS", state: "blocked", assigneeAgentId: ctx.worker.id });
+    await ctx.req("POST", `/api/tickets/${tls.id}/dependencies`, { ticketId: blocker.id });
+    await ctx.db.update(tickets).set({ systemState: "backlog", blockedUntil: new Date(ctx.clock().getTime() + 30 * HOUR) }).where(eq(tickets.id, blocker.id));
+
+    ctx.advance(25 * HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+
+    // Once the re-check date has passed, the usual idle rule applies again.
+    ctx.advance(6 * HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+    const [row] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
+    expect(row!.question).toContain('"Buy domain"');
+  });
+
+  it("withdraws an open stale-blocker card when its blocker is parked in backlog with a future re-check date (BOS-4588)", async () => {
+    ctx = await setup();
+    const { domain } = await blockedPair(ctx.ceo.id);
+    ctx.advance(25 * HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+    const [card] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
+
+    await ctx.db.update(tickets).set({ systemState: "backlog", blockedUntil: new Date(ctx.clock().getTime() + 48 * HOUR) }).where(eq(tickets.id, domain.id));
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+    const [row] = await ctx.db.select({ status: decisions.status }).from(decisions).where(eq(decisions.id, card!.id));
+    expect(row!.status).toBe("withdrawn");
   });
 
   it("raises no card for a blocker merged and only in its after-merge watch, and frees its until-done links (BOS-4056)", async () => {
@@ -687,7 +722,7 @@ describe("stale blockers (R21)", () => {
 
     // An unmerged blocker idle over a day still raises a card, as before.
     expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
-    const [card] = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+    const [card] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
 
     // It now merges and watches its own after-merge work. The wait "until merged" is over, so the open card is withdrawn and
     // no new one is raised.
@@ -732,7 +767,8 @@ describe("stale blockers (R21)", () => {
     ctx.advance(25 * HOUR);
 
     expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
-    const rows = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+    expect((await ctx.queue()).filter((r) => r.kind === "stale_blocker")).toEqual([]);
+    const rows = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     expect(rows).toHaveLength(1);
     // The owner-visible wording names the blocker and all three waiting tickets.
     expect(rows[0]!.question).toContain('"Buy domain"');
@@ -757,14 +793,14 @@ describe("stale blockers (R21)", () => {
     await ctx.req("POST", `/api/tickets/${tls.id}/dependencies`, { ticketId: blocker.id });
     ctx.advance(25 * HOUR);
     expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
-    const [first] = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+    const [first] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     expect(first!.question).not.toContain('"Point DNS"');
 
     // A fourth ticket starts waiting on the same still-stale blocker: the one open card now names it too.
     const dns = await ctx.ticket({ title: "Point DNS", state: "blocked", assigneeAgentId: ctx.worker.id });
     await ctx.req("POST", `/api/tickets/${dns.id}/dependencies`, { ticketId: blocker.id });
     expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 0 });
-    const [refreshed] = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+    const [refreshed] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     expect(refreshed!.id).toBe(first!.id); // same card, not a second one
     expect(refreshed!.question).toContain('"Set up TLS"');
     expect(refreshed!.question).toContain('"Point DNS"');
@@ -781,7 +817,7 @@ describe("stale blockers (R21)", () => {
     const { domain } = await blockedPair(null);
     ctx.advance(25 * HOUR);
     await ctx.sweep();
-    const [row] = await ctx.queue();
+    const [row] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     expect(row!.recommendedOption).toBe("Reassign");
     const noPick = await ctx.req("POST", `/api/decisions/${row!.id}/answer`, { answer: "Reassign" });
     expect(noPick.statusCode).toBe(422);
@@ -796,27 +832,22 @@ describe("stale blockers (R21)", () => {
     expect(await ctx.db.select().from(wakes).where(and(ne(wakes.reason, "idle agents"), ne(wakes.reason, "decision"), ne(wakes.reason, "ceo reply")))).toEqual([expect.objectContaining({ agentId: ctx.worker.id, reason: "assigned" })]);
   });
 
-  it("Let the CEO decide takes the card off the owner's queue and wakes the CEO, who can then reassign it", async () => {
+  it("stale-blocker alerts stay off the owner's queue on the CEO's rung and the CEO can reassign them (BOS-4286)", async () => {
     ctx = await setup();
     const { domain } = await blockedPair(ctx.worker.id);
     ctx.advance(25 * HOUR);
     await ctx.sweep();
-    const [row] = await ctx.queue();
+    expect((await ctx.queue()).filter((r) => r.kind === "stale_blocker")).toEqual([]);
+    const [row] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     const [stored] = await ctx.db.select().from(decisions).where(eq(decisions.id, row!.id));
-    expect(stored!.options).toContain("Let the CEO decide");
-    const r = await ctx.req("POST", `/api/decisions/${row!.id}/answer`, { answer: "Let the CEO decide" });
-    expect(r.statusCode).toBe(200);
-    expect(await ctx.queue()).toEqual([]);
-    const [d] = await ctx.db.select().from(decisions).where(eq(decisions.id, row!.id));
-    expect(d).toMatchObject({ status: "open", tier: "ceo" });
-    expect((d!.context as { ladder: { rung: string } }).ladder.rung).toBe("ceo");
-    // The worker's own Backlog ticket now makes the idle-agents ask fire (BOS-2997); that wake isn't what this test is about.
-    expect(await ctx.db.select().from(wakes).where(and(ne(wakes.reason, "idle agents"), ne(wakes.reason, "ceo reply")))).toEqual([expect.objectContaining({ agentId: ctx.ceo.id, reason: "decision" })]);
+    expect(stored).toMatchObject({ status: "open", tier: "ceo" });
+    expect(stored!.options).toContain("Leave it");
+    expect((stored!.context as { ladder: { rung: string; topRung: string } }).ladder).toMatchObject({ rung: "ceo", topRung: "ceo" });
     expect((await ctx.sweep()).staleBlockers.raised).toBe(0); // not raised a second time
 
-    // The CEO's answer carries out the owner's options.
-    const done = await ctx.req("POST", `/api/decisions/${row!.id}/answer`, { answer: "Reassign", assigneeAgentId: ctx.ceo.id });
-    expect(done.statusCode).toBe(200);
+    // The CEO's answer carries out the options directly.
+    const svc = decisionsService(ctx.db, () => true, ctx.clock);
+    await svc.answer(row!.id, "Reassign", { assigneeAgentId: ctx.ceo.id, settledBy: { agentId: ctx.ceo.id } });
     const [t] = await ctx.db.select().from(tickets).where(eq(tickets.id, domain.id));
     expect(t!.assigneeAgentId).toBe(ctx.ceo.id);
   });
@@ -827,7 +858,7 @@ describe("stale blockers (R21)", () => {
     const other = (await ctx.req("POST", "/api/companies", { name: "Other Co" })).json() as { ceo: { id: string } };
     ctx.advance(25 * HOUR);
     await ctx.sweep();
-    const [row] = await ctx.queue();
+    const [row] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     const r = await ctx.req("POST", `/api/decisions/${row!.id}/answer`, { answer: "Reassign", assigneeAgentId: other.ceo.id });
     expect(r.statusCode).toBe(422);
     expect(r.body).toContain("Pick someone from the list");
@@ -841,9 +872,7 @@ describe("stale blockers (R21)", () => {
     await reviewTaskFor(domain.id);
     ctx.advance(25 * HOUR);
     await ctx.sweep();
-    const [row] = await ctx.queue();
-    // The owner hands the card to the CEO, who then tries to reassign the review task.
-    expect((await ctx.req("POST", `/api/decisions/${row!.id}/answer`, { answer: "Let the CEO decide" })).statusCode).toBe(200);
+    const [row] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     const svc = decisionsService(ctx.db, () => true, ctx.clock);
     const before = await ctx.db.select().from(wakes);
     await expect(svc.answer(row!.id, "Reassign", { assigneeAgentId: ctx.worker.id, settledBy: { agentId: ctx.ceo.id } })).rejects.toThrow("only the Security Reviewer and the owner");
@@ -861,25 +890,27 @@ describe("stale blockers (R21)", () => {
     await reviewTaskFor(domain.id);
     ctx.advance(25 * HOUR);
     await ctx.sweep();
-    const [row] = await ctx.queue();
+    const [row] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     expect((await ctx.req("POST", `/api/decisions/${row!.id}/answer`, { answer: "Reassign", assigneeAgentId: ctx.worker.id })).statusCode).toBe(200);
     const [t] = await ctx.db.select().from(tickets).where(eq(tickets.id, domain.id));
     expect(t!.assigneeAgentId).toBe(ctx.worker.id);
   });
 
-  it("a CEO agent can't hand the card back to itself to keep it off the owner's queue", async () => {
+  it("the CEO can settle a stale-blocker card with Leave it or legacy Let the CEO decide, restarting the clock without waking anyone (BOS-4286)", async () => {
     ctx = await setup();
-    await blockedPair(ctx.worker.id);
+    const { domain } = await blockedPair(ctx.worker.id);
     ctx.advance(25 * HOUR);
     await ctx.sweep();
-    const [row] = await ctx.queue();
-    await ctx.req("POST", `/api/decisions/${row!.id}/answer`, { answer: "Let the CEO decide" });
-    const [before] = await ctx.db.select().from(decisions).where(eq(decisions.id, row!.id));
-    ctx.advance(10 * 60 * 1000);
+    const [row] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     const svc = decisionsService(ctx.db, () => true, ctx.clock);
-    await expect(svc.answer(row!.id, "Let the CEO decide", { settledBy: { agentId: ctx.ceo.id } })).rejects.toThrow("Only the owner");
+    const wakesBefore = await ctx.db.select().from(wakes);
+    await svc.answer(row!.id, "Let the CEO decide", { settledBy: { agentId: ctx.ceo.id } });
     const [after] = await ctx.db.select().from(decisions).where(eq(decisions.id, row!.id));
-    expect((after!.context as { ladder: { since: string } }).ladder.since).toBe((before!.context as { ladder: { since: string } }).ladder.since);
+    expect(after!.status).toBe("answered");
+    expect(await ctx.db.select().from(wakes)).toEqual(wakesBefore);
+    // The stale clock restarted, so an immediate sweep does not re-raise it, and the dependency stays intact.
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+    expect(await ctx.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockerTicketId, domain.id))).toHaveLength(1);
   });
 
   it("refuses to hand the card to the CEO when the company has none", async () => {
@@ -887,12 +918,12 @@ describe("stale blockers (R21)", () => {
     await blockedPair(ctx.worker.id);
     ctx.advance(25 * HOUR);
     await ctx.sweep();
-    const [row] = await ctx.queue();
+    const [row] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     await ctx.db.update(agents).set({ role: "worker" }).where(eq(agents.id, ctx.ceo.id));
     const r = await ctx.req("POST", `/api/decisions/${row!.id}/answer`, { answer: "Let the CEO decide" });
     expect(r.statusCode).toBe(422);
     expect(r.body).toContain("no CEO");
-    expect(await ctx.queue()).toHaveLength(1);
+    expect((await ctx.alerts()).filter((x) => x.kind === "stale_blocker")).toHaveLength(1);
   });
 
   it("dropping the dependency frees the waiting ticket", async () => {
@@ -900,11 +931,11 @@ describe("stale blockers (R21)", () => {
     const { tls } = await blockedPair(ctx.ceo.id);
     ctx.advance(25 * HOUR);
     await ctx.sweep();
-    const [row] = await ctx.queue();
+    const [row] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     await ctx.req("POST", `/api/decisions/${row!.id}/answer`, { answer: "Drop dependency" });
     const [t] = await ctx.db.select().from(tickets).where(eq(tickets.id, tls.id));
     expect(t!.systemState).toBe("ready");
-    expect(await ctx.db.select().from(wakes)).toEqual([expect.objectContaining({ agentId: ctx.worker.id, ticketId: tls.id, reason: "unblocked" })]);
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.reason, "unblocked"))).toEqual([expect.objectContaining({ agentId: ctx.worker.id, ticketId: tls.id })]);
   });
 
   it("withdraws the row once the blocked ticket is done, and flags only the live pairs (BOS-409)", async () => {
@@ -1170,7 +1201,7 @@ describe("stalled runs (R32)", () => {
     expect(await ctx.alerts()).toEqual([]);
   });
 
-  it("links a stall notice to its run and a stale blocker to the blocked ticket", async () => {
+  it("links a stall notice to its run and never notifies the owner for a CEO-only stale blocker (BOS-4286)", async () => {
     ctx = await setup();
     const { runId } = await launch();
     ctx.advance(6 * 60_000);
@@ -1181,11 +1212,13 @@ describe("stalled runs (R32)", () => {
     ctx.advance(25 * HOUR);
     await ctx.sweep();
     // A stall notice stops at the CEO now (DR-017), so put it where the owner would see it (as the ladder does on
-    // a timeout or the CEO's escalate) to check the link it carries. The chain is unchanged.
+    // a timeout or the CEO's escalate) to check the link it carries. Stale-blocker alerts stay CEO-only (BOS-4286)
+    // and never produce an owner notification.
     await ctx.db.update(decisions).set({ tier: "owner", context: sql`jsonb_set(${decisions.context}, '{ladder,rung}', '"owner"')` }).where(eq(decisions.kind, "stalled_run"));
     await ctx.notes.syncDecisions();
     const links = Object.fromEntries((await ctx.db.select({ k: decisions.kind, l: notifications.link }).from(notifications).innerJoin(decisions, eq(decisions.id, notifications.decisionId))).map((r) => [r.k, r.l]));
-    expect(links).toMatchObject({ stalled_run: `#/runs/${runId}`, stale_blocker: `#/tickets/${tls.id}` });
+    expect(links).toMatchObject({ stalled_run: `#/runs/${runId}` });
+    expect(links.stale_blocker).toBeUndefined();
   });
 
   it("attaches evidence to a quiet run: last step, runner state, and what it waits on", async () => {
@@ -1282,9 +1315,10 @@ describe("stalled runs (R32)", () => {
       await ctx.db.update(runners).set({ lastSeenAt: ctx.clock() });
       expect((await ctx.sweep()).stalledRuns.raised).toBe(0);
     }
-    // The idle-slots alert (BOS-1881) wakes the CEO, and a wake left unrun for an hour lets the no-progress card
-    // appear in this test's long clock jumps; this test is about stalled-run cards only.
-    const stalledCards = async () => (await ctx.alerts()).filter((d) => !/no_progress/.test(JSON.stringify(d)));
+    // The idle-slots alert (BOS-1881) wakes the CEO, a wake left unrun for an hour lets the no-progress card
+    // appear in this test's long clock jumps, and the run time limit (BOS-3666) now stops this company's run once its
+    // clock passes 90 minutes; this test is about stalled-run cards only.
+    const stalledCards = async () => (await ctx.alerts()).filter((d) => !/no_progress/.test(JSON.stringify(d)) && !/run_time_limit/.test(JSON.stringify(d)));
     expect(await stalledCards()).toEqual([]);
     ctx.advance(29 * 60_000);
     await ctx.db.update(runners).set({ lastSeenAt: ctx.clock() });

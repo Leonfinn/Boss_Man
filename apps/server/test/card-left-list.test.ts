@@ -14,7 +14,6 @@ import { issueRunToken } from "../src/mcp.js";
 import { closeCardBySystem, RECHECK_AUTHOR_MS, RECHECK_CEO_MS } from "../src/services/card-validity.js";
 import { recentClosedNotices, recheckBackBy, recheckLine } from "../src/services/closed-notice.js";
 import type { NotifyInput } from "../src/services/notifications.js";
-import { ownerActed } from "../src/services/stale-requests.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -127,25 +126,20 @@ describe("a card Boss Man closes by itself says why (BOS-1691)", () => {
 });
 
 describe("a card hidden for a re-check leaves a line in its place (BOS-1691)", () => {
-  it("the list says who re-checks it after which answer and when it is back; an owner who had it open is told", async () => {
+  // BOS-3682: no event puts a card into a re-check any more (so the "being re-checked" feed note has nothing to announce);
+  // a card left in one from before the change still shows its line until it goes back at its deadline.
+  it("the list says who re-checks a card left in a re-check, after which answer, and when it is back", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Payments");
     const opened = await c.card(t.id, { opened: new Date(Date.now() - 5 * 60_000) });
-    const untouched = await c.card(t.id, { question: "Ship the receipts email too?" });
-    const feed = feedLog();
     const now = new Date();
-    await ownerActed(c.db, { companyId: c.company.id, ticketIds: [t.id], reason: 'the owner answered "Sign off BOS-1641?"', now, notify: feed.notify });
+    await c.db.update(decisions).set({ staleAt: now, staleReason: 'the owner answered "Sign off BOS-1641?"', recheckStage: "author", recheckStageAt: now }).where(eq(decisions.id, opened.id));
     const listed = (await c.decisions.queue({ includeAll: true })) as unknown as Array<{ id: string; waiting?: string; rechecking?: { by: string; backBy?: string; hidden?: boolean } }>;
     const row = listed.find((d) => d.id === opened.id)!;
     const back = new Date(now.getTime() + RECHECK_AUTHOR_MS + RECHECK_CEO_MS);
     const hhmm = `${String(back.getUTCHours()).padStart(2, "0")}:${String(back.getUTCMinutes()).padStart(2, "0")} UTC`;
     expect(row.waiting).toBe(`Being re-checked by Brian after you answered "Sign off BOS-1641?". Back on your list by ${hhmm} unless it is confirmed or closed first; if it closes, this list says why.`);
     expect(row.rechecking).toMatchObject({ by: "Brian", hidden: true, backBy: back.toISOString() });
-    // Only the card the owner had open sends a feed note.
-    expect(feed.sent).toHaveLength(1);
-    expect(feed.sent[0]).toMatchObject({ level: "flag", title: "A card you had open is being re-checked", link: "#/decisions" });
-    expect(feed.sent[0]!.body).toContain("Which payment provider for the shop?");
-    expect(feed.sent[0]!.body).not.toContain(untouched.question);
   });
 
   it("opening any card by its link marks it opened, not only hand-apply cards", async () => {

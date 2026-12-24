@@ -2,6 +2,7 @@
 // it reports more often (the server warns the owner); below the hard floor it holds new runs and checks, and lets
 // them go on their own once space is back. Work already running is never killed.
 import { statfsSync } from "node:fs";
+import { diskHoldNotice } from "@boss-man/shared";
 
 const GB = 1024 ** 3;
 const MB = 1024 ** 2;
@@ -51,8 +52,7 @@ export function classify(space: DiskSpace, levels: DiskLevels): DiskState {
   return space.freeBytes < warnAt ? "low" : "ok";
 }
 
-export const holdReason = (freeBytes: number) =>
-  `The runner's disk is almost full (${Math.floor(freeBytes / MB)} MB left), so new work waits. Free up space on the host (Settings → Server and runner shows what uses it). Work starts again by itself.`;
+export const holdReason = (freeBytes: number) => diskHoldNotice(Math.floor(freeBytes / MB));
 
 export class DiskGuard {
   private last: DiskSpace | null = null;

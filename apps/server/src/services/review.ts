@@ -12,7 +12,7 @@ import type { NotifyHook } from "./review-common.js";
 import { reviewContext, type ReviewDeps, type Rest } from "./review-ctx.js";
 import { cancelHold, holdActorCheck, markLive, moveAfterMerge, releaseGoLiveWaiters, releaseHold } from "./review-hold-actions.js";
 import { landOnce, mergePullRequest } from "./merge-attempt.js";
-import { approve, diff, head, keptRound, landApproved, migrations, needsChanges, unsyncedReason, noteRead, overrule, passedHead, passedThisHead, readFile, reAskChangesRequested, requireSignoff, reviewStall, sendBack, sendBackRound, sequence, settle, signoffCovers, signoffStale, submit, withdrawRepeatRounds, withdrawStaleSignoff } from "./review-rounds.js";
+import { approve, diff, diffPin, head, keptRound, landApproved, migrations, needsChanges, unsyncedReason, noteRead, overrule, passedHead, passedThisHead, readFile, reAskChangesRequested, requireSignoff, reviewStall, saveDiffPin, sendBack, sendBackRound, sequence, settle, signoffCovers, signoffStale, submit, withdrawRepeatRounds, withdrawStaleSignoff } from "./review-rounds.js";
 import { registerBoardBuilds } from "./board-build.js";
 import { afterLandingSweep, cancelMerge, claimLanding, land, landVisible, recordLanded, releaseHolds, retryHeldBy, retryMerge, startLanding } from "./merge-land.js";
 import { branchChecks, branchChecksLine, branchChecksOrThrow, branchClash, ciBranchBatcher, type CiBranchPassResult, ciWaitCount, imagesJobLines, followUpFailedChecks, gitAction, landing, landingActive, landingMergeIds, landingMergesByCompany, landingTurnStatus, landingWaitFacts, seatPhase, mergeLineClashes, mergeState, notifyChecks, recordMissedMerge, recordMissedMerges, runningMerges, setMergeCarry, setMergeRetarget, setMergeTurnMinutes, setTemplates, setWaitForCi, sweepCiBranches, syncPullRequests } from "./merge-status.js";
@@ -33,9 +33,9 @@ export function reviewService(
   const ctx = reviewContext(db, deps);
   // `reviewState`, not `state`: settle and others have a local `state` (the review verdict) that would hide it.
   const { state: reviewState, gate, waitForCi, mergeCarry, mergeRetarget, mergeTurnMinutes, templates, ownerSignoffOpen } = ctx;
-  // BOS-4242: the one throttled delete pass for the gate's CI branches; the merge gate asks for it, the minute sweep runs a
-  // queued pass, and the 5/30-minute idle timer runs the BOS-1749 leftover sweep without queueing one.
-  const ciBranches = ciBranchBatcher();
+  // BOS-4242/BOS-4308: the one throttled delete pass for the gate's CI branches (at most 5 deletes per 30-min pass, ≤10/hour);
+  // the merge gate asks for it, the minute sweep runs a queued pass, and the 5/30-minute idle timer runs the leftover sweep without queueing one.
+  const ciBranches = ciBranchBatcher({ now: deps.now ? () => deps.now!().getTime() : undefined });
   const log = deps.log ?? ((message: string) => console.warn(message));
   const startCiBranchPass = (go: (sweep: () => Promise<{ deleted: string[]; failed: number }>) => Promise<CiBranchPassResult> | null): Promise<CiBranchPassResult> | null => {
     // Only the server in charge deletes (a standby's own sweep would race it); a standby returns null and the leader runs it.
@@ -63,6 +63,9 @@ export function reviewService(
     // BOS-1904: review rounds and verdicts live in review-rounds.ts, the landing start and retry loop in merge-land.ts, and
     // merge status and upkeep in merge-status.ts; each delegate passes the service as `this`.
     diff(...a: Rest<typeof diff>) { return diff.call(this, ctx, ...a); },
+    /** BOS-4656: the pinned base and head of a reviewer's current diff, and saving page 1's. */
+    diffPin(...a: Rest<typeof diffPin>) { return diffPin.call(this, ctx, ...a); },
+    saveDiffPin(...a: Rest<typeof saveDiffPin>) { return saveDiffPin.call(this, ctx, ...a); },
     /** BOS-3150: the branch head alone, cheaply where the runner can. */
     head(...a: Rest<typeof head>) { return head.call(this, ctx, ...a); },
     /** BOS-2179: on a move to review, record the branch's files and post any overlap notes owed. Never throws; a runner that can't answer records nothing. */
