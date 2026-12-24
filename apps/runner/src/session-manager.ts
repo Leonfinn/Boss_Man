@@ -17,7 +17,7 @@ import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
-import { applyProtectedLaunchEnv, CLAUDE_MANAGED_SETTINGS, mergeCodexConfig, resetProtectedFiles } from "./protected-files.js";
+import { applyProtectedLaunchEnv, CLAUDE_MANAGED_SETTINGS, clearNonFolders, mergeCodexConfig, resetProtectedFiles, type ReviewedFiles } from "./protected-files.js";
 import { NO_OPENCODE_TOKENS, opencodeDataHomeOf, opencodeRunUsage, opencodeTokenDelta, readOpencodeSessionTokens, type OpencodeTokens } from "./opencode-usage.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
@@ -361,6 +361,46 @@ export function syntheticProviderConfig(existing: Record<string, unknown> | unde
 /** Synthetic's list for a run or probe that holds a Synthetic key (read earlier by refreshSyntheticModels); none otherwise. */
 export const syntheticModelsFor = (credentials: Record<string, string | undefined>): SyntheticModelConfig => (credentials.SYNTHETIC_API_KEY ? syntheticModelsRead() : {});
 
+const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
+/** What OpenCode asks Boss Man about: changing files, running commands, fetching from the web and leaving the working copy. */
+export const OPENCODE_LOCKED_PERMISSIONS = ["edit", "bash", "webfetch", "external_directory"] as const;
+
+/**
+ * BOS-4417: a granted OpenCode permission set with those four fixed to the verdict. Everything else keeps OpenCode's own answer
+ * (to-dos, sub-agents, skills and tool servers go ahead; reading an .env file asks), so ordinary work raises no card.
+ * OpenCode goes by the last rule that matches, in the order the keys first appeared across all its config files, so a file with
+ * "*" after "bash" would win over "bash" here; "bash*" is a key those files don't have, so it comes last.
+ */
+export function lockOpencodePermission(existing: unknown, verdict: "ask" | "deny" | null): Record<string, unknown> {
+  const kept: Record<string, unknown> = typeof existing === "string" ? { "*": existing } : isPlainObject(existing) ? { ...existing } : {};
+  const locked = [...OPENCODE_LOCKED_PERMISSIONS, ...OPENCODE_LOCKED_PERMISSIONS.map((k) => `${k}*`)];
+  for (const key of locked) delete kept[key];
+  return verdict === null ? kept : { ...kept, ...Object.fromEntries(locked.map((key) => [key, verdict])) };
+}
+
+/**
+ * The same four on every agent by name, since an agent's own permissions beat the top-level ones. OpenCode adds `mode.<name>` to
+ * the agent of that name last, so its two primary agents are locked there and only there: a lock on the agent as well would hold
+ * the earlier place, and a mode's "*" would then come after it.
+ */
+function lockOpencodeAgents(existing: Record<string, unknown>, verdict: "ask" | "deny") {
+  const agents = isPlainObject(existing.agent) ? existing.agent : {};
+  const modes = isPlainObject(existing.mode) ? existing.mode : {};
+  const inMode = new Set(["build", "plan", ...Object.keys(modes)]);
+  const locked = (all: Record<string, unknown>, names: string[], verdictFor: (name: string) => "ask" | "deny" | null) =>
+    Object.fromEntries(
+      [...new Set(names)].map((name) => {
+        const own = isPlainObject(all[name]) ? all[name] : {};
+        return [name, { ...own, permission: lockOpencodePermission(own.permission, verdictFor(name)) }];
+      }),
+    );
+  return {
+    agent: locked(agents, [...Object.keys(agents), "general", "explore"], (name) => (inMode.has(name) ? null : verdict)),
+    mode: locked(modes, [...inMode], () => verdict),
+  };
+}
+
 export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny", infinite = false, skillsFolder?: string, syntheticModels: SyntheticModelConfig = {}): NodeJS.ProcessEnv {
   let existing: Record<string, unknown> = {};
   try {
@@ -369,21 +409,6 @@ export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny"
     // JSON.parse quotes the input in its message; this is a secret, so say only which one.
     throw new PlainSettingsError("The OpenCode settings text isn't valid, so OpenCode couldn't start. Fix the OPENCODE_CONFIG_CONTENT entry in Settings → Secrets (it must be JSON) and run again.");
   }
-  // BOS-4417: override wildcard and mutating/external permissions from any user or project opencode.json.
-  // In boardToolsOnly ("deny"), keep Boss Man's own MCP tools ("bossman_*") and read-only tools reachable.
-  const permission = {
-    ...(existing.permission as object | undefined),
-    "*": verdict,
-    ...(verdict === "deny" ? { "bossman_*": "allow" } : {}),
-    read: "allow",
-    grep: "allow",
-    glob: "allow",
-    list: "allow",
-    edit: verdict,
-    bash: verdict,
-    webfetch: verdict,
-    external_directory: verdict,
-  };
   // OpenCode's own hosted "opencode" provider needs no key and would send work to opencode.ai, so it's off.
   const disabled = [...new Set([...((existing.disabled_providers as string[] | undefined) ?? []), "opencode"])];
   let provider = existing.provider as Record<string, unknown> | undefined;
@@ -398,7 +423,8 @@ export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny"
       ...(skillsFolder ? { skills: { ...(existing.skills as object | undefined), paths: [...(((existing.skills as { paths?: string[] } | undefined)?.paths) ?? []), skillsFolder] } } : {}),
       autoupdate: false,
       share: "disabled",
-      permission,
+      permission: lockOpencodePermission(existing.permission, verdict),
+      ...lockOpencodeAgents(existing, verdict),
       disabled_providers: disabled,
       // A refused tool call must not end the run (BOS-864/870): the model sees the refusal and goes on.
       experimental: { ...(existing.experimental as object | undefined), continue_loop_on_deny: true },
@@ -1361,6 +1387,7 @@ export class SessionManager {
     } catch (err) {
       throw new Error(`OpenCode's config folder couldn't be closed against its first-start install: ${String((err as Error)?.message ?? err)}`);
     }
+    if (r.removed.length) this.opts.log?.(`removed planted OpenCode config before a run started: ${r.removed.join(", ")}`);
     if (!r.closed) this.opts.log?.("OpenCode's config folder could not be made read-only (the runner runs as root): its first start may install its plugin and use 3 GB or more.");
   }
 
@@ -1383,9 +1410,13 @@ export class SessionManager {
     const tmp = path.join(tmpRoot, tmpName);
     const dirs = { CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex"), XDG_CONFIG_HOME: path.join(home, ".config"), XDG_CACHE_HOME: path.join(home, ".cache"), XDG_DATA_HOME: path.join(home, ".local", "share"), XDG_STATE_HOME: path.join(home, ".local", "state") };
     mkdirSync(home, { recursive: true });
+    const cleared: string[] = [];
     for (const d of Object.values(dirs)) {
+      // BOS-4417: a link or file an earlier run left where a folder goes is removed itself; it must not stop every later run.
+      clearNonFolders(home, d, cleared);
       if (!realDirsUnder(home, path.relative(home, d))) throw new Error(`${path.relative(home, d)} in the agent's home isn't a folder.`);
     }
+    if (cleared.length) this.opts.log?.(`run ${cmd.runId}: removed what stood where the agent's folders go: ${cleared.join(", ")}`);
     // BOS-4044: OpenCode's first start on a config folder with no plugin install balloons to 3 to 8+ GB; closed here, before it starts.
     if (cmd.agentKind === "opencode") this.closeOpencodeConfigHome(dirs.XDG_CONFIG_HOME);
     // No agent is granted the root, but its parts are still made only through real folders, as the home's are.
@@ -1546,6 +1577,9 @@ export class SessionManager {
       return;
     }
 
+    let reviewed: ReviewedFiles | undefined;
+    // An unfenced run's home is the runner's to clean. Local tests that inherit the host's HOME without protectHome keep it as it is.
+    const ownHome = Boolean(this.opts.protectHome || (this.opts.baseEnv?.HOME && this.opts.baseEnv.HOME !== process.env.HOME));
     if (cmd.workspace) {
       if (!this.opts.workspaces) {
         emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: "This runner has no workspace directory configured." });
@@ -1583,6 +1617,12 @@ export class SessionManager {
         }
         // BOS-853: the agent's `git fetch` reads origin from the shared repo's origin view, with no login; its pushes go nowhere.
         for (const [key, value] of workspaces.copyGitConfig(spec.projectId)) addGitConfig(env, key, value);
+        // BOS-4417: without the reviewed versions the run still starts; the reset below then keeps none of the copy's harness config.
+        const { cwd } = cmd;
+        reviewed = await workspaces.reviewedFiles(spec, cwd).catch((err: unknown) => {
+          emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: couldn't read the project's reviewed config files: ${String((err as Error)?.message ?? err).slice(0, 300)}` });
+          return undefined;
+        });
       } catch (err) {
         // A reason the workspace already words for the owner (a damaged or old copy) goes first; any other comes under Details.
         const message = String((err as Error)?.message ?? err).slice(0, 500);
@@ -1594,6 +1634,10 @@ export class SessionManager {
       if (cmd.agentKind === "claude" && isClone(cmd.cwd) && !fencing) {
         const configDir = env.CLAUDE_CONFIG_DIR ?? path.join(env.HOME ?? "", ".claude");
         try {
+          // BOS-4417: not through a link an earlier run left in the folder's place (the reset below comes after this write).
+          const cleared: string[] = [];
+          if (ownHome && env.HOME) for (const dir of [configDir, path.join(configDir, "projects")]) clearNonFolders(env.HOME, dir, cleared);
+          if (cleared.length) emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: removed what stood where Claude Code's folders go: ${cleared.join(", ")}` });
           linkSharedMemory(configDir, cmd.cwd, this.opts.workspaces.repoDir(spec.projectId));
         } catch (err) {
           emit({ type: "runner.log", level: "warn", message: `Couldn't link ticket ${spec.ticketId}'s copy to the project's shared Claude memory: ${String((err as Error)?.message ?? err).slice(0, 300)}` });
@@ -1712,13 +1756,9 @@ export class SessionManager {
       this.liveTmpNames.delete(path.basename(runTmp));
     };
     // BOS-4417: reset every Protected file (harness settings/hooks, git config/hooks, shell start-up files) before
-    // the adapter spawns, on both fenced and unfenced runs. Fails closed if a container dir is a symlink or .git/config
-    // cannot be cleaned. Local tests that inherit host process.env.HOME without protectHome keep host dotfiles untouched.
-    const cleanHome = Boolean(
-      fenced ||
-      this.opts.protectHome ||
-      (this.opts.baseEnv?.HOME && this.opts.baseEnv.HOME !== process.env.HOME),
-    );
+    // the adapter spawns, on both fenced and unfenced runs. What stands in a folder's or config's place is removed and the run
+    // goes on; only a copy that can't be trusted, or something that can't be removed, ends it.
+    const cleanHome = fenced || ownHome;
     try {
       await resetProtectedFiles({
         cwd: cmd.cwd,
@@ -1728,12 +1768,22 @@ export class SessionManager {
         xdgConfigHome: env.XDG_CONFIG_HOME,
         cleanHome,
         pathEnv: env.PATH,
+        reviewed,
         log: (m) => emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: ${m}` }),
       });
     } catch (err) {
       dropSkills();
       dropTmp();
-      emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't reset protected permission files before starting the run: ${String((err as Error)?.message ?? err).slice(0, 500)}` });
+      const message = String((err as Error)?.message ?? err).slice(0, 500);
+      const plain = "This run didn't start because the runner couldn't clear settings an earlier run left in the agent's folders. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help.";
+      emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: err instanceof PlainGitError ? `This run didn't start. ${message}` : withDetails(plain, message) });
+      return;
+    }
+    // Stop pressed while the reset ran.
+    if (this.cancelledEarly.delete(cmd.runId)) {
+      dropSkills();
+      dropTmp();
+      emit({ type: "run.ended", runId: cmd.runId, stopReason: "cancelled", error: null });
       return;
     }
     // Where this run's MCP config file lives (Claude only): its own 0700 folder, removed when the run ends.

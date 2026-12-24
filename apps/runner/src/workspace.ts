@@ -32,7 +32,8 @@ import { createStepWatch, stepLimitMs } from "./check-clock.js";
 import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
 import type { SecretScanResult } from "@boss-man/shared";
-import { GitConfigGuard, PlainGitError } from "./git-config-guard.js";
+import { damagedCopy, GitConfigGuard, PlainGitError } from "./git-config-guard.js";
+import { clearUnsafeGitConfig, type ReviewedEntry, type ReviewedFiles } from "./protected-files.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { CpuLanes, withCpuLane } from "./cpu-lanes.js";
 import { checkMigrations, journalAt, journalProblems, rebaseMigrations } from "./migrations.js";
@@ -176,11 +177,6 @@ export const isClone = (dir: string) => statSync(path.join(dir, ".git"), { throw
 const isOldStyleCopy = (dir: string) => lstatSync(path.join(dir, ".git"), { throwIfNoEntry: false })?.isFile() ?? false;
 const oldStyleCopyMessage = (dir: string) =>
   `This ticket's working copy is from an older version of Boss Man, so the runner no longer works in it. Its work is safe; remove the ticket's folder from the runner's workspaces and the next run makes a new one. Details: ${dir} is an old-style worktree copy.`;
-/** A ticket's copy the runner refuses as damaged (plain words for the Runs page, the path and the cause under Details). */
-const damagedCopy = (detail: string) =>
-  new PlainGitError(
-    `This ticket's working copy on the runner is damaged, so the runner won't use it. Delete the ticket's folder from the runner's workspaces and the next run makes a fresh one. Details: ${detail}`,
-  );
 
 /** The project a clone belongs to, if its link to the shared repo still holds: its borrowed objects. */
 function copyProject(dir: string): string | null {
@@ -696,11 +692,110 @@ export class Workspaces {
     mkdirSync(path.dirname(tmp), { recursive: true });
     await this.git(["init", "--quiet", tmp]);
     writeFileSync(path.join(tmp, ".git", "objects", "info", "alternates"), `${path.join(repo, "objects")}\n`);
-    await this.git(["remote", "add", "origin", url], { cwd: tmp, repo });
-    // Other tickets' branches, read-only: `git fetch shared` then e.g. `git merge shared/bossman/<ticket>`.
-    await this.git(["remote", "add", "shared", repo], { cwd: tmp, repo });
-    await this.git(["config", "remote.shared.fetch", "+refs/heads/bossman/*:refs/remotes/shared/bossman/*"], { cwd: tmp, repo });
+    await this.addRemotes(repo, tmp, url);
     await this.git(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", repo, "+refs/remotes/origin/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"], { cwd: tmp, repo });
+  }
+
+  private async addRemotes(repo: string, dir: string, url: string) {
+    await this.git(["remote", "add", "origin", url], { cwd: dir, repo });
+    // Other tickets' branches, read-only: `git fetch shared` then e.g. `git merge shared/bossman/<ticket>`.
+    await this.git(["remote", "add", "shared", repo], { cwd: dir, repo });
+    await this.git(["config", "remote.shared.fetch", "+refs/heads/bossman/*:refs/remotes/shared/bossman/*"], { cwd: dir, repo });
+  }
+
+  /**
+   * BOS-4417: puts right a copy whose git config or index an agent (or a crash) broke, so one broken file can't stop every later
+   * run of the ticket. A copy without a .git folder is refused by the git calls that follow. Callers hold the repo lock.
+   */
+  private async mendCopy(repo: string, dir: string) {
+    const gitDir = path.join(dir, ".git");
+    if (!lstatSync(gitDir, { throwIfNoEntry: false })?.isDirectory()) return;
+    await this.mendConfig(repo, dir, gitDir);
+    await this.mendIndex(repo, dir, gitDir);
+  }
+
+  /**
+   * A git index that is a link or a pipe (git would wait on it for ever), or that git can't read, is made again from the copy's
+   * last commit. The files themselves are not touched; what was staged is a plain change again.
+   */
+  private async mendIndex(repo: string, dir: string, gitDir: string) {
+    const index = path.join(gitDir, "index");
+    const st = lstatSync(index, { throwIfNoEntry: false });
+    if (!st) return;
+    if (st.isFile()) {
+      // Reads the index and nothing else. Any other failure of git's is left to the calls that follow.
+      const err = await this.git(["ls-files", "--", ":(top,literal).git"], { cwd: dir, repo }).then(
+        () => "",
+        (e: unknown) => String((e as Error)?.message ?? e) + String((e as { stderr?: string })?.stderr ?? ""),
+      );
+      if (!/index file|bad signature|bad index/i.test(err)) return;
+    }
+    rmSync(index, { recursive: true, force: true });
+    console.warn(`[runner] ticket copy ${dir} had a git index the runner could not read, so it was made again from its last commit (BOS-4417)`);
+    await this.git(["read-tree", "HEAD"], { cwd: dir, repo });
+  }
+
+  /**
+   * A git config that is a link, a pipe, missing or can't be read as git config is replaced by one with the settings a new copy
+   * starts with. A config that only holds settings the runner doesn't allow is left to the config guard, and one whose lock an
+   * agent's git holds right now is left for the next call.
+   */
+  private async mendConfig(repo: string, dir: string, gitDir: string) {
+    const config = path.join(gitDir, "config");
+    const removed: string[] = [];
+    if (clearUnsafeGitConfig(gitDir, removed)) {
+      const err = await this.configGuard.check(config).then(
+        () => null,
+        (e: unknown) => e ?? new Error("unknown"),
+      );
+      if (!err || existsSync(`${config}.lock`)) return;
+      rmSync(config, { force: true });
+    }
+    console.warn(`[runner] ticket copy ${dir} had no git config the runner could read, so it was given a new one (BOS-4417)`);
+    for (const [key, value] of [["core.repositoryformatversion", "0"], ["core.filemode", "true"], ["core.bare", "false"], ["core.logallrefupdates", "true"]] as const) {
+      await this.git(["config", key, value], { cwd: dir, repo });
+    }
+    await this.addRemotes(repo, dir, await this.remoteUrl(repo));
+  }
+
+  /**
+   * BOS-4417: the project's files as people reviewed them, for the run-start reset of harness config: the commit of the default
+   * branch this copy's work starts from (its version is the one put back), then the default branch now. Both are commits of the
+   * default branch itself, read from the shared repo, which a fenced agent can't write; the copy is only asked how many of
+   * them it hasn't got yet, so whatever it answers, no version that was only ever on somebody's branch counts as reviewed.
+   */
+  async reviewedFiles(spec: Pick<WorkspaceSpec, "projectId" | "baseRef">, dir: string): Promise<ReviewedFiles> {
+    const repo = this.repoDir(spec.projectId);
+    const named = /^(?:[0-9a-f]{7,40}$|bossman\/)/.test(spec.baseRef)
+      ? null
+      : await this.gitCode(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${spec.baseRef}^{commit}`], { cwd: repo });
+    const tip = named?.code === 0 && named.stdout ? named.stdout : (await this.originMain(repo)).mainCommit;
+    const commits = [tip];
+    try {
+      const behind = Number(await this.git(["rev-list", "--first-parent", "--count", tip, "^HEAD"], { cwd: dir, repo }));
+      const start = behind > 0 ? await this.git(["rev-parse", "--verify", "--quiet", `${tip}~${behind}^{commit}`], { cwd: repo }) : tip;
+      if (start && start !== tip) commits.unshift(start);
+    } catch (err) {
+      console.warn(`[runner] couldn't tell where ticket copy ${dir} started from, so its config files are compared with the default branch as it is now (BOS-4417): ${firstLine(err)}`);
+    }
+    return {
+      list: (paths) =>
+        Promise.all(
+          commits.map(async (commit) => {
+            const files = new Map<string, ReviewedEntry>();
+            for (const line of (await this.git(["ls-tree", "-r", "-z", "--full-tree", commit, ...paths], { cwd: repo })).split("\0")) {
+              const m = /^(\d+) \w+ ([0-9a-f]+)\t([\s\S]+)$/.exec(line);
+              if (m) files.set(m[3]!, { mode: m[1]!, oid: m[2]! });
+            }
+            return files;
+          }),
+        ),
+      read: async (oid) => {
+        await this.configGuard.check(path.join(repo, "config"));
+        const env = { PATH: this.baseEnv.PATH, HOME: this.baseEnv.HOME, ...safeGitEnv({ GIT_DIR: repo }) } as NodeJS.ProcessEnv;
+        return (await run("git", ["cat-file", "blob", oid], { cwd: repo, env, encoding: "buffer", maxBuffer: 64 * 1024 * 1024 })).stdout;
+      },
+    };
   }
 
   /** Points a clone's HEAD at commit: on branch, or detached when branch is null. Nothing is checked out. */
@@ -776,6 +871,7 @@ export class Workspaces {
       if (existsSync(path.join(dir, ".git"))) {
         // An old-style worktree copy is refused with its reason (BOS-344), not turned into a clone or reused.
         if (isOldStyleCopy(dir)) throw new PlainGitError(oldStyleCopyMessage(dir));
+        await this.mendCopy(repo, dir);
         await this.refreshCopy(spec.projectId, repo, dir, auth);
         const baseCommit = await this.git(["config", "--get", baseKey], { cwd: repo }).catch(() => "");
         return { path: dir, branch, baseCommit, created: false, restoredPatch: false };
@@ -877,6 +973,7 @@ export class Workspaces {
       const dir = this.reviewDir(spec.ticketId);
       let commit: string;
       if (existsSync(path.join(dev, ".git"))) {
+        await this.mendCopy(repo, dev);
         commit = await this.snapshot(repo, dev);
         // The snapshot is only in the clone's own objects: the shared repo, which the review copy reads, needs it too.
         await this.git(["update-ref", this.reviewRef(spec.ticketId), commit], { cwd: dev, repo });
@@ -894,6 +991,7 @@ export class Workspaces {
       // disposable (installed packages are reinstalled), and nothing here works on a worktree any more.
       if (isOldStyleCopy(dir)) rmSync(dir, { recursive: true, force: true });
       if (existsSync(path.join(dir, ".git"))) {
+        await this.mendCopy(repo, dir);
         await this.gitWaitingForLocks(["checkout", "--quiet", "--force", "--detach", commit], dir, repo);
         await this.gitWaitingForLocks(["clean", "-fdq"], dir, repo);
       } else {

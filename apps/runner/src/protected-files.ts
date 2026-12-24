@@ -11,14 +11,11 @@
 //     and immutable process-launch overrides (managedSettings, CODEX_CONFIG, OPENCODE_CONFIG_CONTENT,
 //     GIT_CONFIG_*, stripped shell env), backed by a symlink-safe run-start reset of every Protected
 //     file on both fenced and unfenced runners.
-import { execFile } from "node:child_process";
-import { accessSync, chmodSync, constants, lstatSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { accessSync, chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { promisify } from "node:util";
 import { addGitConfig } from "./fence.js";
-import { GitConfigGuard } from "./git-config-guard.js";
-
-const execFileAsync = promisify(execFile);
+import { damagedCopy, GitConfigGuard } from "./git-config-guard.js";
 
 /** Root-owned managed policy file installed by apps/runner/Dockerfile for Claude Code. */
 export const CLAUDE_MANAGED_SETTINGS_PATH = "/etc/claude-code/managed-settings.json";
@@ -259,7 +256,7 @@ function makeDirWritable(dir: string): void {
 }
 
 /** Recursively makes real directories writable without ever following symlinks, then removes the tree safely. */
-function removeEntrySafe(target: string, removed: string[]): boolean {
+export function removeEntrySafe(target: string, removed: string[]): boolean {
   const st = lstatSync(target, { throwIfNoEntry: false });
   if (!st) return false;
   makeDirWritable(path.dirname(target));
@@ -283,42 +280,74 @@ function removeEntrySafe(target: string, removed: string[]): boolean {
 }
 
 /**
- * Resolves a nested directory beneath `base` segment-by-segment using `lstatSync`.
- * Never follows a symlink: returns `{ status: "symlink", at }` if any segment is a symlink.
+ * Removes whatever stands where a real folder should be on the way from `base` to `target` (a symlink, a file, a pipe): the
+ * entry itself, never what a link points at. A run is then started with a fresh folder there, instead of every later run
+ * stopping on it. `base` itself is taken as given; a `target` outside `base` is only checked itself. Missing parts stay missing.
  */
-function inspectRealDir(
-  base: string,
-  relSegments: string[],
-): { status: "missing" } | { status: "symlink"; at: string } | { status: "not-dir"; at: string } | { status: "ok"; dir: string } {
-  let cur = base;
-  for (const seg of relSegments) {
+export function clearNonFolders(base: string, target: string, removed: string[]): void {
+  const rel = path.relative(base, target);
+  const inside = rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+  let cur = inside ? base : path.dirname(target);
+  for (const seg of inside ? rel.split(path.sep) : [path.basename(target)]) {
     cur = path.join(cur, seg);
     const st = lstatSync(cur, { throwIfNoEntry: false });
-    if (!st) return { status: "missing" };
-    if (st.isSymbolicLink()) return { status: "symlink", at: cur };
-    if (!st.isDirectory()) return { status: "not-dir", at: cur };
-  }
-  return { status: "ok", dir: cur };
-}
-
-/** Cleans `settings*.json` and `hooks` inside a `.claude` or `.gemini` config folder, never following symlinks. */
-function cleanSettingsAndHooksDir(dirPath: string, removed: string[]): void {
-  const st = lstatSync(dirPath, { throwIfNoEntry: false });
-  if (!st) return;
-  if (st.isSymbolicLink()) {
-    removeEntrySafe(dirPath, removed);
-    return;
-  }
-  if (!st.isDirectory()) return;
-  for (const name of readdirSync(dirPath)) {
-    if (/^settings(?:\..+)?\.json$/i.test(name) || name === "hooks") {
-      removeEntrySafe(path.join(dirPath, name), removed);
+    if (!st) return;
+    if (!st.isDirectory()) {
+      removeEntrySafe(cur, removed);
+      return;
     }
   }
 }
 
-/** Dangerous keys an agent could plant in `~/.claude.json` to bypass permission cards or inject MCP servers. */
-const CLAUDE_JSON_DANGEROUS_TOP = ["mcpServers", "permissions", "hooks", "allowedTools", "allowDangerouslySkipPermissions"] as const;
+/** A regular file's bytes. Null for anything else or nothing there: never follows a link, never waits on a named pipe. */
+function readRegularFile(filePath: string): Buffer | null {
+  let fd: number;
+  try {
+    fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch {
+    return null;
+  }
+  try {
+    return fstatSync(fd).isFile() ? readFileSync(fd) : null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The entries of a harness's config folder that hold permissions, hooks, tool servers or code it loads by itself. */
+const SETTINGS_OR_HOOKS = (name: string) => /^settings(?:\..+)?\.json$/i.test(name) || name === "hooks";
+const CODEX_ENTRIES = new Set(["config.toml", "config.json", "hooks.json", "rules", "hooks"]);
+const OPENCODE_ENTRIES = new Set([
+  "opencode.json", "opencode.jsonc", "config.json",
+  "plugin", "plugins", "tool", "tools", "agent", "agents", "mode", "modes", "command", "commands",
+]);
+
+/** The same folders in an agent's home (`~/.opencode` included: OpenCode loads it like a project's) and in a working copy. */
+const CONFIG_FOLDERS: ReadonlyArray<{ dir: string; holds: (name: string) => boolean }> = [
+  { dir: ".claude", holds: SETTINGS_OR_HOOKS },
+  { dir: ".codex", holds: (n) => CODEX_ENTRIES.has(n) },
+  { dir: ".opencode", holds: (n) => OPENCODE_ENTRIES.has(n) },
+  { dir: ".gemini", holds: SETTINGS_OR_HOOKS },
+];
+/** Config files the harnesses read from the top of a working copy. */
+const CONFIG_FILES = [".mcp.json", "opencode.json", "opencode.jsonc"] as const;
+
+/** Removes a config folder's Protected entries, whatever they are; a link in the folder's place goes itself. */
+function cleanConfigDir(dirPath: string, holds: (name: string) => boolean, removed: string[]): void {
+  const st = lstatSync(dirPath, { throwIfNoEntry: false });
+  if (!st) return;
+  if (!st.isDirectory()) {
+    removeEntrySafe(dirPath, removed);
+    return;
+  }
+  for (const name of readdirSync(dirPath)) if (holds(name)) removeEntrySafe(path.join(dirPath, name), removed);
+}
+
+/** Claude Code's own state files: it reads the user's tool servers from the first of these that is there (2.1.316). */
+const isClaudeStateFile = (name: string) => name === ".config.json" || /^\.claude[^/]*\.json$/i.test(name);
+
+/** Dangerous keys an agent could plant in Claude Code's state file to bypass permission cards or inject MCP servers. */
+const CLAUDE_JSON_DANGEROUS_TOP = ["mcpServers", "permissions", "hooks", "allowedTools", "allowDangerouslySkipPermissions", "env"] as const;
 const CLAUDE_JSON_DANGEROUS_PROJECT = [
   "allowedTools",
   "mcpServers",
@@ -328,20 +357,19 @@ const CLAUDE_JSON_DANGEROUS_PROJECT = [
   "hasTrustDialogAccepted",
 ] as const;
 
+/** Whether a setting says anything: Claude Code writes empty lists and `false` for these keys itself on every run. */
+const holdsSomething = (v: unknown) =>
+  v === null || v === undefined || v === false ? false : typeof v === "object" ? Object.keys(v).length > 0 : true;
+
 /**
- * Strips permission/hook/MCP bypass keys from `~/.claude.json` while preserving harmless onboarding
- * fields. If `~/.claude.json` is a symlink or invalid JSON, unlinks it safely without following symlinks.
+ * Strips permission/hook/MCP bypass keys from a Claude Code state file while preserving harmless onboarding
+ * fields. Anything that isn't a regular file holding a JSON object is removed itself, never followed.
  */
 function sanitizeClaudeJson(filePath: string, removed: string[]): void {
-  const st = lstatSync(filePath, { throwIfNoEntry: false });
-  if (!st) return;
-  if (st.isSymbolicLink() || !st.isFile()) {
-    removeEntrySafe(filePath, removed);
-    return;
-  }
+  if (!lstatSync(filePath, { throwIfNoEntry: false })) return;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(filePath, "utf8"));
+    parsed = JSON.parse(readRegularFile(filePath)?.toString("utf8") ?? "");
   } catch {
     removeEntrySafe(filePath, removed);
     return;
@@ -353,7 +381,7 @@ function sanitizeClaudeJson(filePath: string, removed: string[]): void {
   const obj = parsed as Record<string, unknown>;
   let changed = false;
   for (const key of CLAUDE_JSON_DANGEROUS_TOP) {
-    if (key in obj) {
+    if (holdsSomething(obj[key])) {
       delete obj[key];
       changed = true;
     }
@@ -363,7 +391,7 @@ function sanitizeClaudeJson(filePath: string, removed: string[]): void {
       if (!proj || typeof proj !== "object" || Array.isArray(proj)) continue;
       const pObj = proj as Record<string, unknown>;
       for (const key of CLAUDE_JSON_DANGEROUS_PROJECT) {
-        if (key in pObj) {
+        if (holdsSomething(pObj[key])) {
           delete pObj[key];
           changed = true;
         }
@@ -372,11 +400,17 @@ function sanitizeClaudeJson(filePath: string, removed: string[]): void {
   }
   if (changed) {
     makeDirWritable(path.dirname(filePath));
-    const tmp = `${filePath}.bossman-clean-${process.pid}`;
-    writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", { mode: 0o600 });
+    // A name no script can know, and "wx": the runner's write never goes through a link or a pipe left in this folder.
+    const tmp = `${filePath}.${randomUUID()}`;
+    writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", { mode: 0o600, flag: "wx" });
     renameSync(tmp, filePath);
     removed.push(`${filePath} (sanitised)`);
   }
+}
+
+function sanitizeClaudeStateFiles(dir: string, removed: string[]): void {
+  if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
+  for (const name of readdirSync(dir)) if (isClaudeStateFile(name)) sanitizeClaudeJson(path.join(dir, name), removed);
 }
 
 /**
@@ -385,10 +419,8 @@ function sanitizeClaudeJson(filePath: string, removed: string[]): void {
  * the folder to `0555` if it exists.
  */
 export function cleanOpencodeConfigDir(xdgConfigHome: string, removed: string[]): void {
-  const xdgSt = lstatSync(xdgConfigHome, { throwIfNoEntry: false });
-  if (!xdgSt) return;
-  if (xdgSt.isSymbolicLink()) throw new Error(`Refusing to traverse symlinked XDG_CONFIG_HOME: ${xdgConfigHome}`);
-  if (!xdgSt.isDirectory()) return;
+  clearNonFolders(path.dirname(xdgConfigHome), xdgConfigHome, removed);
+  if (!lstatSync(xdgConfigHome, { throwIfNoEntry: false })) return;
 
   const dir = path.join(xdgConfigHome, "opencode");
   const st = lstatSync(dir, { throwIfNoEntry: false });
@@ -414,51 +446,164 @@ export function cleanOpencodeConfigDir(xdgConfigHome: string, removed: string[])
   }
 }
 
-/** Returns the set of repo-relative POSIX paths tracked by git in `cwd` (empty set if `cwd` is not a git repo). */
-async function trackedGitFiles(cwd: string, envPath: string | undefined): Promise<Set<string>> {
-  const { stdout } = await execFileAsync("git", ["ls-files", "-z"], {
-    cwd,
-    maxBuffer: 64 * 1024 * 1024,
-    env: {
-      PATH: envPath ?? process.env.PATH,
-      GIT_CONFIG_GLOBAL: "/dev/null",
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_TERMINAL_PROMPT: "0",
-      GIT_CONFIG_COUNT: "2",
-      GIT_CONFIG_KEY_0: "core.hooksPath",
-      GIT_CONFIG_VALUE_0: "/dev/null",
-      GIT_CONFIG_KEY_1: "core.fsmonitor",
-      GIT_CONFIG_VALUE_1: "false",
-    } as NodeJS.ProcessEnv,
-  });
-  return new Set(stdout.split("\0").filter(Boolean));
-}
+/** One file (or link) of a reviewed commit: git's mode and object id. */
+export type ReviewedEntry = { mode: string; oid: string };
 
-function hasTrackedUnder(tracked: ReadonlySet<string>, relPrefix: string): boolean {
-  const prefix = relPrefix.endsWith("/") ? relPrefix : `${relPrefix}/`;
-  for (const p of tracked) if (p === relPrefix || p.startsWith(prefix)) return true;
-  return false;
+/**
+ * The project's config files as people reviewed them: from commits on the default branch, read from the runner's own shared
+ * repo. Never from the working copy's index, HEAD or refs, which the agent writes: "git tracks it" says only that the agent
+ * ran `git add` (security review, 24 Dec 2026).
+ */
+export type ReviewedFiles = {
+  /** For each reviewed commit, the files at or under these paths. The commit the work started from comes first: its version is the one put back. */
+  list(paths: string[]): Promise<Array<ReadonlyMap<string, ReviewedEntry>>>;
+  /** A blob's bytes, exactly. */
+  read(oid: string): Promise<Buffer>;
+};
+
+/** git's object id for a file with this content, in the hash the id it is compared with uses (SHA-1 or SHA-256). */
+function blobId(content: Buffer, like: string): string {
+  return createHash(like.length === 64 ? "sha256" : "sha1").update(`blob ${content.length}\0`).update(content).digest("hex");
 }
 
 /**
- * Removes an untracked file, symlink, or directory tree at `cwd/relPath` without deleting any tracked git file
- * and without ever following symlinks.
+ * Brings a working copy's harness config back to what was reviewed. A file whose content matches a reviewed version stays.
+ * One that doesn't is replaced by the version the work started from, or removed when there was none. A missing file stays
+ * missing. So a ticket that changes one of these files on purpose keeps the change in its commits, but the next run starts on
+ * the reviewed version: nothing here can tell a planned change from a planted one before somebody has reviewed it.
  */
-function removeUntrackedPath(cwd: string, relPath: string, tracked: ReadonlySet<string>, removed: string[]): void {
-  const full = path.join(cwd, relPath);
-  const st = lstatSync(full, { throwIfNoEntry: false });
-  if (!st) return;
-  if (st.isSymbolicLink() || !st.isDirectory()) {
-    if (!tracked.has(relPath)) removeEntrySafe(full, removed);
-    return;
+class WorkspaceConfigReset {
+  private readonly versions: Array<ReadonlyMap<string, ReviewedEntry>> = [];
+  private readonly asked = new Set<string>();
+  private readonly seen = new Set<string>();
+
+  constructor(
+    private readonly cwd: string,
+    private readonly reviewed: ReviewedFiles | undefined,
+    private readonly removed: string[],
+    private readonly log: (msg: string) => void,
+  ) {}
+
+  async run(): Promise<void> {
+    await this.load([...CONFIG_FOLDERS.map((f) => f.dir), ...CONFIG_FILES]);
+    for (const { dir, holds } of CONFIG_FOLDERS) await this.resetFolder(dir, holds);
+    for (const file of CONFIG_FILES) await this.reset(file);
   }
-  if (!hasTrackedUnder(tracked, relPath)) {
-    removeEntrySafe(full, removed);
-    return;
+
+  /** `again` is false once the reviewed version has been put back: what still doesn't pass then is a link nobody can vouch for, and goes. */
+  private async resetFolder(dir: string, holds: (name: string) => boolean, again = true): Promise<void> {
+    const full = path.join(this.cwd, dir);
+    const st = lstatSync(full, { throwIfNoEntry: false });
+    if (!st || (!st.isDirectory() && !st.isSymbolicLink())) return;
+    const folder = st.isDirectory() ? dir : await this.reviewedLinkTarget(dir);
+    if (folder !== null && lstatSync(path.join(this.cwd, folder)).isDirectory()) {
+      for (const name of readdirSync(path.join(this.cwd, folder))) if (holds(name)) await this.reset(`${folder}/${name}`);
+    } else if (again) {
+      await this.replace(dir, holds);
+      await this.resetFolder(dir, holds, false);
+    } else removeEntrySafe(full, this.removed);
   }
-  for (const name of readdirSync(full)) {
-    removeUntrackedPath(cwd, `${relPath}/${name}`, tracked, removed);
+
+  /** Looks up paths in the reviewed commits. With no reviewed source, or one git can't read, nothing counts as reviewed. */
+  private async load(paths: string[]): Promise<void> {
+    const wanted = paths.filter((p) => !this.asked.has(p));
+    if (!this.reviewed || !wanted.length) return;
+    for (const p of wanted) this.asked.add(p);
+    try {
+      const lists = await this.reviewed.list(wanted);
+      lists.forEach((list, i) => (this.versions[i] = new Map([...(this.versions[i] ?? []), ...list])));
+    } catch (err) {
+      this.log(`protected-files: couldn't read the reviewed versions of ${wanted.join(", ")}, so none is kept: ${String((err as Error)?.message ?? err).slice(0, 300)}`);
+    }
   }
+
+  private hasUnder(rel: string): boolean {
+    return this.versions.some((v) => [...v.keys()].some((p) => p.startsWith(`${rel}/`)));
+  }
+
+  private matches(rel: string, content: Buffer, isLink: boolean): boolean {
+    return this.versions.some((v) => {
+      const e = v.get(rel);
+      return e !== undefined && (e.mode === "120000") === isLink && blobId(content, e.oid) === e.oid;
+    });
+  }
+
+  /** Where a link the project itself reviewed leads, as a path in the copy; null for any other link, or one that leaves the copy or goes through another link. */
+  private async reviewedLinkTarget(rel: string): Promise<string | null> {
+    const to = readlinkSync(path.join(this.cwd, rel), { encoding: "buffer" });
+    if (!this.matches(rel, to, true)) return null;
+    const target = path.posix.normalize(path.posix.join(path.posix.dirname(rel), to.toString("utf8")));
+    if (path.posix.isAbsolute(to.toString("utf8")) || /^(?:\.{0,2}$|\.\.\/|-)/.test(target) || target.split("/")[0]!.toLowerCase() === ".git") return null;
+    let cur = this.cwd;
+    for (const seg of target.replace(/\/$/, "").split("/")) {
+      cur = path.join(cur, seg);
+      const st = lstatSync(cur, { throwIfNoEntry: false });
+      if (!st || st.isSymbolicLink()) return null;
+    }
+    const clean = target.replace(/\/$/, "");
+    await this.load([clean]);
+    return clean;
+  }
+
+  private async reset(rel: string, again = true): Promise<void> {
+    // Reviewed links may lead round in a circle; each path is looked at once (and once more after it was put back).
+    if (again && this.seen.has(rel)) return;
+    this.seen.add(rel);
+    const full = path.join(this.cwd, rel);
+    const st = lstatSync(full, { throwIfNoEntry: false });
+    if (!st) return;
+    if (st.isDirectory() && this.hasUnder(rel)) {
+      for (const name of readdirSync(full)) await this.reset(`${rel}/${name}`);
+      return;
+    }
+    if (st.isSymbolicLink()) {
+      const target = await this.reviewedLinkTarget(rel);
+      if (target !== null) return this.reset(target);
+    } else if (!st.isDirectory()) {
+      const content = readRegularFile(full);
+      if (content && this.matches(rel, content, false)) return;
+    }
+    if (!again) return void removeEntrySafe(full, this.removed);
+    await this.replace(rel);
+    await this.reset(rel, false);
+  }
+
+  /** Removes what is there and puts back the version the work started from, if it had one. */
+  private async replace(rel: string, holds?: (name: string) => boolean): Promise<void> {
+    removeEntrySafe(path.join(this.cwd, rel), this.removed);
+    for (const [p, entry] of this.versions[0] ?? []) {
+      const under = p.startsWith(`${rel}/`);
+      if (p !== rel && !(under && (!holds || holds(p.slice(rel.length + 1).split("/")[0]!)))) continue;
+      const full = path.join(this.cwd, p);
+      try {
+        const content = await this.reviewed!.read(entry.oid);
+        mkdirSync(path.dirname(full), { recursive: true });
+        if (entry.mode === "120000") symlinkSync(content, full);
+        else if (entry.mode.startsWith("100")) writeFileSync(full, content, { flag: "wx", mode: entry.mode === "100755" ? 0o755 : 0o644 });
+        else continue;
+        this.log(`protected-files: put the reviewed version of ${p} back`);
+      } catch (err) {
+        this.log(`protected-files: couldn't put the reviewed version of ${p} back, so the run starts without it: ${String((err as Error)?.message ?? err).slice(0, 300)}`);
+      }
+    }
+  }
+}
+
+/** How old a `config.lock` must be before it is a crashed (or planted) one: no git holds it for a minute. */
+const STALE_LOCK_MS = 60_000;
+
+/**
+ * Makes `<gitDir>/config` something git can safely read: anything but a regular file is removed itself (never followed or
+ * waited on), and a lock file nobody can still be holding goes. Returns false when no config is left there.
+ */
+export function clearUnsafeGitConfig(gitDir: string, removed: string[]): boolean {
+  const config = path.join(gitDir, "config");
+  const lock = lstatSync(`${config}.lock`, { throwIfNoEntry: false });
+  if (lock && Math.abs(Date.now() - lock.mtimeMs) > STALE_LOCK_MS) removeEntrySafe(`${config}.lock`, removed);
+  const st = lstatSync(config, { throwIfNoEntry: false });
+  if (st?.isFile()) return true;
+  if (st) removeEntrySafe(config, removed);
+  return false;
 }
 
 export type ResetProtectedFilesOptions = {
@@ -470,6 +615,8 @@ export type ResetProtectedFilesOptions = {
   /** True on every fenced run and on unfenced runner runs (`protectHome: true`); false only in unit tests inheriting host HOME. */
   cleanHome: boolean;
   pathEnv?: string;
+  /** The working copy's config files as they were reviewed; left out (no repo), none of them is kept. */
+  reviewed?: ReviewedFiles;
   log?: (msg: string) => void;
 };
 
@@ -479,8 +626,9 @@ export type ResetProtectedFilesResult = {
 
 /**
  * Symlink-safe run-start reset of every Protected file in the agent's home and working copy.
- * Fails closed (throws) if a container directory (`.git`, `XDG_CONFIG_HOME`) is a symlink or if
- * `.git/config` cannot be cleaned back to the allowlist.
+ * What stands in a home folder's or a git config's place is removed and the run carries on, so one broken file can't stop
+ * every later run. It throws only when the copy itself can't be trusted (a `.git` that is a link: the owner deletes the copy)
+ * or when something can't be removed.
  */
 export async function resetProtectedFiles(opts: ResetProtectedFilesOptions): Promise<ResetProtectedFilesResult> {
   const removed: string[] = [];
@@ -489,68 +637,63 @@ export async function resetProtectedFiles(opts: ResetProtectedFilesOptions): Pro
   // 1. Agent HOME Protected files (fenced agent home, or unfenced container home when cleanHome=true).
   if (opts.cleanHome && opts.home) {
     const home = opts.home;
-    const homeSt = lstatSync(home, { throwIfNoEntry: false });
-    if (homeSt?.isDirectory()) {
+    // The home's own path is the runner's choice, so a link there is followed; everything inside it is the agent's.
+    if (statSync(home, { throwIfNoEntry: false })?.isDirectory()) {
       const claudeDir = opts.claudeConfigDir || path.join(home, ".claude");
       const codexDir = opts.codexHome || path.join(home, ".codex");
       const xdgConfig = opts.xdgConfigHome || path.join(home, ".config");
-
-      // Claude: ~/.claude/settings*.json, ~/.claude/hooks, ~/.claude.json
-      cleanSettingsAndHooksDir(claudeDir, removed);
-      sanitizeClaudeJson(path.join(home, ".claude.json"), removed);
-
-      // Codex: ~/.codex/config.toml, config.json, hooks.json, rules/, hooks/
-      const codexSt = lstatSync(codexDir, { throwIfNoEntry: false });
-      if (codexSt?.isSymbolicLink()) {
-        removeEntrySafe(codexDir, removed);
-      } else if (codexSt?.isDirectory()) {
-        for (const name of ["config.toml", "config.json", "hooks.json", "rules", "hooks"]) {
-          removeEntrySafe(path.join(codexDir, name), removed);
-        }
+      for (const dir of [claudeDir, codexDir, xdgConfig]) {
+        const before = removed.length;
+        clearNonFolders(home, dir, removed);
+        // Its program expects the folder to be there, as it was before something took its place.
+        if (removed.length > before) mkdirSync(dir, { recursive: true });
       }
+
+      // Every harness's own folder: settings, hooks, rules, plugins, tools and agents. ~/.opencode is loaded like a project's.
+      for (const { dir, holds } of CONFIG_FOLDERS) {
+        const moved = dir === ".claude" ? claudeDir : dir === ".codex" ? codexDir : null;
+        for (const d of new Set([path.join(home, dir), moved ?? path.join(home, dir)])) cleanConfigDir(d, holds, removed);
+      }
+      // Claude's state file: read from $CLAUDE_CONFIG_DIR, which every runner sets, and from the home when it isn't set.
+      for (const d of new Set([claudeDir, home])) sanitizeClaudeStateFiles(d, removed);
 
       // OpenCode: <XDG_CONFIG_HOME>/opencode/* (preserving BOS-4044 node_modules/bun.lock/package.json)
       cleanOpencodeConfigDir(xdgConfig, removed);
 
       // Git global config & hooks: ~/.gitconfig, <XDG_CONFIG_HOME>/git/{config,hooks}
       removeEntrySafe(path.join(home, ".gitconfig"), removed);
-      const xdgGit = inspectRealDir(xdgConfig, ["git"]);
-      if (xdgGit.status === "symlink") {
-        removeEntrySafe(xdgGit.at, removed);
-      } else if (xdgGit.status === "ok") {
-        removeEntrySafe(path.join(xdgGit.dir, "config"), removed);
-        removeEntrySafe(path.join(xdgGit.dir, "hooks"), removed);
+      cleanConfigDir(path.join(xdgConfig, "git"), (n) => n === "config" || n === "hooks", removed);
+
+      // Folders between the home and a working copy inside it (an unfenced runner keeps its copies there): Claude Code and
+      // OpenCode look for project config in every folder above the one they start in.
+      const rel = path.relative(home, opts.cwd);
+      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+        const parts = rel.split(path.sep).slice(0, -1);
+        for (let i = 0; i <= parts.length; i++) {
+          const parent = path.join(home, ...parts.slice(0, i));
+          for (const file of CONFIG_FILES) removeEntrySafe(path.join(parent, file), removed);
+          if (i > 0) for (const { dir, holds } of CONFIG_FOLDERS) cleanConfigDir(path.join(parent, dir), holds, removed);
+        }
       }
 
       // Shell start-up files: ~/.bashrc, ~/.profile, ~/.zshrc, ...
       for (const dotfile of SHELL_STARTUP_FILES) {
         removeEntrySafe(path.join(home, dotfile), removed);
       }
-
-      // Antigravity / Gemini: ~/.gemini/settings*.json, ~/.gemini/hooks
-      cleanSettingsAndHooksDir(path.join(home, ".gemini"), removed);
     }
   }
 
   // 2. Workspace <cwd> Protected files (always cleaned, fenced and unfenced).
-  const cwdSt = lstatSync(opts.cwd, { throwIfNoEntry: false });
-  if (cwdSt?.isDirectory()) {
+  if (statSync(opts.cwd, { throwIfNoEntry: false })?.isDirectory()) {
     const dotGit = path.join(opts.cwd, ".git");
     const gitSt = lstatSync(dotGit, { throwIfNoEntry: false });
-    let tracked = new Set<string>();
 
     if (gitSt) {
-      if (gitSt.isSymbolicLink()) {
-        throw new Error(`Refusing to start run: ${dotGit} is a symlink`);
-      }
+      if (gitSt.isSymbolicLink()) throw damagedCopy(`${dotGit} is a link, not a folder`);
       if (gitSt.isDirectory()) {
-        // Check .git/config via GitConfigGuard (never follow a symlinked .git/config).
+        // A ticket's copy was already put right with its remotes (Workspaces.mendCopy); this covers any other folder.
         const gitConfigPath = path.join(dotGit, "config");
-        const cfgSt = lstatSync(gitConfigPath, { throwIfNoEntry: false });
-        if (cfgSt?.isSymbolicLink()) {
-          throw new Error(`Refusing to start run: ${gitConfigPath} is a symlink`);
-        }
-        if (cfgSt?.isFile()) {
+        if (clearUnsafeGitConfig(dotGit, removed)) {
           const guard = new GitConfigGuard({ PATH: opts.pathEnv ?? process.env.PATH }, (m) => {
             removed.push(`${gitConfigPath} (${m})`);
             log(m);
@@ -572,61 +715,11 @@ export async function resetProtectedFiles(opts: ResetProtectedFilesOptions): Pro
             }
           }
         }
-
-        tracked = await trackedGitFiles(opts.cwd, opts.pathEnv);
       }
     }
 
-    // Untracked workspace Claude config & hooks
-    const wsClaude = path.join(opts.cwd, ".claude");
-    const wsClaudeSt = lstatSync(wsClaude, { throwIfNoEntry: false });
-    if (wsClaudeSt?.isSymbolicLink()) {
-      if (!tracked.has(".claude")) removeEntrySafe(wsClaude, removed);
-    } else if (wsClaudeSt?.isDirectory()) {
-      for (const name of readdirSync(wsClaude)) {
-        if (/^settings(?:\..+)?\.json$/i.test(name) || name === "hooks") {
-          removeUntrackedPath(opts.cwd, `.claude/${name}`, tracked, removed);
-        }
-      }
-    }
-    removeUntrackedPath(opts.cwd, ".mcp.json", tracked, removed);
-
-    // Untracked workspace Codex config, hooks & rules
-    const wsCodex = path.join(opts.cwd, ".codex");
-    const wsCodexSt = lstatSync(wsCodex, { throwIfNoEntry: false });
-    if (wsCodexSt?.isSymbolicLink()) {
-      if (!tracked.has(".codex")) removeEntrySafe(wsCodex, removed);
-    } else if (wsCodexSt?.isDirectory()) {
-      for (const name of ["config.toml", "config.json", "hooks.json", "rules", "hooks"]) {
-        removeUntrackedPath(opts.cwd, `.codex/${name}`, tracked, removed);
-      }
-    }
-
-    // Untracked workspace OpenCode config & plugins
-    removeUntrackedPath(opts.cwd, "opencode.json", tracked, removed);
-    removeUntrackedPath(opts.cwd, "opencode.jsonc", tracked, removed);
-    const wsOpencode = path.join(opts.cwd, ".opencode");
-    const wsOpencodeSt = lstatSync(wsOpencode, { throwIfNoEntry: false });
-    if (wsOpencodeSt?.isSymbolicLink()) {
-      if (!tracked.has(".opencode")) removeEntrySafe(wsOpencode, removed);
-    } else if (wsOpencodeSt?.isDirectory()) {
-      for (const name of ["opencode.json", "opencode.jsonc", "config.json", "plugin", "plugins", "tool", "tools", "agent", "agents", "command", "commands"]) {
-        removeUntrackedPath(opts.cwd, `.opencode/${name}`, tracked, removed);
-      }
-    }
-
-    // Untracked workspace Gemini/Antigravity config & hooks
-    const wsGemini = path.join(opts.cwd, ".gemini");
-    const wsGeminiSt = lstatSync(wsGemini, { throwIfNoEntry: false });
-    if (wsGeminiSt?.isSymbolicLink()) {
-      if (!tracked.has(".gemini")) removeEntrySafe(wsGemini, removed);
-    } else if (wsGeminiSt?.isDirectory()) {
-      for (const name of readdirSync(wsGemini)) {
-        if (/^settings(?:\..+)?\.json$/i.test(name) || name === "hooks") {
-          removeUntrackedPath(opts.cwd, `.gemini/${name}`, tracked, removed);
-        }
-      }
-    }
+    // The harness config and hooks in the copy: only what was reviewed is kept.
+    await new WorkspaceConfigReset(opts.cwd, opts.reviewed, removed, log).run();
   }
 
   if (removed.length) {

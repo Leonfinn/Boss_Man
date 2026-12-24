@@ -2,7 +2,7 @@
 // not asked to be fenced starts exactly as before.
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -299,7 +299,8 @@ describe.skipIf(!live)("the shared memory link", () => {
     expect(readdirSync(elsewhere)).toEqual([]);
   });
 
-  it("refuses to start when the agent turned a harness folder into a link", async () => {
+  // BOS-4417: it used to refuse, so one planted link stopped every later run of that agent.
+  it("starts with a real folder where the agent left a link, and writes nothing through it", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "bm-fence-link-"));
     const agentsRoot = path.join(root, "agents");
     const agentId = randomUUID();
@@ -320,7 +321,8 @@ describe.skipIf(!live)("the shared memory link", () => {
     });
     manager.handle({ type: "run.start", runId: randomUUID(), agentId, agentKind: "claude", model: null, fundingSourceId: null, cwd: path.join(root, "work"), prompt: "probe", mcpToken: "t", fence: true });
     await ended;
-    expect((events.find((e) => e.type === "run.ended") as { error: string }).error).toMatch(/^This run didn't start because the agent's private folder couldn't be prepared\. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help\. Details: \.cache /);
+    expect(events.find((e) => e.type === "run.ended")).toMatchObject({ error: null });
+    expect(lstatSync(path.join(agentsRoot, agentId, ".cache")).isDirectory()).toBe(true);
     expect(readdirSync(elsewhere)).toEqual([]);
   });
 

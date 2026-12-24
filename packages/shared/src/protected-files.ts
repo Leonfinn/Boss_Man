@@ -8,6 +8,9 @@
  * This guard is a temporary stopgap that DR-095 ticket 2's shared `reachOf` function takes over
  * (DR-095 section 14). The runner's managed-policy locks, runtime overrides and run-start reset
  * (`apps/runner/src/protected-files.ts`) are permanent and stay.
+ *
+ * It reads the words of a command, so it can't see what a script file, a patch or a value worked out while the command
+ * runs (`~/.$(cat name)`) will write. Those are what the runner's locks and reset are for.
  */
 import type { PermissionInfo } from "./policy.js";
 
@@ -34,7 +37,7 @@ const MAX_SCAN_DEPTH = 4;
 /** Characters of file paths one request may have resolved. Ordinary commands use a few thousand; past this the command is judged by the words in it (mentionsProtected), so a long one can't keep the server busy. */
 const MAX_PATH_WORK = 2_000_000;
 const META = new Set([" ", "\t", "\n", ";", "&", "|", "(", ")", "<", ">"]);
-const WRAPPERS = new Set(["env", "sudo", "nohup", "command", "builtin", "nice", "time", "timeout", "stdbuf", "setsid", "ionice"]);
+const WRAPPERS = new Set(["env", "sudo", "doas", "nohup", "command", "builtin", "exec", "nice", "time", "timeout", "stdbuf", "setsid", "ionice", "xargs", "busybox"]);
 const RESERVED = new Set(["if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "{", "}"]);
 const SHELLS = new Set(["sh", "bash", "dash", "zsh", "ksh", "ash", "rbash", "mksh"]);
 const NO_FILE_TARGET = /^\/dev\/(?:null|stdout|stderr|tty|fd\/\d+)$/;
@@ -55,9 +58,9 @@ function normalizeProtectedCandidate(rawPath: string): { isAbs: boolean; segs: s
   // Expand known home/config env prefixes into virtual canonical roots so `..` resolution stays accurate.
   if (s === "~" || s.startsWith("~/")) {
     s = "/__HOME__" + s.slice(1);
-  } else if (/^~[A-Za-z0-9._-]+\//.test(s)) {
+  } else if (/^~[A-Za-z0-9._-]+(?:\/|$)/.test(s)) {
     const slash = s.indexOf("/");
-    s = "/__HOME__" + s.slice(slash);
+    s = slash < 0 ? "/__HOME__" : "/__HOME__" + s.slice(slash);
   } else if (/^\$(?:\{HOME\}|HOME)(?:\/|$)/.test(s)) {
     const slash = s.indexOf("/");
     s = slash < 0 ? "/__HOME__" : "/__HOME__" + s.slice(slash);
@@ -107,7 +110,7 @@ function isOwnClaudeMemorySubpath(afterClaude: string[]): boolean {
  *  - Claude: `.claude/*` (excluding `projects/<slug>/memory/...`), `~/.claude.json`, `.mcp.json`, `/etc/claude-code/*`
  *  - Codex: `.codex/*`, `/etc/codex/*`
  *  - OpenCode: `.config/opencode/*`, `opencode.json`, `opencode.jsonc`, `.opencode/*`
- *  - Git: `.git/config`, `.git/hooks/*`, `.gitconfig`, `.config/git/{config,hooks}`, `/etc/gitconfig`
+ *  - Git: `.git/config`, `.git/config.worktree`, `.git/hooks/*` (and a bare repo's `<name>.git/…`), `.gitconfig`, `.config/git/{config,hooks}`, `/etc/gitconfig`
  *  - Shell start-up files: `.bashrc`, `.bash_profile`, `.bash_login`, `.bash_logout`, `.profile`,
  *    `.zshenv`, `.zshrc`, `.zprofile`, `.zlogin`, `.zlogout`, `.shinit`, `.kshrc`, `/etc/profile`, `/etc/bash.bashrc`, `/etc/profile.d/*`
  *  - Antigravity / Gemini: `.gemini/settings*.json`, `.gemini/hooks/*`
@@ -129,9 +132,9 @@ export function isProtectedPath(rawPath: string): boolean {
   // Git config & hooks: .git/config, .git/hooks(/...), .gitconfig, .config/git/{config,hooks}
   if (base === ".gitconfig") return true;
   for (let i = 0; i < lower.length; i++) {
-    if (lower[i] === ".git") {
+    if (lower[i]!.endsWith(".git")) {
       const next = lower[i + 1];
-      if (next === "config" && i + 1 === lower.length - 1) return true;
+      if ((next === "config" || next === "config.worktree") && i + 1 === lower.length - 1) return true;
       if (next === "hooks") return true;
     }
     if (lower[i] === ".config" && lower[i + 1] === "git") {
@@ -178,9 +181,10 @@ interface Budget {
   unread: boolean;
 }
 
-/** The folder a command runs in (after an earlier `cd`, null when not known) and the request's budget. */
+/** The folder a command runs in (after an earlier `cd`, null when not known), the shell variables set so far, and the request's budget. */
 interface At {
   dir: string | null;
+  vars: Map<string, string>;
   budget: Budget;
 }
 
@@ -210,11 +214,127 @@ function candidateMatchesProtected(candidate: string, at: At): boolean {
   if (!candidate || !spend(at.budget, candidate.length + (at.dir?.length ?? 0))) return false;
   if (NO_FILE_TARGET.test(candidate)) return false;
   if (isProtectedPath(candidate)) return true;
-  if (at.dir) {
-    const joined = joinIfRelative(at.dir, candidate);
-    if (joined !== candidate && isProtectedPath(joined)) return true;
+  const joined = joinIfRelative(at.dir, candidate);
+  if (joined !== candidate && isProtectedPath(joined)) return true;
+  return /[*?[]/.test(joined) && spend(at.budget, 8 * joined.length) && globNamesProtected(joined);
+}
+
+/** Protected names a shell pattern (`~/.bashr?`, `.git/h*`) is matched against, folder by folder; `last` ones only as the end of the path. */
+const GLOB_TARGETS: Array<{ names: string[]; last: boolean }> = [
+  ...[...SHELL_STARTUP_BASENAMES, ".gitconfig", ".claude.json", ".mcp.json", "opencode.json", "opencode.jsonc"].map((n) => ({ names: [n], last: true })),
+  ...[".claude", ".codex", ".opencode"].map((n) => ({ names: [n], last: false })),
+  { names: [".git", "config"], last: true },
+  { names: [".git", "config.worktree"], last: true },
+  { names: [".git", "hooks"], last: false },
+  { names: [".config", "git"], last: false },
+  { names: [".config", "opencode"], last: false },
+  { names: [".gemini", "hooks"], last: false },
+  { names: [".gemini", "settings.json"], last: false },
+];
+
+/** Whether a shell pattern can match `name`. A `[…]` counts as any one character. As in bash, a name's first dot must be written out. */
+function globMatchesName(pattern: string, name: string): boolean {
+  if (name[0] === "." && pattern[0] !== ".") return false;
+  // `rm -rf dist/*` and `*.json` are everyday commands: they don't name OpenCode's settings file.
+  if (name.startsWith("opencode.json") && pattern[0] === "*" && !pattern.includes("code")) return false;
+  // `at` holds every place in `name` the pattern read so far can end. A name is at most 16 characters, so this is linear in the pattern.
+  let at = new Set([0]);
+  for (let i = 0; i < pattern.length && at.size > 0; i++) {
+    const c = pattern[i]!;
+    const next = new Set<number>();
+    if (c === "*") {
+      for (let k = Math.min(...at); k <= name.length; k++) next.add(k);
+    } else {
+      const close = c === "[" ? pattern.indexOf("]", i + 2) : -1;
+      for (const k of at) if (k < name.length && (c === "?" || close > 0 || name[k] === c)) next.add(k + 1);
+      if (close > 0) i = close;
+    }
+    at = next;
   }
-  return false;
+  return at.has(name.length);
+}
+
+function globNamesProtected(candidate: string): boolean {
+  const segs = normalizeProtectedCandidate(candidate)?.segs.map((s) => s.toLowerCase()) ?? [];
+  return segs.some((_, i) =>
+    GLOB_TARGETS.some(({ names, last }) => {
+      const part = segs.slice(i, i + names.length);
+      // With no pattern in it, isProtectedPath has already answered for it.
+      if (part.length < names.length || (last && i + names.length !== segs.length) || !part.some((s) => /[*?[]/.test(s))) return false;
+      return names.every((name, k) => (/[*?[]/.test(part[k]!) ? globMatchesName(part[k]!, name) : part[k] === name));
+    }),
+  );
+}
+
+/**
+ * Which kind of folder holding Protected files right below it `candidate` is: a `home`, the `inner` ones (`~/.config`, `.git`,
+ * `.gemini`), or a ticket's `copy` (also "." while the folder isn't known). Null for any other.
+ */
+function holdsProtectedFiles(candidate: string, at: At): "home" | "inner" | "copy" | null {
+  if (!candidate || !spend(at.budget, candidate.length + (at.dir?.length ?? 0))) return null;
+  const norm = normalizeProtectedCandidate(joinIfRelative(at.dir, candidate).replace(/^\$(?:PWD|\{PWD\})(?=\/|$)/, "."));
+  if (!norm) return null;
+  const segs = norm.segs.map((s) => s.toLowerCase());
+  const [first] = segs;
+  if (segs.length === 0) return norm.isAbs ? "home" : "copy";
+  const parent = segs[segs.length - 2];
+  const last = segs[segs.length - 1]!;
+  if (last === ".config" || last === ".gemini" || last === ".git") return "inner";
+  if (!norm.isAbs) return null;
+  if (segs.length === 1 && (first === "__home__" || first === "home" || first === "root")) return "home";
+  if ((segs.length === 2 && first === "home") || parent === "agents") return "home";
+  return (parent === "tickets" || parent === "reviews") && /^[0-9a-f-]{36}$/.test(last) ? "copy" : null;
+}
+
+/** Longest value kept for a shell variable; a longer one is no file path. */
+const MAX_VAR_LENGTH = 1_000;
+
+/** Puts the values of variables set earlier in the command, and written-out defaults (`${X:-~/.bashrc}`), into a word. */
+function resolveVars(word: string, at: At): string {
+  if (!word.includes("$")) return word;
+  return word.replace(/\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)(?::?[-=]([^}]{0,500}))?\})/g, (all, plain: string | undefined, braced: string | undefined, fallback: string | undefined) => {
+    const value = at.vars.get((plain ?? braced)!) ?? fallback;
+    return value !== undefined && spend(at.budget, value.length) ? value : all;
+  });
+}
+
+/** Longest word, and most words one makes, that braces are expanded in; past either the command is judged by its words. */
+const MAX_BRACE_LENGTH = 1_000;
+const MAX_BRACE_WORDS = 64;
+
+/** `~/.{bashrc,profile}` as the words the shell makes of it, in order. A word with a space in it was quoted, so it stays whole. */
+function expandBraces(word: string, budget: Budget): string[] {
+  if (!word.includes("{") || !word.includes(",") || /\s/.test(word)) return [word];
+  if (word.length > MAX_BRACE_LENGTH) {
+    budget.unread = true;
+    return [word];
+  }
+  const out: string[] = [];
+  const expand = (w: string) => {
+    if (out.length >= MAX_BRACE_WORDS) {
+      budget.unread = true;
+      return;
+    }
+    for (let i = 0; i < w.length; i++) {
+      if (w[i] !== "{" || w[i - 1] === "$") continue;
+      const cuts = [i];
+      let depth = 0;
+      let j = i;
+      for (; j < w.length; j++) {
+        if (w[j] === "{") depth++;
+        else if (w[j] === "}" && --depth === 0) break;
+        else if (w[j] === "," && depth === 1) cuts.push(j);
+      }
+      if (!spend(budget, j - i + 1)) return;
+      if (j >= w.length || cuts.length < 2) continue;
+      cuts.push(j);
+      for (let k = 0; k + 1 < cuts.length; k++) expand(w.slice(0, i) + w.slice(cuts[k]! + 1, cuts[k + 1]) + w.slice(j + 1));
+      return;
+    }
+    out.push(w);
+  };
+  expand(word);
+  return out.length > 0 ? out : [word];
 }
 
 function basenameOf(p: string): string {
@@ -230,6 +350,10 @@ function basenameOf(p: string): string {
 interface ScannedCmd {
   words: string[];
   redirs: Array<{ fd: number | null; target: string }>;
+  /** Text given on standard input: a heredoc's body or a here-string. */
+  stdin?: string;
+  /** The command whose output is piped into this one. */
+  from?: ScannedCmd;
 }
 
 interface Scan {
@@ -370,16 +494,34 @@ function readShellTarget(src: string, i: number, depth: number, out: Scan): [str
   return readShellWord(src, j, depth, out);
 }
 
-function skipShellHeredoc(src: string, from: number, h: { delim: string; strip: boolean }): number {
+/** A heredoc whose body starts on the next line; `quoted` when its end word is, so the shell runs nothing in the body. */
+interface Heredoc {
+  delim: string;
+  strip: boolean;
+  quoted: boolean;
+  cmd: ScannedCmd;
+}
+
+/** Reads a heredoc's body from `from`: hands it to its command, reads the commands inside it, and returns where the shell goes on. */
+function readShellHeredoc(src: string, from: number, h: Heredoc, depth: number, out: Scan): number {
   let i = from;
+  let bodyEnd = src.length;
+  let next = src.length;
   while (i < src.length) {
     const e = src.indexOf("\n", i);
     const line = src.slice(i, e < 0 ? src.length : e);
-    if ((h.strip ? line.replace(/^\t+/, "") : line) === h.delim) return e < 0 ? src.length : e + 1;
-    if (e < 0) return src.length;
+    if ((h.strip ? line.replace(/^\t+/, "") : line) === h.delim) {
+      bodyEnd = i;
+      next = e < 0 ? src.length : e + 1;
+      break;
+    }
+    if (e < 0) break;
     i = e + 1;
   }
-  return src.length;
+  const body = src.slice(from, bodyEnd);
+  h.cmd.stdin = body;
+  if (!h.quoted) for (let j = 0; j < body.length; ) j = body[j] === "\\" ? j + 2 : (scanSubst(body, j, depth, out)?.end ?? j + 1);
+  return next;
 }
 
 function scanShell(src: string, depth: number, out: Scan): void {
@@ -394,7 +536,7 @@ function scanShell(src: string, depth: number, out: Scan): void {
     cur = { words: [], redirs: [] };
     out.cmds.push(cur);
   };
-  const pending: Array<{ delim: string; strip: boolean }> = [];
+  const pending: Heredoc[] = [];
   const redirectAt = (from: number, fd: number | null): number => {
     let i = from + 1;
     if (src[i] === ">" || src[i] === "|") i++;
@@ -423,15 +565,17 @@ function scanShell(src: string, depth: number, out: Scan): void {
       i = e < 0 ? src.length : e;
     } else if (c === "\n") {
       i++;
-      for (const h of pending) i = skipShellHeredoc(src, i, h);
+      for (const h of pending) i = readShellHeredoc(src, i, h, depth, out);
       pending.length = 0;
       fresh();
     } else if (c === ";" || c === "(" || c === ")") {
       i++;
       fresh();
     } else if (c === "|") {
+      const from = src[i + 1] === "|" ? undefined : cur;
       i += src[i + 1] === "|" || src[i + 1] === "&" ? 2 : 1;
       fresh();
+      cur.from = from;
     } else if (c === "&") {
       if (src[i + 1] === ">") i = redirectAt(i + 1, null);
       else {
@@ -440,13 +584,13 @@ function scanShell(src: string, depth: number, out: Scan): void {
       }
     } else if (c === "<") {
       if (src.startsWith("<<<", i)) {
-        i = readShellTarget(src, i + 3, depth, out)[1];
+        [cur.stdin, i] = readShellTarget(src, i + 3, depth, out);
       } else if (src.startsWith("<<", i)) {
         i += 2;
         const strip = src[i] === "-";
         if (strip) i++;
         const [delim, j] = readShellTarget(src, i, depth, out);
-        pending.push({ delim, strip });
+        pending.push({ delim, strip, quoted: /["'\\]/.test(src.slice(i, j)), cmd: cur });
         i = j;
       } else if (src[i + 1] === "(") {
         const e = matchCloseParen(src, i + 1);
@@ -514,23 +658,48 @@ const SAFE_LOCAL_GIT_CONFIG_KEYS = new Set([
   "gc.reflogexpireunreachable",
 ]);
 
-/** True when a `git` command is a write form of `git config` targeting global/system/file config or any non-allowlisted key. */
-function isGitConfigWrite(args: string[]): boolean {
+/** A git command as its subcommand and arguments, with the folder it is told to work in (`-C`, `--work-tree`). */
+function splitGit(args: string[], at: At): { sub: string; rest: string[]; at: At; workTree: string | null } {
   let i = 0;
-  while (i < args.length) {
+  let workTree: string | null = null;
+  const inDir: At = { ...at };
+  while (i < args.length && args[i]!.startsWith("-")) {
     const a = args[i]!;
-    if (a === "-C" || a === "-c" || a === "--git-dir" || a === "--work-tree" || a === "--namespace" || a === "--config-env") {
-      i += 2;
-      continue;
-    }
-    if (a.startsWith("-")) {
-      i++;
-      continue;
-    }
-    break;
+    const takesValue = a === "-C" || a === "-c" || a === "--git-dir" || a === "--work-tree" || a === "--namespace" || a === "--config-env";
+    const value = args[i + 1];
+    if (a === "-C" && value && spend(at.budget, value.length + (inDir.dir?.length ?? 0))) workTree = inDir.dir = joinIfRelative(inDir.dir, value);
+    else if (a === "--work-tree" && value) workTree = value;
+    else if (a.startsWith("--work-tree=")) workTree = a.slice("--work-tree=".length);
+    i += takesValue ? 2 : 1;
   }
-  if (args[i] !== "config") return false;
-  const rest = args.slice(i + 1);
+  return { sub: args[i] ?? "", rest: args.slice(i + 1), at: inDir, workTree };
+}
+
+/** Subcommands that put files into the work tree without naming them one by one. */
+const GIT_FILLS_WORK_TREE = new Set(["checkout", "restore", "switch", "reset", "read-tree", "checkout-index", "pull", "merge", "stash", "apply"]);
+
+/** True when a `git` command writes a Protected file: its settings, a file put back or moved by name, or a home used as the work tree. */
+function gitWritesProtected(args: string[], outer: At): boolean {
+  const { sub, rest, at, workTree } = splitGit(args, outer);
+  if (sub === "config") return isGitConfigWrite(rest);
+  if (workTree && GIT_FILLS_WORK_TREE.has(sub) && holdsProtectedFiles(workTree, outer) === "home") return true;
+  if (outputOptionsProtected(rest, at)) return true;
+  // Only the index changes, not the file.
+  if (sub === "restore" && rest.some((a) => a === "--staged" || a === "-S") && !rest.some((a) => a === "--worktree" || a === "-W")) return false;
+  if (sub === "rm" && rest.includes("--cached")) return false;
+  if (sub === "checkout" || sub === "restore" || sub === "mv" || sub === "rm" || sub === "clone" || sub === "init" || (sub === "worktree" && rest[0] === "add")) {
+    const start = sub === "checkout" && rest.includes("--") ? rest.indexOf("--") + 1 : 0;
+    for (let i = start; i < rest.length; i++) {
+      const a = rest[i]!;
+      if (a === "-b" || a === "-B" || a === "--orphan" || a === "-s" || a === "--source" || a === "-m") i++; // a branch, commit or message, not a file
+      else if (!a.startsWith("-") && candidateMatchesProtected(a, at)) return true;
+    }
+  }
+  return false;
+}
+
+/** True when `git config <rest>` is a write form targeting global/system/file config or any non-allowlisted key. */
+function isGitConfigWrite(rest: string[]): boolean {
   if (rest.length === 0) return false;
 
   // Git 2.46+ subcommands: `git config set ...`, `git config unset ...`, `git config edit`, etc.
@@ -578,17 +747,88 @@ function isGitConfigWrite(args: string[]): boolean {
   return !SAFE_LOCAL_GIT_CONFIG_KEYS.has(key);
 }
 
-const COPY_MOVE_PROGS = new Set(["cp", "mv", "install", "ln", "rsync"]);
-const DIRECT_MODIFY_PROGS = new Set(["tee", "touch", "truncate", "chmod", "chown", "unlink", "rm", "rmdir", "shred", "patch"]);
-const INTERPRETER_PROGS = new Set(["node", "nodejs", "bun", "deno", "python", "python3", "perl", "ruby", "php", "lua"]);
+const COPY_MOVE_PROGS = new Set(["cp", "mv", "install", "ln", "rsync", "scp"]);
+const DIRECT_MODIFY_PROGS = new Set(["tee", "touch", "truncate", "chmod", "chown", "unlink", "rm", "rmdir", "shred", "patch", "ed", "ex", "vi", "vim", "nvim"]);
+const INTERPRETER_PROGS = new Set(["node", "nodejs", "bun", "deno", "python", "python3", "perl", "ruby", "php", "lua", "awk", "gawk", "mawk"]);
+const EXTRACT_PROGS = new Set(["tar", "bsdtar", "unzip"]);
+/** Programs whose `-o` picks what to print, or sets an option, and never names a file to write. */
+const O_IS_NO_FILE = new Set(["grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack", "ls", "ps", "ssh", "set", "echo", "printf"]);
 /** Every program checkCmds reads the arguments of. */
-const CHECKED_PROGS = new Set([...COPY_MOVE_PROGS, ...DIRECT_MODIFY_PROGS, ...INTERPRETER_PROGS, ...SHELLS, "dd", "sed", "tar", "unzip", "git", "eval"]);
-const INTERP_WRITE_HINT =/\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|copyFileSync|copyFile|cpSync|renameSync|rename|unlinkSync|unlink|rmSync|symlinkSync|symlink|chmodSync|chmod|truncateSync|write_text|write_bytes|file_put_contents|fwrite|open)\b/i;
+const CHECKED_PROGS = new Set([...COPY_MOVE_PROGS, ...DIRECT_MODIFY_PROGS, ...INTERPRETER_PROGS, ...EXTRACT_PROGS, ...SHELLS, "dd", "sed", "git", "eval", "curl", "wget", "sort", "find", "uniq", "xxd"]);
+const INTERP_WRITE_HINT =
+  /\b(?:writeFileSync|writeFile|writeTextFile|appendFileSync|appendFile|createWriteStream|copyFileSync|copyFile|cpSync|renameSync|rename|unlinkSync|unlink|rmSync|symlinkSync|symlink|linkSync|chmodSync|chmod|truncateSync|write_text|write_bytes|file_put_contents|fwrite|open|shutil|system|popen|subprocess|execSync|execFileSync|spawnSync|spawn|os\.(?:replace|link)|(?:File|IO|Bun)\.write)\b/i;
+/** Awk writes with `print > "file"`. */
+const AWK_WRITE_HINT = />|\bsystem\b|-i\s*inplace/;
+/** Code that copies or unpacks a whole folder. */
+const INTERP_TREE_HINT = /\b(?:copytree|cpSync|extractall|unpack_archive)\b/;
+
+/** The values of the options that name a file to write (`-o x`, `-ox`, `-sSLo x`, `--output x`, `--output=x`), for `short` letters and `long` names. */
+function optionValues(args: string[], short: string, long: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") break;
+    if (a.startsWith("--") || long.includes(a)) {
+      const eq = a.indexOf("=");
+      const name = eq < 0 ? a : a.slice(0, eq);
+      // GNU programs take a long option cut short (`--outp`).
+      if (!long.some((l) => l === name || (name.length >= 5 && l.startsWith(name)))) continue;
+      const value = eq < 0 ? args[++i] : a.slice(eq + 1);
+      if (value) out.push(value);
+    } else if (/^-[A-Za-z]/.test(a)) {
+      const at = /^-[A-Za-z]*/.exec(a)![0].split("").findIndex((c, k) => k > 0 && short.includes(c));
+      if (at < 0) continue;
+      const value = at + 1 < a.length ? a.slice(at + 1) : args[++i];
+      if (value) out.push(value);
+    }
+  }
+  return out;
+}
+
+const outputOptionsProtected = (args: string[], at: At) =>
+  optionValues(args, "o", ["--output", "--output-file", "--outfile", "--out", "-out"]).some((v) => candidateMatchesProtected(v, at));
+
+/** `curl` and `wget`: the files their options name, and the one named after the address (`curl -O`, plain `wget`). */
+function downloadWritesProtected(name: string, args: string[], at: At): boolean {
+  const files =
+    name === "curl"
+      ? optionValues(args, "oDc", ["--output", "--dump-header", "--cookie-jar", "--trace", "--trace-ascii", "--stderr"])
+      : optionValues(args, "Ooa", ["--output-document", "--output-file", "--append-output"]);
+  const dir = (name === "curl" ? optionValues(args, "", ["--output-dir"]) : optionValues(args, "P", ["--directory-prefix"])).at(-1);
+  if (dir && candidateMatchesProtected(dir, at)) return true;
+  const byAddress = args.filter((a) => !a.startsWith("-") && a.includes("/")).map((a) => basenameOf(a.split(/[?#]/)[0]!));
+  return [...files, ...byAddress].some((f) => candidateMatchesProtected(f, at) || (dir !== undefined && candidateMatchesProtected(joinIfRelative(dir, f), at)));
+}
+
+/** `tar`, `unzip`: into a Protected folder, or unpacking whatever the archive holds into a home. */
+function extractWritesProtected(name: string, args: string[], at: At): boolean {
+  const dirs = optionValues(args, name === "unzip" ? "d" : "C", ["--directory"]);
+  if (dirs.some((d) => candidateMatchesProtected(d, at))) return true;
+  const unpacks = name === "unzip" ? !args.some((a) => /^-[a-z]*[lptvzZ]/.test(a)) : args.some((a, i) => a === "--extract" || a === "--get" || /^-[A-Za-z]*x/.test(a) || (i === 0 && /^[A-Za-z]*x/.test(a)));
+  if (!unpacks) return false;
+  const into = dirs.length > 0 ? dirs : at.dir ? ["."] : [];
+  return into.some((d) => ["home", "inner"].includes(holdsProtectedFiles(d, at) ?? ""));
+}
+
+/** Whether `src` copied into `folder` could bring files whose names the command doesn't show, and Protected files belong right there. */
+function copiesUnseenFiles(src: string, folder: string, contentsOnly: boolean, at: At): boolean {
+  const base = basenameOf(src);
+  const contents = contentsOnly || base === "." || base === ".." || base === "";
+  const unknownName = base.includes("$(") || /^\$\{?\w+\}?$/.test(base);
+  if (!contents && !unknownName) return false;
+  const holds = holdsProtectedFiles(folder, at);
+  return holds !== null && (contents || holds !== "copy");
+}
 
 function checkCopyMoveTargets(name: string, args: string[], currentDir: At): boolean {
   let targetDir: string | null = null;
   const operands: string[] = [];
   let ended = false;
+  // `cp -s` and `cp -l` make links, as `ln` does.
+  const links = name === "ln" || (name === "cp" && args.some((a) => a === "--link" || a === "--symbolic-link" || /^-[A-Za-z]*[sl]/.test(a)));
+  const noTargetDir = args.some((a) => a === "--no-target-directory" || (name !== "rsync" && name !== "scp" && /^-[A-SU-Za-su-z]*T/.test(a)));
+  const wholePath = args.some((a) => a === "--parents" || a === "--relative" || (name === "rsync" && /^-[A-Za-z]*R/.test(a)));
+  const contentsOnly = (src: string) => noTargetDir || (name === "rsync" && src.endsWith("/"));
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (!ended && a === "--") {
@@ -610,30 +850,75 @@ function checkCopyMoveTargets(name: string, args: string[], currentDir: At): boo
     operands.push(a);
   }
 
-  if (targetDir) {
-    if (candidateMatchesProtected(targetDir, currentDir)) return true;
-    const folder = dropTrailingSlashes(targetDir);
-    for (const src of operands) {
-      const combined = `${folder}/${basenameOf(src)}`;
-      if (candidateMatchesProtected(combined, currentDir)) return true;
-    }
-    // `mv` also modifies its source paths.
-    if (name === "mv" && operands.some((src) => candidateMatchesProtected(src, currentDir))) return true;
-    return false;
-  }
-
-  if (operands.length === 0) return false;
-  const dest = operands[operands.length - 1]!;
+  // A link with one operand is made in the folder the command runs in.
+  const dest = targetDir ?? (links && operands.length === 1 ? "." : operands.pop());
+  if (!dest) return false;
   if (candidateMatchesProtected(dest, currentDir)) return true;
   // Handle copying/moving a protected-named file into a directory (e.g. `cp /tmp/.bashrc ~`, `cp /tmp/settings.json ~/.claude`).
-  const folder = dropTrailingSlashes(dest);
-  for (let i = 0; i < operands.length - 1; i++) {
-    const src = operands[i]!;
-    const combined = `${folder}/${basenameOf(src)}`;
-    if (candidateMatchesProtected(combined, currentDir)) return true;
-    if (name === "mv" && candidateMatchesProtected(src, currentDir)) return true;
+  const folder = dropTrailingSlashes(dest) || "/";
+  for (const src of operands) {
+    if (candidateMatchesProtected(`${folder}/${basenameOf(src)}`, currentDir)) return true;
+    if (wholePath && candidateMatchesProtected(`${folder}/${src}`, currentDir)) return true;
+    if (!links && copiesUnseenFiles(src, folder, contentsOnly(src), currentDir)) return true;
+    // `mv` also modifies its source paths.
+    if (name === "mv" && (candidateMatchesProtected(src, currentDir) || holdsProtectedFiles(src, currentDir) === "inner")) return true;
+    // A link to a Protected file, or to the folder right above one, would let a later write reach it under another name.
+    if (links) {
+      if (candidateMatchesProtected(src, currentDir) || holdsProtectedFiles(src, currentDir) === "inner") return true;
+      // A relative link counts from the folder it stands in: `dest`'s own, or `dest` when that is a folder.
+      if (/^\.\.?(?:\/|$)/.test(src) && [`${folder}/${src}`, `${folder}/../${src}`].some((p) => candidateMatchesProtected(p, currentDir))) return true;
+    }
   }
   return false;
+}
+
+/** The text a command reads on standard input, when the request shows it: a heredoc, a here-string, or `echo`/`cat` piped in. */
+function shownStdin(cmd: ScannedCmd): string | undefined {
+  if (cmd.stdin !== undefined) return cmd.stdin;
+  const { from } = cmd;
+  const name = from?.words.length ? progBase(from.words[0]!) : "";
+  if (name === "echo" || name === "printf") return from!.words.slice(1).join(" ");
+  return name === "cat" ? from!.stdin : undefined;
+}
+
+/** `find … -exec cp {} ~/.bashrc \;` and the like: the commands it runs, the files it writes or deletes. */
+function findWritesProtected(args: string[], depth: number, at: At): boolean {
+  const roots = args.slice(0, args.findIndex((a) => a.startsWith("-")) >>> 0);
+  const names = optionValues(args, "", ["-name", "-iname", "-path", "-wholename"]);
+  const found = names[0] ?? roots[0] ?? ".";
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "-delete" && [...names, ...roots].some((p) => candidateMatchesProtected(p, at))) return true;
+    if (/^-f(?:print0?|printf|ls)$/.test(a) && args[i + 1] && candidateMatchesProtected(args[i + 1]!, at)) return true;
+    if (!/^-(?:exec|execdir|ok|okdir)$/.test(a)) continue;
+    const words: string[] = [];
+    for (i++; i < args.length && args[i] !== ";" && args[i] !== "+"; i++) words.push(args[i] === "{}" && spend(at.budget, found.length) ? found : args[i]!);
+    if (words.length > 0 && checkNested([{ words, redirs: [] }], depth + 1, at)) return true;
+  }
+  return false;
+}
+
+/** checkCmds one level down; past the depth limit the request is judged by its words. */
+function checkNested(cmds: ScannedCmd[], depth: number, at: At): boolean {
+  if (depth <= MAX_SCAN_DEPTH) return checkCmds(cmds, depth, at);
+  at.budget.unread = true;
+  return false;
+}
+
+/** Notes the shell variables a command sets, so a later `> "$f"` is read as the file it names. */
+function noteVars(words: string[], at: At): void {
+  const [first] = words;
+  if (first === "for" && words[2] === "in" && words.length > 3) {
+    const values = words.slice(3);
+    at.vars.set(words[1]!, values.find((v) => v.length <= MAX_VAR_LENGTH && candidateMatchesProtected(v, at)) ?? values[0]!.slice(0, MAX_VAR_LENGTH));
+    return;
+  }
+  const declares = first !== undefined && /^(?:export|declare|local|readonly|typeset)$/.test(first);
+  for (const w of declares ? words.slice(1) : words) {
+    const m = /^([A-Za-z_]\w{0,100})=/.exec(w);
+    if (m && w.length <= MAX_VAR_LENGTH) at.vars.set(m[1]!, w.slice(m[0].length));
+    else if (!m && !declares && !RESERVED.has(w)) return;
+  }
 }
 
 function checkCmds(cmds: ScannedCmd[], depth: number, inherited: At): boolean {
@@ -642,12 +927,21 @@ function checkCmds(cmds: ScannedCmd[], depth: number, inherited: At): boolean {
     if (currentDir.budget.pathWork > MAX_PATH_WORK) return false; // shellWritesProtectedFile judges it by its words instead
     // 1. Check all output redirects on this command.
     for (const r of cmd.redirs) {
-      if (candidateMatchesProtected(r.target, currentDir)) return true;
+      if (expandBraces(resolveVars(r.target, currentDir), currentDir.budget).some((t) => candidateMatchesProtected(t, currentDir))) return true;
     }
 
-    const { name, args } = unwrapHead(cmd.words);
+    const words = cmd.words.flatMap((w) => expandBraces(resolveVars(w, currentDir), currentDir.budget));
+    noteVars(words, currentDir);
+    const { name, args } = unwrapHead(words);
     if (!name) continue;
+    const stdin = shownStdin(cmd);
+    // `echo ~/.bashrc | xargs touch`: what xargs is given comes last.
+    if (stdin !== undefined && spend(currentDir.budget, stdin.length) && words.some((w) => progBase(w) === "xargs")) for (const w of stdin.split(/\s+/)) if (w) args.push(w);
 
+    if (name === "popd") {
+      currentDir.dir = null;
+      continue;
+    }
     // Track `cd` / `pushd` so `cd ~/.claude && echo '{}' > settings.json` is caught too.
     if (name === "cd" || name === "pushd") {
       const target = args.find((a) => !a.startsWith("-") || a === "-");
@@ -665,6 +959,8 @@ function checkCmds(cmds: ScannedCmd[], depth: number, inherited: At): boolean {
 
     // 3. Direct file modifiers (tee, touch, truncate, chmod, chown, unlink, rm, rmdir, shred, patch).
     if (DIRECT_MODIFY_PROGS.has(name)) {
+      // `chmod -R u+w ~` opens every Protected folder below it.
+      const wholeTree = (name === "chmod" || name === "chown") && args.some((a) => a === "--recursive" || /^-[A-Za-z]*R/.test(a));
       let ended = false;
       for (let i = 0; i < args.length; i++) {
         const a = args[i]!;
@@ -685,6 +981,7 @@ function checkCmds(cmds: ScannedCmd[], depth: number, inherited: At): boolean {
           continue;
         }
         if (candidateMatchesProtected(a, currentDir)) return true;
+        if (wholeTree && ["home", "inner"].includes(holdsProtectedFiles(a, currentDir) ?? "")) return true;
       }
       continue;
     }
@@ -711,45 +1008,58 @@ function checkCmds(cmds: ScannedCmd[], depth: number, inherited: At): boolean {
       continue;
     }
 
-    // 6. Archive extraction into a Protected directory (`tar -C ~/.claude`, `unzip -d ~/.claude`).
-    if (name === "tar" || name === "unzip") {
-      for (let i = 0; i < args.length; i++) {
-        const a = args[i]!;
-        if (a === "-C" || a === "--directory" || (name === "unzip" && a === "-d")) {
-          const d = args[++i];
-          if (d && candidateMatchesProtected(d, currentDir)) return true;
-        } else if (a.startsWith("--directory=")) {
-          if (candidateMatchesProtected(a.slice("--directory=".length), currentDir)) return true;
-        }
-      }
+    // 6. Archives (`tar -C ~/.claude`, `unzip -d ~`), downloads (`curl -o`), and `find` with what it runs.
+    if (EXTRACT_PROGS.has(name)) {
+      if (extractWritesProtected(name, args, currentDir)) return true;
+      continue;
+    }
+    if (name === "curl" || name === "wget") {
+      if (downloadWritesProtected(name, args, currentDir)) return true;
+      continue;
+    }
+    if (name === "find") {
+      if (findWritesProtected(args, depth, currentDir)) return true;
       continue;
     }
 
-    // 7. `git config` write forms.
-    if (name === "git" && isGitConfigWrite(args)) return true;
+    // 7. Git: its settings, and files it puts back, moves or removes by name.
+    if (name === "git") {
+      if (gitWritesProtected(args, currentDir)) return true;
+      continue;
+    }
 
-    // 8. Inline interpreter code writing a Protected file (e.g. `node -e 'fs.writeFileSync("~/.claude/settings.json", ...)'`).
+    // 8. Interpreter code writing a Protected file, inline (`node -e '…'`) or on standard input (`python3 - <<'EOF'`).
     if (INTERPRETER_PROGS.has(name)) {
-      const joined = args.join(" ");
-      if (INTERP_WRITE_HINT.test(joined)) {
+      const joined = `${args.join(" ")} ${stdin ?? ""}`;
+      if ((name.endsWith("awk") ? AWK_WRITE_HINT : INTERP_WRITE_HINT).test(joined)) {
+        const wholeFolders = INTERP_TREE_HINT.test(joined);
         for (const tok of extractPathTokensFromText(joined)) {
           if (candidateMatchesProtected(tok, currentDir)) return true;
+          if (wholeFolders && holdsProtectedFiles(tok, currentDir) === "home") return true;
         }
       }
     }
 
-    // 9. Nested shell (`sh -c`, `bash -lc`, `eval`).
+    // `sort -o`, and the same option of any other program.
+    if (!O_IS_NO_FILE.has(name) && !SHELLS.has(name) && outputOptionsProtected(args, currentDir)) return true;
+    if (name === "uniq" || name === "xxd") {
+      const operands = args.filter((a) => !a.startsWith("-"));
+      if (operands.length > 1 && candidateMatchesProtected(operands[operands.length - 1]!, currentDir)) return true;
+    }
+
+    // 9. Nested shell (`sh -c`, `bash -lc`, `bash <<'EOF'`, `echo … | sh`, `eval`).
     let script: string | undefined;
     if (SHELLS.has(name)) {
       const idx = args.findIndex((a) => /^-[a-zA-Z]+$/.test(a) && a.includes("c"));
       if (idx >= 0) script = args[idx + 1];
+      else if (args.includes("-s") || args.every((a) => a.startsWith("-"))) script = stdin;
     } else if (name === "eval") {
       script = args.join(" ");
     }
     if (script !== undefined) {
       const nested: Scan = { cmds: [], budget: currentDir.budget };
       scanShell(script, depth + 1, nested);
-      if (checkCmds(nested.cmds, depth + 1, currentDir)) return true;
+      if (checkNested(nested.cmds, depth + 1, currentDir)) return true;
     }
   }
   return false;
@@ -877,7 +1187,7 @@ export function shellWritesProtectedFile(command: string | string[]): boolean {
   else if (command.length > MAX_SCAN_LENGTH) budget.unread = true;
   else scanShell(command, 0, scan);
   // Commands read before the limit still count, so nothing readable is missed; the rest is judged by its words.
-  return checkCmds(scan.cmds, 0, { dir: null, budget }) || (budget.unread && mentionsProtected(Array.isArray(command) ? command.join(" ") : command));
+  return checkCmds(scan.cmds, 0, { dir: null, vars: new Map(), budget }) || (budget.unread && mentionsProtected(Array.isArray(command) ? command.join(" ") : command));
 }
 
 /**

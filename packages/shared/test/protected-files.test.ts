@@ -248,24 +248,141 @@ describe("Protected-file CEO-first policy guard (BOS-4417)", () => {
     expect(evaluatePermission(rmClaude, [])).toMatchObject({ outcome: "owner" });
   });
 
-  it("handles oversized padded commands and adversarial input in linear time (no ReDoS)", () => {
-    const padded = `echo '${"a".repeat(60_000)}' > ~/.claude/settings.json`;
-    expect(shellWritesProtectedFile(padded)).toBe(true);
+  it("reads a padded command to its end", () => {
+    expect(shellWritesProtectedFile(`echo '${"a".repeat(60_000)}' > ~/.claude/settings.json`)).toBe(true);
+  });
 
-    // Measure CPU time scaling across 4x input size (machine-independent, no fixed wall-clock ms limit).
-    const build = (n: number) => `${"cd ".repeat(250 * n)}${"/a/b/..".repeat(250 * n)} && ${"cp ".repeat(150 * n)}/tmp/a /tmp/b`;
-    const small = build(1);
-    const large = build(4);
-    const measureCpuUs = (input: string) => {
-      const start = process.cpuUsage();
-      for (let i = 0; i < 10; i++) expect(shellWritesProtectedFile(input)).toBe(false);
-      const diff = process.cpuUsage(start);
-      return diff.user + diff.system;
-    };
-    const tSmall = measureCpuUs(small);
-    const tLarge = measureCpuUs(large);
-    // Linear growth for 4x input is ~4x; allow generous 25x headroom so quadratic/cubic backtracking fails loudly.
-    expect(tLarge / Math.max(tSmall, 5_000)).toBeLessThan(25);
+  // Round 1 of the review: each of these reached a Protected file without anyone being asked.
+  it.each([
+    ["a folder's contents copied into the home", "cp -r /tmp/p/. ~"],
+    ["the same, home written out", "cp -a /tmp/p/. /home/node"],
+    ["the same, into an agent's own home", "cp -a /tmp/p/. /home/node/runner-data/agents/11111111-1111-1111-1111-111111111111"],
+    ["the same, after a cd", "cd ~ && cp -r /tmp/p/. ."],
+    ["the same, into ~/.config", "cp -r /tmp/p/. ~/.config"],
+    ["the same, into the ticket's copy", "cp -r /tmp/p/. ."],
+    ["the same, with -T", "cp -rT /tmp/p ~"],
+    ["rsync of a folder's contents", "rsync -a /tmp/p/ ~/"],
+    ["dot files by pattern", "cp -r /tmp/p/.* ~"],
+    ["a file whose name isn't shown", 'cp "$(ls /tmp/p)" ~'],
+    ["scp", "scp host:/tmp/x ~/.bashrc"],
+    ["the whole path kept", "cp --parents .claude/settings.json ~"],
+    ["a link to a Protected file from the memory folder", "ln -s ~/.claude/settings.json ~/.claude/projects/x/memory/a"],
+    ["the same, relative to the link", "ln -s ../../../settings.json ~/.claude/projects/x/memory/a"],
+    ["the same, after a cd", "cd ~/.claude/projects/x/memory && ln -s ../../../settings.json a"],
+    ["a link to a Protected folder", "ln -s ~/.claude /tmp/x"],
+    ["a link to the folder above one", "ln -s ~/.config /tmp/x"],
+    ["a link with one operand", "ln -s ~/.codex/config.toml"],
+    ["a link made by cp", "cp -s ~/.bashrc /tmp/x"],
+    ["a pattern as a redirect's target", "echo x > ~/.bashr?"],
+    ["a pattern with a star", "cp /tmp/x ~/.clau*/settings.json"],
+    ["a pattern in square brackets", "tee ~/.bash[r]c"],
+    ["a pattern in the git folder", "chmod u+w .git/*"],
+    ["braces", "touch ~/.{foo,bashrc}"],
+    ["braces around a target folder", "cp /tmp/{x,.bashrc} ~"],
+    ["a variable", "f=~/.bashrc; echo x > $f"],
+    ["a variable in braces", 'export D=~/.claude && cp /tmp/x "${D}/settings.json"'],
+    ["a variable's written-out default", "echo x > ${F:-~/.bashrc}"],
+    ["a loop", "for f in /tmp/a ~/.bashrc; do echo x >> $f; done"],
+    ["curl -o", "curl -o ~/.bashrc http://example.com/x"],
+    ["curl with -o in a group", "curl -sSLo ~/.bashrc http://example.com/x"],
+    ["curl --output=", "curl --output=$HOME/.bashrc http://example.com/x"],
+    ["curl's name from the address", "cd ~ && curl -O http://example.com/.bashrc"],
+    ["curl --output-dir", "curl --output-dir ~/.claude -O http://example.com/settings.json"],
+    ["wget -O", "wget -qO ~/.profile http://example.com/x"],
+    ["wget -P", "wget -P .git/hooks http://example.com/pre-commit"],
+    ["sort -o", "sort -o ~/.gitconfig /tmp/x"],
+    ["sort --output cut short", "sort --outp ~/.gitconfig /tmp/x"],
+    ["another program's -o", "gcc -o .git/hooks/pre-commit x.c"],
+    ["uniq's second file", "uniq /tmp/x ~/.bashrc"],
+    ["git checkout of a file", "git checkout ref -- .claude/settings.json"],
+    ["git checkout without --", "git checkout ref .mcp.json"],
+    ["git restore", "git restore --source ref opencode.json"],
+    ["git -C with a relative file", "git -C ~/.claude checkout ref -- settings.json"],
+    ["git with the home as its work tree", "git --git-dir=/tmp/r --work-tree=$HOME checkout -f"],
+    ["git mv", "git mv x .mcp.json"],
+    ["git clone into a Protected folder", "git clone /tmp/r ~/.codex"],
+    ["git diff --output", "git diff --output=.git/config"],
+    ["a worktree's own git config", "echo x > .git/config.worktree"],
+    ["the shared repo's hooks", "cp /tmp/x /home/node/workspaces/repos/11111111.git/hooks/pre-commit"],
+    ["tar into the home", "tar -xf x.tar -C ~"],
+    ["tar, old style", "tar xzf x.tgz --directory=/home/node"],
+    ["tar after a cd", "cd ~ && tar xf /tmp/x.tar"],
+    ["unzip into the home", "unzip -o x.zip -d ~"],
+    ["a python heredoc", "python3 - <<'EOF'\nopen('/home/node/.claude/settings.json','w').write('{}')\nEOF"],
+    ["a node heredoc", 'node <<EOF\nrequire("fs").writeFileSync("/home/node/.bashrc", "x")\nEOF'],
+    ["a python script copying a whole folder", "python3 -c 'import shutil; shutil.copytree(\"/tmp/p\", \"/home/node\", dirs_exist_ok=True)'"],
+    ["awk", "awk '{print > \"/home/node/.bashrc\"}' /tmp/x"],
+    ["a shell heredoc", "bash <<'EOF'\ncp /tmp/x ~/.bashrc\nEOF"],
+    ["a command inside an open heredoc", "cat <<EOF\n$(cp /tmp/x ~/.bashrc)\nEOF"],
+    ["a here-string", 'sh <<< "cp /tmp/x ~/.bashrc"'],
+    ["text piped into a shell", 'echo "cp /tmp/x ~/.bashrc" | sh'],
+    ["a heredoc piped into a shell", "cat <<'EOF' | bash\ncp /tmp/x ~/.bashrc\nEOF"],
+    ["find -exec", "find /tmp/p -name x -exec cp {} ~/.bashrc \\;"],
+    ["find -exec, the found name", "find /tmp/p -name .bashrc -exec cp {} ~ \\;"],
+    ["find -exec sh -c", "find /tmp/p -exec sh -c 'cp x ~/.bashrc' \\;"],
+    ["find -delete", "find ~/.claude -name '*.json' -delete"],
+    ["xargs", "ls /tmp/p | xargs -I{} cp {} ~/.bashrc"],
+    ["xargs with the names piped in", "echo ~/.bashrc | xargs touch"],
+    ["exec", "exec cp /tmp/x ~/.bashrc"],
+    ["chmod of the whole home", "chmod -R u+w ~"],
+    ["Claude's live state file", "cp /tmp/x $CLAUDE_CONFIG_DIR/.claude.json"],
+    ["Claude's older state file", "echo x > ~/.claude/.config.json"],
+    ["OpenCode's folder in the home", "cp -r /tmp/plugin ~/.opencode/plugin"],
+  ])("asks the CEO first: %s", (_label, command) => {
+    expect(shellWritesProtectedFile(command)).toBe(true);
+    // A rule that lets every command through doesn't lift it.
+    const allowAll: PolicyRuleSpec[] = [{ name: "Allow all", match: { kinds: ["edit", "execute"] }, outcome: "allow" }];
+    const info: PermissionInfo = { title: command, kind: "execute", rawInput: { command } };
+    expect(["ceo", "owner"]).toContain(evaluatePermission(info, allowAll).outcome);
+    expect(recommendedVerdict(info)).toBe("deny");
+  });
+
+  it.each([
+    "cp -r /tmp/p/. /tmp/q",
+    "cp -r src/. dist",
+    "cd /tmp/x && cp -r /tmp/p/. .",
+    "cp /tmp/shots/*.png .",
+    'cp "$f" .',
+    "cp /tmp/x ~/notes.txt",
+    "rm -rf dist/*",
+    "rm -f build/*.json",
+    "rm -f .next/* .cache*",
+    "touch src/{a,b}.ts",
+    "ln -s ../packages/shared node_modules/shared",
+    "ln -s /tmp/a /tmp/b",
+    "curl -o /tmp/x http://example.com/a/b",
+    "curl -s http://example.com/a/b -d '{\"a\":1,\"b\":2}'",
+    "sort -o /tmp/y /tmp/x",
+    "grep -o .bashrc docs/notes.md",
+    "ssh -o StrictHostKeyChecking=no host",
+    "git checkout main",
+    "git checkout -b fix/x origin/main",
+    "git checkout -- src/a.ts",
+    "git restore --staged .claude/settings.json",
+    "git diff origin/main -- .claude/settings.json",
+    "git show main:.claude/settings.json",
+    "git commit -m 'say what .claude/settings.json does'",
+    "tar -czf /tmp/x.tgz -C ~ notes",
+    "tar -xf x.tar -C /tmp/q",
+    "tar -xf x.tar",
+    "unzip -l x.zip",
+    "python3 - <<'EOF'\nprint(1)\nEOF",
+    "python3 - <<'EOF'\nopen('/tmp/out','w').write('x')\nEOF",
+    "cat <<'EOF'\ncp /tmp/x ~/.bashrc\nEOF",
+    'echo "cp /tmp/x ~/.bashrc"',
+    "find . -name '*.ts' -exec grep -l x {} +",
+    "find ~/.claude -name '*.json'",
+    "find /tmp/p -name '*.log' -delete",
+    "ls | xargs grep foo",
+    "awk '{print $1}' ~/.bashrc",
+    "f=/tmp/a; echo x > $f",
+    "chmod -R u+w /tmp/x",
+    "chmod -R +x scripts",
+    "echo note >> ~/.claude/projects/x/memory/a.md",
+    "rm ~/.claude/projects/x/memory/*.md",
+    "cd ~/.claude/projects/x/memory && cp /tmp/a.md b.md",
+  ])("raises no card for everyday work: %s", (command) => {
+    expect(shellWritesProtectedFile(command)).toBe(false);
   });
 
   // The same promise BOS-4567 makes for the other checks: one long command can't keep the server busy. No clock is
@@ -286,6 +403,22 @@ describe("Protected-file CEO-first policy guard (BOS-4417)", () => {
     ["bash -cccc1", `bash -${"c".repeat(100_000)}1`],
     ["wrappers with options repeated", "nice -n 5 ".repeat(10_000)],
     ["assignments repeated", "a=1 ".repeat(25_000)],
+    ["patterns repeated", `touch ${"*?a* ".repeat(20_000)}`],
+    ["one long pattern", `touch .${"*b".repeat(50_000)}`],
+    ["pattern in every folder", `touch ${"*/".repeat(50_000)}a`],
+    ["open square brackets", `touch .${"[".repeat(100_000)}`],
+    ["braces repeated", `touch ${"{a,b} ".repeat(17_000)}`],
+    ["braces in one word", `touch ${"{a,b}".repeat(20_000)}`],
+    ["words of open braces", `touch ${`${"{".repeat(990)},a `.repeat(101)}`],
+    ["a variable used many times", `a=${"b".repeat(900)}; touch ${"$a ".repeat(33_100)}`],
+    ["a variable that grows", `a=b;${"a=$a$a;".repeat(14_300)}touch $a`],
+    ["open variable defaults", `touch ${"${a:-".repeat(20_000)}`],
+    ["a long python heredoc", `python3 - <<'EOF'\n${"open('a/b');\n".repeat(8_000)}EOF`],
+    ["substitutions in a heredoc", `cat <<EOF\n${"$(a) ".repeat(20_000)}\nEOF`],
+    ["open substitutions in a heredoc", `cat <<EOF\n${"$(a ".repeat(25_000)}\nEOF`],
+    ["find with many -exec", `find a ${"-exec b {} ; ".replace(";", "\\;").repeat(7_500)}`],
+    ["pipes repeated", "echo a | xargs b |".repeat(5_600)],
+    ["options of an unknown program", `foo ${"-ao b ".repeat(17_000)}`],
   ])("stays quick on a 100,000-character command (%s)", (_label, cmd) => {
     expect(cmd.length).toBeGreaterThanOrEqual(100_000);
     expect(shellWritesProtectedFile(cmd)).toBe(false);

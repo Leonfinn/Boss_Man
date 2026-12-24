@@ -13,7 +13,7 @@
 // put back by hand after it's added here.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -23,6 +23,12 @@ const run = promisify(execFile);
  * A run that ends on one shows its message as it is; any other git failure is wrapped in a plain sentence first.
  */
 export class PlainGitError extends Error {}
+
+/** A ticket's copy the runner refuses as damaged (plain words for the Runs page, the path and the cause under Details). */
+export const damagedCopy = (detail: string) =>
+  new PlainGitError(
+    `This ticket's working copy on the runner is damaged, so the runner won't use it. Delete the ticket's folder from the runner's workspaces and the next run makes a fresh one. Details: ${detail}`,
+  );
 
 /** Keys with no subsection, normalised (section and name lower case). */
 const PLAIN = new Set([
@@ -129,6 +135,8 @@ export class GitConfigGuard {
 
   private hash(file: string): string | null {
     try {
+      // BOS-4417: never read through a link (git would then edit the file it points at) nor wait for ever on a named pipe.
+      if (!lstatSync(file).isFile()) throw new PlainGitError(`The runner stopped because a git settings file isn't a regular file. Details: ${file}`);
       return createHash("sha256").update(readFileSync(file)).digest("hex");
     } catch (err) {
       // No config yet (a clone being made): nothing for git to read either.
