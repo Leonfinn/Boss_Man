@@ -1,21 +1,45 @@
 // BOS-2380: data and database health for the server health box (not server-health.ts, the memory and freeze alerts): free space on the data disk, database size and growth, query limit hits,
 // long-running queries. Read on demand; checkWarnings() runs inside the hourly disk pass (services/disk.ts).
 import { statfsSync } from "node:fs";
-import { and, desc, eq, gte, isNotNull, isNull, sql, type AnyColumn } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, sql, type AnyColumn } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { companies, decisions, runners, serverSizeReadings, settings } from "../db/schema.js";
+import { agents, companies, decisions, runners, serverSizeReadings, settings, tickets } from "../db/schema.js";
 import { limitCounts } from "../db/limit-counts.js";
 import { trackFolders } from "./folder-ceilings.js";
 import { diskBreakdown, foldersOnThisDisk, type DiskBreakdown, type RunnerFolders } from "./disk-breakdown.js";
+import { SCRATCH_TICKET_CEILING_BYTES } from "@boss-man/shared";
 import { DEFAULT_GITHUB_WRITES_PER_HOUR, readGithubWriteHealth, type GithubWriteHealth, type GithubWriteLimiter } from "./github-write-limiter.js";
 import { readActiveGithubRateLimits, type GithubRateLimitEntry } from "./github-rate-limit.js";
 
-export const HEALTH_LIMITS = { warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, growthWarn: 0.5, slowSeconds: 60, diskDaysToFull: 30, diskGrowthWarn: 0.05 };
+export const HEALTH_LIMITS = { warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, growthWarn: 0.5, slowSeconds: 60, diskDaysToFull: 30, diskGrowthWarn: 0.05, backupsMaxBytes: 35 * 1024 ** 3, backupsGrowthWarn: 0.2 };
 const DAY_MS = 86_400_000;
 /** BOS-3476: how many of the biggest tables a day's reading keeps (the card shows the first five). */
 const TABLES_KEPT = 10;
 const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 const dayKey = (d: Date) => d.toISOString().slice(0, 10);
+
+/** BOS-4051: each kept scratch folder's size from the runners' reports of the last three days; two runners reporting one folder keep the bigger figure. */
+export async function reportedScratch(db: Db, now: Date, companyId?: string): Promise<Map<string, number>> {
+  const rows = await db
+    .select({ f: runners.diskScratch })
+    .from(runners)
+    .where(and(isNotNull(runners.diskScratch), gte(runners.diskCheckedAt, new Date(now.getTime() - 3 * DAY_MS)), companyId ? eq(runners.companyId, companyId) : undefined));
+  // not state: built from the database on each call.
+  const sizes = new Map<string, number>();
+  for (const s of rows.flatMap((r) => r.f ?? [])) sizes.set(s.ticketId, Math.max(sizes.get(s.ticketId) ?? 0, s.bytes));
+  return sizes;
+}
+
+/** BOS-4051: whose each scratch folder is. A folder is named by its ticket's id, or by its agent's for runs with no ticket. */
+export async function scratchNames(db: Db, ids: string[]): Promise<Map<string, { name: string; isTicket: boolean }>> {
+  if (!ids.length) return new Map();
+  const titled = await db.select({ id: tickets.id, title: tickets.title }).from(tickets).where(inArray(tickets.id, ids));
+  const people = await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, ids));
+  return new Map<string, { name: string; isTicket: boolean }>([
+    ...titled.map((t): [string, { name: string; isTicket: boolean }] => [t.id, { name: t.title, isTicket: true }]),
+    ...people.map((a): [string, { name: string; isTicket: boolean }] => [a.id, { name: `${a.name}'s runs with no ticket`, isTicket: false }]),
+  ]);
+}
 
 /** First 80 characters of a query with every value removed: quoted text, numbers and $n placeholders become "?". Never parameters. */
 export function maskQuery(text: string): string {
@@ -38,6 +62,20 @@ export type DockerDf = {
   volumes?: { size: number; reclaimable: number };
   containers?: { size: number; reclaimable: number };
 };
+/** BOS-4053: database backup folder sizes as the host reported them (update, rebuild and daily dumps). */
+export type BackupsReport = {
+  totalBytes: number;
+  /** The size limit the clean-up works to (`BOSSMAN_BACKUP_MAX_GB` in .env); 0 when it is off. Absent from an older host script. */
+  limitBytes?: number;
+  bossman: { bytes: number; files: number };
+  rebuild: { bytes: number; files: number };
+  daily: { bytes: number; files: number };
+};
+/** BOS-4053: the size limit in use for the backups: what the host reports, 35 GiB when it reports none, null when it is off. */
+function backupsLimit(bk: BackupsReport | null): number | null {
+  const limit = bk?.limitBytes ?? HEALTH_LIMITS.backupsMaxBytes;
+  return limit > 0 ? limit : null;
+}
 /** One Docker category with its today and 7-day-ago size, for the panel and the warning. */
 export type DockerCategory = { key: "images" | "buildCache" | "volumes" | "containers"; sizeBytes: number; reclaimableBytes: number; weekAgoBytes: number | null };
 
@@ -57,6 +95,11 @@ export type DataHealth = {
   breakdown: DiskBreakdown | null;
   /** BOS-3455: the database's biggest tables today, so a growing database says what grew. Empty when they could not be read. */
   biggestTables: { name: string; bytes: number; /** BOS-3476: its size 7 days ago; null when no week-old reading names it. */ weekAgoBytes: number | null }[];
+  /** BOS-4051: tickets whose kept scratch is over the per-ticket ceiling, biggest first, with their titles, so the Server health
+   * runner-folder list names them. Empty when every ticket is under the ceiling or nothing was measured. */
+  scratch: { ticketId: string; title: string; bytes: number }[];
+  /** BOS-4053: database backup folder sizes from the host report, with 7-day-ago total and the size limit in use (null: switched off). Null: not reported. */
+  backups: (BackupsReport & { weekAgoBytes: number | null; ceilingBytes: number | null }) | null;
   limits: { statementTimeouts: number; poolFull: number; since: "last 24 hours (since the server started if less)" };
   /** BOS-4241: last 24 hours' GitHub writes per kind and token from the hourly write limiter. */
   githubWrites: GithubWriteHealth;
@@ -89,6 +132,8 @@ export function dataHealthService(
     runnerFolders?: () => Promise<RunnerFolders[]>;
     /** BOS-3455: what the daily database backups take together, from the backup service's status row (null when it has none). Default: the settings table. */
     backupsBytes?: () => Promise<number | null>;
+    /** BOS-4053: all database backup folder sizes as the host last reported them (null when none was reported). */
+    backupsReport?: () => Promise<BackupsReport | null>;
     /** BOS-4241: the server's GitHub write limiter, for the last 24 hours' write counts per kind and token. */
     githubWrites?: Pick<GithubWriteLimiter, "stats24h">;
     /** BOS-4319: active GitHub rate-limit waits (repositories Boss Man is waiting on until GitHub's named reset time). Default: the settings table. */
@@ -99,6 +144,7 @@ export function dataHealthService(
   const dataDir = () => deps.dataDir ?? process.env.BOSSMAN_PGLITE_DIR ?? process.cwd();
   const statfs = deps.statfs ?? ((dir: string) => statfsSync(dir));
   const dockerDf = deps.dockerDf ?? (async () => null);
+  const backupsReport = deps.backupsReport ?? (async () => null);
   // BOS-2919 criterion 3: Boss Man's ticket workspaces on the runner, from its last disk report (R54). The most
   // recently checked runner's figure, which is the disk the host report is about; null when none has reported.
   const workspacesBytes =
@@ -160,6 +206,18 @@ export function dataHealthService(
     }
   }
 
+  /** BOS-4051: the kept scratch folders the runner last measured over the per-folder ceiling, biggest first, named so the
+   * Server health runner-folder list says whose they are. Empty when every folder is under it or nothing was measured. */
+  async function overCeilingScratch(): Promise<{ ticketId: string; title: string; bytes: number }[]> {
+    try {
+      const over = [...(await reportedScratch(db, now()))].filter(([, bytes]) => bytes > SCRATCH_TICKET_CEILING_BYTES).sort((a, b) => b[1] - a[1]);
+      const names = await scratchNames(db, over.map(([id]) => id));
+      return over.map(([ticketId, bytes]) => ({ ticketId, title: names.get(ticketId)?.name ?? ticketId, bytes }));
+    } catch {
+      return [];
+    }
+  }
+
   function disk() {
     try {
       const s = statfs(dataDir());
@@ -216,10 +274,12 @@ export function dataHealthService(
     const extraValues: Partial<typeof serverSizeReadings.$inferInsert> = { ...dockerValues };
     if (wsBytes !== null) extraValues.workspacesBytes = wsBytes;
     // BOS-3455: the runner's folders on this disk and the daily backups, kept per day under their keys for the 7-day change.
-    const { here: folders, elsewhereBytes } = d ? foldersOnThisDisk(await runnerFolders().catch(() => []), d.totalBytes) : { here: [], elsewhereBytes: 0 };
+    const { here: folders, elsewhereBytes, opencode } = d ? foldersOnThisDisk(await runnerFolders().catch(() => []), d.totalBytes) : { here: [], elsewhereBytes: 0, opencode: undefined };
     const backups = await backupsBytes().catch(() => null);
+    const bkReport = await backupsReport().catch(() => null);
     const parts: Record<string, number> = Object.fromEntries(folders.map((f) => [f.key, f.bytes]));
     if (backups !== null) parts.backups = backups;
+    if (bkReport !== null) parts.allBackups = bkReport.totalBytes;
     const hasParts = Object.keys(parts).length > 0;
     if (bytes !== null) {
       // BOS-2919: the day's first reading wins the disk and database figures, but Docker and workspace figures can
@@ -239,8 +299,13 @@ export function dataHealthService(
         }
         await db.update(serverSizeReadings).set(fill).where(eq(serverSizeReadings.day, day));
       }
-      // Same rule for the parts: the first set of the day is kept, a later one only fills a day that has none.
-      if (hasParts) await db.update(serverSizeReadings).set({ parts }).where(and(eq(serverSizeReadings.day, day), isNull(serverSizeReadings.parts)));
+      // Same rule for the parts: the first reading of the day wins per key; later readings only fill keys not yet recorded.
+      if (hasParts) {
+        await db
+          .update(serverSizeReadings)
+          .set({ parts: sql`(${JSON.stringify(parts)}::jsonb || coalesce(${serverSizeReadings.parts}, '{}'::jsonb))` })
+          .where(eq(serverSizeReadings.day, day));
+      }
       // BOS-3476: the same for the biggest tables, so a week later the card can say which table grew.
       if (tables.length) await db.update(serverSizeReadings).set({ tables: Object.fromEntries(tables.map((t) => [t.name, t.bytes])) }).where(and(eq(serverSizeReadings.day, day), isNull(serverSizeReadings.tables)));
     }
@@ -267,8 +332,24 @@ export function dataHealthService(
     }
     const wsWeekRaw = weekRow?.workspacesBytes ?? null;
     const workspaces = wsBytes === null ? null : { sizeBytes: wsBytes, weekAgoBytes: wsWeekRaw === null ? null : Number(wsWeekRaw) };
-    const breakdown = d ? diskBreakdown({ usedBytes: d.totalBytes - d.freeBytes, docker, folders, elsewhereBytes, reservedBytes: d.reservedBytes, backupsBytes: backups, databaseBytes: bytes, weekAgoParts: weekRow?.parts ?? null }) : null;
-    return { dayAgo: near(1), weekAgo: near(7), history, diskHistory, diskWeekAgoUsed, docker, workspaces, breakdown, weekAgoTables: weekRow?.tables ?? null };
+    const backupsWeekRaw = weekRow?.parts?.allBackups ?? null;
+    const backupsWeekAgo = typeof backupsWeekRaw === "number" && Number.isFinite(backupsWeekRaw) ? backupsWeekRaw : null;
+    const breakdown = d
+      ? diskBreakdown({
+          usedBytes: d.totalBytes - d.freeBytes,
+          docker,
+          folders,
+          elsewhereBytes,
+          reservedBytes: d.reservedBytes,
+          backupsBytes: backups,
+          allBackupsBytes: bkReport ? bkReport.totalBytes : null,
+          backupsCeilingBytes: backupsLimit(bkReport),
+          databaseBytes: bytes,
+          weekAgoParts: weekRow?.parts ?? null,
+          ...(opencode ? { opencode } : {}),
+        })
+      : null;
+    return { dayAgo: near(1), weekAgo: near(7), history, diskHistory, diskWeekAgoUsed, docker, workspaces, breakdown, bkReport, backupsWeekAgo, weekAgoTables: weekRow?.tables ?? null };
   }
 
   /** BOS-2918: the disk's 7-day rate, from today's used bytes against the reading 7 days ago. Null without a week-old reading. */
@@ -310,7 +391,17 @@ export function dataHealthService(
     return best.reclaimable < 0 ? `${best.name} +${gb(best.grew)} this week` : `${best.name} +${gb(best.grew)} this week; ${gb(best.reclaimable)} in all can be freed`;
   }
 
-  function warningsFor(d: ReturnType<typeof disk>, bytes: number | null, weekAgo: number | null, diskWeekAgoUsed: number | null = null, docker: DockerCategory[] = [], workspaces: DataHealth["workspaces"] = null, breakdown: DiskBreakdown | null = null): string[] {
+  function warningsFor(
+    d: ReturnType<typeof disk>,
+    bytes: number | null,
+    weekAgo: number | null,
+    diskWeekAgoUsed: number | null = null,
+    docker: DockerCategory[] = [],
+    workspaces: DataHealth["workspaces"] = null,
+    breakdown: DiskBreakdown | null = null,
+    bk: BackupsReport | null = null,
+    backupsWeekAgo: number | null = null,
+  ): string[] {
     const out: string[] = [];
     const trend = diskTrend(d, diskWeekAgoUsed);
     if (d && trend) {
@@ -332,6 +423,27 @@ export function dataHealthService(
     if (bytes !== null && weekAgo !== null && weekAgo > 0 && bytes / weekAgo - 1 > HEALTH_LIMITS.growthWarn) {
       out.push(`The database grew ${Math.round((bytes / weekAgo - 1) * 100)}% in 7 days, from ${gb(weekAgo)} to ${gb(bytes)}.`);
     }
+    // BOS-4053: alert when all database backup folders together pass the size limit in use or grow over 20% in 7 days, naming the
+    // three folder sizes. Growth counts only over half the limit (half the default when it is off): a new install fills its
+    // first two weeks of copies, and a small total that doubles is not a disk problem.
+    if (bk !== null) {
+      const limit = backupsLimit(bk);
+      const over = limit !== null && bk.totalBytes > limit;
+      const big = bk.totalBytes > (limit ?? HEALTH_LIMITS.backupsMaxBytes) / 2;
+      const grew = big && backupsWeekAgo !== null && backupsWeekAgo > 0 && bk.totalBytes / backupsWeekAgo - 1 > HEALTH_LIMITS.backupsGrowthWarn;
+      if (over || grew) {
+        const folders = `update backups ${gb(bk.bossman.bytes)} (${bk.bossman.files}), rebuild backups ${gb(bk.rebuild.bytes)} (${bk.rebuild.files}), daily backups ${gb(bk.daily.bytes)} (${bk.daily.files})`;
+        if (over && grew) {
+          const pct = Math.round((bk.totalBytes / backupsWeekAgo - 1) * 100);
+          out.push(`Database backups use ${gb(bk.totalBytes)}, over the ${gb(limit)} limit and up ${pct}% in 7 days from ${gb(backupsWeekAgo)} (${folders}).`);
+        } else if (over) {
+          out.push(`Database backups use ${gb(bk.totalBytes)}, over the ${gb(limit)} limit (${folders}).`);
+        } else if (grew) {
+          const pct = Math.round((bk.totalBytes / backupsWeekAgo - 1) * 100);
+          out.push(`Database backups grew ${pct}% in 7 days, from ${gb(backupsWeekAgo)} to ${gb(bk.totalBytes)} (${folders}).`);
+        }
+      }
+    }
     return out;
   }
 
@@ -341,7 +453,7 @@ export function dataHealthService(
       const d = disk();
       const bytes = await dbBytes();
       const tables = await biggestTables();
-      const { dayAgo, weekAgo, history, diskHistory, diskWeekAgoUsed, docker, workspaces, breakdown, weekAgoTables } = await recordAndRead(bytes, d, tables);
+      const { dayAgo, weekAgo, history, diskHistory, diskWeekAgoUsed, docker, workspaces, breakdown, bkReport, backupsWeekAgo, weekAgoTables } = await recordAndRead(bytes, d, tables);
       const trend = diskTrend(d, diskWeekAgoUsed);
       return {
         diskHistory,
@@ -353,6 +465,8 @@ export function dataHealthService(
         workspaces,
         breakdown,
         biggestTables: tables.slice(0, 5).map((t) => ({ ...t, weekAgoBytes: typeof weekAgoTables?.[t.name] === "number" ? Number(weekAgoTables[t.name]) : null })),
+        scratch: await overCeilingScratch(),
+        backups: bkReport ? { ...bkReport, weekAgoBytes: backupsWeekAgo, ceilingBytes: backupsLimit(bkReport) } : null,
         limits: { ...limitCounts(now().getTime()), since: "last 24 hours (since the server started if less)" },
         githubWrites: await readGithubWriteHealth(db, { limiter: deps.githubWrites, atMs: now().getTime() }).catch(() =>
           deps.githubWrites
@@ -361,7 +475,7 @@ export function dataHealthService(
         ),
         slowQueries: await slowQueries(),
         githubRateLimits: await githubRateLimits().catch(() => []),
-        warnings: warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown),
+        warnings: warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown, bkReport, backupsWeekAgo),
       };
     },
 
@@ -369,8 +483,8 @@ export function dataHealthService(
     async checkWarnings(): Promise<number> {
       const d = disk();
       const bytes = await dbBytes();
-      const { weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown } = await recordAndRead(bytes, d, await biggestTables());
-      const warnings = warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown);
+      const { weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown, bkReport, backupsWeekAgo } = await recordAndRead(bytes, d, await biggestTables());
+      const warnings = warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown, bkReport, backupsWeekAgo);
       if (!warnings.length) return 0;
       let raised = 0;
       for (const c of await db.select({ id: companies.id }).from(companies)) {

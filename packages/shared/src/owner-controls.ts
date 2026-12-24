@@ -286,7 +286,9 @@ export const OWNER_CONTROLS = {
   Account: ["Change password", "Sign out other devices"],
   // Spend, the hold and the Claude accounts' order, and adding or editing a funding source.
   // A Google subscription's card signs in to Google's agy on the runner (BOS-3379).
-  Funding: ["Save", "Add funding source", "Add limit", "Edit", "Delete", "Cancel", "Download CSV", "Sign in to Google", "Get a new link", "Send code", "Sign out of Google", "Check now", "Starting", "Sending"],
+  Funding: ["Save", "Add funding source", "Add limit", "Edit", "Delete", "Cancel", "Download CSV", "Sign in to Google", "Get a new link", "Send code", "Sign out of Google", "Check now", "Starting", "Sending",
+    // DR-099 (BOS-4677): the shares between companies on a subscription's card.
+    "Set shares", "Change shares", "Save shares", "Remove all shares"],
   // Every stored credential: adding one (the Claude token included), granting and rotating it.
   Secrets: ["Revoke", "Rotate", "Delete", "Check with Claude", "Check", "Remove"],
   // The "What this shows" card's button when there is too little data (BOS-1937).
@@ -317,6 +319,8 @@ export const OWNER_FIELDS = {
   Settings: ["Find a setting"],
   Setup: [
     "Company name", "What it's for", "Project name", "The CEO", "Title", "Description", "Give it to",
+    // The company step's own run time limit (BOS-3666).
+    "Longest an agent may work in one go (minutes)",
     // The connect step's value box (BOS-2815); each key's box takes the provider's name, so it is not one fixed label.
     "The setup token",
     // The git-token step's box (BOS-2823), then the funding panel Setup shares with Settings and Projects. Since
@@ -503,6 +507,8 @@ export const OWNER_FIELDS = {
     "Cap per month (USD)", "At the limit",
     // The code Google shows after its sign-in page (BOS-3379).
     "Code from Google",
+    // The shares between companies on a subscription's card (BOS-4677): the two choices for an unused share.
+    "Lend it to the others as the week goes by (recommended)", "Keep it until the reset",
   ],
   // "Add" is the kind of credential to add (Claude token, GitHub token, Other…). "Ends on" is the token's own end date (BOS-2825).
   Secrets: ["Add", "Value", "Name", "Variable name", "Ends on", "Rotate: new value"],
@@ -531,7 +537,7 @@ export const OWNER_TABS = {
  * the web app and fails when an entry here is no longer on its page or a literal Section title is missing here.
  */
 export const OWNER_SECTIONS = {
-  Funding: ["Funding sources", "Caps per project", "What the provider controls"],
+  Funding: ["Funding sources", "Caps per project", "What the provider controls", "Shares between companies"],
   Secrets: ["All stored secrets"],
   "Tools and deploys": ["Tool servers (MCP)", "Penpot", "Deploy targets", "If the git host protects the tag"],
   Reviews: ["Reviews"],
@@ -541,7 +547,7 @@ export const OWNER_SECTIONS = {
   ],
   Watchdog: ["Watchdog"],
   Permissions: ["Permission rules", "Advice on permission cards", "Second opinion", "Second opinion from a model (optional)", "Agent fence", "Setting up a host", "Try a command"],
-  Updates: ["Updates", "Other actions", "Now running", "Recent updates", "Stop all work", "Server health", "What the host said"],
+  Updates: ["Updates", "Other actions", "Now running", "Recent updates", "Updates and held starts", "Stop all work", "Server health", "What the host said"],
   "Limits and checks": ["Agents at once", "Tickets in progress", "Checks", "Check workers"],
   Runner: ["Runner", "Add-ons", "Workspace disk"],
   Email: ["Outgoing email", "Main's CI"],
