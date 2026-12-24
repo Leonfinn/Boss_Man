@@ -1702,6 +1702,13 @@
       "when": 1798095357837,
       "tag": "0261_uneven_blade",
       "breakpoints": true
+    },
+    {
+      "idx": 262,
+      "version": "7",
+      "when": 1798100503499,
+      "tag": "0262_company_lessons",
+      "breakpoints": true
     }
   ]
 }

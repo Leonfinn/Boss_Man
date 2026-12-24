@@ -248,6 +248,13 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\blanding turn\b/i,
   },
   {
+    // BOS-3462: the lesson card's scope choice, shown as "Every project in this company" on Decisions.
+    id: "every-project",
+    term: "Every project in this company",
+    meaning: "A lesson you keep for the whole company, not one project: every project's agents read it from then on, including projects you start later.",
+    pattern: /\bevery project in this company\b/i,
+  },
+  {
     // BOS-3729: the "Updates and held starts" table on Settings → Server and runner → Updates.
     id: "held-starts",
     term: "Held starts",
