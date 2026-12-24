@@ -120,6 +120,27 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 5e5e9512f75636fe0d82b01221b38d5e82a62cc3 -->
 
+## 24 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Settings → Funding: on a subscription's card, **By company** now shows how much of each weekly limit each of your companies has used, in percent. A last line shows use from outside Boss Man, and together the lines add up to the plan's own reading. The split between companies is an estimate, worked out from what each company's work would cost at list price. It is there for you to read and doesn't hold any work. The last 7 days' tokens are still shown below it.
+- Finished work that touches the same files as approved work: Boss Man now tries the merge first, and holds a task's reviews only when the two changes really clash. The tag on the board names the other task and the file, for example "Held · clashes with FERN-12 in app.ts". Before, sharing a file was enough to be held. Tasks already held are tested again, and the ones that don't clash are released by themselves. This takes effect after you update the runners.
+- Settings → Server and runner → Updates, on a ready-made images install: when the updater replaces itself and has something to tell you, the page now shows it until you choose **Got it**. An example is "Its network name didn't attach straight away; it reconnects by itself within 5 minutes. No action is needed." Before, that notice was never shown.
+- Agents' commands: an agent can now search its own scratch folder (where it keeps test scripts and logs) with a read-only `find` without you getting a permission card. A `find` that deletes files is still checked as before.
+- Agents' commands: when an agent sends a very long command, the safety check no longer keeps the server busy for several seconds.
+- Agents that use OpenCode: when the clean-up of old sessions keeps failing, the warning now says which part failed: removing old sessions, or giving the freed space back to the disk. Before, it always said that old sessions were not being removed.
+- Checks: a merge check no longer takes the last free place that a quick check could use, so new work doesn't have to wait for a long merge check to end. There are two exceptions: a merge that repairs a failing main version, and a company with only one such place when no other machine could take the merge.
+- GitHub, if you set up a second account for checks: when GitHub refuses to take a merge copy because that account is suspended or blocked, or its token was revoked, Boss Man now pauses GitHub's checks at once. You get one card saying what GitHub said, not one for each merge. The waiting merges start again by themselves when the pause ends: after six hours, or as soon as you give Boss Man a new token. Your own GitHub token is never used in its place.
+- Done when lines: when an agent's report repeats the wording of a line, such as "failing" where the line says "fails", Boss Man no longer reads that as a failed check.
+- Tool servers that read web pages: the example file and its guide now say that each tool server needs its own guard and its own volume, and how to fill in the start command if your old Compose file set one.
+
+**In image 0.1.0-beta.7**
+
+- Agents that use OpenCode: on a very large history, giving the freed space back to the disk could run past its time limit and fail. It now works in smaller steps. This takes effect after you update the runners.
+- Agents that use OpenCode: when all your OpenCode agents share one history (**Agent fence** is off), the warning about a history over its size limit now says that the clean-up can briefly hold new runs for all of them. Before, it said only one agent's runs would wait.
+- Done when lines: a pass reported for one line is no longer also counted for another line that uses similar words.
+
 ## 23 December 2026
 
 **In image 0.1.0-beta.7**
