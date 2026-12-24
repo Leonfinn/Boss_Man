@@ -2,7 +2,7 @@
 // company's runs cost on it) and hands it over. The one reader: the Funding card, server_status and the
 // scheduler (share-holds.ts) use it, so no two of them can give a different figure. It keeps nothing in memory, so an update or a
 // restart changes no figure.
-import { and, eq, gt, gte, notExists, sql } from "drizzle-orm";
+import { and, eq, gt, gte, isNull, notExists, or, sql } from "drizzle-orm";
 import { isWeeklyMeter, meterAccuracy, shareMeter, weighUse, type MeterAccuracy, type MeterInput, type MeterShare, type PlanReading } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, costEvents, fundingSources, quotaSamples, runs } from "../db/schema.js";
@@ -21,25 +21,32 @@ const bucket = (e: ReturnType<typeof sql>) => sql`date_bin('15 minutes', ${e}, '
  * their tokens. The cost check is `not exists`, never `not in (select ...)`: Postgres answers that one from a hash table only
  * while it expects the list to fit in work_mem, and past that (about 210,000 cost rows on every account together) reads
  * the whole list again for each run, 20 s instead of 0.02 s. Exported so the test can read its query plan.
+ *
+ * `offset 0` makes Postgres find the runs with no cost first and ask `servedBy` only about those (BOS-4698). Asked together,
+ * it looked up the bookings of every older run with no account of its own, then threw nearly all of them away for having a
+ * cost: two lookups a run instead of one.
  */
 export function uncostedRuns(db: Db, sourceId: string, since: Date, now: Date) {
   const done = sql`coalesce(${runs.endedAt}, ${runs.startedAt})`;
+  // Another account's runs are left out here already: a plain column check, before any lookup.
+  const maybeServed = or(eq(runs.fundingSourceId, sourceId), isNull(runs.fundingSourceId));
   const costed = db
     .select({ one: sql`1` })
     .from(costEvents)
     .where(and(eq(costEvents.runId, runs.id), gt(costEvents.costMicros, 0), gte(costEvents.occurredAt, new Date(since.getTime() - 2 * 86_400_000))));
+  const inRange = and(gte(runs.startedAt, new Date(since.getTime() - 86_400_000)), sql`${done} >= ${since.toISOString()}::timestamptz`, sql`${done} <= ${now.toISOString()}::timestamptz`);
   return db
     .select({
       at: ms(sql`max(${done})`),
-      companyId: runs.companyId,
-      model: runs.model,
+      companyId: sql<string>`${runs.companyId}`,
+      model: sql<string | null>`${runs.model}`,
       input: sql<number>`coalesce(sum(${runs.inputTokens}), 0)::float8`,
       output: sql<number>`coalesce(sum(${runs.outputTokens}), 0)::float8`,
       cacheRead: sql<number>`coalesce(sum(${runs.cachedReadTokens}), 0)::float8`,
       cacheWrite: sql<number>`coalesce(sum(${runs.cachedWriteTokens}), 0)::float8`,
     })
-    .from(runs)
-    .where(and(gte(runs.startedAt, new Date(since.getTime() - 86_400_000)), sql`${done} >= ${since.toISOString()}::timestamptz`, sql`${done} <= ${now.toISOString()}::timestamptz`, servedBy(sourceId), notExists(costed)))
+    .from(sql`(select * from ${runs} where ${and(inRange, maybeServed, notExists(costed))} offset 0) as ${runs}`)
+    .where(servedBy(sourceId))
     .groupBy(bucket(done), runs.companyId, runs.model);
 }
 
