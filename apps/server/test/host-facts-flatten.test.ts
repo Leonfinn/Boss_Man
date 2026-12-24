@@ -178,11 +178,13 @@ describe("flattenHostRecord: database backup sizes (BOS-4053)", () => {
       ...base(),
       backups: {
         totalBytes: 30_000_000_000,
+        limitBytes: 0,
         bossman: { bytes: 12_000_000_000, files: 7 },
         rebuild: { bytes: 2_000_000_000, files: 1 },
         daily: { bytes: 16_000_000_000, files: 9 },
       },
     });
+    expect(flat["backups.limitBytes"]).toBe("0");
     expect(flat["backups.totalBytes"]).toBe("30000000000");
     expect(flat["backups.bossman.bytes"]).toBe("12000000000");
     expect(flat["backups.bossman.files"]).toBe("7");

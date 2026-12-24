@@ -91,7 +91,7 @@ A server update always takes a backup first. `scripts/deploy.sh`, the host deplo
 
 Between updates the `backup` service in the Compose stack makes one more backup a day, named `daily-YYYY-MM-DD-HHMM.sql.gz`, and keeps the newest 14 of those. It needs no setup: an update starts it if your install does not have it yet. Its files are in a `daily` folder inside the backup folder, readable by you as the folder's owner; to restore one, give its path, for example `../daily/daily-YYYY-MM-DD-HHMM.sql.gz`. See [docs/29-tune-and-troubleshoot.md](29-tune-and-troubleshoot.md#backups-where-they-are-saved).
 
-After each update, old backups of all three kinds are removed by one set of rules: at most 14 of each kind, no `rebuild-` file over 7 days old, and at most 35 GiB in all. The newest backup of each kind always stays, and nothing is removed while the newest daily backup is missing or over 24 hours old. See [Which backups are removed](29-tune-and-troubleshoot.md#which-backups-are-removed).
+After each update, old backups of all three kinds are removed by one set of rules: at most 14 of each kind, no `rebuild-` file over 7 days old, and at most 35 GiB in all (`BOSSMAN_BACKUP_KEEP` and `BOSSMAN_BACKUP_MAX_GB` in `.env` change the numbers). The newest backup of each kind always stays, and nothing is removed while the newest daily backup is missing or over 24 hours old. See [Which backups are removed](29-tune-and-troubleshoot.md#which-backups-are-removed).
 
 Keep a copy of `secrets/master.key` on another machine. Boss Man encrypts stored secrets with this key, so a backup is no use without it.
 

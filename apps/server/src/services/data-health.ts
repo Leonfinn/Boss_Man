@@ -41,10 +41,17 @@ export type DockerDf = {
 /** BOS-4053: database backup folder sizes as the host reported them (update, rebuild and daily dumps). */
 export type BackupsReport = {
   totalBytes: number;
+  /** The size limit the clean-up works to (`BOSSMAN_BACKUP_MAX_GB` in .env); 0 when it is off. Absent from an older host script. */
+  limitBytes?: number;
   bossman: { bytes: number; files: number };
   rebuild: { bytes: number; files: number };
   daily: { bytes: number; files: number };
 };
+/** BOS-4053: the size limit in use for the backups: what the host reports, 35 GiB when it reports none, null when it is off. */
+function backupsLimit(bk: BackupsReport | null): number | null {
+  const limit = bk?.limitBytes ?? HEALTH_LIMITS.backupsMaxBytes;
+  return limit > 0 ? limit : null;
+}
 /** One Docker category with its today and 7-day-ago size, for the panel and the warning. */
 export type DockerCategory = { key: "images" | "buildCache" | "volumes" | "containers"; sizeBytes: number; reclaimableBytes: number; weekAgoBytes: number | null };
 
@@ -64,8 +71,8 @@ export type DataHealth = {
   breakdown: DiskBreakdown | null;
   /** BOS-3455: the database's biggest tables today, so a growing database says what grew. Empty when they could not be read. */
   biggestTables: { name: string; bytes: number; /** BOS-3476: its size 7 days ago; null when no week-old reading names it. */ weekAgoBytes: number | null }[];
-  /** BOS-4053: database backup folder sizes from the host report, with 7-day-ago total and ceiling. Null: not reported. */
-  backups: (BackupsReport & { weekAgoBytes: number | null; ceilingBytes: number }) | null;
+  /** BOS-4053: database backup folder sizes from the host report, with 7-day-ago total and the size limit in use (null: switched off). Null: not reported. */
+  backups: (BackupsReport & { weekAgoBytes: number | null; ceilingBytes: number | null }) | null;
   limits: { statementTimeouts: number; poolFull: number; since: "last 24 hours (since the server started if less)" };
   /** BOS-4241: last 24 hours' GitHub writes per kind and token from the hourly write limiter. */
   githubWrites: GithubWriteHealth;
@@ -297,7 +304,7 @@ export function dataHealthService(
           reservedBytes: d.reservedBytes,
           backupsBytes: backups,
           allBackupsBytes: bkReport ? bkReport.totalBytes : null,
-          backupsCeilingBytes: HEALTH_LIMITS.backupsMaxBytes,
+          backupsCeilingBytes: backupsLimit(bkReport),
           databaseBytes: bytes,
           weekAgoParts: weekRow?.parts ?? null,
         })
@@ -376,17 +383,21 @@ export function dataHealthService(
     if (bytes !== null && weekAgo !== null && weekAgo > 0 && bytes / weekAgo - 1 > HEALTH_LIMITS.growthWarn) {
       out.push(`The database grew ${Math.round((bytes / weekAgo - 1) * 100)}% in 7 days, from ${gb(weekAgo)} to ${gb(bytes)}.`);
     }
-    // BOS-4053: alert when all database backup folders together pass 35 GiB or grow over 20% in 7 days, naming the three folder sizes.
+    // BOS-4053: alert when all database backup folders together pass the size limit in use or grow over 20% in 7 days, naming the
+    // three folder sizes. Growth counts only over half the limit (half the default when it is off): a new install fills its
+    // first two weeks of copies, and a small total that doubles is not a disk problem.
     if (bk !== null) {
-      const over = bk.totalBytes > HEALTH_LIMITS.backupsMaxBytes;
-      const grew = backupsWeekAgo !== null && backupsWeekAgo > 0 && bk.totalBytes / backupsWeekAgo - 1 > HEALTH_LIMITS.backupsGrowthWarn;
+      const limit = backupsLimit(bk);
+      const over = limit !== null && bk.totalBytes > limit;
+      const big = bk.totalBytes > (limit ?? HEALTH_LIMITS.backupsMaxBytes) / 2;
+      const grew = big && backupsWeekAgo !== null && backupsWeekAgo > 0 && bk.totalBytes / backupsWeekAgo - 1 > HEALTH_LIMITS.backupsGrowthWarn;
       if (over || grew) {
         const folders = `update backups ${gb(bk.bossman.bytes)} (${bk.bossman.files}), rebuild backups ${gb(bk.rebuild.bytes)} (${bk.rebuild.files}), daily backups ${gb(bk.daily.bytes)} (${bk.daily.files})`;
         if (over && grew) {
           const pct = Math.round((bk.totalBytes / backupsWeekAgo - 1) * 100);
-          out.push(`Database backups use ${gb(bk.totalBytes)}, over the ${gb(HEALTH_LIMITS.backupsMaxBytes)} limit and up ${pct}% in 7 days from ${gb(backupsWeekAgo)} (${folders}).`);
+          out.push(`Database backups use ${gb(bk.totalBytes)}, over the ${gb(limit)} limit and up ${pct}% in 7 days from ${gb(backupsWeekAgo)} (${folders}).`);
         } else if (over) {
-          out.push(`Database backups use ${gb(bk.totalBytes)}, over the ${gb(HEALTH_LIMITS.backupsMaxBytes)} limit (${folders}).`);
+          out.push(`Database backups use ${gb(bk.totalBytes)}, over the ${gb(limit)} limit (${folders}).`);
         } else if (grew) {
           const pct = Math.round((bk.totalBytes / backupsWeekAgo - 1) * 100);
           out.push(`Database backups grew ${pct}% in 7 days, from ${gb(backupsWeekAgo)} to ${gb(bk.totalBytes)} (${folders}).`);
@@ -414,7 +425,7 @@ export function dataHealthService(
         workspaces,
         breakdown,
         biggestTables: tables.slice(0, 5).map((t) => ({ ...t, weekAgoBytes: typeof weekAgoTables?.[t.name] === "number" ? Number(weekAgoTables[t.name]) : null })),
-        backups: bkReport ? { ...bkReport, weekAgoBytes: backupsWeekAgo, ceilingBytes: HEALTH_LIMITS.backupsMaxBytes } : null,
+        backups: bkReport ? { ...bkReport, weekAgoBytes: backupsWeekAgo, ceilingBytes: backupsLimit(bkReport) } : null,
         limits: { ...limitCounts(now().getTime()), since: "last 24 hours (since the server started if less)" },
         githubWrites: await readGithubWriteHealth(db, { limiter: deps.githubWrites, atMs: now().getTime() }).catch(() =>
           deps.githubWrites

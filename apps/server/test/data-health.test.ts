@@ -597,4 +597,57 @@ describe("database backup ceiling and disk alert (BOS-4053)", () => {
     await ok.db.insert(serverSizeReadings).values({ day: "2026-11-16", dbBytes: 50_000_000, parts: { allBackups: 20 * GB } });
     expect(await ok.svc.checkWarnings()).toBe(0);
   });
+
+  const weekAgo = (db: Awaited<ReturnType<typeof setup>>["db"], bytes: number) => db.insert(serverSizeReadings).values({ day: "2026-11-16", dbBytes: 50_000_000, parts: { allBackups: bytes } });
+  const question = async (s: Awaited<ReturnType<typeof setup>>) => (await s.db.select().from(decisions).where(eq(decisions.companyId, s.companyId))).map((c) => c.question).join("\n");
+
+  it("says nothing about a new install filling its first weeks of backups: growth counts only over half the limit", async () => {
+    const small = await setup({ backupsReport: async () => makeBackups(0.2, 0, 0.2) }); // about 400 MB today, 50 MB a week ago
+    await weekAgo(small.db, 50 * 1024 ** 2);
+    expect(await small.svc.checkWarnings()).toBe(0);
+    await close?.();
+
+    const file = 6 * 1024 ** 2; // one small file a week ago, eight today
+    const few = await setup({ backupsReport: async () => ({ totalBytes: 8 * file, bossman: { bytes: 0, files: 0 }, rebuild: { bytes: 0, files: 0 }, daily: { bytes: 8 * file, files: 8 } }) });
+    await weekAgo(few.db, file);
+    expect(await few.svc.checkWarnings()).toBe(0);
+    await close?.();
+
+    // Doubled, but still at half of 35 GiB; a little over half does raise it.
+    const half = await setup({ backupsReport: async () => makeBackups(8, 0, 9.5) });
+    await weekAgo(half.db, 8 * GB);
+    expect(await half.svc.checkWarnings()).toBe(0);
+    await close?.();
+    const past = await setup({ backupsReport: async () => makeBackups(8, 0, 10) });
+    await weekAgo(past.db, 8 * GB);
+    expect(await past.svc.checkWarnings()).toBe(1);
+  });
+
+  it("works to the limit set in .env as the host reports it: 60 GiB", async () => {
+    const limitBytes = 60 * GB;
+    const under = await setup({ backupsReport: async () => ({ ...makeBackups(25, 0, 25), limitBytes }) });
+    const h = await under.svc.read();
+    expect(h.warnings).toEqual([]);
+    expect(h.backups?.ceilingBytes).toBe(limitBytes);
+    expect(h.breakdown?.parts.find((p) => p.key === "backups")?.ceiling).toBe(limitBytes);
+    expect(await under.svc.checkWarnings()).toBe(0);
+    await close?.();
+
+    const over = await setup({ backupsReport: async () => ({ ...makeBackups(31, 0, 30), limitBytes }) });
+    expect(await over.svc.checkWarnings()).toBe(1);
+    expect(await question(over)).toMatch(/Database backups use 61\.0 GB, over the 60\.0 GB limit/);
+  });
+
+  it("raises no size alert when the limit is off, and still says when a large total grows fast", async () => {
+    const off = await setup({ backupsReport: async () => ({ ...makeBackups(40, 0, 40), limitBytes: 0 }) });
+    const h = await off.svc.read();
+    expect(h.warnings).toEqual([]);
+    expect(h.backups?.ceilingBytes).toBeNull();
+    expect(h.breakdown?.parts.find((p) => p.key === "backups")?.ceiling).toBeNull();
+    await weekAgo(off.db, 40 * GB);
+    expect(await off.svc.checkWarnings()).toBe(1);
+    const text = await question(off);
+    expect(text).toMatch(/Database backups grew 100% in 7 days, from 40\.0 GB to 80\.0 GB/);
+    expect(text).not.toMatch(/over the .* limit/);
+  });
 });

@@ -103,7 +103,7 @@ The host deployer will not apply changes to these files:
 - anything in `deploy/`, apart from the Penpot and ntfy files (see [Phone notifications](/guides/phone-notifications) and [Add-ons](/guides/add-ons))
 - Dockerfiles
 - `.env` files, `.npmrc` and `.dockerignore`
-- the scripts `deploy.sh`, `rebuild-live.sh`, `update-runner.sh`, `host-deployer.sh` and `install-deployer.sh`
+- the scripts `deploy.sh`, `rebuild-live.sh`, `update-runner.sh`, `host-deployer.sh`, `install-deployer.sh`, `daily-backup.sh` and `prune-backups.sh`
 
 Boss Man shows a card for these. The card lists the steps under **What you'll need to do**, so you can read them before you choose **Approve**. Then run them on the machine. If the card says "Don't press Approve yet", the machine has not reported where Boss Man is installed, so there are no steps to show. Ask the CEO in chat for the exact commands.
 
@@ -117,7 +117,9 @@ Backups go in the install folder, next to `src`, unless you set `BOSSMAN_BACKUP_
 - `penpot-YYYY-MM-DD-HHMM.tar`: made by `scripts/backup-penpot.sh`
 - `daily-YYYY-MM-DD-HHMM.sql.gz`: made once a day by the `backup` service, newest 14 kept, in a `daily` folder inside the backup folder. You set nothing up; Settings → Server shows when the last one was made, and you get one alert if it is over 36 hours old. It is not an off-site copy, so copy the folder somewhere else now and then.
 
-The `bossman-`, `rebuild-` and `daily-` files together stay under 35 GiB: when they are over, the older ones are removed. The newest of each kind always stays, and nothing is removed while the newest daily backup is missing or over 24 hours old. To change the numbers, set `BOSSMAN_BACKUP_KEEP` (14) or `BOSSMAN_BACKUP_MAX_GB` (35) in `.env`. You get an alert if the backups go over 35 GiB or grow by more than 20% in 7 days.
+The `bossman-`, `rebuild-` and `daily-` files together stay under 35 GiB: when they are over, the older ones are removed. This runs at each update, and also once a day if you use the host deployer. The newest of each kind always stays, and nothing is removed while the newest daily backup is missing or over 24 hours old.
+
+To change the numbers, set `BOSSMAN_BACKUP_KEEP` (14) or `BOSSMAN_BACKUP_MAX_GB` (35, or `off`) in `.env`. If you keep more files, raise the size too. With the host deployer you get an alert if the backups go over the size you set, or if they take over half of it and grow by more than 20% in 7 days.
 
 ## Check a backup restores
 

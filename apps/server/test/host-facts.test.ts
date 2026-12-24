@@ -235,5 +235,13 @@ describe("backupsReport (BOS-4053)", () => {
     expect(await hostFactsService({ dir: absent }).backupsReport()).toBeNull();
     const bad = await withHost({ version: 1, name: "nas01", writtenAt: "2026-11-05T00:00:00Z", ownership: [], backups: { totalBytes: "big" } });
     expect(await hostFactsService({ dir: bad }).backupsReport()).toBeNull();
+    // The limit in use comes along (0: off); one that cannot be read never costs the sizes.
+    const withLimit = async (limitBytes: unknown) =>
+      hostFactsService({ dir: await withHost({ version: 1, name: "nas01", writtenAt: "2026-11-05T00:00:00Z", ownership: [], backups: { ...backups, limitBytes } }) }).backupsReport();
+    expect(await withLimit(0)).toEqual({ ...backups, limitBytes: 0 });
+    expect(await withLimit(64_424_509_440)).toEqual({ ...backups, limitBytes: 64_424_509_440 });
+    const unread = await withLimit("lots");
+    expect(unread).toMatchObject(backups);
+    expect(unread?.limitBytes).toBeUndefined();
   });
 });

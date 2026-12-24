@@ -95,10 +95,12 @@ const HostRecord = z.object({
     })
     .optional()
     .catch(undefined),
-  /** BOS-4053: database backup folder sizes in bytes and file counts (update, rebuild and daily dumps). */
+  /** BOS-4053: database backup folder sizes in bytes and file counts (update, rebuild and daily dumps), and the size limit
+   * the clean-up works to (0: off). A limit in another shape reads as absent, never as no sizes at all. */
   backups: z
     .object({
       totalBytes: z.number().int().nonnegative(),
+      limitBytes: z.number().int().nonnegative().optional().catch(undefined),
       bossman: z.object({ bytes: z.number().int().nonnegative(), files: z.number().int().nonnegative() }),
       rebuild: z.object({ bytes: z.number().int().nonnegative(), files: z.number().int().nonnegative() }),
       daily: z.object({ bytes: z.number().int().nonnegative(), files: z.number().int().nonnegative() }),
@@ -191,6 +193,7 @@ export function flattenHostRecord(r: HostRecord): Record<string, string> {
   // BOS-4053: database backup folder sizes in bytes and counts (update, rebuild and daily dumps).
   if (r.backups) {
     o["backups.totalBytes"] = String(r.backups.totalBytes);
+    if (r.backups.limitBytes !== undefined) o["backups.limitBytes"] = String(r.backups.limitBytes);
     o["backups.bossman.bytes"] = String(r.backups.bossman.bytes);
     o["backups.bossman.files"] = String(r.backups.bossman.files);
     o["backups.rebuild.bytes"] = String(r.backups.rebuild.bytes);
