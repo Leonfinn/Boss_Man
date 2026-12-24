@@ -558,6 +558,16 @@ export function alertLadder(
           return { id: open.id, rung: ((open.context as { ladder: Ladder }).ladder.rung) };
         }
       }
+      // BOS-4036: the key is unique among all cards and a person's answer leaves it on the card, so the first answer would
+      // silence every later alert with that key. A kind with a groupBy promises one *open* card per cause, so a closed one
+      // lets go here. Kinds without a groupBy are left alone: some hold their key after an answer on purpose, to stay
+      // quiet (ci-token-pause.ts, a repeated failure's `circular:` key, the Google-stopped card in app.ts).
+      if (row.groupBy && groupKey) {
+        await db
+          .update(decisions)
+          .set({ dedupeKey: null })
+          .where(and(eq(decisions.companyId, input.companyId), eq(decisions.dedupeKey, groupKey), ne(decisions.status, "open")));
+      }
       const [d] = await db
         .insert(decisions)
         .values({
