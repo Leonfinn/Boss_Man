@@ -155,8 +155,10 @@ describe("merge check of a ticket that left review (BOS-1757)", () => {
     expect((await runnerBusy(s.db, true)).checksTotal).toBe(1);
 
     await recordCancelled(s.db, tk!, "the CEO (Ada)");
-    // Even if an exiting landing wrote a teardown check_ended row after "left", the sweep still sees it left the line.
+    // Even if an exiting landing wrote its teardown rows (the check's end, its landing turn's end) after "left", the sweep
+    // still sees it left the line.
     await lineEvent(s.db, tk!, { event: "check_ended", check: "pnpm test", way: "queue", jobId: first.id, passed: null, why: "the merge attempt was stopped" });
+    await lineEvent(s.db, tk!, { event: "landing_turn", action: "ended" });
     s.sent.length = 0;
     await s.d.sweep();
 

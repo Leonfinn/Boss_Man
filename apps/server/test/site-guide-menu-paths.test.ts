@@ -30,10 +30,13 @@ const guideFiles = (dir: string): string[] =>
 
 const FILES = guideFiles(GUIDES);
 
-/** The refusals the screen map gives for each line of a guide that holds a path. */
+/** The refusals the screen map gives for each line of a guide that holds a path. Fenced code blocks are shell scripts, not prose, so a redirect like `config > boss-man-app.yaml` is not a menu path (BOS-3680). */
 function refusals(file: string, text: string): string[] {
   const out: string[] = [];
+  let fenced = false;
   text.split("\n").forEach((line, i) => {
+    if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
+    if (fenced) return;
     if (!/→|->|\s>\s/.test(line)) return;
     if (OTHER_PRODUCTS.some((o) => o.file === file && line.includes(o.has))) return;
     for (const problem of menuPathProblems(line)) out.push(`${file}:${i + 1}: ${problem}\n    ${line.trim().slice(0, 200)}`);
@@ -58,6 +61,8 @@ describe("website guides: Boss Man menu paths", () => {
     // The Settings menu's last group is "Company", with the one page "Purpose and toggles" (Settings.tsx, BOS-3256).
     expect(refusals("x.md", "Turn it on in **Settings → Company → Purpose and toggles**.")).toEqual([]);
     expect(refusals("x.md", "Turn it on in **Settings → Company → Nonsense page**.")).toHaveLength(1);
+    // A shell redirect in a fenced code block is not a menu path (BOS-3680).
+    expect(refusals("x.md", "```sh\nconfig > boss-man-app.yaml\n```")).toEqual([]);
   });
 
   it("keeps the other-products list to lines that really are about the other product", () => {

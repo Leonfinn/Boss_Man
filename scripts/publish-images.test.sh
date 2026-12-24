@@ -210,7 +210,7 @@ if wm "$WSAME" 2>/dev/null; then fail "a code-only commit is still behind main's
 git_w update-ref refs/remotes/origin/main "$WSAME"
 wm "$WOLD" || fail "an older commit whose workflow files match main's must pass"
 grep -qF "workflows-match \"\$SHA\"" .github/workflows/release.yml || fail "release.yml must check workflows-match on the commit it releases"
-awk '/workflows-match "\$SHA"/{w=NR} /imagetools create -t/{if(!c)c=NR} END{exit !(w && c && w < c)}' .github/workflows/release.yml || fail "release.yml must check workflows-match before it tags anything"
+awk '/workflows-match "\$SHA"/{w=NR} /imagetools create .*-t "/{if(!c)c=NR} END{exit !(w && c && w < c)}' .github/workflows/release.yml || fail "release.yml must check workflows-match before it tags anything"
 # version-commit (BOS-2602): the commit whose images already carry a version, from their revision label.
 C1=$(printf 'c%.0s' {1..40}); C2=$(printf 'd%.0s' {1..40})
 vc() { run IMAGE_PREFIXES="ghcr.io/vc" $P version-commit "$@"; }
@@ -255,7 +255,8 @@ done
 for wf in publish.yml release.yml; do
   grep -q 'use-docker-mirror.sh' ".github/workflows/$wf" || continue
   buildx=$(grep -c 'uses: docker/setup-buildx-action@v[0-9]' ".github/workflows/$wf")
-  daemon=$(grep -c 'use-docker-mirror.sh' ".github/workflows/$wf")
+  # A "paths:" list entry naming the script (release.yml starts the rehearsal when it changes) is not a step, so it is not counted.
+  daemon=$(grep -v '^ *- "' ".github/workflows/$wf" | grep -c 'use-docker-mirror.sh')
   inline=$(grep -c 'mirrors = \["mirror.gcr.io"\]' ".github/workflows/$wf")
   if [ "$buildx" != "$daemon" ] || [ "$buildx" != "$inline" ]; then
     fail "$wf must use the Docker Hub mirror for the daemon and the builder once per setup-buildx ($buildx boots, $daemon daemon steps, $inline builder configs)"

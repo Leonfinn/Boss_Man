@@ -315,10 +315,15 @@ describe("cancelMerge: the owner or CEO stops an attempt in place (BOS-3542)", (
     const stopped = await s.ticket("review");
     const other = await s.ticket("review");
     const { job: running } = await enqueue(stopped.id, "merge", "a");
-    // The other slots are busy with other tickets' merge checks that keep running.
+    // BOS-4581: with 2+ slots one is kept open for incoming quick checks, so fill only the other slots with merge checks
+    // that keep running; a quick filler then takes the kept slot, leaving every slot busy before the stop.
     const fillers: string[] = [];
-    for (let i = 1; i < slots; i++) fillers.push((await enqueue((await s.ticket("review")).id, "merge", `f${i}`)).job.id);
+    for (let i = 1; i < Math.max(1, slots - 1); i++) fillers.push((await enqueue((await s.ticket("review")).id, "merge", `f${i}`)).job.id);
     expect((await q.claimNext(null, new Date(), s.co.id)).map((j) => j.id).sort()).toEqual([running.id, ...fillers].sort());
+    if (slots >= 2) {
+      const { job: quickFiller } = await enqueue((await s.ticket("review")).id, "pre_review", "q");
+      expect((await q.claimNext(null, new Date(), s.co.id)).map((j) => j.id)).toEqual([quickFiller.id]);
+    }
     const { job: waiting } = await enqueue(other.id, "pre_review", "b");
     // Every slot is busy: the other ticket's check waits.
     expect(await q.claimNext(null, new Date(), s.co.id)).toEqual([]);

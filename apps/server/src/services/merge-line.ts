@@ -250,9 +250,10 @@ export async function leftLineSince(db: Db, ticketId: string, since: Date): Prom
 
 /**
  * Teardown rows an exiting landing can write after a "left" row (BOS-4110): they do not start a new pass through the line,
- * so `lastLineLeft` looks past them when checking whether a landing still owns the ticket's merge check.
+ * so `lastLineLeft` looks past them when checking whether a landing still owns the ticket's merge check. `landing_turn` is
+ * here for its "ended" row; its other actions only come inside an attempt, whose own "attempt" row is newer than the "left".
  */
-const TEARDOWN = ["check_ended", "ci_wait_ended"];
+const TEARDOWN = ["check_ended", "ci_wait_ended", "landing_turn"];
 
 /**
  * BOS-4110: returns the ticket's latest "left" row when no newer non-teardown merge-line event (such as a fresh "attempt")
