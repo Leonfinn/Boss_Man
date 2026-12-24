@@ -1307,7 +1307,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         capClock.set(ticket.id, since);
         heldByCap.set(ticket.id, since);
         // BOS-4217: record the wait on the merge line with its reason, so the reading can tell the restart cap from a full
-        // merge queue. The hold is closed when the attempt starts (merge-land writes "attempt") or the ticket leaves.
+        // merge queue. Starting again writes a newer passive "attempt" row (so it is no longer read as waiting), and the hold
+        // ends at the next state change: a new seat hold, a check queued, or the ticket leaving or merging.
         await lineEvent(db, { id: ticket.id, companyId: ticket.companyId }, { event: "hold_started", hold: "train", why: "interrupted", note: "waiting to restart after the server restart, a few restarts at a time" });
         continue;
       }
