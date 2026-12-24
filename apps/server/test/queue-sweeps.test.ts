@@ -556,7 +556,7 @@ describe("stale blockers (R21)", () => {
     const { domain } = await blockedPair(ctx.ceo.id);
     ctx.advance(25 * HOUR);
     expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
-    const [card] = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+    const [card] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     expect(card!.recommendedOption).toBe("Chase");
     await ctx.db.update(decisions).set({ recommendedWhy: "Its assignee can chase it." }).where(eq(decisions.id, card!.id));
     // Nobody is assigned any more, so the sweep's recommended answer becomes Reassign.
