@@ -11,7 +11,7 @@ lead: Boss Man tells you about things at four levels. You can have the urgent on
 
 ## Notification levels
 
-![How Boss Man tells you: four levels, from a note in the Notifications page, to a flag as a browser notification, to a page and an ask that also reach your phone.](/img/how-youre-told.svg =1160x800 narrow=/img/how-youre-told-narrow.svg:360x1330 "The four levels and the three places they can show up.")
+![How Boss Man tells you. A note shows on the Notifications page only. A flag also shows in the browser, and on your phone only if you tick flags. A page and an ask show in all three places. Two things turn a level down: an agent that sends too many messages gets notes instead, and quiet hours make every message one step quieter. Your phone is reached through your own ntfy server, over Tailscale.](/img/how-youre-told.svg =1160x800 narrow=/img/how-youre-told-narrow.svg:360x1330 "The four levels and the three places they can show up.")
 
 - **Note**: shown in the Notifications page only
 - **Flag**: also shown as a browser notification

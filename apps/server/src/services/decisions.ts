@@ -29,6 +29,8 @@ import {
   judgePermission,
   selfSetVariableRefusal,
   shellFileWriteRefusal,
+  ENV_PRINT_HINT,
+  ENV_PRINT_RULE,
   inlineCodeRefusal,
   INLINE_CODE_REFUSAL_RULE,
   INLINE_CODE_RULE,
@@ -387,6 +389,17 @@ export const LEAVE_BUDGET = "Leave it";
 export const APPROVE_PLAN = "Approve plan";
 export const KEEP_PLANNING = "Keep planning";
 export const APPROVE_MERGE = "Approve and merge";
+/** BOS-4017: with nothing to merge (a project with no code repo), the card's approve option says just that. */
+export const APPROVE_WORK = "Approve";
+/** A sign-off's send-back option; the same words whether or not there is code to merge. */
+export const SIGNOFF_SEND_BACK = "Send it back";
+
+/**
+ * BOS-4017: a sign-off card for a ticket in a project with no code repo has nothing to merge, so it says "Approve this
+ * work?" and "Approve" / "Send it back" instead of promising a merge their owner never asked for. The answer still
+ * takes the same path as "Approve and merge" (`markDone` finishes the ticket in the one press).
+ */
+export const signoffWords = (noRepo: boolean) => (noRepo ? { approve: APPROVE_WORK, options: [APPROVE_WORK, SIGNOFF_SEND_BACK], question: (title: string) => `Approve this work? ${title}` } : { approve: APPROVE_MERGE, options: [APPROVE_MERGE, SIGNOFF_SEND_BACK], question: (title: string) => `Merge "${title}"?` });
 /** The stuck-review card's third choice (BOS-422): offered when the reviewers fail only checks that need the live work. */
 export const MOVE_AFTER_MERGE = "Move these checks to after the merge";
 /** An owner to-do (BOS-122): the approved deploy still needs the owner's own hand. */
@@ -2397,6 +2410,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         }
       }
       if (outcome === "allow" || outcome === "deny") {
+        // BOS-4569: the hint goes before the verdict, so the agent reads why and what to run instead as its next turn.
+        if (rule === ENV_PRINT_RULE) send(runner.id, { type: "run.message", runId: event.runId, text: ENV_PRINT_HINT, interrupt: false });
         record(null);
         // BOS-1453: a plain /tmp cleanup is allowed with no card, so the owner's activity feed is where it shows: the agent and the command.
         if (rule === TEMP_CLEANUP_AUTO_RULE) {
@@ -4006,7 +4021,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if (!d) {
         // A sign-off the owner pressed twice (or the CEO settled) is already answered, and the ticket page's
         // Approve and merge still merges it rather than refusing on a card that is no longer open (BOS-471).
-        if (answer === APPROVE_MERGE) {
+        // BOS-4017: a no-repo card's "Approve" is the same press.
+        if (answer === APPROVE_MERGE || answer === APPROVE_WORK) {
           const [row] = await db.select({ status: decisions.status, context: decisions.context }).from(decisions).where(eq(decisions.id, id));
           if (row?.status === "answered" && (row.context as DecisionContext).type === "risk_review") return { settled: "already" };
         }
@@ -4042,6 +4058,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (refusal) throw new AnswerError(refusal);
       }
       const options = d.options as string[];
+      // BOS-4017: a project with no code repo has "Approve" instead of "Approve and merge". A screen or tool that still
+      // sends "Approve and merge" is taken as this card's own approve, so the one press works whatever wording it used.
+      const noRepoSignedOff = (d.context as DecisionContext).type === "risk_review" && !options.includes(APPROVE_MERGE) && options.includes(APPROVE_WORK);
+      if (noRepoSignedOff && answer === APPROVE_MERGE) answer = APPROVE_WORK;
       // A drop-one decision also takes the short form "Replace #12" for its numbered option.
       const short = /^Replace #(\d+)$/.exec(answer.trim());
       if (short && (d.context as DecisionContext).type === "lesson_replace") answer = options.find((o) => o.startsWith(`Replace #${short[1]}: `)) ?? answer;
@@ -4073,7 +4093,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // fails and is re-sent doesn't lose the audit of what this one answer settled).
       let repeatsNow = ctx.type === "permission" ? ctx.repeats : undefined;
       // A sign-off card for code that has since changed is never taken as an approval: it is replaced, and the owner is told why (BOS-734).
-      if (ctx.type === "risk_review" && answer === APPROVE_MERGE && !extra.settledBy && ctx.head && loopHooks?.signoffStale) {
+      // BOS-4017: a project with no code repo has "Approve" instead of "Approve and merge". Both take the same path below;
+      // the answer stays the card's own wording (so its history reads "Approve"), but every check here says "approve".
+      const approvesWork = ctx.type === "risk_review" && (answer === APPROVE_MERGE || answer === APPROVE_WORK);
+      if (approvesWork && !extra.settledBy && ctx.head && loopHooks?.signoffStale) {
         const stale = await loopHooks.signoffStale(ctx.ticketId, ctx.head).catch(() => null);
         if (stale) throw new AnswerError(stale);
       }
@@ -4414,11 +4437,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         await clearMergeCards(db, ctx.ticketId, { by: "system", note: "The owner's sign-off was answered, so this retry card is no longer needed.", at: new Date().toISOString() });
         // DR-013: the owner signed off this commit. Merged into the stored context (not overwriting it) so an advice record stays.
         // Only the owner's own answer counts; the CEO is refused above, and this keeps it so if that guard ever changes.
-        if (answer === APPROVE_MERGE && !extra.settledBy && ctx.head) {
+        if (approvesWork && !extra.settledBy && ctx.head) {
           const signedOff = { head: ctx.head, risk: ctx.risk ?? null, at: now().toISOString(), by: "owner" as const };
           await db.update(decisions).set({ context: sql`${decisions.context} || ${JSON.stringify({ signedOff })}::jsonb` }).where(eq(decisions.id, id));
         }
-        if (answer === APPROVE_MERGE) {
+        if (approvesWork) {
           // BOS-4024: the owner's one approval settles every review kind they hold (no agent could take them), so the
           // reviews pass and the merge goes through on this press instead of looping with "its reviews aren't all in".
           // Loaded here, not at the top: signoff.ts imports this module (APPROVE_MERGE, supersedeSignoffs).
