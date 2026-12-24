@@ -174,6 +174,7 @@ const SCREEN_BY_PATTERN: Record<string, string> = {
   "/api/ceo-batch": "Gathering notes for the CEO",
   "/api/maintenance": "Maintenance",
   "/api/maintenance/history": "Earlier updates",
+  "/api/maintenance/update-impact": "Updates and held starts",
   "/api/update-waits": "An update waiting",
   "/api/daily-backup": "Daily backups",
   "/api/kill-switch": "Stop all work",
