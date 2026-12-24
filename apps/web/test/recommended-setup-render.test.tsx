@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
-import type { RecommendedSetup } from "@boss-man/shared";
+import { duplicatedRuleTitle, type RecommendedSetup } from "@boss-man/shared";
 import { RecommendedRows } from "../src/pages/settings/RecommendedSetup";
 
 // A rendering check of Settings → Company → Recommended setup (BOS-3265): every kind of row, a blocked row, the
@@ -58,7 +58,7 @@ const setup: RecommendedSetup = {
     item({ key: "lessons:p1", kind: "lessons", title: "Add the 4 starter lessons to Fernleaf Store", what: "Adds the process lessons below to the Lessons section of Fernleaf Store's project brief, so the team doesn't relearn them.", lines: ["Before review, list every screen, card, command and message the change touches and check each one, not only the one you were asked about."] }),
     item({ key: "job:feature-review", kind: "job", title: "Start the regular job: Feature review (every 48 hours)", what: "Starts a ticket that reopens itself on a schedule and is given to the Product Manager, and makes the wiki page \"Feature review log\".", canApply: false, blockedBy: "Needs a Product Manager first. Hire the starter team above." }),
     item({ key: "toggle:codeRules", kind: "toggle", title: "Starter rules: the code rules: recommended On", what: "Now Off. Starter rules cover scratch copies, branches, gate faults and checks. Apply sets it to On." }),
-    item({ key: "rule:abc", kind: "rule", title: "Remove a company rule that built-in guidance now repeats", what: "Built-in guidance every agent reads already says this. Remove takes the line out of your company rules; Undo puts it back.", lines: ["In progress is only for work you are doing right now. If your ticket waits on another ticket, add a waits-on link.", "Built-in: In progress is only for work you are doing right now."] }),
+    item({ key: "rule:abc", kind: "rule", title: duplicatedRuleTitle("In progress is only for work you are doing right now. If your ticket waits on another ticket, add a waits-on link."), what: "Built-in guidance every agent reads already says this. Remove takes the line out of your company rules; Undo puts it back.", lines: ["In progress is only for work you are doing right now. If your ticket waits on another ticket, add a waits-on link.", "Built-in: In progress is only for work you are doing right now."] }),
     item({ key: "toggle:mergeTrain", kind: "toggle", title: "Merge approved work in order and wait for GitHub CI: recommended Off", what: "Now On. Apply sets it to Off.", status: "applied" }),
   ],
 };
@@ -102,6 +102,8 @@ describe.skipIf(!browser)("recommended setup rows in a real browser (BOS-3265)",
         expect(got.rows.map((r) => r.label)).toEqual(["Apply", "Apply", "Apply", "Apply", "Apply", "Remove", "Undo"]);
         expect(got.rows[3]!.disabled).toBe(true);
         expect(got.text).toContain("Needs a Product Manager first.");
+        expect(got.text).toContain("Remove the company rule");
+        expect(got.text).toContain("built-in guidance now repeats it");
         expect(got.text).toContain("Applied from this list");
         expect(got.text).toContain("No extra model or provider is switched on.");
         for (const r of got.rows) {
