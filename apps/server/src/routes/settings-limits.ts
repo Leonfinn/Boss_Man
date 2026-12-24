@@ -12,11 +12,11 @@ import { agents, companies, runners as runnersTable, settings } from "../db/sche
 import { DEFAULT_AGENT_WIP_LIMIT, readWipLimits } from "../services/agent-wip.js";
 import { checkQueue, DEFAULT_CHECK_SLOTS, MACHINE_TAKES, MAX_CHECK_SLOTS } from "../services/check-queue.js";
 import { DEFAULT_BACKGROUND_LANE_AGE_MINUTES, MAX_BACKGROUND_LANE_AGE_MINUTES } from "../services/check-gate.js";
-import { agentsAtOnce, CHECK_MEMORY_CEILING_BYTES, checksRunHere, limitReason, memoryLine, readCompanyNeeds, readRunnerAgents, runnerOff } from "../services/check-limit.js";
+import { agentsAtOnce, CHECK_MEMORY_CEILING_BYTES, checksRunHere, limitReason, memoryLine, readCompanyNeeds, offWhy, readRunnerAgents, runnerOff } from "../services/check-limit.js";
 import type { checkDispatcher } from "../services/check-dispatcher.js";
 import type { mainCiService } from "../services/main-ci.js";
 import { MEMORY_MB_MAX, MEMORY_MB_MIN, THREADS_MAX, type CheckWorkersService } from "../services/check-workers.js";
-import { dataHealthService, type DockerDf } from "../services/data-health.js";
+import { dataHealthService, type BackupsReport, type DockerDf } from "../services/data-health.js";
 import type { HostContainerReading } from "../services/host-facts.js";
 import type { GithubWriteLimiter } from "../services/github-write-limiter.js";
 import { checkMachineStats } from "../services/check-machine-stats.js";
@@ -56,13 +56,15 @@ export function settingsLimitsRoutes(
     containers?: () => Promise<HostContainerReading[]>;
     /** BOS-4108: true on an image install, which has no host report yet, so the panel says memory is not measured there. */
     imageInstall?: () => boolean;
+    /** BOS-4053: database backup folder sizes as the host last reported them, for the server health breakdown and alert. */
+    backupsReport?: () => Promise<BackupsReport | null>;
     /** BOS-4241: the server's hourly GitHub write limiter, for the Health panel's 24-hour counts. */
     githubWrites?: GithubWriteLimiter;
     /** Clock override for tests (used by data-health, e.g. active GitHub rate-limit waits). */
     now?: () => Date;
   },
 ) {
-  const { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers, dockerDf, containers, imageInstall, githubWrites, now } = deps;
+  const { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers, dockerDf, containers, imageInstall, backupsReport, githubWrites, now } = deps;
 
   /** What each risk tier means, in the server's own words, for the help next to every risk picker (R61). */
   // With ?companyId the reviewer and sign-off come from that company's review policy.
@@ -129,7 +131,7 @@ export function settingsLimitsRoutes(
       await launch.setChecks(await checkQueueSvc.slots(), await readRunnerAgents(db, scheduler.limits), companyNeeds);
       const lc = await launch.checks();
       if (lc?.runners.some((r) => runnerOff(r, lc))) {
-        await maintenance.start({ kind: "settings" }); // leader-only
+        await maintenance.start({ kind: "settings", why: `you saved Limits and checks, and ${offWhy(lc)}` }); // leader-only
         return true;
       }
     } catch (e) {
@@ -301,8 +303,8 @@ export function settingsLimitsRoutes(
     w.disconnect(id, WORKER_OFF_CLOSE, "worker removed");
     return { ok: true };
   });
-  // BOS-2380: server health for the server health box, read on demand. BOS-2919: with Docker's disk use. BOS-4241: with GitHub write counts.
-  const dataHealth = dataHealthService(db, { dockerDf, containers, imageInstall, githubWrites, now });
+  // BOS-2380: server health for the server health box, read on demand. BOS-2919: with Docker's disk use. BOS-4053: with database backup sizes. BOS-4108: with per-container memory. BOS-4241: with GitHub write counts.
+  const dataHealth = dataHealthService(db, { dockerDf, containers, imageInstall, backupsReport, githubWrites, now });
   owner.get("/api/data-health", async () => dataHealth.read());
   // BOS-2373: each machine's last 7 days of checks (read-only; its own block).
   owner.get("/api/settings/check-workers/stats", async (req) => checkMachineStats(db, new Date(), z.object({ companyId: Uuid.optional() }).parse(req.query).companyId));

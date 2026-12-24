@@ -325,3 +325,28 @@ describe("reportAge (BOS-2890)", () => {
     expect((await hostFactsService({ dir, now: () => new Date("2026-11-05T00:14:59Z") }).reportAge())?.stale).toBe(false);
   });
 });
+
+describe("backupsReport (BOS-4053)", () => {
+  it("reads the backup folder sizes from host.json and returns null when absent or malformed", async () => {
+    const backups = {
+      totalBytes: 32_000_000_000,
+      bossman: { bytes: 15_000_000_000, files: 8 },
+      rebuild: { bytes: 1_000_000_000, files: 1 },
+      daily: { bytes: 16_000_000_000, files: 9 },
+    };
+    const dir = await withHost({ version: 1, name: "nas01", writtenAt: "2026-11-05T00:00:00Z", ownership: [], backups });
+    expect(await hostFactsService({ dir }).backupsReport()).toEqual(backups);
+    const absent = await withHost({ version: 1, name: "nas01", writtenAt: "2026-11-05T00:00:00Z", ownership: [] });
+    expect(await hostFactsService({ dir: absent }).backupsReport()).toBeNull();
+    const bad = await withHost({ version: 1, name: "nas01", writtenAt: "2026-11-05T00:00:00Z", ownership: [], backups: { totalBytes: "big" } });
+    expect(await hostFactsService({ dir: bad }).backupsReport()).toBeNull();
+    // The limit in use comes along (0: off); one that cannot be read never costs the sizes.
+    const withLimit = async (limitBytes: unknown) =>
+      hostFactsService({ dir: await withHost({ version: 1, name: "nas01", writtenAt: "2026-11-05T00:00:00Z", ownership: [], backups: { ...backups, limitBytes } }) }).backupsReport();
+    expect(await withLimit(0)).toEqual({ ...backups, limitBytes: 0 });
+    expect(await withLimit(64_424_509_440)).toEqual({ ...backups, limitBytes: 64_424_509_440 });
+    const unread = await withLimit("lots");
+    expect(unread).toMatchObject(backups);
+    expect(unread?.limitBytes).toBeUndefined();
+  });
+});

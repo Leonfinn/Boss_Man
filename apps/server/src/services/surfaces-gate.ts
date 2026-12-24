@@ -19,6 +19,7 @@ export const OWNER_CARD_FILES: readonly string[] = [
   "apps/server/src/services/card-check.ts",
   "apps/server/src/services/ci-identity-card.ts",
   "apps/server/src/services/decisions.ts",
+  "apps/server/src/services/setup-readback.ts",
 ];
 
 type Diff = Pick<WorkspaceDiff, "files">;

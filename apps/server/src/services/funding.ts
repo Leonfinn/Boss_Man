@@ -30,7 +30,9 @@ import {
 import type { Db } from "../db/client.js";
 import { isUnpricedCheck, NO_LIST_PRICE_CHECK, pricedCoverage } from "./cost-check.js";
 import { notRecorded, servedBy } from "./served-account.js";
-import { weeklyShares } from "./plan-share.js";
+import { weeklyMeters, weeklyShares } from "./plan-share.js";
+import { readFundingShares } from "./funding-shares.js";
+import { shareStandings } from "./share-holds.js";
 import { majorAt, opencodeStoreTransitions, opencodeTransitions, storeCountedAt, type OpencodeStoreTransition, type OpencodeTransition } from "./opencode-version.js";
 import { endUsedUpOnReading } from "./account-used-up.js";
 import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runners, runs, secretGrants, settings, tickets } from "../db/schema.js";
@@ -296,12 +298,49 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
   /** The split between companies, or none when it can't be read: it must not take the card's balances and limits down with it. */
   async function weekByCompany(source: FundingRow, at: Date) {
     try {
-      return await weeklyShares(db, source, at);
+      // Read the month of runs once; the split and the share standings below both use these meters.
+      const meters = await weeklyMeters(db, source, at);
+      return { weekly: await weeklyShares(db, source, at, meters), meters };
     } catch (err) {
       // drizzle's own message holds the whole query; the reason is its cause.
       const why = err instanceof Error && err.cause instanceof Error ? err.cause : err;
       console.warn(`Funding: the week by company could not be read for source ${source.id}: ${why instanceof Error ? why.message : String(why)}`);
-      return [];
+      return { weekly: [], meters: [] };
+    }
+  }
+
+  /** The saved shares between companies (DR-099, BOS-4677); null when they can't be read, so the card still loads. */
+  async function sharesOf(source: FundingRow) {
+    if (source.kind !== "subscription") return null;
+    try {
+      return await readFundingShares(db, source.id);
+    } catch (err) {
+      const why = err instanceof Error && err.cause instanceof Error ? err.cause : err;
+      console.warn(`Funding: the shares between companies could not be read for source ${source.id}: ${why instanceof Error ? why.message : String(why)}`);
+      return null;
+    }
+  }
+
+  /** The saved-share rows take their figures and "held" from the hold's own rule (BOS-4676); if that fails the card still loads. */
+  async function withShareStandings(
+    source: FundingRow,
+    weekly: Awaited<ReturnType<typeof weekByCompany>>["weekly"],
+    shares: Awaited<ReturnType<typeof sharesOf>>,
+    at: Date,
+    meters: Awaited<ReturnType<typeof weekByCompany>>["meters"],
+  ) {
+    if (!shares?.shares.length || !weekly.length) return weekly;
+    try {
+      const standings = await shareStandings(db, source, shares, at, meters);
+      const byWindow = new Map(standings.map((s) => [s.window, s]));
+      return weekly.map((w) => {
+        const standing = byWindow.get(w.window);
+        return standing ? { ...w, standing: standing.companies } : w;
+      });
+    } catch (err) {
+      const why = err instanceof Error && err.cause instanceof Error ? err.cause : err;
+      console.warn(`Funding: the share standings could not be read for source ${source.id}: ${why instanceof Error ? why.message : String(why)}`);
+      return weekly;
     }
   }
 
@@ -766,6 +805,9 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       // Synthetic keeps every name it has fed in, as before.
       const windowsSeen = source.kind !== "subscription" ? [] : source.provider === "synthetic" ? [...new Set((await db.selectDistinct({ window: quotaSamples.window }).from(quotaSamples).where(eq(quotaSamples.fundingSourceId, id))).map((r) => r.window))].sort() : quota.map((q) => q.window).sort();
       const low = await this.opencodeLowSince(id, now, 7, timeZone);
+      const shares = await sharesOf(source);
+      const week = source.kind === "subscription" ? await weekByCompany(source, now) : { weekly: [], meters: [] };
+      const weekly = week.weekly.filter((w) => quota.some((q) => q.window === w.window));
       return {
         source,
         credit,
@@ -785,7 +827,9 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         weeks: await this.weeklyHistory(id, now),
         byCompany: await this.byCompany(id, now, 7, timeZone),
         /** Each company's part of the plan's own weekly reading (BOS-4674), for the weekly limits shown above it. */
-        weeklyShares: source.kind === "subscription" ? (await weekByCompany(source, now)).filter((w) => quota.some((q) => q.window === w.window)) : [],
+        weeklyShares: await withShareStandings(source, weekly, shares, now, week.meters),
+        /** The saved shares between companies and the lending switch (DR-099, BOS-4677). */
+        shares,
         whoUsedIt: await this.whoUsedIt(id, now, 7, 5, timeZone),
         unpricedRuns: await this.unpricedRuns(id, now, 7, timeZone),
         /**

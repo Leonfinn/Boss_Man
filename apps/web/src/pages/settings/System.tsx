@@ -8,7 +8,7 @@ import { setHold, useHold } from "../../hold";
 import { MoreAbout } from "../../components/MoreAbout";
 import { Loader } from "../../components/Loader";
 import { Breakdown } from "../../components/Breakdown";
-import { CHECK_PEAK_GB, type Breakdown as BreakdownData } from "@boss-man/shared";
+import { CHECK_PEAK_GB, SCRATCH_TICKET_CEILING_BYTES, type Breakdown as BreakdownData } from "@boss-man/shared";
 import { LoadError } from "../../components/LoadError";
 import { NumberField } from "../../components/NumberField";
 import { when } from "../Runs";
@@ -98,6 +98,8 @@ type ServerHealthView = {
   } | null;
   /** BOS-4108: why memory is null: an image install has no host report yet, or the host report has not included it. */
   memoryMissing?: "image-install" | "host-report" | null;
+  /** BOS-4051: tickets whose kept scratch is over the per-ticket ceiling, biggest first. Absent from an older server. */
+  scratch?: { ticketId: string; title: string; bytes: number }[];
   limits: { statementTimeouts: number; poolFull: number };
   /** BOS-4241: last 24 hours' GitHub writes per kind and token from the hourly write limiter. */
   githubWrites?: GithubWriteHealthView;
@@ -433,6 +435,18 @@ export function MemoryByPart({ memory, missing }: { memory: ServerHealthView["me
   );
 }
 
+/** BOS-4051: kept scratch folders over the per-ticket ceiling, named in the Server health runner-folder list.
+ * Nothing is deleted for them: a live ticket's scratch holds its proofs, and its agent is told on its next run to clear it. */
+export function BiggestScratch({ scratch }: { scratch: { ticketId: string; title: string; bytes: number }[] | undefined }) {
+  if (!scratch?.length) return null;
+  return (
+    <li className="muted" style={{ listStyle: "none", margin: "4px 0", fontSize: 13 }} data-testid="health-scratch">
+      Working files on the runner over the {healthGb(SCRATCH_TICKET_CEILING_BYTES)} size limit: {scratch.map((s) => `${s.title} (${healthGb(s.bytes)})`).join(", ")}. The agent concerned is asked on its next run to clear what it no longer
+      needs. Nothing is deleted for being too big, but a folder left untouched for a week is still removed.
+    </li>
+  );
+}
+
 /** BOS-4241: last 24 hours' GitHub writes per kind and token, plus any writes waiting for the hourly budget. */
 export function GithubWritesLine({ writes }: { writes: GithubWriteHealthView | undefined }) {
   if (!writes) return null;
@@ -509,6 +523,7 @@ export function ServerHealth() {
             <GithubRateLimitLine limits={v.githubRateLimits} />
             <li data-testid="health-disk">Data disk: {v.disk ? `${healthGb(v.disk.freeBytes)} free of ${healthGb(v.disk.totalBytes)} (${v.disk.freePercent.toFixed(0)}% free)` : "not available"}<DiskHistory history={v.diskHistory} trend={v.diskTrend} /></li>
             <DiskBreakdown breakdown={v.breakdown} />
+            <BiggestScratch scratch={v.scratch} />
             <DockerLine docker={v.docker} />
             <MemoryByPart memory={v.memory} missing={v.memoryMissing} />
             <li data-testid="health-db">

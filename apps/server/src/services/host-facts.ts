@@ -15,7 +15,7 @@ import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
 import type { HostFacts, Ownership } from "./steps.js";
 import { FOLDER_ROLES } from "./steps.js";
-import type { DockerDf } from "./data-health.js";
+import type { BackupsReport, DockerDf } from "./data-health.js";
 
 /** One folder's ownership as the host recorded it. Read with `stat` only: owner and group are names, mode is octal.
  * `roles` says what the host uses the folder for (BOS-541); folded to a single `role` below, which is what R6
@@ -119,6 +119,18 @@ const HostRecord = z.object({
       volumes: z.object({ size: z.number().int().nonnegative(), reclaimable: z.number().int().nonnegative() }).optional().catch(undefined),
       containers: z.object({ size: z.number().int().nonnegative(), reclaimable: z.number().int().nonnegative() }).optional().catch(undefined),
       probeWhy: z.string().default("").optional(),
+    })
+    .optional()
+    .catch(undefined),
+  /** BOS-4053: database backup folder sizes in bytes and file counts (update, rebuild and daily dumps), and the size limit
+   * the clean-up works to (0: off). A limit in another shape reads as absent, never as no sizes at all. */
+  backups: z
+    .object({
+      totalBytes: z.number().int().nonnegative(),
+      limitBytes: z.number().int().nonnegative().optional().catch(undefined),
+      bossman: z.object({ bytes: z.number().int().nonnegative(), files: z.number().int().nonnegative() }),
+      rebuild: z.object({ bytes: z.number().int().nonnegative(), files: z.number().int().nonnegative() }),
+      daily: z.object({ bytes: z.number().int().nonnegative(), files: z.number().int().nonnegative() }),
     })
     .optional()
     .catch(undefined),
@@ -258,6 +270,17 @@ export function flattenHostRecord(r: HostRecord): Record<string, string> {
     }
     // BOS-2919: why Docker's disk use is missing, the way repo.probeWhy works: empty when it was read.
     if (r.docker.probeWhy) o["docker.probeWhy"] = r.docker.probeWhy;
+  }
+  // BOS-4053: database backup folder sizes in bytes and counts (update, rebuild and daily dumps).
+  if (r.backups) {
+    o["backups.totalBytes"] = String(r.backups.totalBytes);
+    if (r.backups.limitBytes !== undefined) o["backups.limitBytes"] = String(r.backups.limitBytes);
+    o["backups.bossman.bytes"] = String(r.backups.bossman.bytes);
+    o["backups.bossman.files"] = String(r.backups.bossman.files);
+    o["backups.rebuild.bytes"] = String(r.backups.rebuild.bytes);
+    o["backups.rebuild.files"] = String(r.backups.rebuild.files);
+    o["backups.daily.bytes"] = String(r.backups.daily.bytes);
+    o["backups.daily.files"] = String(r.backups.daily.files);
   }
   for (const [k, v] of Object.entries(r.addons ?? {})) o[`addon.${k}`] = v;
   for (const [check, fields] of Object.entries(r.checks ?? {}))
@@ -453,5 +476,11 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     }));
   }
 
-  return { read, hosts, serverHost, deployerScript, launcherImageCommit, reportAge, load, sync, confirm, value, valuesFor, reportedAddons, netguardEnv, dockerDf, containers };
+  /** BOS-4053: database backup folder sizes as the host last reported them, for the disk breakdown and alert. */
+  async function backupsReport(): Promise<BackupsReport | null> {
+    const r = await read();
+    return r?.backups ?? null;
+  }
+
+  return { read, hosts, serverHost, deployerScript, launcherImageCommit, reportAge, load, sync, confirm, value, valuesFor, reportedAddons, netguardEnv, dockerDf, containers, backupsReport };
 }

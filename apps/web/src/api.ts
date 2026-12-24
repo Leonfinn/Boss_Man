@@ -1,7 +1,7 @@
 // The browser talks to the server's JSON API on the same origin, with the session cookie.
 import { reportAnswered, reportFailure, reportSlow } from "./server-watch";
 import { sharedGet } from "./shared-get";
-import type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress, PortalShowVerdict, RecurSchedule } from "@boss-man/shared";
+import type { CompanyStanding, Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress, PortalShowVerdict, RecurSchedule, ShareStep } from "@boss-man/shared";
 
 export type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress };
 
@@ -200,7 +200,7 @@ export type ClosedNoticeCard = {
   companyId: string;
   question: string;
   /** A hand-apply card keeps its steps as `handSteps`; a hand-apply to-do as `steps` (BOS-739). */
-  context: { steps?: string[]; handSteps?: string[]; check?: string; rollback?: string };
+  context: { type?: string; steps?: string[]; handSteps?: string[]; check?: string; rollback?: string };
   notice: ClosedNotice;
 };
 
@@ -432,6 +432,14 @@ export type FundingSource = {
  * with the breakdown shown under it, so the figure checks out against the plan's usage % and list price.
  */
 export type TokenBreakdown = { total: number; input: number; output: number; cacheRead: number; cacheWrite: number };
+/** The shares between companies on one subscription (DR-099, BOS-4675): the saved percentages and the lending switch. */
+export type FundingSharesView = {
+  lending: boolean;
+  total: number;
+  shares: Array<{ companyId: string; name: string; percent: number }>;
+  /** Every other company: they use what the shares leave, between them. */
+  noShare: Array<{ companyId: string; name: string }>;
+};
 export type FundingStatus = {
   source: FundingSource;
   credit: { grantMicros: number; spentMicros: number; remainingMicros: number; fractionUsed: number; cycleStart: string; cycleEnd: string } | null;
@@ -486,7 +494,25 @@ export type FundingStatus = {
    * parts plus `outside` are `total`. "estimated": an old reading moved forward by the runs since. "reset": the week has
    * reset since the reading. `learning`: too few readings yet to tell outside use from Boss Man's own.
    */
-  weeklyShares?: Array<{ window: string; state: "read" | "estimated" | "reset"; readAt: string; resetsAt: string | null; total: number; parts: Array<{ companyId: string | null; name: string; share: number }>; outside: number; learning: boolean }>;
+  weeklyShares?: Array<{
+    window: string;
+    state: "read" | "estimated" | "reset";
+    readAt: string;
+    resetsAt: string | null;
+    total: number;
+    parts: Array<{ companyId: string | null; name: string; share: number }>;
+    outside: number;
+    learning: boolean;
+    /** Hourly stretches of the week so far, for shareLending (BOS-4677). */
+    steps?: ShareStep[];
+    weekLeft?: number;
+    /** When the current week ends (after a reset, the next reset). */
+    weekEndsAt?: string;
+    /** Where each company stands as the hold reads it: used, kept, why and held (BOS-4676/BOS-4677). */
+    standing?: Record<string, CompanyStanding>;
+  }>;
+  /** The saved shares between companies and the lending switch (DR-099, BOS-4677); only on subscriptions. */
+  shares?: FundingSharesView | null;
   /** The last 7 days by agent and by project: plan tokens (all four kinds), pay-as-you-go spend and share of the source's total. */
   whoUsedIt?: {
     days: number;

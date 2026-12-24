@@ -56,7 +56,7 @@ if [[ -n ${BOSSMAN_REPORT_ENV:-} ]]; then
         BOSSMAN_BIND | BOSSMAN_HOST_PORT | BOSSMAN_PORTAL_BIND | BOSSMAN_PORTAL_HOST_PORT | PENPOT_BIND | PENPOT_HOST_PORT | \
         NTFY_BIND | NTFY_HOST_PORT | BOSSMAN_REPORT_DOCKER_DIR | BOSSMAN_REPORT_PROBE | BOSSMAN_REPORT_PROBE_AT | \
         BOSSMAN_REPORT_PROBE_ENC | BOSSMAN_REPORT_HOLD_SIZE | BOSSMAN_REPORT_NETGUARD_ENV | BOSSMAN_REPORT_NETGUARD_LINES | \
-        BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR | BOSSMAN_REPORT_LOG_SIZES | BOSSMAN_REPORT_PROJECT | BOSSMAN_REPORT_STACK | BOSSMAN_REPORT_PENPOT_CONFIGURED)
+        BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR | BOSSMAN_REPORT_LOG_SIZES | BOSSMAN_REPORT_PROJECT | BOSSMAN_REPORT_STACK | BOSSMAN_REPORT_PENPOT_CONFIGURED | BOSSMAN_REPORT_BACKUPS)
         export "${_kv%%=*}=${_kv#*=}"; _report_env_keys+=" ${_kv%%=*}" ;;
     esac
   done < <(printf '%s' "$BOSSMAN_REPORT_ENV" | base64 -d 2>/dev/null || true)
@@ -702,6 +702,18 @@ host_extra_facts() {
   CONTAINER_READINGS=""
   container_facts || true
   [[ -n $CONTAINER_READINGS ]] && out+="$sep\"containers\": $CONTAINER_READINGS"
+  # --- BOS-4053: database backup folder sizes (bossman-*, rebuild-* and daily/daily-*) and the size limit in use (0 = off),
+  # as prune-backups.sh --facts prints them: seven integers. Root hands them over in BOSSMAN_REPORT_BACKUPS so even a private
+  # backup folder reports when the reporter runs as nobody ("none": it had no figures, so leave them out); only by hand is the
+  # checkout's own script asked. Both look for the folders where the clean-up does. Bytes and file counts only (no paths or file names).
+  local bk="${BOSSMAN_REPORT_BACKUPS:-}" bk_dir="${BOSSMAN_BACKUP_DIR:-$D/..}"
+  [[ $bk_dir == /* ]] || bk_dir="$REPO/$bk_dir" # a relative path in .env starts at the checkout, as Compose reads it
+  if [[ -z $bk && -d $bk_dir && -r $bk_dir && -f $REPO/scripts/prune-backups.sh ]]; then
+    bk="$(BOSSMAN_CHECKOUT="$REPO" BOSSMAN_BACKUP_DIR="$bk_dir" bash "$REPO/scripts/prune-backups.sh" --facts 2>/dev/null </dev/null)" || bk=""
+  fi
+  if [[ $bk =~ ^([0-9]+):([0-9]+):([0-9]+):([0-9]+):([0-9]+):([0-9]+):([0-9]+)$ ]]; then
+    out+="$sep\"backups\": {\"totalBytes\": $((BASH_REMATCH[1] + BASH_REMATCH[3] + BASH_REMATCH[5])), \"limitBytes\": ${BASH_REMATCH[7]}, \"bossman\": {\"bytes\": ${BASH_REMATCH[1]}, \"files\": ${BASH_REMATCH[2]}}, \"rebuild\": {\"bytes\": ${BASH_REMATCH[3]}, \"files\": ${BASH_REMATCH[4]}}, \"daily\": {\"bytes\": ${BASH_REMATCH[5]}, \"files\": ${BASH_REMATCH[6]}}}"
+  fi
   # --- read-only checks (DR-024), chosen by name from this fixed list
   # BOS-986: container_status counts only containers that are not running AND are meant to be. A one-shot setup or
   # init container that finished (exit 0, restart policy "no") is not a fault, and neither is the blue/green standby
