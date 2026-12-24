@@ -274,6 +274,22 @@ for kind in bossman rebuild daily/daily; do
   [[ -e $E6/$kind-3.sql.gz && ! -e $E6/$kind-1.sql.gz && ! -e $E6/$kind-2.sql.gz ]] || fail "6f: normal clean-up of $kind- files did not go on"
 done
 
+# 6g. A long list does not stop the clean-up. The newest file was read with "printf list | head -n 1": head may leave before
+#     printf is done, and under pipefail the script then ended with 141 and removed nothing. With a list far longer than a
+#     pipe holds (64 KiB) that happens every time, with a short one now and then. Each kind has a folder of its own, so the
+#     one read first cannot hide the others.
+long="$(printf 'x%.0s' $(seq 1 150))"
+for kind in daily/daily bossman rebuild; do
+  G6="$T/case6g-${kind##*/}"; mkdir -p "$G6/src" "$G6/daily"
+  (cd "$G6" && seq -f "$kind-$long-%04g.sql.gz" 1 2000 | xargs touch -d "2 hours ago")
+  : >"$G6/daily/daily-fresh.sql.gz"
+  rc=0; out="$(env -u BOSSMAN_BACKUP_KEEP -u BOSSMAN_BACKUP_MAX_GB BOSSMAN_CHECKOUT="$G6/src" BOSSMAN_BACKUP_DIR="$G6" bash "$here/prune-backups.sh" --dry-run)" || rc=$?
+  [[ $rc == 0 ]] || fail "6g: the clean-up ended with $rc on 2000 $kind- files"
+  want=1986; [[ $kind != daily/daily ]] || want=1987 # all but 14; the fresh daily backup is one of the 14
+  got="$(grep -c 'would remove' <<<"$out")" || true
+  [[ $got == "$want" ]] || fail "6g: $got of 2000 $kind- files would go, not $want"
+done
+
 # ---------------------------------------------------------------------------
 # 7. Post-prune restore drill: surviving newest dump passes gzip -t and
 #    scripts/restore-test.sh (Criterion 3).

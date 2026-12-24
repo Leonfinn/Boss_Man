@@ -199,7 +199,9 @@ if [[ $SCOPE == all ]]; then
 fi
 
 # Guard 1: never delete anything while the newest daily dump is missing or older than DAILY_MAX_HOURS.
-newest_daily_line="$(printf '%s\n' "$daily_list" | head -n 1)"
+# The first line is cut in bash, here and below, never with "| head -n 1": head can leave before printf is done, and under
+# pipefail the script then ends with 141, at random, with nothing removed.
+newest_daily_line="${daily_list%%$'\n'*}"
 if [[ -z $newest_daily_line ]]; then
   say "backup prune: skipped — no daily backup found in ${DAILY_DIRS[0]}${DAILY_DIRS[1]:+ or ${DAILY_DIRS[1]}} (nothing removed)"
   report_sizes
@@ -219,12 +221,12 @@ newest_rebuild=""
 newest_any_mt=$newest_daily_mt
 
 if [[ -n $bossman_list ]]; then
-  line="$(printf '%s\n' "$bossman_list" | head -n 1)"
+  line="${bossman_list%%$'\n'*}"
   mt="${line%% *}"
   ((mt > newest_any_mt)) && newest_any_mt=$mt
 fi
 if [[ -n $rebuild_list ]]; then
-  line="$(printf '%s\n' "$rebuild_list" | head -n 1)"
+  line="${rebuild_list%%$'\n'*}"
   mt="${line%% *}"
   newest_rebuild="${line#* * }"
   ((mt > newest_any_mt)) && newest_any_mt=$mt

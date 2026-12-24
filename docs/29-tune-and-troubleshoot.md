@@ -174,7 +174,7 @@ If you set `BOSSMAN_BACKUP_DIR`, they go there instead. Backups made by current 
 
 The `backup` service can see only the `daily` folder, so it applies rules 1, 2 and 4 and not the size limit. On a server without the host deployer, the size limit is therefore applied at each update, not every day. `restore-test-`, `before-restore-` and `penpot-` files are never removed by this script, nor is a file you renamed to something with a space or another character that is not a letter, digit, dot, dash or underscore.
 
-If you change `BOSSMAN_BACKUP_DIR` in `.env` later, the daily backups left in the old folder still count: the script looks at both folders as one, and the old files go as new ones are made.
+If you move the backups out of the default folder (the install folder) by setting `BOSSMAN_BACKUP_DIR` in `.env`, the daily backups left behind still count: the script looks at both `daily` folders as one, and the old files go as new ones are made. That is so only for the default folder, and only while the setting is in `.env` alone, not also in your shell or in the host deployer's settings. In any other move, for example from one folder you chose to another, the script no longer looks in the old folder: the backups there are not counted and not removed, and they stay until you delete them.
 
 The host deployer runs its own copy of the script, `prune-backups.sh` in the deployer folder. `scripts/install-deployer.sh` puts the deployed version there after each update, so an edit to the file in the checkout is not used. If the deployer's log says the copy is missing, run `scripts/install-deployer.sh` as root.
 
