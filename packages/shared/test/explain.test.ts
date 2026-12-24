@@ -416,3 +416,21 @@ describe("round-5 regression pins (BOS-153)", () => {
     expect(explainCommand("rm -rf /tmp/a").scratch?.note).toMatch(/^Works only in a temporary folder/);
   });
 });
+
+describe("delete-word pattern on one long word with no spaces (BOS-4620)", () => {
+  // An optional path prefix (`(?:\S*\/)?`) in front of rm/unlink/rmdir rescans the word from every start position: seconds of
+  // CPU here, against milliseconds for the linear pattern. CPU time, best of three, so a busy machine doesn't count against it.
+  const LIMIT_MS = 1_000;
+  it("judges a 100,000-character inline script in under a second of CPU", () => {
+    const command = `node -e '${`writeFileSync("/tmp/x",/[);`.repeat(3_704)}'`;
+    expect(command.length).toBeGreaterThanOrEqual(100_000);
+    let cpuMs = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const start = process.cpuUsage();
+      evaluatePermission({ title: command, kind: "execute", rawInput: { command } }, []);
+      const used = process.cpuUsage(start);
+      cpuMs = Math.min(cpuMs, (used.user + used.system) / 1000);
+    }
+    expect(cpuMs, `${Math.round(cpuMs)} ms CPU`).toBeLessThan(LIMIT_MS);
+  });
+});

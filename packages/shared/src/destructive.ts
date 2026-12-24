@@ -539,6 +539,19 @@ function safeScratchPath(text: string, allowTrailingSlash = false): boolean {
   return true;
 }
 
+/** BOS-4667: `$BOSSMAN_SCRATCH` bare or with a plain sub-path (also `${…}` and `${…:-/abs}`), for find's paths. */
+const SCRATCH_ROOT_OR_PATH = new RegExp(`^(?:\\$BOSSMAN_SCRATCH(?![\\w])|\\$\\{BOSSMAN_SCRATCH(?::-(/${PLAIN_PATH}))?\\})(/${PLAIN_PATH})?$`);
+
+/**
+ * True when a word is the scratch folder itself or a path under it with no `..` segment (BOS-4667). The runner sets
+ * BOSSMAN_SCRATCH to an absolute path, so the word starts with `/` and can't become a find test or action such as -delete.
+ */
+function scratchRootOrPath(text: string): boolean {
+  const m = SCRATCH_ROOT_OR_PATH.exec(text);
+  if (!m) return false;
+  return !(m[1] ?? "").split("/").includes("..") && !(m[2] ?? "").split("/").includes("..");
+}
+
 /**
  * False when the command could change BOSSMAN_SCRATCH, TMPDIR or IFS before the words that use them are expanded, so
  * `$TMPDIR/x` or `$BOSSMAN_SCRATCH/x` could mean something else or split on a hyphen in a ticket UUID. Read on the
@@ -1055,6 +1068,432 @@ function inlineCodeText(prog: string, args: Word[]): string {
   return args.map((a) => a.text).join(" ");
 }
 
+// BOS-4525: inline-code variants that hide an API name behind a computed key or build a write target from pieces.
+// A bracket index or .get() key that concatenates string literals (`f["r"+"mSync"]`, `.get("sys"+"tem")`) hides
+// execution whatever the object's name; Python `vars()`/`__dict__` reach members when indexed/.get()d or called on a
+// module. A write API whose path argument is not one plain literal (concatenation, join, variable, template) can point
+// anywhere, so it goes to the owner like an outside path.
+function inlineLiteralEnd(s: string, at: number): number {
+  const q = s[at];
+  if (q !== "'" && q !== '"' && q !== "`") return -1;
+  for (let i = at + 1; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if (q === "`" && c === "$" && s[i + 1] === "{") return -1;
+    if (c === "\n" || c === "\r") return -1;
+    if (c === q) return i + 1;
+  }
+  return -1;
+}
+
+function inlineLiteralUnclosedStop(s: string, at: number, q: string): number {
+  for (let i = at; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if (c === "\n" || c === "\r") return i;
+    if (q === "`" && c === "$" && s[i + 1] === "{") return i;
+  }
+  return s.length;
+}
+
+function inlineSpace(s: string, at: number): number {
+  while (at < s.length && /\s/.test(s[at]!)) at++;
+  return at;
+}
+
+const JS_REGEX_AFTER = new Set("(,=:[!&|?{};+-*%<>~^".split(""));
+const JS_REGEX_AFTER_WORD = /^(?:return|typeof|case|do|else|in|of|void|yield|await|delete|instanceof|new|throw)$/;
+// JS line terminators: \n, \r, and the raw U+2028 and U+2029 characters.
+const JS_LINE_END_CHARS = "\n\r  ";
+const JS_LINE_END = new RegExp(`[${JS_LINE_END_CHARS}]`);
+
+/**
+ * What jsRegexLiteralEnd has learnt about one piece of code, so scans of it stay linear in total. `failedFrom` maps a line
+ * end to the first slash whose scan ran to it unclosed: a later slash before that line end counts as no regex too. Keyed by
+ * line end, it holds whatever order the slashes are asked in (the write checks start again from the top for each API), and
+ * a failure on one line never touches slashes on another. `ends` remembers each regex already found.
+ */
+type JsRegexState = { failedFrom: Map<number, number>; ends: Map<number, number>; lineEnds?: Int32Array };
+
+function newJsRegexState(): JsRegexState {
+  return { failedFrom: new Map(), ends: new Map() };
+}
+
+/** The index of the first JS line end at or after `at` (code.length when none), from a table built once per state. */
+function jsLineEndAt(code: string, state: JsRegexState, at: number): number {
+  if (!state.lineEnds) {
+    const table = new Int32Array(code.length + 1);
+    let next = code.length;
+    table[code.length] = next;
+    for (let i = code.length - 1; i >= 0; i--) {
+      if (JS_LINE_END_CHARS.includes(code[i]!)) next = i;
+      table[i] = next;
+    }
+    state.lineEnds = table;
+  }
+  return state.lineEnds[at]!;
+}
+
+/**
+ * For JS: the index after a regex literal starting at code[at] ("/"), or -1 when the slash is division or no regex closes
+ * on its line. Skipping regexes keeps a quote, backtick or "//" inside one (`/"/g`, `/[/*]/`) from desynchronising the
+ * scanners (BOS-4525 review). `state` remembers failed scans per line, so a line of unclosed slashes is read once in total
+ * however many scanners or write calls ask (BOS-4525 round 3: a fresh state per write call made the judge quadratic).
+ */
+function jsRegexLiteralEnd(code: string, at: number, state: JsRegexState): number {
+  if (code[at + 1] === "/" || code[at + 1] === "*") return -1;
+  const known = state.ends.get(at);
+  if (known !== undefined) return known;
+  const failedFrom = state.failedFrom.get(jsLineEndAt(code, state, at));
+  if (failedFrom !== undefined && failedFrom <= at) return -1;
+  const fail = (stop: number): number => {
+    const prev = state.failedFrom.get(stop);
+    if (prev === undefined || at < prev) state.failedFrom.set(stop, at);
+    return -1;
+  };
+  let b = at;
+  while (b > 0 && /\s/.test(code[b - 1]!)) b--;
+  if (b > 0) {
+    const p = code[b - 1]!;
+    if (/[\w$]/.test(p)) {
+      let w = b - 1;
+      while (w > 0 && b - w <= 10 && /[\w$]/.test(code[w - 1]!)) w--;
+      if (w > 0 && /[\w$.]/.test(code[w - 1]!)) return -1;
+      if (!JS_REGEX_AFTER_WORD.test(code.slice(w, b))) return -1;
+    } else if (!JS_REGEX_AFTER.has(p)) {
+      return -1;
+    }
+  }
+  let inClass = false;
+  for (let i = at + 1; i < code.length; i++) {
+    const c = code[i]!;
+    if (JS_LINE_END.test(c)) return fail(i);
+    if (c === "\\") {
+      if (i + 1 < code.length && !JS_LINE_END.test(code[i + 1]!)) i++;
+      continue;
+    }
+    if (inClass) {
+      if (c === "]") inClass = false;
+      continue;
+    }
+    if (c === "[") inClass = true;
+    else if (c === "/") {
+      let j = i + 1;
+      while (j < code.length && /[A-Za-z]/.test(code[j]!)) j++;
+      state.ends.set(at, j);
+      return j;
+    }
+  }
+  return fail(code.length);
+}
+
+/** True when s[at] starts two plain string literals joined by `+` (or, as Python also allows, placed side by side). */
+function inlineLiteralConcatAt(s: string, at: number): boolean {
+  let i = inlineSpace(s, at);
+  let open = 0;
+  while (s[i] === "(") {
+    open++;
+    i = inlineSpace(s, i + 1);
+  }
+  const end = inlineLiteralEnd(s, i);
+  if (end < 0) return false;
+  let j = inlineSpace(s, end);
+  while (j < s.length && s[j] === ")" && open > 0) {
+    open--;
+    j = inlineSpace(s, j + 1);
+  }
+  if (s[j] === "+") {
+    let k = inlineSpace(s, j + 1);
+    while (s[k] === "(") k = inlineSpace(s, k + 1);
+    return inlineLiteralEnd(s, k) > 0;
+  }
+  return inlineLiteralEnd(s, j) > 0;
+}
+
+/**
+ * Single linear scan mapping every `(` outside string literals and comments to its matching `)` (or -1 if unclosed).
+ * JS template literals (`...${...}...`) are entered inside `${...}` so calls embedded in templates are still matched.
+ */
+function inlineCallParenPairs(code: string, isPy: boolean): Map<number, number> {
+  const pairs = new Map<number, number>();
+  const stack: number[] = [];
+  const tplBraces: number[] = [];
+  let inTemplate = false;
+  let noSingleUntil = -1;
+  let noDoubleUntil = -1;
+  const regexState = newJsRegexState();
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i]!;
+    if (inTemplate) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === "$" && code[i + 1] === "{") {
+        inTemplate = false;
+        tplBraces.push(0);
+        i++;
+        continue;
+      }
+      if (ch === "`") inTemplate = false;
+      continue;
+    }
+    if (isPy && ch === "#") {
+      while (i < code.length && code[i] !== "\n" && code[i] !== "\r") i++;
+      continue;
+    }
+    if (!isPy && ch === "/" && code[i + 1] === "/") {
+      while (i < code.length && !JS_LINE_END.test(code[i]!)) i++;
+      continue;
+    }
+    if (!isPy && ch === "/" && code[i + 1] === "*") {
+      const end = code.indexOf("*/", i + 2);
+      if (end < 0) break;
+      i = end + 1;
+      continue;
+    }
+    if (!isPy && ch === "/") {
+      const end = jsRegexLiteralEnd(code, i, regexState);
+      if (end > 0) {
+        i = end - 1;
+        continue;
+      }
+    }
+    if (isPy && (code.startsWith('"""', i) || code.startsWith("'''", i))) {
+      const delim = code.slice(i, i + 3);
+      i += 3;
+      while (i < code.length && !code.startsWith(delim, i)) i += code[i] === "\\" ? 2 : 1;
+      if (i >= code.length) break;
+      i += 2;
+      continue;
+    }
+    if ((ch === "'" && i >= noSingleUntil) || (ch === '"' && i >= noDoubleUntil)) {
+      const end = inlineLiteralEnd(code, i);
+      if (end > 0) {
+        i = end - 1;
+        continue;
+      }
+      const stop = inlineLiteralUnclosedStop(code, i + 1, ch);
+      if (ch === "'") noSingleUntil = stop;
+      else noDoubleUntil = stop;
+    }
+    if (!isPy && ch === "`") {
+      inTemplate = true;
+      continue;
+    }
+    if (!isPy && tplBraces.length > 0) {
+      if (ch === "{") {
+        tplBraces[tplBraces.length - 1]!++;
+        continue;
+      }
+      if (ch === "}") {
+        if (tplBraces[tplBraces.length - 1] === 0) {
+          tplBraces.pop();
+          inTemplate = true;
+        } else {
+          tplBraces[tplBraces.length - 1]!--;
+        }
+        continue;
+      }
+    }
+    if (ch === "(") {
+      stack.push(i);
+      continue;
+    }
+    if (ch === ")" && stack.length > 0) pairs.set(stack.pop()!, i);
+  }
+  for (const open of stack) pairs.set(open, -1);
+  return pairs;
+}
+
+const PY_BUILTIN_MODULES = new Set([
+  "os", "sys", "builtins", "__builtins__", "subprocess", "shutil", "posix", "nt",
+  "importlib", "pathlib", "ctypes", "socket", "signal", "pty", "marshal", "pickle",
+]);
+
+function pythonModuleNames(code: string): Set<string> {
+  const names = new Set<string>(PY_BUILTIN_MODULES);
+  for (const m of code.matchAll(/(?:\bfrom\s+[\w.]+\s+)?\bimport\s+([^;\r\n#]+)/g)) {
+    const isFrom = m[0].startsWith("from");
+    for (const item of m[1]!.replace(/[()]/g, "").split(",")) {
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      const asMatch = /\bas\s+([A-Za-z_]\w*)$/.exec(trimmed);
+      if (asMatch) {
+        names.add(asMatch[1]!);
+      } else if (isFrom) {
+        if (/^[A-Za-z_]\w*$/.test(trimmed)) names.add(trimmed);
+      } else if (/^[A-Za-z_][\w.]*$/.test(trimmed)) {
+        names.add(trimmed);
+        names.add(trimmed.split(".")[0]!);
+      }
+    }
+  }
+  return names;
+}
+
+/** End index after one plain single- or double-quoted literal with no escapes or newlines, or -1. */
+function inlinePlainQuoteEnd(s: string, at: number): number {
+  const q = s[at];
+  if (q !== "'" && q !== '"') return -1;
+  for (let i = at + 1; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "\\" || c === "\n" || c === "\r") return -1;
+    if (c === q) return i > at + 1 ? i + 1 : -1;
+  }
+  return -1;
+}
+
+/**
+ * True when code[at] (after whitespace) starts a bracket index `[` or `.get(` call whose key is not one plain string
+ * literal, or whose looked-up value is immediately called (`[...](...)` / `.get(...)(...)`). A plain non-called read of
+ * a literal key on a non-module object (such as `vars(types.SimpleNamespace(a=1))["a"]`) is left alone.
+ */
+function inlineFollowedByUnsafeMemberAccess(code: string, at: number): boolean {
+  const next = inlineSpace(code, at);
+  if (code[next] === "[") {
+    const keyStart = inlineSpace(code, next + 1);
+    const keyEnd = inlinePlainQuoteEnd(code, keyStart);
+    if (keyEnd < 0) return true;
+    const close = inlineSpace(code, keyEnd);
+    if (code[close] !== "]") return true;
+    return code[inlineSpace(code, close + 1)] === "(";
+  }
+  if (code[next] === "." && code.startsWith(".get", next) && !/[\w$]/.test(code[next + 4] ?? "")) {
+    const open = inlineSpace(code, next + 4);
+    if (code[open] !== "(") return false;
+    const keyStart = inlineSpace(code, open + 1);
+    const keyEnd = inlinePlainQuoteEnd(code, keyStart);
+    if (keyEnd < 0) return true;
+    const close = inlineSpace(code, keyEnd);
+    if (code[close] !== ")") return true;
+    return code[inlineSpace(code, close + 1)] === "(";
+  }
+  return false;
+}
+
+/** Dotted identifier immediately before code[at] (ignoring whitespace and grouping parens), or "" if another expression or an already-checked non-module `.__dict__` precedes it. */
+function inlineDottedTargetBefore(code: string, at: number, checkedEnds: Set<number>): string {
+  let end = at;
+  while (end > 0 && /\s/.test(code[end - 1]!)) end--;
+  if (checkedEnds.has(end)) return "";
+  let parens = 0;
+  while (end > 0 && code[end - 1] === ")") {
+    parens++;
+    end--;
+    while (end > 0 && /\s/.test(code[end - 1]!)) end--;
+    if (checkedEnds.has(end)) return "";
+  }
+  let start = end;
+  while (start > 0 && /[\w.]/.test(code[start - 1]!)) {
+    if (checkedEnds.has(start)) return "";
+    start--;
+  }
+  const name = code.slice(start, end);
+  if (!name) return "";
+  let before = start;
+  for (let p = 0; p < parens; p++) {
+    while (before > 0 && /\s/.test(code[before - 1]!)) before--;
+    if (code[before - 1] !== "(") return "";
+    before--;
+  }
+  if (parens > 0 && /[\w$]/.test(code[before - 1] ?? "")) return "";
+  return name;
+}
+
+/** True when inline JS/Python code indexes by, or .get()s, a key made by joining string literals, or Python reaches a member or module via vars()/__dict__. */
+function hasHiddenComputedInlineName(prog: string, code: string): boolean {
+  const isPy = /^(?:python[\d.]*|pypy[\d.]*)$/.test(prog);
+  const isJs = /^(?:node|nodejs|bun|deno)$/.test(prog);
+  if (!isPy && !isJs) return false;
+  let pyModules: Set<string> | undefined;
+  let pyParens: Map<number, number> | undefined;
+  const checkedDictEnds = new Set<number>();
+  let noSingleUntil = -1;
+  let noDoubleUntil = -1;
+  let noBacktickUntil = -1;
+  const regexState = newJsRegexState();
+  const isPyModule = (name: string): boolean => {
+    if (!name) return false;
+    pyModules ??= pythonModuleNames(code);
+    return pyModules.has(name) || pyModules.has(name.split(".")[0]!);
+  };
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i]!;
+    if (
+      (c === "'" && i >= noSingleUntil) ||
+      (c === '"' && i >= noDoubleUntil) ||
+      (c === "`" && i >= noBacktickUntil)
+    ) {
+      const end = inlineLiteralEnd(code, i);
+      if (end > 0) {
+        i = end - 1;
+        continue;
+      }
+      const stop = inlineLiteralUnclosedStop(code, i + 1, c);
+      if (c === "'") noSingleUntil = stop;
+      else if (c === '"') noDoubleUntil = stop;
+      else noBacktickUntil = stop;
+    }
+    if (isJs && c === "/") {
+      const end = jsRegexLiteralEnd(code, i, regexState);
+      if (end > 0) {
+        i = end - 1;
+        continue;
+      }
+    }
+    if (c === "[") {
+      // An index follows a value (a name, a call, an index, a string or `?.`); "[" after anything else starts an array.
+      let b = i;
+      while (b > 0 && /\s/.test(code[b - 1]!)) b--;
+      if (b > 0 && /[\w$)\]'"`.]/.test(code[b - 1]!) && inlineLiteralConcatAt(code, i + 1)) return true;
+      continue;
+    }
+    if (c === "." && code.startsWith(".get", i) && !/[\w$]/.test(code[i + 4] ?? "")) {
+      const open = inlineSpace(code, i + 4);
+      if (code[open] === "(" && inlineLiteralConcatAt(code, open + 1)) return true;
+      continue;
+    }
+    if (!isPy) continue;
+    if (c === "." && code.startsWith(".__dict__", i) && !/[\w$]/.test(code[i + 9] ?? "")) {
+      if (inlineFollowedByUnsafeMemberAccess(code, i + 9) || isPyModule(inlineDottedTargetBefore(code, i, checkedDictEnds))) return true;
+      checkedDictEnds.add(i + 9);
+      continue;
+    }
+    if (c === "v" && code.startsWith("vars", i) && !/[\w$]/.test(code[i - 1] ?? "") && !/[\w$]/.test(code[i + 4] ?? "")) {
+      const open = inlineSpace(code, i + 4);
+      if (code[open] !== "(") continue;
+      pyParens ??= inlineCallParenPairs(code, true);
+      const close = pyParens.get(open);
+      if (close === undefined) continue;
+      if (close < 0) return true;
+      if (inlineFollowedByUnsafeMemberAccess(code, close + 1)) return true;
+      let s = open + 1;
+      let e = close;
+      while (s < e && /\s/.test(code[s]!)) s++;
+      while (e > s && /\s/.test(code[e - 1]!)) e--;
+      while (s < e && code[s] === "(" && pyParens.get(s) === e - 1) {
+        s++;
+        e--;
+        while (s < e && /\s/.test(code[s]!)) s++;
+        while (e > s && /\s/.test(code[e - 1]!)) e--;
+      }
+      if (s < e) {
+        let k = s;
+        while (k < e && /[\w.]/.test(code[k]!)) k++;
+        if (k === e && isPyModule(code.slice(s, e))) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** True when CODE_DELETES/CODE_HIDDEN matched ONLY known benign constructs (BOS-4329); everything else fails closed to owner. */
 function isOnlyBenignInlineCode(prog: string, text: string): boolean {
   const isJs = /^(node|nodejs|bun|deno)$/.test(prog);
@@ -1123,6 +1562,7 @@ const REFLECT_READ = /\bReflect\s*\.\s*(?:get|ownKeys|getOwnPropertyDescriptors?
 function hasHiddenInlineExecution(prog: string, code: string): boolean {
   if (HIDDEN_COMPUTED_MEMBER.test(code)) return true;
   if (/^(?:node|nodejs|bun|deno)$/.test(prog) && HIDDEN_JS_BUILTIN.test(code)) return true;
+  if (hasHiddenComputedInlineName(prog, code)) return true;
   return false;
 }
 
@@ -1141,7 +1581,142 @@ function hasHiddenInlineSecretRead(code: string, prog = ""): boolean {
   return /\bprocess\b/.test(code) && /(['"])env\1/.test(code);
 }
 
-function splitInlineCallArgs(s: string): string[] {
+/** Pass one `regexState` for every call split from the same code, so unclosed regexes are read once (BOS-4525 round 3). */
+function splitInlineCallArgs(
+  code: string,
+  start: number,
+  end: number,
+  pairs: Map<number, number>,
+  isJs: boolean,
+  regexState: JsRegexState = newJsRegexState(),
+): string[] {
+  const out: string[] = [];
+  let argStart = start;
+  let depth = 0;
+  let noSingleUntil = -1;
+  let noDoubleUntil = -1;
+  let noBacktickUntil = -1;
+  for (let i = start; i < end; i++) {
+    const ch = code[i]!;
+    if (isJs && ch === "/") {
+      const reEnd = jsRegexLiteralEnd(code, i, regexState);
+      if (reEnd > 0 && reEnd <= end) {
+        i = reEnd - 1;
+        continue;
+      }
+    }
+    if (
+      (ch === "'" && i >= noSingleUntil) ||
+      (ch === '"' && i >= noDoubleUntil) ||
+      (ch === "`" && i >= noBacktickUntil)
+    ) {
+      const litEnd = inlineLiteralEnd(code, i);
+      if (litEnd > 0 && litEnd <= end) {
+        i = litEnd - 1;
+        continue;
+      }
+      const stop = inlineLiteralUnclosedStop(code, i + 1, ch);
+      if (ch === "'") noSingleUntil = stop;
+      else if (ch === '"') noDoubleUntil = stop;
+      else noBacktickUntil = stop;
+    }
+    if (ch === "(") {
+      const close = pairs.get(i);
+      if (close !== undefined && close > i && close < end) {
+        i = close;
+        continue;
+      }
+      depth++;
+      continue;
+    }
+    if (ch === "[" || ch === "{") {
+      depth++;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      if (depth > 0) depth--;
+      continue;
+    }
+    if (ch === "," && depth === 0) {
+      out.push(code.slice(argStart, i).trim());
+      argStart = i + 1;
+    }
+  }
+  const tail = code.slice(argStart, end).trim();
+  if (tail !== "") out.push(tail);
+  return out;
+}
+
+/**
+ * The path when arg is one plain quoted string literal with no escapes, template expression or newline; else null.
+ * In Python a raw, unicode or bytes prefix (r"..", u"..", b"..", rb"..") is still one literal; an f-string is not.
+ */
+function inlineLiteralPath(arg: string | undefined, isPy = false): string | null {
+  if (!arg) return null;
+  let t = arg.trim();
+  if (isPy) t = t.replace(/^(?:[rRbB]{1,2}|[uU])(?=['"])/, "");
+  const q = t[0];
+  if ((q !== "'" && q !== '"') || t.length < 3 || t[t.length - 1] !== q) return null;
+  const body = t.slice(1, -1);
+  if (body === "" || /[\r\n\\]/.test(body) || body.includes(q)) return null;
+  return body;
+}
+
+function pathOutsideScratchOrTmp(p: string): boolean {
+  if (p.includes("..") || p.startsWith("~")) return true;
+  if (/^\$(?:\{)?(?:BOSSMAN_SCRATCH|TMPDIR)(?:\})?(?:\/|$)/.test(p)) return false;
+  if (p.startsWith("/")) return !/^\/tmp(?:\/|$)/.test(p) && !/^\/dev\/(?:null|stdout|stderr)$/.test(p);
+  return p.startsWith("$");
+}
+
+function isUnsafeInlineWritePath(arg: string | undefined, isPy = false): boolean {
+  const p = inlineLiteralPath(arg, isPy);
+  return p === null || pathOutsideScratchOrTmp(p);
+}
+
+// os.open flags that only read: O_RDONLY, alone or with flags that change no file.
+const PY_OS_OPEN_READ_ONLY = /^(?:os\s*\.\s*)?O_RDONLY(?:\s*\|\s*(?:os\s*\.\s*)?O_(?:CLOEXEC|NOFOLLOW|DIRECTORY|NONBLOCK|NOCTTY|NOATIME|BINARY|NOINHERIT))*$/;
+
+/**
+ * Parse Python open() args: take mode from the 2nd positional arg or mode=; other keyword args (encoding=, newline=,
+ * errors=) are not modes. For os.open the 2nd argument (or flags=) holds the flags, and only read-only flags don't write.
+ */
+function parsePythonOpenCall(args: string[], osOpen = false): { writes: boolean; pathArg: string | undefined } {
+  if (osOpen) {
+    const pos = args.filter((a) => !/^[A-Za-z_]\w*\s*=(?!=)/.test(a));
+    const flagsKw = args.map((a) => /^flags\s*=(?!=)\s*([\s\S]*)$/.exec(a)).find(Boolean)?.[1];
+    const pathKw = args.map((a) => /^path\s*=(?!=)\s*([\s\S]*)$/.exec(a)).find(Boolean)?.[1];
+    const flags = (flagsKw ?? pos[1] ?? "").trim();
+    return { writes: args.some((a) => a.startsWith("*")) || !PY_OS_OPEN_READ_ONLY.test(flags), pathArg: (pathKw ?? pos[0])?.trim() };
+  }
+  const pos: string[] = [];
+  let fileKw: string | undefined;
+  let modeKw: string | undefined;
+  let hasUnpack = false;
+  for (const arg of args) {
+    if (arg.startsWith("*")) {
+      hasUnpack = true;
+      continue;
+    }
+    const kw = /^([A-Za-z_]\w*)\s*=(?!=)\s*([\s\S]*)$/.exec(arg);
+    if (kw) {
+      if (kw[1] === "file") fileKw = kw[2]!.trim();
+      else if (kw[1] === "mode") modeKw = kw[2]!.trim();
+      continue;
+    }
+    pos.push(arg);
+  }
+  const pathArg = fileKw ?? pos[0];
+  if (hasUnpack || (modeKw !== undefined && pos[1] !== undefined)) return { writes: true, pathArg };
+  const modeArg = modeKw ?? pos[1];
+  if (modeArg === undefined) return { writes: false, pathArg };
+  const mode = inlineLiteralPath(modeArg, true);
+  return { writes: mode === null || /[wax+]/.test(mode), pathArg };
+}
+
+// Main's literal-path check, kept beside the parsing check below so the new scanner can only add cards, never remove one
+// (BOS-4525 review: a regex or f-string the scanner misreads must not let a plain "/etc/x" write through).
+function literalSplitCallArgs(s: string): string[] {
   const out: string[] = [];
   let cur = "";
   let quote = "";
@@ -1164,7 +1739,7 @@ function splitInlineCallArgs(s: string): string[] {
   return out;
 }
 
-function inlineLiteralPath(arg: string | undefined): string | null {
+function literalCallPath(arg: string | undefined): string | null {
   if (!arg) return null;
   const m = /^(?:'([^'\r\n]*)'|"([^"\r\n]*)"|`([^`$\\\r\n]*)`)$/.exec(arg.trim());
   if (!m) return null;
@@ -1173,16 +1748,9 @@ function inlineLiteralPath(arg: string | undefined): string | null {
   return p;
 }
 
-function pathOutsideScratchOrTmp(p: string): boolean {
-  if (p.includes("..") || p.startsWith("~") || p.startsWith("$HOME") || p.startsWith("${HOME}")) return true;
-  if (/^\$(?:\{)?(?:BOSSMAN_SCRATCH|TMPDIR)(?:\})?(?:\/|$)/.test(p)) return false;
-  if (p.startsWith("/")) return !/^\/tmp(?:\/|$)/.test(p) && !/^\/dev\/(?:null|stdout|stderr)$/.test(p);
-  return false;
-}
-
-function pythonModeWrites(modeArg: string | undefined): boolean {
+function literalModeWrites(modeArg: string | undefined): boolean {
   if (!modeArg) return false;
-  const mode = inlineLiteralPath(modeArg);
+  const mode = literalCallPath(modeArg);
   return mode === null || /[wax+]/.test(mode);
 }
 
@@ -1221,26 +1789,23 @@ const PY_OPEN_CALL = /\bopen\s*\(/g;
 const PY_PATH_OPEN = /\bPath\s*\(\s*(['"])/g;
 const PY_PATH_WRITE_TAIL = /\s*\)\s*\.\s*(?:write_text|write_bytes|touch|mkdir|unlink|rmdir)\s*\(/y;
 
-/** True when inline code writes, renames, copies or moves to a literal path outside its checkout, scratch or /tmp. */
-function writesOutsideInline(prog: string, code: string): boolean {
-  const isJs = /^(?:node|nodejs|bun|deno)$/.test(prog);
-  const isPy = /^(?:python[\d.]*|pypy[\d.]*)$/.test(prog);
-  if (!isJs && !isPy) return false;
+/** True when inline code writes, renames, copies or moves to a literal path outside its checkout, scratch or /tmp (main's check). */
+function writesOutsideInlineLiteral(isPy: boolean, code: string): boolean {
   for (const rawArgs of linearCallArgs(code, TWO_PATH_CALL)) {
-    for (const arg of splitInlineCallArgs(rawArgs).slice(0, 2)) {
-      const p = inlineLiteralPath(arg);
+    for (const arg of literalSplitCallArgs(rawArgs).slice(0, 2)) {
+      const p = literalCallPath(arg);
       if (p !== null && pathOutsideScratchOrTmp(p)) return true;
     }
   }
   for (const rawArgs of linearCallArgs(code, WRITE_FIRST_CALL)) {
-    const p = inlineLiteralPath(splitInlineCallArgs(rawArgs)[0]);
+    const p = literalCallPath(literalSplitCallArgs(rawArgs)[0]);
     if (p !== null && pathOutsideScratchOrTmp(p)) return true;
   }
   if (!isPy) return false;
   for (const rawArgs of linearCallArgs(code, PY_OPEN_CALL)) {
-    const args = splitInlineCallArgs(rawArgs);
-    const p = inlineLiteralPath(args[0]);
-    if (p !== null && pathOutsideScratchOrTmp(p) && pythonModeWrites(args[1])) return true;
+    const args = literalSplitCallArgs(rawArgs);
+    const p = literalCallPath(args[0]);
+    if (p !== null && pathOutsideScratchOrTmp(p) && literalModeWrites(args[1])) return true;
   }
   PY_PATH_OPEN.lastIndex = 0;
   let m: RegExpExecArray | null;
@@ -1263,6 +1828,61 @@ function writesOutsideInline(prog: string, code: string): boolean {
       // whose `(` follows `\n` is still matched.
       noQuoteBefore = end;
     }
+  }
+  return false;
+}
+
+// The parsing check's write APIs, per language: the bare JS names would also match Python methods that write nothing
+// (pandas df.rename(columns=...)) or are checked another way (Path(...).mkdir(exist_ok=True)).
+const JS_TWO_PATH_WRITE = /\b(?:copyFileSync|copyFile|cpSync|renameSync|rename|symlinkSync|symlink|linkSync)\s*\(/g;
+const JS_FIRST_PATH_WRITE = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|truncateSync|mkdirSync|mkdir|chmodSync|chownSync)\s*\(/g;
+const PY_TWO_PATH_WRITE = /\b(?:shutil\s*\.\s*(?:copy|copy2|copyfile|copytree|move)|os\s*\.\s*(?:rename|replace|symlink|link))\s*\(/g;
+const PY_FIRST_PATH_WRITE = /\bos\s*\.\s*mkdir\s*\(/g;
+
+/** True when inline JS/Python code writes, renames, copies, moves or links to an unknown or outside path. */
+function writesOutsideInline(prog: string, code: string): boolean {
+  const isJs = /^(?:node|nodejs|bun|deno)$/.test(prog);
+  const isPy = /^(?:python[\d.]*|pypy[\d.]*)$/.test(prog);
+  if (!isJs && !isPy) return false;
+  return writesOutsideInlineParsed(isPy, code) || writesOutsideInlineLiteral(isPy, code);
+}
+
+/** The parsing check: a write API whose path is not one plain literal inside checkout, scratch or /tmp. */
+function writesOutsideInlineParsed(isPy: boolean, code: string): boolean {
+  let pairs: Map<number, number> | undefined;
+  const parenPairs = (): Map<number, number> => (pairs ??= inlineCallParenPairs(code, isPy));
+  // One regex state for every JS write call below: a fresh one per call re-read the rest of the line for each call.
+  const regexState = newJsRegexState();
+  // A "(" missing from the map sits in a string or comment as the scanner reads it; main's literal check still sees it.
+  const checkCallPaths = (openIdx: number, count: number): boolean => {
+    const closeIdx = parenPairs().get(openIdx);
+    if (closeIdx === undefined) return false;
+    if (closeIdx < 0) return true;
+    return splitInlineCallArgs(code, openIdx + 1, closeIdx, parenPairs(), !isPy, regexState)
+      .slice(0, count)
+      .some((a) => isUnsafeInlineWritePath(a, isPy));
+  };
+  for (const m of code.matchAll(isPy ? PY_TWO_PATH_WRITE : JS_TWO_PATH_WRITE)) if (checkCallPaths(m.index! + m[0].length - 1, 2)) return true;
+  for (const m of code.matchAll(isPy ? PY_FIRST_PATH_WRITE : JS_FIRST_PATH_WRITE)) if (checkCallPaths(m.index! + m[0].length - 1, 1)) return true;
+  if (!isPy) return false;
+  for (const m of code.matchAll(/\b(os\s*\.\s*)?open\s*\(/g)) {
+    const openIdx = m.index! + m[0].length - 1;
+    const closeIdx = parenPairs().get(openIdx);
+    if (closeIdx === undefined) continue;
+    if (closeIdx < 0) return true;
+    const args = splitInlineCallArgs(code, openIdx + 1, closeIdx, parenPairs(), false);
+    const { writes, pathArg } = parsePythonOpenCall(args, m[1] !== undefined);
+    if (writes && isUnsafeInlineWritePath(pathArg, true)) return true;
+  }
+  const pathWriteSuffix = /\s*\.\s*(?:write_text|write_bytes|touch|mkdir|unlink|rmdir)\s*\(/y;
+  for (const m of code.matchAll(/\bPath\s*\(/g)) {
+    const openIdx = m.index! + m[0].length - 1;
+    const closeIdx = parenPairs().get(openIdx);
+    if (closeIdx === undefined || closeIdx < 0) continue;
+    pathWriteSuffix.lastIndex = closeIdx + 1;
+    if (!pathWriteSuffix.test(code)) continue;
+    const args = splitInlineCallArgs(code, openIdx + 1, closeIdx, parenPairs(), false);
+    if (args.length !== 1 || isUnsafeInlineWritePath(args[0], true)) return true;
   }
   return false;
 }
@@ -1955,7 +2575,10 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
             // A single word after -name and the like is only that test's value: find . -name "$PAT".
             const a = args[i]!;
             const value = i > 0 && FIND_VALUED.has(args[i - 1]!.text) && !a.split && !a.many;
-            if (mayBeOption(a) && !value) return destroys("find with an option only known when it runs");
+            // BOS-4667: "$BOSSMAN_SCRATCH" or $BOSSMAN_SCRATCH/<path> expands to one absolute path with no spaces (the
+            // runner sets it, and `scratch` guarantees it wasn't changed or IFS-split), so it is a path, never an option.
+            const scratchPath = scratch && !cmd.elsewhere && !a.many && scratchRootOrPath(a.text);
+            if (mayBeOption(a) && !value && !scratchPath) return destroys("find with an option only known when it runs");
             if (/^-(exec|execdir|ok|okdir)$/.test(t)) {
               const end = args.findIndex((a, j) => j > i && (a.text === ";" || a.text === "+"));
               judge({ ...cmd, words: args.slice(i + 1, end < 0 ? args.length : end) }, depth, true);

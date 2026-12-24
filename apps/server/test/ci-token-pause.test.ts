@@ -5,11 +5,13 @@ import { describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { activity, companies, decisions, settings } from "../src/db/schema.js";
-import { rerunRunWith } from "../src/services/ci-publish.js";
+import { cancelRefusalOf, rerunFailedJobsWith, rerunRunWith, withActionsToken } from "../src/services/ci-publish.js";
 import { gitHostService } from "../src/services/git-hosts.js";
+import { githubWriteLimiter } from "../src/services/github-write-limiter.js";
 import { secretsService } from "../src/services/secrets.js";
 import { SCREEN_DIFFERENT_OPTION } from "../src/services/steps.js";
-import { ownerTodoFixKey } from "../src/services/decisions.js";
+import { TODO_DONE, decisionsService, ownerTodoFixKey } from "../src/services/decisions.js";
+import { tokenFallbackRow } from "../src/mcp-merge-line.js";
 import { watchCiTokenGrant } from "../src/services/ci-identity-card.js";
 import { CI_TOKEN_FALLBACK_DEDUPE_MS, CI_TOKEN_FALLBACK_KIND, CI_TOKEN_PAUSE_MS, activeCiPause, ciPauseCardKey, ciPauseGate, clearCiPause, pauseCiToken, raiseCiPauseCard, recordCiTokenFallback } from "../src/services/ci-token-pause.js";
 
@@ -79,17 +81,50 @@ describe("the owner's card", () => {
     });
   });
 
-  it("is not raised again by a second refusal, nor by one after the pause ran out, nor after the owner answered it", async () => {
+  const refusedAt = (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string, at: Date) =>
+    pauseCiToken(db, companyId, { status: 401, said: "Bad credentials (made up)" }, at);
+  // By its words, not its dedupe key: the key is freed on a closed card.
+  const pauseCards = async (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string) =>
+    (await cards(db, companyId)).filter((d) => d.question.startsWith("GitHub refused the second account's token"));
+  const markDone = async (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string) => {
+    const [card] = await pauseCards(db, companyId);
+    await decisionsService(db, () => false).answer(card!.id, TODO_DONE, {});
+  };
+  const statuses = async (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string) => (await pauseCards(db, companyId)).map((d) => d.status).sort();
+
+  it("an open card stays the only one, also after the pause ran out", async () => {
     await withCompany("pause-e", async (db, id) => {
-      const t0 = new Date("2026-12-12T10:00:00Z");
-      await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" }, t0);
-      await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" }, new Date(t0.getTime() + 60_000));
-      // After the six hours another refusal starts another pause in the same episode: the same card.
-      await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" }, new Date(t0.getTime() + CI_TOKEN_PAUSE_MS + 60_000));
-      expect(await cards(db, id)).toHaveLength(1);
-      await db.update(decisions).set({ status: "answered", answer: "Done" }).where(eq(decisions.companyId, id));
-      await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" }, new Date(t0.getTime() + 2 * CI_TOKEN_PAUSE_MS));
-      expect(await cards(db, id)).toHaveLength(1);
+      const t0 = new Date();
+      await refusedAt(db, id, t0);
+      await refusedAt(db, id, new Date(t0.getTime() + 60_000));
+      await refusedAt(db, id, new Date(t0.getTime() + CI_TOKEN_PAUSE_MS + 120_000));
+      expect(await statuses(db, id)).toEqual(["open"]);
+    });
+  });
+
+  it("a card marked Done is not raised again while the pause is still on", async () => {
+    await withCompany("pause-done-early", async (db, id) => {
+      const t0 = new Date();
+      await refusedAt(db, id, t0);
+      await markDone(db, id);
+      await refusedAt(db, id, new Date(t0.getTime() + CI_TOKEN_PAUSE_MS - 1));
+      expect(await statuses(db, id)).toEqual(["answered"]);
+    });
+  });
+
+  it("a card marked Done with the token unchanged: a refusal after the pause ran out raises one new card, which a new token closes", async () => {
+    await withCompany("pause-done-late", async (db, id) => {
+      const t0 = new Date();
+      await refusedAt(db, id, t0);
+      await markDone(db, id);
+      const later = new Date(t0.getTime() + CI_TOKEN_PAUSE_MS + 60_000);
+      await Promise.all([refusedAt(db, id, later), refusedAt(db, id, new Date(later.getTime() + 5))]);
+      expect(await statuses(db, id)).toEqual(["answered", "open"]);
+      // The new pause is on, and its card is the one the next refusals keep to.
+      await refusedAt(db, id, new Date(later.getTime() + CI_TOKEN_PAUSE_MS + 60_000));
+      expect(await statuses(db, id)).toEqual(["answered", "open"]);
+      await clearCiPause(db, id);
+      expect(await statuses(db, id)).toEqual(["answered", "answered"]);
     });
   });
 
@@ -229,6 +264,8 @@ describe("the fall back record (BOS-4265)", () => {
       const [row] = await rows(db, id);
       expect(row!.summary).toMatch(/^No answer from GitHub: fetch failed\./);
       expect(row!.summary).not.toContain("refused");
+      // The export says "status (empty when GitHub gave none)".
+      expect(tokenFallbackRow({ at: row!.at, detail: row!.detail as Record<string, unknown> }).status).toBeNull();
     });
   });
 
@@ -275,6 +312,87 @@ describe("the fall back record (BOS-4265)", () => {
       expect(await recordCiTokenFallback(db, id, null, "cancel", new Date(t0.getTime() + 1_000))).toBe(false);
       const [row] = await rows(db, id);
       expect(row!.summary).toContain("GitHub's words were not kept");
+    });
+  });
+
+  it("identical failures recorded at the same moment write one row (BOS-4598)", async () => {
+    await withCompany("fallback-g", async (db, id) => {
+      const refusal = { status: 404, said: "Not Found" };
+      const written = await Promise.all([1, 2, 3].map(() => recordCiTokenFallback(db, id, refusal, "cancel", t0)));
+      expect(written.filter(Boolean)).toHaveLength(1);
+      expect(await rows(db, id)).toHaveLength(1);
+    });
+  });
+
+  it("cancels that get no answer on three commits write one row, which keeps the first commit in its words (BOS-4598)", async () => {
+    await withCompany("fallback-h", async (db, id) => {
+      const hosts = gitHostService({
+        fetch: (async () => {
+          throw new TypeError("fetch failed");
+        }) as typeof fetch,
+      });
+      const cfg = { kind: "github" as const, owner: "acme", repo: "app", apiBase: "https://api.example.com" };
+      const target = { cfg, token: "main-token", actionsToken: "ci-token", pause: ciPauseGate(db, id) };
+      for (const sha of ["a1b2c3d4e5", "0f9e8d7c6b", "1234abcd99"]) {
+        await withActionsToken(target, (token) => hosts.cancelRuns(cfg, token, sha), (a) => !a.refused, cancelRefusalOf, "cancel");
+      }
+      const all = await rows(db, id);
+      expect(all).toHaveLength(1);
+      expect(all[0]!.summary).toContain("couldn't read the runs on a1b2c3d4 (no answer)");
+      expect((all[0]!.detail as { said: string }).said).toBe("couldn't read the runs on a1b2c3d4 (no answer)");
+    });
+  });
+
+  it("GitHub's words holding a NUL, or cut in the middle of an emoji, still write a row (BOS-4598)", async () => {
+    await withCompany("fallback-i", async (db, id) => {
+      const token = `ghp_${"E".repeat(36)}`;
+      // A NUL inside a token: it must not carry the token past the redactor either.
+      expect(await recordCiTokenFallback(db, id, { status: 403, said: `Something\0 new ${token.slice(0, 8)}\0${token.slice(8)}` }, "cancel", t0)).toBe(true);
+      // The emoji straddles the 200-character cut of the words, then the 110-character cut of the summary.
+      expect(await recordCiTokenFallback(db, id, { status: 404, said: `${"z".repeat(199)}😀 tail` }, "cancel", t0)).toBe(true);
+      expect(await recordCiTokenFallback(db, id, { status: 422, said: `${"q".repeat(99)}😀 tail` }, "cancel", t0)).toBe(true);
+      const all = await rows(db, id);
+      const saidOfStatus = (status: number) => (all.find((r) => (r.detail as { status: number }).status === status)!.detail as { said: string }).said;
+      expect(saidOfStatus(403)).toContain("Something new ");
+      expect(JSON.stringify(all)).not.toContain("E".repeat(8));
+      expect(saidOfStatus(404)).toBe("z".repeat(199));
+      // Half an emoji left in the text column would read back as U+FFFD.
+      expect(all.map((r) => r.summary).join()).not.toContain("�");
+    });
+  });
+
+  it("a re-run cancelled while waiting for the write budget is not recorded, and no other token is asked (BOS-4598)", async () => {
+    await withCompany("fallback-j", async (db, id) => {
+      const limiter = githubWriteLimiter({ defaultCap: 1 });
+      const asked: string[] = [];
+      const hosts = gitHostService({
+        writeLimiter: limiter,
+        fetch: (async (url: string | URL | Request) => {
+          asked.push(String(url));
+          return new Response("{}", { status: 201 });
+        }) as typeof fetch,
+      });
+      const cfg = { kind: "github" as const, owner: "acme", repo: "app", apiBase: "https://api.example.com" };
+      const target = { cfg, token: "main-token", actionsToken: "ci-token", pause: ciPauseGate(db, id) };
+      try {
+        // The only slot of the hour goes first, so the next re-run has to wait in line.
+        expect(await rerunRunWith(hosts, target, 1)).toEqual({ ok: true });
+        const stop = new AbortController();
+        const waiting = rerunRunWith(hosts, target, 2, stop.signal);
+        const deadline = Date.now() + 5_000;
+        while (limiter.stats24h().queued === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+        expect(limiter.stats24h().queued).toBe(1);
+        stop.abort();
+        const answers = [await waiting, await rerunFailedJobsWith(hosts, target, 3, stop.signal)];
+        for (const got of answers) {
+          expect(got).toMatchObject({ ok: false, notSent: true });
+          expect(got.ok ? "" : got.why).toMatch(/^nothing was sent: /);
+        }
+        expect(asked).toHaveLength(1);
+        expect(await rows(db, id)).toHaveLength(0);
+      } finally {
+        limiter.close();
+      }
     });
   });
 
