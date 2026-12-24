@@ -6,7 +6,7 @@
 // - stalled reviews: a review whose reviewer was woken but never gave a verdict.
 // Rows that no longer apply are withdrawn, so the queue only shows live problems.
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { ageWords, describeRecurSchedule, failedAfterMerge, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, readCriteria, unreportedAfterMerge, ticketRef } from "@boss-man/shared";
+import { ageWords, describeRecurSchedule, failedAfterMerge, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, readCriteria, unreportedAfterMerge, ticketRef, untrusted } from "@boss-man/shared";
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { releaseLeftOverlapHolds, settleHeldBeforeReview } from "./overlap-hold.js";
@@ -48,7 +48,7 @@ import { CHECK_SCRIPT, runRepeatWatch } from "./run-repeat-watch.js";
 import { reconcileSweep } from "./spend-reconcile.js";
 import { fenceDefaultSweep, guardHoldSweep } from "./fence-default.js";
 import { HELD_AGENT } from "./fair-share.js";
-import { CARRY_ON_NOTE, IDLE_AGENTS_REASON, IDLE_SLOT_REASON, MISSED_REASON, NOTHING_STARTABLE_REASON, REVIEW_REASON, URGENT_IDLE_REASON, type WakeInput } from "./scheduler.js";
+import { CARRY_ON_NOTE, IDLE_AGENTS_REASON, IDLE_ENGAGEMENTS_REASON, IDLE_SLOT_REASON, MISSED_REASON, NOTHING_STARTABLE_REASON, REVIEW_REASON, URGENT_IDLE_REASON, type WakeInput } from "./scheduler.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { PLAN_GRACE_MS, planHoldsAlerts } from "./ceo-plan.js";
 import { GIT_RETRY_NOTE } from "./git-transport-fault.js";
@@ -56,6 +56,7 @@ import { checkPassedSince, lastAttemptCancelled } from "./merge-line.js";
 import { waitingForSeat } from "./merge-train.js";
 import type { LineFound } from "./stuck-line-rules.js";
 import { startForRegularJobs } from "./stuck-ledger.js";
+import { OPEN_ENGAGEMENT, WAITING_ON } from "./engagements.js";
 
 export type SweepLimits = {
   staleAfterMs: number;
@@ -106,6 +107,12 @@ export type SweepLimits = {
   idleAskEveryMs: number;
   /** BOS-4206: re-ask the CEO about idle agents this long after the last prompt even when the idle, held and unassigned lists have not changed (the safety net). */
   idleAskFloorMs: number;
+  /** BOS-4301: an open engagement with no message, state change, delivery or sign-off for this long is idle. */
+  engagementIdleAfterMs: number;
+  /** BOS-4301: how often the idle-engagement check runs; at most once a day. */
+  engagementSweepEveryMs: number;
+  /** BOS-4301: an engagement the idle check named is not named again for this long, unless something moved on it. */
+  engagementReflagMs: number;
   /** More tickets than this in review and the CEO's idle-agents list puts no-code work first (BOS-615). */
   mergeLineLongAt: number;
   /** Free slots and idle agents with nothing that can start for this long: the CEO is told what everything waits on (BOS-1662). */
@@ -159,6 +166,10 @@ export const DEFAULT_SWEEP_LIMITS: SweepLimits = {
   planGraceMs: PLAN_GRACE_MS,
   idleAskEveryMs: 30 * 60_000,
   idleAskFloorMs: 2 * 3_600_000,
+  // BOS-4301: 3 days idle; the check runs daily, and a named engagement stays quiet for 7 days.
+  engagementIdleAfterMs: 3 * 86_400_000,
+  engagementSweepEveryMs: 86_400_000,
+  engagementReflagMs: 7 * 86_400_000,
   mergeLineLongAt: 10,
   nothingStartableAfterMs: 30 * 60_000,
   hungAfterMs: 30 * 60_000,
@@ -180,6 +191,30 @@ const HELD_LISTED_AFTER_MS = 30 * 60_000;
 const NOTHING_STARTABLE_KEY = "nothing_startable_since:";
 /** BOS-4206: the last idle-agents prompt's list fingerprint and when it was sent, per company. */
 const IDLE_ASK_KEY = "idle_agents_last:";
+/** BOS-4301: when the idle-engagement check last ran, so it runs at most once a day. */
+const IDLE_ENGAGEMENTS_SINCE_KEY = "idle_engagements_since";
+/** BOS-4301: per company, the engagements its CEO's idle-engagement wake named and when (ISO), so one isn't named again for a week unless it moves. */
+const IDLE_ENGAGEMENTS_FLAGGED_KEY = "idle_engagements_flagged:";
+
+/**
+ * BOS-4301: the suggested next step for an idle engagement, in plain words. Ours when it is this side's move, theirs otherwise;
+ * the tool names wait on the other company's name, which the caller passes in.
+ */
+function suggestedEngagementStep(status: string, ourMove: boolean, other: string): string {
+  switch (status) {
+    case "delivered":
+      return ourMove ? "sign it off, or ask for a revision if it doesn't meet the criteria" : "chase them to sign off or ask for a revision";
+    case "requested":
+      return ourMove ? "accept, counter or reject it" : `chase ${other} to respond, or withdraw it`;
+    case "countered":
+      return ourMove ? "accept or decline their changes, or withdraw" : `chase ${other} to accept or decline your changes`;
+    case "accepted":
+    case "in_progress":
+      return ourMove ? "get the work going and deliver it" : `chase ${other} for progress, or agree a later date`;
+    default:
+      return ourMove ? "decide the next step" : `chase ${other}, or agree a later date`;
+  }
+}
 /**
  * The line a re-queued wake carries at the end of its note: it is how the retries of one original
  * wake are counted without a column (BOS-480), and it tells the agent why it was started again.
@@ -2275,6 +2310,96 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
   }
 
   /**
+   * BOS-4301: open engagements that nobody has touched for 3 days go unnoticed today: the only sweep that reads engagements
+   * is the stale-blocker check, and it sees one only when a ticket waits on it. This runs at most once a day
+   * (`IDLE_ENGAGEMENTS_SINCE_KEY`), finds each open engagement whose last activity is older than `engagementIdleAfterMs`,
+   * and wakes each company's CEO ONCE with the whole list (age, whose move it is, and a suggested next step). It never raises
+   * an owner card. An engagement named in a company's wake is not named again for `engagementReflagMs` unless something moved
+   * on it since (a newer thread message or a newer last activity on a provider ticket). An agreed later date
+   * (`engagements.quietUntil`) keeps it quiet until then.
+   */
+  async function idleEngagements(t: Date) {
+    // The daily gate: one global row, checked and set first, so all companies are swept in one daily pass.
+    const [marker] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, IDLE_ENGAGEMENTS_SINCE_KEY));
+    const lastRun = Date.parse(((marker?.value as { at?: string } | undefined)?.at ?? "") as string);
+    if (Number.isFinite(lastRun) && t.getTime() - lastRun < limits.engagementSweepEveryMs) return { woken: 0 };
+    await db.insert(settings).values({ key: IDLE_ENGAGEMENTS_SINCE_KEY, value: { at: t.toISOString() } }).onConflictDoUpdate({ target: settings.key, set: { value: { at: t.toISOString() } } });
+    const open = await db.select().from(engagements).where(inArray(engagements.status, OPEN_ENGAGEMENT));
+    if (open.length === 0) return { woken: 0 };
+    const ids = open.map((e) => e.id);
+    // Last activity: the newest thread message, and the newest last activity of the provider's tickets doing the work. Every
+    // step but accepted -> in progress writes a message, so the tickets are what catches long work under way (Brains' review).
+    const msgAt = new Map((await db.select({ id: engagementMessages.engagementId, at: max(engagementMessages.createdAt) }).from(engagementMessages).where(inArray(engagementMessages.engagementId, ids)).groupBy(engagementMessages.engagementId)).map((r) => [r.id, r.at ? new Date(r.at) : null] as const));
+    const ticketAt = new Map((await db.select({ id: tickets.engagementId, at: max(tickets.lastActivityAt) }).from(tickets).where(and(inArray(tickets.engagementId, ids), isNotNull(tickets.engagementId))).groupBy(tickets.engagementId)).flatMap((r) => (r.id && r.at ? [[r.id, new Date(r.at)] as const] : [])));
+    const closes = new Set(open.flatMap((e) => [e.requesterCompanyId, e.providerCompanyId]));
+    const names = new Map((await db.select({ id: companies.id, name: companies.name }).from(companies).where(inArray(companies.id, [...closes]))).map((c) => [c.id, c.name] as const));
+
+    // One wake per company, each listing only the engagements that company is a side of, so two companies don't both name the same one.
+    const byCompany = new Map<string, typeof open>();
+    for (const e of open) {
+      for (const cid of new Set([e.requesterCompanyId, e.providerCompanyId])) {
+        const list = byCompany.get(cid) ?? [];
+        list.push(e);
+        byCompany.set(cid, list);
+      }
+    }
+    let woken = 0;
+    for (const [companyId, list] of byCompany) {
+      const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+      if (!ceo) continue;
+      const key = `${IDLE_ENGAGEMENTS_FLAGGED_KEY}${companyId}`;
+      const [flagRow] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, key));
+      const flagged = ((flagRow?.value as { byEngagement?: Record<string, string> } | undefined)?.byEngagement ?? {}) as Record<string, string>;
+      const lines: string[] = [];
+      const nextFlagged: Record<string, string> = {};
+      for (const e of list) {
+        const namedAt = flagged[e.id];
+        const last = later(later(msgAt.get(e.id), ticketAt.get(e.id)), e.createdAt)!;
+        // Named before? It is named again only once 7 days have passed since it was named, or something moved on it since.
+        if (namedAt) {
+          const namedMs = Date.parse(namedAt);
+          const movedSince = Number.isFinite(namedMs) && last.getTime() > namedMs;
+          if (!movedSince && Number.isFinite(namedMs) && t.getTime() - namedMs < limits.engagementReflagMs) {
+            nextFlagged[e.id] = namedAt;
+            continue;
+          }
+        }
+        // An agreed later date keeps it quiet; a quiet engagement's mark is dropped so it is judged anew once the date passes.
+        if (e.quietUntil && e.quietUntil.getTime() > t.getTime()) continue;
+        const idleMs = t.getTime() - last.getTime();
+        if (idleMs < limits.engagementIdleAfterMs) continue;
+        // Whose move it is: our side (whichever of requester/provider this company is) or the other company's.
+        const side = WAITING_ON[e.status];
+        const ourSide = e.requesterCompanyId === companyId ? "requester" : "provider";
+        const ourMove = side === ourSide;
+        const other = names.get(e.requesterCompanyId === companyId ? e.providerCompanyId : e.requesterCompanyId) ?? "the other company";
+        // The provider didn't write the title, so it is the requester's text: mark it as untrusted there (R51).
+        const title = companyId === e.providerCompanyId ? untrusted(names.get(e.requesterCompanyId) ?? "the other company", `Title: ${e.title}`).trim() : `"${e.title}"`;
+        const moveWord = ourMove ? "your move" : `${other}'s move`;
+        lines.push(`- ${title} (${e.status.replace("_", " ")}, ${ago(idleMs)} idle, ${moveWord}): ${suggestedEngagementStep(e.status, ourMove, other)}`);
+        nextFlagged[e.id] = t.toISOString();
+      }
+      await db.insert(settings).values({ key, value: { byEngagement: nextFlagged } }).onConflictDoUpdate({ target: settings.key, set: { value: { byEngagement: nextFlagged } } });
+      if (lines.length === 0) continue;
+      await opts.wake({
+        agentId: ceo.id,
+        ticketId: null,
+        reason: IDLE_ENGAGEMENTS_REASON,
+        priority: 1,
+        note: [
+          `${lines.length === 1 ? "One engagement has" : `${lines.length} engagements have`} sat with nothing happening for 3 days or more. Nothing goes to the owner; you are not told about the same one again for 7 days unless it moves.`,
+          ``,
+          ...lines,
+          ``,
+          `For each, take the suggested step: sign off a delivery, deliver, chase the other company, or withdraw a request nobody picked up. If you agree a later date with them, set it quiet with the engagement tool (action quiet, quietUntil) and it stays off this list until then.`,
+        ].join("\n"),
+      });
+      woken += 1;
+    }
+    return { woken };
+  }
+
+  /**
    * An update's hold has lifted (BOS-574). Every agent was told to end its turn and that it would be
    * woken once the update was done (WRAP_UP); this keeps that promise. Each in-progress ticket whose
    * assignee's run ended by itself after the hold began is woken on that ticket, with why. A ticket
@@ -2355,7 +2480,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
   // unseen the way November's plan use did.
   const spendReconcile = reconcileSweep(db, { alert: opts.fault ? (input) => opts.fault!("spend_reconcile", input as unknown as AlertInput) : (opts.alert as (input: Record<string, unknown>) => Promise<unknown>), now });
   // `run` is a property so a test can stand in for one sweep step and watch the pass around it (BOS-611).
-  type Pass = { holdWakes: number; goalChecks: { raised: number }; portalHolds: { raised: number }; closedCards: number | undefined; featuresWithoutTickets: number; staleBlockers: Awaited<ReturnType<typeof staleBlockers>>; stalledRuns: Awaited<ReturnType<typeof stalledRuns>>; /** BOS-3363: runs stopped as hung. */ hungRuns: { stopped: number }; urgentIdle: { woken: number }; missedWork: { woken: number; gaveUp: number }; releasedUnblocked: { released: number; parked: number }; idleSlots: { woken: number }; stalledReviews: { woken: number; gaveUp: number }; neverStartedRuns: number; lostRuns: number; unmergedApprovals: number; signoffCards: Awaited<ReturnType<typeof sweepMissingSignoffs>>; longTicketlessRuns: { raised: number }; ownerReplies: { rewoken: number; standIns: number }; noProgress: { raised: number }; progress: { steered: number; flagged: number; reviewsMoved: number; unproven: number }; mergeJam: { alerted: number; reminded: number; cleared: number }; phoneApprove: Awaited<ReturnType<typeof sweepPhoneApprove>>; /** BOS-2555: information cards whose result never reached the owner, and the CEO woken for them. */ infoResults: { woken: number }; /** Background steps that threw in this pass (BOS-2160). */ failedSteps: string[] };
+  type Pass = { holdWakes: number; goalChecks: { raised: number }; portalHolds: { raised: number }; closedCards: number | undefined; featuresWithoutTickets: number; staleBlockers: Awaited<ReturnType<typeof staleBlockers>>; /** BOS-4301: CEO wakes sent for idle engagements (one per company with any). */ idleEngagements: { woken: number }; stalledRuns: Awaited<ReturnType<typeof stalledRuns>>; /** BOS-3363: runs stopped as hung. */ hungRuns: { stopped: number }; urgentIdle: { woken: number }; missedWork: { woken: number; gaveUp: number }; releasedUnblocked: { released: number; parked: number }; idleSlots: { woken: number }; stalledReviews: { woken: number; gaveUp: number }; neverStartedRuns: number; lostRuns: number; unmergedApprovals: number; signoffCards: Awaited<ReturnType<typeof sweepMissingSignoffs>>; longTicketlessRuns: { raised: number }; ownerReplies: { rewoken: number; standIns: number }; noProgress: { raised: number }; progress: { steered: number; flagged: number; reviewsMoved: number; unproven: number }; mergeJam: { alerted: number; reminded: number; cleared: number }; phoneApprove: Awaited<ReturnType<typeof sweepPhoneApprove>>; /** BOS-2555: information cards whose result never reached the owner, and the CEO woken for them. */ infoResults: { woken: number }; /** Background steps that threw in this pass (BOS-2160). */ failedSteps: string[] };
 
   return {
     limits,
@@ -2408,6 +2533,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       const neverStarted = await step("never-started runs", () => neverStartedRuns(t), 0);
       const lost = await step("lost runs", () => lostRuns(t), 0);
       const staleB = await step("stale blockers", () => staleBlockers(t), { open: 0, raised: 0 });
+      // BOS-4301: open engagements nobody has touched for 3 days, one batched CEO wake a day. It wakes the CEO (a run), so it
+      // waits during a hold like the other wake steps; it raises no owner card.
+      const idleEng = held ? { woken: 0 } : await step("idle engagements", () => idleEngagements(t), { woken: 0 });
       const stalled = await step("stalled runs", () => stalledRuns(t), { open: 0, raised: 0 });
       // BOS-3363: after the stall cards, so a run stopped here has its stall card closed by the closer just below.
       const hung = await step("hung runs", () => hungRuns(t), { stopped: 0 });
@@ -2509,7 +2637,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       // After the closer, so a feature already settled is not asked about.
       const portalHolds = await step("held portal cards", () => raiseHeldPortalCards(db, t), { raised: 0 });
       await guard.finish().catch((err) => opts.log?.(`sweep step guard failed: ${String(err?.message ?? err).slice(0, 200)}`));
-      return { failedSteps: guard.failed(), holdWakes, noProgress: noProgressResult, goalChecks, portalHolds, closedCards, featuresWithoutTickets, staleBlockers: staleB, stalledRuns: stalled, hungRuns: hung, urgentIdle: urgentIdleResult, missedWork: missed, releasedUnblocked: releasedResult, idleSlots: idleSlotsResult, stalledReviews: reviews, neverStartedRuns: neverStarted, lostRuns: lost, unmergedApprovals: unmerged, signoffCards, longTicketlessRuns: ticketless, ownerReplies: unanswered, progress, mergeJam: jam, phoneApprove, infoResults };
+      return { failedSteps: guard.failed(), holdWakes, noProgress: noProgressResult, goalChecks, portalHolds, closedCards, featuresWithoutTickets, staleBlockers: staleB, idleEngagements: idleEng, stalledRuns: stalled, hungRuns: hung, urgentIdle: urgentIdleResult, missedWork: missed, releasedUnblocked: releasedResult, idleSlots: idleSlotsResult, stalledReviews: reviews, neverStartedRuns: neverStarted, lostRuns: lost, unmergedApprovals: unmerged, signoffCards, longTicketlessRuns: ticketless, ownerReplies: unanswered, progress, mergeJam: jam, phoneApprove, infoResults };
     },
   };
 }
