@@ -9,6 +9,7 @@ import { type CompanyFacts, fillCompanyFacts } from "./company-facts.js";
 import { type OwnerRecordFacts, fillOwnerSetupTokens, usesOwnerSetupToken } from "./owner-record.js";
 import type { Addon, AddonFacts } from "./addons.js";
 import type { DecisionContext } from "./decisions.js";
+import { type WorkflowRed, workflowRedFindings } from "./workflow-red-lint.js";
 
 /** The opening of a card with steps (BOS-1660): why and minutes come from the agent, where is generated from the steps. */
 export type CardOpening = { why: string; minutes: number; where: string[] };
@@ -71,7 +72,7 @@ export function fillCardText(f: { question?: string; options?: string[]; triedFi
  * `proof` says how host commands were proven (R11, DR-024); a malformed one is refused before the lint runs,
  * and a good one is kept on the card for its banner.
  */
-export function checkAsk(a: { ownerSetup?: OwnerRecordFacts; triedFirst: string; /** BOS-1660: the owner-visible text, filled and checked like the steps. */ question?: string; /** BOS-1660: one line on what the owner gets, or what breaks if they skip it; required with steps. */ why?: string; /** BOS-1660: a whole number of minutes; required with steps. */ minutes?: number; ownerMustDo?: boolean; steps?: string[]; options?: string[]; lintOverride?: LintOverrideInput; byCeo?: boolean; hosts?: HostFacts[]; serverHost?: string | null; newHost?: string; hostValues?: Record<string, string>; addons?: AddonFacts; setsUp?: Addon; selfDeploy?: SelfDeployFacts; proof?: string; company?: CompanyFacts; images?: Record<string, string>; mismatchedSites?: Record<string, string>; /** BOS-3262: another company's product names (otherProducts). */ products?: readonly string[] }): { error: string; lint?: undefined; steps?: undefined; stepSources?: undefined; question?: undefined; options?: undefined; triedFirst?: undefined; opening?: undefined } | { error: null; lint?: CardLint; steps?: string[]; stepSources?: Array<StepSource | null>; /** The text as the owner reads it, host tokens filled (BOS-1660). */ question?: string; options?: string[]; triedFirst?: string; /** The card's opening: why and minutes from the agent, where generated from the steps (BOS-1660). */ opening?: CardOpening } {
+export function checkAsk(a: { ownerSetup?: OwnerRecordFacts; triedFirst: string; /** BOS-1660: the owner-visible text, filled and checked like the steps. */ question?: string; /** BOS-1660: one line on what the owner gets, or what breaks if they skip it; required with steps. */ why?: string; /** BOS-1660: a whole number of minutes; required with steps. */ minutes?: number; ownerMustDo?: boolean; steps?: string[]; options?: string[]; lintOverride?: LintOverrideInput; byCeo?: boolean; hosts?: HostFacts[]; serverHost?: string | null; newHost?: string; hostValues?: Record<string, string>; addons?: AddonFacts; setsUp?: Addon; selfDeploy?: SelfDeployFacts; proof?: string; company?: CompanyFacts; images?: Record<string, string>; mismatchedSites?: Record<string, string>; /** BOS-3262: another company's product names (otherProducts). */ products?: readonly string[]; /** BOS-3680: the company's project names (projectNames); "Projects → X" must name one (R8). */ projects?: readonly string[]; /** R88 (BOS-4205): open failure tickets of main's GitHub workflows with no green run since (openWorkflowReds). */ workflowReds?: readonly WorkflowRed[] }): { error: string; lint?: undefined; steps?: undefined; stepSources?: undefined; question?: undefined; options?: undefined; triedFirst?: undefined; opening?: undefined } | { error: null; lint?: CardLint; steps?: string[]; stepSources?: Array<StepSource | null>; /** The text as the owner reads it, host tokens filled (BOS-1660). */ question?: string; options?: string[]; triedFirst?: string; /** The card's opening: why and minutes from the agent, where generated from the steps (BOS-1660). */ opening?: CardOpening } {
   const t = a.triedFirst.trim();
   if (t.length < 20 || t.split(/\s+/).length < 4 || /^(n\/?a|none|nothing|no|nil|-+)\W*$/i.test(t)) {
     return { error: "triedFirst is too thin. Say what you tried yourself and why an agent can't do this (no host access, a secret only the owner can grant, owner sign-off). Try again once you have, or do it yourself." };
@@ -132,11 +133,13 @@ export function checkAsk(a: { ownerSetup?: OwnerRecordFacts; triedFirst: string;
   }
   steps = fillServerHost(steps, a.serverHost);
   const compose = composeFactsFrom(a.hostValues);
-  const lint0 = lintOwnerSteps(steps, { ...(compose ? { compose } : {}), ...(a.options ? { options: a.options } : {}), ...(a.hosts ? { hosts: a.hosts } : {}), ...(a.serverHost ? { serverHost: a.serverHost } : {}), ...(newHost ? { newHost } : {}), ...(a.addons ? { addons: a.addons, setsUp: a.setsUp } : {}), ...(a.selfDeploy ? { selfDeploy: a.selfDeploy } : {}), ...(a.images ? { images: a.images } : {}), ...(a.mismatchedSites ? { mismatchedSites: a.mismatchedSites } : {}), ...(a.products?.length ? { products: a.products } : {}) }, proof);
+  const lint0 = lintOwnerSteps(steps, { ...(compose ? { compose } : {}), ...(a.options ? { options: a.options } : {}), ...(a.hosts ? { hosts: a.hosts } : {}), ...(a.serverHost ? { serverHost: a.serverHost } : {}), ...(newHost ? { newHost } : {}), ...(a.addons ? { addons: a.addons, setsUp: a.setsUp } : {}), ...(a.selfDeploy ? { selfDeploy: a.selfDeploy } : {}), ...(a.images ? { images: a.images } : {}), ...(a.mismatchedSites ? { mismatchedSites: a.mismatchedSites } : {}), ...(a.products?.length ? { products: a.products } : {}), ...(a.projects?.length ? { projects: a.projects } : {}) }, proof);
   // BOS-4093: run the step-location check (R21) inside the same refuse/soft pipeline as the other rules, so a refusal
   // is recorded against those steps and a CEO lintOverride matches it instead of reporting "nothing was refused".
   const place = placeFindings(steps, a.serverHost);
-  const refuse = [...company.findings, ...lint0.refuse, ...place.findings];
+  // R88 (BOS-4205): a step that sends the owner to a GitHub workflow Boss Man holds an open failure ticket for, with no
+  // green run since, is refused like any soft finding, so the CEO's lintOverride covers it and the owner reads the reason.
+  const refuse = [...company.findings, ...lint0.refuse, ...place.findings, ...workflowRedFindings(steps, a.workflowReds)];
   const warn = lint0.warn;
   const hard = refuse.filter((f) => NOT_OVERRIDABLE.has(f.rule));
   const soft = refuse.filter((f) => !NOT_OVERRIDABLE.has(f.rule));
