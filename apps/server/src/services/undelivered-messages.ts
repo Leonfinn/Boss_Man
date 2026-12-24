@@ -108,120 +108,125 @@ export async function recordUndeliveredMessage(
       ? `undelivered nudge${fromCompanyName ? ` from ${fromCompanyName}` : ""} to ${input.toName}`
       : `undelivered ${input.reason} wake${fromCompanyName ? ` from ${fromCompanyName}` : ""} to ${input.toName}`;
 
-  const [recipient] = await db
-    .select({ briefSeenAt: agents.briefSeenAt })
-    .from(agents)
-    .where(eq(agents.id, input.toAgentId))
-    .limit(1);
-  const unreadFrom = recipient?.briefSeenAt ?? new Date(input.at.getTime() - 24 * 3_600_000);
+  // Serialise concurrent drops for this recipient: lock the recipient's agent row in the same
+  // transaction as the read and write, so a second drop waits and sees the first one's entries.
+  return db.transaction(async (tx) => {
+    const [recipient] = await tx
+      .select({ briefSeenAt: agents.briefSeenAt })
+      .from(agents)
+      .where(eq(agents.id, input.toAgentId))
+      .limit(1)
+      .for("update");
+    const unreadFrom = recipient?.briefSeenAt ?? new Date(input.at.getTime() - 24 * 3_600_000);
 
-  const [existing] = await db
-    .select({ id: activity.id, detail: activity.detail })
-    .from(activity)
-    .where(
-      and(
-        eq(activity.companyId, input.companyId),
-        eq(activity.kind, UNDELIVERED_MESSAGE_KIND),
-        input.fromAgentId
-          ? eq(activity.agentId, input.fromAgentId)
-          : and(isNull(activity.agentId), sql`${activity.detail}->>'fromCompanyName' is not distinct from ${fromCompanyName}`),
-        input.ticketId ? eq(activity.ticketId, input.ticketId) : isNull(activity.ticketId),
-        sql`${activity.detail}->>'toAgentId' = ${input.toAgentId}`,
-        gt(activity.at, unreadFrom),
-      ),
-    )
-    .orderBy(desc(activity.at))
-    .limit(1);
+    const [existing] = await tx
+      .select({ id: activity.id, detail: activity.detail })
+      .from(activity)
+      .where(
+        and(
+          eq(activity.companyId, input.companyId),
+          eq(activity.kind, UNDELIVERED_MESSAGE_KIND),
+          input.fromAgentId
+            ? eq(activity.agentId, input.fromAgentId)
+            : and(isNull(activity.agentId), sql`${activity.detail}->>'fromCompanyName' is not distinct from ${fromCompanyName}`),
+          input.ticketId ? eq(activity.ticketId, input.ticketId) : isNull(activity.ticketId),
+          sql`${activity.detail}->>'toAgentId' = ${input.toAgentId}`,
+          gt(activity.at, unreadFrom),
+        ),
+      )
+      .orderBy(desc(activity.at))
+      .limit(1);
 
-  const base = {
-    toAgentId: input.toAgentId,
-    toName: input.toName,
-    fromAgentId: input.fromAgentId,
-    fromName: input.fromName,
-    ...(fromCompanyName ? { fromCompanyName } : {}),
-  };
+    const base = {
+      toAgentId: input.toAgentId,
+      toName: input.toName,
+      fromAgentId: input.fromAgentId,
+      fromName: input.fromName,
+      ...(fromCompanyName ? { fromCompanyName } : {}),
+    };
 
-  if (existing) {
-    const prev = (existing.detail ?? {}) as Partial<UndeliveredDetail>;
-    const entries = entriesOf(prev).map((e) => ({ ...e }));
-    let omittedCount = prev.omittedCount ?? 0;
-    let kept = true;
-    const same = entries.find((e) => normalizeText(e.text) === normText);
-    if (same) {
-      same.repeatCount += 1;
-      same.dropKind = input.dropKind;
-      same.dropReason = input.dropReason;
-      same.reason = input.reason;
-      if (input.wakeId) same.wakeId = input.wakeId;
-    } else if (entries.length < MAX_UNDELIVERED_DISTINCT) {
-      entries.push({
+    if (existing) {
+      const prev = (existing.detail ?? {}) as Partial<UndeliveredDetail>;
+      const entries = entriesOf(prev).map((e) => ({ ...e }));
+      let omittedCount = prev.omittedCount ?? 0;
+      let kept = true;
+      const same = entries.find((e) => normalizeText(e.text) === normText);
+      if (same) {
+        same.repeatCount += 1;
+        same.dropKind = input.dropKind;
+        same.dropReason = input.dropReason;
+        same.reason = input.reason;
+        if (input.wakeId) same.wakeId = input.wakeId;
+      } else if (entries.length < MAX_UNDELIVERED_DISTINCT) {
+        entries.push({
+          text,
+          dropKind: input.dropKind,
+          dropReason: input.dropReason,
+          reason: input.reason,
+          ...(input.wakeId ? { wakeId: input.wakeId } : {}),
+          repeatCount: 1,
+        });
+      } else {
+        omittedCount += 1;
+        kept = false;
+      }
+      const repeatCount = entries.reduce((n, e) => n + e.repeatCount, 0) || 1;
+      const latestEntry = same ?? entries[entries.length - 1];
+      const detail: UndeliveredDetail = {
+        ...base,
+        dropKind: kept ? input.dropKind : (prev.dropKind ?? latestEntry?.dropKind ?? input.dropKind),
+        dropReason: kept ? input.dropReason : (prev.dropReason ?? latestEntry?.dropReason ?? input.dropReason),
+        reason: kept ? input.reason : (prev.reason ?? latestEntry?.reason ?? input.reason),
+        text: kept ? text : (prev.text ?? latestEntry?.text ?? ""),
+        repeatCount,
+        entries,
+        ...(omittedCount ? { omittedCount } : {}),
+        ...(kept
+          ? input.wakeId
+            ? { wakeId: input.wakeId }
+            : prev.wakeId
+              ? { wakeId: prev.wakeId }
+              : {}
+          : prev.wakeId
+            ? { wakeId: prev.wakeId }
+            : {}),
+      };
+      const summary = summaryOf(what, detail);
+      await tx.update(activity).set({ summary, detail, at: input.at }).where(eq(activity.id, existing.id));
+      return kept;
+    }
+
+    const entries: UndeliveredEntry[] = [
+      {
         text,
         dropKind: input.dropKind,
         dropReason: input.dropReason,
         reason: input.reason,
         ...(input.wakeId ? { wakeId: input.wakeId } : {}),
         repeatCount: 1,
-      });
-    } else {
-      omittedCount += 1;
-      kept = false;
-    }
-    const repeatCount = entries.reduce((n, e) => n + e.repeatCount, 0) || 1;
-    const latestEntry = same ?? entries[entries.length - 1];
+      },
+    ];
     const detail: UndeliveredDetail = {
       ...base,
-      dropKind: kept ? input.dropKind : (prev.dropKind ?? latestEntry?.dropKind ?? input.dropKind),
-      dropReason: kept ? input.dropReason : (prev.dropReason ?? latestEntry?.dropReason ?? input.dropReason),
-      reason: kept ? input.reason : (prev.reason ?? latestEntry?.reason ?? input.reason),
-      text: kept ? text : (prev.text ?? latestEntry?.text ?? ""),
-      repeatCount,
-      entries,
-      ...(omittedCount ? { omittedCount } : {}),
-      ...(kept
-        ? input.wakeId
-          ? { wakeId: input.wakeId }
-          : prev.wakeId
-            ? { wakeId: prev.wakeId }
-            : {}
-        : prev.wakeId
-          ? { wakeId: prev.wakeId }
-          : {}),
-    };
-    const summary = summaryOf(what, detail);
-    await db.update(activity).set({ summary, detail, at: input.at }).where(eq(activity.id, existing.id));
-    return kept;
-  }
-
-  const entries: UndeliveredEntry[] = [
-    {
-      text,
       dropKind: input.dropKind,
       dropReason: input.dropReason,
       reason: input.reason,
-      ...(input.wakeId ? { wakeId: input.wakeId } : {}),
+      text,
       repeatCount: 1,
-    },
-  ];
-  const detail: UndeliveredDetail = {
-    ...base,
-    dropKind: input.dropKind,
-    dropReason: input.dropReason,
-    reason: input.reason,
-    text,
-    repeatCount: 1,
-    entries,
-    ...(input.wakeId ? { wakeId: input.wakeId } : {}),
-  };
-  await record(db, {
-    companyId: input.companyId,
-    agentId: input.fromAgentId,
-    ticketId: input.ticketId,
-    kind: UNDELIVERED_MESSAGE_KIND,
-    summary: summaryOf(what, detail),
-    detail,
-    at: input.at,
+      entries,
+      ...(input.wakeId ? { wakeId: input.wakeId } : {}),
+    };
+    await record(tx as unknown as Db, {
+      companyId: input.companyId,
+      agentId: input.fromAgentId,
+      ticketId: input.ticketId,
+      kind: UNDELIVERED_MESSAGE_KIND,
+      summary: summaryOf(what, detail),
+      detail,
+      at: input.at,
+    });
+    return true;
   });
-  return true;
 }
 
 function summaryOf(what: string, detail: UndeliveredDetail): string {
@@ -234,7 +239,7 @@ function summaryOf(what: string, detail: UndeliveredDetail): string {
           .filter(Boolean)
           .join(" | ")
       : snippet(entries[0]?.text || detail.text || "");
-  const leftOut = detail.omittedCount ? ` (+${detail.omittedCount} left out at the ${MAX_UNDELIVERED_DISTINCT}-message limit)` : "";
+  const leftOut = detail.omittedCount ? ` (+${detail.omittedCount} left out at the ${MAX_UNDELIVERED_DISTINCT}-message limit per conversation)` : "";
   return `${what} (${detail.dropReason}${total > 1 ? `, ×${total}` : ""})${body ? `: ${body}` : ""}${leftOut}`;
 }
 
@@ -268,10 +273,8 @@ export async function undeliveredPromptLines(
     .leftJoin(tickets, eq(tickets.id, activity.ticketId))
     .leftJoin(companies, eq(companies.id, activity.companyId))
     .where(where)
-    .orderBy(asc(activity.at))
-    .limit(10);
+    .orderBy(asc(activity.at));
   if (!rows.length) return [];
-  const [{ n: totalRows } = { n: rows.length }] = await db.select({ n: sql<number>`count(*)::int` }).from(activity).where(where);
   const lines = [
     "Messages that did not wake you earlier (held by the hourly nudge cap or wake-chain guard):",
   ];
@@ -279,7 +282,9 @@ export async function undeliveredPromptLines(
   for (const r of rows) {
     const d = (r.detail ?? {}) as Partial<UndeliveredDetail>;
     const sender = d.fromName ?? d.fromCompanyName ?? "Boss Man";
-    const senderLabel = !d.fromName && d.fromCompanyName ? `company ${d.fromCompanyName}` : `agent ${sender}`;
+    const companySender = !d.fromName && d.fromCompanyName;
+    const senderLabel = companySender ? `company ${d.fromCompanyName}` : `agent ${sender}`;
+    const senderDisplay = companySender ? `company ${d.fromCompanyName}` : sender;
     const ref = r.ticketNumber != null ? ticketRef(r.prefix ?? null, r.ticketNumber) : null;
     const about = r.ticketId
       ? ` about ${ref ? `${ref} ` : ""}"${r.ticketTitle ?? r.ticketId}" (${r.ticketId})`
@@ -289,13 +294,12 @@ export async function undeliveredPromptLines(
       const why = entry.dropReason ?? "guard limit";
       const attempts = entry.repeatCount > 1 ? `, ${entry.repeatCount} attempts` : "";
       const body = (entry.text || r.summary).trim();
-      lines.push(`- From ${sender}${about} (${why}${attempts}):`, untrusted(senderLabel, body));
+      lines.push(`- From ${senderDisplay}${about} (${why}${attempts}):`, untrusted(senderLabel, body));
     }
     if (d.omittedCount) omittedInRows += d.omittedCount;
   }
-  if (totalRows > rows.length) lines.push(`- +${totalRows - rows.length} more in whats_new.`);
   if (omittedInRows > 0) {
-    lines.push(`- ${omittedInRows} earlier undelivered messages were not kept because the ${MAX_UNDELIVERED_DISTINCT}-message limit per conversation was reached.`);
+    lines.push(`- ${omittedInRows} more undelivered messages were not kept because the ${MAX_UNDELIVERED_DISTINCT}-message limit per conversation was reached.`);
   }
   return lines;
 }
@@ -406,7 +410,7 @@ export async function alertUndeliveredQuestions(
     let totalAttempts = 0;
     for (const r of g.rows) {
       const d = (r.detail ?? {}) as Partial<UndeliveredDetail>;
-      const sender = d.fromName ?? d.fromCompanyName ?? "An agent";
+      const sender = d.fromName ?? (d.fromCompanyName ? `company ${d.fromCompanyName}` : "An agent");
       if (!senders.includes(sender)) senders.push(sender);
       if (d.fromAgentId) aboutSet.add(d.fromAgentId);
       totalAttempts += d.repeatCount ?? (entriesOf(d).reduce((n, e) => n + e.repeatCount, 0) || 1);

@@ -179,6 +179,63 @@ describe("BOS-4289: hourly nudge cap preserves message and tells sender", () => 
     }
   });
 
+  it("keeps two different messages dropped at the same moment, both onto an existing row and as the first two", async () => {
+    const t = await mkTicket("Parallel drops", { number: 116, assigneeAgentId: ctx.ceo.id });
+    const t2 = await mkTicket("Parallel first drops", { number: 117, assigneeAgentId: ctx.ceo.id });
+    const drop = (ticketId: string, text: string, at: Date) =>
+      recordUndeliveredMessage(ctx.db, {
+        companyId: ctx.companyId,
+        toAgentId: ctx.ceo.id,
+        toName: ctx.ceo.name,
+        fromAgentId: ctx.hatch.id,
+        fromName: ctx.hatch.name,
+        ticketId,
+        dropKind: "nudge_cap",
+        dropReason: "hourly nudge cap (1/h)",
+        reason: "nudge",
+        text,
+        at,
+      });
+
+    const base = Date.now() - 5000;
+    expect(await drop(t.id, "Existing question", new Date(base))).toBe(true);
+    expect(await Promise.all([drop(t.id, "Parallel one", new Date(base + 1000)), drop(t.id, "Parallel two", new Date(base + 2000))])).toEqual([true, true]);
+    expect(await Promise.all([drop(t2.id, "First parallel A", new Date(base + 3000)), drop(t2.id, "First parallel B", new Date(base + 4000))])).toEqual([true, true]);
+
+    const now = new Date(base + 10_000);
+    const prompt = (await undeliveredPromptLines(ctx.db, { companyId: ctx.companyId, agentId: ctx.ceo.id, since: null, now })).join("\n");
+    for (const text of ["Existing question", "Parallel one", "Parallel two", "First parallel A", "First parallel B"]) expect(prompt).toContain(text);
+    const rows = await ctx.db.select().from(activity).where(and(eq(activity.kind, "undelivered_message"), eq(activity.agentId, ctx.hatch.id)));
+    expect(rows).toHaveLength(2);
+    expect((rows.find((r) => r.ticketId === t.id)!.detail as { entries: unknown[] }).entries).toHaveLength(3);
+    expect((rows.find((r) => r.ticketId === t2.id)!.detail as { entries: unknown[] }).entries).toHaveLength(2);
+  });
+
+  it("lists every waiting conversation in the next wake prompt instead of pointing to whats_new", async () => {
+    const seen = new Date(Date.now() - 3_600_000);
+    await ctx.db.update(agents).set({ briefSeenAt: seen }).where(eq(agents.id, ctx.ceo.id));
+    const now = new Date(Date.now() + 60_000);
+    for (let i = 1; i <= 13; i++) {
+      const t = await mkTicket(`Waiting ticket ${i}`, { number: 200 + i, assigneeAgentId: ctx.hatch.id });
+      await recordUndeliveredMessage(ctx.db, {
+        companyId: ctx.companyId,
+        toAgentId: ctx.ceo.id,
+        toName: ctx.ceo.name,
+        fromAgentId: ctx.hatch.id,
+        fromName: ctx.hatch.name,
+        ticketId: t.id,
+        dropKind: "nudge_cap",
+        dropReason: "hourly nudge cap (1/h)",
+        reason: "nudge",
+        text: `Waiting question ${i}?`,
+        at: new Date(now.getTime() - 20_000 + i),
+      });
+    }
+    const prompt = (await undeliveredPromptLines(ctx.db, { companyId: ctx.companyId, agentId: ctx.ceo.id, since: seen, now })).join("\n");
+    for (let i = 1; i <= 13; i++) expect(prompt).toContain(`Waiting question ${i}?`);
+    expect(prompt).not.toContain("whats_new");
+  });
+
   it("bounds distinct undelivered messages and tells the sender when one is not kept", async () => {
     expect((await ctx.req("PATCH", `/api/companies/${ctx.companyId}`, { nudgesPerHour: 1 })).statusCode).toBe(200);
     const t = await mkTicket("Many different questions", { number: 113, assigneeAgentId: ctx.hatch.id });
@@ -264,6 +321,7 @@ describe("BOS-4289: wake chain guard preserves message, tells sender without loo
     );
     expect(runMessages).toHaveLength(1);
     expect(runMessages[0]!.text).toContain("chain of 3 wake-ups exceeds 2");
+    expect(runMessages[0]!.text).toContain("Your message was left");
     const hatchQueued = await ctx.db.select().from(wakes).where(and(eq(wakes.agentId, ctx.hatch.id), eq(wakes.status, "queued")));
     expect(hatchQueued).toEqual([]);
 
@@ -355,10 +413,10 @@ describe("BOS-4289: wake chain guard preserves message, tells sender without loo
 
     const now = new Date(Date.now() + 1000);
     const prompt = (await undeliveredPromptLines(ctx.db, { companyId: ctx.companyId, agentId: ctx.ceo.id, since: null, now })).join("\n");
-    expect(prompt).toContain("Other Co");
+    expect(prompt).toContain("From company Other Co");
     expect(prompt).not.toContain("Zane");
     const brief = await buildBrief(ctx.db, { companyId: ctx.companyId, agentId: ctx.ceo.id, role: "ceo", since: null, now });
-    expect(brief).toContain("Other Co");
+    expect(brief).toContain("company Other Co");
     expect(brief).not.toContain("Zane");
   });
 });

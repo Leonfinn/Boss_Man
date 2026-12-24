@@ -1964,9 +1964,10 @@ export function schedulerService(
             const senderCompanyId = crossCompany && sender ? sender.companyId : agent.companyId;
             const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, senderCompanyId));
             if (runner) {
+              const convo = input.ticketId ? "for this ticket" : "for this conversation";
               const keptNote = kept
-                ? ` Their message was left for ${agent.name} to read on their next run.`
-                : ` The list of earlier undelivered messages for ${agent.name} is full, so this message was not kept.`;
+                ? ` Your message was left for ${agent.name} to read on their next run.`
+                : ` The list of earlier undelivered messages from you to ${agent.name} ${convo} is full, so this message was not kept.`;
               const steerText = `Message from Boss Man (wake dropped): Your "${input.reason}" wake for ${agent.name} did not arrive (${statusReason}).${keptNote}`;
               deps.runners.send(runner.id, { type: "run.message", runId: input.causedByRunId, text: steerText, interrupt: false });
             }
@@ -2290,8 +2291,9 @@ export function schedulerService(
             at: now(),
           });
           const onTicket = ticketId ? "You can also write it on the ticket with ticket_reply." : "You can also write it on a ticket with ticket_reply (create one if needed).";
+          const convo = ticketId ? "for this ticket" : "for this conversation";
           if (!kept) {
-            return { ok: false, error: `Your company has sent its limit of ${cap} nudges in the last hour, so ${to.name} was not woken now. The list of earlier undelivered messages for ${to.name} is full, so this message was not kept. ${onTicket}` };
+            return { ok: false, error: `Your company has sent its limit of ${cap} nudges in the last hour, so ${to.name} was not woken now. The list of earlier undelivered messages from you to ${to.name} ${convo} is full, so this message was not kept. ${onTicket}` };
           }
           return { ok: false, error: `Your company has sent its limit of ${cap} nudges in the last hour, so ${to.name} was not woken now. Your message was still left for ${to.name} to read on their next run. ${onTicket}` };
         }
@@ -2342,9 +2344,11 @@ export function schedulerService(
       if (sentNudge) await db.update(nudges).set({ wakeId: w.id, ...(w.status === "dropped" ? { dropped: true } : {}) }).where(eq(nudges.id, sentNudge.id));
       if (w.status === "dropped") {
         const whyDrop = w.statusReason ?? "The nudge was dropped.";
+        const convo = ticketId ? "for this ticket" : "for this conversation";
+        const onTicket = ticketId ? "Write it on the ticket with ticket_reply." : "Write it on a ticket with ticket_reply (create one if needed).";
         const leftNote = w.statusReason?.startsWith("chain of ")
           ? w.undeliveredKept === false
-            ? ` The list of earlier undelivered messages for ${to.name} is full, so this message was not kept. Write it on the ticket with ticket_reply.`
+            ? ` The list of earlier undelivered messages from you to ${to.name} ${convo} is full, so this message was not kept. ${onTicket}`
             : ` Your message was still left for ${to.name} to read on their next run.`
           : "";
         return { ok: false, error: `Your nudge to ${to.name} did not arrive (${whyDrop}).${leftNote}` };

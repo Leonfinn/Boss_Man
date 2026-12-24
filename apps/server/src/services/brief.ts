@@ -78,8 +78,8 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       : sql`${activity.agentId} is distinct from ${agentId}`
     : undefined;
 
-  const changeLine = (c: { at: Date; agent: string | null; kind: string; summary: string; title: string | null }) =>
-    `- ${age(c.at)} ${c.agent ?? "owner"}${c.title ? `, "${one(c.title, 40)}"` : ""}: ${one(c.summary, c.kind === UNDELIVERED_MESSAGE_KIND ? 220 : 100)}`;
+  const changeLine = (c: { at: Date; agent: string | null; fromCompanyName?: string | null; kind: string; summary: string; title: string | null }) =>
+    `- ${age(c.at)} ${c.agent ?? (c.fromCompanyName ? `company ${c.fromCompanyName}` : "owner")}${c.title ? `, "${one(c.title, 40)}"` : ""}: ${one(c.summary, c.kind === UNDELIVERED_MESSAGE_KIND ? 220 : 100)}`;
   const changes = async (relevant: string[] | null) => {
     if (relevant && !relevant.length && !undeliveredForMe) return [];
     const scope = relevant === null ? undefined : relevant.length ? (undeliveredForMe ? or(inArray(activity.ticketId, relevant), undeliveredForMe) : inArray(activity.ticketId, relevant)) : undeliveredForMe;
@@ -89,6 +89,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
         agent: agents.name,
         kind: activity.kind,
         toAgentId: sql<string | null>`${activity.detail}->>'toAgentId'`,
+        fromCompanyName: sql<string | null>`${activity.detail}->>'fromCompanyName'`,
         summary: activity.summary,
         title: tickets.title,
       })
