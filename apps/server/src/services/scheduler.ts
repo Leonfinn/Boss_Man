@@ -181,7 +181,7 @@ import { RENDER_CHECK_REVIEW_GUIDANCE } from "./render-check-gate.js";
 import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
-import { heldBeforeReviewBy, isHeldBeforeReview, noteOverlapBlockerMerged, overlapHold } from "./overlap-hold.js";
+import { endHoldIfSame, heldBeforeReviewBy, holdStamp, isHeldBeforeReview, noteOverlapBlockerMerged, overlapHold, type HoldStamp } from "./overlap-hold.js";
 import { clearClashesOf } from "./branch-clashes.js";
 import { serverCompany } from "./server-company.js";
 import { previousRunNote } from "./run-trace.js";
@@ -359,7 +359,7 @@ export function schedulerService(
     /** BOS-2968: records the files a ticket's branch changes (the runner diff), read by the overlap hold before reviews open. */
     recordFiles?: (ticketId: string) => Promise<unknown>;
     /** BOS-3143: a ticket whose same-file hold lifted goes back to review by itself when its branch is unchanged and merges cleanly (true: done, no wake). */
-    returnHeldToReview?: (ticketId: string) => Promise<boolean>;
+    returnHeldToReview?: (ticketId: string, under?: HoldStamp) => Promise<boolean>;
     now?: () => Date;
     /** The owner's quiet hours; agent wakes below high priority wait for them to end (R86). */
     quietHours?: () => Promise<QuietHours | null>;
@@ -3142,11 +3142,14 @@ export function schedulerService(
      * passing quick check that merges cleanly opens its reviews with no author run (returnHeldToReview, BOS-3143); anything else
      * goes to Ready and its assignee is woken once with what to do, as a release from Blocked always did. Other links and cards
      * are left out on purpose: in Review they hold the merge ("Passed, held"), not the reviews. Returns whether it released.
+     * BOS-4573: the return can wait minutes on the runner. If meanwhile another release ended this hold, or the ticket was held
+     * afresh behind another one, this release does nothing: no move, no wake. The sweep releases the newer hold when it lifts.
      */
     async releaseHeldReview(cur: typeof tickets.$inferSelect, causedByRunId?: string | null): Promise<boolean> {
-      if ((await heldBeforeReviewBy(db, cur.id)).length) return false;
-      if (deps.returnHeldToReview && cur.assigneeAgentId && (await deps.returnHeldToReview(cur.id).catch(() => false))) return true;
-      const t = await systemMoveTicket(db, { ticketId: cur.id, from: ["review"], to: "ready", reason: "Boss Man: the same-files hold it was held behind lifted", now: now() });
+      const began = await holdStamp(db, cur.id);
+      if (!began || (await heldBeforeReviewBy(db, cur.id)).length) return false;
+      if (deps.returnHeldToReview && cur.assigneeAgentId && (await deps.returnHeldToReview(cur.id, began).catch(() => false))) return true;
+      const t = await endHoldIfSame(db, cur.id, began, (tx) => systemMoveTicket(tx, { ticketId: cur.id, from: ["review"], to: "ready", reason: "Boss Man: the same-files hold it was held behind lifted", now: now() }));
       if (!t?.assigneeAgentId) return !!t;
       await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id) });
       return true;

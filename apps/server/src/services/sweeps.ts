@@ -2599,10 +2599,12 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       // BOS-3889: a priority ticket sent back for a clash keeps its place for up to 4 hours; past that (or once it is back in
       // the line, or gone for another reason) its pending mark ends here, before the left holds below are let go.
       if (!held) await step("end re-merge pending", () => endRemergePending(db, tellCeo, () => t), 0);
-      if (!held && opts.releaseUnblocked) await step("release left overlap holds", () => releaseLeftOverlapHolds(db, opts.releaseUnblocked!, () => t), 0);
+      // BOS-4573: a release can wait minutes on the runner's trial merge, past this step's time limit, so neither hold step is
+      // started again while its earlier run is still going.
+      if (!held && opts.releaseUnblocked) await step("release left overlap holds", alone("release left overlap holds", () => releaseLeftOverlapHolds(db, opts.releaseUnblocked!, () => t)), 0);
       // BOS-3884: finished work held before review waits in Review, not Blocked: one an older server parked in Blocked moves
       // there, and one whose hold lifted with no merge signal seen is released.
-      if (!held && opts.releaseUnblocked) await step("held before review", () => settleHeldBeforeReview(db, opts.releaseUnblocked!, () => t), { moved: 0, released: 0 });
+      if (!held && opts.releaseUnblocked) await step("held before review", alone("held before review", () => settleHeldBeforeReview(db, opts.releaseUnblocked!, () => t)), { moved: 0, released: 0 });
       // BOS-4470: once a project's runner can try a merge, today's same-files holds are tried again; the clean ones are released.
       if (!held && opts.releaseUnblocked && opts.trialRunners)
         await step("overlap re-test", alone("overlap re-test", () => retestOverlapHolds(db, { trial: opts.trialRunners!, release: opts.releaseUnblocked!, tellCeo, now: () => t })), { projects: 0, tested: 0, released: 0, stillHeld: 0, noAnswer: 0 });
