@@ -32,7 +32,7 @@ describe("chat while a runner update waits (BOS-349, BOS-2404)", () => {
 
   it("says a merge being pushed, or a wait on nothing it can name, keeps chat open (BOS-1951)", () => {
     const { unmount } = render(<UpdateNote m={{ on: true, runs: 0, chatOpen: true, phase: "waiting", merges: 1 }} />);
-    expect(screen.getByRole("status").textContent).toBe("Update waiting for a merge being pushed to main. Chat stays open.");
+    expect(screen.getByRole("status").textContent).toBe("Update waiting for a merge going into main. Chat stays open.");
     unmount();
     render(<UpdateNote m={{ on: true, runs: 0, chatOpen: true, phase: "waiting", overdue: true, unknownWait: true }} />);
     expect(screen.getByRole("status").textContent).toMatch(/running late.*Chat stays open.*stop waiting or cancel/);

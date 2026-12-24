@@ -165,13 +165,12 @@ describe("one end time for the banner and updateWaits (BOS-4330)", () => {
 
 describe("a settings hold started by the runner-size reconciler says what drifted (BOS-4330)", () => {
   const GB = 1024 ** 3;
-  it("gives the memory against the plan, and whose runner only for the log (every company reads the reason)", () => {
+  it("gives the memory against the plan, never whose runner it is (every company reads the reason)", () => {
     const lc = { slots: 2, memoryBytes: 10 * GB, budget: null, runners: [{ slug: "boss-man-co", slots: 2, memoryBytes: 12 * GB, plannedBytes: 9.5 * GB }, { slug: "other", slots: 2, memoryBytes: 10 * GB }] };
-    expect(driftWords(lc)).toBe("runner settings applied by Boss Man (the runner sizes it plans): a runner's memory 12 GB, planned 9.5 GB");
-    expect(driftWords(lc, true)).toBe("runner settings applied by Boss Man (the runner sizes it plans): boss-man-co's memory 12 GB, planned 9.5 GB");
+    expect(driftWords(lc)).toBe("runner settings applied by Boss Man (the runner sizes it plans): a runner's memory 12 GB → 9.5 GB");
   });
 
   it("gives check slots too", () => {
-    expect(driftWords({ slots: 3, memoryBytes: 10 * GB, budget: null, runners: [{ slug: "acme", slots: 2, memoryBytes: 10 * GB }] })).toBe("runner settings applied by Boss Man (the runner sizes it plans): a runner's check slots 2, planned 3");
+    expect(driftWords({ slots: 3, memoryBytes: 10 * GB, budget: null, runners: [{ slug: "acme", slots: 2, memoryBytes: 10 * GB }] })).toBe("runner settings applied by Boss Man (the runner sizes it plans): a runner's check slots 2 → 3");
   });
 });

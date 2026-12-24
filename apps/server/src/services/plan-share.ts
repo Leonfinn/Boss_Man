@@ -1,6 +1,6 @@
 // BOS-4674 (DR-099): reads what @boss-man/shared's plan-share.ts needs (a subscription's stored readings and what each
-// company's runs cost on it) and hands it over. The one reader: the Funding card and server_status use it now, and the
-// scheduler is to use it too, so no two of them can give a different figure. It keeps nothing in memory, so an update or a
+// company's runs cost on it) and hands it over. The one reader: the Funding card, server_status and the
+// scheduler (share-holds.ts) use it, so no two of them can give a different figure. It keeps nothing in memory, so an update or a
 // restart changes no figure.
 import { and, eq, gt, gte, isNull, notExists, or, sql } from "drizzle-orm";
 import { isWeeklyMeter, meterAccuracy, shareMeter, weighUse, type MeterAccuracy, type MeterInput, type MeterShare, type PlanReading } from "@boss-man/shared";
@@ -50,8 +50,8 @@ export function uncostedRuns(db: Db, sourceId: string, since: Date, now: Date) {
     .groupBy(bucket(done), runs.companyId, runs.model);
 }
 
-/** Every weekly meter of one subscription, ready for the shared rule. */
-async function weeklyMeters(db: Db, source: Source, now: Date): Promise<MeterInput[]> {
+/** Every weekly meter of one subscription, ready for the shared rules: the split below, and who waits (share-holds.ts). */
+export async function weeklyMeters(db: Db, source: Source, now: Date): Promise<MeterInput[]> {
   // When each whole point was first and last seen: a busy account reports the same level thousands of times. A reading Boss
   // Man wrote itself (BOS-463, a reset exactly an hour away) is not the account's.
   const reset = sql`date_trunc('hour', ${quotaSamples.resetsAt} + interval '30 minutes')`;

@@ -114,6 +114,28 @@ copy_script() {
   fi
 }
 
+# copy_pruner (BOS-4053): the backup clean-up the deployer runs as root is a copy too, taken from the commit and never from
+# an edited working tree. install-deployer.sh refreshes it after each update; here it is put in, or put right.
+copy_pruner() {
+  local rel=scripts/prune-backups.sh to="$D/prune-backups.sh" t rootown
+  [[ -f $SRC/$rel ]] || return 0 # a version from before the clean-up
+  t="$(mktemp)"
+  if [[ ! -e $SRC/.git ]]; then cp "$SRC/$rel" "$t"
+  elif ! git -C "$SRC" -c safe.directory="$SRC" show "HEAD:$rel" >"$t" 2>/dev/null; then
+    say manual "The backup clean-up could not be read from the checkout's last commit, so the deployer removes no old backups yet. The next update puts it in."; rm -f "$t"; return
+  fi
+  rootown="$(id -u "$ROOT_USER"):$(id -g "$ROOT_USER")"
+  if ! bash -n "$t"; then bad "$rel does not parse; not copying"
+  elif [[ -f $to && ! -L $to ]] && cmp -s "$t" "$to" && [[ $(stat -c %a "$to") == 750 && $(owner_of "$to") == "$rootown" ]]; then ok "backup clean-up copy $to"
+  else
+    did "backup clean-up copy $to"
+    if ! ((DRY)); then
+      local n; n="$(mktemp "$to.XXXXXX")"; cp "$t" "$n"; chmod 750 "$n"; [[ -n $TEST ]] || chown root:root "$n"; mv -f "$n" "$to"
+    fi
+  fi
+  rm -f "$t"
+}
+
 # env_set: .env must name the deployer folder and the compose file that mounts it into the server.
 env_changes=0
 fix_env() {
@@ -194,6 +216,7 @@ ensure_dir "$D/inbox" "$SERVER_UID" "$SERVER_GID" 750
 ensure_dir "$D/outbox" "$(id -u "$ROOT_USER")" "$(id -g "$ROOT_USER")" 755
 ensure_dir "$D/state" "$(id -u "$ROOT_USER")" "$(id -g "$ROOT_USER")" 700
 copy_script
+copy_pruner
 # BOS-2884: the fixed run wrapper (what the timer runs; it puts the old deployer copy back if a new one fails). Put in when
 # missing, never refreshed by the deployer. A checkout without it (an older version) keeps the timer on the deployer itself.
 RUN="$D/host-deployer.sh"
