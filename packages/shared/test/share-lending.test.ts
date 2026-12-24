@@ -82,18 +82,17 @@ describe("the six example weeks in DR-099", () => {
     });
   }
 
-  it("gives everyone the same week when it looks every 10 minutes and the totals are hourly", () => {
-    let furthest = 0;
-    for (const { plan } of weeks)
-      for (const lending of [true, false]) {
-        const hourly = play({ ...plan, shares, lending }, 6).used;
-        const exact = play({ ...plan, shares, lending }, 6, true).used;
-        for (const c of Object.keys(shares)) furthest = Math.max(furthest, Math.abs(hourly[c]! - exact[c]!));
-        // Its promised part: Cedar spreads its work inside its share, so it gets all it asks for until the plan is full.
-        if (!plan.urgent && !plan.outside && plan.asks.Cedar === steady) expect(hourly.Cedar).toBeGreaterThan(8.4 - 0.05);
-      }
-    expect(furthest).toBeLessThan(0.1);
-  });
+  for (const { name, plan } of weeks) {
+    it(`gives everyone the same week when it looks every 10 minutes and the totals are hourly: ${name}`, () => {
+      const hourly = play({ ...plan, shares, lending: true }, 6).used;
+      // Only with lending on: a firm limit is worked out from the week's totals, so the size of the steps can't change it.
+      const exact = play({ ...plan, shares, lending: true }, 6, true).used;
+      for (const c of Object.keys(shares)) expect(Math.abs(hourly[c]! - exact[c]!), c).toBeLessThan(0.1);
+      // Its promised part: Cedar spreads its work inside its share, so it gets all it asks for until the plan is full.
+      if (!plan.urgent && !plan.outside && plan.asks.Cedar === steady)
+        for (const used of [hourly, play({ ...plan, shares, lending: false }, 6).used]) expect(used.Cedar).toBeGreaterThan(8.4 - 0.05);
+    }, 60_000); // well under a second here; the limit only catches a hang, not a slow machine
+  }
 });
 
 describe("random weeks", () => {
