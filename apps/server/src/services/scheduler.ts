@@ -180,7 +180,9 @@ import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
 import { heldBeforeReviewBy, isHeldBeforeReview, noteOverlapBlockerMerged, overlapHold } from "./overlap-hold.js";
+import { clearClashesOf } from "./branch-clashes.js";
 import { serverCompany } from "./server-company.js";
+import { previousRunNote } from "./run-trace.js";
 
 /**
  * True while the agent has its own check job queued or running on the ticket (request_check, DR-003).
@@ -941,6 +943,9 @@ export function schedulerService(
         lines.push("", `Ticket ${ref ? `${ref} (id ${t.t.id})` : t.t.id} in project "${t.project}" (version ${t.t.version}): ${t.t.title}`);
         if (t.t.systemState === "done" && w.reason !== WATCH_REASON && w.reason !== REVIEW_REASON && !fromOwner(w)) lines.push("", "This ticket is already done. Read its state note once; if nothing on it needs doing, say so in one line and end your run after this one turn: a run on a finished ticket holds a slot for nothing.");
         if (notStarted) lines.push("", `You have NOT started this ticket: ${notStarted} You can read it, reply on it and suggest what it waits for, but don't begin the work.`);
+        // BOS-4522: how this agent's last run here ended, when it did not finish, and what it did: never leave the agent to guess "not started".
+        const lastRun = await previousRunNote(db, agent.id, t.t.id, [REPLY_PURPOSE]);
+        if (lastRun) lines.push("", lastRun);
         if (t.t.body) lines.push("", cut(t.t.body, 8000, () => "read the full ticket with tickets read"));
         const note = stateNoteLine(t.t, now());
         // On an open skill-review ticket the note is a way to talk to the reviewer, so it is
@@ -2972,7 +2977,8 @@ export function schedulerService(
     /** A ticket went to review: every review its tier requires is requested at once (or in the CEO's order); each reviewer is woken, the CEO if theirs is unavailable, including the mover when they hold a (stand-in) review (BOS-3943, reversing R85's mover-skip). The assignee is still skipped (R85). */
     async onTicketReview(ticketId: string, _byAgentId: string | null, causedByRunId?: string | null) {
       // BOS-2968: a branch sharing files with approved work in the merge line waits for it to land before any review opens.
-      if ((await overlapHold(db, ticketId, { recordFiles: deps.recordFiles, now })).held) return;
+      // BOS-4470: it holds only on a real clash, found by a trial merge on the runner.
+      if ((await overlapHold(db, ticketId, { recordFiles: deps.recordFiles, now, trial: deps.runners })).held) return;
       // BOS-3884: nothing holds it now, so an earlier "held before review" mark ends as its reviews open.
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) return;
@@ -3111,6 +3117,8 @@ export function schedulerService(
      * by releaseIfUnblocked, which still sees the blocker unfinished.
      */
     async onTicketMerged(ticketId: string, causedByRunId?: string | null) {
+      // BOS-4470: every open clash record this ticket is part of ends with its merge.
+      await clearClashesOf(db, ticketId, now());
       const dependents = await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(and(eq(ticketDependencies.blockerTicketId, ticketId), eq(ticketDependencies.until, "merged")));
       for (const { id } of dependents) {
         // BOS-3663: a same-files hold that lifts says whether the ticket is free or what still holds it, once.

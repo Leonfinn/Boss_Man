@@ -24,6 +24,7 @@ import type { ReviewSelf } from "./review.js";
 import { LANDING_END_MS, landingsThatCount } from "./update-waits.js";
 import { landingTurns } from "./landing-turn.js";
 import { checkEndWords, endedMergeAt, runningCheckJobs, turnWaitWords, type MergeCheckEnd, type TurnWait } from "./merge-queue.js";
+import { sendBackDetail } from "./boss-man-moves.js";
 
 /** BOS-2479: when the landing's push call began (merge-rounds.ts whilePushing); undefined when it isn't pushing. */
 function pushStartMs(ctx: Pick<ReviewCtx, "landings" | "pushing">, id: string): number | undefined {
@@ -576,7 +577,7 @@ export async function notifyChecks(this: ReviewSelf, ctx: ReviewCtx, ticketId: s
   await db.update(tickets).set({ pullRequestCi: key }).where(eq(tickets.id, ticketId));
   await db.insert(checkResults).values({ companyId: t.companyId, ticketId, sha: t.pullRequestHead, kind: "ci", passed: c.state === "passed", detail: c.state === "failed" ? c.failing.join(", ") || null : null });
   if (c.state === "failed" && t.assigneeAgentId) {
-    await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true });
+    await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true, moveReason: "Boss Man sent this back: pull request checks failed", moveDetail: sendBackDetail("pull request checks failed") });
     await tellAgent({ ...t, systemState: "in_progress" }, `The checks on your pull request ${t.pullRequestUrl ?? ""} failed: ${c.failing.join(", ") || "see the host"}. Fix them, push, then move the ticket back to review.`, "ci failed");
   }
   if (c.state === "passed") {

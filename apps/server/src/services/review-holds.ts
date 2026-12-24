@@ -82,7 +82,7 @@ export async function closeHold(db: Db, hold: ReviewHold, how: "released" | "can
   const closed = await db.update(reviewHolds).set({ status: how, closedBy: by, closedAt: new Date() }).where(and(eq(reviewHolds.id, hold.id), eq(reviewHolds.status, "open"))).returning({ id: reviewHolds.id });
   if (!closed.length) return false;
   if (how === "cancelled" && hold.reviewRequestId) {
-    await db.update(reviewRequests).set({ status: "pending", decidedAt: null }).where(and(eq(reviewRequests.id, hold.reviewRequestId), eq(reviewRequests.status, "approved")));
+    await db.update(reviewRequests).set({ status: "pending", decidedAt: null, createdAt: new Date() }).where(and(eq(reviewRequests.id, hold.reviewRequestId), eq(reviewRequests.status, "approved")));
   }
   return true;
 }

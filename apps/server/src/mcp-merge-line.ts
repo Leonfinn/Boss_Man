@@ -239,7 +239,7 @@ export function supplyCardRow(r: {
 export function tokenFallbackRow(r: { at: Date; detail: Record<string, unknown> | null }): Record<(typeof TOKEN_FALLBACK_COLUMNS)[number], string | number | null> {
   const d = r.detail ?? {};
   const said = str(d.said);
-  return { at: r.at.toISOString(), call: str(d.what), status: typeof d.status === "number" ? d.status : null, words: said ? untrusted("GitHub", said) : null };
+  return { at: r.at.toISOString(), call: str(d.what), status: typeof d.status === "number" && d.status > 0 ? d.status : null, words: said ? untrusted("GitHub", said) : null };
 }
 
 /** A CSV cell, quoted when needed; a leading = + - @ is prefixed so a spreadsheet never reads it as a formula. */

@@ -15,6 +15,7 @@ import { lineEvent } from "../src/services/merge-line.js";
 import { MISSED_REASON } from "../src/services/scheduler.js";
 import { ownerActed, STALE_REASON } from "../src/services/stale-requests.js";
 import { WATCHDOG_REWAKE_REASON } from "../src/services/watchdog.js";
+import { clashOnSharedFiles, fakeTrialRunner } from "./helpers/trial-runner.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 let offset = 0;
@@ -33,7 +34,9 @@ async function setup() {
   const dev = (await req("POST", `/api/companies/${co.company.id}/agents`, { name: "Dev" })).json() as { id: string };
   const other = (await req("POST", `/api/companies/${co.company.id}/agents`, { name: "Other" })).json() as { id: string };
   const project = (await req("POST", `/api/companies/${co.company.id}/projects`, { name: "Customer app" })).json() as { id: string };
-  return { ...built, db, close, co, dev, other, project, req };
+  // BOS-4470: only a real clash holds; here every shared file really clashes (the stand-in runner's trial merge).
+  const trial = await fakeTrialRunner(db, co.company.id, clashOnSharedFiles(db), built.runners as never);
+  return { ...built, db, close, co, dev, other, project, req, trial };
 }
 
 beforeEach(async () => {

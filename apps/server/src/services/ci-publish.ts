@@ -171,11 +171,13 @@ const PUSH_FAILED = /^Couldn't push the merge commit to \S+ for the git host's C
 const PUSH_CONTENT_REFUSED = /\[remote rejected\]|refusing to allow|\bGH0\d\d\b|exceeds GitHub's file size limit/i;
 // Branch content (file, repo and branch names) is quoted in git's words, so the account or token must be the subject of its line.
 const ACCOUNT_REFUSED = /^remote:\s*(?:error:\s*)?(?:sorry[.,]\s*)?(?:(?:your|this|the)\s+)?(?:(?:github|user|personal access|access)\s+)?(?:account|user|token)\s+(?:(?:is|was|has)\s+)?(?:been\s+)?(?:temporarily\s+|permanently\s+)?(?:suspended|blocked|disabled|revoked|flagged|locked)\b/i;
-const LOGIN_REFUSED = /^(?:fatal:\s*Authentication failed|remote:\s*(?:Invalid username or (?:password|token)|Bad credentials))|\breturned error:\s*401\b/i;
+const LOGIN_REFUSED = /^(?:fatal:\s*Authentication failed|remote:\s*(?:Invalid username or (?:password|token)|Bad credentials))/i;
+// Git's own status line only: GitHub's warnings quote file names, which can hold the same words.
+const GIT_STATUS = /^(?:(?:fatal:|error:\s*RPC failed;).*\s)?The requested URL returned error:\s*(\d{3})\b/i;
 /**
  * BOS-4254: GitHub's refusal of the account behind a failed push, read line by line from the runner's error text, or null when the
- * text is not a failed push, is about the pushed content, or says nothing about a refused login. An account line reads as git's own
- * `returned error: NNN` status, or 403 when our records cut the text before it (12 Dec); a refused login reads as 401. A
+ * text is not a failed push, is about the pushed content, or says nothing about a refused login. An account line reads as the
+ * status on git's own line, or 403 when our records cut the text before it (12 Dec); a refused login reads as 401. A
  * plain "Permission to ... denied" 403 is neither.
  */
 export function pushRefusalOf(message: string): ActionsRefusal | null {
@@ -183,8 +185,9 @@ export function pushRefusalOf(message: string): ActionsRefusal | null {
   if (!m || PUSH_CONTENT_REFUSED.test(m[1]!)) return null;
   const lines = m[1]!.split(/[\r\n]+/).map((l) => l.trim());
   const about = lines.findIndex((l) => ACCOUNT_REFUSED.test(l));
-  if (about >= 0) return { status: Number(/returned error:\s*(\d{3})\b/.exec(m[1]!)?.[1] ?? 403), said: saidOf(lines.slice(about).join("\n")) };
-  const login = lines.findIndex((l) => LOGIN_REFUSED.test(l));
+  const statuses = lines.map((l) => GIT_STATUS.exec(l)?.[1]);
+  if (about >= 0) return { status: Number(statuses.find(Boolean) ?? 403), said: saidOf(lines.slice(about).join("\n")) };
+  const login = lines.findIndex((l, i) => LOGIN_REFUSED.test(l) || statuses[i] === "401");
   return login >= 0 ? { status: 401, said: saidOf(lines.slice(login).join("\n")) } : null;
 }
 /** BOS-4254: the refusal behind a failed push when GitHub turned the second account away as suspended, blocked or revoked ("stopped"); null for any other failure. */
