@@ -436,6 +436,8 @@ describe("runner restart leaves parked checks at their booked time (BOS-352, BOS
     const ceo = (await ctx.db.select().from(agents).where(eq(agents.companyId, ctx.companyId)))[0]!;
     // These tests are about parked checks, not the per-agent WIP limit (BOS-1029): "No limit" lets one agent hold all of them in progress.
     await ctx.db.insert(settings).values({ key: "wip_limits", value: { agent: null, company: null } }).onConflictDoUpdate({ target: settings.key, set: { value: { agent: null, company: null } } });
+    // Nor about the work-in-hand limit (BOS-4466).
+    await ctx.db.insert(settings).values({ key: "work_in_hand_limits", value: { agent: 100, company: 100, kept: 0 } }).onConflictDoNothing();
     const p = await ctx.built.work.createProject(ctx.companyId, "App");
     const out: string[] = [];
     for (let i = 0; i < n; i++) {
