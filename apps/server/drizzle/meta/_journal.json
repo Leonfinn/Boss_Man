@@ -1664,8 +1664,29 @@
     {
       "idx": 256,
       "version": "7",
-      "when": 1798001752682,
-      "tag": "0256_run_peak_memory",
+      "when": 1798012324216,
+      "tag": "0256_agy_stop_reason",
+      "breakpoints": true
+    },
+    {
+      "idx": 257,
+      "version": "7",
+      "when": 1798041476847,
+      "tag": "0257_funding_shares",
+      "breakpoints": true
+    },
+    {
+      "idx": 258,
+      "version": "7",
+      "when": 1798041476848,
+      "tag": "0258_branch_clashes",
+      "breakpoints": true
+    },
+    {
+      "idx": 259,
+      "version": "7",
+      "when": 1798091484957,
+      "tag": "0259_run_peak_memory",
       "breakpoints": true
     }
   ]
