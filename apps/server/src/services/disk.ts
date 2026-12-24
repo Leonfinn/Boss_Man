@@ -2,19 +2,33 @@
 // clean-up pass. Worktrees of tickets that have been done for a while, or that no longer
 // exist, are released (uncommitted work is kept as a patch and the branch stays), and the
 // owner hears once a day while a company is over its disk cap.
-import { and, eq, inArray } from "drizzle-orm";
-import type { DiskReport, RunnerCommand } from "@boss-man/shared";
-import { OPENCODE_DB_MAX_BYTES, SCRATCH_TICKET_CEILING_BYTES, SCRATCH_TOTAL_CEILING_BYTES } from "@boss-man/shared";
+import { and, eq, inArray, isNull } from "drizzle-orm";
+import { OPENCODE_DB_MAX_BYTES, SCRATCH_TICKET_CEILING_BYTES, SCRATCH_TOTAL_CEILING_BYTES, type DiskReport, type RunnerCommand } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, decisions, runners, settings, tickets } from "../db/schema.js";
+import { agents, companies, decisions, runners, runs, settings, tickets } from "../db/schema.js";
 import { dataHealthService, type DockerDf } from "./data-health.js";
 
-export type DiskLimits = { defaultCapBytes: number; retentionDays: number; warnPercent: number; warnBytes: number };
-export const DEFAULT_DISK_LIMITS: DiskLimits = { defaultCapBytes: 20 * 1024 ** 3, retentionDays: 7, warnPercent: 0.1, warnBytes: 5 * 1024 ** 3 };
+/**
+ * BOS-3938: `releaseMerged` frees a merged ticket's working copy once nothing has touched the ticket for `mergedGraceMs`
+ * (the copy is made again from its kept branch if the ticket is woken; its scratch folder stays). Off with
+ * BOSSMAN_RELEASE_MERGED_WORKSPACES=0 (docs/29-tune-and-troubleshoot.md).
+ */
+export type DiskLimits = { defaultCapBytes: number; retentionDays: number; warnPercent: number; warnBytes: number; releaseMerged: boolean; mergedGraceMs: number };
+export const DEFAULT_DISK_LIMITS: DiskLimits = { defaultCapBytes: 20 * 1024 ** 3, retentionDays: 7, warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, releaseMerged: true, mergedGraceMs: 6 * 3_600_000 };
 
 const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ageDays = (ms: number | null) => (ms === null ? "no sessions" : `${(ms / 86_400_000).toFixed(1)} days old`);
+
+type OpencodePruneFailureStep = "reclaim" | "remove" | "unknown";
+
+/** BOS-4660: the runner records the first failure reason per database; tell the space-return step from removal. */
+function pruneFailureStep(lastFailure: string | undefined): OpencodePruneFailureStep {
+  if (!lastFailure) return "unknown";
+  if (/^(?:couldn't reclaim space\b|VACUUM killed after |not enough free disk for VACUUM\b)/.test(lastFailure)) return "reclaim";
+  if (/^(?:couldn't list sessions\b|couldn't delete |unexpected output listing sessions\b|backup failed or not enough free disk\b|database path is not a regular file or real folder\b|agent kept running\b)/.test(lastFailure)) return "remove";
+  return "unknown";
+}
 
 export function diskService(db: Db, deps: { send: (runnerId: string, command: RunnerCommand) => boolean; limits?: Partial<DiskLimits>; now?: () => Date; dockerDf?: () => Promise<DockerDf | null> }) {
   const limits = { ...DEFAULT_DISK_LIMITS, ...deps.limits };
@@ -35,17 +49,28 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
       // Release worktrees whose ticket is long done, or gone.
       const ids = report.tickets.map((t) => t.ticketId);
       const known = ids.length
-        ? await db.select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, lastActivityAt: tickets.lastActivityAt }).from(tickets).where(inArray(tickets.id, ids))
+        ? await db.select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, lastActivityAt: tickets.lastActivityAt, mergedAt: tickets.mergedAt }).from(tickets).where(inArray(tickets.id, ids))
         : [];
       const byId = new Map(known.map((t) => [t.id, t]));
       const cutoff = now().getTime() - limits.retentionDays * 86_400_000;
+      const mergedCutoff = now().getTime() - limits.mergedGraceMs;
+      // BOS-3938: tickets with a run still going keep their copy, whatever else is true of them. Only a runner that sends
+      // storeBytes (built with BOS-3938) honours keepScratch; an older one would drop a quiet ticket's scratch during the
+      // release itself, so a report without it frees no merged copy.
+      const runnerKeepsScratch = report.storeBytes !== undefined;
+      const mergedIds = limits.releaseMerged && runnerKeepsScratch ? known.filter((t) => t.companyId === runner.companyId && t.mergedAt && t.mergedAt.getTime() < mergedCutoff && t.lastActivityAt.getTime() < mergedCutoff && (t.state === "done" || t.state === "watching")).map((t) => t.id) : [];
+      const busy = mergedIds.length ? new Set((await db.select({ ticketId: runs.ticketId }).from(runs).where(and(inArray(runs.ticketId, mergedIds), isNull(runs.endedAt)))).map((r) => r.ticketId)) : new Set<string | null>();
+      const mergedFree = new Set(mergedIds.filter((id) => !busy.has(id)));
       const released: string[] = [];
       for (const w of report.tickets) {
         const t = byId.get(w.ticketId);
         // A ticket of another company is never touched: the report doesn't get to choose.
         if (t && t.companyId !== runner.companyId) continue;
-        if (t && !(t.state === "done" && t.lastActivityAt.getTime() < cutoff)) continue;
-        if (deps.send(runner.id, { type: "workspace.release", projectId: w.projectId, ticketId: w.ticketId })) released.push(w.ticketId);
+        const long = t && t.state === "done" && t.lastActivityAt.getTime() < cutoff;
+        if (t && !long && !mergedFree.has(w.ticketId)) continue;
+        // A ticket that is only merged (not done a week) keeps its scratch for its watch; a long-done or unknown ticket does not.
+        const keepScratch = !!t && !long;
+        if (deps.send(runner.id, { type: "workspace.release", projectId: w.projectId, ticketId: w.ticketId, ...(keepScratch ? { keepScratch: true } : {}) })) released.push(w.ticketId);
       }
 
       const [company] = await db.select({ name: companies.name, cap: companies.diskCapBytes }).from(companies).where(eq(companies.id, runner.companyId));
@@ -66,8 +91,9 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
             question:
               `${company.name}'s workspaces use ${gb(report.usedBytes)}, over its ${gb(cap)} disk cap.` +
               (named.length ? ` The biggest ticket workspaces are ${named.join(", ")}.` : "") +
+              (report.storeOnOtherDisk ? ` The shared package store is on a different disk from the ticket workspaces, so each workspace holds its own full copy of its packages (about 1 GB); keeping the store on the workspaces disk shrinks every one.` : "") +
               ` This is a warning: nothing is stopped by it. To raise it, open Settings → Server and runner → Runner → Workspace disk and set "Most disk to use (GB)" higher than its current ${gb(cap)}; it takes effect at the next hourly clean-up.` +
-              ` Otherwise, finish or cancel tickets; the working files of tickets done more than ${limits.retentionDays} days ago are removed automatically.`,
+              ` Otherwise, finish or cancel tickets; the working files of tickets done more than ${limits.retentionDays} days ago${limits.releaseMerged ? ", and of tickets whose work has merged and gone quiet," : ""} are removed automatically.`,
             options: ["Got it"],
             recommendedOption: "Got it",
             // Once a day at most.
@@ -170,6 +196,11 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
             const listed = overCap
               .slice(0, 5)
               .map((d) => `${nameOf(d.agentId)} (${gb(d.bytes)}, ${d.sessions} sessions, oldest ${ageDays(d.oldestSessionAgeMs)})`);
+            // A database with no agent is the runner's own, shared by every agent without one: its clean-up holds all of them.
+            const waits = [
+              overCap.some((d) => d.agentId) && "for an agent's own database it waits for the agent's run to finish, and if the agent stays busy it briefly holds that agent's new runs for one bounded clean-up",
+              overCap.some((d) => !d.agentId) && "for the runner's database, which is shared, it waits for the OpenCode runs of every agent using it to finish, and if they stay busy it briefly holds all of those agents' new OpenCode runs for one bounded clean-up",
+            ].filter(Boolean);
             const rows = await db
               .insert(decisions)
               .values({
@@ -179,7 +210,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
                 question:
                   `${company.name} has ${overCap.length === 1 ? "an OpenCode history database" : `${overCap.length} OpenCode history databases`} over the ${gb(OPENCODE_DB_MAX_BYTES)} cap: ${listed.join(", ")}` +
                   ` (${gb(totalBytes)} across ${report.opencodeDatabases.length} database${report.opencodeDatabases.length === 1 ? "" : "s"} in all).` +
-                  ` This is a warning: nothing is stopped by it. The runner's hourly clean-up trims the oldest sessions on its own: it waits for the agent's run to finish, and if the agent stays busy it briefly holds that agent's new runs for one bounded clean-up (you get a separate warning if that fails). If a database stays over ${gb(OPENCODE_DB_MAX_BYTES)}, check free disk space under Settings → Server and runner → Updates → Server health and runner status under Settings → Server and runner → Runner.`,
+                  ` This is a warning: nothing is stopped by it. The runner's hourly clean-up trims the oldest sessions on its own: ${waits.join("; ")} (you get a separate warning if that fails). If a database stays over ${gb(OPENCODE_DB_MAX_BYTES)}, check free disk space under Settings → Server and runner → Updates → Server health and runner status under Settings → Server and runner → Runner.`,
                 options: ["Got it"],
                 recommendedOption: "Got it",
                 dedupeKey: `opencode-db-cap:${runner.companyId}:${at.toISOString().slice(0, 10)}`,
@@ -194,6 +225,14 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
             const listed = failing
               .slice(0, 5)
               .map((d) => `${nameOf(d.agentId)} (${d.consecutiveFailures} passes in a row${d.lastFailure ? `: ${d.lastFailure}` : ""})`);
+            const steps = new Set(failing.map((d) => pruneFailureStep(d.lastFailure)));
+            const failedStep = steps.size === 1 ? [...steps][0] : "unknown";
+            const effect =
+              failedStep === "reclaim"
+                ? "runs carry on; removing old OpenCode sessions by age is not affected on those database(s), but free space is not being given back to the disk until the error clears."
+                : failedStep === "remove"
+                  ? "runs carry on, but old OpenCode sessions are not being removed on those database(s) until the error clears."
+                  : "runs carry on, but the clean-up is not finishing on those database(s) until the error clears.";
             const rows = await db
               .insert(decisions)
               .values({
@@ -202,7 +241,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
                 tier: "owner",
                 question:
                   `${company.name}'s hourly OpenCode history clean-up has failed on consecutive passes for ${listed.join("; ")}.` +
-                  ` This is a warning: runs carry on, but old OpenCode sessions are not being removed on those database(s) until the error clears. Check free disk space under Settings → Server and runner → Updates → Server health and runner status under Settings → Server and runner → Runner.`,
+                  ` This is a warning: ${effect} Check free disk space under Settings → Server and runner → Updates → Server health and runner status under Settings → Server and runner → Runner.`,
                 options: ["Got it"],
                 recommendedOption: "Got it",
                 dedupeKey: `opencode-prune-fail:${runner.companyId}:${at.toISOString().slice(0, 10)}`,

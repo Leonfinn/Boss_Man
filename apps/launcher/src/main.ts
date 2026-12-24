@@ -12,6 +12,7 @@
 //   BOSSMAN_OPENCODE_MAX_DB_GB     per-database size cap in GB for OpenCode session databases (default 10, 0 = size cap off)
 //   BOSSMAN_CHECK_CPU_LANES  on = each queued check on the runner gets its own CPUs (BOS-3871); unset or off = as before
 //   PNPM_STORE_DIR         shared pnpm store for every agent install, a folder under the workspaces volume (default: its .pnpm-store)
+//   BOSSMAN_PACKAGE_IMPORT_METHOD  how pnpm puts package files into each ticket's copy: auto, hardlink, copy, clone or clone-or-copy (default: the runner's hardlink; BOS-3938)
 //   BOSSMAN_RUNNER_CPUS    optional hard CPU cap per runner, e.g. 4 (default none)
 //   BOSSMAN_RESERVED_THREADS  threads kept back for the server, database and proxy: off (default), auto (2 on hosts with 6+ threads), or a number
 //   BOSSMAN_NETGUARD       auto (default), enforce or off: the network guard that keeps runners off private networks
@@ -32,7 +33,7 @@ import { watchGuardEvents } from "./guard-events.js";
 import { CHECKS_FILE, launcher, launcherServer, parseCompanies } from "./launcher.js";
 import { releaseReader } from "./release-current.js";
 import { checkSetup, explainError } from "./selfcheck.js";
-import { listLabel, MAX_AGENTS, type KeptMemory, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseImageRef, parseInstallLabel, parseMemory, parseOpencodeMaxDbGb, parseOpencodeSessionDays, parseOptionalMemory, parsePackVolume, type CompanyNeed, parsePids, parsePnpmStoreDir, parseStack, runnerImageOf, stackFromInstall, type LauncherConfig } from "./spec.js";
+import { listLabel, MAX_AGENTS, type KeptMemory, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseImageRef, parseInstallLabel, parseMemory, parseOpencodeMaxDbGb, parseOpencodeSessionDays, parseOptionalMemory, parsePackageImportMethod, parsePackVolume, type CompanyNeed, parsePids, parsePnpmStoreDir, parseStack, runnerImageOf, stackFromInstall, type LauncherConfig } from "./spec.js";
 
 const env = process.env;
 // The image install (BOS-974) starts as root with SETUID/SETGID only; this joins the Docker socket's group and drops to uid 1000 before anything else.
@@ -116,6 +117,7 @@ const cfg: LauncherConfig = {
   opencodeMaxDbGb: parseOpencodeMaxDbGb(env.BOSSMAN_OPENCODE_MAX_DB_GB),
   cpuLanes: parseCpuLanes(env.BOSSMAN_CHECK_CPU_LANES),
   pnpmStoreDir: parsePnpmStoreDir(env.PNPM_STORE_DIR),
+  packageImportMethod: parsePackageImportMethod(env.BOSSMAN_PACKAGE_IMPORT_METHOD),
   cpus: parseCpus(env.BOSSMAN_RUNNER_CPUS),
   guardMode: parseGuardMode(env.BOSSMAN_NETGUARD),
   guardAllow: parseAllow(env.BOSSMAN_NETGUARD_ALLOW, "BOSSMAN_NETGUARD_ALLOW"),

@@ -1,7 +1,7 @@
 // R38 against a real local "remote" repo: worktree per ticket, pinned base, patch save and
 // restore, serialised creation, and credentials that never touch disk.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -612,6 +612,18 @@ describe("kept scratch per ticket (BOS-592)", () => {
     const released = await again.housekeeping(Date.now() + RELEASED_SCRATCH_KEEP_MS + 1000);
     logSpy.mockRestore();
     expect(released.removed).toContain(ids.a);
+    expect(existsSync(scratch)).toBe(false);
+    expect(logged.some((l) => l.includes(`removed kept scratch of ticket ${ids.a}`) && l.includes("its work is released"))).toBe(true);
+
+    // A release drops a long-quiet folder itself (a merged ticket's copy, BOS-3938), and says so the same way.
+    await again.ensure(spec);
+    mkdirSync(scratch, { recursive: true });
+    const quiet = new Date(Date.now() - RELEASED_SCRATCH_KEEP_MS - 1000);
+    utimesSync(scratch, quiet, quiet);
+    logged.length = 0;
+    const releaseSpy = vi.spyOn(console, "log").mockImplementation((line: unknown) => void logged.push(String(line)));
+    await again.release(spec);
+    releaseSpy.mockRestore();
     expect(existsSync(scratch)).toBe(false);
     expect(logged.some((l) => l.includes(`removed kept scratch of ticket ${ids.a}`) && l.includes("its work is released"))).toBe(true);
   });

@@ -1,12 +1,13 @@
 // BOS-1435 (DR-060): check workers take the jobs the company runner has no free slot for. PGlite, the real worker service
 // and queue, and fake sockets for the runner and the workers.
 import { afterAll, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { agents, checkJobs, checkWorkers, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
 import { CHECK_QUEUE_MODE_KEY, CHECK_SLOTS_KEY, MAX_CHECK_SLOTS, checkQueue } from "../src/services/check-queue.js";
 import { DEPLOY_WAIT_KEY } from "../src/services/deploy-wait-hold.js";
 import { checkDispatcher } from "../src/services/check-dispatcher.js";
+import { checkIdleService, IDLE_CEO_AFTER_MS } from "../src/services/check-idle.js";
 import { BUNDLE_FEATURE, WORKER_REPLACED_CLOSE, checkWorkersService, workerLimit, workerMemoryWarning } from "../src/services/check-workers.js";
 import { hashToken } from "../src/auth.js";
 
@@ -39,29 +40,38 @@ async function setup(opts: { runnerSlots?: number; graceMs?: number } = {}) {
   const removed: string[] = [];
   // setRunnerUp(false): the runner takes no checks itself (as if its slots were full), but stays connected, because since
   // BOS-1436 a worker gets its code only through the company runner.
-  const dispatcher = checkDispatcher(db, {
-    send: (runnerId, command) => (runnerUp || command.type !== "check.run" ? (toRunner.push({ runnerId, command }), true) : false),
-    isConnected: () => true,
-    can: () => runnerUp,
-    workers,
-    workerGraceMs: opts.graceMs ?? 30,
-    // BOS-1436: the runner "packs" at once; the code itself is covered in check-bundles.test.ts.
-    bundles: { store: { remove: (id) => void removed.push(id), sweep: () => [] }, canPack: () => true, pack: async () => ({ sha256: "f".repeat(64), bytes: 1, mainRef: "refs/remotes/origin/main", mainCommit: COMMIT, empty: false }) },
-  });
+  const makeDispatcher = (ws: ReturnType<typeof checkWorkersService>) =>
+    checkDispatcher(db, {
+      send: (runnerId, command) => (runnerUp || command.type !== "check.run" ? (toRunner.push({ runnerId, command }), true) : false),
+      isConnected: () => true,
+      can: () => runnerUp,
+      workers: ws,
+      workerGraceMs: opts.graceMs ?? 30,
+      // BOS-1436: the runner "packs" at once; the code itself is covered in check-bundles.test.ts.
+      bundles: { store: { remove: (id) => void removed.push(id), sweep: () => [] }, canPack: () => true, pack: async () => ({ sha256: "f".repeat(64), bytes: 1, mainRef: "refs/remotes/origin/main", mainCommit: COMMIT, empty: false }) },
+    });
+  const dispatcher = makeDispatcher(workers);
   // A worker's job starts once its code is packed, after pump returns: every async call here waits for that too.
   // Synchronous readers (like idleSlots) return their value directly so runtime behavior matches `typeof dispatcher`.
-  const d = new Proxy(dispatcher, {
-    get: (t, k) => {
-      const v = (t as Record<string | symbol, unknown>)[k];
-      if (typeof v !== "function" || k === "settled") return v;
-      return (...a: unknown[]) => {
-        const r = (v as (...x: unknown[]) => unknown)(...a);
-        return r && typeof (r as PromiseLike<unknown>).then === "function"
-          ? Promise.resolve(r).then(async (out) => (await t.settled(), out))
-          : r;
-      };
-    },
-  }) as typeof dispatcher;
+  const wrap = (t: typeof dispatcher) =>
+    new Proxy(t, {
+      get: (target, k) => {
+        const v = (target as Record<string | symbol, unknown>)[k];
+        if (typeof v !== "function" || k === "settled") return v;
+        return (...a: unknown[]) => {
+          const r = (v as (...x: unknown[]) => unknown)(...a);
+          return r && typeof (r as PromiseLike<unknown>).then === "function"
+            ? Promise.resolve(r).then(async (out) => (await target.settled(), out))
+            : r;
+        };
+      },
+    }) as typeof dispatcher;
+  const d = wrap(dispatcher);
+  // A fresh queue and dispatcher over the same database, with no worker connections carried over (a server restart).
+  const restart = () => {
+    const ws = checkWorkersService(db);
+    return { d: wrap(makeDispatcher(ws)), workers: ws, q: checkQueue(db) };
+  };
   const q = checkQueue(db);
   let n = 0;
   const req = async (c: typeof co, extra: Record<string, unknown> = {}) => {
@@ -78,7 +88,7 @@ async function setup(opts: { runnerSlots?: number; graceMs?: number } = {}) {
     return { id: w.id, token, release };
   };
   const job = async (id: string) => (await db.select().from(checkJobs).where(eq(checkJobs.id, id)))[0]!;
-  return { db, d, q, co, company, workers, worker, req, job, toRunner, toWorker, closed, setRunnerUp: (v: boolean) => (runnerUp = v) };
+  return { db, d, q, co, company, workers, worker, req, job, toRunner, toWorker, closed, restart, setRunnerUp: (v: boolean) => (runnerUp = v) };
 }
 
 const ran = (sent: Array<{ command: any }>) => sent.filter((s) => s.command.type === "check.run").map((s) => s.command.jobId);
@@ -207,7 +217,13 @@ describe("check workers: scheduling (BOS-1435)", () => {
       await s.db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
       await s.d.pump();
       expect((await s.job(a.id)).runnerId).toBe(s.co.runnerId);
-      expect((await s.job(b.id)).workerId).toBe(w.id);
+      // BOS-4581: with two slots, the second non-fixesMain merge waits and the last quick-capable slot stays open, so a
+      // quick check takes the worker's slot instead.
+      expect((await s.job(b.id)).state).toBe("queued");
+      const c = await s.req(s.co, { kind: "pre_review", scope: "quick" });
+      await s.d.pump();
+      expect((await s.job(c.id)).workerId).toBe(w.id);
+      expect(await s.job(b.id)).toMatchObject({ state: "queued" });
       expect((await s.q.status(s.co.id)).running).toHaveLength(2);
       expect(s.d.idleSlots(s.co.id)).toEqual([]);
     });
@@ -290,6 +306,151 @@ describe("check workers: scheduling (BOS-1435)", () => {
     const rows = await s.db.select().from(checkJobs).where(eq(checkJobs.state, "running"));
     expect(rows.filter((r) => !r.workerId).map((r) => r.kind).sort()).toEqual(["merge", "merge", "pre_review"]);
     expect(rows.filter((r) => r.workerId).map((r) => r.kind).sort()).toEqual(["merge", "pre_review"]);
+  });
+
+  it("BOS-4581: the last free slot kept open for incoming quick checks is expected and raises no idle-capacity fault after 5 minutes", async () => {
+    const s = await setup({ runnerSlots: 2 });
+    const m1 = await s.req(s.co, { kind: "merge", scope: "full" });
+    const m2 = await s.req(s.co, { kind: "merge", scope: "full" });
+    await s.d.pump(); // m1 starts
+    await s.d.pump(); // m2 is held by the kept slot
+    expect(await s.job(m1.id)).toMatchObject({ state: "running", runnerId: s.co.runnerId });
+    expect(await s.job(m2.id)).toMatchObject({ state: "queued" });
+    const idle = s.d.idleSlots(s.co.id);
+    expect(idle).toHaveLength(1);
+    expect(idle[0]).toMatchObject({ jobId: m2.id, code: "reserve", expected: true });
+    expect(idle[0]!.text).toBe("the last free slot is kept open for incoming quick checks");
+    const faults: unknown[] = [];
+    const svc = checkIdleService({
+      slots: () => s.d.idleSlots(s.co.id),
+      fault: async (f) => {
+        faults.push(f);
+        return null;
+      },
+      now: () => new Date(Date.now() + IDLE_CEO_AFTER_MS + 60_000),
+    });
+    await svc.run();
+    expect(faults).toEqual([]);
+  });
+
+  it("BOS-4203/BOS-4581: on a busy two-machine host with merges queued, exactly one more merge starts and the last quick-capable slot stays free; another company's own checks change nothing", async () => {
+    const s = await setup({ runnerSlots: 2 });
+    const w = await s.worker({ slots: 2, reported: 2 });
+    const other = await s.company("Other");
+    const ob = await s.req(other);
+    await s.d.pump();
+    expect(await s.job(ob.id)).toMatchObject({ state: "running", runnerId: other.runnerId, workerId: null });
+    // Company A: two quick checks fill the runner, a merge then runs on the worker, then one runner quick check finishes.
+    const qa = await s.req(s.co);
+    const qb = await s.req(s.co);
+    await s.d.pump();
+    expect(await s.job(qa.id)).toMatchObject({ state: "running", runnerId: s.co.runnerId });
+    expect(await s.job(qb.id)).toMatchObject({ state: "running", runnerId: s.co.runnerId });
+    const m0 = await s.req(s.co, { kind: "merge", scope: "full" });
+    await s.d.pump();
+    expect(await s.job(m0.id)).toMatchObject({ state: "running", workerId: w.id, runnerId: null });
+    await s.q.complete(qb.id, { commit: qb.commit, exitCode: 0, logTail: "", runnerId: s.co.runnerId });
+    // One free slot on the runner and one on the worker; the runner has a running quick check, the worker a running merge.
+    const m1 = await s.req(s.co, { kind: "merge", scope: "full" });
+    const m2 = await s.req(s.co, { kind: "merge", scope: "full" });
+    await s.d.pump();
+    expect(await s.job(m1.id)).toMatchObject({ state: "running", runnerId: s.co.runnerId });
+    expect(await s.job(m2.id)).toMatchObject({ state: "queued" });
+    const running = await s.db.select().from(checkJobs).where(and(eq(checkJobs.companyId, s.co.id), eq(checkJobs.state, "running")));
+    expect(running.filter((r) => r.kind === "merge")).toHaveLength(2); // m0 and m1 only
+    expect(running).toHaveLength(3); // no slot counted twice (2 runner + 2 worker slots, 3 used)
+    // The one free quick-capable slot (the worker's) takes A's next quick check.
+    const qc = await s.req(s.co);
+    await s.d.pump();
+    expect(await s.job(qc.id)).toMatchObject({ state: "running", workerId: w.id, runnerId: null });
+    expect(await s.job(m2.id)).toMatchObject({ state: "queued" });
+    expect(await s.job(ob.id)).toMatchObject({ state: "running", runnerId: other.runnerId });
+  });
+
+  it("BOS-4203/BOS-4581 (Rex): a shared worker full of another company's checks still reserves this company's last quick-capable runner slot", async () => {
+    const s = await setup({ runnerSlots: 2 });
+    const other = await s.company("Other");
+    const w = await s.worker({ slots: 2, reported: 2, companyIds: [s.co.id, other.id] });
+    // Company B fills the shared 2-slot worker with its own running checks.
+    const bTickets = await s.db.insert(tickets).values([
+      { companyId: other.id, projectId: other.projectId, title: "B1", number: 901 },
+      { companyId: other.id, projectId: other.projectId, title: "B2", number: 902 },
+    ]).returning();
+    await s.db.insert(checkJobs).values(
+      bTickets.map((t, i) => ({
+        companyId: other.id,
+        projectId: other.projectId,
+        ticketId: t.id,
+        kind: "pre_review",
+        scope: "quick",
+        commit: `b${i}`,
+        tree: `bt${i}`,
+        state: "running",
+        workerId: w.id,
+        startedAt: new Date(),
+        lastOutputAt: new Date(),
+      })),
+    );
+    // Company A's 2-slot runner is free, but the shared worker has no free slot for A; 2 merges are queued.
+    const m1 = await s.req(s.co, { kind: "merge", scope: "full" });
+    const m2 = await s.req(s.co, { kind: "merge", scope: "full" });
+    await s.d.pump();
+    // The shared worker's busy slots are not A's free capacity, so only ONE merge takes the runner and the last
+    // quick-capable slot A can really use stays open (the old query missed B's job and started both on the runner).
+    expect(await s.job(m1.id)).toMatchObject({ state: "running", runnerId: s.co.runnerId });
+    expect(await s.job(m2.id)).toMatchObject({ state: "queued" });
+    const qc = await s.req(s.co);
+    await s.d.pump();
+    expect(await s.job(qc.id)).toMatchObject({ state: "running", runnerId: s.co.runnerId });
+    expect(await s.job(m2.id)).toMatchObject({ state: "queued" });
+  });
+
+  it("BOS-4581 (Jane): with 1 runner slot and a shared 1-slot worker kept full by another company, this company's first merge starts on its idle runner", async () => {
+    const s = await setup({ runnerSlots: 1 });
+    const other = await s.company("Other");
+    const w = await s.worker({ slots: 1, reported: 1, companyIds: [s.co.id, other.id] });
+    const [bt] = await s.db.insert(tickets).values({ companyId: other.id, projectId: other.projectId, title: "B1", number: 901 }).returning();
+    await s.db.insert(checkJobs).values({
+      companyId: other.id,
+      projectId: other.projectId,
+      ticketId: bt!.id,
+      kind: "pre_review",
+      scope: "quick",
+      commit: "b0",
+      tree: "bt0",
+      state: "running",
+      workerId: w.id,
+      startedAt: new Date(),
+      lastOutputAt: new Date(),
+    });
+    const m1 = await s.req(s.co, { kind: "merge", scope: "full" });
+    await s.d.pump();
+    expect(await s.job(m1.id)).toMatchObject({ state: "running", runnerId: s.co.runnerId, workerId: null });
+    // Once this company has a merge running, its second merge waits for a slot that can run it.
+    const m2 = await s.req(s.co, { kind: "merge", scope: "full" });
+    await s.d.pump();
+    expect(await s.job(m2.id)).toMatchObject({ state: "queued" });
+  });
+
+  it("BOS-4581 (Rex): a merge held by the kept slot survives a restart (worker offline then reconnected) and starts once a slot frees", async () => {
+    const s = await setup({ runnerSlots: 1 });
+    const w = await s.worker({ slots: 1, reported: 1 });
+    const m1 = await s.req(s.co, { kind: "merge", scope: "full" });
+    const m2 = await s.req(s.co, { kind: "merge", scope: "full" });
+    await s.d.pump();
+    expect(await s.job(m1.id)).toMatchObject({ state: "running", runnerId: s.co.runnerId, workerId: null });
+    expect(await s.job(m2.id)).toMatchObject({ state: "queued" });
+    const { d: d2, workers: workers2, q: q2 } = s.restart();
+    await d2.pump();
+    expect(await s.job(m2.id)).toMatchObject({ state: "queued" });
+    workers2.connect(w.id, () => true, () => {}, ["check-jobs", BUNDLE_FEATURE]);
+    await d2.pump();
+    expect(await s.job(m2.id)).toMatchObject({ state: "queued" });
+    await q2.complete(m1.id, { commit: m1.commit, exitCode: 0, logTail: "", runnerId: s.co.runnerId });
+    await d2.pump();
+    expect(await s.job(m2.id)).toMatchObject({ state: "running", runnerId: s.co.runnerId });
+    expect(ran(s.toRunner)).toEqual([m1.id, m2.id]);
+    expect(s.toWorker).toEqual([]);
   });
 
   it("sends the worker's per-check caps with the job, and the owner's private-details list only with a merge job", async () => {
