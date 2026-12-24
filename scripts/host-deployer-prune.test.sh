@@ -27,7 +27,7 @@ cp "$here/host-deployer.sh" "$D/"; chmod 750 "$D/host-deployer.sh"
 printf 'REPO=%s\nWATCH_ENABLED=0\n' "$T/src" >"$D/host.conf"; chmod 600 "$D/host.conf"
 export BOSSMAN_DEPLOYER="$D"
 LOG="$D/deployer.log" DAY="$D/state/prune-backups.day"
-tick() { env "$@" "$D/host-deployer.sh" >"$T/out" 2>&1 || { cat "$T/out"; fail "the deployer exited non-zero"; }; }
+tick() { "$D/host-deployer.sh" >"$T/out" 2>&1 || { cat "$T/out"; fail "the deployer exited non-zero"; }; }
 today() { date -u +%Y-%m-%d; }
 backup() { printf 'dump' >"$1"; touch -d "$2" "$1"; }
 
