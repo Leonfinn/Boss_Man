@@ -101,8 +101,8 @@ describe("idle engagements (BOS-4301)", () => {
     expect(note).toMatch(/sign it off/);
     // The provider's move is theirs: chase the requester to sign off.
     expect(provWakes[0]!.note!).toMatch(/App Co's move/);
-    // And no owner card is raised anywhere.
-    expect(await c.db.select().from(decisions)).toHaveLength(0);
+    // And no owner card is raised for this feature.
+    expect(await c.db.select().from(decisions).where(eq(decisions.kind, "engagement"))).toHaveLength(0);
   });
 
   it("several idle engagements in one company make exactly one CEO wake that lists them all", async () => {
@@ -122,8 +122,8 @@ describe("idle engagements (BOS-4301)", () => {
     // Age and a suggested next step for each: the requested one is the other company's move to answer, or ours to withdraw.
     expect(note).toMatch(/9 days idle/);
     expect(note).toMatch(/to respond, or withdraw it/);
-    // One card would go to the owner: there is none.
-    expect(await c.db.select().from(decisions)).toHaveLength(0);
+    // One card would go to the owner: there is none for this feature.
+    expect(await c.db.select().from(decisions).where(eq(decisions.kind, "engagement"))).toHaveLength(0);
   });
 
   it("does not list an engagement with activity inside the last 3 days", async () => {
@@ -230,7 +230,63 @@ describe("idle engagements (BOS-4301)", () => {
     const wakes: Wake[] = [];
     const pass = await sweepsAt(c.db, t, wakes).run(async () => ({ raised: 0 }));
     expect(pass.idleEngagements).toEqual({ woken: 0 });
-    expect(wakes).toHaveLength(0);
-    expect(await c.db.select().from(decisions)).toHaveLength(0);
+    expect(wakes.filter((w) => w.reason === "idle engagements")).toHaveLength(0);
+    expect(await c.db.select().from(decisions).where(eq(decisions.kind, "engagement"))).toHaveLength(0);
+  });
+
+  it("leaves out an engagement waiting on the owner's approval", async () => {
+    const c = await setup();
+    const t = new Date("2026-12-16T09:00:00Z");
+    await c.db.update(companies).set({ ownerApprovesEngagements: true }).where(eq(companies.id, c.provider.id));
+    const e = await seedEngagement(c.db, c, { title: "Awaiting owner", status: "requested", messageAt: new Date(t.getTime() - 10 * DAY) });
+    await c.db.insert(decisions).values({
+      companyId: c.provider.id,
+      kind: "engagement",
+      question: "Approve the work?",
+      options: ["Approve", "Reject"],
+      recommendedOption: "Approve",
+      raisedByAgentId: c.provCeo.id,
+      context: { type: "engagement", engagementId: e.id },
+    });
+    const wakes: Wake[] = [];
+    const pass = await sweepsAt(c.db, t, wakes).run(async () => ({ raised: 0 }));
+    expect(pass.idleEngagements).toEqual({ woken: 0 });
+    expect(wakes.filter((w) => w.reason === "idle engagements")).toHaveLength(0);
+  });
+
+  it("a failed wake is retried on the next pass and does not skip the other company", async () => {
+    const c = await setup();
+    const t = new Date("2026-12-16T09:00:00Z");
+    await seedEngagement(c.db, c, { title: "Retry me", status: "delivered", messageAt: new Date(t.getTime() - 10 * DAY) });
+    const wakes: Wake[] = [];
+    let failRequester = true;
+    const runPass = async (at: Date) => {
+      const sweeps = sweepService(c.db, {
+        now: () => at,
+        wake: async (w) => {
+          if (w.agentId === c.reqCeo.id && failRequester) throw new Error("wake failed");
+          wakes.push(w as Wake);
+          return {};
+        },
+        isConnected: () => true,
+        endRun: async () => ({}),
+        endUnconfirmedCancels: async () => ({}),
+        alert: async () => null,
+        log: () => {},
+      });
+      return sweeps.run(async () => ({ raised: 0 }));
+    };
+    await runPass(t);
+    // The other company was still woken in the same pass.
+    expect(wakes.filter((w) => w.agentId === c.provCeo.id && w.reason === "idle engagements")).toHaveLength(1);
+    expect(wakes.filter((w) => w.agentId === c.reqCeo.id && w.reason === "idle engagements")).toHaveLength(0);
+    // The daily gate was not consumed, so the next pass retries only the company whose wake failed.
+    expect(await c.db.select().from(settings).where(eq(settings.key, "idle_engagements_since"))).toHaveLength(0);
+    failRequester = false;
+    await runPass(new Date(t.getTime() + 60_000));
+    const reqWakes = wakes.filter((w) => w.agentId === c.reqCeo.id && w.reason === "idle engagements");
+    expect(reqWakes).toHaveLength(1);
+    expect(reqWakes[0]!.note!).toMatch(/Retry me/);
+    expect(wakes.filter((w) => w.agentId === c.provCeo.id && w.reason === "idle engagements")).toHaveLength(1);
   });
 });

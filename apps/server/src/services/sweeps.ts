@@ -414,6 +414,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       } else if (dep.blockerEngagementId) {
         const e = blockerEngagements.get(dep.blockerEngagementId);
         if (!e || e.status === "signed_off") continue;
+        // BOS-4301: an agreed later date means the engagement is waiting on purpose, not stalled.
+        if (e.quietUntil && e.quietUntil.getTime() > t.getTime()) continue;
         const idle = t.getTime() - later(e.createdAt, msgActivity.get(e.id))!.getTime();
         if (idle < limits.staleAfterMs) continue;
         const key = `engagement:${e.id}`;
@@ -2319,20 +2321,34 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
    * (`engagements.quietUntil`) keeps it quiet until then.
    */
   async function idleEngagements(t: Date) {
-    // The daily gate: one global row, checked and set first, so all companies are swept in one daily pass.
+    const saveMarker = () => db.insert(settings).values({ key: IDLE_ENGAGEMENTS_SINCE_KEY, value: { at: t.toISOString() } }).onConflictDoUpdate({ target: settings.key, set: { value: { at: t.toISOString() } } });
     const [marker] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, IDLE_ENGAGEMENTS_SINCE_KEY));
     const lastRun = Date.parse(((marker?.value as { at?: string } | undefined)?.at ?? "") as string);
     if (Number.isFinite(lastRun) && t.getTime() - lastRun < limits.engagementSweepEveryMs) return { woken: 0 };
-    await db.insert(settings).values({ key: IDLE_ENGAGEMENTS_SINCE_KEY, value: { at: t.toISOString() } }).onConflictDoUpdate({ target: settings.key, set: { value: { at: t.toISOString() } } });
     const open = await db.select().from(engagements).where(inArray(engagements.status, OPEN_ENGAGEMENT));
-    if (open.length === 0) return { woken: 0 };
+    if (open.length === 0) {
+      await saveMarker();
+      return { woken: 0 };
+    }
     const ids = open.map((e) => e.id);
     // Last activity: the newest thread message, and the newest last activity of the provider's tickets doing the work. Every
     // step but accepted -> in progress writes a message, so the tickets are what catches long work under way (Brains' review).
     const msgAt = new Map((await db.select({ id: engagementMessages.engagementId, at: max(engagementMessages.createdAt) }).from(engagementMessages).where(inArray(engagementMessages.engagementId, ids)).groupBy(engagementMessages.engagementId)).map((r) => [r.id, r.at ? new Date(r.at) : null] as const));
     const ticketAt = new Map((await db.select({ id: tickets.engagementId, at: max(tickets.lastActivityAt) }).from(tickets).where(and(inArray(tickets.engagementId, ids), isNotNull(tickets.engagementId))).groupBy(tickets.engagementId)).flatMap((r) => (r.id && r.at ? [[r.id, new Date(r.at)] as const] : [])));
     const closes = new Set(open.flatMap((e) => [e.requesterCompanyId, e.providerCompanyId]));
-    const names = new Map((await db.select({ id: companies.id, name: companies.name }).from(companies).where(inArray(companies.id, [...closes]))).map((c) => [c.id, c.name] as const));
+    const companyRows = await db.select({ id: companies.id, name: companies.name, paused: companies.paused }).from(companies).where(inArray(companies.id, [...closes]));
+    const names = new Map(companyRows.map((c) => [c.id, c.name] as const));
+    const paused = new Set(companyRows.filter((c) => c.paused).map((c) => c.id));
+    // BOS-4301: an engagement waiting on the owner's approval is the owner's move and already has their card, so it is not
+    // reported to either CEO as a move of theirs (withdrawing it would close an agreed deal).
+    const awaitingOwner = new Set(
+      (
+        await db
+          .select({ engagementId: sql<string>`${decisions.context}->>'engagementId'` })
+          .from(decisions)
+          .where(and(eq(decisions.kind, "engagement"), eq(decisions.status, "open"), inArray(sql`${decisions.context}->>'engagementId'`, ids)))
+      ).flatMap((r) => (r.engagementId ? [r.engagementId] : [])),
+    );
 
     // One wake per company, each listing only the engagements that company is a side of, so two companies don't both name the same one.
     const byCompany = new Map<string, typeof open>();
@@ -2344,58 +2360,73 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       }
     }
     let woken = 0;
+    let failed = false;
     for (const [companyId, list] of byCompany) {
-      const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
-      if (!ceo) continue;
-      const key = `${IDLE_ENGAGEMENTS_FLAGGED_KEY}${companyId}`;
-      const [flagRow] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, key));
-      const flagged = ((flagRow?.value as { byEngagement?: Record<string, string> } | undefined)?.byEngagement ?? {}) as Record<string, string>;
-      const lines: string[] = [];
-      const nextFlagged: Record<string, string> = {};
-      for (const e of list) {
-        const namedAt = flagged[e.id];
-        const last = later(later(msgAt.get(e.id), ticketAt.get(e.id)), e.createdAt)!;
-        // Named before? It is named again only once 7 days have passed since it was named, or something moved on it since.
-        if (namedAt) {
-          const namedMs = Date.parse(namedAt);
-          const movedSince = Number.isFinite(namedMs) && last.getTime() > namedMs;
-          if (!movedSince && Number.isFinite(namedMs) && t.getTime() - namedMs < limits.engagementReflagMs) {
-            nextFlagged[e.id] = namedAt;
-            continue;
+      if (paused.has(companyId)) continue;
+      try {
+        const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), eq(agents.paused, false), isNull(agents.retiredAt)));
+        if (!ceo) continue;
+        const key = `${IDLE_ENGAGEMENTS_FLAGGED_KEY}${companyId}`;
+        const [flagRow] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, key));
+        const flagged = ((flagRow?.value as { byEngagement?: Record<string, string> } | undefined)?.byEngagement ?? {}) as Record<string, string>;
+        const lines: string[] = [];
+        const nextFlagged: Record<string, string> = {};
+        for (const e of list) {
+          const namedAt = flagged[e.id];
+          const last = later(later(msgAt.get(e.id), ticketAt.get(e.id)), e.createdAt)!;
+          // Named before? It is named again only once 7 days have passed since it was named, or something moved on it since.
+          if (namedAt) {
+            const namedMs = Date.parse(namedAt);
+            const movedSince = Number.isFinite(namedMs) && last.getTime() > namedMs;
+            if (!movedSince && Number.isFinite(namedMs) && t.getTime() - namedMs < limits.engagementReflagMs) {
+              nextFlagged[e.id] = namedAt;
+              continue;
+            }
           }
+          if (awaitingOwner.has(e.id)) continue;
+          // An agreed later date keeps it quiet; a quiet engagement's mark is dropped so it is judged anew once the date passes.
+          if (e.quietUntil && e.quietUntil.getTime() > t.getTime()) continue;
+          const idleMs = t.getTime() - last.getTime();
+          if (idleMs < limits.engagementIdleAfterMs) continue;
+          // Whose move it is: our side (whichever of requester/provider this company is) or the other company's.
+          const side = WAITING_ON[e.status];
+          const ourSide = e.requesterCompanyId === companyId ? "requester" : "provider";
+          const ourMove = side === ourSide;
+          const other = names.get(e.requesterCompanyId === companyId ? e.providerCompanyId : e.requesterCompanyId) ?? "the other company";
+          // The provider didn't write the title, so it is the requester's text: mark it as untrusted there (R51).
+          const title = companyId === e.providerCompanyId ? untrusted(names.get(e.requesterCompanyId) ?? "the other company", `Title: ${e.title}`).trim() : `"${e.title}"`;
+          const moveWord = ourMove ? "your move" : `${other}'s move`;
+          lines.push(`- ${title} (${e.id}; ${e.status.replace("_", " ")}, ${ago(idleMs)} idle, ${moveWord}): ${suggestedEngagementStep(e.status, ourMove, other)}`);
+          nextFlagged[e.id] = t.toISOString();
         }
-        // An agreed later date keeps it quiet; a quiet engagement's mark is dropped so it is judged anew once the date passes.
-        if (e.quietUntil && e.quietUntil.getTime() > t.getTime()) continue;
-        const idleMs = t.getTime() - last.getTime();
-        if (idleMs < limits.engagementIdleAfterMs) continue;
-        // Whose move it is: our side (whichever of requester/provider this company is) or the other company's.
-        const side = WAITING_ON[e.status];
-        const ourSide = e.requesterCompanyId === companyId ? "requester" : "provider";
-        const ourMove = side === ourSide;
-        const other = names.get(e.requesterCompanyId === companyId ? e.providerCompanyId : e.requesterCompanyId) ?? "the other company";
-        // The provider didn't write the title, so it is the requester's text: mark it as untrusted there (R51).
-        const title = companyId === e.providerCompanyId ? untrusted(names.get(e.requesterCompanyId) ?? "the other company", `Title: ${e.title}`).trim() : `"${e.title}"`;
-        const moveWord = ourMove ? "your move" : `${other}'s move`;
-        lines.push(`- ${title} (${e.status.replace("_", " ")}, ${ago(idleMs)} idle, ${moveWord}): ${suggestedEngagementStep(e.status, ourMove, other)}`);
-        nextFlagged[e.id] = t.toISOString();
+        // Carried-over marks are saved when there is nothing to send; a new mark only after the wake succeeds, so a failed
+        // wake is retried on the next pass instead of silencing that company for 7 days.
+        if (lines.length === 0) {
+          await db.insert(settings).values({ key, value: { byEngagement: nextFlagged } }).onConflictDoUpdate({ target: settings.key, set: { value: { byEngagement: nextFlagged } } });
+          continue;
+        }
+        await opts.wake({
+          agentId: ceo.id,
+          ticketId: null,
+          reason: IDLE_ENGAGEMENTS_REASON,
+          priority: 1,
+          note: [
+            `${lines.length === 1 ? "One engagement has" : `${lines.length} engagements have`} sat with nothing happening for 3 days or more. Nothing goes to the owner; you are not told about the same one again for 7 days unless it moves.`,
+            ``,
+            ...lines,
+            ``,
+            `For each, take the suggested step: sign off a delivery, deliver, chase the other company, or withdraw a request nobody picked up. If you agree a later date with them, set it quiet with the engagement tool (action quiet, quietUntil) and it stays off this list until then.`,
+          ].join("\n"),
+        });
+        await db.insert(settings).values({ key, value: { byEngagement: nextFlagged } }).onConflictDoUpdate({ target: settings.key, set: { value: { byEngagement: nextFlagged } } });
+        woken += 1;
+      } catch (err) {
+        // One company's failure must not skip the rest, and the daily gate is left unset so the next pass retries it.
+        failed = true;
+        opts.log?.(`idle engagements: wake for company ${companyId} failed, retrying next pass: ${String((err as Error)?.message ?? err).slice(0, 200)}`);
       }
-      await db.insert(settings).values({ key, value: { byEngagement: nextFlagged } }).onConflictDoUpdate({ target: settings.key, set: { value: { byEngagement: nextFlagged } } });
-      if (lines.length === 0) continue;
-      await opts.wake({
-        agentId: ceo.id,
-        ticketId: null,
-        reason: IDLE_ENGAGEMENTS_REASON,
-        priority: 1,
-        note: [
-          `${lines.length === 1 ? "One engagement has" : `${lines.length} engagements have`} sat with nothing happening for 3 days or more. Nothing goes to the owner; you are not told about the same one again for 7 days unless it moves.`,
-          ``,
-          ...lines,
-          ``,
-          `For each, take the suggested step: sign off a delivery, deliver, chase the other company, or withdraw a request nobody picked up. If you agree a later date with them, set it quiet with the engagement tool (action quiet, quietUntil) and it stays off this list until then.`,
-        ].join("\n"),
-      });
-      woken += 1;
     }
+    if (!failed) await saveMarker();
     return { woken };
   }
 

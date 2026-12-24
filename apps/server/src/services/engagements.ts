@@ -140,7 +140,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
   }
 
   async function startWork(e: Engagement, causedByRunId?: string | null, actorCompanyId?: string) {
-    const accepted = await setStatus(e, "accepted");
+    const accepted = await setStatus(e, "accepted", { quietUntil: null });
     // The requester was promised a wake when the other side responds (BOS-3048); the side that just acted already knows.
     if (actorCompanyId !== e.requesterCompanyId) await wakeCeo(e.requesterCompanyId, accepted, "accepted, work is starting.", causedByRunId);
     await wakeCeo(
@@ -285,7 +285,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
         case "counter": {
           guard(a.message, a.scope, a.deliverables, ...(a.acceptanceCriteria ?? []));
           const terms: Terms = { scope: a.scope, deliverables: a.deliverables, acceptanceCriteria: a.acceptanceCriteria, budgetCapUsd: a.budgetCapUsd };
-          e = await setStatus(e, "countered", { counterTerms: terms });
+          e = await setStatus(e, "countered", { counterTerms: terms, quietUntil: null });
           await post(e, actor.companyId, "countered", a.message);
           await wakeCeo(other, e, `${await companyName(actor.companyId)} proposes changes.\n${await from(actor.companyId, `${a.message}\nProposed terms: ${JSON.stringify(terms)}`)}\nUse the engagement tool to accept_counter, or withdraw.`, actor.runId);
           return { engagement: e, note: "Counter-proposal sent." };
@@ -293,6 +293,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
         case "accept_counter": {
           const t = (e.counterTerms ?? {}) as Terms;
           e = await setStatus(e, "requested", {
+            quietUntil: null,
             counterTerms: null,
             ...(t.scope ? { scope: t.scope } : {}),
             ...(t.deliverables ? { deliverables: t.deliverables } : {}),
@@ -316,7 +317,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
           return { engagement: e, note: "Sent." };
         case "deliver": {
           guard(a.summary, ...(a.refs ?? []));
-          e = await setStatus(e, "delivered", { delivery: { summary: a.summary, refs: a.refs ?? [], at: now().toISOString() } });
+          e = await setStatus(e, "delivered", { delivery: { summary: a.summary, refs: a.refs ?? [], at: now().toISOString() }, quietUntil: null });
           await post(e, actor.companyId, "delivered", [a.summary, ...(a.refs ?? []).map((r) => `- ${r}`)].join("\n"));
           await wakeCeo(
             other,
@@ -337,7 +338,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
         }
         case "request_revision":
           guard(a.message);
-          e = await setStatus(e, "in_progress");
+          e = await setStatus(e, "in_progress", { quietUntil: null });
           await post(e, actor.companyId, "revision_requested", a.message);
           await wakeCeo(other, e, `${await companyName(actor.companyId)} asks for a revision:\n${await from(actor.companyId, a.message)}`, actor.runId);
           return { engagement: e, note: "Revision requested." };
@@ -374,7 +375,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
       const e = await load(engagementId);
       if (e.providerCompanyId !== providerCompanyId) throw new EngagementError(422, "Only the providing company's tickets can do an engagement's work.");
       if (!["accepted", "in_progress"].includes(e.status)) throw new EngagementError(409, `The engagement is ${e.status.replace("_", " ")}; work starts once it is accepted.`);
-      if (e.status === "accepted") await setStatus(e, "in_progress");
+      if (e.status === "accepted") await setStatus(e, "in_progress", { quietUntil: null });
       return e;
     },
 
