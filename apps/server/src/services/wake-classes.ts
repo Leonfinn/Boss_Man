@@ -112,6 +112,7 @@ const WAKE_TABLE = {
   retro: "scheduled",
   "ci passed": "scheduled",
   check_result: "scheduled",
+  // BOS-3682: nothing books this any more; kept so a wake queued before the update still has a class.
   "checking an old card": "scheduled",
   "live release": "scheduled",
   "review hold ready": "scheduled",
