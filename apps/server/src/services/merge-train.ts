@@ -121,6 +121,9 @@ export type TrainClash = { with: string[]; files: string[]; at: number };
 /** BOS-1515: a waiting head-only ticket, with its clash and how many tickets have taken a seat past it (it holds the line at `seats`). */
 export type HeldAlone = { ticketId: string; clash: TrainClash | null; passed: number; holdsLine: boolean };
 
+/** BOS-4217: why a waiting ticket has no seat yet (see MergeTrain.waitWhy). */
+export type TrainWaitWhy = "full" | "cap" | "seeding" | "fix" | "failed_ahead" | "held_alone" | "behind_held_alone" | "none";
+
 /** BOS-1515: the train's state for server_status and the stall alarm. Times are ms; null when not so. */
 export type TrainFacts = {
   seats: number;
@@ -454,10 +457,12 @@ export class MergeTrain {
   /**
    * BOS-4217: why a ticket waiting for a seat is not seated yet: "full" (every seat taken), "cap" (an empty seat the unproven
    * cap keeps it out of), "seeding" (seats are held for the tickets that were in the line before a restart), "fix" (the fix
-   * for a red main holds the line alone), "failed_ahead" (a seated merge's check failed and it waits on the ticket ahead), or
-   * "none" (free, about to be seated). Read the same way as admit and track.
+   * for a red main holds the line alone), "failed_ahead" (a seated merge's check failed and it waits on the ticket ahead),
+   * "held_alone" (a head-only ticket, waiting to land on main alone while members are seated), "behind_held_alone" (behind a
+   * head-only ticket that has passed the line and holds it), or "none" (free, about to be seated). Read the same way as admit
+   * and track.
    */
-  waitWhy(): "full" | "cap" | "seeding" | "fix" | "failed_ahead" | "none" {
+  waitWhy(ticketId?: string): TrainWaitWhy {
     const seats = Math.max(1, this.opts.seats());
     if (this.fix !== null) return "fix";
     if (this.seeding()) return "seeding";
@@ -465,6 +470,17 @@ export class MergeTrain {
     if (this.members.some((m) => this.failedWaiting(m))) {
       if ([...this.waiting.values()].some((w) => w.priority === 0 && !w.headOnly)) return "none";
       return "failed_ahead";
+    }
+    if (this.members.length > 0) {
+      const order = this.queue();
+      if (ticketId === undefined) {
+        if (order.some((id) => this.waiting.get(id)?.headOnly)) return "held_alone";
+      } else {
+        if (this.waiting.get(ticketId)?.headOnly) return "held_alone";
+        const idx = order.indexOf(ticketId);
+        const ahead = idx < 0 ? [] : order.slice(0, idx);
+        if (ahead.some((id) => { const w = this.waiting.get(id); return w?.headOnly === true && w.passed >= seats; })) return "behind_held_alone";
+      }
     }
     return this.capVerdict() === "cap" ? "cap" : "none";
   }
@@ -997,9 +1013,9 @@ export function frontWaiting(ticketId: string): boolean {
  * hold back. Null when this server has no train for the project (a standby copy, or no landing since it started): then the
  * queue serves as it did before. Runners connect only to the server in charge, so the queue's pump runs beside the trains.
  */
-export function trainView(projectId: string): { seated: string[]; waiting: string[]; withheld: (ticketId: string) => boolean; waitingWhy: (ticketId: string) => "full" | "cap" | "seeding" | "fix" | "failed_ahead" | "none" | null } | null {
+export function trainView(projectId: string): { seated: string[]; waiting: string[]; withheld: (ticketId: string) => boolean; waitingWhy: (ticketId: string) => TrainWaitWhy | null } | null {
   const train = trains.get(projectId);
-  return train ? { seated: train.seatedIds(), waiting: train.queue(), withheld: (id) => train.withheld(id), waitingWhy: (id) => (train.isWaiting(id) ? train.waitWhy() : null) } : null;
+  return train ? { seated: train.seatedIds(), waiting: train.queue(), withheld: (id) => train.withheld(id), waitingWhy: (id) => (train.isWaiting(id) ? train.waitWhy(id) : null) } : null;
 }
 
 /**

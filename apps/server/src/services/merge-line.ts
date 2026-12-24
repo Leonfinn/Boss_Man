@@ -67,12 +67,14 @@ export type HoldReason = "carried" | "sign_off" | "card" | "review_hold" | "host
  * restart holding it (BOS-4014: 233 min of waits with slots looking free). "other" always carries its `whyText`.
  *   slots_full       every place in the merge queue is taken
  *   check_slots_full every check place is busy, so the unproven cap keeps it out of a free place
- *   update_hold      a server update or runner update is holding new checks
+ *   update_hold      a server update, runner update or wrap-up is holding new checks
  *   interrupted      the server restarted during its merge, and the restart cap is holding it back
  *   queue_off        the owner turned the merge queue off, so it waits for its landing turn in the old way
+ *   held_alone       it clashed with merges ahead, so it must land on main alone
+ *   behind_held_alone a ticket ahead must land on main alone and holds the line
  *   other            anything else, named in `whyText`
  */
-export type SeatWaitWhy = "slots_full" | "check_slots_full" | "update_hold" | "interrupted" | "queue_off" | "other";
+export type SeatWaitWhy = "slots_full" | "check_slots_full" | "update_hold" | "interrupted" | "queue_off" | "held_alone" | "behind_held_alone" | "other";
 export type CheckWay = "gate" | "merged" | "queue";
 
 export type MergeLineEvent =

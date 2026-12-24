@@ -62,7 +62,7 @@ const rows = [
     title: "Another waiting merge",
     state: "waiting_for_seat" as const,
     label: "waiting for a place in the merge queue (next up)",
-    statusLine: { step: "waiting for a place in the merge queue (next up)", since, next: base.next, blocker: "A server or runner update is holding new checks.", message: "no new merge starts while a server or runner update holds new checks" },
+    statusLine: { step: "waiting for a place in the merge queue (next up)", since, next: base.next, blocker: null, message: "no new merge starts while a server or runner update holds new checks" },
   },
 ];
 
@@ -72,11 +72,14 @@ const read = () =>
   [...document.querySelectorAll("article.mq-item")].map((a) => {
     const el = a as HTMLElement;
     const why = el.querySelector("[data-seat-why]") as HTMLElement | null;
+    const blocker = el.querySelector("[data-in-the-way]") as HTMLElement | null;
     const box = el.getBoundingClientRect();
     const r = why?.getBoundingClientRect();
     return {
+      text: el.innerText,
       whyText: why?.innerText ?? null,
       whyVisible: !!why && (r?.width ?? 0) > 0 && (r?.height ?? 0) > 0,
+      blockerText: blocker?.innerText ?? null,
       inside: !r || (r.left >= box.left - 0.5 && r.right <= box.right + 0.5),
       overflow: el.scrollWidth - el.clientWidth,
     };
@@ -98,7 +101,10 @@ describe.skipIf(!browser)("merge queue seat-wait reasons in a real browser (BOS-
         expect(got).toHaveLength(2);
         expect(got[0]!.whyVisible).toBe(true);
         expect(got[0]!.whyText).toMatch(/the server restarted during its merge/);
+        expect(got[0]!.blockerText).toMatch(/Only a few restarted merges go at once/);
         expect(got[1]!.whyText).toMatch(/a server or runner update holds new checks/);
+        expect(got[1]!.blockerText).toBeNull();
+        expect(got[1]!.text.match(/no new merge starts while a server or runner update holds new checks/gi)).toHaveLength(1);
         for (const r of got) {
           expect(r.inside).toBe(true);
           expect(r.overflow).toBeLessThanOrEqual(1);

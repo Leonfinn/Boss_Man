@@ -1201,6 +1201,32 @@ describe("merge train: why a ticket waits for a seat (BOS-4217)", () => {
     expect(tr.fixFirst("fix")).toBe(true);
     expect(tr.waitWhy()).toBe("fix");
   });
+
+  it("a head-only (clash) ticket waiting while members are seated reads as held_alone", () => {
+    const tr = train(2);
+    tr.join("a", { priority: 1, place: 1 });
+    expect(tr.seated("a")).toBe(true);
+    tr.join("h", { priority: 1, place: 2, headOnly: true });
+    expect(tr.waitWhy("h")).toBe("held_alone");
+  });
+
+  it("a ticket behind a head-only ticket that has passed the line reads as behind_held_alone", () => {
+    const tr = train(2);
+    tr.join("a", { priority: 1, place: 1 });
+    expect(tr.seated("a")).toBe(true);
+    tr.join("h", { priority: 1, place: 2, headOnly: true });
+    tr.join("c", { priority: 1, place: 3 });
+    expect(tr.seated("c")).toBe(true); // passes h once
+    tr.landed("a");
+    expect(tr.waitWhy("h")).toBe("held_alone");
+    tr.join("d", { priority: 1, place: 4 });
+    expect(tr.seated("d")).toBe(true); // passes h twice: h now holds the line
+    tr.landed("c");
+    tr.join("e", { priority: 1, place: 5 });
+    expect(tr.seated("e")).toBe(false);
+    expect(tr.waitWhy("h")).toBe("held_alone");
+    expect(tr.waitWhy("e")).toBe("behind_held_alone");
+  });
 });
 
 // BOS-4336: on 16 Dec a cancel_merge then a retry_merge 11 to 16 s later put a second landing of the same ticket in the train

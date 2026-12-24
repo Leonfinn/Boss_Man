@@ -1084,6 +1084,35 @@ describe("merge queue wait reasons recorded by a landing (BOS-4217)", () => {
     expect(events.lastIndexOf("hold_ended")).toBeLessThan(events.lastIndexOf("hold_started"));
   }, 60_000);
 
+  it("a wrap-up hold that starts partway through a wait counts as update_hold, since it holds checks too", async () => {
+    const c = await setup({ slots: 1, unprovenCap: 20 });
+    const a = await c.ticket("A");
+    const b = await c.ticket("B");
+    await approveInOrder(c, [a]);
+    await c.approve(b);
+    expect(await waitHold(c, b, "slots_full")).toBe(true);
+    const hold = { kind: "wrapup", reason: "asking agents to wrap up", since: new Date().toISOString(), deadline: new Date(Date.now() + 60 * 60_000).toISOString(), minutes: 60 };
+    await c.db.insert(settings).values({ key: MAINTENANCE_KEY, value: hold });
+    expect(await waitHold(c, b, "update_hold")).toBe(true);
+    expect((await holds(c, b)).at(-1)).toMatchObject({ hold: "train", why: "update_hold", whyText: "asking agents to wrap up" });
+    expect(await newestSeatHold(c.db, b)).toMatchObject({ reason: "update_hold", detail: "asking agents to wrap up" });
+  }, 60_000);
+
+  it("a head-only (clash) wait records held_alone, not another unnamed cause", async () => {
+    const c = await setup({ slots: 2, unprovenCap: 20, features: ["carried-check", "check-jobs", "merge-base", "merge-pin", "clash-check"] });
+    c.git.clashes.push(["A", "B"]);
+    const a = await c.ticket("A");
+    const b = await c.ticket("B");
+    await c.approve(a);
+    expect(await c.waitFor(() => c.git.seen.some((s) => s.phase === "prepare" && s.ticket === "A"))).toBe(true);
+    await c.approve(b);
+    expect(await waitHold(c, b, "held_alone")).toBe(true);
+    expect(await newestSeatHold(c.db, b)).toMatchObject({ reason: "held_alone" });
+    const stop = c.runJobs((_has, who) => who === "A");
+    expect([await c.outcome(a), await c.outcome(b)]).toEqual(["verify_failed", "merged"]);
+    stop();
+  }, 90_000);
+
   it("a server restart partway through a wait leaves the restart-capped merge recorded as interrupted, not slots_full", async () => {
     const c = await setup({ slots: 1, unprovenCap: 20, sweepLimits: { resumeRestartsAtOnce: 1 } });
     const a = await c.ticket("A");

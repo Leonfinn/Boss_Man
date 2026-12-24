@@ -23,7 +23,7 @@ import { mainCiFailures } from "./main-ci.js";
 import { mainGainedFilesSince } from "./main-rot.js";
 import { failingTestFiles, mainTouchesTests } from "./main-rerun.js";
 import { mergeHolds } from "./review-holds.js";
-import { currentUpdateHold } from "./seat-wait-reason.js";
+import { currentUpdateHold, liveSeatWaitReason } from "./seat-wait-reason.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, isSignoffPending, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, ReviewHeldError, RUNNER_BACK_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
@@ -1044,17 +1044,11 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
        */
       const seatWaitReason = async (): Promise<{ why: SeatWaitWhy; whyText?: string }> => {
         const updateHold = await currentUpdateHold(db);
-        if (updateHold !== null) return { why: "update_hold", whyText: updateHold || undefined };
-        if (!(await queue.train())) return { why: "queue_off" };
+        const trainOn = await queue.train();
         const view = trainView(t.projectId);
         const w = view?.waitingWhy(ticketId) ?? null;
-        if (w === "fix") return { why: "other", whyText: "the fix for a broken main is landing first" };
-        if (w === "failed_ahead") return { why: "other", whyText: "a merge ahead failed its check and is waiting on the ticket ahead, so nothing new takes a place behind it" };
-        if (w === "seeding") return { why: "other", whyText: "places are held for the merges that were in the queue before the server restarted" };
-        if (w === "full") return { why: "slots_full" };
-        // A free place kept open by the unproven cap: every check place is busy or already claimed.
-        if (w === "cap") return { why: "check_slots_full" };
-        return { why: "other", whyText: "the merge queue had not given it a place yet" };
+        const a = liveSeatWaitReason({ updateHold, trainOn, waitingWhy: w });
+        return { why: a.why, ...(a.detail !== null ? { whyText: a.detail } : {}) };
       };
       seat: for (;;) {
         // BOS-4336: only the first join may take over a place another attempt holds; back here later, a newer attempt's place is not taken back.
