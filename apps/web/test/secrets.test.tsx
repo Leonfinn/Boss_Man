@@ -175,13 +175,11 @@ describe("agents per key", () => {
     await vi.waitFor(() => expect(calls).toContain('PUT /api/grants/g1/agents {"agentIds":["a2"]}'));
   });
 
-  it("offers no agent limit for a key no agent is handed, but keeps one already set editable", async () => {
-    const grant = (id: string, envName: string, agentIds: string[]) => ({ id, secretId: "s1", envName, secretName: "Token", hint: null, deployTargetId: null, agentIds });
-    vi.stubGlobal("fetch", vi.fn(async (url: string) => (url === "/api/companies/c1/grants" ? json([grant("g1", "GIT_TOKEN", []), grant("g2", "GIT_CI_TOKEN", ["a1"])]) : json([]))));
-    render(<Credentials company={{ ...company, agents: [{ id: "a1", companyId: "c1", name: "Ada", role: "worker", agentKind: "claude", model: null, fundingSourceId: null, paused: false, starred: false, duty: null }] }} />);
-    expect(await screen.findByText("No agent is handed it")).toBeTruthy();
-    expect(screen.queryByLabelText("Agents for GIT_TOKEN")).toBeNull();
-    expect(screen.getByLabelText("Agents for GIT_CI_TOKEN")).toBeTruthy();
+  it("keeps the agent limit on a git login's row, since it says whose runs use it", async () => {
+    const grant = { id: "g1", secretId: "s1", envName: "GIT_TOKEN", secretName: "Token", hint: null, deployTargetId: null, agentIds: [] };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => (url === "/api/companies/c1/grants" ? json([grant]) : json([]))));
+    render(<Credentials company={company} />);
+    expect(await screen.findByLabelText("Agents for GIT_TOKEN")).toBeTruthy();
   });
 });
 

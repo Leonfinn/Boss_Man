@@ -6,7 +6,7 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { and, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
-import { KEPT_FROM_AGENTS_REFUSAL, RuleMatchSchema, TOOL_KINDS } from "@boss-man/shared";
+import { RuleMatchSchema, TOOL_KINDS } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies } from "../db/schema.js";
 import { record } from "../services/activity.js";
@@ -222,7 +222,6 @@ export function policyRoutes(
     const { agentIds } = z.object({ agentIds: z.array(Uuid).max(200) }).parse(req.body);
     const r = await secretsSvc.setGrantAgents(id, agentIds);
     if (r.ok) return reply.code(204).send();
-    if (r.reason === "kept_from_agents") return reply.code(422).send({ error: "kept_from_agents", message: KEPT_FROM_AGENTS_REFUSAL });
     return r.reason === "not_found" ? reply.code(404).send({ error: "not_found" }) : reply.code(400).send({ error: "invalid_agents", message: "Every agent must belong to the grant's company." });
   });
 }

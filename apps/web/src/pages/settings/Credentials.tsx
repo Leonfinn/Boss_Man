@@ -170,11 +170,7 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
                   <td className="mono muted">{g.expiresAt ? endsOnDay(g.expiresAt) : "No date"}</td>
                   <td>{g.deployTargetId ? (targets.data?.find((t) => t.id === g.deployTargetId)?.name ?? "One deploy target") : "Every run"}</td>
                   <td>
-                    {isKeptFromAgents(g.envName) && !g.agentIds.length ? (
-                      <span className="muted">No agent is handed it</span>
-                    ) : (
-                      <GrantAgents key={g.agentIds.join()} grant={g} agents={company.agents} busy={act.busy} onSave={(ids) => setAgents(g, ids)} />
-                    )}
+                    <GrantAgents key={g.agentIds.join()} grant={g} agents={company.agents} busy={act.busy} onSave={(ids) => setAgents(g, ids)} />
                   </td>
                   <td>
                     <button type="button" className="btn small" disabled={act.busy} onClick={() => checkSaved(g)} style={{ whiteSpace: "nowrap" }} title={g.envName === CLAUDE_TOKEN_ENV ? "Runs one tiny prompt on the company's runner, using a little of the subscription allowance" : undefined}>
@@ -264,7 +260,7 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
         )}
         {kept ? (
           <p className="muted" style={{ fontSize: 13, margin: 0, gridColumn: "1 / -1" }}>
-            No agent is handed a key saved as <code>{env}</code>: Boss Man keeps it out of every agent's environment, so there are no agents to choose.
+            No agent is handed a key saved as <code>{env}</code>: Boss Man keeps it out of every agent's environment, so you are not asked who gets it.
           </p>
         ) : (
           <AgentChoice agents={company.agents} value={who} onChange={setWho} />

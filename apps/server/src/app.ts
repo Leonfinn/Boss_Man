@@ -11,7 +11,7 @@ import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHori
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
 import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, type RunnerCommand } from "@boss-man/shared";
-import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret, isKeptFromAgents, KEPT_FROM_AGENTS_REFUSAL, usesGithubCi } from "@boss-man/shared";
+import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret, usesGithubCi } from "@boss-man/shared";
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
 import type { MasterKey } from "./crypto.js";
 import type { Db } from "./db/client.js";
@@ -2381,9 +2381,6 @@ export async function buildApp(opts: AppOptions) {
       // A choice that says nothing ("only these agents", none named) or two at once is refused, never read as "every agent".
       if (body.agentIds?.length ? body.everyAgent : !body.everyAgent && (body.everyAgent === false || !!body.agentIds)) {
         return reply.code(422).send({ error: "choose_agents", message: "Name at least one agent, or choose every agent." });
-      }
-      if (body.agentIds?.length && isKeptFromAgents(body.envName)) {
-        return reply.code(422).send({ error: "kept_from_agents", message: KEPT_FROM_AGENTS_REFUSAL });
       }
       try {
         const grant = await secretsSvc.grant(id, body.companyId, body.envName, body.deployTargetId, body.everyAgent ? undefined : body.agentIds);
