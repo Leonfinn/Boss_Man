@@ -42,6 +42,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   ci_token_pause: "a pause marker for this server's second GitHub account after GitHub refused it (BOS-4238); the new server asks GitHub itself",
   merge_slow_note: "an alert marker",
   live_unplaced: "a marker about this server's merges",
+  release_result_watch: "the releases this server has already seen in a repository (BOS-4228); a new server records them afresh",
   "no-progress": "an alert marker",
   platform: "an alert marker",
   runner_need_unknown: "an alert marker",
