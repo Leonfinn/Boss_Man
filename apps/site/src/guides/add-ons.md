@@ -40,6 +40,8 @@ Penpot is an open-source design tool. Boss Man runs it as a separate Compose pro
 
 To give agents access, open **Settings → Tools and deploys → Penpot** and save its address and the agent account's access token. Boss Man opens that address in the network guard by itself, so there is no `.env` line to add. Back it up with `scripts/backup-penpot.sh`. The full steps, including giving agents access, are in [`docs/15-penpot.md`](@repo/blob/main/docs/15-penpot.md) and [`docs/16-penpot-agent-setup.md`](@repo/blob/main/docs/16-penpot-agent-setup.md).
 
+**If you don't need Penpot for a while.** Take it down with the command from step 2, ending in `down` instead of `up -d`. Never add `-v`, which deletes your designs. Boss Man then shows Penpot as "stopped on purpose" under **Settings → Server and runner → This server**, in **This host**, with the command to start it again. It gives no warning and sends no alert. If Penpot crashes, Boss Man still warns you.
+
 ## Runner add-ons: extra tools for agents
 
 Runner add-ons are tools built into the runner image, such as a browser agents can drive. Two exist: `agent-browser`, a headless Chrome (a browser with no window) that agents drive from the shell to open pages, click, fill forms and take screenshots; and `webkit`, Safari's browser engine, for checks that should look the way they do in Safari (close to Safari, but not Safari itself).
@@ -57,6 +59,8 @@ Skills that need an add-on are left out of agents' runs until it works. Details:
 ## Tool servers: extra tools from servers you run
 
 A tool server (also called an MCP server, MCP being the standard way an AI agent talks to a program that offers it tools) gives agents extra tools, such as reading web pages. Add one under **Settings → Tools and deploys**.
+
+**A tool server that reads web pages needs its own fence.** Boss Man's network guard keeps agents' own programs off your home network, but it does not cover a tool server: that is a separate program you run, and it fetches pages from wherever it runs. Boss Man only checks the web address written in a tool call, and that is not enough, because a web page or ticket can send an agent to a name that quietly points at a device in your home (your NAS, a router), through a redirect, or through an address that changes between the check and the fetch. The fix is on the network where the server runs: run it so it cannot reach private addresses (your home network, Docker's own networks and the cloud metadata address) while the public internet still works. The example file [`deploy/tool-servers.yml`](@repo/blob/main/deploy/tool-servers.yml) does this on any Docker host with a small guard container, and [the network guard page](@repo/blob/main/docs/27-netguard.md) explains it and how to check it. A tool server you already run is not changed until you move it into that shape. This setup is not yet confirmed on a real host.
 
 ## A public feedback portal
 

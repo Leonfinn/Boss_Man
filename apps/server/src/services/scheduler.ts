@@ -180,7 +180,9 @@ import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
 import { heldBeforeReviewBy, isHeldBeforeReview, noteOverlapBlockerMerged, overlapHold } from "./overlap-hold.js";
+import { clearClashesOf } from "./branch-clashes.js";
 import { serverCompany } from "./server-company.js";
+import { previousRunNote } from "./run-trace.js";
 
 /**
  * True while the agent has its own check job queued or running on the ticket (request_check, DR-003).
@@ -450,10 +452,10 @@ export function schedulerService(
    * its own model's group: a used-up Claude/GPT group never holds a Gemini agent. With no model (a notice, a card's
    * closer) only the groups the source's live agents use count. Every other source's samples pass unchanged.
    */
-  /** BOS-3379: what Google's agy on the company's own runner last said (its sign-in lives on that runner's volume); null before any reading. */
-  async function companyAgyState(companyId: string): Promise<string | null> {
-    const [r] = await db.select({ state: runners.agySigninState }).from(runners).where(eq(runners.companyId, companyId));
-    return r?.state ?? null;
+  /** BOS-3379: can a Google run start on the company's own runner: agy signed in there (its sign-in lives on that runner's volume) and not stopped (BOS-4616). */
+  async function companyAgyReady(companyId: string): Promise<boolean> {
+    const [r] = await db.select({ state: runners.agySigninState, stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, companyId));
+    return r?.state === "signed_in" && !r.stop;
   }
 
   async function sourceSamplesFor<T extends { window: string }>(source: { id: string; provider: string | null }, samples: T[], model?: string | null): Promise<T[]> {
@@ -941,6 +943,9 @@ export function schedulerService(
         lines.push("", `Ticket ${ref ? `${ref} (id ${t.t.id})` : t.t.id} in project "${t.project}" (version ${t.t.version}): ${t.t.title}`);
         if (t.t.systemState === "done" && w.reason !== WATCH_REASON && w.reason !== REVIEW_REASON && !fromOwner(w)) lines.push("", "This ticket is already done. Read its state note once; if nothing on it needs doing, say so in one line and end your run after this one turn: a run on a finished ticket holds a slot for nothing.");
         if (notStarted) lines.push("", `You have NOT started this ticket: ${notStarted} You can read it, reply on it and suggest what it waits for, but don't begin the work.`);
+        // BOS-4522: how this agent's last run here ended, when it did not finish, and what it did: never leave the agent to guess "not started".
+        const lastRun = await previousRunNote(db, agent.id, t.t.id, [REPLY_PURPOSE]);
+        if (lastRun) lines.push("", lastRun);
         if (t.t.body) lines.push("", cut(t.t.body, 8000, () => "read the full ticket with tickets read"));
         const note = stateNoteLine(t.t, now());
         // On an open skill-review ticket the note is a way to talk to the reviewer, so it is
@@ -1489,6 +1494,9 @@ export function schedulerService(
       ...(ticket?.planFirst && !ticket.planApprovedAt && ticket.assigneeAgentId === agent.id && !reply && w.reason !== REVIEW_REASON ? { mode: "plan" as const } : {}),
       ...(ticket?.repoUrl && workTicketId && !copy ? { workspace: { projectId: ticket.projectId, ticketId: workTicketId, repoUrl: ticket.repoUrl, baseRef: ticket.defaultBranch } } : {}),
       ...(copy ? { workspace: { projectId: copy.projectId, ticketId: copy.ticketId, repoUrl: copy.repoUrl, baseRef: copy.baseRef, review: true } } : {}),
+      // BOS-4472: a run with no checkout (a no-repo ticket, a run with no ticket) still gets a kept BOSSMAN_SCRATCH:
+      // the ticket's own folder, or its agent's when there is no ticket. A run with a checkout takes its ticket's from the workspace.
+      ...(!copy && !(ticket?.repoUrl && workTicketId) ? { scratchId: workTicketId ?? agent.id } : {}),
       prompt: (chapter?.prompt ?? wakePrompt) + (noCheckout ? (workTicketId && ticket && !ticket.repoUrl ? noRepoFolderNote : noCheckoutNote)(runFolder(workspaceRoot, agent.id, { ticketId: workTicketId, reply })) : "") + withheldNote,
       mcpToken,
       // Every run gets the Boss Man tools; a runner that can't reach them stops the run loudly
@@ -1632,6 +1640,29 @@ export function schedulerService(
     },
 
     /**
+     * BOS-4495: whether live work runs fill the slots a queued wake for this company's agent would need. Infinite-mode
+     * agents use the background slots, shared across all companies; normal agents use the company and all-companies
+     * slots (less the reserved card slot). Only runs inside their company's time limit count, so one unrelated run
+     * cannot look like a full house and hide a stalled wake.
+     */
+    async liveSlotsBusy(companyId: string, infinite: boolean): Promise<boolean> {
+      const t = now();
+      const { maxTotal, maxCompany, maxBackground } = await limitsNow();
+      const live = await db
+        .select({ companyId: runs.companyId, model: runs.model, startedAt: runs.startedAt, limit: companies.maxRunMinutes })
+        .from(runs)
+        .innerJoin(companies, eq(companies.id, runs.companyId))
+        .where(and(isNull(runs.endedAt), sql`(${runs.purpose} is null or ${runs.purpose} not in ('chat', ${REPLY_PURPOSE}))`));
+      const inside = live.filter((r) => !r.limit || r.startedAt.getTime() + r.limit * 60_000 > t.getTime());
+      if (infinite) return inside.filter((r) => isInfiniteModel(r.model)).length >= maxBackground;
+      const normal = inside.filter((r) => !isInfiniteModel(r.model));
+      const mine = normal.filter((r) => r.companyId === companyId).length;
+      const total = normal.length;
+      const reserved = maxCompany > 2 && maxTotal > 2 ? 1 : 0;
+      return mine + reserved >= maxCompany || total + (mine === 0 ? 0 : reserved) >= maxTotal;
+    },
+
+    /**
      * How many more work runs the company could start now (BOS-574): the instance and company limits
      * (the owner's Settings first), less the slot kept for cards, the work runs going and the wakes
      * already waiting. 0 while everything is paused, an update hold is on, or in the owner's quiet
@@ -1735,7 +1766,7 @@ export function schedulerService(
       if (ceo.fundingSourceId && !isInfiniteModel(ceo.model)) {
         const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, ceo.fundingSourceId));
         if (source) {
-          if (source.provider === "google" && (await companyAgyState(companyId)) !== "signed_in") return false;
+          if (source.provider === "google" && !(await companyAgyReady(companyId))) return false;
           // BOS-3701: the CEO can run when any account in its list (its own, or the owner's ranked Claude accounts) is not
           // used up and passes the quota test; before, only its own account was read, so a fallback with room didn't count.
           const accounts = await accountsFor(db, source);
@@ -2487,7 +2518,7 @@ export function schedulerService(
           : [],
       );
       // The runner's agy sign-in state (BOS-3379) comes with it, so a Google agent's wake reads no runner row of its own.
-      const passRunners = new Map(passCompanyIds.length ? (await db.select({ id: runners.id, companyId: runners.companyId, agy: runners.agySigninState }).from(runners).where(inArray(runners.companyId, passCompanyIds))).map((r) => [r.companyId, r]) : []);
+      const passRunners = new Map(passCompanyIds.length ? (await db.select({ id: runners.id, companyId: runners.companyId, agy: runners.agySigninState, agyStop: runners.agyStopReason }).from(runners).where(inArray(runners.companyId, passCompanyIds))).map((r) => [r.companyId, r]) : []);
       const changedAgents = new Set<string>();
       const changedTickets = new Set<string>();
       const ticketOf = async (id: string): Promise<PassTicket | null> => (changedTickets.has(id) ? await readPassTickets([id]) : passTickets).get(id) ?? null;
@@ -2802,6 +2833,12 @@ export function schedulerService(
           // BOS-3379: Google work runs only inside a signed-in agy; signed out (or never read) it waits, every wake alike,
           // and starts by itself once a reading says signed in. The owner has one card for it (app.ts googleSignin).
           // The sign-in is in each company's own runner, so it is that runner's state that counts, not another company's.
+          // BOS-4616: a runner that isn't starting agy at all says why, and a sign-in wouldn't help, so the reason goes first.
+          const agyStop = storedSourceServes && source?.provider === "google" ? passRunners.get(w.companyId)?.agyStop : null;
+          if (agyStop) {
+            await defer(agyStop, null);
+            continue;
+          }
           const agyState = storedSourceServes && source?.provider === "google" ? (passRunners.get(w.companyId)?.agy ?? null) : null;
           if (storedSourceServes && source?.provider === "google" && agyState !== "signed_in") {
             await defer(`Google sign-in needed: ${source.name} is ${agyState === "unknown" ? "not readable on this company's runner" : agyState === "signed_out" ? "signed out on this company's runner" : "not signed in on this company's runner yet"} (press Sign in to Google under Settings → Funding → Funding sources)`, null);
@@ -2940,7 +2977,8 @@ export function schedulerService(
     /** A ticket went to review: every review its tier requires is requested at once (or in the CEO's order); each reviewer is woken, the CEO if theirs is unavailable, including the mover when they hold a (stand-in) review (BOS-3943, reversing R85's mover-skip). The assignee is still skipped (R85). */
     async onTicketReview(ticketId: string, _byAgentId: string | null, causedByRunId?: string | null) {
       // BOS-2968: a branch sharing files with approved work in the merge line waits for it to land before any review opens.
-      if ((await overlapHold(db, ticketId, { recordFiles: deps.recordFiles, now })).held) return;
+      // BOS-4470: it holds only on a real clash, found by a trial merge on the runner.
+      if ((await overlapHold(db, ticketId, { recordFiles: deps.recordFiles, now, trial: deps.runners })).held) return;
       // BOS-3884: nothing holds it now, so an earlier "held before review" mark ends as its reviews open.
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) return;
@@ -3079,6 +3117,8 @@ export function schedulerService(
      * by releaseIfUnblocked, which still sees the blocker unfinished.
      */
     async onTicketMerged(ticketId: string, causedByRunId?: string | null) {
+      // BOS-4470: every open clash record this ticket is part of ends with its merge.
+      await clearClashesOf(db, ticketId, now());
       const dependents = await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(and(eq(ticketDependencies.blockerTicketId, ticketId), eq(ticketDependencies.until, "merged")));
       for (const { id } of dependents) {
         // BOS-3663: a same-files hold that lifts says whether the ticket is free or what still holds it, once.

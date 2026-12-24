@@ -19,6 +19,7 @@ import { CI_TIMING, type CiTiming } from "./ci-publish.js";
 import type { GithubWriteLimiter } from "./github-write-limiter.js";
 import { GitHostError, type GitHostConfig, type gitHostService } from "./git-hosts.js";
 import type { GithubCallEvent } from "./github-calls.js";
+import type { AlertInput } from "./alert-ladder.js";
 import type { GithubRateLimitGate } from "./github-rate-limit.js";
 import { effectivePolicy } from "./review-policy.js";
 import { evaluate, latestRows, type ReviewRow } from "./review-kinds.js";
@@ -84,6 +85,12 @@ export type ReviewDeps = {
     githubRateLimit?: GithubRateLimitGate;
     /** Where background review work logs a failure that would otherwise be silent (BOS-4242: a CI branch delete pass that could not delete). */
     log?: (message: string) => void;
+    /** BOS-4308: raises a CEO alert card when a CI branch sweep sees > 25 live branches or > 5 consecutive delete failures. */
+    alert?: (input: AlertInput) => Promise<unknown>;
+    /** BOS-4308: true while this process has an active GitHub CI pre-review run for the ticket, so the sweep keeps its branch. */
+    preflightActive?: (ticketId: string) => boolean;
+    /** Clock override for tests (used by the CI branch sweep and batcher). */
+    now?: () => Date;
 };
 
 /**
@@ -152,6 +159,8 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   // Tickets held by another ticket's open CI access or billing card in the same project: started again once CI reads work.
   // shortcut: lost on restart, harmless because the unmerged-approvals sweep starts the held tickets again and they rejoin the open card.
   const ciCardWaiting = new Map<string, Set<string>>();
+  // BOS-4308: per-repo consecutive CI branch-delete failure streak; shortcut: in memory, lost on restart, harmless because persistent failures hit the >5 threshold again across the next passes.
+  const ciSweepFailures = new Map<string, number>();
   const ciTiming = { ...CI_TIMING, ...deps.ciTiming };
   const beatNow = (ticketId: string) => {
     landingBeat.set(ticketId, Date.now());
@@ -876,6 +885,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     gitRetried,
     ciPassedTrees,
     ciCardWaiting,
+    ciSweepFailures,
     ciTiming,
     beatNow,
     ticketWithRepo,
