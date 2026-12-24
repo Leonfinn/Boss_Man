@@ -7,6 +7,7 @@ import { and, eq, isNull } from "drizzle-orm";
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
+import { checkLimitReconciler } from "../src/services/check-limit.js";
 import { updateHoldHistory } from "../src/services/update-hold-history.js";
 import { checkJobs,checkWorkers, companies, decisions, notifications, projects, runners, runs, settings, tickets, updateHolds, wakes } from "../src/db/schema.js";
 import { BUILD_HOLD_MAX_MINUTES, DRAIN_GO_AHEAD_MINUTES, drainForecast, drainGoAheadAt, getHold, HOLD_CAP_MINUTES, HOLD_REASON, holdBlocksStarts, holdCapAt, holdEndsAt, MAINTENANCE_KEY, SWAP_WHEN_DONE_CAP_MINUTES, WRAP_UP, WRAPUP_HOLD_REASON,WRAP_UP_ASKED, WRAP_UP_DURING_UPDATE, WRAP_UP_SETTINGS } from "../src/services/maintenance.js";
@@ -263,6 +264,37 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
     await c.db.update(checkJobs).set({ state: "passed", endedAt: new Date() }).where(eq(checkJobs.id, job!.id));
     await c.maintenance.step();
     expect(c.fake.runnersBySlug.get("app-co")!.current).toBe(true);
+  });
+
+  it("BOS-4360: a setting-change recreate waits while a merge check runs, and its record keeps why it was asked for", async () => {
+    // The wait from the pass to the push is in missed-merges.test.ts, through a real landing.
+    const c = (ctx = await setup());
+    const a = await c.company("App Co", "app-co");
+    await c.db.insert(settings).values({ key: "check_queue_mode", value: "server" }).onConflictDoNothing();
+    const [proj] = await c.db.insert(projects).values({ companyId: a.id, name: "Dev" }).returning();
+    const [t] = await c.db.insert(tickets).values({ companyId: a.id, projectId: proj!.id, title: "T", number: 1 }).returning();
+    const [job] = await c.db
+      .insert(checkJobs)
+      .values({ companyId: a.id, projectId: proj!.id, ticketId: t!.id, kind: "merge", scope: "full", commit: "c1", tree: "t1", state: "running", startedAt: c.now(), lastOutputAt: c.now() })
+      .returning();
+    // The real sizing check starts it, wired as main.ts wires it: this runner was made with 1 check slot and the plan is 2.
+    const GB = 1024 ** 3;
+    const sizing = checkLimitReconciler({
+      slots: async () => 2,
+      launch: { enabled: true, setChecks: async () => {}, checks: async () => ({ requested: 2, slots: 2, memoryBytes: 8 * GB, reason: null, runners: [{ slug: "app-co", slots: 1, memoryBytes: 8 * GB }] }) },
+      holdActive: async () => !!(await getHold(c.db)),
+      startDrain: (why) => c.maintenance.start({ kind: "settings", why }),
+    });
+    expect(await sizing.step()).toBe("draining");
+    await c.maintenance.step();
+    const recreated = () => c.fake.calls.filter((x) => x.endsWith("/recreate")).length;
+    expect(recreated()).toBe(0);
+    await c.db.update(checkJobs).set({ state: "passed", endedAt: c.now() }).where(eq(checkJobs.id, job!.id));
+    await c.maintenance.step();
+    expect(recreated()).toBe(1);
+    // The update's record says who asked and what differed (an owner's own save: settings-limits-routes.test.ts).
+    const [hold] = await c.db.select().from(updateHolds);
+    expect(JSON.stringify(hold)).toContain("Why: Boss Man's once-a-minute runner sizing check found that the runner launcher's plan differs from what this runner was made with (app-co: check slots 1 → 2).");
   });
 
   it("at the deadline the owner's ask names the checks still running (BOS-1471)", async () => {

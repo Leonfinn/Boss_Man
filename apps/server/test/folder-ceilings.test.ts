@@ -106,7 +106,7 @@ describe("the disk card marks a folder that sits inside another (BOS-3603)", () 
   it("two runners add up, and the folder stays inside only when every runner says so", () => {
     const rep = (f: Folder[]) => ({ totalBytes: 100 * GB, folders: f });
     const both = foldersOnThisDisk([rep([holder, nested]), rep([holder, nested])], 100 * GB).here;
-    expect(both.find((f) => f.key === "opencode")).toEqual({ key: "opencode", bytes: 150 * GB, inDockerVolume: false, insideKey: "runnerData" });
+    expect(both.find((f) => f.key === "opencode")).toEqual({ key: "opencode", bytes: 150 * GB, inDockerVolume: false, insideKey: "runnerData", runners: 2 });
     const oneSilent = foldersOnThisDisk([rep([holder, nested]), rep([holder, { ...nested, insideKey: undefined }])], 100 * GB).here;
     expect(oneSilent.find((f) => f.key === "opencode")!.insideKey).toBeUndefined();
     const older = foldersOnThisDisk([rep([holder, { key: "opencode", bytes: 1 * GB, inDockerVolume: false }])], 100 * GB).here;
@@ -145,6 +145,17 @@ describe("the watch (pure)", () => {
   const t0 = new Date("2026-11-30T10:00:00Z");
   const cap = (key: string) => (key === "opencode" ? 20 * GB : null);
   const hours = (n: number) => new Date(t0.getTime() + n * 3_600_000);
+
+  // BOS-3475 review: two companies' runners, each under the ceiling its own clean-up keeps to, must not hold a fault open.
+  it("holds the sum of two runners' folders against twice the one-runner ceiling, on the card and in the watch", () => {
+    const one = ceilingFor("opencode")!;
+    const watched = (bytes: number) => nextWatch({}, [{ key: "opencode", bytes, runners: 2 }], [], t0).opencode!;
+    expect(watched(1.5 * one)).toMatchObject({ ceiling: 2 * one, aboveSince: null });
+    expect(watched(2.5 * one).aboveSince).toBe(t0.toISOString());
+    expect(nextWatch({}, [{ key: "opencode", bytes: 1.5 * one }], [], t0).opencode!.aboveSince).toBe(t0.toISOString());
+    const card = diskBreakdown({ usedBytes: 100 * GB, docker: [], folders: [{ key: "opencode", bytes: 1.5 * one, inDockerVolume: false, runners: 2 }], elsewhereBytes: 0, reservedBytes: 0, backupsBytes: null, databaseBytes: null, weekAgoParts: null });
+    expect(card.parts[0]!.ceiling).toBe(2 * one);
+  });
 
   it("starts the clock on the first reading above the ceiling, keeps it while above, and drops it when under", () => {
     const w1 = nextWatch({}, [{ key: "opencode", bytes: 25 * GB }], [], t0, cap);

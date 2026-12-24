@@ -398,7 +398,7 @@ describe("skills library (R71)", () => {
     await c.scheduler.tick();
     const runId = c.starts()[0]!.runId;
     const asWorker = await c.mcp(runId, c.worker.id);
-    expect(textOf(await asWorker.callTool({ name: "skills", arguments: { action: "give", skill: "triage", agent: "Engineer" } }))).toBe("Only your company's CEO can give or take skills.");
+    expect(textOf(await asWorker.callTool({ name: "skills", arguments: { action: "give", skill: "triage", agent: "Engineer" } }))).toBe("Only your company's CEO can give, take or remove skills.");
     await asWorker.close();
     const asCeo = await c.mcp(runId, c.ceo.id);
     expect(textOf(await asCeo.callTool({ name: "skills", arguments: { action: "give", skill: "triage", agent: "engineer" } }))).toBe("Engineer has the triage skill from their next run.");
