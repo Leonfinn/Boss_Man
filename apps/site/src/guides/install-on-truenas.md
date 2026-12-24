@@ -81,7 +81,7 @@ This writes the master key into a storage area Docker keeps for it (a Docker vol
 
 It also prints a **one-time setup code**, on a line that starts `One-time setup code:`. Note it down: you type it in step 10, when you make the owner account, so nobody else can claim your Boss Man first. The code is kept in `ix-boss-man_config` too, so running the command again prints the same one.
 
-**Copy both off this machine.** Without the master key, Boss Man cannot read your stored secrets again. This makes one file, `boss-man-keys.tgz`, readable only by you. Move it to another machine or disk and treat it like a password:
+**Copy the master key and the database password off this machine.** Without the master key, Boss Man cannot read your stored secrets again. This makes one file, `boss-man-keys.tgz`, readable only by you. Move it to another machine or disk and treat it like a password:
 
 ```sh Run in the TrueNAS shell
 (umask 077 && docker run --rm -v ix-boss-man_config:/from/config:ro -v ix-boss-man_db-secret:/from/db-secret:ro pgvector/pgvector:0.8.7-pg17-bookworm tar czf - -C /from . > boss-man-keys.tgz)
