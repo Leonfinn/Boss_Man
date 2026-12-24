@@ -270,6 +270,12 @@ function Weeks({ s }: { s: FundingStatus }) {
 }
 
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "");
+/** BOS-4508: the date or bounded range a low-run note is about, so two notes in a week of change never over-claim. */
+const lowRange = (since: string, until?: string | null) => {
+  const from = when(since);
+  const to = until ? when(until) : "";
+  return !to || to === from ? `on ${from}` : `from ${from} to ${to}`;
+};
 
 /** With no current reading a Google account's allowance is unknown (BOS-3379), so no figure is drawn from an old one. */
 const allowanceUnknown = (s: FundingStatus) => s.source.provider === "google" && (s.source.signinState !== "signed_in" || !!s.source.signinStopReason);
@@ -1029,10 +1035,22 @@ export function SourceCard({ s }: { s: FundingStatus }) {
       })()}
       {s.incompleteSince && (
         <span className="muted" style={{ fontSize: 12 }}>
-          OpenCode counts only the last model call of each run, not every call in it, so this card's tokens and cost for
-          runs from {when(s.incompleteSince)} read low and can't be corrected after the fact. A runner built with a newer
-          OpenCode counts every call; runs it serves read in full, and this note stays only while some low runs remain in
+          Some OpenCode 1.x runs {lowRange(s.incompleteSince, s.incompleteUntil)} recorded only the last model call of
+          each run, not every call in it, so this card's tokens and cost for those runs read low and can't be corrected
+          after the fact. A runner built with OpenCode 2.x counts every call, and a runner counting from OpenCode's own
+          store counts every call except the title call (the small call OpenCode makes to name a new session): runs they
+          serve read in full or miss only that title call. This note stays only while some last-call-only runs remain in
           the week shown.
+        </span>
+      )}
+      {s.titleCallLowSince && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          Some OpenCode 1.x runs {lowRange(s.titleCallLowSince, s.titleCallLowUntil)} were counted from OpenCode's own
+          session store, which holds every model call of a run except the one small title call OpenCode makes for each
+          new session, so their tokens and cost normally read low only by that one small title call per session (that
+          gap can't be corrected after the fact). A run whose store could not be read fell back to the last model call
+          and reads lower still. A runner built with OpenCode 2.x counts every call, title call included; this note
+          stays only while such runs remain in the week shown.
         </span>
       )}
     </section>

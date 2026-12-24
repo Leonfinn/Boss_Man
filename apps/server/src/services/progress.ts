@@ -99,6 +99,10 @@ export async function progressSweep(db: Db, t: Date, deps: ProgressDeps) {
         about: [run.agentId],
         raisedByAgentId: run.agentId,
         dedupeKey: `silent:${run.id}`,
+        clearWhen: [
+          { kind: "runPostedOrEnded", runId: run.id },
+          ...(run.ticketId ? [{ kind: "ticketDone" as const, ticketId: run.ticketId }] : []),
+        ],
         context: { type: "question" },
       });
       if (row) result.flagged++;
