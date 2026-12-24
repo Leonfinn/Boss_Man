@@ -132,7 +132,7 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     // BOS-3211: the Merges tab's line and a held row's label while workflow-file changes wait for the next Release.
     id: "release-window",
     term: "Release window",
-    meaning: "The time from the docs check reaching main until the next Release run ends (36 hours at most). Changes to the workflow files wait in it, so the Release can use that docs check. They merge by themselves when it closes.",
+    meaning: "The time from the docs check reaching main until the next Release run ends (36 hours at most). Changes to the workflow files and to the docs-check line in the changelog wait in it, so the Release can use that docs check. If a Release fails after adding the version tags, the window stays open until a later Release run finishes the release, up to 36 hours. Held changes merge by themselves when it closes.",
     pattern: /\brelease window\b/i,
   },
   {

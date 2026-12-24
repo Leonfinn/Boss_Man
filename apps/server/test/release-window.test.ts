@@ -18,7 +18,7 @@ import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
 import { activity, checkJobs, projects, reviewHolds, reviewRequests, settings, tickets } from "../src/db/schema.js";
 import { mergeHolds } from "../src/services/review-holds.js";
-import { RELEASE_WINDOW_LIMIT_MS, changelogVersionOf, diffChangesDocsRecord, docsRecordOf, readWindowState, releaseWindowKey, releaseWindowService, runTaggedImages, stepWindow, touchesWorkflows, type ReleaseWindowState } from "../src/services/release-window.js";
+import { RELEASE_WINDOW_LIMIT_MS, changelogVersionOf, diffChangesDocsRecord, docsRecordOf, readWindowState, releaseWindowKey, releaseWindowService, runReleased, runTaggedImages, stepWindow, touchesWorkflows, type ReleaseWindowState } from "../src/services/release-window.js";
 import { GitHostError, type WorkflowJob, type WorkflowRun } from "../src/services/git-hosts.js";
 import { exportRow } from "../src/mcp-merge-line.js";
 
@@ -129,6 +129,15 @@ describe("the record line and the files it holds (pure)", () => {
     expect(runTaggedImages(refusedBeforeTagging)).toBe(false);
     expect(runTaggedImages(null)).toBeNull();
   });
+
+  it("tells whether a green Release run really ran its release job or skipped it", () => {
+    const ran: WorkflowJob[] = [{ id: 1, name: "resolve", status: "completed", conclusion: "success", url: "", steps: [] }, { id: 2, name: "release", status: "completed", conclusion: "success", url: "", steps: [] }];
+    const skipped: WorkflowJob[] = [{ id: 1, name: "resolve", status: "completed", conclusion: "success", url: "", steps: [] }, { id: 2, name: "release", status: "completed", conclusion: "skipped", url: "", steps: [] }];
+    expect(runReleased(ran)).toBe(true);
+    expect(runReleased(skipped)).toBe(false);
+    expect(runReleased([])).toBe(false);
+    expect(runReleased(null)).toBeNull();
+  });
 });
 
 describe("the window's steps (pure)", () => {
@@ -231,6 +240,7 @@ describe("the window's steps (pure)", () => {
       record: SHA_B,
       runs: [run(12, 30, "completed", "failure", 40), run(13, 50, "completed", "failure", 52), run(14, 70, "completed", "success", 80)],
       taggedRuns: { 12: true, 13: false },
+      releaseRuns: { 14: true },
       version: "0.1.0-beta.5",
       now: at(85),
     });
@@ -240,8 +250,62 @@ describe("the window's steps (pure)", () => {
     // The 36-hour limit still closes a half-made release window.
     const limitMin = RELEASE_WINDOW_LIMIT_MS / 60_000 + 2;
     const lapsed = stepWindow(failed.state, { record: SHA_B, runs: [run(12, 30, "completed", "failure", 40)], taggedRuns: { 12: true }, version: "0.1.0-beta.5", now: at(limitMin) });
-    expect(lapsed.closed).toMatchObject({ why: "time_limit" });
+    expect(lapsed.closed).toMatchObject({ why: "time_limit", halfMade: { runId: 12, version: "0.1.0-beta.5" } });
     expect(lapsed.state.open).toBeNull();
+  });
+
+  it("BOS-4157: a green scheduled run that skipped its release job does not close a half-made release window; an unreadable job list keeps it open", () => {
+    const o = opened().state;
+    const failed = stepWindow(o, { record: SHA_B, runs: [run(12, 30, "completed", "failure", 40)], taggedRuns: { 12: true }, version: "0.1.0-beta.5", now: at(45) });
+    expect(failed.state.open?.halfMade?.runId).toBe(12);
+
+    // Scheduled run #13 ends green with its release job skipped: the half-made release is still waiting.
+    const skipped = stepWindow(failed.state, {
+      record: SHA_B,
+      runs: [run(12, 30, "completed", "failure", 40), run(13, 50, "completed", "success", 55)],
+      taggedRuns: { 12: true },
+      releaseRuns: { 13: false },
+      version: "0.1.0-beta.5",
+      now: at(60),
+    });
+    expect(skipped.closed).toBeUndefined();
+    expect(skipped.state.open?.halfMade?.runId).toBe(12);
+
+    // A failed tagging run and a skipped green run in the same pass: still half-made.
+    const both = stepWindow(o, {
+      record: SHA_B,
+      runs: [run(12, 30, "completed", "failure", 40), run(13, 50, "completed", "success", 55)],
+      taggedRuns: { 12: true },
+      releaseRuns: { 13: false },
+      version: "0.1.0-beta.5",
+      now: at(60),
+    });
+    expect(both.closed).toBeUndefined();
+    expect(both.halfMade).toMatchObject({ runId: 12 });
+    expect(both.state.open?.halfMade?.runId).toBe(12);
+
+    // Jobs unreadable: fail-safe, keep the window open.
+    const unreadable = stepWindow(failed.state, {
+      record: SHA_B,
+      runs: [run(12, 30, "completed", "failure", 40), run(13, 50, "completed", "success", 55)],
+      taggedRuns: { 12: true },
+      releaseRuns: { 13: null },
+      version: "0.1.0-beta.5",
+      now: at(60),
+    });
+    expect(unreadable.closed).toBeUndefined();
+    expect(unreadable.state.open?.halfMade?.runId).toBe(12);
+
+    // Missing releaseRuns for a green run also keeps it open (fail-safe, no job list read).
+    const missing = stepWindow(failed.state, {
+      record: SHA_B,
+      runs: [run(12, 30, "completed", "failure", 40), run(13, 50, "completed", "success", 55)],
+      taggedRuns: { 12: true },
+      version: "0.1.0-beta.5",
+      now: at(60),
+    });
+    expect(missing.closed).toBeUndefined();
+    expect(missing.state.open?.halfMade?.runId).toBe(12);
   });
 
   it("BOS-4157: a new docs record keeps the half-made release until a Release run succeeds or the limit passes", () => {
@@ -260,7 +324,7 @@ describe("the window's steps (pure)", () => {
     expect(refused.state.open?.halfMade?.runId).toBe(12);
 
     // A successful Release run still closes it.
-    const ok = stepWindow(refused.state, { record: SHA_A, runs: [run(14, 70, "completed", "success", 72)], taggedRuns: {}, version: "0.1.0-beta.5", now: at(75) });
+    const ok = stepWindow(refused.state, { record: SHA_A, runs: [run(14, 70, "completed", "success", 72)], taggedRuns: {}, releaseRuns: { 14: true }, version: "0.1.0-beta.5", now: at(75) });
     expect(ok.closed).toMatchObject({ why: "release_ended", run: { id: 14, conclusion: "success" } });
     expect(ok.state.open).toBeNull();
   });
@@ -518,6 +582,16 @@ describe("half-made release, docs-record hold, CEO override and repos without Re
     { id: 1, name: "resolve", status: "completed", conclusion: "failure", url: "", steps: [{ number: 1, name: "Docs gate", status: "completed", conclusion: "failure" }] },
   ];
 
+  const releaseRanJobs: WorkflowJob[] = [
+    { id: 1, name: "resolve", status: "completed", conclusion: "success", url: "", steps: [] },
+    { id: 2, name: "release", status: "completed", conclusion: "success", url: "", steps: [] },
+  ];
+
+  const releaseSkippedJobs: WorkflowJob[] = [
+    { id: 1, name: "resolve", status: "completed", conclusion: "success", url: "", steps: [] },
+    { id: 2, name: "release", status: "completed", conclusion: "skipped", url: "", steps: [] },
+  ];
+
   const docsRecordPatch = (from: string, to: string) =>
     [
       "diff --git a/CHANGELOG.md b/CHANGELOG.md",
@@ -591,9 +665,19 @@ describe("half-made release, docs-record hold, CEO override and repos without Re
     // Release sweep leaves it held while run #12's half-made release waits.
     expect(await c.built.review.releaseHolds(wf.id)).toEqual([]);
 
-    // Run #13 succeeds: closes the window and releases the held workflow ticket to merge.
+    // Scheduled run #13 ends green with its release job skipped: the half-made release still waits and stays held.
     host.runs = [...host.runs, runAt(13, -2, "completed", "success", -1)];
+    host.jobs.set(13, releaseSkippedJobs);
     clock = mins(0);
+    expect(await svc.run(c.project.id)).toMatchObject({ closed: 0 });
+    expect((await readWindowState(c.db, c.project.id))?.open?.halfMade).toMatchObject({ runId: 12, version: "0.1.0-beta.5" });
+    expect(await c.openHolds(wf.id)).toHaveLength(1);
+    expect(await c.built.review.releaseHolds(wf.id)).toEqual([]);
+
+    // Run #14 succeeds and really runs its release job: closes the window and releases the held workflow ticket to merge.
+    host.runs = [...host.runs, runAt(14, 1, "completed", "success", 2)];
+    host.jobs.set(14, releaseRanJobs);
+    clock = mins(5);
     expect(await svc.run(c.project.id)).toMatchObject({ closed: 1 });
     expect((await readWindowState(c.db, c.project.id))?.open).toBeNull();
     expect(await c.openHolds(wf.id)).toEqual([]);
@@ -638,7 +722,10 @@ describe("half-made release, docs-record hold, CEO override and repos without Re
     expect(await svc.run(c.project.id)).toMatchObject({ closed: 0 });
     clock = at(20 + RELEASE_WINDOW_LIMIT_MS / 60_000 + 1);
     expect(await svc.run(c.project.id)).toMatchObject({ closed: 1 });
-    expect((await readWindowState(c.db, c.project.id))?.last).toMatchObject({ why: "time_limit" });
+    expect((await readWindowState(c.db, c.project.id))?.last).toMatchObject({ why: "time_limit", halfMade: { runId: 21, version: "0.1.0-beta.6" } });
+    // The 36-hour summary says the half-made release was not finished, not that no Release run happened.
+    const closedRows = await c.db.select({ summary: activity.summary }).from(activity).where(and(eq(activity.companyId, c.company.id), eq(activity.kind, "release_window_closed")));
+    expect(closedRows.some((r) => r.summary.includes("36 hours passed and the half-made release of 0.1.0-beta.6 was not finished"))).toBe(true);
   });
 
   it("holds a ticket that changes the Docs checked up to line in CHANGELOG.md (BOS-4120 shape), but lets plain CHANGELOG.md edits merge", async () => {
@@ -805,6 +892,7 @@ describe("half-made release, docs-record hold, CEO override and repos without Re
     expect((await mergeHolds(c.db, wf.id)).map((h) => h.kind)).toContain("release_window");
 
     host.runs = [...host.runs, runAt(13, -2, "completed", "success", -1)];
+    host.jobs.set(13, releaseRanJobs);
     clock = mins(0);
     expect(await svcAfterRestart.run(c.project.id)).toMatchObject({ closed: 1 });
     expect(await c.built.review.releaseHolds(wf.id)).toEqual([wf.id]);
