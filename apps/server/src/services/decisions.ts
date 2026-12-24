@@ -29,6 +29,8 @@ import {
   judgePermission,
   selfSetVariableRefusal,
   shellFileWriteRefusal,
+  ENV_PRINT_HINT,
+  ENV_PRINT_RULE,
   inlineCodeRefusal,
   INLINE_CODE_REFUSAL_RULE,
   INLINE_CODE_RULE,
@@ -49,6 +51,7 @@ import {
   ownerWhy,
   formatDate,
   cardAnswerLine,
+  saysStillWrong,
   optionVerdictsRefusal,
   type OptionVerdicts,
   type AlwaysChoice,
@@ -90,7 +93,7 @@ import { planOverlapNote as overlapNoteOf, planOverlaps } from "./merge-line-con
 import { overrideLines, parseStoredOverride, resolveOverride } from "./lint-override.js";
 import { type CardLint, type LintFinding, SCREEN_DIFFERENT_OPTION, THIS_HOST_POINTER, fillHostTokensIn, lintLines, outsideSiteKeys, unfilledTokens } from "./steps.js";
 import { HOST_TOKEN_HELP, NOT_GIVEN, type OwnerSetupFacts, checkOwnerSetup } from "./owner-setup-check.js";
-import { otherProducts } from "./go-live-wait.js";
+import { otherProducts, projectNames } from "./go-live-wait.js";
 import { loadCompanyFacts } from "./company-facts.js";
 import type { Addon } from "./addons.js";
 import { type CardOpening, type OwnerOnlyKind, routeAgentCard, CHECK_AGAIN, CHECK_SEND_BACK, CHECK_SKIP, isSystemCard, ceoAnswerRefusal, OWNER_ONLY_ANSWER_TYPES, fileList } from "./card-check.js";
@@ -239,6 +242,8 @@ export type DeployUpdate = {
   /** Plain yes/no needs for a hand-applied update (BOS-218). */
   needsDeployerCopy?: boolean;
   needsRunnerUpdate?: boolean;
+  /** BOS-4512: the update changes the launcher, so the by-hand card has a launcher rebuild step the host can confirm. */
+  needsLauncherRebuild?: boolean;
   risks: string[];
 };
 
@@ -312,7 +317,7 @@ export type DecisionContext =
    * commit differs, the hand-apply reached the host (BOS-122). `lastFailure` keeps the owner's note from
    * "A step failed" on the card.
    */
-  | { type: "owner_todo"; ofDecisionId: string; steps: string[]; ownerMustDo?: true; check?: string; rollback?: string; /** BOS-2742: options that need a screenshot attached (the R19 "My screen looks different" stop). */ attachOptions?: string[];/** What the to-do applies: a self-deploy's target and commit, or a deploy target's deploy id. */ target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; lastFailure?: { note: string; at: string }; /** What the approved update contains, so the to-do says the same as the card (BOS-213). */ update?: DeployUpdate; /** Owner cards that must be done first, because this update restarts the server (BOS-551). */ doAfter?: OrderLink[]; /** When the owner last opened its steps (BOS-739). */ ownerOpenedAt?: string; /** Why Boss Man closed it, shown where it was (BOS-739). */ closedNotice?: ClosedNotice; /** A server update's quiet-machine check, while the owner waits to apply it by hand (BOS-420). */ quiet?: { ready: boolean; runs: number; checks: number; freeMb: number | null; needMb: number | null; why: string[]; at: string }; /** BOS-2783: the steps of a by-hand update still to do after its server part went live (no target: it isn't an update of its own). */ handLeft?: { deployer: boolean; runner: boolean }; /** BOS-2887: the owner approved with APPROVE_HAND_APPLY_AND_RUNNERS, so the runner update is queued once the host runs the commit; `runnersQueued` marks it done, once. */ thenRunners?: true; runnersQueued?: true }
+  | { type: "owner_todo"; ofDecisionId: string; steps: string[]; ownerMustDo?: true; check?: string; rollback?: string; /** BOS-2742: options that need a screenshot attached (the R19 "My screen looks different" stop). */ attachOptions?: string[];/** What the to-do applies: a self-deploy's target and commit, or a deploy target's deploy id. */ target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; lastFailure?: { note: string; at: string }; /** What the approved update contains, so the to-do says the same as the card (BOS-213). */ update?: DeployUpdate; /** Owner cards that must be done first, because this update restarts the server (BOS-551). */ doAfter?: OrderLink[]; /** When the owner last opened its steps (BOS-739). */ ownerOpenedAt?: string; /** Why Boss Man closed it, shown where it was (BOS-739). */ closedNotice?: ClosedNotice; /** A server update's quiet-machine check, while the owner waits to apply it by hand (BOS-420). */ quiet?: { ready: boolean; runs: number; checks: number; freeMb: number | null; needMb: number | null; why: string[]; at: string }; /** BOS-2783: the steps of a by-hand update still to do after its server part went live (no target: it isn't an update of its own). BOS-4512: now also kept on the approved to-do itself, which stays open until none is left; `launcher` is absent on a card from before. */ handLeft?: { deployer: boolean; runner: boolean; launcher?: boolean }; /** BOS-4512: each step's state on that card at the last rewrite (done, todo, underway), so an unchanged pass writes nothing. */ handProgress?: Record<string, string>; /** BOS-2887: the owner approved with APPROVE_HAND_APPLY_AND_RUNNERS, so the runner update is queued once the host runs the commit; `runnersQueued` marks it done, once. */ thenRunners?: true; runnersQueued?: true }
   /**
    * The owner's setup steps for a ticket, raised by Boss Man once the ticket's change is live (DR-011).
    * `ticketId` links it back; `commit` is the live commit it was raised on, so a later switch-back to
@@ -386,6 +391,17 @@ export const LEAVE_BUDGET = "Leave it";
 export const APPROVE_PLAN = "Approve plan";
 export const KEEP_PLANNING = "Keep planning";
 export const APPROVE_MERGE = "Approve and merge";
+/** BOS-4017: with nothing to merge (a project with no code repo), the card's approve option says just that. */
+export const APPROVE_WORK = "Approve";
+/** A sign-off's send-back option; the same words whether or not there is code to merge. */
+export const SIGNOFF_SEND_BACK = "Send it back";
+
+/**
+ * BOS-4017: a sign-off card for a ticket in a project with no code repo has nothing to merge, so it says "Approve this
+ * work?" and "Approve" / "Send it back" instead of promising a merge their owner never asked for. The answer still
+ * takes the same path as "Approve and merge" (`markDone` finishes the ticket in the one press).
+ */
+export const signoffWords = (noRepo: boolean) => (noRepo ? { approve: APPROVE_WORK, options: [APPROVE_WORK, SIGNOFF_SEND_BACK], question: (title: string) => `Approve this work? ${title}` } : { approve: APPROVE_MERGE, options: [APPROVE_MERGE, SIGNOFF_SEND_BACK], question: (title: string) => `Merge "${title}"?` });
 /** The stuck-review card's third choice (BOS-422): offered when the reviewers fail only checks that need the live work. */
 export const MOVE_AFTER_MERGE = "Move these checks to after the merge";
 /** An owner to-do (BOS-122): the approved deploy still needs the owner's own hand. */
@@ -701,7 +717,7 @@ export function ceoFirstMergeNote(title: string, cardId: string, what: string) {
  */
 export async function raiseOwnerTodo(
   db: Db,
-  t: { companyId: string; question: string; key: string; steps: string[]; check?: string; rollback?: string; ofDecisionId: string; raisedByAgentId?: string | null; target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; update?: DeployUpdate; doAfter?: OrderLink[]; /** Offer "Quiet the machine first" (a hand-applied server update, BOS-420). */ quietFirst?: boolean; /** An extra answer that closes the card for good (the CI-identity card's "Keep the emails"); "A step failed" never does. */ extraOption?: string; /** BOS-2336: host facts for the step check; absent = the provider app.ts wires (setOwnerTodoFacts). */ facts?: OwnerSetupFacts; /** BOS-2783: a by-hand update's remaining steps card. */ handLeft?: { deployer: boolean; runner: boolean }; /** BOS-2887: queue the runner update once the host runs this to-do's commit. */ thenRunners?: boolean },
+  t: { companyId: string; question: string; key: string; steps: string[]; check?: string; rollback?: string; ofDecisionId: string; raisedByAgentId?: string | null; target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; update?: DeployUpdate; doAfter?: OrderLink[]; /** Offer "Quiet the machine first" (a hand-applied server update, BOS-420). */ quietFirst?: boolean; /** An extra answer that closes the card for good (the CI-identity card's "Keep the emails"); "A step failed" never does. */ extraOption?: string; /** BOS-2336: host facts for the step check; absent = the provider app.ts wires (setOwnerTodoFacts). */ facts?: OwnerSetupFacts; /** BOS-2783: a by-hand update's remaining steps card. */ handLeft?: { deployer: boolean; runner: boolean; launcher?: boolean }; /** BOS-2887: queue the runner update once the host runs this to-do's commit. */ thenRunners?: boolean },
 ) {
   // BOS-2336: Boss Man's own cards pass the same step checks as an agent's card and a ticket's setup (R19, R19b, R19c,
   // the host fences). A refused step list never reaches the owner: the CEO gets a card with the findings instead.
@@ -817,12 +833,13 @@ export async function vetOwnerTodoSteps(db: Db, t: { companyId: string; key: str
   let checked: string[] = t.steps;
   try {
     const base = await ownerTodoBaseFacts(t.facts);
-    const [company, images, mismatchedSites] = await Promise.all([
+    const [company, images, mismatchedSites, projects] = await Promise.all([
       base.company ?? loadCompanyFacts(db, t.companyId, t.steps),
       seenImageDates(db, t.companyId, t.steps),
       screenMismatchSites(db, t.companyId, t.steps, base.serverHost),
+      base.projects ?? projectNames(db, t.companyId),
     ]);
-    const check = checkOwnerSetup(t.steps, { ...base, ...(company ? { company } : {}), options: t.options, todo: true, ...(images ? { images } : {}), ...(mismatchedSites ? { mismatchedSites } : {}) }, "raise");
+    const check = checkOwnerSetup(t.steps, { ...base, ...(company ? { company } : {}), options: t.options, todo: true, ...(images ? { images } : {}), ...(mismatchedSites ? { mismatchedSites } : {}), ...(projects.length ? { projects } : {}) }, "raise");
     findings = [...check.hard, ...check.soft];
     checked = check.steps;
   } catch (err) {
@@ -898,7 +915,9 @@ export async function raiseOwnerSetup(db: Db, t: { companyId: string; tickets: {
   const company = t.facts?.company ?? (await loadCompanyFacts(db, t.companyId, t.steps));
   // BOS-3262: the same product names the write-time check used, so a step it let through isn't refused at go-live.
   const products = t.facts?.products ?? (await otherProducts(db, t.companyId));
-  const check = checkOwnerSetup(t.steps, { ...(t.facts ?? {}), ...(company ? { company } : {}), ...(products.length ? { products } : {}) }, "raise");
+  // BOS-3680: and the same project names, so "Projects → X" is read against the projects the write-time check knew.
+  const projects = t.facts?.projects ?? (await projectNames(db, t.companyId));
+  const check = checkOwnerSetup(t.steps, { ...(t.facts ?? {}), ...(company ? { company } : {}), ...(products.length ? { products } : {}), ...(projects.length ? { projects } : {}) }, "raise");
   // BOS-1660: the why and if-skipped lines are read by the owner as much as the steps: host tokens are filled there too,
   // and one left over (no recorded fact) sends the CEO the same fix card, never the owner a raw `{{…}}`.
   const hostValues = t.facts?.values ?? {};
@@ -1447,9 +1466,15 @@ async function postAnswerOnTickets(
  * which the done gate reads however the criterion is worded; the owner's words are quoted too.
  * Returns the tickets it wrote to.
  */
-async function recordOwnerHostChecks(db: Db, d: { question: string; answer: string | null; options?: string[] | null; recommended?: string | null; criterionIndexes?: number[] | null; optionVerdicts?: Record<string, string> | null }, ticketIds: string[], by: string, now: () => Date): Promise<string[]> {
+async function recordOwnerHostChecks(db: Db, d: { question: string; answer: string | null; note?: string | null; options?: string[] | null; recommended?: string | null; criterionIndexes?: number[] | null; optionVerdicts?: Record<string, string> | null }, ticketIds: string[], by: string, now: () => Date): Promise<string[]> {
   const answer = (d.answer ?? "").trim();
   if (!ticketIds.length || !answer) return [];
+  // BOS-4264: the owner's own words overrule a pass. On BOS-3970 they answered a pass-mapped option with "it's changed
+  // but still wrong, the account is $0 at the moment", the criterion was recorded as passed and the ticket closed while
+  // the problem remained. Whatever option or optionVerdicts said, wording that the problem remains records a fail.
+  const stillWrong = saysStillWrong(`${answer}\n${d.note ?? ""}`);
+  const wrote: string[] = [];
+  // ticketIds are the tickets this card released (freed), which already include those it also held (BOS-1591).
   const rows = await db.select({ id: tickets.id, criteria: tickets.acceptanceCriteria, note: tickets.stateNote, merged: tickets.mergeCommit }).from(tickets).where(inArray(tickets.id, ticketIds));
   // Only a choice the owner made on purpose is a verdict (BOS-1091). A chosen option counts as the raiser
   // said when raising the card (BOS-1155): optionVerdicts maps each option to pass, fail or none. No guessing
@@ -1464,16 +1489,22 @@ async function recordOwnerHostChecks(db: Db, d: { question: string; answer: stri
   const norm = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
   const chosen = (d.options ?? []).find((o) => norm(o) === norm(answer));
   let verdict: "pass" | "fail" | null;
+  let freeText = false;
   if (chosen !== undefined) {
     const mapped = Object.entries(d.optionVerdicts ?? {}).find(([o]) => norm(o) === norm(chosen))?.[1];
-    if (mapped !== "pass" && mapped !== "fail") return [];
-    verdict = mapped;
+    // BOS-4264: a "none" option records nothing, unless the owner's words say the problem remains, which records a fail.
+    if (mapped !== "pass" && mapped !== "fail" && !stillWrong) return [];
+    verdict = mapped === "fail" || mapped === "pass" ? mapped : null;
   } else {
     const bare = /^(pass|passed|fail|failed|yes|no)[.!]?$/i.exec(answer)?.[1]?.toLowerCase();
     verdict = !bare ? null : bare.startsWith("fail") || bare === "no" ? "fail" : "pass";
+    freeText = !bare;
   }
+  // BOS-4264: the owner's words say the problem remains, so the answer records a fail whatever the option meant.
+  // Typed free text on a card not tied to criteria by index keeps the "records no verdict" path below, so a guess
+  // never turns a passing note into a recorded fail (BOS-4264 review).
+  if (stillWrong && (!freeText || (d.criterionIndexes?.length ?? 0) > 0)) verdict = "fail";
   const said = answer.replace(/\s+/g, " ").slice(0, 200);
-  const wrote: string[] = [];
   for (const r of rows) {
     const criteria = readCriteria(r.criteria);
     // Only a merged ticket has after-merge checks to settle; before that its own assignee reports them.
@@ -1498,7 +1529,9 @@ async function recordOwnerHostChecks(db: Db, d: { question: string; answer: stri
     // are quoted after it so a reader sees what was checked.
     // cardAnswerLine keeps it one segment that readVerdicts reads by number and a later author verdict replaces.
     const line = cardAnswerLine(d.question.split("\n")[0]!, by, settle.map((i) => ({ n: i + 1, verdict: verdict!, text: criterionText(criteria[i]!) })), said);
-    await db.update(tickets).set({ stateNote: `${(r.note ?? "").trim()}${r.note ? ". " : ""}${line}`.slice(0, 4000), stateNoteAt: now() }).where(eq(tickets.id, r.id));
+    // BOS-4264: say why a pass-mapped option recorded a fail, so nobody reads it as a mistake.
+    const why = stillWrong && verdict === "fail" ? ` The owner's own words say the problem is still there, so Boss Man recorded this as a fail whatever the option meant.` : "";
+    await db.update(tickets).set({ stateNote: `${(r.note ?? "").trim()}${r.note ? ". " : ""}${line}${why}`.slice(0, 4000), stateNoteAt: now() }).where(eq(tickets.id, r.id));
     wrote.push(r.id);
   }
   return wrote;
@@ -2382,6 +2415,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         }
       }
       if (outcome === "allow" || outcome === "deny") {
+        // BOS-4569: the hint goes before the verdict, so the agent reads why and what to run instead as its next turn.
+        if (rule === ENV_PRINT_RULE) send(runner.id, { type: "run.message", runId: event.runId, text: ENV_PRINT_HINT, interrupt: false });
         record(null);
         // BOS-1453: a plain /tmp cleanup is allowed with no card, so the owner's activity feed is where it shows: the agent and the command.
         if (rule === TEMP_CLEANUP_AUTO_RULE) {
@@ -3991,7 +4026,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if (!d) {
         // A sign-off the owner pressed twice (or the CEO settled) is already answered, and the ticket page's
         // Approve and merge still merges it rather than refusing on a card that is no longer open (BOS-471).
-        if (answer === APPROVE_MERGE) {
+        // BOS-4017: a no-repo card's "Approve" is the same press.
+        if (answer === APPROVE_MERGE || answer === APPROVE_WORK) {
           const [row] = await db.select({ status: decisions.status, context: decisions.context }).from(decisions).where(eq(decisions.id, id));
           if (row?.status === "answered" && (row.context as DecisionContext).type === "risk_review") return { settled: "already" };
         }
@@ -4027,6 +4063,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (refusal) throw new AnswerError(refusal);
       }
       const options = d.options as string[];
+      // BOS-4017: a project with no code repo has "Approve" instead of "Approve and merge". A screen or tool that still
+      // sends "Approve and merge" is taken as this card's own approve, so the one press works whatever wording it used.
+      const noRepoSignedOff = (d.context as DecisionContext).type === "risk_review" && !options.includes(APPROVE_MERGE) && options.includes(APPROVE_WORK);
+      if (noRepoSignedOff && answer === APPROVE_MERGE) answer = APPROVE_WORK;
       // A drop-one decision also takes the short form "Replace #12" for its numbered option.
       const short = /^Replace #(\d+)$/.exec(answer.trim());
       if (short && (d.context as DecisionContext).type === "lesson_replace") answer = options.find((o) => o.startsWith(`Replace #${short[1]}: `)) ?? answer;
@@ -4058,7 +4098,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // fails and is re-sent doesn't lose the audit of what this one answer settled).
       let repeatsNow = ctx.type === "permission" ? ctx.repeats : undefined;
       // A sign-off card for code that has since changed is never taken as an approval: it is replaced, and the owner is told why (BOS-734).
-      if (ctx.type === "risk_review" && answer === APPROVE_MERGE && !extra.settledBy && ctx.head && loopHooks?.signoffStale) {
+      // BOS-4017: a project with no code repo has "Approve" instead of "Approve and merge". Both take the same path below;
+      // the answer stays the card's own wording (so its history reads "Approve"), but every check here says "approve".
+      const approvesWork = ctx.type === "risk_review" && (answer === APPROVE_MERGE || answer === APPROVE_WORK);
+      if (approvesWork && !extra.settledBy && ctx.head && loopHooks?.signoffStale) {
         const stale = await loopHooks.signoffStale(ctx.ticketId, ctx.head).catch(() => null);
         if (stale) throw new AnswerError(stale);
       }
@@ -4399,11 +4442,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         await clearMergeCards(db, ctx.ticketId, { by: "system", note: "The owner's sign-off was answered, so this retry card is no longer needed.", at: new Date().toISOString() });
         // DR-013: the owner signed off this commit. Merged into the stored context (not overwriting it) so an advice record stays.
         // Only the owner's own answer counts; the CEO is refused above, and this keeps it so if that guard ever changes.
-        if (answer === APPROVE_MERGE && !extra.settledBy && ctx.head) {
+        if (approvesWork && !extra.settledBy && ctx.head) {
           const signedOff = { head: ctx.head, risk: ctx.risk ?? null, at: now().toISOString(), by: "owner" as const };
           await db.update(decisions).set({ context: sql`${decisions.context} || ${JSON.stringify({ signedOff })}::jsonb` }).where(eq(decisions.id, id));
         }
-        if (answer === APPROVE_MERGE) {
+        if (approvesWork) {
           // BOS-4024: the owner's one approval settles every review kind they hold (no agent could take them), so the
           // reviews pass and the merge goes through on this press instead of looping with "its reviews aren't all in".
           // Loaded here, not at the top: signoff.ts imports this module (APPROVE_MERGE, supersedeSignoffs).
@@ -4472,7 +4515,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // BOS-3922: the CEO's handled route (extra.by) is no owner reading either, so it records no verdict, as settledBy doesn't.
       if (!extra.settledBy && extra.by !== "ceo" && ctx.type === "question") {
         try {
-          await recordOwnerHostChecks(db, { question: d.question, answer, options: d.options as string[] | null, recommended: d.recommendedOption, criterionIndexes: (ctx as { criterionIndexes?: number[] }).criterionIndexes ?? null, optionVerdicts: (ctx as { optionVerdicts?: Record<string, string> }).optionVerdicts ?? null }, [...new Set(freed.map((f) => f.ticketId))], "the owner", now);
+          await recordOwnerHostChecks(db, { question: d.question, answer, note: extra.note ?? null, options: d.options as string[] | null, recommended: d.recommendedOption, criterionIndexes: (ctx as { criterionIndexes?: number[] }).criterionIndexes ?? null, optionVerdicts: (ctx as { optionVerdicts?: Record<string, string> }).optionVerdicts ?? null }, [...new Set(freed.map((f) => f.ticketId))], "the owner", now);
         } catch (err) {
           // The answer is saved; a failed write here must not stop it reaching the asker.
           log(`answering decision ${id} was saved, but recording the owner's host check on its ticket failed: ${(err as Error).message}`);

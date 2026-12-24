@@ -1,7 +1,7 @@
 ---
 title: Install Boss Man
 seoTitle: Install Boss Man: self-hosted AI agents with Docker
-description: Download two release files and run three Docker commands. Pick your machine (Linux, Proxmox or TrueNAS) and follow its page.
+description: Install Boss Man from ready-made Docker images. Pick your machine (Linux, Proxmox or TrueNAS) and follow its page.
 group: Start here
 order: 2
 lead: Pick the machine you are installing on. Each choice opens one page with only that machine's steps, from an empty machine to the Boss Man web page in your browser.
@@ -16,11 +16,11 @@ Still deciding? [What can go wrong with AI agent teams](/what-can-go-wrong) matc
 
 Coming from Paperclip? Install Boss Man first, then follow [Moving a company from Paperclip](/guides/move-from-paperclip) to bring your company, its tickets and its wiki pages across.
 
-![What you install: the Boss Man server, its database, a launcher and one runner per company. Runners connect out to the server, so nothing needs an open port.](/img/what-you-install.svg =1160x800 narrow=/img/what-you-install-narrow.svg:360x1530 "What you are installing. Everything runs on one machine, and the runners dial out, so you open no ports for them.")
+![What you install: the Boss Man server, its database, a launcher and one runner per company. Runners connect out to the server, so you open no ports for them. A network guard checks what agents try to reach, a master key encrypts your secrets, and add-ons are optional.](/img/what-you-install.svg =1160x800 narrow=/img/what-you-install-narrow.svg:360x1530 "What you are installing. Everything runs on one machine, and the runners dial out, so you open no ports for them.")
 
 ## Which machine are you installing on?
 
-- **[TrueNAS SCALE](/guides/install-on-truenas).** You manage your disks in a TrueNAS web page, and it already runs Docker apps. Version 24.10 or newer.
+- **[TrueNAS SCALE](/guides/install-on-truenas).** You manage your disks in a TrueNAS web page, and it already runs Docker apps. Boss Man goes in as an app on its Apps screen (not yet confirmed on a real machine). Version 24.10 or newer.
 - **[Proxmox](/guides/install-on-proxmox).** You log in to a Proxmox VE web page (it opens on port 8006) and make virtual machines there. Boss Man goes in a new virtual machine. A container that shares the Proxmox machine's own system (an LXC container) also works, with two settings turned on (not yet confirmed on a real machine).
 - **[Any other Linux machine with Docker](/guides/install-on-linux).** A server, a mini PC, a cloud server or a virtual machine you made some other way, running Ubuntu, Debian or another 64-bit Linux.
 

@@ -12,11 +12,12 @@
  *
  * This file imports only TYPES from stuck-ledger.ts (no runtime cycle).
  */
-import { and, desc, eq, gt, gte, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, agents, decisions, reviewRequests, runs, ticketReviews, tickets } from "../db/schema.js";
-import { APPROVE_MERGE } from "./decisions.js";
+import { APPROVE_MERGE, APPROVE_WORK } from "./decisions.js";
 import { openBlockers } from "./ticket-links.js";
+import { BOSS_MAN_SEND_BACK } from "./boss-man-moves.js";
 import type { ExpectRule } from "./stuck-ledger.js";
 
 export const HANDOVER_KINDS = ["blocked-until-passed", "review-no-verdict", "signed-off-not-in-review", "backwards-move"] as const;
@@ -125,7 +126,7 @@ export const HANDOVER_RULES: Record<HandoverKind, ExpectRule> = {
       if (s) return s;
       if (t!.systemState !== "review") return `the ticket is in ${t!.systemState.replace("_", " ")}, not in review`;
       if (t!.checkHoldAt) return "the ticket is still being checked, so no review is open";
-      if (t!.reviewHeldAt) return "the ticket is held before review (same files), so no review is open";
+      if (t!.reviewHeldAt) return "the ticket is held before review, so no review is open";
       const ordered = Array.isArray(t!.reviewOrder) && t!.reviewOrder.length > 0;
       if ((await askedAt(db, req, ordered)).getTime() > row.startedAt.getTime()) return "the review was asked again later (a newer deadline covers it)";
       if (ref.round !== undefined && ref.round !== req.round) return "a newer review round replaced it";
@@ -238,21 +239,33 @@ async function reviewStarts(db: Db, at: Date): Promise<StartInput[]> {
   return out;
 }
 
-/** "signed-off-not-in-review" starts: each "Approve and merge" answer on a risk-review card in the look-back, from when it was answered. */
+/** "signed-off-not-in-review" starts: each "Approve and merge" (or "Approve" with no code repo) answer on a risk-review card in the look-back, from when it was answered. */
 async function signoffStarts(db: Db, at: Date): Promise<StartInput[]> {
   const cards = await db
     .select({ companyId: decisions.companyId, at: decisions.answeredAt, ticketId: sql<string | null>`${decisions.context}->>'ticketId'` })
     .from(decisions)
-    .where(and(eq(decisions.status, "answered"), eq(decisions.answer, APPROVE_MERGE), sql`${decisions.context}->>'type' = 'risk_review'`, gte(decisions.answeredAt, new Date(at.getTime() - LOOKBACK_MS))));
+    .where(and(eq(decisions.status, "answered"), inArray(decisions.answer, [APPROVE_MERGE, APPROVE_WORK]), sql`${decisions.context}->>'type' = 'risk_review'`, gte(decisions.answeredAt, new Date(at.getTime() - LOOKBACK_MS))));
   return cards.filter((c) => c.at && c.ticketId).map((c) => ({ companyId: c.companyId, kind: "signed-off-not-in-review" as const, subject: c.ticketId!, ref: {}, startedAt: c.at! }));
 }
 
-/** "backwards-move" starts: a move out of review by a person or agent (not Boss Man's own step) on a ticket whose round had passed. */
+/**
+ * "backwards-move" starts: a move out of review by a person or agent (not Boss Man's own step) on a ticket whose round had
+ * passed. BOS-4636: Boss Man's own send-backs are recognised by the structured mark on their state row (`detail.source`),
+ * not by wording; the old ": Boss Man" summary check stays only so rows written before that mark are still skipped.
+ */
 async function backwardsStarts(db: Db, at: Date): Promise<StartInput[]> {
   const moves = await db
     .select({ ticketId: activity.ticketId, companyId: activity.companyId, summary: activity.summary, at: activity.at })
     .from(activity)
-    .where(and(eq(activity.kind, "state"), sql`${activity.summary} ~ '^review -> (in_progress|ready|backlog)'`, sql`${activity.summary} !~ ': Boss Man'`, gte(activity.at, new Date(at.getTime() - LOOKBACK_MS))));
+    .where(
+      and(
+        eq(activity.kind, "state"),
+        sql`${activity.summary} ~ '^review -> (in_progress|ready|backlog)'`,
+        sql`coalesce(${activity.detail}->>'source', '') <> ${BOSS_MAN_SEND_BACK}`,
+        sql`${activity.summary} !~ ': Boss Man'`,
+        gte(activity.at, new Date(at.getTime() - LOOKBACK_MS)),
+      ),
+    );
   const out: StartInput[] = [];
   for (const m of moves) {
     if (!m.ticketId) continue;

@@ -78,13 +78,25 @@ export interface OpencodePruneOptions {
    * for that database. `shouldYield()` becomes true as soon as a new run waits on the hold so deletes
    * and incremental-vacuum slices stop after the current small unit and let the run start cleanly.
    */
-  whileDatabaseIdle?: <T>(agentId: string | null, fn: (ctx: { shouldYield: () => boolean }) => Promise<T>) => Promise<T | null>;
+  whileDatabaseIdle?: <T>(
+    agentId: string | null,
+    fn: (ctx: { shouldYield: () => boolean }) => Promise<T>,
+    /** BOS-4519: when set, hold new runs at once, wait up to waitMs for the live run to end, work for up to workMs. */
+    bounded?: { waitMs: number; workMs: number },
+  ) => Promise<T | null>;
+  /** Consecutive deferrals per database (keyed like failureCounts), carried across passes (BOS-4519). */
+  deferralCounts?: Map<string, number>;
+  /** Deferrals in a row before one bounded window is forced (default 6: about 30 minutes of retries). BOS-4519. */
+  boundedAfterDeferrals?: number;
+  /** In a bounded window: the longest to wait for the live run to end (default 10 minutes) and then to work (default 2 minutes). */
+  boundedWaitMs?: number;
+  boundedWorkMs?: number;
   /** Free bytes on the disk holding a folder (for tests); the VACUUM needs about twice the file. */
   freeBytes?: (dir: string) => number;
   /** Pages per incremental_vacuum step (default 2000, 8 MB at 4 KB pages) and steps per pass (default 512, up to 4 GB). */
   stepPages?: number;
   maxSteps?: number;
-  /** Steps run per incremental_vacuum child slice before checking shouldYield (default 8, ~64 MB). */
+  /** Steps run per incremental_vacuum child slice before checking shouldYield (default 1, ~8 MB; BOS-4644). */
   vacuumSliceSteps?: number;
   /** Timeout for one incremental_vacuum child slice (default 60 s). */
   incrementalTimeoutMs?: number;
@@ -143,7 +155,7 @@ interface BackupReport {
 }
 
 /** Start of every child job: its input from argv, its report (or the error that stopped it) as one JSON line on stdout. */
-const CHILD_PRELUDE = `
+export const CHILD_PRELUDE = `
 const workerData = JSON.parse(process.argv[1]);
 const parentPort = { postMessage: (m) => process.stdout.write(JSON.stringify(m) + "\\n") };
 process.on("uncaughtException", (err) => {
@@ -196,6 +208,7 @@ const db = new DatabaseSync(file);
 try {
   const get = (p) => Object.values(db.prepare("pragma " + p).get())[0];
   db.exec("pragma busy_timeout = 10000");
+  db.exec("pragma cache_size = -65536");
   const pageSize = get("page_size");
   const before = get("page_count");
   let mode = get("auto_vacuum");
@@ -234,7 +247,7 @@ export class SqliteChildTimeout extends Error {}
  * timeoutMs, the process is killed (SIGKILL) at that point and this rejects with SqliteChildTimeout
  * only once it has exited, so its locks are gone by then. The child gets no runner settings.
  */
-function inChild<T>(source: string, data: Record<string, unknown>, timeoutMs?: number): Promise<T> {
+export function inChild<T>(source: string, data: Record<string, unknown>, timeoutMs?: number): Promise<T> {
   return new Promise((resolve, reject) => {
     const env: NodeJS.ProcessEnv = {};
     for (const k of ["TMPDIR", "SQLITE_TMPDIR"]) if (process.env[k]) env[k] = process.env[k];
@@ -315,8 +328,11 @@ const vacuumInChild = (file: string, convert: boolean, stepPages: number, maxSte
 export const DEFAULT_VACUUM_TIMEOUT_MS = 30 * 60_000;
 /** Delay before retrying a VACUUM or prune deferred by a live OpenCode run (5 minutes, BOS-4049/BOS-4515). */
 export const DEFAULT_VACUUM_RETRY_DELAY_MS = 5 * 60_000;
-/** Steps per incremental_vacuum child slice before checking shouldYield (8 × 8 MB = 64 MB, ~0.2–1.5 s, BOS-4515). */
-export const DEFAULT_VACUUM_SLICE_STEPS = 8;
+/**
+ * Steps per incremental_vacuum child slice before checking shouldYield (1 × 8 MB = 8 MB, BOS-4515). One step
+ * keeps the slice well inside its 60 s timeout even on a large free list with a busy runner (BOS-4644).
+ */
+export const DEFAULT_VACUUM_SLICE_STEPS = 1;
 /** Hard wall-clock timeout per incremental_vacuum child slice (60 s, BOS-4515). */
 export const DEFAULT_INCREMENTAL_TIMEOUT_MS = 60_000;
 
@@ -368,7 +384,7 @@ const BACKUP_RETRY_MS = DAY;
  * folder from the agents' root down must be a real folder and the files real files: a link could
  * point the runner's SQLite (which writes the -wal and -shm files) at a file of the runner's.
  */
-function databaseFile(dataHome: string, agentsRoot: string | null | undefined): { file: string } | { refused: string } | null {
+export function databaseFile(dataHome: string, agentsRoot: string | null | undefined): { file: string } | { refused: string } | null {
   const file = path.join(dataHome, "opencode", "opencode.db");
   const st = lstatSync(file, { throwIfNoEntry: false });
   if (!st) return null;
@@ -615,7 +631,7 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
       if (listed.code !== 0) {
         const msg = listed.stderr.trim().slice(0, 300);
         log(`OpenCode session prune: couldn't list old sessions in ${dataHome}: ${msg}`);
-        failDb(msg || "couldn't list sessions");
+        failDb(msg ? `couldn't list sessions: ${msg}` : "couldn't list sessions");
         return null;
       }
       try {
@@ -756,7 +772,7 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
       }
       let yielded = false;
       let hitEnoent = false;
-      const ran = await opts.whileDatabaseIdle(agentId, async ({ shouldYield }) => {
+      const work = async ({ shouldYield }: { shouldYield: () => boolean }) => {
         if (retryOnly) {
           const st = await reclaim(db.file, cutPath, agentHome, opts, now, result, log, failDb, true, shouldYield, true);
           if (st?.yielded) yielded = true;
@@ -784,9 +800,30 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
           if (capOut.enoent) hitEnoent = true;
           if (capOut.yielded) yielded = true;
         }
-      });
+      };
+      let ran = await opts.whileDatabaseIdle(agentId, work);
+      // BOS-4519: a database whose agent runs back to back never finds a gap. After N deferrals in a row, one bounded
+      // window: new runs for it wait, the live run gets a deadline to end, the work is sliced. N = 6 is about 30 minutes
+      // of 5-minute retries, so an agent with real gaps still prunes without holding anyone.
+      const deferrals = opts.deferralCounts;
+      const after = Math.max(1, Math.floor(opts.boundedAfterDeferrals ?? 6));
+      if (ran === null && deferrals && !retryOnly && (deferrals.get(key) ?? 0) + 1 >= after) {
+        log(`OpenCode session prune: ${dataHome} deferred ${(deferrals.get(key) ?? 0) + 1} times in a row; holding its new runs for one bounded clean-up`);
+        ran = await opts.whileDatabaseIdle(agentId, work, { waitMs: opts.boundedWaitMs ?? 10 * 60_000, workMs: opts.boundedWorkMs ?? 2 * 60_000 });
+        if (ran === null) {
+          deferrals.delete(key);
+          log(`OpenCode session prune: ${dataHome}'s run did not end within the bounded window; counted as a failure`);
+          failDb("agent kept running; clean-up could not start after repeated deferrals");
+          recordOutcome(key, dbFailed, dbFailureReason);
+          result.deferred++;
+          result.deferredDataHomes.push(dataHome);
+          continue;
+        }
+      }
       if (hitEnoent) return result;
+      if (ran !== null) deferrals?.delete(key);
       if (ran === null) {
+        if (!retryOnly) deferrals?.set(key, (deferrals.get(key) ?? 0) + 1);
         result.deferred++;
         result.deferredDataHomes.push(dataHome);
         if (needsConvert) result.vacuumBlocked++;
@@ -834,6 +871,9 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
   if (!retryOnly && !opts.onlyDataHomes && opts.failureCounts) {
     for (const k of [...opts.failureCounts.keys()]) {
       if (!seenKeys.has(k)) opts.failureCounts.delete(k);
+    }
+    for (const k of [...(opts.deferralCounts?.keys() ?? [])]) {
+      if (!seenKeys.has(k)) opts.deferralCounts?.delete(k);
     }
   }
   if (result.vacuumBlocked > 0 || result.deferred > 0) {
