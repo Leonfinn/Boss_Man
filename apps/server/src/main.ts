@@ -15,6 +15,7 @@ import { serverCompany } from "./services/server-company.js";
 import { checkQueue } from "./services/check-queue.js";
 import { getHold } from "./services/maintenance.js";
 import { backfillEventSubscriptions } from "./services/event-subscriptions.js";
+import { cleanupOwnerDecisionsQueueOnce } from "./services/queue-cleanup.js";
 import { backfillReadoutExtras, runCostRepairOnce } from "./services/cost-repair.js";
 import { repriceRunsOnSourceChange, repriceUnpricedRunsOnce } from "./services/cost-check.js";
 import { repairRunSourcesOnce } from "./services/run-source-repair.js";
@@ -230,6 +231,9 @@ leader.onPromote(async () => {
   await closeOpenOnStart(db, processStartedAt).catch((err) => app.log.warn({ err }, "closing runner connection rows left open failed")); // BOS-2459
   // BOS-3111: the move of today's watches onto event subscriptions. Idempotent; only watches the old trigger path already wakes are mapped, so it changes no wake.
   await backfillEventSubscriptions(db).catch((err) => app.log.warn({ err }, "event subscription backfill failed"));
+  // BOS-4286: one-off clean-up of open stale-blocker alerts and done-ticket report cards on the owner's Decisions queue.
+  // Runs before startBackground() so legacy owner-visible stale-blocker rows are cleared before the first sweep; guarded by a setting.
+  await cleanupOwnerDecisionsQueueOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "owner decisions queue clean-up failed"));
   bg.startBackground();
   void launcher.syncAll(); // once per promotion: runners that outlived a deploy get their allow list (git hosts) without a restart
   // BOS-3206: the one-time correction of the past cost rows a reopened session inflated. Guarded by a setting, so it
