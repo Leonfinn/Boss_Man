@@ -60,6 +60,7 @@ export function companyDeleteService(
   // is the durable record; this lock only stops concurrent work in this process.
   let chain: Promise<unknown> = Promise.resolve();
   let active: string | null = null;
+  // shortcut: in-process only; lost on restart, harmless because the marker row is the durable record and resumeAll picks it up, and a restarted server has no delete in flight.
   const queued = new Set<string>();
 
   function enqueue<T>(companyId: string, work: () => Promise<T>): Promise<T> {
