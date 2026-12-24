@@ -261,7 +261,17 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     meaning: "How many times a new server had to start a merge attempt again after it took charge, because that attempt was in the middle of landing.",
     pattern: /\bmerges restarted\b/i,
   },
+  {
+    // BOS-3670: a connected project's own files, held for the owner on Settings → Projects.
+    id: "agent-instruction-files",
+    term: "Agent instruction files",
+    meaning: "Files in a project's own repository that tell every agent working there what to do: CLAUDE.md, AGENTS.md, agent settings and skills folders.",
+    pattern: /\bagent instruction files\b/i,
+  },
 ];
+
+/** BOS-3670: the meaning of "agent instruction files", for the screens that show the words. */
+export const INSTRUCTION_FILES_EXPLAINED = OWNER_TERMS.find((t) => t.id === "agent-instruction-files")!.meaning;
 
 /**
  * BOS-3742: the meaning of each Review lane's heading (and a ticket's stage tag), for the screens that show the words.

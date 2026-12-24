@@ -5,7 +5,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
 import { isShareHeldReason, SHARE_HELD_LIKE } from "@boss-man/shared";
-import { antigravityModelGroup, CARRY_ON_MINUTES, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, SINGLE_DESIGN_LABEL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, SCRATCH_TICKET_CEILING_BYTES, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
+import { antigravityModelGroup, CARRY_ON_MINUTES, INSTRUCTION_HOLD_KINDS, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, SINGLE_DESIGN_LABEL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, SCRATCH_TICKET_CEILING_BYTES, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
 import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE, START_RETRY_WHY } from "./chat.js";
 import { dueChatReport, raiseReportCard } from "./chat-report-back.js";
@@ -328,10 +328,12 @@ const PLAN_SUMMARY_LINE = `Open the plan with a paragraph that begins "${OWNER_S
 /** BOS-1571: the plan approver reads how the owner lives with a feature before any code is written. */
 const PLAN_REAL_USE_LINE = `If the ticket has a "Usability gate" criterion, end the plan with a "${REAL_USE_LABEL}" walk-through: day 1, after routine updates and restarts, a week on, the owner away, and every step the owner repeats with how often. ${OUTGOING_LINE}`;
 
-/** BOS-3670: the harnesses that can start a run without the project's own instruction files (Claude Code's setting sources, OpenCode's project config). */
-const HOLDS_INSTRUCTIONS: readonly string[] = ["claude", "opencode"];
-/** Why a launch waits: the project's instruction files are held and this runner or harness can't leave them out. */
-export const INSTRUCTIONS_UNHOLDABLE = "The project's own instruction files are held for the owner's review, and this runner or agent kind can't start a run without loading them. Update the runner (Settings → Server and runner), or answer the card about those files.";
+/** BOS-3670: why a launch waits: the project's instruction files are held, and this agent's program or this runner can't leave them out. Null when both can. The way out differs: after a Block there is no card left to answer. */
+export function instructionsUnholdable(why: "review" | "blocked", agentKind: string, runnerCan: boolean): string | null {
+  const files = `The project's own instruction files are ${why === "review" ? "held for the owner's review" : "blocked by the owner"}`;
+  if (!INSTRUCTION_HOLD_KINDS.includes(agentKind)) return `${files}, and this agent's program can't leave them out. ${why === "review" ? "Answer the card about those files, or move" : "Move"} the agent to Claude Code or OpenCode`;
+  return runnerCan ? null : `${files}, and this runner can't leave them out yet. Update the runner (Settings → Server and runner)`;
+}
 /** The line added to a held run's prompt. It states what the runner does and asks the agent not to open the files either: the hold stops the automatic load, not a deliberate read. */
 const instructionsHeldPrompt = (why: "review" | "blocked") =>
   `\n\nHeads-up: this project's own agent instruction files (CLAUDE.md, AGENTS.md and the like, the .claude, .opencode and .agents folders, opencode.json, .mcp.json) are ${why === "review" ? "held for the owner's review" : "blocked by the owner"}, so this run started without them. Do not read or follow them in this run, and say so in your reply if you needed what they hold.`;
@@ -1452,7 +1454,8 @@ export function schedulerService(
     // run goes ahead without them where the runner and the agent's harness can leave them out; where they can't, it waits
     // (and says so) rather than load files nobody has reviewed.
     const instructionHold = await heldInstructions(w);
-    if (instructionHold && (!deps.runners.can(runner.id, "instruction-files") || !HOLDS_INSTRUCTIONS.includes(agent.agentKind))) return { ok: false, reason: INSTRUCTIONS_UNHOLDABLE };
+    const unholdable = instructionHold ? instructionsUnholdable(instructionHold.hold.why, agent.agentKind, deps.runners.can(runner.id, "instruction-files")) : null;
+    if (unholdable) return { ok: false, reason: unholdable };
 
     const runId = randomUUID();
     // Claim the wake before any side effect, so it can never start two runs.

@@ -11,9 +11,9 @@
 // Nothing times out and nothing becomes Allow by itself: the project stays held until the owner answers.
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { INSTRUCTION_ALLOW, INSTRUCTION_BLOCK, INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_MAX_FILES, INSTRUCTION_REVIEW_CHECKLIST, INSTRUCTION_REVIEW_STANDARD, INSTRUCTION_TOTAL_MAX_BYTES, type InstructionFilesResult } from "@boss-man/shared";
+import { INSTRUCTION_ALLOW, INSTRUCTION_BLOCK, INSTRUCTION_BLOCKED_WORDS, INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_HELD_WORDS, INSTRUCTION_HOLD_KINDS, INSTRUCTION_MAX_FILES, INSTRUCTION_REVIEW_CHECKLIST, INSTRUCTION_REVIEW_STANDARD, INSTRUCTION_TOTAL_MAX_BYTES, type InstructionFilesResult } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { decisions, projects, runners as runnersTable, settings, ticketMerges, ticketMessages, tickets, type SkillFinding } from "../db/schema.js";
+import { agents, decisions, projects, runners as runnersTable, settings, ticketMerges, ticketMessages, tickets, type SkillFinding } from "../db/schema.js";
 import { record } from "./activity.js";
 import { byLoad, securityReviewers } from "./review-policy.js";
 import { SkillError } from "./skills.js";
@@ -132,7 +132,7 @@ export function reviewBody(p: { name: string; review: Pick<OpenReview, "id" | "s
   }
   return [
     UNTRUSTED_NOTICE.replace("the proposer or fetched from the internet", "people who write to the project's repository").replace(" and the reason given", ""),
-    `Security review of the agent instruction files in the project **${p.name}** (review ${p.review.id}), read from main at commit ${p.review.commit.slice(0, 12)} (${p.review.source === "connect" ? "found when the project was connected" : "changed on main by a commit Boss Man did not merge"}). Agents on this project start without these files until the owner answers.`,
+    `Security review of the agent instruction files in the project **${p.name}** (review ${p.review.id}), read from main at commit ${p.review.commit.slice(0, 12)} (${p.review.source === "connect" ? "found when the project was connected" : "changed on main by a commit Boss Man did not merge"}). No agent on this project loads these files until the owner answers.`,
     INSTRUCTION_REVIEW_STANDARD,
     `Files: ${p.review.files.length}. Bundle hash: ${p.review.bundleHash}`,
     "Give your verdict with the skills tool, action instruction_verdict, passing this review id as proposalId and the bundle hash above, a verdict (recommend / recommend with conditions / advise against), a short summary, conditions, and findings. Each finding names a file and a line range (the numbers below). A verdict that cites a file or lines that do not exist is refused.",
@@ -221,7 +221,7 @@ export function instructionReviewsService(db: Db, deps: Deps) {
     const review = unreviewed
       ? `NOT REVIEWED: ${open.reviewBy === "owner" ? "no Security Reviewer was available to read them" : "the review did not finish"}. Check them yourself: ${INSTRUCTION_REVIEW_CHECKLIST.map((l, i) => `${i + 1}. ${l}`).join(" ")}`
       : `Security review${open.reviewerName ? ` by ${open.reviewerName}` : ""}: ${VERDICT_WORDS[open.verdict!]}. ${open.verdictSummary ?? ""}${open.conditions?.length ? ` Conditions: ${open.conditions.join("; ")}.` : ""}${open.findings?.length ? ` ${open.findings.length} finding(s); the project's settings page lists each file and line.` : ""}`;
-    const question = `${advise ? "WARNING, the Security Reviewer advises against these files. " : ""}The project "${p.name}" has its own agent instruction files ${where}: ${open.files.length} file${open.files.length === 1 ? "" : "s"} (${names}${more}). Until you answer, agents on this project start without them and each ticket says so. Allow loads them in every run on this project; Block never loads them. ${review}`;
+    const question = `${advise ? "WARNING, the Security Reviewer advises against these files. " : ""}The project "${p.name}" has its own agent instruction files ${where}: ${open.files.length} file${open.files.length === 1 ? "" : "s"} (${names}${more}). ${INSTRUCTION_HELD_WORDS} Allow loads them in every run on this project. Block keeps them out: ${INSTRUCTION_BLOCKED_WORDS} ${review}`;
     const [row] = await db
       .insert(decisions)
       .values({ companyId: p.companyId, kind: "question", tier: "owner", question, options: [INSTRUCTION_ALLOW, INSTRUCTION_BLOCK], recommendedOption: advise || unreviewed ? INSTRUCTION_BLOCK : INSTRUCTION_ALLOW, dedupeKey: `instruction-review:${open.id}`, context: { type: "instruction_review", reviewId: open.id, projectId } })
@@ -240,7 +240,11 @@ export function instructionReviewsService(db: Db, deps: Deps) {
     const p = await projectOf(projectId);
     if (!s || !open || !p || open.status !== "in_review") return;
     if (!open.reviewBy) {
-      const pool = (await securityReviewers(db, p.companyId)).filter((a) => !a.paused);
+      const named = (await securityReviewers(db, p.companyId)).filter((a) => !a.paused);
+      // The review itself is a run on the held project, so a reviewer whose program can't leave the files out would wait for
+      // the very answer its verdict leads to. Such a reviewer is passed over; with no other, the owner gets the checklist.
+      const able = named.length ? await db.select({ id: agents.id }).from(agents).where(and(inArray(agents.id, named.map((a) => a.id)), inArray(agents.agentKind, [...INSTRUCTION_HOLD_KINDS]))) : [];
+      const pool = named.filter((a) => able.some((x) => x.id === a.id));
       const reviewer = deps.createTicket ? ((await byLoad(db, pool))[0] ?? null) : null;
       // Claimed first, so two passes never pick two reviewers; the task is made next and written back.
       const claimed = await patch(projectId, (cur) => (cur?.open?.id === open.id && !cur.open.reviewBy ? { ...cur, open: { ...cur.open, reviewBy: reviewer ? "reviewer" : "owner", reviewerId: reviewer?.id ?? null, reviewerName: reviewer?.name ?? null } } : null));

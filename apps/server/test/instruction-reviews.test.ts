@@ -9,11 +9,11 @@ import { and, eq } from "drizzle-orm";
 import { INSTRUCTION_ALLOW, INSTRUCTION_BLOCK, isInstructionFile, type InstructionFilesResult, type MainLogResult, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, decisions, projects, runners as runnersTable, settings, ticketMerges, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, decisions, projects, runners as runnersTable, settings, ticketMerges, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { bundleHashOf, instructionReviewsService, reviewBody, stateKey } from "../src/services/instruction-reviews.js";
 import { gateMergeMessage } from "../src/services/missed-merges.js";
-import { INSTRUCTIONS_UNHOLDABLE } from "../src/services/scheduler.js";
+import { instructionsUnholdable } from "../src/services/scheduler.js";
 import { recordTicketMerge } from "../src/services/ticket-merges.js";
 import { nameSecurityReviewer } from "./helpers.js";
 import { signedInOwner } from "./helpers/owner-session.js";
@@ -299,7 +299,31 @@ describe("while the card is open, and after the owner answers", () => {
     expect(c.starts).toHaveLength(0);
     const [w] = await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id));
     expect(w!.status).not.toBe("launched");
-    expect(JSON.stringify(await c.db.select().from(decisions).where(eq(decisions.companyId, c.company.id)))).toContain(INSTRUCTIONS_UNHOLDABLE.slice(0, 40));
+    expect(JSON.stringify(await c.db.select().from(decisions).where(eq(decisions.companyId, c.company.id)))).toContain(instructionsUnholdable("review", "claude", false)!);
+  });
+
+  it("an agent whose program can't leave the files out waits, and is told the way out: the card while it is open, another program after a Block", async () => {
+    const { c, card } = await opened();
+    expect(card.question).toContain("Agents on other programs (Codex, Antigravity) can't leave them out, so they wait.");
+    await c.db.update(agents).set({ agentKind: "codex" }).where(eq(agents.id, c.worker.id));
+    await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Codex work", assigneeAgentId: c.worker.id });
+    await c.scheduler.tick();
+    expect(c.starts.filter((s) => s.agentKind === "codex")).toHaveLength(0);
+    expect(JSON.stringify(await c.db.select().from(decisions).where(eq(decisions.companyId, c.company.id)))).toContain("Answer the card about those files, or move the agent to Claude Code or OpenCode");
+    // After a Block there is no card left to answer, so the reason must not send anyone to one.
+    expect(instructionsUnholdable("blocked", "codex", true)).toMatch(/blocked by the owner.*Move the agent to Claude Code or OpenCode$/);
+    expect(instructionsUnholdable("blocked", "codex", true)).not.toContain("card");
+    expect(instructionsUnholdable("review", "opencode", true)).toBeNull();
+  });
+
+  it("a Security Reviewer whose program can't leave the files out is passed over, so the owner's card still comes", async () => {
+    const c = (ctx = await setup());
+    await c.db.update(agents).set({ agentKind: "codex" }).where(eq(agents.id, c.reviewer.id));
+    c.push(sha("b"), REPO_FILES);
+    await c.connect();
+    await until(async () => (await c.cards()).length === 1, "the card, with no review task to wait for");
+    expect(await c.reviewTasks()).toHaveLength(0);
+    expect((await c.cards())[0]!.question).toContain("NOT REVIEWED");
   });
 
   it("Allow: the next run loads the files, and the page shows the outcome", async () => {

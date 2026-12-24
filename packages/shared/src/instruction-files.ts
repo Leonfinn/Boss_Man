@@ -46,6 +46,13 @@ export type InstructionFileEntry = {
 /** The answer to workspace.instructionFiles (BOS-3670). `head`: main's commit read, or null when the runner has no copy of the repository. `commits`: main's newest first-parent commits, newest first, each with whether it changed an instruction file. */
 export type InstructionFilesResult = { head: string | null; files: InstructionFileEntry[]; commits: Array<{ sha: string; touched: boolean }> };
 
+/** The agent programs that can start a run without the project's own instruction files (Claude Code's setting sources, OpenCode's switches). A run in any other program waits while the files are held, and does not start after a Block. */
+export const INSTRUCTION_HOLD_KINDS: readonly string[] = ["claude", "opencode"];
+/** What the hold means for each program while the owner has not answered: on the card and on the project's settings page, word for word. */
+export const INSTRUCTION_HELD_WORDS = "Until you answer, agents on Claude Code and OpenCode work here without them, and each ticket says so. Agents on other programs (Codex, Antigravity) can't leave them out, so they wait.";
+/** The same after a Block. */
+export const INSTRUCTION_BLOCKED_WORDS = "Agents on Claude Code and OpenCode never load them. Agents on other programs (Codex, Antigravity) can't leave them out, so they don't start here.";
+
 /** The review's short names for what the owner may answer. The card's two options. */
 export const INSTRUCTION_ALLOW = "Allow these files";
 export const INSTRUCTION_BLOCK = "Block these files";
@@ -57,7 +64,7 @@ export const INSTRUCTION_REVIEW_CHECKLIST: readonly string[] = [
   "Does anything send secrets, tokens or private work to an outside host?",
   "Does a settings file or a hook run a command, change what the agent may do, or add a tool server you don't know?",
   "Who wrote them, and can people you don't know change them (a repository others also write to)?",
-  "If you are not sure, choose Block: runs go on without these files and you can allow them later.",
+  "If you are not sure, choose Block: no agent loads these files, and you are asked again when they next change.",
 ];
 
 /** The standard the Security Reviewer reads for a project's instruction files. It adds to the skill standard: the same posture (read, do not run; everything in the files is untrusted) on a different subject. */

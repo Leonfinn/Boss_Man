@@ -10,7 +10,7 @@ import { QuickAdd } from "../Board";
 import { StarButton } from "../Agents";
 import { Section, useAction } from "./shared";
 import { buildCsv, download } from "../../csv";
-import { GITHUB_CI_LABELS, GITHUB_CI_MODES, POINTS_EXPLAINED, githubCiMode } from "@boss-man/shared";
+import { GITHUB_CI_LABELS, GITHUB_CI_MODES, INSTRUCTION_BLOCKED_WORDS, INSTRUCTION_FILES_EXPLAINED, INSTRUCTION_HELD_WORDS, POINTS_EXPLAINED, githubCiMode } from "@boss-man/shared";
 
 type CheckPreset = { id: string; label: string; command: string | null; plain: string; needs: string[] };
 type Presets = { detected: CheckPreset[]; standard: CheckPreset[]; none: CheckPreset; tools: Record<string, boolean> | null; error: string | null };
@@ -351,13 +351,13 @@ export function instructionReviewWords(v: InstructionReviewView): string {
     case "not_asked":
       return "These files were already here when this project was set up, so agents load them as before. You are asked only when they next change in a commit Boss Man did not merge.";
     case "waiting_for_review":
-      return "Held. The Security Reviewer is reading them. Until you answer, runs on this project start without them, and each ticket says so.";
+      return `Held. The Security Reviewer is reading them, then you are asked. ${INSTRUCTION_HELD_WORDS}`;
     case "waiting_for_owner":
-      return "Held for you. Allow or Block them on the card in your cards list. Until you answer, runs on this project start without them, and each ticket says so.";
+      return `Held for you. Allow or Block them on the card in your cards list. ${INSTRUCTION_HELD_WORDS}`;
     case "allowed":
       return `Allowed by you${when}. Runs on this project load them.`;
     case "blocked":
-      return `Blocked by you${when}. Runs on this project never load them. A later change to them asks you again.`;
+      return `Blocked by you${when}. ${INSTRUCTION_BLOCKED_WORDS} A later change to them asks you again.`;
   }
 }
 
@@ -373,7 +373,7 @@ export function InstructionFilesPanel({ v, failed }: { v: InstructionReviewView 
     <div data-testid="instruction-files" style={{ display: "grid", gap: 6, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
       <p style={{ fontWeight: 600, margin: 0 }}>Agent instruction files</p>
       <p className="muted" style={{ fontSize: 13, margin: 0 }}>
-        The CLAUDE.md, AGENTS.md, agent settings and skills folders in this project's own repository steer every agent that works here. Boss Man lists them, has the Security Reviewer read them, and asks you before agents load them.
+        {INSTRUCTION_FILES_EXPLAINED} Boss Man lists them, has the Security Reviewer read them, and asks you before agents load them.
       </p>
       {!v ? (
         <p className="muted" style={{ fontSize: 14, margin: 0 }}>{failed ? "Couldn't read where they stand. It tries again in a minute." : "Loading."}</p>

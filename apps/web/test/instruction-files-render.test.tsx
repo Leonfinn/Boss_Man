@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
+import { INSTRUCTION_FILES_EXPLAINED } from "@boss-man/shared";
 import { InstructionFilesPanel, instructionReviewWords, type InstructionReviewView } from "../src/pages/settings/Projects";
 import { contentEdgeProblems } from "./content-edge";
 
@@ -87,6 +88,9 @@ describe("the words for each state", () => {
     expect(instructionReviewWords({ status: "waiting_for_owner", held: true, files: [] })).toContain("Held for you");
     expect(instructionReviewWords({ status: "allowed", held: false, files: [], decidedAt: "2026-12-05T12:00:00Z" })).toMatch(/^Allowed by you on /);
     expect(instructionReviewWords({ status: "blocked", held: true, files: [] })).toContain("never load them");
+    // The programs that can't leave the files out don't run "without them": they wait, and after a Block they don't start.
+    for (const s of ["waiting_for_review", "waiting_for_owner"] as const) expect(instructionReviewWords({ status: s, held: true, files: [] })).toMatch(/other programs \(Codex, Antigravity\).*they wait/);
+    expect(instructionReviewWords({ status: "blocked", held: true, files: [] })).toMatch(/other programs \(Codex, Antigravity\).*don't start here/);
     for (const s of ["not_checked", "no_files", "not_asked", "waiting_for_review", "waiting_for_owner", "allowed", "blocked"] as const) expect(instructionReviewWords({ status: s, held: false, files: [] })).not.toMatch(/hash|bundle|sha/i);
   });
 });
@@ -100,12 +104,13 @@ describe.skipIf(!browser)("the instruction files panel in a real browser (BOS-36
         const got = await page.evaluate(read);
         const by = (s: string) => got.find((g) => g.state === s)!;
         expect(by("owner").text).toContain("Agent instruction files");
+        expect(by("owner").text).toContain(INSTRUCTION_FILES_EXPLAINED);
         expect(by("owner").text).toContain("Held for you.");
         expect(by("owner").text).toContain("Security Reviewer: recommend with conditions.");
         expect(by("owner").text).toContain("Tells the agent to push to main without review");
         expect(by("owner").text).toContain(".claude/settings.json");
         expect(by("owner").link).toBe("#/decisions/dddddddd-1111-4111-8111-111111111111");
-        expect(by("review").text).toContain("The Security Reviewer is reading them.");
+        expect(by("review").text).toContain("The Security Reviewer is reading them, then you are asked.");
         expect(by("allowed").text).toMatch(/Allowed by you on /);
         expect(by("blocked").text).toMatch(/Blocked by you on /);
         expect(by("none").text).toContain("None found.");
