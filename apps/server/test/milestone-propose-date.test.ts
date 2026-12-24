@@ -128,7 +128,7 @@ describe("roadmap propose_date (BOS-3745)", () => {
     expect(logged.some((r) => r.summary.includes("not applied"))).toBe(true);
     const told = await ctx.db.select().from(wakes).where(and(eq(wakes.agentId, ctx.pm.id), eq(wakes.reason, "milestone date answered")));
     expect(told).toHaveLength(1);
-    expect(told[0]!.note).toMatch(/kept the old date/);
+    expect(told[0]!.note).toContain(`it stays ${OLD}`);
     await c.close();
   });
 
