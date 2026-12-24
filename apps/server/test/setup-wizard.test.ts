@@ -121,6 +121,15 @@ describe("the setup wizard (R56)", () => {
     expect(two.ceo.fundingSourceId).toBeNull();
   });
 
+  it("BOS-4646: a single funding source whose provider can't run the CEO's harness is not attached to the CEO", async () => {
+    const c = (ctx = await setup());
+    const source = (await c.req("POST", "/api/funding-sources", { name: "OpenAI", kind: "api_credit", provider: "openai" })).json() as { id: string };
+    const claudeCeo = (await c.req("POST", "/api/companies", { name: "Mismatch Co" })).json() as { ceo: { id: string; fundingSourceId: string | null } };
+    expect(claudeCeo.ceo.fundingSourceId).toBeNull();
+    const codexCeo = (await c.req("POST", "/api/companies", { name: "Matching Co", ceo: { name: "CEO", agentKind: "codex" } })).json() as { ceo: { id: string; fundingSourceId: string | null } };
+    expect(codexCeo.ceo.fundingSourceId).toBe(source.id);
+  });
+
   it("BOS-4646: the company item ticks from the purpose, and Boss Man's regular jobs do not tick the first ticket item", async () => {
     const c = (ctx = await setup());
     const { company } = (await c.req("POST", "/api/companies", { name: "Purpose Co" })).json() as { company: { id: string } };
