@@ -343,7 +343,7 @@ describe("24-hour live replay: unticking Wait for GitHub CI (15-16 Dec, BOS-4325
     };
 
     for (const row of DEC16_LINE) {
-      // Cross the 15:30 UTC owner untick: flip wait_for_ci = false in Postgres and wake all in-flight CI waits.
+      // Cross the 15:30 UTC owner untick: change the project's GitHub CI setting (BOS-4370) and wake all in-flight CI waits.
       if (phase === "before" && row.at >= DEC16_WINDOW.untickAt) {
         phase = "stopping";
         await setMode("review_only");

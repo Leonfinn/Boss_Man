@@ -3,19 +3,21 @@
 // pull request upkeep, the bossman-ci branch sweep and the merge settings' setters. Each is a review service method moved
 // out whole: it takes the service as `this` (so calls to other methods go through the assembled object, where tests spy
 // on them) and the shared context as `ctx`. review.ts keeps one delegate line per method.
-import { and, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { branchCommitFor, imagesJobLines as imagesJobLines_ } from "./images-job.js";
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { isGateMergeOf, MAIN_LOG_MAX, mergeMessageTicket, wakeCeoIfLiveUnplaced } from "./missed-merges.js";
 import { mergeFacts, recordedMergeKeys, recordTicketMerge } from "./ticket-merges.js";
-import { ciBranchFor, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, gatesMerges, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
-import { agents, checkResults, companies, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
+import { ciBranchFor, gatesMerges, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, runsBeforeReview,ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
+import { agents, checkResults, companies, decisions, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
 import { actionsRefusalKind, CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
 import { activeCiPause, pauseCiToken } from "./ci-token-pause.js";
 import { ciBudgetWaitWords } from "./github-write-limiter.js";
 import { clearMergeCards } from "./decisions.js";
+import { mergeContext } from "./decision-context.js";
 import { record } from "./activity.js";
 import { mergeLineApproved } from "./merge-line-conflicts.js";
+import { clearPauseDates, pendingPreflight } from "./review-holds.js";
 import { MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, ReviewError, type GitTemplates, type LandingView } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
@@ -145,8 +147,11 @@ export class NoCiCopy extends Error {
  */
 export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, ciCopy = false): Promise<(CommitChecks & { sha: string; copy?: string }) | null> {
   const { deps, ticketWithRepo } = ctx;
-  const { t, repoUrl, gitHost, gitApiBase } = await ticketWithRepo(ticketId, companyId);
+  const { t, repoUrl, gitHost, gitApiBase, githubCi } = await ticketWithRepo(ticketId, companyId);
   if (!t.branch || t.mergeCommit || t.systemState === "done" || !deps.gitHosts) return null;
+  // BOS-4625: on a project that never sends a copy to GitHub (no merge run, no run before review) and with no pull request
+  // open, neither a bossman-ci branch nor the ticket branch is there to read. A pull request does push the ticket branch.
+  if (gitHost === "github" && !runsBeforeReview(githubCi) && !t.pullRequestNumber) return null;
   const a = repoUrl ? parseRepoUrl(repoUrl) : null;
   const token = await deps.gitToken?.(t.companyId);
   if (!a || (gitHost !== "github" && gitHost !== "gitea") || !gitApiBase || !token) return null;
@@ -175,11 +180,13 @@ export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, tick
  * that refuses the token is said plainly, never shown as "no checks".
  */
 export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<string | null> {
+  let gates = true;
   try {
-    // BOS-4243: a project set to "before a release only" or "off" never pushes a merge copy, so the "no CI copy yet" line below
-    // would promise one. Say what is true instead; the ticket itself carries the "GitHub CI was not used" line at its merge.
+    // BOS-4243: a project set to "before a release only" or "off" never sends a copy to GitHub, so the "no CI copy yet" line
+    // below would promise one. Say what is true instead; the ticket itself carries the "GitHub CI was not used" line at its merge.
     const own = await ctx.ticketWithRepo(ticketId, companyId);
-    if (own.gitHost === "github" && !gatesMerges(own.githubCi) && !own.t.mergeCommit && own.t.systemState !== "done") {
+    gates = own.gitHost !== "github" || gatesMerges(own.githubCi);
+    if (own.gitHost === "github" && !runsBeforeReview(own.githubCi) && !own.t.mergeCommit && own.t.systemState !== "done") {
       return `GitHub CI is not used for this project (set to "${GITHUB_CI_LABELS[githubCiMode(own.githubCi)].label}"): Boss Man pushes no merge copy, so there is no CI run on this ticket.`;
     }
     const r = await this.branchChecksOrThrow(ticketId, companyId, true);
@@ -196,6 +203,7 @@ export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketI
     return `${what}: passed${c.total ? ` (${c.total} check${c.total === 1 ? "" : "s"})` : ""}.`;
   } catch (err) {
     if (err instanceof NoCiCopy) {
+      if (!gates) return `CI on the merge copy ${err.copy}: none. This project's merges send no copy to GitHub; one is pushed only before review of a change to CI or image files. The ticket's own branch is never pushed, so there is no CI on it.`;
       const l = await this.landing(ticketId);
       const merging = l?.state === "running" && !l.stale;
       // BOS-4239: stacked ahead in the merge queue, it pushes no copy of its own while the one behind runs for it.
@@ -220,8 +228,10 @@ export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketI
 export async function imagesJobLines(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<string[] | null> {
   try {
     const { deps, ticketWithRepo, db } = ctx;
-    const { t, repoUrl, gitHost, gitApiBase } = await ticketWithRepo(ticketId, companyId);
+    const { t, repoUrl, gitHost, gitApiBase, githubCi } = await ticketWithRepo(ticketId, companyId);
     if (!t.branch || t.mergeCommit || t.systemState === "done" || !deps.gitHosts || gitHost !== "github" || !gitApiBase) return null;
+    // BOS-4625: no bossman-ci/<ticket> run exists when the project does not use GitHub CI.
+    if (!runsBeforeReview(githubCi)) return null;
     const a = repoUrl ? parseRepoUrl(repoUrl) : null;
     const token = await deps.gitToken?.(t.companyId);
     if (!a || !token) return null;
@@ -655,22 +665,113 @@ export async function syncPullRequests(this: ReviewSelf, ctx: ReviewCtx) {
  */
 const ciBranchTicket = (branch: string): string | null => (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(branch.slice(CI_BRANCH_PREFIX.length)) ? branch.slice(CI_BRANCH_PREFIX.length) : null);
 
+/** BOS-4308: maximum bossman-ci/* branch deletes attempted per 30-minute pass (at most 10/hour across all passes). */
+export const CI_BRANCH_MAX_DELETES_PER_PASS = 5;
+/** BOS-4308: live bossman-ci/* branch ceiling per repository (keep under 25 live, 0 un-deleted leftovers older than 24 h once caught up). */
+export const CI_BRANCH_CEILING = 25;
+/** BOS-4308: age threshold after which an un-deleted bossman-ci/* branch whose ticket is merged, closed or gone alerts the CEO once caught up (open tickets are never flagged). */
+export const CI_BRANCH_STALE_MS = 24 * 3_600_000;
+/** BOS-4308: consecutive branch-delete failures allowed before stopping the repo's pass and alerting the CEO (> 5, i.e. 6+). */
+export const CI_BRANCH_MAX_CONSECUTIVE_FAILURES = 5;
+
+async function hasOpenCiSweepAlert(db: ReviewCtx["db"], companyId: string, repo: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: decisions.id })
+    .from(decisions)
+    .where(
+      and(
+        eq(decisions.companyId, companyId),
+        eq(decisions.status, "open"),
+        sql`${decisions.context}->'ladder'->>'kind' = 'ci_branch_sweep'`,
+        sql`${decisions.context}->'ciBranchSweep'->>'repo' = ${repo}`,
+      ),
+    )
+    .limit(1);
+  return !!row;
+}
+
+/** BOS-4308: how long an answered sweep card keeps the sweep quiet about the same reasons for the same repo. */
+export const CI_BRANCH_ALERT_QUIET_MS = 24 * 3_600_000;
+type CiSweepReason = "over_ceiling" | "failures" | "stale";
+const CI_SWEEP_REASONS: readonly CiSweepReason[] = ["over_ceiling", "failures", "stale"];
+
+/**
+ * BOS-4308: the reasons the CEO already answered for this repo in the last 24 hours, read from the answered cards' rows (never
+ * from memory, so a restart does not bring the card back). A card withdrawn by hand counts as answered; one the sweep withdrew
+ * itself (back within limits) does not. A card from before reasons were recorded quietens every reason.
+ */
+async function answeredCiSweepReasons(db: ReviewCtx["db"], companyId: string, repo: string, now: Date): Promise<Set<CiSweepReason>> {
+  const rows = await db
+    .select({ context: decisions.context })
+    .from(decisions)
+    .where(
+      and(
+        eq(decisions.companyId, companyId),
+        sql`${decisions.context}->'ladder'->>'kind' = 'ci_branch_sweep'`,
+        sql`${decisions.context}->'ciBranchSweep'->>'repo' = ${repo}`,
+        sql`(${decisions.status} = 'answered' or (${decisions.status} = 'withdrawn' and coalesce(${decisions.context}->'withdrawn'->>'by', '') <> 'system'))`,
+        sql`${decisions.answeredAt} >= ${new Date(now.getTime() - CI_BRANCH_ALERT_QUIET_MS).toISOString()}`,
+      ),
+    );
+  // not state: a local built fresh from the database rows on each call.
+  const out = new Set<CiSweepReason>();
+  for (const r of rows) {
+    const reasons = (r.context as { ciBranchSweep?: { reasons?: unknown } } | null)?.ciBranchSweep?.reasons;
+    const list = Array.isArray(reasons) ? reasons.filter((x): x is CiSweepReason => CI_SWEEP_REASONS.includes(x as CiSweepReason)) : CI_SWEEP_REASONS;
+    for (const x of list) out.add(x);
+  }
+  return out;
+}
+
+async function clearCiSweepAlert(db: ReviewCtx["db"], companyId: string, repo: string, note: string, at: Date): Promise<void> {
+  await db
+    .update(decisions)
+    .set({
+      status: "withdrawn",
+      answeredAt: at,
+      dedupeKey: null,
+      context: mergeContext({ withdrawn: { by: "system", note, at: at.toISOString() } }),
+    })
+    .where(
+      and(
+        eq(decisions.companyId, companyId),
+        eq(decisions.status, "open"),
+        sql`${decisions.context}->'ladder'->>'kind' = 'ci_branch_sweep'`,
+        sql`${decisions.context}->'ciBranchSweep'->>'repo' = ${repo}`,
+      ),
+    );
+}
+
 /**
  * BOS-1749: deletes bossman-ci/* branches on each GitHub project's repo whose commit is older than `maxAgeMs` and whose ticket
- * has no CI wait running here. Catches what the gate's own cleanup missed (a restart mid-check, a refused delete). Only
- * branches named bossman-ci/ are ever listed or deleted (git-hosts.ts). Repos and tokens come from the projects themselves.
- * BOS-4242: it is also the one place the gate's CI branches are deleted, in one pass (never at each push or merge), so a
+ * has no CI wait or pre-review run active here. Catches what the gate's own cleanup missed (a restart mid-check, a refused delete).
+ * Only branches named bossman-ci/ are ever listed or deleted (git-hosts.ts). Repos and tokens come from the projects themselves.
+ * BOS-4242: it is also the one place the gate's CI branches are deleted, in one throttled pass (never at each push or merge), so a
  * ticket's branch lives from its first push until it merges or its ticket is gone. A branch is kept while its ticket is open
- * and unmerged (backlog, ready, in progress, blocked, waiting, review) and while a merge of that ticket is running; a merged
- * ticket, including one still watching its after-merge checks, has its branch deleted in the next pass. A ticket not in the
- * table any more counts as gone, so its branch goes as before.
+ * and unmerged (backlog, ready, in progress, blocked, waiting, review), while a merge of that ticket is running, or while a
+ * pre-review GitHub CI run is active; a merged ticket, including one still watching its after-merge checks, has its branch deleted
+ * in a later pass. A ticket not in the table any more counts as gone, so its branch uses the 6-hour age rule.
+ * BOS-4308: capped at CI_BRANCH_MAX_DELETES_PER_PASS (5) deletes per 30-minute pass (at most 10/hour), routed through BOS-4241's
+ * hourly GitHub write limiter. Every delete refusal is logged with branch, token name, HTTP status and redacted message rather than
+ * swallowed silently. Raises one CEO alert card (withdrawn once back within limits) if a pass sees > 25 live branches, > 5
+ * consecutive delete failures, or an un-deleted branch > 24 h old whose ticket is merged, closed or gone (never for open tickets).
  */
-export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs = 6 * 3_600_000): Promise<{ repos: number; deleted: string[]; failed: number }> {
-  const { db, deps, ciWaits, prTarget, landings } = ctx;
+export async function sweepCiBranches(
+  this: ReviewSelf,
+  ctx: ReviewCtx,
+  maxAgeMs = 6 * 3_600_000,
+  opts?: { maxDeletes?: number },
+): Promise<{ repos: number; deleted: string[]; failed: number }> {
+  const { db, deps, ciWaits, prTarget, landings, ciSweepFailures } = ctx;
   const out = { repos: 0, deleted: [] as string[], failed: 0 };
   if (!deps.gitHosts) return out;
+  const maxDeletes = Math.max(0, Math.floor(opts?.maxDeletes ?? CI_BRANCH_MAX_DELETES_PER_PASS));
+  const log = deps.log ?? ((message: string) => console.warn(message));
+  const now = deps.now ? deps.now() : new Date();
+  const nowMs = now.getTime();
   const rows = await db.select({ id: projects.id, companyId: projects.companyId, repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase }).from(projects).where(eq(projects.gitHost, "github"));
   const seen = new Set<string>(); // not state: local to this call
+  let attempted = 0;
   for (const p of rows) {
     const target = await prTarget(p.companyId, p.repoUrl, p.gitHost, p.gitApiBase, p.id).catch(() => null);
     if (!target) continue;
@@ -678,10 +779,11 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
     if (seen.has(key)) continue;
     seen.add(key);
     out.repos++;
+    const repoName = `${target.cfg.owner}/${target.cfg.repo}`;
     try {
       // BOS-4242: while GitHub's rate-limit wait for this repo is active (BOS-4319), make no call and keep its branches for
       // a later pass instead of sleeping on the wait inside the delete pass.
-      if (await deps.githubRateLimit?.active(`${target.cfg.owner}/${target.cfg.repo}`).catch(() => null)) continue;
+      if (await deps.githubRateLimit?.active(repoName).catch(() => null)) continue;
       // BOS-4242/BOS-4238: ref and commit reads stay on GIT_TOKEN; deletes go out with the second account's GIT_CI_TOKEN
       // when the company granted one (never falling back to GIT_TOKEN), and make no call while that token is paused.
       const ciToken = await deps.gitCiToken?.(p.companyId).catch(() => undefined);
@@ -690,36 +792,162 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
       const deleteTokenName = ciDelete ? "GIT_CI_TOKEN" : "GIT_TOKEN";
       const deleteCfg = ciDelete ? { ...target.cfg, tokenName: "GIT_CI_TOKEN" } : target.cfg;
       const deleteToken = ciDelete ? ciToken! : target.token;
-      for (const b of await deps.gitHosts.ciBranchRefs(target.cfg, target.token)) {
-        if (ciWaits.has(b.branch.slice(CI_BRANCH_PREFIX.length))) continue;
+      const refs = await deps.gitHosts.ciBranchRefs(target.cfg, target.token);
+      let streak = ciSweepFailures.get(key) ?? 0;
+      let lastRefusal: string | null = null;
+      let deletedThisRepo = 0;
+      let failedThisRepo = 0;
+      let keptOpen = 0;
+      let activeRuns = 0;
+      let eligibleLeft = 0;
+      let staleUndeleted = 0;
+      let deletesStopped = attempted >= maxDeletes;
+      for (const b of refs) {
+        const suffix = b.branch.slice(CI_BRANCH_PREFIX.length);
+        if (ciWaits.has(suffix)) {
+          activeRuns++;
+          continue;
+        }
         const id = ciBranchTicket(b.branch);
-        const state = id ? await ciBranchState(db, id, landings) : "unknown";
+        // BOS-4308: never delete a branch whose ticket has an active pre-review GitHub CI run (in memory or recorded in DB).
+        if (id && (deps.preflightActive?.(id) || (await pendingPreflight(db, id, now)))) {
+          activeRuns++;
+          continue;
+        }
+        const info = id ? await ciBranchState(db, id, landings) : { state: "unknown" as const, lastActivityAt: null };
         // BOS-4242: a known open (or running) ticket keeps its branch; a known merged/done ticket loses it in this pass
         // whatever the commit age. BOS-1749's 6-hour rule applies only to a branch whose ticket is gone from the table or
         // whose name is not a ticket id, and only those branches cost the extra commit-date read.
-        if (state === "keep") continue;
-        if (state === "unknown" && Date.now() - (await deps.gitHosts.ciBranchCommittedAt(target.cfg, target.token, b.sha)) < maxAgeMs) continue;
+        if (info.state === "keep") {
+          keptOpen++;
+          continue;
+        }
+        if (deletesStopped) {
+          if (info.state === "delete") {
+            eligibleLeft++;
+            if (info.lastActivityAt && nowMs - info.lastActivityAt.getTime() >= CI_BRANCH_STALE_MS) staleUndeleted++;
+          }
+          continue;
+        }
+        let unknownAgeMs: number | null = null;
+        if (info.state === "unknown") {
+          unknownAgeMs = nowMs - (await deps.gitHosts.ciBranchCommittedAt(target.cfg, target.token, b.sha));
+          if (unknownAgeMs < maxAgeMs) continue;
+        }
+        attempted++;
+        if (attempted >= maxDeletes) deletesStopped = true;
         const res = await deps.gitHosts.deleteCiBranch(deleteCfg, deleteToken, b.branch, { tokenName: deleteTokenName, companyId: p.companyId, projectId: p.id });
         if (res.ok) {
           out.deleted.push(b.branch);
+          deletedThisRepo++;
+          streak = 0;
+          ciSweepFailures.set(key, 0);
           continue;
         }
         out.failed++;
+        failedThisRepo++;
+        eligibleLeft++;
+        if (
+          (unknownAgeMs !== null && unknownAgeMs >= CI_BRANCH_STALE_MS) ||
+          (info.lastActivityAt && nowMs - info.lastActivityAt.getTime() >= CI_BRANCH_STALE_MS)
+        ) {
+          staleUndeleted++;
+        }
+        streak++;
+        ciSweepFailures.set(key, streak);
         const refusal = res.refusal;
+        const statusText = refusal?.status ? `HTTP ${refusal.status}` : "no HTTP status";
+        const saidText = refusal?.said ?? "no reason returned";
+        lastRefusal = `${statusText}: ${saidText}`;
+        // BOS-4308: log every delete refusal explicitly rather than swallowing errors silently.
+        log(`CI branch sweep (${repoName}): refused deleting ${b.branch} with ${deleteTokenName} (${lastRefusal}; consecutive failures: ${streak})`);
         const kind = refusal ? actionsRefusalKind(refusal.status, refusal.said, { rateLimited: refusal.rateLimited }) : "other";
         // BOS-4242: a rate-limited refusal stops this pass so it stops asking GitHub for every remaining branch; the rest
-        // wait for the next pass (at least ten minutes on).
-        if (kind === "rate_limited") break;
+        // wait for the next pass (30 minutes on).
+        if (kind === "rate_limited") {
+          deletesStopped = true;
+          continue;
+        }
         // BOS-4238: a refused second account (suspended, blocked or revoked) pauses it and stops further deletes for this
         // company; GIT_TOKEN is never used in its place.
         if (ciDelete && refusal && kind === "stopped") {
           await pauseCiToken(db, p.companyId, refusal).catch(() => undefined);
-          break;
+          deletesStopped = true;
+          continue;
         }
+        // BOS-4308: once consecutive delete failures pass 5, stop hitting GitHub in this pass and raise the CEO alert card below.
+        if (streak > CI_BRANCH_MAX_CONSECUTIVE_FAILURES) deletesStopped = true;
+      }
+      // BOS-4308 (infra review): a pass with no failed delete that was not stopped early tried every eligible branch, so
+      // nothing refused is left. The refused branches went another way (deleted by hand, or GitHub deleted them but the
+      // answer was lost), so the streak ends here; otherwise only a later successful delete could end it and the card
+      // would stay open, and come back after each answer.
+      if (failedThisRepo === 0 && !deletesStopped && eligibleLeft === 0 && streak !== 0) {
+        streak = 0;
+        ciSweepFailures.set(key, 0);
+      }
+      const remaining = refs.length - deletedThisRepo;
+      const overCeiling = refs.length > CI_BRANCH_CEILING;
+      const tooManyFailures = streak > CI_BRANCH_MAX_CONSECUTIVE_FAILURES;
+      const caughtUp = attempted < maxDeletes || failedThisRepo > 0;
+      const staleOver24h = caughtUp ? staleUndeleted : 0;
+      const hasStaleOver24h = staleOver24h > 0;
+      if (overCeiling || tooManyFailures || hasStaleOver24h) {
+        const reasonCodes: CiSweepReason[] = [...(overCeiling ? ["over_ceiling" as const] : []), ...(tooManyFailures ? ["failures" as const] : []), ...(hasStaleOver24h ? ["stale" as const] : [])];
+        // BOS-4308 (infra review): after the CEO answers, stay quiet about the same reasons for 24 hours; a new reason raises
+        // a card sooner. A failed read raises nothing this pass (the next pass reads again).
+        const answered = deps.alert ? await answeredCiSweepReasons(db, p.companyId, repoName, now).catch(() => null) : null;
+        const newReason = !!answered && reasonCodes.some((r) => !answered.has(r));
+        if (deps.alert && newReason && !(await hasOpenCiSweepAlert(db, p.companyId, repoName).catch(() => false))) {
+          const breakdown = [
+            `${keptOpen} kept for open tickets`,
+            ...(activeRuns > 0 ? [`${activeRuns} active CI`] : []),
+            `${eligibleLeft} eligible for deletion`,
+            ...(deletedThisRepo > 0 ? [`${deletedThisRepo} deleted this pass`] : []),
+          ].join(", ");
+          const reasons: string[] = [];
+          if (overCeiling) reasons.push(`saw ${refs.length} live bossman-ci/* branches (ceiling: ${CI_BRANCH_CEILING}; ${breakdown})`);
+          if (hasStaleOver24h) {
+            reasons.push(`left ${staleOver24h} un-deleted bossman-ci/* ${staleOver24h === 1 ? "branch" : "branches"} older than 24 hours once caught up`);
+          }
+          if (tooManyFailures) reasons.push(`hit ${streak} consecutive branch-delete failures (limit: ${CI_BRANCH_MAX_CONSECUTIVE_FAILURES}${lastRefusal ? `; last refusal: ${lastRefusal}` : ""})`);
+          await deps.alert({
+            companyId: p.companyId,
+            kind: "ci_branch_sweep",
+            from: "ceo",
+            why: `CI branch sweep on ${repoName} ${reasons.join(" and ")}`,
+            dedupeKey: `ci-branch-sweep:${p.companyId}:${repoName}:${nowMs}`,
+            context: {
+              ciBranchSweep: {
+                repo: repoName,
+                reasons: reasonCodes,
+                branches: refs.length,
+                remaining,
+                keptOpen,
+                eligibleLeft,
+                staleUndeleted,
+                consecutiveFailures: streak,
+                ceiling: CI_BRANCH_CEILING,
+              },
+            },
+            question:
+              `The leftover CI branch sweep on ${repoName} ${reasons.join(" and ")}. ` +
+              `Boss Man caps deletes at ${CI_BRANCH_MAX_DELETES_PER_PASS} per 30-minute pass (at most ${CI_BRANCH_MAX_DELETES_PER_PASS * 2}/hour) through the hourly GitHub write limiter to keep live bossman-ci/* branches under ${CI_BRANCH_CEILING} (with no un-deleted branch whose ticket is merged, closed or gone older than 24 hours once caught up). ` +
+              `Check server logs for the logged refusals, review merge_line_records (what: "github_calls"), and check ${deleteTokenName}'s access if deletes keep failing.`,
+          });
+        }
+      } else if (remaining <= CI_BRANCH_CEILING && streak === 0) {
+        await clearCiSweepAlert(
+          db,
+          p.companyId,
+          repoName,
+          `CI branch sweep on ${repoName} is back within limits (${remaining} live bossman-ci/* branches, 0 un-deleted leftovers older than 24 hours, 0 consecutive failures).`,
+          now,
+        ).catch(() => undefined);
       }
     } catch (err) {
       out.failed++;
-      deps.log?.(`CI branch sweep for ${p.repoUrl ?? "a project"} failed: ${(err as Error).message}`);
+      log(`CI branch sweep (${repoName}) failed: ${(err as Error).message}`);
     }
   }
   return out;
@@ -730,15 +958,15 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
  * server started one and lost it); `delete`: the ticket exists and has merged or closed, including one still `watching` its
  * after-merge checks; `unknown`: there is no such ticket, so BOS-1749's 6-hour age rule decides.
  */
-async function ciBranchState(db: ReviewCtx["db"], ticketId: string, landings: ReviewCtx["landings"]): Promise<"keep" | "delete" | "unknown"> {
-  const [row] = await db.select({ state: tickets.systemState, mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, ticketId));
-  if (!row) return "unknown";
-  if (landings.get(ticketId)?.state === "running") return "keep";
-  return row.mergeCommit === null && row.state !== "done" ? "keep" : "delete";
+async function ciBranchState(db: ReviewCtx["db"], ticketId: string, landings: ReviewCtx["landings"]): Promise<{ state: "keep" | "delete" | "unknown"; lastActivityAt: Date | null }> {
+  const [row] = await db.select({ state: tickets.systemState, mergeCommit: tickets.mergeCommit, lastActivityAt: tickets.lastActivityAt }).from(tickets).where(eq(tickets.id, ticketId));
+  if (!row) return { state: "unknown", lastActivityAt: null };
+  if (landings.get(ticketId)?.state === "running") return { state: "keep", lastActivityAt: row.lastActivityAt };
+  return { state: row.mergeCommit === null && row.state !== "done" ? "keep" : "delete", lastActivityAt: row.lastActivityAt };
 }
 
-/** BOS-4242: the longest the gate's CI branches may wait between delete passes; a merge or a push can only bring the next pass forward, never run one of its own. */
-export const CI_BRANCH_BATCH_MS = 10 * 60_000;
+/** BOS-4242/BOS-4308: minimum interval between CI branch delete passes (30 minutes × max 5 deletes = at most 10 deletes/hour). */
+export const CI_BRANCH_BATCH_MS = 30 * 60_000;
 
 export type CiBranchPassResult = { deletes: number; failed: number };
 

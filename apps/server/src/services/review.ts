@@ -33,9 +33,9 @@ export function reviewService(
   const ctx = reviewContext(db, deps);
   // `reviewState`, not `state`: settle and others have a local `state` (the review verdict) that would hide it.
   const { state: reviewState, gate, mergeCarry, mergeRetarget, mergeTurnMinutes, templates, ownerSignoffOpen } = ctx;
-  // BOS-4242: the one throttled delete pass for the gate's CI branches; the merge gate asks for it, the minute sweep runs a
-  // queued pass, and the 5/30-minute idle timer runs the BOS-1749 leftover sweep without queueing one.
-  const ciBranches = ciBranchBatcher();
+  // BOS-4242/BOS-4308: the one throttled delete pass for the gate's CI branches (at most 5 deletes per 30-min pass, ≤10/hour);
+  // the merge gate asks for it, the minute sweep runs a queued pass, and the 5/30-minute idle timer runs the leftover sweep without queueing one.
+  const ciBranches = ciBranchBatcher({ now: deps.now ? () => deps.now!().getTime() : undefined });
   const log = deps.log ?? ((message: string) => console.warn(message));
   const startCiBranchPass = (go: (sweep: () => Promise<{ deleted: string[]; failed: number }>) => Promise<CiBranchPassResult> | null): Promise<CiBranchPassResult> | null => {
     // Only the server in charge deletes (a standby's own sweep would race it); a standby returns null and the leader runs it.

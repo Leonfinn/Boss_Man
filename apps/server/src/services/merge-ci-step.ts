@@ -7,7 +7,7 @@ import { fullCheckAtGate, fullCheckAtGateOn, githubCiMode, gatesMerges, githubCi
 import { agents, checkJobs, checkResults, companies, projects, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
-import { CI_PAUSED, CiPublishError, ciAfterGatePassMs, ciStops, createCiStop, publishAndWait as ciPublishAndWait, RERUN_REFUSED, timedOutJobs, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
+import { CI_PAUSED, CiPublishError, cancelRefusalOf, ciAfterGatePassMs, ciStops, createCiStop, publishAndWait as ciPublishAndWait, RERUN_REFUSED, stoppedPushRefusal, timedOutJobs, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
 import { ciBudgetWaitWords, publishCiBranch } from "./github-write-limiter.js";
 import { describeCiWait, gaveUpReason, readCiWaitBudget, type CiWaitBudget } from "./ci-wait-budget.js";
 import { BASELINE_RUNS, CANT_RERUN_EXIT, describeSlow, FLAKE_RETRY_KIND, flakeDecision, gateRerunCommand, namedTestFiles, RETRIES_PER_WEEK, RETRY_WINDOW_MS, retryCounts, SLOW_RETRIES_PER_WEEK, SLOW_ROW_PREFIX, slowJobs, slowRetryCounts, TOUCHED_EXIT, type SlowEvidence, type SlowJob } from "./ci-flake.js";
@@ -115,6 +115,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         await ensureCiIdentityCard(db, t.companyId, ciToken);
         // BOS-2345: with that token granted, the gate's Actions writes (the one flake retry, re-run, cancel) go out with it first.
         // BOS-4238: a refusal of that token as suspended, blocked or revoked is kept as a pause, and GIT_TOKEN never stands in for it.
+        // BOS-4254: the runner pushes the merge copy with that same token, so a refused push is read the same way.
         // BOS-4241: carry companyId and projectId so Actions writes go through the per-project hourly write limiter.
         target = { ...target, companyId: t.companyId, projectId: t.projectId, ...(ciToken ? { actionsToken: ciToken, pause: ciPauseGate(db, t.companyId) } : {}) };
         resolvedCi = target;
@@ -199,6 +200,9 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
             }
             return res;
           } catch (err) {
+            // BOS-4254: GitHub refused the second account's push as suspended, blocked or revoked: nothing reached GitHub, so there is
+            // no copy to cancel or delete, and neither call is made with the refused token.
+            if (stoppedPushRefusal(target, err)) ciPushed = false;
             const msg = err instanceof Error ? err.message : String(err);
             if (/couldn't push/i.test(msg)) {
               const result = classifyGitPushError(msg);
@@ -286,7 +290,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
       deps.gitHosts!.cancelRuns({ ...target.cfg, tokenName }, token, commit, { tokenName, companyId: t.companyId, projectId: t.projectId }).catch((err: Error) => ({ cancelled: 0, still: null, refused: err.message.slice(0, 200) }));
     // BOS-2345: the second account's token first; GIT_TOKEN cancels what it left going. Cancelled counts add up.
     // BOS-4238: not when GitHub refused the second account as suspended, blocked or revoked: then nothing more is asked.
-    const asked = await withActionsToken(target, cancel, (r) => r.still === 0, (r) => (r.status !== undefined || r.rateLimited ? { status: r.status, said: r.said ?? r.refused ?? "", ...(r.rateLimited ? { rateLimited: true } : {}) } : null));
+    const asked = await withActionsToken(target, cancel, (r) => r.still === 0, cancelRefusalOf, "cancel");
     if (asked.paused) {
       const sha = commit.slice(0, 12);
       await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Stopped waiting for GitHub CI on ${sha}${because}. ${CI_PAUSED}: GitHub refused the second account's token (${asked.paused.said.slice(0, 120)}), so Boss Man didn't cancel its GitHub run and did not use your own token instead. The run goes on and no longer counts: ignore a GitHub email about ${sha}.` });

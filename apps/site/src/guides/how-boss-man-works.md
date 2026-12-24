@@ -42,7 +42,7 @@ A feature can sit on the roadmap and on the public feedback portal. A feature do
 
 **Task**: one piece of work an agent does in a project, with Done when lines, a risk level and a review. One or more tasks deliver a feature: a small feature needs one task, a bigger one needs several.
 
-To link a task to a feature, choose the feature under **Part of feature** when you add the task, or later on the task's page under **Roadmap, feature and dependencies**. When the first task of a feature starts, the feature moves to In progress. When all its tasks are done, it moves to Released. If the company has a production [deploy target](/guides/deploys), it also waits until one of its tasks has been deployed there.
+To link a task to a feature, choose the feature under **Part of feature** when you add the task, or later on the task's page under **Roadmap, feature and dependencies**. When the first task of a feature starts, the feature moves to In progress. When all its tasks are done and live, it moves to Released by itself. A task with nothing to put live, such as research, counts as live once it is done. Cancelled tasks don't hold the feature back, but a feature whose tasks were all cancelled is not released.
 
 Work that is not a feature, such as an internal fix, a test or a server chore, is a task with no feature.
 
@@ -55,7 +55,7 @@ Work that is not a feature, such as an internal fix, a test or a server chore, i
 - **Task 2**: Send the confirmation email as a link that opens on the phone
 - **Task 1 is split into sub-tasks**: one to draw the new form, one to build it
 
-Task 1 waits until both of its sub-tasks are done. When Task 1 and Task 2 are done, the feature shows as Released.
+Task 1 waits until both of its sub-tasks are done. When Task 1 and Task 2 are done and live, the feature shows as Released.
 
 ### Which one to add
 
@@ -70,7 +70,7 @@ Decisions is the page where Boss Man asks you things. Plans to approve, permissi
 
 ## Reviews and the merge queue
 
-When an agent finishes a task, another agent reviews it. Approved work joins the merge queue, where Boss Man runs the project's checks and merges it if they pass. By default, high and critical work also needs your sign-off, and you approve its plan first. Change this in **Settings › Reviews**. See [Review and risk](/guides/review-and-risk) for who checks work at each risk level.
+When an agent finishes a task, another agent reviews it. If the task changes the same files as approved work that hasn't merged yet, it waits for that work first and the board marks it **Held**. Approved work joins the merge queue, where Boss Man runs the project's checks and merges it if they pass. By default, high and critical work also needs your sign-off, and you approve its plan first. Change this in **Settings › Reviews**. See [Review and risk](/guides/review-and-risk) for who checks work at each risk level.
 
 ![A task's path: it starts in the backlog, is built by an agent, is reviewed by another agent, goes through the merge queue and ends as done.](/img/tickets-path.svg =1160x560 narrow=/img/tickets-path-narrow.svg:360x1016 "A task's path from backlog to done.")
 

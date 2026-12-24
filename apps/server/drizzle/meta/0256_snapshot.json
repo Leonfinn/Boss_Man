@@ -1,5 +1,5 @@
 {
-  "id": "4f169bea-faa6-46e7-8945-8f00c0dca15d",
+  "id": "027c51ed-4e37-4433-97a6-49a2c185e0b6",
   "prevId": "911d6c28-4f2c-43fa-9a70-e341867778f1",
   "version": "7",
   "dialect": "postgresql",
@@ -5591,6 +5591,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "signin_stop_reason": {
+          "name": "signin_stop_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "used_up_until": {
           "name": "used_up_until",
           "type": "timestamp with time zone",
@@ -9056,7 +9062,7 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true,
-          "default": "'off'"
+          "default": "'every_merge'"
         },
         "github_writes_per_hour": {
           "name": "github_writes_per_hour",
@@ -10478,6 +10484,12 @@
         "agy_signin_checked_at": {
           "name": "agy_signin_checked_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "agy_stop_reason": {
+          "name": "agy_stop_reason",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         },
