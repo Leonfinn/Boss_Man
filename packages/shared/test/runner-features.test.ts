@@ -29,6 +29,8 @@ const KNOWN_FEATURES = [
   "branch-state",
   "migration-adopt",
   "antigravity",
+  // BOS-4470 adds "trial-merge" (23): the runner answers workspace.trialMerge, the same-files hold's clash test.
+  "trial-merge",
 ] as const;
 
 describe("RUNNER_FEATURES", () => {

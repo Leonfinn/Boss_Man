@@ -3,7 +3,7 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { AGY_SIGNIN_NEEDED, type RunnerEvent } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, decisions, deployTargets, deploys, runners, runs, tickets, wakes } from "../src/db/schema.js";
@@ -66,6 +66,8 @@ describe("classifyRunError", () => {
     ["Claude AI usage limit reached|1700000000", "account"],
     ["Invalid API key", "account"],
     ["The agent could not parse the tool answer", "other"],
+    // BOS-4616: the runner checks agy again by itself, so the work goes back in line; the runner's reading holds it with the reason.
+    [`${AGY_RUN_STOPPED} because Boss Man couldn't confirm that Google's agy tool keeps other programs away from its sign-in.`, "transient"],
   ])("%s is %s", (text, kind) => {
     expect(classifyRunError(text)).toBe(kind);
   });

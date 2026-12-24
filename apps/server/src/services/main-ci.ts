@@ -15,7 +15,7 @@ import { findReleaseManager } from "./release-log.js";
 import { isBackgroundLaneTitle } from "./check-gate.js";
 import { CI_PAUSED, rerunRunWith } from "./ci-publish.js";
 import { ciPauseGate } from "./ci-token-pause.js";
-import { errorLines, jobTimeLimit, readFailureLog, MAX_LINE, MAX_LINES, type GitHostConfig, type WorkflowJob, type WorkflowRun, type gitHostService } from "./git-hosts.js";
+import { errorLines, jobTimeLimit, readFailureLog, MAX_LINE, MAX_LINES, REHEARSAL_RUN_NAME, type CommitComment, type GitHostConfig, type WorkflowJob, type WorkflowRun, type gitHostService } from "./git-hosts.js";
 
 /** The owner's switch: absent means on. Server-wide, like the other background watchers. */
 export const MAIN_CI_SWITCH = "main_ci_watch";
@@ -48,6 +48,45 @@ const STUCK_MS = 24 * 60 * 60_000;
 const MAX_GAPS = 10;
 const GAP_SHOWN_MS = 7 * 24 * 60 * 60_000;
 
+/**
+ * BOS-4154: the failure reports the Release and Publish workflows leave as commit comments (scripts/ci-failure-report.mjs),
+ * which outlive a deleted run. Only a comment written by the workflow's own token counts: anyone with a GitHub account can
+ * comment on a public repo's commit, and what is read here becomes the text of a ticket an agent acts on.
+ */
+export const REPORT_AUTHOR = "github-actions[bot]";
+const REPORT_MARKER = "bossman-ci-failure";
+/** A report older than this is never opened as a ticket (the first read has no mark, and must not dig up old failures). */
+const REPORT_MAX_AGE_MS = 48 * 60 * 60_000;
+/** A report whose run is still going waits for the run to be read; after this it is used as it is. */
+const REPORT_RUN_WAIT_MS = 60 * 60_000;
+const REPORT_MAX_LINES = 50;
+
+export type FailureReport = { workflow: string; job: string; step: string; runId: number; attempt: number; lines: string[] };
+
+/** The report in a commit comment, or null when it isn't one (wrong author, no marker line, unreadable): a comment is only text. */
+export function parseFailureReport(c: Pick<CommitComment, "author" | "body">): FailureReport | null {
+  if (c.author !== REPORT_AUTHOR) return null;
+  const m = new RegExp(`^<!-- ${REPORT_MARKER} (\\{.*\\}) -->`).exec(c.body.split(/\r?\n/, 1)[0] ?? "");
+  if (!m) return null;
+  let meta: Record<string, unknown>;
+  try {
+    meta = JSON.parse(m[1]!) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const text = (v: unknown) => (typeof v === "string" && v.trim() ? redactForModel(v.replace(/\s+/g, " ").trim().slice(0, 200)) : null);
+  const workflow = text(meta.workflow);
+  const job = text(meta.job);
+  const step = text(meta.step);
+  const runId = Number(meta.runId);
+  if (!workflow || !job || !step || !Number.isInteger(runId) || runId <= 0) return null;
+  const rows = c.body.split(/\r?\n/);
+  const open = rows.findIndex((l) => l.trim() === "```");
+  const close = rows.length - 1 - [...rows].reverse().findIndex((l) => l.trim() === "```");
+  const lines = open >= 0 && close > open ? rows.slice(open + 1, close).slice(-REPORT_MAX_LINES).map((l) => redactForModel(l.length > MAX_LINE ? `${l.slice(0, MAX_LINE)}…` : l)) : [];
+  return { workflow, job, step, runId, attempt: Number.isInteger(Number(meta.attempt)) && Number(meta.attempt) > 0 ? Number(meta.attempt) : 1, lines };
+}
+
 /** The parent's rule, carried on every ticket this opens. */
 export const NEVER_WEAKEN = "Fix the cause. Never make CI green by weakening a test: no skipping, loosening an assertion, raising a time limit or deleting the check just to pass.";
 
@@ -72,7 +111,8 @@ export type Suspect = { sha: string; message: string; reason: string };
  * and the gate can tell main's known failure from a branch's own. `scope`: repo path prefixes (redScope); null or
  * absent means unknown, and an unknown scope holds every merge, as before R40.
  */
-export type OpenFailure = { ticketId: string; workflow: string; runs: string[]; mainAt?: string; lastGreen?: string | null; suspects?: Suspect[]; job?: string; step?: string; named?: string[]; scope?: string[] | null };
+/** path (BOS-4205): the workflow's file (.github/workflows/x.yml), so an owner card linking it is matched; absent on older entries. */
+export type OpenFailure = { ticketId: string; workflow: string; runs: string[]; path?: string; mainAt?: string; lastGreen?: string | null; suspects?: Suspect[]; job?: string; step?: string; named?: string[]; scope?: string[] | null };
 /** Runs between two ids that were never read because they fell off the pages read (BOS-2468): the recorded reason they got no ticket. */
 export type ReadGap = { afterId: number; beforeId: number; at: string };
 /**
@@ -105,8 +145,14 @@ export type PublishFailureNotice = {
   failedSteps: Array<{ job: string; step: string }>;
 };
 
-/** BOS-4159: Release and Publish images workflows route to the Release Manager (else CEO), never main's newest merger. */
+/** BOS-4148: a run of release.yml that releases nothing (git-hosts.ts names it). Its file is the Release workflow's, so only the name tells. */
+export function isRehearsalWorkflow(name: string): boolean {
+  return name.trim().toLowerCase() === REHEARSAL_RUN_NAME.toLowerCase();
+}
+
+/** The Release itself (never a rehearsal of it): what someone waiting on a press is told about. */
 export function isReleaseWorkflow(name: string, path?: string): boolean {
+  if (isRehearsalWorkflow(name)) return false;
   const n = name.trim().toLowerCase();
   const p = (path ?? "").trim().toLowerCase();
   return n === "release" || p === "release.yml" || p.endsWith("/release.yml");
@@ -118,7 +164,8 @@ export function isPublishWorkflow(name: string, path?: string): boolean {
   return n === "publish images" || p === "publish.yml" || p.endsWith("/publish.yml");
 }
 
-export const isReleaseOrPublishWorkflow = (name: string, path?: string): boolean => isReleaseWorkflow(name, path) || isPublishWorkflow(name, path);
+/** BOS-4159: these never go to main's newest merger (releaseOwner: the Release Manager, else the CEO; a rehearsal, the CEO). */
+export const isReleaseOrPublishWorkflow = (name: string, path?: string): boolean => isRehearsalWorkflow(name) || isReleaseWorkflow(name, path) || isPublishWorkflow(name, path);
 
 const RELEASE_CARD_RE = /actions\/workflows\/release\.yml|\brelease\.yml\b|\bactions\s*(?:→|->|>)\s*release\b|\b(?:start|run|press|re-run|rerun|re-press|repress)\s+(?:the\s+)?release\b|\brelease\s*(?:→|->|>)\s*run workflow\b/i;
 
@@ -143,13 +190,17 @@ type ProjectState = {
   /** BOS-3969: run id → how many times the watcher asked GitHub to re-run a hiccup, capped at MAX_HICCUP_RERUNS. */
   reruns?: Record<string, number>;
   /** BOS-3969: open non-code hiccup tickets (refused/capped re-runs, or non-push startup_failure), kept apart from R40's `open`. */
-  hiccups?: Record<string, { ticketId: string; workflow: string; runs: string[] }>;
+  hiccups?: Record<string, OpenHiccup>;
   gaps?: ReadGap[];
+  /** BOS-4154: the id of the newest commit comment read for failure reports (every comment up to it has been judged). */
+  commentMark?: number;
   /** BOS-4159: newest finished Publish images run on main, read before a Release card is raised. */
   latestPublish?: LatestPublishRun;
   /** BOS-4159: open ticket on the release owner's queue collecting cancelled Release runs when no press ticket is open. */
   cancelledReleaseTicketId?: string;
 };
+/** BOS-3969: an open hiccup ticket. `path` (BOS-4205): the workflow's file, on hiccups recorded since. */
+export type OpenHiccup = { ticketId: string; workflow: string; runs: string[]; path?: string };
 
 /** The newest failed Publish images run on main for this company (or one project), or null if green/unknown (BOS-4159). */
 export async function latestPublishFailure(db: Db, companyId: string, projectId?: string | null): Promise<PublishFailureNotice | null> {
@@ -207,6 +258,17 @@ export function formatPublishFailureWarning(pub: PublishFailureNotice): string {
 export async function mainCiFailures(db: Db, projectId: string): Promise<OpenFailure[]> {
   const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, STATE_KEY(projectId)));
   return Object.values((row?.value as ProjectState | undefined)?.open ?? {});
+}
+
+/**
+ * BOS-4205: every failure the watcher still holds open for a project, code failures and hiccups alike. An entry is
+ * dropped by the watcher on the next finished run of that workflow that no longer shows it, so "held" means "no run
+ * has passed since". Whether its ticket is still open is the caller's read.
+ */
+export async function mainCiHeldFailures(db: Db, projectId: string): Promise<{ failures: OpenFailure[]; hiccups: OpenHiccup[] }> {
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, STATE_KEY(projectId)));
+  const s = row?.value as ProjectState | undefined;
+  return { failures: Object.values(s?.open ?? {}), hiccups: Object.values(s?.hiccups ?? {}) };
 }
 
 /** The part of the repo a path belongs to (R40): `apps/<x>/`, `packages/<x>/`, else its top folder; a file at the root is itself. */
@@ -417,9 +479,9 @@ export function mainCiService(
     return out;
   }
 
-  /** The company's live Release Manager, or the CEO when the company has none (BOS-4159). */
-  async function releaseOwner(companyId: string): Promise<{ agentId: string | null; name: string | null; isReleaseManager: boolean }> {
-    const rm = await findReleaseManager(db, companyId);
+  /** The company's live Release Manager, or the CEO when the company has none (BOS-4159). A rehearsal's red goes to the CEO (BOS-4148). */
+  async function releaseOwner(companyId: string, workflow = ""): Promise<{ agentId: string | null; name: string | null; isReleaseManager: boolean }> {
+    const rm = isRehearsalWorkflow(workflow) ? null : await findReleaseManager(db, companyId);
     if (rm) return { agentId: rm.id, name: rm.name, isReleaseManager: true };
     const [ceo] = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
     return { agentId: ceo?.id ?? null, name: ceo?.name ?? null, isReleaseManager: false };
@@ -465,6 +527,25 @@ export function mainCiService(
       .from(tickets)
       .where(and(eq(tickets.companyId, companyId), inArray(tickets.id, ids), ne(tickets.systemState, "done")));
     return openTickets.map((t) => ({ ...t, version: ticketVersion.get(t.id) ?? null }));
+  }
+
+  /**
+   * BOS-4159 and BOS-4154: a failed Release run is posted (the run link, the failing step, its error lines) on each open ticket
+   * blocked on an owner card for a Release press, and that ticket's assignee is woken, once per run and ticket. Used by the
+   * pass that reads the run and by the pass that reads the failure report of a run that was deleted before it could be read.
+   */
+  async function tellPressWaiters(companyId: string, runId: number, message: string, wakeNote: string, exceptTicketIds: ReadonlySet<string>) {
+    for (const wt of await releasePressWaiters(companyId)) {
+      if (exceptTicketIds.has(wt.id)) continue;
+      await say(wt.companyId, wt.id, message);
+      if (wt.assigneeAgentId && deps.notify) {
+        const [assignee] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, wt.assigneeAgentId), isNull(agents.retiredAt)));
+        if (assignee) {
+          const notify = deps.notify;
+          await tellOnce(`release press failed ${runId} ${wt.id}`, () => notify(assignee.id, { ticketId: wt.id, reason: "main CI failed", note: wakeNote, priority: 2 }), deps.log);
+        }
+      }
+    }
   }
 
   /** Record one line for a cancelled Release run on the waiting press ticket or the release owner's queue (BOS-4159). */
@@ -630,7 +711,7 @@ export function mainCiService(
       return;
     }
     const owner = isReleaseOrPublishWorkflow(workflow, run.path)
-      ? await releaseOwner(p.companyId)
+      ? await releaseOwner(p.companyId, workflow)
       : await db
           .select({ id: agents.id, name: agents.name })
           .from(agents)
@@ -657,16 +738,126 @@ export function mainCiService(
       "Boss Man opens one ticket per workflow hiccup and says here when main is green again.",
     ].join("\n");
     const t = await deps.createTicket(p.id, { title, body, assigneeAgentId: owner.agentId, urgent: isStartup, risk: "medium", state: "ready" });
-    hiccups[hKey] = { ticketId: t.id, workflow, runs: [run.url] };
+    hiccups[hKey] = { ticketId: t.id, workflow, runs: [run.url], ...(run.path ? { path: run.path } : {}) };
     await writeState(p.id, state);
     if (owner.agentId && deps.notify) {
       await tellOnce(`main CI hiccup ticket ${t.id}`, () => deps.notify!(owner.agentId!, { ticketId: t.id, reason: "main CI hiccup", note: `${title}: ${reason}`, priority: isStartup ? 2 : 1 }), deps.log);
     }
   }
 
+  /**
+   * BOS-4154: opens (or adds to) the ticket for a failure a workflow reported on the commit, when the run itself can't give
+   * it: a run deleted before the watcher read it (Release #12 was) leaves no job and no log, but the comment keeps the
+   * failing step and its last lines. A run the watcher reads itself is left to its own path (richer: suspects, scope).
+   * Comments are read oldest first; the mark moves up to the newest one judged, and stops just below a report whose run
+   * is still going, which is read again once the run has finished.
+   */
+  async function readFailureReports(
+    p: { id: string; companyId: string; name: string; repoUrl: string | null; defaultBranch: string },
+    cfg: GitHostConfig,
+    token: string,
+    state: ProjectState,
+    runs: WorkflowRun[],
+  ) {
+    if (typeof deps.gitHosts.recentCommitComments !== "function") return;
+    const comments = await deps.gitHosts.recentCommitComments(cfg, token, state.commentMark ?? 0);
+    if (!comments.length) return;
+    // not state: per-pass locals. `runs` holds the manual Release run read through quietWorkflowRuns too (BOS-2664).
+    const byId = new Map(runs.map((r) => [r.id, r]));
+    let hold: number | null = null;
+    for (const c of comments) {
+      const report = parseFailureReport(c);
+      const age = now().getTime() - Date.parse(c.createdAt);
+      if (!report || age > REPORT_MAX_AGE_MS) continue;
+      const run = byId.get(report.runId);
+      if (run && run.status !== "completed" && age < REPORT_RUN_WAIT_MS) {
+        hold ??= c.id;
+        continue;
+      }
+      // The watcher's own path judged this run (and opened or joined its ticket): nothing more to add.
+      if ((state.judged?.[report.runId] ?? 0) >= report.attempt) continue;
+      const runUrl = `${(p.repoUrl ?? "").replace(/\.git$/, "").replace(/\/+$/, "")}/actions/runs/${report.runId}`;
+      const key = keyOf(report.workflow, report.job, report.step);
+      // BOS-4159: a failed Release run is also told to the tickets waiting on a Release press (the ones the run's own pass would tell).
+      const releaseRun = isReleaseWorkflow(report.workflow);
+      const runLabel = run?.runNumber ? `Release run #${run.runNumber}` : `Release run ${report.runId}`;
+      const tellPress = (mainCiTicketId: string) =>
+        releaseRun
+          ? tellPressWaiters(
+              p.companyId,
+              report.runId,
+              [`${runLabel} failed on ${p.defaultBranch}: ${runUrl}`, "", `- Failing step: ${report.job} → ${report.step}`, "```", ...report.lines, "```", "", `The run is gone or too old to list; this is its failure report: ${c.url}`].join("\n"),
+              `${runLabel} failed at ${report.job} → ${report.step} (${runUrl}). Error lines are posted on this ticket.`,
+              new Set([mainCiTicketId]),
+            )
+          : Promise.resolve();
+      if (deps.joinFault) await deps.joinFault({ companyId: p.companyId, mainKey: key, url: runUrl, line: `Main's CI failed at ${report.job} → ${report.step}.` }).catch((err: Error) => deps.log?.(`main CI: joining a check fault failed: ${err.message}`));
+      const known = state.open[key];
+      if (known && (await ticketOpen(known.ticketId))) {
+        if (!known.runs.includes(runUrl)) {
+          known.runs.push(runUrl);
+          const [t] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, known.ticketId));
+          if (t) await say(t.companyId, known.ticketId, `Failed again on main: ${runUrl} (${report.job} → ${report.step}). That run is gone, but its failure report on the commit is kept: ${c.url}`);
+          await writeState(p.id, state);
+          await tellPress(known.ticketId);
+        }
+        continue;
+      }
+      const title = `Main's CI is failing: ${report.workflow} / ${report.job} / ${report.step}`.slice(0, 200);
+      const [byHand] = (await db.select({ id: tickets.id, title: tickets.title, body: tickets.body }).from(tickets).where(and(eq(tickets.projectId, p.id), ne(tickets.systemState, "done"))))
+        .filter((t) => !(t.body ?? "").includes("Boss Man opens one ticket for each failing step") && t.title.toLowerCase().includes("main's ci is failing") && t.title.toLowerCase().includes(report.job.toLowerCase()) && t.title.toLowerCase().includes(report.step.toLowerCase()));
+      if (byHand) {
+        state.open[key] = { ticketId: byHand.id, workflow: report.workflow, runs: [runUrl] };
+        await writeState(p.id, state);
+        continue;
+      }
+      // BOS-4159: Release and Publish images failures go to the Release Manager (else CEO), never main's newest merger.
+      const who = isReleaseOrPublishWorkflow(report.workflow)
+        ? await (async () => {
+            const ro = await releaseOwner(p.companyId, report.workflow);
+            return { agentId: ro.agentId, ticketTitle: await ticketOfCommit(p.id, c.sha), byCeo: !ro.isReleaseManager, lead: null };
+          })()
+        : await breaker(p.id, p.companyId, c.sha);
+      const body = [
+        `A GitHub workflow failed on ${p.defaultBranch} in ${p.name}, and left its failure report on the commit (the run itself ${run ? "is still there" : "is gone or too old to list"}).`,
+        "",
+        `- Run: ${runUrl} (attempt ${report.attempt})`,
+        `- Workflow: ${report.workflow}`,
+        `- Job: ${report.job}`,
+        `- Step: ${report.step}`,
+        `- Report: ${c.url || "(on the commit)"}`,
+        `- The commit was ${short(c.sha)}.`,
+        who.ticketTitle ? `- That commit came from the ticket "${who.ticketTitle}" (that alone doesn't make it the cause).` : "- Boss Man couldn't tell which ticket that commit came from.",
+        "- No suspect list: with the run gone Boss Man can't compare it with the last green run. Read the lines below first.",
+        "",
+        "The last lines up to the failing step's error, as the workflow recorded them (secrets redacted):",
+        "```",
+        ...(report.lines.length ? report.lines : ["(the report holds no log lines)"]),
+        "```",
+        "",
+        NEVER_WEAKEN,
+        "",
+        "Boss Man opens one ticket for each failing step and adds later failed runs here. It says here when main is green again.",
+      ].join("\n");
+      const t = await deps.createTicket(p.id, { title, body, assigneeAgentId: who.agentId, urgent: true, risk: "medium", state: "ready" });
+      const named = namedFiles(report.lines);
+      const tree = named.length ? await Promise.resolve().then(() => deps.gitHosts.treePaths(cfg, token, c.sha)).catch(() => null) : null;
+      state.open[key] = { ticketId: t.id, workflow: report.workflow, runs: [runUrl], mainAt: c.sha, lastGreen: null, suspects: [], job: report.job, step: report.step, named, scope: redScope(named, null, tree) };
+      await writeState(p.id, state);
+      await record(db, { companyId: p.companyId, ticketId: t.id, kind: "main_ci_failure", summary: `Opened for a failure report on ${p.defaultBranch}`, at: now() });
+      const notify = deps.notify;
+      const agentId = who.agentId;
+      if (agentId && notify) await tellOnce(`main CI ticket ${t.id}`, () => notify(agentId, { ticketId: t.id, reason: "main CI failed", note: `Main's CI failed at ${report.job} → ${report.step}. ${NEVER_WEAKEN}`, priority: 2 }), deps.log);
+      await wakeWatchers(db, deps.notify, "github_main_failed", `${report.job} → ${report.step} on ${p.defaultBranch}, ticket ${t.id}`, { exceptTicketId: t.id }).catch(() => undefined);
+      await tellPress(t.id);
+    }
+    const newest = comments[comments.length - 1]!.id;
+    state.commentMark = hold !== null ? Math.max(hold - 1, state.commentMark ?? 0) : newest;
+  }
+
   async function watchProject(p: { id: string; companyId: string; name: string; repoUrl: string | null; gitHost: string | null; gitApiBase: string | null; defaultBranch: string }) {
     const prev: ProjectState = (await readState(p.id)) ?? { status: { state: "green" as const, detail: "", at: "" }, open: {} };
-    const state: ProjectState = { status: prev.status, open: { ...prev.open }, judged: { ...prev.judged }, reruns: { ...prev.reruns }, hiccups: { ...prev.hiccups }, gaps: [...(prev.gaps ?? [])], ...(prev.low !== undefined ? { low: prev.low } : {}), ...(prev.seen ? { seen: prev.seen } : {}), ...(prev.latestPublish ? { latestPublish: prev.latestPublish } : {}), ...(prev.cancelledReleaseTicketId ? { cancelledReleaseTicketId: prev.cancelledReleaseTicketId } : {}) };
+    const state: ProjectState = { status: prev.status, open: { ...prev.open }, judged: { ...prev.judged }, reruns: { ...prev.reruns }, hiccups: { ...prev.hiccups }, gaps: [...(prev.gaps ?? [])], ...(prev.commentMark !== undefined ? { commentMark: prev.commentMark } : {}), ...(prev.low !== undefined ? { low: prev.low } : {}), ...(prev.seen ? { seen: prev.seen } : {}), ...(prev.latestPublish ? { latestPublish: prev.latestPublish } : {}), ...(prev.cancelledReleaseTicketId ? { cancelledReleaseTicketId: prev.cancelledReleaseTicketId } : {}) };
     const stamp = now().toISOString();
     const setStatus = (s: MainCiStatus) => (state.status = { ...s, at: stamp });
     const addr = p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
@@ -714,7 +905,8 @@ export function mainCiService(
     if (state.low === undefined || !reached) {
       try {
         const have = new Set(runs.filter((r) => r.status === "completed").map((r) => r.name));
-        const quiet = (await deps.gitHosts.quietWorkflowRuns?.(cfg, token, p.defaultBranch)) ?? [];
+        // BOS-4148: 100 a workflow, not the default 5: rehearsals share the Release's file and would crowd out its last real run.
+        const quiet = (await deps.gitHosts.quietWorkflowRuns?.(cfg, token, p.defaultBranch, 100)) ?? [];
         const added = new Map<string, WorkflowRun>();
         for (const r of quiet.sort((a, b) => b.id - a.id)) if (EVENTS.has(r.event) && r.status === "completed" && !have.has(r.name) && !added.has(r.name)) added.set(r.name, r);
         for (const r of added.values()) extra.add(r.id);
@@ -876,6 +1068,25 @@ export function mainCiService(
         judged[run.id] = run.attempt;
         continue;
       }
+      // BOS-4148: a rehearsal that found nothing to rehearse ends green with its release job skipped. That says nothing
+      // either way, so an earlier red rehearsal stays open.
+      if (run.conclusion === "success" && isRehearsalWorkflow(workflow)) {
+        let ran: boolean;
+        try {
+          ran = (await deps.gitHosts.runJobs(cfg, token, run.id)).some((j) => j.name === "release" && j.conclusion !== "skipped");
+        } catch (err) {
+          deps.log?.(`main CI: couldn't read run ${run.id}: ${(err as Error).message}`);
+          break;
+        }
+        if (!ran) {
+          judged[run.id] = run.attempt;
+          if (run.id === newest.id && !newestFailed && Object.values(state.open).some((o) => o.workflow === workflow)) {
+            newestFailed = true;
+            failing++;
+          }
+          continue;
+        }
+      }
       let found: Failure[] = [];
       if (bad || hiccup) {
         try {
@@ -999,7 +1210,7 @@ export function mainCiService(
           .filter((t) => !(t.body ?? "").includes("Boss Man opens one ticket for each failing step") && t.title.toLowerCase().includes("main's ci is failing") && t.title.toLowerCase().includes(f.job.toLowerCase()) && t.title.toLowerCase().includes(f.step.toLowerCase()));
         if (byHand) {
           if (isFailure && deps.joinFault) await deps.joinFault({ companyId: p.companyId, mainKey: f.key, url: run.url, line: `Main's CI failed at ${f.job} → ${f.step}.` }).catch((err: Error) => deps.log?.(`main CI: joining a check fault failed: ${err.message}`));
-          state.open[f.key] = { ticketId: byHand.id, workflow, runs: [run.url] };
+          state.open[f.key] = { ticketId: byHand.id, workflow, runs: [run.url], job: f.job, step: f.step, ...(run.path ? { path: run.path } : {}) };
           continue;
         }
         // BOS-4342: don't open a new ticket for a run on a commit older than a merged or done fix for the same check;
@@ -1027,7 +1238,7 @@ export function mainCiService(
         // BOS-4159: Release and Publish images failures go to the Release Manager (else CEO), never main's newest merger.
         const who = isReleaseOrPublishWorkflow(workflow, run.path)
           ? await (async () => {
-              const ro = await releaseOwner(p.companyId);
+              const ro = await releaseOwner(p.companyId, workflow);
               const ticketTitle = await ticketOfCommit(p.id, top?.sha ?? first.headSha);
               return { agentId: ro.agentId, ticketTitle, byCeo: !ro.isReleaseManager, lead: null };
             })()
@@ -1074,7 +1285,7 @@ export function mainCiService(
         const named = namedFiles(f.lines);
         const tree = named.length ? await Promise.resolve().then(() => deps.gitHosts.treePaths(cfg, token, run.headSha)).catch(() => null) : null;
         const scope = redScope(named, run.path ?? null, tree);
-        state.open[f.key] = { ticketId: t.id, workflow, runs: [run.url], mainAt: run.headSha, lastGreen: green?.headSha ?? null, suspects: blame.suspects, job: f.job, step: f.step, named, scope };
+        state.open[f.key] = { ticketId: t.id, workflow, runs: [run.url], mainAt: run.headSha, lastGreen: green?.headSha ?? null, suspects: blame.suspects, job: f.job, step: f.step, named, scope, ...(run.path ? { path: run.path } : {}) };
         // Saved at once: if a later ticket in this pass fails, the next pass must not open this one again.
         await writeState(p.id, state);
         await record(db, { companyId: p.companyId, ticketId: t.id, kind: "main_ci_failure", summary: `Opened for a failing step on ${p.defaultBranch}`, at: now() });
@@ -1088,7 +1299,6 @@ export function mainCiService(
       // BOS-4159: when a Release run fails and an open ticket is blocked on an owner card for that Release press,
       // post the failing step, its error lines and the run link on that ticket and wake its assignee.
       if (isFailure && isReleaseWorkflow(workflow, run.path) && found.length) {
-        const waiters = await releasePressWaiters(p.companyId);
         const mainCiTicketIds = new Set(found.map((f) => state.open[f.key]?.ticketId).filter((id): id is string => !!id));
         const runLabel = run.runNumber ? `Release run #${run.runNumber}` : `Release run ${run.id}`;
         const stepBlocks = found.map((f) => [
@@ -1097,17 +1307,7 @@ export function mainCiService(
         ].join("\n"));
         const msg = [`${runLabel} failed on ${p.defaultBranch}: ${run.url}`, "", ...stepBlocks].join("\n");
         const stepSummary = found.map((f) => `${f.job} → ${f.step}`).join("; ");
-        for (const wt of waiters) {
-          if (mainCiTicketIds.has(wt.id)) continue;
-          await say(wt.companyId, wt.id, msg);
-          if (wt.assigneeAgentId && deps.notify) {
-            const [assignee] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, wt.assigneeAgentId), isNull(agents.retiredAt)));
-            if (assignee) {
-              const notify = deps.notify;
-              await tellOnce(`release press failed ${run.id} ${wt.id}`, () => notify(assignee.id, { ticketId: wt.id, reason: "main CI failed", note: `${runLabel} failed at ${stepSummary} (${run.url}). Error lines are posted on this ticket.`, priority: 2 }), deps.log);
-            }
-          }
-        }
+        await tellPressWaiters(p.companyId, run.id, msg, `${runLabel} failed at ${stepSummary} (${run.url}). Error lines are posted on this ticket.`, mainCiTicketIds);
       }
       // BOS-2795: the website republish is the "site" job of the Install test workflow (BOS-2787). A workflow can't
       // message Boss Man, so a failed run of that job tells the Release Manager here, once per run attempt (the run is
@@ -1157,6 +1357,13 @@ export function mainCiService(
           };
         }
       }
+    }
+    // BOS-4154: failures the workflows reported on the commit, for runs the pass above couldn't read (deleted before it ran).
+    // Not fatal: the runs read above still count, and the mark stays, so the next pass reads the comments again.
+    try {
+      await readFailureReports(p, cfg, token, state, runs);
+    } catch (err) {
+      deps.log?.(`main CI: couldn't read the failure reports on ${p.defaultBranch}: ${(err as Error).message}`);
     }
     // Move the mark up to just below the oldest run not judged yet (still going, or its jobs couldn't be read), so
     // the next pass pages back to it however many runs start meanwhile. A run stuck unfinished for a day stops holding it.
