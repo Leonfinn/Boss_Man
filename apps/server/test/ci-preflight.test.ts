@@ -8,7 +8,7 @@ import { activity, agents, checkJobs, checkResults, companies, projects, runners
 import { CHECK_QUEUE_MODE_KEY } from "../src/services/check-queue.js";
 import { checkRequestService } from "../src/services/check-request.js";
 import { checkHoldService } from "../src/services/check-hold.js";
-import { DEFER_ESCALATE_MS, DEFER_RETRY_MS, SUPERSEDED_DETAIL, ciPreflightService, hostRefusedPush, readsWorkflows } from "../src/services/ci-preflight.js";
+import { DEFER_ESCALATE_MS, DEFER_RETRY_MS, SUPERSEDED_DETAIL, activeDeferredFor, ciPreflightService, hostRefusedPush, readsWorkflows } from "../src/services/ci-preflight.js";
 import { CI_IMAGES_PATHS, touchesGithubOnlyJobs } from "../src/services/ci-publish.js";
 import { GitHostError } from "../src/services/git-hosts.js";
 import { openMergeFixRefs, pendingPreflight } from "../src/services/review-holds.js";
@@ -934,6 +934,39 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
     expect(h.wakes).toEqual([]);
   });
 
+  it("a restart partway through a merge-check-fix hold keeps the deferral; recover does not launch it and the fix going live starts it once", async () => {
+    const h = await held({ fixes: async () => ["BOS-4230"] });
+    await h.pf.start(h.t, h.s.agent, h.s.d);
+    await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
+    expect(h.s.publish).not.toHaveBeenCalled();
+    const restarted = h.restart();
+    expect(await restarted.recover()).toMatchObject({ launched: 0 });
+    expect(h.s.publish).not.toHaveBeenCalled();
+    expect(await restarted.holdState(h.s.ticket, "headcommit1")).toMatchObject({ state: "deferred", detail: expect.stringMatching(/BOS-4230/) });
+    expect(await restarted.retryDeferred()).toEqual({ started: 0 });
+    h.setFixes(async () => []);
+    expect(await restarted.retryDeferred()).toEqual({ started: 1 });
+    await vi.waitFor(() => expect(h.opened).toEqual([h.s.ticket]), { timeout: 5000 });
+    expect(h.s.publish).toHaveBeenCalledTimes(1);
+    expect(h.wakes).toEqual([]);
+  });
+
+  it("activeDeferredFor names a current deferral for the screens, ignores one being retried or answered, and extracts fix refs", async () => {
+    const { db } = await shared;
+    const [co] = await db.insert(companies).values({ name: `Co ${Math.random()}` }).returning();
+    const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Dev" }).returning();
+    const [a] = await db.insert(agents).values({ companyId: co!.id, name: "A", role: "worker", agentKind: "claude" } as never).returning();
+    const [mine] = await db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Mine", number: 1, assigneeAgentId: a!.id, systemState: "review" } as never).returning();
+    const now = Date.now();
+    await db.insert(checkResults).values({ companyId: co!.id, ticketId: mine!.id, sha: "head1", kind: "ci_preflight_deferred", passed: false, detail: `${a!.id}||push|${now}|GitHub refused the push` });
+    expect((await activeDeferredFor(db, [mine!.id])).get(mine!.id)).toEqual({ why: "push", fixes: [] });
+    // A newer start means a retry is running, so it is no longer described as held.
+    await db.insert(checkResults).values({ companyId: co!.id, ticketId: mine!.id, sha: "head1", kind: "ci_preflight_started", passed: false, detail: a!.id, at: new Date(now + 1000) });
+    expect((await activeDeferredFor(db, [mine!.id])).get(mine!.id)).toBeUndefined();
+    await db.insert(checkResults).values({ companyId: co!.id, ticketId: mine!.id, sha: "head1", kind: "ci_preflight_deferred", passed: false, detail: `${a!.id}||fix|${now + 2000}|Waits on BOS-4230, which fixes the merge check: x`, at: new Date(now + 3000) });
+    expect((await activeDeferredFor(db, [mine!.id])).get(mine!.id)).toEqual({ why: "fix", fixes: ["BOS-4230"] });
+  });
+
   it("a hand-in that waits for its quick check is held for an open fix when the check passes", async () => {
     const s = await setup({ files: [wf], ci: "passed", quick: "none" });
     const pf = ciPreflightService(s.db, { hosts: hosts() as never, timing: FAST, fixes: async () => ["BOS-4230"], context: async () => ({ target: { cfg, token: "x" }, prepare: async () => ({ status: "prepared", commit: "mergecommit1", tree: "t", targetSha: "mainhead1" }), publish: s.publish, unpublish: s.unpublish }) });
@@ -982,6 +1015,9 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
       "Couldn't push the merge commit to bossman-ci/x for the git host's CI: remote: error: File docs/suspend-demo.mp4 is 120.00 MB; this exceeds GitHub's file size limit of 100.00 MB\nremote: error: GH013: Repository rule violations found for refs/heads/bossman-ci/x.\nremote: error: pre-receive hook declined",
       "Couldn't push the merge commit to bossman-ci/x for the git host's CI: remote: error: GH013: Repository rule violations found for refs/heads/bossman-ci/x.\nremote: push declined due to repository rule violations\nremote: - push protection found a secret in docs/forbidden.txt",
       "git fetch failed (exit 128): fatal: not a git repository (or any of the parent directories): .git",
+      "Couldn't push the merge commit to bossman-ci/x for the git host's CI: remote: warning: File docs/big.bin is 60.00 MB\nfatal: the remote end hung up unexpectedly",
+      "Couldn't push the merge commit to bossman-ci/x for the git host's CI: fatal: the remote end hung up unexpectedly",
+      "Couldn't push the merge commit to bossman-ci/x for the git host's CI: fatal: early EOF",
       "EACCES: permission denied, mkdir '/tmp/x'",
       "timed out",
       "",

@@ -382,6 +382,8 @@ export type Ticket = {
   heldBeforeReview?: string | null;
   /** BOS-1906: with reviewStage "checking", where its quick check stands ("running now", "no. 3 in line"). */
   checkLine?: string | null;
+  /** BOS-4231: with reviewStage "checking", its quick check has passed and GitHub's CI before review is held: on a merge-check fix, or because the git host refused the push or was unreachable. */
+  checkDeferred?: { why: "push" | "fix"; fixes: string[] } | null;
   /** BOS-2435: the git host's build result for a card in Review; null with no git host or no branch. */
   build?: { state: "passed" | "failed" | "running" | "none" | "unavailable"; failing: string[] } | null;
   /** A reviewer passed it but holds the merge (BOS-808). */

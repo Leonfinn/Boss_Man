@@ -29,6 +29,7 @@ import { moveTicket, staleVersionMessage } from "./ticket-moves.js";
 import { derivedSignoff } from "./signoff.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
 import { heldBeforeReviewLine } from "./overlap-hold.js";
+import { activeDeferredFor } from "./ci-preflight.js";
 import { fixesLiveProblem } from "./decisions.js";
 import { hiddenWhileRechecked } from "./card-validity.js";
 import { cantMoveSql, isWorkingRun, queuedBehindByTicket, readWipLimits, wipExemptKind } from "./agent-wip.js";
@@ -428,6 +429,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const withPr = new Set([...rows.filter((r) => r.t.pullRequestUrl).map((r) => r.t.id), ...offBoardReview.filter((id) => byId.get(id)?.pullRequestUrl)]);
       // BOS-1906: a ticket "Being checked" has no review open on purpose; it is not the owner's until its check has passed.
       const beingChecked = new Set([...rows.filter((r) => r.t.systemState === "review" && r.t.checkHoldAt).map((r) => r.t.id), ...offBoardReview.filter((id) => byId.get(id)?.checkHoldAt)]);
+      // BOS-4231: a held ticket whose quick check passed and whose GitHub CI is deferred (a refused push or an open fix).
+      const deferredCi = await activeDeferredFor(db, [...beingChecked]);
       // BOS-3884: finished work held before review (same files) has no review open on purpose either; it shows "Held · waits on
       // BOS-n (same files)" in Review and is nobody's to act on until that merges.
       const heldBeforeReview = new Map<string, string>();
@@ -645,6 +648,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         waitingOnOwner,
         reviewStage,
         checkLine: reviewStage === "checking" ? (checkLines.get(t.id) ?? "waiting for its check") : null,
+        checkDeferred: reviewStage === "checking" ? (deferredCi.get(t.id) ?? null) : null,
         heldBeforeReview: reviewStage === "held_before_review" ? (heldBeforeReview.get(t.id) ?? null) : null,
         hold,
         mergeNote: reviewStage === "merging" ? mergeNote(t) : null,

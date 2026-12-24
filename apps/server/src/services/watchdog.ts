@@ -10,7 +10,7 @@ import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
 import type { AlertInput } from "./alert-ladder.js";
-import { PREFLIGHT_DEFERRED_KIND, PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
+import { activeDeferredFor, PREFLIGHT_DEFERRED_KIND, PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 /** A GitHub CI pre-flight "started" row with no result after this long is treated as lost, not as a wait. */
 const PREFLIGHT_MAX_WAIT_MS = 3 * 60 * 60_000;
 import { activity, agents, checkJobs, checkResults, companies, decisions, engagements, fundingSources, quotaSamples, notifications, reviewHolds, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../db/schema.js";
@@ -201,6 +201,13 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     if (!t.checkHoldAt) {
       if (!live) return null;
       if (activeRows(await latestRows(db, t.id)).some((r) => r.reviewerAgentId)) return null;
+    }
+    const deferred = (await activeDeferredFor(db, [t.id])).get(t.id);
+    if (deferred) {
+      const what = deferred.why === "fix"
+        ? `its quick check has passed and GitHub's CI before review waits on ${deferred.fixes.length ? deferred.fixes.join(", ") : "a merge-check fix"} (which fixes the merge check) to be merged and live`
+        : "its quick check has passed and GitHub's CI before review is held because GitHub refused Boss Man's push or could not be reached; Boss Man tries it again by itself";
+      return `${t.ref} is "Being checked": ${what}, so no reviewer is missing and it is not stuck. Nothing to chase or escalate (that would only use up one of the CEO's alerts). If its flag is open, snooze it with that reason.`;
     }
     const where = live?.state === "running" ? "running now" : live ? "waiting in the check line" : "being settled";
     return `${t.ref} is "Being checked": its quick check is ${where}, and its reviews open by themselves when that passes, so no reviewer is missing and it is not stuck. Nothing to chase or escalate (that would only use up one of the CEO's alerts). If its flag is open, snooze it with that reason.`;

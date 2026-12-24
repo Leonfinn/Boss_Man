@@ -15,9 +15,22 @@ export type WaitLineTicket = {
   /** A standing, repeated job: parked (not blocked) while its date is ahead. */
   recurring?: boolean | null;
   checkHoldAt?: string | null;
+  /** BOS-4231: its quick check has passed and GitHub's CI before review is held (a refused push or an open merge-check fix). */
+  checkDeferred?: { why: "push" | "fix"; fixes: string[] } | null;
   /** The event (WATCH_TRIGGERS) a blocked ticket waits for (BOS-3163). */
   watchTrigger?: string | null;
 };
+
+/** BOS-4231: why a held ticket's GitHub CI before review is deferred, in plain words (one clause, no full stop). */
+export function checkDeferredReason(d: { why: "push" | "fix"; fixes: string[] }): string {
+  if (d.why === "fix") return `it waits on ${d.fixes.length ? d.fixes.join(", ") : "a merge-check fix"} (which fixes the merge check) to be merged and live`;
+  return "GitHub refused Boss Man's push or could not be reached";
+}
+
+/** BOS-4231: the next step for a deferred ticket, in plain words (one sentence). */
+export function checkDeferredStarts(d: { why: "push" | "fix"; fixes: string[] }): string {
+  return d.why === "fix" ? "It starts by itself once that is done." : "Boss Man tries it again by itself.";
+}
 
 /** What the ticket still waits on, from the page's links request (only the open ones count, as on the Board). */
 export type WaitLineBlocker = { kind: "ticket" | "engagement" | "decision"; id: string; number?: number | null; ref: string | null; state: string; /** BOS-3636: a blocking ticket's Board lane, so the line names it ("approved, waiting to merge"), not its stored state. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null; waitingOnOwner?: boolean; open: boolean; until?: "merged" | "done"; link: string };
@@ -89,6 +102,9 @@ export function waitLine(t: WaitLineTicket, reviewsOpen: boolean, waitsOn: WaitL
     return { kind: "blocked-until", text: blockedUntilWords(t, now), ownerAction: parked ? "Nothing is stuck. This repeating job runs again by itself on that day." : "Nothing for you to do. It carries on by itself after that time." };
   }
   if (t.systemState === "review" && t.checkHoldAt && !reviewsOpen) {
+    if (t.checkDeferred) {
+      return { kind: "checking", text: `Quick check passed, held for GitHub CI: ${checkDeferredReason(t.checkDeferred)}. ${checkDeferredStarts(t.checkDeferred)}`, ownerAction: "Nothing for you to do; it starts by itself." };
+    }
     return { kind: "checking", text: "Being checked: its quick check is queued or running. Reviewers are woken when it passes.", ownerAction: "Nothing for you to do yet.", stageMeaning: reviewStageWords("checking") };
   }
   return null;

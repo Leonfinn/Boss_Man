@@ -26,7 +26,7 @@ import { NotFoundBlock } from "../components/NotFoundBlock";
 import { Loader } from "../components/Loader";
 import { LoadError } from "../components/LoadError";
 import { away } from "../server-watch";
-import { blockedUntilWords, waitLine } from "../ticket-wait-line";
+import { blockedUntilWords, checkDeferredReason, checkDeferredStarts, waitLine } from "../ticket-wait-line";
 import { TicketWaitLine } from "../components/TicketWaitLine";
 
 type TicketImage = { id: string; name: string; caption: string | null; size: number; createdAt: string };
@@ -1198,7 +1198,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                 staleCheck ? "the merge check looks stuck; you can try again" :
                 t.pullRequestNumber && t.pullRequestNote ? "waiting on the pull request" :
                 open.length ? `waiting for ${who}${t.ownerSignoff ? ", then you" : ""}` :
-                beingChecked ? "being checked; nobody is asked until it passes" :
+                beingChecked ? (t.checkDeferred ? `quick check passed; ${checkDeferredReason(t.checkDeferred)}` : "being checked; nobody is asked until it passes") :
                 approvedMerging ? (t.repoUrl ? "approved; Boss Man merges it" : "approved; Boss Man finishes it") :
                 heldNotOwner ? reviewHold!.hint :
                 // Said from the decisions themselves (BOS-503), not guessed from the policy.
@@ -1210,8 +1210,16 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
               {/* BOS-3742: the ticket's stage word, in plain words from the owner terms list, where the Review box first shows it. */}
               {(beingChecked || approvedMerging || heldNotOwner) && (
                 <p className="muted" data-testid="ticket-review-stage-words" style={{ fontSize: 14, marginTop: 0 }}>
-                  <strong>{beingChecked ? "Being checked:" : approvedMerging ? "Approved, merging:" : "Passed, held:"}</strong>{" "}
-                  {reviewStageWords(beingChecked ? "checking" : approvedMerging ? "merging" : "held")}
+                  {beingChecked && t.checkDeferred ? (
+                    <>
+                      <strong>Quick check passed, held for GitHub CI:</strong> {checkDeferredReason(t.checkDeferred)}. {checkDeferredStarts(t.checkDeferred)}
+                    </>
+                  ) : (
+                    <>
+                      <strong>{beingChecked ? "Being checked:" : approvedMerging ? "Approved, merging:" : "Passed, held:"}</strong>{" "}
+                      {reviewStageWords(beingChecked ? "checking" : approvedMerging ? "merging" : "held")}
+                    </>
+                  )}
                 </p>
               )}
               {landing?.state === "running" && !landing.stale && (

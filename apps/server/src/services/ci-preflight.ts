@@ -65,13 +65,14 @@ export const DEFER_ESCALATE_MS = 2 * 60 * 60_000;
  * refusal. Bare status numbers and "permission denied" are not matched: a path like auth.ts:403 or a local EACCES must not look
  * like a refused push.
  */
-const HOST_REFUSED = /suspend|unauthori[sz]ed|forbidden|authentication failed|access denied|bad credentials|could not read from remote|could not resolve host|unable to access|failed to connect to|operation timed out|network is unreachable|temporary failure in name resolution|the remote end hung up unexpectedly|early eof|empty reply from server|ssh: connect to host|couldn't connect to server|connection (?:refused|reset|timed out)|econn(?:refused|reset)|enotfound|service unavailable|bad gateway|(?:returned error|http error|http status|status code):? (?:401|403|502|503|504)\b|http (?:401|403|502|503|504)\b/i;
+const HOST_REFUSED = /suspend|unauthori[sz]ed|forbidden|authentication failed|access denied|bad credentials|could not read from remote|could not resolve host|unable to access|failed to connect to|operation timed out|network is unreachable|temporary failure in name resolution|empty reply from server|ssh: connect to host|couldn't connect to server|connection (?:refused|reset|timed out)|econn(?:refused|reset)|enotfound|service unavailable|bad gateway|(?:returned error|http error|http status|status code):? (?:401|403|502|503|504)\b|http (?:401|403|502|503|504)\b/i;
 /**
  * BOS-4231: a refusal the git host sends about the branch's own content (a too-large file, a secret-scanning block, a
  * repository rule). It can name a path like docs/suspend-demo.mp4 or auth.ts:403, so it is checked before HOST_REFUSED:
- * such a refusal goes back to the author, not held as the host's fault.
+ * such a refusal goes back to the author, not held as the host's fault. A large-file warning is included because git may
+ * report an oversized push only as "the remote end hung up unexpectedly" or "early EOF".
  */
-const BRANCH_REFUSED = /pre-receive hook declined|push declined due to repository rule violations|\bGH0\d{2}\b|exceeds GitHub's file size limit/i;
+const BRANCH_REFUSED = /pre-receive hook declined|push declined due to repository rule violations|\bGH0\d{2}\b|exceeds GitHub's file size limit|File .+? is \d+(?:\.\d+)? (?:KB|MB|GB)\b/i;
 /** The runner's error for a git push that git itself refused: "Couldn't push the merge commit to <branch> for the git host's CI: <stderr>". */
 const RUNNER_PUSH_FAILURE = /^Couldn't push (?:the merge commit to \S+ for the git host's CI|the renumbered branch|[^:]+): /;
 /** The runner's error for a fetch from the git host: "git fetch failed (exit 128): <stderr>". */
@@ -149,6 +150,51 @@ export function homeCompanyOnly<T>(db: Db, context: (t: { id: string; companyId:
 
 /** BOS-2880: where GitHub's CI before review stands for a commit, as the "Being checked" hold reads it. */
 export type PreflightHoldState = { state: "none" | "passed" | "waiting" } | { state: "failed"; detail: string } | { state: "deferred"; detail: string };
+
+/** BOS-4231: a current deferral, for the screens that describe a held ticket ("waits on BOS-n" or the git host refused/unreachable). */
+export type PreflightDeferred = { why: "push" | "fix"; fixes: string[] };
+
+/** A deferred row's detail ("<agent>|<mark>|<why>|<since ms>|<words>"; the words may hold "|"). Older rows lack the since. */
+const parseDeferred = (detail: string) => {
+  const [agentId = "", mark = "", why = "", fourth = "", ...rest] = detail.split("|");
+  const timed = /^\d+$/.test(fourth);
+  return {
+    agentId,
+    needsMain: mark === WORKFLOW_MARK,
+    why: why === "fix" ? ("fix" as const) : ("push" as const),
+    since: timed ? Number(fourth) : null,
+    words: (timed ? rest : [fourth, ...rest]).join("|"),
+  };
+};
+
+/**
+ * BOS-4231: the current CI deferral of each ticket, for the Board, the ticket page and the watchdog. A deferral is current
+ * when no newer start, result or not-applicable row exists for the same commit (a retry is then running or the hold ended).
+ */
+export async function activeDeferredFor(db: Db, ticketIds: string[]): Promise<Map<string, PreflightDeferred>> {
+  const out = new Map<string, PreflightDeferred>();
+  if (!ticketIds.length) return out;
+  const rows = await db
+    .select({ ticketId: checkResults.ticketId, sha: checkResults.sha, detail: checkResults.detail, at: checkResults.at })
+    .from(checkResults)
+    .where(and(inArray(checkResults.ticketId, ticketIds), eq(checkResults.kind, PREFLIGHT_DEFERRED_KIND)))
+    .orderBy(desc(checkResults.at));
+  const newest = new Map<string, { sha: string | null; detail: string | null; at: Date }>();
+  for (const r of rows) if (!newest.has(r.ticketId)) newest.set(r.ticketId, r);
+  if (!newest.size) return out;
+  const others = await db
+    .select({ ticketId: checkResults.ticketId, sha: checkResults.sha, at: checkResults.at })
+    .from(checkResults)
+    .where(and(inArray(checkResults.ticketId, [...newest.keys()]), inArray(checkResults.kind, [PREFLIGHT_STARTED_KIND, PREFLIGHT_KIND, PREFLIGHT_NA_KIND])));
+  for (const [ticketId, r] of newest) {
+    if (!r.sha || !r.detail) continue;
+    if (others.some((o) => o.ticketId === ticketId && o.sha === r.sha && o.at > r.at)) continue;
+    const d = parseDeferred(r.detail);
+    const fixes = d.why === "fix" ? (/^Waits on (.*?)(?:, which fixes the merge check|$)/.exec(d.words)?.[1] ?? "").split(",").map((s) => s.trim()).filter(Boolean) : [];
+    out.set(ticketId, { why: d.why, fixes });
+  }
+  return out;
+}
 
 const short = (s: string) => s.slice(0, 8);
 
@@ -255,18 +301,6 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
   const deferredPushUnheldText = (message: string) =>
     `${deferredPushWords(message)} When you move the ticket to review, it waits there as "Being checked" and Boss Man tries GitHub's CI again by itself every ${Math.round(DEFER_RETRY_MS / 60_000)} minutes.`;
 
-  /** A deferred row's detail ("<agent>|<mark>|<why>|<since ms>|<words>"; the words may hold "|"). Older rows lack the since. */
-  const parseDeferred = (detail: string) => {
-    const [agentId = "", mark = "", why = "", fourth = "", ...rest] = detail.split("|");
-    const timed = /^\d+$/.test(fourth);
-    return {
-      agentId,
-      needsMain: mark === WORKFLOW_MARK,
-      why: why === "fix" ? ("fix" as const) : ("push" as const),
-      since: timed ? Number(fourth) : null,
-      words: (timed ? rest : [fourth, ...rest]).join("|"),
-    };
-  };
   const deferredWords = (detail: string | null) => parseDeferred(detail ?? "").words || "see the ticket";
 
   /** Masks numbers and hex ids so a changing time ("after 107 ms") or request id adds no ticket line (BOS-4231). */

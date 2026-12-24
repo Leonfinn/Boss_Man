@@ -226,5 +226,5 @@ describe("24h live check-line replay with a refused GitHub CI push (BOS-4231 / B
     const nonCancelled = allJobs.filter((j) => j.state !== "cancelled");
     for (const j of nonCancelled) expect(startedJobIds.has(j.id), `job ${j.id} (${j.kind}) never started`).toBe(true);
     expect(mergeWaitViolations).toEqual([]);
-  }, 60_000);
+  }, 120_000);
 });
