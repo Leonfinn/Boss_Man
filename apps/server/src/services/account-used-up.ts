@@ -10,7 +10,8 @@
 // - the scheduler holds every non-chat wake whose accounts (the agent's own, or its ranked Claude list) are all used up,
 //   with the reason "subscription used up: waiting for <account> to reset at HH:MM UTC", whatever the wake's class;
 // - when the reset passes, held wakes start spread over SPREAD_MS, not all at once; with no reset known, one wake per
-//   account is let through at each probe time (probeGapMs), and a clean run on the account ends the hold;
+//   account is let through at each probe time (probeGapMs), and a clean run on the account ends the hold; a probe that
+//   gets no answer (never started, or cut off) doesn't lengthen the wait (unclaimProbe, giveBackProbe);
 // - one alert per account and used-up period per company names the account and the reset, and the stall and no-verdict
 //   sweeps put their line on that card, naming the account, instead of blaming the agent.
 //
@@ -265,6 +266,7 @@ export async function recordUsedUp(tx: Db, input: ({ fundingSourceId: string } |
     known = true;
   }
   await updateHold(tx, key, { usedUpUntil: until, usedUpResetKnown: known, usedUpSince: since, usedUpWindow: limit.window });
+  await refreshCardTimes(tx, key, until);
   return { until, known, since, newPeriod: !samePeriod };
 }
 
@@ -306,11 +308,63 @@ export async function endUsedUpOnReading(tx: Db, fundingSourceId: string, sample
   return true;
 }
 
-/** Takes the probe for a source whose probe time has passed: true for exactly one caller, which moves the next probe on. */
-export async function claimProbe(db: Db, source: HoldTarget, t: Date): Promise<boolean> {
-  const was = source.usedUpUntil;
-  if (!was) return false;
-  return updateHold(db, keyOf(source), { usedUpUntil: new Date(t.getTime() + probeGapMs(source.usedUpSince, t)) }, (c) => and(eq(c.usedUpUntil, was), eq(c.usedUpResetKnown, false)));
+/** The next try time a probe claimed at `t` writes: also how a run's end tells that the hold still stands as its own claim left it. */
+const claimedUntil = (since: Date | null, t: Date) => new Date(t.getTime() + probeGapMs(since, t));
+
+/** Moves the next try from `was` to `until`, on the hold and on its open cards; false when something else moved the hold first. */
+async function moveNextTry(db: Db, key: HoldKey, was: Date, until: Date): Promise<boolean> {
+  const moved = await updateHold(db, key, { usedUpUntil: until }, (c) => and(eq(c.usedUpUntil, was), eq(c.usedUpResetKnown, false)));
+  if (moved) await refreshCardTimes(db, key, until);
+  return moved;
+}
+
+/**
+ * Takes the probe for a source whose probe time has passed: the new next try time for exactly one caller, null for the
+ * rest. The run it starts must be stored with `startedAt` = `t`: that is how giveBackProbe knows the run was the probe.
+ */
+export async function claimProbe(db: Db, source: HoldTarget, t: Date): Promise<Date | null> {
+  if (!source.usedUpUntil) return null;
+  const until = claimedUntil(source.usedUpSince, t);
+  return (await moveNextTry(db, keyOf(source), source.usedUpUntil, until)) ? until : null;
+}
+
+/** The claimed probe never started a run (runner offline): the try is due again at once, for any company on the account. */
+export async function unclaimProbe(db: Db, source: HoldTarget, claimed: Date): Promise<boolean> {
+  return source.usedUpUntil ? moveNextTry(db, keyOf(source), claimed, source.usedUpUntil) : false;
+}
+
+/**
+ * BOS-4630: a probe that ended with no answer from the provider (lost, interrupted, cancelled, stopped, or an error that
+ * is not a limit) must not cost the grown gap: only a refusal makes the wait longer. The next try comes PROBE_MS from
+ * now at the latest, not at once, so a restart loop can't start run after run. A run that was not the probe, or a hold
+ * that has moved on since, changes nothing.
+ */
+export async function giveBackProbe(tx: Db, key: HoldKey, startedAt: Date, at: Date): Promise<boolean> {
+  const hold = await loadHold(tx, key);
+  if (!hold?.usedUpSince || !hold.usedUpUntil || hold.usedUpResetKnown) return false;
+  if (hold.usedUpUntil.getTime() !== claimedUntil(hold.usedUpSince, startedAt).getTime()) return false;
+  const until = new Date(at.getTime() + PROBE_MS);
+  return until < hold.usedUpUntil ? moveNextTry(tx, key, hold.usedUpUntil, until) : false;
+}
+
+/** The two ways a card names the next try (cardText and heldWords), with the time resetWords gives. */
+const NEXT_TRY_PATTERN = "(tries one run on it|next tries it) at [A-Za-z]+ [0-9]+ [A-Za-z]+ [0-9]{2}:[0-9]{2} UTC";
+
+/**
+ * Puts the new next try time on the account's open cards, in every company, in place: no new alert and no wake, so it
+ * stays one per period. The waiting-review lines (`items`) change too, or noteHeld would add each again at every new
+ * time. One statement, so a line added to the card meanwhile is never lost.
+ */
+async function refreshCardTimes(db: Db, key: HoldKey, until: Date): Promise<void> {
+  const cardKey = "companyId" in key ? `used-up%:${key.companyId}:${DEFAULT_LOGIN_ID}` : `used-up%:${key.fundingSourceId}`;
+  const words = `\\1 at ${resetWords(until)}`;
+  await db
+    .update(decisions)
+    .set({
+      question: sql`regexp_replace(${decisions.question}, ${NEXT_TRY_PATTERN}, ${words}, 'g')`,
+      context: sql`regexp_replace(${decisions.context}::text, ${NEXT_TRY_PATTERN}, ${words}, 'g')::jsonb`,
+    })
+    .where(and(eq(decisions.status, "open"), sql`${decisions.context}->'ladder'->>'groupBy' like ${cardKey}`));
 }
 
 type Source = typeof fundingSources.$inferSelect;
@@ -386,7 +440,9 @@ export function accountUsedUp(
     }
     const who = `${waiting} agent${waiting === 1 ? " is" : "s are"} waiting.`;
     const when = hold.known ? `until ${resetWords(hold.until)}` : `(${source.usedUpWindow ?? "its usage limit"}), and it gave no reset time, so Boss Man tries one run on it at ${resetWords(hold.until)} and waits twice as long after each refused try, up to 12 hours`;
-    return `${source.name} is used up ${when}. ${who} Their work is held, not failed, and starts by itself after the reset; nothing on the agents needs fixing. To keep work going sooner, move agents to an account with room on the Agents page.`;
+    // With no reset known the next try can be 12 hours off, so an account topped up before then needs a way to be tried now.
+    const sooner = hold.known ? "" : " If the account has room again before then, press Run now on a held ticket: that tries it at once.";
+    return `${source.name} is used up ${when}. ${who} Their work is held, not failed, and starts by itself after the reset; nothing on the agents needs fixing. To keep work going sooner, move agents to an account with room on the Agents page.${sooner}`;
   }
 
   async function alreadyTold(companyId: string, sourceId: string, since: Date): Promise<boolean> {

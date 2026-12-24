@@ -51,7 +51,7 @@ import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.
 import { briefSlug, findBrief, findWikiKeeper } from "./project-brief.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
-import { accountsFor, claimProbe, defaultLogin, defaultLoginFrom, holdOf, onDefaultLogin, probeGapMs, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView, type HoldTarget } from "./account-used-up.js";
+import { accountsFor, claimProbe, defaultLogin, defaultLoginFrom, holdOf, onDefaultLogin, probeGapMs, unclaimProbe, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView, type HoldTarget } from "./account-used-up.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
@@ -1368,7 +1368,7 @@ export function schedulerService(
   }
 
   /** The launch of one wake, or why it doesn't start (BOS-256); see launch(). */
-  async function launch(w: typeof wakes.$inferSelect, onSource?: string, pre?: { agent: boolean; company: boolean; runnerId: string | null }): Promise<{ ok: true } | { ok: false; reason: string; early?: true } | { ok: false; claimed: true }> {
+  async function launch(w: typeof wakes.$inferSelect, onSource?: string, pre?: { agent: boolean; company: boolean; runnerId: string | null }, /** A used-up account's probe starts at the moment it was claimed (claimProbe). */ probeAt?: Date):Promise<{ ok: true } | { ok: false; reason: string; early?: true } | { ok: false; claimed: true }> {
     // BOS-3815: a pass judges the two early outs from the rows it read once for all its wakes, so a burst of wakes waiting
     // for an offline runner costs no reads here. A wake that gets past them reads its rows fresh below, as a start always has.
     // `early` tells the pass nothing was written.
@@ -1425,7 +1425,7 @@ export function schedulerService(
     // the wrong ticket.
     const origin = w.reason;
     const aboutTicket = onTicket ? null : w.reason === "nudge" ? await ticketNamedIn(w.note, w.companyId) : null;
-    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: onSource ?? agent.fundingSourceId ?? null, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, model: agent.model, startedAt: now() });
+    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: onSource ?? agent.fundingSourceId ?? null, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, model: agent.model, startedAt: probeAt ?? now() });
     if (chat) await chat.claim(w.companyId, w.agentId, runId);
     // BOS-1082: a run with no ticket checkout (no ticket, a watch or a reply) is told so, so it doesn't take its folder for a lost checkout.
     const noCheckout = !chat && agent.role !== "ceo" && !copy && !(ticket?.repoUrl && workTicketId);
@@ -2750,7 +2750,7 @@ export function schedulerService(
         // BOS-3701: an account the provider refused for a usage limit holds every wake but a chat with the owner, whatever
         // its class or priority: a run there fails at once (721 did on 4-5 Dec, most of them reviews and alerts that skip the
         // quota hold above). An agent with an account in its list that has room runs there; otherwise the wake waits for
-        // the reset, or, with no reset known, one wake per account takes the 30-minute probe.
+        // the reset, or, with no reset known, one wake per account takes each probe (probeGapMs).
         // BOS-3730: a Claude agent with no account is held by its company's default login the same way; the owner's Run
         // now (OWNER_OVERRIDE_PRIORITY) and an urgent ticket's own work pass the hold: the owner chose to try the account.
         // Only the assignee's wakes pass for urgent, not its reviewers' or alerts (on 4-5 Dec the failing runs were mostly
@@ -2865,15 +2865,22 @@ export function schedulerService(
         // BOS-3701: the probe of a used-up account with no known reset is taken here, just before the start, so a wake
         // another hold stops never uses it up. Exactly one wake per account wins it; the rest fall back to any free
         // account (BOS-4283) or wait for the next probe when every account is unavailable.
-        if (usedUpProbe) {
-          const claimed = await claimProbe(db, usedUpProbe, t);
-          // BOS-4630: the same growing gap claimProbe wrote (30 min, then doubling up to 12 h).
-          const nextProbe = new Date(t.getTime() + probeGapMs(usedUpProbe.usedUpSince, t));
-          if ("defaultOf" in usedUpProbe) {
-            const c = passCompanies.get(usedUpProbe.defaultOf);
-            if (c) c.usedUpUntil = nextProbe;
-          }
-          if (claimed) {
+        // BOS-4630: a claim can cost up to 12 hours, for every company on the account, so a wake whose own runner is offline
+        // takes none (launch() turns it away below), and a claim whose start fails is given back.
+        const runnerId = passRunners.get(w.companyId)?.id ?? null;
+        let claim: { source: HoldTarget; at: Date; until: Date } | null = null;
+        // The default login's hold is read once a pass (BOS-3815), so a move of its next try is copied to that reading.
+        const copyToPass = (source: HoldTarget, until: Date | null) => {
+          const c = "defaultOf" in source ? passCompanies.get(source.defaultOf) : undefined;
+          if (c) c.usedUpUntil = until;
+        };
+        if (usedUpProbe && runnerId && deps.runners.isConnected(runnerId)) {
+          const claimAt = now();
+          const until = await claimProbe(db, usedUpProbe, claimAt);
+          const nextProbe = until ?? new Date(claimAt.getTime() + probeGapMs(usedUpProbe.usedUpSince, claimAt));
+          copyToPass(usedUpProbe, nextProbe);
+          if (until) {
+            claim = { source: usedUpProbe, at: claimAt, until };
             // A default login's probe runs on the company's token, recorded as no funding source.
             if (!("defaultOf" in usedUpProbe)) onSource = usedUpProbe.id;
           } else if (!usedUpFallback) {
@@ -2881,7 +2888,14 @@ export function schedulerService(
             continue;
           }
         }
-        const launched = await launch(w, onSource, { agent: !!agent, company: passCompanies.has(w.companyId), runnerId: passRunners.get(w.companyId)?.id ?? null });
+        let started = false;
+        let launched: Awaited<ReturnType<typeof launch>>;
+        try {
+          launched = await launch(w, onSource, { agent: !!agent, company: passCompanies.has(w.companyId), runnerId }, claim?.at);
+          started = launched.ok;
+        } finally {
+          if (claim && !started && (await unclaimProbe(db, claim.source, claim.until))) copyToPass(claim.source, claim.source.usedUpUntil);
+        }
         // Past launch()'s early outs a start may have moved the ticket and stamped the agent: read them fresh from here on.
         if (!("early" in launched)) {
           changedAgents.add(w.agentId);
