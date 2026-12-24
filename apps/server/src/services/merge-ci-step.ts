@@ -27,6 +27,7 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import type { MergeAttempt } from "./merge-attempt.js";
 import { ciFailureKey } from "./check-failure-key.js";
+import { ciSignature } from "./known-failure-signature.js";
 import { matchKnownFailure, seenBeforeLine } from "./known-failures.js";
 
 export type Early = { status: "early"; result: LandOnceResult };
@@ -728,22 +729,23 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         // infra engineer; this ticket is held on it instead of going back. The first failed job names it; a main-CI failure with
         // the same workflow, job and step joins the fault (main-ci.ts).
         const firstFailed = listed[0];
-        const ciKey = firstFailed
-          ? ciFailureKey({
+        const ciFacts = firstFailed
+          ? {
               workflow: firstFailed.run.workflow,
               job: firstFailed.run.name,
               step: firstFailed.run.step,
               test: firstFailed.lines.find((l) => !/^failed at step/i.test(l)) ?? null,
               paths: "paths" in firstFailed ? (firstFailed.paths as string[] | null) : null,
               lines: [...firstFailed.lines, ...(logs.get(firstFailed.run.id) ?? [])],
-            })
+            }
           : null;
-        if (ciKey) {
-          const shared = await holdForSharedFailure(ticketId, { ...ciKey, source: "github_ci" });
+        const signature = ciFacts ? ciSignature(ciFacts) : null;
+        if (ciFacts) {
+          const shared = await holdForSharedFailure(ticketId, { ...ciFailureKey(ciFacts), source: "github_ci", signature });
           if (shared) throw shared;
         }
         // BOS-3671: a failure whose cause was found before says so in one line; with no record the message is as before.
-        const known = await matchKnownFailure(db, t.companyId, ciKey?.key);
+        const known = await matchKnownFailure(db, t.companyId, signature);
         await db.insert(checkResults).values({ companyId: t.companyId, ticketId, sha: prep.commit, kind: "ci", passed: false, detail: (jobs.join(", ") || "workflow failed").slice(0, 500) });
         await keepBounce(ciBounceRecord({ commit: prep.commit, target: defaultBranch, body }));
         const loop = await deps.loops.failure({ companyId: t.companyId, ticketId, agentId: t.assigneeAgentId, text: body, what: "GitHub CI" });

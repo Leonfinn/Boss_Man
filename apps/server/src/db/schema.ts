@@ -1701,8 +1701,8 @@ export const failureSignatures = pgTable(
 
 /**
  * BOS-3671: check failures whose cause an agent found, so the next ticket that fails the same way is told the cause and fix on
- * its bounce ("Seen before"). The signature is the BOS-3247 failure key with paths cut to file names (known-failures.ts). At most
- * 500 per company; a row not matched in 90 days is dropped.
+ * its bounce ("Seen before"). The signature is the failed step and what failed there (known-failure-signature.ts). At most 500 per
+ * company; a row not matched in 90 days is dropped.
  */
 export const knownFailures = pgTable(
   "known_failures",

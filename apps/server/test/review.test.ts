@@ -16,7 +16,7 @@ import { recordCancelled } from "../src/services/merge-line.js";
 import { MERGE_CHECK_LIMIT_KEY } from "../src/services/check-gate.js";
 import { settings } from "../src/db/schema.js";
 import { approveAndWait } from "./helpers.js";
-import { logFailureKey } from "../src/services/check-failure-key.js";
+import { logSignature } from "../src/services/known-failure-signature.js";
 import { recordKnownFailure } from "../src/services/known-failures.js";
 import { fakeGitea, landByPullRequest, pushed } from "./helpers/pr-landing.js";
 import { CHECK_JOBS, playQueue, QUEUE_PREPARED, type CheckAnswer } from "./helpers/queue-runner.js";
@@ -397,7 +397,7 @@ describe("landing an approved ticket (R46, R47)", () => {
     const c = (ctx = await setup({ queue: true, answers: { verify: { ok: false, exitCode: 1, timedOut: false, output, ms: 900 } } }));
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
     const found = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Found it first" })).json() as { id: string; number: number };
-    await recordKnownFailure(c.db, { companyId: c.company.id, key: logFailureKey(output)!.key, cause: "The limit test reads a stale constant", fix: "Import LIMIT from src/limit.ts", foundTicketId: found.id, agentId: null });
+    await recordKnownFailure(c.db, { companyId: c.company.id, signature: logSignature(output)!, cause: "The limit test reads a stale constant", fix: "Import LIMIT from src/limit.ts", foundTicketId: found.id, agentId: null });
     expect((await approve(c)).json()).toMatchObject({ outcome: "verify_failed" });
     const [w] = await c.db.select().from(wakes).where(eq(wakes.reason, "verify failed"));
     expect(w!.note!.split("Seen before:")).toHaveLength(2);

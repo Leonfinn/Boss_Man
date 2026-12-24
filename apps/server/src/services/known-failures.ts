@@ -2,10 +2,8 @@
  * BOS-3671: the known-failures record. A check failure whose cause an agent already found carries that cause and fix on the
  * next ticket's bounce message, as one "Seen before" line, so nobody diagnoses the same flaky test or machine fault again.
  *
- * The signature is the BOS-3247 failure key (check-failure-key.ts: the failed step and first error line, or GitHub's workflow,
- * job, step and first failing test, already through normaliseFailure, which turns ids, hashes, /tmp paths and every number into
- * placeholders), with every other absolute path cut to its file name, so two tickets' checkouts give one signature. Matching is
- * exact: this version does not look for failures that are only alike.
+ * What identifies a failure is in known-failure-signature.ts. Matching is exact: this version does not look for failures that are
+ * only alike, and a failure whose log shows nothing specific has no signature, so it is neither recorded nor matched.
  *
  * Clean-up: at most KNOWN_FAILURES_MAX rows per company (about 0.5 MB with causes and fixes at their 300-character limit); a row
  * not matched (or recorded) in KNOWN_FAILURES_DAYS days is dropped on the next record or match. Recording past the cap drops the
@@ -16,7 +14,8 @@ import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, checkJobs, companies, knownFailures, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { CHECK_FAILURE_KIND, logFailureKey } from "./check-failure-key.js";
+import { CHECK_FAILURE_KIND } from "./check-failure-key.js";
+import { logSignature } from "./known-failure-signature.js";
 
 export const KNOWN_FAILURES_MAX = 500;
 export const KNOWN_FAILURES_DAYS = 90;
@@ -25,20 +24,15 @@ export const KNOWN_FAILURE_TEXT_MAX = 300;
 export const KNOWN_FAILURES_FULL_KIND = "known_failures_full";
 const DAY_MS = 24 * 3_600_000;
 
-/** A failure key as a known-failures signature: absolute paths (other than the <tmp> placeholder) cut to their file name. */
-export function knownFailureSignature(key: string): string {
-  return key
-    .replace(/(^|[\s(:'"=,])\/(?:[^\s/:'"(),]+\/)+([^\s/:'"(),]+)/g, "$1$2")
-    .replace(/\s+/g, " ")
-    .trim();
-}
+/** A cause or fix as it is kept: one line, so the "Seen before" line on another agent's bounce is one line too. */
+const oneLine = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, KNOWN_FAILURE_TEXT_MAX);
 
-export type KnownFailure = { signature: string; cause: string; fix: string; foundRef: string | null };
+export type KnownFailure = { cause: string; fix: string; foundRef: string | null };
 
 /** The one line a bounce message gains when its failure is known. */
 export function seenBeforeLine(k: KnownFailure): string {
   const end = (s: string) => (/[.!?]$/.test(s) ? s : `${s}.`);
-  return `Seen before: ${end(k.cause.trim())} Fix: ${end(k.fix.trim())}${k.foundRef ? ` Found on ${k.foundRef}.` : ""}`;
+  return `Seen before: ${end(oneLine(k.cause))} Fix: ${end(oneLine(k.fix))}${k.foundRef ? ` Found on ${k.foundRef}.` : ""}`;
 }
 
 async function pruneOld(db: Db, companyId: string, now: Date): Promise<void> {
@@ -52,21 +46,20 @@ export async function refOf(db: Db, companyId: string, ticketId: string | null):
 }
 
 /**
- * The record for a failed check's key, or null. A match counts as use: its last-matched time moves to now, so a record that keeps
- * matching is never dropped. Never throws: a bounce must go out as before whatever happens here.
+ * The record for a failed check's signature, or null. A match counts as use: its last-matched time moves to now, so a record that
+ * keeps matching is never dropped. Never throws: a bounce must go out as before whatever happens here.
  */
-export async function matchKnownFailure(db: Db, companyId: string, key: string | null | undefined, now: Date = new Date()): Promise<KnownFailure | null> {
-  if (!key) return null;
+export async function matchKnownFailure(db: Db, companyId: string, signature: string | null, now: Date = new Date()): Promise<KnownFailure | null> {
+  if (!signature) return null;
   try {
     await pruneOld(db, companyId, now);
-    const signature = knownFailureSignature(key);
     const [row] = await db
       .update(knownFailures)
       .set({ lastMatchedAt: now })
       .where(and(eq(knownFailures.companyId, companyId), eq(knownFailures.signature, signature)))
       .returning({ cause: knownFailures.cause, fix: knownFailures.fix, foundTicketId: knownFailures.foundTicketId });
     if (!row) return null;
-    return { signature, cause: row.cause, fix: row.fix, foundRef: await refOf(db, companyId, row.foundTicketId) };
+    return { cause: row.cause, fix: row.fix, foundRef: await refOf(db, companyId, row.foundTicketId) };
   } catch (err) {
     console.warn(`known failures: matching a failed check failed: ${err instanceof Error ? err.message : String(err)}`);
     return null;
@@ -74,39 +67,42 @@ export async function matchKnownFailure(db: Db, companyId: string, key: string |
 }
 
 /**
- * The failure key to record for a ticket's failed check: the key recorded when it failed (BOS-3247's activity row, the same one
- * its bounce matched on), for one job when a jobId is given, else the ticket's newest (any source: the gate's check, GitHub CI at
- * the gate, a quick check before review). A job with no such row (it failed before that record existed) is keyed from its log
- * tail, as the pre-review bounce keys it. Null when the ticket has no failure to key.
+ * The signature to record for a ticket's failed check: of one job when a jobId is given, else of the ticket's newest failure (any
+ * source: the gate's check, GitHub CI at the gate, a quick check before review), found through BOS-3247's activity row. The
+ * signature the bounce matched on is kept in that row for the two gate failures; otherwise it is read from the job's log tail, as
+ * the bounce before review reads it. "none" when there is no such failed check, "unspecific" when its log identifies nothing.
  */
-export async function failureKeyFor(db: Db, companyId: string, ticketId: string, jobId?: string | null): Promise<string | null> {
+export async function failureSignatureFor(db: Db, companyId: string, ticketId: string, jobId?: string | null): Promise<{ signature: string } | "none" | "unspecific"> {
   const [row] = await db
-    .select({ key: sql<string | null>`${activity.detail}->>'key'` })
+    .select({ signature: sql<string | null>`${activity.detail}->>'signature'`, jobId: sql<string | null>`${activity.detail}->>'jobId'` })
     .from(activity)
     .where(and(eq(activity.companyId, companyId), eq(activity.ticketId, ticketId), eq(activity.kind, CHECK_FAILURE_KIND), ...(jobId ? [sql`${activity.detail}->>'jobId' = ${jobId}`] : [])))
     .orderBy(desc(activity.at))
     .limit(1);
-  if (row?.key) return row.key;
-  if (!jobId) return null;
-  const [job] = await db.select({ tail: checkJobs.logTail }).from(checkJobs).where(and(eq(checkJobs.id, jobId), eq(checkJobs.companyId, companyId), eq(checkJobs.ticketId, ticketId)));
-  return job?.tail ? (logFailureKey(job.tail)?.key ?? null) : null;
+  if (row?.signature) return { signature: row.signature };
+  const id = jobId ?? row?.jobId;
+  if (!id) return row ? "unspecific" : "none";
+  const [job] = await db.select({ tail: checkJobs.logTail }).from(checkJobs).where(and(eq(checkJobs.id, id), eq(checkJobs.companyId, companyId), eq(checkJobs.ticketId, ticketId), eq(checkJobs.state, "failed")));
+  if (!job) return "none";
+  const signature = logSignature(job.tail ?? "");
+  return signature ? { signature } : "unspecific";
 }
 
-export type RecordResult = { signature: string; updated: boolean; dropped: string[]; ceoWoken: boolean };
+export type RecordResult = { cause: string; fix: string; updated: boolean; dropped: string[]; ceoWoken: boolean };
 
 /**
- * Records (or updates) the cause and fix of a failure key. Past KNOWN_FAILURES_MAX rows the ones matched longest ago are dropped
+ * Records (or updates) the cause and fix of a failure signature. Past KNOWN_FAILURES_MAX rows the ones matched longest ago are dropped
  * and the CEO is woken, at most once a day, through `wakeCeo`.
  */
 export async function recordKnownFailure(
   db: Db,
-  input: { companyId: string; key: string; cause: string; fix: string; foundTicketId: string | null; agentId: string | null; now?: Date },
+  input: { companyId: string; signature: string; cause: string; fix: string; foundTicketId: string | null; agentId: string | null; now?: Date },
   deps: { wakeCeo?: (ceoAgentId: string, note: string) => Promise<unknown> } = {},
 ): Promise<RecordResult> {
   const now = input.now ?? new Date();
-  const signature = knownFailureSignature(input.key);
-  const cause = input.cause.trim().slice(0, KNOWN_FAILURE_TEXT_MAX);
-  const fix = input.fix.trim().slice(0, KNOWN_FAILURE_TEXT_MAX);
+  const { signature } = input;
+  const cause = oneLine(input.cause);
+  const fix = oneLine(input.fix);
   await pruneOld(db, input.companyId, now);
   const [had] = await db.select({ id: knownFailures.id }).from(knownFailures).where(and(eq(knownFailures.companyId, input.companyId), eq(knownFailures.signature, signature)));
   await db
@@ -128,7 +124,7 @@ export async function recordKnownFailure(
     dropped = victims.map((v) => v.signature);
     ceoWoken = await alertFull(db, input.companyId, n, dropped, now, deps.wakeCeo);
   }
-  return { signature, updated: !!had, dropped, ceoWoken };
+  return { cause, fix, updated: !!had, dropped, ceoWoken };
 }
 
 /** The table passed its cap: one activity row each time, and the CEO woken at most once a day. */

@@ -9,8 +9,8 @@ import { eq } from "drizzle-orm";
 import { activity, knownFailures, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { checkQueue } from "../src/services/check-queue.js";
-import { CHECK_FAILURE_KIND, logFailureKey } from "../src/services/check-failure-key.js";
-import { knownFailureSignature } from "../src/services/known-failures.js";
+import { CHECK_FAILURE_KIND } from "../src/services/check-failure-key.js";
+import { logSignature } from "../src/services/known-failure-signature.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -113,10 +113,20 @@ describe("tickets record_failure", () => {
     expect(byJob).toContain("Recorded the known failure with signature: check-step:typecheck:");
     expect(byJob).toContain("Seen before: The shared package was not built. Fix: Build shared first. Found on");
     const rows = await ctx.db.select().from(knownFailures).where(eq(knownFailures.companyId, a.companyId));
-    expect(rows).toEqual([expect.objectContaining({ signature: knownFailureSignature(logFailureKey(tail)!.key), foundTicketId: t!.id, recordedByAgentId: a.devId })]);
+    expect(rows).toEqual([expect.objectContaining({ signature: logSignature(tail), foundTicketId: t!.id, recordedByAgentId: a.devId })]);
 
-    // Without a jobId: the ticket's newest recorded failure key (here a GitHub CI one at the gate); the same signature again updates it.
-    await ctx.db.insert(activity).values({ companyId: a.companyId, ticketId: t!.id, kind: CHECK_FAILURE_KIND, summary: "A check failed", detail: { key: "ci:ci / check / test > a.test.ts > waits", source: "github_ci", files: [] } });
+    // A failure whose log only says that a step failed is refused, with the reason, and nothing is recorded.
+    const { job: vague } = await q.enqueue({ companyId: a.companyId, projectId: a.projectId, ticketId: t!.id, kind: "merge", scope: "full", commit: "c2", tree: "t2" });
+    await q.claimNext(null);
+    await q.complete(vague.id, { runnerId: null, commit: "c2", exitCode: 1, logTail: "FAIL  shellcheck (exit 1)\ncheck-quick: FAILED" });
+    const refused = await call(a, { ticketId: t!.id, jobId: vague.id, cause: "c", fix: "f" });
+    expect(refused).toMatchObject({ isError: true });
+    expect(textOf(refused)).toContain("says that a step failed but not what failed");
+    expect(await ctx.db.select().from(knownFailures).where(eq(knownFailures.companyId, a.companyId))).toHaveLength(1);
+
+    // Without a jobId: the ticket's newest failure (here a GitHub CI one at the gate); the same signature again updates it.
+    const ciSig = "ci:ci / check / test > a.test.ts > waits";
+    await ctx.db.insert(activity).values({ companyId: a.companyId, ticketId: t!.id, kind: CHECK_FAILURE_KIND, summary: "A check failed", detail: { key: ciSig, signature: ciSig, source: "github_ci", files: [] } });
     expect(textOf(await call(a, { ticketId: t!.id, cause: "c", fix: "f" }))).toContain("Recorded the known failure with signature: ci:ci / check / test > a.test.ts > waits");
     expect(textOf(await call(a, { ticketId: t!.id, cause: "c2", fix: "f2" }))).toContain("Updated the known failure");
     expect((await ctx.db.select().from(knownFailures).where(eq(knownFailures.companyId, a.companyId))).map((r) => r.cause).sort()).toEqual(["The shared package was not built", "c2"]);

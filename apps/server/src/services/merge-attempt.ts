@@ -32,6 +32,7 @@ import { CHECK_MAIN_FAULT_KIND, failingTestFiles } from "./main-rerun.js";
 import { redCovers } from "./main-rot.js";
 import { mergeRounds } from "./merge-rounds.js";
 import { recordTicketMerge } from "./ticket-merges.js";
+import { logSignature } from "./known-failure-signature.js";
 import { matchKnownFailure, seenBeforeLine } from "./known-failures.js";
 import { markRemergePending } from "./remerge-pending.js";
 
@@ -427,15 +428,16 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     // BOS-3247: the same failing line on other tickets whose branches don't touch what it names is one fault for the infra
     // engineer, not this author's to chase: hold the ticket on it (tried again when it closes) instead of sending it back.
     const failKey = logFailureKey(v.output, v.keptLog?.jobId);
+    const signature = logSignature(v.output);
     if (failKey) {
-      const shared = await holdForSharedFailure(ticketId, { ...failKey, source: "gate_check", ...(v.keptLog ? { jobId: v.keptLog.jobId } : {}) });
+      const shared = await holdForSharedFailure(ticketId, { ...failKey, source: "gate_check", signature, ...(v.keptLog ? { jobId: v.keptLog.jobId } : {}) });
       if (shared) throw shared;
     }
     // The same failing check again and again means the agent is going round in circles (R50).
     const loop = await deps.loops.failure({ companyId: t.companyId, ticketId, agentId: t.assigneeAgentId, text: v.timedOut ? `timeout: ${command}` : v.output, what: "The check" });
     const facts = checkFailureFacts(v.output);
     // BOS-3671: a failure whose cause was found before says so in one line; with no record the message is as before.
-    const known = await matchKnownFailure(db, t.companyId, failKey?.key);
+    const known = await matchKnownFailure(db, t.companyId, signature);
     // The failing lines come from the whole kept log when there is one: the tail often starts after the failure.
     const whole = v.keptLog ? ((await queue.readLog(t.companyId, ticketId, v.keptLog.jobId).catch(() => null))?.log ?? null) : null;
     await keepBounce(gateBounceRecord({ command, why, output: whole ?? v.output, jobId: v.keptLog?.jobId, ticketId }));
