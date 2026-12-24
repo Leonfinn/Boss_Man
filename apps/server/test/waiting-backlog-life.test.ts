@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, decisions, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { activity, decisions, projects, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { judge, type Facts } from "../src/services/priority-watch.js";
 import { issueRunToken } from "../src/mcp.js";
 import { DROP } from "../src/services/decisions.js";
@@ -133,6 +133,17 @@ describe("a waiting Backlog ticket whose links are taken off (BOS-3890)", () => 
     expect((await c.row(parent.id)).systemState).toBe("backlog");
     await c.work.updateTicket(child.id, { parentTicketId: null });
     expect((await c.row(parent.id)).systemState).toBe("ready");
+  });
+
+  it("starts an unstarted build when its check ticket, which it waited on, is moved under it", async () => {
+    const c = (ctx = await setup());
+    await c.db.update(projects).set({ repoUrl: "https://example.com/app.git" }).where(eq(projects.id, c.project.id));
+    const build = await c.work.createTicket(c.project.id, { title: "Ship accounts", assigneeAgentId: c.worker.id, state: "backlog" });
+    const check = await c.work.createTicket(c.project.id, { title: "Check accounts live", state: "backlog" });
+    await c.db.update(tickets).set({ checksTicketId: build.id }).where(eq(tickets.id, check.id));
+    await c.work.addDependency(build.id, { ticketId: check.id });
+    await c.work.updateTicket(check.id, { parentTicketId: build.id });
+    expect((await c.row(build.id)).systemState).toBe("ready");
   });
 });
 
