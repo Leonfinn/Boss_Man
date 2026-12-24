@@ -973,11 +973,13 @@ export class SessionManager {
         const spec = { projectId: command.projectId, ticketId: command.ticketId };
         const ws = this.opts.workspaces;
         // A base diff with a default branch needs origin fetched: the merge secrets give that fetch its credential.
+        // BOS-4656: a later page of a review diff carries the base and head page 1 used, so the runner diffs that exact pair.
+        const pin = command.pinnedBase && command.pinnedHead ? { baseCommit: command.pinnedBase, head: command.pinnedHead } : undefined;
         const work = command.range === "last_turn"
           ? ws.lastTurnDiff(spec)
           : command.baseRef
-            ? (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets) => ws.diff(spec, undefined, command.baseRef, secrets))
-            : ws.diff(spec);
+            ? (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets) => ws.diff(spec, undefined, command.baseRef, secrets, pin))
+            : ws.diff(spec, undefined, undefined, {}, pin);
         work.then(
           (data) => reply(command.requestId, { ok: true, data }),
           (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err) }),

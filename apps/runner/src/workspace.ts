@@ -1245,11 +1245,16 @@ export class Workspaces {
     return { base: recorded, staleBase };
   }
 
-  async diff(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, maxBytes = 512 * 1024, baseRef?: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceDiff> {
+  async diff(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, maxBytes = 512 * 1024, baseRef?: string, secrets: Record<string, string | undefined> = {}, pin?: { baseCommit: string; head: string }): Promise<WorkspaceDiff> {
     const repo = this.repoDir(spec.projectId);
     const dir = await this.reopen(spec);
     const recorded = await this.git(["config", "--get", `bossman.ticket-${spec.ticketId}.base`], { cwd: repo });
     const head = await this.git(["rev-parse", "HEAD"], { cwd: dir, repo });
+    // BOS-4656: a later page of one review diff must stay on the base and head page 1 read. A moved branch is refused
+    // here rather than served from another diff, so the reviewer starts again from page 1.
+    if (pin && head !== pin.head) {
+      throw new Error(`The branch moved since the first page of this diff (page 1 read ${pin.head.slice(0, 12)}, it is now ${head.slice(0, 12)}). Call review action diff again with no offset and no path to start again from the first page.`);
+    }
     // Fetches under the repo lock, like every other git call that touches the shared refs.
     const { base: baseCommit, tip, staleBase, unsynced } = await this.withRepoLock(spec.projectId, async () => {
       // BOS-1544: a clone's commits reach the shared repo only by syncBranch, which otherwise runs at turn checkpoints, and
@@ -1275,6 +1280,14 @@ export class Workspaces {
                 : (failed ?? "the ticket's branch moved while it was being copied over; ask again");
           unsynced = `commit ${head.slice(0, 12)} isn't in the runner's shared repo: ${why}`;
         }
+      }
+      // BOS-4656: a pinned page diffs exactly the base page 1 used: no fetch and no merge-base, which could drift
+      // when main moves or a fetch fails. If that base commit is gone, refuse rather than serve another diff.
+      if (pin) {
+        if ((await this.gitCode(["cat-file", "-e", `${pin.baseCommit}^{commit}`], { cwd: dir, repo })).code !== 0) {
+          throw new Error(`The base commit of this diff (${pin.baseCommit.slice(0, 12)}) can no longer be read, so this page cannot come from the same diff. Call review action diff again with no offset and no path to start again from the first page.`);
+        }
+        return { base: pin.baseCommit, unsynced };
       }
       return { ...(await this.reviewBase(repo, dir, head, recorded, baseRef, secrets)), unsynced };
     });
