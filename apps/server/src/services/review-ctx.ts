@@ -91,6 +91,8 @@ export type ReviewDeps = {
     preflightActive?: (ticketId: string) => boolean;
     /** Clock override for tests (used by the CI branch sweep and batcher). */
     now?: () => Date;
+    /** BOS-4575: opens a review round the move-to-review hook missed (a restart or a failed open in between). */
+    openReviewRound?: (ticketId: string) => Promise<unknown>;
 };
 
 /**

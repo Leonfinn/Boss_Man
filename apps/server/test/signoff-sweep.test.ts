@@ -732,6 +732,38 @@ describe('no "no agent can review" card while a review asks for changes (BOS-457
     expect(rows.map((x) => x.status)).toEqual(["changes_requested"]);
   });
 
+  it("opens the missed round after a restart when a resubmitted ticket never got one (BOS-4575)", async () => {
+    const c = await setup();
+    const t = await mkReviewTicket(c, "Resubmitted, round never opened");
+    const at = new Date(Date.now() - 20 * 60_000);
+    await c.db.insert(reviewRequests).values({ ticketId: t.id, kind: "security", reviewerAgentId: c.senior.id, round: 1, seq: 0, status: "changes_requested", head: "b".repeat(40), decidedAt: new Date(at.getTime() - 60_000) });
+    await c.db.update(tickets).set({ stateChangedAt: at }).where(eq(tickets.id, t.id));
+    // The restart: this app closes and a new one starts on the same database, as a server update does.
+    await c.app.close();
+    const again = await buildApp({ db: c.db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
+    const closeOld = ctx!.close;
+    ctx = { close: async () => { await again.app.close(); await closeOld(); } };
+    await again.sweeps.run();
+    expect((await c.row(t.id)).systemState).toBe("review");
+    const rows = await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id));
+    expect(rows.some((r) => r.round === 2 && r.status === "pending")).toBe(true);
+    expect(rows.some((r) => r.round === 1 && r.status === "changes_requested")).toBe(true);
+    expect(await c.cards(t.id, "open")).toHaveLength(0);
+  });
+
+  it("runs a resubmitted ticket's grace from when its reviews became free to open, not from the move to review (BOS-3875, BOS-4575)", async () => {
+    const c = await setup();
+    const t = await mkReviewTicket(c, "Long quick check passed just now");
+    const movedAt = new Date(Date.now() - 30 * 60_000);
+    await c.db.insert(reviewRequests).values({ ticketId: t.id, kind: "security", reviewerAgentId: c.senior.id, round: 1, seq: 0, status: "changes_requested", head: "b".repeat(40), decidedAt: new Date(movedAt.getTime() - 60_000) });
+    await c.db.update(tickets).set({ stateChangedAt: movedAt }).where(eq(tickets.id, t.id));
+    await c.db.insert(activity).values({ companyId: c.company.id, ticketId: t.id, kind: "check_passed_review_opened", summary: "The quick check passed, so the reviews opened." });
+    await c.sweeps.run();
+    expect((await c.row(t.id)).systemState).toBe("review");
+    const rows = await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id));
+    expect(rows.map((x) => x.status)).toEqual(["changes_requested"]);
+  });
+
   it("still sends back a genuinely stuck ticket after a server restart (a freshly built app)", async () => {
     const c = await setup();
     const t = await mkReviewTicket(c, "Stuck through a restart");
