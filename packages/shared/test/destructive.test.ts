@@ -2190,6 +2190,25 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     }
   });
 
+  it("reads 200,000 leading assignments about as fast as 200,000 plain words (BOS-4768)", () => {
+    // Dropping the assignments one shift() at a time moved the rest of the list for each of them: many times the
+    // baseline's CPU here. Both commands have the same length and word count, so the baseline carries the machine's speed.
+    const cpuMicros = (cmd: string): number => {
+      const start = process.cpuUsage();
+      expect(recommendedVerdict(exec(cmd))).toBe("allow");
+      const used = process.cpuUsage(start);
+      return used.user + used.system;
+    };
+    const plain = "echo hi" + " a-1".repeat(200_000);
+    const assigned = "a=1 ".repeat(200_000) + "echo hi";
+    // The lowest of two runs each, taken in turn, so one garbage collection doesn't decide it.
+    const first = [cpuMicros(plain), cpuMicros(assigned)] as const;
+    const second = [cpuMicros(plain), cpuMicros(assigned)] as const;
+    const baseline = Math.min(first[0], second[0]);
+    const used = Math.min(first[1], second[1]);
+    expect(used, `assigned=${used}us plain=${baseline}us`).toBeLessThan(baseline * 5);
+  }, 60_000); // Far above a linear run even on GitHub: the ratio is the check, so a slow machine must reach it.
+
   it("still catches nested Path() and open() outside writes, sed e/w flags, and DESTRUCTIVE forms", () => {
     expect(evaluatePermission(exec(`python3 -c 'Path("Path("/etc/passwd").write_text("x")'`), []).outcome).toBe("owner");
     expect(evaluatePermission(exec(`python3 -c 'open("a", "r"); open("/etc/passwd", "w")'`), []).outcome).toBe("owner");
