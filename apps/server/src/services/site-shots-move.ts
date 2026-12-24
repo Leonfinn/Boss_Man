@@ -1,10 +1,10 @@
 // BOS-4147: DB and diff reads behind the apps/site/ per-engine screenshot gate at move-to-review, review diff, and
 // review approval; the pure rules live in site-shots-gate.ts. Mirrors render-check-move.ts: a project without a repo,
 // or a diff the runner cannot supply, skips cleanly so a runner outage cannot freeze moves or reviews.
-import { and, asc, eq, inArray, like, min } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, like, min } from "drizzle-orm";
 import type { WorkspaceDiff } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { projects, ticketImageOpens, ticketImages, tickets, ticketTransitions } from "../db/schema.js";
+import { projects, reviewRequests, ticketImageOpens, ticketImages, ticketReviews, tickets, ticketTransitions } from "../db/schema.js";
 import {
   countingSiteShots,
   missingSiteSlots,
@@ -19,13 +19,49 @@ type DiffReads = {
   diff(ticketId: string, companyId?: string): Promise<WorkspaceDiff>;
 };
 
+/**
+ * The branch's apps/site/ files, or null when they can't be told. With staleBase set the runner couldn't measure from main
+ * (GitHub unreachable, say), so the list can hold main's own site edits: judging it would refuse a ticket that never
+ * touched the site, with no way round.
+ */
+async function branchSiteFiles(review: DiffReads, ticketId: string, companyId: string): Promise<string[] | null> {
+  const d = await review.diff(ticketId, companyId).catch(() => null);
+  return !d || d.staleBase ? null : siteFiles(d);
+}
+
+/**
+ * When the ticket was last sent back for changes, or null. Read from ticket_reviews, which gets one row when a whole round
+ * fails (or the owner sends it back), not from one reviewer's verdict: a colleague still reviewing the same round must be
+ * able to approve on its pictures. A send-back whose changes were all overruled doesn't count, because the same code goes on.
+ */
+async function lastSentBackAt(db: Db, ticketId: string): Promise<Date | null> {
+  const sentBack = await db
+    .select({ at: ticketReviews.createdAt })
+    .from(ticketReviews)
+    .where(and(eq(ticketReviews.ticketId, ticketId), eq(ticketReviews.verdict, "changes_requested")))
+    .orderBy(desc(ticketReviews.createdAt));
+  if (!sentBack.length) return null;
+  const asked = await db
+    .select({ round: reviewRequests.round, status: reviewRequests.status, from: reviewRequests.createdAt, to: reviewRequests.decidedAt })
+    .from(reviewRequests)
+    .where(and(eq(reviewRequests.ticketId, ticketId), inArray(reviewRequests.status, ["changes_requested", "overruled"])));
+  const standing = new Set(asked.filter((r) => r.status === "changes_requested").map((r) => r.round));
+  // An overruled row's decidedAt is when it was overruled, so the send-back it caused lies between its two times.
+  const overruled = asked.filter((r) => r.status === "overruled" && !standing.has(r.round));
+  return sentBack.find((s) => !overruled.some((r) => r.to && r.from <= s.at && s.at <= r.to))?.at ?? null;
+}
+
 async function loadSiteShots(db: Db, ticketId: string, companyId: string, ticketCreatedAt: Date): Promise<SiteShotFacts[]> {
-  // Same start bound as render-check-move.ts: first in_progress transition, falling back to ticket creation.
+  // The first in_progress transition (falling back to ticket creation), as in render-check-move.ts, or the last send-back
+  // if later: after one, the page may have changed and the old pictures no longer show it. A merge of main alone, or a
+  // failed check, moves neither, so it costs no new pictures.
   const [started] = await db
     .select({ at: min(ticketTransitions.at) })
     .from(ticketTransitions)
     .where(and(eq(ticketTransitions.ticketId, ticketId), eq(ticketTransitions.toState, "in_progress")));
-  const since = started?.at ? new Date(started.at) : ticketCreatedAt;
+  const start = started?.at ? new Date(started.at) : ticketCreatedAt;
+  const sentBack = await lastSentBackAt(db, ticketId);
+  const since = sentBack && sentBack > start ? sentBack : start;
   const rows = await db
     .select({
       id: ticketImages.id,
@@ -42,7 +78,7 @@ async function loadSiteShots(db: Db, ticketId: string, companyId: string, ticket
     name: r.name,
     caption: r.caption,
     byAgent: !!r.agentId,
-    sinceStart: r.createdAt.getTime() >= since.getTime(),
+    current: r.createdAt.getTime() >= since.getTime(),
   }));
 }
 
@@ -66,9 +102,8 @@ export async function siteCheckForMove(
     .innerJoin(projects, eq(projects.id, tickets.projectId))
     .where(and(eq(tickets.id, input.ticketId), eq(tickets.companyId, input.companyId)));
   if (!t?.url) return {};
-  const d = await review.diff(input.ticketId, input.companyId).catch(() => null);
-  if (!d) return { skipped: true };
-  const files = siteFiles(d);
+  const files = await branchSiteFiles(review, input.ticketId, input.companyId);
+  if (!files) return { skipped: true };
   if (!files.length) return {};
   const images = await loadSiteShots(db, input.ticketId, input.companyId, t.createdAt);
   const refusal = siteShotsMoveRefusal({ files, images });
@@ -86,10 +121,8 @@ export async function siteReviewCheck(
     .innerJoin(projects, eq(projects.id, tickets.projectId))
     .where(and(eq(tickets.id, input.ticketId), eq(tickets.companyId, input.companyId)));
   if (!t?.url) return null;
-  const d = await review.diff(input.ticketId, input.companyId).catch(() => null);
-  if (!d) return null;
-  const files = siteFiles(d);
-  if (!files.length) return null;
+  const files = await branchSiteFiles(review, input.ticketId, input.companyId);
+  if (!files?.length) return null;
   const images = await loadSiteShots(db, input.ticketId, input.companyId, t.createdAt);
   const openedIds = await openedImageIds(
     db,
@@ -103,10 +136,11 @@ export async function siteReviewCheck(
 /** Summary block shown in `review diff` for apps/site/ branches, listing each site screenshot's open_attachment id and status. */
 export async function siteDiffShotsBlock(
   db: Db,
-  input: { ticketId: string; companyId: string; ticketCreatedAt: Date; reviewerAgentId: string | null; files: readonly string[] },
+  input: { ticketId: string; companyId: string; ticketCreatedAt: Date; reviewerAgentId: string | null; diff: Pick<WorkspaceDiff, "files">; staleBase: string | undefined },
 ): Promise<string> {
-  const files = siteFiles({ files: input.files.map((path) => ({ path, added: 0, removed: 0 })) });
-  if (!files.length) return "";
+  if (!siteFiles(input.diff).length) return "";
+  // The approval check is skipped on such a diff (branchSiteFiles), so say so rather than ask for pictures.
+  if (input.staleBase) return "Website screenshots: the list below has apps/site/ files, but they may be main's, so Boss Man can't check the screenshots. If this ticket changes the website, open its Chromium and WebKit screenshots yourself before approving.\n\n";
   const images = await loadSiteShots(db, input.ticketId, input.companyId, input.ticketCreatedAt);
   const counting = countingSiteShots(images);
   const missing = missingSiteSlots(images);

@@ -493,7 +493,7 @@ export function registerDecisionTools(
             : "";
           const gate = usabilityGateBlock(rt, d.files.map((f) => f.path), d.diff);
           const siteShots = (await serverIsGoLive(db, scope.companyId))
-            ? await siteDiffShotsBlock(db, { ticketId: rt.id, companyId: scope.companyId, ticketCreatedAt: rt.createdAt, reviewerAgentId: scope.agentId ?? null, files: d.files.map((f) => f.path) })
+            ? await siteDiffShotsBlock(db, { ticketId: rt.id, companyId: scope.companyId, ticketCreatedAt: rt.createdAt, reviewerAgentId: scope.agentId ?? null, diff: d, staleBase })
             : "";
           // BOS-3954: a passed quick check's squeeze finding (report only in the log) is a must-fix, so it heads the diff.
           const squeezed = d.head ? await checkQueue(db).squeezeFindings(rt.id, d.head).catch(() => [] as string[]) : [];

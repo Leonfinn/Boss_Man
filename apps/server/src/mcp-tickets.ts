@@ -1057,7 +1057,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         if (figuresReading?.trim()) summary = `${summary?.trim() ?? ""}\nFigures reading: ${figuresReading.trim()}`;
         if (r.skipped) renderUnread = "\n\nThe branch's diff couldn't be read, so the screen-change check (BOS-2511) was skipped: if this changes a screen's layout, add a render test and before/after screenshots anyway; the reviewer will ask for them.";
         if (g.skipped && !r.skipped) renderUnread += "\n\nThe list-guard check (BOS-2522) couldn't run, so the queued quick check is the first to run the owner-controls, wake-classes and update-waits guards.";
-        if (site.skipped) renderUnread += "\n\nThe website screenshot check (BOS-4147) was skipped because the branch's diff couldn't be read: if this changes apps/site/, attach Chromium and WebKit laptop and phone screenshots anyway; the reviewer will check them.";
+        if (site.skipped) renderUnread += "\n\nThe website screenshot check (BOS-4147) was skipped because the branch's own changes couldn't be read or told apart from main's: if this changes apps/site/, attach Chromium and WebKit laptop and phone screenshots anyway; the reviewer will check them.";
         // Kept with the move so the reviewer reads it and agrees or not.
         if (r.layout && noVisualChange?.trim()) summary = `${summary?.trim() ?? ""}\nNo visual change (author's reason): ${noVisualChange.trim()}`;
         if (g.refusal && listGuardWrong?.trim()) summary = `${summary?.trim() ?? ""}\nList-guard check overruled (author's reason): ${listGuardWrong.trim()}`;

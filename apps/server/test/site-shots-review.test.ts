@@ -8,8 +8,9 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { reviewRequests, ticketImageOpens, ticketImages, tickets } from "../src/db/schema.js";
+import { reviewRequests, ticketImageOpens, ticketImages, ticketReviews, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
+import { siteCheckForMove } from "../src/services/site-shots-move.js";
 
 const BASE: WorkspaceDiff = {
   baseCommit: "a".repeat(40),
@@ -310,7 +311,96 @@ describe("BOS-4147: reviewer must open all site screenshots before approving", (
   });
 });
 
+describe("BOS-4147: pictures from before a send-back don't count for the next round", () => {
+  const move = async (c: Client, ticketId: string) =>
+    textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId, state: "review", summary: "Updated site hero. New words: none" } }));
+  const submit = async (c: Client, ticketId: string, verdict: "approved" | "changes_requested") =>
+    textOf(await c.callTool({ name: "review", arguments: { action: "submit", ticketId, verdict, summary: "Checked the hero. New words: none" } }));
+
+  it("lets a colleague approve in the round that fails, then needs new pictures at the move and opened again at the approval", async () => {
+    const t = await ctx.ticket({ state: "review" });
+    const old = await ctx.attachFour(t.id);
+    await ctx.addReviewRow(t.id, ctx.reviewer.id);
+    await ctx.db.insert(reviewRequests).values({ ticketId: t.id, round: 1, kind: "infra", reviewerAgentId: ctx.otherReviewer.id, status: "pending" });
+    const devClient = await mcpClient(ctx.dev.id);
+    const revClient = await mcpClient(ctx.reviewer.id);
+    const otherClient = await mcpClient(ctx.otherReviewer.id);
+
+    // One reviewer asks for changes; the other is still in the same round, so round 1's pictures are good for its approval.
+    await submit(otherClient, t.id, "changes_requested");
+    for (const id of old) await revClient.callTool({ name: "open_attachment", arguments: { id } });
+    // The reply speaks for the whole round, which this last verdict ends as failed, so read the verdict itself.
+    await submit(revClient, t.id, "approved");
+    const [mine] = await ctx.db.select().from(reviewRequests).where(eq(reviewRequests.reviewerAgentId, ctx.reviewer.id));
+    expect(mine!.status).toBe("approved");
+    expect((await stateOf(t.id)).systemState).toBe("in_progress");
+
+    const refused = await move(devClient, t.id);
+    expect(refused).toContain("Chromium at laptop width; Chromium at phone width; WebKit at laptop width; WebKit at phone width");
+    expect(refused).toContain("last sent back for changes");
+    expect((await stateOf(t.id)).systemState).toBe("in_progress");
+
+    const fresh = await ctx.attachFour(t.id);
+    await move(devClient, t.id);
+    expect((await stateOf(t.id)).systemState).toBe("review");
+
+    // Round 1's opens don't carry over: the new pictures, and only those, must be opened.
+    await ctx.db.delete(reviewRequests).where(eq(reviewRequests.ticketId, t.id));
+    await ctx.db.insert(reviewRequests).values({ ticketId: t.id, round: 2, kind: "code", reviewerAgentId: ctx.reviewer.id, status: "pending" });
+    await revClient.callTool({ name: "review", arguments: { action: "diff", ticketId: t.id } });
+    const unopened = await submit(revClient, t.id, "approved");
+    for (const id of fresh) expect(unopened).toContain(`open_attachment id="${id}"`);
+    for (const id of old) expect(unopened).not.toContain(id);
+    for (const id of fresh) await revClient.callTool({ name: "open_attachment", arguments: { id } });
+    expect(await submit(revClient, t.id, "approved")).toContain("Approved");
+  });
+
+  it("keeps the pictures when the changes asked for were overruled, since the same code goes on", async () => {
+    const t = await ctx.ticket({ state: "review" });
+    const at = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000);
+    await ctx.db.update(tickets).set({ createdAt: at(60) }).where(eq(tickets.id, t.id));
+    for (const name of ["chromium_laptop.png", "chromium_phone.png", "webkit_laptop.png", "webkit_phone.png"]) await ctx.shot(t.id, name, null, { createdAt: at(50) });
+    const [row] = await ctx.db
+      .insert(reviewRequests)
+      .values({ ticketId: t.id, round: 1, kind: "infra", reviewerAgentId: ctx.otherReviewer.id, status: "changes_requested", createdAt: at(40), decidedAt: at(30) })
+      .returning();
+    await ctx.db.insert(ticketReviews).values({ ticketId: t.id, reviewer: "the infra reviewer", verdict: "changes_requested", createdAt: at(30) });
+    const reads = { diff: async () => SITE_DIFF };
+    const ids = { ticketId: t.id, companyId: ctx.co.company.id };
+    expect((await siteCheckForMove(ctx.db, reads, ids)).refusal).toContain("Missing");
+
+    await ctx.db.update(reviewRequests).set({ status: "overruled", decidedAt: at(10) }).where(eq(reviewRequests.id, row!.id));
+    expect(await siteCheckForMove(ctx.db, reads, ids)).toEqual({ site: true });
+  });
+});
+
 describe("BOS-4147: non-site tickets and other companies are unaffected", () => {
+  it("skips, and says so, when the runner couldn't measure from main and main's own site edits may be in the list", async () => {
+    ctx.runner.diff = {
+      ...SERVER_DIFF,
+      files: [...SERVER_DIFF.files, { path: "apps/site/src/guides/glossary.md", added: 1, removed: 0 }],
+      staleBase: "fetching origin failed: could not resolve host",
+    };
+    const t = await ctx.ticket();
+    const devClient = await mcpClient(ctx.dev.id);
+    const revClient = await mcpClient(ctx.reviewer.id);
+
+    const moved = textOf(
+      await devClient.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "review", summary: "Server helper. New words: none" } }),
+    );
+    expect(moved).toContain("website screenshot check (BOS-4147) was skipped");
+    expect((await stateOf(t.id)).systemState).toBe("review");
+
+    await ctx.db.update(reviewRequests).set({ reviewerAgentId: ctx.reviewer.id }).where(eq(reviewRequests.ticketId, t.id));
+    const diffOut = textOf(await revClient.callTool({ name: "review", arguments: { action: "diff", ticketId: t.id } }));
+    expect(diffOut).toContain("they may be main's");
+    expect(diffOut).not.toContain("Missing required slots");
+    const approved = textOf(
+      await revClient.callTool({ name: "review", arguments: { action: "submit", ticketId: t.id, verdict: "approved", summary: "Looks good. New words: none" } }),
+    );
+    expect(approved).toContain("Approved");
+  });
+
   it("allows move to review and approval on non-site branches with no screenshots", async () => {
     ctx.runner.diff = SERVER_DIFF;
     const t = await ctx.ticket();

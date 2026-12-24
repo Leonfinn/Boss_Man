@@ -15,7 +15,7 @@ const mkShot = (id: string, name: string, caption: string | null = null, o: Part
   name,
   caption,
   byAgent: true,
-  sinceStart: true,
+  current: true,
   ...o,
 });
 
@@ -39,6 +39,11 @@ describe("siteFiles", () => {
         ],
       }),
     ).toEqual(["apps/site/index.html", "apps/site/src/hero.css"]);
+  });
+
+  it("leaves out the site's own tests, which are never published", () => {
+    const paths = ["apps/site/test/layout.test.ts", "apps/site/vitest.config.ts", "apps/site/skipped-tests.txt", "apps/site/scripts/build.mjs"];
+    expect(siteFiles({ files: paths.map((path) => ({ path, added: 1, removed: 0 })) })).toEqual(["apps/site/scripts/build.mjs"]);
   });
 });
 
@@ -71,12 +76,24 @@ describe("countingSiteShots & missingSiteSlots", () => {
     const shots: SiteShotFacts[] = [
       mkShot("1", "chromium_laptop.png"),
       mkShot("2", "chromium_phone.png", null, { byAgent: false }),
-      mkShot("3", "webkit_laptop.png", null, { sinceStart: false }),
+      mkShot("3", "webkit_laptop.png", null, { current: false }),
       mkShot("4", "webkit_phone.png", "chromium webkit phone"),
       mkShot("5", "other.png", "random note"),
     ];
     expect(countingSiteShots(shots).map((c) => [c.shot.id, c.slot])).toEqual([["1", "chromium:laptop"]]);
     expect(missingSiteSlots(shots)).toEqual(["chromium:phone", "webkit:laptop", "webkit:phone"]);
+  });
+
+  it("does not count pictures of the old page, but counts a before/after pair in one picture", () => {
+    const before = [
+      mkShot("1", "before-chromium-laptop.png"),
+      mkShot("2", "before_chromium_phone.png"),
+      mkShot("3", "shot.png", "WebKit laptop before"),
+      mkShot("4", "webkit-phone.png", "Before: the old hero"),
+    ];
+    expect(countingSiteShots(before)).toEqual([]);
+    expect(siteShotsMoveRefusal({ files: ["apps/site/index.html"], images: before })).toContain('not one labelled "before"');
+    expect(countingSiteShots([mkShot("5", "webkit-phone.png", "before and after")]).map((c) => c.slot)).toEqual(["webkit:phone"]);
   });
 });
 
