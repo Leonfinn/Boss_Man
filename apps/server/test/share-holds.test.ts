@@ -291,18 +291,55 @@ describe("shares that decide nothing", () => {
     expect(spy.meterReads).toBe(0);
   });
 
-  it("a read that fails holds nothing on that pass, and the next pass decides again", async () => {
+  it("a read that fails holds nothing on that pass and is logged, and the next pass decides again", async () => {
     const c = await overShare();
+    const logged = vi.spyOn(c.built.app.log, "error").mockImplementation(() => {});
     spy.breakReads = true;
     await c.wake(c.ada, "assigned", { ticketId: await c.ticket(c.acme, "Tidy", c.ada) });
     await c.tick();
     expect(await c.ran(c.ada)).toHaveLength(1);
+    expect(logged.mock.calls.flat().join(" ")).toContain("working out the shares of Claude Max failed, so they hold nothing on this pass: the read failed");
+    logged.mockRestore();
     spy.breakReads = false;
     const bea = await c.agent(c.acme, "Bea", c.max.id);
     await c.wake(bea, "assigned", { ticketId: await c.ticket(c.acme, "Tidy more", bea) });
     await c.tick();
     expect(await c.ran(bea)).toEqual([]);
     expect(await c.held()).toHaveLength(1);
+  });
+
+  describe("a weekly limit for one model", () => {
+    const FABLE = "claude-fable-5-1";
+    const WINDOW = "seven_day_overage_included";
+    /** Acme well inside the plan's own week, with a run on Fable; `fable` starts an agent on that model. */
+    const onFable = async () => {
+      const c = await overShare({ acme: 10, birch: 5 });
+      await c.used(c.max.id, c.acme, 4, 10, FABLE);
+      const fable = await c.agent(c.acme, "Fay", c.max.id);
+      await c.db.update(agents).set({ model: FABLE }).where(eq(agents.id, fable));
+      const start = async (agentId: string) => {
+        await c.wake(agentId, "assigned", { ticketId: await c.ticket(c.acme, "Tidy", agentId) });
+        await c.tick();
+        return (await c.ran(agentId)).length === 1;
+      };
+      return { c, fable, start };
+    };
+
+    it("over its share of it, holds that model's work and no other", async () => {
+      const { c, fable, start } = await onFable();
+      await c.reading(c.max.id, 0, 11, RESET, WINDOW);
+      for (const hoursAgo of [9.9, 0.1]) await c.reading(c.max.id, 80, hoursAgo, RESET, WINDOW);
+      expect(await start(fable)).toBe(false);
+      expect(readShareHold((await c.wakeOf(fable)).statusReason)).toMatchObject({ company: "Acme", why: "over_share" });
+      expect(await start(c.ada)).toBe(true);
+    });
+
+    it("an old reading of it with little use since holds nothing", async () => {
+      const { c, fable, start } = await onFable();
+      await c.reading(c.max.id, 0, 11, RESET, WINDOW);
+      await c.reading(c.max.id, 6, 9.9, RESET, WINDOW);
+      expect(await start(fable)).toBe(true);
+    });
   });
 
   it("the whole plan at its hold line keeps the words it always had", async () => {
