@@ -286,6 +286,8 @@ describe("a source is only ever read with its own companies' key", () => {
     ctx.ollama([ollamaDay("2026-12-02", 2, 2_000_000)], "our-key");
     await ctx.built.ledger.pass();
     expect((await ctx.status(ours.id)).readback).toMatchObject({ none: null, last: { day: "2026-12-02", verdict: "agree" } });
+    // Neither stored key reaches either card's data.
+    for (const id of [ours.id, theirs.id]) expect(JSON.stringify(await ctx.status(id))).not.toMatch(/our-key|other-co-key/);
   });
 
   it("a source two companies use: one of them with no key, or with a different one, is no single account to read", async () => {
