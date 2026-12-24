@@ -4,6 +4,7 @@
 // 253 GB in no part). Works like `surfaces` (BOS-2733): the author gives it with the move and it is kept in the state note.
 // Pure: the caller reads the diff.
 import { FIGURES_READING_FILES, type WorkspaceDiff } from "@boss-man/shared";
+import { FIGURES_READING_CARDS, figuresReadingFiles } from "./figures-card-reading.js";
 
 export const FIGURES_READING_MAX = 300;
 /** "leftover 12%", "leftover: 0.4 %", "leftover ~31%": the share the card's leftover is of its total. */
@@ -29,5 +30,10 @@ export function summaryHasFiguresReading(summary: string | undefined): boolean {
 
 export function figuresReadingRefusal(files: string[]): string {
   const named = files.slice(0, 5).join(", ") + (files.length > 5 ? ` and ${files.length - 5} more` : "");
-  return `This branch changes a figures card (${named}), so the move to review needs one reading on real data (BOS-3472): the card's parts, its "Not itemised" leftover and its total as the live server (or a real copy of its data) shows them, and the leftover's share. Read it on the live server with the figures_reading tool (cards: funding-tokens, funding-by-company, funding-who-used-it, spend-page), then move to review again with figuresReading: "parts + leftover = total, leftover N%", e.g. "Spend page, last 30 days: $41.20 + $0.00 = $41.20, leftover 0%". A leftover over 25% is shown on the card as "most of this is not itemised"; say what it holds if you know.`;
+  // Name the tool only for cards the tool can actually read: a disk-only branch has no such card.
+  const covered = FIGURES_READING_CARDS.filter((card) => files.some((f) => figuresReadingFiles(card).includes(f)));
+  const tool = covered.length
+    ? `Read it on the live server with the figures_reading tool (cards: ${covered.join(", ")}), then move to review again with`
+    : "Read it on the live server, then move to review again with";
+  return `This branch changes a figures card (${named}), so the move to review needs one reading on real data (BOS-3472): the card's parts, its "Not itemised" leftover and its total as the live server (or a real copy of its data) shows them, and the leftover's share. ${tool} figuresReading: "parts + leftover = total, leftover N%", e.g. "Spend page, last 30 days: $41.20 + $0.00 = $41.20, leftover 0%". A leftover over 25% is shown on the card as "most of this is not itemised"; say what it holds if you know.`;
 }

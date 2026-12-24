@@ -30,10 +30,18 @@ describe("summaryHasFiguresReading and the refusal", () => {
     expect(summaryHasFiguresReading("Built it.")).toBe(false);
     expect(summaryHasFiguresReading(undefined)).toBe(false);
   });
-  it("names the files and the shape to give", () => {
+  it("names the files and the shape to give, and the tool only for cards it reads", () => {
     const r = figuresReadingRefusal(["apps/web/src/pages/Funding.tsx"]);
     expect(r).toContain("apps/web/src/pages/Funding.tsx");
     expect(r).toContain("figures_reading tool");
+    expect(r).toContain("funding-week-by-company");
     expect(r).toContain('figuresReading: "parts + leftover = total, leftover N%"');
+    const planShare = figuresReadingRefusal(["apps/server/src/services/plan-share.ts"]);
+    expect(planShare).toContain("figures_reading tool");
+    expect(planShare).toContain("funding-week-by-company");
+    const disk = figuresReadingRefusal(["apps/server/src/services/disk-breakdown.ts"]);
+    expect(disk).toContain("changes a figures card");
+    expect(disk).not.toContain("figures_reading");
+    expect(disk).toContain('figuresReading: "parts + leftover = total, leftover N%"');
   });
 });

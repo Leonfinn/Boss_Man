@@ -2,21 +2,32 @@
 // (BOS-3472), so the move to review can be given "parts + leftover = total, leftover N%" without a screenshot from the
 // owner. Own company's figures only: the Funding splits are scoped to the caller's company, and "by company" collapses
 // every other company into one "Other companies" part (never a name or figure of its own).
-import { and, count, eq, gte, isNotNull, isNull, lte, sql } from "drizzle-orm";
-import { bossCallerLabel, byCompanyBreakdown, dateIn, fundingTokensBreakdown, spendTableBreakdown, TOTALS_CARDS, TOTALS_CARD_SHARED_FILES, timeZoneOr, whoUsedItBreakdown, type Breakdown, type TokenKinds, type WhoUsedItInput } from "@boss-man/shared";
+import { and, eq, isNotNull, ne, sql } from "drizzle-orm";
+import {
+  byCompanyBreakdown,
+  fundingTokensBreakdown,
+  planShareBreakdown,
+  spendTableBreakdown,
+  TOTALS_CARDS,
+  TOTALS_CARD_SHARED_FILES,
+  timeZoneOr,
+  whoUsedItBreakdown,
+  type Breakdown,
+  type TokenKinds,
+} from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, costEvents, engagements, projects, runs, tickets } from "../db/schema.js";
+import { companies, costEvents, engagements, runs } from "../db/schema.js";
 import type { fundingService } from "./funding.js";
-import { usageWindow, type TokenBreakdown } from "./funding.js";
-import { notRecorded, servedBy } from "./served-account.js";
+import { usageWindow } from "./funding.js";
+import { weeklyShares } from "./plan-share.js";
 import { spendReport, SPEND_REPORT_PERIODS, type SpendReportRow } from "./spend-report.js";
 
-export const FIGURES_READING_CARDS = ["funding-tokens", "funding-by-company", "funding-who-used-it", "spend-page"] as const;
+export const FIGURES_READING_CARDS = ["funding-tokens", "funding-by-company", "funding-week-by-company", "funding-who-used-it", "spend-page"] as const;
 export type FiguresReadingCard = (typeof FIGURES_READING_CARDS)[number];
 
 export class FiguresReadingError extends Error {}
 
-export type FiguresReadingDeps = Pick<ReturnType<typeof fundingService>, "list" | "byCompany" | "whoUsedIt">;
+export type FiguresReadingDeps = Pick<ReturnType<typeof fundingService>, "list" | "daily" | "notRecorded" | "byCompany" | "whoUsedIt">;
 
 export type FiguresReadingInput = {
   card: FiguresReadingCard;
@@ -36,133 +47,12 @@ export function figuresReadingFiles(card: FiguresReadingCard): string[] {
 
 const usd = (micros: number) => `${micros < 0 ? "-" : ""}$${(Math.abs(micros) / 1e6).toFixed(2)}`;
 const tokens = (n: number) => `${Math.round(n).toLocaleString("en-US")} tokens`;
+/** Plan shares are in tenths of a point, as the Funding card prints them. */
+const points = (n: number) => `${n / 10}%`;
 
 function reading(label: string, b: Breakdown, format: (n: number) => string): string {
   const share = b.total > 0 ? Math.round((b.remainder / b.total) * 100) : 0;
   return `${label} (live server, not the branch): ${format(b.sum)} + ${format(b.remainder)} = ${format(b.total)}, leftover ${share}%`;
-}
-
-const ZERO_TOKENS = (): TokenBreakdown => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
-const makeTokens = (input: number, output: number, cacheRead: number, cacheWrite: number): TokenBreakdown => ({ input, output, cacheRead, cacheWrite, total: input + output + cacheRead + cacheWrite });
-const addTokens = (b: TokenBreakdown, t: TokenBreakdown) => {
-  b.input += t.input;
-  b.output += t.output;
-  b.cacheRead += t.cacheRead;
-  b.cacheWrite += t.cacheWrite;
-  b.total += t.total;
-};
-const runTokensExpr = () => ({
-  input: sql<number>`coalesce(sum(${runs.inputTokens}), 0)::float8`,
-  output: sql<number>`coalesce(sum(${runs.outputTokens}), 0)::float8`,
-  cacheRead: sql<number>`coalesce(sum(${runs.cachedReadTokens}), 0)::float8`,
-  cacheWrite: sql<number>`coalesce(sum(${runs.cachedWriteTokens}), 0)::float8`,
-});
-const costTokensExpr = () => ({
-  input: sql<number>`coalesce(sum(${costEvents.inputTokens}), 0)::float8`,
-  output: sql<number>`coalesce(sum(${costEvents.outputTokens}), 0)::float8`,
-  cacheRead: sql<number>`coalesce(sum(${costEvents.cacheReadTokens}), 0)::float8`,
-  cacheWrite: sql<number>`coalesce(sum(${costEvents.cacheWriteTokens}), 0)::float8`,
-});
-type TokensRow = { input: number | null; output: number | null; cacheRead: number | null; cacheWrite: number | null };
-const tokensFromRow = (r: TokensRow | undefined): TokenBreakdown => makeTokens(Number(r?.input ?? 0), Number(r?.output ?? 0), Number(r?.cacheRead ?? 0), Number(r?.cacheWrite ?? 0));
-
-/** The source's last-7-day day bars for one company, through the same served-by and charged-company rules as Funding.daily. */
-async function companyDaily(db: Db, sourceId: string, companyId: string, now: Date, timeZone: string, days = 7) {
-  const { dates, start: since } = usageWindow(now, timeZone, days);
-  const rows = await db
-    .select({ startedAt: runs.startedAt, input: runs.inputTokens, output: runs.outputTokens, cacheRead: runs.cachedReadTokens, cacheWrite: runs.cachedWriteTokens })
-    .from(runs)
-    .leftJoin(engagements, eq(engagements.id, runs.engagementId))
-    .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(sourceId), sql`coalesce(${engagements.requesterCompanyId}, ${runs.companyId}) = ${companyId}`));
-  const byDay = new Map(dates.map((d) => [d, { tokens: ZERO_TOKENS() }]));
-  for (const r of rows) {
-    const b = byDay.get(dateIn(r.startedAt, timeZone));
-    if (b) addTokens(b.tokens, makeTokens(r.input ?? 0, r.output ?? 0, r.cacheRead ?? 0, r.cacheWrite ?? 0));
-  }
-  return [...byDay.values()];
-}
-
-/** Runs no record ties to this account, whose agents pay from it, for one company (the same rule as Funding.notRecorded). */
-async function companyNotRecorded(db: Db, sourceId: string, companyId: string, now: Date, timeZone: string, days = 7) {
-  const { start: since } = usageWindow(now, timeZone, days);
-  const [row] = await db
-    .select({ runs: count(), ...runTokensExpr() })
-    .from(runs)
-    .innerJoin(agents, eq(agents.id, runs.agentId))
-    .leftJoin(engagements, eq(engagements.id, runs.engagementId))
-    .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), notRecorded(), eq(agents.fundingSourceId, sourceId), sql`coalesce(${engagements.requesterCompanyId}, ${runs.companyId}) = ${companyId}`));
-  return { runs: Number(row?.runs ?? 0), tokens: tokensFromRow(row) };
-}
-
-/** The source's last-7-day who-used-it split for one company, through the same rules as Funding.whoUsedIt. */
-async function companyWhoUsedIt(db: Db, sourceId: string, companyId: string, now: Date, timeZone: string, days = 7, top = 5): Promise<WhoUsedItInput> {
-  const since = usageWindow(now, timeZone, days).start;
-  const micros = sql<number>`coalesce(sum(${costEvents.costMicros}), 0)::float8`;
-  const costWhere = and(
-    eq(costEvents.fundingSourceId, sourceId),
-    gte(costEvents.occurredAt, since),
-    lte(costEvents.occurredAt, now),
-    sql`coalesce(${costEvents.chargedCompanyId}, ${costEvents.companyId}) = ${companyId}`,
-  );
-  const runWhere = and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(sourceId), sql`coalesce(${engagements.requesterCompanyId}, ${runs.companyId}) = ${companyId}`);
-  const [spend] = await db.select({ micros }).from(costEvents).where(costWhere);
-  const totalMicros = Number(spend?.micros ?? 0);
-  const bossRows = await db
-    .select({ caller: costEvents.caller, ...costTokensExpr(), micros })
-    .from(costEvents)
-    .where(and(costWhere, isNotNull(costEvents.caller)))
-    .groupBy(costEvents.caller);
-  const [runTotals] = await db.select(runTokensExpr()).from(runs).leftJoin(engagements, eq(engagements.id, runs.engagementId)).where(runWhere);
-  const totalTokens = bossRows.reduce((acc, r) => (addTokens(acc, tokensFromRow(r)), acc), tokensFromRow(runTotals));
-  if (totalTokens.total <= 0 && totalMicros <= 0) return { totalTokens: ZERO_TOKENS(), totalMicros: 0, agents: [], projects: [], bossCalls: [] };
-  const runCostWhere = and(costWhere, isNull(costEvents.caller), isNotNull(costEvents.runId));
-  const spendByAgent = await db
-    .select({ key: costEvents.agentId, micros })
-    .from(costEvents)
-    .where(runCostWhere)
-    .groupBy(costEvents.agentId);
-  const chargedProject = sql<string | null>`coalesce(${costEvents.chargedProjectId}, ${costEvents.projectId})`;
-  const spendByProject = await db
-    .select({ key: chargedProject, micros })
-    .from(costEvents)
-    .where(runCostWhere)
-    .groupBy(chargedProject);
-  const agentRows = await db
-    .select({ key: runs.agentId, name: agents.name, ...runTokensExpr() })
-    .from(runs)
-    .leftJoin(agents, eq(agents.id, runs.agentId))
-    .leftJoin(engagements, eq(engagements.id, runs.engagementId))
-    .where(runWhere)
-    .groupBy(runs.agentId, agents.name);
-  const runProject = sql<string | null>`coalesce(${engagements.requesterProjectId}, ${tickets.projectId})`;
-  const projectRows = await db
-    .select({ key: runProject, name: projects.name, ...runTokensExpr() })
-    .from(runs)
-    .leftJoin(tickets, eq(tickets.id, runs.ticketId))
-    .leftJoin(engagements, eq(engagements.id, runs.engagementId))
-    .leftJoin(projects, eq(projects.id, runProject))
-    .where(runWhere)
-    .groupBy(runProject, projects.name);
-  const bySpend = totalMicros > 0;
-  const spendOf = (rows: Array<{ key: string | null; micros: number }>, key: string | null) => Number(rows.find((r) => r.key === key)?.micros ?? 0);
-  const shape = (rows: Array<{ key: string | null; name: string | null } & TokensRow>, spendRows: Array<{ key: string | null; micros: number }>, unknown: string) => {
-    const sorted = rows
-      .filter((r) => r.key !== null || tokensFromRow(r).total > 0 || spendOf(spendRows, r.key) > 0)
-      .map((r) => ({ id: r.key, name: r.name ?? unknown, tokens: tokensFromRow(r), costMicros: spendOf(spendRows, r.key) }))
-      .sort((a, b) => (bySpend ? b.costMicros - a.costMicros || b.tokens.total - a.tokens.total : b.tokens.total - a.tokens.total || b.costMicros - a.costMicros));
-    const list = sorted.slice(0, top);
-    const rest = sorted.slice(top);
-    const others = rest.length
-      ? { tokens: rest.reduce((acc, r) => (addTokens(acc, r.tokens), acc), ZERO_TOKENS()), costMicros: rest.reduce((n, r) => n + r.costMicros, 0), count: rest.length }
-      : null;
-    return { rows: list, others };
-  };
-  const a = shape(agentRows, spendByAgent, "Unknown agent");
-  const p = shape(projectRows, spendByProject, "No project");
-  const bossCalls = bossRows
-    .map((r) => ({ caller: r.caller!, label: bossCallerLabel(r.caller) ?? r.caller!, tokens: tokensFromRow(r), costMicros: Number(r.micros) }))
-    .sort((x, y) => (bySpend ? y.costMicros - x.costMicros : y.tokens.total - x.tokens.total));
-  return { totalTokens, totalMicros, agents: a.rows, agentsOthers: a.others, projects: p.rows, projectsOthers: p.others, bossCalls };
 }
 
 const sumTokens = (rows: Array<{ tokens: TokenKinds }>): TokenKinds => rows.reduce(
@@ -206,16 +96,31 @@ async function companySourceIds(db: Db, companyId: string): Promise<Set<string>>
   return new Set([...runRows.map((r) => r.id!), ...costRows.map((r) => r.id)]);
 }
 
-async function fundingSource(funding: FiguresReadingDeps, wanted: string | undefined, allowed: ReadonlySet<string>) {
+/**
+ * A source's display name. The setup wizard names a source `<company> <provider>`, so on a shared account another
+ * company's name can sit in it: replace it with a neutral label that still names the source by its id.
+ */
+function sourceLabel(source: { id: string; name: string }, otherCompanyNames: readonly string[]): string {
+  const lower = source.name.toLowerCase();
+  return otherCompanyNames.some((n) => lower.includes(n)) ? `Funding source ${source.id}` : sourceName(source.name);
+}
+
+async function fundingSource(
+  funding: FiguresReadingDeps,
+  wanted: string | undefined,
+  allowed: ReadonlySet<string>,
+  labelOf: (s: { id: string; name: string }) => string,
+) {
   const sources = (await funding.list()).filter((s) => allowed.has(s.id));
   if (wanted) {
-    const found = sources.find((s) => s.id === wanted || s.name.toLowerCase() === wanted.trim().toLowerCase());
+    const w = wanted.trim().toLowerCase();
+    const found = sources.find((s) => s.id === wanted || s.name.toLowerCase() === w || labelOf(s).toLowerCase() === w);
     if (!found) throw new FiguresReadingError(`No funding source called "${wanted}" on this server.`);
     return found;
   }
   if (sources.length === 1) return sources[0]!;
   if (!sources.length) throw new FiguresReadingError("There are no funding sources your company has used.");
-  throw new FiguresReadingError(`Name the funding source: ${sources.map((s) => `"${s.name}"`).join(", ")}.`);
+  throw new FiguresReadingError(`Name the funding source: ${sources.map((s) => `"${labelOf(s)}"`).join(", ")}.`);
 }
 
 /**
@@ -257,14 +162,18 @@ export async function figuresCardReading(
     return reading(`Spend page by ${split}, last ${period} days`, b, usd);
   }
 
-  const source = await fundingSource(funding, input.source, await companySourceIds(db, companyId));
-  const label = sourceName(source.name);
+  const otherCompanyNames = (await db.select({ name: companies.name }).from(companies).where(ne(companies.id, companyId)))
+    .map((c) => c.name.trim().toLowerCase())
+    .filter(Boolean);
+  const labelOf = (s: { id: string; name: string }) => sourceLabel(s, otherCompanyNames);
+  const source = await fundingSource(funding, input.source, await companySourceIds(db, companyId), labelOf);
+  const label = labelOf(source);
 
   if (card === "funding-tokens") {
-    const daily = await companyDaily(db, source.id, companyId, now, timeZone);
-    const noneRecorded = await companyNotRecorded(db, source.id, companyId, now, timeZone);
+    const daily = await funding.daily(source.id, now, timeZone, 7, companyId);
+    const noneRecorded = await funding.notRecorded(source.id, usageWindow(now, timeZone, 7).start, now, companyId);
     const b = fundingTokensBreakdown(daily, noneRecorded);
-    return reading(`Settings → Funding, tokens for "${label}", last 7 days`, b, tokens);
+    return reading(`Settings → Funding, tokens for "${label}" (your company only), last 7 days`, b, tokens);
   }
 
   if (card === "funding-by-company") {
@@ -289,9 +198,24 @@ export async function figuresCardReading(
     return reading(`Settings → Funding, "${label}" by company, last 7 days`, b, source.kind === "subscription" ? tokens : usd);
   }
 
+  if (card === "funding-week-by-company") {
+    if (source.kind !== "subscription") throw new FiguresReadingError(`"${label}" is not a subscription, so it has no weekly reading by company.`);
+    const weeks = await weeklyShares(db, source, now);
+    const w = weeks.find((x) => x.window === "seven_day") ?? weeks[0];
+    if (!w) throw new FiguresReadingError(`"${label}" has no weekly reading by company yet.`);
+    const own = w.parts.filter((p) => p.companyId === companyId);
+    const others = w.parts.filter((p) => p.companyId !== companyId);
+    const parts = [
+      ...own.map((p) => ({ companyId: p.companyId, name: p.name, share: p.share })),
+      ...(others.length ? [{ companyId: "other-companies", name: "Other companies", share: others.reduce((n, p) => n + p.share, 0) }] : []),
+    ];
+    const b = planShareBreakdown({ total: w.total, parts });
+    return reading(`Settings → Funding, "${label}" by company, weekly reading (${w.window}), your company with other companies grouped`, b, points);
+  }
+
   const split = (by ?? "agents") as "agents" | "projects";
-  const who = await companyWhoUsedIt(db, source.id, companyId, now, timeZone);
+  const who = await funding.whoUsedIt(source.id, now, 7, 5, timeZone, companyId);
   const b = whoUsedItBreakdown(who, split);
   const paid = who.totalMicros > 0;
-  return reading(`Settings → Funding, "${label}" who used it by ${split}, last 7 days`, b, paid ? usd : tokens);
+  return reading(`Settings → Funding, "${label}" who used it by ${split} (your company only), last 7 days`, b, paid ? usd : tokens);
 }

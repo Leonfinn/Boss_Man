@@ -7,7 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, fundingSources, projects, runs, tickets } from "../src/db/schema.js";
+import { agents, fundingSources, projects, quotaSamples, runs, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { figuresReadingProblem } from "../src/services/figures-reading-gate.js";
 
@@ -38,11 +38,14 @@ async function setup() {
   await db.insert(runs).values({ companyId: appCo.company.id, fundingSourceId: plan!.id, startedAt: AT, inputTokens: 425 });
   await db.insert(runs).values({ companyId: otherCo.company.id, fundingSourceId: plan!.id, startedAt: AT, inputTokens: 1_000 });
   await db.insert(runs).values({ companyId: otherCo.company.id, fundingSourceId: otherOnly!.id, startedAt: AT, inputTokens: 777 });
+  await db.insert(quotaSamples).values({ fundingSourceId: plan!.id, window: "seven_day", utilization: 0.4, resetsAt: new Date(NOW.getTime() + 48 * 3_600_000), observedAt: new Date(NOW.getTime() - 3_600_000) });
   const reg = (await req("POST", `/api/companies/${appCo.company.id}/runner`)).json() as { runnerId: string };
   const diffFiles = new Map<string, string[]>([[fundingTicket!.id, ["apps/server/src/services/funding.ts"]]]);
   const setDiff = (ticketId: string, files: string[]) => diffFiles.set(ticketId, files);
+  const diffs = { count: 0 };
   built.runners.connect(reg.runnerId, (c) => {
     if (c.type === "workspace.diff") {
+      diffs.count++;
       const files = diffFiles.get(c.ticketId) ?? [];
       queueMicrotask(() =>
         built.runners.resolveReply({
@@ -63,14 +66,16 @@ async function setup() {
     if (c.type === "workspace.file") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: false, error: "no such file" }));
     return true;
   });
-  const mcp = async (companyId: string, agentId: string) => {
-    const token = await issueRunToken(db, { companyId, agentId, runId: randomUUID() });
+  const mcp = async (companyId: string, agentId: string, run?: { id: string; ticketId?: string }) => {
+    const runId = run?.id ?? randomUUID();
+    if (run) await db.insert(runs).values({ id: runId, companyId, agentId, ticketId: run.ticketId }).onConflictDoNothing();
+    const token = await issueRunToken(db, { companyId, agentId, runId });
     const c = new Client({ name: "t", version: "0" });
     await c.connect(new StreamableHTTPClientTransport(new URL(`http://${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
     clients.push(c);
     return c;
   };
-  return { ...built, db, close, appCo, otherCo, analyst: analyst!, worker: worker!, nobody: nobody!, fundingTicket: fundingTicket!, plan: plan!, api: api!, otherOnly: otherOnly!, setDiff, mcp };
+  return { ...built, db, close, appCo, otherCo, analyst: analyst!, worker: worker!, nobody: nobody!, project: project!, fundingTicket: fundingTicket!, plan: plan!, api: api!, otherOnly: otherOnly!, setDiff, diffs, mcp };
 }
 
 beforeEach(async () => {
@@ -108,6 +113,62 @@ describe("figures_reading tool", () => {
     const otherCeo = await ctx.mcp(ctx.otherCo.company.id, ctx.otherCo.ceo.id);
     const otherWho = textOf(await otherCeo.callTool({ name: "figures_reading", arguments: { card: "funding-who-used-it", source: "Shared plan" } }));
     expect(otherWho).toContain("1,000 tokens + 0 tokens = 1,000 tokens, leftover 0%");
+
+    const weekly = await ceo.callTool({ name: "figures_reading", arguments: { card: "funding-week-by-company", source: "Shared plan" } });
+    expect(weekly.isError).not.toBe(true);
+    expect(figuresReadingProblem(textOf(weekly))).toBeNull();
+    expect(textOf(weekly)).toContain("weekly reading (seven_day)");
+    expect(textOf(weekly)).not.toContain("Other Co");
+  });
+
+  it("lets the assignee of a plan-share branch read the weekly by-company card", async () => {
+    const [weekTicket] = await ctx.db.insert(tickets).values({
+      companyId: ctx.appCo.company.id,
+      projectId: ctx.project.id,
+      title: "Weekly card",
+      systemState: "in_progress",
+      assigneeAgentId: ctx.nobody.id,
+      branch: "bossman/week",
+      diffFiles: ["apps/server/src/services/plan-share.ts"],
+    }).returning();
+    const pam = await ctx.mcp(ctx.appCo.company.id, ctx.nobody.id);
+    const week = await pam.callTool({ name: "figures_reading", arguments: { card: "funding-week-by-company", source: "Shared plan" } });
+    expect(week.isError).not.toBe(true);
+    expect(figuresReadingProblem(textOf(week))).toBeNull();
+    expect(ctx.diffs.count).toBe(0);
+    const tokens = await pam.callTool({ name: "figures_reading", arguments: { card: "funding-tokens", source: "Shared plan" } });
+    expect(tokens.isError).toBe(true);
+    expect(weekTicket!.id).toBeTruthy();
+  });
+
+  it("checks recorded diff files first and asks for at most one live diff", async () => {
+    const dev = await ctx.mcp(ctx.appCo.company.id, ctx.worker.id);
+    const ok = await dev.callTool({ name: "figures_reading", arguments: { card: "funding-tokens", source: "Shared plan" } });
+    expect(ok.isError).not.toBe(true);
+    expect(ctx.diffs.count).toBe(0);
+
+    const mkTicket = async (state: "watching" | "blocked" | "backlog" | "review" | "in_progress") =>
+      (await ctx.db.insert(tickets).values({
+        companyId: ctx.appCo.company.id,
+        projectId: ctx.project.id,
+        title: state,
+        systemState: state,
+        assigneeAgentId: ctx.nobody.id,
+        branch: `bossman/${state}`,
+        diffFiles: ["apps/server/src/other.ts"],
+      }).returning())[0]!;
+    const watching = await mkTicket("watching");
+    await mkTicket("blocked");
+    await mkTicket("backlog");
+    await mkTicket("review");
+    const pamWatching = await ctx.mcp(ctx.appCo.company.id, ctx.nobody.id, { id: randomUUID(), ticketId: watching.id });
+    expect((await pamWatching.callTool({ name: "figures_reading", arguments: { card: "spend-page", days: 7 } })).isError).toBe(true);
+    expect(ctx.diffs.count).toBe(0);
+
+    const inProgress = await mkTicket("in_progress");
+    const pamProgress = await ctx.mcp(ctx.appCo.company.id, ctx.nobody.id, { id: randomUUID(), ticketId: inProgress.id });
+    expect((await pamProgress.callTool({ name: "figures_reading", arguments: { card: "spend-page", days: 7 } })).isError).toBe(true);
+    expect(ctx.diffs.count).toBe(1);
   });
 
   it("refuses other agents unless their assigned ticket's branch changes that card", async () => {
