@@ -28,7 +28,8 @@ const ollama = {
     last: {
       day: "2026-12-01",
       verdict: "gap",
-      words: `Boss Man booked $0.90 and 1.0 million tokens to "Ollama Cloud" for 2026-12-01 (UTC); Ollama's own figure for the same period is $27.00 and 30.0 million tokens (the provider's figure is 30 times Boss Man's): more than 15% apart.`,
+      // The server's real words, whole: apps/server/test/funding-readback.test.ts holds the server to this same text.
+      words: `Boss Man booked $0.90 and 1.0 million tokens to "Ollama Cloud" for 2026-12-01 (UTC); Ollama's own figure for the same period is $27.00 and 30.0 million tokens. The token counts are more than 15% apart (Ollama's is 30 times Boss Man's). Ollama's figure also counts any use of the same account outside Boss Man. The dollars are for information only: Boss Man books the list price, and Ollama charges some models half price off-peak.`,
     },
   },
 };

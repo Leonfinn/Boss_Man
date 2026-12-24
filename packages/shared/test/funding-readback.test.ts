@@ -57,6 +57,12 @@ describe("Ollama's daily usage (docs.ollama.com/api/cloud-usage)", () => {
     expect(parseOllamaUsageDay(reply, "2026-12-03")).toEqual({ day: "2026-12-03", usedMicros: 0, tokens: 0, requests: 0 });
   });
 
+  it("a day with only a request count (a legacy plan) has no dollars and no tokens; half a token count is no count", () => {
+    const only = (b: object) => ({ granularity: "day", buckets: [{ from: "2026-12-02T00:00:00Z", request_count: 900, ...b }] });
+    expect(parseOllamaUsageDay(only({}), "2026-12-02")).toEqual({ day: "2026-12-02", usedMicros: null, tokens: null, requests: 900 });
+    expect(parseOllamaUsageDay(only({ output_tokens: 5 }), "2026-12-02")).toMatchObject({ tokens: null });
+  });
+
   it("a partial day, a day not in the reply, an hourly reply and junk are null", () => {
     expect(parseOllamaUsageDay(reply, "2026-12-04")).toBeNull();
     expect(parseOllamaUsageDay(reply, "2026-11-01")).toBeNull();

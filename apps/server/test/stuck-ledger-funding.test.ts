@@ -7,7 +7,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, decisions, detectorTallies, fundingSources, quotaSamples, runs } from "../src/db/schema.js";
+import { agents, decisions, detectorTallies, fundingReadbacks, fundingSources, quotaSamples, runs } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
 import { alertClearing } from "../src/services/alert-clearing.js";
 import { BOOKED_FLOOR_TOKENS, QUIET_TOKENS, compareFigures, lastCompleteDay, readingMoves, type FigureSample } from "../src/services/stuck-ledger-funding.js";
@@ -75,6 +75,12 @@ describe("the comparison (pure)", () => {
     expect(compareFigures(BOOKED_FLOOR_TOKENS - 1, [s("five_hour", 0.2, "2026-11-30T09:00:00Z"), s("five_hour", 0.2, "2026-11-30T18:00:00Z")], DAY.start, DAY.end).verdict).toBe("agree");
   });
 
+  it("use under the floor, or none, with no reading at all is unread, never agree", () => {
+    expect(compareFigures(BOOKED_FLOOR_TOKENS - 1, [], DAY.start, DAY.end)).toEqual({ verdict: "unread", tokens: BOOKED_FLOOR_TOKENS - 1, readings: 0 });
+    // One reading with nothing before it can't be compared either.
+    expect(compareFigures(0, [s("five_hour", 0.2, "2026-11-30T09:00:00Z")], DAY.start, DAY.end).verdict).toBe("unread");
+  });
+
   it("a rising reading with nothing booked is a mismatch and says which window and by how much", () => {
     const v = compareFigures(0, [s("seven_day", 0.4, "2026-11-30T09:00:00Z"), s("seven_day", 0.43, "2026-11-30T18:00:00Z")], DAY.start, DAY.end);
     expect(v).toMatchObject({ verdict: "reading-moved", rose: [{ window: "seven_day", from: 0.4, to: 0.43 }] });
@@ -95,7 +101,7 @@ describe("the comparison (pure)", () => {
     const stop: FigureSample = { window: "seven_day", utilization: 1, status: "rejected", observedAt: new Date("2026-11-30T18:00:00Z"), resetsAt: new Date("2026-11-30T19:00:00Z") };
     const m = readingMoves([s("seven_day", 0.9, "2026-11-30T09:00:00Z", "2026-12-02T00:00:00Z"), stop], DAY.start, DAY.end);
     expect(m.moved).toBe(false);
-    expect(compareFigures(QUIET_TOKENS - 1, [s("seven_day", 0.9, "2026-11-30T09:00:00Z", "2026-12-02T00:00:00Z"), stop], DAY.start, DAY.end).verdict).toBe("agree");
+    expect(compareFigures(QUIET_TOKENS - 1, [s("seven_day", 0.9, "2026-11-30T09:00:00Z", "2026-12-02T00:00:00Z"), stop], DAY.start, DAY.end).verdict).toBe("unread"); // counted, the row would be "reading-moved"
   });
 });
 
@@ -126,6 +132,29 @@ describe("the daily check (BOS-3392)", () => {
     expect(cards).toHaveLength(1);
     expect(cards[0]!.question).toContain("seven day 40% to 45%");
     expect(cards[0]!.question).toContain("Claude app");
+    // The owner's Funding card keeps the figures and the outside-use caveat; what to do is on the CEO's card only.
+    const [kept] = await ctx.db.select().from(fundingReadbacks).where(eq(fundingReadbacks.fundingSourceId, a.id));
+    expect(kept!.words).toContain("seven day 40% to 45%");
+    expect(kept!.words).not.toMatch(/check first|booked to another account/i);
+    expect(cards[0]!.question).toContain(kept!.words);
+    expect(cards[0]!.question).toContain("Check first whether that was the owner's own use");
+  });
+
+  it("a day with no quota reading is kept as not compared, and leaves an open card alone (BOS-3545)", async () => {
+    const a = await ctx.account("Claude Max");
+    await ctx.run(a.id, "2026-11-30T10:00:00", 2_500_000);
+    await ctx.built.ledger.pass();
+    const [first] = await ctx.db.select().from(fundingReadbacks).where(eq(fundingReadbacks.fundingSourceId, a.id));
+    expect(first).toMatchObject({ verdict: "gap" });
+    expect(first!.words).not.toContain("say what you found");
+    expect((await ctx.faultCards())[0]!.question).toContain("say what you found");
+
+    clock = new Date("2026-12-02T14:00:00Z");
+    await ctx.built.ledger.pass();
+    const [next] = await ctx.db.select().from(fundingReadbacks).where(and(eq(fundingReadbacks.fundingSourceId, a.id), eq(fundingReadbacks.day, "2026-12-01")));
+    expect(next).toMatchObject({ verdict: "unread", words: "Not compared for 2026-12-01 (UTC): there was no quota reading to compare with (Boss Man booked no use)." });
+    expect(await ctx.closer().check()).toBe(0);
+    expect((await ctx.faultCards()).filter((c) => c.status === "open")).toHaveLength(1);
   });
 
   it("a Google plan is compared on its own allowance reading, and its card names Google, not Claude (BOS-3545)", async () => {

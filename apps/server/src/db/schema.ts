@@ -1199,6 +1199,9 @@ export const providerUsageReadings = pgTable(
  * the same day, and whether they agree. The Funding card shows the newest; the mismatch card's closer reads it, so the
  * provider is called once a day, not on every sweep. `verdict` is "agree", "gap" or "unread" (no figure could be read
  * that day: no key, the call failed, the day not yet published). Removed with its source.
+ *
+ * Size: one row a day per source, 365 rows a year each, under 1 KB a row, so under 400 KB a year per source. Never pruned:
+ * ten sources reach 40 MB only after ten years.
  */
 export const fundingReadbacks = pgTable(
   "funding_readbacks",

@@ -331,7 +331,8 @@ export type ProviderDay = { day: string; usedMicros: number | null; tokens: numb
  * Ollama's own usage for one complete UTC day (BOS-3545): `GET https://ollama.com/api/usage?range=7d` sends
  * `{granularity: "day", buckets: [{from, until, partial?, request_count, usage_usd, input_tokens, cached_input_tokens,
  * output_tokens}]}` (docs.ollama.com/api/cloud-usage, read 4 Dec 2026; not yet called with a real key). `input_tokens`
- * already includes the cached ones. Null when the day is missing, still partial, or the reply isn't daily buckets.
+ * already includes the cached ones. Null when the day is missing, still partial, or the reply isn't daily buckets. Usage that
+ * includes legacy-plan requests comes back with a request count only: its dollars and tokens are null, which is no figure.
  */
 export function parseOllamaUsageDay(resp: unknown, day: string): ProviderDay | null {
   if (!isRecord(resp) || resp["granularity"] !== "day" || !Array.isArray(resp["buckets"])) return null;
@@ -343,7 +344,7 @@ export function parseOllamaUsageDay(resp: unknown, day: string): ProviderDay | n
     const usd = num(b["usage_usd"]);
     const input = num(b["input_tokens"]);
     const output = num(b["output_tokens"]);
-    return { day, usedMicros: usd === null ? null : usdToMicros(usd), tokens: input === null && output === null ? null : (input ?? 0) + (output ?? 0), requests: num(b["request_count"]) };
+    return { day, usedMicros: usd === null ? null : usdToMicros(usd), tokens: input === null || output === null ? null : input + output, requests: num(b["request_count"]) };
   }
   return null;
 }

@@ -20,7 +20,9 @@
  * daily usage; OpenRouter's all-time total, day on day), compared with the cost rows booked to the source for the same
  * period within `READBACK_TOLERANCE`. Each day's result per source is kept in `funding_readbacks`: the Funding card shows it,
  * and the closer reads it instead of calling the provider on every sweep. A source with no figure is not compared; its card
- * says so ("no outside figure to check against").
+ * says so ("no outside figure to check against"). A day with nothing to compare with is "unread", never "agree", so it
+ * raises nothing and closes nothing. The provider's figure is per account, so sources on one account are compared as one.
+ * The card keeps only what was found (`exactWords`, `quotaWords`); what the CEO should do about it goes in the fault alone.
  */
 import { and, eq, gte, lt, sql } from "drizzle-orm";
 import { READBACK_TOLERANCE, providerLabel, readbackFor } from "@boss-man/shared";
@@ -47,6 +49,8 @@ export type FigureSample = { window: string; utilization: number; resetsAt: Date
 export type WindowMove = { window: string; from: number; to: number };
 export type FigureVerdict =
   | { verdict: "agree"; tokens: number; readings: number }
+  /** No reading that day and too little booked to call that a fault: nothing was compared. */
+  | { verdict: "unread"; tokens: number; readings: 0 }
   | { verdict: "booked-flat"; tokens: number; readings: number; level: number | null }
   | { verdict: "reading-moved"; tokens: number; readings: number; rose: WindowMove[] };
 
@@ -118,6 +122,7 @@ export function compareFigures(tokens: number, samples: readonly FigureSample[],
   const m = readingMoves(samples, start, end, opts);
   if (tokens >= BOOKED_FLOOR_TOKENS && !m.moved) return { verdict: "booked-flat", tokens, readings: m.readings, level: m.level };
   if (tokens < QUIET_TOKENS && m.rose.length) return { verdict: "reading-moved", tokens, readings: m.readings, rose: m.rose };
+  if (m.readings === 0) return { verdict: "unread", tokens, readings: 0 };
   return { verdict: "agree", tokens, readings: m.readings };
 }
 
@@ -152,11 +157,12 @@ export const READBACK_FLOOR_TOKENS = 200_000;
 /**
  * The provider's own figure for one period, read by the funding service (it holds the key and the HTTP client), or why none
  * could be read. `oneSided`: the provider's figure covers more than this source (OpenRouter's account-wide total), so only
- * Boss Man booking more than the provider counts as a gap.
+ * Boss Man booking more than the provider counts as a gap. `account`: the id of the secret it was read with (never the
+ * key), so two sources read with one key are known to be one account.
  */
 export type ReadbackReading =
-  | { ok: true; from: Date; until: Date; usedMicros: number | null; tokens: number | null; oneSided?: boolean; period: string }
-  | { ok: false; why: string };
+  | { ok: true; from: Date; until: Date; usedMicros: number | null; tokens: number | null; oneSided?: boolean; period: string; account?: string }
+  | { ok: false; why: string; account?: string };
 
 export type Figures = { micros: number | null; tokens: number | null };
 
@@ -178,29 +184,45 @@ export function figuresApart(provider: number, booked: number, floor: number, on
   return gap > floor && gap > READBACK_TOLERANCE * Math.max(provider, booked);
 }
 
-/** The exact comparison: a gap when dollars or tokens (each only where the provider sent it) are apart. Pure. */
-export function compareExact(provider: Figures, booked: { micros: number; tokens: number }, oneSided = false): "agree" | "gap" {
-  const money = provider.micros !== null && figuresApart(provider.micros, booked.micros, READBACK_FLOOR_MICROS, oneSided);
-  const tokens = provider.tokens !== null && figuresApart(provider.tokens, booked.tokens, READBACK_FLOOR_TOKENS, oneSided);
-  return money || tokens ? "gap" : "agree";
+/**
+ * The exact comparison. Where the provider sent tokens, tokens alone decide: a provider's dollars can differ from Boss Man's
+ * on a right count (Ollama charges some models half price off-peak, Boss Man books the list price), which would raise a
+ * card that never clears. Dollars decide only where there are no tokens (OpenRouter). Neither: nothing to compare. Pure.
+ */
+export function compareExact(provider: Figures, booked: { micros: number; tokens: number }, oneSided = false): "agree" | "gap" | "unread" {
+  if (provider.tokens !== null) return figuresApart(provider.tokens, booked.tokens, READBACK_FLOOR_TOKENS, oneSided) ? "gap" : "agree";
+  if (provider.micros !== null) return figuresApart(provider.micros, booked.micros, READBACK_FLOOR_MICROS, oneSided) ? "gap" : "agree";
+  return "unread";
 }
 
 const usdText = (micros: number) => `$${(micros / 1_000_000).toFixed(2)}`;
-const figureText = (f: Figures) => [f.micros === null ? null : usdText(f.micros), f.tokens === null ? null : `${tokensText(f.tokens)} tokens`].filter(Boolean).join(" and ") || "no figure";
-const ratioText = (provider: Figures, booked: { micros: number; tokens: number }) => {
-  const [p, b] = provider.micros !== null && provider.micros > 0 && booked.micros > 0 ? [provider.micros, booked.micros] : provider.tokens !== null && booked.tokens > 0 ? [provider.tokens, booked.tokens] : [0, 0];
-  return p && b ? ` (the provider's figure is ${(p / b).toFixed(p / b >= 10 ? 0 : 1)} times Boss Man's)` : "";
-};
+const figureText = (f: Figures) => [f.micros === null ? null : usdText(f.micros), f.tokens === null ? null : `${tokensText(f.tokens)} tokens`].filter(Boolean).join(" and ");
+const timesText = (n: number) => `${n.toFixed(n >= 10 ? 0 : 1)} times`;
 
-/** The words for one exact comparison, both figures named: the card's line and, on a gap, the fault's text. */
-export function exactWords(name: string, provider: string, r: Extract<ReadbackReading, { ok: true }>, booked: { micros: number; tokens: number }, verdict: "agree" | "gap"): string {
+/**
+ * What one exact comparison found, both figures named: the Funding card's line. No instruction in it: the owner reads the
+ * card, and what to do about a gap is the CEO's (`exactAdvice`, in the fault only). `names`: the sources compared, more than
+ * one when they share an account.
+ */
+export function exactWords(names: readonly string[], provider: string, r: Extract<ReadbackReading, { ok: true }>, booked: { micros: number; tokens: number }, verdict: "agree" | "gap"): string {
   const label = providerLabel(provider);
-  const theirs = { micros: r.usedMicros, tokens: r.tokens };
-  const both = `Boss Man booked ${figureText({ micros: booked.micros, tokens: r.tokens === null ? null : booked.tokens })} to "${name}" for ${r.period}; ${label}'s own figure for the same period is ${figureText(theirs)}`;
-  if (verdict === "agree") return `${both}. They agree within ${Math.round(READBACK_TOLERANCE * 100)}%.`;
-  const scope = r.oneSided ? ` ${label}'s figure covers the whole account, so only Boss Man booking more than it counts.` : ` ${label}'s figure also counts use outside Boss Man with the same account (the owner's own, or another machine), so check that first.`;
-  return `${both}${ratioText(theirs, booked)}: more than ${Math.round(READBACK_TOLERANCE * 100)}% apart.${scope} Otherwise Boss Man is recording this source's use wrongly: find which runs' tokens or cost are missing or extra, then say what you found.`;
+  const who = names.length > 1 ? `${names.slice(0, -1).map((n) => `"${n}"`).join(", ")} and "${names.at(-1)}" together (they share one ${label} account)` : `"${names[0]}"`;
+  const both = `Boss Man booked ${figureText({ micros: booked.micros, tokens: r.tokens === null ? null : booked.tokens })} to ${who} for ${r.period}; ${label}'s own figure for the same period is ${figureText({ micros: r.usedMicros, tokens: r.tokens })}`;
+  const [p, b, what] = r.tokens !== null ? [r.tokens, booked.tokens, "token counts"] : [r.usedMicros ?? 0, booked.micros, "figures"];
+  const share = `${Math.round(READBACK_TOLERANCE * 100)}%`;
+  const dollars = r.tokens !== null && r.usedMicros !== null ? ` The dollars are for information only${provider === "ollama" ? ": Boss Man books the list price, and Ollama charges some models half price off-peak" : ""}.` : "";
+  if (verdict === "agree") {
+    const how = r.oneSided ? `${label}'s figure covers the whole account, and Boss Man booked no more than that allows` : Math.abs(p - b) <= READBACK_TOLERANCE * Math.max(p, b) ? `The ${what} agree within ${share}` : `The difference in ${what} is too small to count`;
+    return `${both}. ${how}.${dollars}`;
+  }
+  const ratio = p > 0 && b > 0 ? (p > b ? ` (${label}'s is ${timesText(p / b)} Boss Man's)` : ` (Boss Man's is ${timesText(b / p)} ${label}'s)`) : "";
+  const scope = r.oneSided ? ` ${label}'s figure covers the whole account, so it should never be the lower one.` : ` ${label}'s figure also counts any use of the same account outside Boss Man.`;
+  return `${both}. The ${what} are more than ${share} apart${ratio}.${scope}${dollars}`;
 }
+
+/** What the CEO should do about an exact gap: the fault's text only, never the owner's card. */
+const exactAdvice = (oneSided = false) =>
+  `${oneSided ? "" : "Check first for use outside Boss Man (the owner's own, or another machine). Otherwise "}Boss Man is recording this use wrongly: find which runs' tokens or cost are missing or extra, then say what you found.`;
 
 /** Keeps one day's result for a source (a later pass the same day replaces it). */
 async function recordReadback(db: Db, sourceId: string, day: string, verdict: "agree" | "gap" | "unread", words: string, at: Date): Promise<void> {
@@ -228,7 +250,25 @@ export async function fundingFiguresAgreeNow(db: Db, sourceId: string, at: Date)
   return { agree: row?.verdict === "agree", reason: `Boss Man's figure and the provider's own agree for ${label}` };
 }
 
-type FundingRef = { sourceId: string; name: string; day: string; verdict: Exclude<FigureVerdict["verdict"], "agree"> | "gap"; tokens: number; readings: number; level: number | null; rose: WindowMove[]; provider?: string; text?: string };
+type FundingRef = { sourceId: string; name: string; day: string; verdict: Exclude<FigureVerdict["verdict"], "agree" | "unread"> | "gap"; tokens: number; readings: number; level: number | null; rose: WindowMove[]; provider?: string; text?: string };
+
+/** A quota-reading mismatch in two parts: what was found (the owner's card and the fault) and what to do (the fault only). */
+function quotaWords(r: FundingRef): { found: string; advice: string } {
+  const [who, app] =
+    r.provider === "synthetic" ? ["Synthetic plan", "on Synthetic's own site"] : r.provider === "google" ? ["Google plan", "in Google's own apps (Gemini, Antigravity)"] : ["Claude account", "in the Claude app"];
+  if (r.verdict === "booked-flat") {
+    const reading = r.readings === 0 ? "no quota reading was stored for it at all" : `its own quota reading did not move all day (${r.readings} readings, highest ${r.level === null ? "unknown" : pct(r.level)})`;
+    return {
+      found: `The Funding page shows the ${who} "${r.name}" used ${tokensText(r.tokens)} tokens on ${r.day} (UTC), but ${reading}.`,
+      advice: `Either those runs are booked to the wrong account or the account's readings stopped arriving. Compare with the account's own usage ${app}, then say what you found.`,
+    };
+  }
+  const rose = r.rose.map((w) => `${w.window.replace(/_/g, " ")} ${pct(w.from)} to ${pct(w.to)}`).join(", ");
+  return {
+    found: `The quota reading of the ${who} "${r.name}" rose on ${r.day} (UTC): ${rose}. Boss Man booked ${r.tokens === 0 ? "no use" : `only ${tokensText(r.tokens)} tokens`} to it that day. Using the account ${app} moves the same reading.`,
+    advice: "Check first whether that was the owner's own use; if it was not, runs are booked to another account.",
+  };
+}
 
 export const FUNDING_RULES: Record<FundingKind, ExpectRule> = {
   // An event, not a wait: the daily check raises it and the closer withdraws it, so there is nothing for a deadline row to meet.
@@ -244,16 +284,10 @@ export const FUNDING_RULES: Record<FundingKind, ExpectRule> = {
     async words(_db, row) {
       // Defaults so a row with a bare reference (the guard test's placeholder) still reads as words.
       const r = { name: "", day: "", tokens: 0, readings: 0, level: null, rose: [], ...(row.subjectRef as Partial<FundingRef>) } as FundingRef;
-      // An exact figure's words were written by the check with both figures in them (exactWords).
+      // An exact figure's words were written by the check with both figures in them (exactWords and exactAdvice).
       if (r.verdict === "gap") return r.text ?? `Boss Man's figure for "${r.name}" and the provider's own are apart for ${r.day} (UTC).`;
-      const [who, app] =
-        r.provider === "synthetic" ? ["Synthetic plan", "on Synthetic's own site"] : r.provider === "google" ? ["Google plan", "in Google's own apps (Gemini, Antigravity)"] : ["Claude account", "in the Claude app"];
-      if (r.verdict === "booked-flat") {
-        const reading = r.readings === 0 ? "no quota reading was stored for it at all" : `its own quota reading did not move all day (${r.readings} readings, highest ${r.level === null ? "unknown" : pct(r.level)})`;
-        return `The Funding page shows the ${who} "${r.name}" used ${tokensText(r.tokens)} tokens on ${r.day} (UTC), but ${reading}. Either those runs are booked to the wrong account or the account's readings stopped arriving. Compare with the account's own usage ${app}, then say what you found.`;
-      }
-      const rose = r.rose.map((w) => `${w.window.replace(/_/g, " ")} ${pct(w.from)} to ${pct(w.to)}`).join(", ");
-      return `The ${who} "${r.name}" own quota reading rose on ${r.day} (UTC): ${rose}. Boss Man booked ${r.tokens === 0 ? "no use" : `only ${tokensText(r.tokens)} tokens`} to it that day. The owner's own use of the account ${app} moves the same reading, so check that first; if it was not that, runs are booked to another account.`;
+      const w = quotaWords(r);
+      return `${w.found} ${w.advice}`;
     },
     clearWhen: (row): ClearWhen => ({ kind: "fundingFiguresAgree", sourceId: (row.subjectRef as FundingRef).sourceId }),
   },
@@ -269,6 +303,10 @@ export type FundingFault = { companyId: string; kind: "funding-figure-mismatch";
  * company. A second day still wrong folds into the open card; a day that agrees lets the closer withdraw it. A provider
  * figure that can't be read (no key, the call failed) is kept as "unread" with the reason, shown on the card; it raises
  * nothing and is not retried until the next day (Ollama allows 10 calls a minute; one a day is plenty).
+ *
+ * Sources on one provider account get one comparison, their booked use added up, and one fault between them: the provider's
+ * figure is the account's, so each alone would look short by the other's use. Known by the key they are read with, or, for
+ * two keys on one account, by the two readings being the same to the token.
  */
 export async function fundingFigureMismatch(
   db: Db,
@@ -295,45 +333,83 @@ export async function fundingFigureMismatch(
   if (ran) return 0;
   const all = await db.select({ id: fundingSources.id, name: fundingSources.name, provider: fundingSources.provider, kind: fundingSources.kind }).from(fundingSources);
   // A source whose provider publishes no figure is not compared; its Funding card says so (readbackFor's reason).
-  const sources = all.filter((s) => readbackFor(s.provider, s.kind).figure !== null);
+  const sources = all.filter((s) => readbackFor(s.provider, s.kind).figure !== null).sort((a, b) => (a.id < b.id ? -1 : 1));
   // Nothing to compare: nothing to tally (the one cheap query above is all a later pass costs).
   if (!sources.length) return 0;
   const { label: day } = lastCompleteDay(at);
   let found = 0;
   let raised = 0;
-  for (const s of sources) {
-    let ref: FundingRef;
-    if (readbackFor(s.provider, s.kind).figure === "quota-moved") {
-      const v = await fundingFigureVerdict(db, s.id, at);
-      if (!v) continue;
-      if (v.verdict === "agree") {
-        await recordReadback(db, s.id, day, "agree", `Boss Man booked ${tokensText(v.tokens)} tokens to "${s.name}" on ${day} (UTC), and the account's own quota reading agrees (${v.readings} readings).`, at);
-        continue;
-      }
-      ref = { sourceId: s.id, name: v.name, day: v.day, verdict: v.verdict, tokens: v.tokens, readings: v.readings, level: v.verdict === "booked-flat" ? v.level : null, rose: v.verdict === "reading-moved" ? v.rose : [], provider: s.provider };
-      await recordReadback(db, s.id, day, "gap", await FUNDING_RULES["funding-figure-mismatch"].words(db, { id: null, companyId: home, kind: "funding-figure-mismatch", subject: s.id, subjectRef: ref, startedAt: at, dueAt: at }), at);
-    } else {
-      const r: ReadbackReading = deps.reading ? await deps.reading(s.id, at) : { ok: false, why: "the provider's figure is not read on this server" };
-      if (!r.ok) {
-        await recordReadback(db, s.id, day, "unread", `Not compared for ${day} (UTC): ${r.why}.`, at);
-        continue;
-      }
-      const booked = await bookedFigures(db, s.id, r.from, r.until);
-      const verdict = compareExact({ micros: r.usedMicros, tokens: r.tokens }, booked, r.oneSided);
-      const text = exactWords(s.name, s.provider, r, booked, verdict);
-      await recordReadback(db, s.id, day, verdict, text, at);
-      if (verdict === "agree") continue;
-      ref = { sourceId: s.id, name: s.name, day, verdict: "gap", tokens: booked.tokens, readings: 0, level: null, rose: [], provider: s.provider, text };
-    }
+  const rule = FUNDING_RULES["funding-figure-mismatch"];
+  const unread = (sourceId: string, why: string) => recordReadback(db, sourceId, day, "unread", `Not compared for ${day} (UTC): ${why}.`, at);
+  const raiseMismatch = async (ref: FundingRef): Promise<void> => {
     found++;
-    const rule = FUNDING_RULES["funding-figure-mismatch"];
-    const row: ExpectRow = { id: null, companyId: home, kind: "funding-figure-mismatch", subject: s.id, subjectRef: ref, startedAt: at, dueAt: at };
+    const row: ExpectRow = { id: null, companyId: home, kind: "funding-figure-mismatch", subject: ref.sourceId, subjectRef: ref, startedAt: at, dueAt: at };
     const key = rule.faultKey(row);
     const wasOpen = await deps.openFault(home, key);
     // Folding into an already-open card creates no new fault, so it never checks or trips the 20-an-hour cap.
-    if (!wasOpen && (await deps.capped(home, at))) continue;
+    if (!wasOpen && (await deps.capped(home, at))) return;
     const card = await deps.raise({ companyId: home, kind: "funding-figure-mismatch", key, ticketId: null, evidence: await rule.words(db, row), fixerAgentId: null, blocksOwner: false, clearWhen: rule.clearWhen(row) as ClearWhen });
     if (card && !wasOpen) raised++;
+  };
+
+  type Exact = { source: (typeof sources)[number]; r: ReadbackReading };
+  const sameAccount = (a: Exact, b: Exact) =>
+    a.source.provider === b.source.provider &&
+    ((a.r.account !== undefined && a.r.account === b.r.account) || (a.r.ok && b.r.ok && !!a.r.tokens && a.r.tokens === b.r.tokens && a.r.usedMicros === b.r.usedMicros));
+  let accounts: Exact[][] = [];
+  for (const s of sources) {
+    if (readbackFor(s.provider, s.kind).figure !== "quota-moved") {
+      const one: Exact = { source: s, r: deps.reading ? await deps.reading(s.id, at) : { ok: false, why: "the provider's figure is not read on this server" } };
+      const joins = accounts.filter((g) => g.some((x) => sameAccount(x, one)));
+      accounts = [...accounts.filter((g) => !joins.includes(g)), [...joins.flat(), one]];
+      continue;
+    }
+    const v = await fundingFigureVerdict(db, s.id, at);
+    if (!v) continue;
+    if (v.verdict === "unread") {
+      await unread(s.id, `there was no quota reading to compare with (Boss Man booked ${v.tokens === 0 ? "no use" : `${tokensText(v.tokens)} tokens`})`);
+      continue;
+    }
+    if (v.verdict === "agree") {
+      await recordReadback(db, s.id, day, "agree", `Boss Man booked ${tokensText(v.tokens)} tokens to "${s.name}" on ${day} (UTC), and the account's own quota reading agrees (${v.readings} readings).`, at);
+      continue;
+    }
+    const ref: FundingRef = { sourceId: s.id, name: v.name, day: v.day, verdict: v.verdict, tokens: v.tokens, readings: v.readings, level: v.verdict === "booked-flat" ? v.level : null, rose: v.verdict === "reading-moved" ? v.rose : [], provider: s.provider };
+    await recordReadback(db, s.id, day, "gap", quotaWords(ref).found, at);
+    await raiseMismatch(ref);
+  }
+
+  for (const group of accounts) {
+    const r = group.map((g) => g.r).find((x) => x.ok);
+    if (!r?.ok) {
+      for (const g of group) if (!g.r.ok) await unread(g.source.id, g.r.why);
+      continue;
+    }
+    const booked = { micros: 0, tokens: 0 };
+    for (const g of group) {
+      const b = await bookedFigures(db, g.source.id, r.from, r.until);
+      booked.micros += b.micros;
+      booked.tokens += b.tokens;
+    }
+    const provider = group[0]!.source.provider;
+    const verdict = compareExact({ micros: r.usedMicros, tokens: r.tokens }, booked, r.oneSided);
+    if (verdict === "unread") {
+      for (const g of group) await unread(g.source.id, `${providerLabel(provider)}'s reply gave no usage figure`);
+      continue;
+    }
+    const names = group.map((g) => g.source.name);
+    const words = exactWords(names, provider, r, booked, verdict);
+    for (const g of group) await recordReadback(db, g.source.id, day, verdict, words, at);
+    if (verdict === "agree") continue;
+    // One fault for the account: the member that already has a card open keeps it, else the first.
+    let lead = group[0]!.source;
+    for (const g of group) {
+      if (await deps.openFault(home, `funding-figure-mismatch:${g.source.id}`)) {
+        lead = g.source;
+        break;
+      }
+    }
+    await raiseMismatch({ sourceId: lead.id, name: lead.name, day, verdict: "gap", tokens: booked.tokens, readings: 0, level: null, rose: [], provider, text: `${words} ${exactAdvice(r.oneSided)}` });
   }
   // Written last: a failure above leaves no row, so the next pass tries again.
   await deps.tally(home, "funding-figure-mismatch", at, { checked: sources.length, found, raised });
