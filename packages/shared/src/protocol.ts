@@ -926,6 +926,14 @@ export const AGENT_PROCESS_EXITED_PREFIX = "The agent process exited (code ";
 export const agentProcessExitedError = (code: number | null, stderrTail: string) => `${AGENT_PROCESS_EXITED_PREFIX}${code}). ${stderrTail}`.trim();
 /** True for a run-end error (with or without the server's leading "error: ") that is the dead-process form, whose tail is stderr. */
 export const isAgentProcessExitedError = (text: string | null | undefined) => !!text && text.replace(/^error:\s*/i, "").startsWith(AGENT_PROCESS_EXITED_PREFIX);
+/**
+ * How the runner's run-end error starts when a run's working copy went missing under it (BOS-4305). A new run rebuilds the copy
+ * from the ticket's branch, so the server tells it by this start and resumes the run like any passing error.
+ */
+export const WORKSPACE_GONE_PREFIX = "This run's working copy disappeared while it was running";
+/** The error a runner reports for that run: short enough to stay whole on a card, which cuts an error at 300 characters. */
+export const workspaceGoneError = (ticketId: string) =>
+  `${WORKSPACE_GONE_PREFIX} (ticket ${ticketId}), so it could no longer read or write its files. It was ended so a fresh run can rebuild the copy from the ticket's branch.`;
 /** Flip once BOS-323 is merged and its test shows the git gap closed. */
 export const FENCE_ENFORCE_AVAILABLE = false;
 /** Tool output a fenced agent gets when the kernel refuses it (Landlock gives EACCES or EPERM, nothing else). */

@@ -4,7 +4,7 @@
 // the CEO gets one card naming the error. Usage-limit and sign-in errors keep their own path (limit-requeue
 // and the account card), and so do owner-chat runs. A deploy's run is never resumed (BOS-2362): one CEO card names the target.
 import { and, eq, gt, sql } from "drizzle-orm";
-import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, WORKSPACE_GONE_PREFIX } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, deployTargets, deploys, runs } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -30,6 +30,8 @@ export function classifyRunError(error: string): RunErrorClass {
   const text = error.replace(/^error:\s*/i, "");
   // BOS-4616: the runner wouldn't start agy. Its reading holds the resumed wake with the reason and makes the one card.
   if (text.startsWith(AGY_RUN_STOPPED)) return "transient";
+  // BOS-4305: the run's working copy went missing. The next run rebuilds it from the branch, so a resume is the cure.
+  if (text.startsWith(WORKSPACE_GONE_PREFIX)) return "transient";
   if (accountOutage(text)) return "account";
   return TRANSIENT.test(text) ? "transient" : "other";
 }

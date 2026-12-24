@@ -9,8 +9,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import type { RunnerEvent } from "@boss-man/shared";
-import { SessionManager, workspaceGoneError } from "../src/session-manager.js";
+import { workspaceGoneError, type RunnerEvent } from "@boss-man/shared";
+import { SessionManager } from "../src/session-manager.js";
 import { Workspaces } from "../src/workspace.js";
 
 const fake = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-turn-acp.mjs");
@@ -228,7 +228,7 @@ describe("a working copy that disappears mid-run (BOS-4305)", () => {
     c.vanish();
     c.run.say("Carry on.");
     expect(c.run.end()!.error).toBe(workspaceGoneError(c.ticket));
-    expect(c.run.end()!.error).toMatch(/working copy of the ticket .* disappeared while it was running/);
+    expect(c.run.end()!.error).toMatch(/working copy disappeared while it was running .* a fresh run can rebuild the copy/);
     expect(c.run.prompts()).toEqual(["Work."]);
   }, 90_000);
 
