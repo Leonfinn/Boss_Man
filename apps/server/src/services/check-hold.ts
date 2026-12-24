@@ -15,6 +15,7 @@ import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { agentLimitHold } from "./agent-wip.js";
 import { holdInReady } from "./ready-hold-send-back.js";
+import { sendBackDetail } from "./boss-man-moves.js";
 import { tellOnce } from "./tell-once.js";
 import type { PreflightHoldState } from "./ci-preflight.js";
 
@@ -77,7 +78,7 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
     const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
     const hold = t && t.systemState === "review" ? await agentLimitHold(db, t) : null;
     if (!hold) {
-      const moved = await systemMoveTicket(db, { ticketId, from: ["review"], to: "in_progress", reason: `Boss Man: ${why.slice(0, 200)}`, now: now(), stateNote: inProgressNote.slice(0, 480) });
+      const moved = await systemMoveTicket(db, { ticketId, from: ["review"], to: "in_progress", reason: `Boss Man: ${why.slice(0, 200)}`, detail: sendBackDetail(why.slice(0, 200)), now: now(), stateNote: inProgressNote.slice(0, 480) });
       return moved ? { ticket: moved, held: false } : null;
     }
     const ticket = await holdInReady(db, ticketId, why, hold, now());
@@ -161,7 +162,7 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
   /** Back to In progress, no wake: the agent's own run is what changed the branch (or nobody is working on it and the next wake finds the note). */
   async function bounceStale(ticketId: string, job: CheckJob, head: string): Promise<boolean> {
     const why = `The quick check of ${job.commit.slice(0, 8)} passed, but the branch is now at ${head.slice(0, 8)}, which no check covers. Move it to review again to check the new code.`;
-    return !!(await systemMoveTicket(db, { ticketId, from: ["review"], to: "in_progress", reason: `Boss Man: ${why.slice(0, 200)}`, now: now(), stateNote: why.slice(0, 480) }));
+    return !!(await systemMoveTicket(db, { ticketId, from: ["review"], to: "in_progress", reason: `Boss Man: ${why.slice(0, 200)}`, detail: sendBackDetail(why.slice(0, 200)), now: now(), stateNote: why.slice(0, 480) }));
   }
 
   /** Tickets whose agent has a live run on them (BOS-2114). */
@@ -209,7 +210,7 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
       } else if (t.systemState === "review" && t.checkHoldAt && own.has(t.id) && !job) {
         // The branch moved past the live check while its agent runs again: it is In progress work once more.
         const why = "Its agent started work on it again and the branch moved past the checked commit.";
-        if (await systemMoveTicket(db, { ticketId: t.id, from: ["review"], to: "in_progress", reason: `Boss Man: ${why}`, now: now(), stateNote: why })) out.returned++;
+        if (await systemMoveTicket(db, { ticketId: t.id, from: ["review"], to: "in_progress", reason: `Boss Man: ${why}`, detail: sendBackDetail(why.slice(0, 200)), now: now(), stateNote: why })) out.returned++;
       }
     }
     return out;

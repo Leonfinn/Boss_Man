@@ -135,4 +135,35 @@ grep -qF "$kept" "$tmp/guard.log" || { kill "$guard"; fail "a refused change sho
 if grep -q 'could not apply' "$tmp/guard.log"; then kill "$guard"; fail "the old 'could not apply' wording is back"; fi
 kill "$guard"
 wait "$guard" || true
+
+# BOS-4445: the tool-server mode. It needs no server address, and it also lets the replies to connections that were
+# opened TO the tool server out (the runner calls it), but nothing that starts FROM it: every private range, the cloud
+# metadata address (169.254.169.254, inside 169.254.0.0/16) and the IPv6 ranges stay rejected, after every accept.
+ts="$(NETGUARD_MODE=tool-server NETGUARD_ALLOW='' NETGUARD_ALLOW_FILE=/nonexistent NETGUARD_DNS="192.168.1.1" sh netguard.sh --print 2>"$tmp/ts-err")" || { cat "$tmp/ts-err"; fail "--print failed in tool-server mode"; }
+grep -qF 'ct state established,related accept' <<<"$ts" || fail "a tool server's replies must get out: established,related accept is missing"
+for r in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 fc00::/7 fe80::/10; do
+  grep -qF "$r" <<<"$ts" || fail "tool-server mode must still reject $r"
+done
+grep -qF 'ip daddr 192.168.1.1 udp dport 53 accept' <<<"$ts" || fail "the resolver must stay reachable on port 53 in tool-server mode"
+first_reject="$(grep -n 'reject with' <<<"$ts" | head -1 | cut -d: -f1)"
+last_accept="$(grep -n ' accept$' <<<"$ts" | tail -1 | cut -d: -f1)"
+((last_accept < first_reject)) || fail "tool-server mode: an accept comes after the first reject"
+# Only the one ct line differs from the runner's table (the same ranges, one source), so the two can't drift.
+rn="$(NETGUARD_ALLOW=10.1.2.3:3100 NETGUARD_ALLOW_FILE=/nonexistent NETGUARD_DNS="192.168.1.1" sh netguard.sh --print 2>"$tmp/rn-err")" || { cat "$tmp/rn-err"; fail "--print failed in runner mode"; }
+diff <(grep -v -e 'ip daddr 10.1.2.3 tcp dport 3100 accept' -e '^$' <<<"$rn") <(grep -v -e 'ct state established,related accept' -e '^$' <<<"$ts") >/dev/null || fail "tool-server mode should differ from the runner's table only by the ct accept and the server address"
+# The runner's own table is unchanged: no ct rule, and the server address is still required.
+if grep -q 'ct state' <<<"$rn"; then fail "the runner's table must keep having no ct state rule"; fi
+if NETGUARD_ALLOW='' sh netguard.sh --print >/dev/null 2>"$tmp/req-err"; then fail "NETGUARD_ALLOW is still required in runner mode"; fi
+grep -qF 'set NETGUARD_ALLOW to host:port' "$tmp/req-err" || fail "the runner mode should say NETGUARD_ALLOW is needed"
+# The hold table of a tool server also lets replies out, and stays private-blocking.
+tshold="$(NETGUARD_MODE=tool-server sh netguard.sh --print-hold)"
+grep -qF 'ct state established,related accept' <<<"$tshold" || fail "the tool-server hold table should let replies out"
+grep -qF '169.254.0.0/16' <<<"$tshold" || fail "the tool-server hold table should block the metadata range"
+# An owner's extra address still opens in tool-server mode (a LAN service the tool server must call).
+tsx="$(NETGUARD_MODE=tool-server NETGUARD_EXTRA=192.168.1.50:8443 NETGUARD_ALLOW_FILE=/nonexistent NETGUARD_DNS="" sh netguard.sh --print 2>"$tmp/tsx-err")" || { cat "$tmp/tsx-err"; fail "--print with NETGUARD_EXTRA failed in tool-server mode"; }
+grep -qF 'ip daddr 192.168.1.50 tcp dport 8443 accept' <<<"$tsx" || fail "NETGUARD_EXTRA should still open an address in tool-server mode"
+# A mode that isn't known stops the guard instead of silently picking one.
+rc=0; NETGUARD_MODE=toolserver NETGUARD_ALLOW=10.1.2.3:3100 sh netguard.sh --print >/dev/null 2>"$tmp/mode-err" || rc=$?
+[[ $rc == 2 ]] || fail "an unknown NETGUARD_MODE should exit 2, got $rc"
+grep -qF 'NETGUARD_MODE must be runner or tool-server' "$tmp/mode-err" || fail "an unknown mode should say what is allowed"
 echo "netguard.test.sh: ok"

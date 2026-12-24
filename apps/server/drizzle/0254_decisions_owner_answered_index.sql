@@ -1,0 +1,1 @@
+CREATE INDEX "decisions_company_answered_at" ON "decisions" USING btree ("company_id","answered_at") WHERE "decisions"."status" = 'answered';
