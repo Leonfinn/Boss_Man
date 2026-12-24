@@ -730,6 +730,7 @@ export function alertLadder(
       const [ceo] = await db.select().from(agents).where(and(eq(agents.id, ceoId), eq(agents.companyId, companyId), eq(agents.role, "ceo")));
       if (!ceo) throw new WatchdogError(403, "Only the CEO passes cards to the owner.");
       const { d, ladder } = await openAlert(companyId, input.alertId);
+      if ((d.context as { type?: string }).type === "stale_blocker") throw new WatchdogError(409, "Stale-blocker alerts are the CEO's alone and never go to the owner. Answer Chase, Reassign, Drop dependency or Leave it, or withdraw the card.");
       if (ladder.rung === "owner") throw new WatchdogError(409, "It's already with the owner.");
       // BOS-4483: a card naming a host nobody has confirmed reaches the owner only by the reissue that confirms it.
       const newHost = (d.context as { hostConfirm?: { host?: string } } | null)?.hostConfirm?.host;

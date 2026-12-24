@@ -49,6 +49,15 @@ describe("flattenHostRecord: value length", () => {
   });
 });
 
+// BOS-4512: the commit the running launcher image was built from, so a by-hand update's launcher step closes on evidence.
+describe("flattenHostRecord: launcher image commit", () => {
+  it("keeps a 40-hex commit and leaves out an empty one", () => {
+    expect(flattenHostRecord({ ...base(), launcher: { imageCommit: "ab".repeat(20) } })["launcher.imageCommit"]).toBe("ab".repeat(20));
+    expect(flattenHostRecord({ ...base(), launcher: { imageCommit: "" } })["launcher.imageCommit"]).toBeUndefined();
+    expect(flattenHostRecord(base())["launcher.imageCommit"]).toBeUndefined();
+  });
+});
+
 describe("flattenHostRecord: deployer fingerprints", () => {
   it("leaves out an empty scriptSha and repoSha", () => {
     const flat = flattenHostRecord({ ...base(), deployer: { scriptSha: "", repoSha: "" } });
@@ -160,6 +169,29 @@ describe("flattenHostRecord: docker disk use (BOS-2919)", () => {
     const flat = flattenHostRecord({ ...base(), docker: { probeWhy: "docker system df reported nothing this report can read" } });
     expect(flat["docker.probeWhy"]).toBe("docker system df reported nothing this report can read");
     expect(Object.keys(flat).filter((k) => /^docker\..*\.(size|reclaimable)$/.test(k))).toEqual([]);
+  });
+});
+
+describe("flattenHostRecord: database backup sizes (BOS-4053)", () => {
+  it("flattens totalBytes and the three folder sizes and file counts", () => {
+    const flat = flattenHostRecord({
+      ...base(),
+      backups: {
+        totalBytes: 30_000_000_000,
+        limitBytes: 0,
+        bossman: { bytes: 12_000_000_000, files: 7 },
+        rebuild: { bytes: 2_000_000_000, files: 1 },
+        daily: { bytes: 16_000_000_000, files: 9 },
+      },
+    });
+    expect(flat["backups.limitBytes"]).toBe("0");
+    expect(flat["backups.totalBytes"]).toBe("30000000000");
+    expect(flat["backups.bossman.bytes"]).toBe("12000000000");
+    expect(flat["backups.bossman.files"]).toBe("7");
+    expect(flat["backups.rebuild.bytes"]).toBe("2000000000");
+    expect(flat["backups.rebuild.files"]).toBe("1");
+    expect(flat["backups.daily.bytes"]).toBe("16000000000");
+    expect(flat["backups.daily.files"]).toBe("9");
   });
 });
 
