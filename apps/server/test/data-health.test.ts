@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { companies, decisions, projects, runners, serverSizeReadings, settings, tickets } from "../src/db/schema.js";
+import { agents, companies,decisions, projects, runners, serverSizeReadings, settings, tickets } from "../src/db/schema.js";
 import { limitCounts, recordLimitHit, resetLimitCounts } from "../src/db/limit-counts.js";
 import { makeLimitWatcher, dbPoolLimits } from "../src/db/client.js";
 import { maskQuery, dataHealthService, HEALTH_LIMITS, type BackupsReport, type DockerDf } from "../src/services/data-health.js";
@@ -550,22 +550,24 @@ describe("where the used space goes (BOS-3455)", () => {
     close = opened.close;
     const [co] = await opened.db.insert(companies).values({ name: "Co" }).returning({ id: companies.id });
     const [proj] = await opened.db.insert(projects).values({ companyId: co!.id, name: "App" }).returning({ id: projects.id });
-    const now = new Date("2026-11-23T09:00:00Z");
-    const [soak] = await opened.db.insert(tickets).values({ companyId: co!.id, projectId: proj!.id, number: 1, title: "OpenCode soak" }).returning({ id: tickets.id });
+    const now = new Date();
+    const [soak]= await opened.db.insert(tickets).values({ companyId: co!.id, projectId: proj!.id, number: 1, title: "OpenCode soak" }).returning({ id: tickets.id });
     const [proofs] = await opened.db.insert(tickets).values({ companyId: co!.id, projectId: proj!.id, number: 2, title: "Long proof run" }).returning({ id: tickets.id });
     const [small] = await opened.db.insert(tickets).values({ companyId: co!.id, projectId: proj!.id, number: 3, title: "Small job" }).returning({ id: tickets.id });
-    // The runner's last report: 23 GiB and 7 GiB (over the ceiling) and 1 GiB (under it).
+    const [dev] = await opened.db.insert(agents).values({ companyId: co!.id, name: "Busy Developer", role: "worker", agentKind: "claude_code" }).returning({ id: agents.id });
+    // The runner's last report: 23, 7 and 6 GiB (over the ceiling, the last from an agent's runs with no ticket) and 1 GiB (under it).
     await opened.db.insert(runners).values({
       companyId: co!.id,
       tokenHash: "hash-one",
       diskCheckedAt: now,
-      diskScratch: [{ ticketId: proofs!.id, bytes: 7 * GB }, { ticketId: small!.id, bytes: 1 * GB }, { ticketId: soak!.id, bytes: 23 * GB }],
+      diskScratch: [{ ticketId: proofs!.id, bytes: 7 * GB }, { ticketId: dev!.id, bytes: 6 * GB }, { ticketId: small!.id, bytes: 1 * GB }, { ticketId: soak!.id, bytes: 23 * GB }],
     });
     const svc = dataHealthService(opened.db, { now: () => now, statfs: disk(50), dockerDf: async () => null, workspacesBytes: async () => null });
     const scratch = (await svc.read()).scratch;
     expect(scratch).toEqual([
       { ticketId: soak!.id, title: "OpenCode soak", bytes: 23 * GB },
       { ticketId: proofs!.id, title: "Long proof run", bytes: 7 * GB },
+      { ticketId: dev!.id, title: "Busy Developer's runs with no ticket", bytes: 6 * GB },
     ]);
   });
 
@@ -578,8 +580,8 @@ describe("where the used space goes (BOS-3455)", () => {
     close = opened.close;
     const [co] = await opened.db.insert(companies).values({ name: "Co" }).returning({ id: companies.id });
     const [proj] = await opened.db.insert(projects).values({ companyId: co!.id, name: "App" }).returning({ id: projects.id });
-    const now = new Date("2026-11-23T09:00:00Z");
-    const [soak] = await opened.db.insert(tickets).values({ companyId: co!.id, projectId: proj!.id, number: 1, title: "OpenCode soak" }).returning({ id: tickets.id });
+    const now = new Date();
+    const [soak]= await opened.db.insert(tickets).values({ companyId: co!.id, projectId: proj!.id, number: 1, title: "OpenCode soak" }).returning({ id: tickets.id });
     const [proofs] = await opened.db.insert(tickets).values({ companyId: co!.id, projectId: proj!.id, number: 2, title: "Long proof run" }).returning({ id: tickets.id });
     const soakBytes = 23 * GB;
     const proofsBytes = Math.round(7.4 * GB);

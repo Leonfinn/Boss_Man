@@ -107,19 +107,4 @@ describe("an agent session's environment", () => {
     expect(headers[0]).toContain(Buffer.from("bot:ghp_secret_token").toString("base64"));
     expect(JSON.stringify(launchEnv(secrets))).not.toContain("Authorization: Basic");
   });
-
-  // BOS-4051: the server passes the ticket's last-measured scratch size; over the ceiling the run's environment says so.
-  it("states a ticket's over-ceiling kept scratch to the run, and says nothing when it is under", () => {
-    const withScratch = (scratchBytes?: number) => {
-      const m = new SessionManager({ mcpUrl: "http://127.0.0.1:1/mcp", baseEnv: { PATH: "/usr/bin" }, resolveEnv: async () => ({}), emit: () => {} });
-      return (m as unknown as { launchEnv: (c: unknown, s: Record<string, string>) => NodeJS.ProcessEnv }).launchEnv({ ...start, ...(scratchBytes !== undefined ? { scratchBytes } : {}) }, {});
-    };
-    const over = withScratch(6 * 1024 ** 3);
-    expect(over.BOSSMAN_SCRATCH_SIZE).toBe("6.0 GiB");
-    expect(over.BOSSMAN_SCRATCH_LIMIT).toBe("5.0 GiB");
-    const under = withScratch(4 * 1024 ** 3);
-    expect(under.BOSSMAN_SCRATCH_SIZE).toBeUndefined();
-    expect(under.BOSSMAN_SCRATCH_LIMIT).toBeUndefined();
-    expect(withScratch().BOSSMAN_SCRATCH_SIZE).toBeUndefined();
-  });
 });

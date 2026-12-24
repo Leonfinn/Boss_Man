@@ -290,12 +290,6 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     resumeSessionId: z.string().optional(),
     /** The prompt to send instead if resumeSessionId can't be reopened, so a fresh session still gets its full context. */
     freshPrompt: z.string().optional(),
-    /**
-     * BOS-4051: how big this ticket's kept scratch (BOSSMAN_SCRATCH) was when the runner last measured it. The runner says
-     * so in the run's environment (BOSSMAN_SCRATCH_SIZE and BOSSMAN_SCRATCH_LIMIT) once it is over SCRATCH_TICKET_CEILING_BYTES; absent means it is
-     * under the ceiling or not measured yet. An older runner ignores it.
-     */
-    scratchBytes: z.number().nonnegative().optional(),
     /** No built-in tools (files, shell, web): only the Boss Man MCP tools. For the owner chat. */
     boardToolsOnly: z.boolean().optional(),
     /** Start in plan mode (R40): the agent plans and asks for approval before changing anything. */

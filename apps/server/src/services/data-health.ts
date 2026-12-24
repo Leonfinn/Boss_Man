@@ -3,7 +3,7 @@
 import { statfsSync } from "node:fs";
 import { and, desc, eq, gte, inArray, isNotNull, isNull, sql, type AnyColumn } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { companies, decisions, runners, serverSizeReadings, settings, tickets } from "../db/schema.js";
+import { agents, companies, decisions, runners,serverSizeReadings, settings, tickets } from "../db/schema.js";
 import { limitCounts } from "../db/limit-counts.js";
 import { trackFolders } from "./folder-ceilings.js";
 import { diskBreakdown, foldersOnThisDisk, type DiskBreakdown, type RunnerFolders } from "./disk-breakdown.js";
@@ -17,6 +17,28 @@ const DAY_MS = 86_400_000;
 const TABLES_KEPT = 10;
 const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 const dayKey = (d: Date) => d.toISOString().slice(0, 10);
+
+/** BOS-4051: each kept scratch folder's size from the runners' reports of the last three days; two runners reporting one folder keep the bigger figure. */
+export async function reportedScratch(db: Db, now: Date, companyId?: string): Promise<Map<string, number>> {
+  const rows = await db
+    .select({ f: runners.diskScratch })
+    .from(runners)
+    .where(and(isNotNull(runners.diskScratch), gte(runners.diskCheckedAt, new Date(now.getTime() - 3 * DAY_MS)), companyId ? eq(runners.companyId, companyId) : undefined));
+  const sizes = new Map<string, number>();
+  for (const s of rows.flatMap((r) => r.f ?? [])) sizes.set(s.ticketId, Math.max(sizes.get(s.ticketId) ?? 0, s.bytes));
+  return sizes;
+}
+
+/** BOS-4051: whose each scratch folder is. A folder is named by its ticket's id, or by its agent's for runs with no ticket. */
+export async function scratchNames(db: Db, ids: string[]): Promise<Map<string, { name: string; isTicket: boolean }>> {
+  if (!ids.length) return new Map();
+  const titled = await db.select({ id: tickets.id, title: tickets.title }).from(tickets).where(inArray(tickets.id, ids));
+  const people = await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, ids));
+  return new Map<string, { name: string; isTicket: boolean }>([
+    ...titled.map((t): [string, { name: string; isTicket: boolean }] => [t.id, { name: t.title, isTicket: true }]),
+    ...people.map((a): [string, { name: string; isTicket: boolean }] => [a.id, { name: `${a.name}'s runs with no ticket`, isTicket: false }]),
+  ]);
+}
 
 /** First 80 characters of a query with every value removed: quoted text, numbers and $n placeholders become "?". Never parameters. */
 export function maskQuery(text: string): string {
@@ -183,21 +205,13 @@ export function dataHealthService(
     }
   }
 
-  /** BOS-4051: tickets whose kept scratch (BOSSMAN_SCRATCH) the runner last measured over the per-ticket ceiling, biggest first,
-   * with their titles, so the Server health runner-folder list names them. Empty when every ticket is under it or nothing was measured. */
+  /** BOS-4051: the kept scratch folders the runner last measured over the per-folder ceiling, biggest first, named so the
+   * Server health runner-folder list says whose they are. Empty when every folder is under it or nothing was measured. */
   async function overCeilingScratch(): Promise<{ ticketId: string; title: string; bytes: number }[]> {
     try {
-      const rows = await db.select({ f: runners.diskScratch }).from(runners).where(and(isNotNull(runners.diskScratch), gte(runners.diskCheckedAt, new Date(now().getTime() - 3 * DAY_MS))));
-      const over = rows
-        .flatMap((r) => r.f ?? [])
-        .filter((s) => s.bytes > SCRATCH_TICKET_CEILING_BYTES)
-        .sort((a, b) => b.bytes - a.bytes);
-      if (!over.length) return [];
-      // One line per ticket: two runners reporting the same ticket keep the bigger figure.
-      const biggest = new Map<string, number>();
-      for (const s of over) biggest.set(s.ticketId, Math.max(biggest.get(s.ticketId) ?? 0, s.bytes));
-      const titles = new Map((await db.select({ id: tickets.id, title: tickets.title }).from(tickets).where(inArray(tickets.id, [...biggest.keys()]))).map((t) => [t.id, t.title]));
-      return [...biggest.entries()].map(([ticketId, bytes]) => ({ ticketId, title: titles.get(ticketId) ?? ticketId, bytes }));
+      const over = [...(await reportedScratch(db, now()))].filter(([, bytes]) => bytes > SCRATCH_TICKET_CEILING_BYTES).sort((a, b) => b[1] - a[1]);
+      const names = await scratchNames(db, over.map(([id]) => id));
+      return over.map(([ticketId, bytes]) => ({ ticketId, title: names.get(ticketId)?.name ?? ticketId, bytes }));
     } catch {
       return [];
     }

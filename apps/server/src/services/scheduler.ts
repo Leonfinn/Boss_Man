@@ -185,6 +185,7 @@ import { heldBeforeReviewBy, isHeldBeforeReview, noteOverlapBlockerMerged, overl
 import { clearClashesOf } from "./branch-clashes.js";
 import { serverCompany } from "./server-company.js";
 import { previousRunNote } from "./run-trace.js";
+import { reportedScratch } from "./data-health.js";
 
 /**
  * True while the agent has its own check job queued or running on the ticket (request_check, DR-003).
@@ -300,22 +301,13 @@ const wakeClassOf = (w: { reason: string; causedByRunId?: string | null }): Wake
 const liveWorkRuns = async (db: Db) => (await db.select({ id: runs.id }).from(runs).where(and(isNull(runs.endedAt), updateWaitCountsRun()))).length;
 
 /**
- * BOS-4051: this ticket's kept scratch size from the runner's last disk report, as the run.start field that tells the runner to
- * state it. Only when the folder is over the per-ticket ceiling is it worth sending; under it, no field, so the run says nothing.
- */
-const scratchBytesFor = (list: { ticketId: string; bytes: number }[], ticketId: string): { scratchBytes: number } | Record<string, never> => {
-  const found = list.find((s) => s.ticketId === ticketId);
-  return found && found.bytes > SCRATCH_TICKET_CEILING_BYTES ? { scratchBytes: found.bytes } : {};
-};
-
-/**
- * BOS-4051: the line a run sees on its ticket when its kept scratch (BOSSMAN_SCRATCH) is over the ceiling, so the agent knows
+ * BOS-4051: the line a run sees when its kept scratch (BOSSMAN_SCRATCH) is over the ceiling, so the agent knows
  * its folder is big and can clear what it no longer needs. Null under the ceiling, so nothing is said.
  */
-const scratchOverCeilingLine = (bytes: number | null | undefined): string | null => {
-  if (bytes === null || bytes === undefined || bytes <= SCRATCH_TICKET_CEILING_BYTES) return null;
+const scratchOverCeilingLine = (bytes: number | undefined, whose: "for this ticket" | "for your runs with no ticket"): string | null => {
+  if (bytes === undefined || bytes <= SCRATCH_TICKET_CEILING_BYTES) return null;
   const gb = (n: number) => `${(n / 1024 ** 3).toFixed(1)} GiB`;
-  return `Your kept scratch for this ticket (BOSSMAN_SCRATCH) is ${gb(bytes)}, over the ${gb(SCRATCH_TICKET_CEILING_BYTES)} it should stay under. Delete what you no longer need (old proofs, logs and copies) so the runner's disk doesn't fill up. A live ticket's scratch is never deleted for you.`;
+  return `Your kept scratch ${whose} (BOSSMAN_SCRATCH) was ${gb(bytes)} at the runner's last hourly check, over the ${gb(SCRATCH_TICKET_CEILING_BYTES)} it should stay under. Delete what you no longer need (old proofs, logs and copies) so the runner's disk doesn't fill up. Nothing is deleted for being too big, but a scratch folder left untouched for a week is still removed.`;
 };
 
 /** Boss Man's own alerts go up the alert ladder (BOS-64): the Scrum Master, then the CEO, then the owner. */
@@ -974,11 +966,9 @@ export function schedulerService(
         // untrusted like the ticket body, whoever wrote it (BOS-86, round 9).
         if (note) lines.push("", (await openReviewProposal(db, t.t.companyId, t.t.id)) ? untrusted("state note on a skill review ticket", note) : note);
         // BOS-4051: the runner's last report of this ticket's kept scratch, so a run on an over-ceiling folder is told plainly.
-        if (!reviewing) {
-          const reported = await db.select({ diskScratch: runners.diskScratch }).from(runners).where(and(eq(runners.companyId, t.t.companyId), isNotNull(runners.diskScratch)));
-          // Two runners reporting the same ticket keep the bigger figure.
-          const bytes = reported.flatMap((r) => r.diskScratch ?? []).filter((s) => s.ticketId === t.t.id).reduce((max, s) => Math.max(max, s.bytes), 0);
-          const scratchLine = scratchOverCeilingLine(bytes || null);
+        // A reply run works in its agent's folder, not this ticket's.
+        if (!reviewing && !isReplyLane(w.reason)) {
+          const scratchLine = scratchOverCeilingLine((await reportedScratch(db, now(), t.t.companyId)).get(t.t.id), "for this ticket");
           if (scratchLine) lines.push("", scratchLine);
         }
         if (t.t.engagementId) lines.push("", `This ticket does work for engagement ${t.t.engagementId}. Use the engagement tool to view it, message the requester, or deliver.`);
@@ -1026,6 +1016,11 @@ export function schedulerService(
         const talk = await conversationLines(db, t.t.id);
         if (talk.length) lines.push("", "The ticket's conversation so far, oldest first:", ...talk);
       }
+    }
+    // BOS-4051: a run with no ticket keeps its scratch in its agent's own folder, which the runner measures too.
+    if (!w.ticketId && !reviewing && !isReplyLane(w.reason)) {
+      const scratchLine = scratchOverCeilingLine((await reportedScratch(db, now(), agent.companyId)).get(agent.id), "for your runs with no ticket");
+      if (scratchLine) lines.push("", scratchLine);
     }
     if (agent.duty === "wiki" && !w.ticketId) lines.push("", ...(await wikiDuty(agent)));
     if (w.reason === WATCH_REASON) lines.push("", ...(await watchDuty(w)));
@@ -1520,9 +1515,6 @@ export function schedulerService(
       ...(agent.thinking ? { thinking: agent.thinking } : {}),
       fundingSourceId: onSource ?? agent.fundingSourceId,
       cwd: chat ? chat.cwd(w.companyId, w.agentId) : runFolder(workspaceRoot, agent.id, { ticketId: workTicketId, reply }),
-      // BOS-4051: this ticket's kept scratch size from the runner's last report, so a run on a ticket over the ceiling is told
-      // how big its folder is (the runner states it in the run's environment). Only a ticket run that actually works in it.
-      ...(workTicketId && workTicketId === w.ticketId && runner.diskScratch ? scratchBytesFor(runner.diskScratch, workTicketId) : {}),
       // A PA never gets Claude's own shell, file or web tools, however it was woken (R87).
       ...(caps.boardToolsOnly ? { boardToolsOnly: true } : {}),
       // A ticket in a project with a repo works in its own worktree and branch (R38).

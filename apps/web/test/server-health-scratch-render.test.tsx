@@ -88,8 +88,8 @@ describe.skipIf(!browser)("Server health kept-scratch line in a real browser (BO
         expect(got.text).toContain("over the 5.0 GB size limit");
         expect(got.text).toContain("OpenCode agent grows to 18–21 GB");
         expect(got.text).toContain("23.0 GB");
-        expect(got.text).toContain("Long proof run 7.0 GB");
-        expect(got.text).toContain("nothing is deleted for you");
+        expect(got.text).toContain("Long proof run (7.0 GB)");
+        expect(got.text).toContain("a folder left untouched for a week is still removed");
         expect(got.inside).toBe(true);
         expect(got.overflow).toBeLessThanOrEqual(1);
         expect(got.lineOverflow).toBeLessThanOrEqual(1);

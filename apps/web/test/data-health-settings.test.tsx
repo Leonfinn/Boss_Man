@@ -1,8 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ServerHealth } from "../src/pages/settings/System";
-import { BiggestScratch } from "../src/pages/settings/System";
+import { BiggestScratch, ServerHealth } from "../src/pages/settings/System";
 import { stubFetchByUrl } from "./stub-fetch";
 
 // BOS-2380: Settings → System → Server health shows the disk, the database and its growth, the limit counts and slow queries.
@@ -98,9 +97,9 @@ describe("Server health", () => {
     const { rerender } = render(<BiggestScratch scratch={[{ ticketId: "a", title: "OpenCode soak", bytes: 23 * GB }, { ticketId: "b", title: "Long proof run", bytes: 7 * GB }]} />);
     const line = screen.getByTestId("health-scratch").textContent ?? "";
     expect(line).toContain("over the 5.0 GB size limit");
-    expect(line).toContain("OpenCode soak 23.0 GB");
-    expect(line).toContain("Long proof run 7.0 GB");
-    expect(line).toContain("nothing is deleted for you");
+    expect(line).toContain("OpenCode soak (23.0 GB)");
+    expect(line).toContain("Long proof run (7.0 GB)");
+    expect(line).toContain("Nothing is deleted for being too big, but a folder left untouched for a week is still removed");
     rerender(<BiggestScratch scratch={[]} />);
     expect(screen.queryByTestId("health-scratch")).toBeNull();
     rerender(<BiggestScratch scratch={undefined} />);

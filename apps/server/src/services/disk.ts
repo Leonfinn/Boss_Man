@@ -2,11 +2,11 @@
 // clean-up pass. Worktrees of tickets that have been done for a while, or that no longer
 // exist, are released (uncommitted work is kept as a patch and the branch stays), and the
 // owner hears once a day while a company is over its disk cap.
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, like } from "drizzle-orm";
 import { OPENCODE_DB_MAX_BYTES, SCRATCH_TICKET_CEILING_BYTES, SCRATCH_TOTAL_CEILING_BYTES, summariseOpencodeDatabases, type DiskReport, type RunnerCommand } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, runners, runs, settings, tickets } from "../db/schema.js";
-import { dataHealthService, type BackupsReport, type DockerDf } from "./data-health.js";
+import { dataHealthService, scratchNames,type BackupsReport, type DockerDf } from "./data-health.js";
 
 /**
  * BOS-3938: `releaseMerged` frees a merged ticket's working copy once nothing has touched the ticket for `mergedGraceMs`
@@ -109,23 +109,28 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
         alerted = rows.length > 0;
       }
       // BOS-4051: all of this runner's kept scratch together over the ceiling raises the disk alert card naming the two biggest
-      // tickets, once a day. Nothing is deleted for it: a live ticket's proofs live in its scratch, and the ticket's agent is told
-      // its own folder is over the per-ticket ceiling (the report it last sent is kept on the runner for that).
+      // folders, once a day and never beside one still open. Nothing is deleted for it: a live ticket's proofs live in its scratch,
+      // and the agent is told its own folder is over the per-ticket ceiling (the report last sent is kept on the runner for that).
       let scratchAlerted = false;
       const scratchTotal = diskScratch ? diskScratch.reduce((a, s) => a + s.bytes, 0) : 0;
-      if (company && diskScratch && scratchTotal > SCRATCH_TOTAL_CEILING_BYTES) {
+      const scratchCardOpen = async () =>
+        (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.status, "open"), like(decisions.dedupeKey, `scratch:${runner.companyId}:%`))).limit(1)).length > 0;
+      if (company && diskScratch && scratchTotal > SCRATCH_TOTAL_CEILING_BYTES && !(await scratchCardOpen())) {
         const biggest = [...diskScratch].filter((s) => s.bytes > 0).sort((a, b) => b.bytes - a.bytes).slice(0, 2);
-        const named = biggest.length ? await db.select({ id: tickets.id, title: tickets.title }).from(tickets).where(inArray(tickets.id, biggest.map((b) => b.ticketId))) : [];
-        const names = biggest.map((b) => `"${named.find((t) => t.id === b.ticketId)?.title ?? b.ticketId}" (${gb(b.bytes)})`);
+        const named = await scratchNames(db, biggest.map((b) => b.ticketId));
+        const names = biggest.map((b) => {
+          const who = named.get(b.ticketId);
+          return `${who?.isTicket ? `"${who.name}"` : (who?.name ?? b.ticketId)} (${gb(b.bytes)})`;
+        });
         const rows = await db
           .insert(decisions)
           .values({
             companyId: runner.companyId,
             kind: "question",
             question:
-              `Kept working files (proofs and check logs) on the runner take ${gb(scratchTotal)}, over the ${gb(SCRATCH_TOTAL_CEILING_BYTES)} they should stay under.` +
+              `Kept working files (proofs and check logs) on the runner take ${gb(scratchTotal)}, and should stay under ${gb(SCRATCH_TOTAL_CEILING_BYTES)}.` +
               (names.length ? ` The biggest belong to ${names.join(" and ")}.` : "") +
-              ` When one ticket's kept files are over ${gb(SCRATCH_TICKET_CEILING_BYTES)}, that ticket's agent is asked on its next run to delete what it no longer needs.` +
+              ` When one folder is over ${gb(SCRATCH_TICKET_CEILING_BYTES)}, the agent working in it is asked on its next run to delete what it no longer needs.` +
               ` A closed ticket's kept files are removed by themselves a few hours after its work is released, and any kept files are removed after a week without a change.` +
               ` To free space sooner, finish or cancel tickets; the files of tickets done more than ${limits.retentionDays} days ago are removed automatically.`,
             options: ["Got it"],
