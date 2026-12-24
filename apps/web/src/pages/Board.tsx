@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { blockBucket, blockedHeading, boardLane, boardLaneBreakdown, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, REVIEW_STAGE_WORDS, reviewStageWords, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, boardLane, boardLaneBreakdown, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, readShareHold, shareHoldLine, mergedLaneCounts, REVIEW_STAGE_WORDS, reviewStageWords, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -725,6 +725,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
   const waitsCut = useCut(waitsRef, waitsFull, open);
   const ticketRefText = t.number ? ticketRef(prefix, t.number) : t.title;
   const hover = (cut: boolean, text: string) => (cut && !open ? text : undefined);
+  const shareHold = readShareHold(t.quotaHeldReason); // DR-099
   const first = who ? name.split(" ")[0]! : name;
   return (
     <article className={`ticket${quiet ? " quietcard" : ""}${mine ? " mine" : ""}${t.working?.length ? " live" : ""}${open ? " open" : ""}`} id={bodyId} data-ticket-id={t.id} data-shortcut-card tabIndex={-1}>
@@ -868,8 +869,8 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           </span>
         ))}
       {t.quotaHeldUntil && !t.working?.length && (
-        <span className="note" role="status">
-          Held by the quota hold{t.quotaHeldReason ? ` (${t.quotaHeldReason.replace(/^subscription /, "").replace(/ window nearly used up$/, "")})` : ""}.{" "}
+        <span className="note" role="status" data-testid="board-quota-hold">
+          {shareHold ? shareHoldLine(shareHold) : `Held by the quota hold${t.quotaHeldReason ? ` (${t.quotaHeldReason.replace(/^subscription /, "").replace(/ window nearly used up$/, "")})` : ""}.`}{" "}
           <button type="button" className="linkish" disabled={runState?.busy} onClick={() => onRunNow(t.id)}>
             Run now
           </button>
