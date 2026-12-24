@@ -151,6 +151,18 @@ describe("run repeat watch: the sweep", () => {
     expect(row!.detail).toMatchObject({ runId, sent: true, repeat: { count: REPEAT_CALLS } });
   });
 
+  it("a run that started after the pass's clock time is still marked, so the next pass and a fresh watch send no second note", async () => {
+    // The marker is stamped with the pass time; a run that started while that pass was running starts after it.
+    const { runId } = await liveRun({ startedMin: 12 });
+    await repeatCalls(runId, REPEAT_CALLS);
+    const w = watch();
+    expect(await w.run(at(10))).toEqual({ told: 1, logged: 0 });
+    expect(await w.run(at(20))).toEqual({ told: 0, logged: 0 });
+    expect(await watch().run(at(30))).toEqual({ told: 0, logged: 0 });
+    expect(wakes).toHaveLength(1);
+    expect(await rows()).toHaveLength(1);
+  });
+
   it("a run repeating the same failing command gets exactly one note naming the run, ticket and command", async () => {
     const { runId, ticketId } = await liveRun({ title: "Broken build" });
     for (let i = 0; i < REPEAT_CALLS; i++) await toolCall(runId, `b${i}`, 1 + i, { title: "pnpm build", toolKind: "execute", inputSummary: "pnpm --filter web build", status: "failed", resultSummary: `error TS2345 at line ${40 + i}` });
