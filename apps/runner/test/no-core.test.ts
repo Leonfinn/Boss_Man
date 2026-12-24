@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { FENCE_PERL, fencedCommand } from "../src/fence.js";
-import { OOM_SCORE_REFUSED, START_SHELL, takeOomRefusal, withoutCoreDumps } from "../src/no-core.js";
+import { OOM_SCORE_REFUSED, oomRefusalReader, START_SHELL, takeOomRefusal, withoutCoreDumps } from "../src/no-core.js";
 
 const src = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src");
 
@@ -92,5 +92,20 @@ describe("out-of-memory score in the start wrapper (BOS-4449)", () => {
   it("takeOomRefusal leaves other stderr alone", () => {
     expect(takeOomRefusal("adapter says hi\n")).toEqual({ rest: "adapter says hi\n", refused: null });
     expect(takeOomRefusal(`sh: 1: cannot create /proc/self/oom_score_adj: Permission denied\n${OOM_SCORE_REFUSED}\nadapter line\n`)).toEqual({ rest: "adapter line\n", refused: "Permission denied" });
+  });
+
+  it("the reason and the marker in two chunks: neither reaches the run's error text, and the reason is told once (Rod, round 3)", () => {
+    const read = oomRefusalReader();
+    expect(read("sh: 1: cannot create /proc/self/oom_score_adj: Permission denied\n")).toEqual({ rest: "", refused: "Permission denied" });
+    expect(read(`${OOM_SCORE_REFUSED}\n`)).toEqual({ rest: "", refused: null });
+    // After the marker, or once the program itself has written, its output is passed on as it is.
+    expect(read(`adapter names ${OOM_SCORE_REFUSED}\n`)).toEqual({ rest: `adapter names ${OOM_SCORE_REFUSED}\n`, refused: null });
+    const other = oomRefusalReader();
+    expect(other("adapter line\n")).toEqual({ rest: "adapter line\n", refused: null });
+    expect(other(`${OOM_SCORE_REFUSED}\n`)).toEqual({ rest: `${OOM_SCORE_REFUSED}\n`, refused: null });
+  });
+
+  it("the runner reads a run's stderr through that reader", () => {
+    expect(readFileSync(path.join(src, "session-manager.ts"), "utf8")).toMatch(/const readOomRefusal = oomRefusalReader\(\);\s+child\.stderr\?\.on\("data"/);
   });
 });

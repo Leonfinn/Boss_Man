@@ -1,13 +1,15 @@
 // Drives the same canary the image runs before it's promoted (R52): a session of each agent kind,
 // plain and inside the agent fence (BOS-321), using the agents that ship with the runner.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { CANARY_HOOK_COMM, CANARY_TOOL_COMM, knownLoginHelper, mergeProcessLogins, nodeOptionsOf, processChecks, runCanary } from "../src/canary.js";
+import { CANARY_HOOK_COMM, CANARY_TOOL_COMM, knownLoginHelper, mergeProcessLogins, nodeOptionsOf, processChecks, runCanary, runProcessLogins } from "../src/canary.js";
 import { levelFor, probeLandlock } from "../src/fence.js";
+import { realProc } from "../src/program-check.js";
+import type { SessionManager } from "../src/session-manager.js";
 import { claudeAdapterBin } from "./claude-adapter.js";
 
 const level = levelFor(probeLandlock().abi).level;
@@ -130,7 +132,48 @@ describe("the hardened canary's process checks, per agent kind (BOS-4449)", () =
     expect(knownLoginHelper("claude", `12(${CANARY_HOOK_COMM}, under sh):ANTHROPIC_API_KEY`)).toBe("BOS-4627");
     expect(knownLoginHelper("claude", `12(${CANARY_TOOL_COMM}):ANTHROPIC_API_KEY`)).toBe("BOS-4634");
     expect(knownLoginHelper("claude", "12(git):CLAUDE_CODE_OAUTH_TOKEN")).toBe("BOS-4634");
+    expect(knownLoginHelper("claude", "12(git):ANTHROPIC_API_KEY")).toBe("BOS-4634");
     expect(knownLoginHelper("claude", "12(claude-helper):ANTHROPIC_API_KEY")).toBeNull();
+  });
+
+  // Jane, round 3: the exceptions matched the process name only, so a later Claude Code that gave its subscription token to
+  // its commands, hooks or tool servers would have passed.
+  it.each([
+    ["a command", "12(bash):CLAUDE_CODE_OAUTH_TOKEN"],
+    ["a command's own child", "12(cat, under bash):CLAUDE_CODE_OAUTH_TOKEN"],
+    ["a git a command runs", "12(git, under bash):CLAUDE_CODE_OAUTH_TOKEN"],
+    ["a hook's shell", "12(sh):CLAUDE_CODE_OAUTH_TOKEN"],
+    ["a hook", `12(${CANARY_HOOK_COMM}, under sh):CLAUDE_CODE_OAUTH_TOKEN`],
+    ["a hook started without a shell", `12(${CANARY_HOOK_COMM}):CLAUDE_CODE_OAUTH_TOKEN`],
+    ["a local tool server", `12(${CANARY_TOOL_COMM}):CLAUDE_CODE_OAUTH_TOKEN`],
+    ["Claude's own git, but another login", "12(git):ANTHROPIC_AUTH_TOKEN"],
+  ])("fails on a Claude login outside its exception: %s", (_what, entry) => {
+    expect(knownLoginHelper("claude", entry)).toBeNull();
+    expect(processChecks("claude", procs(2, ["11(bash):ANTHROPIC_API_KEY", entry]), nodes(1)).noProcessShowsLogin).toBe(false);
+  });
+
+  it("passes a subscription token in Claude's own git only", () => {
+    expect(processChecks("claude", procs(2, ["12(git):CLAUDE_CODE_OAUTH_TOKEN", "13(git-remote-http, under git):CLAUDE_CODE_OAUTH_TOKEN"]), nodes(1)).noProcessShowsLogin).toBe(true);
+  });
+
+  it("leaves out a process that went between the read of its environment and of its name (Freddy, round 3)", async () => {
+    // Two real processes, a parent and its child, so the run's finder lists them; what /proc says of them is the test's own.
+    const parent = spawn("/bin/sh", ["-c", "sleep 60 & wait"], { detached: true, stdio: "ignore" });
+    try {
+      const manager = { runRoots: () => [{ pid: parent.pid!, mark: null }] } as unknown as SessionManager;
+      const childOf = () => realProc.table().find((r) => r.ppid === parent.pid)?.pid;
+      for (const deadline = Date.now() + 10_000; childOf() === undefined && Date.now() < deadline; ) await new Promise((r) => setTimeout(r, 20));
+      const child = childOf()!;
+      const sample = (names: Record<number, string | null>) =>
+        runProcessLogins(manager, ["ANTHROPIC_API_KEY"], { table: realProc.table, environ: () => ({ state: "readable", names: ["PATH", "ANTHROPIC_API_KEY"] }), comm: (pid) => names[pid] ?? null });
+      const both = [`${parent.pid}(git):ANTHROPIC_API_KEY`, `${child}(git-remote-http, under git):ANTHROPIC_API_KEY`];
+      expect(sample({ [parent.pid!]: "git", [child]: "git-remote-http" }).readableWithLogin.sort()).toEqual(both.sort());
+      // The child went: only the parent is listed. The parent went: neither can be named by its branch.
+      expect(sample({ [parent.pid!]: "git", [child]: null })).toMatchObject({ readable: 2, readableWithLogin: [both.find((e) => e.includes("(git):"))], names: ["git"] });
+      expect(sample({ [parent.pid!]: null, [child]: "git-remote-http" })).toMatchObject({ readableWithLogin: [], names: ["git-remote-http"] });
+    } finally {
+      process.kill(-parent.pid!, "SIGKILL");
+    }
   });
 
   it("samples merge: the most refused at once, every name, and each shape once", () => {

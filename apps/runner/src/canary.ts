@@ -315,9 +315,10 @@ export type CanaryResult = { ok: boolean; checks: Record<string, boolean>; detai
 /**
  * Runs one session of an agent kind against the stand-in model and reports what worked.
  * fence: the host's fence level; unless "unavailable", the session runs fenced and must stay so.
+ * claudeLogin: which dummy login a Claude session gets, an API key (the default) or a subscription token.
  */
 export async function runCanary(
-  opts: { agentKind?: CanaryKind; fence?: FenceLevel; timeoutMs?: number; baseEnv?: NodeJS.ProcessEnv; adapterBin?: string; programLaunch?: ProgramLaunch | null } = {},
+  opts: { agentKind?: CanaryKind; claudeLogin?: "api-key" | "subscription"; fence?: FenceLevel; timeoutMs?: number; baseEnv?: NodeJS.ProcessEnv; adapterBin?: string; programLaunch?: ProgramLaunch | null } = {},
 ): Promise<CanaryResult> {
   const started = Date.now();
   const kind = opts.agentKind ?? "claude";
@@ -361,7 +362,7 @@ export async function runCanary(
     opencode: {},
   };
   const secrets: Record<CanaryKind, Record<string, string>> = {
-    claude: { ANTHROPIC_BASE_URL: model.url, ANTHROPIC_API_KEY: "sk-ant-canary-not-a-real-key" },
+    claude: { ANTHROPIC_BASE_URL: model.url, ...(opts.claudeLogin === "subscription" ? { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-canary-dummy" } : { ANTHROPIC_API_KEY: "sk-ant-canary-not-a-real-key" }) },
     // The runner signs Codex in with an API key only when OPENAI_API_KEY (or CODEX_API_KEY) is set.
     codex: { OPENAI_API_KEY: "sk-canary-not-a-real-key" },
     opencode: {
@@ -518,28 +519,32 @@ export function canaryProjectNames(kind: CanaryKind): string[] {
  * Matched on the name of the process's branch: the readable process the program (or its adapter) started itself, which a
  * command's `cat` or a hook's `sh` descends from. The canary names them in its report and does not fail on them; anything
  * else readable with a login fails it. Remove an entry when its ticket lands, so a pin bump that brings it back fails the image.
+ * An entry covers only the logins it lists (Jane, round 3): Claude Code keeps a subscription token out of its commands, hooks
+ * and tool servers, so one seen there fails the canary though an API key there is known.
  */
-export const KNOWN_LOGIN_HELPERS: Partial<Record<CanaryKind, Array<{ names: string[]; ticket: string; what: string }>>> = {
+export const KNOWN_LOGIN_HELPERS: Partial<Record<CanaryKind, Array<{ names: string[]; logins: string[]; ticket: string; what: string }>>> = {
   claude: [
     // Claude Code passes an API key to its commands (run in bash) and hooks (run in sh) (Freddy, round 1).
-    { names: ["bash", "sh", CANARY_HOOK_COMM], ticket: "BOS-4627", what: "commands and hooks on an API key" },
-    // A project's local tool server on an API key (Jane, round 2), and Claude's own git (Freddy, round 2).
-    { names: [CANARY_TOOL_COMM, "git"], ticket: "BOS-4634", what: "local tool servers and Claude's own git" },
+    { names: ["bash", "sh", CANARY_HOOK_COMM], logins: ["ANTHROPIC_API_KEY"], ticket: "BOS-4627", what: "commands and hooks on an API key" },
+    // A project's local tool server on an API key (Jane, round 2).
+    { names: [CANARY_TOOL_COMM], logins: ["ANTHROPIC_API_KEY"], ticket: "BOS-4634", what: "local tool servers on an API key" },
+    // Claude's own git, on an API key or a subscription token (Freddy, round 2).
+    { names: ["git"], logins: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"], ticket: "BOS-4634", what: "Claude's own git" },
   ],
   // Codex 0.160.1 runs git, and a remote fetch, with its whole environment (Kit, round 2), and so its shell snapshot, a
   // `bash -lc` lasting a few milliseconds per session (Kit, round 3; `features.shell_snapshot` in CODEX_CONFIG doesn't stop it).
   // Codex's commands also start in bash, but with the login taken out (BOS-4439): the probe's env-model check covers them.
-  codex: [{ names: ["git", "git-remote-http", "git-remote-https", "bash"], ticket: "BOS-4631", what: "Codex's own git and shell snapshot" }],
+  codex: [{ names: ["git", "git-remote-http", "git-remote-https", "bash"], logins: modelLoginNames("codex"), ticket: "BOS-4631", what: "Codex's own git and shell snapshot" }],
   // OpenCode's own git (Freddy, round 2) and a project's local tool server (Jane and Freddy, round 2).
-  opencode: [{ names: ["git", CANARY_TOOL_COMM], ticket: "BOS-4633", what: "OpenCode's own git and local tool servers" }],
+  opencode: [{ names: ["git", CANARY_TOOL_COMM], logins: modelLoginNames("opencode"), ticket: "BOS-4633", what: "OpenCode's own git and local tool servers" }],
 };
 
 /** The ticket of a known exception for a "pid(name):NAME" or "pid(name, under branch):NAME" entry, or null when it is none. */
 export function knownLoginHelper(kind: CanaryKind, entry: string): string | null {
-  const m = /^\d+\(([^,)]*)(?:, under ([^)]*))?\):/.exec(entry);
+  const m = /^\d+\(([^,)]*)(?:, under ([^)]*))?\):(.+)$/.exec(entry);
   if (!m) return null;
   const branch = m[2] ?? m[1]!;
-  return KNOWN_LOGIN_HELPERS[kind]?.find((k) => k.names.includes(branch))?.ticket ?? null;
+  return KNOWN_LOGIN_HELPERS[kind]?.find((k) => k.names.includes(branch) && k.logins.includes(m[3]!))?.ticket ?? null;
 }
 
 /** A minimal local (stdio) tool server, as a project declares one: answers initialize and an empty tools/list. */
@@ -666,17 +671,22 @@ export function runProcessLogins(manager: SessionManager, loginNames: string[], 
   const reads = new Map(pids.map((pid) => [pid, proc.environ(pid)]));
   for (const pid of pids) {
     const r = reads.get(pid)!;
-    const comm = proc.comm(pid) ?? "?";
-    if (!out.names.includes(comm)) out.names.push(comm);
+    // Read after the environment, never before: a fork that starts its own program in between would keep the old name.
+    const comm = proc.comm(pid);
+    if (comm !== null && !out.names.includes(comm)) out.names.push(comm);
     if (r.state === "refused") out.refused++;
     else if (r.state === "readable") {
       out.readable++;
       const held = r.names.filter((n) => names.has(n));
-      if (!held.length) continue;
+      // Gone between the two reads (a short git): no name to match an exception on, so it is left to the other samples
+      // (Freddy, round 3: 1 run in 150 failed a good program on "(?)").
+      if (!held.length || comm === null) continue;
       // Up through readable parents of the run, to the one a refused process (the program or its adapter) started.
       let top = pid;
       for (let p = parent.get(top); p !== undefined && inRun.has(p) && reads.get(p)?.state === "readable"; p = parent.get(top)) top = p;
-      const branch = top === pid ? "" : `, under ${proc.comm(top) ?? "?"}`;
+      const topComm = top === pid ? comm : proc.comm(top);
+      if (topComm === null) continue; // the same, for the process it descends from
+      const branch = top === pid ? "" : `, under ${topComm}`;
       for (const n of held) out.readableWithLogin.push(`${pid}(${comm}${branch}):${n}`);
     }
   }

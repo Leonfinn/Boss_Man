@@ -46,3 +46,21 @@ export function takeOomRefusal(chunk: string): { rest: string; refused: string |
   }
   return { rest: kept.join("\n"), refused };
 }
+
+/**
+ * takeOomRefusal over a program's stderr as it arrives. The shell's reason and the marker are two writes, so they may come as
+ * two chunks (Rod, BOS-4449 round 3): it looks on until the marker, or until the program's own first output. The reason is
+ * returned once.
+ */
+export function oomRefusalReader(): (chunk: string) => { rest: string; refused: string | null } {
+  let done = false;
+  let told = false;
+  return (chunk) => {
+    if (done) return { rest: chunk, refused: null };
+    const { rest, refused } = takeOomRefusal(chunk);
+    done = chunk.includes(OOM_SCORE_REFUSED) || (refused === null && rest.length > 0);
+    const first = refused !== null && !told;
+    told ||= first;
+    return { rest, refused: first ? refused : null };
+  };
+}

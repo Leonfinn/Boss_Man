@@ -18,7 +18,7 @@ import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig 
 import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
 import { NO_OPENCODE_TOKENS, opencodeDataHomeOf, opencodeRunUsage, opencodeTokenDelta, readOpencodeSessionTokens, type OpencodeTokens } from "./opencode-usage.js";
-import { takeOomRefusal, withoutCoreDumps } from "./no-core.js";
+import { oomRefusalReader, withoutCoreDumps } from "./no-core.js";
 import { adapterCommand, programLaunchFromEnv, programProcessNames, type ProgramLaunch } from "./program-launch.js";
 import { checkRunPrograms, type ProcSource } from "./program-check.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
@@ -1810,22 +1810,15 @@ export class SessionManager {
     const noCore = withoutCoreDumps(launch, { oomScoreAdj: 1000 });
     const child = spawn(noCore.bin, noCore.args, { env, cwd: cmd.cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
     let stderr = "";
-    let oomChecked = false;
+    const readOomRefusal = oomRefusalReader();
     child.stderr?.on("data", (d) => {
-      let text = String(d);
-      if (!oomChecked) {
-        const { rest, refused } = takeOomRefusal(text);
-        text = rest;
-        if (refused !== null) {
-          oomChecked = true;
-          // No /proc (macOS): nothing to say. Anything else is the host refusing it: said once per runner.
-          if (!/no such file/i.test(refused) && !this.oomScoreRefused) {
-            this.oomScoreRefused = true;
-            this.opts.log?.(`agent runs can't be given the first place for the kernel's out-of-memory stop on this host (${refused.slice(0, 200)}); the per-agent memory ceiling still applies`);
-          }
-        } else if (text.length) oomChecked = true;
+      const { rest, refused } = readOomRefusal(String(d));
+      // No /proc (macOS): nothing to say. Anything else is the host refusing it: said once per runner.
+      if (refused !== null && !/no such file/i.test(refused) && !this.oomScoreRefused) {
+        this.oomScoreRefused = true;
+        this.opts.log?.(`agent runs can't be given the first place for the kernel's out-of-memory stop on this host (${refused.slice(0, 200)}); the per-agent memory ceiling still applies`);
       }
-      stderr = hideAgyToken(stderr + text, env).slice(-4000);
+      stderr = hideAgyToken(stderr + rest, env).slice(-4000);
     });
 
     const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set() };
