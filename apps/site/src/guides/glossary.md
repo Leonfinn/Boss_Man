@@ -71,6 +71,7 @@ A term marked **[code only]** comes up only in companies whose agents write code
 
 ## H
 
+- **Held** (on the board): A finished ticket in In review whose reviews wait, because it changes the same files as approved work in the merge queue. Its tag names the other ticket. The reviews open by themselves once that work merges. ([The board and Decisions](/guides/board-and-decisions#held-in-review))
 - **Hire**: Adding an agent to a company from **Agents → Hire**, starting from a ready-made role or a blank one. The CEO can also propose hires, which come to Decisions. ([Agents and models](/guides/agents-and-models#hire-an-agent))
 - **Host deployer**: An optional root script on your machine, run every minute, that lets a build-from-source install update from the web page. It will not apply changes to Compose files, Dockerfiles or the deploy scripts. An image install does not use it: its updater installs releases. ([Updating and backups](/guides/updates-and-backups#update-from-the-web-page-optional))
 
@@ -105,6 +106,7 @@ A term marked **[code only]** comes up only in companies whose agents write code
 
 ## O
 
+- **OpenCode session history**: The record of an OpenCode agent's past sessions, kept on the runner. Boss Man clears sessions not used for 3 days, and the oldest ones when an agent's history passes 10 GB. ([Agents and models](/guides/agents-and-models#opencode-session-history))
 - **Owner**: You. There is one owner account, and it controls every company on the server. ([Install Boss Man](/guides/install-boss-man#6-make-the-owner-account))
 
 ## P
@@ -114,7 +116,7 @@ A term marked **[code only]** comes up only in companies whose agents write code
 - **Pause**: A button on an agent's row on the **Agents** page. The agent starts nothing new until you choose **Start**. A run it already has going finishes by itself. **Settings → Team and CEO** can pause a whole company the same way. ([Stopping work](/guides/stopping-work#pause-one-agent))
 - **Penpot**: An open-source design tool that Boss Man can run for your designer agents, on your home network only. ([Add-ons](/guides/add-ons#penpot-a-design-tool-for-your-designer-agents))
 - **Permission card**: A card on Decisions that asks whether an agent may run a command or use a tool, with buttons such as **Allow once** and **Deny**. If nobody answers within 10 minutes, the request counts as denied. ([Permissions](/guides/permissions#answering-a-permission-card))
-- **Plan**: An agent's outline of how it will do a ticket, approved before the work starts. By default, the CEO approves plans for low and medium risk, and you approve them for high and critical. You can change this in **Settings → Reviews**. ([Reviews and the merge queue](/guides/reviews-and-merge-queue#risk-levels))
+- **Plan**: An agent's outline of how it will do a ticket, approved before the work starts. By default, the CEO approves plans for low and medium risk, and you approve them for high and critical. You can change this in **Settings → Reviews**. The plan's card opens with what the work does for you. ([Reviews and the merge queue](/guides/reviews-and-merge-queue#risk-levels), and [The board and Decisions](/guides/board-and-decisions#the-plan-card))
 - **Points**: How big a ticket is: a number it is given when it is planned. A bigger number means more work. The Roadmap adds up the points still to do to forecast when a milestone finishes. ([How Boss Man works](/guides/how-boss-man-works#features-tasks-and-sub-tasks))
 - **Priority 1**: A tick box under **More options** on the ticket page. The ticket goes first in the check queue and the merge line, keeps running when a plan is nearly used up, and you get one alert when it is ready to go live. On the board a ticket you marked shows a **Priority 1** tag. ([The board and Decisions](/guides/board-and-decisions#the-ticket-page))
 - **Project**: One stream of work with its own task board, such as "Client reports". It can hold documents only, or a code repository that a company's agents work in. ([How Boss Man works](/guides/how-boss-man-works#projects-and-tasks))
@@ -144,7 +146,7 @@ A term marked **[code only]** comes up only in companies whose agents write code
 - **Setup token**: A code that links a Claude Pro or Max plan to Boss Man. You make it once a year by running `claude setup-token` on your own computer. ([Connect a Claude account: plan or API key?](/guides/connect-a-claude-account#connect-a-claude-plan-with-a-setup-token))
 - **Setup wizard**: The seven steps that open after you make the owner account, or nine if your team works on code, to create a company, connect your accounts and start a first ticket. Run it again with **Settings → Run the setup wizard**. ([Your first company and task](/guides/first-company-and-ticket))
 - **Sign-off**: Your approval before Boss Man merges high or critical work, asked for on a card after the reviewer approves. The card lists the reviews, the last quick check and how many files changed. Choose **Approve and merge** or **Send it back**. ([Reviews and the merge queue](/guides/reviews-and-merge-queue#your-sign-off))
-- **Skills**: Extra know-how for agents, added from a link, a draft or an upload. A Security Reviewer can check each one, and you approve every one. Some come with Boss Man and are marked **Built in to Boss Man**, such as the starter lesson skills. Open **Skills** in the sidebar. ([Add-ons](/guides/add-ons))
+- **Skills**: Extra know-how for agents, added from a link, a draft or an upload. A Security Reviewer can check each one, and you approve every one. Boss Man refuses a skill with no instructions and names the empty file. It warns you when a skill needs files it doesn't have, or an outside account or key. Some come with Boss Man and are marked **Built in to Boss Man**, such as the starter lesson skills. Open **Skills** in the sidebar. ([Add-ons](/guides/add-ons))
 - **Standing rules**: A block of text, up to 6,000 characters, that every agent reads at the start of each run, after Boss Man's built-in rules. Edit them under **Settings → Team and CEO**. ([Permissions](/guides/permissions#standing-rules))
 - **Stop all work**: A button under **Settings → Server and runner → Updates** that stops every company from starting new runs until you choose **Resume** on the banner at the top of every page. Runs already going finish by themselves. ([Stopping work](/guides/stopping-work#stop-all-work))
 - **Sub-task**: A task under a bigger task, used where the work splits naturally. The parent task waits until its sub-tasks are done. A sub-task cannot have sub-tasks of its own. ([How Boss Man works](/guides/how-boss-man-works#features-tasks-and-sub-tasks))

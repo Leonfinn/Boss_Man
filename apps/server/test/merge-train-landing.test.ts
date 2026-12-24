@@ -313,8 +313,9 @@ describe("merge train landings (BOS-1366)", () => {
   });
 
   // BOS-3940 (7 Dec 10:00): two members waited on GitHub, three tickets waited for a seat, and most check slots were idle.
-  it("an idle check slot lifts the unproven cap: C is seated and prepared on B while A and B are unproven and a third slot is free", async () => {
-    const c = await setup({ unprovenCap: 2 });
+  // BOS-4581: with 2+ slots one stays open for incoming quick checks, so a genuinely spare slot needs 4 here.
+  it("an idle check slot lifts the unproven cap: C is seated and prepared on B while A and B are unproven and a fourth slot beyond the kept quick-check slot is free", async () => {
+    const c = await setup({ unprovenCap: 2, slots: 4 });
     const [a, b, d] = [await c.ticket("A"), await c.ticket("B"), await c.ticket("C")];
     await approveInOrder(c, [a, b]);
     await c.approve(d);

@@ -317,6 +317,8 @@ export const OWNER_FIELDS = {
   Settings: ["Find a setting"],
   Setup: [
     "Company name", "What it's for", "Project name", "The CEO", "Title", "Description", "Give it to",
+    // The company step's own run time limit (BOS-3666).
+    "Longest an agent may work in one go (minutes)",
     // The connect step's value box (BOS-2815); each key's box takes the provider's name, so it is not one fixed label.
     "The setup token",
     // The git-token step's box (BOS-2823), then the funding panel Setup shares with Settings and Projects. Since
@@ -541,7 +543,7 @@ export const OWNER_SECTIONS = {
   ],
   Watchdog: ["Watchdog"],
   Permissions: ["Permission rules", "Advice on permission cards", "Second opinion", "Second opinion from a model (optional)", "Agent fence", "Setting up a host", "Try a command"],
-  Updates: ["Updates", "Other actions", "Now running", "Recent updates", "Stop all work", "Server health", "What the host said"],
+  Updates: ["Updates", "Other actions", "Now running", "Recent updates", "Updates and held starts", "Stop all work", "Server health", "What the host said"],
   "Limits and checks": ["Agents at once", "Tickets in progress", "Checks", "Check workers"],
   Runner: ["Runner", "Add-ons", "Workspace disk"],
   Email: ["Outgoing email", "Main's CI"],
@@ -551,4 +553,12 @@ export const OWNER_SECTIONS = {
   "Import and export": ["Import a company"],
   Account: ["Change password", "Keyboard shortcuts", "Sign out other devices"],
   Budget: ["Cap", "Pay-as-you-go spend", "On your subscriptions", "Tokens", "Costliest tasks"],
+  // BOS-3680: the Projects page (a menu entry, not a tab), its Edit settings row form, a project's Kanban columns
+  // and its Config tab. A path under any of them may name only these, a button or a field (and, under Projects, a
+  // project). A project's Kanban columns can be renamed by the owner, so the Kanban tab accepts any lane name and
+  // this list keeps the headings the Board ships with ("In review" is how the default review column is shown).
+  Projects: ["New project", "Projects", "Archived"],
+  "Projects → Edit settings": ["Cost correction", "GitHub feedback watcher", "Archive this project", "Archived"],
+  Kanban: ["Backlog", "Ready", "In progress", "Blocked", "Watching", "In review", "Review", "Being checked", "Approved, merging", "Approved", "Passed, held", "Parked until", "Done", "Your review"],
+  Config: ["Project brief", "Archive this project", "Archived"],
 } as const satisfies Record<string, readonly string[]>;
