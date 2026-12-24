@@ -546,6 +546,11 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
   }
 
   return {
+    /** BOS-4308: true while this process has an active GitHub CI pre-review run for `ticketId`, so the branch sweep never deletes its branch. */
+    isRunning(ticketId: string): boolean {
+      return running.has(ticketId);
+    },
+
     /**
      * BOS-2880: what the "Being checked" hold reads for the commit it holds. No row for the commit: nothing was asked ("none", the
      * hold waits on the quick check alone). A result, a not-applicable mark, a run in memory or a started/waiting row: as named.

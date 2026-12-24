@@ -7,7 +7,7 @@ order: 10
 lead: Boss Man backs up its database before every update. This guide covers updating the server and the runners, where backups go, and how to restore one. The image install comes first, then the build-from-source install.
 ---
 
-![What happens when you update: back up first, update, check it is healthy, and the way back if it is not.](/img/update-and-backup.svg =1160x820 narrow=/img/update-and-backup-narrow.svg:360x2380 "An update backs up first, then updates and checks. The way back for code and the way back for data are different.")
+![What happens when you update a build-from-source install. The server: back up, pull the code, restart, check it is healthy, then the runners if their code changed. There are two ways back: put the old code back, which keeps your data, or restore the backup in five steps, which loses everything written after it. The runners, about once a week: build a new image, check it, let work finish, then swap each company's runner.](/img/update-and-backup.svg =1160x820 narrow=/img/update-and-backup-narrow.svg:360x2380 "An update backs up first, then updates and checks. The way back for code and the way back for data are different.")
 
 For what an update changes, whether work stops and what you press, in plain words, see [How updates work](/guides/how-updates-work). This page has the command-line steps.
 

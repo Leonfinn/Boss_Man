@@ -47,21 +47,96 @@ const PASS = /\b(pass|passed|passes|passing|ok|done|yes|green|✓|✔)\b/i;
 const FAIL = /\b(fail|failed|fails|failing|broken|red|✗|✘)\b/i;
 const VERDICT_WORDS = /\b(?:pass|passed|passes|passing|ok|done|yes|green|fail|failed|fails|failing|broken|red)\b/gi;
 
+/** A single verdict word (no global flag), for checking tokenised words. */
+const VERDICT_TOKEN = /^(?:pass|passed|passes|passing|ok|done|yes|green|fail|failed|fails|failing|broken|red)$/i;
+
+/** The base form of a pass or fail word, so its inflections count as the same word (BOS-4665). */
+const verdictBase = (w: string): string => {
+  const s = w.toLowerCase();
+  if (/^pass(?:ed|es|ing)?$/.test(s)) return "pass";
+  if (/^fail(?:ed|s|ing)?$/.test(s)) return "fail";
+  return s;
+};
+
+type WordAt = { word: string; start: number; end: number };
+
+/** The criterion-style words of a text with their positions in it: lowercase, filler and one-letter words dropped. */
+function wordsAt(s: string): WordAt[] {
+  const out: WordAt[] = [];
+  for (const m of s.matchAll(/[a-z0-9]+/gi)) {
+    const word = m[0].toLowerCase();
+    if (word.length < 2 || STOP.has(word)) continue;
+    out.push({ word, start: m.index!, end: m.index! + m[0].length });
+  }
+  return out;
+}
+
 /**
  * BOS-3344: a sentence that restates a criterion carries the criterion's own verdict words, which are not a verdict.
  * BOS-2659's criterion "no GitHub run fails on a guard ... that the quick check passed" was closed with that sentence
  * plus ": pass", the "fails" it restated outvoted the pass, and Boss Man opened a follow-up for a check that passed.
  * So each verdict word the criterion holds is taken out of the sentence once (same word, any case) before the sentence
  * is read; a bare restatement then reads as not reported, and the author's own pass or fail still counts.
+ * BOS-4665: a restatement with a present-participle inflection of the criterion's own word ("failing" for the
+ * criterion's "fails", "the next seated member failing while waiting") is the same restatement, but only when the
+ * sentence has no other verdict word of its own: a real observation ("one GitHub run failed on a guard", "one run
+ * failing on a guard, the rest passed") keeps its fail word. Past-tense "failed"/"passed" is never mapped onto the
+ * criterion's word, because that is how a real report is normally written. A verdict explicitly appended after a
+ * colon (": fail", ": pass") is the author's and still counts.
  */
 function withoutOwnWords(sentence: string, criterion: string): string {
   const own = new Map<string, number>();
-  for (const w of criterion.match(VERDICT_WORDS) ?? []) own.set(w.toLowerCase(), (own.get(w.toLowerCase()) ?? 0) + 1);
+  const ownWords: Array<{ word: string; base: string; prev: string | null; next: string | null }> = [];
+  const cWords = wordsAt(criterion);
+  cWords.forEach((w, i) => {
+    if (!VERDICT_TOKEN.test(w.word)) return;
+    own.set(w.word, (own.get(w.word) ?? 0) + 1);
+    ownWords.push({
+      word: w.word,
+      base: verdictBase(w.word),
+      prev: cWords[i - 1]?.word ?? null,
+      next: cWords[i + 1]?.word ?? null,
+    });
+  });
   if (!own.size) return sentence;
-  return sentence.replace(VERDICT_WORDS, (w) => {
-    const left = own.get(w.toLowerCase()) ?? 0;
-    if (!left) return w;
-    own.set(w.toLowerCase(), left - 1);
+  const sWords = wordsAt(sentence);
+  const left = new Map(own);
+  const leftovers: Array<{ at: number; w: WordAt }> = [];
+  sWords.forEach((w, i) => {
+    if (!VERDICT_TOKEN.test(w.word)) return;
+    const n = left.get(w.word) ?? 0;
+    if (n > 0) {
+      left.set(w.word, n - 1);
+      return;
+    }
+    leftovers.push({ at: i, w });
+  });
+  const replacements: Array<{ start: number; end: number; word: string }> = [];
+  let allRestated = true;
+  for (const { at, w } of leftovers) {
+    if (/:\s*$/.test(sentence.slice(0, w.start))) continue;
+    if (!w.word.endsWith("ing")) {
+      allRestated = false;
+      continue;
+    }
+    const base = verdictBase(w.word);
+    const prev = sWords[at - 1]?.word ?? null;
+    const next = sWords[at + 1]?.word ?? null;
+    const match = ownWords.find((c) => c.base === base && c.prev === prev && c.next === next);
+    if (!match) {
+      allRestated = false;
+      continue;
+    }
+    if (match.word !== w.word) replacements.push({ start: w.start, end: w.end, word: match.word });
+  }
+  let out = sentence;
+  if (allRestated) {
+    for (const r of replacements.reverse()) out = out.slice(0, r.start) + r.word + out.slice(r.end);
+  }
+  return out.replace(VERDICT_WORDS, (w) => {
+    const l = own.get(w.toLowerCase()) ?? 0;
+    if (!l) return w;
+    own.set(w.toLowerCase(), l - 1);
     return " ";
   });
 }
@@ -136,8 +211,11 @@ export function cardAnswerLine(question: string, by: string, verdicts: ReadonlyA
  * sentences (on . ; and newlines); a sentence counts for a criterion when it contains enough of
  * the criterion's words (60%, or every word if the criterion has few), and that sentence's pass
  * or fail word is the verdict. Numbered verdicts ("1 pass; 2 fail: why", "C3 ok") in criteria order
- * also count when they start a segment; a fail from either reading wins, but the word reading skips a sentence
- * that starts with the criterion's own numbered verdict (BOS-2144). A criterion no sentence claims comes back as null: not reported.
+ * also count when they start a segment; a fail from either reading wins. The word reading withholds its pass from a
+ * sentence that starts with a numbered verdict (BOS-2144, BOS-4604), so its words can't give another criterion a pass,
+ * while a fail it states in words still counts; a later numbered sentence for a criterion that already has a numbered
+ * verdict is still read by its words so a restated fail is not lost (BOS-4604). A criterion no sentence claims comes
+ * back as null: not reported.
  */
 export function readVerdicts(criteria: readonly Criterion[], note: string | null | undefined): Array<{ criterion: string; verdict: Verdict }> {
   const texts = criteria.map(criterionText);
@@ -153,10 +231,23 @@ export function readVerdicts(criteria: readonly Criterion[], note: string | null
   const bag = segments.map((s) => new Set(tokens(s)));
   const raw = segments;
   // The segment each numbered verdict sits in (a segment may hold commas, which also split verdicts).
-  // `leads`: the sentence starts with the verdict ("1 pass: ..."), not a mid-sentence count ("..., 2 ok of 5 checks").
-  const numberedAt = new Map<number, { verdict: Exclude<Verdict, null>; at: number; leads: boolean }>();
+  // A sentence that starts with a numbered verdict ("1 pass: ...", "1 pass, 2 fail") withholds its pass from
+  // word matching (BOS-4604), but a fail stated in its words still counts, and a later numbered sentence for a
+  // number that already has its verdict is still word-read so a restated fail is not lost. A mid-sentence count
+  // ("..., 2 ok of 5 checks") is not a numbered sentence.
+  const numberedAt = new Map<number, { verdict: Exclude<Verdict, null>; at: number }>();
+  const numberedSentences = new Set<number>();
+  const numbersLeading = new Map<number, Set<number>>();
   segments.forEach((s, at) => {
-    for (const [n, v] of numberedVerdicts(texts.length, s.split(","))) if (!numberedAt.has(n)) numberedAt.set(n, { verdict: v.verdict, at, leads: v.at === 0 });
+    for (const [n, v] of numberedVerdicts(texts.length, s.split(","))) {
+      if (v.at === 0) {
+        numberedSentences.add(at);
+        const led = numbersLeading.get(at) ?? new Set<number>();
+        led.add(n);
+        numbersLeading.set(at, led);
+      }
+      if (!numberedAt.has(n)) numberedAt.set(n, { verdict: v.verdict, at });
+    }
   });
   return texts.map((criterion, idx) => {
     const byNumber = numberedAt.get(idx + 1) ?? null;
@@ -167,11 +258,18 @@ export function readVerdicts(criteria: readonly Criterion[], note: string | null
       const need = want.length <= 2 ? want.length : Math.ceil(want.length * 0.6);
       let best = -1;
       for (let i = 0; i < bag.length; i++) {
-        // A sentence that starts "N pass" is read by its number only (BOS-2144): restating a criterion worded
-        // with a negated fail ("no failed step", "nothing fails") must not turn that pass into a fail. Other
-        // sentences are still read, so a fail stated elsewhere still wins; so does a fail word in a sentence
+        // A sentence that starts with a numbered verdict withholds a pass from word matching (BOS-2144, BOS-4604):
+        // restating a criterion worded with a negated fail ("no failed step", "nothing fails") must not turn
+        // that pass into a fail, and its words must not give another criterion a pass. A fail stated in its words
+        // still counts (Rod, BOS-4604), and a later numbered sentence for this criterion's number (whose first
+        // verdict was kept in another sentence) is still word-read so a restated fail is not lost (Jane, BOS-4604).
+        // Other sentences are still read, so a fail stated elsewhere still wins; so does a fail word in a sentence
         // whose "2 ok" is only a count after a comma.
-        if (byNumber?.leads && i === byNumber.at) continue;
+        if (numberedSentences.has(i)) {
+          const leadsThis = numbersLeading.get(i)?.has(idx + 1) ?? false;
+          if (leadsThis && byNumber?.at === i) continue;
+          if (!leadsThis && !FAIL.test(withoutOwnWords(raw[i]!, criterion))) continue;
+        }
         const hit = want.filter((w) => bag[i]!.has(w)).length;
         if (hit >= need && hit > (best < 0 ? 0 : want.filter((w) => bag[best]!.has(w)).length)) best = i;
       }

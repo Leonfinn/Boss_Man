@@ -12,7 +12,7 @@
 //
 // The thresholds are fixed constants for now. The owner's Settings ceiling (item 2 of the feature) comes after two weeks
 // of these notes; every crossing is kept as an activity row (kind RUN_REPEAT_KIND) with its figures as that evidence.
-import { and, eq, gte, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gte, isNull, lt, sql } from "drizzle-orm";
 import { recordsPlanCost, ticketRef, untrusted, UNTRUSTED_NOTE } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, checkJobs, companies, costEvents, fundingSources, runnerEvents, runs, settings, tickets } from "../db/schema.js";
@@ -222,6 +222,50 @@ async function toolCalls(db: Db, runId: string): Promise<ToolCall[]> {
   return [...calls.values()];
 }
 
+export type RepeatWatchRow = {
+  id: string;
+  at: string;
+  ticket: string | null;
+  agent: string | null;
+  runId: string | null;
+  sent: boolean;
+  summary: string;
+  repeat: RepeatFindings["repeat"];
+  error: RepeatFindings["error"];
+  idle: RepeatFindings["idle"];
+};
+
+/** The watch's activity rows in [from, to) for one company, newest first, with each crossing's signals and figures. */
+export async function repeatWatchRows(db: Db, companyId: string, from: Date, to: Date, limit: number, offset: number): Promise<RepeatWatchRow[]> {
+  const rows = await db
+    .select({ id: activity.id, at: activity.at, detail: activity.detail, summary: activity.summary, number: tickets.number, prefix: companies.ticketPrefix, agent: agents.name })
+    .from(activity)
+    .leftJoin(tickets, eq(tickets.id, activity.ticketId))
+    .leftJoin(companies, eq(companies.id, activity.companyId))
+    .leftJoin(agents, eq(agents.id, activity.agentId))
+    .where(and(eq(activity.companyId, companyId), eq(activity.kind, RUN_REPEAT_KIND), gte(activity.at, from), lt(activity.at, to)))
+    .orderBy(desc(activity.at), desc(activity.id))
+    .limit(limit)
+    .offset(offset);
+  return rows.map((r) => {
+    const d = (r.detail ?? {}) as Partial<RepeatFindings> & { runId?: string; sent?: boolean };
+    return {
+      id: r.id,
+      at: r.at.toISOString(),
+      ticket: ticketRef(r.prefix, r.number),
+      agent: r.agent ?? null,
+      runId: d.runId ?? null,
+      sent: d.sent === true,
+      summary: r.summary,
+      // The repeated call's title/input and the repeated error's output are written by an agent or a tool (web page,
+      // command output), so they reach the reader inside an untrusted block, clipped as the CEO's note does (BOS-4548).
+      repeat: d.repeat ? { ...d.repeat, what: untrusted("run's repeated tool call", clip(d.repeat.what, 120)) } : null,
+      error: d.error ? { ...d.error, text: untrusted("run's repeated tool output", clip(d.error.text, 120)) } : null,
+      idle: d.idle ?? null,
+    };
+  });
+}
+
 export function runRepeatWatch(db: Db, deps: RunRepeatDeps) {
   // shortcut: when the watch last read the runs, in this process only; lost on a restart, which only makes the first pass come sooner.
   let lastPassAt = 0;
@@ -271,10 +315,13 @@ export function runRepeatWatch(db: Db, deps: RunRepeatDeps) {
     for (const r of live) {
       // The CEO is the one told: a note about its own run would wake the run's own agent about itself.
       if (!r.agentId || r.agentRole === "ceo") continue;
+      // Keyed on the run id, with a generous time margin rather than `at >= startedAt`: the marker is stamped with the
+      // sweep pass's start time, which can be earlier than a run that started while that pass was running (BOS-4548).
+      // The margin keeps the lookup bounded; the partial index activity_repeat_watch covers it.
       const [marked] = await db
         .select({ id: activity.id })
         .from(activity)
-        .where(and(eq(activity.companyId, r.companyId), gte(activity.at, r.startedAt), eq(activity.kind, RUN_REPEAT_KIND), sql`${activity.detail}->>'runId' = ${r.id}`))
+        .where(and(eq(activity.companyId, r.companyId), eq(activity.kind, RUN_REPEAT_KIND), gte(activity.at, new Date(r.startedAt.getTime() - DAY_MS)), sql`${activity.detail}->>'runId' = ${r.id}`))
         .limit(1);
       if (marked) continue;
       const progressFrom = Math.max(r.startedAt.getTime(), r.stateChangedAt.getTime(), r.progressAt?.getTime() ?? 0);
