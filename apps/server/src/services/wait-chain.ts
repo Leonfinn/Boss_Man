@@ -146,6 +146,7 @@ export async function waitChain(db: Db, ticketId: string): Promise<{ links: Wait
   const links: WaitChainLink[] = [];
   const seenLinks = new Set<string>([`ticket:${ticketId}`]);
   let frontier = [ticketId];
+  // not state: memo per call, so one chain reads a merge-check fix's force once
   const inForce = new Map<string, boolean>();
   for (let depth = 1; depth <= MAX_DEPTH && frontier.length; depth++) {
     const allWaits = await waitsOfTickets(db, frontier);
@@ -244,6 +245,7 @@ export async function crowdedBlockers(db: Db, opts: { companyId?: string } = {})
       .map((b) => ({ id: b.id, systemState: b.state, mergeCommit: b.mergeCommit, mergedAt: b.mergedAt })),
   );
   const blockerById = new Map(blockers.map((b) => [b.id, b]));
+  // not state: memo per call, so one sweep reads a merge-check fix's force once
   const inForce = new Map<string, boolean>();
   const counts = new Map<string, Set<string>>(); // not state: built fresh for this pass, thrown away with the result
   for (const w of ticketWaits) {
