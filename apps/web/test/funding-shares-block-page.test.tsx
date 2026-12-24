@@ -140,6 +140,39 @@ const states: Array<{ name: string; shares: SharesView; weekly: Week[]; sourceOv
   { name: "3-in-use-lending-on", shares: sharesDefault(), weekly: [week({ outside: 42 })] },
   { name: "4-in-use-lending-off", shares: sharesDefault({ lending: false }), weekly: [week()] },
   {
+    name: "4b-no-share-held-lending-off",
+    shares: sharesDefault({ lending: false }),
+    weekly: [week({ steps: [{ weekLeft: 0, used: { a: 40, b: 25, c: 9, d: 20 }, outside: 0 }], weekLeft: 0 })],
+  },
+  {
+    name: "4c-no-share-at-100-held-lending-off",
+    shares: sharesDefault({
+      lending: false,
+      total: 100,
+      shares: [
+        { companyId: "a", name: "Acme", percent: 50 },
+        { companyId: "b", name: "Birch", percent: 30 },
+        { companyId: "c", name: "Cedar", percent: 20 },
+      ],
+      noShare: [{ companyId: "d", name: "Dune" }],
+    }),
+    weekly: [week({ steps: [{ weekLeft: 0, used: { a: 45, b: 26, c: 21, d: 2.5 }, outside: 0 }], weekLeft: 0 })],
+  },
+  {
+    name: "4d-zero-share-held-lending-off",
+    shares: sharesDefault({
+      lending: false,
+      total: 90,
+      shares: [
+        { companyId: "a", name: "Acme", percent: 0 },
+        { companyId: "b", name: "Birch", percent: 50 },
+        { companyId: "c", name: "Cedar", percent: 40 },
+      ],
+      noShare: [],
+    }),
+    weekly: [week({ steps: [{ weekLeft: 0, used: { a: 2, b: 30, c: 20 }, outside: 0 }], weekLeft: 0 })],
+  },
+  {
     name: "6-no-recent-reading",
     shares: sharesDefault(),
     weekly: [(() => {

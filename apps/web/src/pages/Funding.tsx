@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSharesView, type FundingSource, type FundingStatus, type TokenBreakdown as Tokens } from "../api";
 import { usePoll } from "../hooks";
-import { byCompanyBreakdown, fundingTokensBreakdown, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, shareLending, whoUsedItBreakdown, windowHasReset, windowLabel, type ShareResult, type ShareStanding, type ShareStep } from "@boss-man/shared";
+import { byCompanyBreakdown, fundingTokensBreakdown, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, shareLending, whoUsedItBreakdown, windowHasReset, windowLabel, type CompanyStanding, type ShareStanding, type ShareStep } from "@boss-man/shared";
 import { LeftoverLine } from "../components/Breakdown";
 import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
@@ -270,6 +270,12 @@ function Weeks({ s }: { s: FundingStatus }) {
 }
 
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "");
+/** BOS-4508: the date or bounded range a low-run note is about, so two notes in a week of change never over-claim. */
+const lowRange = (since: string, until?: string | null) => {
+  const from = when(since);
+  const to = until ? when(until) : "";
+  return !to || to === from ? `on ${from}` : `from ${from} to ${to}`;
+};
 
 /** With no current reading a Google account's allowance is unknown (BOS-3379), so no figure is drawn from an old one. */
 const allowanceUnknown = (s: FundingStatus) => s.source.provider === "google" && (s.source.signinState !== "signed_in" || !!s.source.signinStopReason);
@@ -876,7 +882,8 @@ const readingWhen = (iso: string) => {
 };
 type SharesWeek = NonNullable<FundingStatus["weeklyShares"]>[number];
 type SharesMeter = SharesWeek & { steps: ShareStep[]; weekLeft: number };
-type ShareRow = { key: string; name: string; companyIds: string[]; together: boolean; percent: number; standing: ShareStanding };
+type RowStanding = ShareStanding & Partial<Pick<CompanyStanding, "held" | "inside">>;
+type ShareRow = { key: string; name: string; companyIds: string[]; together: boolean; percent: number; standing: RowStanding };
 
 /** A weekly meter's hourly stretches, for shareLending (the hold's own rule). */
 function sharesMeters(s: FundingStatus): SharesMeter[] {
@@ -889,8 +896,19 @@ function pickSharesMeter(s: FundingStatus): { main: SharesMeter; others: SharesM
   const sorted = [...meters].sort((a, b) => b.total - a.total || (a.window === "seven_day" ? -1 : b.window === "seven_day" ? 1 : a.window.localeCompare(b.window)));
   return { main: sorted[0]!, others: sorted.slice(1) };
 }
-/** Standings from the shared rule the hold uses: no separate arithmetic on the page. */
-function shareStandings(s: FundingStatus, view: FundingSharesView, lending: boolean, percents: Record<string, number>, meter: SharesMeter): ShareResult {
+/**
+ * Standings from the shared rule the hold uses: no separate arithmetic on the page. For saved shares the server's
+ * `standing` already holds used, kept and whether work is held (BOS-4676), so the card takes them as they are.
+ */
+function shareStandings(
+  s: FundingStatus,
+  view: FundingSharesView,
+  lending: boolean,
+  percents: Record<string, number>,
+  meter: SharesMeter,
+  saved = false,
+): { companies: Record<string, RowStanding>; spare: number } {
+  if (saved && meter.standing) return { companies: meter.standing, spare: 0 };
   return shareLending({
     holdAt: Math.round((s.source.quotaHoldAt ?? 0.95) * 100),
     lending,
@@ -901,7 +919,7 @@ function shareStandings(s: FundingStatus, view: FundingSharesView, lending: bool
   });
 }
 const savedPercents = (view: FundingSharesView) => Object.fromEntries(view.shares.map((c) => [c.companyId, c.percent]));
-function shareRows(view: FundingSharesView, result: ShareResult): ShareRow[] {
+function shareRows(view: FundingSharesView, result: { companies: Record<string, RowStanding> }): ShareRow[] {
   const rows: ShareRow[] = [];
   for (const c of view.shares) {
     const standing = result.companies[c.companyId];
@@ -1123,7 +1141,7 @@ function SharesBlock({ s }: { s: FundingStatus }) {
   const foldProblem = mode === "edit" && foldCompanies.some((c) => parsed[c.companyId]?.problem);
 
   /* ---------- in use ---------- */
-  const savedResult = main ? shareStandings(s, view, view.lending, savedPercents(view), main) : null;
+  const savedResult = main ? shareStandings(s, view, view.lending, savedPercents(view), main, true) : null;
   const rows = main && savedResult ? orderShareRows(shareRows(view, savedResult)) : [];
   const visibleRows: ShareRow[] = [];
   const hiddenRows: ShareRow[] = [];
@@ -1146,7 +1164,9 @@ function SharesBlock({ s }: { s: FundingStatus }) {
     const isOver = st.used > line + 1e-9;
     const bluePct = Math.max(0, Math.min(100, isOver ? (st.used > 0 ? (line / st.used) * 100 : 0) : line > 0 ? (st.used / line) * 100 : 0));
     const borrowedPct = isOver ? Math.max(0, Math.min(100, st.used > 0 ? ((st.used - line) / st.used) * 100 : 0)) : 0;
-    const held = !st.mayStart && !disabled;
+    // The pill follows the hold's own answer (BOS-4676), which counts runs going and doubt; the bar is what the meter saw.
+    const wholePlan = st.why === "plan_full";
+    const held = !disabled && (wholePlan || (st.held !== undefined ? st.held !== null : !st.mayStart));
     const borrowing = st.why === "borrowing" && !(noOwnShare && st.used <= 0);
     const pill = held ? "Routine work held" : borrowing ? "Borrowing" : null;
     const their = row.together ? "their" : "its";
@@ -1330,7 +1350,7 @@ function SharesBlock({ s }: { s: FundingStatus }) {
               {meter && otherMeters.length > 0 && (
                 <Fold stateKey={fundingFoldKey(s.source.id, "shares-other")} label={`Other weekly limits (${otherMeters.length})`}>
                   {otherMeters.map((w) => {
-                    const res = shareStandings(s, view, view.lending, savedPercents(view), w);
+                    const res = shareStandings(s, view, view.lending, savedPercents(view), w, true);
                     return (
                       <div key={w.window} className="share-other">
                         <span className="share-other-title">
@@ -1523,10 +1543,22 @@ export function SourceCard({ s }: { s: FundingStatus }) {
       })()}
       {s.incompleteSince && (
         <span className="muted" style={{ fontSize: 12 }}>
-          OpenCode counts only the last model call of each run, not every call in it, so this card's tokens and cost for
-          runs from {when(s.incompleteSince)} read low and can't be corrected after the fact. A runner built with a newer
-          OpenCode counts every call; runs it serves read in full, and this note stays only while some low runs remain in
+          Some OpenCode 1.x runs {lowRange(s.incompleteSince, s.incompleteUntil)} recorded only the last model call of
+          each run, not every call in it, so this card's tokens and cost for those runs read low and can't be corrected
+          after the fact. A runner built with OpenCode 2.x counts every call, and a runner counting from OpenCode's own
+          store counts every call except the title call (the small call OpenCode makes to name a new session): runs they
+          serve read in full or miss only that title call. This note stays only while some last-call-only runs remain in
           the week shown.
+        </span>
+      )}
+      {s.titleCallLowSince && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          Some OpenCode 1.x runs {lowRange(s.titleCallLowSince, s.titleCallLowUntil)} were counted from OpenCode's own
+          session store, which holds every model call of a run except the one small title call OpenCode makes for each
+          new session, so their tokens and cost normally read low only by that one small title call per session (that
+          gap can't be corrected after the fact). A run whose store could not be read fell back to the last model call
+          and reads lower still. A runner built with OpenCode 2.x counts every call, title call included; this note
+          stays only while such runs remain in the week shown.
         </span>
       )}
     </section>

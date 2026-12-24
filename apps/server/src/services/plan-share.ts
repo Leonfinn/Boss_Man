@@ -1,9 +1,9 @@
 // BOS-4674 (DR-099): reads what @boss-man/shared's plan-share.ts needs (a subscription's stored readings and what each
-// company's runs cost on it) and hands it over. The one reader: the Funding card and server_status use it now, and the
-// scheduler is to use it too, so no two of them can give a different figure. It keeps nothing in memory, so an update or a
+// company's runs cost on it) and hands it over. The one reader: the Funding card, server_status and the
+// scheduler (share-holds.ts) use it, so no two of them can give a different figure. It keeps nothing in memory, so an update or a
 // restart changes no figure.
-import { and, eq, gt, gte, notExists, sql } from "drizzle-orm";
-import { isWeeklyMeter, meterAccuracy, shareMeterWeek, weighUse, type MeterAccuracy, type MeterInput, type MeterShareWeek, type PlanReading } from "@boss-man/shared";
+import { and, eq, gt, gte, isNull, notExists, or, sql } from "drizzle-orm";
+import { isWeeklyMeter, meterAccuracy, shareMeter, shareMeterWeek, weighUse, type CompanyStanding, type MeterAccuracy, type MeterInput, type MeterShare, type PlanReading, type ShareStep } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, costEvents, fundingSources, quotaSamples, runs } from "../db/schema.js";
 import { servedBy } from "./served-account.js";
@@ -11,7 +11,7 @@ import { servedBy } from "./served-account.js";
 /** How far back the plan's normal rise is learned from. Readings are kept 30 days (housekeeping.ts pruneQuotaSamples). */
 export const PLAN_SHARE_DAYS = 30;
 
-export type PlanSource = { id: string; provider: string | null };
+type Source = { id: string; provider: string | null };
 const ms = (e: ReturnType<typeof sql>) => sql<number>`(extract(epoch from ${e}) * 1000)::float8`;
 /** Use is added up in quarter hours (0.15 points of a week used evenly), so a month of runs stays a short read. */
 const bucket = (e: ReturnType<typeof sql>) => sql`date_bin('15 minutes', ${e}, 'epoch'::timestamptz)`;
@@ -21,30 +21,37 @@ const bucket = (e: ReturnType<typeof sql>) => sql`date_bin('15 minutes', ${e}, '
  * their tokens. The cost check is `not exists`, never `not in (select ...)`: Postgres answers that one from a hash table only
  * while it expects the list to fit in work_mem, and past that (about 210,000 cost rows on every account together) reads
  * the whole list again for each run, 20 s instead of 0.02 s. Exported so the test can read its query plan.
+ *
+ * `offset 0` makes Postgres find the runs with no cost first and ask `servedBy` only about those (BOS-4698). Asked together,
+ * it looked up the bookings of every older run with no account of its own, then threw nearly all of them away for having a
+ * cost: two lookups a run instead of one.
  */
 export function uncostedRuns(db: Db, sourceId: string, since: Date, now: Date) {
   const done = sql`coalesce(${runs.endedAt}, ${runs.startedAt})`;
+  // Another account's runs are left out here already: a plain column check, before any lookup.
+  const maybeServed = or(eq(runs.fundingSourceId, sourceId), isNull(runs.fundingSourceId));
   const costed = db
     .select({ one: sql`1` })
     .from(costEvents)
     .where(and(eq(costEvents.runId, runs.id), gt(costEvents.costMicros, 0), gte(costEvents.occurredAt, new Date(since.getTime() - 2 * 86_400_000))));
+  const inRange = and(gte(runs.startedAt, new Date(since.getTime() - 86_400_000)), sql`${done} >= ${since.toISOString()}::timestamptz`, sql`${done} <= ${now.toISOString()}::timestamptz`);
   return db
     .select({
       at: ms(sql`max(${done})`),
-      companyId: runs.companyId,
-      model: runs.model,
+      companyId: sql<string>`${runs.companyId}`,
+      model: sql<string | null>`${runs.model}`,
       input: sql<number>`coalesce(sum(${runs.inputTokens}), 0)::float8`,
       output: sql<number>`coalesce(sum(${runs.outputTokens}), 0)::float8`,
       cacheRead: sql<number>`coalesce(sum(${runs.cachedReadTokens}), 0)::float8`,
       cacheWrite: sql<number>`coalesce(sum(${runs.cachedWriteTokens}), 0)::float8`,
     })
-    .from(runs)
-    .where(and(gte(runs.startedAt, new Date(since.getTime() - 86_400_000)), sql`${done} >= ${since.toISOString()}::timestamptz`, sql`${done} <= ${now.toISOString()}::timestamptz`, servedBy(sourceId), notExists(costed)))
+    .from(sql`(select * from ${runs} where ${and(inRange, maybeServed, notExists(costed))} offset 0) as ${runs}`)
+    .where(servedBy(sourceId))
     .groupBy(bucket(done), runs.companyId, runs.model);
 }
 
-/** Every weekly meter of one subscription, ready for the shared rule (also read by a hold, so both use one set of figures). */
-export async function weeklyMeters(db: Db, source: PlanSource, now: Date): Promise<MeterInput[]> {
+/** Every weekly meter of one subscription, ready for the shared rules: the split below, and who waits (share-holds.ts). */
+export async function weeklyMeters(db: Db, source: Source, now: Date): Promise<MeterInput[]> {
   // When each whole point was first and last seen: a busy account reports the same level thousands of times. A reading Boss
   // Man wrote itself (BOS-463, a reset exactly an hour away) is not the account's.
   const reset = sql`date_trunc('hour', ${quotaSamples.resetsAt} + interval '30 minutes')`;
@@ -98,11 +105,25 @@ export async function weeklyMeters(db: Db, source: PlanSource, now: Date): Promi
   return weekly.map(([window, list]) => ({ window, provider: source.provider, readings: list, use, since, now }));
 }
 
-export type WeeklyShare = Omit<MeterShareWeek, "parts"> & { parts: Array<{ companyId: string | null; name: string; share: number }> };
+export type WeeklyShare = Omit<MeterShare, "parts"> & {
+  parts: Array<{ companyId: string | null; name: string; share: number }>;
+  /** Hourly stretches and time left, for shareLending on the card (BOS-4677); the same week the hold reads. */
+  steps?: ShareStep[];
+  weekLeft?: number;
+  /** When the current week ends (after a reset, the next reset). */
+  weekEndsAt?: string;
+  /** Where each company stands as the hold reads it, added by the Funding card's status (BOS-4677). */
+  standing?: Record<string, CompanyStanding>;
+};
 
 /** Each company's part of each weekly meter of one subscription now, as the Funding card shows it. */
-export async function weeklyShares(db: Db, source: PlanSource, now: Date): Promise<WeeklyShare[]> {
-  const shares = (await weeklyMeters(db, source, now)).map(shareMeterWeek).filter((s) => s !== null);
+export async function weeklyShares(db: Db, source: Source, now: Date): Promise<WeeklyShare[]> {
+  const shares = (await weeklyMeters(db, source, now)).flatMap((m) => {
+    const share = shareMeter(m);
+    if (!share) return [];
+    const week = shareMeterWeek(m);
+    return [{ ...share, ...(week ? { steps: week.steps, weekLeft: week.weekLeft, weekEndsAt: week.weekEndsAt.toISOString() } : {}) }];
+  });
   if (!shares.length) return [];
   const names = new Map((await db.select({ id: companies.id, name: companies.name }).from(companies)).map((c) => [c.id, c.name]));
   return shares.sort((a, b) => a.window.localeCompare(b.window)).map((s) => ({ ...s, parts: s.parts.map((p) => ({ ...p, name: (p.companyId && names.get(p.companyId)) || "Deleted company" })) }));

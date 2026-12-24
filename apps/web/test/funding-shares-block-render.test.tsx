@@ -452,6 +452,19 @@ describe("the Shares between companies block (BOS-4677)", () => {
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Set shares" }));
     expect(document.querySelector("[data-testid='funding-shares']")!.textContent).toContain("Shares between companies: none set");
   });
+
+  it("takes saved rows and the Routine work held pill from the server's standing, so the pill follows held and not the bar (BOS-4676)", () => {
+    const standing = {
+      a: { mayStart: true, why: "in_share" as const, together: false, line: 47.5, used: 20, kept: 8, held: "over_share" as const, inside: true },
+      b: { mayStart: false, why: "over_share" as const, together: false, line: 28.5, used: 30, kept: 0, held: null, inside: false },
+      d: { mayStart: true, why: "in_share" as const, together: true, line: 9.5, used: 2, kept: 3, held: null, inside: true },
+    };
+    const el = block(status({ weeklyShares: [week({ standing })] }))!;
+    expect(row(el, "a").textContent).toContain("42% used");
+    expect(row(el, "a").textContent).toContain("Routine work held");
+    expect(row(el, "b").textContent).toContain("105% used");
+    expect(row(el, "b").textContent).not.toContain("Routine work held");
+  });
 });
 
 type Page = { setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>; evaluate: <T>(fn: () => T) => Promise<T>; screenshot: (opts: { path: string; fullPage?: boolean }) => Promise<unknown>; close: () => Promise<void> };

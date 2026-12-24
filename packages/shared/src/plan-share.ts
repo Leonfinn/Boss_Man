@@ -1,7 +1,7 @@
 // BOS-4674 (DR-099): each company's part of a subscription's own weekly reading. The providers report one figure for the
 // whole account; this splits it by what each company's runs would have cost at list price since the window started. Pure
-// (no database): the Funding card reads it through apps/server/src/services/plan-share.ts, and the scheduler is to use the
-// same function, so the page and a hold can never disagree.
+// (no database): the Funding card and the scheduler both read it through apps/server/src/services/plan-share.ts, so the page
+// and a hold start from the same figures.
 import { antigravityModelGroup, isInfiniteModel } from "./funding.js";
 import { standardCostMicros, type RunTokens } from "./list-price.js";
 import { isMadeUpReading, windowHasReset } from "./quota.js";
@@ -73,7 +73,7 @@ export function weighUse(rows: readonly UseRow[], provider: string | null): Plan
 }
 
 /** A rise of the meter between two readings and what our own runs spent meanwhile. */
-type Rise = { rise: number; weight: number; /** When the rise was read (milliseconds). */ at?: number };
+type Rise = { rise: number; weight: number; at: number };
 /** The meter reports whole points, so a smaller rise is mostly rounding. */
 const RISE_STEP = 0.05;
 const ROUNDING = 0.01;
@@ -124,8 +124,11 @@ const quantile = (values: readonly number[], q: number): number => {
   return v[lo]! + (v[Math.min(lo + 1, v.length - 1)]! - v[lo]!) * (i - lo);
 };
 
-/** What the plan normally does: `perMicro` is the rise per micro-dollar, `level` how many times that counts as outside use. */
-export type PlanNorm = { perMicro: number; level: number; rises: number };
+/**
+ * What the plan normally does: `perMicro` is the rise per micro-dollar, `level` how many times that counts as outside use.
+ * `slowPerMicro` is a rate the plan is rarely slower than: what work the meter hasn't shown yet has surely used.
+ */
+export type PlanNorm = { perMicro: number; level: number; slowPerMicro: number; rises: number };
 const MIN_RISES = 5;
 /**
  * The least that counts as "well above". Claude Max 2 cost $8.41 per point one week and $13.26 the next with no outside use
@@ -135,11 +138,12 @@ export const OUTSIDE_LEVEL_MIN = 1.6;
 const OUTSIDE_LEVEL_MAX = 4;
 
 /** The normal rise per dollar (the median) and the plan's own swing (9 rises in 10 are within `level` times it); null: too few rises. */
-export function learnNorm(rises: readonly Rise[]): PlanNorm | null {
+export function learnNorm(rises: ReadonlyArray<Omit<Rise, "at">>): PlanNorm | null {
   const per = rises.filter((r) => r.weight > 0).map((r) => r.rise / r.weight);
   if (per.length < MIN_RISES) return null;
   const perMicro = quantile(per, 0.5);
-  return { perMicro, level: Math.min(OUTSIDE_LEVEL_MAX, Math.max(OUTSIDE_LEVEL_MIN, quantile(per, 0.9) / perMicro)), rises: per.length };
+  const level = Math.min(OUTSIDE_LEVEL_MAX, Math.max(OUTSIDE_LEVEL_MIN, quantile(per, 0.9) / perMicro));
+  return { perMicro, level, slowPerMicro: Math.min(quantile(per, 0.1), perMicro / level), rises: per.length };
 }
 
 /**
@@ -221,116 +225,16 @@ export type MeterShare = {
 /** A reading older than this, with runs since, is moved forward. */
 export const OLD_READING_MS = HOUR;
 
-/** A weekly meter's split plus the hourly stretches the shares rule (shareLending) reads (DR-099, BOS-4677). */
-export type MeterShareWeek = MeterShare & {
-  /** Hourly stretches of the current week so far, oldest first, in points of the whole plan (0 to 100). */
-  steps: ShareStep[];
-  /** The part of the week still to come now, 0 to 1. */
-  weekLeft: number;
-  /** When the current week ends (its reset; after a reset, the next one). */
-  weekEndsAt: string;
-};
+/** Outside use and when it was seen. */
+type OutsidePart = { at: number; u: number };
 
-const clamp01 = (n: number) => Math.max(0, Math.min(1, n));
-const round4 = (n: number) => Math.round(n * 10_000) / 10_000;
-const round6 = (n: number) => Math.round(n * 1_000_000) / 1_000_000;
-/** A key no company id can have: what a deleted company used counts with the companies that have no share. */
-const DELETED_KEY = "\u0000deleted";
-
-/**
- * The hourly stretches of one weekly meter so far, in points of the whole plan. Each company's part is spread over the
- * hours by the cost of its runs there; outside use is placed at the rises it came from, else spread over the week so far.
- */
-function shareSteps(input: {
-  use: readonly PlanUse[];
-  start: number;
-  until: number;
-  weekEnd: number;
-  parts: Array<{ companyId: string | null; share: number }>;
-  outsideTenths: number;
-  rises: readonly Rise[];
-  normal: number;
-}): ShareStep[] {
-  const { use, start, until, weekEnd, parts, outsideTenths, rises, normal } = input;
-  if (until <= start) return [];
-  const n = Math.min(168, Math.max(1, Math.ceil((until - start) / HOUR)));
-  const steps: Array<{ weekLeft: number; used: Record<string, number>; outside: number }> = Array.from({ length: n }, (_, i) => ({
-    weekLeft: round4(clamp01((weekEnd - (start + i * HOUR)) / WEEK_MS)),
-    used: {},
-    outside: 0,
-  }));
-  const bucketOf = (t: number) => Math.max(0, Math.min(n - 1, Math.floor((t - start) / HOUR)));
-  const weights = new Map<string, { total: number; byBucket: Map<number, number> }>();
-  for (const u of use) {
-    const t = u.at.getTime();
-    if (!(t > start && t <= until)) continue;
-    const key = u.companyId ?? DELETED_KEY;
-    const w = weights.get(key) ?? { total: 0, byBucket: new Map<number, number>() };
-    const b = bucketOf(t);
-    w.total += u.weight;
-    w.byBucket.set(b, (w.byBucket.get(b) ?? 0) + u.weight);
-    weights.set(key, w);
-  }
-  for (const part of parts) {
-    const points = part.share / 10;
-    if (points <= 0) continue;
-    const key = part.companyId ?? DELETED_KEY;
-    const w = weights.get(key);
-    if (!w || w.total <= 0) {
-      // No run time to place it by: put it all at the last stretch so it is still counted.
-      steps[n - 1]!.used[key] = round6((steps[n - 1]!.used[key] ?? 0) + points);
-      continue;
-    }
-    for (const [b, weight] of w.byBucket) {
-      const p = round6(points * (weight / w.total));
-      if (p > 0) steps[b]!.used[key] = round6((steps[b]!.used[key] ?? 0) + p);
-    }
-  }
-  const outsidePoints = outsideTenths / 10;
-  if (outsidePoints > 0) {
-    const ow = new Map<number, number>();
-    for (const r of rises) {
-      const out = Math.max(0, r.rise - r.weight * normal);
-      if (out > 0) {
-        const b = bucketOf(r.at ?? until);
-        ow.set(b, (ow.get(b) ?? 0) + out);
-      }
-    }
-    let sum = [...ow.values()].reduce((a, b) => a + b, 0);
-    if (sum <= 0) {
-      for (let b = 0; b < n; b++) ow.set(b, 1);
-      sum = n;
-    }
-    for (const [b, weight] of ow) {
-      const p = round6(outsidePoints * (weight / sum));
-      if (p > 0) steps[b]!.outside = round6((steps[b]!.outside ?? 0) + p);
-    }
-  }
-  return steps;
-}
-
-function splitMeter(m: MeterInput): MeterShareWeek | null {
+/** One meter's current week as its latest reading gives it: what `shareMeter` and `shareMeterWeek` both start from. */
+function currentWeek(m: MeterInput) {
   if (!isWeeklyMeter(m.window, m.readings)) return null;
   const { readings, use, ledger, windows } = prepare(m);
   if (!readings.length) return null;
   const latest = readings.reduce((a, b) => (b.lastAt > a.lastAt ? b : a));
-  const base = { window: m.window, readAt: latest.lastAt.toISOString(), resetsAt: latest.resetsAt?.toISOString() ?? null };
   const rolling = isRolling(m.provider);
-  if (!rolling && windowHasReset(latest.resetsAt, m.now)) {
-    const weekEnd = latest.resetsAt!.getTime() + WEEK_MS;
-    return {
-      ...base,
-      state: "reset",
-      total: 0,
-      parts: [],
-      outside: 0,
-      learning: false,
-      steps: [],
-      weekLeft: round4(clamp01((weekEnd - m.now.getTime()) / WEEK_MS)),
-      weekEndsAt: new Date(weekEnd).toISOString(),
-    };
-  }
-
   const start = (rolling || !latest.resetsAt ? latest.lastAt : latest.resetsAt).getTime() - WEEK_MS;
   const readAt = latest.lastAt.getTime();
   const own = Math.max(0, spent(ledger, start, readAt));
@@ -340,23 +244,31 @@ function splitMeter(m: MeterInput): MeterShareWeek | null {
   const current = windows.find((w) => w.readings.includes(latest));
   const { perMicro: normal, level } = norm ?? BEFORE_NORM;
   let outside = current && own > 0 ? 0 : latest.utilization;
+  const outsideAt: OutsidePart[] = [];
   if (current && own > 0)
     for (const r of current.rises) {
       const expected = r.weight * normal;
-      if (r.rise > expected * level + ROUNDING) outside += r.rise - expected;
+      if (r.rise > expected * level + ROUNDING) {
+        outside += r.rise - expected;
+        outsideAt.push({ at: r.at, u: r.rise - expected });
+      }
     }
+  const spotted = outside;
   outside = Math.min(outside, Math.max(0, latest.utilization - own * normal));
+  if (spotted > 0) for (const p of outsideAt) p.u *= outside / spotted;
   // A plan added part way through its week: what the first reading ever already showed, less our runs before it, was used
   // elsewhere, however much our own runs have spent since.
   const first = readings.reduce((a, b) => (b.at < a.at ? b : a));
-  if (current?.readings.includes(first) && first.utilization >= RISE_STEP) outside = Math.min(latest.utilization, Math.max(outside, first.utilization - Math.max(0, spent(ledger, start, first.at.getTime())) * normal));
+  if (current?.readings.includes(first) && first.utilization >= RISE_STEP) {
+    const before = first.utilization - Math.max(0, spent(ledger, start, first.at.getTime())) * normal;
+    if (before > outside) outsideAt.push({ at: first.at.getTime(), u: before - outside });
+    outside = Math.min(latest.utilization, Math.max(outside, before));
+  }
+  return { latest, readAt, start, use, ledger, current, own, norm, outside, outsideAt, rolling, reset: !rolling && windowHasReset(latest.resetsAt, m.now) };
+}
 
-  const since = Math.max(0, spent(ledger, readAt, m.now.getTime()));
-  const perMicro = norm?.perMicro ?? (own > 0 ? (latest.utilization - outside) / own : 0);
-  const forward = !rolling && m.now.getTime() - readAt > OLD_READING_MS && since > 0 && perMicro > 0;
-  const total = Math.max(latest.utilization, forward ? Math.min(1, latest.utilization + since * perMicro) : 0);
-  const until = forward ? m.now.getTime() : readAt;
-
+/** `total` divided by cost between the companies that worked after `start`, up to and including `until`, after what was used outside. */
+function divide(use: readonly PlanUse[], start: number, until: number, total: number, outside: number) {
   const byCompany = new Map<string | null, number>(); // not state: a local built and returned within this call
   for (const u of use) if (u.at.getTime() > start && u.at.getTime() <= until) byCompany.set(u.companyId, (byCompany.get(u.companyId) ?? 0) + u.weight);
   // A correction to a run from before the window can leave a company below nothing: it has used none.
@@ -364,32 +276,87 @@ function splitMeter(m: MeterInput): MeterShareWeek | null {
   const totalTenths = Math.round(total * 1000);
   const outsideTenths = rows.length ? Math.min(totalTenths, Math.round(outside * 1000)) : totalTenths;
   const shares = tenths(rows.map(([, w]) => w), totalTenths - outsideTenths);
-  const parts = rows.map(([companyId], i) => ({ companyId, share: shares[i]! }));
-  const weekEnd = start + WEEK_MS;
-  return {
-    ...base,
-    state: forward ? "estimated" : "read",
-    total: totalTenths,
-    parts,
-    outside: outsideTenths,
-    learning: !norm && own > 0,
-    steps: shareSteps({ use, start, until, weekEnd, parts, outsideTenths, rises: current?.rises ?? [], normal }),
-    weekLeft: round4(clamp01((weekEnd - m.now.getTime()) / WEEK_MS)),
-    weekEndsAt: new Date(weekEnd).toISOString(),
-  };
+  return { total: totalTenths, outside: outsideTenths, parts: rows.map(([companyId, weight], i) => ({ companyId, weight, share: shares[i]! })) };
 }
 
 /** Each company's part of one weekly meter now; null when it isn't a weekly meter or has never been read. */
 export function shareMeter(m: MeterInput): MeterShare | null {
-  const split = splitMeter(m);
-  if (!split) return null;
-  const { steps: _steps, weekLeft: _weekLeft, weekEndsAt: _weekEndsAt, ...share } = split;
-  return share;
+  const w = currentWeek(m);
+  if (!w) return null;
+  const { latest, readAt, start, use, ledger, own, norm, outside } = w;
+  const base = { window: m.window, readAt: latest.lastAt.toISOString(), resetsAt: latest.resetsAt?.toISOString() ?? null };
+  if (w.reset) return { ...base, state: "reset", total: 0, parts: [], outside: 0, learning: false };
+
+  const since = Math.max(0, spent(ledger, readAt, m.now.getTime()));
+  const perMicro = norm?.perMicro ?? (own > 0 ? (latest.utilization - outside) / own : 0);
+  const forward = !w.rolling && m.now.getTime() - readAt > OLD_READING_MS && since > 0 && perMicro > 0;
+  const total = Math.max(latest.utilization, forward ? Math.min(1, latest.utilization + since * perMicro) : 0);
+  const d = divide(use, start, forward ? m.now.getTime() : readAt, total, outside);
+  return { ...base, state: forward ? "estimated" : "read", total: d.total, parts: d.parts.map(({ companyId, share }) => ({ companyId, share })), outside: d.outside, learning: !norm && own > 0 };
 }
 
-/** The same split plus the hourly stretches `shareLending` needs (DR-099), so a hold and the card read one set of figures. */
-export function shareMeterWeek(m: MeterInput): MeterShareWeek | null {
-  return splitMeter(m);
+/** A key no company's id can be: a deleted company's use, which counts with the companies that have no share. */
+const DELETED_KEY = "(deleted)";
+
+/** What a hold also has to count, or to leave out, beside what the meter has reported. */
+export type WeekCase = {
+  /** Work under way that has no cost recorded yet: its likely `weight` in micro-dollars at list price. */
+  going?: ReadonlyArray<Omit<PlanUse, "at">>;
+  /** Count what looks like outside use as our companies' own, in case it was wrongly spotted. */
+  outsideIsOurs?: boolean;
+};
+
+/** One weekly meter's week so far, as `shareLending` takes it. */
+export type MeterShareWeek = {
+  window: string;
+  /** The latest reading in points; 0 once the week has reset since. */
+  readPoints: number;
+  /** When this week ends. */
+  weekEndsAt: Date;
+  weekLeft: number;
+  /** An hour each from the week's start, the last one up to now. */
+  steps: ShareStep[];
+};
+
+/**
+ * The week so far, hour by hour, for deciding who waits. Up to the latest reading the steps add up to exactly the parts and
+ * the outside use `shareMeter` gives for that reading. Work the meter hasn't shown yet (runs going, and runs since an old
+ * reading) is added to the company that did it, at the plan's slow rate, and never divides again what was already read: a
+ * guess must not put a company over its share. With too few readings to know a rate it counts as nothing.
+ * Null for a meter with no weekly reset to count from.
+ */
+export function shareMeterWeek(m: MeterInput, how: WeekCase = {}): MeterShareWeek | null {
+  const w = currentWeek(m);
+  if (!w || w.rolling || !w.latest.resetsAt) return null;
+  const now = m.now.getTime();
+  const resetsAt = w.latest.resetsAt.getTime();
+  const end = w.reset ? resetsAt + (Math.floor((now - resetsAt) / WEEK_MS) + 1) * WEEK_MS : resetsAt;
+  const start = end - WEEK_MS;
+  const weekLeft = (t: number) => Math.max(0, Math.min(1, (end - t) / WEEK_MS));
+  const steps = Array.from({ length: Math.max(1, Math.ceil((now - start) / HOUR)) }, (_, i) => ({ weekLeft: weekLeft(start + i * HOUR), used: {} as Record<string, number>, outside: 0 }));
+  const stepAt = (t: number) => steps[Math.max(0, Math.min(steps.length - 1, Math.floor((t - start) / HOUR)))]!;
+  const add = (t: number, companyId: string | null, points: number) => {
+    const { used } = stepAt(t);
+    const key = companyId ?? DELETED_KEY;
+    used[key] = (used[key] ?? 0) + points;
+  };
+
+  if (!w.reset) {
+    const d = divide(w.use, start, w.readAt, w.latest.utilization, how.outsideIsOurs ? 0 : w.outside);
+    const perWeight = new Map(d.parts.map((p) => [p.companyId, p.share / 10 / p.weight]));
+    for (const u of w.use) if (u.at.getTime() > start && u.at.getTime() <= w.readAt) add(u.at.getTime(), u.companyId, u.weight * (perWeight.get(u.companyId) ?? 0));
+    // None of our work to go by: it was all used elsewhere, as the meter rose.
+    let level = 0;
+    const seen = w.outsideAt.length ? w.outsideAt : (w.current?.readings ?? []).map((r) => ({ at: r.at.getTime(), u: Math.max(0, r.utilization - level), next: (level = Math.max(level, r.utilization)) }));
+    const all = seen.reduce((sum, p) => sum + p.u, 0);
+    if (all > 0) for (const p of seen) stepAt(p.at).outside += (p.u / all) * (d.outside / 10);
+    else stepAt(w.readAt).outside += d.outside / 10;
+  }
+  const slow = 100 * (w.norm?.slowPerMicro ?? 0);
+  const from = Math.max(start, w.readAt);
+  if (now - w.readAt > OLD_READING_MS) for (const u of w.use) if (u.at.getTime() > from) add(u.at.getTime(), u.companyId, u.weight * slow);
+  for (const g of how.going ?? []) if (countsOnMeter(m.window, g.model)) add(now, g.companyId, Math.max(0, g.weight) * slow);
+  return { window: m.window, readPoints: w.reset ? 0 : w.latest.utilization * 100, weekEndsAt: new Date(end), weekLeft: weekLeft(now), steps };
 }
 
 export type WeekAccuracy = {
