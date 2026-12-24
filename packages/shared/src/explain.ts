@@ -273,8 +273,10 @@ function explainSegment(seg: string): Part {
     // Without -e the first operand is the script, not a file.
     const files = flags.some((f) => f === "-e" || f === "-f") ? operands : operands.slice(1);
     // `sed -i <script> /dev/null` (or no file) edits nothing, unless the script writes/runs (w, W, e) or is read from a file (-f) (BOS-680).
-    const sedScript = operands.slice(0, 1).join(" ") + " " + flags.join(" ");
-    const nothing = files.every((f) => f === "/dev/null") && !flags.some((f) => f === "-f" || /^--file/.test(f)) && !sedExecs(sedScript) && !sedWrites(sedScript);
+    // A script joined to its option (-es/a/b/, --expression=s/a/b/) sits among the flags; then no operand is one.
+    const joined = flags.flatMap((f) => /^(?:-[nErsuz]*e|--expression=)([\s\S]+)$/.exec(f)?.[1] ?? []);
+    const sedScripts = joined.length ? joined : operands.slice(0, 1);
+    const nothing = files.every((f) => f === "/dev/null") && !flags.some((f) => f === "-f" || /^--file/.test(f)) && !sedScripts.some((s) => sedExecs(s) || sedWrites(s));
     p = flags.some((f) => /^-\w*i/.test(f)) && nothing ? part("reads", "") : flags.some((f) => /^-\w*i/.test(f)) ? part("changes", "Edits files in place", files) : part("reads", "", files.filter((a) => a.includes("/")));
   }
   else if (program === "git") {

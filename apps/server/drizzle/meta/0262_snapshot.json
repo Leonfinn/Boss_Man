@@ -1,5 +1,5 @@
 {
-  "id": "8e2956ed-3fe8-43c5-9b87-de7d4553c5d9",
+  "id": "1ee06cd9-b6a6-419c-a3b1-ad8887cb1141",
   "prevId": "18c730bc-4847-492a-8c09-05d2bd637d26",
   "version": "7",
   "dialect": "postgresql",
@@ -3214,12 +3214,6 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
-        },
-        "recommended_why": {
-          "name": "recommended_why",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
         },
         "raised_by_agent_id": {
           "name": "raised_by_agent_id",
@@ -9845,124 +9839,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.review_diff_pins": {
-      "name": "review_diff_pins",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "ticket_id": {
-          "name": "ticket_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "reviewer_agent_id": {
-          "name": "reviewer_agent_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "run_id": {
-          "name": "run_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "base_commit": {
-          "name": "base_commit",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "head": {
-          "name": "head",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "diff_hash": {
-          "name": "diff_hash",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "stale_base": {
-          "name": "stale_base",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "review_diff_pins_slot": {
-          "name": "review_diff_pins_slot",
-          "columns": [
-            {
-              "expression": "ticket_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "reviewer_agent_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "review_diff_pins_ticket_id_tickets_id_fk": {
-          "name": "review_diff_pins_ticket_id_tickets_id_fk",
-          "tableFrom": "review_diff_pins",
-          "tableTo": "tickets",
-          "columnsFrom": [
-            "ticket_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "review_diff_pins_reviewer_agent_id_agents_id_fk": {
-          "name": "review_diff_pins_reviewer_agent_id_agents_id_fk",
-          "tableFrom": "review_diff_pins",
-          "tableTo": "agents",
-          "columnsFrom": [
-            "reviewer_agent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.review_hold_waits": {
       "name": "review_hold_waits",
       "schema": "",
@@ -10851,6 +10727,12 @@
         },
         "disk_folders": {
           "name": "disk_folders",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "disk_scratch": {
+          "name": "disk_scratch",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false
@@ -15883,6 +15765,124 @@
           "tableTo": "projects",
           "columnsFrom": [
             "project_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.review_diff_pins": {
+      "name": "review_diff_pins",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "ticket_id": {
+          "name": "ticket_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "reviewer_agent_id": {
+          "name": "reviewer_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "run_id": {
+          "name": "run_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "base_commit": {
+          "name": "base_commit",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "head": {
+          "name": "head",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "diff_hash": {
+          "name": "diff_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "stale_base": {
+          "name": "stale_base",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "review_diff_pins_slot": {
+          "name": "review_diff_pins_slot",
+          "columns": [
+            {
+              "expression": "ticket_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "reviewer_agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "review_diff_pins_ticket_id_tickets_id_fk": {
+          "name": "review_diff_pins_ticket_id_tickets_id_fk",
+          "tableFrom": "review_diff_pins",
+          "tableTo": "tickets",
+          "columnsFrom": [
+            "ticket_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "review_diff_pins_reviewer_agent_id_agents_id_fk": {
+          "name": "review_diff_pins_reviewer_agent_id_agents_id_fk",
+          "tableFrom": "review_diff_pins",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "reviewer_agent_id"
           ],
           "columnsTo": [
             "id"

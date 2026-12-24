@@ -142,6 +142,8 @@ export type ProposeInput = {
 
 export type SkillDeps = {
   createTicket: CreateTicket;
+  /** BOS-3819: the owner's card for the CEO's ask to remove skills (decisions.raiseSkillRemoval). */
+  raiseRemovalDecision?: (input: { companyId: string; agentId: string; ticketId?: string; skills: { id: string; name: string; source: string; pack: string | null }[]; why: string }) => Promise<{ id: string; existing: boolean } | null>;
   /** Puts the owner's decision in the queue; returns its id. `tx` lets the caller make it one transaction with the status write. */
   raiseDecision: (input: { companyId: string; proposalId: string; agentId: string | null; question: string; options: string[]; recommended: string }, tx?: Db) => Promise<{ id: string } | null>;
   withdrawDecision: (id: string) => Promise<unknown>;
@@ -244,6 +246,24 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
   }
 
   return {
+    /**
+     * BOS-3819: the CEO asks the owner to remove skills from the library. Refused (nothing asked, every problem named) for an
+     * unknown or built-in skill, or one a working agent still holds. Otherwise one owner-only card lists every skill; nothing
+     * is removed until the owner presses "Remove them" (the removal itself is decisions.ts, on that answer).
+     */
+    async requestRemoval(companyId: string, byAgentId: string, input: { names: string[]; why: string; ticketId?: string }) {
+      const plan = await skillsSvc.removalPlan(companyId, input.names);
+      if (plan.problems.length) throw new SkillError(409, `Nothing was asked of the owner. ${plan.problems.join(" ")}`);
+      if (!plan.skills.length) throw new SkillError(400, "Name at least one skill to remove.");
+      if (input.ticketId) {
+        const [t] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, input.ticketId), eq(tickets.companyId, companyId)));
+        if (!t) throw new SkillError(404, "No ticket with that ID in your company.");
+      }
+      const card = await deps.raiseRemovalDecision?.({ companyId, agentId: byAgentId, ticketId: input.ticketId, skills: plan.skills, why: input.why });
+      if (!card) throw new SkillError(500, "The owner's card could not be raised. Try again.");
+      return { decisionId: card.id, existing: card.existing, names: plan.skills.map((s) => s.name) };
+    },
+
     /** Is this ticket the review task of a proposal that is still open? Nobody edits or reassigns it then. */
     async isOpenReviewTicket(companyId: string, ticketId: string) {
       return !!(await openReviewProposal(db, companyId, ticketId));
