@@ -11,7 +11,7 @@ import { trainFacts, trainProjects } from "./merge-train.js";
 import { checkLimitMs } from "./check-dispatcher.js";
 import { lastLandingAt, openCiWaitSince, passedCheckWaitingToLand, seatAheadStillWorking } from "./merge-line.js";
 import { blocksClass, trackUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
-import { CI_WAIT_OVER_MIN, OVER_LIMIT_GRACE_MIN, ciWaitOver, ciWaitsOf, expectedMergeCheckMs, landingDueFrom, lastMergeCheck, lastProjectCheckEnd, lastNotAFaultAt, latestMergeSlotProgress, lineIsPaused, maintenanceHoldOn, noLandingHeld, type LineKind } from "./stuck-line-rules.js";
+import { CI_WAIT_OVER_MIN, OVER_LIMIT_GRACE_MIN, MERGE_SLOT_STALL_FACTOR, ciWaitOver, ciWaitsOf, expectedMergeCheckMs, landingDueFrom, lastMergeCheck, lastProjectCheckEnd, lastNotAFaultAt, lineIsPaused, maintenanceHoldOn, noLandingHeld, type LineKind } from "./stuck-line-rules.js";
 import { QUEUE_PASSES, lengthGrowing, overdueQuickChecks, recordQueueReading, OLDEST_WAIT_MIN } from "./queue-growth.js";
 import { CHECK_CAP_FACTOR } from "@boss-man/shared";
 
@@ -184,28 +184,28 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
     started++;
   }
 
-  // BOS-4499: merge-slot-stalled. A running merge check holding a slot that has neither moved phase nor written output for
-  // longer than a merge check usually takes (recorded passed checks, usualMergeCheck). One row per ticket and progress
-  // point, written only once overdue; the progress itself clears the row, and a pause's time is not counted.
+  // BOS-4499: merge-slot-stalled. A running merge check holding a slot has taken longer than a full merge check is
+  // allowed: the usual really-full check time from recorded passed runs, times MERGE_SLOT_STALL_FACTOR. Judged from
+  // its start (floored at a pause), not its output, so a check that keeps printing but never ends is caught too; silent
+  // jobs belong to the check queue's sweep. One row per ticket and start, written only once overdue.
   const mergePhases = (await deps.mergePhases?.()) ?? new Map<string, string>();
   const runningMerge = await db.select().from(checkJobs).where(and(eq(checkJobs.kind, "merge"), eq(checkJobs.state, "running")));
-  // not state: rebuilt on every pass from the stored passed check durations, one entry per company and check scope
-  const expectedByCompanyScope = new Map<string, number>();
+  // not state: rebuilt on every pass from the stored really-full passed check durations, per company
+  const expectedByCompany = new Map<string, number>();
   for (const j of runningMerge) {
     if (!j.startedAt) continue;
     const [tk] = await db.select({ id: tickets.id, projectId: tickets.projectId, systemState: tickets.systemState, mergedAt: tickets.mergedAt, mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, j.ticketId)).limit(1);
     if (!tk || tk.systemState !== "review" || tk.mergedAt || tk.mergeCommit) continue;
     if (await lineIsPaused(db, tk.projectId, t)) continue;
-    const last = await latestMergeSlotProgress(db, j, t);
-    const scopeKey = `${j.companyId}:${j.scope}`;
-    let expectedMs = expectedByCompanyScope.get(scopeKey);
+    let expectedMs = expectedByCompany.get(j.companyId);
     if (expectedMs === undefined) {
-      expectedMs = await expectedMergeCheckMs(db, j.companyId, t, j.scope);
-      expectedByCompanyScope.set(scopeKey, expectedMs);
+      expectedMs = await expectedMergeCheckMs(db, j.companyId, t);
+      expectedByCompany.set(j.companyId, expectedMs);
     }
+    const allowedMs = expectedMs * MERGE_SLOT_STALL_FACTOR;
     const floor = await floorOf(tk.projectId);
-    const startedAt = new Date(Math.max(last.getTime(), Number.isFinite(floor) ? floor : 0));
-    if (t.getTime() - startedAt.getTime() <= expectedMs) continue;
+    const startedAt = new Date(Math.max(j.startedAt.getTime(), Number.isFinite(floor) ? floor : 0));
+    if (t.getTime() - startedAt.getTime() <= allowedMs) continue;
     if (await openEpisode(db, j.companyId, "merge-slot-stalled", j.ticketId)) continue;
     const [had] = await db.select({ id: expectations.id }).from(expectations).where(and(eq(expectations.kind, "merge-slot-stalled"), eq(expectations.subject, j.ticketId), eq(expectations.startedAt, startedAt))).limit(1);
     if (had) continue;
@@ -220,10 +220,10 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
         scope: j.scope,
         phase: mergePhases.get(j.ticketId) ?? "merge check",
         expectedMin: Math.round(expectedMs / 60_000),
-        lastProgress: last.toISOString(),
+        startedAt: startedAt.toISOString(),
       },
       startedAt,
-      dueAt: new Date(startedAt.getTime() + expectedMs),
+      dueAt: new Date(startedAt.getTime() + allowedMs),
     });
     started++;
   }

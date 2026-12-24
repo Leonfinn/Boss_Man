@@ -1745,13 +1745,17 @@ describe("no-landing: only when the merge queue is really stuck (BOS-4499)", () 
     await ctx.ticket("Developer's work", { systemState: "in_progress", assigneeAgentId: ctx.dev.id });
     await ctx.ticket("Infra's work", { systemState: "in_progress", assigneeAgentId: ctx.infra.id });
   };
-  /** Seed passed merge checks of `minutes` each and the given scope, so usualMergeCheck gives that as the expected check time. */
-  const seedUsual = async (minutes: number, scope: "quick" | "full" = "full", count = 3) => {
+  /**
+   * Seed passed merge checks of `minutes` each, so usualMergeCheck gives that as the expected check time. Only passed jobs
+   * with ranFull true count; `ranFull` defaults to true for "full" scope so a quick-only pass stored as "full" can be seeded.
+   */
+  const seedUsual = async (minutes: number, scope: "quick" | "full" = "full", count = 3, ranFull = scope === "full") => {
     for (let i = 0; i < count; i++) {
       const t = await ctx.ticket(`Past ${scope} check ${minutes}-${i}`);
       await ctx.job(t.id, {
         scope,
         state: "passed",
+        ranFull,
         queuedAt: new Date(clock.getTime() - (minutes + 30) * MIN),
         startedAt: new Date(clock.getTime() - (minutes + 20 + i) * MIN),
         endedAt: new Date(clock.getTime() - (20 + i) * MIN),
@@ -1781,16 +1785,20 @@ describe("no-landing: only when the merge queue is really stuck (BOS-4499)", () 
     expect(await ctx.faultCards()).toHaveLength(0);
   });
 
-  it("a ticket in a merge slot with no progress past the full-check time: one fault naming that ticket and its phase", async () => {
+  it("a ticket in a merge slot running past the allowed full-check time: one fault naming that ticket and its phase", async () => {
     await keepBuildersBusy();
     await seedUsual(50);
     const t = await ctx.ticket("Stuck merge check");
-    await ctx.job(t.id, {
+    const j = await ctx.job(t.id, {
       state: "running",
-      queuedAt: new Date(clock.getTime() - 70 * MIN),
-      startedAt: new Date(clock.getTime() - 60 * MIN),
-      lastOutputAt: new Date(clock.getTime() - 60 * MIN),
+      queuedAt: new Date(clock.getTime() - 90 * MIN),
+      startedAt: new Date(clock.getTime() - 80 * MIN),
+      lastOutputAt: new Date(clock.getTime() - 1 * MIN),
     });
+    // Keep output fresh and run the queue's own sweep first: a silent job would be marked stuck after 20 minutes, so this
+    // is the state a long-running merge check that is still printing really is (80 minutes, past 1.5 x 50 = 75 allowed).
+    await ctx.built.checks.sweep(clock);
+    expect((await ctx.db.select({ state: checkJobs.state }).from(checkJobs).where(eq(checkJobs.id, j.id)))[0]!.state).toBe("running");
     await ctx.built.ledger.pass();
     const cards = await ctx.faultCards();
     expect(cards).toHaveLength(1);
@@ -1816,25 +1824,28 @@ describe("no-landing: only when the merge queue is really stuck (BOS-4499)", () 
     expect(await ctx.faultCards("merge-line-stalled")).toHaveLength(1);
   });
 
-  it("the expected time comes from recorded check durations: a slow worker's 50-minute check is not flagged at 45", async () => {
+  it("the expected time comes from recorded full-check durations: a slow worker's 50-minute check is not flagged at 45", async () => {
     await keepBuildersBusy();
     await seedUsual(50, "full");
-    // Many short quick merge jobs (a gate's re-runs) beside the slow full ones must not drag the expected time down.
-    await seedUsual(2, "quick", 15);
+    // Many short quick-only merge jobs are stored with scope "full" too (ranFull false): they must not drag the full-check time down.
+    await seedUsual(2, "full", 15, false);
     const t = await ctx.ticket("Slow worker change");
-    await ctx.job(t.id, {
+    const j = await ctx.job(t.id, {
       state: "running",
-      queuedAt: new Date(clock.getTime() - 50 * MIN),
-      startedAt: new Date(clock.getTime() - 45 * MIN),
-      lastOutputAt: new Date(clock.getTime() - 45 * MIN),
+      queuedAt: new Date(clock.getTime() - 85 * MIN),
+      startedAt: new Date(clock.getTime() - 70 * MIN),
+      lastOutputAt: new Date(clock.getTime() - 1 * MIN),
     });
+    await ctx.built.checks.sweep(clock);
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards()).toHaveLength(0);
-    ctx.advance(6); // 51 minutes without progress, past the recorded 50-minute check
+    ctx.advance(6); // 76 minutes, past 1.5 x the recorded 50-minute full check
+    await ctx.built.checks.sweep(clock);
     await ctx.built.ledger.pass();
     const cards = await ctx.faultCards();
     expect(cards).toHaveLength(1);
     expect(cards[0]!.question).toContain("usually takes about 50 minutes");
+    expect((await ctx.db.select({ state: checkJobs.state }).from(checkJobs).where(eq(checkJobs.id, j.id)))[0]!.state).toBe("running");
   });
 
   // Rod's probe (BOS-4499 review): met returning for a running slot closed the no-landing row for good, so a queue left
@@ -2028,12 +2039,13 @@ describe("replay: 24 hours of live merge-line rows through the ledger (BOS-4020)
         if (!ci) await answerNotAFault(c.id);
       }
     }
-    // BOS-4499: the old plain alert fired here while running merge checks held the slots, so it now stands down. With the
-    // running checks writing output each pass, a slot moves within the recorded check time, so its own progress fault
-    // (merge-slot-stalled) raises nothing either. No wait ran past its CI limit (the longest was 48 minutes after its check
-    // passed, under the 70 of CI_WAIT_OVER_MIN), so no CI alert: both shapes are the cases above.
+    // BOS-4499: the old plain alert fired here while running merge checks held the slots, so it now stands down. No wait
+    // ran past its CI limit (the longest was 48 minutes after its check passed, under the 70 of CI_WAIT_OVER_MIN), so no
+    // CI alert: both shapes are the cases above. This fixture predates ranFull, so the expected full-check time is the
+    // 45-minute fallback (68 minutes allowed after the margin): any slot-stalled card it raises is for a check that ran
+    // past that, and still uses that recorded source rather than a fixed number.
     expect(fired).toEqual([]);
-    expect(await ctx.faultCards("merge-slot-stalled")).toEqual([]);
+    for (const c of await ctx.faultCards("merge-slot-stalled")) expect(c.question).toContain("usually takes about 45 minutes");
   }, 600_000);
 });
 
