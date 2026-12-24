@@ -613,6 +613,36 @@ describe("stale blockers (R21)", () => {
     expect(card!.question).toContain('"Renew cert"');
   });
 
+  it("raises no card for a blocker parked in backlog with a re-check date still ahead, and flags it once that date passes (BOS-4588)", async () => {
+    ctx = await setup();
+    const blocker = await ctx.ticket({ title: "Buy domain", assigneeAgentId: ctx.ceo.id });
+    const tls = await ctx.ticket({ title: "Set up TLS", state: "blocked", assigneeAgentId: ctx.worker.id });
+    await ctx.req("POST", `/api/tickets/${tls.id}/dependencies`, { ticketId: blocker.id });
+    await ctx.db.update(tickets).set({ systemState: "backlog", blockedUntil: new Date(ctx.clock().getTime() + 30 * HOUR) }).where(eq(tickets.id, blocker.id));
+
+    ctx.advance(25 * HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+
+    // Once the re-check date has passed, the usual idle rule applies again.
+    ctx.advance(6 * HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+    const [row] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
+    expect(row!.question).toContain('"Buy domain"');
+  });
+
+  it("withdraws an open stale-blocker card when its blocker is parked in backlog with a future re-check date (BOS-4588)", async () => {
+    ctx = await setup();
+    const { domain } = await blockedPair(ctx.ceo.id);
+    ctx.advance(25 * HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+    const [card] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
+
+    await ctx.db.update(tickets).set({ systemState: "backlog", blockedUntil: new Date(ctx.clock().getTime() + 48 * HOUR) }).where(eq(tickets.id, domain.id));
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+    const [row] = await ctx.db.select({ status: decisions.status }).from(decisions).where(eq(decisions.id, card!.id));
+    expect(row!.status).toBe("withdrawn");
+  });
+
   it("raises no card for a blocker merged and only in its after-merge watch, and frees its until-done links (BOS-4056)", async () => {
     ctx = await setup();
     // A blocker merged yesterday and now watching a 3-day after-merge check, its own long-watch criterion still open.

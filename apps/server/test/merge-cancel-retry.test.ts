@@ -48,6 +48,8 @@ async function setup() {
     const ctx = {
       db,
       landings,
+      // BOS-4223: cancelMerge also stops the ticket's merge check through deps.cancelCheck; none is wired here.
+      deps: {},
       ticketWithRepo: async (id: string) => {
         const [t] = await db.select().from(tickets).where(eq(tickets.id, id));
         return { t };
