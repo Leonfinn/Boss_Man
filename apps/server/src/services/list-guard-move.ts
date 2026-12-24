@@ -7,7 +7,7 @@ import type { WorkspaceDiff } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { projects, tickets } from "../db/schema.js";
 import { guardReads, listGuardRefusal, wantsAddedLines } from "./list-guard-gate.js";
-import { diffSections, sectionWasCut } from "./review-diff-page.js";
+import { omittedDiffFiles } from "./review-diff-page.js";
 
 export type MoveReads = {
   diff(ticketId: string, companyId?: string): Promise<WorkspaceDiff>;
@@ -54,10 +54,8 @@ export async function fetchDiffPaths(review: { diffPath?: MoveReads["diffPath"] 
 export async function completeGuardDiff(review: MoveReads, ticketId: string, companyId: string, d: WorkspaceDiff): Promise<WorkspaceDiff> {
   if (!d.truncated || !review.diffPath) return d;
   if (review.canDiffPath && !(await review.canDiffPath(ticketId, companyId).catch(() => false))) return d;
-  const secs = new Map(diffSections(d.diff).map((s) => [s.path, d.diff.slice(s.start, s.end)]));
-  const missing = d.files
-    .map((f) => f.path)
-    .filter((p) => wantsAddedLines(p) && (!secs.has(p) || sectionWasCut(secs.get(p)!)));
+  const omitted = new Set(omittedDiffFiles({ diff: d.diff, files: d.files.map((f) => f.path), truncated: d.truncated, cutFiles: d.cutFiles }).map((o) => o.path));
+  const missing = d.files.map((f) => f.path).filter((p) => wantsAddedLines(p) && omitted.has(p));
   if (!missing.length) return d;
   const fetched = await fetchDiffPaths(review, ticketId, companyId, missing);
   const extra = fetched.filter(Boolean).join("\n");

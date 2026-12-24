@@ -7,7 +7,7 @@ import type { WorkspaceDiff } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { projects, ticketImages, tickets, ticketTransitions } from "../db/schema.js";
 import { hasSeededMarker, isLayoutCandidatePath, layoutFiles, MARKER_PREFIX_BYTES, renderCheckRefusal, renderTestCandidates } from "./render-check-gate.js";
-import { diffSections, sectionWasCut } from "./review-diff-page.js";
+import { omittedDiffFiles } from "./review-diff-page.js";
 import { fetchDiffPaths } from "./list-guard-move.js";
 
 type Reads = {
@@ -23,10 +23,8 @@ type Reads = {
 async function completeLayoutDiff(review: Reads, ticketId: string, companyId: string, d: WorkspaceDiff): Promise<WorkspaceDiff> {
   if (!d.truncated || !review.diffPath) return d;
   if (review.canDiffPath && !(await review.canDiffPath(ticketId, companyId).catch(() => false))) return d;
-  const secs = new Map(diffSections(d.diff).map((s) => [s.path, d.diff.slice(s.start, s.end)]));
-  const missing = d.files
-    .map((f) => f.path)
-    .filter((p) => isLayoutCandidatePath(p) && (!secs.has(p) || sectionWasCut(secs.get(p)!)));
+  const omitted = new Set(omittedDiffFiles({ diff: d.diff, files: d.files.map((f) => f.path), truncated: d.truncated, cutFiles: d.cutFiles }).map((o) => o.path));
+  const missing = d.files.map((f) => f.path).filter((p) => isLayoutCandidatePath(p) && omitted.has(p));
   if (!missing.length) return d;
   const fetched = await fetchDiffPaths(review, ticketId, companyId, missing);
   const extra = fetched.filter(Boolean).join("\n");

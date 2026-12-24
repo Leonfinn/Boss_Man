@@ -143,6 +143,35 @@ describe("BOS-2522: the list guards at the move to review", () => {
     expect((await stateOf(t.id)).systemState).toBe("in_progress");
   });
 
+  it("BOS-4661: re-fetches a server source file the runner cut partway through for size", async () => {
+    const t = await ctx.ticket();
+    const snapshot = "apps/server/drizzle/meta/0256_snapshot.json";
+    // The source file's section is present but stops before the wake reason; cutFiles names it as cut for size.
+    ctx.runner.diff = {
+      ...BASE,
+      files: [
+        { path: snapshot, added: 9000, removed: 0 },
+        { path: SCHED, added: 2, removed: 0 },
+      ],
+      diff: `diff --git a/${snapshot} b/${snapshot}\n+  "snapshot": true\n\ndiff --git a/${SCHED} b/${SCHED}\n--- /dev/null\n+++ b/${SCHED}\n@@ -0,0 +1,2 @@\n+  const before = 1;\n`,
+      truncated: true,
+      cutFiles: [
+        { path: snapshot, reason: "generated" },
+        { path: SCHED, reason: "size" },
+      ],
+    };
+    ctx.runner.byPath[SCHED] = {
+      ...BASE,
+      files: ctx.runner.diff.files,
+      diff: [`diff --git a/${SCHED} b/${SCHED}`, "--- /dev/null", `+++ b/${SCHED}`, "@@ -0,0 +1,2 @@", "+  const before = 1;", '+  await wake({ agentId, reason: "plan due" });'].join("\n"),
+      truncated: false,
+    };
+    const out = await toReview(t.id);
+    expect(out).toContain("list guard wake-classes");
+    expect(out).toContain('"plan due": "<class>",');
+    expect((await stateOf(t.id)).systemState).toBe("in_progress");
+  });
+
   it("BOS-4661: does not ask an older runner for one full diff per cut file", async () => {
     // A runner without the diff-path feature returns the same cut diff for every path read; the guards skip it.
     ctx.connect([]);

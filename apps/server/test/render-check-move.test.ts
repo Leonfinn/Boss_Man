@@ -153,6 +153,35 @@ describe("BOS-2511: a screen change at the move to review", () => {
     expect((await stateOf(t.id)).systemState).toBe("review");
   });
 
+  it("BOS-4661: re-fetches a screen file the runner cut partway through for size", async () => {
+    const t = await ctx.ticket();
+    const snapshot = "apps/server/drizzle/meta/0256_snapshot.json";
+    // The screen file's section is present but stops before the JSX line; cutFiles names it as cut for size.
+    ctx.runner.diff = {
+      ...BASE,
+      files: [
+        { path: snapshot, added: 9000, removed: 0 },
+        { path: BOARD, added: 2, removed: 0 },
+      ],
+      diff: `diff --git a/${snapshot} b/${snapshot}\n+  "snapshot": true\n\ndiff --git a/${BOARD} b/${BOARD}\n--- /dev/null\n+++ b/${BOARD}\n@@ -0,0 +1,2 @@\n+  const age = 1;\n`,
+      truncated: true,
+      cutFiles: [
+        { path: snapshot, reason: "generated" },
+        { path: BOARD, reason: "size" },
+      ],
+    };
+    ctx.runner.byPath[BOARD] = {
+      ...BASE,
+      files: ctx.runner.diff.files,
+      diff: [`diff --git a/${BOARD} b/${BOARD}`, "--- /dev/null", `+++ b/${BOARD}`, "@@ -0,0 +1,2 @@", "+  const age = 1;", '+      <span className="mono state-age">{age}</span>'].join("\n"),
+      truncated: false,
+    };
+    const refused = await toReview(t.id);
+    expect(refused).toContain("real-browser check before review");
+    expect(refused).toContain(BOARD);
+    expect((await stateOf(t.id)).systemState).toBe("in_progress");
+  });
+
   it("moves with noVisualChange, keeping the reason in the state note", async () => {
     const t = await ctx.ticket();
     await toReview(t.id, { noVisualChange: "only the aria-label wording changed" });

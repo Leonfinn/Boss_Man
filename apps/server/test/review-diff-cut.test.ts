@@ -193,6 +193,21 @@ describe("BOS-4661: review tool with a cut diff", () => {
     expect((await ctx.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id))).find((r) => r.kind === "code")?.status).toBe("approved");
   });
 
+  it("checks an agent approval with no review rows, as the CEO does", async () => {
+    const t = await ctx.ticket();
+    await ctx.db.delete(reviewRequests).where(eq(reviewRequests.ticketId, t.id));
+    const refused = await review(ctx.co.ceo.id, t.id, { action: "submit", verdict: "approved", summary: "Looks right." });
+    expect(refused).toContain("couldn't show in full");
+    expect(refused).toContain(SOURCE);
+    const ok = await review(ctx.co.ceo.id, t.id, {
+      action: "submit",
+      verdict: "approved",
+      summary: "Looks right.\nOutside the diff: read apps/server/src/feature.ts with git in the review copy.",
+    });
+    expect(ok).not.toContain("couldn't show in full");
+    expect(ok).toContain("Approved");
+  });
+
   it("refuses approval with a retry message when the diff cannot be read at submit", async () => {
     // Head still reads (branch-head), but the diff fails: the check must refuse rather than treat it as nothing missing.
     ctx.connect(["branch-head"]);

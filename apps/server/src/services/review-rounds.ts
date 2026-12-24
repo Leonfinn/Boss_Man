@@ -303,6 +303,17 @@ export async function submit(
     if (problem) problem = newWordsProblem(input.summary, await termsOnBranch(this, ticketId));
     if (problem) throw new ReviewError(422, problem);
   }
+  const needsBranchHead = !!repoUrl && !t.noCode && !!t.branch;
+  // BOS-4661: every agent approval on a code branch must say how hand-written files were read when the review
+  // tool couldn't show them in full. Generated files (capped snapshots) alone don't trigger this. This runs for
+  // every agent approval path (including an agent approving with no review rows, as the CEO does) and never
+  // skips when the diff can't be read.
+  if (input.verdict === "approved" && input.reviewerAgentId && needsBranchHead) {
+    const d = await this.diff(ticketId).catch(() => null);
+    if (!d) throw new ReviewError(409, "Couldn't read the branch's diff from the runner, so I can't check whether any hand-written files were left out. Retry submitting your review (or read the diff again first).");
+    const missing = omittedHandWrittenFiles(d);
+    if (missing.length && !outsideDiffNote(input.summary)) throw new ReviewError(422, outsideDiffRefusal(missing));
+  }
   // Each lesson becomes exactly one CEO decision (BOS-105): nothing reaches the brief without it, and the owner is told the outcome.
   if (lesson) {
     const question = `Add this lesson to ${projectName}'s brief? "${lesson}"\n\nIt came from the review of ticket "${t.title}" (${ticketId}).\n\n${await lessonsForCeo(db, t.companyId, t.projectId)}\n\nJudge whether it overlaps a lesson already there and whether it is worth a line. Answer with a one-line reason as the note.`;
@@ -363,7 +374,6 @@ export async function submit(
   if (ready.length > 1) throw new ReviewError(422, `You hold more than one review here (${ready.map((r) => r.kind).join(", ")}); say which with kind.`);
   const row = ready[0]!;
   const who = row.kind === "code" ? input.reviewer : `${input.reviewer}, ${row.kind} review`;
-  const needsBranchHead = !!repoUrl && !t.noCode && !!t.branch;
   // BOS-4503: read the branch head cheaply via head() (one rev-parse on runners with "branch-head", falling back to diff()
   // on older runners) instead of a full diff, and retry once if a transient runner error returns null on a code branch.
   const readNowHead = async (): Promise<string | null> => {
@@ -394,15 +404,6 @@ export async function submit(
       // BOS-4503: never record an unstamped approval on a code branch when both submit-time head lookup and readHead are missing;
       // doing so poisons passedHead() and bounces the entire round back to in_progress at merge.
       throw new ReviewError(409, "Couldn't read the branch's current commit from the runner, so your approval wasn't recorded. Retry submitting your review (or read the diff again first).");
-    }
-    // BOS-4661: every agent approval on a code branch must say how hand-written files were read when the review
-    // tool couldn't show them in full. Generated files (capped snapshots) alone don't trigger this. This runs for
-    // every reviewer (not only the one that completes the round) and never skips when the diff can't be read.
-    if (input.reviewerAgentId && needsBranchHead) {
-      const d = await this.diff(ticketId).catch(() => null);
-      if (!d) throw new ReviewError(409, "Couldn't read the branch's diff from the runner, so I can't check whether any hand-written files were left out. Retry submitting your review (or read the diff again first).");
-      const missing = omittedHandWrittenFiles(d);
-      if (missing.length && !outsideDiffNote(input.summary)) throw new ReviewError(422, outsideDiffRefusal(missing));
     }
     await decide(db, row.id, { status: "approved", notes: input.summary?.trim() || null, head: approvedHead, readHead: approvedHead ?? row.readHead });
     // "Passed, hold merge": the pass stands, and every path into a merge now waits for the hold to end (BOS-808).
