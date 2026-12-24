@@ -22,11 +22,7 @@ You need:
 
 Every command here runs in a terminal on the machine that will run Boss Man.
 
-- From a laptop: open Terminal (macOS) or PowerShell (Windows) and connect over SSH with the user name and address you gave the machine (for example `ssh alex@192.168.1.20`). The first time, type `yes` to trust the machine, then its password.
-
-  ```
-  ssh <your user name>@<host-ip>
-  ```
+- From a laptop: open Terminal (macOS) or PowerShell (Windows) and connect over SSH. Type `ssh`, a space, the user name you gave the machine, `@` and the machine's address, then press Enter. For example, with the user name `alex` and the address `192.168.1.20`, type `ssh alex@192.168.1.20`. The first time, type `yes` to trust the machine, then its password.
 
 - TrueNAS SCALE: **System → Shell** in its web page (a root shell).
 - Proxmox: the virtual machine's **Console** in the Proxmox web page, or SSH as above.
@@ -56,14 +52,14 @@ The last line lets you run Docker without `sudo`; it takes effect at your next l
 |---|---|
 | **Supported** | 64-bit Linux (a VM or bare metal) with Docker Engine, kernel 5.19 or newer. Kernel 6.12 or newer gives the full agent fence. |
 | **Preview** | Docker Desktop 4.60 or newer on macOS and Windows. **Apple silicon Mac: preview, fence and guard proven** (Docker Desktop 4.99, tested on a real Mac on 29 Nov 2026). Intel Mac and Windows: expected to work, not yet proven. Expect rough edges. Docker Desktop's Enhanced Container Isolation must be off, or the Boss Man images allowed. |
-| **Preview, not yet confirmed on a real host** | **Proxmox LXC container** (BOS-3691: with Nesting and keyctl turned on, and only with the network guard on "enforce"; a virtual machine is still the better choice, see [docs/32-proxmox.md](32-proxmox.md)) and **TrueNAS SCALE 24.10 or newer** (the one command from its shell, with the folder on a pool). |
+| **Preview, not yet confirmed on a real host** | **Proxmox LXC container** (BOS-3691: with Nesting and keyctl turned on, and only with the network guard on "enforce"; a virtual machine is still the better choice, see [docs/32-proxmox.md](32-proxmox.md)) and **TrueNAS SCALE 24.10 or newer** (installed as an app from its Apps screen with Install via YAML, as [TrueNAS SCALE](#truenas-scale) below says; the one command is a preview there). |
 | **Not yet** | Podman, rootless Docker, Docker Desktop before 4.60, and **32-bit ARM** (Raspberry Pi OS 32-bit; use a 64-bit OS). |
 
 On a setup that is not in the first list, Boss Man still refuses to run agents unless the network guard and the agent fence are proven on that machine, or you choose otherwise in Settings → Server and runner.
 
 ## Install with one command
 
-This is the install for plain Linux, a Proxmox virtual machine (BOS-3669), a Proxmox LXC container and TrueNAS SCALE (BOS-3691). It does sections 1 to 3 below for you. The script notices an LXC container and a TrueNAS shell by itself; what it does differently there is under "Per-host notes" at the end, and the steps for each are in [Proxmox](#proxmox-a-virtual-machine-or-an-lxc-container) and [TrueNAS SCALE](#truenas-scale). **On TrueNAS the command also needs `--dir`** (a folder on a storage pool): it has no default folder there and asks for one. **The command only works once a release carries the script:** the first one is 0.1.0-beta.5 (11 Dec 2026; the weekly release of 8 Dec never happened, BOS-4137). Before that, the command fails with `curl: (22)` and you follow "Do it by hand" below. The website's guides do not check this before they show the command, so a release made before the script existed makes the command fail until a newer release is out. With Docker installed (above), find this machine's address on your network, which the command asks for:
+This is the install for plain Linux, a Proxmox virtual machine (BOS-3669) and a Proxmox LXC container (BOS-3691). It does sections 1 to 3 below for you. The script notices an LXC container by itself; what it does differently there is under "Per-host notes" at the end, and the steps are in [Proxmox](#proxmox-a-virtual-machine-or-an-lxc-container). **TrueNAS SCALE does not lead with this command:** TrueNAS installs Boss Man as an app from its Apps screen ([TrueNAS SCALE](#truenas-scale)). The command still has a TrueNAS mode (it needs `--dir`, a folder on a storage pool, because it has no default folder there), kept there as a preview. **The command only works once a release carries the script:** the first one is 0.1.0-beta.5 (11 Dec 2026; the weekly release of 8 Dec never happened, BOS-4137). Before that, the command fails with `curl: (22)` and you follow "Do it by hand" below. The website's guides do not check this before they show the command, so a release made before the script existed makes the command fail until a newer release is out. With Docker installed (above), find this machine's address on your network, which the command asks for:
 
 ```
 hostname -I
@@ -149,11 +145,7 @@ Each prints `Verified OK` when the file is the one the release signed.
 The images are the same bytes in every registry, so this only decides where Docker downloads them from.
 
 - **GitHub's registry (`ghcr.io`) is the default** and the only one published today. It has no download limit for public images.
-- **Docker Hub** is supported by the setting but is **not published yet**, so it is untested. When it is, you change one line in `images.env`:
-
-  ```
-  BOSSMAN_REGISTRY=docker.io/<namespace>
-  ```
+- **Docker Hub** is supported by the setting but is **not published yet**, so it is untested. When it is, you change one line in `images.env`: `BOSSMAN_REGISTRY=` followed by `docker.io/` and the Docker Hub account the images are published under (not named yet, because nothing is published there yet).
 
   Docker Hub limits anonymous downloads per IP address. If a pull fails with "toomanyrequests", run `docker login` with a free Docker Hub account and try again, or go back to `ghcr.io`: the digests are identical, so nothing else changes.
 
@@ -220,6 +212,8 @@ Company data (workspaces, agent sessions) lives in Docker volumes created by Bos
 Nothing installs by itself: Boss Man tells you about a new release (docs/23, "How you are told about a new release") and you press **Install** in Settings → Server and runner → Updates. Take a release from Boss Man's own update screen: the updater checks the signed release, downloads every image of it by digest, backs up the database, switches the server over, watches it for 15 minutes (going back by itself if it fails), and then moves the rest of the release: it checks the new network guard, replaces the launcher once no run is starting (it waits up to 10 minutes; if a run is still starting it tries again later and says so on the screen), and removes the previous release's runner and guard images that no container uses any more. Runners that are working are not touched; each one moves to the new runner and guard when it next restarts, and until then keeps the guard it has, so nothing opens up. Your data and keys stay, because they are in volumes.
 
 You do not run `docker compose pull` or `up -d` for a release any more, and you must not put an older `images.env` back over a running install: compose would start the older updater, which then moves itself forward to the release it recorded (it takes the release it last finished as the truth), but it is cleaner to leave the files alone. Do not run `setup` again; it is only for the first install (running it again is harmless, it keeps what exists).
+
+**The updater updates itself last, and repairs its own network connection.** The new updater checks that its container is on the updater's own Docker network, under the right names, as soon as it has taken over from the old one, at every later start, and every 5 minutes while it runs. If it is not, it reconnects itself; you do nothing. If a reconnect fails, the updater records one notice: "Its network name didn't attach straight away; it reconnects by itself within 5 minutes. No action is needed." The notice never replaces a different problem already recorded, and it clears by itself once the connection is back. The Updates screen shows the notice too, even after the updater has updated itself and is idle, until the connection is back or you press **Got it**. The updater's log stays useful for diagnosis: `ensuring self-network failed` is a failed try, and `re-attached` means it is connected again.
 
 The **Build and update runners** button in Settings builds images from source on the machine. It does not apply to this install, because there is no source here.
 
@@ -360,10 +354,30 @@ Add any of these to `images.env`, then run the start command again (section 3, s
 | `BOSSMAN_DOCKER_SOCK` | The Docker socket on this machine. Default `/var/run/docker.sock`. Set it if your Docker's socket is somewhere else (for example Docker Desktop on macOS keeps one in your home folder). |
 | `BOSSMAN_BIND`, `BOSSMAN_HOST_PORT` | Which address and port the web page uses. |
 | `BOSSMAN_RUNNER_MEMORY` and the other `BOSSMAN_RUNNER_*` | Runner limits; see "Memory limits" in [docs/00-first-time-install.md](00-first-time-install.md). |
+| `BOSSMAN_LOG_MAX_SIZE`, `BOSSMAN_LOG_MAX_FILE` | How much log Docker keeps for each compose service (default 10m and 3 files, so at most 30 MB each). Docker enforces it, so a container cannot pass it. The containers Boss Man makes itself keep the fixed 10m × 3. |
 | `HEARTBEAT_URL` | Optional dead-man-switch URL pinged by the updater on every healthy minute. Covers a stuck Docker daemon or dead host (the updater itself runs inside Docker and cannot see those). Settings → Server and runner → Updates shows whether this is set. Installs made before this release must download the newer `docker-compose.images.yml` from the release page first. |
 | `WATCH_ENABLED` | `1` (default) keeps the updater's server watchman on; `0` turns it off. |
 | `WATCH_DOWN_TICKS`, `WATCH_RECOVERY_WAIT_SECONDS`, `WATCH_MAX_ATTEMPTS`, `WATCH_MAX_DAILY`, `WATCH_NOTIFY_ON_RECOVERY` | Optional watchman limits: consecutive missed minutes before recovery (`3`, range `1`–`30`), recovery wait (`45`, range `5`–`300`), max restarts per outage (`2`, range `0`–`10`), max restarts per 24 hours (`3`, range `0`–`50`), and whether to send a phone notice even on silent auto-recovery (`0` or `1`). |
 | `NTFY_ALERT_URL`, `NTFY_ALERT_TOPIC`, `NTFY_ALERT_TOKEN`, `WEBHOOK_URL` | Optional explicit phone/webhook outage alert targets for the updater watchman (used instead of or alongside the ntfy route synced automatically from Settings → Notifications). |
+
+#### Container log limit: when an existing install gets it
+
+Every container on the packaged install keeps at most 3 files of 10 MB (30 MB) of log; Docker enforces it, so no alert is needed.
+
+- **A new install** has the limit on every container from the first start, and keeps it across restarts and updates.
+- **An install made before it existed** gets it in three parts, because different things recreate different containers:
+  1. **`db`, `backup`, `proxy`:** compose owns them, and pressing **Install** never recreates them. Download the new `docker-compose.images.yml` from the release page into the install folder and run this once. It names the three services so it cannot touch the updater, which the updater replaces itself and which a bare `up -d` could start again from an older image. (`setup` is not in the list: it only runs when you ask for it, so it takes the limit the next time you run it.)
+
+     ```
+     docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy
+     ```
+
+  2. **Each company's network guard:** it gets the limit when that company's runner next restarts after the update that brings the new launcher.
+  3. **`launcher` and `updater`:** the updater recreates them, and the first update after this change is still made by the older updater, so they get the limit at the next update after that one. Pressing **Install** as usual does steps 2 and 3; only step 1 needs the command.
+
+  The server's two colours and the runners already had the limit.
+
+*Not yet confirmed on a real host by hand.* Every GitHub run of `scripts/install-images.test.sh` runs the command in step 1 as written, on clean plain-Linux machines (amd64 and arm64). It first gives `db`, `backup` and `proxy` a different cap, then runs the command and checks they keep 3 files of 10 MB, the updater is not recreated and the server still answers.
 
 ## Claude Code is downloaded from Anthropic on first start
 
@@ -386,9 +400,69 @@ On Ubuntu or Debian, install Docker with the lines under "Install Docker" above,
 
 ### TrueNAS SCALE
 
-**The website's TrueNAS guide leads with the by-hand steps (sections 1 to 3, with the folder on a dataset), and shows the one command after them as a preview.** Reason (BOS-3691): the script has been tested only against a fake Docker and a pretend pool folder, never on a real TrueNAS machine, so the by-hand route stays the lead until a real run shows the command working (BOS-3735). The Apps screen is not a route: it is only where you choose the pool Docker uses.
+**TrueNAS installs Boss Man as an app, from its Apps screen (Install via YAML, which takes a Docker Compose file).** Why (BOS-3735, 13 Dec 2026): the owner asked that TrueNAS follow TrueNAS's own guidelines, which put an app on the Apps screen, not in a shell, so TrueNAS shows it, starts it with the machine and lists its logs. The one command is no longer the lead (it has never run on a real TrueNAS machine). **Nothing on this route has been run on a real TrueNAS machine yet: the screen steps are checked against TrueNAS's own documentation for 25.10 "Goldeye" (the Custom App screens, 13 Dec 2026) and its source code, and every one is "not yet confirmed" until someone sees it on a real screen.** The file the steps make was checked here with `docker compose config` (the check TrueNAS runs on it); nothing was started, because the runner has no Docker daemon.
 
-TrueNAS SCALE 24.10 or newer has Docker; it answers only after a pool is chosen for apps (Apps → Configuration → Choose Pool). Open **System → Shell** (root; not yet confirmed that a newer TrueNAS still gives root there: add `sudo` before `bash` if it does not) and paste the one command (preview) with `--dir` after `bash -s --`, naming a folder inside a storage pool. The command names the folder from where you stand, so the path never needs typing out: `cd /mnt && ls` lists your pools; go into one by typing `cd` and its name (for example `cd tank`). Then:
+What you need: TrueNAS SCALE 24.10 or newer, with a pool chosen for apps (Apps → Configuration → Choose Pool; Docker answers only after that), and a shell: **System → Shell** (root; not yet confirmed that a newer TrueNAS still gives root there).
+
+**Why the shell is still needed once.** TrueNAS accepts a pasted file only if `docker compose config` accepts it with no settings file next to it. The release's `docker-compose.images.yml` gets its image names from `images.env`, so TrueNAS refuses it as it is ("required variable BOSSMAN_REGISTRY is missing a value", seen here with Compose 5.7). The steps below make the shell fill those names in, once, and give you a file that has them all. The keys are made in the shell too, because the file TrueNAS runs has no one-off key step.
+
+1. Make the folder on a dataset and download the release's two files into it: section 1 above, "On TrueNAS, make it on a dataset instead". Run every later command in that folder.
+
+2. TrueNAS runs every app as a Compose project named `ix-` and then the name you give the app, and every Docker volume, network and container name of Boss Man comes from that project name. So the app must be called `boss-man`, and the file must say `ix-boss-man`. This adds that name, and the two settings of section 3, step 2, to `images.env`:
+
+   ```
+   printf '\nCOMPOSE_PROJECT_NAME=ix-boss-man\nBOSSMAN_BIND=0.0.0.0\nBOSSMAN_INSECURE_COOKIES=1\n' >> images.env
+   ```
+
+   Boss Man listens on port 3100. TrueNAS's own web page uses 80 and 443. This prints nothing when 3100 is free; if it prints a line, see [docs/06](06-install-truenas.md) for another port:
+
+   ```
+   ss -tlnp | grep -E ':3100\b'
+   ```
+
+3. Make the keys (section 3, step 1; the same command, which now makes the volumes `ix-boss-man_config` and `ix-boss-man_db-secret`):
+
+   ```
+   docker compose --env-file images.env -f docker-compose.images.yml run --rm setup
+   ```
+
+4. Make the file for the Apps screen. This writes it to `boss-man-app.yaml` (the first line is `name: ix-boss-man`), then prints it:
+
+   ```
+   docker compose --env-file images.env -f docker-compose.images.yml config > boss-man-app.yaml
+   ```
+
+   ```
+   cat boss-man-app.yaml
+   ```
+
+   Select all of the printed text and copy it. It is about 300 lines.
+
+5. In the TrueNAS web page: **Apps → Discover Apps**, then the three-dot menu beside **Custom App**, then **Install via YAML**. Type `boss-man` as the **Name**, paste the file into **Custom Config**, and press **Save**. The first start downloads the images, so it takes a few minutes. (Screen names from TrueNAS's 25.10 documentation; not yet confirmed on a real screen, and not yet confirmed where 24.10 puts the button.)
+
+6. Check that it runs. The first line lists Boss Man's containers: straight away `ix-boss-man-db-1`, `ix-boss-man-proxy-1` and `ix-boss-man-updater`, and within a few minutes `ix-boss-man-server-blue` and `ix-boss-man-launcher`. The second prints a line starting `{"ok":true`:
+
+   ```
+   docker ps --filter label=com.bossman.install=ix-boss-man --format '{{.Names}}  {{.Status}}'
+   ```
+
+   ```
+   curl -sS http://127.0.0.1:3100/api/health
+   ```
+
+   Then open `http://<NAS address>:3100` in a browser and create the owner account, as in section 3, step 4.
+
+7. Copy the two key volumes off the machine (the command of "Back up two volumes", with the TrueNAS volume names). `boss-man-keys.tgz` holds the master key and the database password, so keep it as private as a password manager export:
+
+   ```
+   (umask 077 && docker run --rm -v ix-boss-man_config:/from/config:ro -v ix-boss-man_db-secret:/from/db-secret:ro pgvector/pgvector:0.8.7-pg17-bookworm tar czf - -C /from . > boss-man-keys.tgz)
+   ```
+
+**Updates, and the app's own buttons (read before you press one).** Updates work as on any host: Settings → Server and runner → Updates → Install. The updater does them through the Docker API, by label (`com.bossman.install=ix-boss-man`), and does not use Compose, so it does not matter that TrueNAS started the stack. The server, launcher, runners and network guards it makes carry no Compose project label, so TrueNAS's "remove orphans" step does not remove them (read from the code, not run). **But do not use the app card's Stop, Start, Redeploy, Edit or Delete (a stopgap until BOS-4279 is fixed: remove this warning then).** In TrueNAS's source (25.10, 25.04 and 24.10 alike) Start, Redeploy and Edit run `docker compose down` and then `up --force-recreate --remove-orphans`, and Stop and Delete run `down --remove-orphans`. After its first update the updater is a container Compose does not own, so a later `up` would try to make `ix-boss-man-updater` again and Docker would refuse the name; Stop would stop the database and the proxy and leave the server, launcher and updater running. This comes from reading the code of both sides, not from a run: no TrueNAS machine or Docker daemon was available. To remove an install, use "Start again from nothing" below with `ix-boss-man` as the project name, then delete the app card. The compose file keeps its data in Docker volumes in TrueNAS's apps pool, not in your dataset: copy the keys (step 7) and the daily database backups ("Daily database backup, copy-off and restore") off the machine; it is not yet confirmed how TrueNAS's own app backups treat them.
+
+#### Preview: the one command, from TrueNAS's shell
+
+This is the older route. It has been tested only against a fake Docker and a pretend pool folder (5 Dec 2026), never on a real TrueNAS machine, and it makes a Compose project named `boss-man` that the Apps screen does not list. Open **System → Shell** and paste the one command with `--dir` after `bash -s --`, naming a folder inside a storage pool. The command names the folder from where you stand, so the path never needs typing out: `cd /mnt && ls` lists your pools; go into one by typing `cd` and its name (for example `cd tank`). Then:
 
 ```
 curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep '"tag_name"' | cut -d '"' -f 4 | head -n 1)/install-images.sh" | bash -s -- --dir "$PWD/boss-man"

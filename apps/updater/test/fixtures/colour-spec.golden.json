@@ -233,6 +233,13 @@
       ],
       "Privileged": false,
       "Devices": [],
+      "LogConfig": {
+        "Type": "json-file",
+        "Config": {
+          "max-size": "10m",
+          "max-file": "3"
+        }
+      },
       "RestartPolicy": {
         "Name": "no"
       }

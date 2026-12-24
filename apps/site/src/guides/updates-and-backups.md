@@ -7,7 +7,7 @@ order: 10
 lead: Boss Man backs up its database before every update. This guide covers updating the server and the runners, where backups go, and how to restore one. The image install comes first, then the build-from-source install.
 ---
 
-![What happens when you update: back up first, update, check it is healthy, and the way back if it is not.](/img/update-and-backup.svg =1160x820 narrow=/img/update-and-backup-narrow.svg:360x2380 "An update backs up first, then updates and checks. The way back for code and the way back for data are different.")
+![What happens when you update a build-from-source install. The server: back up, pull the code, restart, check it is healthy, then the runners if their code changed. There are two ways back: put the old code back, which keeps your data, or restore the backup in five steps, which loses everything written after it. The runners, about once a week: build a new image, check it, let work finish, then swap each company's runner.](/img/update-and-backup.svg =1160x820 narrow=/img/update-and-backup-narrow.svg:360x2380 "An update backs up first, then updates and checks. The way back for code and the way back for data are different.")
 
 For what an update changes, whether work stops and what you press, in plain words, see [How updates work](/guides/how-updates-work). This page has the command-line steps.
 
@@ -16,6 +16,8 @@ For what an update changes, whether work stops and what you press, in plain word
 ## On an image install
 
 You need no scripts and no source code. Run the commands below in the folder with `images.env`. They assume the project name `boss-man`, which it is unless you set another with `-p` or `COMPOSE_PROJECT_NAME`; if you did, use your name in place of `boss-man`.
+
+**Backups sit on the same disk as your data. Copying them off the machine is a step you do yourself for now.** If the disk fails, the backups go with it.
 
 ### Update
 
@@ -34,7 +36,7 @@ These copies are on the same machine. To keep them somewhere else, this copies t
 (umask 077 && docker run --rm -v boss-man_backups:/from:ro pgvector/pgvector:0.8.7-pg17-bookworm tar czf - -C /from . > boss-man-backups.tgz)
 ```
 
-Move the file off the machine. Tested steps to restore one of these backups on an image install are not written yet. If an update fails, Boss Man goes back to the version you had by itself, and your data stays as it was.
+Move the file off the machine. The steps to restore one of these backups onto a fresh image install are in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md), under "Daily database backup, copy-off and restore"; they were confirmed on a Debian 12 machine with Docker on 20 December 2026. If an update fails, Boss Man goes back to the version you had by itself, and your data stays as it was.
 
 ### Copy the two keys
 

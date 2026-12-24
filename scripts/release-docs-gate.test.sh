@@ -18,7 +18,10 @@ if [ -n "${FAKE_GH_COUNT:-}" ]; then
   if [ -n "${FAKE_GH_503:-}" ] && (( n <= FAKE_GH_503 )); then echo "gh: HTTP 503: Service Unavailable" >&2; exit 1; fi
 fi
 case "$1 $2" in
-  "release list") cat "$FAKE/releases.json" | jq -r 'if length > 0 then .[0].tagName else "" end' ;;
+  "release list")
+    q='.'; case " $* " in *" --exclude-drafts "*) q='map(select(.isDraft != true))' ;; esac
+    jq -r "$q | if length > 0 then .[0].tagName else \"\" end" "$FAKE/releases.json" ;;
+  "api repos/acme/boss-man/releases/tags/rehearsal-"*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;; # GitHub finds no draft by tag
   "api repos/acme/boss-man")
     if [ -e "$FAKE/about-fail" ]; then echo "gh: HTTP 401: Bad credentials" >&2; exit 1; fi
     cat "$FAKE/about" ;;
@@ -182,6 +185,11 @@ if (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" F
   fail "prev must fail on a 403 refusal"
 fi
 [ "$(cat "$S/gh.count")" = 1 ] || fail "prev must not retry a 403 refusal, got $(cat "$S/gh.count") calls"
+# BOS-4148: a rehearsal's draft, newest in the list, is not the previous release.
+echo '[{"tagName":"rehearsal-555-1","isDraft":true},{"tagName":"v0.1.0-beta.2"}]' >"$S/fake/releases.json"
+got="$(cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man "$GATE" prev 2>"$S/prev.err")" \
+  || fail "prev stopped on a rehearsal draft: $(cat "$S/prev.err")"
+[ "$got" = "$PREV" ] || fail "prev should skip a rehearsal draft, got: $got"
 echo '[]' >"$S/fake/releases.json"
 [ -z "$(cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man "$GATE" prev)" ] || fail "no release gives an empty prev"
 

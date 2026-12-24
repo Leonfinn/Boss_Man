@@ -9,6 +9,8 @@ import type { Db } from "../db/client.js";
 import { scheduleGoalCheck } from "./goal-check.js";
 import { commitIsLive, goLiveWaitOf } from "./go-live-wait.js";
 import { featureForecasts } from "./feature-forecast.js";
+import { progressForGroups } from "./feature-progress.js";
+import { ticketsOfMilestones } from "./milestone-tickets.js";
 import { agents, companies, deploys, deployTargets, feedbackCustomers, feedbackNotes, feedbackSettings, featureAreas, featureDrivers, features, insights, milestones, objectives, portalConfirmedAddresses, tickets } from "../db/schema.js";
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -454,7 +456,7 @@ export function feedbackService(
       const ids = shown.map((f) => f.id);
       const work = ids.length
         ? await db
-            .select({ featureId: tickets.featureId, milestoneId: tickets.milestoneId })
+            .select({ featureId: tickets.featureId, milestoneId: tickets.milestoneId, id: tickets.id, state: tickets.systemState, branch: tickets.branch, projectId: tickets.projectId, fixesMergeCheck: tickets.fixesMergeCheck, pullRequestUrl: tickets.pullRequestUrl, checkHoldAt: tickets.checkHoldAt })
             .from(tickets)
             .where(and(inArray(tickets.featureId, ids), isNull(tickets.parentTicketId)))
         : [];
@@ -463,6 +465,11 @@ export function feedbackService(
       for (const w of work) if (w.milestoneId) milestoneIds.add(w.milestoneId);
       const ms = milestoneIds.size ? await db.select({ id: milestones.id, title: milestones.title, targetDate: milestones.targetDate, horizon: milestones.horizon, objectiveId: milestones.objectiveId }).from(milestones).where(inArray(milestones.id, [...milestoneIds])) : [];
       const msById = new Map(ms.map((m) => [m.id, m]));
+      const msTickets = milestoneIds.size ? await ticketsOfMilestones(db, [...milestoneIds]) : [];
+      const progress = await progressForGroups(db, [
+        ...shown.map((f) => ({ key: `f:${f.id}`, tickets: work.filter((w) => w.featureId === f.id) })),
+        ...ms.map((m) => ({ key: `m:${m.id}`, tickets: msTickets.filter((t) => t.milestoneId === m.id) })),
+      ]);
       const objectiveOf = (f: (typeof shown)[number]) => f.objectiveId ?? (f.milestoneId ? msById.get(f.milestoneId)?.objectiveId : null) ?? null;
       const objectiveIds = new Set(shown.map(objectiveOf).filter((id): id is string => !!id));
       const objs = objectiveIds.size ? await db.select({ id: objectives.id, title: objectives.title, priority: objectives.priority }).from(objectives).where(inArray(objectives.id, [...objectiveIds])) : [];
@@ -475,7 +482,7 @@ export function feedbackService(
           .map((mid) => msById.get(mid))
           .filter((m): m is (typeof ms)[number] => !!m)
           .sort((a, b) => (a.targetDate ?? "9999-12-31").localeCompare(b.targetDate ?? "9999-12-31") || a.title.localeCompare(b.title))
-          .map((m) => ({ id: m.id, title: m.title, targetDate: m.targetDate, pinned: m.horizon }));
+          .map((m) => ({ id: m.id, title: m.title, targetDate: m.targetDate, pinned: m.horizon, progress: progress.get(`m:${m.id}`) ?? null }));
         const objectiveId = objectiveOf(f) ?? milestones.map((m) => msById.get(m.id)?.objectiveId).find((id): id is string => !!id) ?? null;
         return {
           id: f.id,
@@ -490,6 +497,7 @@ export function feedbackService(
           publicSummary: f.publicSummary,
           showPublicly: f.showPublicly,
           tickets: { total: f.tickets.total, done: f.tickets.done },
+          progress: progress.get(`f:${f.id}`) ?? null,
           milestones,
         };
       });
@@ -755,10 +763,12 @@ export function feedbackService(
         return live.get(t.id)!;
       };
       // Rule 2: every delivery ticket is done (or has already delivered) and live (a feature with no delivery ticket is
-      // never released this way).
-      let allDelivered = delivery.length > 0;
-      for (const t of delivery) {
-        if (t.outcome === "cancelled" || !(t.systemState === "done" || (await this.hasMergedDelivery(t, f, delivery))) || !(await isLive(t))) {
+      // never released this way). BOS-4193: a cancelled delivery ticket is finished, so it never blocks the release; but
+      // a feature whose every delivery ticket was cancelled delivered nothing, so it is not released.
+      const activeDelivery = delivery.filter((t) => t.outcome !== "cancelled");
+      let allDelivered = activeDelivery.length > 0;
+      for (const t of activeDelivery) {
+        if (!(t.systemState === "done" || (await this.hasMergedDelivery(t, f, delivery))) || !(await isLive(t))) {
           allDelivered = false;
           break;
         }
@@ -778,6 +788,7 @@ export function feedbackService(
       let open = false;
       let started = false;
       for (const t of delivery) {
+        if (t.outcome === "cancelled") continue; // BOS-4193: a cancelled ticket is finished, never open work.
         if (t.systemState === "done" || (await this.hasMergedDelivery(t, f, delivery))) continue;
         open = true;
         if (t.systemState === "in_progress" || t.systemState === "review" || t.systemState === "blocked") started = true;
@@ -818,6 +829,17 @@ export function feedbackService(
       if (!ids.length) return;
       const rows = await db.select({ featureId: tickets.featureId }).from(tickets).where(inArray(tickets.id, ids));
       for (const featureId of new Set(rows.map((r) => r.featureId).filter((id): id is string => !!id))) await this.syncFeature(featureId);
+    },
+
+    /**
+     * BOS-4193: re-runs the release rule for every feature in this company that isn't released yet. Called when a
+     * server update (or a runner rebuild) puts a ticket's merge live: a ticket with no after-merge checks closed as
+     * done at merge, before its code ran, so the move that would have released its feature happened too early and
+     * nothing re-checked it when the update went live.
+     */
+    async syncLiveFeatures(companyId: string) {
+      const rows = await db.select({ id: features.id }).from(features).where(and(eq(features.companyId, companyId), ne(features.status, "released"), ne(features.status, "declined")));
+      for (const f of rows) await this.syncFeature(f.id);
     },
 
     /** A ticket's description from a feature: what it is and what people asked for, strongest first. */

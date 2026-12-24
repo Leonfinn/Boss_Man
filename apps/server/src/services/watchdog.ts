@@ -16,6 +16,8 @@ const PREFLIGHT_MAX_WAIT_MS = 3 * 60 * 60_000;
 import { activity, agents, checkJobs, checkResults, companies, decisions, engagements, fundingSources, quotaSamples, notifications, reviewHolds, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../db/schema.js";
 import { record } from "./activity.js";
 import { type CardOpening, checkAsk, markDecisionNotificationRead } from "./decisions.js";
+import { projectNames } from "./go-live-wait.js";
+import { openWorkflowReds } from "./ci-red-cards.js";
 import type { AddonFacts } from "./addons.js";
 import type { CardLint, HostFacts } from "./steps.js";
 import { recentOwnerAnswer } from "./stale-requests.js";
@@ -536,7 +538,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     // BOS-3143: a ticket held before review by the same-file hold is held for the tickets whose merge it waits on, not stalled.
     const heldBehind = new Map<string, string[]>();
     for (const r of rows) {
-      if (r.systemState !== "ready" && r.systemState !== "blocked") continue;
+      // BOS-3884: held finished work waits in Review (reviewHeldAt), so no review is open and "no movement in review" is false news too.
+      if (r.systemState !== "ready" && r.systemState !== "blocked" && !(r.systemState === "review" && r.reviewHeldAt)) continue;
       const mine = depRows.filter((d) => d.dep.blockedTicketId === r.id && d.dep.blockerTicketId && !ticketBlockerFinished({ ticketState: d.holderState, mergeCommit: d.holderMergeCommit, until: d.dep.until }));
       if (!mine.length) continue;
       const overlap = await overlapHoldBlockers(db, r.id);
@@ -1719,7 +1722,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       // DR-078 (BOS-2798): this path takes no needsNote / needsAttachment, so an option promising a hand-over is reworded.
       const handOver = handOverRefusal(input.options, undefined);
       if (handOver) throw new WatchdogError(422, handOver.replace(/flag this option .*?, or reword it/, "reword it (this tool can't flag it; raise_decision can)"));
-      const ask = checkAsk({ triedFirst: input.triedFirst, question: input.question, why: input.why, minutes: input.minutes, ownerMustDo: input.ownerMustDo, steps: input.steps, options: input.options, proof: input.proof, hosts: deps.hosts ? await deps.hosts() : undefined, ...(deps.serverHost ? { serverHost: await deps.serverHost() } : {}), addons: input.steps?.length ? await deps.addons?.() : undefined });
+      const ask = checkAsk({ triedFirst: input.triedFirst, question: input.question, why: input.why, minutes: input.minutes, ownerMustDo: input.ownerMustDo, steps: input.steps, options: input.options, proof: input.proof, hosts: deps.hosts ? await deps.hosts() : undefined, ...(deps.serverHost ? { serverHost: await deps.serverHost() } : {}), addons: input.steps?.length ? await deps.addons?.() : undefined, ...(input.steps?.length ? { projects: await projectNames(db, companyId) } : {}), ...(await openWorkflowReds(db, companyId, input.steps).then((workflowReds) => (workflowReds ? { workflowReds } : {}))) });
       if (ask.error) throw new WatchdogError(422, ask.error);
       // Don't ask again what the owner has already answered (BOS-123).
       if (!input.stillNeeded?.trim()) {

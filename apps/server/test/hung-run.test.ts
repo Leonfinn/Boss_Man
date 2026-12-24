@@ -5,8 +5,10 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import type { RunnerCommand } from "@boss-man/shared";
+import WebSocket from "ws";
+import { PROTOCOL_VERSION, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
+import { runnerIngestWaiting } from "../src/routes/runner-socket.js";
 import { openPglite } from "../src/db/client.js";
 import { decisions, runnerEvents, runners, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import { HOLD_REASON, MAINTENANCE_KEY } from "../src/services/maintenance.js";
@@ -20,19 +22,20 @@ afterEach(async () => {
   ctx = undefined;
 });
 
-async function setup() {
+async function setup(opts: { listen?: boolean } = {}) {
   const { db, close } = await openPglite();
   // Starts past the runner's settling time (RUNNER_SETTLE_MS, 10 min, counted from the real connect): hungRuns skips a settling runner (BOS-3409).
   let offset = 11 * MIN;
   const clock = () => new Date(Date.now() + offset);
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: clock });
+  if (opts.listen) await built.app.listen({ host: "127.0.0.1", port: 0 });
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "App" })).json() as { id: string };
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Reviewer" })).json() as { id: string };
-  const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+  const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string; token: string };
   const sent: RunnerCommand[] = [];
   built.runners.connect(reg.runnerId, (c) => (sent.push(c), true), []);
   const [ticket] = await db.insert(tickets).values({ companyId: company.id, projectId: project.id, title: "Export the designs", systemState: "review", assigneeAgentId: ceo.id }).returning();
@@ -60,7 +63,7 @@ async function setup() {
     built.runners.connect(reg.runnerId, (c) => (sent.push(c), true), []);
     offset = 0;
   };
-  return { ...built, db, close, company, ceo, worker, ticket: ticket!, clock, startRun, row, cancels, starts, hungCards, queuedAgain, startHold, liftHold, reconnect, advance: (ms: number) => void (offset += ms) };
+  return { ...built, db, close, company, ceo, worker, reg, ticket: ticket!, clock, startRun, row, cancels, starts, hungCards, queuedAgain, startHold, liftHold, reconnect, advance: (ms: number) => void (offset += ms) };
 }
 
 describe("hung runs (BOS-3363)", () => {
@@ -231,6 +234,106 @@ describe("hung runs (BOS-3363)", () => {
     expect(cards[0]!.question).toContain("pnpm build");
     expect(cards[0]!.question).toContain("update waiting to start is held until it ends");
     expect(c.cancels()).toEqual([]);
+  });
+});
+
+/** Waits, with a deadline, for the socket to hand an event to the server's queue. */
+async function waitUntilQueued() {
+  const deadline = Date.now() + 10_000;
+  while (runnerIngestWaiting() === 0) {
+    if (Date.now() > deadline) throw new Error("the event never reached the server's queue");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+/**
+ * The runner on a real socket with every event it sends held in the server's queue until `release` (as a slow store did
+ * in BOS-4404). The run's last event was stored just now, and the runner's next event, sent straight after, is held.
+ */
+async function heldQueue(c: Awaited<ReturnType<typeof setup>>, o: { neverStarted?: boolean } = {}) {
+  await c.db.update(runners).set({ bootId: "boot-1" });
+  const port = (c.app.server.address() as { port: number }).port;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const ingest = c.runners.ingest.bind(c.runners);
+  c.runners.ingest = async (...a: Parameters<typeof ingest>) => (await gate, ingest(...a));
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/api/runner/connect`, { headers: { authorization: `Bearer ${c.reg.token}` } });
+  await new Promise((r) => ws.on("open", r));
+  const welcomed = new Promise((r) => ws.on("message", (raw) => JSON.parse(String(raw)).type === "welcome" && r(null)));
+  ws.send(JSON.stringify({ type: "hello", protocol: PROTOCOL_VERSION, runnerVersion: "test", imageVersion: null, bootId: "boot-1" }));
+  await welcomed;
+  const run = await c.startRun(0);
+  // A run launched just now whose "started" has not been stored yet (it waits in the queue like everything else).
+  if (o.neverStarted) await c.db.update(runs).set({ startedAt: c.clock(), lastEventAt: null }).where(eq(runs.id, run));
+  ws.send(JSON.stringify({ type: "event", entry: { seq: 1, at: c.clock().toISOString(), event: { type: "runner.log", level: "info", message: "busy" } } }));
+  await waitUntilQueued();
+  /** Lets the held event through and waits for its ack (the queue counter is shared by every test in this file). */
+  const drain = async () => {
+    const acked = new Promise((r) => ws.on("message", (raw) => JSON.parse(String(raw)).type === "ack" && r(null)));
+    release();
+    await acked;
+  };
+  return { run, drain, ws };
+}
+
+describe("a run whose events wait in the server's own event queue (BOS-4421)", () => {
+  it("is not stopped as hung while the runner's events are still being applied, and is stopped once they have been", async () => {
+    const c = (ctx = await setup({ listen: true }));
+    const q = await heldQueue(c);
+    try {
+      // Past the 30-min hung limit by the clock, but everything the runner sent since its last stored event still waits.
+      c.advance(31 * MIN);
+      await c.sweeps.run();
+      expect((await c.row(q.run)).cancelRequestedAt).toBeNull();
+      expect(await c.hungCards()).toEqual([]);
+    } finally {
+      await q.drain();
+    }
+    // Caught up, and the run still has said nothing for 31 min: stopped as before.
+    await c.sweeps.run();
+    expect((await c.row(q.run)).cancelRequestedAt).not.toBeNull();
+    const cards = await c.hungCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("sent nothing for 31 minutes");
+    q.ws.close();
+  });
+
+  it("gets no \"may be stuck\" card while its events wait, and gets one once the queue has caught up", async () => {
+    const c = (ctx = await setup({ listen: true }));
+    const q = await heldQueue(c);
+    const stallFor = async () => (await c.db.select().from(decisions)).filter((d) => d.kind === "stalled_run" && (d.context as { runId?: string }).runId === q.run);
+    try {
+      // Past the 5-min stall limit, under the hung limit.
+      c.advance(6 * MIN);
+      await c.sweeps.run();
+      expect(await stallFor()).toEqual([]);
+    } finally {
+      await q.drain();
+    }
+    await c.sweeps.run();
+    expect(await stallFor()).toHaveLength(1);
+    expect((await c.row(q.run)).cancelRequestedAt).toBeNull();
+    q.ws.close();
+  });
+
+  it("a run whose \"started\" still waits is not ended as lost past the lost limit, and is ended once the queue has caught up", async () => {
+    const c = (ctx = await setup({ listen: true }));
+    const q = await heldQueue(c, { neverStarted: true });
+    try {
+      // Past the lost-run limit (5-min stall + 30 min) by the clock, on a connected runner whose events are not applied yet.
+      c.advance(36 * MIN);
+      await c.sweeps.run();
+      const held = await c.row(q.run);
+      expect(held.endedAt).toBeNull();
+      expect(held.cancelRequestedAt).toBeNull();
+      expect(c.cancels()).not.toContain(q.run);
+    } finally {
+      await q.drain();
+    }
+    // Caught up, and its "started" never came: ended as before.
+    await c.sweeps.run();
+    expect((await c.row(q.run)).endedAt).not.toBeNull();
+    q.ws.close();
   });
 });
 
