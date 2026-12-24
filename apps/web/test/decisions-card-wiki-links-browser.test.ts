@@ -63,7 +63,28 @@ const oldCard = {
   about: [],
 };
 
-const api = { ...API, "/api/decisions": [doneCard, agentCard, oldCard], "/api/decisions/tally": { open: 3, waiting: 3 } };
+const answeredCard = {
+  id: "d-answered",
+  companyId: COMPANY,
+  question: `BOS-3455 "Where the 253 GB on the data disk goes" is done.\n\nThe report: [Where the 253 GB on the data disk goes](#/wiki/${COMPANY}/${SLUG}).`,
+  status: "answered",
+  answer: "Got it",
+  by: "owner",
+  byName: null,
+  companyName: "Boss Man Co",
+  note: null,
+  at: new Date(now - 1_800_000).toISOString(),
+  askedAt: new Date(now - 3_600_000).toISOString(),
+  ticket: null,
+  kind: "question",
+};
+const api = {
+  ...API,
+  "/api/decisions": [doneCard, agentCard, oldCard],
+  "/api/decisions/tally": { open: 3, waiting: 3 },
+  "/api/decisions/answered": { items: [answeredCard], next: null },
+  "/api/decisions/can-take-back": { ids: [] },
+};
 
 const SIZES = [
   { name: "laptop-1550", width: 1550, height: 900, hasTouch: false },
@@ -96,6 +117,14 @@ describe.skipIf(!browser || !server)("BOS-4167 wiki page links on decision cards
         // Nothing makes the page scroll sideways on a phone or a laptop.
         const sideways = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);
         expect(sideways).toBe(false);
+        // The answered row shows the page title as words, never the Markdown address or company id.
+        await page.locator("[data-testid='answered-list'] summary").click();
+        await page.waitForSelector("[data-answered-row]", { timeout: 30_000 });
+        const answeredText = (await page.locator("[data-answered-row]").first().innerText()) as string;
+        expect(answeredText).toContain("Where the 253 GB on the data disk goes");
+        expect(answeredText).not.toContain("](#/wiki/");
+        expect(answeredText).not.toContain(`#/wiki/${COMPANY}/`);
+        if (dir) await page.screenshot({ path: `${dir}/bos-4167-answered-${s.name}.png`, fullPage: true });
       } finally {
         await page.close();
       }
