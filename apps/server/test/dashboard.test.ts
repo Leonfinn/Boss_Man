@@ -215,13 +215,15 @@ describe("dashboard (R74)", () => {
 });
 
 describe("QA: home screen 'Need your answer' equals the Decisions menu badge (BOS-969)", () => {
-  it("counts only the cards the owner can act on now: not superseded, CEO-tier or lesson ones", async () => {
+  it("counts only the cards the owner can act on now: not ones back with an agent, CEO-tier or lesson ones", async () => {
     const c = (ctx = await setup());
     const ask = (question: string) => c.decisions.raise({ companyId: c.company.id, agentId: null, question, options: ["A", "B"], recommended: "A" });
     await ask("Plain one?");
     await ask("Another plain one?");
-    const stale = await ask("Superseded one?");
-    await c.db.update(decisions).set({ staleAt: new Date(), staleReason: "you changed it", recheckStage: "author" }).where(eq(decisions.id, stale.id));
+    // A merge card whose ticket is back with an agent: nothing for the owner to do yet.
+    const sentBack = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Sent back", assigneeAgentId: c.worker.id })).json() as { id: string };
+    await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, sentBack.id));
+    await c.db.insert(decisions).values({ companyId: c.company.id, kind: "approval", tier: "owner", question: "Merge and ship?", options: ["Run the check again", "Send it back to the agent"], recommendedOption: "Run the check again", context: { type: "check_stuck", ticketId: sentBack.id, command: "scripts/check-all.sh", output: "failed" } as never });
     await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", tier: "owner", question: "Lesson?", options: ["Apply", "Skip"], recommendedOption: "Skip", context: { type: "lesson", lesson: "Say it plainly." } as never });
     const tally = (await c.req("GET", "/api/decisions/tally")).json() as { open: number; waiting: number };
     expect(tally).toMatchObject({ open: 2, waiting: 1 });

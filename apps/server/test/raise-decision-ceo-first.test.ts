@@ -250,6 +250,20 @@ describe("the handover to the owner (BOS-1318)", () => {
     expect(await ctx.db.select().from(wakes).where(eq(wakes.reason, "checking an old card"))).toEqual([]);
   });
 
+  it.each(["author", "ceo", "lapsed"])("BOS-3984: a card left in a re-check (%s) from an older version keeps its deadline: it climbs to the owner after 60 minutes, open, unanswered, with its options", async (stage) => {
+    const d = await row(idOf(textOf(await ask(ctx.dev.id, { blocksTicketId: ctx.ticket.id }))));
+    const at = ctx.advance(10);
+    await ctx.db.update(decisions).set({ staleAt: at, staleReason: "the owner wrote on this ticket", recheckStage: stage, recheckStageAt: at }).where(eq(decisions.id, d.id));
+    ctx.advance(49);
+    expect((await ctx.alerts.sweep()).moved).toBe(0);
+    ctx.advance(2);
+    expect((await ctx.alerts.sweep()).moved).toBe(1);
+    expect(await row(d.id)).toMatchObject({ status: "open", tier: "owner", answer: null, options: d.options, recommendedOption: d.recommendedOption });
+    const listed = (await ctx.decisions.queue({ companyId: ctx.companyId })).find((q) => q.id === d.id) as { waiting?: string } | undefined;
+    expect(listed).toBeDefined();
+    expect(listed!.waiting).toBeUndefined();
+  });
+
   it("Approve from the phone is never offered for a CEO-rung card, nor for one handed over to the owner", async () => {
     const d = await row(idOf(textOf(await ask(ctx.dev.id, { approveSummary: "Close the ticket" }))));
     expect(phoneApprovable(d, false)).toBe(false);

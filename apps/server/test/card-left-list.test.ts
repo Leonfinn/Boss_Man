@@ -1,7 +1,7 @@
 // BOS-1691 (cock-ups log, 16 Nov ~20:20 "card disappeared"): the owner answered a sign-off, which hid the CEO's question
 // card on the same ticket for a re-check, and a minute later the CEO withdrew it. Neither step told the owner why. Every
-// way a card leaves the owner's list now says who and why, a re-check leaves a line in its place, an owner who had the
-// card open gets a feed note, and the CEO's decisions read takes a short id.
+// way a card leaves the owner's list now says who and why, an owner who had the card open gets a feed note, and the CEO's
+// decisions read takes a short id. (Re-checks themselves are gone: BOS-3682, BOS-3984.)
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
@@ -11,8 +11,8 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { decisions } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
-import { closeCardBySystem, RECHECK_AUTHOR_MS, RECHECK_CEO_MS } from "../src/services/card-validity.js";
-import { recentClosedNotices, recheckBackBy, recheckLine } from "../src/services/closed-notice.js";
+import { closeCardBySystem } from "../src/services/card-validity.js";
+import { recentClosedNotices } from "../src/services/closed-notice.js";
 import type { NotifyInput } from "../src/services/notifications.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -73,18 +73,6 @@ const isError = (r: unknown) => (r as { isError?: boolean }).isError === true;
 const noticeOf = async (db: Awaited<ReturnType<typeof setup>>["db"], id: string) =>
   ((await db.select().from(decisions).where(eq(decisions.id, id)))[0]!.context as { closedNotice?: { why: string; text: string; until: string; newer?: { decisionId: string; label: string } } }).closedNotice;
 
-describe("the re-check line (pure)", () => {
-  it("names who checks it, after which of the owner's actions, and the latest time it is back", () => {
-    const at = new Date("2026-11-16T20:18:00Z");
-    expect(recheckBackBy({ recheckStage: "author", recheckStageAt: at }, RECHECK_AUTHOR_MS, RECHECK_CEO_MS)!.toISOString()).toBe("2026-11-16T21:18:00.000Z");
-    expect(recheckBackBy({ recheckStage: "ceo", recheckStageAt: at }, RECHECK_AUTHOR_MS, RECHECK_CEO_MS)!.toISOString()).toBe("2026-11-16T20:48:00.000Z");
-    expect(recheckBackBy({ recheckStage: "lapsed", recheckStageAt: at }, RECHECK_AUTHOR_MS, RECHECK_CEO_MS)).toBeNull();
-    const line = recheckLine({ by: "the CEO", reason: 'the owner answered "Sign off BOS-1641?"', backBy: new Date("2026-11-16T21:18:00Z") });
-    expect(line).toBe('Being re-checked by the CEO after you answered "Sign off BOS-1641?". Back on your list by 21:18 UTC unless it is confirmed or closed first; if it closes, this list says why.');
-    expect(recheckLine({ by: "Brian", reason: "the runners were rebuilt", backBy: null })).toMatch(/^Being re-checked by Brian because the runners were rebuilt\. Back on your list within the hour/);
-  });
-});
-
 describe("a card Boss Man closes by itself says why (BOS-1691)", () => {
   it("leaves a 'closed because' notice for 2 hours and lists it in Decisions; no feed note when the owner wasn't on it", async () => {
     const c = (ctx = await setup());
@@ -125,23 +113,7 @@ describe("a card Boss Man closes by itself says why (BOS-1691)", () => {
   });
 });
 
-describe("a card hidden for a re-check leaves a line in its place (BOS-1691)", () => {
-  // BOS-3682: no event puts a card into a re-check any more (so the "being re-checked" feed note has nothing to announce);
-  // a card left in one from before the change still shows its line until it goes back at its deadline.
-  it("the list says who re-checks a card left in a re-check, after which answer, and when it is back", async () => {
-    const c = (ctx = await setup());
-    const t = await c.ticket("Payments");
-    const opened = await c.card(t.id, { opened: new Date(Date.now() - 5 * 60_000) });
-    const now = new Date();
-    await c.db.update(decisions).set({ staleAt: now, staleReason: 'the owner answered "Sign off BOS-1641?"', recheckStage: "author", recheckStageAt: now }).where(eq(decisions.id, opened.id));
-    const listed = (await c.decisions.queue({ includeAll: true })) as unknown as Array<{ id: string; waiting?: string; rechecking?: { by: string; backBy?: string; hidden?: boolean } }>;
-    const row = listed.find((d) => d.id === opened.id)!;
-    const back = new Date(now.getTime() + RECHECK_AUTHOR_MS + RECHECK_CEO_MS);
-    const hhmm = `${String(back.getUTCHours()).padStart(2, "0")}:${String(back.getUTCMinutes()).padStart(2, "0")} UTC`;
-    expect(row.waiting).toBe(`Being re-checked by Brian after you answered "Sign off BOS-1641?". Back on your list by ${hhmm} unless it is confirmed or closed first; if it closes, this list says why.`);
-    expect(row.rechecking).toMatchObject({ by: "Brian", hidden: true, backBy: back.toISOString() });
-  });
-
+describe("a card the owner opened is remembered (BOS-1691)", () => {
   it("opening any card by its link marks it opened, not only hand-apply cards", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Payments");

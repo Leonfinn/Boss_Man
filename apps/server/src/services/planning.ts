@@ -10,7 +10,6 @@ import { record } from "./activity.js";
 import { linkFinished, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { passedReviewTickets } from "./review-kinds.js";
 import { heldTicketIds } from "./review-holds.js";
-import { hiddenWhileRechecked } from "./card-validity.js";
 import { heldReadyTickets } from "./agent-wip.js";
 import { readingsFor } from "./key-result-readings.js";
 import { planSaveCheck, planShown } from "./plan-refs.js";
@@ -262,7 +261,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const ids = left.map((t) => t.id);
       const deps = ids.length
         ? await db
-            .select({ to: ticketDependencies.blockedTicketId, until: ticketDependencies.until, bId: tickets.id, bState: tickets.systemState, bMerge: tickets.mergeCommit, bNumber: tickets.number, bPrefix: companies.ticketPrefix, eId: engagements.id, eTitle: engagements.title, eStatus: engagements.status, dId: decisions.id, dStatus: decisions.status, dStale: decisions.staleAt, dStage: decisions.recheckStage, dContext: decisions.context })
+            .select({ to: ticketDependencies.blockedTicketId, until: ticketDependencies.until, bId: tickets.id, bState: tickets.systemState, bMerge: tickets.mergeCommit, bNumber: tickets.number, bPrefix: companies.ticketPrefix, eId: engagements.id, eTitle: engagements.title, eStatus: engagements.status, dId: decisions.id, dStatus: decisions.status })
             .from(ticketDependencies)
             .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
             .leftJoin(companies, eq(companies.id, tickets.companyId))
@@ -270,7 +269,6 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
             .leftJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
             .where(inArray(ticketDependencies.blockedTicketId, ids))
         : [];
-      const hidden = await hiddenWhileRechecked(db, deps.flatMap((d) => (d.dId ? [{ id: d.dId, staleAt: d.dStale, recheckStage: d.dStage, context: d.dContext }] : [])));
       const stuck = new Set(
         ids.length
           ? (await db.select({ id: watchdogFlags.ticketId }).from(watchdogFlags).where(and(inArray(watchdogFlags.ticketId, ids), eq(watchdogFlags.status, "open"), ne(watchdogFlags.rule, "owner_decision_waiting"), sql`${watchdogFlags.lastFlaggedAt} is not null`))).map((f) => f.id)
@@ -289,7 +287,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
             else if (d.eId && d.eStatus !== "signed_off") waits.push({ kind: "engagement", text: d.eTitle ?? "an engagement", id: d.eId });
             else if (d.dId && d.dStatus === "open") {
               waits.push({ kind: "card", text: "your card", id: d.dId });
-              if (!hidden.has(d.dId)) cardId ??= d.dId;
+              cardId ??= d.dId;
             }
           }
           const hold = holds.find((h) => h.id === t.id);
@@ -440,9 +438,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const eIds = rows.flatMap((r) => (r.blockerEngagementId ? [r.blockerEngagementId] : []));
       const es = eIds.length ? await db.select({ id: engagements.id, title: engagements.title, status: engagements.status }).from(engagements).where(inArray(engagements.id, eIds)) : [];
       const dIds = rows.flatMap((r) => (r.blockerDecisionId ? [r.blockerDecisionId] : []));
-      const ds = dIds.length ? await db.select({ id: decisions.id, question: decisions.question, status: decisions.status, staleAt: decisions.staleAt, recheckStage: decisions.recheckStage, context: decisions.context }).from(decisions).where(inArray(decisions.id, dIds)) : [];
-      // A card being re-checked is not the owner's to answer yet (BOS-1193), so this ticket's page doesn't offer to answer it.
-      const hiddenCards = await hiddenWhileRechecked(db, ds);
+      const ds = dIds.length ? await db.select({ id: decisions.id, question: decisions.question, status: decisions.status }).from(decisions).where(inArray(decisions.id, dIds)) : [];
       const t = (id: string) => ts.find((x) => x.id === id);
       return {
         waitsOn: rows
@@ -460,7 +456,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
               return { dependencyId: r.id, kind: "engagement" as const, id: r.blockerEngagementId, title: e?.title ?? "", state: e?.status ?? "", open: e?.status !== "signed_off", link: `#/engagements/${r.blockerEngagementId}` };
             }
             const d = ds.find((x) => x.id === r.blockerDecisionId);
-            return { dependencyId: r.id, kind: "decision" as const, id: r.blockerDecisionId!, title: d?.question ?? "", state: d?.status ?? "", open: d?.status === "open" && !hiddenCards.has(r.blockerDecisionId!), rechecking: hiddenCards.has(r.blockerDecisionId!), link: `#/decisions/${r.blockerDecisionId}` };
+            return { dependencyId: r.id, kind: "decision" as const, id: r.blockerDecisionId!, title: d?.question ?? "", state: d?.status ?? "", open: d?.status === "open", link: `#/decisions/${r.blockerDecisionId}` };
           }),
         blocks: rows
           .filter((r) => r.blockerTicketId === ticketId)
