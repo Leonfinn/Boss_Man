@@ -40,10 +40,10 @@ permissions: {}
 # a third arrives, so with one shared group a burst of merges silently dropped some commits' images. Tags are
 # sha-<12> only, so publishes of different commits never write the same tag and can run in parallel. Never cancel one
 # half way. The Release workflow has its own group.
-# A rehearsal's build has a group of its own (BOS-4570): in the commit's group it would make a real release wait, or cancel
-# the one already waiting.
+# A rehearsal's build has a group of its own run (BOS-4570): in the commit's group it would make a real release wait, or cancel
+# the one already waiting, and rehearsals can overlap (BOS-4571), so a third would cancel a waiting second.
 concurrency:
-  group: publish-images-${{ inputs.rehearsal && 'rehearsal-' || '' }}${{ inputs.sha || github.event.workflow_run.head_sha }}
+  group: publish-images-${{ inputs.rehearsal && format('rehearsal-{0}-', github.run_id) || '' }}${{ inputs.sha || github.event.workflow_run.head_sha }}
   cancel-in-progress: false
 
 # Every job has a time limit (BOS-2097): without one a hung buildx push or cosign step would run for GitHub's 6-hour

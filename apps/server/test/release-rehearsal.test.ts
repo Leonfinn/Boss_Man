@@ -344,7 +344,7 @@ describe("the add-ons runner image in a rehearsal", () => {
     expect(addons.with.rehearsal).toBe("${{ needs.resolve.outputs.rehearsal != '0' }}");
     expect(wf.jobs.release!.env!.RELEASE_ADDONS).toContain("needs.resolve.outputs.rehearsal == '0' &&");
     expect(publish.on.workflow_call.inputs.rehearsal).toMatchObject({ type: "boolean", default: false });
-    expect(publish.concurrency.group).toContain("inputs.rehearsal && 'rehearsal-'");
+    expect(publish.concurrency.group).toContain("inputs.rehearsal && format('rehearsal-{0}-', github.run_id) || ''");
   });
 
   it("writes to a registry only in the job a rehearsal skips, or in the build that then does not push", () => {
