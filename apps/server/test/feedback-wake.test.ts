@@ -5,7 +5,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, feedbackNotes, wakes } from "../src/db/schema.js";
+import type { RunnerCommand } from "@boss-man/shared";
+import { agents, feedbackNotes, runs, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -93,7 +94,7 @@ describe("feedback note wakes (BOS-4261)", () => {
     const on = (await c.req("POST", `/api/companies/${c.company.id}/feedback`, { text: "After switch" })).json() as { id: string };
     const ceoWakes = await c.wakeRows(c.ceo.id);
     expect(ceoWakes).toHaveLength(1);
-    expect(ceoWakes[0]).toMatchObject({ reason: "feedback" });
+    expect(ceoWakes[0]).toMatchObject({ reason: "feedback note" });
     expect(ceoWakes[0]!.note).toContain(on.id);
     expect(ceoWakes[0]!.note).toContain(`noteId ${on.id}`);
     expect(ceoWakes[0]!.note).toContain("with the feedback tool");
@@ -186,6 +187,76 @@ describe("feedback note wakes (BOS-4261)", () => {
     expect(note).toContain("and 15 more in the inbox");
     expect(note.length).toBeLessThan(2000);
     expect(note.match(/the feedback tool/g)).toHaveLength(1);
+  });
+
+  it("keeps the CEO fallback wake for many notes bounded with the default CEO batch window on", async () => {
+    const g = globalThis as { __bossmanCeoBatchDefaultOn?: boolean };
+    const prev = g.__bossmanCeoBatchDefaultOn;
+    g.__bossmanCeoBatchDefaultOn = true;
+    try {
+      ctx = await setup({ support: false, ceoTriage: true });
+      const c = ctx;
+      const ids: string[] = [];
+      for (let i = 0; i < 25; i++) ids.push(((await c.req("POST", `/api/companies/${c.company.id}/feedback`, { text: `Note number ${i}` })).json() as { id: string }).id);
+      const rows = await c.wakeRows(c.ceo.id);
+      expect(rows).toHaveLength(1);
+      const note = rows[0]!.note!;
+      for (const id of ids.slice(0, 10)) expect(note).toContain(id);
+      expect(note).not.toContain(ids[10]!);
+      expect(note).toContain("and 15 more in the inbox");
+      expect(note.length).toBeLessThan(2000);
+      expect(note.match(/the feedback tool/g)).toHaveLength(1);
+      expect(note).toContain("no Support agent");
+    } finally {
+      if (prev === undefined) delete g.__bossmanCeoBatchDefaultOn;
+      else g.__bossmanCeoBatchDefaultOn = prev;
+    }
+  });
+
+  it("never steers portal feedback notes into a live Support run when the runner is connected", async () => {
+    ctx = await setup();
+    const c = ctx;
+    const reg = (await c.req("POST", `/api/companies/${c.company.id}/runner`)).json() as { runnerId: string };
+    const sent: RunnerCommand[] = [];
+    c.runners.connect(reg.runnerId, (cmd) => (sent.push(cmd), true));
+    const startedAt = new Date(c.clock().getTime() - 11 * 60_000);
+    const [run] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.support!.id, ticketId: null, startedAt }).returning();
+    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.support!.id, reason: "feedback note", status: "launched", launchedAt: startedAt, runId: run!.id, note: "Old note (via portal)." });
+    for (let i = 0; i < 39; i++) await c.feedback.portalIdea(c.company.id, `visitor-${i}`, { title: `Idea ${i}`, text: `Body ${i}` });
+    expect(sent.filter((x) => x.type === "run.message")).toEqual([]);
+    const waiting = (await c.wakeRows(c.support!.id)).filter((w) => w.status === "queued" || w.status === "deferred");
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0]).toMatchObject({ reason: "feedback note", ticketId: null });
+    expect(waiting[0]!.note).toContain("(39 notes)");
+    const notes = await c.db.select().from(feedbackNotes);
+    expect(waiting[0]!.note).toContain(notes.find((n) => n.text === "Body 0")!.id);
+    expect(waiting[0]!.note!.length).toBeLessThan(2000);
+  });
+
+  it("keeps 39 portal feedback notes in one waiting wake while the runner is unreachable during a live Support run", async () => {
+    ctx = await setup();
+    const c = ctx;
+    await c.req("POST", `/api/companies/${c.company.id}/runner`);
+    const startedAt = new Date(c.clock().getTime() - 11 * 60_000);
+    const [run] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.support!.id, ticketId: null, startedAt }).returning();
+    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.support!.id, reason: "feedback note", status: "launched", launchedAt: startedAt, runId: run!.id, note: "Old note (via portal)." });
+    for (let i = 0; i < 39; i++) await c.feedback.portalIdea(c.company.id, `visitor-${i}`, { title: `Idea ${i}`, text: `Body ${i}` });
+    const waiting = (await c.wakeRows(c.support!.id)).filter((w) => w.status === "queued" || w.status === "deferred");
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0]).toMatchObject({ reason: "feedback note", ticketId: null });
+    expect(waiting[0]!.note).toContain("(39 notes)");
+    const notes = await c.db.select().from(feedbackNotes);
+    expect(waiting[0]!.note).toContain(notes.find((n) => n.text === "Body 0")!.id);
+  });
+
+  it("keeps the portal mark in a merged wake when the portal note falls past the listed ids", async () => {
+    ctx = await setup();
+    const c = ctx;
+    for (let i = 0; i < 10; i++) await c.req("POST", `/api/companies/${c.company.id}/feedback`, { text: `Agent note ${i}` });
+    await c.feedback.portalIdea(c.company.id, "visitor-1", { title: "Late portal idea", text: "Portal body." });
+    const rows = await c.wakeRows(c.support!.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.note).toContain("and 1 more in the inbox (via portal)");
   });
 
   it("puts a portal visitor's name inside the untrusted block in Support's inbox read", async () => {

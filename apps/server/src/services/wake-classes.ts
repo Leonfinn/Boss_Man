@@ -291,7 +291,7 @@ const CEO_TREATMENT = {
   "review hold ready": "clock",
   "merge held by a stale card": "clock",
   "github feedback": "clock",
-  // BOS-4261: Support's wake for a new feedback note (never batched by the CEO's batch); the CEO fallback uses "feedback".
+  // BOS-4261: the wake for a new feedback note (Support, or the CEO fallback), never batched by the CEO's batch; merged bounded in notify().
   "feedback note": "immediate",
   "github security": "clock",
   "github security alert": "clock",

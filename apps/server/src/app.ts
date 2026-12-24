@@ -602,7 +602,15 @@ export async function buildApp(opts: AppOptions) {
       const ceo = await ceoAgentFor(db, n.companyId);
       if (!ceo || n.createdByAgentId === ceo.id) return;
       const pausedSupport = await hasPausedSupport(db, n.companyId);
-      await scheduler.notify(ceo.id, { reason: "feedback", priority: 1, note: feedbackNoteWakeText(n, { forCeo: true, pausedSupport }) });
+      const defer = n.source === "portal" ? await portalFeedbackWakeDeferral(db, ceo.id, opts.now?.() ?? new Date()) : undefined;
+      await scheduler.notify(ceo.id, {
+        reason: FEEDBACK_NOTE_REASON,
+        priority: 1,
+        note: feedbackNoteWakeText(n, { forCeo: true, pausedSupport }),
+        feedbackForCeo: true,
+        feedbackPausedSupport: pausedSupport,
+        ...(defer ? { defer } : {}),
+      });
     },
     onReleased: (f) => notes.notify({ companyId: f.companyId, level: "note", title: `Released: ${f.title}`, body: "Every ticket delivering it is done.", link: `#/features/${f.companyId}/${f.id}` }),
     // BOS-2686: a merge is live once the server runs it; a fresh server has nothing recorded yet, so it is its own commit.

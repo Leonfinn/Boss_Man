@@ -6,7 +6,7 @@ import type { Db } from "../db/client.js";
 import { agents, wakes } from "../db/schema.js";
 import { currentAgents } from "./agents.js";
 
-/** Wake reason for a new feedback note handed to Support (wake-classes.ts). */
+/** Wake reason for a new feedback note handed to whoever triages it (wake-classes.ts). */
 export const FEEDBACK_NOTE_REASON = "feedback note";
 /** The quiet gap after a portal feedback wake starts, so public posts cannot start Support back to back. */
 export const PORTAL_FEEDBACK_WAKE_GAP_MS = 10 * 60_000;
@@ -55,7 +55,7 @@ export async function portalFeedbackWakeDeferral(db: Db, agentId: string, now: D
   return until > now ? { until, why: "waiting for the gap after the last portal feedback wake" } : undefined;
 }
 
-function parseFeedbackWakeText(text: string | null | undefined): { entries: FeedbackWakeNote[]; total: number } {
+function parseFeedbackWakeText(text: string | null | undefined): { entries: FeedbackWakeNote[]; total: number; portal: boolean } {
   const entries: FeedbackWakeNote[] = [];
   const seen = new Set<string>(); // shortcut: local to one call, gone when it returns, so nothing to lose on restart
   if (text) {
@@ -67,14 +67,16 @@ function parseFeedbackWakeText(text: string | null | undefined): { entries: Feed
   }
   const totalMatch = text ? /New feedback notes? in the feedback inbox \((\d+) notes?\)/.exec(text) : null;
   const total = Math.max(entries.length, totalMatch ? Number(totalMatch[1]) : 0);
-  return { entries, total };
+  return { entries, total, portal: !!text && /\(via portal\)/.test(text) };
 }
 
-function renderFeedbackWake(entries: FeedbackWakeNote[], total: number, opts: { forCeo: boolean; pausedSupport?: boolean }): string {
+function renderFeedbackWake(entries: FeedbackWakeNote[], total: number, opts: { forCeo: boolean; pausedSupport?: boolean; portal?: boolean }): string {
   const listed = entries.slice(0, FEEDBACK_WAKE_MAX_LISTED);
   const list = listed.map((e) => `${e.id} (via ${e.source})`).join(", ");
   const more = total > listed.length ? `, and ${total - listed.length} more in the inbox` : "";
-  const header = `New feedback note${total === 1 ? "" : "s"} in the feedback inbox (${total} note${total === 1 ? "" : "s"}): ${list}${more}.`;
+  // BOS-4261 review: keep the portal mark even when the portal note falls past the listed ids, so the gap still sees it.
+  const portalMark = !listed.some((e) => e.source === "portal") && (opts.portal || entries.slice(listed.length).some((e) => e.source === "portal")) ? " (via portal)" : "";
+  const header = `New feedback note${total === 1 ? "" : "s"} in the feedback inbox (${total} note${total === 1 ? "" : "s"}): ${list}${more}${portalMark}.`;
   const look = total === 1 && listed.length === 1 ? `Read it with the feedback tool (action note, noteId ${listed[0]!.id});` : `Read each named note with the feedback tool (action note, noteId <id>);`;
   if (opts.forCeo) {
     const why = opts.pausedSupport ? "The company's Support agent is paused, so this came to you." : "The company has no Support agent, so this came to you.";
@@ -101,5 +103,5 @@ export function mergeFeedbackNoteWakeText(existing: string | null, incoming: str
   }
   const alreadyCounted = b.entries.some((e) => a.entries.some((x) => x.id === e.id));
   const total = Math.max(entries.length, a.total + (alreadyCounted ? 0 : b.total));
-  return renderFeedbackWake(entries, total, opts);
+  return renderFeedbackWake(entries, total, { ...opts, portal: a.portal || b.portal });
 }

@@ -281,6 +281,10 @@ export type WakeInput = {
   replyLane?: boolean;
   /** BOS-3703: a "decision" wake for the CEO that can wait in the CEO's batch (a lesson card). Other reasons are placed by wake-classes.ts. Not stored. */
   batch?: boolean;
+  /** BOS-4261: the CEO fallback wording for a merged feedback-note wake (no Support agent). Not stored. */
+  feedbackForCeo?: boolean;
+  /** BOS-4261: the company's Support agent is paused, for the CEO fallback wording. Not stored. */
+  feedbackPausedSupport?: boolean;
 };
 
 /**
@@ -2011,7 +2015,8 @@ export function schedulerService(
       const priority = input.priority ?? 2;
       const t = now();
       // Chat runs have their own tools, and a watch report, a tree-stopped brief or a retro (its duty lines go in the prompt) is built from its wake, so none takes a steer.
-      if (note && !input.defer && input.reason !== CHAT_REASON && !isReplyLane(input.reason) && input.reason !== WATCH_REASON && input.reason !== TREE_REASON && input.reason !== RETRO_REASON) {
+      // BOS-4261 review: a feedback note never steers into a live run, so notes always join the one waiting wake (a public portal cannot feed a running agent).
+      if (note && !input.defer && input.reason !== CHAT_REASON && !isReplyLane(input.reason) && input.reason !== WATCH_REASON && input.reason !== TREE_REASON && input.reason !== RETRO_REASON && input.reason !== FEEDBACK_NOTE_REASON) {
         // BOS-3305: a run started by a wake with no ticket of its own (a chased or nudged run whose note names one ticket) is recorded
         // on that ticket but opens in the agent's own folder. A notice for the ticket (a review send-back) steered into it would be
         // read there and could not be acted on, and nothing would start a run in the checkout. Only a review run is the exception
@@ -2070,7 +2075,7 @@ export function schedulerService(
       const replaces = wakeClassOf(input) === "scheduled" && input.reason !== WATCH_REASON && input.reason !== TREE_REASON && input.reason !== FEEDBACK_NOTE_REASON && !!note;
       const mergedNote =
         input.reason === FEEDBACK_NOTE_REASON && note
-          ? mergeFeedbackNoteWakeText(waiting.note, note)
+          ? mergeFeedbackNoteWakeText(waiting.note, note, { forCeo: !!input.feedbackForCeo, pausedSupport: !!input.feedbackPausedSupport })
           : replaces
             ? note
             : listed

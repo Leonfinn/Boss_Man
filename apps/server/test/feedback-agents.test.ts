@@ -80,7 +80,7 @@ describe("features and tickets", () => {
 describe("agents and feedback", () => {
   it("wakes the CEO to triage new feedback when asked to, once at a time", async () => {
     const c = await setup();
-    const feedbackWakes = () => c.db.select().from(wakes).where(and(eq(wakes.agentId, c.ceo.id), eq(wakes.reason, "feedback")));
+    const feedbackWakes = () => c.db.select().from(wakes).where(and(eq(wakes.agentId, c.ceo.id), eq(wakes.reason, "feedback note")));
     await c.req("POST", `/api/companies/${c.company.id}/feedback`, { text: "Off by default." });
     expect(await feedbackWakes()).toEqual([]);
     await c.req("PATCH", `/api/companies/${c.company.id}/feedback-settings`, { ceoTriage: true });
