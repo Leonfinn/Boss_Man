@@ -645,7 +645,7 @@ export function WorkingHoursField({ id, name, value, onChange }: { id: string; n
   );
 }
 
-function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: AgentRow; sources: FundingSource[]; lists: ModelLists | null; refresh: () => Promise<string>; onSaved: () => void; template?: { title: string; instructions: string }; policy?: { rules: ReviewPolicy; companyId: string } | null }) {
+function Edit({ a, sources, currentSource, lists, refresh, onSaved, template, policy }: { a: AgentRow; sources: FundingSource[]; currentSource?: FundingSource | null; lists: ModelLists | null; refresh: () => Promise<string>; onSaved: () => void; template?: { title: string; instructions: string }; policy?: { rules: ReviewPolicy; companyId: string } | null }) {
   const [form, setForm] = useState({ name: a.name, title: a.title ?? "", instructions: a.instructions ?? "", model: a.model ?? "", thinking: a.thinking ?? "", fundingSourceId: a.fundingSourceId ?? "", agentKind: a.agentKind, hours: hoursForm(a.workingHours) });
   // The instructions box is kept in this browser as it is typed (DR-045); it goes once saved.
   const instructionsKey = `agent-instructions/${a.id}`;
@@ -657,7 +657,10 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
   const [undoing, setUndoing] = useState(false);
   // A move from a plan to pay as you go asks for one more press before it saves (BOS-3335).
   const [confirmPayg, setConfirmPayg] = useState(false);
-  const fits = fundingFits(sources, lists);
+  // Keep an agent's stored account visible and untouched on an unrelated edit even when its company can't use it
+  // (BOS-3586 review); the company's usable list still decides any real re-pick.
+  const editSources = currentSource && !sources.some((s) => s.id === currentSource.id) ? [...sources, currentSource] : sources;
+  const fits = fundingFits(editSources, lists);
   // The current source first, so a source that can't pay for the chosen model is re-picked (BOS-3335).
   const nowFits = fitsFundingSources(form.agentKind, form.model, fits, form.fundingSourceId || a.fundingSourceId || null);
   const picked = nowFits.find((s) => s.id === form.fundingSourceId) ?? nowFits[0] ?? null;
@@ -741,7 +744,7 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
           <UnpricedNote kind={picked?.kind} provider={picked?.provider} model={form.model} />
             </div>
             <ThinkingField id={`thinking-${a.id}`} value={form.thinking} onChange={(thinking) => setForm({ ...form, thinking })} />
-            <FundingField id={`funding-${a.id}`} model={form.model} agentKind={form.agentKind} value={form.fundingSourceId} onChange={(fundingSourceId) => { setForm({ ...form, fundingSourceId }); setConfirmPayg(false); }} sources={sources} lists={lists} before={a.fundingSourceId} />
+            <FundingField id={`funding-${a.id}`} model={form.model} agentKind={form.agentKind} value={form.fundingSourceId} onChange={(fundingSourceId) => { setForm({ ...form, fundingSourceId }); setConfirmPayg(false); }} sources={editSources} lists={lists} before={a.fundingSourceId} />
           </div>
           <WorkingHoursField id={`hours-${a.id}`} name={a.name} value={form.hours} onChange={(hours) => setForm({ ...form, hours })} />
           <div className="field">
@@ -1216,7 +1219,7 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
         {a.role === "ceo" && !a.retiredAt && <CeoNotes agentId={a.id} />}
         {open === a.id && (
           <div id={`agent-panel-${a.id}`}>
-            <Edit a={a} sources={usable} lists={models.data} refresh={refreshModels} onSaved={() => changed()} template={a.role === "ceo" ? templates.data?.ceo : templates.data?.templates.find((t) => t.id === a.template)} policy={reviewPolicy.data && company ? { rules: reviewPolicy.data, companyId: company.id } : null} />
+            <Edit a={a} sources={usable} currentSource={a.fundingSourceId ? (srcs.find((s) => s.id === a.fundingSourceId) ?? null) : null} lists={models.data} refresh={refreshModels} onSaved={() => changed()} template={a.role === "ceo" ? templates.data?.ceo : templates.data?.templates.find((t) => t.id === a.template)} policy={reviewPolicy.data && company ? { rules: reviewPolicy.data, companyId: company.id } : null} />
           </div>
         )}
       </li>

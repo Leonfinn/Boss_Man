@@ -142,7 +142,11 @@ describe("paid from follows the model (BOS-3335)", () => {
     stub([agent({ id: "b1", companyId: "c2", name: "Ada", model: "claude-opus-4-5", agentKind: "claude", fundingSourceId: null, funding: null })], [alphaPlan], []);
     const fetchMock = vi.mocked(fetch);
     render(<Agents company={beta} onChanged={() => {}} />);
-    // The install list has Alpha's plan, but Beta cannot use it: the Hire form shows no account and posts none.
+    // The install list has Alpha's plan, but Beta cannot use it: its row offers the setup step to connect one, never
+    // an empty "Choose one" choice, and the Hire form shows no account and posts none.
+    const warning = await screen.findByTestId("no-account-b1");
+    expect(warning.querySelector("a")?.getAttribute("href")).toBe("#/setup");
+    expect(warning.textContent).toContain("Connect one");
     fireEvent.click(await screen.findByRole("button", { name: /hire/i }));
     expect(screen.queryByText(/Alpha Anthropic/)).toBeNull();
     fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Beta Hire" } });
@@ -186,6 +190,25 @@ describe("paid from follows the model (BOS-3335)", () => {
     await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === "PATCH")).toBe(true));
     const patch = fetchMock.mock.calls.find(([, init]) => (init as RequestInit | undefined)?.method === "PATCH")!;
     expect(JSON.parse(String((patch[1] as RequestInit).body))).toMatchObject({ fundingSourceId: "beta" });
+  });
+
+  it("an unrelated edit keeps an agent's stored account even when its company cannot use it (BOS-3586 review)", async () => {
+    const beta: Company = { ...company, id: "c2", name: "Beta Co" };
+    const alphaPlan = source("alpha", "Alpha Anthropic", "anthropic");
+    const betaPlan = source("beta", "Beta Anthropic", "anthropic");
+    // The agent is already stored on Alpha's account, which Beta can't use; Beta has its own usable account too.
+    stub([agent({ id: "b1", companyId: "c2", name: "Ada", model: "claude-opus-4-5", agentKind: "claude", fundingSourceId: "alpha", funding: "Alpha Anthropic", fundingKind: "subscription" })], [alphaPlan, betaPlan], [betaPlan]);
+    const fetchMock = vi.mocked(fetch);
+    render(<Agents company={beta} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Ada" }));
+    fireEvent.change(await screen.findByLabelText("Job title"), { target: { value: "Lead Engineer" } });
+    const save = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    await waitFor(() => expect(save.disabled).toBe(false));
+    fireEvent.click(save);
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === "PATCH")).toBe(true));
+    const patch = fetchMock.mock.calls.find(([, init]) => (init as RequestInit | undefined)?.method === "PATCH")!;
+    const body = JSON.parse(String((patch[1] as RequestInit).body));
+    expect(body.fundingSourceId ?? "alpha").toBe("alpha");
   });
 
   it("still lets the owner save a default-model agent when no connected account can run its harness (BOS-3586)", async () => {
