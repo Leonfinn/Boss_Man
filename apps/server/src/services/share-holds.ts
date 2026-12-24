@@ -2,7 +2,7 @@
 // routine start. The figures come from plan-share.ts, the same as the Funding card's; the rule is share-lending.ts. It never
 // stops a run that is going, and when it can't tell (no weekly reading, a failed read) it holds nothing.
 import { and, eq, gt, gte, isNotNull, isNull, like, lte, or, sql } from "drizzle-orm";
-import { countsOnMeter, meterStanding, SHARE_HELD_LIKE, shareHeldReason, shareReachedLine, type MeterInput, type MeterStanding, type ShareHold } from "@boss-man/shared";
+import { countsOnMeter, meterStanding, SHARE_HELD_LIKE, shareHeldReason, shareHoldEnds, shareReachedLine, type MeterInput, type MeterStanding, type ShareHold } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, costEvents, fundingSources, runs, wakes } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -24,7 +24,7 @@ export const sharesHoldOn = (source: Pick<Source, "kind" | "provider">): boolean
 
 export type ShareCheck =
   | { share: "inside" | "borrow" }
-  /** `until`: the weekly reset that ends the hold whatever happens. */
+  /** `until`: the weekly reset, when it is worked out afresh at the latest. */
   | { share: "held"; hold: ShareHold; until: Date };
 
 type Learned = { at: Date; meters: MeterInput[]; /** The middle cost of a company's finished runs, by company id. */ typical: Map<string, number> };
@@ -62,7 +62,7 @@ export function shareHolds(db: Db, defaultHoldAt: number, log?: (msg: string) =>
 
   /** One scheduling pass: each subscription is worked out once, and again after a start on it. */
   return function pass(t: Date) {
-    // not state: locals of one pass
+    // not state: these four are locals of one pass
     const views = new Map<string, FundingSharesView | null>();
     const standings = new Map<string, MeterStanding[]>();
     const failed = new Set<string>();
@@ -104,7 +104,8 @@ export function shareHolds(db: Db, defaultHoldAt: number, log?: (msg: string) =>
           if (!held) return { share: counted.every((c) => c.inside) ? "inside" : "borrow" };
           const own = view.shares.find((s) => s.companyId === companyId);
           const company = (own ?? view.noShare.find((c) => c.companyId === companyId))!.name;
-          return { share: "held", until: held.until, hold: { company, plan: source.name, why: own ? held.held! : "no_share", lending: view.lending } };
+          const why = own ? (own.percent > 0 ? held.held! : "zero_share") : view.total >= 100 ? "all_shared" : "no_share";
+          return { share: "held", until: held.until, hold: { company, plan: source.name, why, lending: view.lending } };
         } catch (err) {
           failed.add(source.id);
           log?.(`working out the shares of ${source.name} failed, so they hold nothing on this pass: ${(err as Error).message}`);
@@ -142,9 +143,12 @@ export async function shareHeldAgentIds(db: Db, companyId?: string): Promise<Set
   return new Set(rows.map((r) => r.agentId));
 }
 
-/** One hold out of the accounts a wake could have used: the first account's words, naming every account held for the same cause. */
+/**
+ * One hold out of the accounts a wake could have used, naming every account held for the same cause. The first account's
+ * words, or the first whose hold ends by itself, so the owner isn't told the work can't start when another account frees it.
+ */
 export function shareHoldOf(held: ReadonlyArray<Extract<ShareCheck, { share: "held" }>>): string {
-  const { hold } = held[0]!;
+  const { hold } = held.find((h) => shareHoldEnds(h.hold)) ?? held[0]!;
   const plans = held.filter((h) => h.hold.why === hold.why && h.hold.lending === hold.lending).map((h) => h.hold.plan);
   return shareHeldReason({ ...hold, plan: plans.length > 1 ? `${plans.slice(0, -1).join(", ")} and ${plans.at(-1)}` : plans[0]! });
 }

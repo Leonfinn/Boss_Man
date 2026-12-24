@@ -4,13 +4,13 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, like, sql } from "drizzle-orm";
-import { isShareHeldReason, readShareHold, SHARE_HELD_LIKE, type RunnerCommand } from "@boss-man/shared";
+import { isShareHeldReason, readShareHold, SHARE_HELD_LIKE, type RunnerCommand, type ShareHold } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, costEvents, decisions, fundingSources, notifications, quotaSamples, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { OWNER_OVERRIDE_PRIORITY, REVIEW_REASON } from "../src/services/scheduler.js";
 import { saveFundingShares } from "../src/services/funding-shares.js";
-import { SHARE_REACHED_KIND } from "../src/services/share-holds.js";
+import { SHARE_REACHED_KIND, shareHoldOf } from "../src/services/share-holds.js";
 
 // `off` runs the scheduler as it was before shares: the check answers nothing. `meterReads` counts reads of the month of runs.
 const spy = vi.hoisted(() => ({ off: false, meterReads: 0, breakReads: false }));
@@ -407,6 +407,25 @@ describe("a hold that ends by itself", () => {
     expect(await starts()).toBe(true);
   });
 
+  it.each([
+    ["no share while the others add up to 100%", "all_shared", (c: Awaited<ReturnType<typeof overShare>>) => [[c.birch, 100]]],
+    ["a share of 0%", "zero_share", (c: Awaited<ReturnType<typeof overShare>>) => [[c.acme, 0], [c.birch, 60]]],
+  ] as const)("a company with %s: the hold says the reset won't end it, and a share does", async (_, why, shares) => {
+    const c = await overShare({ acme: 0, birch: 5, shares: false });
+    await c.share(c.max.id, shares(c) as unknown as Parameters<typeof c.share>[1], false);
+    await c.wake(c.ada, "assigned", { ticketId: await c.ticket(c.acme, "Tidy the list", c.ada) });
+    await c.tick();
+    expect(readShareHold((await c.wakeOf(c.ada)).statusReason)).toMatchObject({ company: "Acme", why, lending: false });
+    // A new week with its first reading changes nothing.
+    c.clock.t = new Date(RESET.getTime() + 2 * HOUR);
+    await c.reading(c.max.id, 1, 0.1, new Date(RESET.getTime() + 7 * DAY));
+    await c.tick();
+    expect(await c.ran(c.ada)).toHaveLength(0);
+    await c.share(c.max.id, [[c.acme, 20], [c.birch, 60]], false);
+    await c.tick();
+    expect(await c.ran(c.ada)).toHaveLength(1);
+  });
+
   it("a colleague's note held for longer than notes are kept is not dropped", async () => {
     const c = await overShare();
     await c.wake(c.ada, "nudge", { note: "Can you look at the list?" });
@@ -494,6 +513,12 @@ describe("another account", () => {
     const c = await twoAccounts("over");
     await c.tick();
     expect(readShareHold((await c.wakeOf(c.ada)).statusReason!)).toMatchObject({ company: "Acme", plan: "Claude Max and Claude Max 2" });
+  });
+
+  it("never says the work can't start when another account's hold ends by itself", () => {
+    const at = (plan: string, why: ShareHold["why"]) => ({ share: "held" as const, until: RESET, hold: { company: "Acme", plan, why, lending: false } });
+    expect(readShareHold(shareHoldOf([at("Claude Max", "all_shared"), at("Claude Max 2", "over_share")]))).toMatchObject({ plan: "Claude Max 2", why: "over_share" });
+    expect(readShareHold(shareHoldOf([at("Claude Max", "all_shared"), at("Claude Max 2", "all_shared")]))).toMatchObject({ plan: "Claude Max and Claude Max 2", why: "all_shared" });
   });
 
   it("a used-up account's probe still goes, and the company's other work waits with the share as its reason", async () => {
