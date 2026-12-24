@@ -32,7 +32,7 @@ export function uncommittedWarning(uncommitted: UncommittedFiles | undefined): s
   const otherForeign = foreign.filter((f) => !files.includes(f));
   const parts: string[] = [];
   if (overlap.length) {
-    parts.push(`WARNING: the ticket's copy is at an older commit: it may have fallen behind its branch, or hold a staged undo of the last commit. These files in it are not on the branch: ${quoteFileList(overlap)}. The diff below includes them; don't approve code that isn't committed. Don't commit them unless you staged an undo on purpose (then commit it); otherwise restore the copy to its branch head (or ask the CEO if you're unsure how), and look before restoring, since restoring discards an intended undo. Then move the ticket to review again.`);
+    parts.push(`WARNING: the ticket's copy is at an older commit: it may have fallen behind its branch, or hold a staged undo of recent commits. These files in it are not on the branch: ${quoteFileList(overlap)}. The diff below includes them; don't approve code that isn't committed. Don't commit them unless you staged an undo on purpose (then commit it); otherwise restore the copy to its branch head (or ask the CEO if you're unsure how), and look before restoring, since restoring discards an intended undo. Then move the ticket to review again.`);
   }
   if (otherFiles.length) {
     if (foreign.length && !overlap.length) {

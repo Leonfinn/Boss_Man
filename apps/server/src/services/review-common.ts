@@ -181,7 +181,7 @@ export function landingText(r: { outcome: string; detail?: unknown }, ctx: { bra
     case "uncommitted": {
       if (overlappingFiles(d).length) {
         const all = [...new Set([...(d.files ?? []), ...(d.foreign ?? [])])];
-        return `Approved, but not merged: the ticket's copy is at an older commit: it may have fallen behind its branch, or hold a staged undo of the last commit. These files in it aren't on the branch: ${all.slice(0, 10).join(", ")}${all.length > 10 ? ", …" : ""}. Don't commit them unless an undo was intended (then commit it); otherwise the copy needs restoring to its branch head, and look before restoring, since restoring discards an intended undo. The CEO has been told; the branch itself is unchanged.`;
+        return `Approved, but not merged: the ticket's copy is at an older commit: it may have fallen behind its branch, or hold a staged undo of recent commits. These files in it aren't on the branch: ${all.slice(0, 10).join(", ")}${all.length > 10 ? ", …" : ""}. Don't commit them unless an undo was intended (then commit it); otherwise the copy needs restoring to its branch head, and look before restoring, since restoring discards an intended undo. The CEO has been told; the branch itself is unchanged.`;
       }
       if (d.foreign?.length) return `Approved, but not merged: the ticket's copy on the runner holds changes that aren't this ticket's work (${d.foreign.join(", ")}). The CEO has been told; the branch itself is unchanged.`;
       return `Approved, but not merged: some work isn't saved to the branch yet (${(d.files ?? []).join(", ")}). ${back} to commit it.`;

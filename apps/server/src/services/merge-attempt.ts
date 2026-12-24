@@ -508,7 +508,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     const overlap = overlappingFiles(m);
     if (overlap.length) {
       const all = [...new Set([...m.files, ...m.foreign])];
-      const note = `Not merged: the ticket's copy on the runner is at an older commit: it may have fallen behind its branch, or hold a staged undo of the last commit. These files in it aren't on the branch: ${all.slice(0, 10).join(", ")}${all.length > 10 ? ", …" : ""}. Don't commit them unless the author staged an undo on purpose (then commit it); otherwise have them restore the copy to its branch head without committing, and look before restoring, since restoring discards an intended undo. The branch itself is unchanged.`;
+      const note = `Not merged: the ticket's copy on the runner is at an older commit: it may have fallen behind its branch, or hold a staged undo of recent commits. These files in it aren't on the branch: ${all.slice(0, 10).join(", ")}${all.length > 10 ? ", …" : ""}. Don't commit them unless the author staged an undo on purpose (then commit it); otherwise have them restore the copy to its branch head without committing, and look before restoring, since restoring discards an intended undo. The branch itself is unchanged.`;
       if (note !== t.pullRequestNote) {
         await db.update(tickets).set({ pullRequestNote: note }).where(eq(tickets.id, ticketId));
         await record(db, { companyId: t.companyId, ticketId, kind: "merge_failed", summary: note });

@@ -47,7 +47,52 @@ async function copyWithBadCommits(n: number) {
     git(mine.path, "commit", "-qm", `bad change ${i}`);
     files.push(`bad${i}.txt`);
   }
-  return { ws, spec, mine, files: files.sort() };
+  return { ws, spec, mine, files: files.sort(), bare, seed };
+}
+
+const copyState = (dir: string, files: string[]) => ({
+  status: git(dir, "status", "--porcelain"),
+  staged: git(dir, "ls-files", "--stage"),
+  index: readFileSync(path.join(dir, ".git", "index")),
+  app: readFileSync(path.join(dir, "app.txt"), "utf8"),
+  bad: files.filter((f) => f.startsWith("bad")).map((f) => existsSync(path.join(dir, f))),
+});
+
+/** Refuses the move with `files` (and `foreign` when `both`), leaves main and the copy untouched. */
+async function expectRefused(
+  ws: Workspaces,
+  spec: { projectId: string; ticketId: string; repoUrl: string; baseRef: string },
+  bare: string,
+  mine: { path: string },
+  files: string[],
+  both: boolean,
+) {
+  const before = copyState(mine.path, files);
+  const mainBefore = git(bare, "rev-parse", "main");
+  const d = await ws.diff(spec);
+  expect(d.uncommitted?.files.slice().sort()).toEqual(files);
+  if (both) expect((d.uncommitted?.foreign ?? []).slice().sort()).toEqual(files);
+  else expect(d.uncommitted?.foreign).toBeUndefined();
+  for (const r of [await ws.merge(spec, "main", "Merge mine"), await ws.pushForReview(spec, "main")]) {
+    expect(r.status).toBe("uncommitted");
+    expect((r as { files: string[] }).files.slice().sort()).toEqual(files);
+    if (both) expect((r as { foreign?: string[] }).foreign?.slice().sort()).toEqual(files);
+    else expect((r as { foreign?: string[] }).foreign).toBeUndefined();
+  }
+  expect(git(bare, "rev-parse", "main")).toBe(mainBefore);
+  expect(copyState(mine.path, files)).toEqual(before);
+}
+
+/** Moves the copy's branch ahead from outside (plumbing update-ref), leaving its index and files at the old commit. */
+function moveBranchExternally(dir: string, branch: string, file: string) {
+  const scratch = tmp("bm-index-");
+  const withIndex = (...args: string[]) =>
+    execFileSync("git", args, { cwd: dir, encoding: "utf8", env: { ...ENV, GIT_INDEX_FILE: path.join(scratch, "index") } }).trim();
+  writeFileSync(path.join(scratch, file), "newer work\n");
+  withIndex("read-tree", "HEAD");
+  withIndex("update-index", "--add", "--cacheinfo", `100644,${git(dir, "hash-object", "-w", path.join(scratch, file))},${file}`);
+  const commit = git(dir, "commit-tree", withIndex("write-tree"), "-p", "HEAD", "-m", "newer work");
+  git(dir, "update-ref", `refs/heads/${branch}`, commit);
 }
 
 const undo = (dir: string, n: number, form: "revert" | "restore") => {
@@ -133,5 +178,60 @@ describe("diff() on a staged undo of the copy's own commits (BOS-4619)", () => {
     expect(git(mine.path, "ls-files", "--stage")).toBe(before.staged);
     expect(readFileSync(path.join(mine.path, "app.txt"), "utf8")).toBe(before.app);
     expect(files.filter((f) => f.startsWith("bad")).map((f) => existsSync(path.join(mine.path, f)))).toEqual(before.bad);
+  });
+});
+
+describe("a staged undo in a re-made copy or after a branch move in the copy (BOS-4619)", () => {
+  for (const n of [1, 2] as const) {
+    it(`a copy released and made again, with ${n} commit(s) undone, refuses the undo and moves nothing`, async () => {
+      const { ws, spec, mine, files, bare } = await copyWithBadCommits(n);
+      expect((await ws.release(spec)).savedPatch).toBe(false);
+      await ws.ensure(spec);
+      undo(mine.path, n, "restore");
+      await expectRefused(ws, spec, bare, mine, files, true);
+    });
+  }
+
+  it("a staged undo saved as a patch at release, put back and staged in the new copy, is refused", async () => {
+    const { ws, spec, mine, files, bare } = await copyWithBadCommits(2);
+    undo(mine.path, 2, "revert");
+    expect((await ws.release(spec)).savedPatch).toBe(true);
+    await ws.ensure(spec);
+    git(mine.path, "add", "-A");
+    await expectRefused(ws, spec, bare, mine, files, true);
+  });
+
+  it("a staged undo of a merge commit made in the copy is refused", async () => {
+    const { ws, spec, mine, bare, seed } = await copyWithBadCommits(1);
+    writeFileSync(path.join(seed, "incoming.txt"), "from main\n");
+    git(seed, "add", ".");
+    git(seed, "commit", "-qm", "main moves");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    git(mine.path, "fetch", "-q", bare, "main");
+    git(mine.path, "merge", "-q", "--no-ff", "-m", "merge main", "FETCH_HEAD");
+    git(mine.path, "restore", "--source=HEAD~1", "--staged", "--worktree", ".");
+    await expectRefused(ws, spec, bare, mine, ["incoming.txt"], true);
+  });
+
+  it("a staged undo of a fast-forward merge made in the copy is refused", async () => {
+    const { ws, spec, mine, bare, seed } = await copyWithBadCommits(0);
+    writeFileSync(path.join(seed, "incoming.txt"), "from main\n");
+    git(seed, "add", ".");
+    git(seed, "commit", "-qm", "main moves");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    git(mine.path, "fetch", "-q", bare, "main");
+    git(mine.path, "merge", "-q", "FETCH_HEAD");
+    git(mine.path, "restore", "--source=HEAD~1", "--staged", "--worktree", ".");
+    await expectRefused(ws, spec, bare, mine, ["incoming.txt"], true);
+  });
+
+  it("a staged undo after a merge attempt moved a stale copy up is refused", async () => {
+    const { ws, spec, mine, bare } = await copyWithBadCommits(0);
+    moveBranchExternally(mine.path, mine.branch, "newer.txt");
+    expect((await ws.merge(spec, "main", "Merge mine")).status).toBe("merged");
+    expect(git(mine.path, "status", "--porcelain")).toBe("");
+    expect(existsSync(path.join(mine.path, "newer.txt"))).toBe(true);
+    git(mine.path, "restore", "--source=HEAD~1", "--staged", "--worktree", ".");
+    await expectRefused(ws, spec, bare, mine, ["newer.txt"], true);
   });
 });

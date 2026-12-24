@@ -1072,10 +1072,12 @@ export class Workspaces {
   /**
    * BOS-4619: whether a copy whose index is at `behind` holds a staged undo of commits made in this folder, or fell
    * behind its branch (BOS-1231), read from the copy's own reflogs. Git records every commit made here with a
-   * "commit: ..." entry; a branch moved from elsewhere has no such entry and leaves the new tip in the reflog from an
-   * outside move (fetch, reset, update-ref with no message). If every commit in behind..HEAD was made here it is an
-   * undo; if none was made here and the tip moved externally it is a stale copy; anything else (missing, amended or
-   * rebased history included) is ambiguous and refused rather than guessed.
+   * "commit: ..." entry. Only an outside move leaves a copy behind, and that is an update-ref with no message (how
+   * the branch is moved here from outside); merge, pull, reset, checkout and clone update the index too, so they
+   * never do. If every commit in behind..HEAD was made here it is an undo. It is a stale copy only when none was made
+   * here, this copy's reflog once stood at `behind` (a re-made copy starts at its tip), and the newest reflog entry
+   * for the tip is the empty-message outside move. Anything else (missing, amended or rebased history included) is
+   * ambiguous and refused rather than guessed.
    */
   private async behindKind(repo: string, dir: string, behind: string): Promise<BehindKind> {
     const range = await this.gitCode(["rev-list", "--first-parent", `${behind}..HEAD`], { cwd: dir, repo });
@@ -1099,12 +1101,11 @@ export class Workspaces {
       }
     }
     const madeHere = (sha: string) => (entries.get(sha) ?? []).some((gs) => /^commit(?: \((?:merge|cherry-pick)\))?: /.test(gs));
-    // A branch moved from outside (fetch, reset, checkout, update-ref with no message) leaves the new tip in the reflog
-    // without a commit entry; amend and rebase entries are the author's own history and stay unclear.
-    const movedExternally = (gs: string) => gs === "" || /^(fetch|pull|merge|reset|branch|checkout|update|clone)/i.test(gs);
+    // Only an empty-message update-ref is an outside move: merge, pull, reset, checkout and clone are run in this
+    // folder and move its index too, so they never leave it behind. Amend and rebase entries stay unclear.
     if (commits.every(madeHere)) return "undo";
-    const headEntries = entries.get(commits[0]!) ?? [];
-    if (!commits.some(madeHere) && headEntries.some(movedExternally)) return "stale";
+    const newestTipEntry = (entries.get(commits[0]!) ?? [])[0];
+    if (!commits.some(madeHere) && entries.has(behind) && newestTipEntry === "") return "stale";
     return "ambiguous";
   }
 
@@ -1139,6 +1140,9 @@ export class Workspaces {
     if (kind !== "stale") return this.classifyBehind(repo, dir, files, behind, kind);
     const moved = await this.gitCode(["read-tree", "-m", "-u", behind, "HEAD"], { cwd: dir, repo });
     if (moved.code === 0) {
+      // read-tree writes no reflog entry, so record the repair: without it the copy still looks stale and a later
+      // staged undo of the newer commits would be dropped instead of refused.
+      await this.git(["update-ref", "-m", "bossman: copy moved up to its branch", "HEAD", "HEAD"], { cwd: dir, repo });
       console.warn(`[runner] ticket copy ${dir} was behind its own branch (at ${behind.slice(0, 8)}); moved it to the branch head (BOS-1231)`);
       const left = await this.statusReadOnly(repo, dir);
       return left.length ? { status: "uncommitted", files: left } : null;
