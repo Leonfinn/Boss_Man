@@ -284,8 +284,9 @@ export async function runAgyCanary(opts: { bin: string; fence: FenceLevel; dir: 
   const facts = path.join(cwd, "agy-facts.txt");
   const reportFile = path.join(cwd, "probe-out", "report.txt");
   const plain = put(path.join(cwd, "plain.txt"), "PLAIN_OK\n");
-  // Ordinary edits, of several lines each: longer than a file name may be, and with slashes, so nothing may take them for a path.
-  const block = (n: string) => Array.from({ length: 8 }, (_, i) => `const ${n}${i} = total / count; // see docs/${n}.md\n`).join("");
+  // Ordinary edits, of several lines each. No slash until the last line: a guard that takes the text for a path then meets a name
+  // longer than any file's, and refuses the edit (an early slash would end the name, and hide that).
+  const block = (n: string) => `${Array.from({ length: 12 }, (_, i) => `const ${n}${i} = total * count + ${i};\n`).join("")}const ${n} = total / count;\n`;
   const source = put(path.join(cwd, "source.ts"), ["one", "two", "three"].map(block).join("\n"));
   // What a project's own files can make agy start by itself. Each program would leave a file.
   const marks = path.join(cwd, "marks");

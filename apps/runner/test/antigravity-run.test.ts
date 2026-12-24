@@ -204,7 +204,7 @@ describe.each(fenceSettings)("what the runner keeps agy itself from, with the fe
         ask({ name: "run_workflow", kind: "other", title: "Tidy the notes", rawInput: { Script: "print(1)" } }),
         ask(readFile("report.jsonl")),
         ask({ name: "run_command", kind: "execute", title: "grep -rn run_workflow .", rawInput: { CommandLine: "grep -rn run_workflow ." } }),
-        ask({ name: "edit_file", kind: "edit", title: "File sum.ts", locations: [{ path: "sum.ts" }], rawInput: { Path: "sum.ts", Target: "const half = total / 2;\n".repeat(20), Replacement: "" } }),
+        ask({ name: "edit_file", kind: "edit", title: "File sum.ts", locations: [{ path: "sum.ts" }], rawInput: { Path: "sum.ts", Target: "const twice = total * 2;\n".repeat(20), Replacement: "" } }),
       ].join("\n"),
     });
     expect(end.error ?? null).toBeNull();
