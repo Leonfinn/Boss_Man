@@ -708,7 +708,7 @@ describe("stale blockers (R21)", () => {
     // Unmerged and idle for a day, it is a stall like any other.
     ctx.advance(25 * HOUR);
     expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
-    const [card] = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+    const [card] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
 
     // The merge asks the assignee once whether done is still needed.
     await ctx.db.update(tickets).set({ systemState: "watching", mergeCommit: "a".repeat(40) }).where(eq(tickets.id, domain.id));
