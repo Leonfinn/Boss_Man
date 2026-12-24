@@ -25,6 +25,7 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { recordDiffFiles } from "./branch-overlaps.js";
 import { termsOnBranch } from "./branch-owner-terms.js";
+import { sendBackDetail } from "./boss-man-moves.js";
 
 /** The ticket's changes against its base, from the runner that holds its worktree. A review diff is measured from the merge-base with the project's current default branch (BOS-694); a last-turn diff is that turn only. */
 export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, range: "base" | "last_turn" = "base"): Promise<WorkspaceDiff> {
@@ -567,7 +568,15 @@ export async function withdrawStaleSignoff(this: ReviewSelf, ctx: ReviewCtx, tic
 export async function sendBack(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, text: string, reviewer: string, causedByRunId?: string | null) {
   const { deps, ticketWithRepo, tellAgent } = ctx;
   const { t } = await ticketWithRepo(ticketId);
-  await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true });
+  // BOS-4636: Boss Man's own sign-off/merge send-backs are marked structurally, so the stuck-work ledger skips them;
+  // a reviewer's changes-requested send-back is met by the review record, and an owner's or agent's move still raises it.
+  const bossMan = reviewer === "Boss Man";
+  await deps.work.updateTicket(ticketId, {
+    state: "in_progress",
+    overLimit: true,
+    internal: true,
+    ...(bossMan ? { moveReason: "Boss Man sent this back: a new review round is needed", moveDetail: sendBackDetail("new review round needed") } : {}),
+  });
   return tellAgent({ ...t, systemState: "in_progress" }, text, "review", causedByRunId);
 }
 
