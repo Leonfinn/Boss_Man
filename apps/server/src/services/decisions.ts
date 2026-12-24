@@ -1,7 +1,7 @@
 // Decisions (R19–R22, R32): permission requests the policy engine escalates, questions
 // agents raise, engagement offers, stale blockers and stalled runs. Answering one resumes
 // whatever was waiting on it. The open queue is ranked by an explainable score (R20).
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createPermissionLog, type PermissionLog } from "./permission-log.js";
 import { leaveClosedNotice, leaveWithdrawnNotice, parseReplacedBy, reachedOwner, recheckBackBy as backByAt, recheckLine, switchedBackNotice, withdrawnNotice, type ClosedNotice, type ReplacedBy } from "./closed-notice.js";
 import type { NotifyInput } from "./notifications.js";
@@ -371,6 +371,8 @@ export type DecisionContext =
   /** A permission rule the CEO drafted from the owner's plain request; added when they answer ADD_RULE. A "question" kind, so the owner can also answer in their own words. */
   /** A skill the CEO proposed (services/skill-proposals.ts); the owner's answer installs or refuses it. */
   | { type: "skill"; proposalId: string }
+  /** BOS-3819: the CEO asks to take skills out of the library. Only the owner's press on SKILL_REMOVE removes them; the result is posted on `ticketId`. */
+  | { type: "skill_removal"; skills: { id: string; name: string; source: string; pack: string | null }[]; why: string; byAgentId: string; ticketId?: string; result?: { at: string; removed: string[]; left: { name: string; why: string }[] } }
   | { type: "rule_proposal"; rule: { name: string; match: PolicyMatch; outcome: PolicyOutcome } }
   /** A change a workflow retro proposed (workflow_changes); Apply carries it out, Skip leaves things as they are. */
   | { type: "workflow_change"; changeId: string }
@@ -1119,6 +1121,9 @@ export const TEAM_NOT_NOW = "Not now";
 export const MODEL_APPROVE = "Approve";
 export const MODEL_EDIT = "Edit";
 export const MODEL_REJECT = "Reject";
+/** BOS-3819: the two choices on a skill-removal card. */
+export const SKILL_REMOVE = "Remove them";
+export const SKILL_KEEP = "Keep them";
 
 export type AnswerExtra = {
   /** A team plan: which proposed hires (by position) the owner ticked; all of them when absent. */
@@ -1315,6 +1320,8 @@ export type DeployWaitHook = {
 
 type TeamPlanHook = (ctx: Extract<DecisionContext, { type: "team_plan" }>, companyId: string, picks: number[]) => Promise<unknown>;
 type SkillHook = (ctx: Extract<DecisionContext, { type: "skill" }>, companyId: string, answer: string, by: string) => Promise<unknown>;
+/** BOS-3819: removes the skills of an approved removal card (services/skills.ts removeApproved). */
+type SkillRemovalHook = (ctx: Extract<DecisionContext, { type: "skill_removal" }>, companyId: string) => Promise<{ removed: { id: string; name: string; source: string; pack: string | null }[]; left: { name: string; why: string }[] }>;
 /** The workflow retro's side of its decisions (services/retro.ts): a check before Apply, and what to do once answered. */
 export type RetroHook = {
   problemApplying(changeId: string): Promise<string | null>;
@@ -1582,6 +1589,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   let retroHook: RetroHook | null = null;
   let onTeamPlan: TeamPlanHook | null = null;
   let onSkill: SkillHook | null = null;
+  let onSkillRemoval: SkillRemovalHook | null = null;
   let loopHooks: LoopHooks | null = null;
   let selfDeploy: SelfDeployHook | null = null;
   let deployWait: DeployWaitHook | null = null;
@@ -2905,6 +2913,34 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       onSkill = hook;
     },
 
+    setSkillRemovalHook(hook: SkillRemovalHook) {
+      onSkillRemoval = hook;
+    },
+
+    /**
+     * BOS-3819: the CEO's one card to remove skills from the library. Owner-tier and in OWNER_ONLY_ANSWER_TYPES, so the CEO
+     * can neither answer it nor withdraw it as a duplicate. The same set of skills asked twice is the same card.
+     */
+    async raiseSkillRemoval(input: { companyId: string; agentId: string; ticketId?: string; skills: { id: string; name: string; source: string; pack: string | null }[]; why: string }) {
+      const dedupeKey = `skill_removal:${createHash("sha256").update(input.skills.map((s) => s.id).sort().join(",")).digest("hex")}`;
+      const names = input.skills.map((s) => s.name).sort();
+      const question = [
+        `The CEO asks to remove ${names.length === 1 ? "this skill" : `these ${names.length} skills`} from the skill library: ${names.join(", ")}.`,
+        `Why: ${input.why.replace(/\s+/g, " ").trim()}`,
+        `No agent has ${names.length === 1 ? "it" : "them"}. "${SKILL_REMOVE}" takes ${names.length === 1 ? "it" : "them"} out of the library for good: to get ${names.length === 1 ? "it" : "one"} back, ${names.length === 1 ? "it" : "that skill"} has to be proposed and security-reviewed again. "${SKILL_KEEP}" changes nothing.`,
+      ].join("\n\n");
+      // A card that ended (kept, removed, withdrawn) must not block asking about the same skills again.
+      await db.update(decisions).set({ dedupeKey: null }).where(and(eq(decisions.dedupeKey, dedupeKey), ne(decisions.status, "open")));
+      const [row] = await db
+        .insert(decisions)
+        .values({ companyId: input.companyId, kind: "approval", tier: "owner", question, options: [SKILL_REMOVE, SKILL_KEEP], recommendedOption: SKILL_REMOVE, raisedByAgentId: input.agentId, dedupeKey, context: { type: "skill_removal", skills: input.skills, why: input.why, byAgentId: input.agentId, ...(input.ticketId ? { ticketId: input.ticketId } : {}) } })
+        .onConflictDoNothing()
+        .returning({ id: decisions.id });
+      if (row) return { id: row.id, existing: false };
+      const [open] = await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, dedupeKey), eq(decisions.status, "open")));
+      return open ? { id: open.id, existing: true } : null;
+    },
+
     /**
      * The owner's call on a proposed skill. One open decision per proposal. A card that ended
      * without installing (answered after a crash, withdrawn or expired) keeps its dedupe key
@@ -3615,6 +3651,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if (adviceOf(d.context)?.state === "asking") return { id, advice: adviceOf(d.context)! };
       // The CEO proposed the skill on this card, so it must not get to reword the card the owner decides on (BOS-168).
       if (d.kind === "skill") throw new AnswerError("The CEO proposed this skill, so it can't rewrite this card. If something is unclear, ask the CEO about it in chat.");
+      // BOS-3819: the CEO asked to remove these skills, so it must not get to reword the card (and hide which skills go).
+      if ((d.context as DecisionContext).type === "skill_removal") throw new AnswerError("The CEO asked to remove these skills, so it can't rewrite this card. If something is unclear, ask the CEO about it in chat.");
       const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
       if (!ceo || !wake) throw new AnswerError("This company has no CEO to ask.");
       const advice: Advice = { state: "asking", askedAt: now().toISOString(), ...(note ? { note } : {}), ...(adviceOf(d.context)?.originalQuestion ? { originalQuestion: adviceOf(d.context)!.originalQuestion } : {}) };
@@ -3716,6 +3754,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (d.kind === "permission") throw new AnswerError("A permission request has its command and options already. Use outcome advice to tell the owner what it does and whether to allow it.");
         // The CEO proposed this skill, so it must not get to reword the card the owner decides on (BOS-168).
         if (d.kind === "skill") throw new AnswerError("The CEO proposed this skill, so it can't rewrite this card. If something is unclear, the owner can ask the CEO about it in chat.");
+        // BOS-3819: the CEO asked to remove these skills, so it must not get to reword the card (and hide which skills go).
+        if ((d.context as DecisionContext).type === "skill_removal") throw new AnswerError("The CEO asked to remove these skills, so it can't rewrite this card. If something is unclear, the owner can ask the CEO about it in chat.");
         const ctx = d.context as DecisionContext;
         const asking = sql`${decisions.context}->'advice'->>'state' = 'asking'`;
         // The CEO's urgent mark (BOS-1097, BOS-1110): the same stored field escalate sets, so the card pushes once it is on the owner's tier.
@@ -4419,6 +4459,38 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
               throw new AnswerError(`${reason} Boss Man closed this card instead of applying it, so nothing was changed.`);
             }
             throw err instanceof AnswerError ? err : new AnswerError((err as Error).message);
+          }
+        }
+      } else if (ctx.type === "skill_removal") {
+        // BOS-3819: only the owner's press on SKILL_REMOVE removes anything (the CEO can't answer this card: OWNER_ONLY_ANSWER_TYPES).
+        let ceoNote: string;
+        if (answer === SKILL_REMOVE) {
+          try {
+            const done = (await onSkillRemoval?.(ctx, d.companyId)) ?? { removed: [], left: ctx.skills.map((s) => ({ name: s.name, why: "removal is not set up on this server" })) };
+            const removed = done.removed.map((s) => s.name);
+            await db.update(decisions).set({ context: mergeContext({ result: { at: now().toISOString(), removed, left: done.left } }) }).where(eq(decisions.id, id));
+            for (const s of done.removed) await record(db, { companyId: d.companyId, ticketId: ctx.ticketId, kind: "skill.removed_by_owner", summary: `The owner removed the skill ${s.name} from the library on the CEO's request. No agent had it.`, detail: { skillId: s.id, name: s.name, source: s.source, pack: s.pack } });
+            const lines = [removed.length ? `Removed from the skill library: ${removed.join(", ")}.` : "Nothing was removed.", ...(done.left.length ? [`Left in the library: ${done.left.map((l) => `${l.name} (${l.why})`).join("; ")}`] : [])];
+            if (ctx.ticketId) {
+              await db.insert(ticketMessages).values({ companyId: d.companyId, ticketId: ctx.ticketId, author: "system", agentId: null, runId: null, delivery: null, text: lines.join("\n") });
+            }
+            ceoNote = `The owner pressed "${SKILL_REMOVE}". ${lines.join(" ")}`;
+          } catch (err) {
+            // Not an expected refusal: keep the card open so the owner can press again.
+            await db.update(decisions).set({ status: "open", answer: null, answeredAt: null, context: d.context as object }).where(eq(decisions.id, id));
+            throw err;
+          }
+        } else {
+          const keptNames = ctx.skills.map((s) => s.name).sort().join(", ");
+          ceoNote = `The owner pressed "${SKILL_KEEP}" on your request to remove ${keptNames}. Every skill stays in the library.`;
+        }
+        if (wake && ctx.byAgentId) {
+          try {
+            const [raiser] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, ctx.byAgentId), isNull(agents.retiredAt)));
+            const ownerNote = extra.note?.trim();
+            if (raiser) await wake({ agentId: raiser.id, ticketId: ctx.ticketId ?? null, reason: "skill decided", priority: 2, note: `${ceoNote}${ownerNote ? ` Their note: ${ownerNote}` : ""}` });
+          } catch (err) {
+            log(`waking the CEO after skill_removal decision ${id} failed: ${(err as Error).message}`);
           }
         }
       } else if (ctx.type === "skill") {

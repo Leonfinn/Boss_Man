@@ -267,6 +267,11 @@ export const runners = pgTable("runners", {
     /** BOS-3475: the runner's OpenCode databases as of its last clean-up pass (a type change only: the column is jsonb). */
     opencodeDatabases?: { databases: number; bytes: number; freeBytes: number; notIncremental: number; sessions: number; oldestDays: number | null; largestBytes: number };
   }>(),
+  /**
+   * BOS-4051: each ticket's kept scratch size (BOSSMAN_SCRATCH) from the runner's last report that had them (null until then), so
+   * the next run on a ticket over the ceiling is told how big its folder is. The whole list goes with the disk report.
+   */
+  diskScratch: jsonb("disk_scratch").$type<{ ticketId: string; bytes: number }[]>(),
   /** The runner's last report on its add-ons (docs/12); null until it reports one. */
   addons: jsonb("addons").$type<AddonReport[]>(),
   /** What the runner can fence agents with, from its start-up self-test (BOS-321); null until it reports. */
