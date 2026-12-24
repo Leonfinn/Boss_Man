@@ -72,7 +72,8 @@ export async function releaseGoLiveWaiters(this: ReviewSelf, ctx: ReviewCtx, com
       if (now !== t.goLiveWait) await db.update(tickets).set({ goLiveWait: now }).where(eq(tickets.id, t.id));
       continue;
     }
-    if (await releaseGoLive(t, null)) woken++;
+    // A company that puts its own work live carries the CEO's evidence when the later commits are merged too.
+    if (await releaseGoLive(t, t.liveMarkedAt ? (t.liveEvidence ?? "marked live") : null)) woken++;
   }
   return woken;
 }
