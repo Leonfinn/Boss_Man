@@ -261,7 +261,12 @@ export const runners = pgTable("runners", {
   diskCheckedAt: timestamp("disk_checked_at", { withTimezone: true }),
   /** BOS-3455: the whole size of each folder the runner keeps on the host's disk, from its last report that had them (null until then),
    * with the total size of the disk those folders are on, so the server counts them only when that is the server's own data disk. */
-  diskFolders: jsonb("disk_folders").$type<{ totalBytes: number | null; folders: { key: "workspaces" | "runnerData" | "claude" | "opencode"; bytes: number; inDockerVolume: boolean; insideKey?: "workspaces" | "runnerData" | "claude" | "opencode" }[] }>(),
+  diskFolders: jsonb("disk_folders").$type<{
+    totalBytes: number | null;
+    folders: { key: "workspaces" | "runnerData" | "claude" | "opencode"; bytes: number; inDockerVolume: boolean; insideKey?: "workspaces" | "runnerData" | "claude" | "opencode"; inside?: { name: string; bytes: number }[] }[];
+    /** BOS-3475: the runner's OpenCode databases as of its last clean-up pass (a type change only: the column is jsonb). */
+    opencodeDatabases?: { databases: number; bytes: number; freeBytes: number; notIncremental: number; sessions: number; oldestDays: number | null; largestBytes: number };
+  }>(),
   /** The runner's last report on its add-ons (docs/12); null until it reports one. */
   addons: jsonb("addons").$type<AddonReport[]>(),
   /** What the runner can fence agents with, from its start-up self-test (BOS-321); null until it reports. */
@@ -875,6 +880,8 @@ export const wakes = pgTable(
     status: wakeStatus("status").notNull().default("queued"),
     statusReason: text("status_reason"),
     notBefore: timestamp("not_before", { withTimezone: true }),
+    /** DR-099: when its company's share of a subscription first held it; null when it never did. Kept whatever holds it next, so its note is never dropped as out of date. */
+    shareHeldAt: timestamp("share_held_at", { withTimezone: true }),
     runId: uuid("run_id"),
     /** Recovery (R42): the interrupted run this wake picks up from. */
     resumeRunId: uuid("resume_run_id"),
@@ -1433,6 +1440,29 @@ export const reviewRequests = pgTable(
 );
 
 /**
+ * BOS-4656: the base, head and diff-text hash a reviewer run's first `review diff` page read, so every later page
+ * (offset or path) is guaranteed to come from that exact diff. The runner includes uncommitted files, so the text can
+ * change while base and head do not; diffHash catches that too. If the diff changed, the branch moved, the base can no
+ * longer be read, or another run replaced the pin, the page is refused and the reviewer starts again from page 1,
+ * which replaces this row. staleBase keeps BOS-2986's warning on later pages.
+ */
+export const reviewDiffPins = pgTable(
+  "review_diff_pins",
+  {
+    id: id(),
+    ticketId: uuid("ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
+    reviewerAgentId: uuid("reviewer_agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+    runId: uuid("run_id").notNull(),
+    baseCommit: text("base_commit").notNull(),
+    head: text("head").notNull(),
+    diffHash: text("diff_hash").notNull(),
+    staleBase: text("stale_base"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("review_diff_pins_slot").on(t.ticketId, t.reviewerAgentId)],
+);
+
+/**
  * A reviewer's "passed, but hold the merge" (BOS-808). The review itself stays approved; nothing merges while a hold
  * is open. Kept apart from ticket_dependencies so a held ticket is never shown as "Blocked by" nor released by the
  * blocker sweep. One open hold per ticket.
@@ -1586,6 +1616,8 @@ export const checkJobs = pgTable(
     busyAtStart: integer("busy_at_start"),
     /** BOS-1923: each step's seconds as JSON [{name, seconds}], read from the output on the machine; emptied after FULL_LOG_RETENTION_DAYS. */
     stages: text("stages"),
+    /** BOS-4026: each squeezed test file's outcome as JSON [{file, result}], read from SQUEEZE lines on the machine; emptied after FULL_LOG_RETENTION_DAYS. */
+    squeeze: text("squeeze"),
     /** BOS-1923: true once the full check (check-all) ran after the quick one; null when the machine didn't say. */
     ranFull: boolean("ran_full"),
     /** BOS-2218: the machine an out-of-memory retry must not start on while another machine is up: "runner" or a check worker's id. Null for every other job. */
