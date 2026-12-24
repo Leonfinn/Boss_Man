@@ -191,10 +191,13 @@ describe("the CEO's PA (R87)", () => {
   it("pa_escalate holds the owner and briefs the CEO, whose answer returns to the PA chat", async () => {
     const c = await setup();
     const id = await c.ticket("Add checkout");
-    const { client } = await c.ask("Is checkout late?");
+    const { start, client } = await c.ask("Is checkout late?");
     await read(client, id);
     expect(textOf(await client.callTool({ name: "pa_escalate", arguments: { summary: "Checkout is in backlog; I can't tell if it's late." } }))).toContain("Passed to the CEO");
     expect((await c.thread(c.pa.id)).at(-1)).toMatchObject({ role: "assistant", text: "Passing this to the CEO." });
+    // BOS-3866: the holding line answers the owner's question, so it carries that run and sends no push.
+    const inRun = await c.db.select().from(ownerChatMessages).where(eq(ownerChatMessages.runId, start.runId));
+    expect(inRun.map((m) => m.text)).toEqual(expect.arrayContaining(["Is checkout late?", "Passing this to the CEO."]));
     const brief = (await ceoThread(c)).at(-1)!.text;
     expect(brief).toContain("The owner asked: Is checkout late?");
     expect(brief).toContain("What the PA found: Checkout is in backlog; I can't tell if it's late.");
