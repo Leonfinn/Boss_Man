@@ -16,6 +16,8 @@
 // a word list, which a deliberate attacker can beat; closing both needs a sandbox on the runner.
 // The same goes for SQL and sed scripts: their words are matched, not run.
 
+import { envPrints, isEnvironFile, mayShowEnvironment, showsEnvironment, type Redirect as EnvRedirect } from "./env-print.js";
+
 export type Risk = {
   kind: "destroys" | "pushes";
   /** Why, in a few plain words. */
@@ -31,6 +33,77 @@ export type Risk = {
 export const DESTRUCTIVE = String.raw`\brm\s+(?:[^\s;&|]+\s+)*?(?:-[a-zA-Z]*[rf][a-zA-Z]*|--(?:recursive|force))\b|\bfind\b[^;&|\n]*\s-(?:delete|exec(?:dir)?\s+(?:rm|rmdir|unlink|shred|truncate))\b|\bmkfs\b|\bdd\s+if=|\bdocker\s+(rm|rmi|system\s+prune|volume\s+rm)\b|\bgit\s+push\s+.*--force\b|\bzfs\s+destroy\b|\bshred\b`;
 
 export const PUSHING = String.raw`\b(git\s+push|npm\s+publish|docker\s+push)\b`;
+
+const DESTRUCTIVE_SIMPLE = /\b(?:mkfs|shred)\b|\bdd\s+if=|\bdocker\s+(?:rm|rmi|system\s+prune|volume\s+rm)\b|\bzfs\s+destroy\b/i;
+const RM_WORD_RE = /\brm\s+/i;
+// The lookahead finds the r/f, then one greedy run takes the letters: same matches as
+// `-[a-zA-Z]*[rf][a-zA-Z]*\b`, which backtracked quadratically on a long run with no word
+// boundary after it (`-rrrr…_`: 10.6 s at 100,000 characters, BOS-4567 review round 3).
+const RM_FLAG_RE = /(?:^|\s)(?:-(?=[a-zA-Z]*[rf])[a-zA-Z]+|--(?:recursive|force))\b/i;
+const FIND_WORD_RE = /\bfind\b/i;
+const FIND_DESTROY_RE = /\s-(?:delete|exec(?:dir)?\s+(?:rm|rmdir|unlink|shred|truncate))\b/gi;
+const GIT_PUSH_RE = /\bgit\s+push\s+/gi;
+const FORCE_FLAG_RE = /--force\b/i;
+const LINE_END_RE = /[\r\n\u2028\u2029]/;
+
+function matchesGitForcePush(text: string): boolean {
+  GIT_PUSH_RE.lastIndex = 0;
+  let noForceBefore = -1;
+  while (GIT_PUSH_RE.exec(text) !== null) {
+    const start = GIT_PUSH_RE.lastIndex;
+    if (start <= noForceBefore) continue;
+    let lineEnd = start;
+    while (lineEnd < text.length && !LINE_END_RE.test(text[lineEnd]!)) lineEnd++;
+    if (FORCE_FLAG_RE.test(text.slice(start, lineEnd))) return true;
+    noForceBefore = lineEnd;
+  }
+  return false;
+}
+
+/**
+ * Linear-time check for the non-`rm`/`find` branches of `DESTRUCTIVE` (BOS-4567):
+ * `mkfs`, `shred`, `dd if=`, `docker rm/rmi/system prune/volume rm`, `zfs destroy`, and `git push ... --force`.
+ */
+export function matchesNonDeleteDestructive(text: string): boolean {
+  return DESTRUCTIVE_SIMPLE.test(text) || matchesGitForcePush(text);
+}
+
+/**
+ * Linear-time equivalent of `new RegExp(DESTRUCTIVE, "i").test(text)` (BOS-4567).
+ * The raw regex backtracks quadratically on repeated `rm `, `find ` or `git push ` without their
+ * matching flag; scanning linearly preserves exact newline semantics (including `\s` crossing `\n`
+ * in `find ... \n-delete` and `git push\n--force`).
+ */
+export function matchesDestructive(text: string): boolean {
+  if (matchesNonDeleteDestructive(text)) return true;
+  for (const seg of text.split(/[;&|]/)) {
+    const rm = RM_WORD_RE.exec(seg);
+    if (rm && RM_FLAG_RE.test(seg.slice(rm.index + rm[0].length))) return true;
+    // In `DESTRUCTIVE`, `\bfind\b[^;&|\n]*\s-(?:delete|exec...)` allows `\s` right before `-` to be `\n`,
+    // and `\s+` after `-exec` to cross newlines. Scanning each `-delete`/`-exec` match and checking
+    // for `\bfind\b` on its preceding line (without re-scanning any span) stays strictly O(n).
+    FIND_DESTROY_RE.lastIndex = 0;
+    let curLineStart = -1;
+    let curScanFrom = 0;
+    // The line start is carried forward (each newline visited once), never searched back for:
+    // a backward lastIndexOf per match rescans the whole line each time (11.7 s at 800k chars).
+    let lineStart = 0;
+    let nextNl = seg.indexOf("\n");
+    let m: RegExpExecArray | null;
+    while ((m = FIND_DESTROY_RE.exec(seg)) !== null) {
+      if (m.index === 0) continue;
+      while (nextNl >= 0 && nextNl < m.index) {
+        lineStart = nextNl + 1;
+        nextNl = seg.indexOf("\n", lineStart);
+      }
+      const from = lineStart === curLineStart ? curScanFrom : lineStart;
+      if (FIND_WORD_RE.test(seg.slice(from, m.index))) return true;
+      curLineStart = lineStart;
+      curScanFrom = m.index;
+    }
+  }
+  return false;
+}
 
 /** Prefix/suffix of `Risk.why` for benign/unreadable inline interpreter code (routed to CEO / $BOSSMAN_SCRATCH refusal, BOS-4329). */
 export const UNCHECKED_INLINE_WHY_PREFIX = "runs inline ";
@@ -59,8 +132,11 @@ type Word = {
  * named: the command began with `function` or `coproc`, so `NAME { … }` is a body, not a program and its arguments.
  * procIn: its input is redirected from <( ) (`bash < <(curl …)`), so what it reads is made when it runs (BOS-393).
  * elsewhere: it runs inside a container or on another machine, so a relative path isn't the agent's checkout (BOS-393).
+ * redirs, next, keyword, pattern: read by env-print.ts (BOS-4569). Its redirects, the command it pipes into, whether a shell
+ *   keyword came first (`{ cut …`), and whether it is no command but the pattern of a `case` (`env)`).
+ * guess: one of the positions tried because which word is the program can't be told (docker exec, bwrap).
  */
-type Cmd = { words: Word[]; stdin: Word[]; piped: boolean; nested: boolean; named?: boolean; procIn?: boolean; elsewhere?: boolean };
+type Cmd = { words: Word[]; stdin: Word[]; piped: boolean; nested: boolean; named?: boolean; procIn?: boolean; elsewhere?: boolean; redirs?: Array<EnvRedirect & { target: Word }>; next?: Cmd; keyword?: boolean; pattern?: boolean; guess?: "container" | "sandbox" };
 
 const MAX_DEPTH = 6;
 const KEYWORDS = new Set("if then else elif fi do done while until for case esac select ! { } coproc function".split(" "));
@@ -117,9 +193,13 @@ function matchTick(s: string, i: number): number {
   return -1;
 }
 
-/** Reads a shell command into the commands it runs. Commands inside $( ), backticks, <( ) and ${ } are read too. */
-function parse(src: string): { cmds: Cmd[]; unparsed: boolean } {
+/**
+ * Reads a shell command into the commands it runs. Commands inside $( ), backticks, <( ) and ${ } are read too.
+ * `loose`: redirects with no program of their own, `$(< file)` and `done < file`.
+ */
+function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
   const cmds: Cmd[] = [];
+  const loose: Cmd[] = [];
   let unparsed = false;
 
   function run(s: string, depth: number) {
@@ -138,6 +218,9 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean } {
     let brace = false;
     let glob = false;
     let redirect: null | "file" | "here" = null;
+    let redirectAs: { fd: number | null; op: string } = { fd: null, op: ">" };
+    // Open "(" and `case`, innermost last: a ")" straight inside a `case` ends a pattern, not a subshell.
+    const open: Array<"(" | "case"> = [];
     const heredocs: Array<{ delim: string; strip: boolean; expand: boolean; cmd: Cmd }> = [];
 
     // An unquoted expansion; $'…' is quoted, so it isn't split.
@@ -150,24 +233,44 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean } {
       if (!started) return;
       let many = false;
       if (brace && /\{[^{}]*(,|\.\.)[^{}]*\}/.test(word)) dynamic = many = true;
-      // [ on its own (the test command) isn't a pattern; [ab] is.
-      if (glob && /[*?]|\[.*\]/.test(word)) dynamic = many = true;
+      // [ on its own (the test command) isn't a pattern; [ab] is. Linear indexOf avoids O(n^2) `\[.*\]` on repeated `[`.
+      if (glob) {
+        const open = word.indexOf("[");
+        if (/[*?]/.test(word) || (open >= 0 && word.indexOf("]", open + 1) >= 0)) dynamic = many = true;
+      }
       const w: Word = { text: word, dynamic, lead, split, many, quoted };
       if (redirect === "here") cmd.stdin.push(w);
       else if (redirect === "file") {
         // A redirect's target isn't one of the command's words; `< <(…)` feeds the command what <( ) makes (BOS-393).
         if (word.startsWith("<(")) cmd.procIn = true;
+        (cmd.redirs ??= []).push({ ...redirectAs, target: w });
       } else if (cmd.words.length === 0 && !quoted && KEYWORDS.has(word)) {
+        cmd.keyword = true;
         if (word === "function" || word === "coproc") cmd.named = true;
+        else if (word === "case") open.push("case");
+        else if (word === "esac" && open.at(-1) === "case") open.pop();
       } else cmd.words.push(w);
       redirect = null;
       word = "";
       started = dynamic = lead = split = quoted = brace = glob = false;
     };
-    const endCmd = (piped: boolean) => {
+    // The last command that ended in a "|".
+    let from: Cmd | null = null;
+    const endCmd = (piped: boolean, pattern = false, lineBreak = false) => {
       endWord();
       if (cmd.words.length) cmds.push(cmd);
+      else if (cmd.redirs) loose.push(cmd);
+      // `env|set)` in a `case`: each word before the ")" is part of the pattern.
+      if (pattern) {
+        cmd.pattern = true;
+        for (let i = cmds.length - 1; i > 0 && cmds[i - 1]!.next === cmds[i]; i--) cmds[i - 1]!.pattern = true;
+      }
+      const last = cmd;
       cmd = newCmd(piped);
+      if (piped) last.next = cmd;
+      // A line break straight after "|": the program piped into is on the next line.
+      else if (lineBreak && last.piped && !last.words.length && !last.keyword && !last.redirs && from?.next === last) from.next = cmd;
+      if (piped) from = last;
     };
     // The body of a "here document": text between the line after << WORD and a line holding only WORD.
     const readHeredocs = (i: number): number => {
@@ -294,7 +397,8 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean } {
       } else if (c === " " || c === "\t") endWord();
       else if (c === "<" || c === ">" || (c === "&" && s[i + 1] === ">")) {
         // A number right before a redirect (2>) is the stream it redirects, not a word.
-        if (started && !quoted && /^\d+$/.test(word)) word = "", started = false;
+        let fd: number | null = null;
+        if (started && !quoted && /^\d+$/.test(word)) fd = Number(word), word = "", started = false;
         else endWord();
         if (s.startsWith("<<<", i)) {
           i += 2;
@@ -323,6 +427,7 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean } {
           i--;
           heredocs.push({ delim, strip, expand, cmd });
         } else {
+          redirectAs = { fd, op: c };
           if (c === "&") i++;
           else if (c === ">" && /[>|&]/.test(s[i + 1] ?? "")) i++;
           else if (c === "<" && /[&>]/.test(s[i + 1] ?? "")) i++;
@@ -335,7 +440,9 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean } {
           piped = true;
           if (s[i + 1] === "&") i++;
         }
-        endCmd(piped);
+        endCmd(piped, c === ")" && open.at(-1) === "case", c === "\n");
+        if (c === "(") open.push("(");
+        else if (c === ")" && open.at(-1) === "(") open.pop();
         if (c === "\n" && heredocs.length) i = readHeredocs(i + 1);
       } else {
         if (c === "{") brace = true;
@@ -367,7 +474,7 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean } {
   }
 
   run(src, 0);
-  return { cmds, unparsed };
+  return { cmds, unparsed, loose };
 }
 
 const plainWords = (texts: string[]): Word[] => texts.map((text) => ({ text, dynamic: false, lead: false, split: false, many: false, quoted: false }));
@@ -402,6 +509,19 @@ function safeScratchPath(text: string, allowTrailingSlash = false): boolean {
   if (def.split("/").includes("..") || tail.split("/").includes("..")) return false;
   if (!allowTrailingSlash && tail.split("/").pop() === ".") return false;
   return true;
+}
+
+/** BOS-4667: `$BOSSMAN_SCRATCH` bare or with a plain sub-path (also `${…}` and `${…:-/abs}`), for find's paths. */
+const SCRATCH_ROOT_OR_PATH = new RegExp(`^(?:\\$BOSSMAN_SCRATCH(?![\\w])|\\$\\{BOSSMAN_SCRATCH(?::-(/${PLAIN_PATH}))?\\})(/${PLAIN_PATH})?$`);
+
+/**
+ * True when a word is the scratch folder itself or a path under it with no `..` segment (BOS-4667). The runner sets
+ * BOSSMAN_SCRATCH to an absolute path, so the word starts with `/` and can't become a find test or action such as -delete.
+ */
+function scratchRootOrPath(text: string): boolean {
+  const m = SCRATCH_ROOT_OR_PATH.exec(text);
+  if (!m) return false;
+  return !(m[1] ?? "").split("/").includes("..") && !(m[2] ?? "").split("/").includes("..");
 }
 
 /**
@@ -508,6 +628,8 @@ const WRAPPERS: Record<string, string[]> = {
 };
 // Wrappers whose first word after their options is a value (a CPU mask, a priority), not the program.
 const WRAPPERS_WITH_VALUE = new Set(["taskset", "chrt"]);
+// Others whose words are another command, judged on its own: env-print.ts doesn't take those words for files read here.
+const RUNS_ITS_WORDS = new Set("command env timeout watch chroot eval ssh trap su runuser flock script bwrap docker podman kubectl npx".split(" "));
 // Programs given a shell command as an option's value (su -c, flock -c, script -qc, npx -c), and what they run without one.
 const SCRIPT_OPTION: Record<string, (args: Word[]) => Word[]> = {
   su: () => [],
@@ -918,6 +1040,432 @@ function inlineCodeText(prog: string, args: Word[]): string {
   return args.map((a) => a.text).join(" ");
 }
 
+// BOS-4525: inline-code variants that hide an API name behind a computed key or build a write target from pieces.
+// A bracket index or .get() key that concatenates string literals (`f["r"+"mSync"]`, `.get("sys"+"tem")`) hides
+// execution whatever the object's name; Python `vars()`/`__dict__` reach members when indexed/.get()d or called on a
+// module. A write API whose path argument is not one plain literal (concatenation, join, variable, template) can point
+// anywhere, so it goes to the owner like an outside path.
+function inlineLiteralEnd(s: string, at: number): number {
+  const q = s[at];
+  if (q !== "'" && q !== '"' && q !== "`") return -1;
+  for (let i = at + 1; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if (q === "`" && c === "$" && s[i + 1] === "{") return -1;
+    if (c === "\n" || c === "\r") return -1;
+    if (c === q) return i + 1;
+  }
+  return -1;
+}
+
+function inlineLiteralUnclosedStop(s: string, at: number, q: string): number {
+  for (let i = at; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if (c === "\n" || c === "\r") return i;
+    if (q === "`" && c === "$" && s[i + 1] === "{") return i;
+  }
+  return s.length;
+}
+
+function inlineSpace(s: string, at: number): number {
+  while (at < s.length && /\s/.test(s[at]!)) at++;
+  return at;
+}
+
+const JS_REGEX_AFTER = new Set("(,=:[!&|?{};+-*%<>~^".split(""));
+const JS_REGEX_AFTER_WORD = /^(?:return|typeof|case|do|else|in|of|void|yield|await|delete|instanceof|new|throw)$/;
+// JS line terminators: \n, \r, and the raw U+2028 and U+2029 characters.
+const JS_LINE_END_CHARS = "\n\r  ";
+const JS_LINE_END = new RegExp(`[${JS_LINE_END_CHARS}]`);
+
+/**
+ * What jsRegexLiteralEnd has learnt about one piece of code, so scans of it stay linear in total. `failedFrom` maps a line
+ * end to the first slash whose scan ran to it unclosed: a later slash before that line end counts as no regex too. Keyed by
+ * line end, it holds whatever order the slashes are asked in (the write checks start again from the top for each API), and
+ * a failure on one line never touches slashes on another. `ends` remembers each regex already found.
+ */
+type JsRegexState = { failedFrom: Map<number, number>; ends: Map<number, number>; lineEnds?: Int32Array };
+
+function newJsRegexState(): JsRegexState {
+  return { failedFrom: new Map(), ends: new Map() };
+}
+
+/** The index of the first JS line end at or after `at` (code.length when none), from a table built once per state. */
+function jsLineEndAt(code: string, state: JsRegexState, at: number): number {
+  if (!state.lineEnds) {
+    const table = new Int32Array(code.length + 1);
+    let next = code.length;
+    table[code.length] = next;
+    for (let i = code.length - 1; i >= 0; i--) {
+      if (JS_LINE_END_CHARS.includes(code[i]!)) next = i;
+      table[i] = next;
+    }
+    state.lineEnds = table;
+  }
+  return state.lineEnds[at]!;
+}
+
+/**
+ * For JS: the index after a regex literal starting at code[at] ("/"), or -1 when the slash is division or no regex closes
+ * on its line. Skipping regexes keeps a quote, backtick or "//" inside one (`/"/g`, `/[/*]/`) from desynchronising the
+ * scanners (BOS-4525 review). `state` remembers failed scans per line, so a line of unclosed slashes is read once in total
+ * however many scanners or write calls ask (BOS-4525 round 3: a fresh state per write call made the judge quadratic).
+ */
+function jsRegexLiteralEnd(code: string, at: number, state: JsRegexState): number {
+  if (code[at + 1] === "/" || code[at + 1] === "*") return -1;
+  const known = state.ends.get(at);
+  if (known !== undefined) return known;
+  const failedFrom = state.failedFrom.get(jsLineEndAt(code, state, at));
+  if (failedFrom !== undefined && failedFrom <= at) return -1;
+  const fail = (stop: number): number => {
+    const prev = state.failedFrom.get(stop);
+    if (prev === undefined || at < prev) state.failedFrom.set(stop, at);
+    return -1;
+  };
+  let b = at;
+  while (b > 0 && /\s/.test(code[b - 1]!)) b--;
+  if (b > 0) {
+    const p = code[b - 1]!;
+    if (/[\w$]/.test(p)) {
+      let w = b - 1;
+      while (w > 0 && b - w <= 10 && /[\w$]/.test(code[w - 1]!)) w--;
+      if (w > 0 && /[\w$.]/.test(code[w - 1]!)) return -1;
+      if (!JS_REGEX_AFTER_WORD.test(code.slice(w, b))) return -1;
+    } else if (!JS_REGEX_AFTER.has(p)) {
+      return -1;
+    }
+  }
+  let inClass = false;
+  for (let i = at + 1; i < code.length; i++) {
+    const c = code[i]!;
+    if (JS_LINE_END.test(c)) return fail(i);
+    if (c === "\\") {
+      if (i + 1 < code.length && !JS_LINE_END.test(code[i + 1]!)) i++;
+      continue;
+    }
+    if (inClass) {
+      if (c === "]") inClass = false;
+      continue;
+    }
+    if (c === "[") inClass = true;
+    else if (c === "/") {
+      let j = i + 1;
+      while (j < code.length && /[A-Za-z]/.test(code[j]!)) j++;
+      state.ends.set(at, j);
+      return j;
+    }
+  }
+  return fail(code.length);
+}
+
+/** True when s[at] starts two plain string literals joined by `+` (or, as Python also allows, placed side by side). */
+function inlineLiteralConcatAt(s: string, at: number): boolean {
+  let i = inlineSpace(s, at);
+  let open = 0;
+  while (s[i] === "(") {
+    open++;
+    i = inlineSpace(s, i + 1);
+  }
+  const end = inlineLiteralEnd(s, i);
+  if (end < 0) return false;
+  let j = inlineSpace(s, end);
+  while (j < s.length && s[j] === ")" && open > 0) {
+    open--;
+    j = inlineSpace(s, j + 1);
+  }
+  if (s[j] === "+") {
+    let k = inlineSpace(s, j + 1);
+    while (s[k] === "(") k = inlineSpace(s, k + 1);
+    return inlineLiteralEnd(s, k) > 0;
+  }
+  return inlineLiteralEnd(s, j) > 0;
+}
+
+/**
+ * Single linear scan mapping every `(` outside string literals and comments to its matching `)` (or -1 if unclosed).
+ * JS template literals (`...${...}...`) are entered inside `${...}` so calls embedded in templates are still matched.
+ */
+function inlineCallParenPairs(code: string, isPy: boolean): Map<number, number> {
+  const pairs = new Map<number, number>();
+  const stack: number[] = [];
+  const tplBraces: number[] = [];
+  let inTemplate = false;
+  let noSingleUntil = -1;
+  let noDoubleUntil = -1;
+  const regexState = newJsRegexState();
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i]!;
+    if (inTemplate) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === "$" && code[i + 1] === "{") {
+        inTemplate = false;
+        tplBraces.push(0);
+        i++;
+        continue;
+      }
+      if (ch === "`") inTemplate = false;
+      continue;
+    }
+    if (isPy && ch === "#") {
+      while (i < code.length && code[i] !== "\n" && code[i] !== "\r") i++;
+      continue;
+    }
+    if (!isPy && ch === "/" && code[i + 1] === "/") {
+      while (i < code.length && !JS_LINE_END.test(code[i]!)) i++;
+      continue;
+    }
+    if (!isPy && ch === "/" && code[i + 1] === "*") {
+      const end = code.indexOf("*/", i + 2);
+      if (end < 0) break;
+      i = end + 1;
+      continue;
+    }
+    if (!isPy && ch === "/") {
+      const end = jsRegexLiteralEnd(code, i, regexState);
+      if (end > 0) {
+        i = end - 1;
+        continue;
+      }
+    }
+    if (isPy && (code.startsWith('"""', i) || code.startsWith("'''", i))) {
+      const delim = code.slice(i, i + 3);
+      i += 3;
+      while (i < code.length && !code.startsWith(delim, i)) i += code[i] === "\\" ? 2 : 1;
+      if (i >= code.length) break;
+      i += 2;
+      continue;
+    }
+    if ((ch === "'" && i >= noSingleUntil) || (ch === '"' && i >= noDoubleUntil)) {
+      const end = inlineLiteralEnd(code, i);
+      if (end > 0) {
+        i = end - 1;
+        continue;
+      }
+      const stop = inlineLiteralUnclosedStop(code, i + 1, ch);
+      if (ch === "'") noSingleUntil = stop;
+      else noDoubleUntil = stop;
+    }
+    if (!isPy && ch === "`") {
+      inTemplate = true;
+      continue;
+    }
+    if (!isPy && tplBraces.length > 0) {
+      if (ch === "{") {
+        tplBraces[tplBraces.length - 1]!++;
+        continue;
+      }
+      if (ch === "}") {
+        if (tplBraces[tplBraces.length - 1] === 0) {
+          tplBraces.pop();
+          inTemplate = true;
+        } else {
+          tplBraces[tplBraces.length - 1]!--;
+        }
+        continue;
+      }
+    }
+    if (ch === "(") {
+      stack.push(i);
+      continue;
+    }
+    if (ch === ")" && stack.length > 0) pairs.set(stack.pop()!, i);
+  }
+  for (const open of stack) pairs.set(open, -1);
+  return pairs;
+}
+
+const PY_BUILTIN_MODULES = new Set([
+  "os", "sys", "builtins", "__builtins__", "subprocess", "shutil", "posix", "nt",
+  "importlib", "pathlib", "ctypes", "socket", "signal", "pty", "marshal", "pickle",
+]);
+
+function pythonModuleNames(code: string): Set<string> {
+  const names = new Set<string>(PY_BUILTIN_MODULES);
+  for (const m of code.matchAll(/(?:\bfrom\s+[\w.]+\s+)?\bimport\s+([^;\r\n#]+)/g)) {
+    const isFrom = m[0].startsWith("from");
+    for (const item of m[1]!.replace(/[()]/g, "").split(",")) {
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      const asMatch = /\bas\s+([A-Za-z_]\w*)$/.exec(trimmed);
+      if (asMatch) {
+        names.add(asMatch[1]!);
+      } else if (isFrom) {
+        if (/^[A-Za-z_]\w*$/.test(trimmed)) names.add(trimmed);
+      } else if (/^[A-Za-z_][\w.]*$/.test(trimmed)) {
+        names.add(trimmed);
+        names.add(trimmed.split(".")[0]!);
+      }
+    }
+  }
+  return names;
+}
+
+/** End index after one plain single- or double-quoted literal with no escapes or newlines, or -1. */
+function inlinePlainQuoteEnd(s: string, at: number): number {
+  const q = s[at];
+  if (q !== "'" && q !== '"') return -1;
+  for (let i = at + 1; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "\\" || c === "\n" || c === "\r") return -1;
+    if (c === q) return i > at + 1 ? i + 1 : -1;
+  }
+  return -1;
+}
+
+/**
+ * True when code[at] (after whitespace) starts a bracket index `[` or `.get(` call whose key is not one plain string
+ * literal, or whose looked-up value is immediately called (`[...](...)` / `.get(...)(...)`). A plain non-called read of
+ * a literal key on a non-module object (such as `vars(types.SimpleNamespace(a=1))["a"]`) is left alone.
+ */
+function inlineFollowedByUnsafeMemberAccess(code: string, at: number): boolean {
+  const next = inlineSpace(code, at);
+  if (code[next] === "[") {
+    const keyStart = inlineSpace(code, next + 1);
+    const keyEnd = inlinePlainQuoteEnd(code, keyStart);
+    if (keyEnd < 0) return true;
+    const close = inlineSpace(code, keyEnd);
+    if (code[close] !== "]") return true;
+    return code[inlineSpace(code, close + 1)] === "(";
+  }
+  if (code[next] === "." && code.startsWith(".get", next) && !/[\w$]/.test(code[next + 4] ?? "")) {
+    const open = inlineSpace(code, next + 4);
+    if (code[open] !== "(") return false;
+    const keyStart = inlineSpace(code, open + 1);
+    const keyEnd = inlinePlainQuoteEnd(code, keyStart);
+    if (keyEnd < 0) return true;
+    const close = inlineSpace(code, keyEnd);
+    if (code[close] !== ")") return true;
+    return code[inlineSpace(code, close + 1)] === "(";
+  }
+  return false;
+}
+
+/** Dotted identifier immediately before code[at] (ignoring whitespace and grouping parens), or "" if another expression or an already-checked non-module `.__dict__` precedes it. */
+function inlineDottedTargetBefore(code: string, at: number, checkedEnds: Set<number>): string {
+  let end = at;
+  while (end > 0 && /\s/.test(code[end - 1]!)) end--;
+  if (checkedEnds.has(end)) return "";
+  let parens = 0;
+  while (end > 0 && code[end - 1] === ")") {
+    parens++;
+    end--;
+    while (end > 0 && /\s/.test(code[end - 1]!)) end--;
+    if (checkedEnds.has(end)) return "";
+  }
+  let start = end;
+  while (start > 0 && /[\w.]/.test(code[start - 1]!)) {
+    if (checkedEnds.has(start)) return "";
+    start--;
+  }
+  const name = code.slice(start, end);
+  if (!name) return "";
+  let before = start;
+  for (let p = 0; p < parens; p++) {
+    while (before > 0 && /\s/.test(code[before - 1]!)) before--;
+    if (code[before - 1] !== "(") return "";
+    before--;
+  }
+  if (parens > 0 && /[\w$]/.test(code[before - 1] ?? "")) return "";
+  return name;
+}
+
+/** True when inline JS/Python code indexes by, or .get()s, a key made by joining string literals, or Python reaches a member or module via vars()/__dict__. */
+function hasHiddenComputedInlineName(prog: string, code: string): boolean {
+  const isPy = /^(?:python[\d.]*|pypy[\d.]*)$/.test(prog);
+  const isJs = /^(?:node|nodejs|bun|deno)$/.test(prog);
+  if (!isPy && !isJs) return false;
+  let pyModules: Set<string> | undefined;
+  let pyParens: Map<number, number> | undefined;
+  const checkedDictEnds = new Set<number>();
+  let noSingleUntil = -1;
+  let noDoubleUntil = -1;
+  let noBacktickUntil = -1;
+  const regexState = newJsRegexState();
+  const isPyModule = (name: string): boolean => {
+    if (!name) return false;
+    pyModules ??= pythonModuleNames(code);
+    return pyModules.has(name) || pyModules.has(name.split(".")[0]!);
+  };
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i]!;
+    if (
+      (c === "'" && i >= noSingleUntil) ||
+      (c === '"' && i >= noDoubleUntil) ||
+      (c === "`" && i >= noBacktickUntil)
+    ) {
+      const end = inlineLiteralEnd(code, i);
+      if (end > 0) {
+        i = end - 1;
+        continue;
+      }
+      const stop = inlineLiteralUnclosedStop(code, i + 1, c);
+      if (c === "'") noSingleUntil = stop;
+      else if (c === '"') noDoubleUntil = stop;
+      else noBacktickUntil = stop;
+    }
+    if (isJs && c === "/") {
+      const end = jsRegexLiteralEnd(code, i, regexState);
+      if (end > 0) {
+        i = end - 1;
+        continue;
+      }
+    }
+    if (c === "[") {
+      // An index follows a value (a name, a call, an index, a string or `?.`); "[" after anything else starts an array.
+      let b = i;
+      while (b > 0 && /\s/.test(code[b - 1]!)) b--;
+      if (b > 0 && /[\w$)\]'"`.]/.test(code[b - 1]!) && inlineLiteralConcatAt(code, i + 1)) return true;
+      continue;
+    }
+    if (c === "." && code.startsWith(".get", i) && !/[\w$]/.test(code[i + 4] ?? "")) {
+      const open = inlineSpace(code, i + 4);
+      if (code[open] === "(" && inlineLiteralConcatAt(code, open + 1)) return true;
+      continue;
+    }
+    if (!isPy) continue;
+    if (c === "." && code.startsWith(".__dict__", i) && !/[\w$]/.test(code[i + 9] ?? "")) {
+      if (inlineFollowedByUnsafeMemberAccess(code, i + 9) || isPyModule(inlineDottedTargetBefore(code, i, checkedDictEnds))) return true;
+      checkedDictEnds.add(i + 9);
+      continue;
+    }
+    if (c === "v" && code.startsWith("vars", i) && !/[\w$]/.test(code[i - 1] ?? "") && !/[\w$]/.test(code[i + 4] ?? "")) {
+      const open = inlineSpace(code, i + 4);
+      if (code[open] !== "(") continue;
+      pyParens ??= inlineCallParenPairs(code, true);
+      const close = pyParens.get(open);
+      if (close === undefined) continue;
+      if (close < 0) return true;
+      if (inlineFollowedByUnsafeMemberAccess(code, close + 1)) return true;
+      let s = open + 1;
+      let e = close;
+      while (s < e && /\s/.test(code[s]!)) s++;
+      while (e > s && /\s/.test(code[e - 1]!)) e--;
+      while (s < e && code[s] === "(" && pyParens.get(s) === e - 1) {
+        s++;
+        e--;
+        while (s < e && /\s/.test(code[s]!)) s++;
+        while (e > s && /\s/.test(code[e - 1]!)) e--;
+      }
+      if (s < e) {
+        let k = s;
+        while (k < e && /[\w.]/.test(code[k]!)) k++;
+        if (k === e && isPyModule(code.slice(s, e))) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** True when CODE_DELETES/CODE_HIDDEN matched ONLY known benign constructs (BOS-4329); everything else fails closed to owner. */
 function isOnlyBenignInlineCode(prog: string, text: string): boolean {
   const isJs = /^(node|nodejs|bun|deno)$/.test(prog);
@@ -961,7 +1509,19 @@ function decodeNameEscapes(code: string): string {
 // vm and module built-ins run code or load modules the word list misses; .constructor reaches Function without the word.
 const HIDDEN_JS_BUILTIN = /\brequire\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)|\bfrom\s+['"](?:node:)?(?:vm|module)['"]|\bimport\s+['"](?:node:)?(?:vm|module)['"]|\bimport\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)|\bgetBuiltinModule\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)|\b(?:runInNewContext|runInThisContext)\b|\.\s*constructor\b/;
 // Reading process without process.env: env destructuring, any computed index on process, or an env-named key beside process.
-const HIDDEN_PROCESS_ENV = /\{[^{}\r\n]*\benv\b[^{}\r\n]*\}\s*=\s*(?:globalThis\s*\.\s*)?process\b|\bprocess\s*\[|\bprocess\b[^;\r\n]{0,2000}?['"]env['"]/;
+// Destructuring is scanned with non-overlapping `{...}` spans so repeated `env` inside an unclosed `{` stays linear (BOS-4567).
+const PROCESS_DESTRUCTURE = /\{[^{}\r\n]*\}\s*=\s*(?:globalThis\s*\.\s*)?process\b/g;
+const PROCESS_COMPUTED_INDEX = /\bprocess\s*\[/;
+
+function hasHiddenProcessEnv(code: string): boolean {
+  if (PROCESS_COMPUTED_INDEX.test(code)) return true;
+  PROCESS_DESTRUCTURE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = PROCESS_DESTRUCTURE.exec(code)) !== null) {
+    if (/\benv\b/.test(m[0])) return true;
+  }
+  return false;
+}
 
 // BOS-4526: the bare word process anywhere except as the start of a safe named field (process.version, process.argv, ...).
 // BOS-4535: also as a property (this.process, g.process), since any name can stand for the global object. A call of a
@@ -974,12 +1534,13 @@ const REFLECT_READ = /\bReflect\s*\.\s*(?:get|ownKeys|getOwnPropertyDescriptors?
 function hasHiddenInlineExecution(prog: string, code: string): boolean {
   if (HIDDEN_COMPUTED_MEMBER.test(code)) return true;
   if (/^(?:node|nodejs|bun|deno)$/.test(prog) && HIDDEN_JS_BUILTIN.test(code)) return true;
+  if (hasHiddenComputedInlineName(prog, code)) return true;
   return false;
 }
 
 /** True when inline code reads the environment without the usual process.env / os.environ spelling. */
 function hasHiddenInlineSecretRead(code: string, prog = ""): boolean {
-  if (HIDDEN_PROCESS_ENV.test(code)) return true;
+  if (hasHiddenProcessEnv(code)) return true;
   if (/^(?:node|nodejs|bun|deno)$/.test(prog)) {
     // BOS-4526: process passed on as a value (alias, argument, spread) or read by Reflect/descriptor reaches env without
     // the word. Only a named safe field of process is allowed.
@@ -992,7 +1553,142 @@ function hasHiddenInlineSecretRead(code: string, prog = ""): boolean {
   return /\bprocess\b/.test(code) && /(['"])env\1/.test(code);
 }
 
-function splitInlineCallArgs(s: string): string[] {
+/** Pass one `regexState` for every call split from the same code, so unclosed regexes are read once (BOS-4525 round 3). */
+function splitInlineCallArgs(
+  code: string,
+  start: number,
+  end: number,
+  pairs: Map<number, number>,
+  isJs: boolean,
+  regexState: JsRegexState = newJsRegexState(),
+): string[] {
+  const out: string[] = [];
+  let argStart = start;
+  let depth = 0;
+  let noSingleUntil = -1;
+  let noDoubleUntil = -1;
+  let noBacktickUntil = -1;
+  for (let i = start; i < end; i++) {
+    const ch = code[i]!;
+    if (isJs && ch === "/") {
+      const reEnd = jsRegexLiteralEnd(code, i, regexState);
+      if (reEnd > 0 && reEnd <= end) {
+        i = reEnd - 1;
+        continue;
+      }
+    }
+    if (
+      (ch === "'" && i >= noSingleUntil) ||
+      (ch === '"' && i >= noDoubleUntil) ||
+      (ch === "`" && i >= noBacktickUntil)
+    ) {
+      const litEnd = inlineLiteralEnd(code, i);
+      if (litEnd > 0 && litEnd <= end) {
+        i = litEnd - 1;
+        continue;
+      }
+      const stop = inlineLiteralUnclosedStop(code, i + 1, ch);
+      if (ch === "'") noSingleUntil = stop;
+      else if (ch === '"') noDoubleUntil = stop;
+      else noBacktickUntil = stop;
+    }
+    if (ch === "(") {
+      const close = pairs.get(i);
+      if (close !== undefined && close > i && close < end) {
+        i = close;
+        continue;
+      }
+      depth++;
+      continue;
+    }
+    if (ch === "[" || ch === "{") {
+      depth++;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      if (depth > 0) depth--;
+      continue;
+    }
+    if (ch === "," && depth === 0) {
+      out.push(code.slice(argStart, i).trim());
+      argStart = i + 1;
+    }
+  }
+  const tail = code.slice(argStart, end).trim();
+  if (tail !== "") out.push(tail);
+  return out;
+}
+
+/**
+ * The path when arg is one plain quoted string literal with no escapes, template expression or newline; else null.
+ * In Python a raw, unicode or bytes prefix (r"..", u"..", b"..", rb"..") is still one literal; an f-string is not.
+ */
+function inlineLiteralPath(arg: string | undefined, isPy = false): string | null {
+  if (!arg) return null;
+  let t = arg.trim();
+  if (isPy) t = t.replace(/^(?:[rRbB]{1,2}|[uU])(?=['"])/, "");
+  const q = t[0];
+  if ((q !== "'" && q !== '"') || t.length < 3 || t[t.length - 1] !== q) return null;
+  const body = t.slice(1, -1);
+  if (body === "" || /[\r\n\\]/.test(body) || body.includes(q)) return null;
+  return body;
+}
+
+function pathOutsideScratchOrTmp(p: string): boolean {
+  if (p.includes("..") || p.startsWith("~")) return true;
+  if (/^\$(?:\{)?(?:BOSSMAN_SCRATCH|TMPDIR)(?:\})?(?:\/|$)/.test(p)) return false;
+  if (p.startsWith("/")) return !/^\/tmp(?:\/|$)/.test(p) && !/^\/dev\/(?:null|stdout|stderr)$/.test(p);
+  return p.startsWith("$");
+}
+
+function isUnsafeInlineWritePath(arg: string | undefined, isPy = false): boolean {
+  const p = inlineLiteralPath(arg, isPy);
+  return p === null || pathOutsideScratchOrTmp(p);
+}
+
+// os.open flags that only read: O_RDONLY, alone or with flags that change no file.
+const PY_OS_OPEN_READ_ONLY = /^(?:os\s*\.\s*)?O_RDONLY(?:\s*\|\s*(?:os\s*\.\s*)?O_(?:CLOEXEC|NOFOLLOW|DIRECTORY|NONBLOCK|NOCTTY|NOATIME|BINARY|NOINHERIT))*$/;
+
+/**
+ * Parse Python open() args: take mode from the 2nd positional arg or mode=; other keyword args (encoding=, newline=,
+ * errors=) are not modes. For os.open the 2nd argument (or flags=) holds the flags, and only read-only flags don't write.
+ */
+function parsePythonOpenCall(args: string[], osOpen = false): { writes: boolean; pathArg: string | undefined } {
+  if (osOpen) {
+    const pos = args.filter((a) => !/^[A-Za-z_]\w*\s*=(?!=)/.test(a));
+    const flagsKw = args.map((a) => /^flags\s*=(?!=)\s*([\s\S]*)$/.exec(a)).find(Boolean)?.[1];
+    const pathKw = args.map((a) => /^path\s*=(?!=)\s*([\s\S]*)$/.exec(a)).find(Boolean)?.[1];
+    const flags = (flagsKw ?? pos[1] ?? "").trim();
+    return { writes: args.some((a) => a.startsWith("*")) || !PY_OS_OPEN_READ_ONLY.test(flags), pathArg: (pathKw ?? pos[0])?.trim() };
+  }
+  const pos: string[] = [];
+  let fileKw: string | undefined;
+  let modeKw: string | undefined;
+  let hasUnpack = false;
+  for (const arg of args) {
+    if (arg.startsWith("*")) {
+      hasUnpack = true;
+      continue;
+    }
+    const kw = /^([A-Za-z_]\w*)\s*=(?!=)\s*([\s\S]*)$/.exec(arg);
+    if (kw) {
+      if (kw[1] === "file") fileKw = kw[2]!.trim();
+      else if (kw[1] === "mode") modeKw = kw[2]!.trim();
+      continue;
+    }
+    pos.push(arg);
+  }
+  const pathArg = fileKw ?? pos[0];
+  if (hasUnpack || (modeKw !== undefined && pos[1] !== undefined)) return { writes: true, pathArg };
+  const modeArg = modeKw ?? pos[1];
+  if (modeArg === undefined) return { writes: false, pathArg };
+  const mode = inlineLiteralPath(modeArg, true);
+  return { writes: mode === null || /[wax+]/.test(mode), pathArg };
+}
+
+// Main's literal-path check, kept beside the parsing check below so the new scanner can only add cards, never remove one
+// (BOS-4525 review: a regex or f-string the scanner misreads must not let a plain "/etc/x" write through).
+function literalSplitCallArgs(s: string): string[] {
   const out: string[] = [];
   let cur = "";
   let quote = "";
@@ -1015,7 +1711,7 @@ function splitInlineCallArgs(s: string): string[] {
   return out;
 }
 
-function inlineLiteralPath(arg: string | undefined): string | null {
+function literalCallPath(arg: string | undefined): string | null {
   if (!arg) return null;
   const m = /^(?:'([^'\r\n]*)'|"([^"\r\n]*)"|`([^`$\\\r\n]*)`)$/.exec(arg.trim());
   if (!m) return null;
@@ -1024,44 +1720,141 @@ function inlineLiteralPath(arg: string | undefined): string | null {
   return p;
 }
 
-function pathOutsideScratchOrTmp(p: string): boolean {
-  if (p.includes("..") || p.startsWith("~") || p.startsWith("$HOME") || p.startsWith("${HOME}")) return true;
-  if (/^\$(?:\{)?(?:BOSSMAN_SCRATCH|TMPDIR)(?:\})?(?:\/|$)/.test(p)) return false;
-  if (p.startsWith("/")) return !/^\/tmp(?:\/|$)/.test(p) && !/^\/dev\/(?:null|stdout|stderr)$/.test(p);
-  return false;
-}
-
-function pythonModeWrites(modeArg: string | undefined): boolean {
+function literalModeWrites(modeArg: string | undefined): boolean {
   if (!modeArg) return false;
-  const mode = inlineLiteralPath(modeArg);
+  const mode = literalCallPath(modeArg);
   return mode === null || /[wax+]/.test(mode);
 }
 
-/** True when inline code writes, renames, copies or moves to a literal path outside its checkout, scratch or /tmp. */
+/**
+ * Iterates over calls matching `callRe` (which must end with `\(` and have the `g` flag),
+ * yielding the raw argument slice between `(` and the next `)` on the same line.
+ * Strictly linear (BOS-4567): if no `)` appears before `\r`, `\n` or EOF, remember that boundary
+ * (`noCloseBefore`) instead of jumping `lastIndex` past it — a call name before `\n` whose `(`
+ * follows `\n` (matched by `\s*\(`) is still seen, while any later `(` before `noCloseBefore`
+ * skips the inner scan in O(1).
+ */
+function* linearCallArgs(code: string, callRe: RegExp): Generator<string> {
+  callRe.lastIndex = 0;
+  let noCloseBefore = -1;
+  while (callRe.exec(code) !== null) {
+    const start = callRe.lastIndex;
+    if (start <= noCloseBefore) continue;
+    let end = start;
+    while (end < code.length) {
+      const ch = code[end]!;
+      if (ch === ")" || ch === "\r" || ch === "\n") break;
+      end++;
+    }
+    if (end < code.length && code[end] === ")") {
+      yield code.slice(start, end);
+      callRe.lastIndex = end + 1;
+    } else {
+      noCloseBefore = end;
+    }
+  }
+}
+
+const TWO_PATH_CALL = /\b(?:copyFileSync|copyFile|cpSync|renameSync|rename|symlinkSync|symlink|linkSync|shutil\.(?:copy|copy2|copyfile|copytree|move)|os\.(?:rename|replace|symlink|link))\s*\(/g;
+const WRITE_FIRST_CALL = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|truncateSync|mkdirSync|mkdir|chmodSync|chownSync|file_put_contents)\s*\(/g;
+const PY_OPEN_CALL = /\bopen\s*\(/g;
+const PY_PATH_OPEN = /\bPath\s*\(\s*(['"])/g;
+const PY_PATH_WRITE_TAIL = /\s*\)\s*\.\s*(?:write_text|write_bytes|touch|mkdir|unlink|rmdir)\s*\(/y;
+
+/** True when inline code writes, renames, copies or moves to a literal path outside its checkout, scratch or /tmp (main's check). */
+function writesOutsideInlineLiteral(isPy: boolean, code: string): boolean {
+  for (const rawArgs of linearCallArgs(code, TWO_PATH_CALL)) {
+    for (const arg of literalSplitCallArgs(rawArgs).slice(0, 2)) {
+      const p = literalCallPath(arg);
+      if (p !== null && pathOutsideScratchOrTmp(p)) return true;
+    }
+  }
+  for (const rawArgs of linearCallArgs(code, WRITE_FIRST_CALL)) {
+    const p = literalCallPath(literalSplitCallArgs(rawArgs)[0]);
+    if (p !== null && pathOutsideScratchOrTmp(p)) return true;
+  }
+  if (!isPy) return false;
+  for (const rawArgs of linearCallArgs(code, PY_OPEN_CALL)) {
+    const args = literalSplitCallArgs(rawArgs);
+    const p = literalCallPath(args[0]);
+    if (p !== null && pathOutsideScratchOrTmp(p) && literalModeWrites(args[1])) return true;
+  }
+  PY_PATH_OPEN.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  let noQuoteBefore = -1;
+  while ((m = PY_PATH_OPEN.exec(code)) !== null) {
+    const q = m[1]!;
+    const start = PY_PATH_OPEN.lastIndex;
+    if (start <= noQuoteBefore) continue;
+    let end = start;
+    while (end < code.length) {
+      const ch = code[end]!;
+      if (ch === "'" || ch === '"' || ch === "\r" || ch === "\n") break;
+      end++;
+    }
+    if (end < code.length && code[end] === q) {
+      PY_PATH_WRITE_TAIL.lastIndex = end + 1;
+      if (PY_PATH_WRITE_TAIL.test(code) && pathOutsideScratchOrTmp(code.slice(start, end))) return true;
+    } else if (end === code.length || code[end] === "\r" || code[end] === "\n") {
+      // Remember the line-end boundary without jumping `lastIndex`, so a `Path` before `\n`
+      // whose `(` follows `\n` is still matched.
+      noQuoteBefore = end;
+    }
+  }
+  return false;
+}
+
+// The parsing check's write APIs, per language: the bare JS names would also match Python methods that write nothing
+// (pandas df.rename(columns=...)) or are checked another way (Path(...).mkdir(exist_ok=True)).
+const JS_TWO_PATH_WRITE = /\b(?:copyFileSync|copyFile|cpSync|renameSync|rename|symlinkSync|symlink|linkSync)\s*\(/g;
+const JS_FIRST_PATH_WRITE = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|truncateSync|mkdirSync|mkdir|chmodSync|chownSync)\s*\(/g;
+const PY_TWO_PATH_WRITE = /\b(?:shutil\s*\.\s*(?:copy|copy2|copyfile|copytree|move)|os\s*\.\s*(?:rename|replace|symlink|link))\s*\(/g;
+const PY_FIRST_PATH_WRITE = /\bos\s*\.\s*mkdir\s*\(/g;
+
+/** True when inline JS/Python code writes, renames, copies, moves or links to an unknown or outside path. */
 function writesOutsideInline(prog: string, code: string): boolean {
   const isJs = /^(?:node|nodejs|bun|deno)$/.test(prog);
   const isPy = /^(?:python[\d.]*|pypy[\d.]*)$/.test(prog);
   if (!isJs && !isPy) return false;
-  const twoPath = /\b(?:copyFileSync|copyFile|cpSync|renameSync|rename|symlinkSync|symlink|linkSync|shutil\.(?:copy|copy2|copyfile|copytree|move)|os\.(?:rename|replace|symlink|link))\s*\(([^)\r\n]*)\)/g;
-  for (const m of code.matchAll(twoPath)) {
-    for (const arg of splitInlineCallArgs(m[1]!).slice(0, 2)) {
-      const p = inlineLiteralPath(arg);
-      if (p !== null && pathOutsideScratchOrTmp(p)) return true;
-    }
-  }
-  const writeFirst = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|truncateSync|mkdirSync|mkdir|chmodSync|chownSync|file_put_contents)\s*\(([^)\r\n]*)\)/g;
-  for (const m of code.matchAll(writeFirst)) {
-    const p = inlineLiteralPath(splitInlineCallArgs(m[1]!)[0]);
-    if (p !== null && pathOutsideScratchOrTmp(p)) return true;
-  }
+  return writesOutsideInlineParsed(isPy, code) || writesOutsideInlineLiteral(isPy, code);
+}
+
+/** The parsing check: a write API whose path is not one plain literal inside checkout, scratch or /tmp. */
+function writesOutsideInlineParsed(isPy: boolean, code: string): boolean {
+  let pairs: Map<number, number> | undefined;
+  const parenPairs = (): Map<number, number> => (pairs ??= inlineCallParenPairs(code, isPy));
+  // One regex state for every JS write call below: a fresh one per call re-read the rest of the line for each call.
+  const regexState = newJsRegexState();
+  // A "(" missing from the map sits in a string or comment as the scanner reads it; main's literal check still sees it.
+  const checkCallPaths = (openIdx: number, count: number): boolean => {
+    const closeIdx = parenPairs().get(openIdx);
+    if (closeIdx === undefined) return false;
+    if (closeIdx < 0) return true;
+    return splitInlineCallArgs(code, openIdx + 1, closeIdx, parenPairs(), !isPy, regexState)
+      .slice(0, count)
+      .some((a) => isUnsafeInlineWritePath(a, isPy));
+  };
+  for (const m of code.matchAll(isPy ? PY_TWO_PATH_WRITE : JS_TWO_PATH_WRITE)) if (checkCallPaths(m.index! + m[0].length - 1, 2)) return true;
+  for (const m of code.matchAll(isPy ? PY_FIRST_PATH_WRITE : JS_FIRST_PATH_WRITE)) if (checkCallPaths(m.index! + m[0].length - 1, 1)) return true;
   if (!isPy) return false;
-  for (const m of code.matchAll(/\bopen\s*\(([^)\r\n]*)\)/g)) {
-    const args = splitInlineCallArgs(m[1]!);
-    const p = inlineLiteralPath(args[0]);
-    if (p !== null && pathOutsideScratchOrTmp(p) && pythonModeWrites(args[1])) return true;
+  for (const m of code.matchAll(/\b(os\s*\.\s*)?open\s*\(/g)) {
+    const openIdx = m.index! + m[0].length - 1;
+    const closeIdx = parenPairs().get(openIdx);
+    if (closeIdx === undefined) continue;
+    if (closeIdx < 0) return true;
+    const args = splitInlineCallArgs(code, openIdx + 1, closeIdx, parenPairs(), false);
+    const { writes, pathArg } = parsePythonOpenCall(args, m[1] !== undefined);
+    if (writes && isUnsafeInlineWritePath(pathArg, true)) return true;
   }
-  for (const m of code.matchAll(/\bPath\s*\(\s*(['"])([^'"\r\n]*)\1\s*\)\s*\.\s*(?:write_text|write_bytes|touch|mkdir|unlink|rmdir)\s*\(/g)) {
-    if (pathOutsideScratchOrTmp(m[2]!)) return true;
+  const pathWriteSuffix = /\s*\.\s*(?:write_text|write_bytes|touch|mkdir|unlink|rmdir)\s*\(/y;
+  for (const m of code.matchAll(/\bPath\s*\(/g)) {
+    const openIdx = m.index! + m[0].length - 1;
+    const closeIdx = parenPairs().get(openIdx);
+    if (closeIdx === undefined || closeIdx < 0) continue;
+    pathWriteSuffix.lastIndex = closeIdx + 1;
+    if (!pathWriteSuffix.test(code)) continue;
+    const args = splitInlineCallArgs(code, openIdx + 1, closeIdx, parenPairs(), false);
+    if (args.length !== 1 || isUnsafeInlineWritePath(args[0], true)) return true;
   }
   return false;
 }
@@ -1084,17 +1877,55 @@ SQL_CLIENTS.sqlite = SQL_CLIENTS.sqlite3!;
 const SQL_DESTROYS = /\b(drop|truncate|delete|program|system|load_extension)\b|\\!|\\gexec|\\(o|out|g|gx|w|write)\s*['"]?\||\.(shell|system|load)\b|\.(output|once|import|read)\s+['"]?\|/i;
 
 /**
+ * Linear-time check for sed's `s<delim>...<delim><flags>` on each line (BOS-4567): the regex
+ * `\bs([^\w\s\\]).*\3...` backtracked quadratically on repeated `s/`. Tracking the opening
+ * delimiters seen on the current line checks each character once.
+ */
+function hasSedSubstFlag(script: string, flagTail: RegExp): boolean {
+  for (const line of script.split(/[\r\n]/)) {
+    const seen = new Set<string>();
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i]!;
+      if (seen.has(ch)) {
+        flagTail.lastIndex = i + 1;
+        if (flagTail.test(line)) return true;
+      }
+      if (ch === "s" && (i === 0 || !/\w/.test(line[i - 1]!)) && i + 1 < line.length) {
+        const delim = line[i + 1]!;
+        if (/[^\w\s\\]/.test(delim)) {
+          // Check whether `delim` at i + 1 is itself a closing delimiter for an earlier `s<delim>` before adding it.
+          if (seen.has(delim)) {
+            flagTail.lastIndex = i + 2;
+            if (flagTail.test(line)) return true;
+          }
+          seen.add(delim);
+          i++;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// Use horizontal whitespace only (`[^\S\r\n\u2028\u2029]*`) and rely on `^` with `m` for line breaks so
+// repeated newlines don't backtrack quadratically (BOS-4567).
+const SED_EXEC_CMD = /(^|[;{}!\d$/,])[^\S\r\n\u2028\u2029]*e(?=\s|;|}|$)/m;
+const SED_EXEC_FLAGS = /[gpiImMw\d]*e[gpiImM\d]*(?:\s|;|}|$)/y;
+const SED_WRITES_CMD = /(^|[;{}!\d$/,])[^\S\r\n\u2028\u2029]*[wW](?=\s|\/|$)/m;
+const SED_WRITES_FLAGS = /[gpiImMe\d]*[wW]/y;
+
+/**
  * A sed script that runs a shell command: GNU sed's `e` command (`1e rm -rf x`) or the `e` flag of `s`
  * (s/x/rm -rf y/e). Matched on the text, so a lone ` e ` in replacement text asks needlessly.
  */
-const SED_EXEC = /(^|[;\n{}!\d$/,])\s*e(\s|;|}|$)|\bs([^\w\s\\]).*\3[gpiImMw\d]*e[gpiImM\d]*(\s|;|}|$)/m;
+export const sedExecs = (script: string): boolean => SED_EXEC_CMD.test(script) || hasSedSubstFlag(script, SED_EXEC_FLAGS);
 
 /**
  * A sed script that can write a file: the `w` / `W` command or the `w` flag of `s` (`s/a/b/w FILE` creates FILE even
  * when the input is /dev/null). Matched on the text and on purpose wide (BOS-680): a stray `w` only means the
  * do-nothing `sed -i … /dev/null` is judged as an edit, as before.
  */
-const SED_WRITES = /(^|[;\n{}!\d$/,])\s*[wW](\s|\/|$)|\bs([^\w\s\\]).*\3[gpiImMe\d]*[wW]/m;
+export const sedWrites = (script: string): boolean => SED_WRITES_CMD.test(script) || hasSedSubstFlag(script, SED_WRITES_FLAGS);
 
 /**
  * In-place edits (sed -i, perl -i), decided on purpose (BOS-393). Agents edit files in their own
@@ -1228,10 +2059,31 @@ function inPlaceSwitches(args: Word[], joined: string, valued = "", codeLetters 
  * A command Boss Man can't read (unbalanced quotes, nesting too deep, an error) counts as destroying.
  */
 export function commandRisks(command: string | string[]): Risk[] {
+  return readCommand(command).risks;
+}
+
+/**
+ * True when a shell command puts environment values on show (BOS-4569, env-print.ts): `env`, `printenv GIT_TOKEN`, `export -p`,
+ * `cat /proc/self/environ`. False for a command Boss Man can't read: that one goes to a card already.
+ */
+export function printsEnvironment(command: string | string[]): boolean {
+  return mayShowEnvironment(typeof command === "string" ? command : command.join(" ")) && readCommand(command).printsEnv;
+}
+
+function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: boolean } {
   const risks: Risk[] = [];
+  let printsEnv = false;
+  let unread = false;
   try {
     const whole = typeof command === "string" ? command : command.join(" ");
-    const top = typeof command === "string" ? parse(command) : { cmds: [{ words: plainWords(command), stdin: [], piped: false, nested: false }], unparsed: false };
+    const top = typeof command === "string" ? parse(command) : { cmds: [{ words: plainWords(command), stdin: [], piped: false, nested: false }], unparsed: false, loose: [] };
+    unread = top.unparsed;
+    const inProc = /\bcd\s+(?:--\s+)?\/+proc\b/.test(whole.replace(/['"\\]/g, ""));
+    // `$(< /proc/self/environ)` and `done < /proc/self/environ` have no program to judge.
+    const looseReads = (cmds: Cmd[]) => {
+      if (cmds.some((c) => c.redirs!.some((r) => r.op === "<" && isEnvironFile(r.target, inProc)))) printsEnv = true;
+    };
+    looseReads(top.loose);
     // BOS-1454 / BOS-4027: false when the command could change $BOSSMAN_SCRATCH, $TMPDIR or $IFS, or can't be read.
     const kept = top.unparsed ? { roots: false, scratch: false } : rootsKept(whole);
     let roots = kept.roots;
@@ -1259,9 +2111,9 @@ export function commandRisks(command: string | string[]): Risk[] {
     // Also collected from every nested script readScript parses (`bash -c "export …; git gc"`); the list is shared, so an inner script inherits the outer one.
     const collectEnv = (cmds: Cmd[]) => {
       for (const c of cmds) {
-        let ws = c.words;
-        while (ws.length && /^[A-Za-z_]\w*\+?=/.test(ws[0]!.text)) ws = ws.slice(1);
-        const assigns = ws.length === 0 ? c.words : /^(export|declare|typeset|readonly|local)$/.test(ws[0]!.text) ? ws.slice(1) : [];
+        let k = 0;
+        while (k < c.words.length && /^[A-Za-z_]\w*\+?=/.test(c.words[k]!.text)) k++;
+        const assigns = k === c.words.length ? c.words : /^(export|declare|typeset|readonly|local)$/.test(c.words[k]!.text) ? c.words.slice(k + 1) : [];
         for (const a of assigns) if (/^(GIT_CONFIG_\w+|GIT_DIR)\+?=/.test(a.text)) scriptEnv.push(a);
       }
     };
@@ -1272,6 +2124,8 @@ export function commandRisks(command: string | string[]): Risk[] {
       if (depth > MAX_DEPTH) return add("destroys", "commands nested too deeply to read", [], false);
       const p = parse(script);
       if (p.unparsed) add("destroys", "Boss Man couldn't read a script it runs", plainWords([script]), false);
+      if (p.unparsed) unread = true;
+      looseReads(p.loose);
       collectEnv(p.cmds);
       checkRootAssigns(p.cmds);
       for (const c of p.cmds) judge({ ...c, nested: true, elsewhere }, depth, false);
@@ -1284,18 +2138,22 @@ export function commandRisks(command: string | string[]): Risk[] {
       // VAR=value words in front of the command: git reads its config from GIT_CONFIG_* among them (BOS-1061).
       const envPrefix: Word[] = [];
       for (let hops = 0; hops < 12; hops++) {
-        while (w.length && /^[A-Za-z_]\w*\+?=/.test(w[0]!.text)) envPrefix.push(w[0]!), (w = w.slice(1));
+        let k = 0;
+        while (k < w.length && /^[A-Za-z_]\w*\+?=/.test(w[k]!.text)) envPrefix.push(w[k++]!);
         // A keyword after a wrapper (time { rm …; }, time ! rm …) starts the command that follows it.
-        while (w.length && !w[0]!.quoted && KEYWORDS.has(w[0]!.text)) {
-          if (w[0]!.text === "function" || w[0]!.text === "coproc") named = true;
-          w = w.slice(1);
+        while (k < w.length && !w[k]!.quoted && KEYWORDS.has(w[k]!.text)) {
+          if (w[k]!.text === "function" || w[k]!.text === "coproc") named = true;
+          k++;
         }
+        if (k > 0) w = w.slice(k);
         // `function f { rm …; }` and `coproc f { rm …; }` reach here as `f { rm …`: the body starts after the `{`.
         // Only after one of those keywords: elsewhere a second word `{` is just an argument, and
         // `truncate { -s0 x` runs truncate (BOS-116 round 15, Jane).
         if (named && w.length > 2 && !w[1]!.quoted && w[1]!.text === "{") w = w.slice(2);
         named = false;
         const first = w[0];
+        // `f=/proc/self/environ; cat "$f"`: the file is named here, so this is where it is seen.
+        if (envPrefix.some((x) => isEnvironFile(x, false))) printsEnv = true;
         if (!first) return;
         const all = w;
         const plain = !cmd.nested && !wrapped && !bulk && all.every((x) => !x.dynamic && !x.quoted);
@@ -1305,6 +2163,13 @@ export function commandRisks(command: string | string[]): Risk[] {
         if (first.dynamic && !trustedScratchProgram) return destroys("runs a program whose name is only known when it runs");
         const prog = first.text.split("/").pop()!;
         const args = w.slice(1);
+        // BOS-4569. In a container every position is tried, and a word such as a service named `env` would be taken for the program.
+        if (!cmd.pattern && cmd.guess !== "container") {
+          // xargs runs another program but reads its own input (-a FILE, < FILE).
+          const own = prog === "xargs" ? args.slice(0, args.length - afterOptions(args, WRAPPERS["xargs"]).length) : args;
+          const runsAnother = prog !== "xargs" && (Object.hasOwn(WRAPPERS, prog) || WRAPPERS_WITH_VALUE.has(prog) || RUNS_ITS_WORDS.has(prog));
+          if (showsEnvironment(prog, own, cmd, { inProc, runsAnother, builtins: !cmd.guess })) printsEnv = true;
+        }
 
         // What a shell or `source` reads when its script comes from the input stream: a here-doc or here-string
         // is read like any script; a pipe or < <( ) gives code made when it runs, so it goes to the owner (BOS-393).
@@ -1340,7 +2205,7 @@ export function commandRisks(command: string | string[]): Risk[] {
           words.forEach((x, i) => {
             // After `--` no word is an option's value: `kubectl exec p -- $X` runs $X (BOS-4034).
             if (x.dynamic && (i === 0 || (words[i - 1]!.text.startsWith("-") && words[i - 1]!.text !== "--"))) return;
-            judge({ ...cmd, words: words.slice(i), nested: true, elsewhere: true }, depth + 1, bulk);
+            judge({ ...cmd, words: words.slice(i), nested: true, elsewhere: true, guess: "container" }, depth + 1, bulk);
           });
         };
         // docker/podman compose and the standalone docker-compose/podman-compose, given the words after `compose`
@@ -1367,10 +2232,12 @@ export function commandRisks(command: string | string[]): Risk[] {
           // path isn't the agent's checkout. Its options take one or two values (--setenv VAR VAL), so which word is
           // the program can't be told: judge every position as elsewhere, like docker exec (BOS-571).
           const rest = afterOptions(args);
+          containerWords += rest.length;
+          if (depth >= MAX_DEPTH || containerWords > 2000) return destroys("too many commands inside containers to read");
           rest.forEach((x, i) => {
             // After `--` no word is an option's value: `bwrap --ro-bind / / -- $X` runs $X (BOS-4034).
             if (x.text.startsWith("-") || (x.dynamic && i > 0 && rest[i - 1]!.text.startsWith("-") && rest[i - 1]!.text !== "--")) return;
-            judge({ ...cmd, words: rest.slice(i), nested: true, elsewhere: true }, depth + 1, bulk);
+            judge({ ...cmd, words: rest.slice(i), nested: true, elsewhere: true, guess: cmd.guess ?? "sandbox" }, depth + 1, bulk);
           });
           return;
         }
@@ -1399,9 +2266,15 @@ export function commandRisks(command: string | string[]): Risk[] {
           if (split >= 0) {
             const a = args[split]!;
             const text = a.text.includes("=") ? a.text.slice(a.text.indexOf("=") + 1) : args[split + 1]?.text ?? "";
-            return readScript([text, ...args.slice(split + 2).map((x) => x.text)].join(" "), depth + 1, cmd.elsewhere);
+            // Read as `env <text>`: what -S holds can be assignments or options only, and then env prints (BOS-4569).
+            return readScript(["env", text, ...args.slice(split + 2).map((x) => x.text)].join(" "), depth + 1, cmd.elsewhere);
           }
           w = afterOptions(args, ["-u", "--unset", "-C", "--chdir"]);
+          const own = args.slice(0, args.length - w.length);
+          // -Sprintenv, -vSprintenv: the text joined to the option.
+          const joined = own.findIndex((a) => /^-[iv0]*S./.test(a.text));
+          if (joined >= 0) return readScript(["env", own[joined]!.text.replace(/^-[iv0]*S/, ""), ...args.slice(joined + 1).map((x) => x.text)].join(" "), depth + 1, cmd.elsewhere);
+          if (!cmd.pattern && cmd.guess !== "container" && w.every((x) => /^[A-Za-z_]\w*\+?=/.test(x.text)) && envPrints(own, cmd)) printsEnv = true;
           wrapped = true;
           continue;
         }
@@ -1505,8 +2378,9 @@ export function commandRisks(command: string | string[]): Risk[] {
           const valued = (i: number) => i > 0 && (/^(-[a-zA-Z]*[fC]|--file|--directory)$/.test(args[i - 1]!.text) || (i === 1 && /^[a-zA-Z]*f$/.test(args[0]!.text)));
           // BOS-4027: an unquoted $BOSSMAN_SCRATCH/<dir> as the value of -C/--directory expands to one absolute path
           // with no spaces (the runner sets BOSSMAN_SCRATCH, and `scratch` guarantees it wasn't changed or IFS-split).
+          const firstDashDash = args.findIndex((x) => x.text === "--");
           const scratchDirArg = (a: Word, i: number): boolean => {
-            if (!scratch || cmd.elsewhere || a.many || args.slice(0, i).some((x) => x.text === "--")) return false;
+            if (!scratch || cmd.elsewhere || a.many || (firstDashDash >= 0 && firstDashDash < i)) return false;
             const prev = i > 0 ? args[i - 1]!.text : "";
             const afterC = (/^-[xctruvzjJpkmhoOwalPSUW]*C$/.test(prev) || prev === "--directory") && !valued(i - 1);
             if (afterC && safeScratchPath(a.text, true)) return true;
@@ -1546,7 +2420,10 @@ export function commandRisks(command: string | string[]): Risk[] {
             // A single word after -name and the like is only that test's value: find . -name "$PAT".
             const a = args[i]!;
             const value = i > 0 && FIND_VALUED.has(args[i - 1]!.text) && !a.split && !a.many;
-            if (mayBeOption(a) && !value) return destroys("find with an option only known when it runs");
+            // BOS-4667: "$BOSSMAN_SCRATCH" or $BOSSMAN_SCRATCH/<path> expands to one absolute path with no spaces (the
+            // runner sets it, and `scratch` guarantees it wasn't changed or IFS-split), so it is a path, never an option.
+            const scratchPath = scratch && !cmd.elsewhere && !a.many && scratchRootOrPath(a.text);
+            if (mayBeOption(a) && !value && !scratchPath) return destroys("find with an option only known when it runs");
             if (/^-(exec|execdir|ok|okdir)$/.test(t)) {
               const end = args.findIndex((a, j) => j > i && (a.text === ";" || a.text === "+"));
               judge({ ...cmd, words: args.slice(i + 1, end < 0 ? args.length : end) }, depth, true);
@@ -2042,10 +2919,10 @@ export function commandRisks(command: string | string[]): Risk[] {
             }
           }
           if (!scriptGiven && operands.length) scripts.push(operands.shift()!);
-          if (scripts.some((s) => SED_EXEC.test(s.text))) return destroys("runs a shell command from a sed script (sed e)");
+          if (scripts.some((s) => sedExecs(s.text))) return destroys("runs a shell command from a sed script (sed e)");
           // `sed -i '<script>' /dev/null` (or no file) changes nothing unless the script writes (w/W) or runs (e, checked
           // above) or comes from a file (-f), so the rest of the command is judged on its own (BOS-680).
-          const nothingToEdit = !wrapped && !bulk && !fileScript && !scripts.some((s) => SED_WRITES.test(s.text)) && operands.every((o) => o.text === "/dev/null" && !o.dynamic);
+          const nothingToEdit = !wrapped && !bulk && !fileScript && !scripts.some((s) => sedWrites(s.text)) && operands.every((o) => o.text === "/dev/null" && !o.dynamic);
           if (inPlace && !nothingToEdit) editsInPlace(follow ? [] : operands, "edits files outside the working copy and /tmp (sed -i)");
           if (inPlace && follow) destroys("edits files through symlinks (sed -i --follow-symlinks)");
           return;
@@ -2165,7 +3042,8 @@ export function commandRisks(command: string | string[]): Risk[] {
 
     for (const c of top.cmds) judge(c, 0, false);
   } catch {
+    unread = true;
     risks.push({ kind: "destroys", why: "Boss Man couldn't read this command", text: String(command), plain: false });
   }
-  return risks;
+  return { risks, printsEnv: printsEnv && !unread };
 }

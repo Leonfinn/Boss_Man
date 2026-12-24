@@ -424,6 +424,8 @@ export type FundingSource = {
   /** A Google subscription only (BOS-3379): what Google's agy on the runner last said, and when. */
   signinState?: "signed_in" | "signed_out" | "unknown" | null;
   signinCheckedAt?: string | null;
+  /** Why the runner isn't starting Google's agy at all, whatever the sign-in state (BOS-4616). */
+  signinStopReason?: string | null;
 };
 /**
  * A run's tokens, all four kinds (BOS-3425). `total` is the sum of the four; a card's token figure is this total,
@@ -473,6 +475,12 @@ export type FundingStatus = {
   notRecorded?: { runs: number; tokens: TokenBreakdown };
   /** The last 7 days per company, biggest first; `tokens` is all four kinds (BOS-3425). */
   byCompany?: Array<{ companyId: string; name: string; runs: number; tokens: TokenBreakdown; costMicros: number }>;
+  /**
+   * Each company's part of the plan's own weekly reading (BOS-4674), per weekly limit. Figures are tenths of a point: the
+   * parts plus `outside` are `total`. "estimated": an old reading moved forward by the runs since. "reset": the week has
+   * reset since the reading. `learning`: too few readings yet to tell outside use from Boss Man's own.
+   */
+  weeklyShares?: Array<{ window: string; state: "read" | "estimated" | "reset"; readAt: string; resetsAt: string | null; total: number; parts: Array<{ companyId: string | null; name: string; share: number }>; outside: number; learning: boolean }>;
   /** The last 7 days by agent and by project: plan tokens (all four kinds), pay-as-you-go spend and share of the source's total. */
   whoUsedIt?: {
     days: number;
