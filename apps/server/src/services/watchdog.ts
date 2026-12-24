@@ -946,45 +946,61 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     const rule3 = busy < rule3Threshold;
     const rule4 = busy < rule4Threshold;
     const room = rule3 || rule4;
-    // The company is at its share of a subscription (DR-099): the slots are free because its work waits for the share, and a
-    // new ticket would only wait too. The stretch is measured afresh once the hold ends.
-    if (room && (await shareHeldAgentIds(db, c.id)).size) {
-      if (c.watchdogSpareAt) await db.update(companies).set({ watchdogSpareAt: null }).where(eq(companies.id, c.id));
-      return;
-    }
     const body = async () => {
-      const team = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, c.id), isNull(agents.retiredAt)));
+      const team = await db
+        .select({ id: agents.id, name: agents.name, role: agents.role, paused: agents.paused, duty: agents.duty, model: agents.model, sourceId: agents.fundingSourceId, rank: fundingSources.fallbackRank })
+        .from(agents)
+        .leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
+        .where(and(eq(agents.companyId, c.id), isNull(agents.retiredAt)));
       const names = new Map(team.map((a) => [a.id, a.name]));
+      // Work that waits for the company's share of a subscription (DR-099) starts by itself, so it is no spare capacity. Left out
+      // with its agents are those a new ticket would hold just the same: on the held agent's model and account (the ranked
+      // ones count as one, for the scheduler tries them all). Everybody else still counts.
+      const held = await shareHeldAgentIds(db, c.id);
+      const plan = (a: (typeof team)[number]) => (a.sourceId ? `${a.rank != null ? "ranked" : a.sourceId} ${a.model}` : null);
+      const heldPlans = new Set(team.filter((a) => held.has(a.id)).map(plan));
+      const waits = new Set(team.filter((a) => held.has(a.id) || (plan(a) && heldPlans.has(plan(a)))).map((a) => a.id));
+      const counts = (x: { assigneeAgentId: string | null; urgent: boolean }) => x.urgent || !x.assigneeAgentId || !waits.has(x.assigneeAgentId);
       // Idle means not busy by the one rule (agent-wip.ts `agentBusy`): no live run that isn't a chat and no waiting wake.
       const live = await busyAgentIds(db);
       const [{ prefix } = { prefix: null }] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, c.id));
-      const open = await db
-        .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState })
-        .from(tickets)
-        .where(and(eq(tickets.companyId, c.id), inArray(tickets.systemState, ["ready", "backlog"])))
-        .orderBy(desc(tickets.urgent), tickets.createdAt);
-      const merging = await db
-        .select({ id: tickets.id, number: tickets.number, title: tickets.title, assigneeAgentId: tickets.assigneeAgentId })
-        .from(tickets)
-        .where(and(eq(tickets.companyId, c.id), eq(tickets.systemState, "review")));
+      const open = (
+        await db
+          .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent })
+          .from(tickets)
+          .where(and(eq(tickets.companyId, c.id), inArray(tickets.systemState, ["ready", "backlog"])))
+          .orderBy(desc(tickets.urgent), tickets.createdAt)
+      ).filter(counts);
+      const merging = (
+        await db
+          .select({ id: tickets.id, number: tickets.number, title: tickets.title, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent })
+          .from(tickets)
+          .where(and(eq(tickets.companyId, c.id), eq(tickets.systemState, "review")))
+      ).filter(counts);
       // Work parked on a check the agent booked itself (schedule_check) or on a wait with a known end
       // (blocked_until), not in the open or done lanes: these agents could take other work (BOS-667/BOS-659).
-      const parked = await db
-        .select({ id: tickets.id, number: tickets.number, title: tickets.title, assigneeAgentId: tickets.assigneeAgentId })
-        .from(tickets)
-        .where(
-          and(
-            eq(tickets.companyId, c.id),
-            // watching: no (DR-080): the watchdog skips a watching ticket entirely.
-            inArray(tickets.systemState, ["in_progress", "blocked", "review"]),
-            isNotNull(tickets.assigneeAgentId),
-            or(isNotNull(tickets.monitorAt), isNotNull(tickets.blockedUntil)),
-          ),
-        );
-      const idle: string[] = [];
-      for (const a of team) if (a.id && !live.has(a.id)) idle.push(names.get(a.id) ?? "an agent");
+      const parked = (
+        await db
+          .select({ id: tickets.id, number: tickets.number, title: tickets.title, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent })
+          .from(tickets)
+          .where(
+            and(
+              eq(tickets.companyId, c.id),
+              // watching: no (DR-080): the watchdog skips a watching ticket entirely.
+              inArray(tickets.systemState, ["in_progress", "blocked", "review"]),
+              isNotNull(tickets.assigneeAgentId),
+              or(isNotNull(tickets.monitorAt), isNotNull(tickets.blockedUntil)),
+            ),
+          )
+      ).filter(counts);
+      const idle = team.filter((a) => !live.has(a.id) && !waits.has(a.id));
       return {
-        idle,
+        /**
+         * Nobody the CEO could hand a ticket to would start it now, so there is nothing to tell them. A paused agent and one
+         * with a standing job (every company has a Wiki Maintainer, paused at first) are not such a somebody.
+         */
+        allWait: held.size > 0 && !idle.some((a) => a.role !== "ceo" && !a.paused && !a.duty) && !open.some((x) => x.urgent),
+        idle: idle.map((a) => a.name),
         open: open.map((x) => `${ticketRef(prefix, x.number) ?? "a ticket"} "${title(x.title)}" (${x.state})`),
         merging: merging.map((x) => `${ticketRef(prefix, x.number) ?? "a ticket"} (${x.assigneeAgentId ? names.get(x.assigneeAgentId) ?? "an agent" : "nobody"})`),
         parked: parked.map((x) => `${ticketRef(prefix, x.number) ?? "a ticket"} (${names.get(x.assigneeAgentId!) ?? "an agent"})`),
@@ -1000,6 +1016,11 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       return;
     }
     const b = await body();
+    if (b.allWait) {
+      // The stretch is measured afresh once the hold ends.
+      if (since) await db.update(companies).set({ watchdogSpareAt: null }).where(eq(companies.id, c.id));
+      return;
+    }
     // Rule 3: nothing left in the open lanes and the only work is waiting to merge or parked on a booked
     // check, so the agents holding it could take a new ticket: that choice is the CEO's (BOS-667).
     const onlyMergesOrParked = b.open.length === 0 && (b.merging.length > 0 || b.parked.length > 0);

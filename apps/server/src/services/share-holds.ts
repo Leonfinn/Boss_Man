@@ -14,6 +14,7 @@ type Source = typeof fundingSources.$inferSelect;
 
 /** How old the month of runs may be. The shares, the runs going and the clock are read fresh on every pass. */
 const METERS_MAX_AGE_MS = 60_000;
+const FAIL_LOG_MS = 60_000;
 /** A company's typical run is learned from this many days. */
 const TYPICAL_DAYS = 14;
 const WEEK_MS = 7 * 86_400_000;
@@ -27,7 +28,7 @@ export type ShareCheck =
   /** `until`: the weekly reset, when it is worked out afresh at the latest. */
   | { share: "held"; hold: ShareHold; until: Date };
 
-type Learned = { at: Date; meters: MeterInput[]; /** The middle cost of a company's finished runs, by company id. */ typical: Map<string, number> };
+type Learned = { at: Date; meters: MeterInput[]; /** The middle cost of a company's runs on the plan, by company id. */ typical: Map<string, number>; /** The same over every company, for one with no costed run there yet. */ planTypical: number };
 
 async function learn(db: Db, source: Source, at: Date): Promise<Learned> {
   const meters = await weeklyMeters(db, source, at);
@@ -38,27 +39,31 @@ async function learn(db: Db, source: Source, at: Date): Promise<Learned> {
     .groupBy(costEvents.companyId, costEvents.runId)
     .as("per_run");
   const rows = await db
-    .select({ companyId: perRun.companyId, typical: sql<number>`percentile_cont(0.5) within group (order by ${perRun.cost})` })
+    .select({ companyId: sql<string | null>`${perRun.companyId}`, typical: sql<number>`percentile_cont(0.5) within group (order by ${perRun.cost})` })
     .from(perRun)
     .where(gt(perRun.cost, 0))
-    .groupBy(perRun.companyId);
-  return { at, meters, typical: new Map(rows.map((r) => [r.companyId, Number(r.typical)])) };
+    .groupBy(sql`rollup(${perRun.companyId})`); // one row a company, and one with no company: the whole plan
+  const typical = new Map(rows.flatMap((r) => (r.companyId ? [[r.companyId, Number(r.typical)] as const] : [])));
+  return { at, meters, typical, planTypical: Number(rows.find((r) => !r.companyId)?.typical ?? 0) };
 }
 
 /**
  * The runs the meters above don't show in full, each as what it will likely still add: a typical run of its company less
  * what it had recorded when the meters were read. A run that ended since that read counts too, for its last cost isn't there.
  */
-async function goingRuns(db: Db, sourceId: string, { at, typical }: Learned) {
-  const recorded = sql<number>`coalesce((select sum(${costEvents.costMicros}) from ${costEvents} where ${costEvents.runId} = ${runs.id} and ${costEvents.occurredAt} <= ${at.toISOString()}::timestamptz), 0)::float8`;
+async function goingRuns(db: Db, sourceId: string, { at, typical, planTypical }: Learned) {
+  // Table names written out: drizzle leaves them off in a one-table select, and then `run_id = id` compares two cost_events columns.
+  const recorded = sql<number>`coalesce((select sum(c.cost_micros) from cost_events c where c.run_id = runs.id and c.occurred_at <= ${at.toISOString()}::timestamptz), 0)::float8`;
   const rows = await db.select({ companyId: runs.companyId, model: runs.model, recorded }).from(runs).where(and(or(isNull(runs.endedAt), gt(runs.endedAt, at)), servedBy(sourceId)));
-  return rows.map((r) => ({ companyId: r.companyId, model: r.model, weight: Math.max(0, (typical.get(r.companyId) ?? 0) - Number(r.recorded)) }));
+  return rows.map((r) => ({ companyId: r.companyId, model: r.model, weight: Math.max(0, (typical.get(r.companyId) ?? planTypical) - Number(r.recorded)) }));
 }
 
 export function shareHolds(db: Db, defaultHoldAt: number, log?: (msg: string) => void) {
   // lost on restart, harmless because it only saves reading a month of runs again within a minute; every hold is worked out
   // from stored rows, so the first pass after a restart gives the same answer.
   const learned = new Map<string, Learned>();
+  // lost on restart, harmless because it only keeps a read that goes on failing to one log line a minute per plan.
+  const failLogged = new Map<string, number>();
 
   /** One scheduling pass: each subscription is worked out once, and again after a start on it. */
   return function pass(t: Date) {
@@ -108,7 +113,10 @@ export function shareHolds(db: Db, defaultHoldAt: number, log?: (msg: string) =>
           return { share: "held", until: held.until, hold: { company, plan: source.name, why, lending: view.lending } };
         } catch (err) {
           failed.add(source.id);
-          log?.(`working out the shares of ${source.name} failed, so they hold nothing on this pass: ${(err as Error).message}`);
+          if (!(t.getTime() - (failLogged.get(source.id) ?? -Infinity) < FAIL_LOG_MS)) {
+            failLogged.set(source.id, t.getTime());
+            log?.(`working out the shares of ${source.name} failed, so they hold nothing on this pass: ${(err as Error).message}`);
+          }
           return null;
         }
       },

@@ -1269,8 +1269,9 @@ export function schedulerService(
     // Work put back after an account limit refused its run (BOS-1438, limit-requeue.ts) waits for the reset, which can be days: it is not stale.
     if (w.statusReason?.startsWith("subscription limit hit:")) return null;
     const waited = now().getTime() - w.createdAt.getTime();
-    // Nor is a note its company's share holds (DR-099): that can last days, and dropping it would lose it without a word.
-    if (waited > limits.staleWakeMs && !isShareHeldReason(w.statusReason)) return `it waited ${Math.round(waited / 3_600_000)} hours, so it is out of date`;
+    // Nor is a note its company's share held (DR-099): that can last days. Read from its own column, for once the hold ends
+    // another reason (a busy agent, a full company) takes the place of the share's while the note waits its turn.
+    if (waited > limits.staleWakeMs && !w.shareHeldAt) return `it waited ${Math.round(waited / 3_600_000)} hours, so it is out of date`;
     if (!w.note) return null;
     const [company] = knownPrefix !== undefined ? [{ prefix: knownPrefix }] : await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, w.companyId));
     const named: Array<{ systemState: string; stateChangedAt: Date | null }> = [];
@@ -1327,15 +1328,17 @@ export function schedulerService(
     }
   }
 
-  /** Whether the agent has a ready or in-progress ticket that hasn't started a run yet, so a ticketless wake must not take its slot (BOS-1136). */
-  async function hasWaitingTicket(agentId: string): Promise<boolean> {
-    const [row] = await db
-      .select({ id: wakes.id })
+  /**
+   * The wake of the agent's ready or in-progress ticket that hasn't started a run yet, so a ticketless wake must not take its
+   * slot (BOS-1136), or null. With several, one that its company's share doesn't hold comes first.
+   */
+  async function waitingTicketWake(agentId: string): Promise<{ statusReason: string | null; notBefore: Date | null } | null> {
+    const rows = await db
+      .select({ statusReason: wakes.statusReason, notBefore: wakes.notBefore })
       .from(wakes)
       .innerJoin(tickets, eq(tickets.id, wakes.ticketId))
-      .where(and(eq(wakes.agentId, agentId), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), eq(tickets.assigneeAgentId, agentId), inArray(tickets.systemState, ["ready", "in_progress"])))
-      .limit(1);
-    return !!row;
+      .where(and(eq(wakes.agentId, agentId), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), eq(tickets.assigneeAgentId, agentId), inArray(tickets.systemState, ["ready", "in_progress"])));
+    return rows.find((r) => !isShareHeldReason(r.statusReason)) ?? rows[0] ?? null;
   }
 
   /**
@@ -2547,7 +2550,7 @@ export function schedulerService(
             result.deferred++;
             return;
           }
-          await db.update(wakes).set({ status: "deferred", statusReason: reason, notBefore }).where(eq(wakes.id, w.id));
+          await db.update(wakes).set({ status: "deferred", statusReason: reason, notBefore, ...(isShareHeldReason(reason) && !w.shareHeldAt ? { shareHeldAt: t } : {}) }).where(eq(wakes.id, w.id));
           result.deferred++;
         };
         const wait = async (reason: string) => {
@@ -2644,8 +2647,11 @@ export function schedulerService(
           continue;
         }
         // A ticketless wake an agent started doesn't take the slot its own assigned ticket is waiting for (BOS-1136).
-        if (!w.ticketId && wakeClassOf(w) === "agent" && (await hasWaitingTicket(w.agentId))) {
-          await wait(HELD_ASSIGNED_TICKET);
+        const ticketWake = !w.ticketId && wakeClassOf(w) === "agent" ? await waitingTicketWake(w.agentId) : null;
+        if (ticketWake) {
+          // Behind a ticket its company's share holds (DR-099), it waits for the share too, so it says so and isn't dropped for its age.
+          if (isShareHeldReason(ticketWake.statusReason)) await defer(ticketWake.statusReason!, ticketWake.notBefore);
+          else await wait(HELD_ASSIGNED_TICKET);
           continue;
         }
         // BOS-1555: finish first. A wake that would start the agent on a new ticket waits for its check result.

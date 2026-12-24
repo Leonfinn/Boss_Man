@@ -53,10 +53,10 @@ afterEach(async () => {
   ctx = undefined;
 });
 
-async function setup() {
+async function setup(opts: { company?: number } = {}) {
   const { db, close: closeDb } = await openPglite();
   const clock = { t: new Date(START) };
-  const build = () => buildApp({ db, master: { version: 1, key: Buffer.alloc(32, 7) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0, instance: 60, company: 60, background: 60, ticketlessPerHour: 1000, selfWakesPer10Min: 1000 }, workspaceRoot: "/ws", now: () => new Date(clock.t) });
+  const build = () => buildApp({ db, master: { version: 1, key: Buffer.alloc(32, 7) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0, instance: 60, company: opts.company ?? 60,background: 60, ticketlessPerHour: 1000, selfWakesPer10Min: 1000 }, workspaceRoot: "/ws", now: () => new Date(clock.t) });
   let built = await build();
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: randomBytes(12).toString("hex") } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
@@ -106,6 +106,7 @@ async function setup() {
   const used = async (on: string, co: Co, points: number, hoursAgo = 10, model = MODEL) => {
     const [row] = await db.insert(runs).values({ companyId: co.id, agentId: co.ceo, fundingSourceId: on, model, startedAt: at(hoursAgo), endedAt: at(hoursAgo - 0.05), outputTokens: points * 500_000 }).returning();
     await db.insert(costEvents).values({ fundingSourceId: on, companyId: co.id, agentId: co.ceo, runId: row!.id, model, costMicros: points * 10e6, outputTokens: points * 500_000, occurredAt: at(hoursAgo - 0.05) });
+    return row!.id;
   };
   /** The three weeks before this one, at $10 a point, so the plan's normal rise is known. */
   const history = async (on: string, co: Co) => {
@@ -149,8 +150,8 @@ async function setup() {
 }
 
 /** Acme and Birch with half of one subscription each: Acme has used 80 points of the 95 Boss Man may use, Birch 5. */
-async function overShare(opts: { lending?: boolean; shares?: boolean; acme?: number; birch?: number } = {}) {
-  const c = (ctx = await setup());
+async function overShare(opts: { lending?: boolean; shares?: boolean; acme?: number; birch?: number; company?: number } = {}) {
+  const c = (ctx = await setup(opts));
   const [acme, birch] = [await c.company("Acme"), await c.company("Birch")];
   const max = await c.source("Claude Max");
   await c.history(max.id, acme);
@@ -308,6 +309,25 @@ describe("shares that decide nothing", () => {
     expect(await c.held()).toHaveLength(1);
   });
 
+  it("a read that goes on failing is logged once a minute, not on every pass", async () => {
+    const c = await overShare();
+    const logged = vi.spyOn(c.built.app.log, "error").mockImplementation(() => {});
+    spy.breakReads = true;
+    const lines = () => logged.mock.calls.flat().join(" ").split("working out the shares of Claude Max failed").length - 1;
+    const pass = async (name: string) => {
+      const id = await c.agent(c.acme, name, c.max.id);
+      await c.wake(id, "assigned", { ticketId: await c.ticket(c.acme, `For ${name}`, id) });
+      await c.tick();
+      expect(await c.ran(id)).toHaveLength(1);
+    };
+    for (const name of ["Cat", "Dan", "Eve"]) await pass(name);
+    expect(lines()).toBe(1);
+    c.clock.t = new Date(START.getTime() + MIN);
+    await pass("Fay");
+    expect(lines()).toBe(2);
+    logged.mockRestore();
+  });
+
   describe("a weekly limit for one model", () => {
     const FABLE = "claude-fable-5-1";
     const WINDOW = "seven_day_overage_included";
@@ -438,9 +458,117 @@ describe("a hold that ends by itself", () => {
     await c.tick();
     expect(await c.ran(c.ada)).toHaveLength(1);
   });
+
+  // Longer than the two hours a note is kept: another reason takes the place of the share's while the note waits its turn.
+  describe("a colleague's note after a long hold is not dropped", () => {
+    const nudges = (c: Awaited<ReturnType<typeof overShare>>) => c.db.select().from(wakes).where(eq(wakes.reason, "nudge"));
+    const later = (c: Awaited<ReturnType<typeof overShare>>) => (c.clock.t = new Date(START.getTime() + 9 * HOUR));
+
+    it.each(["ticket first", "note first"])("behind the agent's own held ticket (%s): the ticket starts, then the note", async (order) => {
+      const c = await overShare();
+      const ticketWake = async () => c.wake(c.ada, "assigned", { ticketId: await c.ticket(c.acme, "Tidy the list", c.ada) });
+      if (order === "ticket first") await ticketWake();
+      else await c.wake(c.ada, "nudge", { note: "Can you look at the list?" });
+      await c.tick();
+      if (order === "ticket first") await c.wake(c.ada, "nudge", { note: "Can you look at the list?" });
+      else await ticketWake();
+      for (let i = 0; i < 2; i++) await c.tick();
+      expect(await c.held()).toHaveLength(2);
+      later(c);
+      await c.tick();
+      expect(await c.held()).toHaveLength(2);
+      await c.share(c.max.id, []);
+      for (let i = 0; i < 2; i++) await c.tick();
+      expect((await c.starts).filter((s) => s.agentId === c.ada)).toHaveLength(1);
+      expect((await nudges(c)).map((w) => w.status)).toEqual(["queued"]);
+      await c.endAll();
+      await c.tick();
+      expect((await nudges(c)).map((w) => w.status)).toEqual(["launched"]);
+    });
+
+    it("the agent has a run going when the hold ends: the note starts when that run does", async () => {
+      const c = await overShare();
+      await c.wake(c.ada, "nudge", { note: "Can you look at the list?" });
+      await c.tick();
+      later(c);
+      await c.wake(c.ada, "decision answered", { priority: 3, note: "Yes, please." });
+      await c.tick();
+      expect(await c.ran(c.ada)).toHaveLength(1);
+      await c.share(c.max.id, []);
+      for (let i = 0; i < 2; i++) await c.tick();
+      expect((await nudges(c)).map((w) => w.status)).toEqual(["queued"]);
+      await c.endAll();
+      await c.tick();
+      expect((await nudges(c)).map((w) => w.status)).toEqual(["launched"]);
+    });
+
+    it("more notes than the company has slots: each starts when one is free", async () => {
+      const c = await overShare({ company: 3 });
+      for (let i = 0; i < 6; i++) await c.wake(await c.agent(c.acme, `Worker ${i}`, c.max.id), "nudge", { note: "Can you look at the list?" });
+      await c.tick();
+      expect(await c.held()).toHaveLength(6);
+      later(c);
+      await c.share(c.max.id, []);
+      for (let i = 0; i < 6; i++) {
+        for (let pass = 0; pass < 2; pass++) await c.tick();
+        expect((await nudges(c)).filter((w) => w.status === "dropped")).toEqual([]);
+        await c.endAll();
+      }
+      expect((await nudges(c)).map((w) => w.status)).toEqual(Array(6).fill("launched"));
+    });
+
+    it("a high-priority note joins it and clears the reason", async () => {
+      const c = await overShare();
+      await c.wake(c.ada, "nudge", { note: "Can you look at the list?" });
+      await c.tick();
+      later(c);
+      await c.built.scheduler.notify(c.ada, { reason: "nudge", note: "And the menu, please.", priority: 3 });
+      expect(await nudges(c)).toMatchObject([{ status: "queued", statusReason: null }]);
+      await c.tick();
+      const [w] = await nudges(c);
+      expect(isShareHeldReason(w!.statusReason)).toBe(true);
+      expect(w!.note).toContain("look at the list");
+      expect(w!.note).toContain("the menu");
+    });
+  });
 });
 
 describe("near the line", () => {
+  it("runs that have already recorded what they usually cost are not counted twice", async () => {
+    // Acme's line is 38 and it has used 34, all of it in the reading, in runs of 2 points each. Four of them still go on.
+    const c = await overShare({ acme: 0, birch: 5, lending: false });
+    await c.db.delete(costEvents).where(eq(costEvents.costMicros, 0));
+    for (let i = 0; i < 17; i++) {
+      const id = await c.used(c.max.id, c.acme, 2, 2 + i);
+      if (i < 4) await c.db.update(runs).set({ endedAt: null }).where(eq(runs.id, id));
+    }
+    await c.db.delete(quotaSamples).where(eq(quotaSamples.resetsAt, RESET));
+    await c.reading(c.max.id, 39);
+    await c.share(c.max.id, [[c.acme, 40], [c.birch, 60]], false);
+    await c.wake(c.ada, "assigned", { ticketId: await c.ticket(c.acme, "Tidy", c.ada) });
+    await c.tick();
+    expect(await c.held()).toEqual([]);
+    expect(await c.ran(c.ada)).toHaveLength(1);
+  });
+
+  it("a company with no run on the plan yet: its tasks count at what a run there usually costs", async () => {
+    const c = (ctx = await setup());
+    const [acme, birch] = [await c.company("Acme"), await c.company("Birch")];
+    const max = await c.source("Claude Max");
+    await c.history(max.id, birch);
+    await c.used(max.id, birch, 93);
+    await c.reading(max.id, 93);
+    await c.share(max.id, [[acme, 1], [birch, 99]], false);
+    for (let i = 0; i < 10; i++) {
+      const id = await c.agent(acme, `Worker ${i}`, max.id);
+      await c.wake(id, "assigned", { ticketId: await c.ticket(acme, `Task ${i}`, id) });
+    }
+    await c.tick();
+    // One run would take more than the 0.95 points that are Acme's, so the second waits.
+    expect(await c.db.select().from(runs).where(sql`${runs.endedAt} is null`)).toHaveLength(1);
+    expect(await c.held()).toHaveLength(9);
+  });
+
   it("ten waiting tasks: only as many start as fit, for those going count at what the company's runs usually cost", async () => {
     // Nothing is lent: Acme's line is 47.5 and it has used 38 in runs of 2 points each, so 9.5 points are left. Work the meter
     // hasn't shown yet counts at the plan's slow rate (a 1.6th of the normal one: a guess must not hold a company that is

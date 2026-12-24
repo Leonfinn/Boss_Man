@@ -875,6 +875,8 @@ export const wakes = pgTable(
     status: wakeStatus("status").notNull().default("queued"),
     statusReason: text("status_reason"),
     notBefore: timestamp("not_before", { withTimezone: true }),
+    /** DR-099: when its company's share of a subscription first held it; null when it never did. Kept whatever holds it next, so its note is never dropped as out of date. */
+    shareHeldAt: timestamp("share_held_at", { withTimezone: true }),
     runId: uuid("run_id"),
     /** Recovery (R42): the interrupted run this wake picks up from. */
     resumeRunId: uuid("resume_run_id"),

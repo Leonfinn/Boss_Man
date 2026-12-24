@@ -114,7 +114,7 @@ async function liveStatusReason(db: Db, row: { subject: string; subjectRef: unkn
 const UPDATE_KNOWN_CAUSE = "an update is in progress, inside its own end time";
 /**
  * BOS-4111: whether the agent still has an unstarted wake for an assigned ready/in-progress ticket (the same test the
- * scheduler's hasWaitingTicket makes for its BOS-1136 yield). False means a wake held by that yield is a real stall.
+ * scheduler's waitingTicketWake makes for its BOS-1136 yield). False means a wake held by that yield is a real stall.
  */
 async function hasWaitingTicket(db: Db, agentId: string): Promise<boolean> {
   const [row] = await db
