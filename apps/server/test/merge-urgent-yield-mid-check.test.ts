@@ -17,6 +17,7 @@ import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
+import { answerTrial, clashOnSharedFiles } from "./helpers/trial-runner.js";
 import { activity, checkJobs, projects, reviewHolds, reviewRequests, settings, ticketDependencies, tickets } from "../src/db/schema.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { overlapHold, urgentYieldBlockers } from "../src/services/overlap-hold.js";
@@ -52,12 +53,17 @@ async function setup() {
   await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/example/customer-app.git", verifyCommand: "pnpm test" });
   await db.update(projects).set({ gitHost: "github", gitApiBase: "https://api.github.com" }).where(eq(projects.id, project.id));
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
-  const state = { prepares: 0, finishes: 0 };
+  const state = { prepares: 0, finishes: 0, trials: 0 };
   built.runners.connect(reg.runnerId, (c: RunnerCommand) => {
     const reply = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: true, data }));
     if (c.type === "workspace.diff") {
       const diff: WorkspaceDiff = { baseCommit: "a".repeat(40), head: HEAD, commits: [{ sha: HEAD, subject: "Work" }], files: [{ path: "src/a.ts", added: 1, removed: 0 }], diff: "diff --git a/src/a.ts b/src/a.ts", truncated: false };
       reply(diff);
+    }
+    // BOS-4470: only a real clash orders two tickets; here the shared file really clashes.
+    if (c.type === "workspace.trialMerge") {
+      state.trials++;
+      void answerTrial(c, clashOnSharedFiles(db)).then(reply);
     }
     if (c.type === "workspace.carried") reply({ carried: [] });
     if (c.type === "workspace.migrations") reply({ needed: false, reason: "Nothing taken." });
@@ -72,7 +78,7 @@ async function setup() {
       }
     }
     return true;
-  }, ["carried-check"]);
+  }, ["carried-check", "trial-merge"]);
   await db.insert(settings).values({ key: "check_queue_mode", value: "server" });
   const mk = async (title: string) => {
     const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title, assigneeAgentId: worker.id, state: "review" })).json() as { id: string };
@@ -130,6 +136,8 @@ describe("an urgent same-files ticket while a merge check runs (BOS-4657)", () =
     await c.startGate(a.id);
     const b = await c.urgent("Urgent fix, same file");
     await c.built.scheduler.onTicketReview(b.id, null);
+    // The clash was really found, so it is the running check, not a clean trial merge, that keeps A free of a link.
+    expect(c.state.trials).toBe(1);
     // The old rule linked A to wait on B here, and A was held once its check passed (23 Dec).
     expect(await c.deps(a.id)).toEqual([]);
     expect(await c.passGate(a.id)).toBe(true);
@@ -150,7 +158,7 @@ describe("an urgent same-files ticket while a merge check runs (BOS-4657)", () =
     await c.startGate(a.id);
     const b = await c.urgent("Urgent fix, approved");
     await lineEvent(c.db, { id: b.id, companyId: c.company.id }, { event: "approved", by: "Reviewer" });
-    await overlapHold(c.db, b.id);
+    await overlapHold(c.db, b.id, { trial: c.built.runners });
     expect((await c.deps(a.id)).map((d) => d.blockerTicketId)).toEqual([b.id]);
     // Stopped without the check reaching its end: the job is cancelled while it runs and A waits in "Passed, held".
     expect(await c.waitFor(async () => (await c.mergeJobs(a.id))[0]?.state === "cancelled")).toBe(true);

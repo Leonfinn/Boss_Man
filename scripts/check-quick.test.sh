@@ -1316,4 +1316,44 @@ grep -qF "SKIP  whole-repo browser tests (apps/web, 3 files): skipped on a pre-r
   || fail "removed-string browser test: skipped count should be 3: $(cat "$t/out")"
 notlogged "shell-layout.test.ts" "removed-string browser test skips unrelated browser tests"
 
+# BOS-4597: a queued pre-review check skips the blanket apps/server whole-repo sweep. It keeps the branch's own tests, a test
+# reading another package the branch changed (reads-web.test.ts, apps/web) and a test naming a changed file outside the
+# packages (names-caddy.test.ts, deploy/Caddyfile, which starts no other step); a test that only reads the server itself (guard-a.test.ts) waits for
+# the merge check. The merge check and CHECK_QUICK_WHOLE_REPO=1 still run all of them.
+g checkout -q -B prb-server-base origin/main
+wr apps/server/src/svc.ts 'export const svc = 1;'
+wr apps/server/test/guard-a.test.ts 'import { readdirSync } from "node:fs"; readdirSync(new URL("../src/", import.meta.url));'
+wr apps/server/test/names-caddy.test.ts 'import { readFileSync } from "node:fs"; readFileSync(new URL("../../../deploy/Caddyfile", import.meta.url));'
+wr deploy/Caddyfile 'example.com {}'
+g add -A; g commit -q -m "server whole-repo fixtures"; g update-ref refs/remotes/origin/main HEAD
+
+# 8. Server change plus the branch's own whole-repo test: only that test is kept, the other 3 are skipped.
+g checkout -q -B prb-server-own origin/main
+wr apps/server/test/own-guard.test.ts 'import { existsSync } from "node:fs"; existsSync(new URL("../src/svc.ts", import.meta.url));'
+g add -A; g commit -q -m "own server guard"; commit apps/server/src/svc.ts
+run 0 "pre-review server change skips blanket server sweep" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+grep -qF "SKIP  whole-repo tests (apps/server, 3 of 4 files): skipped on a pre-review check, the merge check and GitHub CI run them (CHECK_QUICK_WHOLE_REPO=1 runs them anyway)" "$t/out" \
+  || fail "pre-review server: missing SKIP line: $(cat "$t/out")"
+logged "own-guard.test.ts" "pre-review server runs the branch's own whole-repo test"
+logged "pnpm --filter @boss-man/server exec vitest related --run" "pre-review server still runs the related tests"
+grep -q "^PASS  merge with origin" "$t/out" || fail "pre-review server: the cheap steps did not run: $(cat "$t/out")"
+notlogged "guard-a.test.ts" "pre-review server skips a test reading only the server"
+notlogged "names-caddy.test.ts" "pre-review server skips a Caddyfile test when the Caddyfile did not change"
+notlogged "reads-web.test.ts" "pre-review server skips a web-reading test when web did not change"
+
+# 9. Server, web and Caddyfile changes: the web-reading and Caddyfile-naming tests are kept, guard-a.test.ts is skipped.
+g checkout -q -B prb-server-cross origin/main; commit apps/server/src/svc.ts apps/web/src/lib/format.ts deploy/Caddyfile
+run 0 "pre-review server change keeps tests tied to the change" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+grep -qF "SKIP  whole-repo tests (apps/server, 1 of 3 files)" "$t/out" || fail "pre-review server cross: missing SKIP line: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/server exec vitest run test/names-caddy.test.ts test/reads-web.test.ts" "pre-review server keeps tied tests"
+notlogged "guard-a.test.ts" "pre-review server cross skips guard-a"
+
+# 10. The merge check, and a pre-review check with CHECK_QUICK_WHOLE_REPO=1, run the whole server set with no SKIP line.
+run 0 "merge check runs the whole server sweep" env BOSSMAN_MERGE_CHECK=1
+! grep -q "SKIP  whole-repo tests (apps/server" "$t/out" || fail "merge check printed server SKIP: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/server exec vitest run test/guard-a.test.ts test/names-caddy.test.ts test/reads-web.test.ts" "merge check runs all server whole-repo tests"
+run 0 "pre-review with CHECK_QUICK_WHOLE_REPO=1 runs the whole server sweep" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_WHOLE_REPO=1
+! grep -q "SKIP  whole-repo tests (apps/server" "$t/out" || fail "CHECK_QUICK_WHOLE_REPO=1 printed server SKIP: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/server exec vitest run test/guard-a.test.ts test/names-caddy.test.ts test/reads-web.test.ts" "CHECK_QUICK_WHOLE_REPO=1 runs all server whole-repo tests"
+
 echo "check-quick.test.sh: ok"

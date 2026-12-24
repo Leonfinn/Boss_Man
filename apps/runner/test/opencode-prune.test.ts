@@ -201,8 +201,10 @@ describe("OpenCode session prune (BOS-616)", () => {
     expect(await pruneOpencodeSessions({ keepDays: 14, dataHomes: [main], stateDir, bin: path.join(root, "no-such-opencode"), now: NOW, log: (m) => logs.push(m) })).toMatchObject({ databases: 1, deleted: 0, failed: 0 });
     expect(logs).toEqual([]);
     fakeControl(main, { listFail: true });
-    expect(await pruneOpencodeSessions({ keepDays: 14, dataHomes: [main], stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, log: (m) => logs.push(m) })).toMatchObject({ databases: 1, deleted: 0, failed: 1 });
+    const failures: OpencodePruneFailureState = new Map();
+    expect(await pruneOpencodeSessions({ keepDays: 14, dataHomes: [main], stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, failureCounts: failures, log: (m) => logs.push(m) })).toMatchObject({ databases: 1, deleted: 0, failed: 1 });
     expect(logs.join("\n")).toMatch(/couldn't list old sessions .*database is locked/);
+    expect([...failures.values()][0]!.reason).toBe("couldn't list sessions: database is locked");
     expect(left(main)).toEqual(["ses_a"]);
     expect(backups(stateDir)).toEqual([]);
   });
@@ -600,11 +602,11 @@ describe("OpenCode session prune (BOS-616)", () => {
     expect(snap).toHaveLength(2);
     expect(snap[0]).toMatchObject({ agentId: null, sessions: 2, oldestSessionAgeMs: 5 * DAY, consecutiveFailures: 0 });
     expect(snap[0]!.bytes).toBeGreaterThan(0);
-    expect(snap[1]).toMatchObject({ agentId, sessions: 1, oldestSessionAgeMs: 10 * DAY, consecutiveFailures: 1, lastFailure: "database is locked" });
+    expect(snap[1]).toMatchObject({ agentId, sessions: 1, oldestSessionAgeMs: 10 * DAY, consecutiveFailures: 1, lastFailure: "couldn't list sessions: database is locked" });
 
     await pruneOpencodeSessions({ keepDays: 3, dataHomes: homes, agentsRoot: agents, stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, failureCounts: failures });
     snap = await inspectOpencodeDatabases({ dataHomes: homes, agentsRoot: agents, now: NOW, failureCounts: failures });
-    expect(snap[1]).toMatchObject({ agentId, consecutiveFailures: 2, lastFailure: "database is locked" });
+    expect(snap[1]).toMatchObject({ agentId, consecutiveFailures: 2, lastFailure: "couldn't list sessions: database is locked" });
 
     // Clear the fault -> next clean pass resets consecutiveFailures back to 0.
     fakeControl(agentHome, {});
@@ -851,6 +853,39 @@ describe("OpenCode session prune (BOS-616)", () => {
     expect(freelistAfter).toBeLessThan(freelistBefore);
     expect(freelistAfter).toBeGreaterThan(0); // yielded after first slice, did not drain all pages
     expect(vacLogs.join("\n")).toMatch(/yielded to a waiting OpenCode run/);
+  });
+
+  it("returns freed pages one incremental_vacuum step per slice by default (BOS-4644)", async () => {
+    const { root, bin, stateDir } = setup();
+    const home = dataHome(root, "vac-one-step", { ses_recent: 1 });
+    const file = path.join(home, "opencode", "opencode.db");
+    {
+      const db = new DatabaseSync(file);
+      db.exec("pragma auto_vacuum = 2; vacuum; pragma journal_mode = wal; create table junk (id integer primary key, data text)");
+      const ins = db.prepare("insert into junk (id, data) values (?, ?)");
+      db.exec("begin");
+      for (let i = 0; i < 1500; i++) ins.run(i, "y".repeat(4096));
+      db.exec("commit");
+      db.exec("delete from junk");
+      db.close();
+    }
+    const freelistBefore = Number(one(file, "pragma freelist_count"));
+    expect(freelistBefore).toBeGreaterThan(1000);
+    const r = await pruneOpencodeSessions({
+      keepDays: 3,
+      dataHomes: [home],
+      stateDir,
+      stepPages: 100,
+      maxSteps: 20,
+      whileDatabaseIdle: (_agentId, fn) => fn({ shouldYield: () => Number(one(file, "pragma freelist_count")) < freelistBefore }),
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+    });
+    const freelistAfter = Number(one(file, "pragma freelist_count"));
+    expect(r).toMatchObject({ databases: 1, deleted: 0, failed: 0, deferred: 1, deferredDataHomes: [home] });
+    expect(freelistBefore - freelistAfter).toBeGreaterThan(0);
+    expect(freelistBefore - freelistAfter).toBeLessThanOrEqual(2 * 100); // one step was freed, not eight
   });
 
   it("skips whileDatabaseIdle on an already-clean database with nothing to delete or reclaim (BOS-4515)", async () => {
