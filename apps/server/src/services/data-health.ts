@@ -3,7 +3,7 @@
 import { statfsSync } from "node:fs";
 import { and, desc, eq, gte, inArray, isNotNull, isNull, sql, type AnyColumn } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, companies, decisions, runners,serverSizeReadings, settings, tickets } from "../db/schema.js";
+import { agents, companies, decisions, runners, serverSizeReadings, settings, tickets } from "../db/schema.js";
 import { limitCounts } from "../db/limit-counts.js";
 import { trackFolders } from "./folder-ceilings.js";
 import { diskBreakdown, foldersOnThisDisk, type DiskBreakdown, type RunnerFolders } from "./disk-breakdown.js";
@@ -24,6 +24,7 @@ export async function reportedScratch(db: Db, now: Date, companyId?: string): Pr
     .select({ f: runners.diskScratch })
     .from(runners)
     .where(and(isNotNull(runners.diskScratch), gte(runners.diskCheckedAt, new Date(now.getTime() - 3 * DAY_MS)), companyId ? eq(runners.companyId, companyId) : undefined));
+  // not state: built from the database on each call.
   const sizes = new Map<string, number>();
   for (const s of rows.flatMap((r) => r.f ?? [])) sizes.set(s.ticketId, Math.max(sizes.get(s.ticketId) ?? 0, s.bytes));
   return sizes;
