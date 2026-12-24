@@ -127,7 +127,7 @@ export async function wakeUpdateWatchers(db: Db, notify: WatchNotify | undefined
     const [row] = u.what === "runner" && u.started ? await db.select().from(updateHolds).where(eq(updateHolds.startedAt, u.started)) : [];
     const stages = row ? updateStages(row) : null;
     const detail = updateDetail({ ...u, wrapUpAt, wrapLines: rec.lines }) + (stages ? `; stages: ${stagesLine(stages)}` : "");
-    return await wakeWatchers(db, notify, u.what === "server" ? "server_update" : "runner_update", detail, {liveSince: u.started ?? u.ended });
+    return await wakeWatchers(db, notify, u.what === "server" ? "server_update" : "runner_update", detail, { liveSince: u.started ?? u.ended });
   } catch (err) {
     log?.(`waking the ${u.what}-update watchers failed: ${(err as Error).message}`);
     return 0;
