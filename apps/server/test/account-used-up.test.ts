@@ -648,7 +648,7 @@ describe.each([
       return { question: cards[0]!.question, items: ((cards[0]!.context as { items?: Array<{ question: string }> }).items ?? []).map((i) => i.question) };
     };
     expect((await card()).question).toContain("Boss Man tries one run on it at Sat 14 Nov 15:30 UTC and waits twice as long after each refused try");
-    expect((await card()).question).toContain("press Run now on a held ticket");
+    expect((await card()).question).toContain("press Run now on a held ticket in Ready or In progress");
     const noteReview = async () => {
       const held = (await c.usedUp.holdFor(c.rex.id))!;
       await c.usedUp.noteHeld(c.company.id, held, `"Needs review": its code review waits because ${heldWords(held)}.`);

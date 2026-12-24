@@ -83,6 +83,33 @@ describe("the quota hold on a ticket (BOS-253, BOS-471)", () => {
     expect(screen.queryByText(/nearly used up/)).toBeNull();
   });
 
+  it("a used-up account with no reset time (BOS-4630): names the next try and offers Run now", async () => {
+    stub(
+      {
+        ...base,
+        systemState: "ready",
+        quotaHeldUntil: resets,
+        quotaHeldReason: "subscription used up: waiting for Claude Max to reset (no reset time given; Boss Man tries one run on it at Sat 7 Nov 14:00 UTC)",
+        quotaHeldSource: "Claude Max",
+        quotaHeldAgent: false,
+      },
+      [],
+    );
+    render(<Ticket id="t1" companies={[company]} />);
+    expect(await screen.findByText("Penfold is waiting for Claude Max to reset. Next try: Sat 7 Nov 14:00 UTC.")).toBeTruthy();
+    expect(screen.getByText(/starts by itself once a try gets through\..*Run now tries it at once; or move Penfold/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Run now" })).toBeTruthy();
+  });
+
+  it("a hold saved before BOS-4630, with no next try time in its reason, still reads as a sentence", async () => {
+    stub(
+      { ...base, systemState: "ready", quotaHeldUntil: resets, quotaHeldReason: "subscription used up: waiting for Claude Max to reset (no reset time given; Boss Man tries one run on it every 30 minutes)", quotaHeldSource: "Claude Max" },
+      [],
+    );
+    render(<Ticket id="t1" companies={[company]} />);
+    expect(await screen.findByText("Penfold is waiting for Claude Max to reset.")).toBeTruthy();
+  });
+
   it("says which ticket holds the agent only when one really does", async () => {
     stub(
       {

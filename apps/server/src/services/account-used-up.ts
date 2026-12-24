@@ -441,7 +441,7 @@ export function accountUsedUp(
     const who = `${waiting} agent${waiting === 1 ? " is" : "s are"} waiting.`;
     const when = hold.known ? `until ${resetWords(hold.until)}` : `(${source.usedUpWindow ?? "its usage limit"}), and it gave no reset time, so Boss Man tries one run on it at ${resetWords(hold.until)} and waits twice as long after each refused try, up to 12 hours`;
     // With no reset known the next try can be 12 hours off, so an account topped up before then needs a way to be tried now.
-    const sooner = hold.known ? "" : " If the account has room again before then, press Run now on a held ticket: that tries it at once.";
+    const sooner = hold.known ? "" : " If the account has room again before then, press Run now on a held ticket in Ready or In progress: that tries it at once.";
     return `${source.name} is used up ${when}. ${who} Their work is held, not failed, and starts by itself after the reset; nothing on the agents needs fixing. To keep work going sooner, move agents to an account with room on the Agents page.${sooner}`;
   }
 
