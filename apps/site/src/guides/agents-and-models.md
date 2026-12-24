@@ -55,6 +55,8 @@ Chats and reviews always carry on. Use the default if the account has no extra u
 
 Agents on Synthetic's unlimited models (their names start `infinite:`) are never held, because those runs don't spend the plan's credits. Another agent on the same plan with a normal model is still held.
 
+**Agents with nothing under Paid from.** A Claude agent with no funding source chosen uses the company's default Claude login. When that login's plan is used up, Boss Man holds these agents too and sends you one card. They start again by themselves when the plan resets. If Boss Man can't tell when that is, it tries one run every 30 minutes, and the hold ends as soon as a run works. **Run now** and **Priority 1** start a task despite the hold.
+
 ## Several Claude plans
 
 If you have more than one Claude plan, Boss Man can move new runs between them.
@@ -83,6 +85,25 @@ The pause works as in [When a plan is nearly used up](#when-a-plan-is-nearly-use
 
 Synthetic doesn't tell Boss Man the top-up balance, so Boss Man can't show it or stop before it runs out. Check it at synthetic.new. When it runs out, Synthetic refuses the runs.
 
+## OpenCode session history
+
+OpenCode keeps a history of each agent's sessions on the runner. Boss Man keeps it from filling your disk:
+
+- Sessions not used for 3 days are cleared.
+- Each agent's history may take up to 10 GB. Above that, the oldest sessions are cleared, and you get a warning, at most once a day, that names the agent and the size.
+- Before the first ever clear-out, Boss Man makes one backup and keeps it for 7 days. Later clear-outs make no copy, so those sessions can't be brought back.
+
+An agent's new runs sometimes wait while this happens, then start by themselves:
+
+- Once for each history, Boss Man shrinks the file. New runs wait until that is done, at most 30 minutes.
+- If an agent is always busy, Boss Man holds its new runs so it can clear the history. That usually takes up to about 12 minutes.
+
+With **Agent fence** on (**Settings › Permissions**), only that agent waits. With it off, all OpenCode agents share one history, so they all wait together.
+
+To change the limits, see [`docs/29-tune-and-troubleshoot.md`](@repo/blob/main/docs/29-tune-and-troubleshoot.md).
+
+The token figures for OpenCode agents count every call to the model, including calls by an agent's helper agents and calls made before a run failed.
+
 ## Google AI subscription (Antigravity)
 
 Agents can run on your Google AI subscription through Google's own Antigravity tool, `agy`. Google's terms allow a subscription to be used only this way: Google's unmodified tool, signed in by you, on your runner. So a Google subscription works only with the agent program **Antigravity (Google)**, and that program works only with a Google subscription.
@@ -104,6 +125,14 @@ Google uses these conversations to improve its products unless you turn that off
 **What is left.** The runner reads Google's usage report every 10 minutes. The card shows what is left of the 5-hour and weekly limits, separately for Gemini models and for the other models Google's tool offers. If the runner can't read it, the card says the allowance is unknown. An agent is held only by its own model's limits, as in [When a plan is nearly used up](#when-a-plan-is-nearly-used-up). A Google subscription always holds work at its limit: Boss Man never runs Google agents on Google's paid AI credits, so the card has no extra-usage choice.
 
 **If Google signs you out.** Google agents wait, and you get one card. Press **Sign in to Google** on the Funding page again. The waiting work starts by itself once you are signed in, and the card closes.
+
+**If Boss Man stops Google agents.** While Google's tool runs, it must keep other programs on the runner away from your sign-in. Boss Man checks this before it gives the tool your sign-in, and again at the start of each run. If the check fails, or Boss Man can't confirm the result, your Google agents wait. Your other agents carry on.
+
+- The Google card on **Settings → Funding** says why, starting "Google agents are waiting because". Signing in again doesn't help, and Boss Man refuses a new sign-in until the check passes.
+- If Boss Man couldn't confirm the result, it checks again within 10 minutes. If Google's tool no longer keeps other programs out, Google agents stay stopped until Boss Man has a version of the tool that does.
+- The CEO gets a card and can move the agents to another model. If the CEO can't act, for example because it runs on Google itself, the card comes to you. To move an agent yourself, open **Agents**, choose **Edit** in the agent's menu, choose another agent program, **Model** and **Paid from**, and save.
+
+When the check passes, the waiting work starts by itself and the card closes.
 
 ## Hire an agent
 

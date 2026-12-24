@@ -1,5 +1,5 @@
 {
-  "id": "6762fca2-4e70-4d35-9b27-de4dcaa79394",
+  "id": "027c51ed-4e37-4433-97a6-49a2c185e0b6",
   "prevId": "911d6c28-4f2c-43fa-9a70-e341867778f1",
   "version": "7",
   "dialect": "postgresql",
@@ -5591,6 +5591,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "signin_stop_reason": {
+          "name": "signin_stop_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "used_up_until": {
           "name": "used_up_until",
           "type": "timestamp with time zone",
@@ -10481,6 +10487,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "agy_stop_reason": {
+          "name": "agy_stop_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -13124,18 +13136,6 @@
         "watch_trigger": {
           "name": "watch_trigger",
           "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "watch_outside": {
-          "name": "watch_outside",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "watch_asked_at": {
-          "name": "watch_asked_at",
-          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         },
