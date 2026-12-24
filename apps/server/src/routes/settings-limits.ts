@@ -12,7 +12,7 @@ import { agents, companies, runners as runnersTable, settings } from "../db/sche
 import { DEFAULT_AGENT_WIP_LIMIT, readWipLimits } from "../services/agent-wip.js";
 import { checkQueue, DEFAULT_CHECK_SLOTS, MACHINE_TAKES, MAX_CHECK_SLOTS } from "../services/check-queue.js";
 import { DEFAULT_BACKGROUND_LANE_AGE_MINUTES, MAX_BACKGROUND_LANE_AGE_MINUTES } from "../services/check-gate.js";
-import { agentsAtOnce, CHECK_MEMORY_CEILING_BYTES, checksRunHere, limitReason, memoryLine, readCompanyNeeds, readRunnerAgents, runnerOff } from "../services/check-limit.js";
+import { agentsAtOnce, CHECK_MEMORY_CEILING_BYTES, checksRunHere, limitReason, memoryLine, readCompanyNeeds, offWhy, readRunnerAgents, runnerOff } from "../services/check-limit.js";
 import type { checkDispatcher } from "../services/check-dispatcher.js";
 import type { mainCiService } from "../services/main-ci.js";
 import { MEMORY_MB_MAX, MEMORY_MB_MIN, THREADS_MAX, type CheckWorkersService } from "../services/check-workers.js";
@@ -124,7 +124,7 @@ export function settingsLimitsRoutes(
       await launch.setChecks(await checkQueueSvc.slots(), await readRunnerAgents(db, scheduler.limits), companyNeeds);
       const lc = await launch.checks();
       if (lc?.runners.some((r) => runnerOff(r, lc))) {
-        await maintenance.start({ kind: "settings" }); // leader-only
+        await maintenance.start({ kind: "settings", why: `you saved Limits and checks, and ${offWhy(lc)}` }); // leader-only
         return true;
       }
     } catch (e) {

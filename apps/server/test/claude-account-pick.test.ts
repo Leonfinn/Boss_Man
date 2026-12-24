@@ -37,4 +37,15 @@ describe("pickAccount", () => {
   it("returns null for an empty list", () => {
     expect(pickAccount<string>([])).toBeNull();
   });
+
+  // DR-099: the company's share of each account.
+  const shared = (name: string, rank: number, share: AccountCandidate<string>["share"], hasRoom = true): AccountCandidate<string> => ({ ...account(name, rank, true, hasRoom), share });
+  it.each([
+    ["never picks one where the company is held", [shared("first", 1, "held"), shared("second", 2, "borrow")], "second"],
+    ["returns null when it is held on every one", [shared("first", 1, "held"), shared("second", 2, "held")], null],
+    ["picks one where it is inside its share before borrowing on an earlier one", [shared("first", 1, "borrow"), shared("second", 2, "inside")], "second"],
+    ["counts an account with no shares like one where it is inside", [shared("first", 1, "borrow"), account("second", 2, true)], "second"],
+    ["borrows on the first when it would borrow on all", [shared("second", 2, "borrow"), shared("first", 1, "borrow")], "first"],
+    ["borrows on one with room before spending extra usage inside its share on another", [shared("first", 1, "inside", false), shared("second", 2, "borrow")], "second"],
+  ])("with shares: %s", (_, candidates, expected) => expect(pickAccount(candidates)).toBe(expected));
 });
