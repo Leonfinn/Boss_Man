@@ -70,6 +70,22 @@ describe("ticket page wait line (BOS-3077)", () => {
     expect(line.textContent).toMatch(/Being checked.*Reviewers are woken when it passes/);
   });
 
+  it("BOS-4423: while the push before review waits for GitHub budget, the top line and the Review box say so with the next slot", async () => {
+    show({ systemState: "review", checkHoldAt: new Date().toISOString(), githubBudgetWait: "waiting for GitHub budget, next slot at 14:05 UTC" });
+    const line = await screen.findByTestId("ticket-wait-line");
+    expect(line.textContent).toContain("Being checked: GitHub's CI before review is waiting for GitHub budget, next slot at 14:05 UTC.");
+    expect(line.textContent).toContain("Boss Man pushes the branch by itself then, and reviewers are woken when that run passes.");
+    expect(line.textContent).not.toContain("running the first quick check");
+    expect(document.body.textContent).toContain("Boss Man pushes the branch by itself then, so nothing is needed from you now.");
+    expect(document.body.textContent).not.toContain("Its quick check is queued or running");
+  });
+
+  it("BOS-4423: the wait line says it for a run asked for while the task is in progress too", () => {
+    const line = waitLine({ systemState: "in_progress", githubBudgetWait: "waiting for GitHub budget, next slot at 14:05 UTC" }, false)!;
+    expect(line.text).toBe("GitHub's CI before review is waiting for GitHub budget, next slot at 14:05 UTC.");
+    expect(waitLine({ systemState: "in_progress", githubBudgetWait: null }, false)).toBeNull();
+  });
+
   it("an ordinary in-progress ticket has no wait line", async () => {
     show({});
     await screen.findByText("Fix typo");

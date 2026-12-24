@@ -870,7 +870,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
       {t.reviewStage === "checking" && (
         <span className="state-line" data-testid="board-being-checked-note">
           <span className="ico" aria-hidden="true">⧗</span>
-          <span>Quick check: {t.checkLine ?? "waiting"}. Reviewers are woken when it passes.</span>
+          <span>{t.githubBudgetWait ? `GitHub's CI before review is ${t.githubBudgetWait}.` : `Quick check: ${t.checkLine ?? "waiting"}.`} Reviewers are woken when it passes.</span>
         </span>
       )}
       {mergeLine && <span className="note" data-testid="board-merge-line">{statusLineText(mergeLine)}</span>}

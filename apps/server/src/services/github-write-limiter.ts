@@ -12,7 +12,7 @@ import { and, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { githubCallCounts, projects } from "../db/schema.js";
 import { hourBucket } from "./github-calls.js";
-import { normalizeGithubRepoKey } from "./github-rate-limit.js";
+import { GithubWaitCancelled, normalizeGithubRepoKey } from "./github-rate-limit.js";
 
 /** Default hourly write cap per token (well below GitHub's 500/hour secondary content-generating limit). */
 export const DEFAULT_GITHUB_WRITES_PER_HOUR = 40;
@@ -560,7 +560,7 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
   }): Promise<T> {
     if (input.signal?.aborted) {
       input.onRelease?.("abort", now());
-      return Promise.reject(new Error("Cancelled while waiting for GitHub push rate limit."));
+      return Promise.reject(new GithubWaitCancelled("Cancelled while waiting for GitHub push rate limit."));
     }
     const pb = getPushBucket(input.key, input.repo);
     return new Promise<T>((resolve, reject) => {
@@ -594,7 +594,7 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
             clearTimer(pb.timer);
             pb.timer = null;
           }
-          reject(new Error("Cancelled while waiting for GitHub push rate limit."));
+          reject(new GithubWaitCancelled("Cancelled while waiting for GitHub push rate limit."));
         };
         item.onAbort = onAbort;
         input.signal.addEventListener("abort", onAbort, { once: true });
@@ -720,7 +720,7 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
      */
     run<T>(input: { kind: GithubWriteKind; token: GithubTokenName; companyId?: string; projectId?: string; repo?: string; cap?: number; onWait?: (wait: GithubWriteWait | null) => void; signal?: AbortSignal }, fn: () => Promise<T>): Promise<T> {
       if (input.signal?.aborted) {
-        return Promise.reject(new Error("Cancelled while waiting for GitHub write budget."));
+        return Promise.reject(new GithubWaitCancelled("Cancelled while waiting for GitHub write budget."));
       }
       const b = getBucket(input.token, input.companyId);
       return new Promise<T>((resolve, reject) => {
@@ -753,7 +753,7 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
               clearTimer(b.timer);
               b.timer = null;
             }
-            reject(new Error("Cancelled while waiting for GitHub write budget."));
+            reject(new GithubWaitCancelled("Cancelled while waiting for GitHub write budget."));
           };
           item.onAbort = onAbort;
           input.signal.addEventListener("abort", onAbort, { once: true });

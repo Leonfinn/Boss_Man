@@ -218,6 +218,8 @@ export type WorkHooks = {
   onFeature?: (featureId: string) => Promise<unknown>;
   /** The merges this process is running, with their phase (the review service's markers), so an approved card can say where it is. */
   runningMerges?: () => Array<{ ticketId: string; phase?: MergePhase }>;
+  /** BOS-4423: the words for a ticket whose push before review waits for GitHub write budget, else null. */
+  githubBudgetWait?: (ticketId: string) => string | null;
   /** BOS-3264: a project was added to a company, so a starter regular job that was waiting for a project can be created. A failure here never undoes the project. */
   onProject?: (companyId: string) => Promise<unknown>;
   now?: () => Date;
@@ -645,6 +647,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         waitingOnOwner,
         reviewStage,
         checkLine: reviewStage === "checking" ? (checkLines.get(t.id) ?? "waiting for its check") : null,
+        githubBudgetWait: reviewStage === "checking" ? (hooks.githubBudgetWait?.(t.id) ?? null) : null,
         heldBeforeReview: reviewStage === "held_before_review" ? (heldBeforeReview.get(t.id) ?? null) : null,
         hold,
         mergeNote: reviewStage === "merging" ? mergeNote(t) : null,

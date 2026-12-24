@@ -4,6 +4,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import type { MergeResult, WorkspaceDiff } from "@boss-man/shared";
 import { openPglite } from "../src/db/client.js";
+import { GithubWaitCancelled } from "../src/services/github-rate-limit.js";
 import { formatBudgetClock, githubWriteLimiter } from "../src/services/github-write-limiter.js";
 import { activity, agents, checkJobs, checkResults, companies, githubCallCounts, projects, runners, settings, tickets } from "../src/db/schema.js";
 import { preflightContext, type PreflightContextDeps } from "../src/services/ci-preflight-context.js";
@@ -592,7 +593,7 @@ describe("BOS-3873: a run replaced by a newer push on the same branch never move
 // and a run that is replaced (or released) while it waits is dropped from the queue without pushing or spending a slot.
 describe("BOS-4423: a pre-flight push waiting for GitHub write budget", () => {
   // The app's own context (ci-preflight-context.ts) over a fake runner, so the signal and the wait callback are the ones the app passes.
-  const rig = async (o: { rateLimit?: PreflightContextDeps["githubRateLimit"] } = {}) => {
+  const rig = async (o: { rateLimit?: PreflightContextDeps["githubRateLimit"]; send?: () => Promise<MergeResult> } = {}) => {
     await (await shared).db.delete(checkResults); // recover() must see only this test's runs
     const s = await setup({ files: [wf] });
     const [t] = await s.db.select().from(tickets).where(eq(tickets.id, s.ticket));
@@ -609,6 +610,7 @@ describe("BOS-4423: a pre-flight push waiting for GitHub write budget", () => {
         const req = build("req-1");
         if (req.phase === "prepare") return { status: "prepared", commit: "mergecommit1", tree: "mergetree1", targetSha: "mainhead1" };
         sent.push(req.commit ?? "");
+        if (o.send) return o.send();
         return { status: "published", branch: `bossman-ci/${s.ticket}`, commit: req.commit ?? "", hasWorkflows: true };
       },
     };
@@ -696,7 +698,7 @@ describe("BOS-4423: a pre-flight push waiting for GitHub write budget", () => {
         wait: (_repo, o) =>
           new Promise<number>((_resolve, reject) => {
             waiting = true;
-            o?.signal?.addEventListener("abort", () => reject(new Error("GitHub rate-limit wait aborted")));
+            o?.signal?.addEventListener("abort", () => reject(new GithubWaitCancelled("GitHub rate-limit wait aborted")));
           }),
         record: async () => null,
       },
@@ -705,6 +707,18 @@ describe("BOS-4423: a pre-flight push waiting for GitHub write budget", () => {
     await vi.waitFor(() => expect(waiting).toBe(true), { timeout: 5000 });
     await r.preflight.releaseProject(r.t.projectId, "GitHub CI turned off for the project");
     await dropped(r, RELEASED);
+  });
+
+  it("a push that was already sent and then failed is not called cancelled, even when released meanwhile", async () => {
+    let fail: (() => void) | undefined;
+    const r = await rig({ send: () => new Promise<MergeResult>((_resolve, reject) => (fail = () => reject(new Error("couldn't push: the connection was reset")))) });
+    r.clock.now += 3_600_000; // the slot used by the rig has passed: the push goes at once
+    await r.preflight.start(r.t, r.s.agent, r.s.d);
+    await vi.waitFor(() => expect(fail).toBeDefined(), { timeout: 5000 });
+    await r.preflight.releaseProject(r.t.projectId, "GitHub CI turned off for the project");
+    fail!();
+    await r.said("GitHub CI before review: failed");
+    expect(await r.results()).toMatchObject([{ passed: false }]);
   });
 
   it("after a restart the run waits again, says so on the ticket, and sends exactly one push when the slot opens", async () => {

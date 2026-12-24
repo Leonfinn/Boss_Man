@@ -11,6 +11,7 @@ import { serverIsGoLive } from "./go-live-wait.js";
 import { CI_TIMING, CiPublishError, needsEarlyGithubRun, publishAndWait, timedOutJobs, touchesGithubOnlyJobs, touchesWorkflows, type CiOutcome, type CiPauseGate, type CiTarget, type CiTiming } from "./ci-publish.js";
 import { SAFE_TEST_PATH, repoRelative } from "./ci-flake.js";
 import type { CiRun, GitHostConfig, gitHostService } from "./git-hosts.js";
+import { GithubWaitCancelled } from "./github-rate-limit.js";
 import { ciBudgetWaitWords, type GithubWriteWait } from "./github-write-limiter.js";
 
 /**
@@ -128,6 +129,9 @@ const WORKFLOW_MARK = "wf";
 export function ciPreflightService(db: Db, deps: PreflightDeps) {
   // ticket → head being run and its promise; lost on restart, so a "started" row is kept and recover() restarts the run.
   const running = new Map<string, { head: string; projectId: string; done: Promise<void>; push: PushControl }>();
+  // BOS-4423: ticket → when its queued push may go, shown on the ticket.
+  // shortcut: lost on restart, harmless because recover() queues the push again and it reports the new slot.
+  const budgetWaits = new Map<string, number>();
   const timing = deps.timing ?? CI_TIMING;
   /** BOS-4423: cancels a run's push while it still waits (for the rate-limit gate or the hourly write budget); a push already sent is left alone. */
   const abortQueuedPush = (push: PushControl, why: string) => {
@@ -216,7 +220,10 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
     const push: PreflightPush = {
       signal: pushCtl.ac.signal,
       onWait: (w) => {
-        if (!w || budgetAnnouncedAt === w.nextSlotAt) return;
+        // The limiter sends null when the slot opens and when a cancelled push leaves its queue.
+        if (!w) return void budgetWaits.delete(t.id);
+        budgetWaits.set(t.id, w.nextSlotAt);
+        if (budgetAnnouncedAt === w.nextSlotAt) return;
         budgetAnnouncedAt = w.nextSlotAt;
         void record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `GitHub CI before review: ${ciBudgetWaitWords(w.nextSlotAt)}. Nothing to do; Boss Man pushes your branch automatically when the slot opens and you are woken with the result.` }).catch(() => undefined);
       },
@@ -237,7 +244,7 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
               try {
                 return await ctx.publish(commit, needsMain ? true : undefined, push);
               } catch (err) {
-                if (pushCtl.ac.signal.aborted) pushCtl.cancelled = true;
+                if (err instanceof GithubWaitCancelled) pushCtl.cancelled = true;
                 throw err;
               } finally {
                 pushCtl.settled = true; // the push is over (sent or refused): a later abort has nothing queued to cancel
@@ -391,6 +398,12 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
   }
 
   return {
+    /** BOS-4423: the words for a ticket whose push before review waits for GitHub write budget, else null. */
+    budgetWait(ticketId: string): string | null {
+      const nextSlotAt = budgetWaits.get(ticketId);
+      return nextSlotAt === undefined ? null : ciBudgetWaitWords(nextSlotAt);
+    },
+
     /**
      * BOS-2880: what the "Being checked" hold reads for the commit it holds. No row for the commit: nothing was asked ("none", the
      * hold waits on the quick check alone). A result, a not-applicable mark, a run in memory or a started/waiting row: as named.

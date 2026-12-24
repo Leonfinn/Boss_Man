@@ -60,6 +60,8 @@ const states: Record<string, [WaitLineTicket, WaitLineBlocker[], typeof card | n
   "watching-card": [merged, [], card],
   "blocked-until": [blockedUntil, [], null],
   checking: [checking, [], null],
+  // BOS-4423: the longest Being checked text, with the GitHub budget wait.
+  "checking-budget": [{ ...checking, githubBudgetWait: "waiting for GitHub budget, next slot at 14:05 UTC" }, [], null],
   "blocked-on-ticket": [onTask, onTaskLinks, null],
   "blocked-on-event": [onEvent, [], null],
 };
@@ -115,6 +117,7 @@ describe.skipIf(!browser)("the ticket page's wait line in a real browser (BOS-30
         expect(got.find((g) => g.state === "blocked-on-ticket")?.text).toMatch(/^Blocked: waits on FERN-10 \(merged, watching\)\./);
         expect(got.find((g) => g.state === "blocked-on-event")?.text).toMatch(/^Blocked: waits for the next server update\./);
         // BOS-3157: with a card open on the ticket, the line names the question and links to it, and never says nothing is needed.
+        expect(got.find((g) => g.state === "checking-budget")?.text).toContain("next slot at 14:05 UTC");
         const withCard = got.find((g) => g.state === "watching-card")!;
         expect(withCard.text).toContain("One question needs your answer: Shall I keep watching another week?.");
         expect(withCard.text).not.toContain("asks anything of you");

@@ -67,6 +67,9 @@ const cleanSaid = (message: string | undefined): string =>
 
 const utc = (d: Date) => `${d.toISOString().slice(0, 16).replace("T", " ")} UTC`;
 
+/** BOS-4423: a write's own cancel signal ended its wait, so nothing was sent to GitHub. */
+export class GithubWaitCancelled extends Error {}
+
 /** Normalises "Owner/Repo" to "owner/repo", or null when it is not a valid two-segment repository name. */
 export function normalizeGithubRepoKey(repo: string | null | undefined): string | null {
   const trimmed = (repo ?? "").trim().replace(/^\/+|\/+$/g, "");
@@ -209,13 +212,13 @@ export function githubRateLimitService(deps: GithubRateLimitDeps = {}): GithubRa
         return;
       }
       if (signal?.aborted) {
-        reject(new Error("GitHub rate-limit wait aborted"));
+        reject(new GithubWaitCancelled("GitHub rate-limit wait aborted"));
         return;
       }
       const onAbort = () => {
         clearTimeout(entry.timer);
         pendingTimers.delete(entry);
-        reject(new Error("GitHub rate-limit wait aborted"));
+        reject(new GithubWaitCancelled("GitHub rate-limit wait aborted"));
       };
       const entry = {
         timer: setTimeout(() => {

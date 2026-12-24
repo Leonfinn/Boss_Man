@@ -1266,9 +1266,11 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
               ) : checking ? null : earlyDecide ? (
                 <>
                   <p>
-                    {beingChecked
-                      ? "Its quick check is queued or running. Reviewers are woken when it passes, so nothing is needed from you now."
-                      : "Every reviewer approved. Boss Man checks and merges it itself, so nothing is needed from you."}
+                    {!beingChecked
+                      ? "Every reviewer approved. Boss Man checks and merges it itself, so nothing is needed from you."
+                      : t.githubBudgetWait
+                        ? `GitHub's CI before review is ${t.githubBudgetWait}. Boss Man pushes the branch by itself then, so nothing is needed from you now.`
+                        : "Its quick check is queued or running. Reviewers are woken when it passes, so nothing is needed from you now."}
                   </p>
                   <details>
                     <summary style={{ cursor: "pointer", color: "var(--link)" }}>{beingChecked ? "Decide now instead" : "Decide it yourself anyway"}</summary>
