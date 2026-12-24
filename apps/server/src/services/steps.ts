@@ -755,13 +755,40 @@ function namesOutsideUiElement(prose: string, site: string | null, options: read
 const VENDOR_AS_PLACE = new RegExp(String.raw`(?:^|[.;:!?,(\n]\s*|\b(?:then|and)\s+)(?:on|in|at|open|visit|go\s+to|from)\s+(?![^.,;:\n"“→>]*\bboss man\b)[^.,;:\n"“→>]*(?:${OUTSIDE_VENDORS.source})`, "i");
 
 /**
+ * More ways a step says its "Settings → …" is the vendor's (Dougal, round 3: GitHub has Settings → Secrets too), each
+ * told apart from a vendor's name on something the owner carries or ticks in Boss Man ("paste the token you made on
+ * GitHub", "the GitHub token row", "so agents can sign in to GitHub").
+ */
+const VENDOR_OWNS_PATH: readonly RegExp[] = (() => {
+  const vendor = String.raw`\*{0,2}${OUTSIDE_VENDORS.source}`;
+  const place = String.raw`(?:repo(?:sitory)?|account|organi[sz]ation|org|project|profile|page|(?:web)?site|app|dashboard|workspace|team)\b`;
+  // A vendor's name in front of one of these is Boss Man's own wording, or the thing being carried.
+  const notAThing = String.raw`(?!\*{0,2}\s+(?:(?:api|access|personal|deploy)\s+)*(?:ci|tokens?|keys?|secrets?|logins?|passwords?|credentials?|webhooks?|section|card|row|panel|heading|field|box|toggle|feedback|link)\b)`;
+  const arrow = String.raw`(?:→|->|⟶|»)`;
+  const at = String.raw`(?:in|on|at|of|under|inside|within)`;
+  // The statement moves on to something else here. "and" doesn't end it inside a name ("Secrets and variables → …").
+  const movesOn = String.raw`\b(?:and(?!\s+[\w-]+(?:\s+[\w-]+)?\s*(?:${arrow}|${at}\b))|or|but|then|you|that|which|to|so|where|when|if|with|because|while|until|once|after|before|for|from|into|by|made|created|generated|copied|boss\s+man)\b`;
+  const words = String.raw`(?:(?!${movesOn})[\w'’*-]+\s+){0,3}`;
+  const lead = String.raw`(?:^|[.;:!?,(\n]\s*|\b(?:then|and)\s+)(?:(?:first|now|next|please|once|when|while|after|still|back|you(?:['’]re|\s+are)?|be)\s+)*`;
+  return [
+    // "Settings → Secrets … in your GitHub repository", "Settings → Secrets (GitHub)", "… for your GitHub repository".
+    String.raw`${arrow}(?:(?!${movesOn})[^.,;:()\n]){0,120}?(?:\b${at}\s+${words}${vendor}${notAThing}|\(\s*${vendor}\s*\)|\bfor\s+${words}${vendor}\s+${place})`,
+    // "Sign in to GitHub and open Settings → …", "Go back to GitHub …", "Still on GitHub, …", "First open GitHub …".
+    String.raw`${lead}(?:(?:sign|log)(?:ged|ging|ed|ing)?[\s-]*(?:in\s*to|in\s+(?:at|on)|on\s*to)|(?:go|head|switch|move|return|navigate|browse)\s+(?:back\s+|over\s+)?to|(?:back|over)\s+to|on|in|open|visit)\s+${words}${vendor}${notAThing}`,
+    // "GitHub: open Settings → …", "the GitHub repository's Settings → …".
+    String.raw`${lead}(?:the\s+|your\s+)?${vendor}(?:\s+${place})?\s*:`,
+    String.raw`${vendor}(?:['’]s)?\s+(?:${place}(?:['’]s)?\s+){0,2}settings\s*${arrow}`,
+  ].map((s) => new RegExp(s, "i"));
+})();
+
+/**
  * The outside site R19d judges a step on, or null. As `outsideSite`, but a vendor's name on a real Boss Man path is a
  * Boss Man control's own wording, not a place (Dougal, round 2): "Open Settings → Server and runner → Checks and tick
- * "Wait for GitHub CI before merging"". "On GitHub, open Settings → …" stays GitHub's.
+ * "Wait for GitHub CI before merging"". "On GitHub, open Settings → …" stays GitHub's, however the step names it.
  */
 function quoteSite(prose: string, serverHost: string | null | undefined): string | null {
   const site = outsideSite(prose, serverHost);
-  if (!site || site.includes(".") || !hasWalkingSettingsPath(prose) || VENDOR_AS_PLACE.test(prose)) return site;
+  if (!site || site.includes(".") || !hasWalkingSettingsPath(prose) || VENDOR_AS_PLACE.test(prose) || VENDOR_OWNS_PATH.some((re) => re.test(prose))) return site;
   return null;
 }
 

@@ -315,6 +315,76 @@ describe("R19d round 2: names that start like a key, the owner's server, Boss Ma
   );
 });
 
+// Round 3 (Dougal): GitHub and Cloudflare have Settings → Secrets, Notifications and so on too, so a step is theirs
+// however it names them, not only when it starts "On GitHub, …".
+describe("R19d round 3: a Settings path on the vendor's own site", () => {
+  it.each([
+    // The seven reported.
+    "Open Settings → Secrets and variables → Actions in your GitHub repository and paste the token into the Value field.",
+    "Open Settings → Notifications on GitHub and untick Email.",
+    "Go to Settings → Notifications in Cloudflare and press Add.",
+    "Open Settings → Permissions in the GitHub app and press Save.",
+    "Sign in to GitHub and open Settings → Secrets.",
+    "Log in to GitHub, then open Settings → Notifications and untick Email.",
+    "Go back to GitHub and open Settings → Secrets.",
+    // The site after the path, said other ways.
+    "Open Settings → Secrets on the repository's GitHub page.",
+    "Open Settings → Secrets for your GitHub repository.",
+    "Open Settings → Secrets under your GitHub account.",
+    "Open Settings → Secrets (GitHub) and press Add.",
+    "Open Settings → Secrets on **GitHub** and press Add.",
+    "Open Settings → Secrets and press Save on GitHub.",
+    // The site before it.
+    "Log into GitHub and open Settings → Secrets.",
+    "Once you are signed in to GitHub, open Settings → Secrets.",
+    "After signing in to GitHub, open Settings → Secrets.",
+    "Return to the GitHub tab and open Settings → Secrets.",
+    "Still on GitHub, open Settings → Secrets.",
+    "First open GitHub and go to Settings → Secrets.",
+    "GitHub: open Settings → Secrets.",
+    "GitHub → Settings → Secrets.",
+    "Use the GitHub repository's Settings → Secrets.",
+  ])("refuses: %s", (step) => {
+    expect(r19d([step]).map((f) => f.step)).toEqual([1]);
+  });
+
+  it.each([
+    "Open Settings → Server and runner → Checks and tick Wait for GitHub CI before merging.",
+    "Open Settings → Server and runner → Checks → Wait for GitHub CI before merging.",
+    "Open Settings → Secrets and paste the GitHub token into the Value field.",
+    "Open Settings → Secrets and paste the token you made on GitHub.",
+    "Open Settings → Secrets and paste the token made on GitHub.",
+    "Paste the token you made on GitHub into Settings → Secrets and press Add.",
+    "Copy the token from GitHub, open Settings → Secrets and press Add.",
+    "Open Settings → Secrets and press Rotate on the GitHub token row.",
+    "Open Settings → Secrets and add the token agents use to sign in to GitHub.",
+    "Open Settings → Secrets and press Add, so Boss Man can log in to GitHub.",
+    "Open Settings → Secrets in Boss Man for the GitHub repository and press Add.",
+    "Open Settings → Secrets for the GitHub token and press Add.",
+  ])("leaves a Boss Man step that mentions the vendor alone: %s", (step) => {
+    expect(r19d([step])).toEqual([]);
+  });
+
+  it("refuses the reported GitHub step on a whole card, and passes it once it quotes dated words", () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const step = (opened: string) =>
+      `Open Settings → Secrets and variables → Actions in your GitHub repository (not seen: ${DOC}, ${today}; not yet confirmed). You should see "example/site" at the top${opened}. Paste the token into the Value field.`;
+    const error = (s: string) =>
+      checkAsk({
+        question: "Add the deploy token?",
+        triedFirst: "Agents have no login to the owner's account, so the owner does this.",
+        why: "The site can then publish itself.",
+        minutes: 3,
+        ownerMustDo: true,
+        steps: [s],
+        options: ["Done", SCREEN_DIFFERENT_OPTION],
+        serverHost: SERVER,
+      }).error;
+    expect(error(step(""))).toContain("exact words");
+    expect(error(step(` (opened ${today})`))).toBeNull();
+  });
+});
+
 describe("R19d criterion 4: applies across raise_decision, reissue, escalate and ownerSetup", () => {
   it("ownerSetupWriteCheck enforces R19d at write time, while leaving pre-existing steps alone on move-to-review and go-live", () => {
     // These calls use the real clock, so the dates come from it (round 1: no fixed date against the real clock).
