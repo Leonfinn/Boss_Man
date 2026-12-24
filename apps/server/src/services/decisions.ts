@@ -4258,20 +4258,16 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         }
       }
 
-      // Whatever else we told the owner about these tickets may now be out of date (BOS-123).
+      // State notes about these tickets may now be out of date (BOS-123): they are marked, nobody is woken (BOS-3682).
       // A permission click allowed a command; it isn't the owner doing the thing the note asked about.
       // The answer is already saved, so this can't be allowed to stop it reaching the asker or
       // releasing the tickets it blocked (BOS-175): a failure is logged, not thrown.
       if (ctx.type !== "permission") {
         try {
           const about = await decisionTicketIds(db, d);
-          // BOS-2291: only a ticket the card blocks (a dependency row), or one a sign-off or review-loop card is about, has its assignee woken for a stale note.
-          const blockedRows = await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, id));
-          const ownTicket = (ctx as { type?: string; ticketId?: unknown }).ticketId;
-          const assigneeWakeOnly = new Set<string>([...blockedRows.map((r) => r.id), ...((ctx.type === "risk_review" || ctx.type === "review_loop") && typeof ownTicket === "string" ? [ownTicket] : [])]);
-          if (about.length) await ownerActed(db, { companyId: d.companyId, ticketIds: about, reason: `${extra.by === "ceo" ? "the CEO settled" : "the owner answered"} "${d.question.slice(0, 80)}"`, wake, now: now(), skipAgents: [d.raisedByAgentId], assigneeWakeOnly, notify: feed });
+          if (about.length) await ownerActed(db, { companyId: d.companyId, ticketIds: about, reason: `${extra.by === "ceo" ? "the CEO settled" : "the owner answered"} "${d.question.slice(0, 80)}"`, now: now() });
         } catch (err) {
-          log(`answering decision ${id} was saved, but marking related cards out of date failed: ${(err as Error).message}`);
+          log(`answering decision ${id} was saved, but marking related state notes out of date failed: ${(err as Error).message}`);
         }
       }
 

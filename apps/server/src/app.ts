@@ -85,7 +85,7 @@ import { isMainRerun } from "./services/main-rerun.js";
 import { mainFaultFor } from "./services/main-rot.js";
 import { alertClearing } from "./services/alert-clearing.js";
 import { ceoCanAct, googleStoppedText, stuckCeo } from "./services/google-stopped-card.js";
-import { recheckDeadlines, runnerRebuilt, securityAlertChanged, ticketStateChanged } from "./services/stale-requests.js";
+import { recheckDeadlines } from "./services/stale-requests.js";
 import { closeInvalidCards } from "./services/card-validity.js";
 import { WatchdogError, watchdogService } from "./services/watchdog.js";
 import { alertLadder, GOT_IT } from "./services/alert-ladder.js";
@@ -506,10 +506,10 @@ export async function buildApp(opts: AppOptions) {
   // After-merge checks that waited for go-live (BOS-1021) start when the server commit or the runner image catches up; review exists further down.
   let releaseGoLive: ((companyId: string) => Promise<unknown>) | undefined;
   await runnerSocketRoutes(app, runners, secretsSvc, { heartbeatMs: opts.heartbeatMs, isLeader: () => leader.isLeader(), checks, onImage: (companyId) => releaseGoLive?.(companyId) ?? Promise.resolve(),
-    // BOS-1161: a finished runner rebuild closes the cards that named it in clearsWhen and flags (and wakes the authors of) the rest that talk about the runners.
+    // BOS-1161: a finished runner rebuild closes the cards that named it in clearsWhen. The rest are no longer flagged or
+    // their authors woken (BOS-3682): a card keeps its own route and deadline.
     onRebuilt: async (companyId) => {
       const closed = await clearing.check();
-      await runnerRebuilt(db, { companyId, wake: (input) => scheduler.notify(input.agentId, input as { ticketId: string; reason: string; note: string; priority?: number }), now: opts.now?.() });
       if (closed) await notes.syncDecisions();
       // BOS-4193: runner code that just reached the runners can finish a feature whose last ticket closed at merge.
       await feedback.syncLiveFeatures(companyId).catch(() => undefined);
@@ -1275,15 +1275,13 @@ export async function buildApp(opts: AppOptions) {
       await checks.pump();
       return checkIdle.run();
     },
-    // Also flags a card whose own ticket changed state since it was raised (BOS-1161); that never closes it.
     clearAlerts: async () => {
-      const wakeAgent = (input: { agentId: string; reason: string; note: string; ticketId?: string | null; priority?: number }) => scheduler.notify(input.agentId, input as { ticketId: string; reason: string; note: string; priority?: number });
       let closed = await clearing.check();
       // BOS-1193: the validity table runs over every open agent card (a dead one closes by itself, which also
-      // clears the leftovers older flagging left behind), then a stale one is flagged and its re-check clock moves.
+      // clears the leftovers older flagging left behind). BOS-3682: no card is flagged for a re-check any more, and
+      // one still in a re-check from before goes back on the owner's list at its deadline, with no wake.
       closed += await closeInvalidCards(db, { release: (ticketId) => decisionsSvc.release(ticketId), now: opts.now, notify: (n) => notes.notify(n) }).catch((err) => { app.log.error({ err }, "closing dead cards failed"); return 0; });
-      await ticketStateChanged(db, { wake: wakeAgent, now: opts.now?.() }).catch((err) => app.log.error({ err }, "flagging cards after a ticket changed state failed"));
-      await recheckDeadlines(db, { wake: wakeAgent, now: opts.now?.() }).catch((err) => app.log.error({ err }, "moving cards on in their re-check failed"));
+      await recheckDeadlines(db, { now: opts.now?.() }).catch((err) => app.log.error({ err }, "returning cards left in a re-check failed"));
       return closed;
     },
     // A feature the roadmap commits to but nothing is working on (BOS-595): the sweep raises one CEO
@@ -1500,8 +1498,6 @@ export async function buildApp(opts: AppOptions) {
     clearCard: (key, summary) => clearOwnerTodo(db, key, summary),
     createTicket: (projectId, input) => work.createTicket(projectId, input),
     closeTicket: (ticketId, note) => work.updateTicket(ticketId, { state: "done", outcome: "completed", stateNote: note }),
-    // BOS-2085 (R54): a security alert opening or closing sends the company's open go-live cards back for a re-check.
-    alertChanged: (companyId, input) => securityAlertChanged(db, { companyId, ...input, wake: (w) => scheduler.notify(w.agentId, w as { ticketId: string; reason: string; note: string; priority?: number }), now: opts.now?.() }),
     onCall: (event) => githubCalls.record(event),
     rateLimit: githubRateLimit,
     log: (m) => app.log.warn(m),
