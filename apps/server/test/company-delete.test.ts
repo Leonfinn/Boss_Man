@@ -28,7 +28,7 @@ function fakeLauncher() {
   const calls: string[] = [];
   const running = new Set<string>();
   const purged: string[] = [];
-  const mode = { down: false, old: false, slowPurge: false, holdPurge: null as Promise<void> | null, purgeFailsFolder: false, hangPurge: false };
+  const mode = { down: false, old: false, slowPurge: false, holdPurge: null as Promise<void> | null, holdBySlug: {} as Record<string, Promise<void>>, purgeFailsFolder: false, hangPurge: false };
   const slow = { started: false, polls: 0 };
   const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
@@ -51,6 +51,7 @@ function fakeLauncher() {
     if (method === "POST" && url.pathname.endsWith("/purge")) {
       if (mode.old) return json(404, { error: "Unknown call." });
       if (mode.holdPurge) await mode.holdPurge;
+      if (mode.holdBySlug[slug]) await mode.holdBySlug[slug];
       if ((mode.hangPurge && slug === "trial-co") || (mode.slowPurge && !slow.started)) {
         if (mode.slowPurge) slow.started = true;
         throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
@@ -559,6 +560,41 @@ describe("deleting a company (BOS-3869)", () => {
     // The stalled company is still there, paused, with the timeout recorded.
     const [stalled] = await c.db.select().from(companies).where(eq(companies.id, a.company.id));
     expect(stalled?.paused).toBe(true);
+  });
+
+  it("a Try again runs while another company's purge is still going, and shows as running, not as stopped", async () => {
+    const c = (ctx = await setup());
+    const a = await c.seed("Trial Co");
+    const b = await c.seed("Main Co");
+    await c.seed("Other Co");
+    c.fake.mode.down = true;
+    expect((await c.req("DELETE", `/api/companies/${a.company.id}`, { name: "Trial Co" })).statusCode).toBe(502);
+    c.fake.mode.down = false;
+    let releaseB!: () => void;
+    c.fake.mode.holdBySlug["main-co"] = new Promise<void>((r) => (releaseB = r));
+    const delB = c.req("DELETE", `/api/companies/${b.company.id}`, { name: "Main Co" });
+    await vi.waitFor(
+      async () => {
+        const p = (await c.req("GET", "/api/company-deletes")).json() as { pending: Array<{ companyId: string; running: boolean }> };
+        expect(p.pending.find((x) => x.companyId === b.company.id)?.running).toBe(true);
+      },
+      { timeout: 10_000 },
+    );
+    let releaseA!: () => void;
+    c.fake.mode.holdBySlug["trial-co"] = new Promise<void>((r) => (releaseA = r));
+    const delA = c.req("DELETE", `/api/companies/${a.company.id}`, { name: "Trial Co" });
+    await vi.waitFor(
+      async () => {
+        const p = (await c.req("GET", "/api/company-deletes")).json() as { pending: Array<{ companyId: string; running: boolean; error: string | null }> };
+        const row = p.pending.find((x) => x.companyId === a.company.id);
+        expect([row?.running, row?.error]).toEqual([true, null]);
+      },
+      { timeout: 10_000 },
+    );
+    releaseA();
+    releaseB();
+    expect((await delA).statusCode).toBe(200);
+    expect((await delB).statusCode).toBe(200);
   });
 
   it("a rename refused with 400 does not cancel a stopped delete or resume the company", async () => {

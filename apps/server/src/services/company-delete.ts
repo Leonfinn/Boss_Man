@@ -69,11 +69,27 @@ export function companyDeleteService(
   const active = new Set<string>();
   // shortcut: in-process only; lost on restart, harmless because a back-out is one request that ends with the marker gone.
   const cancelling = new Set<string>();
+  // shortcut: in-process only; lost on restart, harmless because the start queue only waits for quick database reads.
+  const queued = new Set<string>();
+  function isBusy(companyId: string) {
+    return active.has(companyId) || queued.has(companyId);
+  }
   // Only the check-reserve-mark step is serialised across the install: quick database reads and the marker write, never a purge.
   let startChain: Promise<unknown> = Promise.resolve();
   function withStart<T>(work: () => Promise<T>): Promise<T> {
     const p = startChain.then(work, work);
     startChain = p.then(
+      () => undefined,
+      () => undefined,
+    );
+    return p;
+  }
+  // The final transaction still runs one at a time (two deletes side by side can reach it together), so a single-connection
+  // database never sees overlapping transactions and the last-company row locks don't deadlock.
+  let txChain: Promise<unknown> = Promise.resolve();
+  function withTx<T>(work: () => Promise<T>): Promise<T> {
+    const p = txChain.then(work, work);
+    txChain = p.then(
       () => undefined,
       () => undefined,
     );
@@ -164,30 +180,32 @@ export function companyDeleteService(
       await save({});
       const agentIds = db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));
       const projectIds = db.select({ id: projects.id }).from(projects).where(eq(projects.companyId, companyId));
-      await db.transaction(async (tx) => {
-        // Lock every company row and repeat every check here, so two deletes at once can never remove the last company.
-        const lockedRows = (await tx.execute(sql`select id, name from companies order by id for update`)) as unknown as { rows: Array<{ id: string; name: string }> };
-        const no = await refusalWith(tx as unknown as Db, companyId, m.name, lockedRows.rows);
-        if (no) throw no;
-        await tx
-          .delete(budgetPolicies)
-          .where(
-            or(
-              and(eq(budgetPolicies.scopeKind, "company"), eq(budgetPolicies.scopeId, companyId)),
-              and(eq(budgetPolicies.scopeKind, "project"), inArray(budgetPolicies.scopeId, projectIds)),
-              and(eq(budgetPolicies.scopeKind, "agent"), inArray(budgetPolicies.scopeId, agentIds)),
-            ),
-          );
-        await tx
-          .update(checkWorkers)
-          .set({ companyIds: sql`${checkWorkers.companyIds} - ${companyId}::text` })
-          .where(sql`${checkWorkers.companyIds} ? ${companyId}::text`);
-        await tx.delete(companies).where(eq(companies.id, companyId));
-        // Every setting keyed by the company (runner-slug:, runner-hand:, models:, the marker, …). An older launcher left the
-        // folder: the slug is kept, and the launcher sync at the next start purges it for the gone company (launcher.ts syncAll).
-        const keep = purged.folderRemoved ? undefined : sql`${settings.key} <> ${`${SLUG_KEY}${companyId}`}`;
-        await tx.delete(settings).where(and(like(settings.key, `%${companyId}%`), keep));
-      });
+      await withTx(() =>
+        db.transaction(async (tx) => {
+          // Lock every company row and repeat every check here, so two deletes at once can never remove the last company.
+          const lockedRows = (await tx.execute(sql`select id, name from companies order by id for update`)) as unknown as { rows: Array<{ id: string; name: string }> };
+          const no = await refusalWith(tx as unknown as Db, companyId, m.name, lockedRows.rows);
+          if (no) throw no;
+          await tx
+            .delete(budgetPolicies)
+            .where(
+              or(
+                and(eq(budgetPolicies.scopeKind, "company"), eq(budgetPolicies.scopeId, companyId)),
+                and(eq(budgetPolicies.scopeKind, "project"), inArray(budgetPolicies.scopeId, projectIds)),
+                and(eq(budgetPolicies.scopeKind, "agent"), inArray(budgetPolicies.scopeId, agentIds)),
+              ),
+            );
+          await tx
+            .update(checkWorkers)
+            .set({ companyIds: sql`${checkWorkers.companyIds} - ${companyId}::text` })
+            .where(sql`${checkWorkers.companyIds} ? ${companyId}::text`);
+          await tx.delete(companies).where(eq(companies.id, companyId));
+          // Every setting keyed by the company (runner-slug:, runner-hand:, models:, the marker, …). An older launcher left the
+          // folder: the slug is kept, and the launcher sync at the next start purges it for the gone company (launcher.ts syncAll).
+          const keep = purged.folderRemoved ? undefined : sql`${settings.key} <> ${`${SLUG_KEY}${companyId}`}`;
+          await tx.delete(settings).where(and(like(settings.key, `%${companyId}%`), keep));
+        }),
+      );
       deps.log(`company ${companyId} ("${m.name}") deleted by the owner; ${purged.slug ? `runner ${purged.slug} removed, ${purged.freedBytes} bytes freed${purged.folderRemoved ? "" : ", folder left for an older launcher"}` : purged.launcher ? "no launcher runner" : "no launcher; hand-registered runner and folder left on the host"}`);
       return { name: m.name, freedBytes: purged.freedBytes, folderLeft: !purged.folderRemoved, leftOnHost: !purged.launcher };
     } catch (err) {
@@ -209,7 +227,7 @@ export function companyDeleteService(
   async function maybeNotify(companyId: string) {
     const m = await marker(companyId);
     if (!m || m.notifiedAt || !deps.notify) return;
-    const running = active.has(companyId);
+    const running = isBusy(companyId);
     if (!m.error && !running) return;
     if (now().getTime() - new Date(m.startedAt).getTime() < DELETE_STUCK_NOTIFY_MS) return;
     const state = m.error ? `stopped at "${m.step}": ${m.error}` : `is still running, at "${m.step}"`;
@@ -231,12 +249,13 @@ export function companyDeleteService(
 
   return {
     refusal,
-    isRunning: (companyId: string) => active.has(companyId),
+    isRunning: (companyId: string) => isBusy(companyId),
 
     /** The owner's delete (and its Try again): checks and reservation in the short start queue, then the steps. */
     async remove(companyId: string, typedName: string): Promise<DeleteResult> {
       let m: DeleteMarker | undefined;
       let claimed = false;
+      queued.add(companyId);
       try {
         await withStart(async () => {
           if (reserved.has(companyId) || cancelling.has(companyId))
@@ -262,6 +281,7 @@ export function companyDeleteService(
         });
         return await run(companyId, m!);
       } finally {
+        queued.delete(companyId);
         if (claimed) {
           reserved.delete(companyId);
           active.delete(companyId);
@@ -302,7 +322,7 @@ export function companyDeleteService(
       const rows = await db.select().from(settings).where(like(settings.key, `${DELETE_MARK}%`));
       return rows.map((r) => {
         const companyId = r.key.slice(DELETE_MARK.length);
-        return { companyId, ...(r.value as DeleteMarker), running: active.has(companyId) };
+        return { companyId, ...(r.value as DeleteMarker), running: isBusy(companyId) };
       });
     },
 
@@ -323,7 +343,8 @@ export function companyDeleteService(
         const companyId = r.key.slice(DELETE_MARK.length);
         // Report a stuck delete even while a retry is running: the owner is told after the stated time either way.
         await maybeNotify(companyId).catch(() => undefined);
-        if (reserved.has(companyId) || cancelling.has(companyId)) continue;
+        if (reserved.has(companyId) || cancelling.has(companyId) || queued.has(companyId)) continue;
+        queued.add(companyId);
         tasks.push(
           (async () => {
             let latest: DeleteMarker | null | undefined;
@@ -367,6 +388,7 @@ export function companyDeleteService(
               if (err instanceof CompanyDeleteError && (err.code === "in_progress" || err.code === "delete_cancelled" || err.code === "leadership_lost")) return;
               // run() and the refusal above already put the reason on the marker.
             } finally {
+              queued.delete(companyId);
               if (claimed) {
                 reserved.delete(companyId);
                 active.delete(companyId);
