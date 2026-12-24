@@ -31,6 +31,7 @@ import type { Db } from "../db/client.js";
 import { isUnpricedCheck, NO_LIST_PRICE_CHECK, pricedCoverage } from "./cost-check.js";
 import { notRecorded, servedBy } from "./served-account.js";
 import { weeklyShares } from "./plan-share.js";
+import { readFundingShares } from "./funding-shares.js";
 import { majorAt, opencodeTransitions, type OpencodeTransition } from "./opencode-version.js";
 import { endUsedUpOnReading } from "./account-used-up.js";
 import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runners, runs, secretGrants, settings, tickets } from "../db/schema.js";
@@ -302,6 +303,18 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       const why = err instanceof Error && err.cause instanceof Error ? err.cause : err;
       console.warn(`Funding: the week by company could not be read for source ${source.id}: ${why instanceof Error ? why.message : String(why)}`);
       return [];
+    }
+  }
+
+  /** The saved shares between companies (DR-099, BOS-4677); null when they can't be read, so the card still loads. */
+  async function sharesOf(source: FundingRow) {
+    if (source.kind !== "subscription") return null;
+    try {
+      return await readFundingShares(db, source.id);
+    } catch (err) {
+      const why = err instanceof Error && err.cause instanceof Error ? err.cause : err;
+      console.warn(`Funding: the shares between companies could not be read for source ${source.id}: ${why instanceof Error ? why.message : String(why)}`);
+      return null;
     }
   }
 
@@ -785,6 +798,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         byCompany: await this.byCompany(id, now, 7, timeZone),
         /** Each company's part of the plan's own weekly reading (BOS-4674), for the weekly limits shown above it. */
         weeklyShares: source.kind === "subscription" ? (await weekByCompany(source, now)).filter((w) => quota.some((q) => q.window === w.window)) : [],
+        /** The saved shares between companies and the lending switch (DR-099, BOS-4677). */
+        shares: await sharesOf(source),
         whoUsedIt: await this.whoUsedIt(id, now, 7, 5, timeZone),
         unpricedRuns: await this.unpricedRuns(id, now, 7, timeZone),
         /**

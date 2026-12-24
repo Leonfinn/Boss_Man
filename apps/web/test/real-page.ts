@@ -71,7 +71,7 @@ export async function launch(opts: { scrollbars?: boolean; engine?: "webkit" } =
   return null;
 }
 
-export async function startVite(): Promise<Server | null> {
+export async function startVite(host = "127.0.0.1"): Promise<Server | null> {
   let vite: typeof import("vite");
   try {
     vite = await import("vite");
@@ -80,13 +80,15 @@ export async function startVite(): Promise<Server | null> {
     return null;
   }
   try {
-    const server = await vite.createServer({ configFile: new URL("../vite.config.ts", import.meta.url).pathname, server: { port: 0, host: "127.0.0.1" }, logLevel: "silent" });
+    const server = await vite.createServer({ configFile: new URL("../vite.config.ts", import.meta.url).pathname, server: { port: 0, host, allowedHosts: [host] }, logLevel: "silent" });
     await server.listen();
-    if (!server.resolvedUrls?.local[0]) {
-      why("vite listening but no local url");
+    // Hosting on this machine's non-loopback address puts the URL under `network`, not `local`.
+    const url = server.resolvedUrls?.local[0] ?? server.resolvedUrls?.network[0];
+    if (!url) {
+      why("vite listening but no url");
       return null;
     }
-    return { resolvedUrls: { local: server.resolvedUrls.local }, close: async () => { await server.close(); } };
+    return { resolvedUrls: { local: [url] }, close: async () => { await server.close(); } };
   } catch (e) {
     why("vite failed to start", e);
     return null;

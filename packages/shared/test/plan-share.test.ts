@@ -1,7 +1,8 @@
 // BOS-4674: the one rule that splits a plan's weekly reading between companies. Every time is counted from a pinned clock.
 import { describe, expect, it } from "vitest";
-import { countsOnMeter, isWeeklyMeter, learnNorm, meterAccuracy, shareMeter, WEEK_MS, weighUse, windowLengthMs, type MeterInput, type PlanReading, type PlanUse } from "../src/plan-share.js";
+import { countsOnMeter, isWeeklyMeter, learnNorm, meterAccuracy, shareMeter, shareMeterWeek, WEEK_MS, weighUse, windowLengthMs, type MeterInput, type PlanReading, type PlanUse } from "../src/plan-share.js";
 import { standardCostMicros } from "../src/list-price.js";
+import { shareLending } from "../src/share-lending.js";
 
 const HOUR = 3_600_000;
 const NOW = new Date("2031-03-14T12:00:00Z");
@@ -106,6 +107,52 @@ describe("each company's part", () => {
     expect(s.parts).toEqual([{ companyId: "a", share: 200 }, { companyId: "b", share: 100 }]);
     // No run since: the old reading still holds.
     expect(shareMeter(meter({ readings: old, use: [...h.use, before] }))).toMatchObject({ state: "read", total: 200 });
+  });
+});
+
+describe("the hourly stretches for shares and the hold (BOS-4677)", () => {
+  it("spreads each company's part over the hours its runs happened, keeps the week's totals, and says when the week resets", () => {
+    const s = shareMeterWeek(meter({ readings: [reading(62, 0.1)], use: [use("a", 100, 50), use("b", 50, 40), use("c", 50, 30)] }))!;
+    expect(s).toMatchObject({ state: "read", total: 620, outside: 0 });
+    expect(s.parts.reduce((n, p) => n + p.share, s.outside)).toBe(620);
+    expect(s.steps).toHaveLength(120);
+    expect(s.weekLeft).toBe(0.2857); // 48 hours left of the 168-hour week
+    expect(s.weekEndsAt).toBe(ago(-48).toISOString());
+    const usedBy = (id: string) => s.steps.reduce((n, st) => n + (st.used[id] ?? 0), 0);
+    expect(usedBy("a")).toBeCloseTo(31, 3);
+    expect(usedBy("b")).toBeCloseTo(15.5, 3);
+    expect(usedBy("c")).toBeCloseTo(15.5, 3);
+    expect(s.steps[0]!.weekLeft).toBe(1);
+    // The last stretch is where the reading was, so the week's part as of then is still counted after the steps settle.
+    expect(s.steps.reduce((n, st) => n + (st.outside ?? 0), 0)).toBe(0);
+  });
+
+  it("puts outside use on its steps, at the rises it came from, and sums to the meter's outside line", () => {
+    const h = history();
+    let points = 0;
+    [[10, 100], [15, 0], [10, 100]].forEach(([p, usd], i) => {
+      points += p!;
+      if (usd) h.use.push(use("a", usd, 110 - i * 10 + 1));
+      h.readings.push(reading(points, 110 - i * 10, 48, i === 2 ? 0.1 : 110 - i * 10));
+    });
+    const s = shareMeterWeek(meter(h))!;
+    expect(s).toMatchObject({ total: 350, outside: 150, parts: [{ companyId: "a", share: 200 }] });
+    expect(s.steps.reduce((n, st) => n + (st.outside ?? 0), 0)).toBeCloseTo(15, 3);
+    expect(s.steps.reduce((n, st) => n + (st.used.a ?? 0), 0)).toBeCloseTo(20, 3);
+    // Outside use was seen on the rise 100 hours ago (stretch 20 of 120), not spread evenly over the week.
+    const early = s.steps.slice(0, 15).reduce((n, st) => n + (st.outside ?? 0), 0);
+    const around = s.steps.slice(15, 25).reduce((n, st) => n + (st.outside ?? 0), 0);
+    expect(around).toBeGreaterThan(early);
+    expect(around).toBeCloseTo(15, 3);
+  });
+
+  it("has no stretches after a reset, starts the new week with its reset time, and every spring settles to the week left", () => {
+    const s = shareMeterWeek(meter({ readings: [reading(62, 3, -1)], use: [use("a", 100, 50)] }))!;
+    expect(s).toMatchObject({ state: "reset", total: 0, parts: [], outside: 0, steps: [] });
+    expect(s.weekEndsAt).toBe(new Date(ago(1).getTime() + WEEK_MS).toISOString());
+    expect(s.weekLeft).toBeCloseTo(167 / 168, 3);
+    const standing = shareLending({ holdAt: 95, lending: true, shares: { a: 60, b: 40 }, companies: ["a", "b"], steps: s.steps, weekLeft: s.weekLeft });
+    expect(standing.companies.a!.kept).toBeCloseTo(0.6 * 95 * s.weekLeft, 2);
   });
 });
 

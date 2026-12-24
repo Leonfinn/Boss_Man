@@ -5,6 +5,7 @@
 import { antigravityModelGroup, isInfiniteModel } from "./funding.js";
 import { standardCostMicros, type RunTokens } from "./list-price.js";
 import { isMadeUpReading, windowHasReset } from "./quota.js";
+import type { ShareStep } from "./share-lending.js";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -72,7 +73,7 @@ export function weighUse(rows: readonly UseRow[], provider: string | null): Plan
 }
 
 /** A rise of the meter between two readings and what our own runs spent meanwhile. */
-type Rise = { rise: number; weight: number };
+type Rise = { rise: number; weight: number; /** When the rise was read (milliseconds). */ at?: number };
 /** The meter reports whole points, so a smaller rise is mostly rounding. */
 const RISE_STEP = 0.05;
 const ROUNDING = 0.01;
@@ -109,7 +110,7 @@ function risesOf(readings: readonly PlanReading[], use: Ledger, from: Date | nul
     // A fall is the provider giving some of the week back: count on from there.
     if (!base || base.u - r.utilization >= RISE_STEP) base = { at: r.at.getTime(), u: r.utilization };
     else if (r.utilization - base.u >= RISE_STEP - 1e-6) {
-      out.push({ rise: r.utilization - base.u, weight: Math.max(0, spent(use, base.at, r.at.getTime())) });
+      out.push({ rise: r.utilization - base.u, weight: Math.max(0, spent(use, base.at, r.at.getTime())), at: r.at.getTime() });
       base = { at: r.at.getTime(), u: r.utilization };
     }
   }
@@ -220,15 +221,115 @@ export type MeterShare = {
 /** A reading older than this, with runs since, is moved forward. */
 export const OLD_READING_MS = HOUR;
 
-/** Each company's part of one weekly meter now; null when it isn't a weekly meter or has never been read. */
-export function shareMeter(m: MeterInput): MeterShare | null {
+/** A weekly meter's split plus the hourly stretches the shares rule (shareLending) reads (DR-099, BOS-4677). */
+export type MeterShareWeek = MeterShare & {
+  /** Hourly stretches of the current week so far, oldest first, in points of the whole plan (0 to 100). */
+  steps: ShareStep[];
+  /** The part of the week still to come now, 0 to 1. */
+  weekLeft: number;
+  /** When the current week ends (its reset; after a reset, the next one). */
+  weekEndsAt: string;
+};
+
+const clamp01 = (n: number) => Math.max(0, Math.min(1, n));
+const round4 = (n: number) => Math.round(n * 10_000) / 10_000;
+const round6 = (n: number) => Math.round(n * 1_000_000) / 1_000_000;
+/** A key no company id can have: what a deleted company used counts with the companies that have no share. */
+const DELETED_KEY = "\u0000deleted";
+
+/**
+ * The hourly stretches of one weekly meter so far, in points of the whole plan. Each company's part is spread over the
+ * hours by the cost of its runs there; outside use is placed at the rises it came from, else spread over the week so far.
+ */
+function shareSteps(input: {
+  use: readonly PlanUse[];
+  start: number;
+  until: number;
+  weekEnd: number;
+  parts: Array<{ companyId: string | null; share: number }>;
+  outsideTenths: number;
+  rises: readonly Rise[];
+  normal: number;
+}): ShareStep[] {
+  const { use, start, until, weekEnd, parts, outsideTenths, rises, normal } = input;
+  if (until <= start) return [];
+  const n = Math.min(168, Math.max(1, Math.ceil((until - start) / HOUR)));
+  const steps: Array<{ weekLeft: number; used: Record<string, number>; outside: number }> = Array.from({ length: n }, (_, i) => ({
+    weekLeft: round4(clamp01((weekEnd - (start + i * HOUR)) / WEEK_MS)),
+    used: {},
+    outside: 0,
+  }));
+  const bucketOf = (t: number) => Math.max(0, Math.min(n - 1, Math.floor((t - start) / HOUR)));
+  const weights = new Map<string, { total: number; byBucket: Map<number, number> }>();
+  for (const u of use) {
+    const t = u.at.getTime();
+    if (!(t > start && t <= until)) continue;
+    const key = u.companyId ?? DELETED_KEY;
+    const w = weights.get(key) ?? { total: 0, byBucket: new Map<number, number>() };
+    const b = bucketOf(t);
+    w.total += u.weight;
+    w.byBucket.set(b, (w.byBucket.get(b) ?? 0) + u.weight);
+    weights.set(key, w);
+  }
+  for (const part of parts) {
+    const points = part.share / 10;
+    if (points <= 0) continue;
+    const key = part.companyId ?? DELETED_KEY;
+    const w = weights.get(key);
+    if (!w || w.total <= 0) {
+      // No run time to place it by: put it all at the last stretch so it is still counted.
+      steps[n - 1]!.used[key] = round6((steps[n - 1]!.used[key] ?? 0) + points);
+      continue;
+    }
+    for (const [b, weight] of w.byBucket) {
+      const p = round6(points * (weight / w.total));
+      if (p > 0) steps[b]!.used[key] = round6((steps[b]!.used[key] ?? 0) + p);
+    }
+  }
+  const outsidePoints = outsideTenths / 10;
+  if (outsidePoints > 0) {
+    const ow = new Map<number, number>();
+    for (const r of rises) {
+      const out = Math.max(0, r.rise - r.weight * normal);
+      if (out > 0) {
+        const b = bucketOf(r.at ?? until);
+        ow.set(b, (ow.get(b) ?? 0) + out);
+      }
+    }
+    let sum = [...ow.values()].reduce((a, b) => a + b, 0);
+    if (sum <= 0) {
+      for (let b = 0; b < n; b++) ow.set(b, 1);
+      sum = n;
+    }
+    for (const [b, weight] of ow) {
+      const p = round6(outsidePoints * (weight / sum));
+      if (p > 0) steps[b]!.outside = round6((steps[b]!.outside ?? 0) + p);
+    }
+  }
+  return steps;
+}
+
+function splitMeter(m: MeterInput): MeterShareWeek | null {
   if (!isWeeklyMeter(m.window, m.readings)) return null;
   const { readings, use, ledger, windows } = prepare(m);
   if (!readings.length) return null;
   const latest = readings.reduce((a, b) => (b.lastAt > a.lastAt ? b : a));
   const base = { window: m.window, readAt: latest.lastAt.toISOString(), resetsAt: latest.resetsAt?.toISOString() ?? null };
   const rolling = isRolling(m.provider);
-  if (!rolling && windowHasReset(latest.resetsAt, m.now)) return { ...base, state: "reset", total: 0, parts: [], outside: 0, learning: false };
+  if (!rolling && windowHasReset(latest.resetsAt, m.now)) {
+    const weekEnd = latest.resetsAt!.getTime() + WEEK_MS;
+    return {
+      ...base,
+      state: "reset",
+      total: 0,
+      parts: [],
+      outside: 0,
+      learning: false,
+      steps: [],
+      weekLeft: round4(clamp01((weekEnd - m.now.getTime()) / WEEK_MS)),
+      weekEndsAt: new Date(weekEnd).toISOString(),
+    };
+  }
 
   const start = (rolling || !latest.resetsAt ? latest.lastAt : latest.resetsAt).getTime() - WEEK_MS;
   const readAt = latest.lastAt.getTime();
@@ -263,7 +364,32 @@ export function shareMeter(m: MeterInput): MeterShare | null {
   const totalTenths = Math.round(total * 1000);
   const outsideTenths = rows.length ? Math.min(totalTenths, Math.round(outside * 1000)) : totalTenths;
   const shares = tenths(rows.map(([, w]) => w), totalTenths - outsideTenths);
-  return { ...base, state: forward ? "estimated" : "read", total: totalTenths, parts: rows.map(([companyId], i) => ({ companyId, share: shares[i]! })), outside: outsideTenths, learning: !norm && own > 0 };
+  const parts = rows.map(([companyId], i) => ({ companyId, share: shares[i]! }));
+  const weekEnd = start + WEEK_MS;
+  return {
+    ...base,
+    state: forward ? "estimated" : "read",
+    total: totalTenths,
+    parts,
+    outside: outsideTenths,
+    learning: !norm && own > 0,
+    steps: shareSteps({ use, start, until, weekEnd, parts, outsideTenths, rises: current?.rises ?? [], normal }),
+    weekLeft: round4(clamp01((weekEnd - m.now.getTime()) / WEEK_MS)),
+    weekEndsAt: new Date(weekEnd).toISOString(),
+  };
+}
+
+/** Each company's part of one weekly meter now; null when it isn't a weekly meter or has never been read. */
+export function shareMeter(m: MeterInput): MeterShare | null {
+  const split = splitMeter(m);
+  if (!split) return null;
+  const { steps: _steps, weekLeft: _weekLeft, weekEndsAt: _weekEndsAt, ...share } = split;
+  return share;
+}
+
+/** The same split plus the hourly stretches `shareLending` needs (DR-099), so a hold and the card read one set of figures. */
+export function shareMeterWeek(m: MeterInput): MeterShareWeek | null {
+  return splitMeter(m);
 }
 
 export type WeekAccuracy = {

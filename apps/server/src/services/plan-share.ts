@@ -3,7 +3,7 @@
 // scheduler is to use it too, so no two of them can give a different figure. It keeps nothing in memory, so an update or a
 // restart changes no figure.
 import { and, eq, gt, gte, notExists, sql } from "drizzle-orm";
-import { isWeeklyMeter, meterAccuracy, shareMeter, weighUse, type MeterAccuracy, type MeterInput, type MeterShare, type PlanReading } from "@boss-man/shared";
+import { isWeeklyMeter, meterAccuracy, shareMeterWeek, weighUse, type MeterAccuracy, type MeterInput, type MeterShareWeek, type PlanReading } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, costEvents, fundingSources, quotaSamples, runs } from "../db/schema.js";
 import { servedBy } from "./served-account.js";
@@ -11,7 +11,7 @@ import { servedBy } from "./served-account.js";
 /** How far back the plan's normal rise is learned from. Readings are kept 30 days (housekeeping.ts pruneQuotaSamples). */
 export const PLAN_SHARE_DAYS = 30;
 
-type Source = { id: string; provider: string | null };
+export type PlanSource = { id: string; provider: string | null };
 const ms = (e: ReturnType<typeof sql>) => sql<number>`(extract(epoch from ${e}) * 1000)::float8`;
 /** Use is added up in quarter hours (0.15 points of a week used evenly), so a month of runs stays a short read. */
 const bucket = (e: ReturnType<typeof sql>) => sql`date_bin('15 minutes', ${e}, 'epoch'::timestamptz)`;
@@ -43,8 +43,8 @@ export function uncostedRuns(db: Db, sourceId: string, since: Date, now: Date) {
     .groupBy(bucket(done), runs.companyId, runs.model);
 }
 
-/** Every weekly meter of one subscription, ready for the shared rule. */
-async function weeklyMeters(db: Db, source: Source, now: Date): Promise<MeterInput[]> {
+/** Every weekly meter of one subscription, ready for the shared rule (also read by a hold, so both use one set of figures). */
+export async function weeklyMeters(db: Db, source: PlanSource, now: Date): Promise<MeterInput[]> {
   // When each whole point was first and last seen: a busy account reports the same level thousands of times. A reading Boss
   // Man wrote itself (BOS-463, a reset exactly an hour away) is not the account's.
   const reset = sql`date_trunc('hour', ${quotaSamples.resetsAt} + interval '30 minutes')`;
@@ -98,11 +98,11 @@ async function weeklyMeters(db: Db, source: Source, now: Date): Promise<MeterInp
   return weekly.map(([window, list]) => ({ window, provider: source.provider, readings: list, use, since, now }));
 }
 
-export type WeeklyShare = Omit<MeterShare, "parts"> & { parts: Array<{ companyId: string | null; name: string; share: number }> };
+export type WeeklyShare = Omit<MeterShareWeek, "parts"> & { parts: Array<{ companyId: string | null; name: string; share: number }> };
 
 /** Each company's part of each weekly meter of one subscription now, as the Funding card shows it. */
-export async function weeklyShares(db: Db, source: Source, now: Date): Promise<WeeklyShare[]> {
-  const shares = (await weeklyMeters(db, source, now)).map(shareMeter).filter((s) => s !== null);
+export async function weeklyShares(db: Db, source: PlanSource, now: Date): Promise<WeeklyShare[]> {
+  const shares = (await weeklyMeters(db, source, now)).map(shareMeterWeek).filter((s) => s !== null);
   if (!shares.length) return [];
   const names = new Map((await db.select({ id: companies.id, name: companies.name }).from(companies)).map((c) => [c.id, c.name]));
   return shares.sort((a, b) => a.window.localeCompare(b.window)).map((s) => ({ ...s, parts: s.parts.map((p) => ({ ...p, name: (p.companyId && names.get(p.companyId)) || "Deleted company" })) }));

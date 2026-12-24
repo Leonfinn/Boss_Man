@@ -4,6 +4,7 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { eq, sql, type SQL } from "drizzle-orm";
+import { shareLending } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, costEvents, engagements, quotaSamples, runs } from "../src/db/schema.js";
@@ -98,6 +99,48 @@ describe("each company's part of the weekly reading (BOS-4674)", () => {
     expect(got.Acme).toBeGreaterThan(0);
     expect(Math.abs(got.Acme! - got.Birch!)).toBeLessThanOrEqual(0.1);
     expect(Math.abs(got.Acme! - got.Cedar!)).toBeLessThanOrEqual(0.1);
+  });
+
+  it("puts the saved shares and the hourly stretches on the card's status, so the page and the hold read shareLending on one set of figures (BOS-4677)", async () => {
+    const c = (ctx = await setup());
+    const max = await c.source("Claude Max");
+    const [a, b] = [await c.company("Acme"), await c.company("Birch")];
+    const [ada, ben] = [await c.agent(a, "Ada", max.id), await c.agent(b, "Ben", max.id)];
+    await c.run({ on: max.id, co: a, agent: ada, hoursAgo: 20, usd: 60 });
+    await c.run({ on: max.id, co: b, agent: ben, hoursAgo: 10, usd: 20 });
+    await c.reading(max.id, 40, 0.1);
+    const saved = await c.req("PUT", `/api/funding-sources/${max.id}/shares`, {
+      shares: [
+        { companyId: a, percent: 50 },
+        { companyId: b, percent: 40 },
+      ],
+      lending: true,
+    });
+    expect(saved.statusCode).toBe(200);
+    const s = (await c.req("GET", `/api/funding-sources/${max.id}/status?tz=UTC`)).json() as {
+      shares: { lending: boolean; total: number; shares: Array<{ companyId: string; percent: number }>; noShare: Array<{ companyId: string }> };
+      weeklyShares: WeeklyShare[];
+    };
+    expect(s.shares).toEqual({
+      lending: true,
+      total: 90,
+      shares: [
+        { companyId: a, name: "Acme", percent: 50 },
+        { companyId: b, name: "Birch", percent: 40 },
+      ],
+      noShare: [],
+    });
+    const w = s.weeklyShares[0]!;
+    expect(w.steps.length).toBeGreaterThan(0);
+    expect(w.weekLeft).toBeGreaterThan(0);
+    expect(w.weekEndsAt).toBe(w.resetsAt);
+    const stepTotal = w.steps.reduce((n, st) => n + Object.values(st.used).reduce((x, y) => x + y, 0) + (st.outside ?? 0), 0);
+    expect(stepTotal).toBeCloseTo(w.total / 10, 1);
+    const standing = shareLending({ holdAt: 95, lending: true, shares: { [a]: 50, [b]: 40 }, companies: [a, b], steps: w.steps, weekLeft: w.weekLeft });
+    expect(standing.companies[a]!.used).toBeCloseTo(30, 0);
+    expect(standing.companies[b]!.used).toBeCloseTo(10, 0);
+    expect(standing.companies[a]!.line).toBeCloseTo(47.5, 3);
+    expect(standing.companies[b]!.kept).toBeGreaterThan(0);
   });
 
   it("moves an old reading forward by the runs since, and starts everyone again after the weekly reset with nobody doing anything", async () => {

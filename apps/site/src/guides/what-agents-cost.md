@@ -33,6 +33,20 @@ Work that is already running always finishes. A limit only stops new work from s
 
 **A plan's allowance.** A Claude plan has an allowance that resets every 5 hours and every week. When it reaches the hold level (95% unless you change it), Boss Man pauses routine work and tells you. Tasks marked **Priority 1** and your extra-usage setting can change that: see [When a plan is nearly used up](/guides/agents-and-models#when-a-plan-is-nearly-used-up).
 
+## Shares between companies
+
+If you run two or more companies on one Claude plan, you can give each company its own part of the plan's weekly allowance. On **Settings → Funding**, open the plan's card and find **Shares between companies**. Press **Set shares** (or **Change shares** if shares are already set), type a percentage for each company, and choose what happens to an unused share. You only set this once for each plan; every company then starts each week with its share by itself.
+
+- **Companies with no share.** Any company you leave out shares what the shares leave over, between them. A new company joins this group by itself.
+- **Lend it to the others as the week goes by (recommended).** What a company does not use each day can be borrowed by the others; its share of the days still to come is kept for it.
+- **Keep it until the reset.** Each company stops at its own share, even if some of the plan goes unused.
+
+Shares apply to the weekly allowance only, not the 5-hour window. Each company's bar shows how much of its own share it has used, and how much is still kept for it. A company that is over its share borrows what the others are not using, or waits for spare allowance to come back. While its routine work waits, chats, urgent tasks and reviews still run. Everything starts again by itself at the weekly reset.
+
+**To keep some of a plan for yourself,** lower **Hold routine work at** on the plan's card, under **Hold settings**. For example, 80% holds routine work at 80% of the plan and keeps the other 20% back for your own use. You do not need to set shares for this.
+
+The shares block shows on Claude plans with a weekly reset and known prices, when Boss Man has two or more companies. Other plans do not show it yet.
+
 ## Limits outside Boss Man
 
 Boss Man's caps count its own estimates. They do not see extra usage or top-up credit you buy on a plan. Set a limit with Anthropic too, so the real bill has a ceiling:
