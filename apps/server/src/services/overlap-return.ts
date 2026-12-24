@@ -2,12 +2,13 @@
 // whose head has not moved since its last passing quick check goes straight back to review, with no run for its author. It is
 // held as "Being checked" like any hand-in, so check-hold's settle opens the reviews (the quick check on that code has passed;
 // GitHub's CI before review, where the branch needs it, is still waited for). Anything else (a clash, a new head, no pass on
-// record) returns false and the caller wakes the author once, as before.
-import { and, desc, eq } from "drizzle-orm";
+// record) returns false and the caller wakes the author once, as before. The clean try comes first: only a branch whose
+// update number clashes is renumbered, so a clean one uses no GitHub push slot (BOS-4470).
+import { and, desc, eq, inArray } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { endHoldIfSame, heldBeforeReviewBy, heldBehindMerged, holdStamp, overlapHoldBlockers, sameHold, type HoldStamp } from "./overlap-hold.js";
+import { endHoldIfSame, heldBeforeReviewBy, holdStamp, onMain, OVERLAP_HOLD_KIND, overlapHoldBlockers, sameHold, type HoldStamp } from "./overlap-hold.js";
 import { openBlockers } from "./ticket-links.js";
 import { moveTicket } from "./ticket-moves.js";
 
@@ -51,8 +52,11 @@ export const DECLINED_WHY = {
 } as const;
 export type DeclinedWhy = keyof typeof DECLINED_WHY;
 
-/** BOS-4495: the answer to the clean-with-main try. A plain boolean still works (true is clean, false is a clash). */
-export type CleanVerdict = { clean: true } | { clean: false; why: "clash" | "no_answer" | "try_failed" | "no_runner"; detail?: string };
+/**
+ * BOS-4495: the answer to the clean-with-main try. A plain boolean still works (true is clean, false is a clash).
+ * `renumber` (BOS-4470): it merges, but only once its database update takes a new number.
+ */
+export type CleanVerdict = { clean: true; renumber?: true } | { clean: false; why: "clash" | "no_answer" | "try_failed" | "no_runner"; detail?: string };
 
 export type OneAtATimeOptions<T> = {
   /**
@@ -140,9 +144,10 @@ export function oneAtATime(opts: { clearAfterMs?: number } = {}) {
  * runner); any other reply, or an error reply, is "try_failed": it is about this ticket, not the runner, so it never trips
  * the batch.
  */
-export function cleanVerdictOf(r: { status: string } | null): CleanVerdict {
+export function cleanVerdictOf(r: { status: string; renamed?: unknown } | null): CleanVerdict {
   if (!r) return { clean: false, why: "no_answer", detail: "no reply within the wait" };
-  if (r.status === "prepared") return { clean: true };
+  // BOS-4470: "prepared" with renames is a branch whose only clash is a database-update number (the runner renumbered it in the try).
+  if (r.status === "prepared") return Array.isArray(r.renamed) && r.renamed.length ? { clean: true, renumber: true } : { clean: true };
   if (r.status === "conflicts" || r.status === "migration_journal" || r.status === "uncommitted") return { clean: false, why: "clash", detail: r.status };
   return { clean: false, why: "try_failed", detail: r.status };
 }
@@ -155,6 +160,7 @@ export type OverlapReturnDeps = {
   /**
    * BOS-3327: when the branch's only clash with main is a database-update number, renumber it on the branch itself (the
    * gate's own step) and return what moved; none/refused/absent when there is nothing to do or it can't be done safely.
+   * Asked only when cleanWithMain answered `renumber` (BOS-4470): it takes a GitHub push slot.
    */
   adoptMigrations?: (ticketId: string) => Promise<MigrationRenamed[] | null>;
   /** check-hold's settle: opens the reviews of a held ticket whose quick check passed. */
@@ -165,13 +171,40 @@ export type OverlapReturnDeps = {
 /**
  * BOS-3363: the state note the return writes. The hold wrote "Held before review: waits for X to merge" (overlap-hold.ts)
  * and the return used to leave it, so on 2 Dec a reviewer was woken on two tickets whose note still said they were held.
- * BOS-4573: it says "has merged" only when a ticket it was held behind did (heldBehindMerged).
+ * BOS-4470, BOS-4573: `why` is liftedBecause's answer, so it says "has merged" only when that is true.
  */
-export const returnedNote = (head: string, at: Date, merged: boolean) => ({
-  stateNote: `Back in review by itself: the ticket it was held behind ${merged ? "has merged" : "left the merge queue without merging"}, and this branch (${head.slice(0, 8)}) is unchanged since its passing quick check and merges cleanly with main.`,
+export const returnedNote = (head: string, at: Date, why: string = BLOCKER_MERGED) => ({
+  stateNote: `Back in review by itself: ${why}, and this branch (${head.slice(0, 8)}) is unchanged since its passing quick check and merges cleanly with main.`,
   stateNoteAt: at,
   stateNoteStaleAt: null,
 });
+
+const BLOCKER_MERGED = "the ticket it was held behind has merged";
+/** The activity row the go-live re-test (overlap-retest.ts) writes when it lifts a hold; its detail.why is the reason in words. */
+export const RETEST_RELEASED_KIND = "overlap_retest_released";
+
+/**
+ * BOS-4470: why the hold lifted, for the notes. A merge was the only reason once; now a trial merge can lift a hold while the
+ * other ticket is still in the merge queue, or that ticket can leave the queue. Read from the activity rows, so a release a
+ * later sweep or a restarted server finishes still says the right thing. BOS-4573: "has merged" needs every ticket of the
+ * newest hold to be on main now; one closed without a merge, or reopened since its merge, doesn't count.
+ */
+async function liftedBecause(db: Db, ticketId: string): Promise<string> {
+  const rows = await db
+    .select({ kind: activity.kind, at: activity.at, detail: activity.detail })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), inArray(activity.kind, [OVERLAP_HOLD_KIND, RETEST_RELEASED_KIND])))
+    .orderBy(desc(activity.at));
+  type Detail = { why?: unknown; yieldTo?: unknown; blockerIds?: unknown } | null;
+  const retest = rows.find((r) => r.kind === RETEST_RELEASED_KIND);
+  const hold = rows.find((r) => r.kind === OVERLAP_HOLD_KIND && !(r.detail as Detail)?.yieldTo);
+  const why = (retest?.detail as Detail)?.why;
+  if (retest && typeof why === "string" && (!hold || retest.at.getTime() >= hold.at.getTime())) return why;
+  const raw = (hold?.detail as Detail)?.blockerIds;
+  const ids = Array.isArray(raw) ? raw.filter((id): id is string => typeof id === "string") : [];
+  const merged = await onMain(db, ids);
+  return ids.length && ids.every((id) => merged.has(id)) ? BLOCKER_MERGED : "it no longer waits on the ticket it was held behind";
+}
 
 /**
  * True when the ticket went back to review by itself and its author needs no wake. Never throws. `under` is the hold the
@@ -206,10 +239,22 @@ export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapRet
     // Still waiting on something: not released, so not ours to return. In Review only the same-files hold counts: a card or a
     // plain waits-on link there holds the merge ("Passed, held"), not the reviews.
     if (heldInReview ? (await heldBeforeReviewBy(db, ticketId)).length : (await openBlockers(db, ticketId)).length) return declined("still_waiting");
+    const tryClean = async (): Promise<CleanVerdict> => {
+      const clean = await d.cleanWithMain(ticketId);
+      return typeof clean === "boolean" ? (clean ? { clean: true } : { clean: false, why: "clash" }) : clean;
+    };
+    let verdict = await tryClean();
+    // BOS-4573: the try can take minutes. Held afresh meanwhile, the ticket is the newer hold's: a late release must not
+    // renumber its branch or post on it. The final write below checks once more, under the row lock.
+    if (heldInReview && !sameHold(await holdStamp(db, ticketId), began)) return await lost();
     // BOS-3327: if main took this branch's update number, renumber it on the branch now, so the author doesn't hand-edit the
     // journal. The head changes with the renumber, so the quick check no longer covers it: the author is woken (below the
-    // early return), with the wake's note saying what moved. A clash beyond update numbers, or no clash, falls through.
-    const renamed = d.adoptMigrations ? await d.adoptMigrations(ticketId).catch(() => null) : null;
+    // early return), with the wake's note saying what moved. BOS-4470: only when the clean try says a number has to move: the
+    // renumber takes one of the repo's 4 GitHub push slots a minute, so a burst of clean releases used to queue for them.
+    const adopt = verdict.clean && verdict.renumber ? d.adoptMigrations : undefined;
+    const renamed = adopt ? await adopt(ticketId).catch(() => null) : null;
+    // Nothing was renumbered after all (refused, or the runner went quiet): ask again rather than trust the first answer.
+    if (adopt && !renamed?.length) verdict = await tryClean();
     if (renamed?.length) {
       const at = d.now?.() ?? new Date();
       await record(db, { companyId: t.companyId, ticketId, kind: "migration_renamed", summary: `Migration ${renamed.map((r) => `${r.from} became ${r.to}`).join("; ")}; the SQL is unchanged, renumbered on the branch with main's numbers because another ticket took the number first.`, detail: { renamed }, at });
@@ -222,19 +267,17 @@ export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapRet
     const [last] = await db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "pre_review"))).orderBy(desc(checkJobs.queuedAt)).limit(1);
     if (!last || last.state !== "passed") return declined("no_passing_check", { head: head.slice(0, 8), lastCheck: last?.state ?? "none" });
     if (last.commit !== head) return declined("new_head", { head: head.slice(0, 8), checkedHead: last.commit?.slice(0, 8) ?? null });
-    const clean = await d.cleanWithMain(ticketId);
-    const verdict: CleanVerdict = typeof clean === "boolean" ? (clean ? { clean: true } : { clean: false, why: "clash" }) : clean;
     if (!verdict.clean) return declined(verdict.why, { head: head.slice(0, 8), ...(verdict.detail ? { detail: verdict.detail.slice(0, 200) } : {}) });
     const at = d.now?.() ?? new Date();
-    const merged = await heldBehindMerged(db, ticketId, t.reviewHeldAt);
+    const why = await liftedBecause(db, ticketId);
     const moved = heldInReview
       ? // Already in Review: the mark becomes "Being checked" (its check passed, so check-hold's settle opens the reviews). Only the
         // hold this release began under is ended, so two passes never return it twice and a newer hold stands (BOS-4573).
-        !!began && !!(await endHoldIfSame(db, ticketId, began, async (tx) => tx.update(tickets).set({ reviewHeldAt: null, checkHoldAt: at, ...returnedNote(head, at, merged), lastActivityAt: at }).where(eq(tickets.id, ticketId)).returning({ id: tickets.id })))
-      : await moveTicket(db, ticketId, "review", { from: ["blocked", "ready", "backlog"], expectedVersion: t.version, internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: the same-file hold lifted and the branch is unchanged and merges cleanly", fields: { checkHoldAt: at, ...returnedNote(head, at, merged) }, now: at }).then((r) => r.changed, () => false);
+        !!began && !!(await endHoldIfSame(db, ticketId, began, async (tx) => tx.update(tickets).set({ reviewHeldAt: null, checkHoldAt: at, ...returnedNote(head, at, why), lastActivityAt: at }).where(eq(tickets.id, ticketId)).returning({ id: tickets.id })))
+      : await moveTicket(db, ticketId, "review", { from: ["blocked", "ready", "backlog"], expectedVersion: t.version, internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: the same-file hold lifted and the branch is unchanged and merges cleanly", fields: { checkHoldAt: at, ...returnedNote(head, at, why) }, now: at }).then((r) => r.changed, () => false);
     // A second release that ran alongside this one may already have returned it: that is success, not a lost move.
     if (!moved) return await lost({ head: head.slice(0, 8) });
-    await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId, author: "system", text: `${merged ? "The ticket it was held behind has merged." : "The ticket it was held behind left the merge queue without merging, so it is no longer ahead."} Your branch is unchanged since its passing quick check (${head.slice(0, 8)}) and merges cleanly with main, so Boss Man ${heldInReview ? "is opening its reviews" : "put it back in review"} itself. You need to do nothing.` });
+    await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId, author: "system", text: `${why[0]!.toUpperCase()}${why.slice(1)}. Your branch is unchanged since its passing quick check (${head.slice(0, 8)}) and merges cleanly with main, so Boss Man ${heldInReview ? "is opening its reviews" : "put it back in review"} itself. You need to do nothing.` });
     await record(db, { companyId: t.companyId, ticketId, kind: OVERLAP_RETURN_KIND, summary: `Back in review by itself: the same-file hold lifted, head ${head.slice(0, 8)} unchanged since its passing quick check.`, at });
     await Promise.resolve(d.settle(ticketId)).catch(() => undefined);
     return true;

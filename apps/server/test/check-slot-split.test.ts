@@ -78,7 +78,7 @@ const shared = openPglite();
 afterAll(async () => (await shared).close());
 const COMMIT = "a".repeat(40);
 
-async function setup(o: { runnerSlots: number; runnerPolicy?: SlotPolicy }) {
+async function setup(o: { runnerSlots: number; runnerPolicy?: SlotPolicy; pack?: () => Promise<{ sha256: string; bytes: number; mainRef: string; mainCommit: string; empty: boolean }> }) {
   const { db } = await shared;
   await db.delete(checkJobs);
   await db.delete(checkWorkers);
@@ -99,7 +99,7 @@ async function setup(o: { runnerSlots: number; runnerPolicy?: SlotPolicy }) {
     isConnected: () => true,
     can: () => true,
     workers,
-    bundles: { store: { remove: () => {}, sweep: () => [] }, canPack: () => true, pack: async () => ({ sha256: "f".repeat(64), bytes: 1, mainRef: "refs/remotes/origin/main", mainCommit: COMMIT, empty: false }) },
+    bundles: { store: { remove: () => {}, sweep: () => [] }, canPack: () => true, pack: o.pack ?? (async () => ({ sha256: "f".repeat(64), bytes: 1, mainRef: "refs/remotes/origin/main", mainCommit: COMMIT, empty: false })) },
   });
   const worker = async (slots: number, policy: SlotPolicy) => {
     const { worker: w } = await workers.register({ name: `W${Math.random()}`, companyIds: [co!.id], slots, checkThreads: null, checkMemoryMb: null, enabled: true, ...policy });
@@ -109,12 +109,12 @@ async function setup(o: { runnerSlots: number; runnerPolicy?: SlotPolicy }) {
     return w.id;
   };
   let n = 0;
-  const req = async (kind: "merge" | "pre_review") => {
+  const req = async (kind: "merge" | "pre_review", extra: Record<string, unknown> = {}) => {
     n++;
     const [t] = await db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: `T${n}`, number: n }).returning();
     const scope = kind === "merge" ? "full" : "quick";
     // One minute apart, oldest first, so the serving order is the order queued.
-    const job = (await q.enqueue({ companyId: co!.id, projectId: p!.id, ticketId: t!.id, kind, scope, commit: `c${n}`.padEnd(8, "0"), tree: `tree-${n}-${Math.random()}`, requestedBy: a!.id })).job;
+    const job = (await q.enqueue({ companyId: co!.id, projectId: p!.id, ticketId: t!.id, kind, scope, commit: `c${n}`.padEnd(8, "0"), tree: `tree-${n}-${Math.random()}`, requestedBy: a!.id, ...extra } as never)).job;
     await db.update(checkJobs).set({ queuedAt: new Date(Date.now() - (100 - n) * 1000) }).where(eq(checkJobs.id, job.id));
     return job.id;
   };
@@ -122,7 +122,7 @@ async function setup(o: { runnerSlots: number; runnerPolicy?: SlotPolicy }) {
     await d.pump();
     await d.settled();
   };
-  return { db, q, d, co: co!, worker, req, pump, toRunner, toWorker };
+  return { db, q, d, co: co!, runnerId: r!.id, worker, req, pump, toRunner, toWorker };
 }
 
 describe("dispatch with the owner's split (BOS-1602)", () => {
@@ -162,6 +162,65 @@ describe("dispatch with the owner's split (BOS-1602)", () => {
     const q1 = await s.req("pre_review");
     await s.pump();
     expect(s.toRunner).toEqual([m[0], m[1], q1]);
+  });
+
+  it("BOS-4581: the kept quick slot respects a merge-only machine, so a merge check can always run somewhere", async () => {
+    const s = await setup({ runnerSlots: 1 });
+    await s.worker(1, { takes: "merge", mergeKept: 0 });
+    const m = await s.req("merge");
+    const q = await s.req("pre_review");
+    await s.pump();
+    // The runner's only slot takes the quick check it may need, and the merge-only worker takes the merge.
+    expect(s.toRunner).toEqual([q]);
+    expect(s.toWorker).toEqual([m]);
+  });
+
+  it("BOS-4581 (Jane): a lone 2-slot runner with 1 slot kept for merges leaves the other slot for a quick check when no merge is running", async () => {
+    const s = await setup({ runnerSlots: 2, runnerPolicy: kept(1) });
+    const m1 = await s.req("merge");
+    const m2 = await s.req("merge");
+    await s.pump();
+    expect(s.toRunner).toEqual([m1]);
+    const q = await s.req("pre_review");
+    await s.pump();
+    expect(s.toRunner).toEqual([m1, q]);
+    expect((await s.db.select().from(checkJobs).where(eq(checkJobs.id, m2)))[0]!.state).toBe("queued");
+  });
+
+  it("BOS-4581 (Jane): a lone 3-slot runner with 2 kept for merges fills only the kept slots and keeps the either slot for a quick check", async () => {
+    const s = await setup({ runnerSlots: 3, runnerPolicy: kept(2) });
+    const m = [await s.req("merge"), await s.req("merge"), await s.req("merge")];
+    await s.pump();
+    expect(s.toRunner).toEqual([m[0], m[1]]);
+    const q = await s.req("pre_review");
+    await s.pump();
+    expect(s.toRunner).toEqual([m[0], m[1], q]);
+    expect((await s.db.select().from(checkJobs).where(eq(checkJobs.id, m[2]!)))[0]!.state).toBe("queued");
+  });
+
+  it("BOS-4581 (Jane): with 1 runner slot and a merge-only worker that cannot get the code, the runner still starts the merge", async () => {
+    const s = await setup({
+      runnerSlots: 1,
+      pack: async () => {
+        throw new Error("pack failed");
+      },
+    });
+    await s.worker(1, { takes: "merge", mergeKept: 0 });
+    const m = await s.req("merge");
+    await s.pump();
+    expect(s.toWorker).toEqual([]);
+    expect(s.toRunner).toEqual([m]);
+    const [row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, m));
+    expect(row).toMatchObject({ state: "running", runnerId: s.runnerId, workerId: null });
+  });
+
+  it("BOS-4581 (Jane): with 1 runner slot and a merge-only worker, an out-of-memory retry steered off the worker runs on the runner", async () => {
+    const s = await setup({ runnerSlots: 1 });
+    const wid = await s.worker(1, { takes: "merge", mergeKept: 0 });
+    const m = await s.req("merge", { avoidMachine: wid });
+    await s.pump();
+    expect(s.toWorker).toEqual([]);
+    expect(s.toRunner).toEqual([m]);
   });
 
   it("merge train seats count only slots that can run merges; a quick-checks-only worker adds none", async () => {

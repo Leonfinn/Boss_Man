@@ -7,11 +7,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, checkJobs, reviewRequests, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { activity, branchClashes, checkJobs, reviewRequests, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { heldBeforeReviewBy, OVERLAP_HOLD_KIND, releaseLeftOverlapHolds, settleHeldBeforeReview } from "../src/services/overlap-hold.js";
 import { OVERLAP_DECLINED_KIND, OVERLAP_RETURN_KIND, returnHeldToReview } from "../src/services/overlap-return.js";
 import { sweepService } from "../src/services/sweeps.js";
+import { answerTrial, clashOnSharedFiles } from "./helpers/trial-runner.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -48,7 +49,10 @@ function gate<T = void>() {
   return { done, open };
 }
 
-/** A connected runner that answers the head at once and hands each trial merge to the test, which answers it when it chooses. */
+/**
+ * A connected runner that answers the head at once, says every shared file clashes with the ticket ahead (so a hold is made,
+ * BOS-4470), and hands each trial merge with main to the test, which answers it when it chooses.
+ */
 function runner() {
   const tries: string[] = [];
   const waiting: Array<{ n: number; open: () => void }> = [];
@@ -56,6 +60,7 @@ function runner() {
   const reply = (requestId: string, status: string) => ctx.runners.resolveReply({ requestId, ok: true, data: { status, commit: "d".repeat(40), tree: "t".repeat(40), targetSha: "e".repeat(40) } });
   ctx.runners.connect(ctx.runnerId, (c) => {
     if (c.type === "workspace.diff") queueMicrotask(() => ctx.runners.resolveReply({ requestId: c.requestId, ok: true, data: { baseCommit: "a".repeat(40), head: HEAD, commits: [], files: [], diff: "", truncated: false } }));
+    if (c.type === "workspace.trialMerge") void answerTrial(c, clashOnSharedFiles(ctx.db)).then((data) => ctx.runners.resolveReply({ requestId: c.requestId, ok: true, data }));
     if (c.type === "workspace.merge") {
       tries.push(c.requestId);
       for (const w of waiting) if (tries.length >= w.n) w.open();
@@ -63,7 +68,7 @@ function runner() {
       if (status) queueMicrotask(() => reply(c.requestId, status));
     }
     return true;
-  }, []);
+  }, ["trial-merge"]);
   return {
     tries,
     /** Resolves when the nth trial merge (1 is the first) has reached the runner. */
@@ -182,6 +187,37 @@ describe("BOS-4573: a late release leaves a newer hold alone", () => {
     expect(await kinds(t.id, OVERLAP_RETURN_KIND)).toHaveLength(1);
   });
 
+  it("held afresh while the old release's try says its update needs a new number: the branch is not renumbered and nothing is posted", async () => {
+    runner();
+    const a = await blocker("Host reporting");
+    const t = await mk("Image clean-up");
+    await passed(t.id);
+    await ctx.scheduler.onTicketReview(t.id, null);
+    await land(a.id);
+    let b: Awaited<ReturnType<typeof blocker>> | undefined;
+    let before: Awaited<ReturnType<typeof seen>> | undefined;
+    let renumbered = 0;
+    const deps = {
+      head: async () => HEAD,
+      cleanWithMain: async () => {
+        b = await blocker("Deployer log line");
+        await ctx.scheduler.onTicketReview(t.id, null);
+        before = await seen(t.id);
+        return { clean: true, renumber: true } as const;
+      },
+      adoptMigrations: async () => {
+        renumbered++;
+        return [{ from: "0012", to: "0013" }];
+      },
+      settle: async () => undefined,
+    };
+    expect(await returnHeldToReview(ctx.db, t.id, deps)).toBe(false);
+    expect(renumbered).toBe(0);
+    expect(await seen(t.id)).toEqual(before);
+    expect(await heldBy(t.id)).toEqual([b!.id]);
+    expect((await kinds(t.id, OVERLAP_DECLINED_KIND)).map((k) => (k.detail as { why: string }).why)).toEqual(["held_again"]);
+  });
+
   it("a release that read the ticket while it was held but asks after another returned it does nothing", async () => {
     const { r, t, old } = await releaseWaiting();
     const stale = await row(t.id);
@@ -247,7 +283,7 @@ describe("BOS-4573: the hold is released once when its blocker is gone", () => {
     expect((await row(t.id)).reviewHeldAt).toBeNull();
     const texts = await messages(t.id);
     expect(saysMerged(texts)).toEqual([]);
-    expect(texts.filter((x) => x.includes("left the merge queue without merging"))).toHaveLength(1);
+    expect(texts.filter((x) => x.startsWith("It no longer waits on the ticket it was held behind"))).toHaveLength(1);
     expect((await row(t.id)).stateNote ?? "").not.toContain("has merged");
   });
 
@@ -295,6 +331,7 @@ describe("BOS-4573: the hold is released once when its blocker is gone", () => {
 
 describe("BOS-4573: a hold is written in one step", () => {
   it("when part of the hold can't be written, none of it is: no link, mark or note is left behind", async () => {
+    runner();
     const b = await blocker("Deployer log line");
     const t = await mk("Image clean-up");
     // The last write of the hold fails, as a lost database connection would.
@@ -309,6 +346,8 @@ describe("BOS-4573: a hold is written in one step", () => {
     expect(await ctx.db.select().from(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, t.id), inArray(ticketDependencies.blockerTicketId, [b.id])))).toEqual([]);
     expect((await messages(t.id)).filter((x) => x.startsWith("Held before review"))).toEqual([]);
     expect((await row(t.id)).reviewHeldAt).toBeNull();
+    // The runner did find a clash, so a hold was tried and failed; it wasn't skipped.
+    expect(await ctx.db.select().from(branchClashes).where(eq(branchClashes.ticketId, t.id))).toHaveLength(1);
     // As before, a hold that can't be made opens the reviews.
     expect((await reviews(t.id)).length).toBeGreaterThan(0);
   });
@@ -323,9 +362,11 @@ describe("BOS-4573: a hold step still running is not started again", () => {
     { step: "release left overlap holds", end: leave },
   ]) {
     it(`"${c.step}": the next sweep passes over it and says so`, async () => {
+      runner();
       const b = await blocker("Deployer log line");
       const t = await mk("Image clean-up");
       await ctx.scheduler.onTicketReview(t.id, null);
+      expect(await heldBy(t.id)).toEqual([b.id]);
       const other = await blocker("Host reporting");
       await c.end(b.id);
       const finish = gate<unknown>();

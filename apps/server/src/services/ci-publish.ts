@@ -145,7 +145,7 @@ export type CiTarget = {
 export const usesSecondAccount = (target: CiTarget): boolean => !!target.actionsToken && target.actionsToken !== target.token;
 
 /** BOS-4238: GitHub's answer to the second account's token, as a refusal: its status (when it gave one) and own words. */
-export type ActionsRefusal = { status?: number; said: string; /** BOS-4319: rate-limit refusal; never fall back to the other token. */ rateLimited?: boolean };
+export type ActionsRefusal = { status?: number; said: string; /** BOS-4319: rate-limit refusal; never fall back to the other token. */ rateLimited?: boolean; /** BOS-4598: no call was made, so this is not GitHub's answer: nothing to record and no other token to try. */ notSent?: boolean };
 /** BOS-4238: the second account's token is paused until `until`, after GitHub refused it with `said`. */
 export type CiPauseState = { said: string; until: Date; status?: number };
 /** BOS-4238: the stored pause, as ci-publish.ts sees it (the database stays out of this file). */
@@ -171,11 +171,13 @@ const PUSH_FAILED = /^Couldn't push the merge commit to \S+ for the git host's C
 const PUSH_CONTENT_REFUSED = /\[remote rejected\]|refusing to allow|\bGH0\d\d\b|exceeds GitHub's file size limit/i;
 // Branch content (file, repo and branch names) is quoted in git's words, so the account or token must be the subject of its line.
 const ACCOUNT_REFUSED = /^remote:\s*(?:error:\s*)?(?:sorry[.,]\s*)?(?:(?:your|this|the)\s+)?(?:(?:github|user|personal access|access)\s+)?(?:account|user|token)\s+(?:(?:is|was|has)\s+)?(?:been\s+)?(?:temporarily\s+|permanently\s+)?(?:suspended|blocked|disabled|revoked|flagged|locked)\b/i;
-const LOGIN_REFUSED = /^(?:fatal:\s*Authentication failed|remote:\s*(?:Invalid username or (?:password|token)|Bad credentials))|\breturned error:\s*401\b/i;
+const LOGIN_REFUSED = /^(?:fatal:\s*Authentication failed|remote:\s*(?:Invalid username or (?:password|token)|Bad credentials))/i;
+// Git's own status line only: GitHub's warnings quote file names, which can hold the same words.
+const GIT_STATUS = /^(?:(?:fatal:|error:\s*RPC failed;).*\s)?The requested URL returned error:\s*(\d{3})\b/i;
 /**
  * BOS-4254: GitHub's refusal of the account behind a failed push, read line by line from the runner's error text, or null when the
- * text is not a failed push, is about the pushed content, or says nothing about a refused login. An account line reads as git's own
- * `returned error: NNN` status, or 403 when our records cut the text before it (12 Dec); a refused login reads as 401. A
+ * text is not a failed push, is about the pushed content, or says nothing about a refused login. An account line reads as the
+ * status on git's own line, or 403 when our records cut the text before it (12 Dec); a refused login reads as 401. A
  * plain "Permission to ... denied" 403 is neither.
  */
 export function pushRefusalOf(message: string): ActionsRefusal | null {
@@ -183,8 +185,9 @@ export function pushRefusalOf(message: string): ActionsRefusal | null {
   if (!m || PUSH_CONTENT_REFUSED.test(m[1]!)) return null;
   const lines = m[1]!.split(/[\r\n]+/).map((l) => l.trim());
   const about = lines.findIndex((l) => ACCOUNT_REFUSED.test(l));
-  if (about >= 0) return { status: Number(/returned error:\s*(\d{3})\b/.exec(m[1]!)?.[1] ?? 403), said: saidOf(lines.slice(about).join("\n")) };
-  const login = lines.findIndex((l) => LOGIN_REFUSED.test(l));
+  const statuses = lines.map((l) => GIT_STATUS.exec(l)?.[1]);
+  if (about >= 0) return { status: Number(statuses.find(Boolean) ?? 403), said: saidOf(lines.slice(about).join("\n")) };
+  const login = lines.findIndex((l, i) => LOGIN_REFUSED.test(l) || statuses[i] === "401");
   return login >= 0 ? { status: 401, said: saidOf(lines.slice(login).join("\n")) } : null;
 }
 /** BOS-4254: the refusal behind a failed push when GitHub turned the second account away as suspended, blocked or revoked ("stopped"); null for any other failure. */
@@ -229,6 +232,7 @@ export async function withActionsToken<R>(
     return { got: first };
   }
   const why = refusal(first);
+  if (why?.notSent) return { got: first };
   const kind = why ? actionsRefusalKind(why.status, why.said, { rateLimited: why.rateLimited }) : "other";
   if (kind === "stopped") {
     // A pause that can't be stored still stops here: the owner's token is not the answer to a refused account.
@@ -254,7 +258,7 @@ export async function withActionsToken<R>(
 
 /** BOS-4238: the refusal inside a RerunAnswer. */
 const rerunRefusalOf = (r: RerunAnswer): ActionsRefusal | null =>
-  r.ok ? null : r.status !== undefined || r.rateLimited ? { status: r.status, said: r.said ?? r.why, ...(r.rateLimited ? { rateLimited: true } : {}) } : null;
+  r.ok ? null : r.notSent ? { said: r.why, notSent: true } : r.status !== undefined || r.rateLimited ? { status: r.status, said: r.said ?? r.why, ...(r.rateLimited ? { rateLimited: true } : {}) } : null;
 
 /**
  * BOS-4238: the refusal inside a CancelAnswer. One with words but no status (the runs could not be read) keeps them for the
@@ -288,7 +292,7 @@ function answerOf(r: ActionsResult<RerunAnswer>): RerunAnswer {
   if (r.secondOnly) return r.got.ok ? r.got : { ...r.got, why: `with the second account's GIT_CI_TOKEN: ${r.got.why}; the owner's own token was not tried` };
   if (r.paused) return { ok: false, paused: true, ...(r.first && !r.first.ok && r.first.status ? { status: r.first.status } : {}), said: r.paused.said, why: pausedWhy(r.paused.said) };
   const { got, first } = r;
-  if (got.ok) return got;
+  if (got.ok || (got.notSent && !first)) return got;
   if (r.rateLimitedCi) return { ...got, why: `with the second account's GIT_CI_TOKEN: ${got.why}` };
   const main = `with GIT_TOKEN: ${got.why}`;
   if (!first || first.ok) return { ...got, why: main };
