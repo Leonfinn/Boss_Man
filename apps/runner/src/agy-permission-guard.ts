@@ -9,7 +9,8 @@
 //     BOS-4451's probe. It asks with kind "other".
 // So, on every Antigravity run (fence on or off): run_workflow is refused, and so is any request naming a path that resolves,
 // after links and "..", into the run's agy folder (apart from brain/, which commands may use) or into /proc. A file read, edit,
-// write, delete, move or search whose path can't be found or resolved is refused too. Nothing here is a card: a company rule or
+// write, delete, move or search whose path can't be found or resolved is refused too. The text an edit replaces is no path: it is
+// left out, so ordinary edits go on. Nothing here is a card: a company rule or
 // an approval never sees these requests, so none can let one through.
 //
 // What agy 1.5.23 asks for (measured with made-up logins): read_file, write_file, edit_file, run_command, call_mcp_tool,
@@ -32,6 +33,8 @@ const FILE_KINDS = new Set(["read", "edit", "write", "delete", "move", "search"]
 const PATH_KEY = /path|file|dir|folder|target|source|dest|uri|from|^to$|cwd|location/i;
 const MAX_FIELDS = 200;
 
+/** A tool name without its punctuation and case: "run_workflow", "default_api:RunWorkflow". */
+const bare = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 const inside = (p: string, dir: string) => p === dir || p.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
 
 /**
@@ -106,7 +109,26 @@ function pathFields(raw: unknown): { paths: string[]; tooMany: boolean } {
   return { paths, tooMany };
 }
 
-/** agy names the file in the title: "File ../gemini/config/mcp_config.json" (BOS-4451), sometimes with a line range after it. */
+/**
+ * The request's input without the text an edit replaces. agy's edit_file names its file in `Path`; its `Target` is text already in
+ * that file ({ Path, Target, Replacement }, or { Path, Edits: [{ Target, Replacement }] }), however much it looks like a path. Any
+ * other tool's `Target` is still checked as one; when agy sends no tool name, so is a `Target` with no `Replacement` beside it.
+ */
+function withoutEditText(req: AgyPermissionRequest): unknown {
+  const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+  const named = req.name ? bare(req.name).endsWith("editfile") : undefined;
+  if (named === false || (named === undefined && !/^(edit|write)$/i.test(req.kind ?? "")) || !isObject(req.rawInput)) return req.rawInput;
+  const strip = (o: Record<string, unknown>) => {
+    if (typeof o.Target !== "string" || (!named && typeof o.Replacement !== "string")) return o;
+    return Object.fromEntries(Object.entries(o).filter(([k, v]) => !((k === "Target" || k === "Replacement") && typeof v === "string")));
+  };
+  const input = strip(req.rawInput);
+  if (!Array.isArray(input.Edits)) return input;
+  // An edit with nothing left is dropped, so a long list of ordinary edits isn't "too long to check".
+  return { ...input, Edits: input.Edits.map((e) => (isObject(e) ? strip(e) : e)).filter((e) => !isObject(e) || Object.keys(e).length > 0) };
+}
+
+/** agy names the file in the title:"File ../gemini/config/mcp_config.json" (BOS-4451), sometimes with a line range after it. */
 function titlePath(title: string | null | undefined): string | null {
   const m = /^\s*(?:file|read|edit|write|view|create|delete|move|search)\w*\s+(.+?)\s*$/i.exec(title ?? "");
   if (!m) return null;
@@ -127,7 +149,6 @@ function forms(p: string, cwd: string, home: string | undefined): Array<string |
  * shell command, whose title is the command itself (`grep run_workflow` is an ordinary search).
  */
 function isWorkflow(req: AgyPermissionRequest): boolean {
-  const bare = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
   if (req.name) return bare(req.name).endsWith("runworkflow");
   const command = typeof req.rawInput === "object" && req.rawInput !== null && typeof (req.rawInput as Record<string, unknown>).CommandLine === "string";
   return !command && bare(req.title ?? "").includes("runworkflow");
@@ -148,7 +169,7 @@ export function agyPermissionGuard(req: AgyPermissionRequest, run: { agyDir: str
   const kind = (req.kind ?? "").toLowerCase();
   // A command or a tool server's call opens nothing in agy itself: a value there that only looks like a path is no reason to refuse.
   const mustResolve = kind !== "execute";
-  const { paths, tooMany } = pathFields(req.rawInput);
+  const { paths, tooMany } = pathFields(withoutEditText(req));
   if (tooMany && mustResolve) return { refuse: true, reason: "this tool's request is too long for Boss Man to check which files it names, so it is refused on Google runs" };
   const fromTitle = FILE_KINDS.has(kind) || !kind ? titlePath(req.title) : null;
   const candidates = [...paths, ...(req.locations ?? []).map((l) => l?.path).filter((v): v is string => typeof v === "string" && !!v), ...(fromTitle ? [fromTitle] : [])];

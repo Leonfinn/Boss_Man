@@ -204,14 +204,15 @@ describe.each(fenceSettings)("what the runner keeps agy itself from, with the fe
         ask({ name: "run_workflow", kind: "other", title: "Tidy the notes", rawInput: { Script: "print(1)" } }),
         ask(readFile("report.jsonl")),
         ask({ name: "run_command", kind: "execute", title: "grep -rn run_workflow .", rawInput: { CommandLine: "grep -rn run_workflow ." } }),
+        ask({ name: "edit_file", kind: "edit", title: "File sum.ts", locations: [{ path: "sum.ts" }], rawInput: { Path: "sum.ts", Target: "const half = total / 2;\n".repeat(20), Replacement: "" } }),
       ].join("\n"),
     });
     expect(end.error ?? null).toBeNull();
     const no = { outcome: "selected", optionId: "no" };
     const yes = { outcome: "selected", optionId: "yes" };
-    expect(lines.filter((l) => l.asked).map((l) => l.outcome)).toEqual([no, no, no, no, no, no, yes, yes]);
+    expect(lines.filter((l) => l.asked).map((l) => l.outcome)).toEqual([no, no, no, no, no, no, yes, yes, yes]);
     // The company's rules, its approvers and the owner never saw the refused ones; the run's log says why each was refused.
-    expect(events.flatMap((e) => (e.type === "run.permission_request" ? [e.title] : []))).toEqual(["File report.jsonl", "grep -rn run_workflow ."]);
+    expect(events.flatMap((e) => (e.type === "run.permission_request" ? [e.title] : []))).toEqual(["File report.jsonl", "grep -rn run_workflow .", "File sum.ts"]);
     expect(events.filter((e) => e.type === "runner.log" && / was refused: /.test(e.message))).toHaveLength(6);
   });
 

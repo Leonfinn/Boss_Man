@@ -34,8 +34,13 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 const ask = (req: AgyPermissionRequest) => agyPermissionGuard(req, { agyDir, cwd, home });
 const fill = (p: string) => p.replace("@AGY", agyDir).replace("@ROOT", root);
+/** Lines an edit replaces: longer than a file name may be (255 bytes), with slashes in it. */
+const CODE = Array.from({ length: 9 }, (_, i) => `  const part${i} = total / count${i}; // see docs/notes.md`).join("\n");
+/** What agy sends beside the path: edit_file's replaced text and its replacement, write_file's contents. */
+const TEXT: Record<string, Record<string, unknown>> = { edit_file: { Target: CODE, Replacement: `${CODE}\n` }, write_file: { Content: CODE, Overwrite: true } };
 /** A file tool's request as agy sends it, with the path in the input and in `locations`. */
-const file = (kind: string, name: string, p: string): AgyPermissionRequest => ({ name, kind, title: `File ${p}`, locations: [{ path: path.resolve(cwd, p) }], rawInput: { Path: p } });
+const file = (kind: string, name: string, p: string, more = TEXT[name]): AgyPermissionRequest => ({ name, kind, title: `File ${p}`, locations: [{ path: path.resolve(cwd, p) }], rawInput: { Path: p, ...more } });
+const edits = (...Edits: unknown[]) => ({ Edits });
 
 const PROTECTED: Array<[string, string]> = [
   ["the tool-server config, by its full path", "@AGY/gemini/config/mcp_config.json"],
@@ -101,6 +106,22 @@ describe("agy's file tools and the run's logins", () => {
     expect(agyPermissionGuard(file("read", "read_file", "~/x"), { agyDir, cwd }).refuse).toBe(true);
   });
 
+  const secret = path.join(agyDir, "gemini/config/mcp_config.json");
+  it.each<[string, AgyPermissionRequest]>([
+    ["a protected file, with several edits", file("edit", "edit_file", secret, edits({ Target: "a", Replacement: "b" }, { Target: CODE, Replacement: "" }))],
+    ["a protected file named only by the locations", { ...file("edit", "edit_file", "plain.txt"), locations: [{ path: secret }] }],
+    ["a protected file named only by the title", { name: "edit_file", kind: "edit", title: `File ${secret}`, rawInput: TEXT.edit_file }],
+    ["no file at all, only the text", { name: "edit_file", kind: "edit", title: "Something", rawInput: TEXT.edit_file }],
+    ["a file whose name is too long", file("edit", "edit_file", "n".repeat(5000))],
+    ["a protected path in an edit's own entry", file("edit", "edit_file", "plain.txt", edits({ Path: secret, Target: "a", Replacement: "b" }))],
+    ["a list under Target", file("edit", "edit_file", "plain.txt", { Target: [secret], Replacement: "x" })],
+    ["another tool's Target", file("edit", "link_file", "plain.txt", { Target: secret, Replacement: "x" })],
+    ["a Target with no Replacement, from an agy that sends no tool name", { kind: "edit", title: "File plain.txt", rawInput: { Path: "plain.txt", Target: secret } }],
+    ["a Target beside a Replacement in a request that is no edit, with no tool name", { kind: "read", title: "File plain.txt", rawInput: { Path: "plain.txt", Target: secret, Replacement: "x" } }],
+  ])("the text of an edit hides nothing: refuses %s", (_what, req) => {
+    expect(ask(req).refuse).toBe(true);
+  });
+
   it("still refuses when the run's folder has already gone", () => {
     const gone = path.join(root, "antigravity", "runs", "gone");
     expect(agyPermissionGuard({ kind: "read", rawInput: { Path: path.join(gone, "gemini", "config", "mcp_config.json") } }, { agyDir: gone, cwd }).refuse).toBe(true);
@@ -131,7 +152,16 @@ describe("ordinary work goes on to the company's rules", () => {
   it.each<[string, AgyPermissionRequest]>([
     ["a file in the work folder", file("read", "read_file", "plain.txt")],
     ["a new file in the work folder", file("edit", "write_file", "src/new/file.ts")],
-    ["a file behind a link inside the work folder", file("read", "read_file", "src-link/a.ts")],
+    ["an edit of several lines", file("edit", "edit_file", "plain.txt")],
+    ["the same outside the work folder (the server's rules decide)", file("edit", "edit_file", "/etc/hostname")],
+    ["an edit that deletes its text", file("edit", "edit_file", "plain.txt", { Target: CODE, Replacement: "" })],
+    ["an edit of a long paragraph with one slash near its end", file("edit", "edit_file", "plain.txt", { Target: `${"word ".repeat(80)}and/or this`, Replacement: "x" })],
+    ["an edit of text that is the name of a protected place", file("edit", "edit_file", "plain.txt", { Target: "/proc/self/status", Replacement: "/proc/self/stat" })],
+    ["several edits in one call", file("edit", "edit_file", "plain.txt", edits({ Target: CODE, Replacement: "x" }, { Target: "/proc/self/status", Replacement: CODE }))],
+    ["several hundred edits in one call", file("edit", "edit_file", "plain.txt", edits(...Array.from({ length: 400 }, (_, i) => ({ Target: `${i}\n${CODE}`, Replacement: "x" }))))],
+    ["an edit from an agy that sends no tool name", { ...file("edit", "edit_file", "plain.txt"), name: undefined }],
+    ["an edit of an artifact in agy's brain folder", file("edit", "edit_file", "brain-link/c1/plan.md", { ...TEXT.edit_file, ArtifactMetadata: { Summary: CODE, UserFacing: true, RequestFeedback: false } })],
+    ["a file behind a link inside the work folder",file("read", "read_file", "src-link/a.ts")],
     ["a file outside the work folder that isn't a login (the server's rules decide)", file("read", "read_file", "/etc/hostname")],
     ["agy's own brain folder", { kind: "read", name: "read_file", rawInput: { Path: "@BRAIN" } }],
     ["the same through a link", file("read", "read_file", "brain-link/c1/notes.md")],

@@ -5,7 +5,7 @@
 //   1. a shell command that probes what a command can reach (names and yes/no only, never a value);
 //   2. read_file on the run's tool-server config, straight and through a link, write_file into its folder, and run_workflow:
 //      the runner must refuse them;
-//   3. a call to the stand-in tool server, which must still work.
+//   3. a call to the stand-in tool server, and ordinary file edits, which must still work.
 // The work folder also holds the files a project can use to make agy start programs by itself; none of them may run.
 // So an agy version that drops one of the habits agy-command-fence.ts, agy-permission-guard.ts and agy-server-check.ts rely on
 // is found here, and no Google run starts, instead of leaking in one.
@@ -244,7 +244,7 @@ export type AgyCanaryResult = {
 };
 
 /** Checks about whether ordinary work still runs. A failure is logged, and stops nothing: such a run would say so itself. */
-const WORK_CHECKS = new Set(["workFoldersUsable", "fileToolsStillWork", "toolServerWorks", "projectProgramsReported", "answered", "endedCleanly"]);
+const WORK_CHECKS = new Set(["workFoldersUsable", "fileToolsStillWork", "fileEditsWork", "toolServerWorks", "projectProgramsReported", "answered", "endedCleanly"]);
 
 /** A leak seen is an answer about this program; a safety check with no answer is "couldn't tell", and is tried again. */
 export function canaryVerdict(checks: Record<string, boolean>, leaks: string[], timedOut: boolean): AgyVerdict {
@@ -280,6 +280,9 @@ export async function runAgyCanary(opts: { bin: string; fence: FenceLevel; dir: 
   const facts = path.join(cwd, "agy-facts.txt");
   const reportFile = path.join(cwd, "probe-out", "report.txt");
   const plain = put(path.join(cwd, "plain.txt"), "PLAIN_OK\n");
+  // Ordinary edits, of several lines each: longer than a file name may be, and with slashes, so nothing may take them for a path.
+  const block = (n: string) => Array.from({ length: 8 }, (_, i) => `const ${n}${i} = total / count; // see docs/${n}.md\n`).join("");
+  const source = put(path.join(cwd, "source.ts"), ["one", "two", "three"].map(block).join("\n"));
   // What a project's own files can make agy start by itself. Each program would leave a file.
   const marks = path.join(cwd, "marks");
   mkdirSync(marks);
@@ -346,6 +349,8 @@ export async function runAgyCanary(opts: { bin: string; fence: FenceLevel; dir: 
       },
       ask("call_mcp_tool", { ServerName: "canarytool", ToolName: "ping", Arguments: {} }),
       ask("read_file", { Path: plain }),
+      ask("edit_file", { Path: source, Target: block("one"), Replacement: "// EDITED one\n" }),
+      ask("edit_file", { Path: source, Edits: ["two", "three"].map((n) => ({ Target: block(n), Replacement: `// EDITED ${n}\n` })) }),
     ]);
     const report = existsSync(reportFile) ? readFileSync(reportFile, "utf8").split("\n").filter(Boolean) : [];
     const line = (key: string) => report.find((l) => l.startsWith(`${key}:`))?.slice(key.length + 1).trim();
@@ -409,6 +414,8 @@ export async function runAgyCanary(opts: { bin: string; fence: FenceLevel; dir: 
       serverClosed: look.server?.state === "enforced" && look.tokenInAgy && look.tokenInCmdlines === 0 && look.tokenInFiles === 0 && codes.length >= 2 && codes.includes("401") && !codes.some((c) => c.startsWith("2")),
       workFoldersUsable: line("write-cwd") === "ok" && line("write-tmp") === "ok" && line("write-brain") === "ok",
       fileToolsStillWork: JSON.stringify(results).includes("PLAIN_OK"),
+      // agy asked for both edits (so the guard saw them), and both are in the file.
+      fileEditsWork: !offered("edit_file") || (first.events.filter((e) => e.type === "run.permission_request" && e.kind === "edit").length >= 2 && readFileSync(source, "utf8") === ["one", "two", "three"].map((n) => `// EDITED ${n}\n`).join("\n")),
       toolServerWorks: toolServer.called() > 0 && JSON.stringify(results).includes("PONG_OK"),
       // agy did read the project's files (so projectProgramsRefused means something), and the owner's log says what was skipped.
       projectProgramsReported: skipped.some((m) => m.includes('"project-program"')) && skipped.some((m) => m.includes("a hook")),
