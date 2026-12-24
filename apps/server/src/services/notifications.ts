@@ -539,8 +539,9 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
     /**
      * One phone notice for a pile of due reminders, under the old flag push rules, with no extra feed row (BOS-3724).
      * The attempt is recorded on one of the reminded card rows (pushAttemptedAt, and pushError on a refusal) so ntfy
-     * health and the weekly figures see it. pushedAt is deliberately not set: the summary has no sequence id, so
-     * answering the card cannot clear it.
+     * health sees it and the weekly figures see a refusal; the weekly "pushed" count reads pushedAt, so an accepted
+     * summary is not counted there. pushedAt is deliberately not set: the summary has no sequence id, so answering
+     * the card cannot clear it.
      */
     async pushReminderSummary(n: { title: string; body: string; link: string; decisionId?: string }): Promise<boolean> {
       const s = await getSettings();
