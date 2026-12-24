@@ -262,7 +262,7 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bmerges restarted\b/i,
   },
   {
-    // BOS-3670: a connected project's own files, held for the owner on Settings → Projects.
+    // BOS-3670: a connected project's own files, shown to the owner on the Projects page.
     id: "agent-instruction-files",
     term: "Agent instruction files",
     meaning: "Files in a project's own repository that tell every agent working there what to do: CLAUDE.md, AGENTS.md, agent settings and skills folders.",
