@@ -14,6 +14,7 @@ import { lineEvent } from "../src/services/merge-line.js";
 import { recordDiffFiles } from "../src/services/branch-overlaps.js";
 import { OVERLAP_HOLD_KIND, overlapHold, overlapLeftNote, releaseLeftOverlapHolds } from "../src/services/overlap-hold.js";
 import { STALE_REASON } from "../src/services/stale-requests.js";
+import { clashOnSharedFiles, fakeTrialRunner } from "./helpers/trial-runner.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -27,7 +28,10 @@ async function setup() {
   const dev = (await req("POST", `/api/companies/${co.company.id}/agents`, { name: "Dev" })).json() as { id: string };
   const other = (await req("POST", `/api/companies/${co.company.id}/agents`, { name: "Other" })).json() as { id: string };
   const project = (await req("POST", `/api/companies/${co.company.id}/projects`, { name: "Customer app" })).json() as { id: string };
-  return { ...built, db, close, co, dev, other, project };
+  // BOS-4470: the hold now holds only on a real clash from the runner's trial merge. By default every pair here clashes in
+  // the first file the two branches share; a test that wants clean pairs or no answer changes the rule.
+  const trial = await fakeTrialRunner(db, co.company.id, clashOnSharedFiles(db), built.runners as never);
+  return { ...built, db, close, co, dev, other, project, trial };
 }
 
 beforeEach(async () => {
@@ -62,10 +66,13 @@ describe("held before review behind approved work (BOS-2968)", () => {
     expect((await deps(b.id)).map((d) => [d.blockerTicketId, d.until])).toEqual([[a.id, "merged"]]);
     expect(await reviews(b.id)).toEqual([]);
     const [note] = await notes(b.id);
-    expect(note).toContain(`Held before review: ${ref(a.number)} "Deployer self-update" is approved and in the merge line`);
-    expect(note).toContain("scripts/host-deployer.sh, docs/09-deployer.md");
-    expect(note).not.toContain("pnpm-lock.yaml");
-    expect((await row(b.id)).stateNote).toContain(`waits for ${ref(a.number)} to merge`);
+    // BOS-4470: one ticket and one file, the first the trial merge found clashing.
+    expect(note).toContain(`Held before review: this branch's changes clash with ${ref(a.number)} "Deployer self-update" in scripts/host-deployer.sh`);
+    expect(note).toContain("is approved and ahead in the merge queue");
+    expect((await row(b.id)).stateNote).toBe(`Held: clashes with ${ref(a.number)} in scripts/host-deployer.sh. It stays in Review; its reviews open after ${ref(a.number)} merges.`);
+    // The activity row keeps every clashing file.
+    const [hold] = await ctx.db.select().from(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, OVERLAP_HOLD_KIND)));
+    expect((hold!.detail as { clashes: unknown }).clashes).toEqual([{ ticketId: a.id, files: ["scripts/host-deployer.sh", "docs/09-deployer.md", "pnpm-lock.yaml"] }]);
     // A is untouched: it keeps its place, its state and no new link.
     expect((await row(a.id)).systemState).toBe("review");
     expect(await deps(a.id)).toEqual([]);
@@ -95,7 +102,7 @@ describe("held before review behind approved work (BOS-2968)", () => {
     expect((await row(b.id)).systemState).toBe("ready");
     const woke = await unblockedWakes(ctx.dev.id, b.id);
     expect(woke).toHaveLength(1);
-    expect(woke[0]!.note).toContain(`${ref(a.number)} is on main. Merge main if it clashes, then move this ticket to review: its reviews open on that head.`);
+    expect(woke[0]!.note).toContain(`${ref(a.number)} is on main. Merge main only if it clashes; if it doesn't, keep the head as it is (an unneeded merge is a new head and costs a new quick check). Then move this ticket to review: its reviews open on that head.`);
 
     // B goes to review on its new head: A is merged, so nothing holds it and the round opens.
     await ctx.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, b.id));
@@ -147,7 +154,7 @@ describe("held before review behind approved work (BOS-2968)", () => {
     await ctx.scheduler.onTicketReview(b.id, null);
     expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
     expect((await row(b.id)).reviewHeldAt).not.toBeNull();
-    expect((await row(b.id)).stateNote).toContain("Held before review");
+    expect((await row(b.id)).stateNote).toContain("Held: clashes with");
     // A plain waiter: an ordinary waits-on link to A and a note of its own, held for no same-files reason.
     const w = await mk("Docs for reporting", { systemState: "blocked", stateNote: "Waits for the reporting ticket to merge." });
     await ctx.db.insert(ticketDependencies).values({ blockedTicketId: w.id, blockerTicketId: a.id, until: "merged" });
@@ -261,7 +268,7 @@ describe("the hold reads the branch's own files, never main's (BOS-2984)", () =>
   // review.recordFiles is "ask the runner for the diff, then recordDiffFiles": here the runner's answer is given, and the
   // rest is the real path the scheduler takes before a ticket's reviews open.
   const files = (...paths: string[]) => paths.map((path) => ({ path, added: 1, removed: 0 }));
-  const answering = (d: { files: ReturnType<typeof files>; staleBase?: string }) => ({ recordFiles: (id: string) => recordDiffFiles(ctx.db, id, d) });
+  const answering = (d: { files: ReturnType<typeof files>; staleBase?: string }) => ({ recordFiles: (id: string) => recordDiffFiles(ctx.db, id, d), trial: ctx.trial });
   const sameFilesNotes = async (id: string) => (await notes(id)).filter((n) => n.startsWith("Changes the same files"));
 
   it("two branches that really change the same file: the same-files note on both and the hold, as before", async () => {
@@ -349,6 +356,108 @@ describe("urgent work is never held behind non-urgent work (BOS-2968)", () => {
   });
 });
 
+// BOS-4470: a shared file name is only the shortlist; the runner's trial merge decides. BOS-4465 measured 85 of 121 such
+// holds as merging with no clash, and a hold lifted by hand came back on the next move to review.
+describe("only a real clash holds (BOS-4470)", () => {
+  const unavailable = (id: string) => ctx.db.select().from(activity).where(and(eq(activity.ticketId, id), eq(activity.kind, "overlap_trial_unavailable")));
+
+  it("a shared file with no real clash: the reviews open, with no link, no note and no hold mark", async () => {
+    const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Image clean-up", { diffFiles: DEPLOYER });
+    ctx.trial.setRule(() => []);
+
+    await ctx.scheduler.onTicketReview(b.id, null);
+
+    expect(await deps(b.id)).toEqual([]);
+    expect((await reviews(b.id)).length).toBeGreaterThan(0);
+    expect((await notes(b.id)).filter((n) => n.startsWith("Held before review"))).toEqual([]);
+    expect((await row(b.id)).reviewHeldAt).toBeNull();
+    // The runner was asked about A, and only A.
+    expect(ctx.trial.calls).toEqual([{ held: b.id, ahead: [a.id], fetch: true }]);
+  });
+
+  it("two approved tickets ahead, only the second really clashes: held behind that one alone, named with its file", async () => {
+    const a = await mk("Host reporting", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    const c = await mk("Deployer log line", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    await approve(c.id);
+    const b = await mk("Image clean-up", { diffFiles: DEPLOYER });
+    ctx.trial.setRule((_held, ahead) => (ahead === c.id ? ["docs/09-deployer.md"] : []));
+
+    await ctx.scheduler.onTicketReview(b.id, null);
+
+    expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual([c.id]);
+    expect(await reviews(b.id)).toEqual([]);
+    expect((await row(b.id)).stateNote).toBe(`Held: clashes with ${ref(c.number)} in docs/09-deployer.md. It stays in Review; its reviews open after ${ref(c.number)} merges.`);
+    const [note] = (await notes(b.id)).filter((n) => n.startsWith("Held before review"));
+    expect(note).not.toContain(ref(a.number));
+    // The Board reads the clash record.
+    expect(JSON.stringify(await ctx.work.board(ctx.project.id))).toContain(`clashes with ${ref(c.number)} in docs/09-deployer.md`);
+  });
+
+  it("no answer from the runner: never held; the reviews open and one activity row says why", async () => {
+    const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Image clean-up", { diffFiles: DEPLOYER });
+    ctx.trial.disconnect();
+
+    await ctx.scheduler.onTicketReview(b.id, null);
+
+    expect(await deps(b.id)).toEqual([]);
+    expect((await reviews(b.id)).length).toBeGreaterThan(0);
+    expect(await unavailable(b.id)).toHaveLength(1);
+  });
+
+  it("a ticket ahead the runner can't read is neither a clash nor a hold", async () => {
+    const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Image clean-up", { diffFiles: DEPLOYER });
+    ctx.trial.setRule(() => "unreadable");
+    const r = await overlapHold(ctx.db, b.id, { trial: ctx.trial });
+    expect(r).toMatchObject({ held: false, tested: "clean", unreadable: [a.id] });
+    expect(await deps(b.id)).toEqual([]);
+  });
+
+  it("the BOS-4465 case: a hold lifted by hand stays lifted on the next move to review when nothing really clashes", async () => {
+    const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Image clean-up", { diffFiles: DEPLOYER });
+    // Held under the old rule (every shared file "clashes"), then the link is removed by hand.
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect(await deps(b.id)).toHaveLength(1);
+    await ctx.db.delete(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, b.id));
+    await ctx.db.update(tickets).set({ reviewHeldAt: null }).where(eq(tickets.id, b.id));
+    ctx.trial.setRule(() => []);
+
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect(await deps(b.id)).toEqual([]);
+    expect((await reviews(b.id)).length).toBeGreaterThan(0);
+  });
+
+  it("a link the hold made earlier is removed when the pair now tries clean", async () => {
+    const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Image clean-up", { diffFiles: DEPLOYER });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect(await deps(b.id)).toHaveLength(1);
+    ctx.trial.setRule(() => []);
+    const r = await overlapHold(ctx.db, b.id, { trial: ctx.trial });
+    expect(r.held).toBe(false);
+    expect(await deps(b.id)).toEqual([]);
+  });
+
+  it("urgent work yields the other way only on a real clash", async () => {
+    const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Urgent fix", { diffFiles: DEPLOYER, urgent: true });
+    ctx.trial.setRule(() => []);
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect(await deps(a.id)).toEqual([]);
+    expect(await deps(b.id)).toEqual([]);
+  });
+});
+
 // BOS-3893: a ticket whose quick check passed has sat in review longer than the 10-minute grace, so the "no agent can review"
 // sweep used to raise its owner card in the same second the same-files hold parked the ticket (and withdrew it again).
 describe('no "no agent can review" card for a ticket the same-files hold is about to park (BOS-3893)', () => {
@@ -360,7 +469,7 @@ describe('no "no agent can review" card for a ticket the same-files hold is abou
     await approve(a.id);
     const b = await mk("Image clean-up", { diffFiles: DEPLOYER, stateChangedAt: longAgo() });
 
-    expect(await sweepNoReviewerCards(ctx.db)).toBe(0);
+    expect(await sweepNoReviewerCards(ctx.db, undefined, undefined, ctx.trial)).toBe(0);
 
     expect(await openCards()).toEqual([]);
     const after = await row(b.id);
@@ -368,7 +477,7 @@ describe('no "no agent can review" card for a ticket the same-files hold is abou
     expect(after.reviewHeldAt).not.toBeNull();
     expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
     // A second sweep still raises no card while the hold is active.
-    expect(await sweepNoReviewerCards(ctx.db)).toBe(0);
+    expect(await sweepNoReviewerCards(ctx.db, undefined, undefined, ctx.trial)).toBe(0);
     expect(await openCards()).toEqual([]);
   });
 

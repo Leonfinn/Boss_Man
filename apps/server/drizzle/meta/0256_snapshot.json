@@ -1,5 +1,5 @@
 {
-  "id": "130c0c81-8229-4673-9779-13adcad37240",
+  "id": "027c51ed-4e37-4433-97a6-49a2c185e0b6",
   "prevId": "911d6c28-4f2c-43fa-9a70-e341867778f1",
   "version": "7",
   "dialect": "postgresql",
@@ -5591,6 +5591,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "signin_stop_reason": {
+          "name": "signin_stop_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "used_up_until": {
           "name": "used_up_until",
           "type": "timestamp with time zone",
@@ -10481,6 +10487,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "agy_stop_reason": {
+          "name": "agy_stop_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -14623,13 +14635,6 @@
           "type": "uuid",
           "primaryKey": false,
           "notNull": false
-        },
-        "company_lessons": {
-          "name": "company_lessons",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
         },
         "updated_by_agent_id": {
           "name": "updated_by_agent_id",

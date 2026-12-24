@@ -254,6 +254,20 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     meaning: "A lesson you keep for the whole company, not one project: every project's agents read it from then on, including projects you start later.",
     pattern: /\bevery project in this company\b/i,
   },
+  {
+    // BOS-3729: the "Updates and held starts" table on Settings → Server and runner → Updates.
+    id: "held-starts",
+    term: "Held starts",
+    meaning: "How long, over a day, new agent runs and checks were kept from starting while a server or runner update was going on. Two waits that overlap are counted once.",
+    pattern: /\bheld starts\b/i,
+  },
+  {
+    // BOS-3729: the "Merges restarted" column of the same table.
+    id: "merges-restarted",
+    term: "Merges restarted",
+    meaning: "How many times a new server had to start a merge attempt again after it took charge, because that attempt was in the middle of landing.",
+    pattern: /\bmerges restarted\b/i,
+  },
 ];
 
 /**

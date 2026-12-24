@@ -1,9 +1,17 @@
 # EXAMPLE, OPTIONAL: a tool server that fetches web pages (crawl4ai, scrapling, ...), with memory limits AND a
 # network where it cannot reach your home network.
 # Boss Man does not ship or start these; you register them in Settings and run them yourself. A tool server
-# with no limit can take the whole host's memory (BOS-392). Copy the two services you use into your own compose
-# file, or add this file to COMPOSE_FILE and replace the placeholder image with the one you run.
+# with no limit can take the whole host's memory (BOS-392). Copy the two services you use, and the volume at the
+# bottom, into your own compose file, or add this file to COMPOSE_FILE and set the image and command you run.
 # Each service must keep a mem_limit; apps/server/test/compose-memory-limits.test.ts checks that.
+# For more than one tool server, give each tool server and its guard their own volume: in a shared one, one guard's
+# value releases the other's tool server before its own guard is ready.
+#   BOSSMAN_TOOLSERVER_IMAGE    the tool server image you run
+#   BOSSMAN_TOOLSERVER_COMMAND  the command that image runs (its entrypoint followed by its command); this file starts it
+#                               through a small wait, which replaces the image's own start. To see it, run
+#                               docker image inspect --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}}'
+#                               followed by the image name. Look again when you move to a new image version.
+#                               The image needs /bin/sh, cat and sleep.
 #   BOSSMAN_TOOLSERVER_MEMORY   per tool server, default 2g
 #   BOSSMAN_TOOLSERVER_PIDS     processes and threads, default 512
 #   BOSSMAN_NETGUARD_IMAGE      the network guard image; default boss-man-netguard:current, which
@@ -28,13 +36,15 @@
 #     port 53 to the DNS resolvers the host uses, loopback, and the public internet.
 # The check happens on the address the connection really goes to, after DNS and after every redirect, so a name,
 # a redirect or a changing DNS answer cannot get past it. The guard starts first and must be healthy before the
-# tool server starts (depends_on below), so a fetch never runs unguarded after a normal `docker compose up`.
-# What it does not cover: a Docker host that restarts the two containers by itself (a reboot, a Docker restart)
-# starts the tool server a moment (about a second) before the guard's table is loaded; and the host's own public
-# address. If the guard cannot load nftables (some LXC containers), it stays unhealthy and the tool server does not
-# start: you get no tool server, never an unguarded one.
-# A tool server you already run is not changed by this file. To guard it, move it to this shape: your image in
-# `tool-server-example`, and nothing else of yours changes. Register it in Settings with the guard's address:
+# tool server starts (depends_on below).
+# AFTER A REBOOT OR A DOCKER RESTART (BOS-4527) Docker starts both containers by itself and ignores depends_on, so
+# the tool server's container can be up before the table is loaded. Its program is not: the wait below holds it
+# until the guard's health check, which passes only with the table loaded, has written a new value since this
+# start. A value left from before the restart never counts. Every start takes up to about 5 seconds longer.
+# What it does not cover: the host's own public address. If the guard cannot load nftables (some LXC containers),
+# it stays unhealthy and the tool server's program does not start: you get no tool server, never an unguarded one.
+# A tool server you already run is not changed by this file. To guard it, move it to this shape: your image and its
+# command in `tool-server-example`, and nothing else of yours changes. Register it in Settings with the guard's address:
 # http://tool-server-example:<the port it listens on>/... (the alias below) instead of its old address.
 # To let it reach one thing at home on purpose (a private feed, say), add NETGUARD_EXTRA: "192.168.1.50:8443" to the
 # guard's environment: that one address and port opens, nothing else.
@@ -57,9 +67,11 @@ services:
       default:
         # The name you register in Settings: the tool server itself has no network of its own, so the guard answers for it.
         aliases: [tool-server-example]
-    # Healthy once the firewall table is loaded; the tool server waits for this.
+    volumes:
+      - tool-server-example-ready:/run/netguard-ready
+    # Healthy once the firewall table is loaded. Each pass also writes a new value, which the tool server waits for.
     healthcheck:
-      test: ["CMD", "nft", "list", "table", "inet", "bossman_netguard"]
+      test: ["CMD-SHELL", "nft list table inet bossman_netguard >/dev/null && cat /proc/sys/kernel/random/uuid > /run/netguard-ready/beat"]
       interval: 5s
       timeout: 3s
       retries: 3
@@ -81,6 +93,28 @@ services:
     profiles: ["tool-servers"]
     # Same network as the guard: it has no network, ports or networks of its own. Publish a port on the guard if you need one.
     network_mode: "service:tool-server-example-guard"
+    volumes:
+      - tool-server-example-ready:/run/netguard-ready:ro
+    # The wait, then your command. Read the value already there first: only one written after this start counts.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        trap 'exit 143' TERM INT
+        [ "$$#" -gt 0 ] || { echo "tool server: set BOSSMAN_TOOLSERVER_COMMAND to the command this image runs (see deploy/tool-servers.yml)." >&2; exit 64; }
+        beat=/run/netguard-ready/beat
+        seen="$$(cat "$$beat" 2>/dev/null)"
+        polls=0
+        echo "tool server: waiting for the network guard"
+        while now="$$(cat "$$beat" 2>/dev/null)"; [ -z "$$now" ] || [ "$$now" = "$$seen" ]; do
+          polls=$$((polls + 1))
+          [ "$$polls" -ne 60 ] || echo "tool server: still waiting; check the logs of the network guard container." >&2
+          sleep 1
+        done
+        exec "$$@"
+      - wait-for-guard
+    # Not ":?": an install that already lists this file must not have every docker compose command fail on it.
+    command: ${BOSSMAN_TOOLSERVER_COMMAND:-}
     # Start only once the table is loaded, and start again whenever the guard is recreated (a new guard is a new network).
     depends_on:
       tool-server-example-guard:
@@ -95,3 +129,7 @@ services:
     oom_score_adj: 500
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+
+volumes:
+  # Holds only the guard's "table is loaded" value.
+  tool-server-example-ready:
