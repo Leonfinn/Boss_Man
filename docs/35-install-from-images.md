@@ -213,6 +213,8 @@ Nothing installs by itself: Boss Man tells you about a new release (docs/23, "Ho
 
 You do not run `docker compose pull` or `up -d` for a release any more, and you must not put an older `images.env` back over a running install: compose would start the older updater, which then moves itself forward to the release it recorded (it takes the release it last finished as the truth), but it is cleaner to leave the files alone. Do not run `setup` again; it is only for the first install (running it again is harmless, it keeps what exists).
 
+**The updater updates itself last, and repairs its own network connection.** The new updater checks that its container is on the updater's own Docker network, under the right names, as soon as it has taken over from the old one, at every later start, and every 5 minutes while it runs. If it is not, it reconnects itself; you do nothing. If a reconnect fails, the updater records one notice: "Its network name didn't attach straight away; it reconnects by itself within 5 minutes. No action is needed." The notice never replaces a different problem already recorded, and it clears by itself once the connection is back. The Updates screen shows the notice too, even after the updater has updated itself and is idle, until the connection is back or you press **Got it**. The updater's log stays useful for diagnosis: `ensuring self-network failed` is a failed try, and `re-attached` means it is connected again.
+
 The **Build and update runners** button in Settings builds images from source on the machine. It does not apply to this install, because there is no source here.
 
 #### Moving an install made with an earlier compose file (server and launcher run by compose)

@@ -20,6 +20,7 @@
     "typescript": "7.0.2"
   },
   "overrides": {
+    "hono": "4.13.26",
     "cross-spawn": "7.1.1"
   }
 }

@@ -876,7 +876,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
       {/* One press (BOS-471): with a sign-off card open, this button is that card's answer too. */}
       <p className="muted" style={{ fontSize: 14 }}>
         {approves}
-        {t.signoffWaiting || t.signoff === "missing" ? " This is also your sign-off: one press approves, signs off and merges." : ""}
+        {t.signoffWaiting || t.signoff === "missing" ? (t.repoUrl ? " This is also your sign-off: one press approves, signs off and merges." : " This is also your sign-off: one press approves, signs off and finishes it.") : ""}
       </p>
       {sendingBack ? (
                 <>
@@ -1199,11 +1199,11 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                 t.pullRequestNumber && t.pullRequestNote ? "waiting on the pull request" :
                 open.length ? `waiting for ${who}${t.ownerSignoff ? ", then you" : ""}` :
                 beingChecked ? "being checked; nobody is asked until it passes" :
-                approvedMerging ? "approved; Boss Man merges it" :
+                approvedMerging ? (t.repoUrl ? "approved; Boss Man merges it" : "approved; Boss Man finishes it") :
                 heldNotOwner ? reviewHold!.hint :
                 // Said from the decisions themselves (BOS-503), not guessed from the policy.
                 t.signoff === "waiting" || t.signoff === "missing" ? "waiting for your sign-off" :
-                t.signoff === "signed_off" ? "you signed it off; it merges next" :
+                t.signoff === "signed_off" ? (t.repoUrl ? "you signed it off; it merges next" : "you signed it off; Boss Man finishes it") :
                 "waiting for you"
               }
             >

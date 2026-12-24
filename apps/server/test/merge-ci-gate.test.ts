@@ -54,7 +54,8 @@ import { createLeader } from "../src/leader.js";
 import { CANT_RERUN_EXIT, FLAKE_RETRY_KIND, GATE_RERUN_MARK, TOUCHED_EXIT } from "../src/services/ci-flake.js";
 import { CI_GAVE_UP_KIND, CI_GAVE_UP_WINDOW_MS } from "../src/services/merge-ci-step.js";
 import { MERGE_CANCELLED_CHECK_TEXT } from "../src/services/check-queue.js";
-import { ciBranchBatcher } from "../src/services/merge-status.js";
+import { PREFLIGHT_STARTED_KIND } from "../src/services/ci-preflight.js";
+import { CI_BRANCH_BATCH_MS, CI_BRANCH_CEILING, CI_BRANCH_MAX_CONSECUTIVE_FAILURES, CI_BRANCH_MAX_DELETES_PER_PASS, CI_BRANCH_STALE_MS, ciBranchBatcher } from "../src/services/merge-status.js";
 import { pauseCiToken } from "../src/services/ci-token-pause.js";
 import { setLockRetryBase } from "../src/services/review.js";
 import { landingTurns } from "../src/services/landing-turn.js";
@@ -125,6 +126,8 @@ function fakeGitHub() {
     ciReadAuth: [] as string[],
     /** BOS-4242: when set, CI branch deletes are refused with this answer (made-up wording). */
     deleteRefusal: null as { status: number; message: string } | null,
+    /** BOS-4308: branch names whose DELETE throws a transport error instead of returning an HTTP response. */
+    deleteThrowBranches: new Set<string>(),
     /** BOS-4242: when set, CI branch commit-date reads are refused with this answer (made-up wording). */
     commitRefusal: null as { status: number; message: string } | null,
     /** BOS-4242: when set, the CI branch list read waits for this promise (a slow GitHub). */
@@ -174,8 +177,10 @@ function fakeGitHub() {
     }
     if (init?.method === "DELETE" && /\/git\/refs\/heads\//.test(url)) {
       state.deleteAuth.push(auth);
+      const branch = decodeURIComponent(url.split("/git/refs/heads/")[1]!);
+      if (state.deleteThrowBranches.has(branch)) throw new Error("socket hang up");
       if (state.deleteRefusal) return json(state.deleteRefusal.status, { message: state.deleteRefusal.message });
-      state.ciBranches.delete(decodeURIComponent(url.split("/git/refs/heads/")[1]!));
+      state.ciBranches.delete(branch);
       return new Response(null, { status: 204 });
     }
     if (state.status) return json(state.status, { message: "Resource not accessible by personal access token" });
@@ -228,13 +233,15 @@ function fakeGitHub() {
  * own check result (verifyRed; holdVerify keeps it running until release). Since BOS-1503 every merge with checks is a
  * queued job. The tests in "with the server check queue" end their jobs by hand (finishJob) and leave it off.
  */
-async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRed?: boolean; workflows?: boolean; switchOn?: boolean; finishes?: unknown[]; prepares?: unknown[]; prepare?: (c: Extract<RunnerCommand, { type: "workspace.merge" }>) => unknown; changed?: string[]; noCiToken?: boolean; queue?: boolean; takes?: boolean; afterGatePassMs?: number; publishBranch?: boolean; now?: () => Date } = {}) {
+async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRed?: boolean; workflows?: boolean; switchOn?: boolean; finishes?: unknown[]; prepares?: unknown[]; prepare?: (c: Extract<RunnerCommand, { type: "workspace.merge" }>) => unknown; changed?: string[]; noCiToken?: boolean; queue?: boolean; takes?: boolean; afterGatePassMs?: number; publishBranch?: boolean; now?: () => Date; /** BOS-4254: the runner's push (phase "publish") fails with this text, as workspace.ts words it. */ publishError?: string } = {}) {
   const gh = fakeGitHub();
   const { db, close } = await openPglite();
   // In charge until a test hands over (BOS-1752): `lead.on = false` plays the blue/green switch on this copy.
   const lead = { on: true };
   const leader = { ...createLeader(), isLeader: () => lead.on };
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: gh.fetch, leader, ...(opts.now ? { now: opts.now } : {}), ciTiming: { pollMs: 10, graceMs: 60, ceilingMs: 3_000, retryMs: 5, ...(opts.afterGatePassMs ? { afterGatePassMs: opts.afterGatePassMs } : {}) } });
+  const master = { version: 1, key: randomBytes(32) };
+  const build = () => buildApp({ db, master, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: gh.fetch, leader, ...(opts.now ? { now: opts.now } : {}), ciTiming: { pollMs: 10, graceMs: 60, ceilingMs: 3_000, retryMs: 5, ...(opts.afterGatePassMs ? { afterGatePassMs: opts.afterGatePassMs } : {}) } });
+  const built = await build();
   // BOS-3762: the owner rows without POST /api/setup's password hash (about 80 ms of CPU a test); no test here signs in.
   const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
@@ -287,6 +294,7 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
           else reply(c, a);
         }
         else if (c.phase === "prepare") reply(c, opts.prepares?.length ? opts.prepares.shift() : { status: "prepared", commit: MERGE, tree: TREE, targetSha: MAIN });
+        else if (c.phase === "publish" && opts.publishError) queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: false, error: opts.publishError }));
         else if (c.phase === "publish") {
           // BOS-4242: a test can simulate the branch existing on GitHub from the publish (the real runner pushes it).
           if (opts.publishBranch) gh.state.ciBranches.set(`bossman-ci/${c.ticketId}`, Date.now());
@@ -307,7 +315,9 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
   const merges = () => sent.filter((c): c is Extract<RunnerCommand, { type: "workspace.merge" }> => c.type === "workspace.merge").map((c) => c.phase ?? "plain");
   const events = async () => (await db.select({ kind: activity.kind, summary: activity.summary }).from(activity).where(eq(activity.ticketId, ticket.id))).filter((e) => e.kind === "merge_ci").map((e) => e.summary);
   const release = () => held.splice(0).forEach((r) => r());
-  return { ...built, db, close: async () => (queue?.stop(), (taking = false), await taker, await close()), req, company, worker, project, ticket, sent, gh, state, merges, events, release, held, lead };
+  // BOS-4308: a second server on the same database and key, as after a restart (nothing in memory carries over).
+  const rebuild = build;
+  return { ...built, db, close: async () => (queue?.stop(), (taking = false), await taker, await close()), req, company, worker, project, ticket, sent, gh, state, merges, events, release, held, lead, rebuild };
 }
 
 describe("the sweep of leftover CI branches (BOS-1749)", () => {
@@ -359,25 +369,26 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
     const first = batch.ask(() => c.review.sweepCiBranches());
     const more = [batch.ask(() => c.review.sweepCiBranches()), batch.ask(() => c.review.sweepCiBranches()), batch.ask(() => c.review.sweepCiBranches()), batch.ask(() => c.review.sweepCiBranches())];
     expect(more.every((p) => p === null)).toBe(true);
-    // Five merged branches, the watching merged ticket's branch and the gone ticket's old branch, in one pass.
-    expect(await first).toEqual({ deletes: 7, failed: 0 });
-    expect(before - deletes()).toBe(7);
-    // The open ticket's branch and the two recent unknowns stay; every merged ticket's is gone.
-    expect([...c.gh.state.ciBranches.keys()].sort()).toEqual([`bossman-ci/${c.ticket.id}`, `bossman-ci/${goneRecent}`, "bossman-ci/recent-no-ticket"].sort());
-    expect(ids.every((id) => !c.gh.state.ciBranches.has(`bossman-ci/${id}`))).toBe(true);
-    expect(c.gh.state.ciBranches.has(`bossman-ci/${watching!.id}`)).toBe(false);
-    // API calls: only the three branches whose ticket is unknown/non-UUID needed a commit-date read; known open/merged
-    // branches cost none.
-    const readShas = c.gh.calls.filter((u) => /\/git\/commits\//.test(u)).map((u) => u.split("/git/commits/")[1]!);
-    expect(readShas.sort()).toEqual([fakeSha(`bossman-ci/${goneOld}`), fakeSha(`bossman-ci/${goneRecent}`), fakeSha("bossman-ci/recent-no-ticket")].sort());
+    // BOS-4308: per-pass cap is 5 deletes, so 5 of the 7 eligible branches go in pass 1 and the remaining 2 go in pass 2.
+    expect(await first).toEqual({ deletes: 5, failed: 0 });
+    expect(before - deletes()).toBe(5);
     // Inside the window the minute sweep's pending pass and the idle sweep both wait; the queued pass survives and runs as
-    // soon as the same batcher's clock reaches ten minutes, then finds nothing left.
+    // soon as the same batcher's clock reaches ten minutes, clearing the remaining 2 eligible branches.
     expect(batch.pending(() => c.review.sweepCiBranches())).toBeNull();
     expect(batch.idle(() => c.review.sweepCiBranches())).toBeNull();
     clock = now + 10 * 60_000;
     const queued = batch.pending(() => c.review.sweepCiBranches());
     expect(queued).not.toBeNull();
-    expect(await queued).toEqual({ deletes: 0, failed: 0 });
+    expect(await queued).toEqual({ deletes: 2, failed: 0 });
+    expect(before - deletes()).toBe(7);
+    // The open ticket's branch and the two recent unknowns stay; every merged ticket's is gone.
+    expect([...c.gh.state.ciBranches.keys()].sort()).toEqual([`bossman-ci/${c.ticket.id}`, `bossman-ci/${goneRecent}`, "bossman-ci/recent-no-ticket"].sort());
+    expect(ids.every((id) => !c.gh.state.ciBranches.has(`bossman-ci/${id}`))).toBe(true);
+    expect(c.gh.state.ciBranches.has(`bossman-ci/${watching!.id}`)).toBe(false);
+    // API calls: only the three branches whose ticket is unknown/non-UUID needed a commit-date read (and pass 1 stopped at 5
+    // deletes without reading commit dates for branches past the cap); known open/merged branches cost none.
+    const readShas = c.gh.calls.filter((u) => /\/git\/commits\//.test(u)).map((u) => u.split("/git/commits/")[1]!);
+    expect(readShas.sort()).toEqual([fakeSha(`bossman-ci/${goneOld}`), fakeSha(`bossman-ci/${goneRecent}`), fakeSha("bossman-ci/recent-no-ticket")].sort());
     // The queue is consumed: another minute tick does not hit GitHub again.
     expect(batch.pending(() => c.review.sweepCiBranches())).toBeNull();
     // Ten minutes later the idle sweep (30-minute leftover schedule) runs when its window is open and never queues one.
@@ -509,10 +520,10 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
     let release: (() => void) | undefined;
     try {
       const c = (ctx = await setup());
-      // Start one pass and let it finish so the 10-minute window is closed; the next ask queues a pass for the minute sweep.
+      // Start one pass and let it finish so the 30-minute window is closed; the next ask queues a pass for the minute sweep.
       expect(await c.review.ciBranchPass()).toEqual({ deletes: 0, failed: 0 });
       expect(c.review.ciBranchPass()).toBeNull();
-      vi.setSystemTime(Date.now() + 10 * 60_000);
+      vi.setSystemTime(Date.now() + CI_BRANCH_BATCH_MS);
       const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
       const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: "Merged", number: 331, systemState: "done" } as never).returning();
       c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, Date.now() - 60_000);
@@ -536,6 +547,268 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
     await vi.waitFor(() => expect(c.gh.state.ciBranches.has(`bossman-ci/${c.ticket.id}`)).toBe(false), { timeout: 5_000 });
     expect(c.gh.state.deleteAuth).toEqual(["Bearer made-up-ci-token-value"]);
+  });
+
+  it("BOS-4308: caps deletes to 5 per 30-minute pass (<=10/hour), routes through BOS-4241 write limiter, and skips active pre-review runs and <6h branches", async () => {
+    // Ticking offset clock: lets BOS-4318's 4-pushes-per-window limiter (5 ms in tests) elapse on the 5th delete while still jumping 30-minute sweep windows.
+    let offsetMs = 0;
+    const clock = () => Date.now() + offsetMs;
+    const c = (ctx = await setup({ takes: false, now: () => new Date(clock()) }));
+    const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+    // 12 stale (>6h) leftover branches: must clear across 3 passes (5 + 5 + 2), never >5 in one pass.
+    for (let i = 0; i < 12; i++) {
+      c.gh.state.ciBranches.set(`bossman-ci/stale-${String(i).padStart(2, "0")}`, clock() - 7 * 3_600_000);
+    }
+    // Recent (<6h) leftover branch: must be kept.
+    c.gh.state.ciBranches.set("bossman-ci/recent-orphan", clock() - 2 * 3_600_000);
+    // Ticket with an active pre-review GitHub CI run (ci_preflight_started with no result): must be kept even if ticket is closed.
+    const [preflightTicket] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: "Preflight active", number: 400, systemState: "done" } as never).returning();
+    await c.db.insert(checkResults).values({ companyId: co!.id, ticketId: preflightTicket!.id, sha: "d".repeat(40), kind: PREFLIGHT_STARTED_KIND, passed: false, detail: c.worker.id, at: new Date(clock() - 60_000) });
+    c.gh.state.ciBranches.set(`bossman-ci/${preflightTicket!.id}`, clock() - 12 * 3_600_000);
+
+    // Default batcher enforces 30-minute spacing (<= 2 passes/hour * 5 = <= 10 deletes/hour).
+    expect(CI_BRANCH_MAX_DELETES_PER_PASS).toBe(5);
+    expect(CI_BRANCH_BATCH_MS).toBe(30 * 60_000);
+    const p1 = await c.review.ciBranchIdle();
+    expect(p1).toEqual({ deletes: 5, failed: 0 });
+    // Still inside the 30-minute window at +25 min: no pass runs (leaves 5 min of real-clock headroom under load).
+    offsetMs += 25 * 60_000;
+    expect(c.review.ciBranchIdle()).toBeNull();
+    // At +30 min: pass 2 deletes the next 5 (total 10 in the hour).
+    offsetMs += 5 * 60_000;
+    expect(await c.review.ciBranchIdle()).toEqual({ deletes: 5, failed: 0 });
+    // At +60 min: pass 3 clears the final 2 stale branches, leaving recent-orphan and the active pre-review branch intact.
+    offsetMs += 30 * 60_000;
+    expect(await c.review.ciBranchIdle()).toEqual({ deletes: 2, failed: 0 });
+    expect([...c.gh.state.ciBranches.keys()].sort()).toEqual([`bossman-ci/${preflightTicket!.id}`, "bossman-ci/recent-orphan"].sort());
+    // Every delete went through BOS-4241's hourly GitHub write limiter.
+    const stats = c.githubWrites.stats24h(clock());
+    const ciTokenStats = stats.byToken.find((t) => t.token === "GIT_CI_TOKEN");
+    expect(ciTokenStats?.counts.branch_delete).toBe(12);
+  });
+
+  it("BOS-4308: logs delete refusals rather than swallowing them, raises one CEO alert card with breakdown when >25 live branches are seen, and withdraws it once back within limits", async () => {
+    let offsetMs = 0;
+    const clock = () => Date.now() + offsetMs;
+    const c = (ctx = await setup({ takes: false, now: () => new Date(clock()) }));
+    const warnSpy = vi.spyOn(c.app.log, "warn");
+    const openSweepCards = () =>
+      c.db
+        .select()
+        .from(decisions)
+        .where(and(eq(decisions.companyId, c.company.id), eq(decisions.status, "open"), sql`${decisions.context}->'ladder'->>'kind' = 'ci_branch_sweep'`));
+    const allSweepCards = () =>
+      c.db
+        .select()
+        .from(decisions)
+        .where(and(eq(decisions.companyId, c.company.id), sql`${decisions.context}->'ladder'->>'kind' = 'ci_branch_sweep'`));
+
+    // Exactly 25 live branches (1 open-ticket kept + 24 recent orphans, all <6h): at ceiling, not over -> no alert card.
+    c.gh.state.ciBranches.set(`bossman-ci/${c.ticket.id}`, clock() - 2 * 3_600_000);
+    for (let i = 0; i < CI_BRANCH_CEILING - 1; i++) {
+      c.gh.state.ciBranches.set(`bossman-ci/at-cap-${String(i).padStart(2, "0")}`, clock() - 2 * 3_600_000);
+    }
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 0 });
+    expect(await openSweepCards()).toHaveLength(0);
+
+    // 26 live branches (>25 ceiling): raises ONE CEO alert card with open-ticket vs eligible breakdown, and logs the refusal.
+    c.gh.state.ciBranches.set("bossman-ci/over-cap-26", clock() - 8 * 3_600_000);
+    c.gh.state.deleteRefusal = { status: 403, message: "Resource not accessible by personal access token" };
+    const r = await c.review.sweepCiBranches();
+    expect(r.deleted).toEqual([]);
+    expect(r.failed).toBe(1);
+    // Refusal was logged with branch, token, HTTP status, and GitHub's message (not swallowed).
+    expect(warnSpy.mock.calls.some(([msg]) => typeof msg === "string" && msg.includes("bossman-ci/over-cap-26") && msg.includes("GIT_CI_TOKEN") && msg.includes("HTTP 403") && msg.includes("Resource not accessible"))).toBe(true);
+    const cards = await openSweepCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.tier).toBe("ceo");
+    expect(cards[0]!.question).toContain("26 live bossman-ci/* branches");
+    expect(cards[0]!.question).toContain("1 kept for open tickets");
+    expect(cards[0]!.question).toContain("1 eligible for deletion");
+    // A second pass while still at 26 branches does NOT raise a duplicate CEO card.
+    offsetMs += 30 * 60_000;
+    c.gh.state.deleteRefusal = null;
+    await c.review.sweepCiBranches();
+    expect(await openSweepCards()).toHaveLength(1);
+    // Pass 3 now sees 25 branches (<= ceiling, 0 failures, 0 stale >24h): automatically withdraws the open CEO card.
+    offsetMs += 30 * 60_000;
+    await c.review.sweepCiBranches();
+    expect(await openSweepCards()).toHaveLength(0);
+    const withdrawn = await allSweepCards();
+    expect(withdrawn).toHaveLength(1);
+    expect(withdrawn[0]!.status).toBe("withdrawn");
+    expect((withdrawn[0]!.context as { withdrawn?: { by?: string } }).withdrawn?.by).toBe("system");
+    warnSpy.mockRestore();
+  });
+
+  it("BOS-4308: raises one CEO alert card after >5 consecutive delete failures, resets the streak on success, and withdraws the card once recovered", async () => {
+    // Ticking offset clock: lets BOS-4318's 4-pushes-per-window limiter (5 ms in tests) elapse on the 5th delete while still jumping 30-minute sweep windows.
+    let offsetMs = 0;
+    const clock = () => Date.now() + offsetMs;
+    const c = (ctx = await setup({ takes: false, now: () => new Date(clock()) }));
+    const openSweepCards = () =>
+      c.db
+        .select()
+        .from(decisions)
+        .where(and(eq(decisions.companyId, c.company.id), eq(decisions.status, "open"), sql`${decisions.context}->'ladder'->>'kind' = 'ci_branch_sweep'`));
+
+    // 10 stale branches (under the 25-branch ceiling and <24h), all failing with HTTP 500.
+    for (let i = 0; i < 10; i++) {
+      c.gh.state.ciBranches.set(`bossman-ci/fail-${String(i).padStart(2, "0")}`, clock() - 8 * 3_600_000);
+    }
+    c.gh.state.deleteRefusal = { status: 500, message: "Internal Server Error (made-up)" };
+    // Pass 1: capped at 5 attempts -> 5 consecutive failures (not > 5 yet, so no alert).
+    expect(CI_BRANCH_MAX_CONSECUTIVE_FAILURES).toBe(5);
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 5 });
+    expect(await openSweepCards()).toHaveLength(0);
+
+    // Pass 2: 6th consecutive failure (> 5) stops further deletes in this pass and raises ONE CEO alert card.
+    offsetMs += 30 * 60_000;
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 1 });
+    const cards = await openSweepCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.tier).toBe("ceo");
+    expect(cards[0]!.question).toContain("6 consecutive branch-delete failures");
+    expect(cards[0]!.question).toContain("HTTP 500");
+
+    // Pass 3 while still failing and card open: does NOT raise a second card.
+    offsetMs += 30 * 60_000;
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 1 });
+    expect(await openSweepCards()).toHaveLength(1);
+
+    // Recovery: a successful pass resets the streak, deletes 5 branches, and withdraws the open CEO alert card.
+    c.gh.state.deleteRefusal = null;
+    offsetMs += 30 * 60_000;
+    const recovered = await c.review.sweepCiBranches();
+    expect(recovered.failed).toBe(0);
+    expect(recovered.deleted).toHaveLength(5);
+    expect(await openSweepCards()).toHaveLength(0);
+  });
+
+  it("BOS-4308: when the refused branches go away without a successful delete, the failure card clears on the next pass and does not come back", async () => {
+    let offsetMs = 0;
+    const clock = () => Date.now() + offsetMs;
+    const c = (ctx = await setup({ takes: false, now: () => new Date(clock()) }));
+    const sweepCards = () => c.db.select().from(decisions).where(and(eq(decisions.companyId, c.company.id), sql`${decisions.context}->'ladder'->>'kind' = 'ci_branch_sweep'`));
+    for (let i = 0; i < 6; i++) c.gh.state.ciBranches.set(`bossman-ci/refused-${i}`, clock() - 8 * 3_600_000);
+    c.gh.state.deleteRefusal = { status: 500, message: "Internal Server Error (made-up)" };
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 5 });
+    offsetMs += 30 * 60_000;
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 1 });
+    expect((await sweepCards()).filter((d) => d.status === "open")).toHaveLength(1);
+    // The branches go another way (deleted by hand, or GitHub deleted them and the answer was lost); GitHub still refuses deletes.
+    c.gh.state.ciBranches.clear();
+    offsetMs += 30 * 60_000;
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 0 });
+    const cleared = await sweepCards();
+    expect(cleared).toHaveLength(1);
+    expect(cleared[0]!.status).toBe("withdrawn");
+    expect((cleared[0]!.context as { withdrawn?: { by?: string } }).withdrawn?.by).toBe("system");
+    // Three more passes: no delete attempted and no card comes back.
+    for (let i = 0; i < 3; i++) {
+      offsetMs += 30 * 60_000;
+      expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 0 });
+    }
+    expect(await sweepCards()).toHaveLength(1);
+    expect(c.gh.state.deleteAuth).toHaveLength(6);
+  });
+
+  it("BOS-4308: a card answered while still over the limit stays quiet for 24 hours, also after a restart, then is raised once more", async () => {
+    let offsetMs = 0;
+    const clock = () => Date.now() + offsetMs;
+    const c = (ctx = await setup({ takes: false, now: () => new Date(clock()) }));
+    const sweepCards = () => c.db.select().from(decisions).where(and(eq(decisions.companyId, c.company.id), sql`${decisions.context}->'ladder'->>'kind' = 'ci_branch_sweep'`));
+    // 26 branches of open tickets: over the ceiling, with nothing to delete and nothing the sweep can fix.
+    for (let i = 0; i < CI_BRANCH_CEILING + 1; i++) {
+      const [t] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, title: `Open ${i}`, number: 600 + i, systemState: "ready" } as never).returning();
+      c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, clock() - 8 * 3_600_000);
+    }
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 0 });
+    const first = await sweepCards();
+    expect(first).toHaveLength(1);
+    // The CEO answers it; the branches are still there.
+    const answer = (id: string) => c.db.update(decisions).set({ status: "answered", answeredAt: new Date(clock()) }).where(eq(decisions.id, id));
+    await answer(first[0]!.id);
+    offsetMs += 30 * 60_000;
+    await c.review.sweepCiBranches();
+    expect(await sweepCards()).toHaveLength(1);
+    // After a restart (nothing in memory), still no second card.
+    const restarted = await c.rebuild();
+    try {
+      offsetMs += 30 * 60_000;
+      await restarted.review.sweepCiBranches();
+      expect(await sweepCards()).toHaveLength(1);
+      // 24 hours after the answer, the same reason raises one card again.
+      offsetMs = 24 * 3_600_000 + 60_000;
+      await restarted.review.sweepCiBranches();
+      offsetMs += 30 * 60_000;
+      await restarted.review.sweepCiBranches();
+      const later = await sweepCards();
+      expect(later).toHaveLength(2);
+      expect(later.filter((d) => d.status === "open")).toHaveLength(1);
+      // The quiet rule reads the answered card's reasons from its row.
+      expect((first[0]!.context as { ciBranchSweep?: { reasons?: string[] } }).ciBranchSweep?.reasons).toEqual(["over_ceiling"]);
+    } finally {
+      await restarted.app.close();
+    }
+  });
+
+  it("BOS-4308: never alerts on old open-ticket branches, alerts CEO once caught up when a merged/closed or gone ticket's branch is >24h old and undeleted (with zero extra commit reads for known tickets), and a single thrown transport error does not abort remaining deletes", async () => {
+    let offsetMs = 0;
+    const clock = () => Date.now() + offsetMs;
+    const c = (ctx = await setup({ takes: false, now: () => new Date(clock()) }));
+    const warnSpy = vi.spyOn(c.app.log, "warn");
+    const openSweepCards = () =>
+      c.db
+        .select()
+        .from(decisions)
+        .where(and(eq(decisions.companyId, c.company.id), eq(decisions.status, "open"), sql`${decisions.context}->'ladder'->>'kind' = 'ci_branch_sweep'`));
+
+    // Part A: a single thrown transport error on branch 1 logs a refusal and does NOT abort deleting branch 2 in the same pass.
+    c.gh.state.ciBranches.set("bossman-ci/transport-err", clock() - 8 * 3_600_000);
+    c.gh.state.ciBranches.set("bossman-ci/survives-next", clock() - 8 * 3_600_000);
+    c.gh.state.deleteThrowBranches.add("bossman-ci/transport-err");
+    const transportPass = await c.review.sweepCiBranches();
+    expect(transportPass).toEqual({ repos: 1, deleted: ["bossman-ci/survives-next"], failed: 1 });
+    expect(warnSpy.mock.calls.some(([msg]) => typeof msg === "string" && msg.includes("bossman-ci/transport-err") && msg.includes("socket hang up"))).toBe(true);
+    expect(await openSweepCards()).toHaveLength(0);
+    c.gh.state.deleteThrowBranches.clear();
+    expect((await c.review.sweepCiBranches()).deleted).toEqual(["bossman-ci/transport-err"]);
+
+    // Part B: an open ticket idle >= 24h keeps its branch (with zero /git/commits/ API reads) and raises NO CEO alert card.
+    await c.db.update(tickets).set({ lastActivityAt: new Date(clock() - CI_BRANCH_STALE_MS - 3_600_000) }).where(eq(tickets.id, c.ticket.id));
+    c.gh.state.ciBranches.set(`bossman-ci/${c.ticket.id}`, clock() - CI_BRANCH_STALE_MS - 3_600_000);
+    c.gh.calls.length = 0;
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 0 });
+    expect(c.gh.calls.filter((u) => /\/git\/commits\//.test(u))).toEqual([]);
+    expect(await openSweepCards()).toHaveLength(0);
+
+    // Once that ticket is closed/merged and its >24h branch still fails to delete, the sweep raises ONE CEO alert card, then withdraws it once deleted.
+    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, c.ticket.id));
+    c.gh.state.deleteRefusal = { status: 500, message: "Internal Server Error (made-up)" };
+    offsetMs += 30 * 60_000;
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 1 });
+    const closedCards = await openSweepCards();
+    expect(closedCards).toHaveLength(1);
+    expect(closedCards[0]!.tier).toBe("ceo");
+    expect(closedCards[0]!.question).toContain("left 1 un-deleted bossman-ci/* branch older than 24 hours once caught up");
+    c.gh.state.deleteRefusal = null;
+    offsetMs += 30 * 60_000;
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [`bossman-ci/${c.ticket.id}`], failed: 0 });
+    expect(await openSweepCards()).toHaveLength(0);
+
+    // Part C: an un-deleted orphan (gone-ticket) branch > 24h old whose delete fails raises ONE CEO alert card, then withdraws once cleared.
+    c.gh.state.ciBranches.set("bossman-ci/stale-orphan", clock() - CI_BRANCH_STALE_MS - 3_600_000);
+    c.gh.state.deleteRefusal = { status: 500, message: "Internal Server Error (made-up)" };
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 1 });
+    const orphanCards = await openSweepCards();
+    expect(orphanCards).toHaveLength(1);
+    expect(orphanCards[0]!.question).toContain("left 1 un-deleted bossman-ci/* branch older than 24 hours once caught up");
+    c.gh.state.deleteRefusal = null;
+    offsetMs += 30 * 60_000;
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: ["bossman-ci/stale-orphan"], failed: 0 });
+    expect(await openSweepCards()).toHaveLength(0);
+    warnSpy.mockRestore();
   });
 });
 
@@ -1029,6 +1302,69 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
       expect(await c.db.select().from(settings).where(sql`${settings.key} like 'ci_token_pause:%'`)).toEqual([]);
       // The date is gone (BOS-4238, review round 1: cleared, not moved to now, so a hold that still waits on something shows no date).
       expect((await holdView(c.db, c.ticket.id))?.releaseAt ?? null).toBeNull();
+    });
+  });
+
+  // BOS-4254: the runner's push of the merge copy is refused as the second account being suspended. The wording is the live text
+  // Recorded on 11 Dec from the 15 refused pushes (our records cut it before git's status line), so no status is in it.
+  describe("BOS-4254: the runner's push is refused as the second account being suspended", () => {
+    const PUSH_SUSPENDED = "Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: remote: Your account is suspended. Please visit https://support.github";
+    const pausedCards = (c: NonNullable<typeof ctx>) => c.db.select({ dedupeKey: decisions.dedupeKey, status: decisions.status, tier: decisions.tier, question: decisions.question }).from(decisions).where(sql`${decisions.question} like 'GitHub refused the second account''s token for Boss Man%'`);
+    // Only the two kinds this is about: another open card the setup may gain is not this test's business.
+    const open = async (c: NonNullable<typeof ctx>) =>
+      (await c.db.select({ dedupeKey: decisions.dedupeKey }).from(decisions).where(eq(decisions.status, "open"))).filter((d) => d.dedupeKey?.startsWith("merge-stuck:") || d.dedupeKey?.startsWith("owner-todo:ci-token-paused:"));
+
+    it("starts the pause and the one owner card, holds the merge, sends nothing back, and calls GitHub with no token", async () => {
+      const c = (ctx = await setup({ publishError: PUSH_SUSPENDED }));
+      expect(await landingEnds(c)).toMatchObject({ state: "finished", outcome: "check_stuck" });
+      // Nothing reached GitHub, so there is no copy to delete: no unpublish with the refused token.
+      expect(c.merges()).toEqual(["prepare", "publish"]);
+      expect(c.gh.state.writeAuth).toEqual([]);
+      expect(c.gh.state.cancels).toEqual([]);
+      const said = (await c.events()).find((e) => /GitHub CI is paused/.test(e));
+      expect(said).toContain("Not merged: GitHub CI is paused");
+      expect(said).toContain("Your account is suspended");
+      // One card, the pause's, to the owner: no "merge didn't finish" card for the ticket and no send-back.
+      expect(await open(c)).toEqual([{ dedupeKey: expect.stringContaining(`owner-todo:ci-token-paused:${c.company.id}:`) }]);
+      expect(await pausedCards(c)).toEqual([expect.objectContaining({ tier: "owner", status: "open" })]);
+      expect(await c.db.select().from(wakes).where(eq(wakes.agentId, c.worker.id))).toEqual([]);
+      expect(await c.db.select().from(settings).where(sql`${settings.key} like 'ci_token_pause:%'`)).toHaveLength(1);
+      const held = await holdView(c.db, c.ticket.id);
+      expect(held).toMatchObject({ system: true, releaseAt: expect.any(String) });
+      expect(held!.reason).toContain("GitHub CI is paused");
+    });
+
+    it("a push refusal then a re-run refusal in the same episode is one card", async () => {
+      const c = (ctx = await setup({ publishError: PUSH_SUSPENDED }));
+      await landingEnds(c);
+      await pauseCiToken(c.db, c.company.id, { status: 401, said: "Bad credentials (made-up)" });
+      expect(await pausedCards(c)).toHaveLength(1);
+    });
+
+    it("the same text with git's own 'returned error: 403' line after it is read the same way", async () => {
+      const c = (ctx = await setup({ publishError: `${PUSH_SUSPENDED}\nfatal: unable to access 'https://github.com/leon/site.git/': The requested URL returned error: 403` }));
+      expect(await landingEnds(c)).toMatchObject({ outcome: "check_stuck" });
+      expect(await open(c)).toEqual([{ dedupeKey: expect.stringContaining("owner-todo:ci-token-paused:") }]);
+    });
+
+    it.each([
+      ["a plain 'Permission to ... denied' 403 (a missing permission, not the account)", "Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: remote: Permission to leon/site.git denied to ci-user.\nfatal: unable to access 'https://github.com/leon/site.git/': The requested URL returned error: 403"],
+      ["a workflow-scope refusal", "Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: remote: error: refusing to allow a Personal Access Token to create or update workflow `.github/workflows/ci.yml` without `workflow` scope"],
+      ["Boss Man's own secrets-scan refusal that quotes the words", "Not pushed to GitHub: the secrets scan found something in the branch.\nYour account is suspended"],
+    ])("%s: no pause, no pause card; the ticket gets its own merge card as before", async (_n, error) => {
+      // The gate's own check runs beside the push (queue: true), so a push that throws ends the attempt once that check has too.
+      const c = (ctx = await setup({ publishError: error, queue: true }));
+      expect(await landingEnds(c)).toMatchObject({ state: "finished", outcome: "failed" });
+      expect(await pausedCards(c)).toEqual([]);
+      expect(await c.db.select().from(settings).where(sql`${settings.key} like 'ci_token_pause:%'`)).toEqual([]);
+      expect(await open(c)).toEqual([{ dedupeKey: `merge-stuck:${c.ticket.id}` }]);
+    });
+
+    it("with no second account's token the owner's own token pushed: the refusal is the owner's account, so no pause and the merge card stays", async () => {
+      const c = (ctx = await setup({ publishError: PUSH_SUSPENDED, noCiToken: true, queue: true }));
+      expect(await landingEnds(c)).toMatchObject({ state: "finished", outcome: "failed" });
+      expect(await pausedCards(c)).toEqual([]);
+      expect((await open(c)).map((d) => d.dedupeKey)).toContain(`merge-stuck:${c.ticket.id}`);
     });
   });
 
